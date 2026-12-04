@@ -6,7 +6,8 @@ import type { LearnHelpReference, LearnHelpRequest } from './learnV2HelpContract
 import { responsePrivacyReadContext } from './learnV2PrivacyReadContext'
 import { messageReplayAccess, currentMessageSourceAccess } from './learnV2ReplayAccess'
 import { sourceBodyAvailable } from './learnV2ResponsePrivacy'
-import { admitArtifactInputsForOwner, admitArtifactInputsForRecord, admitArtifactInputsByIdentityForOwner, admitArtifactInputsByIdentityForRecord } from './learnV2ArtifactLineage'
+import { admitArtifactInputsForOwner, admitArtifactInputsForRecord, admitArtifactInputsByIdentityForOwner, admitArtifactInputsByIdentityForRecord,
+  resolveArtifactLineageForOwner } from './learnV2ArtifactLineage'
 import { getQuizAttemptAnswers, getQuizAttemptAssessments } from './quizGrading'
 import { getOptionalAuthUserId } from './auth'
 import { replayAdaptiveActivityPlan } from '../../shared/learn-adaptive-activity-plan'
@@ -81,17 +82,22 @@ export async function teachingReadScope(ctx: QueryCtx, userId: string, targets: 
     }
     for (const origin of origins) await lineage(origin.originLineageId, depth + 1)
   }
-  async function artifact(value: Artifact) {
+  async function artifact(value: Artifact, ownsLessonApplication = false) {
     const rows = bounded(await ctx.db.query('learnArtifactLineages').withIndex('by_artifact_kind_and_artifact_id_and_nextId', q => q.eq('artifact.kind', value.kind).eq('artifact.id', value.id).eq('nextId', undefined)).take(17))
     if (rows.length > 16 || rows.some(row => row.userId !== userId)) unavailable()
     for (const row of rows) await lineage(row._id, 0)
     for (const row of rows) {
-      artifacts.set(`${value.kind}:${value.id}:${row.key}`, { artifact: value, key: row.key, revision: row.revision, payloadDigest: row.payloadDigest })
+      const reference = { artifact: value, key: row.key, revision: row.revision, payloadDigest: row.payloadDigest }
+      if (ownsLessonApplication) {
+        if (authenticated !== userId) unavailable()
+        const binding = await resolveArtifactLineageForOwner(ctx, userId, { reference })
+        if (binding.status !== 'bound' || binding.classification !== 'teaching' || !binding.instructionalRegistered) unavailable()
+      } else artifacts.set(`${value.kind}:${value.id}:${row.key}`, reference)
       proofs++
     }
     return rows.length > 0
   }
-  async function target(value: TeachingReadTarget, depth = 0, snapshotDocument = false): Promise<void> {
+  async function target(value: TeachingReadTarget, depth = 0, snapshotDocument = false, ownsLessonApplication = false): Promise<void> {
     if (value.kind === 'document' && !snapshotDocument) directDocuments.add(value.id)
     const key = value.kind === 'share' ? `share:${value.token}` : `${value.kind}:${value.id}`
     if (active.has(key)) unavailable()
@@ -99,7 +105,7 @@ export async function teachingReadScope(ctx: QueryCtx, userId: string, targets: 
     if (seen.size >= 512 || depth > 8) unavailable()
     active.add(key)
     const before = proofs
-    await resolve(value, depth)
+    await resolve(value, depth, ownsLessonApplication)
     if (proofs === before) unavailable()
     active.delete(key)
     seen.add(key)
@@ -134,7 +140,7 @@ export async function teachingReadScope(ctx: QueryCtx, userId: string, targets: 
       await target({ kind: 'source_snapshot', id }, depth + 1)
     }
   }
-  async function resolve(value: TeachingReadTarget, depth: number): Promise<void> {
+  async function resolve(value: TeachingReadTarget, depth: number, ownsLessonApplication: boolean): Promise<void> {
     switch (value.kind) {
       case 'section': {
         const row = await ctx.db.get(value.id)
@@ -241,7 +247,12 @@ export async function teachingReadScope(ctx: QueryCtx, userId: string, targets: 
         const content = row.status === 'in_progress'
           ? await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', row._id).eq('revision', row.startedSessionContentRevision!)).unique()
           : await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', row._id)).order('desc').first()
-        if (content) await target({ kind: 'session_content', id: content._id }, depth + 1)
+        if (content) {
+          const ownsLessonApplication = row.assessmentPurpose === 'independent_application' && row.canvasColdCheckId === undefined
+            && row.startedSessionContentId === content._id && row.startedSessionContentRevision === content.revision
+            && content.assessmentPurpose === undefined && content.assessmentOpportunityId === undefined && content.studySessionId === row._id
+          await target({ kind: 'session_content', id: content._id }, depth + 1, false, ownsLessonApplication)
+        }
         return
       }
       case 'blueprint': {
@@ -412,7 +423,8 @@ export async function teachingReadScope(ctx: QueryCtx, userId: string, targets: 
         const claims = bounded(await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', row._id)).take(33))
         if (blocks.length > 16 || claims.length > 32) unavailable()
         let registered = blocks.length > 0
-        for (const block of blocks) registered = await artifact({ kind: 'session_block', id: block._id }) && registered
+        for (const block of blocks) registered = await artifact({ kind: 'session_block', id: block._id },
+          ownsLessonApplication && block.kind === 'independent_application') && registered
         for (const claim of claims) {
           const supports = bounded(await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id)).take(9))
           if (!supports.length || supports.length > 8) unavailable()

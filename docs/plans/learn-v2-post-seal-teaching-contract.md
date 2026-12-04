@@ -79,7 +79,7 @@ Preparing, ready, open, cancelled, abandoned and invalid-without-acceptance stat
 
 `projectPostSealTeaching` and `projectPracticeAssistanceAuthorization` freeze these gates for the runtime implementation. Their context is internal server-derived authority, not public arguments. Publication approval means the content has passed the shared disclosure/lineage boundary: no reserved solution, check case, sibling form or private scoring material. Unknown publication, case relation, reservation, ownership, pins or grant remains unavailable. `sourceRef` is a public opaque citation reference; it is not a private source/excerpt ID, locator, URL authorization or access grant. Reads and authorization replay recheck current access/evidence and publication authority.
 
-The internal context requires `relevantOpenCheck: 'yes' | 'no' | 'unknown'`. For an owned accessible scope, `yes` closes both projections with `test_open`, and `unknown` closes them with `disclosure_unknown`, including replay; only `no` permits the remaining gates to run. An old scored check cannot authorize teaching while another relevant check is open. The stored source also requires `attemptId: Id<'masteryAttempts'> | null`, matching `lifecycle.authoritativeAttemptId`; mismatch closes the entire read, and it is null when the lifecycle has no authoritative attempt. This internal binding is never returned. `publicationAllowed` must cover every content dependency, including source purge or access loss behind only a feedback or lesson citation.
+The internal context requires `relevantOpenCheck: 'yes' | 'no' | 'unknown'`. For an owned accessible scope, `yes` closes both projections with `test_open`, and `unknown` closes them with `disclosure_unknown`, including replay. Only `no` permits the remaining gates to run. An old scored check cannot authorize teaching while another relevant check is open. The source passed to `projectPostSealTeaching` requires `attemptId: Id<'masteryAttempts'> | null`, matching `lifecycle.authoritativeAttemptId`. A mismatch denies the projection. This internal binding is never returned. `publicationAllowed` must cover every content dependency, including source purge or access loss behind only a feedback or lesson citation.
 
 The gate runs in a fixed order: ownership and access (`unavailable`), relevant open check, evidence (`evidence_unavailable`), pins and publication (`disclosure_unknown`), capability status (`unavailable`), then sealing and the grant. Evidence and pin loss therefore keep their own reasons when resolver-derived capabilities are already `unavailable` for the same loss.
 
@@ -170,10 +170,33 @@ practice fields, after their original authority and disclosure checks.
 | Outer `status: unavailable` | Shared check authority, source publication, evidence, access, sealing or relevant-open-check admission failed, with the existing `Reason`. No content is released. |
 
 Before scoring or practice opening, an authorized sealed read therefore reports
-`scoring_pending` and `not_opened`, with all content null. Missing optional
-pre-score storage is not `disclosure_unknown`. A missing source after an
-authoritative score, duplicate sources, malformed publication or mismatched
-attempt still fail closed. There is no query-side repair or inferred publication.
+`scoring_pending` and `not_opened`, with all content null. Optional pre-score
+storage may be absent. A missing source after an authoritative score, duplicate
+sources, malformed publication or mismatched attempt fail closed, subject to
+the reconciliation rule below. Reads leave persisted publications intact.
+
+Provider loss enters `reconciliation_required` before score commit. Score commit
+records the authoritative attempt and completes the scoring job atomically.
+If retained state nevertheless contains a publication for the same owner, Void,
+check and submission with no authoritative attempt, the runtime withholds that
+publication in full, including citations and the score-driven lesson. Feedback
+availability stays `scoring_pending`. Practice can open or resume under its own
+current binding, evidence and exact-check separation requirements. Worked
+examples retain their practice gate, and hints require a valid scored failure.
+The defensive exception covers only the retained publication's attempt binding.
+Invalid source scope, duplicate or malformed rows, and purged content continue
+to deny the read. The saved receipt stays `result_unconfirmed` and authorizes no
+scoring retry.
+
+Canvas can start the original planned application during reconciliation when the
+accepted cold check and the application's registered instructional publication
+both remain authorized. Publication seals the application's block revision,
+payload digest and lineage manifest under a complete reservation comparison
+covering the already-published cold case. The session writer seals this receipt
+even when the case already exists. Existing block registrations qualify under
+the same checks. Start revalidates the manifest, live dependencies and relevant
+open checks without requesting a fresh semantic comparison. Reflowed applications
+continue to require a fresh, complete comparison.
 
 The scoring action attempts publication after the authoritative score commit.
 An authorized practice-opening mutation always attempts that bounded, idempotent

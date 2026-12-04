@@ -45,7 +45,7 @@ import { LEARN_CANVAS_CHECK_RECEIPT_VERSION, LEARN_TODAY_CHECK_POINTER_LEGACY_VE
 import { canvasCheckTiming, todayCheckLabel } from './lib/learnV2TodayCheckLabel'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import { bindSessionApplication } from './lib/learnV2SessionApplication'
-import { postSealApplicationAdmissionForOwner, readPostSealTeachingForOwner } from './lib/learnV2PostSealTeaching'
+import { postSealApplicationAdmissionForOwner, postSealApplicationReplayDenial, readPostSealTeachingForOwner } from './lib/learnV2PostSealTeaching'
 import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../shared/learn-v2-assessment-disclosure'
 
 const RECEIPT_TTL_MS = 30 * 24 * 60 * 60_000
@@ -274,6 +274,12 @@ export const startCanvasSession = mutation({
         || !(await replayAdaptiveActivityPlan(storedPlan(scope.activity))).ok) return canvasUnavailable('session_unavailable')
       const saved = JSON.parse(prior.resultReference) as { threadId: string, activityId: string }
       if (saved.threadId !== scope.thread._id || saved.activityId !== scope.activity.activityId) return canvasUnavailable('receipt_conflict')
+      const cold = session.canvasColdCheckId ? await ctx.db.get(session.canvasColdCheckId) : null
+      if (!cold || cold.userId !== userId || cold.purpose.kind !== 'measurement_cold') return canvasUnavailable('session_unavailable')
+      if (cold.phase === 'reconciliation_required' && cold.contextPins.kind === 'session' && cold.contextPins.studyPlanRevisionId === scope.content.studyPlanRevisionId) {
+        const reason = await postSealApplicationReplayDenial(ctx, userId, cold, scope.content)
+        if (reason) return canvasUnavailable(reason)
+      }
       return { kind: 'attached' as const, threadId: scope.thread._id, activityId: scope.activity.activityId, replayed: true }
     }
     if (session.status !== 'ready' || session.revision !== args.expectedSessionRevision || session.assessmentPurpose || session.assessmentOpportunityId) return canvasUnavailable('session_unavailable')
@@ -298,11 +304,11 @@ export const startCanvasSession = mutation({
     if (!cold || cold.purpose.kind !== 'measurement_cold' || cold.contextPins.kind !== 'session' || !cold.contextPins.canvas
       || cold.contextPins.studySessionId === session._id || !checkContent
       || !await canvasInstructionMatches(ctx, userId, cold, checkContent, session, content)) return canvasUnavailable('pins_mismatch')
-    if (cold.contextPins.studyPlanRevisionId === session.studyPlanRevisionId) {
+    if (cold.contextPins.studyPlanRevisionId === session.studyPlanRevisionId && cold.phase !== 'reconciliation_required') {
       const teaching = await readPostSealTeachingForOwner(ctx, userId, cold._id)
       if (teaching.status !== 'available') return canvasUnavailable(teaching.reasonCode)
     } else {
-      const reason = await postSealApplicationAdmissionForOwner(ctx, userId, cold._id, content._id)
+      const reason = await postSealApplicationAdmissionForOwner(ctx, userId, cold._id, content)
       if (reason) return canvasUnavailable(reason)
     }
     await ctx.db.patch(session._id, { status: 'in_progress', revision: session.revision + 1,

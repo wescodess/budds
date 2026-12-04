@@ -491,7 +491,8 @@ export async function validatedSessionMeasurement(ctx: QueryCtx | MutationCtx, u
   return { kind: 'validated_item' as const, assessmentOpportunityId: opportunity._id, itemPins: pins }
 }
 
-export async function publishInstructionalSessionCases(ctx: MutationCtx, userId: string, scope: Capability | null, candidate: { blocks: Array<{ kind?: string, content: string }>, claims: Array<{ claim: string }>, assessmentRubric: unknown }) {
+export async function publishInstructionalSessionCases(ctx: MutationCtx, userId: string, scope: Capability | null,
+  candidate: { blocks: Array<{ kind?: string, content: string }>, claims: Array<{ claim: string }>, assessmentRubric: unknown }, candidateDigest: string) {
   const practice = candidate.blocks.filter(block => block.kind === 'faded_example')
   const applications = candidate.blocks.filter(block => block.kind === 'independent_application')
   if (practice.some(block => applications.some(application => learnCasePromptsMatch(block.content, application.content)))) fail('instructional_case_overlap')
@@ -524,5 +525,7 @@ export async function publishInstructionalSessionCases(ctx: MutationCtx, userId:
       comparedCatalogRevision: catalog.catalogRevision, corpusDigest: compared.digest, coverageWatermark: catalog.historyCoverageWatermark })
     await ctx.db.patch(caseId, { usageClass: 'instructional', identityValidationId })
   }
-  await ctx.db.patch(catalog._id, { catalogRevision: catalog.catalogRevision + 1 })
+  // The application registration advances this catalogue in the same publication transaction.
+  return { candidateDigest, applicationPrompt: applications[0]?.content, catalogId: catalog._id, comparedCatalogRevision: catalog.catalogRevision,
+    coverageWatermark: catalog.historyCoverageWatermark, reservations, validatorVersion: measurementItemAdapters.version }
 }

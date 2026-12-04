@@ -6,7 +6,8 @@ import { resolveAssessmentDisclosureContext, canReadSourceEvidence } from './lea
 import { relevantOpenLearnCheck } from './learnV2HelpAdmission'
 import { learnCheckUsesCanvasSurface } from './learnV2DelayedDelivery'
 import { normalizedInstructionalCaseFingerprints, resolveArtifactLineageForOwner } from './learnV2ArtifactLineage'
-import { measurementItemAdapters } from './learnV2MeasurementItems'
+import { MeasurementValidationError, measurementItemAdapters } from './learnV2MeasurementItems'
+import { hasPublishedApplicationSeparation } from './learnV2SessionApplication'
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyDigest, canonicalPrivacyJson, sourceBodyAvailable } from './learnV2ResponsePrivacy'
@@ -176,8 +177,9 @@ async function checkAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAssessm
   return { row, response, context, dependencies: await checkDependencies(ctx, userId, response._id) }
 }
 type Authority = Awaited<ReturnType<typeof checkAuthority>>
+type BlockAuthority = Pick<Authority, 'row' | 'dependencies'>
 
-async function blockAuthority(ctx: ReadCtx, userId: string, authority: Authority, blockId: Id<'sessionContentBlocks'>, kind: string) {
+async function blockAuthority(ctx: ReadCtx, userId: string, authority: BlockAuthority, blockId: Id<'sessionContentBlocks'>, kind: string) {
   const block = await ctx.db.get(blockId)
   const content = block ? await ctx.db.get(block.sessionContentId) : null
   if (!block || block.userId !== userId || block.kind !== kind || !block.content || !content || content.userId !== userId
@@ -297,21 +299,52 @@ async function separateCaseProof(ctx: ReadCtx, userId: string, authority: Author
     validationDigest: await privacyDigest({ policy: separationPolicy, corpusDigest, decision: 'pass', coverage: 'complete' }) }
 }
 
+async function applicationBlockAuthority(ctx: ReadCtx, userId: string, authority: BlockAuthority, content: Doc<'sessionContent'>) {
+  const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
+    q.eq('userId', userId).eq('sessionContentId', content._id)).take(17)
+  const applications = blocks.filter(block => block.kind === 'independent_application')
+  if (blocks.length > 16 || applications.length !== 1) deny()
+  return await blockAuthority(ctx, userId, authority, applications[0]!._id, 'independent_application')
+}
+
+async function requirePublishedApplicationSeparation(ctx: ReadCtx, userId: string, row: Authority['row'], proof: Awaited<ReturnType<typeof blockAuthority>>) {
+  if (row.assessmentPins.kind !== 'measurement'
+    || !await hasPublishedApplicationSeparation(ctx, userId, proof.block.content!, proof.bound, row.assessmentPins.itemPins)) deny()
+}
+
+export async function postSealApplicationReplayDenial(ctx: ReadCtx, userId: string, row: Authority['row'], content: Doc<'sessionContent'>): Promise<Reason | null> {
+  try {
+    if (!row.submissionId) deny('not_sealed')
+    const dependencies = await checkDependencies(ctx, userId, row.submissionId)
+    const proof = await applicationBlockAuthority(ctx, userId, { row, dependencies }, content)
+    await requirePublishedApplicationSeparation(ctx, userId, row, proof)
+    return null
+  } catch (error) {
+    return error instanceof MeasurementValidationError ? 'disclosure_unknown' : validationReason(error)
+  }
+}
+
 export async function postSealApplicationAdmissionForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>,
-  contentId: Id<'sessionContent'>): Promise<Reason | null> {
+  content: Doc<'sessionContent'>): Promise<Reason | null> {
   ctx = measurementReadContext(ctx, userId)
   await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: id })
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return 'disabled'
   try {
     const authority = await checkAuthority(ctx, userId, id)
-    const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
-      q.eq('userId', userId).eq('sessionContentId', contentId)).take(17)
-    const applications = blocks.filter(block => block.kind === 'independent_application')
-    if (blocks.length > 16 || applications.length !== 1) deny()
-    const proof = await blockAuthority(ctx, userId, authority, applications[0]!._id, 'independent_application')
+    const proof = await applicationBlockAuthority(ctx, userId, authority, content)
+    const row = authority.row
+    if (row.phase === 'reconciliation_required' && row.contextPins.kind === 'session'
+      && content.studyPlanRevisionId === row.contextPins.studyPlanRevisionId) {
+      await readCurrentTeachingSource(ctx, userId, authority)
+      await requirePublishedApplicationSeparation(ctx, userId, row, proof)
+      return null
+    }
     await separateCaseProof(ctx, userId, authority, proof, true, { kind: 'independent_application', content: proof.block.content, texts: [proof.block.content!] })
     return null
-  } catch (error) { return validationReason(error) }
+  } catch (error) {
+    if (error instanceof MeasurementValidationError) return 'disclosure_unknown'
+    return validationReason(error)
+  }
 }
 
 async function publication(payload: unknown, dependencies: Dependency[], validationDigest: string, publishedAt = Date.now(), policyVersion = policy) {
@@ -462,6 +495,27 @@ async function instructionalBlock(ctx: ReadCtx, userId: string, authority: Autho
   return await blockAuthority(ctx, userId, authority, matches[0]!._id, kind)
 }
 type TeachingPayload = Extract<Doc<'learnPostSealTeachingSources'>['content'], { status: 'available' }>['payload']
+
+function currentTeachingSource(source: Doc<'learnPostSealTeachingSources'>, row: Authority['row']) {
+  if (source.learningVoidId !== row.learningVoidId || source.assessmentOpportunityId !== row._id) deny()
+  if (source.attemptId === (row.authoritativeAttemptId ?? null)) return source
+  if (row.phase === 'reconciliation_required' && row.authoritativeAttemptId === undefined && source.content.status === 'available') return undefined
+  deny()
+}
+
+async function readCurrentTeachingSource(ctx: ReadCtx, userId: string, authority: Authority) {
+  const rows = await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
+    q.eq('userId', userId).eq('submissionId', authority.response._id)).take(2)
+  if (rows.length > 1 || !rows.length && authority.row.authoritativeAttemptId) deny()
+  const stored = rows[0]
+  if (!stored) return undefined
+  parseLearnContract(learnPostSealTeachingSourceStorageSchema, postSealApplicationFields(stored))
+  if (stored.content.status === 'purged') deny('evidence_unavailable')
+  const source = currentTeachingSource(stored, authority.row)
+  if (source?.content.status === 'pending' && (await sourceLinks(ctx, userId, { teachingSourceId: source._id })).length) deny()
+  return source
+}
+
 async function instructionalSourceRefs(dependencies: Dependency[]) {
   const ids = [...new Set(dependencies.flatMap(dependency => dependency.kind === 'snapshot' || dependency.kind === 'excerpt' ? [dependency.sourceSnapshotId] : []))]
   if (ids.length > 16) deny()
@@ -525,8 +579,7 @@ export async function preparePostSealPracticeForOwner(ctx: MutationCtx, userId: 
     if (sources.length > 1) deny()
     if (sources[0]) {
       parseLearnContract(learnPostSealTeachingSourceStorageSchema, postSealApplicationFields(sources[0]))
-      if (sources[0].assessmentOpportunityId !== id || sources[0].learningVoidId !== authority.row.learningVoidId
-        || sources[0].attemptId !== (authority.row.authoritativeAttemptId ?? null)) deny()
+      currentTeachingSource(sources[0], authority.row)
     }
     const row = authority.row
     writing = true
@@ -603,23 +656,12 @@ export async function readPostSealTeachingForOwner(ctx: ReadCtx, userId: string,
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailableLearnPostSealTeaching('disabled')
   try {
     const authority = await checkAuthority(ctx, userId, id)
-    const rows = await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
-      q.eq('userId', userId).eq('submissionId', authority.response._id)).take(2)
-    if (rows.length > 1 || !rows.length && authority.row.authoritativeAttemptId) deny()
-    const source = rows[0]
+    const source = await readCurrentTeachingSource(ctx, userId, authority)
     let disclosed: TeachingPayload | null = null
-    if (source) {
-      parseLearnContract(learnPostSealTeachingSourceStorageSchema, postSealApplicationFields(source))
-      if (source.content.status === 'purged') deny('evidence_unavailable')
-      if (source.learningVoidId !== authority.row.learningVoidId || source.assessmentOpportunityId !== id
-        || source.attemptId !== (authority.row.authoritativeAttemptId ?? null)) deny()
-      if (source.content.status === 'pending') {
-        if ((await sourceLinks(ctx, userId, { teachingSourceId: source._id })).length) deny()
-      } else {
-        const teaching = await teachingPayload(ctx, userId, authority, false, source.content.payload)
-        await verifyPublication(ctx, userId, { ...source, content: source.content }, { teachingSourceId: source._id }, teaching.dependencies, teaching.validationDigest)
-        disclosed = await instructionalTeaching(source.content.payload, teaching.instructionalDependencies)
-      }
+    if (source?.content.status === 'available') {
+      const teaching = await teachingPayload(ctx, userId, authority, false, source.content.payload)
+      await verifyPublication(ctx, userId, { ...source, content: source.content }, { teachingSourceId: source._id }, teaching.dependencies, teaching.validationDigest)
+      disclosed = await instructionalTeaching(source.content.payload, teaching.instructionalDependencies)
     }
     const bindings = await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId_and_submissionId', q =>
       q.eq('userId', userId).eq('submissionId', authority.response._id)).take(2)

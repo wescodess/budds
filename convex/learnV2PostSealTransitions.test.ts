@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { api } from './_generated/api'
+import { api, internal } from './_generated/api'
 import { makeFunctionReference } from 'convex/server'
 import type { Id } from './_generated/dataModel'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol, type DeliveryTeachingShape } from '../tests/fixtures/learn-v2-assessment-delivery'
@@ -52,7 +52,7 @@ afterEach(() => {
   vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers()
 })
 
-type TeachingOptions = { blocks?: DeliveryTeachingShape['blockContents'], pass?: boolean }
+type TeachingOptions = { blocks?: DeliveryTeachingShape['blockContents'], pass?: boolean, registerApplication?: boolean, reuseQuizCase?: boolean }
 async function fixture(canvas = false, collision?: 'identical' | 'normalized' | 'near', lineage?: 'sibling' | 'unknown', options: TeachingOptions = {}) {
   const definition = { configurationId: 'post-seal.synthetic', configurationVersion: 'post-seal.synthetic.v1',
     kind: canvas ? 'measurement_rubric' as const : 'legacy_baseline' as const, requestedModel: 'synthetic/model', endpoint: null,
@@ -71,6 +71,11 @@ async function fixture(canvas = false, collision?: 'identical' | 'normalized' | 
   const legacyPrompt = 'TEACHING-CANARY-independent_application: Seven parcels contain eleven spare parts apiece. Determine the shipment inventory.'
   const legacyPractice = collision === 'identical' ? legacyPrompt : collision === 'normalized'
     ? `  ${legacyPrompt.toUpperCase().replaceAll(' ', '  \n')}  ` : legacyPrompt.replace('inventory', 'stock')
+  if (options.reuseQuizCase) {
+    const folderId = (await f.t.run(ctx => ctx.db.get(f.graph.learningVoidId)))!.folderId
+    await f.owner.mutation(api.quizzes.createWithQuestions, { folderId, title: 'Previously published quiz', creationMethod: 'manual',
+      questions: [{ order: 0, type: 'free-response', question: legacyPrompt, correctAnswer: legacyPrompt }] })
+  }
   const guard = collision ? vi.spyOn(casePrompt, 'learnCasePromptsMatch').mockReturnValue(false) : null
   let contentId: Id<'sessionContent'>
   try { contentId = await publishDeliveryTeaching(f, collision || options.blocks ? { claims: 1, supports: 1,
@@ -79,7 +84,8 @@ async function fixture(canvas = false, collision?: 'identical' | 'normalized' | 
   const blocks = await f.t.run(ctx => ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
     q.eq('userId', deliveryIdentity.tokenIdentifier).eq('sessionContentId', contentId)).take(16))
   const registered = await f.owner.run(ctx => prepareAndRegisterInstructionalArtifactsForOwner(ctx, deliveryIdentity.tokenIdentifier, {
-    artifacts: blocks.filter(block => !lineage || block.kind !== 'faded_example').map(block => ({
+    artifacts: blocks.filter(block => (!lineage || block.kind !== 'faded_example')
+      && (options.registerApplication !== false || block.kind !== 'independent_application')).map(block => ({
       artifact: { kind: 'session_block', id: block._id }, key: 'whole', origins: [], sources: [{ kind: 'excerpt',
         sourceSnapshotId: f.graph.sourceSnapshotId, sourceExcerptId: f.graph.sourceExcerptId, revision: 1, recordRevision: 1,
         contentHash: f.graph.support.sourceContentHash }],
@@ -515,9 +521,9 @@ test('Canvas scoring preserves its sealed check and teaching authority', async (
   expect(await f.t.run(ctx => ctx.db.get(receipt.submissionId))).toEqual(response)
 })
 
-async function canvasTeachingFixture(entryPoint: 'today' | 'canvas', pass = false) {
+async function canvasTeachingFixture(entryPoint: 'today' | 'canvas', options: TeachingOptions = {}) {
   policy.todayCanvas = entryPoint === 'today'
-  const f = await fixture(true, undefined, undefined, { pass })
+  const f = await fixture(true, undefined, undefined, { pass: false, ...options })
   Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, { pilotApproved: true, startsAt: new Date(Date.now() - 86_400_000).toISOString(),
     endsAt: new Date(Date.now() + 40 * 86_400_000).toISOString(),
     cohort: { ...originalManifest.cohort, subjectHashes: [await privacyDigest(['adaptive-v2-pilot-cohort.v1', deliveryIdentity.tokenIdentifier])] },
@@ -532,10 +538,11 @@ async function canvasTeachingFixture(entryPoint: 'today' | 'canvas', pass = fals
   return f
 }
 
-async function canvasColdTeaching(entryPoint: 'today' | 'canvas' = 'today', options: { score?: boolean, pass?: boolean,
+async function canvasColdTeaching(entryPoint: 'today' | 'canvas' = 'today', options: { score?: boolean, pass?: boolean, registerApplication?: boolean, reuseQuizCase?: boolean,
   beforePreparation?: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>,
   afterPreparation?: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void> } = {}) {
-  const f = await canvasTeachingFixture(entryPoint, options.pass)
+  const f = await canvasTeachingFixture(entryPoint, { pass: options.pass ?? false, registerApplication: options.registerApplication,
+    reuseQuizCase: options.reuseQuizCase })
   const instructionalSession = await f.t.run(ctx => ctx.db.get(f.graph.studySessionId))
   const instructionalContent = await f.t.run(ctx => ctx.db.get(f.contentId))
   await options.beforePreparation?.(f)
@@ -860,8 +867,11 @@ test.each(['result_unconfirmed', 'closed'] as const)('the %s Canvas receipt reac
 })
 
 test.each(['open_check', 'revoked', 'separation'] as const)('a receipt reference cannot bypass %s gates', async gate => {
-  const f = await canvasColdTeaching('today', { score: false })
-  await f.t.run(ctx => ctx.db.patch(f.row._id, { phase: 'reconciliation_required' }))
+  const f = await canvasColdTeaching(gate === 'revoked' ? 'canvas' : 'today', { score: false })
+  vi.mocked(fetch).mockRejectedValueOnce(new TypeError('lost provider receipt'))
+  expect(await f.owner.action(api.learnAdaptive.submitResponse, { threadId: f.attached.threadId, activityId: f.attached.activityId,
+    submissionId: f.response._id, idempotencyKey: 'reconciled_receipt_gate_12345' }))
+    .toMatchObject({ kind: 'blocked', code: 'reconciliation_required', retryable: false })
   const reference = (await f.canvasReceipt())?.postSealReference
   if (!reference) throw new Error('Expected receipt reference')
   const opened = await f.owner.mutation(learnV2CanvasMeasurementApi.openPostSealPractice, reference)
@@ -872,7 +882,14 @@ test.each(['open_check', 'revoked', 'separation'] as const)('a receipt reference
     const delayed = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').take(8))).find(row => row.horizonDays === 7)!
     vi.setSystemTime(delayed.openAt)
     await f.t.mutation(materializeDue, { userId: deliveryIdentity.tokenIdentifier, through: Date.now() })
-  } else if (gate === 'revoked') await f.t.run(ctx => ctx.db.patch(f.graph.sourceSnapshotId, { rightsStatus: 'prohibited' }))
+  } else if (gate === 'revoked') {
+    expect(await f.owner.mutation(api.learnV2Sources.markUnavailable, { sourceSnapshotId: f.graph.sourceSnapshotId, expectedRevision: 1,
+      idempotencyKey: 'reconciled_receipt_revoked_12345', reason: 'access_lost' })).toMatchObject({ effectiveStatus: 'unavailable' })
+    expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, { studySessionId: f.graph.studySessionId,
+      expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'reconciled_closed_lesson_12345' }))
+      .toMatchObject({ kind: 'not_admitted', reasonCode: 'evidence_unavailable' })
+    expect(await f.t.run(ctx => ctx.db.get(f.graph.studySessionId))).toEqual(f.instructionalSession)
+  }
   else await f.t.run(async ctx => {
     const binding = (await ctx.db.query('learnPostSealPracticeBindings').take(2))[0]!
     const checkCaseId = f.row.assessmentPins.kind === 'measurement' ? f.row.assessmentPins.itemPins.caseId : null
@@ -885,7 +902,7 @@ test.each(['open_check', 'revoked', 'separation'] as const)('a receipt reference
     expect(read).toMatchObject({ status: 'available', practice: null, availability: { practice: { status: 'unavailable' } } })
     expect(retried).toMatchObject({ status: 'available', practice: null })
   } else {
-    expect(read).toMatchObject({ status: 'unavailable', reasonCode: gate === 'open_check' ? 'test_open' : 'evidence_unavailable' })
+    expect(read).toMatchObject({ status: 'unavailable', reasonCode: gate === 'open_check' ? 'test_open' : 'disclosure_unknown' })
     expect(retried).toEqual(read)
     if (gate === 'revoked') expect(await f.canvasReceipt()).toMatchObject({ state: 'closed', postSealReference: reference })
   }
@@ -1323,6 +1340,181 @@ test('Canvas cold permits separate practice while scoring is pending and withhol
   expect(await f.read()).toMatchObject({ status: 'available', feedback: { tier: 'T0' }, lesson: null,
     practice: { responseSlotId: opened.practice.responseSlotId } })
   expect(await f.help(opened.practice.responseSlotId, 'hint')).toMatchObject({ status: 'denied', reasonCode: 'unavailable' })
+  expect(await f.t.run(ctx => ctx.db.get(f.response._id))).toEqual(f.response)
+})
+
+test.each(['purged application lineage', 'reused quiz case', 'application replay after purge'] as const)('Canvas reconciliation handles %s', async scenario => {
+  const reuseQuizCase = scenario === 'reused quiz case'
+  const f = await canvasColdTeaching('canvas', { score: false, registerApplication: !reuseQuizCase, reuseQuizCase })
+  const folderId = reuseQuizCase ? null : await f.owner.mutation(api.folders.createFolder, { name: 'Application dependency' })
+  const registration = folderId ? await f.owner.run(async ctx => {
+    const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
+      q.eq('userId', deliveryIdentity.tokenIdentifier).eq('sessionContentId', f.contentId)).take(17)
+    const application = blocks.find(block => block.kind === 'independent_application')!
+    return await prepareAndRegisterInstructionalArtifactsForOwner(ctx, deliveryIdentity.tokenIdentifier, { artifacts: [{
+      artifact: { kind: 'session_block', id: application._id }, key: 'whole', origins: [], sources: [{ kind: 'folder', folderId }],
+    }] })
+  }) : null
+  const publication = reuseQuizCase ? await f.t.run(async ctx => {
+    const userId = deliveryIdentity.tokenIdentifier
+    const { scenarioFingerprint, solutionFingerprint } = await normalizedInstructionalCaseFingerprints(ordinaryPrompt, ordinaryPrompt)
+    const caseRow = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_scenarioFingerprint_and_solutionFingerprint', q =>
+      q.eq('userId', userId).eq('scenarioFingerprint', scenarioFingerprint).eq('solutionFingerprint', solutionFingerprint)).unique()
+    const validation = caseRow?.artifactIdentityValidationId ? await ctx.db.get(caseRow.artifactIdentityValidationId) : null
+    const origin = validation ? await ctx.db.get(validation.lineageId) : null
+    const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
+      q.eq('userId', userId).eq('sessionContentId', f.contentId)).take(17)
+    const application = blocks.find(block => block.kind === 'independent_application')!
+    const lineages = await ctx.db.query('learnArtifactLineages').withIndex('by_userId_and_artifact_kind_and_artifact_id_and_key_and_revision', q =>
+      q.eq('userId', userId).eq('artifact.kind', 'session_block').eq('artifact.id', application._id)).take(2)
+    const lineage = lineages[0]
+    const receipt = lineage?.validationId ? await ctx.db.get(lineage.validationId) : null
+    return { caseRow, origin, lineages, receipt }
+  }) : null
+
+  vi.mocked(measurementItemAdapters.compare).mockRestore()
+  vi.mocked(instructionalReservationSemanticAdapter.compare).mockRestore()
+  vi.mocked(fetch).mockRejectedValueOnce(new TypeError('lost provider receipt'))
+  expect(await f.owner.action(api.learnAdaptive.submitResponse, { threadId: f.attached.threadId, activityId: f.attached.activityId,
+    submissionId: f.response._id, idempotencyKey: 'application_reconciliation_score_12345' }))
+    .toMatchObject({ kind: 'blocked', code: 'reconciliation_required', retryable: false })
+  const purgeApplicationLineage = async () => {
+    if (!folderId || !registration) throw new Error('Expected an application-only dependency')
+    const reference = registration.references[0]!
+    expect(await f.owner.query(internal.learnV2ArtifactLineage.resolve, { reference })).toMatchObject({ status: 'bound' })
+    await f.owner.mutation(api.folders.deleteFolder, { id: folderId })
+    await f.t.mutation(internal.learnV2Retention.purgeFolderManifestFolder, { userId: deliveryIdentity.tokenIdentifier, folderId })
+    expect(await f.owner.query(internal.learnV2ArtifactLineage.resolve, { reference })).toMatchObject({ status: 'unavailable' })
+  }
+  if (scenario === 'purged application lineage') await purgeApplicationLineage()
+  expect(await f.canvasReceipt()).toMatchObject({ state: 'result_unconfirmed' })
+  const before = await canvasContinuationWrites(f)
+  const start = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
+    idempotencyKey: 'application_reconciliation_start_12345' }
+  const result = await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)
+  if (scenario === 'purged application lineage') {
+    expect(result).toMatchObject({ kind: 'not_admitted', reasonCode: 'disclosure_unknown' })
+    expect(await canvasContinuationWrites(f)).toEqual(before)
+  } else {
+    expect(result.kind).toBe('attached')
+    if (result.kind !== 'attached') throw new Error('Expected Canvas attachment')
+    expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: result.threadId })).toMatchObject({ responsePrompt: ordinaryPrompt })
+    expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)).toEqual({ ...result, replayed: true })
+    if (scenario === 'application replay after purge') {
+      await purgeApplicationLineage()
+      expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start))
+        .toMatchObject({ kind: 'not_admitted', reasonCode: 'disclosure_unknown' })
+    }
+  }
+  if (publication) {
+    expect(publication.caseRow).toMatchObject({ usageClass: 'instructional', artifactIdentityValidationId: expect.any(String) })
+    expect(publication.caseRow).not.toHaveProperty('identityValidationId')
+    expect(publication.origin).toMatchObject({ artifact: { kind: 'quiz_question' }, publication: { validationId: expect.any(String) } })
+    expect(publication.lineages).toHaveLength(1)
+    const lineage = publication.lineages[0]!
+    expect(lineage).toMatchObject({ revision: '1', publication: { validationId: expect.any(String) } })
+    expect(publication.receipt).toMatchObject({ _id: lineage.publication!.validationId, lineageId: lineage._id,
+      payloadDigest: lineage.payloadDigest, manifestDigest: lineage.manifestDigest, decision: 'pass', coverage: 'complete' })
+  }
+})
+
+test.each([
+  ['canvas', 'retained'], ['canvas', 'pending'], ['today', 'retained'],
+] as const)('%s reconciliation with %s feedback preserves separate practice and the planned lesson', async (entryPoint, publication) => {
+  const f = await canvasColdTeaching(entryPoint, { score: false, registerApplication: false })
+  const sealed = (await f.t.run(ctx => ctx.db.get(f.row._id)))!
+  const jobId = sealed.scoringJobId
+  if (!jobId) throw new Error('Expected a sealed scoring job')
+  const score = { threadId: f.attached.threadId, activityId: f.attached.activityId,
+    submissionId: f.response._id, idempotencyKey: 'post_seal_reconciliation_score_12345' }
+  const reference = { version, assessmentOpportunityId: f.row._id }
+  const teachingSource = () => f.t.run(ctx => ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
+    q.eq('userId', deliveryIdentity.tokenIdentifier).eq('submissionId', f.response._id)).unique())
+  let citationRequest
+  if (publication === 'retained') {
+    expect(await f.owner.action(api.learnAdaptive.submitResponse, score)).toMatchObject({ kind: 'accepted', status: 'completed' })
+    const published = await f.owner.mutation(learnV2CanvasMeasurementApi.publishPostSealFeedback, reference)
+    expect(published).toMatchObject({ status: 'available', feedback: { tier: 'T0' }, lesson: { tier: 'T0' } })
+    if (published.status !== 'available' || !published.feedback) throw new Error('Expected published feedback')
+    citationRequest = { postSealReference: reference, sourceRef: published.feedback.citations[0]!.sourceRef }
+    expect(await f.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, citationRequest)).toMatchObject({ status: 'available' })
+  }
+
+  const opened = entryPoint === 'canvas' ? await f.open() : null
+  if (opened && (opened.status !== 'available' || !opened.practice)) throw new Error('Expected separate practice before loss')
+  const source = await teachingSource()
+  expect(source).toMatchObject({ content: { status: publication === 'retained' ? 'available' : 'pending' } })
+  if (publication === 'retained') {
+    // Retain published teaching in an otherwise pre-commit fixture.
+    await f.t.run(async ctx => {
+      await ctx.db.replace(sealed._id, postSealApplicationFields(sealed))
+      await ctx.db.patch(jobId, { status: 'queued' })
+    })
+  }
+  if (entryPoint === 'canvas') vi.mocked(measurementItemAdapters.compare).mockRestore()
+  const network = vi.fn(async () => { throw new TypeError('lost provider receipt') })
+  vi.stubGlobal('fetch', network)
+  const lost = { ...score, idempotencyKey: 'post_seal_reconciliation_lost_12345' }
+  expect(await f.owner.action(api.learnAdaptive.submitResponse, lost)).toMatchObject({ kind: 'blocked', code: 'reconciliation_required', retryable: false })
+  expect(await f.score(f.response._id)).toMatchObject({ status: 'reconciliation_required' })
+  expect(network).toHaveBeenCalledTimes(1)
+  const opportunity = await f.t.run(ctx => ctx.db.get(f.row._id))
+  expect(opportunity).toMatchObject({ phase: 'reconciliation_required', submissionId: f.response._id })
+  expect(opportunity).not.toHaveProperty('authoritativeAttemptId')
+  expect(await f.t.run(ctx => ctx.db.get(jobId))).toMatchObject({ status: 'blocked', terminalReason: 'provider_outcome_requires_reconciliation' })
+  const receipt = await f.canvasReceipt()
+  expect(receipt).toMatchObject({ state: 'result_unconfirmed', postSealReference: reference })
+  expect(receipt).not.toHaveProperty('result')
+
+  const available = await f.open()
+  expect(available).toMatchObject({ status: 'available', feedback: null, lesson: null,
+    availability: { feedback: 'scoring_pending', practice: { status: 'available' } } })
+  if (available.status !== 'available' || !available.practice) throw new Error('Expected separate practice after loss')
+  if (opened?.status === 'available') expect(available.practice).toEqual(opened.practice)
+  expect(await f.read()).toEqual(available)
+  expect(await f.owner.mutation(learnV2CanvasMeasurementApi.publishPostSealFeedback, reference)).toEqual(available)
+  if (citationRequest) expect(await f.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, citationRequest)).toMatchObject({ status: 'unavailable' })
+  expect(await f.help(available.practice.responseSlotId, 'hint')).toMatchObject({ status: 'denied', reasonCode: 'unavailable' })
+  expect(await f.owner.mutation(api.learnV2Responses.acceptResponse, { version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+    idempotencyKey: 'post_seal_reconciliation_practice_12345', response: { target: { responseSlotId: available.practice.responseSlotId },
+      expectedRevision: available.practice.revision, payload: { kind: 'text', text: 'A separate formative practice response.' } } }))
+    .toMatchObject({ kind: 'accepted' })
+
+  const start = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
+    idempotencyKey: 'post_seal_reconciliation_lesson_12345' }
+  if (entryPoint === 'canvas') {
+    if (publication === 'pending') {
+      const fingerprints = await normalizedInstructionalCaseFingerprints(ordinaryPrompt, ordinaryPrompt)
+      const originalProof = await f.t.run(async ctx => {
+        if (sealed.assessmentPins.kind !== 'measurement') throw new Error('Expected the sealed cold check pins')
+        const item = (await ctx.db.get(sealed.assessmentPins.itemPins.itemId))!
+        const application = (await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_scenarioFingerprint_and_solutionFingerprint', q =>
+          q.eq('userId', deliveryIdentity.tokenIdentifier).eq('scenarioFingerprint', fingerprints.scenarioFingerprint)
+            .eq('solutionFingerprint', fingerprints.solutionFingerprint)).unique())!
+        const proof = (await ctx.db.get(application.identityValidationId!))!
+        await ctx.db.patch(proof._id, { comparedCatalogRevision: item.catalogRevision })
+        return proof
+      })
+      const before = await canvasContinuationWrites(f)
+      expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)).toMatchObject({ kind: 'not_admitted', reasonCode: 'disclosure_unknown' })
+      expect(await canvasContinuationWrites(f)).toEqual(before)
+      await f.t.run(ctx => ctx.db.patch(originalProof._id, { comparedCatalogRevision: originalProof.comparedCatalogRevision }))
+    }
+    const attached = await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)
+    if (attached.kind !== 'attached') throw new Error(JSON.stringify(attached))
+    expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({
+      session: { studySessionId: f.graph.studySessionId }, responsePrompt: ordinaryPrompt,
+    })
+    expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)).toEqual({ ...attached, replayed: true })
+  } else {
+    expect(await f.owner.query(api.learnV2Today.getCheckPointers, {})).toMatchObject({ status: 'available',
+      checks: [expect.objectContaining({ state: 'result_unconfirmed', reference: f.row.delayedCheckId })] })
+    expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)).toMatchObject({ kind: 'not_admitted', reasonCode: 'flow_mismatch' })
+    expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, { ...start, entryPoint: 'today' }))
+      .toMatchObject({ status: 'in_progress', sessionContentId: f.contentId })
+  }
+  expect(await teachingSource()).toEqual(source)
+  expect(await f.t.run(ctx => ctx.db.get(f.row._id))).toEqual(opportunity)
   expect(await f.t.run(ctx => ctx.db.get(f.response._id))).toEqual(f.response)
 })
 

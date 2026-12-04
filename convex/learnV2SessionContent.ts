@@ -46,7 +46,7 @@ import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentForOwner } fro
 import { recordLearnMeasurementInstructionForOwner } from './lib/learnV2Measurement';
 import { getLearnResponseStateForOwner } from './lib/learnV2Responses';
 import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady';
-import { normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage';
+import { normalizedInstructionalCaseFingerprints, registerSessionApplicationForJob } from './lib/learnV2ArtifactLineage';
 import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract';
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract';
 import { getFrozenLearnMeasurementProtocol, learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment';
@@ -930,6 +930,8 @@ export const commitSessionContentCandidate = internalMutation({
       await block(ctx, job, "rubric_revision_conflict");
       return { status: "blocked" as const };
     }
+    const candidateDigest = await digest(candidate);
+    let separation: Awaited<ReturnType<typeof publishInstructionalSessionCases>>;
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
       const evidence = candidate.claims.flatMap(claim => claim.supportSourceSnapshotIds.map(sourceId => ({
         claim: claim.claim, excerpt: scoringExcerpts.get(sourceId)!,
@@ -947,7 +949,7 @@ export const commitSessionContentCandidate = internalMutation({
       if (catalogs.length) {
         const scope = catalogs[0]?.measurementCapability?.enabled === true
           ? (await sessionMeasurementScope(ctx, args.tokenIdentifier, input.session)).scope : null;
-        await publishInstructionalSessionCases(ctx, args.tokenIdentifier, scope, candidate);
+        separation = await publishInstructionalSessionCases(ctx, args.tokenIdentifier, scope, candidate, candidateDigest);
       }
     }
     const now = Date.now();
@@ -960,7 +962,7 @@ export const commitSessionContentCandidate = internalMutation({
       revision: 1,
       status: "published",
       inputDigest: job.inputDigest,
-      candidateDigest: await digest(candidate),
+      candidateDigest,
       providerModel: job.providerResponseModel,
       providerRequestId: job.providerResponseId,
       assessmentRubricSnapshot: JSON.stringify(candidate.assessmentRubric),
@@ -968,8 +970,9 @@ export const commitSessionContentCandidate = internalMutation({
       createdAt: now,
       publishedAt: now,
     });
-    for (const item of candidate.blocks)
-      await ctx.db.insert("sessionContentBlocks", {
+    let applicationBlockId: Id<"sessionContentBlocks"> | undefined;
+    for (const item of candidate.blocks) {
+      const blockId = await ctx.db.insert("sessionContentBlocks", {
         userId: args.tokenIdentifier,
         sessionContentId: contentId,
         order: item.order,
@@ -977,6 +980,8 @@ export const commitSessionContentCandidate = internalMutation({
         content: item.content,
         claimOrdersJson: JSON.stringify(item.claimOrders),
       });
+      if (item.kind === 'independent_application') applicationBlockId = blockId;
+    }
     for (const item of candidate.claims) {
       const decisions = verifierDecisions.filter((decision) => decision.claimOrder === item.order);
       // The claim record is a conservative projection of independent decisions,
@@ -1012,6 +1017,10 @@ export const commitSessionContentCandidate = internalMutation({
       status: "ready",
       revision: input.session.revision + 1,
     });
+    if (separation) {
+      if (!applicationBlockId) throw new LearnSessionContentInputError('Application block unavailable');
+      await registerSessionApplicationForJob(ctx, job, applicationBlockId, separation);
+    }
     await ctx.db.patch(job._id, {
       status: "succeeded",
       revision: job.revision + 1,
