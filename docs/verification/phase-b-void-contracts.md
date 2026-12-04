@@ -114,6 +114,8 @@ The rail's compact-touch kind badge at `FolderShellRail.vue:333` still says
 like the create dialog's Course option, so a literal swap would lose the
 distinction; it is deferred with #399 rather than renamed here.
 
+**Resolved, 2026-12-03.** The owner chose option A in [#644](https://github.com/wescodess/budds/issues/644) item 12 for [#399](https://github.com/wescodess/budds/issues/399). Every label in the table above now uses its Void wording. The rail's kind badge and the create dialog's option title name the subtype “Learn”, and the option's CTA reads “Create Void”. The adaptive Learn home's coexistence sentence reads “Your existing Voids remain available.” The folder Learn tab's read error follows its heading as “Could not load Voids.” The rail's course read error keeps “Could not load courses.” because it reports a failure of that one subtype. Failures to start or delete a course that the server reports as "Course not found" or as an ownership mismatch now read "Void not found". Other server messages are shown as they are. The internal `course` type and its discriminants are unchanged. Existing stored titles are not rewritten.
+
 Dashboard “Your Courses,” course folders, general course-material prose and
 “course corrections” refer to folders, educational material or ordinary language,
 rather than the learning container. `OutcomeCanvas.vue:13` contrasts an outcome

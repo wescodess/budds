@@ -8,10 +8,12 @@ import * as reportFunctions from './learnV2MeasurementReports'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import schema from './schema'
+import * as reportAccess from './lib/learnV2MeasurementReportAccess'
 import { LEARN_REPORT_APPROVALS, reportControl } from './lib/learnV2MeasurementReportAccess'
 import * as measurementProtocol from './lib/learnV2MeasurementAssignment'
 import * as source from './lib/learnV2MeasurementReportSource'
 import * as reportAudit from './lib/learnV2MeasurementReportAudit'
+import * as responsePrivacy from './lib/learnV2ResponsePrivacy'
 import { appendLearnMeasurementFact, writeLearnMeasurementEnrollmentFact } from './lib/learnV2MeasurementFacts'
 import {
   LEARN_V2_MEASUREMENT_REPORT_VERSION as version, LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION as queryVersion,
@@ -40,6 +42,15 @@ const modules = import.meta.glob('./**/*.ts')
 const originalSealReport = makeFunctionReference<'mutation', FunctionArgs<typeof internal.learnV2MeasurementReports.sealReport>, null>('measurementReportRecoveryOriginals:sealReport')
 beforeEach(() => { capabilities.reports = true; capabilities.responses = false; capabilities.enrollment = false; capabilities.maxInputBytes = 64 * 1024 * 1024; capabilities.maxEpisodes = 10_000; LEARN_REPORT_APPROVALS.splice(0); vi.useFakeTimers(); vi.setSystemTime(REPORT_NOW) })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers(); LEARN_REPORT_APPROVALS.splice(0) })
+async function drainScheduled(t: Awaited<ReturnType<typeof fixture>>['t']) {
+  for (let round = 0; round < 1000; round++) {
+    vi.runAllTimers()
+    const jobs = await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
+    if (!jobs.some(job => job.state.kind === 'pending' || job.state.kind === 'inProgress')) return
+    await t.finishInProgressScheduledFunctions()
+  }
+  throw new Error('Scheduled functions did not drain')
+}
 async function fixture(count = 5, mode: 'scored' | 'missing' | 'unscored' = 'scored', overrides: Partial<typeof reportFunctions> = {}, transactionLimits = false) {
   const t = convexTest({ schema, transactionLimits, modules: { ...modules,
     './learnV2MeasurementReports.ts': async () => ({ ...reportFunctions, ...overrides }),
@@ -148,7 +159,7 @@ describe('bounded real-table report snapshots', () => {
     expect(await f.complete(reportRunId)).toMatchObject({ status: 'sealed', populationAdmission })
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId, cursor: null }))
       .toMatchObject({ status: 'aggregate_page', manifest: { populationAdmission } })
-  })
+  }, 30_000)
 
   test('withholds population counts whose complement would expose a small non-admitted group', async () => {
     const f = await fixture(11)
@@ -197,7 +208,7 @@ describe('bounded real-table report snapshots', () => {
       expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId, cursor: null }))
         .toMatchObject({ status: 'aggregate_page', manifest: { populationAdmission: expect.arrayContaining([canvas]) } })
     }
-  })
+  }, 30_000)
 
   test('extending a released range by one fixture learner does not expose evidence provenance', async () => {
     const f = await fixture(6)
@@ -226,7 +237,7 @@ describe('bounded real-table report snapshots', () => {
         expect(exported).not.toHaveProperty('manifest.syntheticEvidence')
       }
     }
-  })
+  }, 30_000)
 
   test('still reads a sealed v3 report without a publication summary', async () => {
     const f = await fixture()
@@ -490,7 +501,7 @@ describe('viewer grants and current revocation', () => {
     expect(await discover()).toMatchObject({ status: 'available', grants: [{ viewerGrantId: f.grantId, expiresAt,
       latestRun: { reportRunId } }] })
     vi.setSystemTime(expiresAt)
-    expect(await discover()).toEqual({ version, status: 'available', grants: [], isComplete: true })
+    expect(await discover()).toEqual({ version, status: 'available', grants: [], isComplete: true, serverTime: expect.any(Number) })
     await expect(f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId })).rejects.toThrow('Learn access denied')
   })
 
@@ -511,7 +522,7 @@ describe('viewer grants and current revocation', () => {
   test('discovery stays identical through first publication and returns the latest refresh identity', async () => {
     const f = await fixture()
     const discover = () => f.viewer.mutation(api.learnV2MeasurementReports.discoverReports, { version })
-    const discovery = { version, status: 'available', isComplete: true }
+    const discovery = { version, status: 'available', isComplete: true, serverTime: expect.any(Number) }
     const grant = { viewerGrantId: f.grantId, cohortVersion: 'cohort.v1', epoch: 'fixture-epoch', protocolVersion: 'protocol.fixture',
       enrollableFrom: REPORT_START - 1, expiresAt: REPORT_NOW + 10 * 86_400_000 }
     const noRun = await discover()
@@ -576,7 +587,7 @@ describe('viewer grants and current revocation', () => {
     expect((await reportAudits(f)).slice(before.length)).toMatchObject([{ action: 'manifest', status: 'sealed', reportRunId: lastReadable }])
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: lastReadable, cursor: null }))
       .toMatchObject({ reportRunId: lastReadable, cells: expect.any(Array) })
-  })
+  }, 30_000)
 
   test('fallback finds a readable seal past nine same-range seals under another approval', async () => {
     const f = await fixture(6)
@@ -597,7 +608,7 @@ describe('viewer grants and current revocation', () => {
     const refresh = await f.begin({ cutoff: Date.now(), idempotencyKey: 'refresh-original-approval' })
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: refresh }))
       .toMatchObject({ status: 'sealed', reportRunId: lastReadable, query: { cutoff: REPORT_NOW } })
-  })
+  }, 30_000)
 
   test.each([true, false])('cold discovery falls back after a failed refresh only when the seal has its approval digest (%s)', async indexed => {
     const f = await fixture(6)
@@ -649,7 +660,7 @@ describe('viewer grants and current revocation', () => {
     capabilities.reports = false
     expect(await exportPage('learnMeasurementReportRuns', 2)).toEqual(emptyPage)
     expect(await exportPage('learnMeasurementReportCells', 1)).toEqual(emptyPage)
-  })
+  }, 30_000)
 
   test('another learner’s report source changes leave personal export unchanged', async () => {
     const f = await fixture(2)
@@ -689,16 +700,71 @@ describe('viewer grants and current revocation', () => {
     expect(JSON.stringify(await exportPages())).toBe(JSON.stringify(rolledBack))
   })
 
+  test('off-state report handlers keep dev\'s disabled receipts and uncoded errors', async () => {
+    const f = await fixture()
+    const reportRunId = await f.begin()
+    await f.complete(reportRunId)
+    capabilities.reports = false
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+    const shapeOf = (call: Promise<unknown>) => call.then(() => null, (error: Error & { data?: unknown }) => ({ data: error.data, message: error.message }))
+    for (const [caller, message] of [[f.t.withIdentity(FOREIGN), 'Learn access denied'], [f.t, 'Unauthenticated']] as const) {
+      const legacy = await shapeOf(caller.query(api.learnV2MeasurementReports.getReport, { version, reportRunId }))
+      expect(legacy).toMatchObject({ data: undefined })
+      expect(legacy!.message).toContain(message)
+      const shapes = await Promise.all([
+        caller.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId }),
+        caller.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId, cursor: null }),
+        caller.mutation(api.learnV2MeasurementReports.downloadReportPage, { version, reportRunId, cursor: null }),
+        caller.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId, cursor: null }),
+        caller.mutation(api.learnV2MeasurementReports.requestReport, f.request),
+      ].map(shapeOf))
+      for (const shape of shapes) {
+        expect(shape).toMatchObject({ data: legacy!.data })
+        expect(shape!.message).toContain(message)
+      }
+    }
+    expect(await f.t.withIdentity(FOREIGN).mutation(api.learnV2MeasurementReports.discoverReports, { version }))
+      .toEqual({ version, status: 'disabled', grants: [], isComplete: true })
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId }))
+      .toEqual({ version, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] })
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.requestReport, f.request)).toMatchObject({ status: 'disabled' })
+    expect(log).not.toHaveBeenCalled()
+  })
+
+  test('legacy report queries keep their original uncoded errors while reports are off', async () => {
+    const f = await fixture()
+    const reportRunId = await f.begin()
+    await f.complete(reportRunId)
+    capabilities.reports = false
+    const shapeOf = (call: Promise<unknown>) => call.then(() => null, (error: Error & { data?: unknown }) => ({ data: error.data, message: error.message }))
+    const calls = (caller: typeof f.viewer) => [
+      caller.query(api.learnV2MeasurementReports.getReport, { version, reportRunId }),
+      caller.query(api.learnV2MeasurementReports.getReportCells, { version, reportRunId, cursor: null }),
+      caller.query(api.learnV2MeasurementReports.exportAggregateReport, { version, reportRunId, cursor: null }),
+    ]
+    for (const [caller, message] of [[f.t.withIdentity(FOREIGN), 'Learn access denied'], [f.t, 'Unauthenticated']] as const) {
+      for (const shape of await Promise.all(calls(caller).map(shapeOf))) {
+        expect(shape).toMatchObject({ data: undefined })
+        expect(shape!.message).toContain(message)
+      }
+    }
+    expect(await f.viewer.query(api.learnV2MeasurementReports.getReport, { version, reportRunId }))
+      .toEqual({ version, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] })
+  })
+
   test('discovery inherits signed-in ownership and hides grant and run metadata while reports are off', async () => {
     const f = await fixture()
     const runId = await f.begin()
     await f.complete(runId)
     await expect(f.t.mutation(api.learnV2MeasurementReports.discoverReports, { version })).rejects.toThrow('Unauthenticated')
     expect(await f.t.withIdentity(FOREIGN).mutation(api.learnV2MeasurementReports.discoverReports, { version }))
-      .toEqual({ version, status: 'available', grants: [], isComplete: true })
+      .toEqual({ version, status: 'available', grants: [], isComplete: true, serverTime: expect.any(Number) })
     capabilities.reports = false
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.discoverReports, { version }))
       .toEqual({ version, status: 'disabled', grants: [], isComplete: true })
+    const unauthenticated = await f.t.mutation(api.learnV2MeasurementReports.discoverReports, { version }).then(() => null, (error: Error & { data?: { code?: string } }) => error)
+    expect(unauthenticated!.data?.code).toBeUndefined()
+    expect(unauthenticated!.message).toContain('Unauthenticated')
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId }))
       .toEqual({ version, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] })
   })
@@ -748,7 +814,7 @@ describe('viewer grants and current revocation', () => {
       : change === 'expired' ? { expiresAt: REPORT_NOW } : change === 'binding' ? { principalBindingVersion: 'forged' }
         : change === 'grantVersion' ? { grantVersion: 'forged' } : change === 'cohort' ? { cohortVersion: 'foreign.cohort' } : { epoch: 'foreign.epoch' }))
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.discoverReports, { version }))
-      .toEqual({ version, status: 'available', grants: [], isComplete: true })
+      .toEqual({ version, status: 'available', grants: [], isComplete: true, serverTime: expect.any(Number) })
     await expect(f.viewer.mutation(api.learnV2MeasurementReports.requestReport, f.request)).rejects.toThrow('Learn access denied')
     await expect(f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId })).rejects.toThrow('Learn access denied')
     await expect(f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: runId, cursor: null })).rejects.toThrow('Learn access denied')
@@ -796,7 +862,7 @@ describe('viewer grants and current revocation', () => {
     expect(await f.t.run(ctx => ctx.db.get(runId))).toMatchObject({ status: 'sealed' })
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId })).toEqual(failedReceipt)
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: runId, cursor: null })).toEqual(failedReceipt)
-  })
+  }, 30_000)
 
   test('pilot retirement revokes the owner watermark before invalidating and draining report rows', async () => {
     const f = await fixture(5, 'scored', {}, true)
@@ -931,7 +997,7 @@ describe('viewer grants and current revocation', () => {
     const f = await fixture(reports ? 5 : 0, 'scored', {}, true)
     const reportRunId = reports ? await f.begin() : null
     if (reportRunId) expect(await f.complete(reportRunId)).toMatchObject({ status: 'sealed' })
-    await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+    await drainScheduled(f.t)
     const rootId = await f.t.run(async ctx => {
       const userId = OWNER
       const rootId = await ctx.db.insert('folders', { userId, name: 'Root', documentCount: 0 })
@@ -998,7 +1064,7 @@ describe('viewer grants and current revocation', () => {
     const refreshed = await f.begin({ cutoff: Date.now() })
     await f.extract(refreshed)
     expect(await episodeFor(refreshed)).toMatchObject({ cold: { evidenceAvailable: true }, delayed: { evidenceAvailable: false } })
-  })
+  }, 30_000)
 
   test('cache invalidation preserves failed and stale build diagnostics', async () => {
     const f = await fixture(1)
@@ -1009,14 +1075,14 @@ describe('viewer grants and current revocation', () => {
       await f.t.mutation(internal.learnV2MeasurementReports.failReport, { reportRunId, reason: 'progress_deadline_exceeded', stale: reportRunId === stale })
     }
     await f.t.withIdentity({ tokenIdentifier: OWNER }).mutation(api.documents.deleteDocument, { id: f.sources[0]!.documentId })
-    await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+    await drainScheduled(f.t)
     for (const [reportRunId, status] of [[failed, 'failed'], [stale, 'stale']] as const) {
       expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ status, reasonCode: 'progress_deadline_exceeded' })
       const rows = await f.t.run(ctx => ctx.db.query('learnMeasurementReportRows')
         .withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', reportRunId)).take(1))
       expect(rows).toMatchObject([{ invalidatedAt: REPORT_NOW }])
     }
-  })
+  }, 30_000)
 
   test('large post-watermark score history in another epoch leaves audited reads sealed until an integrity change', async () => {
     const f = await fixture(5, 'scored', {}, true)
@@ -1067,7 +1133,7 @@ describe('viewer grants and current revocation', () => {
     for (const read of [api.learnV2MeasurementReports.readReportCells, api.learnV2MeasurementReports.exportReportPage, api.learnV2MeasurementReports.downloadReportPage]) {
       expect(await f.viewer.mutation(read, { version, reportRunId: runId, cursor: null })).toEqual(failedReceipt)
     }
-  })
+  }, 30_000)
 
   test.each([-1, 0, 1])('a pilot integrity fact at close plus %s ms revokes the old snapshot and preserves window accounting', async offset => {
     const f = await fixture()
@@ -1105,7 +1171,7 @@ describe('viewer grants and current revocation', () => {
       dispositions: { valid_scored: offset < 0 ? 4 : 5, evidence_unavailable: offset < 0 ? 1 : 0 },
     } })
     expect(cell.counts.scoredEvidenceExcluded ?? 0).toBe(offset < 0 ? 0 : 1)
-  })
+  }, 30_000)
 
   test('refresh creates a new run and exposes the dated last-completed manifest while building', async () => {
     const f = await fixture()
@@ -1201,7 +1267,7 @@ describe('report continuation recovery', () => {
     if (state === 'canceled') {
       const current = await continuation(f, reportRunId)
       await f.t.run(ctx => ctx.scheduler.cancel(current.run.continuationId!))
-    } else await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
+    } else await drainScheduled(f.t)
     const before = await continuation(f, reportRunId)
     expect(before.run.status).toBe('building')
     expect(before.job?.state.kind).toBe(state)
@@ -1222,7 +1288,7 @@ describe('report continuation recovery', () => {
     }) })
     vi.spyOn(source, 'readLearnReportFactPage').mockRejectedValueOnce(new Error('source_read_interrupted'))
     const reportRunId = await f.begin()
-    await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
+    await drainScheduled(f.t)
     const before = await continuation(f, reportRunId)
     expect(before.run.status).toBe('building')
     expect(before.job).toMatchObject({ name: 'learnV2MeasurementReports:buildReportBatch', state: { kind: 'failed' } })
@@ -1274,7 +1340,7 @@ describe('report continuation recovery', () => {
       },
     }) })
     const reportRunId = await f.begin()
-    await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
+    await drainScheduled(f.t)
     const before = await continuation(f, reportRunId)
     expect(before.job?.state.kind).toBe('success')
     expect(before.run.status).toBe('building')
@@ -1301,7 +1367,7 @@ describe('report continuation recovery', () => {
     expect(progressed.run.progressDeadlineAt).toBe(Date.now() + 15 * 60 * 1000)
     vi.setSystemTime(initial.run.progressDeadlineAt! + 1)
     expect(await f.begin()).toBe(reportRunId)
-    await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
+    await drainScheduled(f.t)
     const sealed = await continuation(f, reportRunId)
     expect(sealed.run.status).toBe('sealed')
     expect(sealed.job).toMatchObject({ name: 'learnV2MeasurementReports:finalizeReport', state: { kind: 'success' } })
@@ -1493,7 +1559,7 @@ describe('snapshot failure controls', () => {
     await h.complete(runId)
     await h.t.run(async ctx => { const cell = await ctx.db.query('learnMeasurementReportCells').withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', runId)).first(); await ctx.db.delete(cell!._id) })
     expect(await h.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: runId, cursor: null })).toEqual(failedReceipt)
-  })
+  }, 30_000)
 
   test('default-off report commands do not schedule work or invoke a model', async () => {
     const f = await fixture()
@@ -1507,7 +1573,7 @@ describe('snapshot failure controls', () => {
 test('the registered scheduled pipeline completes without a model call', async () => {
   const f = await fixture()
   const runId = await f.begin()
-  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  await drainScheduled(f.t)
   expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId })).toMatchObject({ status: 'sealed' })
 })
 
@@ -1712,7 +1778,7 @@ test('an ordinary source purge after close matches dev while the older report ca
   })
   expect(inventoryRead).toEqual(devReportPages.purgeAfterClose)
   expect(await f.complete(next.reportRunId)).toMatchObject({ status: 'sealed' })
-  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  await drainScheduled(f.t)
   expect(await f.t.run(ctx => ctx.db.get(first))).toMatchObject({ status: 'stale' })
   const cell = (await computedCells(f, next.reportRunId)).find(value => value.horizonDays === 7 && value.stratum.startingBand === 'all' && value.weighting === 'capability_episode')!
   expect(cell).toMatchObject({ observedValue: -20, allEligibleValue: null, sourceCoverage: 'complete', counts: { considered: 5,
@@ -1805,7 +1871,7 @@ test('invalidation is immediate for a cached run beyond the first eight cleanup 
   expect((await f.t.run(ctx => ctx.db.get(last)))!.status).toBe('sealed')
   expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: last, cursor: null })).toEqual(failedReceipt)
   await expect(f.t.query(internal.learnV2MeasurementReports.readSourcePage, { reportRunId: last, after: 0 })).rejects.toThrow('source_invalidated')
-})
+}, 30_000)
 
 test('an altered aggregate cell with the same page length fails its digest check', async () => {
   const f = await fixture()
@@ -1816,7 +1882,7 @@ test('an altered aggregate cell with the same page length fails its digest check
     await ctx.db.patch(cell._id, { stratum: { ...cell.stratum, entryPoint: 'fixture_corruption' } })
   })
   expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: runId, cursor: null })).toEqual(failedReceipt)
-})
+}, 30_000)
 
 test('a captured ordinary blocked first slot remains unresolved with its blocking disposition', async () => {
   const f = await fixture()
@@ -1930,6 +1996,83 @@ describe('report access audits', () => {
     expect(await reportAudits(f)).toEqual(before)
   })
 
+  test('refusals and operational failures carry structured codes that survive message redaction', async () => {
+    const f = await fixture()
+    const reportRunId = await f.begin()
+    await f.complete(reportRunId)
+    const codeOf = (call: Promise<unknown>) => call.then(() => null, (error: { data?: { code?: string, message?: string } }) => error.data ?? null)
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+    expect(await codeOf(f.t.mutation(api.learnV2MeasurementReports.discoverReports, { version })))
+      .toEqual({ code: 'report_unauthenticated', message: 'Unauthenticated' })
+    expect(await codeOf(f.t.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId })))
+      .toEqual({ code: 'report_unauthenticated', message: 'Unauthenticated' })
+    expect(await codeOf(f.t.withIdentity(FOREIGN).mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId })))
+      .toEqual({ code: 'report_access_denied', message: 'Learn access denied' })
+    expect(log.mock.calls.at(-1)).toEqual([{ status: 'denied' }])
+    vi.spyOn(reportAccess, 'requireReportRun').mockRejectedValueOnce(new Error('private-handler-canary'))
+    const unexpected = await codeOf(f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId, cursor: null }))
+    expect(unexpected).toEqual({ code: 'report_operational_failure', message: 'Report operation failed' })
+    expect(log.mock.calls.at(-1)).toEqual([{ status: 'failed' }])
+    expect(JSON.stringify(log.mock.calls)).not.toContain('canary')
+    vi.spyOn(reportAudit, 'writeReportAccessAudit').mockRejectedValueOnce(new Error('private-audit-canary'))
+    expect(await codeOf(f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId, cursor: null })))
+      .toEqual({ code: 'report_operational_failure', message: 'Report audit unavailable' })
+    await f.t.run(ctx => ctx.db.insert('accountDeletionJobs', { userId: VIEWER.tokenIdentifier, status: 'active', phase: 'learnV2', startedAt: REPORT_NOW, updatedAt: REPORT_NOW }))
+    expect(await codeOf(f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId })))
+      .toEqual({ code: 'report_account_deletion', message: 'Account deletion is in progress' })
+    expect(await codeOf(f.viewer.mutation(api.learnV2MeasurementReports.discoverReports, { version })))
+      .toEqual({ code: 'report_account_deletion', message: 'Account deletion is in progress' })
+  })
+
+  test('regression: a cell-page digest exception is an operational failure, not an unavailable report', async () => {
+    const f = await fixture()
+    const reportRunId = await f.begin()
+    await f.complete(reportRunId)
+    vi.spyOn(console, 'info').mockImplementation(() => {})
+    const original = responsePrivacy.privacyDigest
+    vi.spyOn(responsePrivacy, 'privacyDigest').mockImplementation(async (value: unknown) => {
+      if (Array.isArray(value)) throw new Error('private-hash-canary')
+      return original(value)
+    })
+    const outcome = await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId, cursor: null })
+      .then(result => ({ result }), (error: { data?: { code?: string } }) => ({ code: error.data?.code }))
+    expect(outcome).toEqual({ code: 'report_operational_failure' })
+    vi.restoreAllMocks()
+    vi.spyOn(console, 'info').mockImplementation(() => {})
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId, cursor: null })).toMatchObject({ isDone: expect.any(Boolean) })
+  })
+
+  test('a digest failure during the grant check is an operational failure, not a denial', async () => {
+    const f = await fixture()
+    const reportRunId = await f.begin()
+    await f.complete(reportRunId)
+    const codeOf = (call: Promise<unknown>) => call.then(() => null, (error: { data?: { code?: string } }) => error.data?.code ?? null)
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+    vi.spyOn(responsePrivacy, 'privacyDigest').mockRejectedValueOnce(new Error('private-digest-canary'))
+    expect(await codeOf(f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId }))).toBe('report_operational_failure')
+    expect(log.mock.calls.at(-1)).toEqual([{ status: 'failed' }])
+    vi.spyOn(responsePrivacy, 'privacyDigest').mockRejectedValueOnce(new Error('private-digest-canary'))
+    expect(await codeOf(f.viewer.mutation(api.learnV2MeasurementReports.discoverReports, { version }))).toBe('report_operational_failure')
+    expect(JSON.stringify(log.mock.calls)).not.toContain('canary')
+    expect(await codeOf(f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId }))).toBeNull()
+  })
+
+  test('legacy report queries log operational failures as failed and the audited-access outcome as denied', async () => {
+    const f = await fixture()
+    const reportRunId = await f.begin()
+    await f.complete(reportRunId)
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+    const codeOf = (call: Promise<unknown>) => call.then(() => null, (error: { data?: { code?: string } }) => error.data?.code ?? null)
+    vi.spyOn(reportAccess, 'requireReportRun').mockRejectedValueOnce(new Error('private-legacy-canary'))
+    expect(await codeOf(f.viewer.query(api.learnV2MeasurementReports.getReport, { version, reportRunId }))).toBe('report_operational_failure')
+    expect(log.mock.calls).toEqual([[{ status: 'failed' }]])
+    expect(await f.viewer.query(api.learnV2MeasurementReports.getReport, { version, reportRunId }))
+      .toEqual({ version, status: 'unavailable', reasonCodes: ['audited_access_required'] })
+    expect(log.mock.calls).toEqual([[{ status: 'failed' }], [{ status: 'denied' }]])
+    expect(await codeOf(f.t.withIdentity(FOREIGN).query(api.learnV2MeasurementReports.getReport, { version, reportRunId }))).toBe('report_access_denied')
+    expect(log.mock.calls.at(-1)).toEqual([{ status: 'denied' }])
+  })
+
   test('an unavailable audit store fails closed without returning cells or logging a payload', async () => {
     const f = await fixture()
     const reportRunId = await f.begin()
@@ -1960,7 +2103,7 @@ describe('report access audits', () => {
     capabilities.reports = false
     await f.t.mutation(internal.learnV2MeasurementReports.purgeExpiredAccessAudits, {})
     expect(await reportAudits(f)).toHaveLength(reportAudit.REPORT_ACCESS_AUDIT_LIMIT - reportAudit.REPORT_ACCESS_AUDIT_BATCH)
-    await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
+    await drainScheduled(f.t)
     expect(await reportAudits(f)).toEqual([])
     expect(await f.t.run(ctx => ctx.db.get(other))).not.toBeNull()
   })

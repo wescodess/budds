@@ -48,6 +48,6 @@ describe('V1 folder Void overview page', () => {
 
     const back = wrapper.find('a[href="/app/folders/folder_1/learn/"]')
     expect(back.exists()).toBe(true)
-    expect(back.text()).toBe('Back to folder courses')
+    expect(back.text()).toBe('Back to folder Voids')
   })
 })

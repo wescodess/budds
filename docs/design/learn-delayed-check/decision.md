@@ -73,9 +73,15 @@ Owner, 2026-11-09: "use your reccomendations". These override `approved.html`.
 - The worked-example panel stays as approved in dark.
 - The locked light-theme `--muted-foreground` contrast and the app-wide missing document title are accepted for this surface's capture floor. The title is tracked separately.
 
+## Owner decision, 2026-12-03
+
+[#644](https://github.com/wescodess/budds/issues/644) item 15A, for [#609](https://github.com/wescodess/budds/issues/609): "Use neutral copy without a future-row or replacement promise." This overrides the body of the "Your check isn’t ready yet" card in `approved.html`. The direction is owner-approved.
+
+The body reads "This check isn’t available right now. Keep studying as usual." This is recommended wording, and owner confirmation is pending. It names no cause, because the same card appears when an opened check is cancelled or abandoned, after the learner has seen the question. It promises no Today row or replacement check, so it holds for Canvas-native checks and when Today check pointers are off. The heading, the "Back to Learn" exit and the card are unchanged.
+
 ## Known debt
 
-Light-theme `--muted-foreground` measures below AA on `--background` and `--card`. The owner kept the token locked; it is every capture violation in this design.
+Light-theme `--muted-foreground` measured below AA on `--background` and `--card`, and was every capture violation in this design. Resolved on 2026-12-03 by [#633](https://github.com/wescodess/budds/issues/633): the token now measures 5.29:1 and 4.98:1.
 
 ## Building it
 
