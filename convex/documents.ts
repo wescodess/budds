@@ -543,7 +543,10 @@ export const removeFailedDocument = internalMutation({
       });
     }
 
-    const reportRevokedAt = await revokeMeasurementReports(ctx, doc.userId, [doc._id]);
+    const reportRevokedAt = await revokeMeasurementReports(ctx, doc.userId, [doc._id], {
+      kind: "document",
+      documentId: doc._id,
+    });
     await ctx.scheduler.runAfter(
       0,
       internal.learnV2Retention.purgeFolderDocumentSources,
@@ -589,7 +592,10 @@ export const deleteDocument = mutation({
         // best-effort; blob may already be gone
       }
     }
-    const reportRevokedAt = await revokeMeasurementReports(ctx, userId, [doc._id]);
+    const reportRevokedAt = await revokeMeasurementReports(ctx, userId, [doc._id], {
+      kind: "document",
+      documentId: doc._id,
+    });
     await ctx.scheduler.runAfter(
       0,
       internal.learnV2Retention.purgeFolderDocumentSources,

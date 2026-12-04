@@ -433,7 +433,7 @@ async function startBoundedFolderDeletion(
   rootFolderId: Id<'folders'>,
 ) {
   const now = Date.now()
-  const reportRevokedAt = await revokeMeasurementReports(ctx, userId, [rootFolderId])
+  const reportRevokedAt = await revokeMeasurementReports(ctx, userId, [rootFolderId], { kind: 'unbounded' })
   await ctx.db.delete(rootFolderId)
   await cancelActiveAudioOverviewTasksWithDeadFolders(ctx, userId)
 
@@ -521,7 +521,18 @@ export const deleteFolder = mutation({
       return await startBoundedFolderDeletion(ctx, userId, args.id)
     }
 
-    const reportRevokedAt = await revokeMeasurementReports(ctx, userId, folderIds)
+    const documentIds: Id<'documents'>[] = []
+    for (const folderId of folderIds) {
+      for (const doc of docsByFolder.get(folderId) ?? []) {
+        documentIds.push(doc._id)
+      }
+    }
+    const reportRevokedAt = await revokeMeasurementReports(
+      ctx,
+      userId,
+      documentIds.length ? [...folderIds, ...documentIds] : folderIds,
+      { kind: 'folders', folderIds, documentIds },
+    )
 
     await cancelActiveAudioOverviewTasksForFolders(
       ctx,
@@ -868,7 +879,7 @@ export const runFolderDeletionBatch = internalMutation({
     }
 
     if (descendantIdsForRevocation.length > 0) {
-      const revoked = await revokeMeasurementReports(ctx, job.userId, descendantIdsForRevocation)
+      const revoked = await revokeMeasurementReports(ctx, job.userId, descendantIdsForRevocation, { kind: 'unbounded' })
       if (revoked !== null) {
         await ctx.scheduler.runAfter(0, internal.learnV2Retention.invalidateReportRows, {
           userId: job.userId,
