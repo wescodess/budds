@@ -498,7 +498,7 @@
   { "id": "scheduled-cal-finish-failure", "entry": "scheduled:convex:learnV2MapCalibration:finishCalibrationScoringFailure", "mode": "success" },
   { "id": "cal-record-attempt", "entry": "convex:learnV2MapCalibration:recordCalibrationAttempt", "mode": "success" },
   { "id": "scheduled-cal-record-attempt", "entry": "scheduled:convex:learnV2MapCalibration:recordCalibrationAttempt", "mode": "success" },
-  { "id": "cal-get-scoring-input-refusal", "entry": "convex:learnV2MapCalibration:getCalibrationScoringInput", "mode": "refusal" },
+  { "id": "cal-get-scoring-input-refusal", "entry": "convex:learnV2MapCalibration:getCalibrationScoringInput", "mode": "success" },
   { "id": "cal-complete", "entry": "convex:learnV2MapCalibration:completeCalibration", "mode": "success" },
   { "id": "scheduled-cal-accept-submission-inert", "entry": "scheduled:convex:learnV2MapCalibration:acceptCalibrationSubmission", "mode": "refusal", "inertWhileOff": { "reason": "requires authenticated user identity before any read or write" } },
   { "id": "content-mark-dispatch-started", "entry": "convex:learnV2SessionContent:markSessionContentDispatchStarted", "mode": "success" },
@@ -506,5 +506,20 @@
   { "id": "content-mark-verifier-started", "entry": "convex:learnV2SessionContent:markSessionContentVerifierDispatchStarted", "mode": "success" },
   { "id": "scheduled-content-mark-verifier-started", "entry": "scheduled:convex:learnV2SessionContent:markSessionContentVerifierDispatchStarted", "mode": "success" },
   { "id": "content-record-provider-response", "entry": "convex:learnV2SessionContent:recordSessionContentProviderResponse", "mode": "success" },
-  { "id": "scheduled-content-record-provider-response", "entry": "scheduled:convex:learnV2SessionContent:recordSessionContentProviderResponse", "mode": "success" }
+  { "id": "scheduled-content-record-provider-response", "entry": "scheduled:convex:learnV2SessionContent:recordSessionContentProviderResponse", "mode": "success" },
+
+  { "id": "due-work-sweep-inert", "entry": "convex:learnV2MeasurementDueWork:sweepDelayedCheckEligibility", "mode": "success", "inertWhileOff": { "reason": "returns disabled sweep result while measurement off" }, "allowEmptyMeasurementReads": { "reason": "rollback drain performs bounded empty measurement-plane probe while off" } },
+  { "id": "scheduled-due-work-sweep-inert", "entry": "scheduled:convex:learnV2MeasurementDueWork:sweepDelayedCheckEligibility", "mode": "success", "inertWhileOff": { "reason": "returns disabled sweep result while measurement off" }, "allowEmptyMeasurementReads": { "reason": "rollback drain performs bounded empty measurement-plane probe while off" } },
+  { "id": "cron-due-work-sweep-inert", "entry": "cron:materialize Learn V2 delayed checks", "mode": "success", "inertWhileOff": { "reason": "returns disabled sweep result while measurement off" }, "allowEmptyMeasurementReads": { "reason": "rollback drain performs bounded empty measurement-plane probe while off" } },
+  { "id": "due-work-process-inert", "entry": "convex:learnV2MeasurementDueWork:processDelayedCheckWork", "mode": "success", "inertWhileOff": { "reason": "requires absent learnMeasurementDueWork id" }, "allowEmptyMeasurementReads": { "reason": "rollback drain checks absent learnMeasurementDueWork by_id before returning null" } },
+  { "id": "scheduled-due-work-process-inert", "entry": "scheduled:convex:learnV2MeasurementDueWork:processDelayedCheckWork", "mode": "success", "inertWhileOff": { "reason": "requires absent learnMeasurementDueWork id" }, "allowEmptyMeasurementReads": { "reason": "rollback drain checks absent learnMeasurementDueWork by_id before returning null" } },
+  { "id": "due-work-apply-inert", "entry": "convex:learnV2MeasurementDueWork:applyDelayedCheckWork", "mode": "success", "inertWhileOff": { "reason": "requires absent learnMeasurementDueWork id" }, "allowEmptyMeasurementReads": { "reason": "rollback drain checks absent learnMeasurementDueWork by_id before returning null" } },
+  { "id": "scheduled-due-work-apply-inert", "entry": "scheduled:convex:learnV2MeasurementDueWork:applyDelayedCheckWork", "mode": "success", "inertWhileOff": { "reason": "requires absent learnMeasurementDueWork id" }, "allowEmptyMeasurementReads": { "reason": "rollback drain checks absent learnMeasurementDueWork by_id before returning null" } },
+  { "id": "mastery-authorize-io-inert", "entry": "convex:learnV2Mastery:authorizeMasteryScoringIo", "mode": "success", "inertWhileOff": { "reason": "adaptive scoring admission blocked while pilot manifest is not approved" } },
+  { "id": "scheduled-mastery-authorize-io-inert", "entry": "scheduled:convex:learnV2Mastery:authorizeMasteryScoringIo", "mode": "success", "inertWhileOff": { "reason": "adaptive scoring admission blocked while pilot manifest is not approved" } },
+  { "id": "cal-submit-attempt", "entry": "convex:learnV2MapCalibration:submitCalibrationAttempt", "mode": "success" },
+  { "id": "doc-actions-ingest-text", "entry": "convex:documentActions:ingestText", "mode": "success" },
+  { "id": "scheduled-doc-actions-ingest-text", "entry": "scheduled:convex:documentActions:ingestText", "mode": "success" },
+  { "id": "nitro-audio-generate", "entry": "nitro:POST /api/audio-overview/generate", "mode": "success" },
+  { "id": "nitro-audio-interject", "entry": "nitro:POST /api/audio-overview/interject", "mode": "success" }
 ]

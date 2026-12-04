@@ -1,9 +1,10 @@
 import { createHash, createHmac } from 'node:crypto'
 import { api, components, internal } from '../../../../convex/_generated/api'
 import type { Id } from '../../../../convex/_generated/dataModel'
+import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../../../../shared/audio-overview-profile'
 import { LEARN_V2_MASTERY_LOOP_BLOCKS } from '../../../../shared/learn-v2-session-content'
 import type { Backend } from '../../convex-test-adapter'
-import { CLOCK, SITE } from '../../environment'
+import { CLOCK, CONVEX, SITE } from '../../environment'
 import type { Input } from '../../model'
 
 const learner = { name: 'Ordinary learner', tokenIdentifier: 'https://fixture.invalid|today-learner' }
@@ -2627,5 +2628,477 @@ export const setup = {
   async 'scheduled-content-record-provider-response'(t) {
     const scope = await sessionGenFixture(t, { status: 'running' })
     return { args: { tokenIdentifier: learner.tokenIdentifier, jobId: scope.jobId, leaseToken: 'parity-gen-lease', expectedRevision: 1, providerResponseId: 'parity-resp-1', providerResponseModel: 'openai/gpt-4o-mini' } }
+  },
+
+  // Batch 6: remaining 14 registrations unblocked by PR #699 + #697
+  async 'due-work-sweep-inert'() {
+    return { args: {} }
+  },
+  async 'scheduled-due-work-sweep-inert'() {
+    return { args: {} }
+  },
+  async 'cron-due-work-sweep-inert'() {
+    return {}
+  },
+  async 'due-work-process-inert'() {
+    return { args: { userId: learner.tokenIdentifier, workId: missingDueWork, generation: 1 } }
+  },
+  async 'scheduled-due-work-process-inert'() {
+    return { args: { userId: learner.tokenIdentifier, workId: missingDueWork, generation: 1 } }
+  },
+  async 'due-work-apply-inert'() {
+    return { args: { userId: learner.tokenIdentifier, workId: missingDueWork, generation: 1 } }
+  },
+  async 'scheduled-due-work-apply-inert'() {
+    return { args: { userId: learner.tokenIdentifier, workId: missingDueWork, generation: 1 } }
+  },
+  async 'mastery-authorize-io-inert'(t) {
+    const scope = await attachedCanvasFixture(t, true)
+    const begun = await t.mutation(internal.learnV2Mastery.beginMasteryScoring, {
+      tokenIdentifier: learner.tokenIdentifier,
+      studySessionId: scope.studySessionId,
+      expectedSessionRevision: scope.canvas.session.revision,
+      expectedContentRevision: 1,
+      expectedPlanRecordRevision: 5,
+      expectedBlueprintRecordRevision: 3,
+      response: 'Earth attracts the apple due to gravity.',
+      confidence: 4,
+      idempotencyKey: 'auth-io-0001',
+    })
+    if (begun.kind !== 'acquired') throw new Error(`Expected acquired mastery job, got ${begun.kind}`)
+    await t.run(async (ctx) => {
+      await ctx.db.patch(begun.jobId, { providerPilotManifestVersion: 'adaptive-v2-pilot.v1' })
+      const activity = await ctx.db.query('learningThreadActivities')
+        .withIndex('by_userId_and_activityId', q => q.eq('userId', learner.tokenIdentifier).eq('activityId', scope.attached.activityId))
+        .unique()
+      if (!activity) throw new Error('Expected adaptive activity row')
+      await ctx.db.patch(activity._id, { status: 'submitted' })
+    })
+    return {
+      args: {
+        tokenIdentifier: learner.tokenIdentifier,
+        jobId: begun.jobId,
+        leaseToken: begun.leaseToken,
+        stage: 'provider_dispatch' as const,
+        adaptiveAdmission: {
+          threadId: scope.attached.threadId,
+          activityId: scope.attached.activityId,
+          manifestVersion: 'adaptive-v2-pilot.v1',
+        },
+      },
+    }
+  },
+  async 'scheduled-mastery-authorize-io-inert'(t) {
+    const scope = await attachedCanvasFixture(t, true)
+    const begun = await t.mutation(internal.learnV2Mastery.beginMasteryScoring, {
+      tokenIdentifier: learner.tokenIdentifier,
+      studySessionId: scope.studySessionId,
+      expectedSessionRevision: scope.canvas.session.revision,
+      expectedContentRevision: 1,
+      expectedPlanRecordRevision: 5,
+      expectedBlueprintRecordRevision: 3,
+      response: 'Earth attracts the apple due to gravity.',
+      confidence: 4,
+      idempotencyKey: 'auth-io-0001',
+    })
+    if (begun.kind !== 'acquired') throw new Error(`Expected acquired mastery job, got ${begun.kind}`)
+    await t.run(async (ctx) => {
+      await ctx.db.patch(begun.jobId, { providerPilotManifestVersion: 'adaptive-v2-pilot.v1' })
+      const activity = await ctx.db.query('learningThreadActivities')
+        .withIndex('by_userId_and_activityId', q => q.eq('userId', learner.tokenIdentifier).eq('activityId', scope.attached.activityId))
+        .unique()
+      if (!activity) throw new Error('Expected adaptive activity row')
+      await ctx.db.patch(activity._id, { status: 'submitted' })
+    })
+    return {
+      args: {
+        tokenIdentifier: learner.tokenIdentifier,
+        jobId: begun.jobId,
+        leaseToken: begun.leaseToken,
+        stage: 'provider_dispatch' as const,
+        adaptiveAdmission: {
+          threadId: scope.attached.threadId,
+          activityId: scope.attached.activityId,
+          manifestVersion: 'adaptive-v2-pilot.v1',
+        },
+      },
+    }
+  },
+  async 'cal-submit-attempt'(t) {
+    const scope = await calibrationFixture(t)
+    return {
+      identity: learner,
+      args: {
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.objectiveId,
+        expectedBlueprintRecordRevision: 3,
+        expectedVoidRevision: 3,
+        response: 'Gravity attracts masses proportionally.',
+        confidence: 4,
+        idempotencyKey: 'cal-submit-0001',
+      },
+      outbound: [{
+        method: 'POST',
+        urlPrefix: 'https://gateway.ai.cloudflare.com/',
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: 'gen-parity-cal-1',
+          model: 'ci-only-calibration-model',
+          choices: [{
+            index: 0,
+            finish_reason: 'stop',
+            message: {
+              role: 'assistant',
+              content: JSON.stringify({
+                criterionResults: [{ key: 'accuracy', awarded: true, rationale: 'Matches the source evidence.' }],
+              }),
+            },
+          }],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+      }],
+    }
+  },
+  async 'doc-actions-ingest-text'(t) {
+    const scope = await docFixture(t, 'processing')
+    return {
+      args: {
+        documentId: scope.documentId,
+        userId: learner.tokenIdentifier,
+        folderId: scope.folderId,
+        filename: 'notes.md',
+        text: 'Gravity attracts masses toward each other.',
+      },
+      outbound: [
+        {
+          method: 'PUT',
+          urlPrefix: 'https://ci-only-r2-bucket.r2.parity.invalid/',
+          status: 200,
+          headers: { etag: '"parity-r2-etag"' },
+          body: '',
+        },
+        {
+          urlPrefix: 'https://api.cloudflare.com/',
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ success: true, result: { job_id: 'parity-sync-1' } }),
+        },
+      ],
+    }
+  },
+  async 'scheduled-doc-actions-ingest-text'(t) {
+    const scope = await docFixture(t, 'processing')
+    return {
+      args: {
+        documentId: scope.documentId,
+        userId: learner.tokenIdentifier,
+        folderId: scope.folderId,
+        filename: 'notes.md',
+        text: 'Gravity attracts masses toward each other.',
+      },
+      outbound: [
+        {
+          method: 'PUT',
+          urlPrefix: 'https://ci-only-r2-bucket.r2.parity.invalid/',
+          status: 200,
+          headers: { etag: '"parity-r2-etag"' },
+          body: '',
+        },
+        {
+          urlPrefix: 'https://api.cloudflare.com/',
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ success: true, result: { job_id: 'parity-sync-1' } }),
+        },
+      ],
+    }
+  },
+  async 'nitro-audio-generate'(t) {
+    const { authUserId, cookie } = await betterAuthSessionFixture(t)
+    const sessionIdentity = { name: learner.name, tokenIdentifier: `${CONVEX}|${authUserId}` }
+    const owner = t.withIdentity(sessionIdentity)
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Parity gen folder' })
+    const r2Key = `parity/${folderId}/notes.md`
+    await t.run(async (ctx) => {
+      await ctx.db.insert('users', { tokenIdentifier: sessionIdentity.tokenIdentifier, name: sessionIdentity.name })
+      await ctx.db.insert('documents', {
+        userId: sessionIdentity.tokenIdentifier,
+        folderId,
+        filename: 'notes.md',
+        fileSize: 256,
+        status: 'success',
+        r2Key,
+        contentHash: 'a'.repeat(64),
+        sourceRevision: `sha256:${'a'.repeat(64)}`,
+      })
+      await ctx.db.patch(folderId, { documentCount: 1 })
+    })
+    const { roomId } = await owner.mutation(api.audioOverviewRooms.create, { folderId, title: 'Parity gen room' })
+    return {
+      identity: sessionIdentity,
+      request: {
+        method: 'POST',
+        path: '/api/audio-overview/generate',
+        headers: { cookie, origin: SITE, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          folderId,
+          roomId,
+          scope: { mode: 'folder' },
+          preferences: { lengthMinutes: 5, complexity: 'beginner' },
+          hostNames: { hostA: 'Alex', hostB: 'Sam' },
+          idempotencyKey: 'audio_gen_00000001',
+        }),
+      },
+      outbound: [{
+        method: 'POST',
+        url: 'https://audio-overview-worker.internal/start',
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ok: true }),
+      }],
+    }
+  },
+  async 'nitro-audio-interject'(t) {
+    const { authUserId, cookie } = await betterAuthSessionFixture(t)
+    const sessionIdentity = { name: learner.name, tokenIdentifier: `${CONVEX}|${authUserId}` }
+    const userId = sessionIdentity.tokenIdentifier
+    const owner = t.withIdentity(sessionIdentity)
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Parity interj folder' })
+    const r2Key = `parity/${folderId}/notes.md`
+    const sourceHash = 'a'.repeat(64)
+    const sourceRevision = `sha256:${sourceHash}`
+    const question = 'Why does gravity pull objects together?'
+    const idempotencyKey = 'interj_0000000001'
+    const seeded = await t.run(async (ctx) => {
+      await ctx.db.insert('users', { tokenIdentifier: userId, name: sessionIdentity.name })
+      const documentId = await ctx.db.insert('documents', {
+        userId, folderId, filename: 'notes.md', fileSize: 256, status: 'success',
+        r2Key, contentHash: sourceHash, sourceRevision,
+      })
+      await ctx.db.patch(folderId, { documentCount: 1 })
+      const taskId = await ctx.db.insert('tasks', {
+        userId, folderId, type: 'audio-overview-generation', status: 'completed',
+        title: 'Parity completed audio task', createdAt: CLOCK, updatedAt: CLOCK,
+      })
+      const jobId = await ctx.db.insert('audioOverviewJobs', {
+        userId, taskId, folderId, idempotencyKey: 'audio_job_00000001',
+        capabilityHash: audioCapHash, status: 'completed', stage: 'complete', completedTurns: 2,
+        createdAt: CLOCK, updatedAt: CLOCK,
+      })
+      const manifestId = await ctx.db.insert('audioOverviewSourceManifests', {
+        jobId, taskId, userId, folderId, schemaVersion: 2, revision: 'rev-1',
+        contentHash: sourceHash, planFingerprint: 'fp-1', entryCount: 1, frozenAt: CLOCK,
+      })
+      await ctx.db.insert('audioOverviewSourceManifestEntries', {
+        manifestId, jobId, userId, order: 0, sourceId: 'src-1', documentId,
+        revision: sourceRevision, contentHash: sourceHash, displayReference: 'notes.md',
+        objectKey: r2Key, createdAt: CLOCK,
+      })
+      const outlineId = await ctx.db.insert('audioOverviewOutlines', {
+        jobId, taskId, userId, narrativeArc: 'Parity arc', learningObjectiveCount: 1, createdAt: CLOCK,
+      })
+      const claimLedgerId = await ctx.db.insert('audioOverviewClaimLedgers', {
+        jobId, taskId, userId, claimCount: 1, supportedClaimCount: 1, createdAt: CLOCK,
+      })
+      const episodeId = await ctx.db.insert('audioOverviewEpisodes', {
+        jobId, taskId, userId, folderId, sourceManifestId: manifestId,
+        outlineId, claimLedgerId, schemaVersion: 2, title: 'Parity episode',
+        model: 'google/gemini-2.5-flash',
+        audioProfileId: AUDIO_OVERVIEW_PROFILE_CURRENT.id,
+        audioProfileVersion: String(AUDIO_OVERVIEW_PROFILE_CURRENT.version),
+        renderer: AUDIO_OVERVIEW_PROFILE_CURRENT.renderer,
+        hostAVoice: AUDIO_OVERVIEW_PROFILE_CURRENT.hostA.voiceName,
+        hostBVoice: AUDIO_OVERVIEW_PROFILE_CURRENT.hostB.voiceName,
+        requestedLengthMinutes: 5, complexity: 'beginner', status: 'ready',
+        sceneCount: 1, utteranceCount: 2, createdAt: CLOCK, updatedAt: CLOCK,
+      })
+      const overviewId = await ctx.db.insert('audioOverviews', {
+        userId, folderId, taskId, episodeId, title: 'Parity overview',
+        status: 'ready', turns: [], voiceProfile: { hostA: 'asteria', hostB: 'orion' },
+        totalDurationMs: 1_000,
+      })
+      const finalArtifactId = await ctx.db.insert('audioOverviewAudioArtifacts', {
+        episodeId, jobId, userId, kind: 'final', status: 'published', storageProvider: 'r2',
+        objectKey: `audio-overviews/jobs/${jobId}/final.wav`,
+        checksumSha256: 'c'.repeat(64), byteLength: 48_044, contentType: 'audio/wav',
+        container: 'wav', sampleRateHz: 24000, channelCount: 1, bitsPerSample: 16,
+        durationMs: 1_000, createdAt: CLOCK, publishedAt: CLOCK,
+      })
+      await ctx.db.patch(episodeId, { compatibilityOverviewId: overviewId, finalArtifactId })
+      await ctx.db.patch(overviewId, { finalArtifactId })
+      const interjectionId = await ctx.db.insert('audioOverviewInterjectionsV2', {
+        audioOverviewId: overviewId, episodeId, sourceManifestId: manifestId, jobId, userId,
+        idempotencyKey, insertedAfterTurnIndex: 0, question,
+        model: 'google/gemini-2.5-flash',
+        audioProfileId: AUDIO_OVERVIEW_PROFILE_CURRENT.id,
+        audioProfileVersion: String(AUDIO_OVERVIEW_PROFILE_CURRENT.version),
+        renderer: AUDIO_OVERVIEW_PROFILE_CURRENT.renderer,
+        hostAVoice: AUDIO_OVERVIEW_PROFILE_CURRENT.hostA.voiceName,
+        hostBVoice: AUDIO_OVERVIEW_PROFILE_CURRENT.hostB.voiceName,
+        status: 'reserved', utteranceCount: 0, createdAt: CLOCK, updatedAt: CLOCK,
+      })
+      return { documentId, jobId, overviewId, interjectionId }
+    })
+    const objectKey = `audio-overviews/jobs/${seeded.jobId}/interjections/${seeded.interjectionId}.wav`
+    const artifactChecksum = 'b'.repeat(64)
+    const durationMs = 1_000
+    const byteLength = 48_044
+    return {
+      identity: sessionIdentity,
+      request: {
+        method: 'POST',
+        path: '/api/audio-overview/interject',
+        headers: {
+          cookie,
+          origin: SITE,
+          'content-type': 'application/json',
+          'idempotency-key': idempotencyKey,
+        },
+        body: JSON.stringify({ overviewId: seeded.overviewId, insertedAfterTurnIndex: 0, question }),
+      },
+      outbound: [
+        {
+          method: 'POST',
+          urlPrefix: 'https://api.cloudflare.com/',
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            success: true,
+            result: {
+              search_query: question,
+              data: [{
+                attributes: {
+                  filename: 'notes.md',
+                  file: {
+                    userid: userId,
+                    folderid: String(folderId),
+                    documentid: String(seeded.documentId),
+                    filename: 'notes.md',
+                    contenthash: sourceHash,
+                    sourcerevision: sourceRevision,
+                  },
+                },
+                content: [{
+                  id: 'chunk-1',
+                  text: 'Gravity attracts masses toward each other according to the source notes.',
+                  score: 0.95,
+                }],
+              }],
+            },
+          }),
+        },
+        {
+          method: 'POST',
+          urlPrefix: 'https://gateway.ai.cloudflare.com/',
+          once: true,
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            id: 'gen-parity-interj-script',
+            model: 'google/gemini-2.5-flash',
+            choices: [{
+              index: 0,
+              finish_reason: 'stop',
+              message: {
+                role: 'assistant',
+                content: JSON.stringify({
+                  utterances: [
+                    {
+                      speaker: 'host_a',
+                      text: 'Gravity attracts masses toward each other.',
+                      claimId: 'claim-1',
+                      claimText: 'Gravity attracts masses toward each other.',
+                      sourceIds: ['src-1'],
+                      evidenceQuotes: [{ sourceId: 'src-1', quote: 'Gravity attracts masses toward each other' }],
+                      emotionalIntent: 'clear',
+                      deliveryIntent: 'steady',
+                    },
+                    {
+                      speaker: 'host_b',
+                      text: 'That directly answers the question from our notes.',
+                      claimId: 'claim-2',
+                      claimText: 'The source notes state that gravity attracts masses toward each other.',
+                      sourceIds: ['src-1'],
+                      evidenceQuotes: [{ sourceId: 'src-1', quote: 'according to the source notes' }],
+                      emotionalIntent: 'warm',
+                      deliveryIntent: 'brief',
+                    },
+                  ],
+                }),
+              },
+            }],
+            usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+          }),
+        },
+        {
+          method: 'POST',
+          urlPrefix: 'https://gateway.ai.cloudflare.com/',
+          once: true,
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            id: 'gen-parity-interj-verify',
+            model: 'google/gemini-2.5-flash',
+            choices: [{
+              index: 0,
+              finish_reason: 'stop',
+              message: {
+                role: 'assistant',
+                content: JSON.stringify({
+                  version: 'claim-entailment.v1',
+                  decisions: [
+                    {
+                      utteranceId: `interjection:${seeded.interjectionId}:utterance:0`,
+                      claimIds: ['claim-1'],
+                      decision: 'entailed',
+                      reason: 'Directly supported by the quoted evidence.',
+                    },
+                    {
+                      utteranceId: `interjection:${seeded.interjectionId}:utterance:1`,
+                      claimIds: ['claim-2'],
+                      decision: 'entailed',
+                      reason: 'Directly supported by the quoted evidence.',
+                    },
+                  ],
+                }),
+              },
+            }],
+            usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+          }),
+        },
+        {
+          method: 'POST',
+          url: 'https://audio-overview-worker.internal/interjections/render',
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            artifact: {
+              objectKey,
+              etag: 'parity-interj-etag',
+              checksumSha256: artifactChecksum,
+              byteLength,
+              contentType: 'audio/wav',
+              durationMs,
+            },
+          }),
+        },
+        {
+          method: 'HEAD',
+          urlPrefix: 'https://r2.parity.invalid/',
+          status: 200,
+          headers: {
+            'content-length': String(byteLength),
+            'content-type': 'audio/wav',
+            etag: '"parity-interj-etag"',
+            'x-amz-meta-durationms': String(durationMs),
+            'x-amz-meta-checksumsha256': artifactChecksum,
+            'x-amz-meta-interjectionid': String(seeded.interjectionId),
+            'x-amz-meta-idempotencykey': idempotencyKey,
+          },
+          body: '',
+        },
+      ],
+    }
   },
 } satisfies Record<string, (t: Backend) => Promise<Input>>
