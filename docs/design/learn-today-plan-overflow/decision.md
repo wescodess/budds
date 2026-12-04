@@ -6,7 +6,7 @@ Issue: [#640](https://github.com/wescodess/budds/issues/640). Direction: Option 
 
 **Rejected (round 1):** [Header line](./rejected-1-header-line.html), [Session card footer](./rejected-1-session-card.html), [Lead strip](./rejected-1-lead-strip.html), [List footer](./rejected-1-list-footer.html).
 
-**Approval:** Round 1, Companion row, visually approved by the orchestrator under the owner's standing delegation (2026-12-01, "take all reccomended answers as the defualt answers"). The orchestrator's words: `Owner-delegated Neon UI Visual Approval (Round 1): APPROVED — Concept 1 ("Companion row")`. The ui-design-gate treats delegated approval as provisional: the owner confirms this design before the Today capabilities are activated ([#642](https://github.com/wescodess/budds/issues/642)) and before it reaches `main`.
+**Approval:** Round 1, Companion row, visually approved by the orchestrator under the owner's standing delegation (2026-12-01, "take all reccomended answers as the defualt answers"). The orchestrator's words: `Owner-delegated UI Visual Approval (Round 1): APPROVED — Concept 1 ("Companion row")`. The ui-design-gate treats delegated approval as provisional: the owner confirms this design before the Today capabilities are activated ([#642](https://github.com/wescodess/budds/issues/642)) and before it reaches `main`.
 
 **Date:** 2026-12-04
 
@@ -23,3 +23,5 @@ Issue: [#640](https://github.com/wescodess/budds/issues/640). Direction: Option 
 - `planRoute` is used only when it resolves to a same-origin `/app/learn` path. Anything else falls back to `/app/learn?legacy=v2`.
 - Copy never names counts, candidates or capacity. Incomplete results never claim an overflow.
 - No new tokens. One new icon use, `MapIcon` from `@lucide/vue`, in `text-muted-foreground`.
+- The row replaces the recovery copy only for a verified overflow or `today_candidate_limit`. A retryable generation block, an evidence block, or a pending or empty Today with `planIncomplete: true` keeps its own view, and the row follows it with the text link, outside any live region.
+- When Today is blocked but lists a ready Canvas check, the check row comes first with the only filled button, and the plan row uses the check copy beneath it.

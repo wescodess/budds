@@ -91,7 +91,8 @@ const listedChecks = shallowRef<LearnTodayCheckPointer[]>([])
 const lockHeader = computed(() => lessonLock.value ? listedChecks.value.find(check => check.reference === lessonLock.value!.reference) ?? lessonLock.value : null)
 const lockHeaders = computed(() => lockHeader.value ? [lockHeader.value] : [])
 const planNotices = computed(() => planNotice && !started.value ? [planNotice] : [])
-const planContext = computed(() => lessonLock.value || listedChecks.value.some(check => check.state === 'ready') ? 'check' as const : 'session' as const)
+watch(() => checkLists.value.length, (length) => { if (!length) listedChecks.value = [] })
+const planContext = computed(() => checkLists.value.length && (lessonLock.value || listedChecks.value.some(check => check.state === 'ready')) ? 'check' as const : 'session' as const)
 let meaningfulStartRetryAttempt = 0
 let meaningfulStartRetryTimer: ReturnType<typeof setTimeout> | undefined
 let meaningfulStartDisposed = false

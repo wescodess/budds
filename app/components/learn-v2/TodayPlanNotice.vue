@@ -13,7 +13,7 @@ const styles = {
 
 const copy = computed(() => {
   if (notice.kind === 'capacity') {
-    const body = { check: 'Start with your check, then pick what’s next from your learning plans.', session: 'Start here, or pick another session from your learning plans.', none: 'Pick your next session from your learning plans. Your plan hasn’t changed.' }[context]
+    const body = { check: 'Start with your check, then pick what’s next from your learning plans.', session: 'Start here, or pick another session from your learning plans.', alongside: 'Pick your next session from your learning plans. Your plan hasn’t changed.', none: 'Pick your next session from your learning plans. Your plan hasn’t changed.' }[context]
     return { title: 'Your plan has more sessions than Today can list', body, action: context === 'none' ? 'primary' : 'secondary' } as const
   }
   if (context === 'none') return { title: 'Today can’t list a session right now', body: 'Your plan hasn’t changed. You can pick a session from your learning plans.', action: 'primary' } as const
