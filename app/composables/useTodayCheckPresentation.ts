@@ -8,6 +8,7 @@ type TodayPage = FunctionReturnType<typeof api.learnV2Today.getToday>
 type Admission = NonNullable<TodayPage['admittedChecks']>[number]
 type Listed = { admission: Admission, admissionCursor?: number }
 type Page = { cursor: number, token: object, rows: Admission[], stop: () => void }
+type Pending = { token: object, timer: ReturnType<typeof setTimeout> | null }
 
 const MAX_CONTINUATION_PAGES = 8
 const RETRY_DELAYS_MS = [1_000, 5_000, 15_000]
@@ -28,14 +29,15 @@ export function useTodayCheckPresentation(options: {
   firstPage: () => TodayPage | null | undefined
   nativeSessionId: () => string | null | undefined
 }) {
-  if (!import.meta.client || !todayCheckPresentationEnabled()) return
+  if (!import.meta.client || !todayCheckPresentationEnabled()
+    || typeof IntersectionObserver === 'undefined' || typeof MutationObserver === 'undefined') return
   const client = useConvex()
   const record = useConvexMutation(api.learnV2Today.recordCheckPresentation)
   const { isOnline } = useOnlineStatus()
   const pages = shallowRef<Page[]>([])
   const settled = new Set<string>()
   const attempts = new Map<string, number>()
-  const pending = new Map<string, ReturnType<typeof setTimeout> | null>()
+  const pending = new Map<string, Pending>()
   const observed = new Set<Element>()
   const visible = new Set<Element>()
   let intersection: IntersectionObserver | null = null
@@ -76,10 +78,12 @@ export function useTodayCheckPresentation(options: {
   })
 
   function resolve(element: Element) {
+    if (!element.isConnected) return null
     if (element.matches(CANVAS_ROW)) {
       const row = listed.value.get((element as HTMLElement).dataset.checkReference ?? '')
       return row?.admission.destination.kind === 'canvas' ? row : null
     }
+    if (!element.matches(NATIVE_ROW)) return null
     const sessionId = options.nativeSessionId()
     if (!sessionId) return null
     for (const row of listed.value.values()) {
@@ -101,13 +105,14 @@ export function useTodayCheckPresentation(options: {
   }
 
   async function send(row: Listed, key: string) {
-    pending.set(key, null)
+    const token = {}
+    pending.set(key, { token, timer: null })
     const status = await record.mutate({
       assessmentOpportunityId: row.admission.assessmentOpportunityId,
       ledgerRevision: row.admission.ledgerRevision,
       ...(row.admissionCursor ? { admissionCursor: row.admissionCursor } : {}),
     }).then(result => result?.status ?? null, () => null)
-    if (stopped || pending.get(key) !== null) return
+    if (stopped || pending.get(key)?.token !== token) return
     pending.delete(key)
     if (status === 'disabled') return dispose()
     if (status !== null) {
@@ -119,17 +124,26 @@ export function useTodayCheckPresentation(options: {
     attempts.set(key, attempt + 1)
     const delay = RETRY_DELAYS_MS[attempt]
     if (delay === undefined) return
-    pending.set(key, setTimeout(() => {
-      pending.delete(key)
+    const timer = setTimeout(() => {
+      if (pending.get(key)?.token === token) pending.delete(key)
       acknowledgeVisible()
-    }, delay))
+    }, delay)
+    pending.set(key, { token, timer })
+  }
+
+  function cancelRetries() {
+    for (const [key, { timer }] of pending) {
+      if (!timer) continue
+      clearTimeout(timer)
+      pending.delete(key)
+    }
   }
 
   function prune() {
     const live = new Set([...listed.value.values()].map(presentationKey))
     for (const key of settled) if (!live.has(key)) settled.delete(key)
     for (const key of attempts.keys()) if (!live.has(key)) attempts.delete(key)
-    for (const [key, timer] of pending) {
+    for (const [key, { timer }] of pending) {
       if (live.has(key)) continue
       if (timer) clearTimeout(timer)
       pending.delete(key)
@@ -164,7 +178,7 @@ export function useTodayCheckPresentation(options: {
   function dispose() {
     stopped = true
     truncate(0)
-    for (const timer of pending.values()) if (timer) clearTimeout(timer)
+    cancelRetries()
     pending.clear()
     intersection?.disconnect()
     mutations?.disconnect()
@@ -182,15 +196,18 @@ export function useTodayCheckPresentation(options: {
   })
   watch(options.root, connect, { flush: 'post' })
   watch(isOnline, (online) => {
+    cancelRetries()
     if (!online) return
     attempts.clear()
     acknowledgeVisible()
   })
 
   onMounted(() => {
-    if (stopped || typeof IntersectionObserver === 'undefined' || typeof MutationObserver === 'undefined') return
+    if (stopped) return
     intersection = new IntersectionObserver((entries) => {
+      if (stopped) return
       for (const entry of entries) {
+        if (!observed.has(entry.target)) continue
         if (entry.isIntersecting && entry.intersectionRatio >= VISIBLE_RATIO) visible.add(entry.target)
         else visible.delete(entry.target)
       }

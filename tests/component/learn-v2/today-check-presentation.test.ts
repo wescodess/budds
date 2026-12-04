@@ -18,6 +18,8 @@ const served = new Map<string, unknown>()
 const isOnline = ref(true)
 const today = ref<any>(null)
 const present = vi.fn()
+const start = vi.fn()
+const allowed = ref(true)
 const mounted: { unmount: () => void }[] = []
 
 function key(name: string, args: Record<string, unknown>) { return `${name}:${JSON.stringify(args)}` }
@@ -41,9 +43,13 @@ const client = {
 
 mockNuxtImport('useConvex', () => () => client)
 mockNuxtImport('useOnlineStatus', () => () => ({ isOnline }))
-mockNuxtImport('useLearnV2Access', () => () => ({ allowed: computed(() => true), checkingAccess: computed(() => false) }))
+mockNuxtImport('useLearnV2Access', () => () => ({ allowed: computed(() => allowed.value), checkingAccess: computed(() => false) }))
 mockNuxtImport('useConvexQuery', () => (reference: any) => getFunctionName(reference)?.includes('getToday') ? { data: today } : { data: ref(null) })
-mockNuxtImport('useConvexMutation', () => (reference: any) => getFunctionName(reference) === 'learnV2Today:recordCheckPresentation' ? { mutate: present } : { mutate: vi.fn() })
+mockNuxtImport('useConvexMutation', () => (reference: any) => {
+  const name = getFunctionName(reference) ?? ''
+  if (name === 'learnV2Today:recordCheckPresentation') return { mutate: present }
+  return { mutate: name.includes('startStudySession') ? start : vi.fn() }
+})
 mockNuxtImport('useConvexAction', () => () => ({ mutate: vi.fn() }))
 
 class ViewportObserver {
@@ -65,6 +71,13 @@ function row(wrapper: any, reference: string) { return wrapper.get(`[data-check-
 async function show(element: Element, ratio = 1) {
   intersect(element, ratio)
   await flushPromises()
+}
+const canvasOnly = (admission = canvasAdmission('ref_1', 'opp_1', 3, true)) => ({ status: 'pending', nextScheduledAt: null, admittedChecks: [admission], checkPointers: envelope([pointer('ref_1')]) })
+const presented = () => present.mock.calls.map(([args]) => args)
+class HeldMutationObserver {
+  observe() {}
+  disconnect() {}
+  takeRecords() { return [] }
 }
 function setVisibility(state: 'visible' | 'hidden') {
   Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state })
@@ -91,7 +104,7 @@ const pagePath = ['~', 'pages', 'app', 'learn', 'today.vue'].join('/')
 async function mountToday(value: unknown) {
   today.value = value
   const Page = await import(pagePath)
-  const wrapper = await mountSuspended(Page.default, { global: { stubs: { LearnV2CalendarProjectionCard: true } } })
+  const wrapper = await mountSuspended(Page.default, { attachTo: document.body, global: { stubs: { LearnV2CalendarProjectionCard: true } } })
   mounted.push(wrapper)
   await flushPromises()
   return wrapper
@@ -104,6 +117,8 @@ describe('Today check presentation acknowledgment', () => {
     served.clear()
     client.onUpdate.mockClear()
     present.mockReset().mockResolvedValue({ status: 'recorded' })
+    start.mockReset().mockResolvedValue({ sessionContentRevision: 2 })
+    allowed.value = true
     isOnline.value = true
     today.value = null
     ViewportObserver.instances.length = 0
@@ -178,9 +193,39 @@ describe('Today check presentation acknowledgment', () => {
 
   it('acknowledges the native Today lesson row from its visible Start action, but not once the session has begun', async () => {
     const wrapper = await mountToday({ ...ready, admittedChecks: [nativeAdmission('native_1', 'opp_native', 2), nativeAdmission('native_2', 'opp_other', 3, 'session_2')] })
-    const start = wrapper.get('[data-testid="learn-v2-start"]').element
-    await show(start)
-    expect(present.mock.calls.map(([args]) => args)).toEqual([{ assessmentOpportunityId: 'opp_native', ledgerRevision: 2 }])
+    await show(wrapper.get('[data-testid="learn-v2-start"]').element)
+    expect(presented()).toEqual([{ assessmentOpportunityId: 'opp_native', ledgerRevision: 2 }])
+
+    await wrapper.get('[data-testid="learn-v2-start"]').trigger('click')
+    await flushPromises()
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="learn-v2-start"]').exists()).toBe(false)
+    today.value = { ...ready, admittedChecks: [nativeAdmission('native_1', 'opp_native', 5)] }
+    await flushPromises()
+    setVisibility('visible')
+    await flushPromises()
+    expect(presented()).toEqual([{ assessmentOpportunityId: 'opp_native', ledgerRevision: 2 }])
+  })
+
+  it.each([
+    ['an offscreen', (state: string) => ({ checkPointers: envelope([pointer('ref_1', state)]) })],
+    ['a locked', (state: string) => ({ assessment: { kind: 'check', reasonCode: null, state: null, check: pointer('ref_1', state) }, checkPointers: envelope([pointer('ref_1', state)]) })],
+  ])('never acknowledges %s native lesson when a visible Canvas row changes state in place', async (_, rows) => {
+    vi.stubGlobal('MutationObserver', HeldMutationObserver)
+    const native = nativeAdmission('native_1', 'opp_native', 2)
+    const wrapper = await mountToday({ ...ready, ...rows('ready'), admittedChecks: [native, canvasAdmission('ref_1', 'opp_1', 3)] })
+    const element = row(wrapper, 'ref_1')
+    await show(element)
+    expect(presented()).toEqual([{ assessmentOpportunityId: 'opp_1', ledgerRevision: 3 }])
+
+    today.value = { ...ready, ...rows('saved_scoring'), admittedChecks: [native] }
+    await flushPromises()
+    expect(element.isConnected).toBe(true)
+    expect(element.getAttribute('data-testid')).toBe('learn-v2-check-row-saved_scoring')
+    setVisibility('visible')
+    intersect(element, 1)
+    await flushPromises()
+    expect(presented()).toEqual([{ assessmentOpportunityId: 'opp_1', ledgerRevision: 3 }])
   })
 
   it('does not acknowledge a native admission while a check locks the lesson', async () => {
@@ -190,6 +235,89 @@ describe('Today check presentation acknowledgment', () => {
     expect(wrapper.find('[data-testid="learn-v2-start"]').exists()).toBe(false)
     await show(row(wrapper, 'lock_1'))
     expect(present).not.toHaveBeenCalled()
+  })
+
+  it('ignores a stale in-flight result after its row is pruned and listed again', async () => {
+    vi.useFakeTimers()
+    const replies: ((value: unknown) => void)[] = []
+    present.mockImplementation(() => new Promise((done) => { replies.push(done) }))
+    const wrapper = await mountToday(canvasOnly())
+    await show(row(wrapper, 'ref_1'))
+    expect(present).toHaveBeenCalledTimes(1)
+
+    today.value = { status: 'pending', nextScheduledAt: null, checkPointers: envelope([pointer('ref_1')]) }
+    await flushPromises()
+    today.value = canvasOnly()
+    await flushPromises()
+    expect(present).toHaveBeenCalledTimes(2)
+
+    replies[0]!(undefined)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(present).toHaveBeenCalledTimes(2)
+    replies[1]!({ status: 'recorded' })
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(present).toHaveBeenCalledTimes(2)
+  })
+
+  it('tears down continuation reads when access is withdrawn', async () => {
+    serve('learnV2Today:getToday', { pointerVersion: V2, admissionCursor: 6 }, { status: 'pending', admittedChecks: [canvasAdmission('ref_2', 'opp_2', 9)] })
+    const wrapper = await mountToday({ ...canvasOnly(canvasAdmission('ref_1', 'opp_1', 6, true)), admittedChecksContinuation: 6 })
+    const reads = () => subscriptions.filter(item => item.name === 'learnV2Today:getToday')
+    expect(reads().filter(item => item.active)).toHaveLength(1)
+
+    allowed.value = false
+    await flushPromises()
+    expect(wrapper.find('[data-testid="learn-v2-today-denied"]').exists()).toBe(true)
+    expect(reads().every(item => !item.active)).toBe(true)
+    expect(present).not.toHaveBeenCalled()
+  })
+
+  it('retries at once on reconnect instead of waiting out a pending backoff', async () => {
+    vi.useFakeTimers()
+    present.mockRejectedValue(new Error('offline'))
+    const wrapper = await mountToday(canvasOnly())
+    await show(row(wrapper, 'ref_1'))
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(present).toHaveBeenCalledTimes(2)
+
+    isOnline.value = false
+    await flushPromises()
+    present.mockResolvedValue({ status: 'recorded' })
+    isOnline.value = true
+    await flushPromises()
+    expect(present).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(present).toHaveBeenCalledTimes(3)
+  })
+
+  it('retries when the mutation reports a transport failure without throwing', async () => {
+    vi.useFakeTimers()
+    present.mockResolvedValueOnce(undefined)
+    const wrapper = await mountToday(canvasOnly())
+    await show(row(wrapper, 'ref_1'))
+    expect(present).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(presented()).toEqual([{ assessmentOpportunityId: 'opp_1', ledgerRevision: 3 }, { assessmentOpportunityId: 'opp_1', ledgerRevision: 3 }])
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(present).toHaveBeenCalledTimes(2)
+  })
+
+  it('holds a retry while the row is offscreen and sends it once the row is back in view', async () => {
+    vi.useFakeTimers()
+    present.mockRejectedValueOnce(new Error('transient'))
+    const wrapper = await mountToday(canvasOnly())
+    const element = row(wrapper, 'ref_1')
+    await show(element)
+    await show(element, 0)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(present).toHaveBeenCalledTimes(1)
+
+    await show(element)
+    expect(present).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(present).toHaveBeenCalledTimes(2)
   })
 
   it('waits for a foreground tab before acknowledging', async () => {

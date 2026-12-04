@@ -66,8 +66,8 @@ const checkLock = computed(() => {
 const todayRoot = useTemplateRef<HTMLElement>('todayRoot')
 useTodayCheckPresentation({
   root: todayRoot,
-  firstPage: () => today.data?.value as FunctionReturnType<typeof api.learnV2Today.getToday> | null | undefined,
-  nativeSessionId: () => sessionActive.value ? null : liveCandidate.value?.studySessionId,
+  firstPage: () => allowed.value ? today.data?.value as FunctionReturnType<typeof api.learnV2Today.getToday> | null | undefined : null,
+  nativeSessionId: () => sessionActive.value || checkLock.value ? null : liveCandidate.value?.studySessionId,
 })
 function beginSession() {
   retainedCandidate.value = liveCandidate.value ?? retainedCandidate.value
