@@ -1,6 +1,7 @@
-import { existsSync, globSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, globSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { builtinModules } from 'node:module'
-import { isAbsolute, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import ts from 'typescript'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -120,6 +121,121 @@ export function isRuntimeChange(file: string) {
     && !docOnlyPath.test(file)
     && !/\.(?:test|spec)\.[cm]?[jt]sx?$/u.test(file)
     && !/^vitest[.\w-]*\.ts$/u.test(file)
+}
+
+const crossEffortAliasPrefix = /(?:^|\/)tests\/capability-off-parity\/efforts\/(.+)$/u
+
+function resolveRealPath(target: string): string {
+  const tail: string[] = []
+  let cur = resolve(target)
+  while (!existsSync(cur)) {
+    const parent = dirname(cur)
+    if (parent === cur) return cur
+    tail.push(basename(cur))
+    cur = parent
+  }
+  return tail.length ? join(realpathSync(cur), ...tail.reverse()) : realpathSync(cur)
+}
+
+function isImportMetaNode(node: ts.Expression): boolean {
+  return ts.isMetaProperty(node) && node.keywordToken === SK.ImportKeyword
+}
+
+// Effort folders must stay self-contained so editing one effort cannot silently
+// alter another effort without replaying it.
+export function assertIsolatedEfforts(effortsDir: string) {
+  if (!existsSync(effortsDir)) return
+  const effortsRoot = realpathSync(effortsDir)
+  for (const entry of readdirSync(effortsRoot, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) {
+      throw new Error(`Symlinked effort entry ${entry.name} is forbidden`)
+    }
+    if (!entry.isDirectory()) continue
+    const effort = entry.name
+    const dir = join(effortsRoot, effort)
+    const files = globSync('**/*.{ts,tsx,js,jsx,mts,mjs,cts,cjs}', { cwd: dir }).sort()
+    for (const relInEffort of files) {
+      const filePath = join(dir, relInEffort)
+      const label = `${effort}/${relInEffort}`
+      const realFile = realpathSync(filePath)
+      const relToEffort = relative(dir, realFile).replaceAll('\\', '/')
+      if (!relToEffort || relToEffort.startsWith('..') || isAbsolute(relToEffort)) {
+        throw new Error(`Symlink in effort ${label} escapes effort folder`)
+      }
+      const source = readFileSync(filePath, 'utf8')
+      const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true)
+      const checkResolved = (targetPath: string, rawSpec: string) => {
+        const realTarget = resolveRealPath(targetPath)
+        const rel = relative(effortsRoot, realTarget).replaceAll('\\', '/')
+        if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+          const targetEffort = rel.split('/')[0]
+          if (targetEffort && targetEffort !== effort) {
+            throw new Error(`Cross-effort import from ${label} to effort ${targetEffort}: ${rawSpec}`)
+          }
+        }
+      }
+      const checkSpecifier = (spec: string) => {
+        const stripped = spec.replace(/[?#].*$/u, '')
+        if (stripped.startsWith('file://')) {
+          let targetPath: string
+          try {
+            targetPath = fileURLToPath(stripped)
+          } catch {
+            throw new Error(`Invalid file URL import in effort ${label}: ${spec}`)
+          }
+          checkResolved(targetPath, spec)
+          return
+        }
+        if (stripped.startsWith('.') || isAbsolute(stripped)) {
+          checkResolved(resolve(dirname(filePath), stripped), spec)
+          return
+        }
+        const aliasMatch = crossEffortAliasPrefix.exec(stripped.replaceAll('\\', '/'))
+        if (aliasMatch) {
+          checkResolved(resolve(effortsRoot, aliasMatch[1]!), spec)
+        }
+      }
+      const scan = (node: ts.Node) => {
+        if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
+          if (ts.isStringLiteralLike(node.moduleSpecifier)) checkSpecifier(node.moduleSpecifier.text)
+          else throw new Error(`Dynamic module specifier in effort ${label} is forbidden`)
+        } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+          if (ts.isStringLiteralLike(node.moduleReference.expression)) checkSpecifier(node.moduleReference.expression.text)
+          else throw new Error(`Dynamic require in effort ${label} is forbidden`)
+        } else if (ts.isImportTypeNode(node)) {
+          if (ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
+            checkSpecifier(node.argument.literal.text)
+          }
+        } else if (ts.isCallExpression(node)) {
+          if (node.expression.kind === SK.ImportKeyword) {
+            const arg = node.arguments[0]
+            if (arg && ts.isStringLiteralLike(arg)) checkSpecifier(arg.text)
+            else throw new Error(`Dynamic import in effort ${label} is forbidden`)
+          } else if (ts.isIdentifier(node.expression) && node.expression.text === 'require') {
+            const arg = node.arguments[0]
+            if (arg && ts.isStringLiteralLike(arg)) checkSpecifier(arg.text)
+            else throw new Error(`Dynamic require in effort ${label} is forbidden`)
+          } else if (ts.isPropertyAccessExpression(node.expression)
+            && ts.isIdentifier(node.expression.expression)
+            && node.expression.expression.text === 'require'
+            && node.expression.name.text === 'resolve') {
+            const arg = node.arguments[0]
+            if (arg && ts.isStringLiteralLike(arg)) checkSpecifier(arg.text)
+            else throw new Error(`Dynamic require.resolve in effort ${label} is forbidden`)
+          } else if (ts.isPropertyAccessExpression(node.expression)
+            && (node.expression.name.text === 'glob' || node.expression.name.text === 'globEager')
+            && isImportMetaNode(node.expression.expression)) {
+            throw new Error(`import.meta.glob in effort ${label} is forbidden`)
+          } else if (ts.isElementAccessExpression(node.expression)
+            && isImportMetaNode(node.expression.expression)) {
+            throw new Error(`import.meta.glob in effort ${label} is forbidden`)
+          }
+        }
+        forEachChild(node, scan)
+      }
+      scan(sf)
+    }
+  }
 }
 
 export type EdgeTarget = { file: string, symbol: string }
@@ -3029,7 +3145,16 @@ export async function dispositionResolver(
   const unimport = resolverOptions?.unimport
   const baseRegistrations = resolverOptions?.baseRegistrations
   const provedModules: ReadonlyMap<string, ProvedStatus> = resolverOptions?.proved ?? new Map()
-  const baseSource = resolverOptions?.baseSource
+  const rawBaseSource = resolverOptions?.baseSource
+  const baseSourceCache = new Map<string, string | undefined>()
+  const baseSource = rawBaseSource
+    ? (file: string): string | undefined => {
+        if (baseSourceCache.has(file)) return baseSourceCache.get(file)
+        const content = rawBaseSource(file)
+        baseSourceCache.set(file, content)
+        return content
+      }
+    : undefined
   const options: ts.CompilerOptions = {
     allowJs: true,
     resolveJsonModule: true,
@@ -3106,6 +3231,156 @@ export async function dispositionResolver(
     return status ? `[proved module ${next.file}: ${gapFor(status, next.symbol)}] ` : ''
   }
 
+  function resolveExportOrigin(
+    targetFile: string,
+    exportName: string,
+    seen = new Set<string>(),
+    requireFound = false,
+  ): { file: string, exportName: string } | undefined {
+    if (targetFile === 'npm:locked' || /^convex\/_generated\//u.test(targetFile) || !runtimeSource.test(targetFile)) {
+      return requireFound ? undefined : { file: targetFile, exportName }
+    }
+    if (exportName === '*') {
+      return { file: targetFile, exportName }
+    }
+    const key = `${targetFile}::${exportName}`
+    if (seen.has(key)) return undefined
+    seen.add(key)
+    const mod = readModuleForAnalysis(targetFile)
+    if (!mod) return requireFound ? undefined : { file: targetFile, exportName }
+    const exp = mod.parsed.exports.get(exportName)
+    if (!exp) {
+      if (exportName !== 'default') {
+        for (const wild of mod.parsed.wildcardReexports) {
+          const nextFile = mod.resolve(wild.specifier)
+          if (!nextFile) continue
+          const found = resolveExportOrigin(nextFile, exportName, seen, true)
+          if (found) return found
+        }
+      }
+      return requireFound ? undefined : { file: targetFile, exportName }
+    }
+    if (exp.kind === 'reexport') {
+      const nextFile = mod.resolve(exp.specifier)
+      return nextFile ? resolveExportOrigin(nextFile, exp.imported, seen) : undefined
+    }
+    if (exp.names.length === 1) {
+      const localName = exp.names[0]!
+      if (mod.parsed.localDecls.has(localName)) {
+        return { file: targetFile, exportName: `local:${localName}` }
+      }
+      const imp = mod.parsed.imports.get(localName)
+      if (imp) {
+        const nextFile = mod.resolve(imp.specifier)
+        return nextFile ? resolveExportOrigin(nextFile, imp.imported, seen) : undefined
+      }
+    }
+    if (ts.isExportAssignment(exp.node)) {
+      const expr = unwrapExpression(exp.node.expression)
+      if (ts.isIdentifier(expr)) {
+        if (mod.parsed.localDecls.has(expr.text)) {
+          return { file: targetFile, exportName: `local:${expr.text}` }
+        }
+        const imp = mod.parsed.imports.get(expr.text)
+        if (imp) {
+          const nextFile = mod.resolve(imp.specifier)
+          return nextFile ? resolveExportOrigin(nextFile, imp.imported, seen) : undefined
+        }
+      }
+    }
+    return { file: targetFile, exportName }
+  }
+
+  function namespaceFiles(startFile: string): Set<string> {
+    const files = new Set<string>()
+    const pending = [startFile]
+    while (pending.length) {
+      const current = pending.pop()!
+      if (files.has(current)) continue
+      files.add(current)
+      if (current === 'npm:locked' || /^convex\/_generated\//u.test(current) || !runtimeSource.test(current)) continue
+      const mod = readModuleForAnalysis(current)
+      if (!mod) continue
+      for (const exp of mod.parsed.exports.values()) {
+        if (exp.kind === 'reexport') {
+          const next = mod.resolve(exp.specifier)
+          if (next && !files.has(next)) pending.push(next)
+        } else if (exp.names.length === 1 && !mod.parsed.localDecls.has(exp.names[0]!)) {
+          const imp = mod.parsed.imports.get(exp.names[0]!)
+          const next = imp ? mod.resolve(imp.specifier) : undefined
+          if (next && !files.has(next)) pending.push(next)
+        } else if (ts.isExportAssignment(exp.node)) {
+          const expr = unwrapExpression(exp.node.expression)
+          if (ts.isIdentifier(expr) && !mod.parsed.localDecls.has(expr.text)) {
+            const imp = mod.parsed.imports.get(expr.text)
+            const next = imp ? mod.resolve(imp.specifier) : undefined
+            if (next && !files.has(next)) pending.push(next)
+          }
+        }
+      }
+      for (const wild of mod.parsed.wildcardReexports) {
+        const next = mod.resolve(wild.specifier)
+        if (next && !files.has(next)) pending.push(next)
+      }
+    }
+    return files
+  }
+
+  function isKnownImmutableOrFunctionExport(targetFile: string, exportName: string, seen = new Set<string>()): boolean {
+    if (targetFile === 'npm:locked' || /^convex\/_generated\//u.test(targetFile)) return true
+    if (exportName === '*') return false
+    if (provedModules.get(targetFile)?.builders[exportName]) return true
+    if (!runtimeSource.test(targetFile)) return false
+    const key = `${targetFile}::${exportName}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    const mod = readModuleForAnalysis(targetFile)
+    if (!mod) return false
+    const exp = mod.parsed.exports.get(exportName)
+    if (!exp) return false
+    if (exp.kind === 'reexport') {
+      const nextFile = mod.resolve(exp.specifier)
+      return Boolean(nextFile && isKnownImmutableOrFunctionExport(nextFile, exp.imported, seen))
+    }
+    const isImmutableDecl = (decl: ts.Node): boolean => {
+      if (ts.isFunctionDeclaration(decl)) {
+        return !decl.name || !isNameMutatedInSubtree(mod.parsed.file, decl.name.text)
+      }
+      if (ts.isExportAssignment(decl)) {
+        const expr = unwrapExpression(decl.expression)
+        if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr) || primitive(expr)) return true
+        if (ts.isIdentifier(expr)) {
+          const local = mod.parsed.localDecls.get(expr.text)
+          if (local?.length) return local.every(isImmutableDecl)
+          const imp = mod.parsed.imports.get(expr.text)
+          if (imp) {
+            const nextFile = mod.resolve(imp.specifier)
+            return Boolean(nextFile && isKnownImmutableOrFunctionExport(nextFile, imp.imported, seen))
+          }
+        }
+        return false
+      }
+      if (ts.isVariableDeclaration(decl)) {
+        const isConst = Boolean(decl.parent && ts.isVariableDeclarationList(decl.parent)
+          && (decl.parent.flags & NF.Const) !== 0)
+        if (!isConst || !decl.initializer) return false
+        const init = unwrapExpression(decl.initializer)
+        return ts.isArrowFunction(init) || ts.isFunctionExpression(init) || primitive(init)
+      }
+      return false
+    }
+    if (exp.names.length === 1 && !mod.parsed.localDecls.has(exp.names[0]!)) {
+      const imp = mod.parsed.imports.get(exp.names[0]!)
+      if (imp) {
+        const nextFile = mod.resolve(imp.specifier)
+        return Boolean(nextFile && isKnownImmutableOrFunctionExport(nextFile, imp.imported, seen))
+      }
+    }
+    const decls = exp.names.length ? exp.names.flatMap(name => mod.parsed.localDecls.get(name) ?? []) : [exp.node]
+    if (!decls.length) return false
+    return decls.every(isImmutableDecl)
+  }
+
   type FileChange = { whole?: string, changed: Map<string, string>, imports: Map<string, string>, exports: Map<string, string | null> }
 
   // Per-function change detection: an entry changes when its own declaration,
@@ -3129,20 +3404,25 @@ export async function dispositionResolver(
     )
     const headConvexExports = convexExports(registrations)
     const baseConvexExports = baseRegistrations ? convexExports(baseRegistrations) : undefined
+    const usedBuilders = new Set<string>()
     const builder = (local: string, binding: { specifier: string, imported: string }, exportedName?: string) => {
       const resolved = resolveDependency(file, path, binding.specifier)
       if (!resolved) return false
-      if (resolved === generatedServer) return builderKinds.has(binding.imported)
-      if (provedModules.get(resolved)?.builders[binding.imported]) return true
-      if (!exportedName || !baseConvexExports?.has(exportedName) || !headConvexExports.has(exportedName)) return false
-      if (resolved !== 'npm:locked' && allChanges.has(resolved)) return false
-      const was = baseParsed.bindings.get(local)
-      const now = headParsed.bindings.get(local)
-      return !!was && !!now
-        && resolveDependency(file, path, was.specifier) === resolved
-        && resolveDependency(file, path, now.specifier) === resolved
-        && was.imported === binding.imported
-        && now.imported === binding.imported
+      let ok = false
+      if (resolved === generatedServer) ok = builderKinds.has(binding.imported)
+      else if (provedModules.get(resolved)?.builders[binding.imported]) ok = true
+      else if (exportedName && baseConvexExports?.has(exportedName) && headConvexExports.has(exportedName)
+        && (resolved === 'npm:locked' || !allChanges.has(resolved))) {
+        const was = baseParsed.bindings.get(local)
+        const now = headParsed.bindings.get(local)
+        ok = Boolean(was && now
+          && resolveDependency(file, path, was.specifier) === resolved
+          && resolveDependency(file, path, now.specifier) === resolved
+          && was.imported === binding.imported
+          && now.imported === binding.imported)
+      }
+      if (ok) usedBuilders.add(`${local}\u0000${resolved}\u0000${binding.imported}`)
+      return ok
     }
     const base = emittedModule(baseParsed, builder), head = emittedModule(headParsed, builder)
     if (!base || !head) return whole(file)
@@ -3170,19 +3450,98 @@ export async function dispositionResolver(
     for (const name of new Set([...base.functions.keys(), ...head.functions.keys()])) {
       if (base.functions.get(name)?.text !== head.functions.get(name)?.text) changed.set(name, `${file}#${name}`)
     }
-    const mutable = new Set(head.state.filter(unit => unit.mutable).flatMap(unit => unit.names))
+    const localMutableState = new Set(head.state.filter(unit => unit.mutable).flatMap(unit => unit.names))
+    type MutableSide = 'head' | 'base'
+    type MutableImportInfo = {
+      key: string
+      side: MutableSide
+      local: string
+      directFile?: string
+      originFile?: string
+      originKey: string
+      isNamespace: boolean
+      nsFiles?: Set<string>
+    }
+    const mutableImports: MutableImportInfo[] = []
+    const mutableByKey = new Map<string, MutableImportInfo>()
+    for (const [side, bindings] of [['head', head.bindings], ['base', base.bindings]] as const) {
+      for (const [local, binding] of bindings) {
+        const resolved = resolveDependency(file, path, binding.specifier)
+        if (resolved && usedBuilders.has(`${local}\u0000${resolved}\u0000${binding.imported}`)) continue
+        if (!resolved || !isKnownImmutableOrFunctionExport(resolved, binding.imported)) {
+          const origin = resolved ? resolveExportOrigin(resolved, binding.imported) : undefined
+          const isNamespace = binding.imported === '*' || origin?.exportName === '*'
+          const nsRoot = isNamespace ? (origin?.file ?? resolved) : undefined
+          const info: MutableImportInfo = {
+            key: `${side}:${local}`,
+            side,
+            local,
+            directFile: resolved,
+            originFile: origin?.file,
+            originKey: origin
+              ? `${origin.file}::${origin.exportName}`
+              : (resolved ? `${resolved}::${binding.imported}` : `unresolved:${binding.specifier}::${binding.imported}`),
+            isNamespace,
+            nsFiles: nsRoot ? namespaceFiles(nsRoot) : undefined,
+          }
+          mutableImports.push(info)
+          mutableByKey.set(info.key, info)
+        }
+      }
+    }
+    const mutableAliases = new Map<string, Set<string>>()
+    const linkMutable = (aKey: string, bKey: string) => {
+      if (!mutableAliases.has(aKey)) mutableAliases.set(aKey, new Set())
+      if (!mutableAliases.has(bKey)) mutableAliases.set(bKey, new Set())
+      mutableAliases.get(aKey)!.add(bKey)
+      mutableAliases.get(bKey)!.add(aKey)
+    }
+    const namespaceCovers = (ns: MutableImportInfo, other: MutableImportInfo) => {
+      if (!ns.isNamespace || !ns.nsFiles?.size) return false
+      if (other.isNamespace && other.nsFiles?.size) {
+        for (const f of other.nsFiles) {
+          if (ns.nsFiles.has(f)) return true
+        }
+        return false
+      }
+      return Boolean((other.directFile && ns.nsFiles.has(other.directFile))
+        || (other.originFile && ns.nsFiles.has(other.originFile)))
+    }
+    for (let i = 0; i < mutableImports.length; i += 1) {
+      const a = mutableImports[i]!
+      for (let j = i + 1; j < mutableImports.length; j += 1) {
+        const b = mutableImports[j]!
+        if (a.originKey === b.originKey || namespaceCovers(a, b) || namespaceCovers(b, a)) {
+          linkMutable(a.key, b.key)
+        }
+      }
+    }
     const changedMutable = () => {
       const touched = new Map<string, string>()
+      const visitedMutable = new Set<string>()
       const seen = new Set<string>()
       const pending = [...changed.entries()].map(([name, reason]) => ({ name, reason }))
+      const markImportKey = (key: string, reason: string) => {
+        if (visitedMutable.has(key)) return
+        visitedMutable.add(key)
+        const info = mutableByKey.get(key)
+        if (info?.side === 'head' && !touched.has(info.local)) {
+          touched.set(info.local, reason)
+        }
+        for (const aliasKey of mutableAliases.get(key) ?? []) {
+          markImportKey(aliasKey, reason)
+        }
+      }
       while (pending.length) {
         const { name, reason } = pending.pop()!
         if (seen.has(name)) continue
         seen.add(name)
-        for (const unit of [head.functions.get(name), base.functions.get(name)]) {
+        for (const [side, unit] of [['head', head.functions.get(name)], ['base', base.functions.get(name)]] as const) {
           if (!unit) continue
           for (const ref of unit.refs) {
-            if (mutable.has(ref) && !touched.has(ref)) touched.set(ref, reason)
+            if (localMutableState.has(ref) && !touched.has(ref)) touched.set(ref, reason)
+            const importKey = `${side}:${ref}`
+            if (mutableByKey.has(importKey)) markImportKey(importKey, reason)
             if (!seen.has(ref) && (head.functions.has(ref) || base.functions.has(ref))) pending.push({ name: ref, reason })
           }
         }
@@ -3999,10 +4358,10 @@ export async function dispositionResolver(
   const baseEdges = new Map<string, Edges>()
   const baseLookup: ModuleLookup = {
     readModule: (file) => {
-      const source = baseSource?.(file)
-      if (source === undefined) return undefined
       let parsed = baseParsedModules.get(file)
       if (!parsed) {
+        const source = baseSource?.(file)
+        if (source === undefined) return undefined
         parsed = parseModule(file, source)
         baseParsedModules.set(file, parsed)
       }
@@ -4022,15 +4381,21 @@ export async function dispositionResolver(
     return result
   }
 
+  const reachedBuilderOnBaseCache = new Map<string, boolean>()
   function reachedBuilderOnBase(entry: Registration, module: string): boolean {
     if (!baseSource || baseSource(module) === undefined) return false
     const status = provedModules.get(module)
     if (!status || !Object.keys(status.builders).length) return false
     if (baseRegistrations && !baseRegistrations.has(entry.id)) return false
+    const cacheKey = `${entry.id}\u0000${module}`
+    if (reachedBuilderOnBaseCache.has(cacheKey)) return reachedBuilderOnBaseCache.get(cacheKey)!
     const baseRegs = baseRegistrations ?? registrations
     const baseEntry = baseRegs.get(entry.id) ?? entry
     const start = 'target' in baseEntry ? baseRegs.get(baseEntry.target) : baseEntry
-    if (!start) return false
+    if (!start) {
+      reachedBuilderOnBaseCache.set(cacheKey, false)
+      return false
+    }
     const visited = new Set<string>()
     const pending: EdgeTarget[] = [{ file: start.source, symbol: entryExportSymbol(start) }]
     while (pending.length) {
@@ -4043,10 +4408,14 @@ export async function dispositionResolver(
       const deps = baseDependencies(file, symbol)
       if (!deps) continue
       for (const next of deps.targets) {
-        if (next.file === module && status.builders[next.symbol]) return true
+        if (next.file === module && status.builders[next.symbol]) {
+          reachedBuilderOnBaseCache.set(cacheKey, true)
+          return true
+        }
         if (next.file !== module) pending.push(next)
       }
     }
+    reachedBuilderOnBaseCache.set(cacheKey, false)
     return false
   }
 

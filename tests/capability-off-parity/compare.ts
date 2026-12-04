@@ -221,21 +221,37 @@ const effortFile = /^tests\/capability-off-parity\/efforts\/([^/]+)\//u
 export type SelectedEffort = { effort: string, replayHead: boolean }
 
 // Active efforts (changed or requested) replay on the PR head against the merge base.
+// A fully deleted effort folder (other than `bootstrap` or an explicit request) is
+// skipped as retired; a partially deleted folder stays active and fails closed.
 // A harness change outside `efforts/` can invalidate any committed evidence, so every
 // committed effort is then also replayed against its recorded base.
 export function selectEffortsForCheck(options: {
   changedFiles: readonly string[]
   committedEfforts: readonly string[]
+  existingEfforts?: readonly string[]
   requested?: string
-}): { active: string[], harnessChanged: boolean, efforts: SelectedEffort[] } {
+}): { active: string[], retired: string[], harnessChanged: boolean, efforts: SelectedEffort[] } {
+  const existing = options.existingEfforts ? new Set(options.existingEfforts) : undefined
   const active = new Set<string>()
+  const retired = new Set<string>()
   let harnessChanged = false
   for (const file of options.changedFiles) {
     const match = effortFile.exec(file)
-    if (match) active.add(match[1]!)
-    else if (file.startsWith(harnessPrefix)) harnessChanged = true
+    if (match) {
+      const effort = match[1]!
+      if (existing && effort !== 'bootstrap' && !existing.has(effort)) {
+        retired.add(effort)
+      } else {
+        active.add(effort)
+      }
+    } else if (file.startsWith(harnessPrefix)) {
+      harnessChanged = true
+    }
   }
-  if (options.requested) active.add(options.requested)
+  if (options.requested) {
+    retired.delete(options.requested)
+    active.add(options.requested)
+  }
   const selected = new Set(active)
   if (harnessChanged) {
     for (const effort of [...options.committedEfforts].sort()) selected.add(effort)
@@ -244,6 +260,7 @@ export function selectEffortsForCheck(options: {
   if (!selected.size) selected.add('bootstrap')
   return {
     active: [...active],
+    retired: [...retired].sort(),
     harnessChanged,
     efforts: [...selected].map(effort => ({ effort, replayHead: active.has(effort) })),
   }

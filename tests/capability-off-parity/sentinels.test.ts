@@ -1,7 +1,9 @@
 import { Buffer } from 'node:buffer'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { convexTest } from 'convex-test'
 import { defineSchema, defineTable, makeFunctionReference } from 'convex/server'
 import { convexToJson, v, type JSONValue, type PropertyValidators } from 'convex/values'
@@ -14,8 +16,10 @@ import {
   assertCoverage,
   assertInertDefinition,
   assertDisabled,
+  canonicalJson,
   compareObservation,
   effects,
+  goldenFromCapture,
   isLockedNuxtRenderer,
   nitroInventoryAffected,
   nitroRoutesCanOverlap,
@@ -23,9 +27,10 @@ import {
 } from './compare'
 import { CLOCK, CONVEX, matchOutboundResponse, validateOutboundResponders, withPinnedEnvironment } from './environment'
 import { installFetch, withCaseClock } from './execution'
+import { runGate } from './gate.mjs'
 import { assertInertReplay, inertProof, isDisabledResponse, measurementPlaneTables, requiredMeasurementIds } from './inert'
 import { createServerUnimportFromDirs, resolveNitroRuntime, type NitroRegistration } from './nitro-config'
-import { analyseSource, dispositionResolver, isRuntimeChange } from './reachability'
+import { analyseSource, assertIsolatedEfforts, dispositionResolver, isRuntimeChange } from './reachability'
 import type { CapturedCase, CapturedProof, Case, ExtraRead, Golden, Observation, ProofObservation, Registration } from './model'
 import type { ProofEnvironment, ProvedCase, ProvedStatus } from './proved'
 import { assertAdditiveSchema, describeSchemaChanges, schemaExport } from './schema'
@@ -3107,5 +3112,523 @@ test('does not double-charge extraRead for entries already wrapped by the same p
     expect(() => compareObservation(def, baseObs, baseObs, resolver.charges(alreadyWrapped))).not.toThrow()
     expect(() => compareObservation(def, { ...quiet, reads: [wrapperReadTrace, wrapperReadTrace] }, baseObs, resolver.charges(alreadyWrapped)))
       .toThrow('differs from the pinned evidence')
+  })
+})
+
+async function withTempGitGateRepo(
+  efforts: readonly string[],
+  run: (ctx: {
+    dir: string
+    devSha: string
+    runCheck: (options?: { argv?: string[], env?: Record<string, string> }) => {
+      tasks: Array<{ mode: string, effort: string, base: string, head?: boolean, changed?: string[] }>
+      logs: string[]
+    }
+  }) => Promise<void> | void,
+) {
+  const dir = mkdtempSync(join(tmpdir(), 'budds-gate-sentinel-'))
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim()
+  const write = (rel: string, content: string) => {
+    const full = join(dir, rel)
+    mkdirSync(dirname(full), { recursive: true })
+    writeFileSync(full, content, 'utf8')
+  }
+  const makeArtifact = (base: string, effort: string) => ({
+    version: 1 as const,
+    base,
+    environment: `env-${effort}`,
+    registrations: [],
+    schema: { '': { tables: [] } },
+    cases: [],
+  })
+  try {
+    git('init', '-b', 'dev')
+    git('config', 'user.email', 'parity@example.invalid')
+    git('config', 'user.name', 'Parity Sentinel')
+    write('tests/capability-off-parity/environment.ts', 'export const CLOCK = 1\n')
+    for (const effort of efforts) {
+      write(`tests/capability-off-parity/efforts/${effort}/cases.json`, '[]\n')
+      write(`tests/capability-off-parity/efforts/${effort}/setup.ts`, 'export const setup = {}\n')
+    }
+    git('add', '.')
+    git('commit', '-m', 'base init')
+    const baseSeed = git('rev-parse', 'HEAD')
+    for (const effort of efforts) {
+      write(
+        `tests/capability-off-parity/efforts/${effort}/golden.json`,
+        canonicalJson(goldenFromCapture(makeArtifact(baseSeed, effort))),
+      )
+    }
+    git('add', '.')
+    git('commit', '--amend', '--no-edit')
+    const devSha = git('rev-parse', 'HEAD')
+    for (const effort of efforts) {
+      write(
+        `tests/capability-off-parity/efforts/${effort}/golden.json`,
+        canonicalJson(goldenFromCapture(makeArtifact(devSha, effort))),
+      )
+    }
+    git('add', '.')
+    git('commit', '-m', 'pin golden to base')
+    const pinnedDev = git('rev-parse', 'HEAD')
+    const runCheck = (options: { argv?: string[], env?: Record<string, string> } = {}) => {
+      const tasks: Array<{ mode: string, effort: string, base: string, head?: boolean, changed?: string[] }> = []
+      const logs: string[] = []
+      runGate({
+        root: dir,
+        argv: options.argv ?? ['check'],
+        env: { PARITY_DEV_COMMIT: pinnedDev, ...options.env },
+        log: (msg: string) => logs.push(msg),
+        testTree: (_cwd: string, task: { mode: string, effort: string, base: string, head?: boolean, changed?: string[], output?: string }) => {
+          tasks.push({ mode: task.mode, effort: task.effort, base: task.base, head: task.head, changed: task.changed })
+          if (task.mode === 'capture' && task.output) {
+            writeFileSync(task.output, canonicalJson(makeArtifact(task.base, task.effort)), 'utf8')
+          }
+        },
+      })
+      return { tasks, logs }
+    }
+    await run({ dir, devSha: pinnedDev, runCheck })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test('retiring a fully deleted effort folder skips it cleanly while partial deletions and bootstrap deletion fail closed', async () => {
+  // Unit coverage on selectEffortsForCheck.
+  const retired = selectEffortsForCheck({
+    changedFiles: [
+      'tests/capability-off-parity/efforts/old-effort/cases.json',
+      'tests/capability-off-parity/efforts/old-effort/golden.json',
+      'tests/capability-off-parity/efforts/old-effort/setup.ts',
+    ],
+    committedEfforts: ['bootstrap'],
+    existingEfforts: ['bootstrap'],
+  })
+  expect(retired.retired).toEqual(['old-effort'])
+  expect(retired.active).toEqual([])
+  expect(retired.efforts).toEqual([{ effort: 'bootstrap', replayHead: false }])
+
+  const partial = selectEffortsForCheck({
+    changedFiles: ['tests/capability-off-parity/efforts/old-effort/golden.json'],
+    committedEfforts: ['bootstrap'],
+    existingEfforts: ['bootstrap', 'old-effort'],
+  })
+  expect(partial.retired).toEqual([])
+  expect(partial.active).toEqual(['old-effort'])
+
+  const deletedBootstrap = selectEffortsForCheck({
+    changedFiles: ['tests/capability-off-parity/efforts/bootstrap/golden.json'],
+    committedEfforts: [],
+    existingEfforts: [],
+  })
+  expect(deletedBootstrap.retired).toEqual([])
+  expect(deletedBootstrap.active).toEqual(['bootstrap'])
+
+  // End-to-end integration through gate.mjs runGate.
+  await withTempGitGateRepo(['bootstrap', 'other-effort', 'retired-effort'], ({ dir, runCheck }) => {
+    // Fully delete retired-effort -> skipped with clear log message, no ENOENT crash.
+    rmSync(join(dir, 'tests/capability-off-parity/efforts/retired-effort'), { recursive: true, force: true })
+    const cleanRetire = runCheck()
+    expect(cleanRetire.logs).toContain('Skipping retired parity effort: retired-effort (folder deleted)')
+    expect(cleanRetire.tasks.filter(t => t.mode === 'check').map(t => ({ effort: t.effort, head: t.head })))
+      .toEqual([{ effort: 'bootstrap', head: false }])
+
+    // Retiring an effort alone does not satisfy PARITY_REQUIRE_EFFORT=true.
+    expect(() => runCheck({ env: { PARITY_REQUIRE_EFFORT: 'true' } })).toThrow('no parity effort folder')
+
+    // Explicitly requesting a deleted effort fails closed.
+    expect(() => runCheck({ argv: ['check', 'retired-effort'] })).toThrow()
+
+    // Retiring an effort alongside a shared harness change skips the retired effort while replaying all remaining committed efforts.
+    writeFileSync(join(dir, 'tests/capability-off-parity/environment.ts'), 'export const CLOCK = 2\n', 'utf8')
+    const harnessPlusRetire = runCheck()
+    expect(harnessPlusRetire.logs).toContain('Skipping retired parity effort: retired-effort (folder deleted)')
+    expect(harnessPlusRetire.tasks.filter(t => t.mode === 'check').map(t => ({ effort: t.effort, head: t.head })))
+      .toEqual([
+        { effort: 'bootstrap', head: false },
+        { effort: 'other-effort', head: false },
+      ])
+    execFileSync('git', ['checkout', '--', 'tests/capability-off-parity/environment.ts'], { cwd: dir })
+
+    // Partially deleting another effort (removing golden.json while leaving cases.json) fails closed.
+    rmSync(join(dir, 'tests/capability-off-parity/efforts/other-effort/golden.json'))
+    expect(() => runCheck()).toThrow()
+  })
+
+  // Fully deleting bootstrap fails closed through gate.mjs.
+  await withTempGitGateRepo(['bootstrap'], ({ dir, runCheck }) => {
+    rmSync(join(dir, 'tests/capability-off-parity/efforts/bootstrap'), { recursive: true, force: true })
+    expect(() => runCheck()).toThrow()
+  })
+})
+
+test('gate.mjs selection wiring replays every committed effort when a shared harness file changes', async () => {
+  await withTempGitGateRepo(['bootstrap', 'other-effort', 'third-effort'], ({ dir, runCheck }) => {
+    // Harness change + active effort: checks active effort on head AND all other committed efforts on recorded base.
+    writeFileSync(join(dir, 'tests/capability-off-parity/environment.ts'), 'export const CLOCK = 2\n', 'utf8')
+    writeFileSync(join(dir, 'tests/capability-off-parity/efforts/other-effort/cases.json'), '[{ "id": "changed" }]\n', 'utf8')
+    // Restore golden base to match merge base for the active effort replay check.
+    const goldenPath = join(dir, 'tests/capability-off-parity/efforts/other-effort/golden.json')
+    const devSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim()
+    const updated = JSON.parse(readFileSync(goldenPath, 'utf8')) as Golden
+    writeFileSync(goldenPath, canonicalJson({ ...updated, base: devSha }), 'utf8')
+
+    const harnessPlusEffort = runCheck()
+    const checked = harnessPlusEffort.tasks
+      .filter(t => t.mode === 'check')
+      .map(t => ({ effort: t.effort, head: t.head, hasChanges: (t.changed?.length ?? 0) > 0 }))
+    expect(checked).toEqual([
+      { effort: 'other-effort', head: true, hasChanges: true },
+      { effort: 'bootstrap', head: false, hasChanges: false },
+      { effort: 'third-effort', head: false, hasChanges: false },
+    ])
+
+    // Harness-only change: checks every committed effort against its recorded base.
+    execFileSync('git', ['checkout', '--', 'tests/capability-off-parity/efforts/other-effort'], { cwd: dir })
+    const harnessOnly = runCheck()
+    expect(harnessOnly.tasks.filter(t => t.mode === 'check').map(t => ({ effort: t.effort, head: t.head }))).toEqual([
+      { effort: 'bootstrap', head: false },
+      { effort: 'other-effort', head: false },
+      { effort: 'third-effort', head: false },
+    ])
+
+    // Effort-only change (no harness change): checks only the active effort on head.
+    execFileSync('git', ['checkout', '--', 'tests/capability-off-parity/environment.ts'], { cwd: dir })
+    writeFileSync(join(dir, 'tests/capability-off-parity/efforts/other-effort/cases.json'), '[{ "id": "only" }]\n', 'utf8')
+    writeFileSync(goldenPath, canonicalJson({ ...updated, base: devSha }), 'utf8')
+    const effortOnly = runCheck()
+    expect(effortOnly.tasks.filter(t => t.mode === 'check').map(t => ({ effort: t.effort, head: t.head }))).toEqual([
+      { effort: 'other-effort', head: true },
+    ])
+  })
+})
+
+test('efforts are isolated and cannot import from other effort folders', async () => {
+  // Real committed efforts directory passes isolation.
+  expect(() => assertIsolatedEfforts(resolve(import.meta.dirname, 'efforts'))).not.toThrow()
+
+  await withTempWorkspace({
+    'efforts/alpha/helper.ts': 'export const value = 1\n',
+    'efforts/alpha/setup.ts': `import { value } from './helper'\nimport { CLOCK } from '../../environment'\nexport const setup = { value, CLOCK }\n`,
+    'efforts/beta/setup.ts': 'export const beta = 2\n',
+  }, async (dir) => {
+    const effortsDir = join(dir, 'efforts')
+    expect(() => assertIsolatedEfforts(effortsDir)).not.toThrow()
+
+    const badSamples: Array<[string, RegExp]> = [
+      [`import { beta } from '../beta/setup'\nexport const x = beta\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`export { beta } from '../beta/setup'\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`export * from '../beta/setup'\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`import type { Foo } from '../beta/setup'\nexport type Bar = Foo\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`export const load = () => import('../beta/setup')\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`export const load = (p: string) => import(p)\n`, /Dynamic import in effort alpha\/setup\.ts is forbidden/u],
+      [`import { beta } from '~~/tests/capability-off-parity/efforts/beta/setup'\nexport const x = beta\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`import { beta } from '~~/tests/capability-off-parity/efforts/alpha/../beta/setup'\nexport const x = beta\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`export const load = () => import(${JSON.stringify(pathToFileURL(join(effortsDir, 'beta/setup.ts')).href)})\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`export const resolved = require.resolve('../beta/setup')\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`export const mods = import.meta.glob('../**/*.ts')\n`, /import\.meta\.glob in effort alpha\/setup\.ts is forbidden/u],
+    ]
+    for (const [source, pattern] of badSamples) {
+      writeFileSync(join(effortsDir, 'alpha/setup.ts'), source, 'utf8')
+      expect(() => assertIsolatedEfforts(effortsDir), source).toThrow(pattern)
+    }
+    writeFileSync(join(effortsDir, 'alpha/setup.ts'), 'export const ok = 1\n', 'utf8')
+    symlinkSync(join(effortsDir, 'beta/setup.ts'), join(effortsDir, 'alpha/linked.ts'))
+    expect(() => assertIsolatedEfforts(effortsDir)).toThrow(/Symlink in effort alpha\/linked\.ts escapes effort folder/u)
+  })
+})
+
+test('memoizes baseSource per file across repeated fileChange, reachedBuilderOnBase, and charges lookups', async () => {
+  const list = fixtureEntry('memoWrapped', 'list', 'query')
+  const count = fixtureEntry('memoWrapped', 'count', 'query')
+  const edited = fixtureEntry('memoEdited', 'run', 'query')
+  const added = fixtureEntry('memoNew', 'run', 'query')
+  const entries = new Map([list, count, edited, added].map(entry => [entry.id, entry]))
+  const baseRegs = new Map([list, count, edited].map(entry => [entry.id, entry]))
+  const wrapperCode = [
+    `import { query as queryBuilder } from '../_generated/server'`,
+    `export const query = (d: any) => queryBuilder(d)`,
+  ].join('\n')
+  const baseFiles: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    [wrapperModule]: wrapperCode,
+    'convex/memoWrapped.ts': [
+      `import { query } from './lib/capabilityWrapper'`,
+      `export const list = query({ args: {}, handler: async () => 'a' })`,
+      `export const count = query({ args: {}, handler: async () => 1 })`,
+    ].join('\n'),
+    'convex/memoEdited.ts': [
+      `import { query } from './lib/capabilityWrapper'`,
+      `export const run = query({ args: {}, handler: async () => 1 })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace({
+    ...baseFiles,
+    'convex/memoEdited.ts': [
+      `import { query } from './lib/capabilityWrapper'`,
+      `export const run = query({ args: {}, handler: async () => 2 })`,
+    ].join('\n'),
+    'convex/memoNew.ts': [
+      `import { query } from './lib/capabilityWrapper'`,
+      `export const run = query({ args: {}, handler: async () => 'new' })`,
+    ].join('\n'),
+  }, async (dir) => {
+    const calls = new Map<string, number>()
+    const countingBaseSource = (file: string) => {
+      calls.set(file, (calls.get(file) ?? 0) + 1)
+      return baseFiles[file]
+    }
+    const proved = provedStatus(wrapperModule, ['query'], { builders: { query: 'query' }, extraRead: wrapperRead })
+    const resolver = await dispositionResolver(dir, ['convex/memoEdited.ts', 'convex/memoNew.ts'], entries, {
+      baseRegistrations: baseRegs,
+      proved,
+      baseSource: countingBaseSource,
+    })
+    for (let i = 0; i < 4; i += 1) {
+      expect(resolver.charges(list)).toEqual([])
+      expect(resolver.charges(count)).toEqual([])
+      expect(resolver.charges(edited)).toEqual([])
+      expect(resolver.charges(added)).toEqual([wrapperRead])
+      expect(resolver.affected(edited)).toContain('convex/memoEdited.ts#run')
+      expect(resolver.affected(added)).toContain('convex/memoNew.ts')
+    }
+    expect(calls.get(wrapperModule)).toBe(1)
+    expect(calls.get('convex/memoWrapped.ts')).toBe(1)
+    expect(calls.get('convex/memoEdited.ts')).toBe(1)
+    expect(calls.get('convex/memoNew.ts')).toBe(1)
+    for (const [file, countCalls] of calls) {
+      expect(countCalls, file).toBeLessThanOrEqual(1)
+    }
+  })
+})
+
+test('per-function diffing propagates imported cross-module mutable bindings to sibling functions while keeping functions and primitives isolated', async () => {
+  const writer = fixtureEntry('storeUsers', 'writer', 'mutation')
+  const reader = fixtureEntry('storeUsers', 'reader', 'query')
+  const counterWriter = fixtureEntry('storeUsers', 'counterWriter', 'mutation')
+  const counterReader = fixtureEntry('storeUsers', 'counterReader', 'query')
+  const pureOne = fixtureEntry('storeUsers', 'pureOne', 'query')
+  const pureTwo = fixtureEntry('storeUsers', 'pureTwo', 'query')
+  const unrelated = fixtureEntry('storeUsers', 'unrelated', 'query')
+  const entries = new Map([writer, reader, counterWriter, counterReader, pureOne, pureTwo, unrelated].map(e => [e.id, e]))
+
+  const usersSource = (patch: { writer?: string, counterWriter?: string, pureOne?: string, omitWriter?: boolean } = {}) => [
+    `import { mutation, query } from './_generated/server'`,
+    `import { IMMUTABLE_LIMIT, pureHelper, sharedCache, sharedCounter } from './lib/sharedStore'`,
+    patch.omitWriter ? '' : `export const writer = mutation({ args: {}, handler: async () => { ${patch.writer ?? `sharedCache.set('k', 1)`}; return 1 } })`,
+    `export const reader = query({ args: {}, handler: async () => sharedCache.get('k') ?? 0 })`,
+    `export const counterWriter = mutation({ args: {}, handler: async () => { return ${patch.counterWriter ?? `sharedCounter + 1`} } })`,
+    `export const counterReader = query({ args: {}, handler: async () => sharedCounter })`,
+    `export const pureOne = query({ args: {}, handler: async () => ${patch.pureOne ?? `pureHelper(IMMUTABLE_LIMIT)`} })`,
+    `export const pureTwo = query({ args: {}, handler: async () => pureHelper(IMMUTABLE_LIMIT) })`,
+    `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+  ].join('\n')
+
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sharedStore.ts': [
+      `export const sharedCache = new Map<string, number>()`,
+      `export let sharedCounter = 0`,
+      `export const IMMUTABLE_LIMIT = 10`,
+      `export function pureHelper(n: number) { return n + 1 }`,
+    ].join('\n'),
+    'convex/storeUsers.ts': usersSource(),
+  }
+
+  await withTempWorkspace(base, async (dir) => {
+    // 1. Editing writer mutating imported sharedCache marks unchanged sibling reader affected.
+    writeFileSync(join(dir, 'convex/storeUsers.ts'), usersSource({ writer: `sharedCache.set('k', 2)` }), 'utf8')
+    const cacheEdited = await dispositionResolver(dir, ['convex/storeUsers.ts'], entries, { baseSource: file => base[file] })
+    expect(cacheEdited.affected(writer)).toContain('convex/storeUsers.ts#writer')
+    expect(cacheEdited.affected(reader)).toContain('shares mutable sharedCache')
+    expect(cacheEdited.affected(counterReader)).toBeUndefined()
+    expect(cacheEdited.affected(pureOne)).toBeUndefined()
+    expect(cacheEdited.affected(unrelated)).toBeUndefined()
+
+    // 2. Deleting writer (which referenced imported sharedCache on base) still marks sibling reader affected.
+    writeFileSync(join(dir, 'convex/storeUsers.ts'), usersSource({ omitWriter: true }), 'utf8')
+    const cacheWriterDeleted = await dispositionResolver(dir, ['convex/storeUsers.ts'], entries, { baseSource: file => base[file] })
+    expect(cacheWriterDeleted.affected(reader)).toContain('shares mutable sharedCache')
+    expect(cacheWriterDeleted.affected(unrelated)).toBeUndefined()
+
+    // 3. Editing counterWriter referencing imported `let sharedCounter` marks counterReader affected.
+    writeFileSync(join(dir, 'convex/storeUsers.ts'), usersSource({ counterWriter: `sharedCounter + 2` }), 'utf8')
+    const counterEdited = await dispositionResolver(dir, ['convex/storeUsers.ts'], entries, { baseSource: file => base[file] })
+    expect(counterEdited.affected(counterReader)).toContain('shares mutable sharedCounter')
+    expect(counterEdited.affected(reader)).toBeUndefined()
+    expect(counterEdited.affected(unrelated)).toBeUndefined()
+
+    // 4. Editing pureOne sharing imported function + primitive constant does NOT mark sibling pureTwo affected.
+    writeFileSync(join(dir, 'convex/storeUsers.ts'), usersSource({ pureOne: `pureHelper(IMMUTABLE_LIMIT) + 1` }), 'utf8')
+    const pureEdited = await dispositionResolver(dir, ['convex/storeUsers.ts'], entries, { baseSource: file => base[file] })
+    expect(pureEdited.affected(pureOne)).toContain('convex/storeUsers.ts#pureOne')
+    expect(pureEdited.affected(pureTwo)).toBeUndefined()
+    expect(pureEdited.affected(reader)).toBeUndefined()
+  })
+
+  // 5. Aliased imports and namespace + named imports of the same mutable export still couple siblings.
+  const aliasSource = (writerBody: string) => [
+    `import { mutation, query } from './_generated/server'`,
+    `import * as store from './lib/sharedStore'`,
+    `import { sharedCache as cacheA, sharedCache as cacheB } from './lib/sharedStore'`,
+    `export const writer = mutation({ args: {}, handler: async () => { ${writerBody}; return 1 } })`,
+    `export const reader = query({ args: {}, handler: async () => cacheB.get('k') ?? 0 })`,
+    `export const counterReader = query({ args: {}, handler: async () => store.sharedCounter })`,
+    `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+  ].join('\n')
+  const aliasBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sharedStore.ts': base['convex/lib/sharedStore.ts']!,
+    'convex/storeUsers.ts': aliasSource(`cacheA.set('k', 1)`),
+  }
+  const aliasEntries = new Map([writer, reader, counterReader, unrelated].map(e => [e.id, e]))
+  await withTempWorkspace(aliasBase, async (dir) => {
+    writeFileSync(join(dir, 'convex/storeUsers.ts'), aliasSource(`cacheA.set('k', 2)`), 'utf8')
+    const aliasEdited = await dispositionResolver(dir, ['convex/storeUsers.ts'], aliasEntries, { baseSource: file => aliasBase[file] })
+    expect(aliasEdited.affected(reader)).toContain('shares mutable cacheB')
+    expect(aliasEdited.affected(counterReader)).toContain('shares mutable store')
+    expect(aliasEdited.affected(unrelated)).toBeUndefined()
+  })
+})
+
+test('mutable import aliasing preserves base bindings on rebind, follows re-exported namespaces, and canonicalizes local multi-exports', async () => {
+  const writer = fixtureEntry('aliasCases', 'writer', 'mutation')
+  const reader = fixtureEntry('aliasCases', 'reader', 'query')
+  const otherReader = fixtureEntry('aliasCases', 'otherReader', 'query')
+  const unrelated = fixtureEntry('aliasCases', 'unrelated', 'query')
+  const entries = new Map([writer, reader, otherReader, unrelated].map(e => [e.id, e]))
+
+  // 1. Rebinding a local alias on head (to an immutable export, another mutable export, or a builder)
+  //    must not hide its base binding when propagating shared mutable state to an unchanged sibling alias.
+  const storeSource = [
+    `export const sharedCache = new Map<string, number>()`,
+    `export const otherCache = new Map<string, number>()`,
+    `export const IMMUTABLE_LIMIT = 10`,
+  ].join('\n')
+  const rebindBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sharedStore.ts': storeSource,
+    'convex/aliasCases.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `import { sharedCache as cacheA, sharedCache as cacheB, otherCache as otherB } from './lib/sharedStore'`,
+      `export const writer = mutation({ args: {}, handler: async () => { cacheA.set('k', 1); return 1 } })`,
+      `export const reader = query({ args: {}, handler: async () => cacheB.get('k') ?? 0 })`,
+      `export const otherReader = query({ args: {}, handler: async () => otherB.get('k') ?? 0 })`,
+      `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(rebindBase, async (dir) => {
+    // 1a. Rebound to immutable constant on head.
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `import { IMMUTABLE_LIMIT as cacheA, sharedCache as cacheB, otherCache as otherB } from './lib/sharedStore'`,
+      `export const writer = mutation({ args: {}, handler: async () => cacheA })`,
+      `export const reader = query({ args: {}, handler: async () => cacheB.get('k') ?? 0 })`,
+      `export const otherReader = query({ args: {}, handler: async () => otherB.get('k') ?? 0 })`,
+      `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+    ].join('\n'), 'utf8')
+    const reboundImmutable = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => rebindBase[file] })
+    expect(reboundImmutable.affected(reader)).toContain('shares mutable cacheB')
+    expect(reboundImmutable.affected(otherReader)).toBeUndefined()
+    expect(reboundImmutable.affected(unrelated)).toBeUndefined()
+
+    // 1b. Rebound to another mutable export on head while writer touches both base (sharedCache) and head (otherCache).
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `import { otherCache as cacheA, sharedCache as cacheB, otherCache as otherB } from './lib/sharedStore'`,
+      `export const writer = mutation({ args: {}, handler: async () => { cacheA.set('k', 1); return 1 } })`,
+      `export const reader = query({ args: {}, handler: async () => cacheB.get('k') ?? 0 })`,
+      `export const otherReader = query({ args: {}, handler: async () => otherB.get('k') ?? 0 })`,
+      `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+    ].join('\n'), 'utf8')
+    const reboundMutable = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => rebindBase[file] })
+    expect(reboundMutable.affected(reader)).toContain('shares mutable cacheB')
+    expect(reboundMutable.affected(otherReader)).toContain('shares mutable otherB')
+    expect(reboundMutable.affected(unrelated)).toBeUndefined()
+
+    // 1c. Rebound to a Convex builder on head.
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), [
+      `import { mutation, query, query as cacheA } from './_generated/server'`,
+      `import { sharedCache as cacheB, otherCache as otherB } from './lib/sharedStore'`,
+      `export const writer = cacheA({ args: {}, handler: async () => 1 })`,
+      `export const reader = query({ args: {}, handler: async () => cacheB.get('k') ?? 0 })`,
+      `export const otherReader = query({ args: {}, handler: async () => otherB.get('k') ?? 0 })`,
+      `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+    ].join('\n'), 'utf8')
+    const reboundBuilder = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => rebindBase[file] })
+    expect(reboundBuilder.affected(reader)).toContain('shares mutable cacheB')
+    expect(reboundBuilder.affected(otherReader)).toBeUndefined()
+    expect(reboundBuilder.affected(unrelated)).toBeUndefined()
+  })
+
+  // 2. Re-exported namespace (`export * as storeNs from './sharedStore'`) matches imports from sharedStore
+  //    via originFile without coupling unrelated exports defined in the re-export module.
+  const nsSource = (writerBody: string, readerBody = `sharedCache.get('k') ?? 0`) => [
+    `import { mutation, query } from './_generated/server'`,
+    `import { reexportOnlyCache, storeNs } from './lib/reexport'`,
+    `import { sharedCache } from './lib/sharedStore'`,
+    `export const writer = mutation({ args: {}, handler: async () => { ${writerBody}; return 1 } })`,
+    `export const reader = query({ args: {}, handler: async () => ${readerBody} })`,
+    `export const otherReader = query({ args: {}, handler: async () => reexportOnlyCache.get('k') ?? 0 })`,
+    `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+  ].join('\n')
+  const nsBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sharedStore.ts': storeSource,
+    'convex/lib/reexport.ts': [
+      `export * as storeNs from './sharedStore'`,
+      `export const reexportOnlyCache = new Map<string, number>()`,
+    ].join('\n'),
+    'convex/aliasCases.ts': nsSource(`storeNs.sharedCache.set('k', 1)`),
+  }
+  await withTempWorkspace(nsBase, async (dir) => {
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), nsSource(`storeNs.sharedCache.set('k', 2)`), 'utf8')
+    const nsToNamed = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => nsBase[file] })
+    expect(nsToNamed.affected(reader)).toContain('shares mutable sharedCache')
+    expect(nsToNamed.affected(otherReader)).toBeUndefined()
+    expect(nsToNamed.affected(unrelated)).toBeUndefined()
+
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), nsSource(`storeNs.sharedCache.set('k', 1)`, `(sharedCache.get('k') ?? 0) + 1`), 'utf8')
+    const namedToNs = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => nsBase[file] })
+    expect(namedToNs.affected(writer)).toContain('shares mutable storeNs')
+    expect(namedToNs.affected(otherReader)).toBeUndefined()
+    expect(namedToNs.affected(unrelated)).toBeUndefined()
+  })
+
+  // 3. Multiple exports of the same local declaration (`export default` + named, and `export { local as a, local as b }`)
+  //    canonicalize to the same origin.
+  const multiSource = (patch: { writer?: string, otherReader?: string } = {}) => [
+    `import { mutation, query } from './_generated/server'`,
+    `import defaultCache, { aliasOne, aliasTwo, sharedCache } from './lib/multiExport'`,
+    `export const writer = mutation({ args: {}, handler: async () => { ${patch.writer ?? `defaultCache.set('k', 1)`}; return 1 } })`,
+    `export const reader = query({ args: {}, handler: async () => sharedCache.get('k') ?? 0 })`,
+    `export const otherReader = query({ args: {}, handler: async () => { ${patch.otherReader ?? `aliasOne.set('k', 1)`}; return 1 } })`,
+    `export const unrelated = query({ args: {}, handler: async () => aliasTwo.get('k') ?? 0 })`,
+  ].join('\n')
+  const multiBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/multiExport.ts': [
+      `export const sharedCache = new Map<string, number>()`,
+      `export default sharedCache`,
+      `const internalCache = new Map<string, number>()`,
+      `export { internalCache as aliasOne, internalCache as aliasTwo }`,
+    ].join('\n'),
+    'convex/aliasCases.ts': multiSource(),
+  }
+  await withTempWorkspace(multiBase, async (dir) => {
+    // 3a. Editing writer touching defaultCache marks reader touching named sharedCache, leaving aliasOne/aliasTwo untouched.
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), multiSource({ writer: `defaultCache.set('k', 2)` }), 'utf8')
+    const defaultToNamed = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => multiBase[file] })
+    expect(defaultToNamed.affected(reader)).toContain('shares mutable sharedCache')
+    expect(defaultToNamed.affected(otherReader)).toBeUndefined()
+    expect(defaultToNamed.affected(unrelated)).toBeUndefined()
+
+    // 3b. Editing otherReader touching aliasOne marks unrelated touching aliasTwo, leaving sharedCache untouched.
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), multiSource({ otherReader: `aliasOne.set('k', 2)` }), 'utf8')
+    const renamedLocal = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => multiBase[file] })
+    expect(renamedLocal.affected(unrelated)).toContain('shares mutable aliasTwo')
+    expect(renamedLocal.affected(writer)).toBeUndefined()
+    expect(renamedLocal.affected(reader)).toBeUndefined()
   })
 })
