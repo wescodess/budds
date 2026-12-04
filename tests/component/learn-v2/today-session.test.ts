@@ -92,7 +92,7 @@ describe('LearnV2TodaySession', () => {
     await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
     expect(wrapper.get('[data-testid="learn-v2-assistance-consequence"]').text()).toContain('guided')
   })
-  it('names the Leave button by its visible text and gives each disclosure summary a 24px target', async () => {
+  it('names the Leave button by its visible text and gives it and each disclosure summary the 44px action height', async () => {
     const wrapper = await mount()
     const leave = wrapper.get('[data-testid="learn-v2-leave"]')
     expect(leave.attributes('aria-label')).toBeUndefined()
@@ -103,8 +103,9 @@ describe('LearnV2TodaySession', () => {
       { text: 'Leave', classes: ['sm:hidden'] },
     ])
     expect(leave.get('svg').attributes('aria-hidden')).toBe('true')
+    expect(leave.classes()).toContain('min-h-11')
     for (const id of ['learn-v2-evidence-context', 'learn-v2-accessibility-preferences']) {
-      expect(wrapper.get(`[data-testid="${id}"] summary`).classes()).toContain('min-h-6')
+      expect(wrapper.get(`[data-testid="${id}"] summary`).classes()).toContain('min-h-11')
     }
   })
 

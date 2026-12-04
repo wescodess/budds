@@ -194,6 +194,11 @@ describe('the Void route shows an authorized Canvas check at every phase, from r
     expect(wrapper.find('[data-testid="learn-adaptive-canvas"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Evidence is blocked')
     expect(wrapper.text()).not.toMatch(/mastery|delayed|retained/i)
+    const leave = wrapper.get('[data-testid="learn-canvas-check-leave"]')
+    expect(leave.text()).toBe('Back to Learn')
+    const push = vi.spyOn(wrapper.vm.$router, 'push').mockResolvedValue(undefined)
+    await leave.trigger('click')
+    expect(push).toHaveBeenCalledWith('/app/learn')
     wrapper.unmount()
   }, 60_000)
 
