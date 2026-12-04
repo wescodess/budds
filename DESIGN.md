@@ -68,7 +68,7 @@ These tokens already exist in `app/assets/css/tailwind.css`. Use the semantic to
 | Actions, active, focus, citations | Amber primary only | Actions, active marks, focus rings, citation badges |
 | Neutral metadata (timestamps, "saved", counts) | `--muted-foreground` / `--foreground` | Text and icon |
 
-- The icon or mark carries the state color. The text that names the state uses `text-foreground`, because warning and success are below AA as text on light cards, and so is `--muted-foreground` on light `--card` (known debt). Keep `text-muted-foreground` for secondary detail only.
+- The icon or mark carries the state color. The text that names the state uses `text-foreground`, because warning and success are below AA as text on light cards. Light `--muted-foreground` is `oklch(0.510 0.013 58.1)` (`#6c645f`): 4.98:1 on `--card` and 5.29:1 on `--background` ([#633](https://github.com/wescodess/budds/issues/633)). Keep `text-muted-foreground` for secondary detail only.
 - Visible text beside the icon always names the state on its own ("Getting your result", "Not yet", "This check won't count"). The color is a second cue, never the only one: in the light theme `--warning` and `--success` icons fall below the 3:1 non-text contrast a sole carrier of meaning needs.
 - A busy spinner inside a button inherits the button's color; it is not a status.
 - A state from the first four rows never renders with only a neutral icon.

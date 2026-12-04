@@ -75,8 +75,8 @@
   --secondary-foreground: oklch(0.168 0.008 49.0);
   --muted: #ede9e3;
   --muted: oklch(0.93 0.005 73.6);
-  --muted-foreground: #746b60;
-  --muted-foreground: oklch(0.553 0.013 58.1);
+  --muted-foreground: #6c645f;
+  --muted-foreground: oklch(0.510 0.013 58.1);
   --accent: #f0d185;
   --accent: oklch(0.879 0.156 86.1);
   --accent-foreground: #221f1b;

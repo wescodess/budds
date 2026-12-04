@@ -62,7 +62,7 @@ export function folderThemeVars(hex: string, isDarkMode: boolean): Record<string
   const luminance = (0.2126 * tint.r + 0.7152 * tint.g + 0.0722 * tint.b) / 255
   const fg = luminance > 0.55 ? '#0b0b0b' : '#ffffff'
   const text = isDarkMode ? '#fbfbf8' : '#221f1b'
-  const mutedText = isDarkMode ? '#aca294' : '#746b60'
+  const mutedText = isDarkMode ? '#aca294' : '#6c645f'
   return {
     '--foreground': text,
     '--primary': hex,

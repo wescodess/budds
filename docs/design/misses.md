@@ -40,6 +40,38 @@ A promotion is done when the new rule, check or surface entry fails or shows the
 - Judges: not run
 - Promotion: the [input border contrast test](../../tests/component/global/input-border-contrast.test.ts) fails on the old tokens: light `oklch(0.87 0.006 73.6)` measured 1.28:1 on `--card` and 1.36:1 on `--background`, dark `oklch(1 0 0 / 15%)` 1.58:1 and 1.51:1, and the folder-tinted `--input` fell to 1.06:1 (Cerulean on dark `--muted`). It now checks the global page, card, popover, muted, secondary and sidebar surfaces and all 20 folder-tinted ones in both themes. Worst cases after: light 3.09:1 on `--muted`, dark 3.55:1 on the page, folder light 3.11:1 (Mantis on `--muted`), folder dark 3.10:1 (Persimmon on `--muted`). Folder dark `--input` is now translucent, white tinted toward the folder colour at 41% alpha, so dark field fills composite like the global token. Dark fills drop from `bg-input/30` and `/50` to `/8` and `/12`. An opaque folder `--input` with `/12` and `/20` fills had pulled placeholder text to 3.91:1 (Saffron, hover). The test pins those opacities in `app/` and checks placeholder `--muted-foreground` at 4.5:1 or above on filled fields on the global page and card and on all 20 folder colours. Placeholder text on folder-tinted dark `--muted` is already 4.27:1 with no fill (Saffron), which is older debt the test leaves out. Folder-tinted `--accent` hover fills are not a resting surface and stay below 3:1. `IconSelect` triggers and light outline buttons now use `border-input` too
 
+### 2026-12-03 folder Learn and Learn home: Void wording for courses
+
+- Source: [#399](https://github.com/wescodess/budds/issues/399), owner decision [#644](https://github.com/wescodess/budds/issues/644) item 12A
+- Words: "“Your existing Voids remain available,” with “Learn” and “Create Void,” plus aligned folder labels."
+- Type: not captured
+- Judges: not run
+- Promotion: mounted assertions on each label, listed in the [Phase B inventory](../verification/phase-b-void-contracts.md#folder-scoped-v1-labels-deferred-to-399)
+
+### 2026-12-03 learn-delayed-check: terminal Canvas card promised a Today row
+
+- Source: [#609](https://github.com/wescodess/budds/issues/609), owner decision [#644](https://github.com/wescodess/budds/issues/644) item 15A
+- Words: "Use neutral copy without a future-row or replacement promise."
+- Type: not captured
+- Judges: flagged
+- Promotion: the [Canvas check copy regression](../../tests/component/learn-adaptive/canvas-check.test.ts) pins the body when the check was never opened and when an opened check is cancelled or abandoned, and rejects cause, Today or replacement wording. The exact wording awaits owner confirmation; see the [decision record](learn-delayed-check/decision.md#owner-decision-2026-12-03)
+
+### 2026-12-03 Today: small summaries, mismatched Leave name, offline banner contrast
+
+- Source: [#597](https://github.com/wescodess/budds/issues/597), owner decision [#644](https://github.com/wescodess/budds/issues/644) item 14A
+- Words: "Prioritize target size, accessible Leave name and offline contrast."
+- Type: measurable
+- Judges: flagged
+- Promotion: `pnpm design:capture learn-delayed-check-build` already measures all three. Comparing the base capture `89c4fee` with the branch capture `192f75e`, `target-size-24` falls from 60 findings to 0, axe `label-content-name-mismatch` from 10 to 0, and axe `color-contrast` on the offline banner in the light `save-failed` state from 3 to 0 (`#bb4d00` on `#f7ecdb`, 4.3:1). The [offline banner regression](../../tests/component/learn/offline-banner.test.ts) resolves the banner's text and icon colours from the tokens and asserts their ratios in both themes. The [Today session regression](../../tests/component/learn-v2/today-session.test.ts) pins the Leave name and the targets
+
+### 2026-12-03 app-wide: light muted text below AA on cards and the page
+
+- Source: [#633](https://github.com/wescodess/budds/issues/633), owner decision [#644](https://github.com/wescodess/budds/issues/644) item 13A
+- Words: "Darken the shared token to at least 4.5:1 on cards and the page."
+- Type: measurable
+- Judges: flagged
+- Promotion: the [token contrast test](../../tests/component/global/muted-foreground-contrast.test.ts) fails on the old `oklch(0.553 0.013 58.1)` (4.15:1 on `--card`, 4.41:1 on `--background`). It also checks the worst folder-tinted pairing in both themes, including the rail count badge on tinted `--muted`, which now uses `--foreground` (Sangria in light: 4.04:1 before, 11.45:1 after). The darker token also dropped unlabelled fenced code inside a quoted assistant message, on the fixed `#0f0d0c` code fill, from 4.03:1 to 3.36:1. Fenced code now uses stone-100 (17.78:1), which also fixes the same code outside quotes in light mode (`--foreground` at 1.01:1); the [chat message regression](../../tests/component/chat/chat-message.test.ts) resolves the classes and asserts the ratio. Axe `color-contrast` in `pnpm design:capture` already measures the rendered pair
+
 ### 2026-11-22 learner-map-editor: time range and Split below the map's 15-minute minimum
 
 - Source: [#514](https://github.com/wescodess/budds/pull/514)

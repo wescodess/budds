@@ -149,6 +149,23 @@ describe('StartLearningButton', () => {
     expect(mockNavigateTo).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['Uncaught Error: Course not found', 'Void not found'],
+    ['[CONVEX M(courses:startCourse)] Uncaught Error: Course not found', 'Void not found'],
+    ['Course is not ready to start', 'Course is not ready to start'],
+    ['Uncaught Error: Course not found anywhere else', 'Uncaught Error: Course not found anywhere else'],
+  ])('maps a rejected start with %j to %j', async (message, expected) => {
+    mockStartCourse.mockRejectedValue(new Error(message))
+    const Comp = await import(componentPath)
+    const wrapper = await mountSuspended(Comp.default, { props: baseProps() })
+
+    await wrapper.find('[data-testid="start-learning-button"]').trigger('click')
+    await flushPromises()
+
+    expect(mockToastError).toHaveBeenCalledWith(expected)
+    expect(mockNavigateTo).not.toHaveBeenCalled()
+  })
+
   it('shows loading state while mutation runs', async () => {
     let resolve: (v: typeof startResult) => void
     mockStartCourse.mockImplementation(() => new Promise((r) => { resolve = r }))
