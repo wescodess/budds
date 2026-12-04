@@ -1,5 +1,5 @@
 {
-  "base": "1bfd967ab9a9c5999fa92f92e4063926d5590b7b",
+  "base": "b78b8e3317b0def6a5dbba78443b8945dc87c0e3",
   "cases": [
     {
       "base": null,
@@ -8297,6 +8297,3727 @@
     }
   ],
   "environment": "a1e97c151a0b294996c73132f01b103a294cd540f2699302ebf9910a4c81c4b5",
+  "proved": [
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "https://fixture.invalid|proved-learner"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireAuth",
+        "id": "require-signed-in",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/auth.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Unauthenticated"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireAuth",
+        "id": "require-anonymous",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/auth.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Account deletion is in progress"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 180,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireAuth",
+        "id": "require-tombstoned",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "accountDeletionJobs": {
+                "0000000010000accountDeletionJobs": {
+                  "_creationTime": 1790856000000,
+                  "_id": "0000000010000accountDeletionJobs",
+                  "phase": "documents",
+                  "startedAt": 1790856000000,
+                  "status": "active",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/auth.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": null
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "getOptionalAuthUserId",
+        "id": "optional-anonymous",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/auth.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "https://fixture.invalid|proved-learner"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "getOptionalAuthUserId",
+        "id": "optional-signed-in-action",
+        "kind": "action"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/auth.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Account deletion is in progress"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 180,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "getOptionalAuthUserId",
+        "id": "optional-tombstoned-action",
+        "kind": "action"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "accountDeletionJobs": {
+                "0000000010000accountDeletionJobs": {
+                  "_creationTime": 1790856000000,
+                  "_id": "0000000010000accountDeletionJobs",
+                  "phase": "documents",
+                  "startedAt": 1790856000000,
+                  "status": "active",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/auth.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": false
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "isAccountDeletionActive",
+        "id": "active-absent",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/accountDeletionTombstone.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": true
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 180,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "isAccountDeletionActive",
+        "id": "active-present",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "accountDeletionJobs": {
+                "0000000010000accountDeletionJobs": {
+                  "_creationTime": 1790856000000,
+                  "_id": "0000000010000accountDeletionJobs",
+                  "phase": "documents",
+                  "startedAt": 1790856000000,
+                  "status": "active",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/accountDeletionTombstone.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": false
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "hasAccountDeletionTombstone",
+        "id": "tombstone-absent",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/accountDeletionTombstone.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": true
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 180,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "hasAccountDeletionTombstone",
+        "id": "tombstone-present",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "accountDeletionJobs": {
+                "0000000010000accountDeletionJobs": {
+                  "_creationTime": 1790856000000,
+                  "_id": "0000000010000accountDeletionJobs",
+                  "phase": "documents",
+                  "startedAt": 1790856000000,
+                  "status": "active",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/accountDeletionTombstone.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": null
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "rejectAccountDeletion",
+        "id": "reject-absent",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/accountDeletionTombstone.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Account deletion is in progress"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 180,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "rejectAccountDeletion",
+        "id": "reject-present",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "accountDeletionJobs": {
+                "0000000010000accountDeletionJobs": {
+                  "_creationTime": 1790856000000,
+                  "_id": "0000000010000accountDeletionJobs",
+                  "phase": "documents",
+                  "startedAt": 1790856000000,
+                  "status": "active",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/accountDeletionTombstone.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": false
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "hasLearnV2Access",
+        "id": "has-access-denied",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/learnV2Access.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": true
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "hasLearnV2Access",
+        "id": "has-access-allowed",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/learnV2Access.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": false
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 180,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "hasLearnV2Access",
+        "id": "has-access-tombstoned",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "accountDeletionJobs": {
+                "0000000010000accountDeletionJobs": {
+                  "_creationTime": 1790856000000,
+                  "_id": "0000000010000accountDeletionJobs",
+                  "phase": "documents",
+                  "startedAt": 1790856000000,
+                  "status": "active",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/learnV2Access.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "capabilities": {
+              "entry": false,
+              "jobAdmission": false,
+              "read": false,
+              "write": false
+            },
+            "kind": "denied"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "getLearnV2PublicStatus",
+        "id": "public-status-anonymous",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/learnV2Access.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "capabilities": {
+              "entry": true,
+              "jobAdmission": true,
+              "read": true,
+              "write": true
+            },
+            "kind": "allowed"
+          }
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "getLearnV2PublicStatus",
+        "id": "public-status-allowed",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/learnV2Access.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Learn V2 access denied"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireLearnV2QueryAccess",
+        "id": "require-query-denied",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/learnV2Access.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "https://fixture.invalid|proved-learner"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireLearnV2QueryAccess",
+        "id": "require-query-allowed",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/learnV2Access.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Learn V2 access denied"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireLearnV2MutationAccess",
+        "id": "require-mutation-denied",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/learnV2Access.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "https://fixture.invalid|proved-learner"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireLearnV2MutationAccess",
+        "id": "require-mutation-allowed",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/learnV2Access.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "href": "/app/learn?legacy=v2",
+            "label": "Open V2 learning plans",
+            "name": "app-learn"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "CURRENT_V2_FALLBACK_ROUTE",
+        "id": "fallback-v2"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/adaptiveLearnAccess.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "href": "/",
+            "label": "Open your folders for classic Voids",
+            "name": "index"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "CLASSIC_LEARN_FALLBACK_ROUTE",
+        "id": "fallback-classic"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/adaptiveLearnAccess.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "v2_wrapped_only_standalone_deferred"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "ADAPTIVE_PROVIDER_ACTIONS",
+        "id": "provider-actions"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/adaptiveLearnAccess.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "deferred_no_adaptive_objects"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "ADAPTIVE_EXTERNAL_OBJECT_CLEANUP",
+        "id": "external-cleanup"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/adaptiveLearnAccess.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": false
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "hasAdaptiveExperienceAccess",
+        "id": "has-adaptive-denied",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/adaptiveLearnAccess.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": true
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 256,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 256,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "hasAdaptiveExperienceAccess",
+        "id": "has-adaptive-allowed",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000002",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 6,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnAdaptiveExperienceEntitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/adaptiveLearnAccess.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "capabilities": {
+              "entry": false,
+              "jobAdmission": false,
+              "read": false,
+              "write": false
+            },
+            "fallbackRoute": {
+              "href": "/app/learn?legacy=v2",
+              "label": "Open V2 learning plans",
+              "name": "app-learn"
+            },
+            "kind": "denied"
+          }
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "getAdaptiveLearnPublicStatus",
+        "id": "adaptive-status-denied",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/adaptiveLearnAccess.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "capabilities": {
+              "entry": true,
+              "jobAdmission": true,
+              "read": true,
+              "write": true
+            },
+            "kind": "allowed"
+          }
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 256,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 256,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "getAdaptiveLearnPublicStatus",
+        "id": "adaptive-status-allowed",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000002",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 6,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnAdaptiveExperienceEntitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/adaptiveLearnAccess.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "ConvexError",
+          "value": {
+            "code": "adaptive_access_denied",
+            "fallbackRoute": {
+              "href": "/app/learn?legacy=v2",
+              "label": "Open V2 learning plans",
+              "name": "app-learn"
+            },
+            "message": "Adaptive Learn access denied"
+          }
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireAdaptiveQueryAccess",
+        "id": "adaptive-query-denied",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/adaptiveLearnAccess.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "https://fixture.invalid|proved-learner"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 256,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 256,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireAdaptiveQueryAccess",
+        "id": "adaptive-query-allowed",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000002",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 6,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnAdaptiveExperienceEntitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/adaptiveLearnAccess.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "ConvexError",
+          "value": {
+            "code": "adaptive_access_denied",
+            "fallbackRoute": {
+              "href": "/app/learn?legacy=v2",
+              "label": "Open V2 learning plans",
+              "name": "app-learn"
+            },
+            "message": "Adaptive Learn access denied"
+          }
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireAdaptiveMutationAccess",
+        "id": "adaptive-mutation-denied",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/adaptiveLearnAccess.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "https://fixture.invalid|proved-learner"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 256,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 256,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireAdaptiveMutationAccess",
+        "id": "adaptive-mutation-allowed",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "1790856000000000002",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 6,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnAdaptiveExperienceEntitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/adaptiveLearnAccess.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "ConvexError",
+          "value": {
+            "code": "adaptive_access_denied",
+            "fallbackRoute": {
+              "href": "/app/learn?legacy=v2",
+              "label": "Open V2 learning plans",
+              "name": "app-learn"
+            },
+            "message": "Adaptive Learn access denied"
+          }
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireAdaptiveJobAdmission",
+        "id": "adaptive-job-denied",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/adaptiveLearnAccess.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "https://fixture.invalid|proved-learner"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 256,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 256,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireAdaptiveJobAdmission",
+        "id": "adaptive-job-allowed",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "1790856000000000002",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 6,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnAdaptiveExperienceEntitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/adaptiveLearnAccess.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": 3072
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "RESPONSE_PRIVACY_READ_BUDGET",
+        "id": "budget-constant"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/learnV2PrivacyReadContext.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": true
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "privacyRead",
+        "id": "privacy-read-basic",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/learnV2PrivacyReadContext.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": 3056
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "remainingPrivacyReadBudget",
+        "id": "remaining-budget",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/learnV2PrivacyReadContext.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": false
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "privacyReadBudgetExhausted",
+        "id": "exhausted-flag",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/learnV2PrivacyReadContext.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": null
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "invalidateResponsePrivacyReadContext",
+        "id": "invalidate-context",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/learnV2PrivacyReadContext.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": false
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "propagatesResponseReadBudget",
+        "id": "propagates-budget",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/learnV2PrivacyReadContext.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "exists": true,
+            "reads": 1
+          }
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "createResponsePrivacyReadContext",
+        "id": "create-context",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/learnV2PrivacyReadContext.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": true
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 191,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "responsePrivacyReadContext",
+        "id": "reuse-context",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|proved-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|proved-learner"
+        }
+      },
+      "module": "convex/lib/learnV2PrivacyReadContext.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "delivery": false,
+            "enrollment": false,
+            "reports": false,
+            "responses": false,
+            "scoring": false,
+            "todayCanvasChecks": false
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "LEARN_MEASUREMENT_CAPABILITIES",
+        "id": "capabilities-off"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "shared/learn-v2-measurement-storage-manifest.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "learn-v2.measurement-storage.v1"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "LEARN_MEASUREMENT_STORAGE_VERSION",
+        "id": "storage-version"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "shared/learn-v2-measurement-storage-manifest.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "learn-v2.post-seal-storage.v1"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "LEARN_V2_POST_SEAL_STORAGE_VERSION",
+        "id": "post-seal-version"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "shared/learn-v2-measurement-storage-manifest.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "maxClaims": 32,
+            "maxDiagnosticBytes": 12000,
+            "maxEnvelopeBytes": 65536,
+            "maxFamilyMembers": 6,
+            "maxReportEnrollmentDays": 90,
+            "maxReportEpisodes": 10000,
+            "maxReportInputBytes": 67108864,
+            "maxReportPageBytes": 262144,
+            "maxResponseBytes": 49152,
+            "maxResponseCodeUnits": 12000,
+            "maxRubricCriteria": 8,
+            "maxSourceDependencies": 64,
+            "maxSupportsPerClaim": 8,
+            "minFamilyMembers": 2,
+            "pageSize": 8,
+            "rejectionRetentionDays": 90
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "LEARN_MEASUREMENT_STORAGE_LIMITS",
+        "id": "storage-limits"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "shared/learn-v2-measurement-storage-manifest.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": [
+            {
+              "field": "dependency.sourceSnapshotId",
+              "index": "by_userId_and_dependency_sourceSnapshotId_and_invalidatedAt",
+              "table": "learnPostSealSourceLinks"
+            },
+            {
+              "field": "dependency.sourceExcerptId",
+              "index": "by_userId_and_dependency_sourceExcerptId_and_invalidatedAt",
+              "table": "learnPostSealSourceLinks"
+            },
+            {
+              "field": "dependency.documentId",
+              "index": "by_userId_and_dependency_documentId_and_invalidatedAt",
+              "table": "learnPostSealSourceLinks"
+            },
+            {
+              "field": "dependency.folderId",
+              "index": "by_userId_and_dependency_folderId_and_invalidatedAt",
+              "table": "learnPostSealSourceLinks"
+            },
+            {
+              "field": "dependency.sourceSnapshotId",
+              "index": "by_userId_and_dependency_sourceSnapshotId_and_invalidatedAt",
+              "table": "learnArtifactSourceLinks"
+            },
+            {
+              "field": "dependency.sourceExcerptId",
+              "index": "by_userId_and_dependency_sourceExcerptId_and_invalidatedAt",
+              "table": "learnArtifactSourceLinks"
+            },
+            {
+              "field": "dependency.documentId",
+              "index": "by_userId_and_dependency_documentId_and_invalidatedAt",
+              "table": "learnArtifactSourceLinks"
+            },
+            {
+              "field": "dependency.folderId",
+              "index": "by_userId_and_dependency_folderId_and_invalidatedAt",
+              "table": "learnArtifactSourceLinks"
+            },
+            {
+              "field": "sourceSnapshotId",
+              "index": "by_userId_and_sourceSnapshotId_and_invalidatedAt",
+              "table": "learnMeasurementSupports"
+            },
+            {
+              "field": "sourceExcerptId",
+              "index": "by_userId_and_sourceExcerptId_and_invalidatedAt",
+              "table": "learnMeasurementSupports"
+            },
+            {
+              "field": "dependency.sourceSnapshotId",
+              "index": "by_userId_and_dependency_sourceSnapshotId_and_invalidatedAt",
+              "table": "learnResponseEvidenceLinks"
+            },
+            {
+              "field": "dependency.documentId",
+              "index": "by_userId_and_dependency_documentId_and_invalidatedAt",
+              "table": "learnResponseEvidenceLinks"
+            },
+            {
+              "field": "dependency.folderId",
+              "index": "by_userId_and_dependency_folderId_and_invalidatedAt",
+              "table": "learnResponseEvidenceLinks"
+            }
+          ]
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "LEARN_MEASUREMENT_SOURCE_REGISTRATIONS",
+        "id": "source-registrations"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "shared/learn-v2-measurement-storage-manifest.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": [
+            {
+              "answerClassification": "teaching",
+              "key": "whole",
+              "kind": "audio_interjection",
+              "parentField": "audioOverviewId",
+              "questionAuthority": "owner",
+              "sourceRecordField": "taskId",
+              "table": "audioOverviewInterjections"
+            },
+            {
+              "answerClassification": "teaching",
+              "key": "whole",
+              "kind": "audio_interjection_v2",
+              "parentField": "audioOverviewId",
+              "questionAuthority": "owner",
+              "sourceRecordField": "sourceManifestId",
+              "table": "audioOverviewInterjectionsV2"
+            }
+          ]
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "LEARN_ARTIFACT_INTERJECTION_REGISTRATIONS",
+        "id": "interjection-registrations"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "shared/learn-v2-measurement-storage-manifest.ts"
+    }
+  ],
+  "provedModules": [
+    {
+      "cases": [
+        {
+          "export": "requireAuth",
+          "id": "require-signed-in",
+          "kind": "query"
+        },
+        {
+          "export": "requireAuth",
+          "id": "require-anonymous",
+          "kind": "query"
+        },
+        {
+          "export": "requireAuth",
+          "id": "require-tombstoned",
+          "kind": "mutation"
+        },
+        {
+          "export": "getOptionalAuthUserId",
+          "id": "optional-anonymous",
+          "kind": "query"
+        },
+        {
+          "export": "getOptionalAuthUserId",
+          "id": "optional-signed-in-action",
+          "kind": "action"
+        },
+        {
+          "export": "getOptionalAuthUserId",
+          "id": "optional-tombstoned-action",
+          "kind": "action"
+        }
+      ],
+      "module": "convex/lib/auth.ts"
+    },
+    {
+      "cases": [
+        {
+          "export": "isAccountDeletionActive",
+          "id": "active-absent",
+          "kind": "query"
+        },
+        {
+          "export": "isAccountDeletionActive",
+          "id": "active-present",
+          "kind": "query"
+        },
+        {
+          "export": "hasAccountDeletionTombstone",
+          "id": "tombstone-absent",
+          "kind": "query"
+        },
+        {
+          "export": "hasAccountDeletionTombstone",
+          "id": "tombstone-present",
+          "kind": "query"
+        },
+        {
+          "export": "rejectAccountDeletion",
+          "id": "reject-absent",
+          "kind": "mutation"
+        },
+        {
+          "export": "rejectAccountDeletion",
+          "id": "reject-present",
+          "kind": "mutation"
+        }
+      ],
+      "module": "convex/lib/accountDeletionTombstone.ts"
+    },
+    {
+      "cases": [
+        {
+          "export": "hasLearnV2Access",
+          "id": "has-access-denied",
+          "kind": "query"
+        },
+        {
+          "export": "hasLearnV2Access",
+          "id": "has-access-allowed",
+          "kind": "query"
+        },
+        {
+          "export": "hasLearnV2Access",
+          "id": "has-access-tombstoned",
+          "kind": "query"
+        },
+        {
+          "export": "getLearnV2PublicStatus",
+          "id": "public-status-anonymous",
+          "kind": "query"
+        },
+        {
+          "export": "getLearnV2PublicStatus",
+          "id": "public-status-allowed",
+          "kind": "query"
+        },
+        {
+          "export": "requireLearnV2QueryAccess",
+          "id": "require-query-denied",
+          "kind": "query"
+        },
+        {
+          "export": "requireLearnV2QueryAccess",
+          "id": "require-query-allowed",
+          "kind": "query"
+        },
+        {
+          "export": "requireLearnV2MutationAccess",
+          "id": "require-mutation-denied",
+          "kind": "mutation"
+        },
+        {
+          "export": "requireLearnV2MutationAccess",
+          "id": "require-mutation-allowed",
+          "kind": "mutation"
+        }
+      ],
+      "module": "convex/lib/learnV2Access.ts"
+    },
+    {
+      "cases": [
+        {
+          "export": "CURRENT_V2_FALLBACK_ROUTE",
+          "id": "fallback-v2"
+        },
+        {
+          "export": "CLASSIC_LEARN_FALLBACK_ROUTE",
+          "id": "fallback-classic"
+        },
+        {
+          "export": "ADAPTIVE_PROVIDER_ACTIONS",
+          "id": "provider-actions"
+        },
+        {
+          "export": "ADAPTIVE_EXTERNAL_OBJECT_CLEANUP",
+          "id": "external-cleanup"
+        },
+        {
+          "export": "hasAdaptiveExperienceAccess",
+          "id": "has-adaptive-denied",
+          "kind": "query"
+        },
+        {
+          "export": "hasAdaptiveExperienceAccess",
+          "id": "has-adaptive-allowed",
+          "kind": "query"
+        },
+        {
+          "export": "getAdaptiveLearnPublicStatus",
+          "id": "adaptive-status-denied",
+          "kind": "query"
+        },
+        {
+          "export": "getAdaptiveLearnPublicStatus",
+          "id": "adaptive-status-allowed",
+          "kind": "query"
+        },
+        {
+          "export": "requireAdaptiveQueryAccess",
+          "id": "adaptive-query-denied",
+          "kind": "query"
+        },
+        {
+          "export": "requireAdaptiveQueryAccess",
+          "id": "adaptive-query-allowed",
+          "kind": "query"
+        },
+        {
+          "export": "requireAdaptiveMutationAccess",
+          "id": "adaptive-mutation-denied",
+          "kind": "mutation"
+        },
+        {
+          "export": "requireAdaptiveMutationAccess",
+          "id": "adaptive-mutation-allowed",
+          "kind": "mutation"
+        },
+        {
+          "export": "requireAdaptiveJobAdmission",
+          "id": "adaptive-job-denied",
+          "kind": "mutation"
+        },
+        {
+          "export": "requireAdaptiveJobAdmission",
+          "id": "adaptive-job-allowed",
+          "kind": "mutation"
+        }
+      ],
+      "module": "convex/lib/adaptiveLearnAccess.ts"
+    },
+    {
+      "cases": [
+        {
+          "export": "RESPONSE_PRIVACY_READ_BUDGET",
+          "id": "budget-constant"
+        },
+        {
+          "export": "privacyRead",
+          "id": "privacy-read-basic",
+          "kind": "query"
+        },
+        {
+          "export": "remainingPrivacyReadBudget",
+          "id": "remaining-budget",
+          "kind": "query"
+        },
+        {
+          "export": "privacyReadBudgetExhausted",
+          "id": "exhausted-flag",
+          "kind": "query"
+        },
+        {
+          "export": "invalidateResponsePrivacyReadContext",
+          "id": "invalidate-context",
+          "kind": "mutation"
+        },
+        {
+          "export": "propagatesResponseReadBudget",
+          "id": "propagates-budget",
+          "kind": "query"
+        },
+        {
+          "export": "createResponsePrivacyReadContext",
+          "id": "create-context",
+          "kind": "query"
+        },
+        {
+          "export": "responsePrivacyReadContext",
+          "id": "reuse-context",
+          "kind": "query"
+        }
+      ],
+      "module": "convex/lib/learnV2PrivacyReadContext.ts"
+    },
+    {
+      "cases": [
+        {
+          "export": "LEARN_MEASUREMENT_CAPABILITIES",
+          "id": "capabilities-off"
+        },
+        {
+          "export": "LEARN_MEASUREMENT_STORAGE_VERSION",
+          "id": "storage-version"
+        },
+        {
+          "export": "LEARN_V2_POST_SEAL_STORAGE_VERSION",
+          "id": "post-seal-version"
+        },
+        {
+          "export": "LEARN_MEASUREMENT_STORAGE_LIMITS",
+          "id": "storage-limits"
+        },
+        {
+          "export": "LEARN_MEASUREMENT_SOURCE_REGISTRATIONS",
+          "id": "source-registrations"
+        },
+        {
+          "export": "LEARN_ARTIFACT_INTERJECTION_REGISTRATIONS",
+          "id": "interjection-registrations"
+        }
+      ],
+      "module": "shared/learn-v2-measurement-storage-manifest.ts"
+    }
+  ],
   "registrations": [
     {
       "argsDigest": "6d211ddded17c0385e5c08c0b3e3e7a61b0f5b75a5c02912ae4ede96bad847f2",
@@ -14065,6 +17786,17 @@
       "kind": "convex",
       "path": "learnV2MeasurementReports:readReportManifest",
       "returnsDigest": "f6429dacbe44a0e4d62b384acae28eafc2290455044837c04f7bcc2f2d5a5bbd",
+      "source": "convex/learnV2MeasurementReports.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "cc62230425ca5a691012bd56e9a816f88b504b1adbced566affa8045345c00a6",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2MeasurementReports:readReportView",
+      "kind": "convex",
+      "path": "learnV2MeasurementReports:readReportView",
+      "returnsDigest": "601b96e1c6c8cb707ca9b7c3791780732dba4f198ae4c7c52a82495934f9aac4",
       "source": "convex/learnV2MeasurementReports.ts",
       "visibility": "public"
     },
