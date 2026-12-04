@@ -3,13 +3,22 @@ import { mountSuspended } from '@nuxt/test-utils/runtime'
 import MermaidDiagram from '~/components/global/MermaidDiagram.vue'
 import TextBlock from '~/components/learn/TextBlock.vue'
 import Message from '~/components/chat/Message.vue'
-import { compatibleDiagrams, disguisedRefusals, refusedDiagrams } from '../../support/generated-content-fixtures'
+import { compatibleDiagrams, disguisedRefusals, mermaidStallSources, refusedDiagrams } from '../../support/generated-content-fixtures'
 
 const { initialize, render, getConfig } = vi.hoisted(() => ({
   initialize: vi.fn(), render: vi.fn(), getConfig: vi.fn(),
 }))
 
 vi.mock('mermaid', () => ({ default: { initialize, render, mermaidAPI: { getConfig } } }))
+
+const workLimit = vi.hoisted(() => ({ value: undefined as number | undefined }))
+vi.mock('~/utils/passive-mermaid', async (original) => {
+  const actual = await original<typeof import('~/utils/passive-mermaid')>()
+  const limits = new Proxy(actual.MERMAID_LIMITS, {
+    get: (target, key) => key === 'work' && workLimit.value !== undefined ? workLimit.value : Reflect.get(target, key),
+  })
+  return { ...actual, MERMAID_LIMITS: limits }
+})
 
 const code = 'flowchart TD\naccDescr: A leads to B.\nA --> B'
 
@@ -68,6 +77,29 @@ describe('MermaidDiagram', () => {
         expect(wrapper.find('pre').text()).toBe(source.trim())
         expect(render).not.toHaveBeenCalled()
       } finally { wrapper.unmount() }
+    }, 15_000)
+
+    it.each(mermaidStallSources.filter(([, , admitted]) => !admitted))('keeps the %s stall shape as escaped code without Mermaid', async (_name, source) => {
+      const wrapper = await mountFence(source)
+      try {
+        await vi.waitFor(() => expect(wrapper.find('pre').exists()).toBe(true), { timeout: 10_000 })
+        expect(wrapper.find('pre').text()).toBe(source)
+        expect(render).not.toHaveBeenCalled()
+      } finally { wrapper.unmount() }
+    }, 15_000)
+
+    it('falls back to escaped code when the validation work budget is spent', async () => {
+      const [, source] = compatibleDiagrams[0]!
+      workLimit.value = source.length
+      try {
+        const wrapper = await mountFence(source)
+        try {
+          await vi.waitFor(() => expect(wrapper.find('pre').exists()).toBe(true), { timeout: 10_000 })
+          expect(wrapper.find('pre').text()).toBe(source.trim())
+          expect(wrapper.find('svg[role="img"]').exists()).toBe(false)
+          expect(render).not.toHaveBeenCalled()
+        } finally { wrapper.unmount() }
+      } finally { workLimit.value = undefined }
     }, 15_000)
 
     it.each(disguisedRefusals)('keeps the disguised construct %j away from Mermaid', async (source) => {

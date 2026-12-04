@@ -1,4 +1,4 @@
-export const MERMAID_LIMITS = { source: 2_000, description: 1_000, entities: 32, edges: 64, svgBytes: 256 * 1024 } as const
+export const MERMAID_LIMITS = { source: 2_000, description: 1_000, entities: 32, edges: 64, svgBytes: 256 * 1024, work: 128_000 } as const
 
 const id = '[A-Za-z][A-Za-z0-9_]{0,31}'
 const label = "[\\p{L}\\p{N} .,:'?!_+()/=-]{1,120}"

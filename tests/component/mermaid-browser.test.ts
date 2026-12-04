@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type {} from '../support/generated-content-browser'
-import { compatibleDiagrams, multilineDiagrams, refusedDiagrams, rejectedGeneratedContent } from '../support/generated-content-fixtures'
+import { compatibleDiagrams, mermaidStallSources, multilineDiagrams, refusedDiagrams, rejectedGeneratedContent } from '../support/generated-content-fixtures'
 import { goodMarkdownCorpus, mixedMarkdownCorpus } from '../support/generated-markdown-corpus'
 import { costlySyntaxClasses, parserStallSources, permittedSourceLength } from '../support/generated-markdown-resources'
 
@@ -230,6 +230,29 @@ describe('real browser Mermaid boundary', () => {
       }
     })
 
+    it('keeps the Stage A8 stall shapes as escaped code without stalling', async () => {
+      for (const [, source, admitted] of mermaidStallSources) {
+        if (admitted) continue
+        const elapsed = await page.evaluate(({ surface, source }) => new Promise<number>((resolve) => {
+          const started = performance.now()
+          window.__generatedContentTest.mount(surface, `\`\`\`mermaid\n${source}\n\`\`\``)
+          const settled = () => {
+            const code = document.querySelector('#host pre')
+            if (code?.textContent?.includes(source.slice(-4))) resolve(performance.now() - started)
+            else setTimeout(settled, 5)
+          }
+          settled()
+        }), { surface, source })
+        try {
+          expect(await page.locator('#host pre').count()).toBe(1)
+          expect(await page.locator('#host pre').textContent()).toContain(source)
+          expect(await page.locator('#host svg[role="img"]').count()).toBe(0)
+          // Validation used to block for about a second before the escaped code appeared.
+          expect(elapsed).toBeLessThan(500)
+        } finally { await page.evaluate(() => window.__generatedContentTest.unmount()) }
+      }
+    })
+
     it('still applies the final SVG restriction to an undescribed diagram', async () => {
       const source = 'graph TD\nA --> B'
       await page.evaluate(() => {
@@ -361,6 +384,22 @@ describe('real browser Mermaid boundary', () => {
     await expect.poll(() => page.locator('#host svg[role="img"]').count()).toBe(1)
     expect(await page.locator('#host').textContent()).not.toContain('Stale')
     expect(await page.locator('[data-generated-mermaid-staging]').count()).toBe(0)
+  })
+
+  it('validates the Stage A8 stall shapes synchronously in milliseconds', async () => {
+    const durations = await page.evaluate(async (sources) => {
+      const elapsed: number[] = []
+      const load = async (): Promise<typeof import('mermaid')> => { throw new Error('not loaded') }
+      for (const source of sources) {
+        const started = performance.now()
+        const pending = window.__generatedContentTest.renderGeneratedMermaid(source, load, () => true, 'compatibility')
+        elapsed.push(performance.now() - started)
+        await pending.catch(() => {})
+      }
+      return elapsed
+    }, mermaidStallSources.map(([, source]) => source))
+    expect(durations).toHaveLength(mermaidStallSources.length)
+    for (const duration of durations) expect(duration).toBeLessThan(100)
   })
 
   it('rejects unsupported source before import or staging and handles import failure', async () => {

@@ -251,3 +251,28 @@ export const disguisedRefusals = [
   'mindmap\n  root\n    See https://example.invalid',
   'mindmap; root',
 ] as const
+
+const stallPadded = (prefix: string, suffix: string, fill = ' ', length = 1_519) =>
+  prefix + fill.repeat(Math.floor((length - prefix.length - suffix.length) / fill.length)) + suffix
+
+/**
+ * Stage A8's overlapping-whitespace edge labels, and a sequence message of the
+ * same class. Each backtracked for about a second or more before the linear scanners.
+ */
+export const mermaidStallSources = [
+  ['dashed edge label', stallPadded('graph TD\nA-- ', 'B<b>'), false],
+  ['thick edge label', stallPadded('graph TD\nA== ', 'B<b>'), false],
+  ['dotted edge label', stallPadded('graph TD\nA-. ', 'B<b>'), false],
+  ['unclosed edge label', stallPadded('graph TD\nA-- ', 'B'), true],
+  ['sequence arrows before whitespace', stallPadded(`sequenceDiagram\nA${'->'.repeat(300)}`, 'x<b>', ' ', 1_999), false],
+  ['sequence arrow before whitespace', stallPadded('sequenceDiagram\nA->', 'x<b>', ' ', 1_999), false],
+] as const
+
+/** Shapes that rescanned quadratically: dot runs, nested brackets, asymmetric shapes and whitespace before a name or colon. */
+export const mermaidQuadraticSources = [
+  stallPadded('graph TD\nA', '', '.', 1_999),
+  `graph TD\nA${'('.repeat(995)}${')'.repeat(995)}`,
+  stallPadded('graph TD\n', '', 'a>', 1_999),
+  stallPadded('sequenceDiagram\nparticipant A', 'x', ' ', 1_999),
+  stallPadded('sequenceDiagram\nnote over ', 'x', ' ', 1_999),
+] as const

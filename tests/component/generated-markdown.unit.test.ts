@@ -3,7 +3,7 @@ import type { MDCElement, MDCNode, MDCRoot } from '@nuxtjs/mdc'
 import { GENERATED_MARKDOWN_LIMITS, generatedTextFallback, parseGeneratedMarkdown, validateGeneratedLink } from '~/utils/generated-markdown'
 import { MERMAID_LIMITS, validatePassiveMermaid } from '~/utils/passive-mermaid'
 import { validateCompatibilityMermaid } from '~/utils/compatibility-mermaid'
-import { compatibleDiagrams, disguisedRefusals, refusedDiagrams } from '../support/generated-content-fixtures'
+import { compatibleDiagrams, disguisedRefusals, mermaidQuadraticSources, mermaidStallSources, modelStyleDiagrams, refusedDiagrams } from '../support/generated-content-fixtures'
 import { normalizeAssistantCitations } from '~/utils/normalize-assistant-citations'
 
 const context = { applicationOrigins: ['https://budds-ci.invalid'], sourceCount: 2 }
@@ -328,5 +328,53 @@ describe('V1 and chat Mermaid source grammar', () => {
     'graph TD',
   ])('applies structural and resource bounds', (source) => {
     expect(validateCompatibilityMermaid(source)).toBeNull()
+  })
+
+  it.each(mermaidStallSources)('validates the %s stall shape in linear time', (_name, source, admitted) => {
+    expect(source.length).toBeLessThanOrEqual(MERMAID_LIMITS.source)
+    const started = performance.now()
+    expect(validateCompatibilityMermaid(source)).toEqual(admitted ? { description: 'Diagram' } : null)
+    // Each shape took about a second or more before the linear scanners.
+    expect(performance.now() - started).toBeLessThan(100)
+  })
+
+  it('validates quadratic rescan shapes at the source ceiling without rescanning', () => {
+    const started = performance.now()
+    for (let round = 0; round < 20; round++) for (const source of mermaidQuadraticSources) validateCompatibilityMermaid(source)
+    // About 450ms with the rescanning expressions, about 10ms without.
+    expect(performance.now() - started).toBeLessThan(150)
+  })
+
+  it('refuses any diagram once the deterministic work budget is spent', () => {
+    const needed = (source: string) => {
+      let low = 0
+      let high = MERMAID_LIMITS.work
+      while (low < high) {
+        const middle = Math.floor((low + high) / 2)
+        if (validateCompatibilityMermaid(source, middle)) high = middle
+        else low = middle + 1
+      }
+      return low
+    }
+    for (const [, source] of modelStyleDiagrams) {
+      const budget = needed(source)
+      // Statement scanning is charged too, not only the whole-source passes.
+      expect(budget).toBeGreaterThan(8 * source.length)
+      expect(validateCompatibilityMermaid(source, budget)).not.toBeNull()
+      expect(validateCompatibilityMermaid(source, budget - 1)).toBeNull()
+    }
+  })
+
+  it('keeps ordinary diagrams at the source ceiling well inside the work budget', () => {
+    const dense = [
+      `graph TD\n${Array.from({ length: 64 }, (_, i) => `N${i % 30}[Step ${i}] -- next --> N${(i + 1) % 30}`).join('\n')}`.slice(0, MERMAID_LIMITS.source),
+      `sequenceDiagram\n${Array.from({ length: 64 }, (_, i) => `P${i % 8}->>P${(i + 1) % 8}: Message ${i} about the topic`).join('\n')}`.slice(0, MERMAID_LIMITS.source),
+      `graph TD\n${'A;'.repeat(995)}`,
+    ]
+    for (const source of dense) {
+      const admitted = validateCompatibilityMermaid(source)
+      expect(admitted).not.toBeNull()
+      expect(validateCompatibilityMermaid(source, Math.floor(MERMAID_LIMITS.work * 0.6))).toEqual(admitted)
+    }
   })
 })
