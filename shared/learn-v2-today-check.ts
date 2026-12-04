@@ -14,6 +14,10 @@ export const LEARN_TODAY_CLOSED_CHECK_DAYS = 90
 export const LEARN_CANVAS_CHECK_RECEIPT_VERSION = 'learn-v2.canvas-check-receipt.v1' as const
 export const LEARN_CANVAS_CHECK_TIMING_VERSION = 'learn-v2.canvas-check-timing.v1' as const
 export const LEARN_CANVAS_ASSESSMENT_PURPOSES = ['measurement_cold', 'measurement_delayed', 'retained_transfer'] as const
+export type LearnCanvasAssessmentPurpose = typeof LEARN_CANVAS_ASSESSMENT_PURPOSES[number]
+export function isLearnCanvasAssessmentPurpose(value: unknown): value is LearnCanvasAssessmentPurpose {
+  return typeof value === 'string' && (LEARN_CANVAS_ASSESSMENT_PURPOSES as readonly string[]).includes(value)
+}
 export const learnCanvasCheckTimingSchema = z.strictObject({
   version: z.literal(LEARN_CANVAS_CHECK_TIMING_VERSION), timing: z.enum(LEARN_TODAY_CHECK_TIMINGS),
 })
