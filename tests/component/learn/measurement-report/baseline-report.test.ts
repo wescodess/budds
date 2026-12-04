@@ -939,6 +939,45 @@ describe('Baseline report: continuation pages', () => {
     expect(api.readCells).toHaveBeenCalledTimes(reportPageLimit())
     expect(status(wrapper)).toBe('failed')
   })
+
+  const emptyPage = (id: string, index: number, isDone: boolean) => ({
+    version: VERSION, reportRunId: id, cells: [], cursor: isDone ? null : String(index + 1), isDone,
+  }) as unknown as Exclude<LearnV2ReportCells, { status: string }>
+
+  it('displays and exports a seal at the contract’s page maximum', async () => {
+    const { created } = exportSpies()
+    const limit = reportPageLimit()
+    const manifest = seal().manifest
+    let reads = 0
+    const { wrapper, api } = await mount(sealedSpec(), { setup: (api) => {
+      api.readCells.mockImplementation(async (id) => {
+        reads++
+        return emptyPage(id, reads, reads === limit - 1)
+      })
+      api.download.mockImplementation(async (id, cursor) => {
+        const index = cursor === null ? 0 : Number(cursor)
+        return aggregatePage(manifest, emptyPage(id, index, index === limit - 1))
+      })
+    } })
+    expect(api.readCells).toHaveBeenCalledTimes(limit - 1)
+    expect(attr(wrapper, 'baseline-report', 'data-view')).toBe('sealed')
+    await startExport(wrapper)
+    await flushPromises()
+    expect(api.download).toHaveBeenCalledTimes(limit)
+    expect(created).toHaveLength(1)
+  }, 60_000)
+
+  it('stops an export at the page bound and delivers nothing when the seal never reaches a terminal page', async () => {
+    const { created } = exportSpies()
+    const manifest = seal().manifest
+    const { wrapper, api } = await mount(sealedSpec())
+    api.download.mockImplementation(async (id, cursor) => aggregatePage(manifest, emptyPage(id, cursor === null ? 0 : Number(cursor), false)))
+    await startExport(wrapper)
+    await flushPromises()
+    expect(api.download).toHaveBeenCalledTimes(reportPageLimit())
+    expect(created).toHaveLength(0)
+    expect(text(wrapper, 'baseline-banner-notice')).toBe('Export failedNothing was downloaded.')
+  }, 60_000)
 })
 
 describe('Baseline report: reads settle in order', () => {
@@ -980,7 +1019,7 @@ describe('Baseline report: reads settle in order', () => {
 describe('Baseline report: Refresh recovery', () => {
   it('keeps polling after a failed read right after Refresh is accepted, then lends focus to Try again when reads stall', async () => {
     clock()
-    const { wrapper, api, set } = await mount(sealedSpec())
+    const { wrapper, api, set, reports } = await mount(sealedSpec())
     const original = api.view.getMockImplementation()!
     api.view.mockRejectedValue(new Error('network'))
     const refresh = wrapper.get('[data-testid="baseline-refresh"]').element as HTMLButtonElement
@@ -990,6 +1029,9 @@ describe('Baseline report: Refresh recovery', () => {
     expect(wrapper.find('[data-testid="baseline-unconfirmed-retry"]').exists()).toBe(true)
     await vi.advanceTimersByTimeAsync(POLL_MS)
     expect(api.view).toHaveBeenCalledTimes(3)
+    await flushPromises()
+    expect(document.activeElement).not.toBe(wrapper.get('[data-testid="baseline-unconfirmed-retry"]').element)
+    expect(reports().session.value!.polling).toBe(true)
     await vi.advanceTimersByTimeAsync(POLL_MS * STALL_AFTER)
     expect(api.view).toHaveBeenCalledTimes(1 + STALL_AFTER)
     await flushPromises()
