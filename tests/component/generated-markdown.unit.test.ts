@@ -818,6 +818,20 @@ describe('V1 and chat Mermaid source grammar', () => {
     expect(performance.now() - started).toBeLessThan(100)
   })
 
+  it.each([
+    `classDiagram\nA${' '.repeat(980)}--${' '.repeat(980)}!`,
+    `classDiagram\nA${' '.repeat(600)}<${' '.repeat(600)}--${' '.repeat(600)}!`,
+    `classDiagram\nA${' '.repeat(980)}"1"${' '.repeat(980)}!`,
+    `classDiagram\nclass A${' '.repeat(980)}["x"]${' '.repeat(980)}!`,
+    `classDiagram\nA ~T~${' '.repeat(1_950)}!`,
+  ])('reads whitespace around optional class relation parts once in %#', (source) => {
+    expect(source.length).toBeLessThanOrEqual(MERMAID_LIMITS.source)
+    const started = performance.now()
+    expect(validateCompatibilityMermaid(source)).toBeNull()
+    // The adjacent optional whitespace backtracked for 1.5 to 4.9 seconds at this length.
+    expect(performance.now() - started).toBeLessThan(50)
+  })
+
   it('validates quadratic rescan shapes at the source ceiling without rescanning', () => {
     const started = performance.now()
     for (let round = 0; round < 20; round++) for (const source of mermaidQuadraticSources) validateCompatibilityMermaid(source)

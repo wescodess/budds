@@ -424,12 +424,13 @@ function sequenceStatement(statement: string, tally: Tally): boolean {
 
 const classAnnotation = /<<\w+>>/g
 const className = '(`[^`]+`|[\\p{L}\\p{N}_]+(?:[-.][\\p{L}\\p{N}_]+)*)'
-const classGeneric = String.raw`(?:\s*~[^~]*~)?`
-const classCardinality = String.raw`(?:\s*"[^"]*")?`
-const classLine = String.raw`\s*(?:<\||\*|o|<|\(\))?\s*(?:--|\.\.)\s*(?:\|>|\*|o|>|\(\))?`
-const classDeclaration = new RegExp(String.raw`^class\s+${className}${classGeneric}(?:\s*\["[^"]*"\])?(?:\s*<<\w+>>)?\s*(\{.*)?$`, 'u')
-const classRelation = new RegExp(String.raw`^${className}${classGeneric}${classCardinality}${classLine}${classCardinality}\s*${className}${classGeneric}\s*(?::.*)?$`, 'u')
-const classMemberOf = new RegExp(String.raw`^${className}${classGeneric}\s*:`, 'u')
+// Each optional part carries its own trailing spaces, so no two space runs meet and a failed match backtracks linearly.
+const classGeneric = String.raw`(?:~[^~]*~\s*)?`
+const classCardinality = String.raw`(?:"[^"]*"\s*)?`
+const classLine = String.raw`(?:(?:<\||\*|o|<|\(\))\s*)?(?:--|\.\.)\s*(?:(?:\|>|\*|o|>|\(\))\s*)?`
+const classDeclaration = new RegExp(String.raw`^class\s+${className}\s*${classGeneric}(?:\["[^"]*"\]\s*)?(?:<<\w+>>\s*)?(\{.*)?$`, 'u')
+const classRelation = new RegExp(String.raw`^${className}\s*${classGeneric}${classCardinality}${classLine}${classCardinality}${className}\s*${classGeneric}(?::.*)?$`, 'u')
+const classMemberOf = new RegExp(String.raw`^${className}\s*${classGeneric}:`, 'u')
 const classAnnotated = new RegExp(String.raw`^<<\w+>>\s*${className}$`, 'u')
 const classNote = new RegExp(String.raw`^note(?:\s+for\s+${className})?\s+"[^"]*"$`, 'u')
 const classNamespace = new RegExp(String.raw`^namespace\s+${className}\s*\{$`, 'u')

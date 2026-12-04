@@ -81,7 +81,7 @@ const fenceClosing = / {0,3}(`{3,}|~{3,}) *$/y
 const thematicBreak = /([-*_])(?: *\1){2,} *$/y
 const atxHeading = /#{1,6}(?: |$)/y
 const setextUnderline = /(?:=+|-+) *$/y
-const tableDelimiter = /(?=[^|]*\|)\|? *:?-+:? *(?:\| *:?-+:? *)*\|? *$/y
+const tableDelimiter = /(?=[^|]*\|)\|? *:?-+:? *(?:\| *:?-+:? *)*(?:\| *)?$/y
 const matchesAt = (pattern: RegExp, line: string, at: number) => {
   pattern.lastIndex = at
   return pattern.test(line)

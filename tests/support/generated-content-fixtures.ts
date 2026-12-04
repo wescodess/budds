@@ -255,8 +255,9 @@ const stallPadded = (prefix: string, suffix: string, fill = ' ', length = 1_519)
   prefix + fill.repeat(Math.floor((length - prefix.length - suffix.length) / fill.length)) + suffix
 
 /**
- * Stage A8's overlapping-whitespace edge labels, and a sequence message of the
- * same class. Each backtracked for about a second or more before the linear scanners.
+ * Stage A8's overlapping-whitespace edge labels, and a sequence message and a
+ * class relation of the same class. Each backtracked for about a second or more
+ * before the linear scanners.
  */
 export const mermaidStallSources = [
   ['dashed edge label', stallPadded('graph TD\nA-- ', 'B<b>'), false],
@@ -265,6 +266,7 @@ export const mermaidStallSources = [
   ['unclosed edge label', stallPadded('graph TD\nA-- ', 'B'), false],
   ['sequence arrows before whitespace', stallPadded(`sequenceDiagram\nA${'->'.repeat(300)}`, 'x<b>', ' ', 1_999), false],
   ['sequence arrow before whitespace', stallPadded('sequenceDiagram\nA->', 'x<b>', ' ', 1_999), false],
+  ['class relation around whitespace', `classDiagram\nA${' '.repeat(980)}--${' '.repeat(980)}!`, false],
 ] as const
 
 /** Shapes that rescanned quadratically: dot runs, nested brackets, asymmetric shapes and whitespace before a name or colon. */

@@ -443,6 +443,18 @@ describe('fallback scanner work', () => {
     expect(normalizeAssistantCitations(source)).toBe(source)
   })
 
+  it.each<[string, string]>([
+    ['spaces after a delimiter cell', `|-${' '.repeat(60_000)}x`],
+    ['tabs after a delimiter cell', `|-${'\t'.repeat(16_000)}x`],
+    ['spaces around a delimiter cell', `| -${' '.repeat(30_000)}-${' '.repeat(29_000)}x`],
+    ['spaces after a delimiter row', `a | b\n|-:${' '.repeat(60_000)}x`],
+  ])('reads a table delimiter line with %s once', (_name, source) => {
+    const started = performance.now()
+    expect(literalText(generatedTextFallback(source, 2))).toBe(source)
+    // Adjacent optional spaces backtracked quadratically: 8 to 9 seconds at this length.
+    expect(performance.now() - started).toBeLessThan(50)
+  })
+
   it('bounds normalization of overlapping reference labels and preserves the complete literal source', () => {
     const source = `${'['.repeat(8_000)}Source 1${']'.repeat(8_000)}.\n\n[r]: https://example.invalid\nTail (Source 2)`
     const original = String.prototype.slice
