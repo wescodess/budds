@@ -139,6 +139,30 @@ describe('signed-out Void links', () => {
     expect(await login).toBe('/login')
   })
 
+  it('waits until auth is ready before redirecting a Void route to login', async () => {
+    const router = useNuxtApp().$router
+    useClientGuardFor(destination)
+    expect(ready.value).toBe(false)
+    expect(loggedIn.value).toBe(false)
+
+    await router.push(destination)
+    await nextTick()
+    expect(router.currentRoute.value).toMatchObject(destinationRoute)
+
+    const login = new Promise<typeof router.currentRoute.value>((resolve) => {
+      cleanups.push(router.afterEach((to, _from, failure) => {
+        if (!failure && to.path === '/login') resolve(to)
+      }))
+    })
+    ready.value = true
+    const redirected = await login
+    expect(redirected.path).toBe('/login')
+    expect(router.currentRoute.value.path).toBe('/login')
+    const callbackURL = redirected.query.redirect
+    if (typeof callbackURL !== 'string') throw new Error('Missing sign-in destination')
+    expect(router.resolve(callbackURL)).toMatchObject(destinationRoute)
+  })
+
   it('uses the original fragment inherited through the HTTP login redirect', async () => {
     const [path, hash] = destination.split('#')
     await signIn(`/login?redirect=${encodeURIComponent(path!)}#${hash}`)
