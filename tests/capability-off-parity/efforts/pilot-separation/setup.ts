@@ -1,9 +1,21 @@
 import type { Backend } from '../../convex-test-adapter'
 import type { Input } from '../../model'
 import { accountDeletionSetup } from './account-deletion'
+import { adaptiveAndRetentionSetup } from './adaptive-and-retention'
+import { audioSetup } from './audio'
+import { exportAndAuthSetup } from './export-and-auth'
+import { learnV2PlansAndSessionsSetup } from './learn-v2-plans-and-sessions'
+import { nitroRoutesSetup } from './nitro-routes'
 import { pilotOnlySetup } from './pilot-only'
+import { workspaceAndCronsSetup } from './workspace-and-crons'
 
 export const setup = {
   ...pilotOnlySetup,
   ...accountDeletionSetup,
+  ...exportAndAuthSetup,
+  ...audioSetup,
+  ...learnV2PlansAndSessionsSetup,
+  ...adaptiveAndRetentionSetup,
+  ...workspaceAndCronsSetup,
+  ...nitroRoutesSetup,
 } satisfies Record<string, (t: Backend) => Promise<Input>>

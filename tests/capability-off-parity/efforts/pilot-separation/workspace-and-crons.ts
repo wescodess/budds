@@ -1,0 +1,591 @@
+import { createHash } from 'node:crypto'
+import type { Backend } from '../../convex-test-adapter'
+import { CLOCK } from '../../environment'
+import type { Input } from '../../model'
+import { learner, ordinaryCanvasGraph, ordinaryCourse, ordinarySpace, ordinaryUser, userId } from './fixtures'
+
+function searchScopeHash(value: string) {
+  return `sha256:${createHash('sha256').update(value).digest('hex')}`
+}
+
+async function seedPendingTaskInternal(t: Backend) {
+  const { folderId } = await ordinarySpace(t)
+  return {
+    args: {
+      userId,
+      folderId,
+      type: 'course-outline',
+      title: 'Generate ordinary course outline',
+    },
+  } satisfies Input
+}
+
+async function seedCalendarEvents(t: Backend) {
+  const { folderId } = await ordinarySpace(t)
+  const { courseId } = await ordinaryCourse(t, folderId)
+  await t.run(async ctx => {
+    const calendarConnectionId = await ctx.db.insert('calendarConnections', {
+      userId,
+      provider: 'google',
+      accessToken: 'fixture-access',
+      refreshToken: 'fixture-refresh',
+      expiresAt: CLOCK + 3_600_000,
+      timezone: 'UTC',
+      status: 'connected',
+      connectedAt: CLOCK - 60_000,
+    })
+    await ctx.db.insert('calendarEvents', {
+      userId,
+      calendarConnectionId,
+      calendarEventId: 'gcal-ordinary-event-1',
+      courseId,
+      scheduledAt: CLOCK + 3_600_000,
+      sessionType: 'new-content',
+      status: 'scheduled',
+      description: 'Ordinary study session',
+    })
+  })
+  return { identity: learner, args: {} } satisfies Input
+}
+
+async function seedDocumentCleanupAttempt(t: Backend) {
+  const { documentId } = await ordinarySpace(t)
+  return {
+    args: {
+      kind: 'r2',
+      userId,
+      documentId: String(documentId),
+    },
+  } satisfies Input
+}
+
+async function seedCourseScopedFlashcardRoom(t: Backend) {
+  const { folderId } = await ordinarySpace(t)
+  return {
+    args: {
+      userId,
+      folderId,
+      title: 'Section Flashcards',
+      cards: [{ term: 'Gravity', definition: 'Force attracting masses together.' }],
+    },
+  } satisfies Input
+}
+
+async function seedSectionForReviewExtraction(t: Backend) {
+  const { folderId } = await ordinarySpace(t)
+  const { courseId, sectionId } = await ordinaryCourse(t, folderId)
+  await t.run(async ctx => {
+    const roomId = await ctx.db.insert('flashcardRooms', {
+      userId,
+      folderId,
+      title: 'Section Cards',
+      updatedAt: CLOCK,
+      cardCount: 1,
+      courseScoped: true,
+    })
+    await ctx.db.insert('flashcardRoomCards', {
+      roomId,
+      userId,
+      displayOrder: 0,
+      term: 'Inertia',
+      definition: 'Resistance to a change in velocity.',
+    })
+    await ctx.db.patch(sectionId, {
+      contentBlocks: [
+        { type: 'text', order: 0, content: 'Ordinary section content.' },
+        { type: 'flashcard', order: 1, entityId: String(roomId) },
+      ],
+    })
+  })
+  return {
+    args: { userId, courseId, sectionId },
+  } satisfies Input
+}
+
+async function seedPendingQuizAssessment(t: Backend) {
+  const { folderId, documentId } = await ordinarySpace(t)
+  return await t.run(async ctx => {
+    const quizId = await ctx.db.insert('quizzes', {
+      userId,
+      folderId,
+      title: 'Ordinary Quiz',
+      status: 'ready',
+      questionCount: 1,
+      creationMethod: 'manual',
+    })
+    const questionId = await ctx.db.insert('quizQuestions', {
+      quizId,
+      userId,
+      order: 0,
+      question: 'Why does an apple fall?',
+      type: 'free-response',
+      correctAnswer: 'Earth attracts the apple via gravity.',
+      explanation: 'Gravity pulls objects with mass together.',
+      sourceDocumentId: documentId,
+      sourceChunkContent: 'Gravity attracts masses.',
+      sourceFilename: 'notes.txt',
+    })
+    const attemptId = await ctx.db.insert('quizAttempts', {
+      userId,
+      quizId,
+      score: 0,
+      total: 1,
+      status: 'completed',
+      completedAt: CLOCK - 5_000,
+    })
+    const attemptAnswerId = await ctx.db.insert('attemptAnswers', {
+      attemptId,
+      questionId,
+      userAnswer: 'Gravity pulls it down.',
+      isCorrect: false,
+      answeredAt: CLOCK - 5_000,
+    })
+    const assessmentId = await ctx.db.insert('quizAnswerAssessments', {
+      userId,
+      attemptId,
+      attemptAnswerId,
+      questionId,
+      kind: 'quiz.free_response_assessment.v1',
+      status: 'pending',
+      nextAttemptAt: CLOCK - 1_000,
+      requestedAt: CLOCK - 5_000,
+      questionSnapshot: {
+        sourceDocumentId: documentId,
+        question: 'Why does an apple fall?',
+        questionType: 'free-response',
+        expectedAnswer: 'Earth attracts the apple via gravity.',
+        evidenceExcerpt: 'Gravity attracts masses.',
+        sourceFilename: 'notes.txt',
+        explanation: 'Gravity pulls objects with mass together.',
+      },
+      learnerAnswerSnapshot: 'Gravity pulls it down.',
+      deterministicIsCorrect: false,
+      rubricVersion: 'quiz.free_response_assessment.v1',
+      rubricSnapshot: [
+        { label: 'fully_correct', description: 'Matches the expected concept.' },
+      ],
+    })
+    return { attemptId, assessmentId }
+  })
+}
+
+async function seedCourseScopedQuiz(t: Backend) {
+  const { folderId } = await ordinarySpace(t)
+  const { courseId } = await ordinaryCourse(t, folderId)
+  return {
+    args: {
+      courseId,
+      userId,
+      folderId,
+      title: 'Section Quiz',
+      questions: [
+        {
+          order: 0,
+          question: 'What pulls apples toward Earth?',
+          type: 'free-response',
+          correctAnswer: 'Gravity',
+          explanation: 'Gravity attracts masses.',
+        },
+      ],
+    },
+  } satisfies Input
+}
+
+// Ready for #683 read-only action classification: performCleanupAttempt is a
+// pure external cleanup action that never writes to Convex, yet static
+// reachability classifies it as a writer requiring persisted Convex writes.
+export const documentActionsPendingClassificationSetup = {
+  'document-actions-cleanup-attempt': seedDocumentCleanupAttempt,
+  'scheduled-document-actions-cleanup-attempt': seedDocumentCleanupAttempt,
+} satisfies Record<string, (t: Backend) => Promise<Input>>
+
+export const workspaceAndCronsSetup = {
+  'tasks-create-internal': seedPendingTaskInternal,
+  'scheduled-tasks-create-internal': seedPendingTaskInternal,
+  async 'lifecycle-list-learning-voids'(t) {
+    await ordinarySpace(t)
+    await t.run(async ctx => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+      if (!user) throw new Error('Ordinary user missing')
+      await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: true, updatedAt: CLOCK } })
+    })
+    return {
+      identity: learner,
+      args: { paginationOpts: { numItems: 10, cursor: null } },
+    }
+  },
+  'calendar-events-list-by-user': seedCalendarEvents,
+  'calendar-events-list-scheduled': seedCalendarEvents,
+  'flashcard-rooms-create-course-scoped': seedCourseScopedFlashcardRoom,
+  'scheduled-flashcard-rooms-create-course-scoped': seedCourseScopedFlashcardRoom,
+  async 'flashcard-rooms-create-card'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const roomId = await t.run(async ctx => await ctx.db.insert('flashcardRooms', {
+      userId,
+      folderId,
+      title: 'Physics Cards',
+      updatedAt: CLOCK,
+      cardCount: 0,
+    }))
+    return {
+      identity: learner,
+      args: { roomId, term: 'Force', definition: 'Mass times acceleration.' },
+    }
+  },
+  async 'flashcard-rooms-update-card'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const cardId = await t.run(async ctx => {
+      const roomId = await ctx.db.insert('flashcardRooms', {
+        userId,
+        folderId,
+        title: 'Physics Cards',
+        updatedAt: CLOCK,
+        cardCount: 1,
+      })
+      return await ctx.db.insert('flashcardRoomCards', {
+        roomId,
+        userId,
+        displayOrder: 0,
+        term: 'Gravity',
+        definition: 'Force between masses.',
+      })
+    })
+    return {
+      identity: learner,
+      args: { cardId, term: 'Gravity', definition: 'Mutual attraction between masses.' },
+    }
+  },
+  async 'flashcard-rooms-generate-cards'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const roomId = await t.run(async ctx => await ctx.db.insert('flashcardRooms', {
+      userId,
+      folderId,
+      title: 'Physics Cards',
+      updatedAt: CLOCK,
+      cardCount: 0,
+    }))
+    return {
+      identity: learner,
+      args: {
+        roomId,
+        origin: 'manual',
+        title: 'Generated Cards',
+        cards: [{ term: 'Momentum', definition: 'Mass times velocity.' }],
+      },
+    }
+  },
+  'review-items-extract-from-section': seedSectionForReviewExtraction,
+  'scheduled-review-items-extract-from-section': seedSectionForReviewExtraction,
+  async 'quiz-assessments-list-pending'(t) {
+    const { attemptId } = await seedPendingQuizAssessment(t)
+    return { identity: learner, args: { attemptId } }
+  },
+  async 'quiz-assessments-list-pending-shadow'(t) {
+    const { attemptId } = await seedPendingQuizAssessment(t)
+    return { identity: learner, args: { attemptId } }
+  },
+  async 'quiz-assessments-claim-shadow-batch'(t) {
+    const { attemptId, assessmentId } = await seedPendingQuizAssessment(t)
+    return {
+      identity: learner,
+      args: {
+        attemptId,
+        assessmentIds: [assessmentId],
+        inputDigest: 'a'.repeat(64),
+        claimId: 'parity-shadow-claim-01',
+      },
+    }
+  },
+  async 'quiz-assessments-claim-batch'(t) {
+    const { attemptId, assessmentId } = await seedPendingQuizAssessment(t)
+    return {
+      identity: learner,
+      args: {
+        attemptId,
+        assessmentIds: [assessmentId],
+        inputDigest: 'b'.repeat(64),
+        claimId: 'parity-claim-01',
+      },
+    }
+  },
+  async 'quizzes-create-with-questions'(t) {
+    const { folderId, documentId } = await ordinarySpace(t)
+    return {
+      identity: learner,
+      args: {
+        folderId,
+        title: 'Ordinary Quiz',
+        questions: [
+          {
+            order: 0,
+            question: 'What pulls apples toward Earth?',
+            type: 'free-response',
+            correctAnswer: 'Gravity',
+            explanation: 'Gravity attracts masses.',
+            sourceDocumentId: documentId,
+          },
+        ],
+      },
+    }
+  },
+  'quizzes-create-course-scoped': seedCourseScopedQuiz,
+  'scheduled-quizzes-create-course-scoped': seedCourseScopedQuiz,
+  async 'courses-create'(t) {
+    const { folderId, documentId } = await ordinarySpace(t)
+    return {
+      identity: learner,
+      args: {
+        title: 'Ordinary Physics Course',
+        sourceType: 'folder',
+        folderId,
+        documentIds: [documentId],
+      },
+    }
+  },
+  async 'courses-get-calendar-sync-page'(t) {
+    const { folderId } = await ordinarySpace(t)
+    await ordinaryCourse(t, folderId)
+    return { args: { userId, cursor: null } }
+  },
+  async 'documents-counts-by-folder'(t) {
+    await ordinarySpace(t)
+    return { identity: learner, args: {} }
+  },
+  async 'documents-delete-document'(t) {
+    const { documentId } = await ordinarySpace(t)
+    return { identity: learner, args: { id: documentId } }
+  },
+  async 'documents-get-teaching-scope'(t) {
+    const { folderId } = await ordinarySpace(t)
+    return { identity: learner, args: { folderId } }
+  },
+  async 'folders-set-reference-scope'(t) {
+    const { folderId, documentId } = await ordinarySpace(t)
+    return {
+      identity: learner,
+      args: { folderId, scope: { fileIds: [documentId] } },
+    }
+  },
+  async 'folders-delete-folder'(t) {
+    const { folderId } = await ordinarySpace(t)
+    return { identity: learner, args: { id: folderId } }
+  },
+  async 'folders-resolve-scope'(t) {
+    const { folderId } = await ordinarySpace(t)
+    return { identity: learner, args: { folderIds: [folderId] } }
+  },
+  async 'learn-v2-today-get-check-pointers'(t) {
+    await ordinaryUser(t, learner)
+    await t.run(async ctx => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+      if (!user) throw new Error('Ordinary user missing')
+      await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: true, updatedAt: CLOCK } })
+    })
+    return { identity: learner, args: {} }
+  },
+  async 'cron-cleanup-terminal-tasks'(t) {
+    const { folderId } = await ordinarySpace(t)
+    await t.run(async ctx => {
+      await ctx.db.insert('tasks', {
+        userId,
+        folderId,
+        type: 'course-outline',
+        status: 'completed',
+        title: 'Old outline task',
+        progress: 'Complete',
+        createdAt: CLOCK - 48 * 3_600_000,
+        updatedAt: CLOCK - 48 * 3_600_000,
+        completedAt: CLOCK - 48 * 3_600_000,
+      })
+    })
+    return {}
+  },
+  async 'cron-check-missed-calendar-sessions'(t) {
+    await ordinaryUser(t, learner)
+    await t.run(async ctx => {
+      await ctx.db.insert('calendarConnections', {
+        userId,
+        provider: 'google',
+        accessToken: 'fixture-access',
+        refreshToken: 'fixture-refresh',
+        expiresAt: CLOCK + 3_600_000,
+        timezone: 'UTC',
+        status: 'connected',
+        connectedAt: CLOCK - 60_000,
+      })
+    })
+    return {}
+  },
+  async 'cron-rescue-calendar-event-cleanup'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const { courseId } = await ordinaryCourse(t, folderId)
+    await t.run(async ctx => {
+      const calendarConnectionId = await ctx.db.insert('calendarConnections', {
+        userId,
+        provider: 'google',
+        accessToken: 'fixture-access',
+        refreshToken: 'fixture-refresh',
+        expiresAt: CLOCK + 3_600_000,
+        timezone: 'UTC',
+        status: 'connected',
+        connectedAt: CLOCK - 60_000,
+      })
+      await ctx.db.insert('calendarEventCleanupJobs', {
+        userId,
+        calendarConnectionId,
+        calendarEventId: 'gcal-stale-cleanup-1',
+        courseId,
+        reason: 'sync-create',
+        status: 'deleting',
+        attempts: 1,
+        nextAttemptAt: CLOCK - 60_000,
+        leaseExpiresAt: CLOCK - 60_000,
+        createdAt: CLOCK - 120_000,
+        updatedAt: CLOCK - 120_000,
+      })
+    })
+    return {}
+  },
+  async 'cron-purge-terminal-calendar-cleanup'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const { courseId } = await ordinaryCourse(t, folderId)
+    await t.run(async ctx => {
+      const calendarConnectionId = await ctx.db.insert('calendarConnections', {
+        userId,
+        provider: 'google',
+        accessToken: 'fixture-access',
+        refreshToken: 'fixture-refresh',
+        expiresAt: CLOCK + 3_600_000,
+        timezone: 'UTC',
+        status: 'connected',
+        connectedAt: CLOCK - 60_000,
+      })
+      await ctx.db.insert('calendarEventCleanupJobs', {
+        userId,
+        calendarConnectionId,
+        calendarEventId: 'gcal-old-resolved-1',
+        courseId,
+        reason: 'sync-create',
+        status: 'resolved',
+        attempts: 1,
+        nextAttemptAt: CLOCK - 40 * 86_400_000,
+        createdAt: CLOCK - 40 * 86_400_000,
+        updatedAt: CLOCK - 40 * 86_400_000,
+        completedAt: CLOCK - 40 * 86_400_000,
+      })
+    })
+    return {}
+  },
+  async 'cron-resume-stale-course-deletion'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const { courseId } = await ordinaryCourse(t, folderId)
+    await t.run(async ctx => {
+      await ctx.db.insert('courseDeletionJobs', {
+        userId,
+        courseId,
+        status: 'active',
+        phase: 'sections',
+        attempts: 0,
+        nextAttemptAt: CLOCK - 60_000,
+        createdAt: CLOCK - 3_600_000,
+        updatedAt: CLOCK - 3_600_000,
+      })
+    })
+    return {}
+  },
+  async 'cron-cleanup-rate-limits'(t) {
+    await ordinaryUser(t, learner)
+    await t.run(async ctx => {
+      await ctx.db.insert('rateLimitBuckets', {
+        key: `${userId}:calendar.disconnect`,
+        userId,
+        route: 'calendar.disconnect',
+        count: 1,
+        windowStartedAt: CLOCK - 120_000,
+        expiresAt: CLOCK - 60_000,
+      })
+    })
+    return {}
+  },
+  async 'cron-cleanup-undispatched-searches'(t) {
+    const graph = await ordinaryCanvasGraph(t, userId)
+    await t.run(async ctx => {
+      const ownerScope = searchScopeHash(`owner:${userId}`)
+      const voidScope = searchScopeHash(`void:${String(graph.learningVoidId)}`)
+      const insertBucket = async (
+        owner: string,
+        scopeKind: 'product_month' | 'product_day' | 'user_day' | 'learning_void_broad',
+        scopeKey: string,
+        periodKey: string,
+        limit: number,
+      ) =>
+        await ctx.db.insert('searchQuotaBuckets', {
+          userId: owner,
+          ...(scopeKind === 'learning_void_broad' ? { learningVoidId: graph.learningVoidId } : {}),
+          provider: 'tavily_free',
+          scopeKind,
+          scopeKey,
+          periodKey,
+          limit,
+          reservedCredits: 1,
+          consumedCredits: 0,
+          revision: 1,
+          reconciliationStatus: 'matched',
+          createdAt: CLOCK - 120_000,
+          updatedAt: CLOCK - 120_000,
+        })
+      const productMonthBucketId = await insertBucket('__learn_v2_search_product__', 'product_month', 'global', '2026-10', 800)
+      const productDayBucketId = await insertBucket('__learn_v2_search_product__', 'product_day', 'global', '2026-10-01', 25)
+      const userDayBucketId = await insertBucket(userId, 'user_day', ownerScope, '2026-10-01', 4)
+      const learningVoidBucketId = await insertBucket(userId, 'learning_void_broad', voidScope, 'lifetime', 2)
+      await ctx.db.insert('searchReservations', {
+        userId,
+        learningVoidId: graph.learningVoidId,
+        blueprintRevisionId: graph.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 3,
+        voidScopeKey: voidScope,
+        provider: 'tavily_free',
+        searchClass: 'broad',
+        status: 'reserved',
+        dispatchState: 'not_started',
+        reconciliationRequired: false,
+        productMonthBucketId,
+        productDayBucketId,
+        userDayBucketId,
+        learningVoidBucketId,
+        productMonthPeriodKey: '2026-10',
+        productDayPeriodKey: '2026-10-01',
+        userDayPeriodKey: '2026-10-01',
+        learningVoidPeriodKey: 'lifetime',
+        expectedCredits: 1,
+        executionTokenHash: `sha256:${'c'.repeat(64)}`,
+        revision: 1,
+        createdAt: CLOCK - 120_000,
+        updatedAt: CLOCK - 120_000,
+        expiresAt: CLOCK - 60_000,
+      })
+    })
+    return {}
+  },
+  async 'cron-recover-expired-blueprint-jobs'(t) {
+    const graph = await ordinaryCanvasGraph(t, userId)
+    await t.run(async ctx => {
+      await ctx.db.insert('learnJobs', {
+        userId,
+        learningVoidId: graph.learningVoidId,
+        blueprintRevisionId: graph.blueprintRevisionId,
+        type: 'blueprint_generation',
+        status: 'leased',
+        revision: 1,
+        idempotencyKey: 'parity_expired_blueprint_job_01',
+        leaseToken: 'parity-blueprint-lease',
+        leaseExpiresAt: CLOCK - 60_000,
+        attempts: 1,
+        createdAt: CLOCK - 120_000,
+        updatedAt: CLOCK - 120_000,
+      })
+    })
+    return {}
+  },
+} satisfies Record<string, (t: Backend) => Promise<Input>>

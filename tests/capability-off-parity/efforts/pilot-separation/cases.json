@@ -655,5 +655,941 @@
     "id": "cron-resumes-stale-deletion",
     "entry": "cron:resume stale account deletion jobs",
     "mode": "success"
+  },
+  {
+    "id": "export-metadata",
+    "entry": "convex:dataExport:getExportMetadata",
+    "mode": "success"
+  },
+  {
+    "id": "export-user-data-refuses-unauthorized",
+    "entry": "convex:dataExport:getUserDataPage",
+    "mode": "refusal"
+  },
+  {
+    "id": "export-attempt-answers-refuses-unauthorized",
+    "entry": "convex:dataExport:getAttemptAnswersPage",
+    "mode": "refusal"
+  },
+  {
+    "id": "export-course-source-docs-refuses-unauthorized",
+    "entry": "convex:dataExport:getCourseSourceDocsPage",
+    "mode": "refusal"
+  },
+  {
+    "id": "export-document-download-url-refuses-unauthorized",
+    "entry": "convex:dataExport:getDocumentDownloadUrl",
+    "mode": "refusal"
+  },
+  {
+    "id": "http-openid-configuration",
+    "entry": "convex-http:GET /.well-known/openid-configuration",
+    "mode": "success"
+  },
+  {
+    "id": "http-auth-get-session",
+    "entry": "convex-http:GET /api/auth/*",
+    "mode": "success"
+  },
+  {
+    "id": "http-auth-delete-user",
+    "entry": "convex-http:POST /api/auth/*",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_creationKey"
+    }
+  },
+  {
+    "id": "http-calendar-webhook-accepted",
+    "entry": "convex-http:POST /learn-v2/calendar/webhook",
+    "mode": "success"
+  },
+  {
+    "id": "http-calendar-webhook-refused",
+    "entry": "convex-http:POST /learn-v2/calendar/webhook",
+    "mode": "refusal"
+  },
+  {
+    "id": "audio-interjection-reserve",
+    "entry": "convex:audioOverviewInterjectionsV2:reserve",
+    "mode": "success"
+  },
+  {
+    "id": "audio-interjection-expire-stale",
+    "entry": "convex:audioOverviewInterjectionsV2:expireStaleAttempt",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "scheduled-audio-interjection-expire-stale",
+    "entry": "scheduled:convex:audioOverviewInterjectionsV2:expireStaleAttempt",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-interjection-get-owner",
+    "entry": "convex:audioOverviewInterjectionsV2:getForOwner",
+    "mode": "success"
+  },
+  {
+    "id": "audio-interjection-get-status",
+    "entry": "convex:audioOverviewInterjectionsV2:getStatusForOwner",
+    "mode": "success"
+  },
+  {
+    "id": "audio-job-claim-provider-budget",
+    "entry": "convex:audioOverviewJobs:claimProviderBudget",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-job-get-step-context",
+    "entry": "convex:audioOverviewJobs:getStepContext",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-job-begin-script-generation",
+    "entry": "convex:audioOverviewJobs:beginScriptGeneration",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-job-complete-verified-turn",
+    "entry": "convex:audioOverviewJobs:completeVerifiedTurn",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      {
+        "component": "",
+        "source": "learnPilotRetirementRows.by_rowId",
+        "maxExtra": 2
+      }
+    ]
+  },
+  {
+    "id": "scheduled-audio-job-complete-verified-turn",
+    "entry": "scheduled:convex:audioOverviewJobs:completeVerifiedTurn",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      {
+        "component": "",
+        "source": "learnPilotRetirementRows.by_rowId",
+        "maxExtra": 2
+      }
+    ]
+  },
+  {
+    "id": "audio-job-cancel-for-task",
+    "entry": "convex:audioOverviewJobs:cancelForTask",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_folderId"
+      },
+      {
+        "component": "",
+        "source": "learnPilotRetirementRows.by_rowId"
+      }
+    ]
+  },
+  {
+    "id": "scheduled-audio-job-cancel-for-task",
+    "entry": "scheduled:convex:audioOverviewJobs:cancelForTask",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_folderId"
+      },
+      {
+        "component": "",
+        "source": "learnPilotRetirementRows.by_rowId"
+      }
+    ]
+  },
+  {
+    "id": "audio-job-reconcile-stale",
+    "entry": "convex:audioOverviewJobs:reconcileStale",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_retirementUpdatedAt"
+    }
+  },
+  {
+    "id": "scheduled-audio-job-reconcile-stale",
+    "entry": "scheduled:convex:audioOverviewJobs:reconcileStale",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_retirementUpdatedAt"
+    }
+  },
+  {
+    "id": "cron-reconcile-stale-audio-jobs",
+    "entry": "cron:reconcile stale audio overview jobs",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_retirementUpdatedAt"
+    }
+  },
+  {
+    "id": "cron-cleanup-terminal-audio-jobs",
+    "entry": "cron:cleanup terminal audio overview jobs",
+    "mode": "success"
+  },
+  {
+    "id": "audio-job-cleanup-staged-media",
+    "entry": "convex:audioOverviewJobs:cleanupStagedMedia",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_folderId"
+      },
+      {
+        "component": "",
+        "source": "learnPilotRetirementRows.by_rowId"
+      }
+    ]
+  },
+  {
+    "id": "scheduled-audio-job-cleanup-staged-media",
+    "entry": "scheduled:convex:audioOverviewJobs:cleanupStagedMedia",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_folderId"
+      },
+      {
+        "component": "",
+        "source": "learnPilotRetirementRows.by_rowId"
+      }
+    ]
+  },
+  {
+    "id": "audio-v2-get-for-workflow",
+    "entry": "convex:audioOverviewV2:getForWorkflow",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-v2-append-alignment-segments",
+    "entry": "convex:audioOverviewV2:appendAlignmentSegments",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-overview-delete",
+    "entry": "convex:audioOverviews:deleteOverview",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_folderId"
+    },
+    "allowReadSavings": {
+      "reason": "Deletion reuses the resolved overview instead of reading it again."
+    }
+  },
+  {
+    "id": "audio-overview-delete-folder",
+    "entry": "convex:audioOverviews:deleteFolderOverviews",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_folderId",
+      "maxExtra": 2
+    }
+  },
+  {
+    "id": "scheduled-audio-overview-delete-folder",
+    "entry": "scheduled:convex:audioOverviews:deleteFolderOverviews",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_folderId",
+      "maxExtra": 2
+    }
+  },
+  {
+    "id": "audio-uploads-cleanup-expired",
+    "entry": "convex:audioOverviewUploads:cleanupExpired",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-audio-uploads-cleanup-expired",
+    "entry": "scheduled:convex:audioOverviewUploads:cleanupExpired",
+    "mode": "success"
+  },
+  {
+    "id": "cron-cleanup-audio-uploads",
+    "entry": "cron:cleanup audio overview uploads",
+    "mode": "success"
+  },
+  {
+    "id": "nitro-audio-interjection-delete",
+    "entry": "nitro:DELETE /api/audio-overview/interjections/:interjectionId",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "nitro-audio-step-fail",
+    "entry": "nitro:POST /api/audio-overview/jobs/step",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "learn-v2-accept-plan-preview",
+    "entry": "convex:learnV2Plans:acceptPlanPreview",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-mark-expired-sessions-missed",
+    "entry": "convex:learnV2Plans:markExpiredSessionsMissed",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-mark-study-session-missed",
+    "entry": "convex:learnV2Plans:markStudySessionMissed",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-session-lease-generation",
+    "entry": "convex:learnV2SessionContent:leaseSessionContentGeneration",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-learn-v2-session-lease-generation",
+    "entry": "scheduled:convex:learnV2SessionContent:leaseSessionContentGeneration",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-session-get-generation-input",
+    "entry": "convex:learnV2SessionContent:getSessionContentGenerationInput",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-session-recover-expired-jobs",
+    "entry": "convex:learnV2SessionContent:recoverExpiredSessionContentJobs",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-learn-v2-session-recover-expired-jobs",
+    "entry": "scheduled:convex:learnV2SessionContent:recoverExpiredSessionContentJobs",
+    "mode": "success"
+  },
+  {
+    "id": "cron-recover-expired-session-content-jobs",
+    "entry": "cron:recover expired Learn V2 session-content jobs",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-session-commit-candidate",
+    "entry": "convex:learnV2SessionContent:commitSessionContentCandidate",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "scheduled-learn-v2-session-commit-candidate",
+    "entry": "scheduled:convex:learnV2SessionContent:commitSessionContentCandidate",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "learn-v2-session-execute-generation",
+    "entry": "convex:learnV2SessionContent:executeSessionContentGeneration",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "scheduled-learn-v2-session-execute-generation",
+    "entry": "scheduled:convex:learnV2SessionContent:executeSessionContentGeneration",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "learn-v2-session-start-study-session",
+    "entry": "convex:learnV2SessionContent:startStudySession",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-session-record-meaningful-activity",
+    "entry": "convex:learnV2SessionContent:recordMeaningfulActivityStarted",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-session-get-content",
+    "entry": "convex:learnV2SessionContent:getSessionContent",
+    "mode": "success",
+    "allowReadSavings": {
+      "reason": "Teaching delivery reuses scope from its session and lineage reads."
+    }
+  },
+  {
+    "id": "learn-v2-calendar-list-projections",
+    "entry": "convex:learnV2Calendar:listProjections",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-calendar-list-proposals",
+    "entry": "convex:learnV2CalendarReconciliation:listProposals",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-calendar-record-external-change",
+    "entry": "convex:learnV2CalendarReconciliation:recordExternalChange",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-learn-v2-calendar-record-external-change",
+    "entry": "scheduled:convex:learnV2CalendarReconciliation:recordExternalChange",
+    "mode": "success"
+  },
+  {
+    "id": "cron-expire-calendar-proposals",
+    "entry": "cron:expire Learn V2 calendar reconciliation proposals",
+    "mode": "success"
+  },
+  {
+    "id": "cron-poll-renew-calendar-watches",
+    "entry": "cron:poll and renew Learn V2 calendar watches",
+    "mode": "success"
+  },
+  {
+    "id": "cron-purge-calendar-webhook-receipts",
+    "entry": "cron:purge Learn V2 calendar webhook receipts",
+    "mode": "success"
+  },
+  {
+    "id": "cron-purge-stopped-calendar-watches",
+    "entry": "cron:purge stopped Learn V2 calendar watches",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-access-set-cohort-entitlement",
+    "entry": "convex:learnV2Access:setCohortEntitlement",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-learn-v2-access-set-cohort-entitlement",
+    "entry": "scheduled:convex:learnV2Access:setCohortEntitlement",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-record-contribution",
+    "entry": "convex:learnAdaptive:recordContribution",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-list-resume-candidates",
+    "entry": "convex:learnAdaptive:listResumeCandidates",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-list-thread-history",
+    "entry": "convex:learnAdaptive:listThreadHistory",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-request-thread-deletion",
+    "entry": "convex:learnAdaptive:requestThreadDeletion",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-canvas-attach-ready-session",
+    "entry": "convex:learnAdaptiveCanvas:attachReadySession",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-canvas-get-canvas",
+    "entry": "convex:learnAdaptiveCanvas:getCanvas",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-canvas-submit-response",
+    "entry": "convex:learnAdaptiveCanvas:submitCanvasResponse",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-canvas-list-due-checks",
+    "entry": "convex:learnAdaptiveCanvas:listDueChecks",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-canvas-submission-authority-refusal",
+    "entry": "convex:learnAdaptiveCanvas:getCanvasSubmissionAuthority",
+    "mode": "refusal"
+  },
+  {
+    "id": "adaptive-detach-v2-canvas-history",
+    "entry": "convex:learnAdaptiveCommands:detachV2CanvasHistory",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-adaptive-detach-v2-canvas-history",
+    "entry": "scheduled:convex:learnAdaptiveCommands:detachV2CanvasHistory",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-run-thread-deletion-job",
+    "entry": "convex:learnAdaptiveCommands:runThreadDeletionJob",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-adaptive-run-thread-deletion-job",
+    "entry": "scheduled:convex:learnAdaptiveCommands:runThreadDeletionJob",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-access-set-cohort-entitlement",
+    "entry": "convex:learnAdaptiveAccess:setCohortEntitlement",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-activities-replay-plan",
+    "entry": "convex:learnAdaptiveActivities:replayActivityPlan",
+    "mode": "success"
+  },
+  {
+    "id": "cron-purge-expired-adaptive-events",
+    "entry": "cron:purge expired Adaptive Learn operational events",
+    "mode": "success"
+  },
+  {
+    "id": "retention-purge-legacy-objective",
+    "entry": "convex:learnV2Retention:purgeLegacyObjectiveCopies",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-retention-purge-legacy-objective",
+    "entry": "scheduled:convex:learnV2Retention:purgeLegacyObjectiveCopies",
+    "mode": "success"
+  },
+  {
+    "id": "retention-purge-legacy-source",
+    "entry": "convex:learnV2Retention:purgeLegacySourceCopies",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-retention-purge-legacy-source",
+    "entry": "scheduled:convex:learnV2Retention:purgeLegacySourceCopies",
+    "mode": "success"
+  },
+  {
+    "id": "retention-purge-content-copies",
+    "entry": "convex:learnV2Retention:purgeContentCopies",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-retention-purge-content-copies",
+    "entry": "scheduled:convex:learnV2Retention:purgeContentCopies",
+    "mode": "success"
+  },
+  {
+    "id": "retention-purge-scoped-activity-copies",
+    "entry": "convex:learnV2Retention:purgeScopedActivityCopies",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-retention-purge-scoped-activity-copies",
+    "entry": "scheduled:convex:learnV2Retention:purgeScopedActivityCopies",
+    "mode": "success"
+  },
+  {
+    "id": "retention-purge-adaptive-copies",
+    "entry": "convex:learnV2Retention:purgeAdaptiveCopies",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotRetirementRows.by_rowId"
+    }
+  },
+  {
+    "id": "scheduled-retention-purge-adaptive-copies",
+    "entry": "scheduled:convex:learnV2Retention:purgeAdaptiveCopies",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotRetirementRows.by_rowId"
+    }
+  },
+  {
+    "id": "retention-delete-folder-foundation",
+    "entry": "convex:learnV2Retention:deleteFolderFoundation",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_folderId"
+    }
+  },
+  {
+    "id": "scheduled-retention-delete-folder-foundation",
+    "entry": "scheduled:convex:learnV2Retention:deleteFolderFoundation",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_folderId"
+    }
+  },
+  {
+    "id": "retention-purge-source-evidence",
+    "entry": "convex:learnV2Retention:purgeSourceEvidence",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-retention-purge-source-evidence",
+    "entry": "scheduled:convex:learnV2Retention:purgeSourceEvidence",
+    "mode": "success"
+  },
+  {
+    "id": "mastery-record-assistance-use",
+    "entry": "convex:learnV2Mastery:recordAssistanceUse",
+    "mode": "success"
+  },
+  {
+    "id": "mastery-recover-expired-jobs",
+    "entry": "convex:learnV2Mastery:recoverExpiredMasteryScoringJobs",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-mastery-recover-expired-jobs",
+    "entry": "scheduled:convex:learnV2Mastery:recoverExpiredMasteryScoringJobs",
+    "mode": "success"
+  },
+  {
+    "id": "cron-recover-expired-mastery-jobs",
+    "entry": "cron:recover expired Learn V2 mastery scoring jobs",
+    "mode": "success"
+  },
+  {
+    "id": "cron-cleanup-mastery-rate-events",
+    "entry": "cron:cleanup Learn V2 mastery scoring rate events",
+    "mode": "success"
+  },
+  {
+    "id": "mastery-get-sealed-attempt-outcome",
+    "entry": "convex:learnV2Mastery:getSealedMasteryAttemptOutcome",
+    "mode": "success"
+  },
+  {
+    "id": "mastery-scoring-state-refusal",
+    "entry": "convex:learnV2Mastery:getMasterySubmissionScoringState",
+    "mode": "refusal"
+  },
+  {
+    "id": "mastery-sealed-scoring-input-refusal",
+    "entry": "convex:learnV2Mastery:getSealedMasteryScoringInput",
+    "mode": "refusal"
+  },
+  {
+    "id": "reports-read-source-page-refusal",
+    "entry": "convex:learnV2MeasurementReports:readSourcePage",
+    "mode": "refusal"
+  },
+  {
+    "id": "reports-read-inventory-record-refusal",
+    "entry": "convex:learnV2MeasurementReports:readInventoryRecord",
+    "mode": "refusal"
+  },
+  {
+    "id": "tasks-create-internal",
+    "entry": "convex:tasks:createInternal",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_folderId"
+      }
+    ]
+  },
+  {
+    "id": "scheduled-tasks-create-internal",
+    "entry": "scheduled:convex:tasks:createInternal",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_folderId"
+      }
+    ]
+  },
+  {
+    "id": "lifecycle-list-learning-voids",
+    "entry": "convex:learnV2Lifecycle:listLearningVoids",
+    "mode": "success",
+    "allowReadSavings": {
+      "reason": "Void listing reuses the owner authority from its access check."
+    }
+  },
+  {
+    "id": "calendar-events-list-by-user",
+    "entry": "convex:calendarEvents:listByUser",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "calendar-events-list-scheduled",
+    "entry": "convex:calendarEvents:listScheduled",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "flashcard-rooms-create-course-scoped",
+    "entry": "convex:flashcardRooms:createCourseScopedRoom",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_folderId"
+    }
+  },
+  {
+    "id": "scheduled-flashcard-rooms-create-course-scoped",
+    "entry": "scheduled:convex:flashcardRooms:createCourseScopedRoom",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_folderId"
+    }
+  },
+  {
+    "id": "flashcard-rooms-create-card",
+    "entry": "convex:flashcardRooms:createCard",
+    "mode": "success"
+  },
+  {
+    "id": "flashcard-rooms-update-card",
+    "entry": "convex:flashcardRooms:updateCard",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "flashcard-rooms-generate-cards",
+    "entry": "convex:flashcardRooms:generateRoomCards",
+    "mode": "success"
+  },
+  {
+    "id": "review-items-extract-from-section",
+    "entry": "convex:reviewItems:extractFromSection",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "scheduled-review-items-extract-from-section",
+    "entry": "scheduled:convex:reviewItems:extractFromSection",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "quiz-assessments-list-pending",
+    "entry": "convex:quizAnswerAssessments:listPendingForAttempt",
+    "mode": "success"
+  },
+  {
+    "id": "quiz-assessments-list-pending-shadow",
+    "entry": "convex:quizAnswerAssessments:listPendingForShadowAttempt",
+    "mode": "success"
+  },
+  {
+    "id": "quiz-assessments-claim-shadow-batch",
+    "entry": "convex:quizAnswerAssessments:claimShadowBatch",
+    "mode": "success"
+  },
+  {
+    "id": "quiz-assessments-claim-batch",
+    "entry": "convex:quizAnswerAssessments:claimBatch",
+    "mode": "success"
+  },
+  {
+    "id": "quizzes-create-with-questions",
+    "entry": "convex:quizzes:createWithQuestions",
+    "mode": "success"
+  },
+  {
+    "id": "quizzes-create-course-scoped",
+    "entry": "convex:quizzes:createCourseScopedQuiz",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-quizzes-create-course-scoped",
+    "entry": "scheduled:convex:quizzes:createCourseScopedQuiz",
+    "mode": "success"
+  },
+  {
+    "id": "courses-create",
+    "entry": "convex:courses:create",
+    "mode": "success"
+  },
+  {
+    "id": "courses-get-calendar-sync-page",
+    "entry": "convex:courses:getCalendarSyncPage",
+    "mode": "success"
+  },
+  {
+    "id": "documents-counts-by-folder",
+    "entry": "convex:documents:countsByFolder",
+    "mode": "success"
+  },
+  {
+    "id": "documents-delete-document",
+    "entry": "convex:documents:deleteDocument",
+    "mode": "success"
+  },
+  {
+    "id": "documents-get-teaching-scope",
+    "entry": "convex:documents:getTeachingScope",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "folders-set-reference-scope",
+    "entry": "convex:folders:setReferenceScope",
+    "mode": "success"
+  },
+  {
+    "id": "folders-delete-folder",
+    "entry": "convex:folders:deleteFolder",
+    "mode": "success"
+  },
+  {
+    "id": "folders-resolve-scope",
+    "entry": "convex:folders:resolveScope",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-today-get-check-pointers",
+    "entry": "convex:learnV2Today:getCheckPointers",
+    "mode": "success"
+  },
+  {
+    "id": "cron-cleanup-terminal-tasks",
+    "entry": "cron:cleanup terminal tasks",
+    "mode": "success"
+  },
+  {
+    "id": "cron-check-missed-calendar-sessions",
+    "entry": "cron:check missed calendar sessions",
+    "mode": "success"
+  },
+  {
+    "id": "cron-rescue-calendar-event-cleanup",
+    "entry": "cron:rescue calendar event cleanup",
+    "mode": "success"
+  },
+  {
+    "id": "cron-purge-terminal-calendar-cleanup",
+    "entry": "cron:purge terminal calendar event cleanup",
+    "mode": "success"
+  },
+  {
+    "id": "cron-resume-stale-course-deletion",
+    "entry": "cron:resume stale course deletion jobs",
+    "mode": "success"
+  },
+  {
+    "id": "cron-cleanup-rate-limits",
+    "entry": "cron:cleanup distributed rate limits",
+    "mode": "success"
+  },
+  {
+    "id": "cron-cleanup-undispatched-searches",
+    "entry": "cron:cleanup undispatched Learn V2 searches",
+    "mode": "success"
+  },
+  {
+    "id": "cron-recover-expired-blueprint-jobs",
+    "entry": "cron:recover expired Learn V2 blueprint jobs",
+    "mode": "success"
+  },
+  {
+    "id": "nitro-calendar-disconnect",
+    "entry": "nitro:POST /api/calendar/disconnect",
+    "mode": "success"
+  },
+  {
+    "id": "nitro-learn-v2-calendar-disconnect",
+    "entry": "nitro:POST /api/learn-v2/calendar/disconnect",
+    "mode": "success"
+  },
+  {
+    "id": "nitro-quiz-assess-attempt",
+    "entry": "nitro:POST /api/quiz/assess-attempt",
+    "mode": "success"
   }
 ]
