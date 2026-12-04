@@ -13,6 +13,8 @@ const emit = defineEmits<{ checks: [LearnTodayCheckPointer[]] }>()
 
 const client = import.meta.client ? useConvex() : null
 const links = shallowRef<Link[]>([])
+const lastFirstPage = shallowRef<TodayCheckEnvelope | null>(null)
+const restarting = ref(false)
 let fresh = false
 let restarts = 0
 
@@ -44,6 +46,7 @@ function open(index: number, cursor: string | null) {
 }
 
 function restart() {
+  restarting.value = true
   truncate(0)
   if (restarts >= MAX_RESTARTS) return
   restarts += 1
@@ -55,6 +58,10 @@ function advance(index: number) {
   const page = links.value[index]?.page
   if (!page) return
   if (page.status === 'restart_required') return restart()
+  if (index === 0) {
+    restarting.value = false
+    lastFirstPage.value = page.status === 'available' ? page : null
+  }
   const cursor = page.status === 'available' && !page.isDone ? page.continueCursor : null
   if (!cursor) {
     restarts = 0
@@ -66,6 +73,8 @@ function advance(index: number) {
 watch(() => envelope, (head) => {
   if (!head) {
     fresh = false
+    restarting.value = false
+    lastFirstPage.value = null
     return truncate(0)
   }
   if (head.status === 'unavailable' && head.reasonCode === 'pointer_page_budget') {
@@ -81,7 +90,8 @@ onScopeDispose(() => truncate(0))
 
 const checks = computed(() => {
   const rows = new Map<string, LearnTodayCheckPointer>()
-  const candidates = [lock, ...links.value.flatMap(link => link.page?.status === 'available' ? link.page.checks : [])]
+  const pages = restarting.value ? [lastFirstPage.value] : links.value.map(link => link.page)
+  const candidates = [lock, ...pages.flatMap(page => page?.status === 'available' ? page.checks : [])]
   for (const candidate of candidates) {
     const parsed = candidate ? learnTodayCheckPointerSchema.safeParse(candidate) : null
     if (!parsed?.success) continue

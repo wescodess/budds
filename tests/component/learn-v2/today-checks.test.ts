@@ -274,13 +274,13 @@ describe('Today check rows', () => {
     expect(saved.get('[data-testid="learn-v2-start"]').exists()).toBe(true)
   })
 
-  it('discards collected pages and requests page one again on restart_required', async () => {
+  it('discards collected pages and requests page one again on restart_required, keeping the first page until a fresh one arrives', async () => {
     serve({ cursor: 'stale' }, { status: 'restart_required', reasonCode: 'cursor_expired', checks: [], isDone: false, continueCursor: null })
     const first = envelope(['a', 'b', 'c', 'd'].map(reference => pointer(reference, 'saved_scoring')), { isDone: false, continueCursor: 'stale' })
     const wrapper = await mountChecks({ envelope: first })
     await flushPromises()
     expect(pointerArgs()).toEqual([{ cursor: 'stale' }, {}])
-    expect(rows(wrapper)).toHaveLength(0)
+    expect(rows(wrapper).map((row: any) => row.attributes('data-check-reference'))).toEqual(['a', 'b', 'c', 'd'])
 
     serve({}, envelope(['a', 'b', 'c', 'e'].map(reference => pointer(reference, 'result_ready')), { isDone: false, continueCursor: 'fresh' }))
     await flushPromises()
@@ -291,6 +291,44 @@ describe('Today check rows', () => {
       .toEqual(['a:result_ready', 'b:result_ready', 'c:result_ready', 'e:result_ready', 'f:closed'])
     expect(pointerArgs().filter(args => args.cursor === 'stale')).toHaveLength(1)
     expect(subscriptions.find(item => item.args.cursor === 'stale')!.active).toBe(false)
+  })
+
+  it('keeps the last first page, including ready results, when restarts run out, and replaces it only with a fresh page', async () => {
+    serve({ cursor: 'stale' }, { status: 'restart_required', reasonCode: 'cursor_expired', checks: [], isDone: false, continueCursor: null })
+    serve({}, { status: 'restart_required', reasonCode: 'cursor_expired', checks: [], isDone: false, continueCursor: null })
+    const first = envelope([pointer('a', 'result_ready'), pointer('b', 'saved_scoring')], { isDone: false, continueCursor: 'stale' })
+    const wrapper = await mountChecks({ envelope: first })
+    await flushPromises()
+    expect(pointerArgs().filter(args => !('cursor' in args))).toHaveLength(3)
+    expect(rows(wrapper).map((row: any) => `${row.attributes('data-check-reference')}:${row.attributes('data-testid').replace('learn-v2-check-row-', '')}`))
+      .toEqual(['a:result_ready', 'b:saved_scoring'])
+    expect(subscriptions.every(item => !item.active)).toBe(true)
+
+    await wrapper.setProps({ envelope: envelope([pointer('c', 'closed')]) })
+    await flushPromises()
+    expect(rows(wrapper).map((row: any) => row.attributes('data-check-reference'))).toEqual(['c'])
+  })
+
+  it('shows no rows when the fresh first page says checks are unavailable', async () => {
+    serve({ cursor: 'stale' }, { status: 'restart_required', reasonCode: 'cursor_expired', checks: [], isDone: false, continueCursor: null })
+    serve({}, { status: 'unavailable', reasonCode: 'capability_disabled', checks: [], isDone: true, continueCursor: null })
+    const wrapper = await mountChecks({ envelope: envelope([pointer('a', 'result_ready')], { isDone: false, continueCursor: 'stale' }) })
+    await flushPromises()
+    expect(rows(wrapper)).toHaveLength(0)
+  })
+
+  it('gives Today check and session actions the 44px action height at phone width', async () => {
+    const wrapper = await mountSession({ checkPointers: envelope([pointer('s', 'saved_scoring'), pointer('u', 'result_unconfirmed'), pointer('c', 'closed'), pointer('r', 'result_ready')]) })
+    for (const state of ['saved_scoring', 'result_unconfirmed', 'closed', 'result_ready']) {
+      const link = wrapper.get(`[data-testid="learn-v2-check-row-${state}"] [data-testid="learn-v2-check-row-link"]`)
+      expect(link.classes()).toEqual(expect.arrayContaining(['min-h-11', 'min-w-11', 'justify-center']))
+    }
+    expect(wrapper.get('[data-testid="learn-v2-leave"]').classes()).toContain('min-h-11')
+    for (const testId of ['learn-v2-evidence-context', 'learn-v2-accessibility-preferences']) {
+      const details = wrapper.get(`[data-testid="${testId}"]`)
+      expect(details.get('summary').classes()).toContain('min-h-11')
+      expect(details.classes()).not.toContain('py-3')
+    }
   })
 
   it('requests its own first page when Today ran out of read budget', async () => {

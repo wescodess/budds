@@ -169,8 +169,14 @@ export function useCanvasCheck(options: {
   })
   const availability = computed(() => teaching.value?.availability ?? null)
   const feedbackPublishing = computed(() => availability.value?.feedback === 'feedback_publishing')
+  const MAX_PUBLISH_ATTEMPTS = 3
+  const feedbackPublishBusy = ref(false)
+  const publishAttempts = ref(0)
+  const publishFor = ref<string | null>(null)
+  const feedbackStalled = computed(() => feedbackPublishing.value && !feedbackPublishBusy.value
+    && publishFor.value === submissionId.value && publishAttempts.value >= MAX_PUBLISH_ATTEMPTS)
   const teachingSettled = computed(() => hasSealedReceipt.value && (teachingQuery.data.value?.status === 'unavailable'
-    || availability.value?.feedback === 'available' || availability.value?.feedback === 'unavailable'))
+    || availability.value?.feedback === 'available' || availability.value?.feedback === 'unavailable' || feedbackStalled.value))
   const feedback = computed(() => {
     const current = view.value
     return current.kind === 'receipt' && (current.receipt === 'passed' || current.receipt === 'not_yet') ? teaching.value?.feedback ?? null : null
@@ -288,25 +294,34 @@ export function useCanvasCheck(options: {
     if (phase === 'submitted_sealed' && id && online && !working && scoreRequestedFor !== id) void score(id)
   }, { flush: 'post', immediate: true })
 
-  const MAX_PUBLISH_ATTEMPTS = 3
-  const feedbackPublishBusy = ref(false)
-  let publishFor: string | null = null
-  let publishAttempts = 0
-
+  const PUBLISH_RETRY_MS = 2000
   let publishRecoveryPending = false
+  let publishRetry: ReturnType<typeof setTimeout> | null = null
+
+  function clearPublishRetry() {
+    if (publishRetry) clearTimeout(publishRetry)
+    publishRetry = null
+  }
 
   async function publishFeedback(id: string) {
-    if (publishFor !== id) {
-      publishFor = id
-      publishAttempts = 0
+    clearPublishRetry()
+    if (publishFor.value !== id) {
+      publishFor.value = id
+      publishAttempts.value = 0
     }
-    if (publishAttempts >= MAX_PUBLISH_ATTEMPTS) return
-    publishAttempts += 1
+    if (publishAttempts.value >= MAX_PUBLISH_ATTEMPTS) return
+    publishAttempts.value += 1
     feedbackPublishBusy.value = true
     try { await publishFeedbackMutation.mutate(teachingReference.value).catch(() => undefined) }
     finally {
       feedbackPublishBusy.value = false
       if (publishRecoveryPending) requestPublication()
+      else if (feedbackPublishing.value && submissionId.value === id && publishAttempts.value < MAX_PUBLISH_ATTEMPTS) {
+        publishRetry = setTimeout(() => {
+          publishRetry = null
+          requestPublication()
+        }, PUBLISH_RETRY_MS * publishAttempts.value)
+      }
     }
   }
 
@@ -325,6 +340,7 @@ export function useCanvasCheck(options: {
   }
 
   watch([feedbackPublishing, submissionId, options.isOnline], requestPublication, { flush: 'post', immediate: true })
+  onScopeDispose(clearPublishRetry)
 
   const practiceAnswer = ref('')
   const practiceMissing = ref(false)
@@ -450,7 +466,7 @@ export function useCanvasCheck(options: {
 
   return {
     view, answer, confidence, answerMissing, confidenceMissing, submitFailure, startFailed, startRefused, busy, restored,
-    canTeachSeparateCase, invalidBySource, feedback, feedbackPublishing, lesson, lessonUnavailable, practice, practiceOffered, help,
+    canTeachSeparateCase, invalidBySource, feedback, feedbackPublishing, feedbackStalled, lesson, lessonUnavailable, practice, practiceOffered, help,
     practiceAnswer, practiceMissing, practiceBusy, practiceFailed, practiceSaved, practiceOpening, practiceOpenFailed,
     assistance, assistanceDenied, assistanceLimit, citationRequest,
     start, submit, retryScore, openPractice, submitPractice, requestAssistance,

@@ -19,7 +19,7 @@ const emit = defineEmits<{ leave: [], today: [], inspectCitation: [origin: HTMLB
 const { isOnline } = useOnlineStatus()
 const {
   view, answer, confidence, answerMissing, confidenceMissing, submitFailure, startFailed, startRefused, busy, restored,
-  invalidBySource, feedback, feedbackPublishing, lesson, lessonUnavailable, practice, practiceOffered, help,
+  invalidBySource, feedback, feedbackPublishing, feedbackStalled, lesson, lessonUnavailable, practice, practiceOffered, help,
   practiceAnswer, practiceMissing, practiceBusy, practiceFailed, practiceSaved, practiceOpening, practiceOpenFailed,
   assistance, assistanceDenied, assistanceLimit, citationRequest,
   start, submit, retryScore, openPractice: openPracticeCase, submitPractice, requestAssistance,
@@ -28,6 +28,7 @@ const {
 const id = useId()
 const notice = ref('')
 const questionHeading = ref<HTMLElement | null>(null)
+const entryHeading = ref<HTMLElement | null>(null)
 const receiptHeading = ref<HTMLElement | null>(null)
 const unavailableHeading = ref<HTMLElement | null>(null)
 const answerField = ref<HTMLTextAreaElement | null>(null)
@@ -89,7 +90,7 @@ const entryHeadings = {
   earlier: 'A check on an earlier topic',
   retained: 'A check on an earlier topic',
 } as const
-const entryHeading = computed(() => (props.binding.timing && entryHeadings[props.binding.timing]) || entryHeadings.earlier)
+const entryTitle = computed(() => (props.binding.timing && entryHeadings[props.binding.timing]) || entryHeadings.earlier)
 
 const savedAtFormat = new Intl.DateTimeFormat(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
 const savedAtLabel = computed(() => receipt.value?.acceptedAt ? savedAtFormat.format(receipt.value.acceptedAt) : null)
@@ -103,6 +104,10 @@ async function focusOn(target: Ref<HTMLElement | null>) {
 
 function isReceiptKind(value: string | undefined): value is CanvasCheckReceiptKind {
   return Boolean(value && value in receiptContent)
+}
+
+function landsOnHeading(kind: CanvasCheckReceiptKind) {
+  return kind === 'invalid' || kind === 'passed' || kind === 'not_yet'
 }
 
 async function announceReceipt(kind: CanvasCheckReceiptKind) {
@@ -122,6 +127,10 @@ async function onStart() {
   questionFocusPending = true
   await start()
   if (startFailed.value) questionFocusPending = false
+  if (startRefused.value) {
+    await nextTick()
+    if (!checkHoldsFocus()) void focusOn(entryHeading)
+  }
 }
 
 watch(viewKey, (next, previous) => {
@@ -135,8 +144,9 @@ watch(viewKey, (next, previous) => {
     notice.value = 'Answer saved and locked'
     void focusOn(receiptHeading)
   }
-  else if (isReceiptKind(next) && next !== previous && (previous === 'open' || next === 'invalid' || next === 'passed' || next === 'not_yet')) {
-    void announceReceipt(next)
+  else if (isReceiptKind(next) && next !== previous) {
+    if (previous === 'open' || landsOnHeading(next)) void announceReceipt(next)
+    else if (isReceiptKind(previous)) notice.value = receiptContent[next].title
   }
   if (mountAnnouncementPending && next !== 'loading' && !isReceiptKind(next)) mountAnnouncementPending = false
 })
@@ -147,6 +157,11 @@ watch(receipt, (current) => {
   mountAnnouncementPending = false
   void announceReceipt(current.receipt)
 }, { immediate: true })
+
+onMounted(() => {
+  const kind = viewKey.value
+  if (!props.announceOnMount && isReceiptKind(kind) && landsOnHeading(kind)) void announceReceipt(kind)
+})
 
 async function onSubmit() {
   await submit()
@@ -196,7 +211,7 @@ async function openPractice() {
     </section>
 
     <section v-else-if="view.kind === 'entry'" data-testid="learn-canvas-check-entry" :aria-labelledby="`${id}-entry`" :class="card">
-      <h2 :id="`${id}-entry`" class="font-dm-sans text-xl font-semibold text-foreground focus:outline-none">{{ entryHeading }}</h2>
+      <h2 :id="`${id}-entry`" ref="entryHeading" tabindex="-1" class="font-dm-sans text-xl font-semibold text-foreground focus:outline-none">{{ entryTitle }}</h2>
       <p v-if="!startRefused" class="mt-2 max-w-xl text-[15px] leading-7 text-muted-foreground">You’ll get one question you haven’t seen. Answer on your own. Once you submit, your answer is locked, practice opens right away, and your result arrives on this page.</p>
       <div class="mt-6 flex flex-wrap gap-3">
         <button v-if="!startRefused" type="button" data-testid="learn-canvas-check-start" :disabled="busy || !isOnline" :class="primaryAction" @click="onStart">Start check<ChevronRight class="h-4 w-4 shrink-0" aria-hidden="true" /></button>
@@ -240,7 +255,7 @@ async function openPractice() {
       <section data-testid="learn-canvas-check-receipt" :data-receipt="receipt.receipt" :aria-labelledby="`${id}-receipt`" :class="card">
         <div class="flex items-start gap-3">
           <component :is="receiptCopy.icon" :class="['mt-1 h-5 w-5 shrink-0', receiptCopy.iconClass]" aria-hidden="true" />
-          <div class="min-w-0 flex-1" role="status">
+          <div data-testid="learn-canvas-check-receipt-status" class="min-w-0 flex-1">
             <h2 :id="`${id}-receipt`" ref="receiptHeading" tabindex="-1" class="font-dm-sans text-xl font-semibold text-foreground focus:outline-none">{{ receiptCopy.title }}</h2>
             <div v-if="receipt.receipt === 'saved'" class="mt-1 text-sm leading-6 text-foreground"><span class="flex items-center gap-2"><LoaderCircle :class="['h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none', attention]" aria-hidden="true" />Getting your result. It will appear here.</span></div>
             <div v-else-if="receiptBody" class="mt-1 text-sm leading-6 text-muted-foreground">{{ receiptBody }}</div>
@@ -263,7 +278,7 @@ async function openPractice() {
             <p data-testid="learn-canvas-check-feedback" class="mt-2 whitespace-pre-wrap break-words text-[15px] leading-7 text-foreground">{{ textHead(feedback.text) }}<span class="whitespace-nowrap">{{ textTail(feedback.text) }}<button v-for="(citation, index) in feedback.citations.slice(0, 1)" :key="citation.sourceRef" type="button" :aria-label="`Source ${index + 1}: ${citation.label}`" :class="citationBadge" @click="inspectCitation($event, citation.sourceRef)">{{ index + 1 }}</button></span><button v-for="(citation, index) in feedback.citations.slice(1)" :key="citation.sourceRef" type="button" :aria-label="`Source ${index + 2}: ${citation.label}`" :class="citationBadge" @click="inspectCitation($event, citation.sourceRef)">{{ index + 2 }}</button></p>
             <p v-for="(citation, index) in feedback.citations" :key="citation.sourceRef" class="mt-1 flex items-center gap-2 text-sm"><span aria-hidden="true" :class="sourceBadge">{{ index + 1 }}</span><button type="button" :class="[textLink, 'gap-2 text-left']" @click="inspectCitation($event, citation.sourceRef)">{{ citation.label }}</button></p>
           </template>
-          <p v-else-if="feedbackPublishing" role="status" data-testid="learn-canvas-check-feedback-publishing" class="mt-4 flex items-center gap-2 text-sm leading-6 text-foreground"><LoaderCircle :class="['h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none', attention]" aria-hidden="true" />Getting feedback on your answer.</p>
+          <p v-else-if="feedbackPublishing" role="status" :data-testid="feedbackStalled ? 'learn-canvas-check-feedback-unavailable' : 'learn-canvas-check-feedback-publishing'" class="mt-4 flex items-center gap-2 text-sm leading-6 text-foreground"><template v-if="feedbackStalled">Feedback isn’t available right now.</template><template v-else><LoaderCircle :class="['h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none', attention]" aria-hidden="true" />Getting feedback on your answer.</template></p>
         </div>
         <div v-if="receipt.receipt === 'passed'" class="mt-5 flex flex-wrap items-center gap-3"><button type="button" data-testid="learn-canvas-check-continue" :class="primaryAction" @click="emit('today')">Continue to today’s session<ChevronRight class="h-4 w-4 shrink-0" aria-hidden="true" /></button></div>
         <div v-if="lessonUnavailable" class="mt-5 flex flex-wrap items-center gap-3"><button type="button" data-testid="learn-canvas-check-leave" :class="secondaryAction" @click="emit('today')">Back to Today</button></div>
