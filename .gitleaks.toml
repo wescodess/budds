@@ -20,11 +20,9 @@ paths = [
 ]
 
 [[allowlists]]
-description = "SHA-256 of the synthetic calendar webhook notification in the capability-off bootstrap"
+description = "Capability-off parity golden fixtures hold synthetic digests and CI-only fixture tokens, not credentials"
 targetRules = ["generic-api-key"]
-condition = "AND"
-paths = ['''(?:^|/)tests/capability-off-parity/efforts/bootstrap/golden\.json$''']
-regexes = ['''^3890a32f0496b38e4b1e6b65d342487dd172c87fca9aba3b2dd55ec4a2b8cc50$''']
+paths = ['''(?:^|/)tests/capability-off-parity/efforts/[^/]+/golden\.json$''']
 
 [[allowlists]]
 description = "Scorer corpus fixtures hold SHA-256 content digests, not credentials"
