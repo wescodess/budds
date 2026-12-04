@@ -23,6 +23,7 @@ type Scoped = { view: string | null, action: ReportAction | null }
 export type ReportNotice = RefreshNotice & Scoped
 export type ReportEvent = { text: string } & Scoped
 type RunId = RunSummary['reportRunId']
+type Outcome = { text?: string, notice?: RefreshNotice }
 
 export type ReportSessionDeps = {
   authority: ReportAuthority
@@ -193,7 +194,8 @@ export function createReportSession(deps: ReportSessionDeps) {
     return cells
   }
 
-  async function fetchView(order: number): Promise<{ value: ReadyView | null, cells: ReportCell[] | null, grantExpiresAt: number | null, received: number } | 'no_grant'> {
+  type Fetched = { value: ReadyView | null, cells: ReportCell[] | null, grantExpiresAt: number | null, received: number, queried: RunId | null }
+  async function fetchView(order: number): Promise<Fetched | 'no_grant'> {
     if (!deps.transport) {
       const found = await bounded(guarded(deps.discover(), { discovery: true }))
       const received = performance.now()
@@ -202,9 +204,10 @@ export function createReportSession(deps: ReportSessionDeps) {
       const grant = found.status === 'available' ? found.grants.find(entry => entry.expiresAt > listedAt) : undefined
       if (!grant) return 'no_grant'
       anchor = { at: listedAt, mono: received }
-      return { value: null, cells: null, grantExpiresAt: grant.expiresAt, received }
+      return { value: null, cells: null, grantExpiresAt: grant.expiresAt, received, queried: null }
     }
-    const value = await bounded(guarded(deps.transport.view(state.refresh), { discovery: true }))
+    const queried = state.refresh
+    const value = await bounded(guarded(deps.transport.view(queried), { discovery: true }))
     const received = performance.now()
     if (order !== issued) throw new Superseded()
     if (value.status !== 'ready') return 'no_grant'
@@ -218,7 +221,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       }
       cells = rest
     }
-    return { value, cells, grantExpiresAt: value.grant.expiresAt, received }
+    return { value, cells, grantExpiresAt: value.grant.expiresAt, received, queried }
   }
 
   function load(action: ReportAction | null = null): Promise<void> {
@@ -261,13 +264,14 @@ export function createReportSession(deps: ReportSessionDeps) {
         state.cells = fetched.cells
         state.grantExpiresAt = fetched.grantExpiresAt
         state.unconfirmed = false
-        state.expired = now !== null && credential.expiresAt <= now
         state.phase = 'ready'
         failures = 0
         refusedSeal = null
-        if (fetched.value?.outcome !== 'open') state.refresh = null
-        if (previous !== viewKey.value && state.notice) state.notice = null
         deps.onConfirmed?.(stamp)
+        if (expire()) return
+        state.expired = false
+        if (fetched.value?.outcome !== 'open' && state.refresh === fetched.queried) state.refresh = null
+        if (previous !== viewKey.value && state.notice) state.notice = null
       } catch (error) {
         if (error instanceof Superseded || order !== issued || !owns() || refusalOf(error)) return
         failures++
@@ -298,6 +302,8 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (seal && !firstRefusal(seal)) {
       issued++
       stopTimers()
+      cancelExport()
+      cancelRefresh()
       Object.assign(state, { phase: 'failed', result: null, cells: null, loading: false, notice: null, event: null, selected: null })
       return
     }
@@ -311,6 +317,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   function cancelRefresh() {
     refreshes++
     state.requesting = false
+    if (state.event?.action === 'refresh' && !state.event.text) state.event = null
   }
   function resetForRecovery() {
     stopTimers()
@@ -334,14 +341,15 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (state.notice?.action === action) state.notice = null
     state.event = { text: '', ...scoped(action) }
   }
-  async function finish(action: ReportAction, outcome: { text?: string, notice?: RefreshNotice }) {
+  async function finish(action: ReportAction, settle: Outcome | (() => Outcome), guard: () => boolean = () => true) {
     await nextTick()
-    if (!owns()) return
+    if (!owns() || !guard()) return
+    const outcome = typeof settle === 'function' ? settle() : settle
     if (outcome.notice) state.notice = { ...outcome.notice, ...scoped(action) }
     const text = outcome.text ?? outcome.notice?.title
     state.event = text ? { text, ...scoped(action) } : state.event?.action === action && !state.event.text ? null : state.event
   }
-  function settledOutcome(): { text?: string } {
+  function settledOutcome(): Outcome {
     const current = view.value
     const key = !state.unconfirmed && !state.loading ? result.value?.announcement : null
     const spoken = key ? ANNOUNCEMENTS[key] : null
@@ -385,11 +393,10 @@ export function createReportSession(deps: ReportSessionDeps) {
         viewerGrantId: current.grant.viewerGrantId, idempotencyKey: `baseline-refresh-${crypto.randomUUID()}`,
         enrollmentStartAt: range.start, enrollmentEndAt: range.end, cutoff,
       })))
-      if (!owns()) return
-      if (response.status === 'requested') state.refresh = response.reportRunId
-      if (requestId !== refreshes) return
+      if (!owns() || requestId !== refreshes) return
       if (response.status === 'disabled') return resetForRecovery()
       if (response.status === 'requested') {
+        state.refresh = response.reportRunId
         state.requesting = false
         await load()
         return
@@ -408,7 +415,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     } finally {
       if (alive && requestId === refreshes) {
         state.requesting = false
-        if (owns()) await finish('refresh', outcome)
+        if (owns()) await finish('refresh', outcome, () => requestId === refreshes && !state.expired)
       }
     }
   }
@@ -428,9 +435,9 @@ export function createReportSession(deps: ReportSessionDeps) {
     const active = () => owns() && exportId === exports && !state.expired && state.result?.report?.manifest.reportRunId === seal.reportRunId
     const live = () => active() && view.value.kind === 'sealed' && view.value.manifest.reportRunId === seal.reportRunId && !!result.value?.exportable
       && !state.loading && !state.requesting && unexpired()
-    const done = (outcome: { text?: string, notice?: RefreshNotice }, check: () => boolean = () => true) => {
+    const done = (outcome: Outcome | (() => Outcome)) => {
       pending = false
-      return check() ? finish('export', outcome) : finish('export', {})
+      return finish('export', outcome, active)
     }
     try {
       const pages = []
@@ -443,7 +450,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         if (page.status !== 'aggregate_page') {
           if (!active()) return null
           await done({ notice: { tone: 'warning', title: 'Export stopped', body: `${reasonText(page.reasonCodes[0] ?? page.status)}.`, recovery: 'refresh' } })
-          void load()
+          if (active()) void load()
           return null
         }
         if (!live()) return null
@@ -458,7 +465,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         filename: `baseline-report-${seal.reportRunId}.json`,
         payload: { version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'aggregate_export' as const, manifest, pages },
         deliverable: live,
-        delivered: () => done({ text: 'Aggregate report downloaded.' }, live),
+        delivered: () => done(() => live() ? { text: 'Aggregate report downloaded.' } : {}),
         abandon: () => done({}),
       }
     } catch (error) {

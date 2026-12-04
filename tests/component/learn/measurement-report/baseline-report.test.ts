@@ -132,6 +132,22 @@ async function startExport(wrapper: Wrapper) {
   ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
   await flushPromises()
 }
+function heldDownloads(api: Api) {
+  const holds: ReturnType<typeof deferred>[] = []
+  const original = api.download.getMockImplementation()!
+  api.download.mockImplementation(async (id, cursor) => {
+    const hold = deferred()
+    holds.push(hold)
+    await hold.promise
+    return original(id, cursor)
+  })
+  return { holds, original }
+}
+const requested = (id: string): LearnV2ReportRequest => ({ version: VERSION, status: 'requested', reportRunId: id as never })
+function recover(session: { refusedElsewhere: (at: number, reason: 'denied') => void }) {
+  const stamps = useState<number>('learn-report-discovery-clock')
+  session.refusedElsewhere(++stamps.value, 'denied')
+}
 
 beforeAll(async () => {
   (await mountSuspended(defineComponent({ render: () => null }))).unmount()
@@ -1195,18 +1211,6 @@ describe('Baseline report: superseded and cancelled work stays quiet', () => {
 })
 
 describe('Baseline report: cancelled exports stay cancelled', () => {
-  function heldDownloads(api: Api) {
-    const holds: ReturnType<typeof deferred>[] = []
-    const original = api.download.getMockImplementation()!
-    api.download.mockImplementation(async (id, cursor) => {
-      const hold = deferred()
-      holds.push(hold)
-      await hold.promise
-      return original(id, cursor)
-    })
-    return { holds, original }
-  }
-
   it('ignores a receipt for an export that Refresh cancelled', async () => {
     const { created } = exportSpies()
     const { wrapper, api } = await mount(sealedSpec())
@@ -1314,5 +1318,157 @@ describe('Baseline report: token expiry supersedes reads', () => {
     expect(api.readCells).toHaveBeenCalledTimes(pages)
     expect(session.state.refresh).toBe('run_next')
     expect(text(wrapper, 'baseline-live')).not.toBe('The new report sealed and is now shown.')
+  })
+})
+
+describe('Baseline report: cancelled Refreshes stay cancelled', () => {
+  it('ignores a requested receipt for a Refresh that recovery cancelled', async () => {
+    const { wrapper, api, reports } = await mount(sealedSpec())
+    const session = reports().session.value!
+    const request = deferred<LearnV2ReportRequest>()
+    api.request.mockReturnValueOnce(request.promise)
+    await click(wrapper, 'baseline-refresh')
+    expect(session.state.requesting).toBe(true)
+    recover(session)
+    await flushPromises()
+    expect(session.state.requesting).toBe(false)
+    request.resolve(requested('run_stale'))
+    await flushPromises()
+    expect(session.state.refresh).toBeNull()
+    expect(attr(wrapper, 'baseline-refresh', 'disabled')).toBeUndefined()
+    expect(api.view).not.toHaveBeenCalledWith('run_stale')
+  })
+
+  it('keeps a cancelled Refresh from overwriting the Refresh that replaced it', async () => {
+    const { wrapper, api, set, reports } = await mount(sealedSpec())
+    const session = reports().session.value!
+    const first = deferred<LearnV2ReportRequest>()
+    const second = deferred<LearnV2ReportRequest>()
+    api.request.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    await click(wrapper, 'baseline-refresh')
+    recover(session)
+    await flushPromises()
+    await click(wrapper, 'baseline-refresh')
+    expect(api.request).toHaveBeenCalledTimes(2)
+    first.resolve(requested('run_stale'))
+    await flushPromises()
+    expect(session.state.refresh).toBeNull()
+    expect(session.state.requesting).toBe(true)
+    set(BUILDING)
+    second.resolve(requested('run_next'))
+    await flushPromises()
+    expect(session.state.refresh).toBe('run_next')
+    expect(api.view).toHaveBeenLastCalledWith('run_next')
+    expect(api.view).not.toHaveBeenCalledWith('run_stale')
+  })
+
+  it('drops a Refresh notice that recovery cancels while it is being posted', async () => {
+    const { wrapper, api, reports } = await mount(sealedSpec())
+    const session = reports().session.value!
+    const request = deferred<LearnV2ReportRequest>()
+    api.request.mockReturnValueOnce(request.promise)
+    await click(wrapper, 'baseline-refresh')
+    api.view.mockImplementation(() => deferred<LearnV2ReportView>().promise)
+    request.reject(new Error('network'))
+    for (let tick = 0; tick < 50 && session.state.requesting; tick++) await Promise.resolve()
+    expect(session.state.requesting).toBe(false)
+    recover(session)
+    await flushPromises()
+    expect(session.state.notice).toBeNull()
+    expect(wrapper.find('[data-testid="baseline-banner-notice"]').exists()).toBe(false)
+  })
+
+  it('does not announce a download that recovery cancelled during delivery', async () => {
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:baseline')
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const { wrapper, api, reports } = await mount(sealedSpec())
+    const session = reports().session.value!
+    const clicks = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {
+      api.view.mockImplementation(() => deferred<LearnV2ReportView>().promise)
+      queueMicrotask(() => recover(session))
+    })
+    await startExport(wrapper)
+    expect(clicks).toHaveBeenCalledTimes(1)
+    expect(session.state.event?.text ?? '').not.toBe('Aggregate report downloaded.')
+  })
+
+  it('cancels an in-flight Refresh when its seal refuses twice and the session fails closed', async () => {
+    const { wrapper, api, reports } = await mount(sealedSpec())
+    const session = reports().session.value!
+    const request = deferred<LearnV2ReportRequest>()
+    api.request.mockReturnValueOnce(request.promise)
+    await click(wrapper, 'baseline-refresh')
+    api.readCells.mockResolvedValueOnce(failedReceipt() as never).mockRejectedValue(refused('report_access_denied'))
+    await session.load()
+    await flushPromises()
+    expect(status(wrapper)).toBe('failed')
+    expect(session.state.requesting).toBe(false)
+    const reads = api.view.mock.calls.length
+    request.resolve(requested('run_next'))
+    await flushPromises()
+    expect(status(wrapper)).toBe('failed')
+    expect(session.state.refresh).toBeNull()
+    expect(api.view).toHaveBeenCalledTimes(reads)
+  })
+})
+
+describe('Baseline report: a read that finds the token expired by server time', () => {
+  const SHORT: ReportAuthority = { principal: 'viewer-a', expiresAt: FIXTURE_NOW + 60_000 }
+
+  it('keeps the open Refresh for the renewed read', async () => {
+    const now = clock()
+    const { wrapper, api, set, authority, reports } = await mount(sealedSpec(), { now, authority: SHORT })
+    const session = reports().session.value!
+    set(BUILDING)
+    await click(wrapper, 'baseline-refresh')
+    expect(session.state.refresh).toBe('run_next')
+    const sealedNext = sealedSpec(seal('run_next', SCENARIOS.complete(), { cutoff: FIXTURE_NOW }))
+    set({ ...sealedNext, now: SHORT.expiresAt })
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(session.state.expired).toBe(true)
+    expect(session.state.loading).toBe(false)
+    expect(session.state.refresh).toBe('run_next')
+    expect(session.activeTimers).toBe(0)
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    set(sealedNext)
+    authority.value = { principal: 'viewer-a', expiresAt: FIXTURE_NOW + 3_600_000 }
+    await flushPromises()
+    expect(api.view).toHaveBeenLastCalledWith('run_next')
+    expect(text(wrapper, 'baseline-live')).toBe('The new report sealed and is now shown.')
+  })
+
+  it('cancels an in-flight export', async () => {
+    const now = clock()
+    const { created } = exportSpies()
+    const { wrapper, api, set, reports } = await mount(sealedSpec(), { now, authority: SHORT })
+    const session = reports().session.value!
+    const { holds } = heldDownloads(api)
+    await startExport(wrapper)
+    expect(session.state.exporting).toBe(true)
+    set({ ...sealedSpec(), now: SHORT.expiresAt })
+    await session.load()
+    expect(session.state.expired).toBe(true)
+    expect(session.state.exporting).toBe(false)
+    holds[0]!.resolve()
+    await flushPromises()
+    expect(api.download).toHaveBeenCalledTimes(1)
+    expect(created).toHaveLength(0)
+  })
+
+  it('cancels an in-flight Refresh', async () => {
+    const now = clock()
+    const { wrapper, api, set, reports } = await mount(sealedSpec(), { now, authority: SHORT })
+    const session = reports().session.value!
+    const request = deferred<LearnV2ReportRequest>()
+    api.request.mockReturnValueOnce(request.promise)
+    await click(wrapper, 'baseline-refresh')
+    set({ ...sealedSpec(), now: SHORT.expiresAt })
+    await session.load()
+    expect(session.state.expired).toBe(true)
+    expect(session.state.requesting).toBe(false)
+    request.resolve(requested('run_next'))
+    await flushPromises()
+    expect(session.state.refresh).toBeNull()
+    expect(api.view).not.toHaveBeenCalledWith('run_next')
   })
 })
