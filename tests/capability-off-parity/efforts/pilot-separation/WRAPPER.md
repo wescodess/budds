@@ -55,3 +55,20 @@ From the registered validators of the 687 root Convex functions on the PR head:
 - 61 can add more than one in the worst case. These are owned writers with root-table targets, and unowned internal functions with more than one target or any root target.
 
 "At most one compact empty range" does not hold for those 61 without a production change. For an owned writer, the worst case happens only when the handler writes before loading its root targets.
+
+## At runtime
+
+The 61 are a static worst case. The owned writers sampled (`folders:renameFolder`, `folders:createSubfolder`, `tasks:create`, `documents:createDocument`, `learnV2Lifecycle:createLearningVoid`) load their folder before the first write. The root check then finds it resolved and reads nothing more. Each case's read trace shows the real cost.
+
+The 16 unowned internal functions in the 61 do pay per target. Their targets in tables that do not store scope are checked even after the handler loads them.
+
+## Same-owner parity
+
+#620 requires an ordinary call to cost the same whether the caller has no pilot, another user has one, or the caller has one. `server/api/pilot-ordinary-registrations.test.ts` checks this for every registration, and its "same owner" setup is a provisioned-only pilot. Today every check stays target-precise, so all three setups read the same empty ranges.
+
+A single owner-level read cannot keep that. Any read that finds a provisioned-only marker returns the marker document when the caller owns one, so the same-owner setup pays one more range and one more document than no pilot. It also puts the marker in the read set of the caller's ordinary transactions, so they conflict with retirement and withdrawal writes to that marker.
+
+The candidate patch (`~/.budds-orchestrator/620-wrapper-owner-gate.patch`, with tests in `620-wrapper-owner-gate.test.ts`) does exactly that:
+
+- It cuts the ordinary probes from 3 ranges to 1.
+- It fails about 420 more existing tests than the unchanged code: 258 of them in the same-owner registration parity suite, plus Separation, reports, export and Today tests.

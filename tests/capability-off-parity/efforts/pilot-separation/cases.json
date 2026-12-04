@@ -606,5 +606,54 @@
         }
       ]
     }
+  },
+  {
+    "id": "deletion-worker-deletes-user-row",
+    "entry": "convex:accountDeletion:runDeletionBatch",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-deletion-worker-completes",
+    "entry": "scheduled:convex:accountDeletion:runDeletionBatch",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotInventoryWalkOwners.by_userId"
+    }
+  },
+  {
+    "id": "pending-cleanup-read",
+    "entry": "convex:accountDeletion:getPendingCleanup",
+    "mode": "success"
+  },
+  {
+    "id": "convex-storage-cleanup",
+    "entry": "convex:accountDeletion:performConvexStorageCleanup",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-convex-storage-cleanup",
+    "entry": "scheduled:convex:accountDeletion:performConvexStorageCleanup",
+    "mode": "success"
+  },
+  {
+    "id": "retry-convex-storage-cleanup",
+    "entry": "convex:accountDeletion:retryPendingCleanupRow",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-retry-convex-storage-cleanup",
+    "entry": "scheduled:convex:accountDeletion:retryPendingCleanupRow",
+    "mode": "success"
+  },
+  {
+    "id": "cron-rescues-due-storage-cleanup",
+    "entry": "cron:rescue pending external cleanup",
+    "mode": "success"
+  },
+  {
+    "id": "cron-resumes-stale-deletion",
+    "entry": "cron:resume stale account deletion jobs",
+    "mode": "success"
   }
 ]
