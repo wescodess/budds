@@ -356,7 +356,8 @@ export function assertInertDefinition(item: Pick<CapturedCase, 'definition'>, ex
   if (typeof definition.inertWhileOff.reason !== 'string' || !definition.inertWhileOff.reason.trim()) {
     throw new Error(`${definition.id} inertWhileOff requires a non-empty reason`)
   }
-  if (!exists || definition.mode === 'disabled' || definition.disabled || definition.compactRange || definition.allowReadSavings
+  validateReadSavings(definition)
+  if (!exists || definition.mode === 'disabled' || definition.disabled || definition.compactRange
     || definition.allowIndexSubstitution || !functionTarget(entry, entries)) {
     throw new Error(`${definition.id} inertWhileOff needs an existing base Convex function and exact evidence`)
   }
