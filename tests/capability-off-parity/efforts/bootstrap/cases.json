@@ -8,5 +8,11 @@
   { "id": "auth-proxy-session-read", "entry": "middleware:/:server/middleware/auth-proxy.ts", "mode": "success" },
   { "id": "section-cache-refuses-anonymous", "entry": "nitro:GET /api/learn/section-cache-payload", "mode": "refusal" },
   { "id": "calendar-webhook-accepted", "entry": "convex-http:POST /learn-v2/calendar/webhook", "mode": "success" },
-  { "id": "calendar-webhook-refused", "entry": "convex-http:POST /learn-v2/calendar/webhook", "mode": "refusal" }
+  { "id": "calendar-webhook-refused", "entry": "convex-http:POST /learn-v2/calendar/webhook", "mode": "refusal" },
+  { "id": "report-discovery-disabled", "entry": "convex:learnV2MeasurementReports:discoverReports", "mode": "success",
+    "inertWhileOff": { "reason": "Report discovery returns the disabled envelope while reports are off" } },
+  { "id": "family-invalidation-absent", "entry": "convex:learnV2MeasurementItems:invalidateFamily", "mode": "refusal",
+    "inertWhileOff": { "reason": "Measurement families cannot exist while measurement is off" } },
+  { "id": "cron-purges-response-rejections", "entry": "cron:purge expired Learn V2 response rejections", "mode": "success",
+    "inertWhileOff": { "reason": "Only measurement-plane response receipts are read and deleted" } }
 ]

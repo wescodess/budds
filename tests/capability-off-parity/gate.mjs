@@ -117,7 +117,7 @@ try {
           writeFileSync(golden, canonicalJson(captured))
         } else {
           assertCapturedArtifact(JSON.parse(readFileSync(golden, 'utf8')), captured, pin)
-          testTree(replayHead ? root : checkout, { mode: 'check', effort, base: pin, input: fresh,
+          testTree(replayHead ? root : checkout, { mode: 'check', effort, base: pin, input: fresh, head: replayHead,
             changed: replayHead ? changed : [] }, replayHead ? join(scratch, `nuxt-head-${effort}`) : undefined)
         }
       }

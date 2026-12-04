@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { api, components, internal } from '../../../../convex/_generated/api'
+import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../../../../shared/learn-v2-measurement-report'
 import type { Backend } from '../../convex-test-adapter'
 import { CLOCK } from '../../environment'
 import type { Input } from '../../model'
@@ -66,4 +67,12 @@ export const setup = {
   async 'calendar-webhook-refused'() {
     return { request: { method: 'POST', path: '/learn-v2/calendar/webhook' } }
   },
+  async 'report-discovery-disabled'(t) {
+    await t.withIdentity(identity).mutation(api.users.upsertUser, {})
+    return { identity, args: { version: LEARN_V2_MEASUREMENT_REPORT_VERSION } }
+  },
+  async 'family-invalidation-absent'() {
+    return { args: { tokenIdentifier: identity.tokenIdentifier, familyId: '99999999learnMeasurementFamilies', expectedRecordRevision: 1, reasonCode: 'retired' } }
+  },
+  async 'cron-purges-response-rejections'() { return {} },
 } satisfies Record<string, (t: Backend) => Promise<Input>>
