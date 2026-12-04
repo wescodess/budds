@@ -49,7 +49,7 @@ import { getLearnMeasurementScorer } from './lib/learnV2MeasurementScorerInvento
 import { readSavedLearnScoringState } from './lib/learnV2MeasurementScoring'
 import { readMeasurementClaims } from './lib/learnV2MeasurementEvidenceReads'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
-import { LEARN_CANVAS_CHECK_RECEIPT_VERSION, LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION, LEARN_TODAY_CHECK_POINTER_VERSION, isFrozenTodayCanvasAssignment, learnCanvasCheckReceiptSchema, learnTodayCheckPointerSchema, learnTodayCheckRoute, todayCanvasChecksEnabled, type LearnCanvasCheckReceipt, type LearnCanvasCheckTiming, type LearnTodayCheckPointer } from '../shared/learn-v2-today-check'
+import { LEARN_CANVAS_CHECK_RECEIPT_VERSION, LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION, LEARN_TODAY_CHECK_POINTER_VERSION, isFrozenTodayCanvasAssignment, isLearnCanvasAssessmentPurpose, learnCanvasCheckReceiptSchema, learnTodayCheckPointerSchema, learnTodayCheckRoute, todayCanvasChecksEnabled, type LearnCanvasCheckReceipt, type LearnCanvasCheckTiming, type LearnTodayCheckPointer } from '../shared/learn-v2-today-check'
 import { canvasCheckTiming, todayCheckLabel } from './lib/learnV2TodayCheckLabel'
 import { canvasPilotDecision, hasTodayReadRoom, isTodayDeliveryRefusal, queueTodayDeliveryInterruption, readTodayAdmission, recordTodayDeliveryInterruption, recordTodayResponseRefusal, requireTodayDeliveryMutation,
   todayDeliveryAccessDenied, TODAY_PLAYABILITY_READ_LIMIT, usesTodayAdmission } from './lib/learnV2TodayAdmission'
@@ -1045,7 +1045,7 @@ async function canvasAssessmentStartReason(ctx: QueryCtx | MutationCtx, userId: 
 
 function canvasAssessmentPurpose(opportunity: Doc<'learnAssessmentOpportunities'>, stored = false) {
   const kind = opportunity.purpose.kind
-  if ((stored || LEARN_MEASUREMENT_CAPABILITIES.responses) && (kind === 'measurement_cold' || kind === 'measurement_delayed' || kind === 'retained_transfer')) {
+  if ((stored || LEARN_MEASUREMENT_CAPABILITIES.responses) && isLearnCanvasAssessmentPurpose(kind)) {
     return { assessmentPurpose: kind }
   }
   return {}
@@ -1055,7 +1055,7 @@ async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: str
   surface: 'canvas' | 'today_pointer') {
   if (opportunity.userId !== userId || !opportunity.submissionId
     || opportunity.contextPins.kind !== 'session' || !opportunity.contextPins.canvas
-    || !['measurement_cold', 'measurement_delayed', 'retained_transfer'].includes(opportunity.purpose.kind)) return null
+    || !isLearnCanvasAssessmentPurpose(opportunity.purpose.kind)) return null
   ctx = measurementReadContext(ctx, userId)
   return await privacyRead(ctx, userId, ['saved-canvas-check', opportunity._id, opportunity.revision, surface], null, async ctx => {
     const response = await ctx.db.get(opportunity.submissionId!)
@@ -1174,7 +1174,7 @@ export async function readCanvasCheckPointerForOwner(ctx: QueryCtx | MutationCtx
   opportunity: Doc<'learnAssessmentOpportunities'>,
   pointerVersion: typeof LEARN_TODAY_CHECK_POINTER_VERSION | typeof LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION = LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION): Promise<LearnTodayCheckPointer | null> {
   if (opportunity.userId !== userId || opportunity.contextPins.kind !== 'session'
-    || !opportunity.contextPins.canvas || !['measurement_cold', 'measurement_delayed', 'retained_transfer'].includes(opportunity.purpose.kind)) return null
+    || !opportunity.contextPins.canvas || !isLearnCanvasAssessmentPurpose(opportunity.purpose.kind)) return null
   ctx = measurementReadContext(ctx, userId)
   if (opportunity.submissionId) {
     const saved = await savedCanvasCheckForOwner(ctx, userId, opportunity, 'today_pointer')

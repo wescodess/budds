@@ -418,9 +418,9 @@ test('retained pointers classify the retained purpose without exposing its clock
   expect(pointer).toMatchObject({ version: 'learn-v2.today-check-pointer.v2', timing: 'retained' })
   expect(JSON.stringify(pointer)).not.toMatch(/basisAttemptId|clock|dueAt|anchorAt|horizonDays/)
   const canvas = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: opened.attached.threadId, checkReference: cold.delayedCheckId })
-  expect(canvas?.checkReceipt?.checkTiming).toEqual({ version: LEARN_CANVAS_CHECK_TIMING_VERSION, timing: 'retained' })
+  expect(canvas?.checkReceipt).toMatchObject({ state: 'result_ready', assessmentPurpose: 'retained_transfer',
+    checkTiming: { version: LEARN_CANVAS_CHECK_TIMING_VERSION, timing: 'retained' } })
   expect(canvas?.assessment?.checkTiming).toEqual(canvas?.checkReceipt?.checkTiming)
-  expect(canvas?.checkReceipt?.assessmentPurpose).toBe('retained_transfer')
   expect(canvas?.assessment?.assessmentPurpose).toBe('retained_transfer')
 })
 
@@ -521,6 +521,16 @@ test('Canvas purpose survives frozen-cohort rollback while timing and post-seal 
     { checkReference: row.delayedCheckId, includeSavedResponse: false }))
   expect(withoutBody?.checkReceipt).toMatchObject({ assessmentPurpose: 'measurement_cold', body: { bodyAvailability: 'unavailable' } })
   expect(withoutBody?.assessment?.assessmentPurpose).toBe('measurement_cold')
+  vi.stubGlobal('fetch', vi.fn(async () => modelReply()))
+  await f.owner.action(api.learnAdaptive.submitResponse, { threadId: opened.attached.threadId, activityId: opened.attached.activityId,
+    submissionId: enabled.checkReceipt!.submissionId, idempotencyKey: 'purpose_rollback_score_1234567890' })
+  const scored = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: opened.attached.threadId, checkReference: row.delayedCheckId })
+  expect(scored?.checkReceipt).toMatchObject({ state: 'result_ready', assessmentPurpose: 'measurement_cold' })
+  expect(scored?.assessment?.assessmentPurpose).toBe('measurement_cold')
+  const scoredWithoutBody = await f.owner.query(ctx => loadReadyCanvas(ctx, userId, opened.attached.threadId,
+    { checkReference: row.delayedCheckId, includeSavedResponse: false }))
+  expect(scoredWithoutBody?.checkReceipt).toMatchObject({ state: 'result_ready', assessmentPurpose: 'measurement_cold', body: { bodyAvailability: 'unavailable' } })
+  expect(scoredWithoutBody?.assessment?.assessmentPurpose).toBe('measurement_cold')
   await f.t.run(ctx => ctx.db.patch(row._id, { phase: 'reconciliation_required' }))
   const unconfirmed = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: opened.attached.threadId, checkReference: row.delayedCheckId })
   expect(unconfirmed?.checkReceipt).toMatchObject({ state: 'result_unconfirmed', assessmentPurpose: 'measurement_cold' })
@@ -1370,7 +1380,8 @@ test.each(([false, true] as const).flatMap(scored => recoveryChanges.map(change 
     expect(learnCanvasCheckReceiptSchema.parse(canvas?.checkReceipt)).toEqual(canvas?.checkReceipt)
     expect(canvas).toMatchObject({ status: expected === 'closed' ? 'blocked' : expected === 'result_unconfirmed' ? 'reconciling'
       : expected === 'result_ready' ? 'feedback' : 'submitted', checkReceipt: {
-      version: 'learn-v2.canvas-check-receipt.v1', reference: row.delayedCheckId, state: expected, submissionId: accepted.submissionId,
+      version: 'learn-v2.canvas-check-receipt.v1', reference: row.delayedCheckId, state: expected,
+      assessmentPurpose: 'measurement_cold', submissionId: accepted.submissionId,
     }, responsePrompt: null, declaredStimulus: null, responseSpec: null, activity: { primitive: null, evidenceScope: { sourceRefs: [] } } })
     expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: opened.attached.threadId, checkReference: row.delayedCheckId })).toEqual(canvas)
     if (change === 'entitlement') {
