@@ -76,6 +76,9 @@ const zodBuilderMethods = new Set([
 const statelessBuiltinErrorClasses = new Set([
   'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'AggregateError',
 ])
+function isLockedStatelessErrorClass(resolved: string | undefined, specifier: string, imported: string): boolean {
+  return resolved === 'npm:locked' && specifier === 'convex/values' && imported === 'ConvexError'
+}
 const nonEscapingQueryMethods = new Set([
   'includes', 'indexOf', 'lastIndexOf', 'join',
   'has', 'startsWith', 'endsWith', 'trim', 'toLowerCase', 'toUpperCase',
@@ -4512,6 +4515,7 @@ export async function dispositionResolver(
   const parsedModules = new Map<string, ParsedModule>()
   const edges = new Map<string, Edges>()
   const injectedSources = new Map<string, string>()
+  const baseInjectedSources = new Map<string, string>()
   const nitroRuntime = resolverOptions?.nitroRuntime
   const unimport = resolverOptions?.unimport
   const baseRegistrations = resolverOptions?.baseRegistrations
@@ -4954,6 +4958,9 @@ export async function dispositionResolver(
     side: 'head' | 'base',
     seen: Set<string>,
   ): boolean {
+    if (ts.canHaveModifiers(decl) && (ts.getModifiers(decl) ?? []).some(modifier => modifier.kind === SK.DeclareKeyword)) {
+      return false
+    }
     const checkPure = (child: ts.Expression) => isPureModuleInitExpr(child, mod, side, false, 1)
     if (!isPureClassLike(decl, checkPure) || hasMutableStaticMember(decl)) return false
     const name = decl.name?.text
@@ -4977,7 +4984,8 @@ export async function dispositionResolver(
             break
           }
           const nextFile = mod.resolve(imp.specifier)
-          if (!nextFile || !runtimeSource.test(nextFile) || !isKnownImmutableClassExport(nextFile, imp.imported, side, seen)) {
+          if (!isLockedStatelessErrorClass(nextFile, imp.specifier, imp.imported)
+            && (!nextFile || !runtimeSource.test(nextFile) || !isKnownImmutableClassExport(nextFile, imp.imported, side, seen))) {
             ok = false
             break
           }
@@ -5004,7 +5012,8 @@ export async function dispositionResolver(
         const imp = mod.parsed.imports.get(ns.text)
         if (imp?.imported === '*' && !isNameShadowedAt(ns, ns.text, 'import')) {
           const nextFile = mod.resolve(imp.specifier)
-          if (nextFile && runtimeSource.test(nextFile) && isKnownImmutableClassExport(nextFile, base.name.text, side, seen)) {
+          if (isLockedStatelessErrorClass(nextFile, imp.specifier, base.name.text)
+            || (nextFile && runtimeSource.test(nextFile) && isKnownImmutableClassExport(nextFile, base.name.text, side, seen))) {
             continue
           }
         }
@@ -5034,11 +5043,13 @@ export async function dispositionResolver(
       if (exp) {
         if (exp.kind === 'reexport') {
           const nextFile = mod.resolve(exp.specifier)
-          ok = Boolean(nextFile && isKnownImmutableClassExport(nextFile, exp.imported, side, seen))
+          ok = isLockedStatelessErrorClass(nextFile, exp.specifier, exp.imported)
+            || Boolean(nextFile && isKnownImmutableClassExport(nextFile, exp.imported, side, seen))
         } else if (exp.names.length === 1 && !mod.parsed.localDecls.has(exp.names[0]!)) {
           const imp = mod.parsed.imports.get(exp.names[0]!)
           const nextFile = imp ? mod.resolve(imp.specifier) : undefined
-          ok = Boolean(nextFile && imp && isKnownImmutableClassExport(nextFile, imp.imported, side, seen))
+          ok = Boolean(imp && (isLockedStatelessErrorClass(nextFile, imp.specifier, imp.imported)
+            || (nextFile && isKnownImmutableClassExport(nextFile, imp.imported, side, seen))))
         } else {
           const decls = exp.names.length ? exp.names.flatMap(name => mod.parsed.localDecls.get(name) ?? []) : [exp.node]
           if (decls.length === 1) {
@@ -5054,7 +5065,8 @@ export async function dispositionResolver(
                 } else {
                   const imp = mod.parsed.imports.get(expr.text)
                   const nextFile = imp ? mod.resolve(imp.specifier) : undefined
-                  ok = Boolean(nextFile && imp && isKnownImmutableClassExport(nextFile, imp.imported, side, seen))
+                  ok = Boolean(imp && (isLockedStatelessErrorClass(nextFile, imp.specifier, imp.imported)
+                    || (nextFile && isKnownImmutableClassExport(nextFile, imp.imported, side, seen))))
                 }
               }
             }
@@ -5587,6 +5599,7 @@ export async function dispositionResolver(
     }
     const makeImportedImmutableClass = (side: 'head' | 'base') => (binding: { specifier: string, imported: string }) => {
       const resolved = resolveDependency(file, path, binding.specifier)
+      if (isLockedStatelessErrorClass(resolved, binding.specifier, binding.imported)) return true
       return Boolean(resolved && runtimeSource.test(resolved) && isKnownImmutableClassExport(resolved, binding.imported, side))
     }
     const base = emittedModule(
@@ -5794,7 +5807,6 @@ export async function dispositionResolver(
   }
 
   function readModuleForAnalysis(file: string): { parsed: ParsedModule, resolve: (specifier: string) => string | undefined } | undefined {
-    if (file.startsWith('server/') && !injectedSources.has(file)) return undefined
     const path = resolve(root, file)
     if (!existsSync(path)) return undefined
     let parsed = parsedModules.get(file)
@@ -6227,18 +6239,42 @@ export async function dispositionResolver(
   }
 
   async function prepareServerFile(file: string) {
-    if (!unimport || !file.startsWith('server/') || !runtimeSource.test(file) || injectedSources.has(file)) return
-    const path = resolve(root, file)
-    if (!existsSync(path)) return
-    const raw = readFileSync(path, 'utf8')
-    const { code } = await unimport.injectImports(raw)
-    injectedSources.set(file, code)
+    if (!unimport || !file.startsWith('server/') || !runtimeSource.test(file)) return
+    let rawHead: string | undefined
+    if (!injectedSources.has(file)) {
+      const path = resolve(root, file)
+      if (existsSync(path)) {
+        rawHead = readFileSync(path, 'utf8')
+        const { code } = await unimport.injectImports(rawHead)
+        injectedSources.set(file, code)
+        parsedModules.delete(file)
+      }
+    }
+    if (baseSource && !baseInjectedSources.has(file)) {
+      const rawBase = baseSource(file)
+      if (rawBase !== undefined) {
+        if (rawHead !== undefined && rawBase === rawHead && injectedSources.has(file)) {
+          baseInjectedSources.set(file, injectedSources.get(file)!)
+        } else {
+          const { code } = await unimport.injectImports(rawBase)
+          baseInjectedSources.set(file, code)
+        }
+      }
+    }
   }
 
   if (unimport) {
     const serverEntries = new Set<string>()
     for (const entry of registrations.values()) {
       if (entry.source.startsWith('server/')) serverEntries.add(entry.source)
+    }
+    if (baseRegistrations) {
+      for (const entry of baseRegistrations.values()) {
+        if (entry.source.startsWith('server/')) serverEntries.add(entry.source)
+      }
+    }
+    for (const file of allChanges) {
+      if (file.startsWith('server/') && runtimeSource.test(file)) serverEntries.add(file)
     }
     const serverDir = resolve(root, 'server')
     if (existsSync(serverDir)) {
@@ -6588,7 +6624,7 @@ export async function dispositionResolver(
     readModule: (file) => {
       let parsed = baseParsedModules.get(file)
       if (!parsed) {
-        const source = baseSource?.(file)
+        const source = baseInjectedSources.get(file) ?? baseSource?.(file)
         if (source === undefined) return undefined
         parsed = parseModule(file, source)
         baseParsedModules.set(file, parsed)

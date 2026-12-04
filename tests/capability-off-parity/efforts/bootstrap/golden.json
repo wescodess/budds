@@ -1,5 +1,5 @@
 {
-  "base": "01cd633450af367841e57edc31e6c96bbc86a9a3",
+  "base": "440b41ed111c8b55a774efd72a051b5a1e4d80aa",
   "cases": [
     {
       "base": {
@@ -1104,7 +1104,7 @@
       "input": {}
     }
   ],
-  "environment": "992f167d59210d1e0819c4ad4b5b897a0801d65f9d90274b2d2d69918dc9bc6c",
+  "environment": "d80440549532466cb46b801eb26f8218dd0dcd9193b337415a0d7f5df3eac037",
   "proved": [
     {
       "base": {
@@ -8893,13 +8893,13 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "002b148dd9be573eea99ad31b8f58c0ed0091270ea27ac68e1cc80e71f4a0f6f",
+      "argsDigest": "36eab5ef1900325864c8db13bdbc2e61d36cade8b1b2a5112535dec64c30f398",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:tasks:cleanupTerminalTasks",
       "kind": "convex",
       "path": "tasks:cleanupTerminalTasks",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "returnsDigest": "74ee5029879685c72720f6ea598831258f188af444900fffd28c0b0eda38b5b1",
       "source": "convex/tasks.ts",
       "visibility": "internal"
     },
@@ -11085,6 +11085,6 @@
       "target": "convex:tasks:updateProgress"
     }
   ],
-  "schemaDigest": "f8bfb3fc22d5103168f65c0249ae6710c0cec4420e21fe2a7babb05fe2c8b282",
+  "schemaDigest": "a77fccda64d11e938a431edd03d8ea73dfe530741a3cb1f7aebbfeb20f725e4f",
   "version": 1
 }

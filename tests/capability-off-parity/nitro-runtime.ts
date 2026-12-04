@@ -8,7 +8,19 @@ type SyntheticCloudflareEvent = {
   }
 }
 
-function attachSyntheticCloudflareBindings(event: unknown) {
+export function createSyntheticCloudflarePlatform() {
+  return {
+    cloudflare: {
+      env: {
+        AUDIO_OVERVIEW_WORKFLOW: {
+          fetch: (incoming: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(incoming, init),
+        },
+      },
+    },
+  }
+}
+
+export function attachSyntheticCloudflareBindings(event: unknown) {
   if (!event || typeof event !== 'object') return
   const carrier = event as SyntheticCloudflareEvent
   if (!carrier.context || typeof carrier.context !== 'object') return
@@ -19,9 +31,7 @@ function attachSyntheticCloudflareBindings(event: unknown) {
     ? cloudflare.env
     : (cloudflare.env = {})
   if (env.AUDIO_OVERVIEW_WORKFLOW === undefined) {
-    env.AUDIO_OVERVIEW_WORKFLOW = {
-      fetch: (incoming: RequestInfo | URL, init?: RequestInit) => fetch(incoming, init),
-    }
+    env.AUDIO_OVERVIEW_WORKFLOW = createSyntheticCloudflarePlatform().cloudflare.env.AUDIO_OVERVIEW_WORKFLOW
   }
 }
 

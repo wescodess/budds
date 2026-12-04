@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import type { JSONValue } from 'convex/values'
-import { isLearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
-import type { Snapshot } from './convex-test-adapter'
+import { isLearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest.ts'
+import type { ReadTrace, Snapshot } from './convex-test-adapter'
 import type { CapturedCase, InertProof, Observation, Registration } from './model'
 
 const versionSlot = '<version>'
@@ -23,6 +23,8 @@ export const DISABLED_RESPONSES: readonly JSONValue[] = Object.freeze<JSONValue[
   { kind: 'rejected', version: versionSlot, reasonCode: 'disabled' },
   { kind: 'not_admitted', reasonCode: 'disabled', observations: 'no_observations' },
   { version: learnV2VersionSlot, status: 'ordinary' },
+  { allowed: false, kind: 'blocked', code: 'pilot_manifest_not_approved' },
+  { kind: 'blocked', code: 'pilot_manifest_not_approved', retryable: false },
 ])
 
 export const DISABLED_ERRORS: ReadonlyArray<{ message: string, requireEmptyMeasurementRead: boolean }> = Object.freeze([
@@ -45,6 +47,17 @@ export const ordinaryAllowedMeasurementTables = new Set([
 export function isMeasurementPlaneTable(table: string): boolean {
   if (ordinaryAllowedMeasurementTables.has(table)) return false
   return isLearnMeasurementCollection(table) || extraMeasurementPlaneTables.has(table)
+}
+
+const boundedReadSourcePattern = /^([^.]+)\.([^.]+)$/u
+const unboundedEmptyReadIndexes = new Set(['by_creation_time', 'read_for_write'])
+
+export function isBoundedEmptyMeasurementRead(read: ReadTrace): boolean {
+  if (read.component !== '' || !read.range || read.documents !== 0 || read.bytes !== 0) return false
+  const match = boundedReadSourcePattern.exec(read.source)
+  if (!match) return false
+  const [, table, index] = match
+  return !!table && !!index && !unboundedEmptyReadIndexes.has(index) && isMeasurementPlaneTable(table)
 }
 
 function isEmptyInOrdinaryStateMeasurementTable(table: string, tables: ReadonlySet<string>): boolean {

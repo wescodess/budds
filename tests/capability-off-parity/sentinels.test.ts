@@ -26,13 +26,13 @@ import {
   selectEffortsForCheck,
 } from './compare'
 import { CLOCK, CONVEX, environment, matchOutboundResponse, validateOutboundResponders, withPinnedEnvironment } from './environment'
-import { installFetch, withCaseClock } from './execution'
+import { createNitroFetchContext, installFetch, withCaseClock } from './execution'
 import { runGate } from './gate.mjs'
-import { assertInertReplay, inertProof, isDisabledResponse, isMeasurementPlaneTable, matchDisabledError, measurementPlaneTables, requiredMeasurementIds } from './inert'
+import { assertInertReplay, inertProof, isBoundedEmptyMeasurementRead, isDisabledResponse, isMeasurementPlaneTable, matchDisabledError, measurementPlaneTables, requiredMeasurementIds } from './inert'
 import { createServerUnimportFromDirs, resolveNitroRuntime, type NitroRegistration } from './nitro-config'
 import { markNitroHandler } from './nitro-runtime'
 import { analyseSource, assertIsolatedEfforts, dispositionResolver, isRuntimeChange } from './reachability'
-import type { CapturedCase, CapturedProof, Case, ExtraRead, Golden, Observation, ProofObservation, Registration } from './model'
+import type { CapturedCase, CapturedProof, Case, ExtraRead, Golden, Observation, OutboundResponder, ProofObservation, Registration } from './model'
 import type { ProofEnvironment, ProvedCase, ProvedModule, ProvedModuleSummary, ProvedStatus } from './proved'
 import { assertAdditiveSchema, describeSchemaChanges, schemaExport } from './schema'
 
@@ -6597,5 +6597,620 @@ test('class immutability rejects static get/set accessors and inherited mutable 
       const res = await dispositionResolver(dir, ['convex/cls693.ts'], entries, { baseSource: file => localBase[file] })
       expect(res.affected(keep), `expected ${label} to propagate mutable state`).toMatch(expectedPattern)
     }
+  })
+})
+
+test('sequential once and bodyIncludes outbound responders replay deterministically across runs and fail closed on extra calls', async () => {
+  expect(() => validateOutboundResponders([{ url: 'https://api.example.invalid/chat', status: 200, bodyIncludes: '' }]))
+    .toThrow('bodyIncludes must be a non-empty string')
+  expect(() => validateOutboundResponders([{ url: 'https://api.example.invalid/chat', status: 200, bodyIncludes: 123 as unknown as string }]))
+    .toThrow('bodyIncludes must be a non-empty string')
+  expect(() => validateOutboundResponders([{ url: 'https://api.example.invalid/chat', status: 200, once: 'yes' as unknown as boolean }]))
+    .toThrow('once must be a boolean')
+
+  const endpoint = 'https://api.example.invalid/openrouter/v1/chat/completions'
+  const sequentialResponders: OutboundResponder[] = [
+    { method: 'POST', url: endpoint, once: true, status: 200, headers: { 'content-type': 'application/json' }, body: '{"step":1,"utterances":["hi"]}' },
+    { method: 'POST', url: endpoint, once: true, status: 200, headers: { 'content-type': 'application/json' }, body: '{"step":2,"summary":"done"}' },
+  ]
+  const snapshotBefore = JSON.stringify(sequentialResponders)
+  validateOutboundResponders(sequentialResponders)
+
+  const fakeRegistry = { entries: new Map(), http: { lookup: () => undefined } } as unknown as Parameters<typeof installFetch>[0]
+  const fakeBackend = {} as Backend
+  const def: Case = { id: 'sequential-outbound-sentinel', entry: 'nitro:POST /api/audio-overview/interject', mode: 'success' }
+
+  async function runSession(responders: OutboundResponder[], run: () => Promise<unknown>): Promise<Observation> {
+    installFetch(fakeRegistry, fakeBackend, { outbound: responders })
+    try {
+      const { result, trace } = await observe(run)
+      return {
+        outcome: { kind: 'return', value: result as JSONValue },
+        reads: trace.reads,
+        outbound: trace.outbound,
+        writes: trace.writes,
+        scheduled: trace.scheduled,
+        fields: [],
+        queue: [],
+      }
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  }
+
+  const twoSequentialPosts = async () => {
+    const first = await fetch(endpoint, { method: 'POST', body: '{"phase":"dialogue"}' })
+    const second = await fetch(endpoint, { method: 'POST', body: '{"phase":"recap"}' })
+    return [await first.text(), await second.text()]
+  }
+
+  // Run 1 (base) and Run 2 (head) reuse the exact same responders array without mutation.
+  const baseObs = await runSession(sequentialResponders, twoSequentialPosts)
+  const headObs = await runSession(sequentialResponders, twoSequentialPosts)
+  expect(JSON.stringify(sequentialResponders)).toBe(snapshotBefore)
+  expect(baseObs.outcome).toEqual({
+    kind: 'return',
+    value: ['{"step":1,"utterances":["hi"]}', '{"step":2,"summary":"done"}'],
+  })
+  expect(() => compareObservation(def, headObs, baseObs)).not.toThrow()
+
+  // A 3rd call to the same URL fails closed once both once responders are consumed.
+  await expect(runSession(sequentialResponders, async () => {
+    await twoSequentialPosts()
+    try {
+      await fetch(endpoint, { method: 'POST', body: '{"phase":"extra"}' })
+    } catch {
+      return 'swallowed'
+    }
+  })).rejects.toThrow('unconfigured outbound request to https://api.example.invalid')
+
+  // bodyIncludes discriminates same-URL POST payloads and fails closed on unmatched body.
+  const bodyMatchedResponders: OutboundResponder[] = [
+    { method: 'POST', url: endpoint, bodyIncludes: '"schema":"recap"', once: true, status: 200, body: '{"matched":"recap"}' },
+    { method: 'POST', url: endpoint, bodyIncludes: '"schema":"utterances"', once: true, status: 200, body: '{"matched":"utterances"}' },
+  ]
+  validateOutboundResponders(bodyMatchedResponders)
+
+  const bodyMatchedObs = await runSession(bodyMatchedResponders, async () => {
+    const a = await fetch(endpoint, { method: 'POST', body: '{"schema":"utterances","q":"1"}' })
+    const b = await fetch(endpoint, { method: 'POST', body: '{"schema":"recap","q":"2"}' })
+    return [await a.text(), await b.text()]
+  })
+  expect(bodyMatchedObs.outcome).toEqual({
+    kind: 'return',
+    value: ['{"matched":"utterances"}', '{"matched":"recap"}'],
+  })
+  await expect(runSession(bodyMatchedResponders, async () => {
+    try {
+      await fetch(endpoint, { method: 'POST', body: '{"schema":"unknown"}' })
+    } catch {
+      return 'swallowed'
+    }
+  })).rejects.toThrow('unconfigured outbound request to https://api.example.invalid')
+
+  // Tavily search env pin is enabled with deterministic CI-only non-secret config.
+  expect(environment.LEARN_V2_TAVILY_SEARCH_ENABLED).toBe('true')
+  expect(environment.TAVILY_API_KEY).toBe('ci-only-tavily-api-key')
+  expect(Object.hasOwn(environment, 'TAVILY_PROJECT_ID')).toBe(true)
+  expect(environment.TAVILY_PROJECT_ID).toBeNull()
+})
+
+test('readModuleForAnalysis reads unchanged server/utils/* modules symmetrically with baseLookup without false evaluation-order taint', async () => {
+  const keep = fixtureEntry('srv696', 'keep', 'query')
+  const serverCaller = fixtureEntry('srv696', 'serverCaller', 'query')
+  const writerEntry = fixtureEntry('srv696', 'writer', 'mutation')
+  const entries = new Map([keep, serverCaller, writerEntry].map(e => [e.id, e]))
+
+  const mkConvex = (tag: string, withImpure = false) => [
+    `import { mutation, query } from './_generated/server'`,
+    `import { normalizeQuery } from '../server/utils/pureQuery'`,
+    ...(withImpure ? [`import { marker } from '../server/utils/impureBoot'`] : []),
+    `export const keep = query({ args: {}, handler: async () => 'untouched' })`,
+    `export const serverCaller = query({ args: {}, handler: async () => normalizeQuery('hello') })`,
+    `export const writer = mutation({ args: {}, handler: async () => ({ q: normalizeQuery('hello'), tag: '${tag}'${withImpure ? ', m: marker()' : ''} }) })`,
+  ].join('\n')
+
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'server/utils/pureQuery.ts': [
+      `export const MAX_QUERY_LEN = 128`,
+      `export function normalizeQuery(q: string) { return q.trim().slice(0, MAX_QUERY_LEN) }`,
+    ].join('\n'),
+    'server/utils/impureBoot.ts': [
+      `const booted: string[] = []`,
+      `booted.push('init')`,
+      `export function marker() { return booted.length }`,
+    ].join('\n'),
+    'convex/srv696.ts': mkConvex('v1'),
+  }
+
+  await withTempWorkspace(base, async (dir) => {
+    // 1. Without unimport (injectedSources empty), editing `writer` in a Convex file that imports an unchanged
+    //    load-pure `server/utils/*` module must NOT taint untouched sibling `keep` with evaluation-order drift,
+    //    while `serverCaller` (whose call graph enters `server/utils/*`) still fails closed without unimport.
+    writeFileSync(join(dir, 'convex/srv696.ts'), mkConvex('v2'), 'utf8')
+    const res = await dispositionResolver(dir, ['convex/srv696.ts'], entries, { baseSource: file => base[file] })
+    expect(res.affected(writerEntry)).toContain('convex/srv696.ts#writer')
+    expect(res.affected(keep)).toBeUndefined()
+    expect(res.affected(serverCaller)).toContain('unimport')
+
+    // 2. With unimport prepared, both `keep` and `serverCaller` remain unaffected.
+    const synUnimport = await createServerUnimportFromDirs([join(dir, 'server/utils')])
+    const withUnimportRes = await dispositionResolver(dir, ['convex/srv696.ts'], entries, {
+      baseSource: file => base[file],
+      unimport: synUnimport,
+    })
+    expect(withUnimportRes.affected(writerEntry)).toContain('convex/srv696.ts#writer')
+    expect(withUnimportRes.affected(keep)).toBeUndefined()
+    expect(withUnimportRes.affected(serverCaller)).toBeUndefined()
+
+    // 3. Fail-closed: adding an impure `server/utils/*` import still triggers `(module evaluation order changed)`.
+    writeFileSync(join(dir, 'convex/srv696.ts'), mkConvex('v2', true), 'utf8')
+    const impureRes = await dispositionResolver(dir, ['convex/srv696.ts'], entries, { baseSource: file => base[file] })
+    expect(impureRes.affected(keep)).toContain('module evaluation order changed')
+  })
+})
+
+test('class immutability treats locked convex/values#ConvexError as a stateless parent class while rejecting shadowed or mutable variants', async () => {
+  const keep = fixtureEntry('convexErr696', 'keep', 'query')
+  const writerEntry = fixtureEntry('convexErr696', 'writer', 'mutation')
+  const entries = new Map([keep, writerEntry].map(e => [e.id, e]))
+
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'node_modules/convex/values.js': `export class ConvexError extends Error {}\nexport const v = { string: () => ({}) }\n`,
+    'convex/lib/budgetErrors.ts': [
+      `import { ConvexError } from 'convex/values'`,
+      `import { ConvexError as LockedCE } from 'convex/values'`,
+      `import * as vals from 'convex/values'`,
+      `export class ArtifactProjectionBudgetError extends ConvexError {}`,
+      `export class AliasedBudgetError extends LockedCE {}`,
+      `export class NamespacedBudgetError extends vals.ConvexError {}`,
+      `export class DerivedBudgetError extends ArtifactProjectionBudgetError {}`,
+      `export class MutableConvexBudgetError extends ConvexError { static count = 0 }`,
+      `export class AccessorConvexBudgetError extends ConvexError { static get count() { return 0 } static set count(_v: number) {} }`,
+      `export { ConvexError as ReexportedConvexError } from 'convex/values'`,
+    ].join('\n'),
+    'convex/lib/reexportDefaultConvexError.ts': [
+      `import { ConvexError } from 'convex/values'`,
+      `export default ConvexError`,
+    ].join('\n'),
+    'convex/lib/fakeValues.ts': `export class ConvexError extends Error { static count = 0 }\n`,
+    'convex/lib/shadowConvexError.ts': [
+      `class ConvexError { static count = 0 }`,
+      `export class ShadowedConvexErrorSub extends ConvexError {}`,
+    ].join('\n'),
+    'convex/lib/fakeImportConvexError.ts': [
+      `import { ConvexError } from './fakeValues'`,
+      `export class FakeImportedConvexErrorSub extends ConvexError {}`,
+    ].join('\n'),
+    'convex/lib/unimportedConvexError.ts': [
+      `declare class ConvexError extends Error {}`,
+      `export class UnimportedConvexErrorSub extends ConvexError {}`,
+    ].join('\n'),
+    'convex/convexErr696.ts': '',
+  }
+
+  await withTempWorkspace(base, async (dir) => {
+    // 1. Cross-file stateless ConvexError subclasses (named, aliased, namespace, derived, re-exported) stay immutable.
+    for (const [modPath, importClause, clsName] of [
+      ['./lib/budgetErrors', `{ ArtifactProjectionBudgetError }`, 'ArtifactProjectionBudgetError'],
+      ['./lib/budgetErrors', `{ AliasedBudgetError }`, 'AliasedBudgetError'],
+      ['./lib/budgetErrors', `{ NamespacedBudgetError }`, 'NamespacedBudgetError'],
+      ['./lib/budgetErrors', `{ DerivedBudgetError }`, 'DerivedBudgetError'],
+      ['./lib/budgetErrors', `{ ReexportedConvexError }`, 'ReexportedConvexError'],
+      ['./lib/reexportDefaultConvexError', `DefaultConvexError`, 'DefaultConvexError'],
+    ] as const) {
+      const mkSrc = (tag: string) => [
+        `import { mutation, query } from './_generated/server'`,
+        `import ${importClause} from '${modPath}'`,
+        `export const keep = query({ args: {}, handler: async () => ${clsName}.name })`,
+        `export const writer = mutation({ args: {}, handler: async () => ({ n: ${clsName}.name, tag: '${tag}' }) })`,
+      ].join('\n')
+      const okBase = { ...base, 'convex/convexErr696.ts': mkSrc('v1') }
+      writeFileSync(join(dir, 'convex/convexErr696.ts'), mkSrc('v2'), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/convexErr696.ts'], entries, { baseSource: file => okBase[file] })
+      expect(res.affected(writerEntry)).toContain('convex/convexErr696.ts#writer')
+      expect(res.affected(keep), `expected ${clsName} to stay immutable`).toBeUndefined()
+    }
+
+    // 2. Same-file declarations in emittedModule (`isImmutableEmittedClass`) extending locked ConvexError stay immutable.
+    for (const [label, declBlock, clsName] of [
+      [
+        'local named ConvexError subclass',
+        `import { ConvexError } from 'convex/values'\nclass LocalBudgetError extends ConvexError {}`,
+        'LocalBudgetError',
+      ],
+      [
+        'local namespace ConvexError subclass',
+        `import * as vals from 'convex/values'\nclass LocalNsBudgetError extends vals.ConvexError {}`,
+        'LocalNsBudgetError',
+      ],
+      [
+        'local subclass of re-exported ConvexError',
+        `import { ReexportedConvexError } from './lib/budgetErrors'\nclass LocalReexportSub extends ReexportedConvexError {}`,
+        'LocalReexportSub',
+      ],
+      [
+        'local subclass of default-re-exported ConvexError',
+        `import DefaultConvexError from './lib/reexportDefaultConvexError'\nclass LocalDefaultSub extends DefaultConvexError {}`,
+        'LocalDefaultSub',
+      ],
+    ] as const) {
+      const mkSrc = (val: number) => [
+        `import { mutation, query } from './_generated/server'`,
+        declBlock,
+        `export const keep = query({ args: {}, handler: async () => ${clsName}.name })`,
+        `export const writer = mutation({ args: {}, handler: async () => ({ n: ${clsName}.name, val: ${val} }) })`,
+      ].join('\n')
+      const localBase = { ...base, 'convex/convexErr696.ts': mkSrc(1) }
+      writeFileSync(join(dir, 'convex/convexErr696.ts'), mkSrc(2), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/convexErr696.ts'], entries, { baseSource: file => localBase[file] })
+      expect(res.affected(writerEntry)).toContain('convex/convexErr696.ts#writer')
+      expect(res.affected(keep), `expected ${label} to stay immutable`).toBeUndefined()
+    }
+
+    // 3. Fail-closed (cross-file): mutable static field, static accessor, local shadow, fake local import, and unimported global.
+    for (const [modPath, clsName] of [
+      ['./lib/budgetErrors', 'MutableConvexBudgetError'],
+      ['./lib/budgetErrors', 'AccessorConvexBudgetError'],
+      ['./lib/shadowConvexError', 'ShadowedConvexErrorSub'],
+      ['./lib/fakeImportConvexError', 'FakeImportedConvexErrorSub'],
+      ['./lib/unimportedConvexError', 'UnimportedConvexErrorSub'],
+    ] as const) {
+      const mkSrc = (val: number) => [
+        `import { mutation, query } from './_generated/server'`,
+        `import { ${clsName} } from '${modPath}'`,
+        `export const keep = query({ args: {}, handler: async () => (${clsName} as any).count })`,
+        `export const writer = mutation({ args: {}, handler: async () => ((${clsName} as any).count + ${val}) })`,
+      ].join('\n')
+      const mutBase = { ...base, 'convex/convexErr696.ts': mkSrc(1) }
+      writeFileSync(join(dir, 'convex/convexErr696.ts'), mkSrc(2), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/convexErr696.ts'], entries, { baseSource: file => mutBase[file] })
+      expect(res.affected(keep), `expected imported ${clsName} to stay mutable`).toContain(`shares mutable ${clsName}`)
+    }
+
+    // 4. Fail-closed (same-file in emittedModule): shadowed local ConvexError, fake local import, unimported global, and mutable static field.
+    for (const [label, declBlock, clsName] of [
+      [
+        'local shadowed ConvexError',
+        `class ConvexError { static count = 0 }\nclass LocalShadowSub extends ConvexError {}`,
+        'LocalShadowSub',
+      ],
+      [
+        'local fake-imported ConvexError',
+        `import { ConvexError } from './lib/fakeValues'\nclass LocalFakeSub extends ConvexError {}`,
+        'LocalFakeSub',
+      ],
+      [
+        'local unimported ConvexError',
+        `declare class ConvexError extends Error {}\nclass LocalUnimportedSub extends ConvexError {}`,
+        'LocalUnimportedSub',
+      ],
+      [
+        'local ConvexError subclass with mutable static field',
+        `import { ConvexError } from 'convex/values'\nclass LocalMutSub extends ConvexError { static count = 0 }`,
+        'LocalMutSub',
+      ],
+    ] as const) {
+      const mkSrc = (val: number) => [
+        `import { mutation, query } from './_generated/server'`,
+        declBlock,
+        `export const keep = query({ args: {}, handler: async () => (${clsName} as any).count })`,
+        `export const writer = mutation({ args: {}, handler: async () => ((${clsName} as any).count + ${val}) })`,
+      ].join('\n')
+      const localBase = { ...base, 'convex/convexErr696.ts': mkSrc(1) }
+      writeFileSync(join(dir, 'convex/convexErr696.ts'), mkSrc(2), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/convexErr696.ts'], entries, { baseSource: file => localBase[file] })
+      expect(res.affected(keep), `expected ${label} to stay mutable`).toMatch(new RegExp(`shares mutable (?:${clsName}|ConvexError)`, 'u'))
+    }
+  })
+})
+
+test('inertWhileOff allowEmptyMeasurementReads permits bounded empty measurement rollback-drain reads and fails closed otherwise', () => {
+  const reports = captured('report-discovery-disabled')
+  const entry = registrations.get(reports.definition.entry)!
+  const validator = live.head.validators.get(reports.definition.entry)
+  const emptyDueById = { component: '', source: 'learnMeasurementDueWork.by_id', range: true, documents: 0, bytes: 0 }
+  const emptyDueRange = { component: '', source: 'learnMeasurementDueWork.by_duringRollback_and_nextAttemptAt', range: true, documents: 0, bytes: 0 }
+  const emptyOppRange = { component: '', source: 'learnAssessmentOpportunities.byTodayAdmissionWorkPlanPinIdPhaseContextKindPurposeKindCloseAt', range: true, documents: 0, bytes: 0 }
+
+  expect(isBoundedEmptyMeasurementRead(emptyDueById)).toBe(true)
+  expect(isBoundedEmptyMeasurementRead(emptyDueRange)).toBe(true)
+  expect(isBoundedEmptyMeasurementRead(emptyOppRange)).toBe(true)
+  expect(isBoundedEmptyMeasurementRead({ ...emptyDueById, documents: 1, bytes: 64 })).toBe(false)
+  expect(isBoundedEmptyMeasurementRead({ ...emptyDueById, bytes: 1 })).toBe(false)
+  expect(isBoundedEmptyMeasurementRead({ component: '', source: 'folders.by_userId', range: true, documents: 0, bytes: 0 })).toBe(false)
+  expect(isBoundedEmptyMeasurementRead({ component: '', source: 'learnAssessmentExposures.by_userId', range: true, documents: 0, bytes: 0 })).toBe(false)
+  expect(isBoundedEmptyMeasurementRead({ component: '', source: 'learnMeasurementDueWork.by_creation_time', range: true, documents: 0, bytes: 0 })).toBe(false)
+  expect(isBoundedEmptyMeasurementRead({ component: '', source: 'learnMeasurementDueWork.read_for_write', range: false, documents: 0, bytes: 0 })).toBe(false)
+  expect(isBoundedEmptyMeasurementRead({ component: 'betterAuth', source: 'learnMeasurementDueWork.by_id', range: true, documents: 0, bytes: 0 })).toBe(false)
+
+  const baseZeroReads: Observation = { ...reports.base!, reads: [] }
+  const headById: Observation = { ...baseZeroReads, reads: [emptyDueById] }
+  const headRange: Observation = { ...baseZeroReads, reads: [emptyDueRange] }
+  const headOpp: Observation = { ...baseZeroReads, reads: [emptyOppRange] }
+  const rollbackDef: Case = {
+    ...reports.definition,
+    allowEmptyMeasurementReads: { reason: 'bounded empty measurement rollback-drain probe' },
+  }
+  const rollbackItem: CapturedCase = { ...reports, definition: rollbackDef, base: baseZeroReads }
+
+  expect(() => assertInertDefinition(rollbackItem, true, entry, registrations)).not.toThrow()
+  expect(() => assertCaseInventory([rollbackDef], [rollbackItem], new Map([[entry.id, entry]]))).not.toThrow()
+  expect(() => compareObservation(rollbackDef, headById, baseZeroReads, [], { inertProved: true })).not.toThrow()
+  expect(() => compareObservation(rollbackDef, headRange, baseZeroReads, [], { inertProved: true })).not.toThrow()
+  expect(() => compareObservation(rollbackDef, headOpp, baseZeroReads, [], { inertProved: true })).not.toThrow()
+  expect(() => assertInertReplay({ item: rollbackItem, actual: headById, validator, tables: measurementTables })).not.toThrow()
+
+  // Works alongside allowReadSavings on strict read subsets plus empty measurement rollback probes.
+  const tombstoneRead = { component: '', source: 'accountDeletionJobs.by_userId', range: true, documents: 0, bytes: 0 }
+  const combinedDef: Case = {
+    ...rollbackDef,
+    allowReadSavings: { reason: 'drops duplicate tombstone read while probing rollback queue' },
+  }
+  const baseTwoTombstones: Observation = { ...baseZeroReads, reads: [tombstoneRead, tombstoneRead] }
+  expect(() => compareObservation(combinedDef, { ...baseZeroReads, reads: [tombstoneRead, emptyDueById] }, baseTwoTombstones, [], { inertProved: true })).not.toThrow()
+  expect(() => compareObservation(combinedDef, { ...baseZeroReads, reads: [tombstoneRead, { ...emptyDueById, documents: 1, bytes: 40 }] }, baseTwoTombstones, [], { inertProved: true })).toThrow('read costs and index names')
+
+  // Undeclared extra empty measurement read still fails closed.
+  expect(() => compareObservation(reports.definition, headById, baseZeroReads)).toThrow('read costs and index names')
+
+  // Validation rejects blank reason, missing inertWhileOff, disabled mode, and unproved inert.
+  expect(() => assertInertDefinition({ definition: { ...rollbackDef, allowEmptyMeasurementReads: { reason: '   ' } } }, true, entry, registrations)).toThrow('non-empty reason')
+  expect(() => compareObservation({ ...rollbackDef, allowEmptyMeasurementReads: { reason: '' } }, baseZeroReads, baseZeroReads)).toThrow('non-empty reason')
+  expect(() => compareObservation({ ...writer.definition, allowEmptyMeasurementReads: { reason: 'no inert flag' } }, headById, baseZeroReads)).toThrow('requires inertWhileOff')
+  expect(() => assertDisabled({
+    id: 'disabled-with-empty-reads',
+    entry: 'convex:fake:entry',
+    mode: 'disabled',
+    allowEmptyMeasurementReads: { reason: 'not allowed on disabled mode' },
+    disabled: { outcome: { kind: 'return', value: null }, reads: [] },
+  }, baseZeroReads)).toThrow('needs exact disabled evidence')
+  expect(() => compareObservation(rollbackDef, headById, baseZeroReads, [], { inertProved: false })).toThrow('read costs and index names')
+
+  // Fail-closed on non-empty reads, ordinary tables, learnAssessmentExposures, full scans, component reads, budget overflow, outcome drift, or effects.
+  expect(() => compareObservation(rollbackDef, { ...baseZeroReads, reads: [{ ...emptyDueById, documents: 1, bytes: 64 }] }, baseZeroReads, [], { inertProved: true })).toThrow('read costs and index names')
+  expect(() => compareObservation(rollbackDef, { ...baseZeroReads, reads: [{ ...emptyDueById, bytes: 1 }] }, baseZeroReads, [], { inertProved: true })).toThrow('read costs and index names')
+  expect(() => compareObservation(rollbackDef, { ...baseZeroReads, reads: [{ component: '', source: 'folders.by_userId', range: true, documents: 0, bytes: 0 }] }, baseZeroReads, [], { inertProved: true })).toThrow('read costs and index names')
+  expect(() => compareObservation(rollbackDef, { ...baseZeroReads, reads: [{ component: '', source: 'studySessions.by_id', range: true, documents: 0, bytes: 0 }] }, baseZeroReads, [], { inertProved: true })).toThrow('read costs and index names')
+  expect(() => compareObservation(rollbackDef, { ...baseZeroReads, reads: [{ component: '', source: 'learnAssessmentExposures.by_userId', range: true, documents: 0, bytes: 0 }] }, baseZeroReads, [], { inertProved: true })).toThrow('read costs and index names')
+  expect(() => compareObservation(rollbackDef, { ...baseZeroReads, reads: [{ component: '', source: 'learnMeasurementDueWork.by_creation_time', range: true, documents: 0, bytes: 0 }] }, baseZeroReads, [], { inertProved: true })).toThrow('read costs and index names')
+  expect(() => compareObservation(rollbackDef, { ...baseZeroReads, reads: [{ component: '', source: 'learnMeasurementDueWork.read_for_write', range: false, documents: 0, bytes: 0 }] }, baseZeroReads, [], { inertProved: true })).toThrow('read costs and index names')
+  expect(() => compareObservation(rollbackDef, { ...baseZeroReads, reads: [{ component: 'betterAuth', source: 'learnMeasurementDueWork.by_id', range: true, documents: 0, bytes: 0 }] }, baseZeroReads, [], { inertProved: true })).toThrow('read costs and index names')
+  expect(() => compareObservation(rollbackDef, { ...baseZeroReads, reads: Array.from({ length: 17 }, () => emptyDueById) }, baseZeroReads, [], { inertProved: true })).toThrow('read costs and index names')
+  expect(() => compareObservation(rollbackDef, { ...headById, outcome: { kind: 'return', value: { status: 'changed' } } }, baseZeroReads, [], { inertProved: true })).toThrow('outcome differs')
+  expect(() => compareObservation(rollbackDef, { ...headById, writes: 1 }, baseZeroReads, [], { inertProved: true })).toThrow('writes differs')
+  expect(() => compareObservation(rollbackDef, { ...headById, scheduled: 1 }, baseZeroReads, [], { inertProved: true })).toThrow('scheduled differs')
+})
+
+test('symmetric unimport injection on server/* avoids false module evaluation order changed taint for unchanged server/utils helpers', async () => {
+  const keep: Registration = {
+    kind: 'convex',
+    id: 'convex:calFeature:keep',
+    source: 'convex/calFeature.ts',
+    path: 'calFeature:keep',
+    component: '',
+    functionKind: 'query',
+    visibility: 'public',
+    argsDigest: 'a',
+    returnsDigest: 'r',
+  }
+  const writerEntry: Registration = {
+    kind: 'convex',
+    id: 'convex:calFeature:changedWriter',
+    source: 'convex/calFeature.ts',
+    path: 'calFeature:changedWriter',
+    component: '',
+    functionKind: 'mutation',
+    visibility: 'public',
+    argsDigest: 'a',
+    returnsDigest: 'r',
+  }
+  const entries = new Map<string, Registration>([[keep.id, keep], [writerEntry.id, writerEntry]])
+  const serverUtilSrc = [
+    `export function readModelConfig() {`,
+    `  const config = useRuntimeConfig()`,
+    `  return config.model ?? 'default'`,
+    `}`,
+  ].join('\n')
+  const makeConvexSrc = (tag: string, reversed = false) => [
+    `import { mutation, query } from './_generated/server'`,
+    ...(reversed
+      ? [`import { readModelConfig } from '../server/utils/ai-gateway'`, `import { helperValue } from './lib/impureHelper'`]
+      : [`import { helperValue } from './lib/impureHelper'`, `import { readModelConfig } from '../server/utils/ai-gateway'`]),
+    `export const keep = query({ args: {}, handler: async () => helperValue() })`,
+    `export const changedWriter = mutation({ args: {}, handler: async () => ({ model: readModelConfig(), tag: '${tag}' }) })`,
+  ].join('\n')
+  const baseFiles: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/impureHelper.ts': `export function helperValue() { return 1 }\n`,
+    'server/utils/ai-gateway.ts': serverUtilSrc,
+    'convex/calFeature.ts': makeConvexSrc('v1'),
+  }
+  const headFiles: Record<string, string> = {
+    ...baseFiles,
+    'convex/calFeature.ts': makeConvexSrc('v2'),
+  }
+  const mockUnimport = {
+    injectImports: async (code: string) => ({
+      code: /\buseRuntimeConfig\b/u.test(code) && !/from ['"]nitropack\/runtime['"]/u.test(code)
+        ? `import { useRuntimeConfig } from 'nitropack/runtime'\n${code}`
+        : code,
+    }),
+  }
+
+  await withTempWorkspace(headFiles, async (dir) => {
+    // Symmetric unimport: unchanged server/utils/ai-gateway.ts has identical purity on base & head,
+    // so keep is NOT falsely tainted with (module evaluation order changed).
+    const symmetric = await dispositionResolver(dir, ['convex/calFeature.ts'], entries, {
+      unimport: mockUnimport,
+      baseSource: file => baseFiles[file],
+    })
+    expect(symmetric.affected(writerEntry)).toContain('convex/calFeature.ts#changedWriter')
+    expect(symmetric.affected(keep)).toBeUndefined()
+
+    // Fail-closed: if server/utils/ai-gateway.ts genuinely changes on head, affected still catches it.
+    writeFileSync(join(dir, 'server/utils/ai-gateway.ts'), `${serverUtilSrc}\nexport const extra = 1\n`, 'utf8')
+    const utilChanged = await dispositionResolver(dir, ['convex/calFeature.ts', 'server/utils/ai-gateway.ts'], entries, {
+      unimport: mockUnimport,
+      baseSource: file => baseFiles[file],
+    })
+    expect(utilChanged.affected(writerEntry)).toBeDefined()
+
+    // Fail-closed: reordering an impure server import against another impure import still flags module evaluation order changed.
+    writeFileSync(join(dir, 'server/utils/ai-gateway.ts'), serverUtilSrc, 'utf8')
+    writeFileSync(join(dir, 'convex/lib/impureHelper.ts'), `console.log('side-effect')\nexport function helperValue() { return 1 }\n`, 'utf8')
+    const impureBase = { ...baseFiles, 'convex/lib/impureHelper.ts': `console.log('side-effect')\nexport function helperValue() { return 1 }\n` }
+    writeFileSync(join(dir, 'convex/calFeature.ts'), makeConvexSrc('v2', true), 'utf8')
+    const reordered = await dispositionResolver(dir, ['convex/calFeature.ts'], entries, {
+      unimport: mockUnimport,
+      baseSource: file => impureBase[file],
+    })
+    expect(reordered.affected(keep)).toContain('(module evaluation order changed)')
+  })
+})
+
+test('pilot_manifest_not_approved Proof (a) accepts zero-write envelopes, rejects writes or other codes, and pins LEARN_V2_CALIBRATION_MODEL', () => {
+  expect(environment.LEARN_V2_CALIBRATION_MODEL).toBe('ci-only-calibration-model')
+
+  const reports = captured('report-discovery-disabled')
+  const baseZero = { ...reports.base!, reads: [], writes: 0, scheduled: 0, fields: [], queue: [], outbound: [] }
+
+  const validEnvelopes: JSONValue[] = [
+    { allowed: false, kind: 'blocked', code: 'pilot_manifest_not_approved' },
+    { kind: 'blocked', code: 'pilot_manifest_not_approved', retryable: false },
+  ]
+  for (const envelope of validEnvelopes) {
+    expect(isDisabledResponse(envelope)).toBe(true)
+    const obs: Observation = { ...baseZero, outcome: { kind: 'return', value: envelope } }
+    const proof = inertProof({
+      item: { definition: reports.definition, initial: reports.initial },
+      args: {},
+      observed: obs,
+      validator: undefined,
+      tables: measurementTables,
+    })
+    expect(proof).toEqual({ kind: 'disabled-response' })
+    expect(() => assertInertReplay({
+      item: { ...reports, base: obs, inert: proof },
+      actual: obs,
+      validator: undefined,
+      tables: measurementTables,
+    })).not.toThrow()
+
+    // Rejected if writes or side effects occur on base or PR.
+    expect(() => inertProof({
+      item: { definition: reports.definition, initial: reports.initial },
+      args: {},
+      observed: { ...obs, writes: 1, fields: sample.fields },
+      validator: undefined,
+      tables: measurementTables,
+    })).toThrow('has effects on the base')
+    expect(() => assertInertReplay({
+      item: { ...reports, base: obs, inert: proof },
+      actual: { ...obs, writes: 1, fields: sample.fields },
+      validator: undefined,
+      tables: measurementTables,
+    })).toThrow('has effects on the PR')
+  }
+
+  // Rejected if code, kind, retryable, or shape differs.
+  for (const rejected of [
+    { allowed: false, kind: 'blocked', code: 'pilot_cohort_denied' },
+    { allowed: false, kind: 'denied', code: 'pilot_manifest_not_approved' },
+    { allowed: true, kind: 'blocked', code: 'pilot_manifest_not_approved' },
+    { kind: 'blocked', code: 'pilot_manifest_not_approved', retryable: true },
+    { kind: 'blocked', code: 'adaptive_activity_authority_unavailable', retryable: false },
+    { allowed: false, kind: 'blocked', code: 'pilot_manifest_not_approved', extra: true },
+  ] as JSONValue[]) {
+    expect(isDisabledResponse(rejected)).toBe(false)
+    expect(() => inertProof({
+      item: { definition: reports.definition, initial: reports.initial },
+      args: {},
+      observed: { ...baseZero, outcome: { kind: 'return', value: rejected } },
+      validator: undefined,
+      tables: measurementTables,
+    })).toThrow('inertWhileOff needs')
+  }
+})
+
+test('AWS SDK / Node env vars are pinned to null and Nitro execution context attaches AUDIO_OVERVIEW_WORKFLOW on every localFetch', async () => {
+  const awsSdkAndNodeNullPins = [
+    'AWS_AUTH_SCHEME_PREFERENCE',
+    'AWS_CONFIG_FILE',
+    'AWS_DEFAULTS_MODE',
+    'AWS_EXECUTION_ENV',
+    'AWS_LAMBDA_FUNCTION_NAME',
+    'AWS_LAMBDA_MAX_CONCURRENCY',
+    'AWS_MAX_ATTEMPTS',
+    'AWS_PROFILE',
+    'AWS_REQUEST_CHECKSUM_CALCULATION',
+    'AWS_RESPONSE_CHECKSUM_VALIDATION',
+    'AWS_RETRY_MODE',
+    'AWS_S3_DISABLE_EXPRESS_SESSION_AUTH',
+    'AWS_S3_USE_ARN_REGION',
+    'AWS_SDK_JS_TYPESCRIPT_DETECTION_DISABLED',
+    'AWS_SDK_UA_APP_ID',
+    'AWS_SHARED_CREDENTIALS_FILE',
+    'AWS_USE_DUALSTACK_ENDPOINT',
+    'AWS_USE_FIPS_ENDPOINT',
+    'HOME',
+    'HOMEDRIVE',
+    'HOMEPATH',
+    'NODE_TLS_REJECT_UNAUTHORIZED',
+    'USERPROFILE',
+    '_X_AMZN_TRACE_ID',
+  ] as const
+  for (const key of awsSdkAndNodeNullPins) {
+    expect(Object.hasOwn(environment, key), `expected explicit pin for ${key}`).toBe(true)
+    expect(environment[key], `expected null pin for ${key}`).toBeNull()
+  }
+
+  // Verify execution.ts's createNitroFetchContext provides a fresh _platform.cloudflare.env.AUDIO_OVERVIEW_WORKFLOW
+  // that Nitro's onRequest spreads onto event.context even for plain defineEventHandler routes without markNitroHandler.
+  const pendingA: Promise<unknown>[] = []
+  const pendingB: Promise<unknown>[] = []
+  const ctxA = createNitroFetchContext(pendingA)
+  const ctxB = createNitroFetchContext(pendingB)
+  expect(ctxA._platform).not.toBe(ctxB._platform)
+  expect(ctxA._platform.cloudflare.env).not.toBe(ctxB._platform.cloudflare.env)
+
+  await withCaseClock(async () => {
+    const t = live.head.backend()
+    installFetch(live.head, t, {
+      outbound: [{
+        method: 'POST',
+        url: 'https://audio-overview-worker.internal/interjections/render',
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ok: true }),
+      }],
+    })
+    // Mirror nitropack/dist/runtime/internal/app.mjs onRequest platform spread.
+    const eventContext = { _platform: ctxA._platform, ...ctxA._platform, nitro: { errors: [] } }
+    const binding = eventContext.cloudflare.env.AUDIO_OVERVIEW_WORKFLOW
+    const { result, trace } = await observe(async () => {
+      const req = new Request('https://audio-overview-worker.internal/interjections/render', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ interjectionId: 'int-1' }),
+      })
+      const res = await binding.fetch(req)
+      return { status: res.status, body: await res.json() }
+    })
+    expect(result).toEqual({ status: 200, body: { ok: true } })
+    expect(trace.outbound).toHaveLength(1)
+    expect(trace.outbound[0]?.url).toBe('https://audio-overview-worker.internal/interjections/render')
+  })
+
+  // Fail-closed without matching outbound responder.
+  await withCaseClock(async () => {
+    const t = live.head.backend()
+    installFetch(live.head, t, {})
+    const eventContext = { _platform: ctxB._platform, ...ctxB._platform }
+    await expect(observe(async () => {
+      await eventContext.cloudflare.env.AUDIO_OVERVIEW_WORKFLOW.fetch(new Request('https://audio-overview-worker.internal/start', { method: 'POST' }))
+    })).rejects.toThrow('Parity gates use synthetic transports')
   })
 })

@@ -1,7 +1,8 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
+import type { Id } from './_generated/dataModel'
 import schema from './schema'
 
 const modules = import.meta.glob('./**/*.ts')
@@ -499,5 +500,299 @@ describe('tasks.cleanupTerminalTasks', () => {
     await expect(t.mutation(internal.tasks.cleanupTerminalTasks, {}))
       .resolves.toEqual({ deleted: 0 })
     await expect(t.run(ctx => ctx.db.get(taskId))).resolves.not.toBeNull()
+  })
+
+  test('[P0] deletes an expired task created after 100 recently completed tasks', async () => {
+    const t = convexTest(schema, modules)
+    const asUser = t.withIdentity(USER_A)
+    const folderId = await asUser.mutation(api.folders.createFolder, { name: 'Bio' })
+
+    const recentTaskIds: Id<'tasks'>[] = []
+    for (let i = 0; i < 100; i += 1) {
+      const { taskId } = await asUser.mutation(api.tasks.create, {
+        folderId,
+        type: 'flashcard-generation',
+        title: `Recent task ${i}`,
+      })
+      recentTaskIds.push(taskId)
+    }
+
+    const { taskId: expiredTaskId } = await asUser.mutation(api.tasks.create, {
+      folderId,
+      type: 'flashcard-generation',
+      title: 'Expired later task',
+    })
+
+    const now = Date.now()
+    const expiredCompletedAt = now - 25 * 60 * 60 * 1000
+    const recentCompletedAt = now - 1 * 60 * 60 * 1000
+
+    await t.run(async (ctx) => {
+      await ctx.db.patch(expiredTaskId, {
+        status: 'completed',
+        updatedAt: expiredCompletedAt,
+        completedAt: expiredCompletedAt,
+      })
+      for (const taskId of recentTaskIds) {
+        await ctx.db.patch(taskId, {
+          status: 'completed',
+          updatedAt: recentCompletedAt,
+          completedAt: recentCompletedAt,
+        })
+      }
+    })
+
+    const result = await t.mutation(internal.tasks.cleanupTerminalTasks, {})
+    expect(result).toEqual({ deleted: 1 })
+
+    const expiredTask = await t.run(ctx => ctx.db.get(expiredTaskId))
+    expect(expiredTask).toBeNull()
+
+    const remainingRecent = await t.run(async (ctx) => {
+      const rows = await Promise.all(recentTaskIds.map(id => ctx.db.get(id)))
+      return rows.filter(Boolean)
+    })
+    expect(remainingRecent).toHaveLength(100)
+  })
+
+  test('[P1] ignores legacy terminal tasks missing completedAt without blocking expired tasks', async () => {
+    const t = convexTest(schema, modules)
+    const asUser = t.withIdentity(USER_A)
+    const folderId = await asUser.mutation(api.folders.createFolder, { name: 'Legacy' })
+    const now = Date.now()
+    const old = now - 25 * 60 * 60 * 1000
+
+    const legacyTaskIds = await t.run(async (ctx) => {
+      const ids = []
+      for (let i = 0; i < 105; i += 1) {
+        ids.push(await ctx.db.insert('tasks', {
+          userId: USER_A.tokenIdentifier,
+          folderId,
+          type: 'flashcard-generation',
+          status: 'completed',
+          title: `Legacy completed ${i}`,
+          createdAt: old,
+          updatedAt: old,
+        }))
+      }
+      return ids
+    })
+
+    const expiredTaskId = await t.run(ctx => ctx.db.insert('tasks', {
+      userId: USER_A.tokenIdentifier,
+      folderId,
+      type: 'flashcard-generation',
+      status: 'completed',
+      title: 'Expired with completedAt',
+      createdAt: old,
+      updatedAt: old,
+      completedAt: old,
+    }))
+
+    await expect(t.mutation(internal.tasks.cleanupTerminalTasks, {}))
+      .resolves.toEqual({ deleted: 1 })
+    await expect(t.run(ctx => ctx.db.get(expiredTaskId))).resolves.toBeNull()
+
+    const remainingLegacy = await t.run(async (ctx) => {
+      const rows = await Promise.all(legacyTaskIds.map(id => ctx.db.get(id)))
+      return rows.filter(Boolean)
+    })
+    expect(remainingLegacy).toHaveLength(105)
+  })
+
+  test('[P1] paginates past 100 retained durable audio jobs to delete later expired tasks', async () => {
+    vi.useFakeTimers()
+    try {
+      const now = new Date('2026-12-04T12:00:00Z').getTime()
+      vi.setSystemTime(now)
+
+      const t = convexTest(schema, modules)
+      const asUser = t.withIdentity(USER_A)
+      const folderId = await asUser.mutation(api.folders.createFolder, { name: 'Audio jobs' })
+      const older = now - 48 * 60 * 60 * 1000
+      const expired = now - 25 * 60 * 60 * 1000
+
+      const retainedTaskIds = await t.run(async (ctx) => {
+        const ids = []
+        for (let i = 0; i < 100; i += 1) {
+          const completedAt = older + i
+          const taskId = await ctx.db.insert('tasks', {
+            userId: USER_A.tokenIdentifier,
+            folderId,
+            type: 'audio-overview-generation',
+            status: 'failed',
+            title: `Retained durable job ${i}`,
+            createdAt: completedAt,
+            updatedAt: completedAt,
+            completedAt,
+          })
+          await ctx.db.insert('audioOverviewJobs', {
+            userId: USER_A.tokenIdentifier,
+            taskId,
+            folderId,
+            idempotencyKey: `retained_job_${i}`,
+            capabilityHash: '0'.repeat(64),
+            status: 'failed',
+            stage: 'failed',
+            completedTurns: 0,
+            createdAt: completedAt,
+            updatedAt: completedAt,
+            completedAt,
+          })
+          ids.push(taskId)
+        }
+        return ids
+      })
+
+      const expiredTaskId = await t.run(ctx => ctx.db.insert('tasks', {
+        userId: USER_A.tokenIdentifier,
+        folderId,
+        type: 'flashcard-generation',
+        status: 'completed',
+        title: 'Expired after retained audio jobs',
+        createdAt: expired,
+        updatedAt: expired,
+        completedAt: expired,
+      }))
+
+      await expect(t.mutation(internal.tasks.cleanupTerminalTasks, {}))
+        .resolves.toEqual({ deleted: 0 })
+      await expect(t.run(ctx => ctx.db.get(expiredTaskId))).resolves.not.toBeNull()
+
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+      await expect(t.run(ctx => ctx.db.get(expiredTaskId))).resolves.toBeNull()
+      const remainingRetained = await t.run(async (ctx) => {
+        const rows = await Promise.all(retainedTaskIds.map(id => ctx.db.get(id)))
+        return rows.filter(Boolean)
+      })
+      expect(remainingRetained).toHaveLength(100)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('[P1] sweeps expired tasks in completedAt order with bounded batches across terminal statuses', async () => {
+    vi.useFakeTimers()
+    try {
+      const now = new Date('2026-12-04T12:00:00Z').getTime()
+      vi.setSystemTime(now)
+
+      const t = convexTest(schema, modules)
+      const asUser = t.withIdentity(USER_A)
+      const folderId = await asUser.mutation(api.folders.createFolder, { name: 'Bounded' })
+      const baseExpiredAt = now - 30 * 60 * 60 * 1000
+      const statuses = ['completed', 'failed', 'cancelled'] as const
+
+      // Insert an active task with a stray old completedAt to verify non-terminal rows are skipped.
+      const activeWithCompletedAt = await t.run(ctx => ctx.db.insert('tasks', {
+        userId: USER_A.tokenIdentifier,
+        folderId,
+        type: 'flashcard-generation',
+        status: 'running',
+        title: 'Running with stray completedAt',
+        createdAt: baseExpiredAt - 10_000,
+        updatedAt: baseExpiredAt - 10_000,
+        completedAt: baseExpiredAt - 10_000,
+      }))
+
+      // Insert 105 expired tasks in reverse completedAt order so _creationTime disagrees with completedAt.
+      const expiredByCompletedAtOrder = await t.run(async (ctx) => {
+        const entries = []
+        for (let i = 104; i >= 0; i -= 1) {
+          const completedAt = baseExpiredAt + i * 1000
+          const id = await ctx.db.insert('tasks', {
+            userId: USER_A.tokenIdentifier,
+            folderId,
+            type: 'flashcard-generation',
+            status: statuses[i % statuses.length]!,
+            title: `Expired ${i}`,
+            createdAt: now - 1000,
+            updatedAt: completedAt,
+            completedAt,
+          })
+          entries.push({ i, id })
+        }
+        return entries.sort((a, b) => a.i - b.i).map(entry => entry.id)
+      })
+
+      const recentTaskId = await t.run(ctx => ctx.db.insert('tasks', {
+        userId: USER_A.tokenIdentifier,
+        folderId,
+        type: 'flashcard-generation',
+        status: 'completed',
+        title: 'Recent completion',
+        createdAt: now - 2 * 60 * 60 * 1000,
+        updatedAt: now - 1 * 60 * 60 * 1000,
+        completedAt: now - 1 * 60 * 60 * 1000,
+      }))
+
+      // Page 1 scans 100 rows: 1 active (skipped) + 99 oldest expired terminal tasks (deleted).
+      const firstPage = await t.mutation(internal.tasks.cleanupTerminalTasks, {})
+      expect(firstPage).toEqual({ deleted: 99 })
+
+      const afterFirstPage = await t.run(async (ctx) => ({
+        oldestDeleted: await ctx.db.get(expiredByCompletedAtOrder[0]!),
+        ninetyNinthDeleted: await ctx.db.get(expiredByCompletedAtOrder[98]!),
+        hundredthStillPending: await ctx.db.get(expiredByCompletedAtOrder[99]!),
+        newestExpiredStillPending: await ctx.db.get(expiredByCompletedAtOrder[104]!),
+        activeTask: await ctx.db.get(activeWithCompletedAt),
+        recentTask: await ctx.db.get(recentTaskId),
+      }))
+      expect(afterFirstPage.oldestDeleted).toBeNull()
+      expect(afterFirstPage.ninetyNinthDeleted).toBeNull()
+      expect(afterFirstPage.hundredthStillPending).not.toBeNull()
+      expect(afterFirstPage.newestExpiredStillPending).not.toBeNull()
+      expect(afterFirstPage.activeTask).not.toBeNull()
+      expect(afterFirstPage.recentTask).not.toBeNull()
+
+      // Continuation drains the remaining 6 expired terminal tasks.
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+      const remainingExpired = await t.run(async (ctx) => {
+        const rows = await Promise.all(expiredByCompletedAtOrder.map(id => ctx.db.get(id)))
+        return rows.filter(Boolean)
+      })
+      expect(remainingExpired).toHaveLength(0)
+      await expect(t.run(ctx => ctx.db.get(activeWithCompletedAt))).resolves.not.toBeNull()
+      await expect(t.run(ctx => ctx.db.get(recentTaskId))).resolves.not.toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('[P1] clamps future cutoff arguments to the 24-hour retention threshold', async () => {
+    const t = convexTest(schema, modules)
+    const asUser = t.withIdentity(USER_A)
+    const folderId = await asUser.mutation(api.folders.createFolder, { name: 'Cutoff' })
+    const now = Date.now()
+
+    const expiredTaskId = await t.run(ctx => ctx.db.insert('tasks', {
+      userId: USER_A.tokenIdentifier,
+      folderId,
+      type: 'flashcard-generation',
+      status: 'completed',
+      title: 'Expired',
+      createdAt: now - 25 * 60 * 60 * 1000,
+      updatedAt: now - 25 * 60 * 60 * 1000,
+      completedAt: now - 25 * 60 * 60 * 1000,
+    }))
+    const recentTaskId = await t.run(ctx => ctx.db.insert('tasks', {
+      userId: USER_A.tokenIdentifier,
+      folderId,
+      type: 'flashcard-generation',
+      status: 'completed',
+      title: 'Recent',
+      createdAt: now - 1 * 60 * 60 * 1000,
+      updatedAt: now - 1 * 60 * 60 * 1000,
+      completedAt: now - 1 * 60 * 60 * 1000,
+    }))
+
+    await expect(t.mutation(internal.tasks.cleanupTerminalTasks, {
+      cutoff: now + 60 * 60 * 1000,
+    })).resolves.toEqual({ deleted: 1 })
+
+    await expect(t.run(ctx => ctx.db.get(expiredTaskId))).resolves.toBeNull()
+    await expect(t.run(ctx => ctx.db.get(recentTaskId))).resolves.not.toBeNull()
   })
 })

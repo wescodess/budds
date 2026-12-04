@@ -40,8 +40,32 @@ export const environment: Readonly<Record<string, string | null>> = Object.freez
   BETTER_AUTH_TELEMETRY_DEBUG: null,
   BETTER_AUTH_TELEMETRY_ENDPOINT: null,
   BETTER_AUTH_TRUSTED_ORIGINS: null,
+  AWS_AUTH_SCHEME_PREFERENCE: null,
+  AWS_CONFIG_FILE: null,
+  AWS_DEFAULTS_MODE: null,
+  AWS_EXECUTION_ENV: null,
   AWS_LAMBDA_BENCHMARK_MODE: null,
+  AWS_LAMBDA_FUNCTION_NAME: null,
+  AWS_LAMBDA_MAX_CONCURRENCY: null,
   AWS_LAMBDA_NODEJS_NO_GLOBAL_AWSLAMBDA: null,
+  AWS_MAX_ATTEMPTS: null,
+  AWS_PROFILE: null,
+  AWS_REQUEST_CHECKSUM_CALCULATION: null,
+  AWS_RESPONSE_CHECKSUM_VALIDATION: null,
+  AWS_RETRY_MODE: null,
+  AWS_S3_DISABLE_EXPRESS_SESSION_AUTH: null,
+  AWS_S3_USE_ARN_REGION: null,
+  AWS_SDK_JS_TYPESCRIPT_DETECTION_DISABLED: null,
+  AWS_SDK_UA_APP_ID: null,
+  AWS_SHARED_CREDENTIALS_FILE: null,
+  AWS_USE_DUALSTACK_ENDPOINT: null,
+  AWS_USE_FIPS_ENDPOINT: null,
+  HOME: null,
+  HOMEDRIVE: null,
+  HOMEPATH: null,
+  NODE_TLS_REJECT_UNAUTHORIZED: null,
+  USERPROFILE: null,
+  _X_AMZN_TRACE_ID: null,
   SMITHY_NEW_RETRIES_2026: null,
   GOOGLE_CLIENT_ID: 'fixture-google-client',
   GOOGLE_CLIENT_SECRET: 'fixture-google-value',
@@ -49,8 +73,10 @@ export const environment: Readonly<Record<string, string | null>> = Object.freez
   LEARN_V2_CALENDAR_ENABLED: 'true',
   LEARN_V2_BLUEPRINT_PROVIDER_ENABLED: 'false',
   LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED: 'false',
-  LEARN_V2_TAVILY_SEARCH_ENABLED: 'false',
-  LEARN_V2_CALIBRATION_MODEL: null,
+  LEARN_V2_TAVILY_SEARCH_ENABLED: 'true',
+  TAVILY_API_KEY: 'ci-only-tavily-api-key',
+  TAVILY_PROJECT_ID: null,
+  LEARN_V2_CALIBRATION_MODEL: 'ci-only-calibration-model',
   LEARN_V2_MASTERY_MODEL: null,
   LEARN_V2_SESSION_CONTENT_MODEL: null,
   LEARN_V2_BLUEPRINT_MODEL: null,
@@ -211,6 +237,12 @@ export function validateOutboundResponders(responders: OutboundResponder[] | und
     if (responder.body !== undefined && responder.bodyBase64 !== undefined) {
       throw new Error('Outbound responder cannot specify both body and bodyBase64')
     }
+    if (responder.bodyIncludes !== undefined && (typeof responder.bodyIncludes !== 'string' || !responder.bodyIncludes.length)) {
+      throw new Error('Outbound responder bodyIncludes must be a non-empty string')
+    }
+    if (responder.once !== undefined && typeof responder.once !== 'boolean') {
+      throw new Error('Outbound responder once must be a boolean')
+    }
   }
 }
 
@@ -228,16 +260,31 @@ export async function serializeOutboundRequest(request: Request): Promise<Outbou
   }
 }
 
-export function matchOutboundResponse(request: Request, responders: OutboundResponder[] | undefined): Response | undefined {
+export type OutboundMatchOptions = {
+  bodyText?: string
+  consumed?: Set<number>
+}
+
+export function matchOutboundResponse(
+  request: Request,
+  responders: OutboundResponder[] | undefined,
+  options?: OutboundMatchOptions,
+): Response | undefined {
   if (!responders?.length) return
   const method = request.method.toUpperCase()
   const requestOrigin = new URL(request.url).origin
-  for (const responder of responders) {
+  for (let index = 0; index < responders.length; index += 1) {
+    if (options?.consumed?.has(index)) continue
+    const responder = responders[index]!
     if (responder.method && responder.method.toUpperCase() !== method) continue
     const matches = responder.url !== undefined
       ? request.url === responder.url
       : requestOrigin === new URL(responder.urlPrefix!).origin && request.url.startsWith(responder.urlPrefix!)
     if (!matches) continue
+    if (responder.bodyIncludes !== undefined) {
+      if (options?.bodyText === undefined || !options.bodyText.includes(responder.bodyIncludes)) continue
+    }
+    if (responder.once) options?.consumed?.add(index)
     const body = nullBodyStatuses.has(responder.status)
       ? null
       : responder.bodyBase64 !== undefined

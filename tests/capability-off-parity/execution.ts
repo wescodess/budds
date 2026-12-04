@@ -7,6 +7,7 @@ import { backendState, currentTrace, observe, type Backend, type Snapshot } from
 import { canonicalJson, effects } from './compare'
 import { CLOCK, CONVEX, matchOutboundResponse, serializeOutboundRequest, SITE, validateOutboundResponders, withPinnedEnvironment } from './environment'
 import type { Case, FunctionKind, Input, Observation, Outcome, RegisteredFunction, Registration } from './model'
+import { createSyntheticCloudflarePlatform } from './nitro-runtime'
 import type { discover } from './registry'
 
 type Registry = Awaited<ReturnType<typeof discover>>
@@ -53,14 +54,19 @@ function convexHttpEntry(registry: Registry, pathname: string, method: string) {
 
 export function installFetch(registry: Pick<Registry, 'entries' | 'http'>, t: Backend, input: Input) {
   validateOutboundResponders(input.outbound)
+  const consumed = new Set<number>()
   vi.stubGlobal('fetch', async (incoming: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(incoming, init)
     const uri = new URL(request.url)
     if (uri.origin !== CONVEX) {
-      const matched = matchOutboundResponse(request, input.outbound)
-      if (matched) {
-        currentTrace()?.outbound.push(await serializeOutboundRequest(request))
-        return matched
+      if (input.outbound?.length) {
+        const serialized = await serializeOutboundRequest(request)
+        const bodyText = Buffer.from(serialized.body, 'base64').toString('utf8')
+        const matched = matchOutboundResponse(request, input.outbound, { bodyText, consumed })
+        if (matched) {
+          currentTrace()?.outbound.push(serialized)
+          return matched
+        }
       }
       currentTrace()?.unsupported.push(`unconfigured outbound request to ${uri.origin}`)
       throw new Error('Parity gates use synthetic transports')
@@ -89,6 +95,13 @@ export function installFetch(registry: Pick<Registry, 'entries' | 'http'>, t: Ba
   })
 }
 
+export function createNitroFetchContext(pending: Promise<unknown>[]) {
+  return {
+    waitUntil: (work: Promise<unknown>) => pending.push(work),
+    _platform: createSyntheticCloudflarePlatform(),
+  }
+}
+
 async function execute(registry: Registry, t: Backend, entry: Registration, input: Input) {
   if (entry.kind === 'nitro-plugin' || entry.kind === 'nitro-module' || entry.kind === 'nitro-error-handler') {
     throw new Error(`Cannot execute ${entry.kind} directly: ${entry.id}`)
@@ -108,7 +121,7 @@ async function execute(registry: Registry, t: Backend, entry: Registration, inpu
     const response = await nitroApp.localFetch(request.path, {
       ...init,
       headers: { host: new URL(SITE).host, ...request.headers },
-      context: { waitUntil: (work: Promise<unknown>) => pending.push(work) },
+      context: createNitroFetchContext(pending),
     })
     await Promise.all(pending)
     return await httpOutcome(response)

@@ -38,6 +38,8 @@ export type OutboundResponder = {
   method?: string
   url?: string
   urlPrefix?: string
+  bodyIncludes?: string
+  once?: boolean
   status: number
   headers?: Record<string, string>
   body?: string
@@ -85,6 +87,7 @@ export type Case = {
   mode: 'success' | 'refusal' | 'disabled'
   compactRange?: CompactRangeAllowance | CompactRangeAllowance[]
   allowReadSavings?: { reason: string }
+  allowEmptyMeasurementReads?: { reason: string }
   allowIndexSubstitution?: IndexSubstitutionAllowance[]
   inertWhileOff?: { reason: string }
   disabled?: { outcome: Outcome, reads: ReadTrace[] }
