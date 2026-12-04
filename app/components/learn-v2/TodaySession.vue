@@ -11,6 +11,7 @@ import type { todayCheckPointersValidator } from '~~/convex/lib/learnV2PublicCon
 import { api } from '#convex/api'
 import { getErrorMessage } from '~~/shared/errors'
 import { useOnlineStatus } from '~/composables/useOnlineStatus'
+import type { LearnTodayPlanNotice } from '~/utils/learn-today-plan'
 
 type Candidate = {
   studySessionId: string
@@ -41,7 +42,7 @@ type Feedback = {
   feedback?: { criterionResults: Array<{ key: string, label: string, awarded: boolean, message: string }>, misconceptionFeedback: Array<{ tag: string, message: string }> }
 }
 
-const { candidate, checkPointers = null, checkLock = null } = defineProps<{ candidate: Candidate, checkPointers?: TodayCheckEnvelope | null, checkLock?: LearnTodayCheckPointer | null }>()
+const { candidate, checkPointers = null, checkLock = null, planNotice = null } = defineProps<{ candidate: Candidate, checkPointers?: TodayCheckEnvelope | null, checkLock?: LearnTodayCheckPointer | null, planNotice?: LearnTodayPlanNotice | null }>()
 const emit = defineEmits<{ leave: [], started: [], completed: [] }>()
 const { isOnline } = useOnlineStatus()
 
@@ -89,6 +90,8 @@ const checkLists = computed(() => checkPointers || lessonLock.value ? [lessonLoc
 const listedChecks = shallowRef<LearnTodayCheckPointer[]>([])
 const lockHeader = computed(() => lessonLock.value ? listedChecks.value.find(check => check.reference === lessonLock.value!.reference) ?? lessonLock.value : null)
 const lockHeaders = computed(() => lockHeader.value ? [lockHeader.value] : [])
+const planNotices = computed(() => planNotice && !started.value ? [planNotice] : [])
+const planContext = computed(() => lessonLock.value || listedChecks.value.some(check => check.state === 'ready') ? 'check' as const : 'session' as const)
 let meaningfulStartRetryAttempt = 0
 let meaningfulStartRetryTimer: ReturnType<typeof setTimeout> | undefined
 let meaningfulStartDisposed = false
@@ -294,6 +297,7 @@ async function retryScore() { await submit() }
 
     <div class="mt-5 space-y-4">
       <LearnV2MeasurementTodayChecks v-for="(lock, index) in checkLists" :key="index" :envelope="checkPointers" :lock @checks="listedChecks = $event" />
+      <LearnV2TodayPlanNotice v-for="plan in planNotices" :key="plan.kind" :notice="plan" :context="planContext" />
       <p v-if="!isOnline" id="learn-v2-offline-notice" data-testid="learn-v2-offline-notice" role="status" class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm leading-6 text-amber-100 forced-colors:border-current">Server-scored sessions require a connection. No offline attempt is queued.</p>
       <p v-if="contentPaused" role="status" data-testid="learn-v2-content-paused" class="flex items-start gap-2 rounded-lg border border-border px-4 py-3 text-sm leading-6 text-foreground forced-colors:border-current"><CircleAlert class="mt-1 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ contentPaused.message }}</span></p>
       <p v-if="error" role="alert" data-testid="learn-v2-error" class="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm leading-6 text-destructive forced-colors:border-current">{{ error }}</p>
