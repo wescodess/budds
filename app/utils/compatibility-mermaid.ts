@@ -61,7 +61,7 @@ const labelHasMarkup = (label: string) => tagLike.test(label.replace(lineBreakTo
 const flowLabelRefused = (label: string) => labelHasMarkup(label) || label.replace(lineBreakToken, ' ').includes('>')
 
 const slantedShape = /(?<=[\p{L}\p{N}_])\[(?:\\[^\\[\]]*[\\/]|\/[^\\[\]]*\\)\]/gu
-const asymmetricOpening = /(?<=[\p{L}\p{N}_\0])>/u
+const asymmetricOwner = /[\p{L}\p{N}_\0]$/u
 const pipeLabel = /\|([^|]*)\|/g
 const quotedLabel = /"([^"]*)"/g
 const opening = new Set(['[', '(', '{'])
@@ -101,6 +101,24 @@ function extractBrackets(code: string, labels: string[], tally: Tally): string {
     groups[groups.length - 1] += unclosed
   }
   return groups[0]!
+}
+
+/** Replaces every asymmetric `id>label]` shape, left to right, as Mermaid reads them. */
+function extractAsymmetric(code: string, labels: string[], tally: Tally): string {
+  spend(tally, code.length)
+  let result = ''
+  let copied = 0
+  for (let at = code.indexOf('>'); at >= 0; at = code.indexOf('>', at + 1)) {
+    const owner = at === copied ? (copied ? '\0' : '') : code.slice(Math.max(copied, at - 2), at)
+    if (!asymmetricOwner.test(owner)) continue
+    const end = code.indexOf(']', at)
+    if (end < 0) break
+    labels.push(code.slice(at + 1, end))
+    result += `${code.slice(copied, at)}\0`
+    copied = end + 1
+    at = end
+  }
+  return result + code.slice(copied)
 }
 
 /** Finds the first `close` at or after each offset, so every edge attempt is constant time. */
@@ -145,12 +163,7 @@ function flowchartView(statement: string, tally: Tally): { code: string; labels:
     return replacement
   })
   let code = extractBrackets(extract(pipeLabel, '\0', extract(quotedLabel, '\0', statement)), labels, tally)
-  const asymmetric = asymmetricOpening.exec(code)?.index
-  const asymmetricEnd = asymmetric === undefined ? -1 : code.indexOf(']', asymmetric)
-  if (asymmetric !== undefined && asymmetricEnd >= 0) {
-    labels.push(code.slice(asymmetric + 1, asymmetricEnd))
-    code = `${code.slice(0, asymmetric)}\0${code.slice(asymmetricEnd + 1)}`
-  }
+  code = extractAsymmetric(code, labels, tally)
   for (const edge of inlineEdges) code = extractInlineEdges(code, edge, labels, tally)
   return { code, labels }
 }

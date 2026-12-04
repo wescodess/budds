@@ -41,6 +41,37 @@ describe('normalizeAssistantCitations', () => {
     expect(normalizeAssistantCitations(source)).toBe(expected)
   })
 
+  test.each([
+    ['Source 1[a](Source 2)', '[1][a][2]'],
+    ['Source 1[a](Source 2)[b](Source 3)', '[1][a][2][b][3]'],
+    ['(Source 1)[1](Source 1)[1](Source 1)', '[1][1][1][1][1]'],
+    ['Source 1 [text](Source 2)\n\n[text]: https://example.com', '[1] [text][2]\n\n[text]: https://example.com'],
+    ['[a](x "Source 2") Source 1', '[a](x "Source 2") [1]'],
+    ['[t][r] Source 1\n\n[r]: https://example.com', '[t][r] [1]\n\n[r]: https://example.com'],
+    ['Source 1(x "`y") Source 2`', '[1](x "`y") Source 2`'],
+    ['Source 1(<`y>) Source 2`', '[1](<`y>) Source 2`'],
+  ])('normalizes %j once, and the result is a fixed point', (source, expected) => {
+    expect(normalizeAssistantCitations(source)).toBe(expected)
+    expect(normalizeAssistantCitations(expected)).toBe(expected)
+  })
+
+  test('is idempotent, so server transport, provenance signing and client persistence agree', () => {
+    const atoms = [
+      'Source 1', 'source 2', '(Source 1)', '(Sources 2)', '[Source 1]', '[Source 2: a]', '[Source 1: x\n]', '[Source 0]',
+      '[1]', '[2]', '[a]', '[text]', '[', ']', '(', ')', '[]', '(x)', '(x "t")', "(x 't')", '(x (t))', '(<u>)', '(<Source 2>)',
+      '(x "`y")', '(<`y>)',
+      '"', "'", '`', '``', '\\', '\\[', ' ', '\n', '\n\n', '    ', '> ', '- ', '```\n', 'x', '{', '}', '{.c}', ':', '<b>', '<',
+      'https://e.invalid/', '\n[a]: https://e.invalid\n', '\n[text]: https://e.invalid\n', '\n[1]: https://e.invalid\n', '---\n', '_', '*',
+    ]
+    let seed = 497
+    const random = () => (seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648) / 2_147_483_648
+    for (let index = 0; index < 10_000; index++) {
+      const source = Array.from({ length: 1 + Math.floor(random() * 24) }, () => atoms[Math.floor(random() * atoms.length)]).join('')
+      const once = normalizeAssistantCitations(source)
+      expect(normalizeAssistantCitations(once), JSON.stringify(source)).toBe(once)
+    }
+  })
+
   const whitespace = ' '.repeat(29_000)
   test.each([
     ['escaped openers sharing whitespace', `${'\\['.repeat(15_000)}]${whitespace}x (Source 2)`, `${'\\['.repeat(15_000)}]${whitespace}x [2]`],

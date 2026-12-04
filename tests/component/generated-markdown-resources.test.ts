@@ -456,8 +456,6 @@ describe('fallback scanner work', () => {
     '[outer [label [1]](https://example.invalid/[2])] Tail [2]',
     '[label [1]](https://example.invalid/(nested)/[2]) Tail [2]',
     '[label [1]][ref]\n\n[ref]: https://example.invalid/[1]\nTail [2]',
-    '[label [1]] [ref]\n\n[ref]: https://example.invalid\nTail [2]',
-    '[label [1]]\n\n  [ref]\n\n[ref]: https://example.invalid\nTail [2]',
     '`[1]` <b>[1]</b>\nTail [2]',
     '``[1] ` [1]`` Tail [2]',
     '[label \\] [1]](https://example.invalid) Tail [2]',

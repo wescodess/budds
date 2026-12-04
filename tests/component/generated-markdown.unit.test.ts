@@ -34,6 +34,34 @@ describe('passive generated content policy', () => {
     expect(normalizeAssistantCitations(source)).toBe('Fact [1]\n`Source 2`\n```text\n[Source 1]\n```\n[Source 2](https://example.invalid/Source_1)')
   })
 
+  it.each([
+    '[1][a](Source 2)',
+    'Fact [1][2].',
+    'Fact [Source 1][Source 2].',
+    'Fact [1](Source 2).',
+    'Source 1[a](Source 2)[b](Source 3)',
+    'Source 1 [text](Source 2)\n\n[text]: https://example.invalid',
+    '[a](x "Source 2") Source 1',
+    '[a](<Source 2>) and [b][r] Source 1\n\n[r]: https://example.invalid',
+    '[1](https://example.invalid/a) (Source 2)',
+    '[label [1]] [ref]\n\n[ref]: https://example.invalid\nTail [2]',
+    '[label [1]]\n\n  [ref]\n\n[ref]: https://example.invalid\nTail [2]',
+  ])('grants the same fallback citations as the rich render for %j', async (source) => {
+    const citations = (node: MDCNode): number[] => node.type === 'element' && node.tag === 'citation'
+      ? [node.props!.index as number]
+      : 'children' in node ? (node.children ?? []).flatMap(citations) : []
+    const rich = (await parseGeneratedMarkdown(source, { ...context, sourceCount: 3 })).body!
+    const fallback = generatedTextFallback(source, 3).flatMap(segment => segment.type === 'citation' ? [segment.index] : [])
+    expect(fallback).toEqual(rich.children.flatMap(citations))
+  })
+
+  it('treats a parenthesized source after a label as text, not a link destination', () => {
+    expect(generatedTextFallback('[1][a](Source 2)', 2)).toEqual([
+      { type: 'citation', index: 1 }, { type: 'text', value: '[a]' }, { type: 'citation', index: 2 },
+    ])
+    expect(generatedTextFallback('[a](x "Source 2") [b](<Source 2>)', 2)).toEqual([{ type: 'text', value: '[a](x "Source 2") [b](<Source 2>)' }])
+  })
+
   it('keeps multiline code spans and link labels literal on parse failure', () => {
     const source = 'Fact [1]\n`<sample>\n[1]`\n[label\n[1]](https://example.invalid)\nTail [2]'
     expect(generatedTextFallback(source, 2).filter(segment => segment.type === 'citation')).toEqual([
@@ -42,7 +70,7 @@ describe('passive generated content policy', () => {
   })
 
   it('excludes indented and nested code, bare URLs and reference links in fallback and transport', () => {
-    const literal = '    Source 1 [1]\n\t[1]\n\n> ~~~text\n> Source 1 [1]\n> ~~~\n\n[Source 1]\n[ref]\n\n[Source 2]\n\n[ref]: https://example.invalid\n[Source 2]: https://example.invalid\n\nhttps://example.invalid/[1]'
+    const literal = '    Source 1 [1]\n\t[1]\n\n> ~~~text\n> Source 1 [1]\n> ~~~\n\n[Source 1][ref]\n\n[Source 2]\n\n[ref]: https://example.invalid\n[Source 2]: https://example.invalid\n\nhttps://example.invalid/[1]'
     const source = `Fact [1]\n\n${literal}\n\nTail (Source 2)`
     expect(generatedTextFallback(source, 2).filter(segment => segment.type === 'citation')).toEqual([
       { type: 'citation', index: 1 }, { type: 'citation', index: 2 },
@@ -127,6 +155,7 @@ describe('passive generated content policy', () => {
       ['$x_{i}$', '$x_{i}$'],
       ['x_{i}', 'x_{i}'],
       ['a_{i} b_{j}', 'a_{i} b_{j}'],
+      ['x_{i} y_{j}', 'x_{i} y_{j}'],
       ['$\\sum_{i=1}^{n} x_{i}$', '$\\sum_{i=1}^{n} x_{i}$'],
       ['x*{i}', 'x*{i}'],
       ['word{.canary}', 'word{.canary}'],
@@ -160,6 +189,10 @@ describe('passive generated content policy', () => {
       ':canary{title="canary"}',
       '&lt;x_{i}',
       '- a\n  x_{i}\n  y_{.canary}',
+      'x_{i} y_{.canary}',
+      'x_{i} y_{:innerHTML="evil"}',
+      'x_{i}\ny_{.canary}',
+      '$x_{i}$ y_{.canary}',
     ])('refuses the attribute, binding or component form %j to literal text', async (source) => {
       const result = await parseGeneratedMarkdown(source, context)
       expect(result.body!.children).toHaveLength(1)
@@ -328,6 +361,15 @@ describe('V1 and chat Mermaid source grammar', () => {
     'graph TD',
   ])('applies structural and resource bounds', (source) => {
     expect(validateCompatibilityMermaid(source)).toBeNull()
+  })
+
+  it.each([
+    ['flowchart TD\nA>one] --> B>two > three]', null],
+    ['flowchart TD\nA>one] --> B>two <b>three</b>]', null],
+    ['flowchart TD\nA>one] --> B>two<br>three]', { description: 'Diagram' }],
+    ['flowchart TD\nA>one] --> B>two] --> C>three]', { description: 'Diagram' }],
+  ])('reads every asymmetric node label in %j', (source, expected) => {
+    expect(validateCompatibilityMermaid(source)).toEqual(expected)
   })
 
   it.each(mermaidStallSources)('validates the %s stall shape in linear time', (_name, source, admitted) => {

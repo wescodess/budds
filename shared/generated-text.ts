@@ -101,6 +101,13 @@ function delimiterEnds(source: string): Uint32Array {
 
 const backtickRun = /`+/y
 
+/** For each offset, the first index at or after it whose character is in `chars`, or -1. */
+function nextOf(source: string, chars: string): Int32Array {
+  const next = new Int32Array(source.length + 1).fill(-1)
+  for (let i = source.length - 1; i >= 0; i--) next[i] = chars.includes(source[i]!) ? i : next[i + 1]!
+  return next
+}
+
 // This lexer grants only citation controls in refused text. Everything else is
 // interpolated text. Code, link labels/destinations and authored markup stay literal.
 export function generatedTextFallback(source: string, sourceCount = 0, references?: ReadonlySet<string>): GeneratedTextSegment[] {
@@ -124,6 +131,45 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
     if (!labels.size) return false
     referenceWork -= Math.max(0, end - start)
     return referenceWork >= 0 && labels.has(referenceKey(source.slice(start, end)))
+  }
+  let stops: { space: Int32Array; quote: Int32Array; apostrophe: Int32Array; angleClose: Int32Array; angleBreak: Int32Array } | undefined
+  const stop = () => stops ??= {
+    space: nextOf(source, ' \t\n\r\f\v'), quote: nextOf(source, '"'), apostrophe: nextOf(source, "'"),
+    angleClose: nextOf(source, '>'), angleBreak: nextOf(source, '<\n'),
+  }
+  // A CommonMark inline link: `(`, optional destination, optional quoted or
+  // parenthesized title, `)`. Anything else, such as `(Source 2)`, is text.
+  // An unclosed `(` keeps the rest literal, like an unclosed label.
+  const inlineLinkEnd = (open: number) => {
+    const end = ends[open]!
+    if (!end) return source.length
+    const close = end - 1
+    let at = suffixStartAfter(open + 1)
+    if (at >= close) return end
+    const { space, quote, apostrophe, angleClose, angleBreak } = stop()
+    if (source[at] === '<') {
+      const angle = angleClose[at + 1]!
+      const broken = angleBreak[at + 1]!
+      if (angle < 0 || angle >= close || (broken >= 0 && broken < angle)) return 0
+      at = angle + 1
+    } else {
+      const spaceAt = space[at]!
+      at = spaceAt < 0 || spaceAt > close ? close : spaceAt
+    }
+    const title = suffixStartAfter(at)
+    if (title >= close) return end
+    if (title === at) return 0
+    const titleEnd = source[title] === '"' ? quote[title + 1]! + 1
+      : source[title] === "'" ? apostrophe[title + 1]! + 1
+        : source[title] === '(' ? ends[title]! : 0
+    return titleEnd > title && titleEnd <= close && suffixStartAfter(titleEnd) === close ? end : 0
+  }
+  // `[text][label]` and `[text][]` are links only when the label is defined.
+  const referenceLinkEnd = (open: number, labelEnd: number) => {
+    const end = ends[labelEnd]!
+    if (!end) return 0
+    const defined = end === labelEnd + 2 ? hasReference(open + 1, labelEnd - 1) : hasReference(labelEnd + 1, end - 1)
+    return defined ? end : 0
   }
   const ranges = new Int32Array(source.length + 1)
   const protect = (start: number, end: number) => { ranges[start]!++; ranges[end]!-- }
@@ -169,24 +215,16 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
       }
       protect(cursor, end); cursor = end; continue
     }
+    if (source[cursor] === '\\' && source[cursor + 1] !== '\n') { cursor += 2; continue }
     if (source[cursor] === '[') {
       const labelEnd = ends[cursor]!
       if (!labelEnd) { protect(cursor, source.length); break }
-      const suffixStart = suffixStartAfter(labelEnd)
-      const suffix = source[suffixStart]
-      const attached = suffixStart === labelEnd
-      const referenceEnd = suffix === '[' ? ends[suffixStart] || source.length : suffixStart
-      const referenceStart = referenceEnd > suffixStart + 2 ? suffixStart : cursor
-      const referenceLabelEnd = referenceEnd > suffixStart + 2 ? referenceEnd : labelEnd
-      const reference = suffix === '[' && (attached || hasReference(referenceStart + 1, referenceLabelEnd - 1))
+      const linkEnd = source[labelEnd] === '(' ? inlineLinkEnd(labelEnd) : source[labelEnd] === '[' ? referenceLinkEnd(cursor, labelEnd) : 0
       if (referenceWork < 0) return literal()
-      if ((suffix === '(' && attached) || reference) {
-        const end = ends[suffixStart] || source.length
-        protect(cursor, end); cursor = end; continue
-      }
-      if (hasReference(cursor + 1, labelEnd - 1)) {
-        protect(cursor, labelEnd); cursor = labelEnd; continue
-      }
+      // Links are protected without skipping their content, so every later pass
+      // meets the same openers even after a citation becomes a new `[N]` label.
+      if (linkEnd) protect(cursor, linkEnd)
+      else if (hasReference(cursor + 1, labelEnd - 1)) protect(cursor, labelEnd)
       if (referenceWork < 0) return literal()
     }
     cursor++

@@ -1,6 +1,6 @@
 import { parseMarkdown } from '@nuxtjs/mdc/runtime'
 import type { MDCElement, MDCNode, MDCRoot } from '@nuxtjs/mdc'
-import { GENERATED_MARKDOWN_LIMITS, citationSegments, generatedTextFallback, referenceLabels, type GeneratedTextSegment } from '../../shared/generated-text'
+import { GENERATED_MARKDOWN_LIMITS, citationSegments, generatedTextFallback, referenceLabels, type GeneratedTextSegment } from '#shared/generated-text'
 
 export { GENERATED_MARKDOWN_LIMITS, citationSegments, generatedTextFallback, type GeneratedTextSegment }
 
@@ -195,7 +195,10 @@ function restoreBraceGroups(markdown: string, node: MarkdownNode): string {
     if (markdown[cursor] === value[index]) { restored += value[index++]; cursor++ }
     else if (!takeGroup()) throw new Error('attributes')
   }
-  takeGroup()
+  // A trailing group must also be plain text; a refused one refuses the block.
+  while (markdown[cursor] === '{') {
+    if (!takeGroup()) throw new Error('attributes')
+  }
   if (restored === value) throw new Error('attributes')
   return restored
 }
