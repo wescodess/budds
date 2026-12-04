@@ -263,7 +263,7 @@ export const mermaidStallSources = [
   ['dashed edge label', stallPadded('graph TD\nA-- ', 'B<b>'), false],
   ['thick edge label', stallPadded('graph TD\nA== ', 'B<b>'), false],
   ['dotted edge label', stallPadded('graph TD\nA-. ', 'B<b>'), false],
-  ['unclosed edge label', stallPadded('graph TD\nA-- ', 'B'), true],
+  ['unclosed edge label', stallPadded('graph TD\nA-- ', 'B'), false],
   ['sequence arrows before whitespace', stallPadded(`sequenceDiagram\nA${'->'.repeat(300)}`, 'x<b>', ' ', 1_999), false],
   ['sequence arrow before whitespace', stallPadded('sequenceDiagram\nA->', 'x<b>', ' ', 1_999), false],
 ] as const

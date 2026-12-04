@@ -61,125 +61,229 @@ const labelHasMarkup = (label: string) => tagLike.test(label.replace(lineBreakTo
 const flowLabelRefused = (label: string) => labelHasMarkup(label) || label.replace(lineBreakToken, ' ').includes('>')
 
 const slantedShape = /(?<=[\p{L}\p{N}_])\[(?:\\[^\\[\]]*[\\/]|\/[^\\[\]]*\\)\]/gu
-const asymmetricOwner = /[\p{L}\p{N}_\0]$/u
-const pipeLabel = /\|([^|]*)\|/g
-const quotedLabel = /"([^"]*)"/g
-const opening = new Set(['[', '(', '{'])
-const closing = new Set([']', ')', '}'])
-
-type InlineEdge = { open: string; close: string; blocked: (code: string, at: number) => boolean; tail: string }
-const charIn = (chars: string, char: string | undefined) => char !== undefined && chars.includes(char)
-const blockedBy = (chars: string) => (code: string, at: number) =>
-  charIn(chars, code[at]) || (charIn('xo', code[at]) && isSpace(code[at + 1]))
-// Mermaid's `A-- label -->`, `A== label ==>` and `A-. label .->` forms.
-const inlineEdges: InlineEdge[] = [
-  { open: '--', close: '--', blocked: blockedBy('->=.'), tail: '-' },
-  { open: '==', close: '==', blocked: blockedBy('=>-'), tail: '=' },
-  { open: '-.', close: '.-', blocked: (code, at) => charIn('-.', code[at]), tail: '' },
-]
 // A dot run is only read from its first dot, so failed link attempts cannot rescan it.
 const flowLink = /(?<![\p{L}\p{N}_])[xo<]?(?:--+[-xo>]|==+[=xo>]|-?(?<!\.)\.+-[xo>]?|~~~+)|--+[-xo>]|==+[=xo>]|-?(?<!\.)\.+-[xo>]?|~~~+/gu
 const flowDirection = /^direction\s+(?:TD|TB|BT|LR|RL)$/
 
-/** Replaces matched bracket groups, innermost first, in one pass. A group's own label keeps a placeholder for each nested group. */
-function extractBrackets(code: string, labels: string[], tally: Tally): string {
-  spend(tally, code.length)
-  const groups: string[] = ['']
-  const openers: string[] = []
-  for (const char of code) {
-    if (opening.has(char)) {
-      openers.push(char)
-      groups.push('')
-    } else if (closing.has(char) && openers.length) {
-      openers.pop()
-      labels.push(groups.pop()!)
-      groups[groups.length - 1] += '\0'
-    } else groups[groups.length - 1] += char
-  }
-  while (openers.length) {
-    const unclosed = openers.pop()! + groups.pop()!
-    groups[groups.length - 1] += unclosed
-  }
-  return groups[0]!
-}
+const FLOW_PASSES = 8
+const charIn = (chars: string, char: string | undefined) => char !== undefined && chars.includes(char)
+// Characters Mermaid reads into one node name; a `-` joins only when no link can start at it.
+const nodeCharacter = /[A-Za-z0-9!"#$%&'*+.`?\\_/]/
+const idBreak = /[\s"[\](){}|]/
+type EdgeFamily = 'solid' | 'thick' | 'dotted'
+type Frame = 'text' | 'trapezoid' | 'ellipse'
 
-/** Finds the first `close` at or after each offset, so every edge attempt is constant time. */
-function nextOccurrences(code: string, close: string): Int32Array {
-  const next = new Int32Array(code.length + 1).fill(-1)
-  for (let i = code.length - 2; i >= 0; i--) {
-    next[i] = code[i] === close[0] && code[i + 1] === close[1] ? i : next[i + 1]!
-  }
-  return next
+function runLengths(code: string, char: string): Int32Array {
+  const runs = new Int32Array(code.length + 2)
+  for (let i = code.length - 1; i >= 0; i--) runs[i] = code[i] === char ? runs[i + 1]! + 1 : 0
+  return runs
 }
 
 /**
- * Reads inline edge labels and asymmetric `id>label]` shapes left to right, as
- * Mermaid's lexer meets them, so neither can open inside the other's label.
+ * Separates what Mermaid reads as label text from the identifiers and operators
+ * around it, in one left-to-right pass that follows Mermaid's flowchart lexer:
+ * a string, an edge label or a shape's text runs to its own closing token, and
+ * nothing inside it can open another. A construct left open, or text Mermaid
+ * cannot lex, refuses the statement: Mermaid would read it into the next one.
  */
-function extractFlowLabels(code: string, labels: string[], tally: Tally): string {
-  spend(tally, (2 * inlineEdges.length + 1) * code.length)
-  const closes = inlineEdges.map(edge => nextOccurrences(code, edge.close))
-  const closed = inlineEdges.map(() => false)
-  let asymmetricClosed = false
-  let result = ''
-  let copied = 0
-  let replaced: string | undefined
-  const before = (at: number) => at === copied ? replaced : code[at - 1]
-  for (let at = 0; at < code.length; at++) {
-    if (code[at] === '>' && !asymmetricClosed && asymmetricOwner.test(before(at) ?? '')) {
-      const end = code.indexOf(']', at)
-      if (end < 0) {
-        asymmetricClosed = true
-        continue
-      }
-      labels.push(code.slice(at + 1, end))
-      result += `${code.slice(copied, at)}\0`
-      copied = end + 1
-      replaced = '\0'
+function flowchartView(statement: string, tally: Tally): { code: string; labels: string[] } | null {
+  spend(tally, FLOW_PASSES * statement.length)
+  const s = statement
+  const n = s.length
+  const dashes = runLengths(s, '-')
+  const equals = runLengths(s, '=')
+  const dots = runLengths(s, '.')
+  const nextQuote = new Int32Array(n + 1).fill(-1)
+  const lastAt = new Int32Array(n + 1).fill(-1)
+  for (let i = n - 1; i >= 0; i--) {
+    nextQuote[i] = s[i] === '"' ? i : nextQuote[i + 1]!
+    const breaks = idBreak.test(s[i]!)
+    lastAt[i] = breaks ? -1 : lastAt[i + 1]! >= 0 ? lastAt[i + 1]! : s[i] === '@' ? i : -1
+  }
+  const labels: string[] = []
+  const code: string[] = []
+
+  const prefixed = (at: number) => charIn('xo<', s[at]) ? at + 1 : at
+  // A run of three, or two then `x`, `o` or `>`, closes a link; two alone open a labelled edge.
+  const runLink = (runs: Int32Array, at: number) => {
+    const length = runs[at]!
+    if (length < 2) return { end: 0, opens: false }
+    if (length >= 3 || charIn('xo>', s[at + 2])) return { end: at + length + (charIn('xo>', s[at + length]) ? 1 : 0), opens: false }
+    return { end: at + 2, opens: true }
+  }
+  const dottedLink = (at: number) => {
+    const first = s[at] === '-' ? at + 1 : at
+    const length = dots[first]!
+    if (length && s[first + length] === '-') return first + length + 1 + (charIn('xo>', s[first + length + 1]) ? 1 : 0)
+    return 0
+  }
+  /** A link operator at `at`, as Mermaid's rules try them in order. */
+  const linkAt = (at: number): { end: number; opens?: EdgeFamily } | null => {
+    const core = prefixed(at)
+    const solid = runLink(dashes, core)
+    if (solid.end) return solid.opens ? { end: solid.end, opens: 'solid' } : { end: solid.end }
+    const thick = runLink(equals, core)
+    if (thick.end) return thick.opens ? { end: thick.end, opens: 'thick' } : { end: thick.end }
+    const dotted = dottedLink(core)
+    if (dotted) return { end: dotted }
+    if (s[core] === '-' && s[core + 1] === '.') return { end: core + 2, opens: 'dotted' }
+    if (s.startsWith('~~~', at)) {
+      let end = at + 3
+      while (s[end] === '~') end++
+      return { end }
+    }
+    return null
+  }
+  const closesEdge = (family: EdgeFamily, at: number) => {
+    const core = prefixed(at)
+    if (family === 'dotted') return dottedLink(core)
+    const link = runLink(family === 'solid' ? dashes : equals, core)
+    return link.opens ? 0 : link.end
+  }
+  const stringEnd = (open: number) => {
+    const close = nextQuote[open + 1]!
+    return close < 0 ? 0 : close + 1
+  }
+  const shapeOpener = (at: number): [number, Frame] | null => {
+    if (s.startsWith('(((', at)) return [3, 'text']
+    const two = s.slice(at, at + 2)
+    if (two === '(-') return [2, 'ellipse']
+    if (two === '[/' || two === '[\\') return [2, 'trapezoid']
+    if (two === '([' || two === '[[' || two === '[(') return [2, 'text']
+    return charIn('([{', s[at]) ? [1, 'text'] : null
+  }
+  /** The next token inside shape text: one that closes or opens a frame, plain text, or null where Mermaid's lexer fails. */
+  const shapeToken = (frame: Frame, at: number): { length: number; opens?: Frame; closes?: true } | null => {
+    if (s.startsWith('~~~', at)) {
+      let end = at + 3
+      while (s[end] === '~') end++
+      return { length: end - at }
+    }
+    const pair = s.slice(at, at + 2)
+    const closer = frame === 'text'
+      ? s.startsWith(')))', at) ? 3 : ['])', ']]', ')]'].includes(pair) ? 2 : charIn(')]}|', s[at]) ? 1 : 0
+      : frame === 'trapezoid'
+        ? charIn('\\(?=])/', s[at]) && s[at + 1] === ']' ? 2 : 0
+        : charIn('-/)', s[at]) && s[at + 1] === ')' ? 2 : 0
+    if (closer) return { length: closer, closes: true }
+    const opener = shapeOpener(at)
+    if (opener) return { length: opener[0], opens: opener[1] }
+    if (frame === 'trapezoid' && !charIn('/\\', s[at])) {
+      let end = at
+      while (end < n && !charIn('\\[](){}/', s[end])) end++
+      return end > at ? { length: end - at } : null
+    }
+    return frame !== 'text' && charIn('()[]{}', s[at]) ? null : { length: 1 }
+  }
+
+  let at = 0
+  scan: while (at < n) {
+    const char = s[at]!
+    if (char === '"') {
+      const end = stringEnd(at)
+      if (!end) return null
+      labels.push(s.slice(at + 1, end - 1))
+      code.push('\0')
       at = end
       continue
     }
-    if (charIn('-=.', before(at))) continue
-    const index = inlineEdges.findIndex((edge, i) => !closed[i] && code[at] === edge.open[0] && code[at + 1] === edge.open[1] && !edge.blocked(code, at + 2))
-    if (index < 0) continue
-    const edge = inlineEdges[index]!
-    const close = closes[index]![at + 2]!
-    if (close < 0) {
-      closed[index] = true
+    if (isSpace(char)) {
+      code.push(char)
+      at++
       continue
     }
-    let start = at + 2
-    while (start < close && isSpace(code[start])) start++
-    let end = close
-    while (end > start && isSpace(code[end - 1])) end--
-    labels.push(start === close ? code[close - 1]! : code.slice(start, end))
-    let after = close + 2
-    if (edge.tail) while (code[after] === edge.tail) after++
-    if (charIn('xo>', code[after])) after++
-    result += `${code.slice(copied, at)} --> `
-    copied = after
-    replaced = ' '
-    at = after - 1
+    const edgeId = lastAt[at]!
+    if (edgeId > at) {
+      code.push(s.slice(at, edgeId + 1))
+      at = edgeId + 1
+      continue
+    }
+    if (/[0-9]/.test(char)) {
+      let end = at + 1
+      while (/[0-9]/.test(s[end] ?? '')) end++
+      code.push(s.slice(at, end))
+      at = end
+      continue
+    }
+    if (charIn('#:&;,*', char)) {
+      code.push(char)
+      at++
+      continue
+    }
+    const link = linkAt(at)
+    if (link?.opens) {
+      let cursor = link.end
+      while (cursor < n) {
+        if (s[cursor] === '"') {
+          cursor = stringEnd(cursor)
+          if (!cursor) return null
+          continue
+        }
+        const close = closesEdge(link.opens, cursor)
+        if (close) {
+          labels.push(s.slice(link.end, cursor).trim())
+          code.push(' --> ')
+          at = close
+          continue scan
+        }
+        cursor++
+      }
+      return null
+    }
+    if (link) {
+      code.push(' --> ')
+      at = link.end
+      continue
+    }
+    if (s.startsWith('[|', at)) {
+      code.push('[|')
+      at += 2
+      continue
+    }
+    const shape = charIn('|>', char) ? [1, 'text'] as const : shapeOpener(at)
+    if (shape) {
+      const frames: Frame[] = [shape[1]]
+      let cursor = at + shape[0]
+      while (frames.length) {
+        if (cursor >= n) return null
+        if (s[cursor] === '"') {
+          cursor = stringEnd(cursor)
+          if (!cursor) return null
+          continue
+        }
+        const token = shapeToken(frames.at(-1)!, cursor)
+        if (!token) return null
+        if (token.closes) frames.pop()
+        else if (token.opens) frames.push(token.opens)
+        cursor += token.length
+        if (!frames.length) labels.push(s.slice(at + shape[0], cursor - token.length))
+      }
+      code.push('\0')
+      at = cursor
+      continue
+    }
+    if (s.startsWith('\\|', at)) {
+      code.push('\\|')
+      at += 2
+      continue
+    }
+    let end = at
+    while (end < n && (nodeCharacter.test(s[end]!) || (s[end] === '-' && end + 1 < n && !charIn('>-.', s[end + 1])))) end++
+    end = Math.max(end, at + 1)
+    code.push(s.slice(at, end))
+    at = end
   }
-  return result + code.slice(copied)
-}
-
-/** Separates what Mermaid reads as label text from the identifiers and operators around it. */
-function flowchartView(statement: string, tally: Tally): { code: string; labels: string[] } {
-  const labels: string[] = []
-  const extract = (pattern: RegExp, replacement: string, code: string) => code.replace(pattern, (_match, label: string) => {
-    labels.push(label)
-    return replacement
-  })
-  const code = extractBrackets(extract(pipeLabel, '\0', extract(quotedLabel, '\0', statement)), labels, tally)
-  return { code: extractFlowLabels(code, labels, tally), labels }
+  return { code: code.join(''), labels }
 }
 
 function flowchartStatement(statement: string, tally: Tally): boolean {
   const opensSubgraph = /^subgraph(?:\s|$)/i.test(statement)
   if (opensSubgraph ? statement.includes('\\') : statement.replace(slantedShape, '').includes('\\')) return false
-  const { code, labels } = flowchartView(statement, tally)
-  if (tagLike.test(code) || labels.some(flowLabelRefused)) return false
+  const view = flowchartView(statement, tally)
+  if (!view) return false
+  const { code, labels } = view
+  // Any `>` left outside a link would open label text Mermaid draws without it.
+  if (tagLike.test(code) || labels.some(flowLabelRefused) || code.replace(flowLink, ' ').includes('>')) return false
   if (flowDirection.test(statement)) return true
   if (statement === 'end') return --tally.depth >= 0
   if (opensSubgraph) {

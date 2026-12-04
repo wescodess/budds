@@ -63,6 +63,16 @@ describe('passive generated content policy', () => {
     '[Source 1](<1\rSource 2>)',
     '[Source 1](<1\\>Source 2\n>)',
     '[Source 1](x "a\\\nSource 2")',
+    '[Source 1](https://example.invalid (a (Source 2))',
+    '[Source 1](https://example.invalid (a (b) Source 2))',
+    '[Source 1](https://example.invalid (a (Source 2)) **x**{.c}',
+    'foo\r~~~\rSource 1\r~~~',
+    'foo\r\r    Source 1',
+    'foo\r>     Source 1',
+    'hello\r\r[a]: https://example.invalid "Source 1"',
+    '[Source 1: a\rfoo]',
+    '[Source 1: a\nfoo]',
+    'Fact\r```\rSource 1\r```\rTail Source 2',
   ])('grants the same fallback citations as the rich render for %j', async (source) => {
     expect(fallbackCitations(source)).toEqual(await richCitations(source))
   })
@@ -75,6 +85,14 @@ describe('passive generated content policy', () => {
     '[Source 1](<1)Source 2>) **x**{.canary}',
     '[Source 1](<1\\>Source 2>) **x**{.canary}',
     '[Source 1](https://example.invalid "a ) Source 2")',
+    '[Source 1](javascript:alert(1) (a (Source 2))',
+    '[Source 1](/internal/path (a (Source 2))',
+    '[Source 1](https://example.invalid (a (Source 2))',
+    '[Source 1](https://example.invalid (a (Source 2)) **x**{.c}',
+    'foo\r~~~\rSource 1\r~~~',
+    'foo\r\r    Source 1',
+    'foo\r>     Source 1',
+    'hello\r\r[a]: https://example.invalid "Source 1"',
   ])('reads escaped and parenthesized link titles and destinations as one link in %j', async (source) => {
     expect(await richCitations(source)).toEqual([])
     expect(fallbackCitations(source)).toEqual([])
@@ -86,9 +104,27 @@ describe('passive generated content policy', () => {
     ['[Source 1](<1\\\rSource 2>)', '[1](<1\\\r[2]>)'],
     // A line containing `<a` stays literal as possible HTML, so only the next line is cited.
     ['[Source 1](<a\\\nSource 2>)', '[Source 1](<a\\\n[2]>)'],
+    ['[Source 1](<a\rSource 2>)', '[Source 1](<a\r[2]>)'],
   ])('ends an angle destination at a line break even after a backslash in %j', (source, expected) => {
     expect(normalizeAssistantCitations(source)).toBe(expected)
     expect(normalizeAssistantCitations(expected)).toBe(expected)
+  })
+
+  it.each([
+    'foo\r~~~\rSource 1\r~~~',
+    'foo\r\r    Source 1',
+    'foo\r>     Source 1',
+    'hello\r\r[a]: https://example.invalid "Source 1"',
+    '[Source 1: a\rfoo]',
+    '[Source 1](<a\rSource 2>)',
+  ])('reads a lone carriage return in %j as the line feed it stands for', (source) => {
+    const expected = normalizeAssistantCitations(source.replace(/\r/g, '\n')).replace(/\n/g, '\r')
+    expect(normalizeAssistantCitations(source)).toBe(expected)
+    expect(normalizeAssistantCitations(expected)).toBe(expected)
+  })
+
+  it('closes a parenthesized title at its first parenthesis, so text after it ends the link', () => {
+    expect(normalizeAssistantCitations('[Source 1](https://example.invalid (a (b) Source 2))')).toBe('[1](https://example.invalid (a (b) [2]))')
   })
 
   it('keeps a link with an opening parenthesis in its title literal while citing what follows', () => {
@@ -435,8 +471,40 @@ describe('V1 and chat Mermaid source grammar', () => {
     ['flowchart TD\nA>one -- two] --> B>three]', { description: 'Diagram' }],
     ['flowchart TD\nA>foo<br>bar -- end] --> B', { description: 'Diagram' }],
     ['flowchart TD\nA-- one --> B-- two --> C>three]', { description: 'Diagram' }],
+    ['flowchart TD\nA-- foo | bar --> B -->|baz| C', { description: 'Diagram' }],
+    ['flowchart TD\nA-- foo ( bar --> B -- baz ) --> C', { description: 'Diagram' }],
+    ['flowchart TD\nA-- x > 0 |a --- B ---|b| C', null],
+    ['flowchart TD\nA-- x > 0 (a --- B == b) === C', null],
+    ['flowchart TD\nA-- x > 0 [a --- B == b] === C', null],
+    ['flowchart TD\nA-- x > 0 {a --- B == b} === C', null],
+    ['flowchart TD\nA== x > 0 (a === B -- b) --- C', null],
+    ['flowchart TD\nA-. x > 0 (a .- B -- b) --- C', null],
+    ['flowchart TD\nA--= x > 0 --> B', null],
+    ['flowchart TD\nA--. x > 0 --> B', null],
+    ['flowchart TD\nA==- x > 0 ==> B', null],
+    ['flowchart TD\nnode->x > 0] --> B', null],
+    ['flowchart TD\nnode.>x > 0] --> B', null],
+    ['flowchart TD\nn1 ---->x[/--==|-->/]', null],
+    ['flowchart TD\nA(-a | b -->c-) --> B', null],
+    ['flowchart TD\nA[/a;b-->/]', null],
+    ['flowchart TD\nA x>y@--- B', null],
+    ['flowchart TD\nA[/one | two/] --> B(-three-)', { description: 'Diagram' }],
   ])('reads every asymmetric node label in %j', (source, expected) => {
     expect(validateCompatibilityMermaid(source)).toEqual(expected)
+  })
+
+  it.each(['--=', '--.', '==-'])('reads text after %s as one edge label, however many words it has', (opener) => {
+    const words = Array.from({ length: 40 }, (_, i) => `w${i}`).join(' ')
+    expect(validateCompatibilityMermaid(`flowchart TD\nA${opener} ${words} ${opener.startsWith('=') ? '==>' : '-->'} B`)).toEqual({ description: 'Diagram' })
+  })
+
+  it.each([
+    ['a pipe pair', (nodes: string) => `flowchart TD\nA-- |a --- ${nodes} ---|b| Z`],
+    ['a parenthesis pair', (nodes: string) => `flowchart TD\nA-- (a --- ${nodes} == b) === Z`],
+  ])('counts every node and edge when %s spans an edge label', (_name, diagram) => {
+    const nodes = Array.from({ length: 70 }, (_, i) => `n${i}`)
+    expect(validateCompatibilityMermaid(diagram(nodes.slice(0, 20).join(' --- ')))).toEqual({ description: 'Diagram' })
+    expect(validateCompatibilityMermaid(diagram(nodes.join(' --- ')))).toBeNull()
   })
 
   it.each(mermaidStallSources)('validates the %s stall shape in linear time', (_name, source, admitted) => {

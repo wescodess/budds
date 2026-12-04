@@ -8,7 +8,7 @@ const numericMarker = /\[(\d+)\]/y
 const labelledMarker = /\[\s*source\s+(\d+)\s*(?:\]|:\s*)/iy
 const parenthesizedMarker = /\(\s*sources?\s+(\d+)\s*\)/iy
 const bareMarker = /\bsource\s+(\d+)\b/iy
-const labelBoundary = /[\]\n]/g
+const labelBoundary = /[\]\n\r]/g
 const whitespaceRun = /\s*/y
 
 // A `[Source N: label]` may close after one line end. Failed attempts over the
@@ -22,7 +22,7 @@ function labelCloser(value: string) {
       stop = labelBoundary.exec(value)?.index ?? value.length
       whitespaceRun.lastIndex = stop
       whitespaceRun.test(value)
-      const next = value[stop] === '\n' ? whitespaceRun.lastIndex : stop
+      const next = value[stop] === '\n' || value[stop] === '\r' ? whitespaceRun.lastIndex : stop
       close = value[next] === ']' ? next : -1
     }
     return close
@@ -68,9 +68,9 @@ export function citationSegments(value: string, sourceCount = 0): GeneratedTextS
 // Spaces belong only to the following `>`, so nested quotes cannot backtrack exponentially.
 const quotePrefix = String.raw`(?:(?: {0,3}>)+[ \t]?)?`
 const indentedCode = new RegExp(`^${quotePrefix}(?: {4}|\\t)`)
-const fenceOpening = new RegExp(String.raw`^${quotePrefix}(?: {0,3}(?:[-+*]|\d+[.)]) )? {0,3}(\`{3,}|~{3,})[^\n]*(?:\n|$)`)
+const fenceOpening = new RegExp(String.raw`^${quotePrefix}(?: {0,3}(?:[-+*]|\d+[.)]) )? {0,3}(\`{3,}|~{3,})[^\r\n]*(?:\r\n?|\n|$)`)
 const fenceClosing = new RegExp(String.raw`^${quotePrefix} {0,3}(\`+|~+)\s*$`)
-const referenceDefinition = String.raw`^${quotePrefix} {0,3}\[([^\]\n]+)\]:`
+const referenceDefinition = String.raw`^${quotePrefix} {0,3}\[([^\]\r\n]+)\]:`
 const literalLine = new RegExp(String.raw`<[a-z/!?]|(?:^|\s):+[\w-]+|${referenceDefinition}`, 'i')
 
 const referenceKey = (label: string) => label.trim().replace(/\s+/g, ' ').toLowerCase()
@@ -102,6 +102,7 @@ function bracketEnds(source: string, escaped: Uint8Array): Uint32Array {
 }
 
 const backtickRun = /`+/y
+const lineBreak = /\r\n?|\n/g
 
 /** For each offset, the first index at or after it whose character is in `chars` and not escaped, or -1. */
 function nextOf(source: string, chars: string, escaped?: Uint8Array): Int32Array {
@@ -156,18 +157,19 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
     referenceWork -= Math.max(0, end - start)
     return referenceWork >= 0 && labels.has(referenceKey(source.slice(start, end)))
   }
-  let stops: Record<'space' | 'quote' | 'apostrophe' | 'angleClose' | 'angleBreak' | 'open' | 'close' | 'depth' | 'drops', Int32Array> | undefined
+  let stops: Record<'space' | 'quote' | 'apostrophe' | 'angleClose' | 'angleBreak' | 'close' | 'depth' | 'drops', Int32Array> | undefined
   const stop = () => stops ??= {
     space: nextOf(source, ' \t\n\r\f\v'), quote: nextOf(source, '"', escaped), apostrophe: nextOf(source, "'", escaped),
     angleClose: nextOf(source, '>', escaped), angleBreak: nextOf(source, '<\n\r', escaped),
-    open: nextOf(source, '(', escaped), close: nextOf(source, ')', escaped), ...parenthesisDepths(source, escaped),
+    close: nextOf(source, ')', escaped), ...parenthesisDepths(source, escaped),
   }
   // A CommonMark inline link: `(`, optional destination, optional quoted or
-  // parenthesized title, `)`. Parentheses inside a title or `<...>` destination
-  // do not close it, and escaped characters never delimit. Anything else, such
-  // as `(Source 2)`, is text. With no `)` left, the rest stays literal.
+  // parenthesized title, `)`. A parenthesized title ends at its first `)`, as
+  // micromark reads it, and parentheses inside a `<...>` destination or quoted
+  // title do not close the link. Escaped characters never delimit. Anything
+  // else, such as `(Source 2)`, is text. With no `)` left, the rest stays literal.
   const inlineLinkEnd = (open: number) => {
-    const { space, quote, apostrophe, angleClose, angleBreak, open: opening, close, depth, drops } = stop()
+    const { space, quote, apostrophe, angleClose, angleBreak, close, depth, drops } = stop()
     const closedAt = (at: number) => source[at] === ')' && !escaped[at] ? at + 1 : 0
     const parse = () => {
       const start = suffixStartAfter(open + 1)
@@ -190,7 +192,7 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
       if (title === destinationEnd) return 0
       const titleClose = source[title] === '"' ? quote[title + 1]!
         : source[title] === "'" ? apostrophe[title + 1]!
-          : source[title] === '(' && (opening[title + 1]! < 0 || opening[title + 1]! > close[title + 1]!) ? close[title + 1]! : -1
+          : source[title] === '(' ? close[title + 1]! : -1
       return titleClose < 0 ? 0 : closedAt(suffixStartAfter(titleClose + 1))
     }
     return parse() || (close[open + 1]! < 0 ? source.length : 0)
@@ -205,7 +207,12 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
   const ranges = new Int32Array(source.length + 1)
   const protect = (start: number, end: number) => { ranges[start]!++; ranges[end]!-- }
   for (const match of source.matchAll(/\b(?:https?:\/\/|www\.)[^\s<>]+/gi)) protect(match.index, match.index + match[0].length)
-  const lineEnd = (offset: number) => { const end = source.indexOf('\n', offset); return end < 0 ? source.length : end + 1 }
+  const lineEnd = (offset: number) => {
+    lineBreak.lastIndex = offset
+    const match = lineBreak.exec(source)
+    return match ? match.index + match[0].length : source.length
+  }
+  const lineStart = (at: number) => at === 0 || source[at - 1] === '\n' || (source[at - 1] === '\r' && source[at] !== '\n')
   let cursor = 0
   if (/^\uFEFF?---/.test(source)) {
     const closing = /^---\s*$/gm
@@ -215,7 +222,7 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
     protect(0, cursor)
   }
   while (cursor < source.length) {
-    if (cursor === 0 || source[cursor - 1] === '\n') {
+    if (lineStart(cursor)) {
       const end = lineEnd(cursor)
       const line = source.slice(cursor, end)
       if (indentedCode.test(line)) {
@@ -246,7 +253,7 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
       }
       protect(cursor, end); cursor = end; continue
     }
-    if (source[cursor] === '\\' && source[cursor + 1] !== '\n') { cursor += 2; continue }
+    if (source[cursor] === '\\' && source[cursor + 1] !== '\n' && source[cursor + 1] !== '\r') { cursor += 2; continue }
     if (source[cursor] === '[') {
       const labelEnd = ends[cursor]!
       if (!labelEnd) { protect(cursor, source.length); break }
@@ -261,11 +268,11 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
     cursor++
   }
   let offset = 0
-  for (const line of source.split(/(?<=\n)/)) {
+  for (const line of source.split(/(?<=\r\n|\n|\r(?!\n))/)) {
     if (literalLine.test(line)) protect(offset, offset + line.length)
     offset += line.length
   }
-  for (const match of source.matchAll(/(?:\[[^[\]\n]*\])?\{[^}\n]*(?:\}|$)/gm)) protect(match.index, match.index + match[0].length)
+  for (const match of source.matchAll(/(?:\[[^[\]\r\n]*\])?\{[^}\r\n]*(?:\}|$)/gm)) protect(match.index, match.index + match[0].length)
   const result: GeneratedTextSegment[] = []
   offset = 0
   let coverage = 0

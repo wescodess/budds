@@ -59,7 +59,7 @@ describe('normalizeAssistantCitations', () => {
     const atoms = [
       'Source 1', 'source 2', '(Source 1)', '(Sources 2)', '[Source 1]', '[Source 2: a]', '[Source 1: x\n]', '[Source 0]',
       '[1]', '[2]', '[a]', '[text]', '[', ']', '(', ')', '[]', '(x)', '(x "t")', "(x 't')", '(x (t))', '(<u>)', '(<Source 2>)',
-      '(x "`y")', '(<`y>)', '\\"', "\\'", '\\)', '\\>', '(x "a ) b")', '(x "a ( b")', '(<a)b>)', '(<a\\>b>)', '(x "\\"")', '\\\n', '\\\r', '\r', '(<1\\\nb>)', '(<1\rb>)',
+      '(x "`y")', '(<`y>)', '\\"', "\\'", '\\)', '\\>', '(x "a ) b")', '(x "a ( b")', '(<a)b>)', '(<a\\>b>)', '(x "\\"")', '\\\n', '\\\r', '\r', '(<1\\\nb>)', '(<1\rb>)', '(x (a (b))', '(x (a (b) c))', '\r~~~\r', '\r\r    ', '\r> ', '\r[a]: https://e.invalid\r', '\r\n',
       '"', "'", '`', '``', '\\', '\\[', ' ', '\n', '\n\n', '    ', '> ', '- ', '```\n', 'x', '{', '}', '{.c}', ':', '<b>', '<',
       'https://e.invalid/', '\n[a]: https://e.invalid\n', '\n[text]: https://e.invalid\n', '\n[1]: https://e.invalid\n', '---\n', '_', '*',
     ]
