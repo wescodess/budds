@@ -53,14 +53,19 @@ function convexHttpEntry(registry: Registry, pathname: string, method: string) {
 
 export function installFetch(registry: Pick<Registry, 'entries' | 'http'>, t: Backend, input: Input) {
   validateOutboundResponders(input.outbound)
+  const consumed = new Set<number>()
   vi.stubGlobal('fetch', async (incoming: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(incoming, init)
     const uri = new URL(request.url)
     if (uri.origin !== CONVEX) {
-      const matched = matchOutboundResponse(request, input.outbound)
-      if (matched) {
-        currentTrace()?.outbound.push(await serializeOutboundRequest(request))
-        return matched
+      if (input.outbound?.length) {
+        const serialized = await serializeOutboundRequest(request)
+        const bodyText = Buffer.from(serialized.body, 'base64').toString('utf8')
+        const matched = matchOutboundResponse(request, input.outbound, { bodyText, consumed })
+        if (matched) {
+          currentTrace()?.outbound.push(serialized)
+          return matched
+        }
       }
       currentTrace()?.unsupported.push(`unconfigured outbound request to ${uri.origin}`)
       throw new Error('Parity gates use synthetic transports')

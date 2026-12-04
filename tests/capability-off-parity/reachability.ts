@@ -76,6 +76,9 @@ const zodBuilderMethods = new Set([
 const statelessBuiltinErrorClasses = new Set([
   'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'AggregateError',
 ])
+function isLockedStatelessErrorClass(resolved: string | undefined, specifier: string, imported: string): boolean {
+  return resolved === 'npm:locked' && specifier === 'convex/values' && imported === 'ConvexError'
+}
 const nonEscapingQueryMethods = new Set([
   'includes', 'indexOf', 'lastIndexOf', 'join',
   'has', 'startsWith', 'endsWith', 'trim', 'toLowerCase', 'toUpperCase',
@@ -4954,6 +4957,9 @@ export async function dispositionResolver(
     side: 'head' | 'base',
     seen: Set<string>,
   ): boolean {
+    if (ts.canHaveModifiers(decl) && (ts.getModifiers(decl) ?? []).some(modifier => modifier.kind === SK.DeclareKeyword)) {
+      return false
+    }
     const checkPure = (child: ts.Expression) => isPureModuleInitExpr(child, mod, side, false, 1)
     if (!isPureClassLike(decl, checkPure) || hasMutableStaticMember(decl)) return false
     const name = decl.name?.text
@@ -4977,7 +4983,8 @@ export async function dispositionResolver(
             break
           }
           const nextFile = mod.resolve(imp.specifier)
-          if (!nextFile || !runtimeSource.test(nextFile) || !isKnownImmutableClassExport(nextFile, imp.imported, side, seen)) {
+          if (!isLockedStatelessErrorClass(nextFile, imp.specifier, imp.imported)
+            && (!nextFile || !runtimeSource.test(nextFile) || !isKnownImmutableClassExport(nextFile, imp.imported, side, seen))) {
             ok = false
             break
           }
@@ -5004,7 +5011,8 @@ export async function dispositionResolver(
         const imp = mod.parsed.imports.get(ns.text)
         if (imp?.imported === '*' && !isNameShadowedAt(ns, ns.text, 'import')) {
           const nextFile = mod.resolve(imp.specifier)
-          if (nextFile && runtimeSource.test(nextFile) && isKnownImmutableClassExport(nextFile, base.name.text, side, seen)) {
+          if (isLockedStatelessErrorClass(nextFile, imp.specifier, base.name.text)
+            || (nextFile && runtimeSource.test(nextFile) && isKnownImmutableClassExport(nextFile, base.name.text, side, seen))) {
             continue
           }
         }
@@ -5034,11 +5042,13 @@ export async function dispositionResolver(
       if (exp) {
         if (exp.kind === 'reexport') {
           const nextFile = mod.resolve(exp.specifier)
-          ok = Boolean(nextFile && isKnownImmutableClassExport(nextFile, exp.imported, side, seen))
+          ok = isLockedStatelessErrorClass(nextFile, exp.specifier, exp.imported)
+            || Boolean(nextFile && isKnownImmutableClassExport(nextFile, exp.imported, side, seen))
         } else if (exp.names.length === 1 && !mod.parsed.localDecls.has(exp.names[0]!)) {
           const imp = mod.parsed.imports.get(exp.names[0]!)
           const nextFile = imp ? mod.resolve(imp.specifier) : undefined
-          ok = Boolean(nextFile && imp && isKnownImmutableClassExport(nextFile, imp.imported, side, seen))
+          ok = Boolean(imp && (isLockedStatelessErrorClass(nextFile, imp.specifier, imp.imported)
+            || (nextFile && isKnownImmutableClassExport(nextFile, imp.imported, side, seen))))
         } else {
           const decls = exp.names.length ? exp.names.flatMap(name => mod.parsed.localDecls.get(name) ?? []) : [exp.node]
           if (decls.length === 1) {
@@ -5054,7 +5064,8 @@ export async function dispositionResolver(
                 } else {
                   const imp = mod.parsed.imports.get(expr.text)
                   const nextFile = imp ? mod.resolve(imp.specifier) : undefined
-                  ok = Boolean(nextFile && imp && isKnownImmutableClassExport(nextFile, imp.imported, side, seen))
+                  ok = Boolean(imp && (isLockedStatelessErrorClass(nextFile, imp.specifier, imp.imported)
+                    || (nextFile && isKnownImmutableClassExport(nextFile, imp.imported, side, seen))))
                 }
               }
             }
@@ -5587,6 +5598,7 @@ export async function dispositionResolver(
     }
     const makeImportedImmutableClass = (side: 'head' | 'base') => (binding: { specifier: string, imported: string }) => {
       const resolved = resolveDependency(file, path, binding.specifier)
+      if (isLockedStatelessErrorClass(resolved, binding.specifier, binding.imported)) return true
       return Boolean(resolved && runtimeSource.test(resolved) && isKnownImmutableClassExport(resolved, binding.imported, side))
     }
     const base = emittedModule(
@@ -5794,7 +5806,6 @@ export async function dispositionResolver(
   }
 
   function readModuleForAnalysis(file: string): { parsed: ParsedModule, resolve: (specifier: string) => string | undefined } | undefined {
-    if (file.startsWith('server/') && !injectedSources.has(file)) return undefined
     const path = resolve(root, file)
     if (!existsSync(path)) return undefined
     let parsed = parsedModules.get(file)
@@ -6233,6 +6244,7 @@ export async function dispositionResolver(
     const raw = readFileSync(path, 'utf8')
     const { code } = await unimport.injectImports(raw)
     injectedSources.set(file, code)
+    parsedModules.delete(file)
   }
 
   if (unimport) {

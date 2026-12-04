@@ -49,7 +49,9 @@ export const environment: Readonly<Record<string, string | null>> = Object.freez
   LEARN_V2_CALENDAR_ENABLED: 'true',
   LEARN_V2_BLUEPRINT_PROVIDER_ENABLED: 'false',
   LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED: 'false',
-  LEARN_V2_TAVILY_SEARCH_ENABLED: 'false',
+  LEARN_V2_TAVILY_SEARCH_ENABLED: 'true',
+  TAVILY_API_KEY: 'ci-only-tavily-api-key',
+  TAVILY_PROJECT_ID: null,
   LEARN_V2_CALIBRATION_MODEL: null,
   LEARN_V2_MASTERY_MODEL: null,
   LEARN_V2_SESSION_CONTENT_MODEL: null,
@@ -211,6 +213,12 @@ export function validateOutboundResponders(responders: OutboundResponder[] | und
     if (responder.body !== undefined && responder.bodyBase64 !== undefined) {
       throw new Error('Outbound responder cannot specify both body and bodyBase64')
     }
+    if (responder.bodyIncludes !== undefined && (typeof responder.bodyIncludes !== 'string' || !responder.bodyIncludes.length)) {
+      throw new Error('Outbound responder bodyIncludes must be a non-empty string')
+    }
+    if (responder.once !== undefined && typeof responder.once !== 'boolean') {
+      throw new Error('Outbound responder once must be a boolean')
+    }
   }
 }
 
@@ -228,16 +236,31 @@ export async function serializeOutboundRequest(request: Request): Promise<Outbou
   }
 }
 
-export function matchOutboundResponse(request: Request, responders: OutboundResponder[] | undefined): Response | undefined {
+export type OutboundMatchOptions = {
+  bodyText?: string
+  consumed?: Set<number>
+}
+
+export function matchOutboundResponse(
+  request: Request,
+  responders: OutboundResponder[] | undefined,
+  options?: OutboundMatchOptions,
+): Response | undefined {
   if (!responders?.length) return
   const method = request.method.toUpperCase()
   const requestOrigin = new URL(request.url).origin
-  for (const responder of responders) {
+  for (let index = 0; index < responders.length; index += 1) {
+    if (options?.consumed?.has(index)) continue
+    const responder = responders[index]!
     if (responder.method && responder.method.toUpperCase() !== method) continue
     const matches = responder.url !== undefined
       ? request.url === responder.url
       : requestOrigin === new URL(responder.urlPrefix!).origin && request.url.startsWith(responder.urlPrefix!)
     if (!matches) continue
+    if (responder.bodyIncludes !== undefined) {
+      if (options?.bodyText === undefined || !options.bodyText.includes(responder.bodyIncludes)) continue
+    }
+    if (responder.once) options?.consumed?.add(index)
     const body = nullBodyStatuses.has(responder.status)
       ? null
       : responder.bodyBase64 !== undefined
