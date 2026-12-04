@@ -10,7 +10,7 @@ import { assertInertReplay, inertProof, invocationArgs, measurementPlaneTables }
 import type { Artifact, CapturedCase, CapturedProof, Case, Input, Registration } from './model'
 import { createServerUnimport } from './nitro-config'
 import type { ProofEnvironment, ProvedModule } from './proved'
-import { dispositionResolver } from './reachability'
+import { assertIsolatedEfforts, dispositionResolver } from './reachability'
 import { assertAdditiveSchema, describeSchemaChanges } from './schema'
 
 // Convex's component-definition bundler attaches this path before evaluating
@@ -44,12 +44,18 @@ function isWriter(entry: Registration, entries: ReadonlyMap<string, Registration
     || evidence.some(item => item.definition.entry === entry.id && (item.base?.fields.length || item.base?.queue.length))
 }
 
+const baseFileCache = new Map<string, string | undefined>()
 function baseFile(base: string, file: string) {
+  const key = `${base}\u0000${file}`
+  if (baseFileCache.has(key)) return baseFileCache.get(key)
+  let content: string | undefined
   try {
-    return execFileSync('git', ['show', `${base}:${file}`], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
+    content = execFileSync('git', ['show', `${base}:${file}`], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
   } catch {
-    return undefined
+    content = undefined
   }
+  baseFileCache.set(key, content)
+  return content
 }
 
 async function loadSource(module: string) {
@@ -58,6 +64,7 @@ async function loadSource(module: string) {
 }
 
 test('capture or replay registered capability-off cases', async () => {
+  assertIsolatedEfforts(resolve(import.meta.dirname, 'efforts'))
   const definitions = JSON.parse(readFileSync(resolve(dir, 'cases.json'), 'utf8')) as Case[]
   const { registry, execution, proved } = await withPinnedEnvironment(async () => {
     const registry = await import('./registry')
