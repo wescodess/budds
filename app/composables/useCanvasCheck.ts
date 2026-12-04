@@ -4,6 +4,7 @@ import { LEARN_V2_RESPONSE_CONTRACT_VERSION } from '~~/shared/learn-v2-responses
 import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '~~/shared/learn-v2-assessment-disclosure'
 import type { LearnCanvasCheckReceipt } from '~~/shared/learn-v2-today-check'
 import { useAdaptiveResponseDraft } from '~/composables/useAdaptiveResponseDraft'
+import { isVerificationIncomplete, useVerificationRetry } from '~/composables/useVerificationRetry'
 import {
   LEARN_CANVAS_CHECK_API_VERSION, canvasCheckEndpoints as endpoints, canvasCheckLocked, canvasCheckPostSealId, canvasCheckResponseTarget, canvasCheckScoreArgs,
   canvasCheckStage, canvasCheckStartArgs, canvasCheckSubmitArgs, canvasCheckTeachingReference,
@@ -117,6 +118,7 @@ export function useCanvasCheck(options: {
 
   let submitKey: string | null = null
   let submitPayload: string | null = null
+  const submitRetry = useVerificationRetry(options.isOnline)
   let startKey: string | null = null
   let scoreRequestedFor: string | null = null
 
@@ -265,8 +267,12 @@ export function useCanvasCheck(options: {
     let id: string | null = null
     try {
       const args = canvasCheckSubmitArgs(options.binding(), { response: text, confidence: confidence.value!, idempotencyKey: submitKey! })
-      const receipt = args ? await submitMutation.mutate(args) : undefined
-      if (receipt?.kind === 'accepted' && 'phase' in receipt && receipt.phase === 'submitted_sealed' && receipt.version === LEARN_V2_RESPONSE_CONTRACT_VERSION) {
+      const receipt = args ? await submitRetry.run(() => submitMutation.mutate(args)) : undefined
+      if (submitRetry.disposed()) return { sealed: false }
+      if (isVerificationIncomplete(receipt)) {
+        if (!options.binding().submissionId) submitFailure.value = options.isOnline.value ? 'request' : 'offline'
+      }
+      else if (receipt?.kind === 'accepted' && 'phase' in receipt && receipt.phase === 'submitted_sealed' && receipt.version === LEARN_V2_RESPONSE_CONTRACT_VERSION) {
         local.value = { submissionId: receipt.submissionId, acceptedAt: receipt.acceptedAt, answer: text }
         id = receipt.submissionId
       }
@@ -281,7 +287,7 @@ export function useCanvasCheck(options: {
     }
     catch { if (!options.binding().submissionId) submitFailure.value = 'request' }
     finally { busy.value = false }
-    if (id) void score(id)
+    if (id && !submitRetry.disposed()) void score(id)
     return { sealed: id !== null }
   }
 

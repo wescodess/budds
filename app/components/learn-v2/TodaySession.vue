@@ -11,6 +11,7 @@ import type { todayCheckPointersValidator } from '~~/convex/lib/learnV2PublicCon
 import { api } from '#convex/api'
 import { getErrorMessage } from '~~/shared/errors'
 import { useOnlineStatus } from '~/composables/useOnlineStatus'
+import { isVerificationIncomplete, useVerificationRetry } from '~/composables/useVerificationRetry'
 
 type Candidate = {
   studySessionId: string
@@ -70,6 +71,7 @@ const feedback = ref<Feedback | null>(null)
 const scorePending = ref(false)
 const startKey = ref<string | null>(null)
 const submitKey = ref<string | null>(null)
+const submitRetry = useVerificationRetry(isOnline)
 const reduceMotion = ref(false)
 const enhancedContrast = ref(false)
 const hideTimeGuidance = ref(false)
@@ -248,8 +250,10 @@ async function submit() {
   const generation = contentGeneration
   submitKey.value ??= makeKey('learn-v2-attempt')
   try {
-    const result = await submitMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: sessionRevision.value, expectedContentRevision: contentRevision.value, expectedPlanRecordRevision: candidate.planRecordRevision, expectedBlueprintRecordRevision: candidate.blueprintRecordRevision, response: transferResponse.value.trim(), confidence: confidence.value as number, idempotencyKey: submitKey.value, ...assessmentAddress(assessmentOpportunityId.value) }) as Feedback & { status: 'completed' | 'in_progress' }
-    if (generation !== contentGeneration || contentRevoked.value) return
+    const args = { studySessionId: candidate.studySessionId as never, expectedSessionRevision: sessionRevision.value, expectedContentRevision: contentRevision.value, expectedPlanRecordRevision: candidate.planRecordRevision, expectedBlueprintRecordRevision: candidate.blueprintRecordRevision, response: transferResponse.value.trim(), confidence: confidence.value as number, idempotencyKey: submitKey.value, ...assessmentAddress(assessmentOpportunityId.value) }
+    const result = await submitRetry.run(() => submitMutation.mutate(args)) as Feedback & { status: 'completed' | 'in_progress' }
+    if (submitRetry.disposed() || generation !== contentGeneration || contentRevoked.value) return
+    if (isVerificationIncomplete(result)) { error.value = 'Could not submit your response. Try again.'; return }
     if (result.status === 'in_progress') { scorePending.value = true; notice.value = 'Scoring is still in progress. Use retry to reconcile this attempt.'; return }
     feedback.value = result; scorePending.value = false; emit('completed'); move('feedback')
   } catch (cause) { error.value = getErrorMessage(cause, 'Could not submit your response. Try again.') }

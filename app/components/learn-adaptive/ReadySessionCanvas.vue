@@ -4,6 +4,7 @@ import { getErrorMessage } from '~~/shared/errors'
 import { useAdaptiveResponseDraft } from '~/composables/useAdaptiveResponseDraft'
 import { useAdaptiveComparisonDraft } from '~/composables/useAdaptiveComparisonDraft'
 import { useStableCheckIdentity, type CanvasCheckCitationRequest } from '~/composables/useCanvasCheck'
+import { isVerificationIncomplete, useVerificationRetry } from '~/composables/useVerificationRetry'
 import { canvasCheckBinding, type CanvasCheckProjection } from '~/utils/learn-canvas-check'
 import { assessmentAddress, studySessionAssistanceArgs } from '~/utils/learn-session-requests'
 import type { AdaptiveFixedNextPlan, AdaptiveOverrideOption } from '~~/shared/learn-adaptive-controls'
@@ -114,6 +115,9 @@ useAdaptiveResponseDraft(checkMode.value || comparisonDraftKey.value ? null : `l
 useAdaptiveComparisonDraft(comparisonDraftKey, comparisonChoice, comparisonRationale, staged)
 const startKey = ref<string | null>(null)
 const stageKey = ref<string | null>(null)
+const stageRetry = useVerificationRetry(isOnline)
+let unwrittenStagePayload: string | null = null
+watch(() => props.canvas.activity.id, () => stageRetry.cancel())
 const scoreKey = ref<string | null>(null)
 const meaningfulStartRecorded = ref(false)
 const meaningfulStartPending = ref(false)
@@ -414,18 +418,29 @@ async function score(snapshot = authoritativeSavedResponse.value) {
 async function submit() {
   if (!canSubmit.value) return
   const submissionSnapshot = { response: response.value.trim(), confidence: confidence.value as number }
+  const fingerprint = JSON.stringify([submissionSnapshot.response, submissionSnapshot.confidence])
+  if (unwrittenStagePayload !== null && unwrittenStagePayload !== fingerprint) stageKey.value = null
+  unwrittenStagePayload = null
   let stageSucceeded = false
   busy.value = true; error.value = null
   stageKey.value ??= key('adaptive-canvas-submit')
+  const activityId = props.canvas.activity.id
+  const args = {
+    threadId: props.canvas.thread.id as never, activityId,
+    studySessionId: props.canvas.session.studySessionId as never,
+    expectedSessionRevision: sessionRevision.value, expectedRevision: threadRevision.value,
+    response: submissionSnapshot.response, confidence: submissionSnapshot.confidence, idempotencyKey: stageKey.value,
+    ...assessmentAddress(props.canvas.assessment?.assessmentOpportunityId),
+  }
   try {
-    const result = await stageMutation.mutate({
-      threadId: props.canvas.thread.id as never, activityId: props.canvas.activity.id,
-      studySessionId: props.canvas.session.studySessionId as never,
-      expectedSessionRevision: sessionRevision.value, expectedRevision: threadRevision.value,
-      response: submissionSnapshot.response, confidence: submissionSnapshot.confidence, idempotencyKey: stageKey.value,
-      ...assessmentAddress(props.canvas.assessment?.assessmentOpportunityId),
-    }) as { kind: string, revision?: number } | undefined
+    const result = await stageRetry.run(() => stageMutation.mutate(args)) as { kind: string, revision?: number } | undefined
+    if (stageRetry.disposed() || props.canvas.activity.id !== activityId) return
     if (!result) throw new Error('Submission did not confirm')
+    if (isVerificationIncomplete(result)) {
+      unwrittenStagePayload = fingerprint
+      error.value = 'Submission did not confirm. Your draft remains here. Retry submission to reconcile it.'
+      return
+    }
     if (result.kind !== 'ok') {
       stageKey.value = null
       error.value = 'This Canvas changed in another session. Refresh before retrying.'
