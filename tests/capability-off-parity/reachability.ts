@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import ts from 'typescript'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
-import { ordinaryAllowedMeasurementTables } from './inert'
+import { isMeasurementPlaneTable, ordinaryAllowedMeasurementTables } from './inert'
 import type { ExtraRead, RegisteredFunction, Registration } from './model'
 import type { ServerUnimport } from './nitro-config'
 import type { ProvedStatus } from './proved'
@@ -2122,14 +2122,18 @@ function isTransparentProxyReflectCall(
   return false
 }
 
-function statementAlwaysExits(stmt: ts.Statement): boolean {
-  if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true
-  if (ts.isBlock(stmt)) {
-    for (const child of stmt.statements) {
-      if (statementAlwaysExits(child)) return true
-    }
+function containsReturnInSameFunction(node: ts.Node): boolean {
+  if (node.kind === SK.ReturnStatement) return true
+  if (node.kind === SK.FunctionDeclaration || node.kind === SK.FunctionExpression
+    || node.kind === SK.ArrowFunction || node.kind === SK.MethodDeclaration
+    || node.kind === SK.GetAccessor || node.kind === SK.SetAccessor || node.kind === SK.Constructor) {
+    return false
   }
-  return false
+  let found = false
+  forEachChild(node, (child) => {
+    if (!found && containsReturnInSameFunction(child)) found = true
+  })
+  return found
 }
 
 type ExportBinding =
@@ -2594,6 +2598,8 @@ function analyseParsedModule(
   const seenTargets = new Set<string>()
   const seenWriteTargets = new Set<string>()
   const seenWriteImports = new Set<string>()
+  const seenWriteLocals = new Set<string>()
+  let onWriteActiveLocal: ((decl: ts.Node) => void) | undefined
   const resolvedSpecifiers = new Map<string, string | undefined>()
   const resolveCached = (specifier: string) => {
     if (resolvedSpecifiers.has(specifier)) return resolvedSpecifiers.get(specifier)
@@ -2827,6 +2833,7 @@ function analyseParsedModule(
 
   // Determine the subset of AST root nodes reachable from `symbol` (or whole file for '*').
   let rootsToAnalyse: ts.Node[]
+  let initialWriteRoots: ts.Node[] | undefined
   if (symbol === '*') {
     rootsToAnalyse = [file]
   } else {
@@ -2843,6 +2850,7 @@ function analyseParsedModule(
       rootsToAnalyse = [...effectiveSideEffects]
     } else {
       const worklist: ts.Node[] = [exp.node, ...effectiveSideEffects]
+      const directRoots = new Set<ts.Node>([exp.node, ...effectiveSideEffects])
       const visitedLocal = new Set<string>(exp.names)
       const collected = new Set<ts.Node>()
       const visitedImports = new Set<string>()
@@ -2867,7 +2875,10 @@ function analyseParsedModule(
       }
       for (const name of exp.names) {
         if (localDecls.has(name)) {
-          for (const decl of localDecls.get(name)!) worklist.push(decl)
+          for (const decl of localDecls.get(name)!) {
+            worklist.push(decl)
+            directRoots.add(decl)
+          }
         } else if (imports.has(name) && !visitedImports.has(name)) {
           visitedImports.add(name)
           const imp = imports.get(name)!
@@ -2881,6 +2892,7 @@ function analyseParsedModule(
         scanRefs(next)
       }
       rootsToAnalyse = [...collected]
+      initialWriteRoots = [...directRoots]
     }
   }
 
@@ -2988,6 +3000,19 @@ function analyseParsedModule(
         if (left === true || right === true) return true
         if (left === false && right === false) return false
         return undefined
+      }
+      if (inner.operatorToken.kind === SK.EqualsEqualsEqualsToken || inner.operatorToken.kind === SK.ExclamationEqualsEqualsToken) {
+        const isEq = inner.operatorToken.kind === SK.EqualsEqualsEqualsToken
+        const leftLit = unwrapExpression(inner.left)
+        const rightLit = unwrapExpression(inner.right)
+        if (rightLit.kind === SK.TrueKeyword || rightLit.kind === SK.FalseKeyword) {
+          const left = evalCapabilityBool(inner.left, scope, seen)
+          if (left !== undefined) return isEq ? left === (rightLit.kind === SK.TrueKeyword) : left !== (rightLit.kind === SK.TrueKeyword)
+        }
+        if (leftLit.kind === SK.TrueKeyword || leftLit.kind === SK.FalseKeyword) {
+          const right = evalCapabilityBool(inner.right, scope, seen)
+          if (right !== undefined) return isEq ? right === (leftLit.kind === SK.TrueKeyword) : right !== (leftLit.kind === SK.TrueKeyword)
+        }
       }
     }
     if (ts.isPropertyAccessExpression(inner)) {
@@ -4041,12 +4066,8 @@ function analyseParsedModule(
         let blockWriteActive = writeActive
         for (const stmt of (node as ts.Block).statements) {
           visit(stmt, blockScope, stmt.kind === SK.FunctionDeclaration ? writeActive : blockWriteActive)
-          if (blockWriteActive && stmt.kind === SK.IfStatement && !(stmt as ts.IfStatement).elseStatement) {
-            const ifStmt = stmt as ts.IfStatement
-            const cond = evalCapabilityBool(ifStmt.expression, blockScope)
-            if (cond === true && statementAlwaysExits(ifStmt.thenStatement)) {
-              blockWriteActive = false
-            }
+          if (blockWriteActive && statementUnconditionallyExits(stmt, blockScope)) {
+            blockWriteActive = false
           }
         }
         return
@@ -4206,6 +4227,13 @@ function analyseParsedModule(
               seenWriteImports.add(id.text)
               const imp = imports.get(id.text)!
               dependency(imp.specifier, imp.imported, imp.node, true)
+            }
+          }
+          if (writeActive && onWriteActiveLocal && localDecls.has(id.text) && !seenWriteLocals.has(id.text)) {
+            const bound = lookupBinding(scope, id.text)
+            if (!bound || bound.scope === rootScope) {
+              seenWriteLocals.add(id.text)
+              for (const decl of localDecls.get(id.text)!) onWriteActiveLocal(decl)
             }
           }
           if (generatedBindings.has(id.text)) {
@@ -4458,7 +4486,605 @@ function analyseParsedModule(
     return undefined
   }
 
-  for (const rootNode of rootsToAnalyse) visit(rootNode, rootScope, true)
+  type CallableModule = { parsed: ParsedModule, resolve: (specifier: string) => string | undefined }
+  type ResolvedCallable = { mod: CallableModule, fn: ts.FunctionLikeDeclarationBase }
+  type CallArgFact = { bool?: boolean, hasCtx: boolean, hasDb: boolean }
+  type ThrowKind = 'sync-throw' | 'async-throw'
+  type HelperEnv = {
+    parent?: HelperEnv
+    bools: Map<string, boolean>
+    ctxVars: Set<string>
+    dbVars: Set<string>
+    emptyArrayVars: Set<string>
+    nullVars: Set<string>
+    shadowed: Set<string>
+  }
+
+  const currentModule: CallableModule = { parsed, resolve: resolveCached }
+  const moduleCapBindingsCache = new WeakMap<ParsedModule, Set<string>>()
+  function capabilityBindingsFor(mod: CallableModule): Set<string> {
+    const cached = moduleCapBindingsCache.get(mod.parsed)
+    if (cached) return cached
+    const set = new Set<string>()
+    for (const [localName, imp] of mod.parsed.imports) {
+      if (imp.imported === 'LEARN_MEASUREMENT_CAPABILITIES' && mod.resolve(imp.specifier) === CAPABILITY_MANIFEST_PATH) {
+        set.add(localName)
+      }
+    }
+    moduleCapBindingsCache.set(mod.parsed, set)
+    return set
+  }
+
+  function extractSingleLocalFn(mod: CallableModule, localName: string): ts.FunctionLikeDeclarationBase | undefined {
+    const decls = mod.parsed.localDecls.get(localName)
+    if (!decls || decls.length !== 1) return undefined
+    const decl = decls[0]!
+    if (isNameMutatedInSubtree(mod.parsed.file, localName)) return undefined
+    if (ts.isFunctionDeclaration(decl) && decl.body) return decl
+    if (ts.isVariableDeclaration(decl) && decl.initializer && decl.parent
+      && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & NF.Const) !== 0) {
+      const init = unwrapExpression(decl.initializer)
+      if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return init
+    }
+    return undefined
+  }
+
+  function resolveExportedCallable(
+    targetFile: string,
+    exportName: string,
+    seen = new Set<string>(),
+  ): ResolvedCallable | undefined {
+    if (!runtimeSource.test(targetFile)) return undefined
+    const key = `${targetFile}::${exportName}`
+    if (seen.has(key)) return undefined
+    seen.add(key)
+    const mod = targetFile === file.fileName ? currentModule : context?.readModule(targetFile)
+    if (!mod || mod.parsed.headerUnresolved.length > 0) return undefined
+    const exp = mod.parsed.exports.get(exportName)
+    if (!exp) return undefined
+    if (exp.kind === 'reexport') {
+      const nextFile = mod.resolve(exp.specifier)
+      return nextFile ? resolveExportedCallable(nextFile, exp.imported, seen) : undefined
+    }
+    if (exp.names.length !== 1) return undefined
+    const localName = exp.names[0]!
+    const fn = extractSingleLocalFn(mod, localName)
+    if (fn) return { mod, fn }
+    const imp = mod.parsed.imports.get(localName)
+    if (imp && imp.imported !== '*') {
+      const nextFile = mod.resolve(imp.specifier)
+      if (nextFile) return resolveExportedCallable(nextFile, imp.imported, seen)
+    }
+    return undefined
+  }
+
+  function resolveCallableAtNode(mod: CallableModule, callee: ts.Identifier): ResolvedCallable | undefined {
+    const localFn = extractSingleLocalFn(mod, callee.text)
+    if (localFn && !isNameShadowedAt(callee, callee.text, 'top-level-local')) {
+      return { mod, fn: localFn }
+    }
+    const imp = mod.parsed.imports.get(callee.text)
+    if (imp && imp.imported !== '*' && !isNameShadowedAt(callee, callee.text, 'import')) {
+      const targetFile = mod.resolve(imp.specifier)
+      if (targetFile) return resolveExportedCallable(targetFile, imp.imported)
+    }
+    return undefined
+  }
+
+  function isCapabilityOffIdentityOnParam0(target: ResolvedCallable): boolean {
+    const { mod, fn } = target
+    if (!fn.body || !ts.isBlock(fn.body) || fn.asteriskToken) return false
+    if (ts.canHaveModifiers(fn) && ts.getModifiers(fn)?.some(m => m.kind === SK.AsyncKeyword)) return false
+    const p0 = fn.parameters[0]
+    if (!p0 || p0.dotDotDotToken || !ts.isIdentifier(p0.name)) return false
+    const p0Name = p0.name.text
+    if (isNameMutatedInSubtree(fn.body, p0Name)) return false
+    const first = fn.body.statements[0]
+    if (!first || !ts.isIfStatement(first)) return false
+    const flags = context?.capabilityFlags ? context.capabilityFlags() : LEARN_MEASUREMENT_CAPABILITIES
+    if (!flags) return false
+    const capBindings = capabilityBindingsFor(mod)
+    if (evalCapabilityFlagExpr(first.expression, capBindings, flags) !== true) return false
+    const ret = ts.isReturnStatement(first.thenStatement)
+      ? first.thenStatement
+      : ts.isBlock(first.thenStatement) && first.thenStatement.statements.length === 1 && ts.isReturnStatement(first.thenStatement.statements[0]!)
+        ? first.thenStatement.statements[0]!
+        : undefined
+    if (!ret?.expression) return false
+    const returned = unwrapExpression(ret.expression)
+    return ts.isIdentifier(returned) && returned.text === p0Name
+  }
+
+  function isOnlyIdentityCtxReassigned(owner: ts.Node, name: string, scope: Scope): boolean {
+    let ok = true
+    const walk = (n: ts.Node) => {
+      if (!ok) return
+      if (ts.isBinaryExpression(n) && isAssignmentOperator(n.operatorToken.kind)) {
+        const lhs = unwrapExpression(n.left)
+        if (ts.isIdentifier(lhs) && lhs.text === name) {
+          if (n.operatorToken.kind !== SK.EqualsToken) {
+            ok = false
+            return
+          }
+          const rhs = unwrapExpression(n.right)
+          if (!ts.isCallExpression(rhs) || !ts.isIdentifier(rhs.expression) || rhs.arguments.length < 1) {
+            ok = false
+            return
+          }
+          const firstArg = unwrapExpression(rhs.arguments[0]!)
+          if (!ts.isIdentifier(firstArg) || firstArg.text !== name) {
+            ok = false
+            return
+          }
+          const calleeBound = lookupBinding(scope, rhs.expression.text)
+          if (calleeBound && calleeBound.scope !== rootScope) {
+            ok = false
+            return
+          }
+          const resolved = resolveCallableAtNode(currentModule, rhs.expression)
+          if (!resolved || !isCapabilityOffIdentityOnParam0(resolved)) {
+            ok = false
+            return
+          }
+        } else {
+          const assigned = new Set<string>()
+          collectAssignedIdentifiers(lhs, assigned)
+          if (assigned.has(name)) {
+            ok = false
+            return
+          }
+        }
+      } else if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n))
+        && (n.operator === SK.PlusPlusToken || n.operator === SK.MinusMinusToken)) {
+        const op = unwrapExpression(n.operand)
+        if (ts.isIdentifier(op) && op.text === name) {
+          ok = false
+          return
+        }
+      } else if ((ts.isForInStatement(n) || ts.isForOfStatement(n)) && ts.isExpression(n.initializer)) {
+        const assigned = new Set<string>()
+        collectAssignedIdentifiers(n.initializer, assigned)
+        if (assigned.has(name)) {
+          ok = false
+          return
+        }
+      }
+      forEachChild(n, walk)
+    }
+    walk(owner)
+    return ok
+  }
+
+  function isGenuineDbCtx(expr: ts.Expression, scope: Scope): { hasCtx: boolean, hasDb: boolean } {
+    const inner = unwrapExpression(expr)
+    if (ts.isIdentifier(inner)) {
+      const bound = lookupBinding(scope, inner.text)
+      if (!bound) return { hasCtx: false, hasDb: false }
+      const hasCtx = bound.info.roles.has('ctx')
+      const hasDb = bound.info.roles.has('db')
+      if (!hasCtx && !hasDb) return { hasCtx: false, hasDb: false }
+      if (!bound.info.mutated && !isNameMutatedInSubtree(bound.scope.owner ?? file, inner.text)) {
+        return { hasCtx, hasDb }
+      }
+      if (hasCtx && bound.scope.owner && isOnlyIdentityCtxReassigned(bound.scope.owner, inner.text, scope)) {
+        return { hasCtx: true, hasDb: false }
+      }
+      return { hasCtx: false, hasDb: false }
+    }
+    if (ts.isPropertyAccessExpression(inner) && inner.name.text === 'db') {
+      const base = isGenuineDbCtx(inner.expression, scope)
+      if (base.hasCtx) return { hasCtx: false, hasDb: true }
+    }
+    return { hasCtx: false, hasDb: false }
+  }
+
+  function lookupHelperBool(env: HelperEnv, name: string): boolean | undefined {
+    for (let cur: HelperEnv | undefined = env; cur; cur = cur.parent) {
+      if (cur.bools.has(name)) return cur.bools.get(name)
+      if (cur.shadowed.has(name)) return undefined
+    }
+    return undefined
+  }
+  function lookupHelperSet(env: HelperEnv, name: string, kind: 'ctxVars' | 'dbVars' | 'emptyArrayVars' | 'nullVars'): boolean {
+    for (let cur: HelperEnv | undefined = env; cur; cur = cur.parent) {
+      if (cur[kind].has(name)) return true
+      if (cur.shadowed.has(name)) return false
+    }
+    return false
+  }
+  function isShadowedInHelperEnv(env: HelperEnv, name: string): boolean {
+    for (let cur: HelperEnv | undefined = env; cur; cur = cur.parent) {
+      if (cur.shadowed.has(name)) return true
+    }
+    return false
+  }
+
+  const allowedQueryChainMethods = new Set(['withIndex', 'withSearchIndex', 'filter', 'order'])
+  function matchEmptyMeasurementQuery(expr: ts.Expression, env: HelperEnv): 'empty-array' | 'null' | undefined {
+    const awaited = unwrapExpression(expr)
+    if (!ts.isAwaitExpression(awaited)) return undefined
+    const terminal = unwrapExpression(awaited.expression)
+    if (!ts.isCallExpression(terminal) || !ts.isPropertyAccessExpression(terminal.expression)) return undefined
+    const termMethod = terminal.expression.name.text
+    const kind: 'empty-array' | 'null' | undefined = termMethod === 'take' || termMethod === 'collect'
+      ? 'empty-array'
+      : termMethod === 'first' || termMethod === 'unique'
+        ? 'null'
+        : undefined
+    if (!kind) return undefined
+    let cur: ts.Expression = unwrapExpression(terminal.expression.expression)
+    for (let steps = 0; steps < 8; steps++) {
+      if (!ts.isCallExpression(cur) || !ts.isPropertyAccessExpression(cur.expression)) return undefined
+      const method = cur.expression.name.text
+      if (method === 'query') {
+        const tableArg = cur.arguments[0] ? unwrapExpression(cur.arguments[0]) : undefined
+        if (!tableArg || !TS.isStringLiteralLike(tableArg) || !isMeasurementPlaneTable(tableArg.text)) return undefined
+        const dbRecv = unwrapExpression(cur.expression.expression)
+        if (ts.isIdentifier(dbRecv) && lookupHelperSet(env, dbRecv.text, 'dbVars')) return kind
+        if (ts.isPropertyAccessExpression(dbRecv) && dbRecv.name.text === 'db') {
+          const ctxRecv = unwrapExpression(dbRecv.expression)
+          if (ts.isIdentifier(ctxRecv) && lookupHelperSet(env, ctxRecv.text, 'ctxVars')) return kind
+        }
+        return undefined
+      }
+      if (!allowedQueryChainMethods.has(method)) return undefined
+      cur = unwrapExpression(cur.expression.expression)
+    }
+    return undefined
+  }
+
+  function evalHelperNumber(expr: ts.Expression, env: HelperEnv): number | undefined {
+    const inner = unwrapExpression(expr)
+    if (ts.isNumericLiteral(inner)) return Number(inner.text)
+    if (ts.isPropertyAccessExpression(inner) && inner.name.text === 'length') {
+      const target = unwrapExpression(inner.expression)
+      if (ts.isIdentifier(target) && lookupHelperSet(env, target.text, 'emptyArrayVars')) return 0
+    }
+    return undefined
+  }
+
+  function evalHelperBool(expr: ts.Expression, env: HelperEnv, mod: CallableModule): boolean | undefined {
+    const inner = unwrapExpression(expr)
+    if (inner.kind === SK.TrueKeyword) return true
+    if (inner.kind === SK.FalseKeyword) return false
+    if (ts.isIdentifier(inner)) {
+      const b = lookupHelperBool(env, inner.text)
+      if (b !== undefined) return b
+      if (lookupHelperSet(env, inner.text, 'nullVars')) return false
+      return undefined
+    }
+    if (ts.isPropertyAccessExpression(inner)) {
+      const recv = unwrapExpression(inner.expression)
+      if (ts.isIdentifier(recv) && capabilityBindingsFor(mod).has(recv.text)
+        && !isShadowedInHelperEnv(env, recv.text) && !isNameShadowedAt(recv, recv.text, 'import')) {
+        const flags: Readonly<Record<string, boolean>> | undefined = context?.capabilityFlags ? context.capabilityFlags() : LEARN_MEASUREMENT_CAPABILITIES
+        const flag = inner.name.text
+        if (flags && Object.hasOwn(flags, flag) && flags[flag] === false) return false
+      }
+      return undefined
+    }
+    if (ts.isPrefixUnaryExpression(inner) && inner.operator === SK.ExclamationToken) {
+      const n = evalHelperNumber(inner.operand, env)
+      if (n !== undefined) return n === 0
+      const b = evalHelperBool(inner.operand, env, mod)
+      return b === undefined ? undefined : !b
+    }
+    if (ts.isBinaryExpression(inner)) {
+      const op = inner.operatorToken.kind
+      if (op === SK.BarBarToken) {
+        const left = evalHelperBool(inner.left, env, mod)
+        if (left === true) return true
+        if (left === false) return evalHelperBool(inner.right, env, mod)
+        return undefined
+      }
+      if (op === SK.AmpersandAmpersandToken) {
+        const left = evalHelperBool(inner.left, env, mod)
+        if (left === false) return false
+        if (left === true) return evalHelperBool(inner.right, env, mod)
+        return undefined
+      }
+      const leftNum = evalHelperNumber(inner.left, env)
+      const rightNum = evalHelperNumber(inner.right, env)
+      if (leftNum !== undefined && rightNum !== undefined) {
+        if (op === SK.EqualsEqualsEqualsToken || op === SK.EqualsEqualsToken) return leftNum === rightNum
+        if (op === SK.ExclamationEqualsEqualsToken || op === SK.ExclamationEqualsToken) return leftNum !== rightNum
+        if (op === SK.LessThanToken) return leftNum < rightNum
+        if (op === SK.LessThanEqualsToken) return leftNum <= rightNum
+        if (op === SK.GreaterThanToken) return leftNum > rightNum
+        if (op === SK.GreaterThanEqualsToken) return leftNum >= rightNum
+      }
+      if (op === SK.EqualsEqualsEqualsToken || op === SK.ExclamationEqualsEqualsToken
+        || op === SK.EqualsEqualsToken || op === SK.ExclamationEqualsToken) {
+        const isEq = op === SK.EqualsEqualsEqualsToken || op === SK.EqualsEqualsToken
+        const leftU = unwrapExpression(inner.left)
+        const rightU = unwrapExpression(inner.right)
+        const isNullish = (n: ts.Expression) => n.kind === SK.NullKeyword
+          || (op === SK.EqualsEqualsToken || op === SK.ExclamationEqualsToken)
+            && (n.kind === SK.UndefinedKeyword || (ts.isIdentifier(n) && n.text === 'undefined'))
+        if (ts.isIdentifier(leftU) && lookupHelperSet(env, leftU.text, 'nullVars') && isNullish(rightU)) return isEq
+        if (ts.isIdentifier(rightU) && lookupHelperSet(env, rightU.text, 'nullVars') && isNullish(leftU)) return isEq
+        if (op === SK.EqualsEqualsEqualsToken || op === SK.ExclamationEqualsEqualsToken) {
+          const lb = evalHelperBool(inner.left, env, mod)
+          const rb = evalHelperBool(inner.right, env, mod)
+          if (lb !== undefined && rb !== undefined) return isEq ? lb === rb : lb !== rb
+        }
+      }
+    }
+    return undefined
+  }
+
+  function checkFunctionThrows(
+    target: ResolvedCallable,
+    argFacts: readonly CallArgFact[],
+    seen: Set<string>,
+    depth: number,
+  ): ThrowKind | undefined {
+    const { mod, fn } = target
+    if (depth > 8 || !fn.body || fn.asteriskToken) return undefined
+    const argKey = argFacts.map(a => `${a.bool === undefined ? '?' : a.bool ? 'T' : 'F'}${a.hasCtx ? 'C' : ''}${a.hasDb ? 'D' : ''}`).join(',')
+    const visitKey = `${mod.parsed.file.fileName}:${fn.pos}:${argKey}`
+    if (seen.has(visitKey)) return undefined
+    seen.add(visitKey)
+    try {
+      const isAsync = Boolean(ts.canHaveModifiers(fn) && ts.getModifiers(fn)?.some(m => m.kind === SK.AsyncKeyword))
+      const env: HelperEnv = {
+        bools: new Map(),
+        ctxVars: new Set(),
+        dbVars: new Set(),
+        emptyArrayVars: new Set(),
+        nullVars: new Set(),
+        shadowed: new Set(),
+      }
+      fn.parameters.forEach((param, index) => {
+        if (param.dotDotDotToken) return
+        const names: string[] = []
+        collectBoundNames(param.name, names)
+        for (const n of names) env.shadowed.add(n)
+        if (!ts.isIdentifier(param.name)) return
+        const pName = param.name.text
+        if (isNameMutatedInSubtree(fn.body!, pName)) return
+        const fact = argFacts[index]
+        if (!fact) return
+        if (fact.bool !== undefined) env.bools.set(pName, fact.bool)
+        if (fact.hasCtx) env.ctxVars.add(pName)
+        if (fact.hasDb) env.dbVars.add(pName)
+      })
+
+      const exprThrowsInHelper = (expr: ts.Expression, curEnv: HelperEnv): ThrowKind | undefined => {
+        let cur = unwrapExpression(expr)
+        let awaited = false
+        if (ts.isAwaitExpression(cur)) {
+          awaited = true
+          cur = unwrapExpression(cur.expression)
+        }
+        if (!ts.isCallExpression(cur)) return undefined
+        const callee = cur.expression
+        if (!ts.isIdentifier(callee)) return undefined
+        if (isShadowedInHelperEnv(curEnv, callee.text)) return undefined
+        const resolved = resolveCallableAtNode(mod, callee)
+        if (!resolved) return undefined
+        const nextFacts: CallArgFact[] = []
+        for (const arg of cur.arguments) {
+          if (ts.isSpreadElement(arg)) break
+          const u = unwrapExpression(arg)
+          const hasCtx = ts.isIdentifier(u) && lookupHelperSet(curEnv, u.text, 'ctxVars')
+          const hasDb = (ts.isIdentifier(u) && lookupHelperSet(curEnv, u.text, 'dbVars'))
+            || (ts.isPropertyAccessExpression(u) && u.name.text === 'db'
+              && ts.isIdentifier(unwrapExpression(u.expression))
+              && lookupHelperSet(curEnv, (unwrapExpression(u.expression) as ts.Identifier).text, 'ctxVars'))
+          nextFacts.push({ bool: evalHelperBool(arg, curEnv, mod), hasCtx, hasDb })
+        }
+        const res = checkFunctionThrows(resolved, nextFacts, seen, depth + 1)
+        if (!res) return undefined
+        if (res === 'async-throw' && !awaited) return undefined
+        return isAsync || awaited ? 'async-throw' : res
+      }
+
+      if (!ts.isBlock(fn.body)) {
+        const inner = unwrapExpression(fn.body)
+        if (ts.isCallExpression(inner) && ts.isIdentifier(inner.expression) && !isShadowedInHelperEnv(env, inner.expression.text)) {
+          const resolved = resolveCallableAtNode(mod, inner.expression)
+          if (resolved) {
+            const nextFacts: CallArgFact[] = []
+            for (const arg of inner.arguments) {
+              if (ts.isSpreadElement(arg)) break
+              const u = unwrapExpression(arg)
+              const hasCtx = ts.isIdentifier(u) && lookupHelperSet(env, u.text, 'ctxVars')
+              const hasDb = (ts.isIdentifier(u) && lookupHelperSet(env, u.text, 'dbVars'))
+                || (ts.isPropertyAccessExpression(u) && u.name.text === 'db'
+                  && ts.isIdentifier(unwrapExpression(u.expression))
+                  && lookupHelperSet(env, (unwrapExpression(u.expression) as ts.Identifier).text, 'ctxVars'))
+              nextFacts.push({ bool: evalHelperBool(arg, env, mod), hasCtx, hasDb })
+            }
+            const res = checkFunctionThrows(resolved, nextFacts, seen, depth + 1)
+            if (res) return isAsync ? 'async-throw' : res
+          }
+        }
+        return exprThrowsInHelper(fn.body, env)
+      }
+
+      const stmtMayReturn = (stmt: ts.Statement, curEnv: HelperEnv): boolean => {
+        if (ts.isIfStatement(stmt)) {
+          const cond = evalHelperBool(stmt.expression, curEnv, mod)
+          if (cond === false) return stmt.elseStatement ? stmtMayReturn(stmt.elseStatement, curEnv) : false
+          if (cond === true) return stmtMayReturn(stmt.thenStatement, curEnv)
+          return stmtMayReturn(stmt.thenStatement, curEnv) || (stmt.elseStatement ? stmtMayReturn(stmt.elseStatement, curEnv) : false)
+        }
+        return containsReturnInSameFunction(stmt)
+      }
+
+      const blockThrows = (stmts: readonly ts.Statement[], parentEnv: HelperEnv): ThrowKind | undefined => {
+        const curEnv: HelperEnv = {
+          parent: parentEnv,
+          bools: new Map(),
+          ctxVars: new Set(),
+          dbVars: new Set(),
+          emptyArrayVars: new Set(),
+          nullVars: new Set(),
+          shadowed: new Set(),
+        }
+        for (const stmt of stmts) {
+          const kind = stmtThrows(stmt, curEnv)
+          if (kind) return kind
+          if (stmtMayReturn(stmt, curEnv)) return undefined
+          if (ts.isVariableStatement(stmt)) {
+            const isConst = (stmt.declarationList.flags & NF.Const) !== 0
+            for (const decl of stmt.declarationList.declarations) {
+              const names: string[] = []
+              collectBoundNames(decl.name, names)
+              for (const n of names) {
+                curEnv.shadowed.add(n)
+                curEnv.bools.delete(n)
+                curEnv.ctxVars.delete(n)
+                curEnv.dbVars.delete(n)
+                curEnv.emptyArrayVars.delete(n)
+                curEnv.nullVars.delete(n)
+              }
+              if (isConst && ts.isIdentifier(decl.name) && decl.initializer && !isNameMutatedInSubtree(fn.body!, decl.name.text)) {
+                const qKind = matchEmptyMeasurementQuery(decl.initializer, curEnv)
+                if (qKind === 'empty-array') curEnv.emptyArrayVars.add(decl.name.text)
+                else if (qKind === 'null') curEnv.nullVars.add(decl.name.text)
+                else {
+                  const b = evalHelperBool(decl.initializer, curEnv, mod)
+                  if (b !== undefined) curEnv.bools.set(decl.name.text, b)
+                }
+              }
+            }
+          } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+            curEnv.shadowed.add(stmt.name.text)
+          }
+        }
+        return undefined
+      }
+
+      const stmtThrows = (stmt: ts.Statement, curEnv: HelperEnv): ThrowKind | undefined => {
+        if (ts.isThrowStatement(stmt)) return isAsync ? 'async-throw' : 'sync-throw'
+        if (ts.isExpressionStatement(stmt)) return exprThrowsInHelper(stmt.expression, curEnv)
+        if (ts.isVariableStatement(stmt)) {
+          for (const decl of stmt.declarationList.declarations) {
+            if (decl.initializer) {
+              const res = exprThrowsInHelper(decl.initializer, curEnv)
+              if (res) return res
+            }
+          }
+          return undefined
+        }
+        if (ts.isBlock(stmt)) return blockThrows(stmt.statements, curEnv)
+        if (ts.isIfStatement(stmt)) {
+          const condThrow = exprThrowsInHelper(stmt.expression, curEnv)
+          if (condThrow) return condThrow
+          const cond = evalHelperBool(stmt.expression, curEnv, mod)
+          if (cond === true) return stmtThrows(stmt.thenStatement, curEnv)
+          if (cond === false) return stmt.elseStatement ? stmtThrows(stmt.elseStatement, curEnv) : undefined
+          if (stmt.elseStatement) {
+            const thenRes = stmtThrows(stmt.thenStatement, curEnv)
+            const elseRes = stmtThrows(stmt.elseStatement, curEnv)
+            if (thenRes && elseRes) return thenRes === 'async-throw' || elseRes === 'async-throw' ? 'async-throw' : 'sync-throw'
+          }
+          return undefined
+        }
+        if (ts.isTryStatement(stmt)) {
+          if (stmt.finallyBlock) {
+            if (containsReturnInSameFunction(stmt.finallyBlock)) return undefined
+            const finRes = blockThrows(stmt.finallyBlock.statements, curEnv)
+            if (finRes) return finRes
+          }
+          if (stmt.catchClause) return undefined
+          return blockThrows(stmt.tryBlock.statements, curEnv)
+        }
+        return undefined
+      }
+
+      return blockThrows(fn.body.statements, env)
+    } finally {
+      seen.delete(visitKey)
+    }
+  }
+
+  function expressionUnconditionallyThrows(expr: ts.Expression, scope: Scope): boolean {
+    let cur = unwrapExpression(expr)
+    let awaited = false
+    if (ts.isAwaitExpression(cur)) {
+      awaited = true
+      cur = unwrapExpression(cur.expression)
+    }
+    if (!ts.isCallExpression(cur)) return false
+    const callee = cur.expression
+    if (!ts.isIdentifier(callee)) return false
+    const bound = lookupBinding(scope, callee.text)
+    if (bound && bound.scope !== rootScope) return false
+    const resolved = resolveCallableAtNode(currentModule, callee)
+    if (!resolved) return false
+    const argFacts: CallArgFact[] = []
+    for (const arg of cur.arguments) {
+      if (ts.isSpreadElement(arg)) break
+      const ctxInfo = isGenuineDbCtx(arg, scope)
+      argFacts.push({
+        bool: evalCapabilityBool(arg, scope),
+        hasCtx: ctxInfo.hasCtx,
+        hasDb: ctxInfo.hasDb,
+      })
+    }
+    const kind = checkFunctionThrows(resolved, argFacts, new Set(), 0)
+    if (!kind) return false
+    if (kind === 'async-throw' && !awaited) return false
+    return true
+  }
+
+  function statementUnconditionallyExits(stmt: ts.Statement, scope: Scope): boolean {
+    if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true
+    if (ts.isExpressionStatement(stmt)) return expressionUnconditionallyThrows(stmt.expression, scope)
+    if (ts.isVariableStatement(stmt)) {
+      return stmt.declarationList.declarations.some(decl => Boolean(decl.initializer && expressionUnconditionallyThrows(decl.initializer, scope)))
+    }
+    if (ts.isBlock(stmt)) {
+      const innerScope = createScope(scope, stmt)
+      prebindHoistedFunctions(stmt.statements, innerScope)
+      for (const child of stmt.statements) {
+        if (statementUnconditionallyExits(child, innerScope)) return true
+        if (ts.isVariableStatement(child)) {
+          const isConst = (child.declarationList.flags & NF.Const) !== 0
+          for (const decl of child.declarationList.declarations) {
+            bindPattern(decl.name, new Set(), innerScope, isConst, false, isConst ? decl.initializer : undefined, extractFnInit(decl.initializer))
+          }
+        }
+      }
+      return false
+    }
+    if (ts.isIfStatement(stmt)) {
+      if (expressionUnconditionallyThrows(stmt.expression, scope)) return true
+      const cond = evalCapabilityBool(stmt.expression, scope)
+      if (cond === true) return statementUnconditionallyExits(stmt.thenStatement, scope)
+      if (cond === false) return Boolean(stmt.elseStatement && statementUnconditionallyExits(stmt.elseStatement, scope))
+      return Boolean(stmt.elseStatement && statementUnconditionallyExits(stmt.thenStatement, scope) && statementUnconditionallyExits(stmt.elseStatement, scope))
+    }
+    if (ts.isTryStatement(stmt)) {
+      if (stmt.finallyBlock && statementUnconditionallyExits(stmt.finallyBlock, scope)) return true
+      if (stmt.catchClause) return false
+      return statementUnconditionallyExits(stmt.tryBlock, scope)
+    }
+    return false
+  }
+
+  if (initialWriteRoots) {
+    const visitedWriteRoots = new Set<ts.Node>()
+    const writeQueue = [...initialWriteRoots]
+    onWriteActiveLocal = (decl: ts.Node) => {
+      if (!visitedWriteRoots.has(decl)) writeQueue.push(decl)
+    }
+    while (writeQueue.length) {
+      const next = writeQueue.pop()!
+      if (visitedWriteRoots.has(next)) continue
+      visitedWriteRoots.add(next)
+      visit(next, rootScope, true)
+    }
+    onWriteActiveLocal = undefined
+    for (const rootNode of rootsToAnalyse) {
+      if (!visitedWriteRoots.has(rootNode)) visit(rootNode, rootScope, false)
+    }
+  } else {
+    for (const rootNode of rootsToAnalyse) visit(rootNode, rootScope, true)
+  }
   return edges
 }
 

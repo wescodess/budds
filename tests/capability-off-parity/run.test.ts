@@ -193,6 +193,7 @@ test('capture or replay registered capability-off cases', async () => {
         actual,
         validator: target && registry.validators.get(target.id),
         tables,
+        charges: resolver.charges(entry),
         measurementOnly: () => resolver.measurementOnly(entry, tables),
         readOnly: () => resolver.readOnly(entry),
         scheduledRequiresAuth: () => resolver.scheduledRequiresAuth(entry),

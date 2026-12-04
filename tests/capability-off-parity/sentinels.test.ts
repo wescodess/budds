@@ -7214,3 +7214,352 @@ test('AWS SDK / Node env vars are pinned to null and Nitro execution context att
     })).rejects.toThrow('Parity gates use synthetic transports')
   })
 })
+
+test('readOnly Proof (d) folds unconditional throwing capability guards on real learnV2MeasurementItems entries and fails closed on unsound variants', async () => {
+  const registrations = live.head.entries
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations)
+
+  for (const id of [
+    'convex:learnV2MeasurementItems:generateFamilyCandidates',
+    'convex:learnV2MeasurementItems:validateFamily',
+    'convex:learnV2MeasurementItems:publishFamily',
+    'scheduled:convex:learnV2MeasurementItems:generateFamilyCandidates',
+    'scheduled:convex:learnV2MeasurementItems:validateFamily',
+    'scheduled:convex:learnV2MeasurementItems:publishFamily',
+  ]) {
+    const entry = registrations.get(id)
+    expect(entry, `expected live registration ${id}`).toBeDefined()
+    expect(liveResolver.readOnly(entry!), `expected ${id} to be proved readOnly`).toBeUndefined()
+  }
+  expect(liveResolver.readOnly(registrations.get('convex:learnV2MeasurementItems:invalidateFamily')!)).toContain('may write')
+
+  const entries = new Map([
+    fixtureEntry('capGuards', 'directIfThrow', 'mutation'),
+    fixtureEntry('capGuards', 'helperParamOff', 'mutation'),
+    fixtureEntry('capGuards', 'emptyCatalogGuard', 'mutation'),
+    fixtureEntry('capGuards', 'writeBeforeGuard', 'mutation'),
+    fixtureEntry('capGuards', 'tryCatchGuard', 'mutation'),
+    fixtureEntry('capGuards', 'conditionalGuard', 'mutation'),
+    fixtureEntry('capGuards', 'unknownFlagGuard', 'mutation'),
+    fixtureEntry('capGuards', 'trueFlagGuard', 'mutation'),
+    fixtureEntry('capGuards', 'shadowedHelper', 'mutation'),
+    fixtureEntry('capGuards', 'reassignedParamGuard', 'mutation'),
+    fixtureEntry('capGuards', 'unawaitedAsyncGuard', 'mutation'),
+    fixtureEntry('capGuards', 'exposuresGuard', 'mutation'),
+    fixtureEntry('capGuards', 'spoofedCtxGuard', 'mutation'),
+  ].map(entry => [entry.id, entry]))
+
+  await withTempWorkspace({
+    'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+    'convex/_generated/server.ts': `export const mutation = (d: any) => d\n`,
+    'convex/lib/capHelper.ts': [
+      `export function requireCap(enabled: boolean) {`,
+      `  if (!enabled) throw new Error('measurement_disabled')`,
+      `}`,
+      `export function requireCapReassigned(enabled: boolean) {`,
+      `  enabled = true`,
+      `  if (!enabled) throw new Error('measurement_disabled')`,
+      `}`,
+      `function fail(reason: string): never { throw new Error(reason) }`,
+      `export async function requireCatalog(ctx: any, userId: string) {`,
+      `  const rows = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', (q: any) => q.eq('userId', userId)).take(2)`,
+      `  if (rows.length !== 1) fail('measurement_disabled')`,
+      `  return rows[0]`,
+      `}`,
+      `export async function requireExposures(ctx: any, userId: string) {`,
+      `  const rows = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId', (q: any) => q.eq('userId', userId)).take(2)`,
+      `  if (rows.length !== 1) fail('measurement_disabled')`,
+      `  return rows[0]`,
+      `}`,
+    ].join('\n'),
+    'convex/capGuards.ts': [
+      `import { mutation } from './_generated/server'`,
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'`,
+      `import { requireCap, requireCapReassigned, requireCatalog, requireExposures } from './lib/capHelper'`,
+      `async function localWrite(ctx: any) { await ctx.db.insert('folders', { name: 'x' }) }`,
+      `export const directIfThrow = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) throw new Error('off')`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const helperParamOff = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  requireCap(LEARN_MEASUREMENT_CAPABILITIES.responses)`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const emptyCatalogGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  await requireCatalog(ctx, 'u1')`,
+      `  try { await ctx.db.insert('folders', { name: 'dead' }) } catch { await localWrite(ctx) }`,
+      `} })`,
+      `export const writeBeforeGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  await ctx.db.insert('folders', { name: 'before' })`,
+      `  requireCap(LEARN_MEASUREMENT_CAPABILITIES.responses)`,
+      `} })`,
+      `export const tryCatchGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  try { requireCap(LEARN_MEASUREMENT_CAPABILITIES.responses) } catch {}`,
+      `  await ctx.db.insert('folders', { name: 'after-catch' })`,
+      `} })`,
+      `export const conditionalGuard = mutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+      `  if (args.flag) { requireCap(LEARN_MEASUREMENT_CAPABILITIES.responses) }`,
+      `  await ctx.db.insert('folders', { name: 'after-branch' })`,
+      `} })`,
+      `export const unknownFlagGuard = mutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+      `  requireCap(args.enabled)`,
+      `  await ctx.db.insert('folders', { name: 'unknown' })`,
+      `} })`,
+      `export const trueFlagGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  requireCap(!LEARN_MEASUREMENT_CAPABILITIES.responses)`,
+      `  await ctx.db.insert('folders', { name: 'true-flag' })`,
+      `} })`,
+      `export const shadowedHelper = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const requireCap = (_enabled: boolean) => {}`,
+      `  requireCap(LEARN_MEASUREMENT_CAPABILITIES.responses)`,
+      `  await ctx.db.insert('folders', { name: 'shadowed' })`,
+      `} })`,
+      `export const reassignedParamGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  requireCapReassigned(LEARN_MEASUREMENT_CAPABILITIES.responses)`,
+      `  await ctx.db.insert('folders', { name: 'reassigned' })`,
+      `} })`,
+      `export const unawaitedAsyncGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  requireCatalog(ctx, 'u1')`,
+      `  await ctx.db.insert('folders', { name: 'unawaited' })`,
+      `} })`,
+      `export const exposuresGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  await requireExposures(ctx, 'u1')`,
+      `  await ctx.db.insert('folders', { name: 'exposures' })`,
+      `} })`,
+      `export const spoofedCtxGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const fakeCtx = { db: { query: () => ({ withIndex: () => ({ take: async () => [{}] }) }) } }`,
+      `  await requireCatalog(fakeCtx, 'u1')`,
+      `  await ctx.db.insert('folders', { name: 'spoofed' })`,
+      `} })`,
+    ].join('\n'),
+  }, async (dir) => {
+    const resolver = await dispositionResolver(dir, [], entries)
+    expect(resolver.readOnly(entries.get('convex:capGuards:directIfThrow')!)).toBeUndefined()
+    expect(resolver.readOnly(entries.get('convex:capGuards:helperParamOff')!)).toBeUndefined()
+    expect(resolver.readOnly(entries.get('convex:capGuards:emptyCatalogGuard')!)).toBeUndefined()
+
+    for (const failName of [
+      'writeBeforeGuard',
+      'tryCatchGuard',
+      'conditionalGuard',
+      'unknownFlagGuard',
+      'trueFlagGuard',
+      'shadowedHelper',
+      'reassignedParamGuard',
+      'unawaitedAsyncGuard',
+      'exposuresGuard',
+      'spoofedCtxGuard',
+    ]) {
+      expect(resolver.readOnly(entries.get(`convex:capGuards:${failName}`)!), `expected ${failName} to fail readOnly`).toContain('may write')
+    }
+  })
+})
+
+test('assertInertReplay honors proved compactRange zero-doc charges and Calibration opportunity unavailable while failing closed', () => {
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const reports = captured('report-discovery-disabled')
+  const chargedSource = { component: '', source: 'learnPilotFolderTombstones.by_userId_and_provisionedOnly' }
+  const chargedZeroRead = { ...chargedSource, range: true, documents: 0, bytes: 0 }
+  const emptyTombstoneRead = { component: '', source: 'accountDeletionJobs.by_userId', range: true, documents: 0, bytes: 0 }
+  const emptyOppRead = { component: '', source: 'learnAssessmentOpportunities.by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', range: true, documents: 0, bytes: 0 }
+  const ordinaryBlueprintRead = { component: '', source: 'learnBlueprintRevisions.by_id', range: true, documents: 1, bytes: 320 }
+  const ordinaryVoidRead = { component: '', source: 'learningVoids.by_id', range: true, documents: 1, bytes: 240 }
+
+  // 1. Charged zero-doc compactRange read in matchDisabledError / assertInertReplay
+  const compatCase: Case = { id: 'compat-submit', entry: 'convex:learnV2Mastery:acceptCompatibilityMasterySubmission', mode: 'refusal', inertWhileOff: { reason: 'empty opportunity' } }
+  const compatBase: Observation = {
+    outcome: { kind: 'error', name: 'Error', value: 'Learn assessment opportunity unavailable' },
+    reads: [emptyTombstoneRead, emptyOppRead],
+    outbound: [],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  }
+  const compatProof = inertProof({
+    item: { definition: compatCase, initial: reports.initial },
+    args: {},
+    observed: compatBase,
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })
+  expect(compatProof).toEqual({ kind: 'disabled-error', message: 'Learn assessment opportunity unavailable' })
+  const compatItem: CapturedCase = { definition: compatCase, initial: reports.initial, input: {}, base: compatBase, inert: compatProof }
+
+  // Passes when matching zero-doc compactRange charge is supplied.
+  expect(() => assertInertReplay({
+    item: compatItem,
+    actual: { ...compatBase, reads: [...compatBase.reads, chargedZeroRead] },
+    validator: undefined,
+    tables: liveMeasurementTables,
+    charges: [chargedSource],
+  })).not.toThrow()
+  // Fails closed when charge is absent, non-zero docs/bytes, non-range, or over budget.
+  for (const [label, actualReads, charges] of [
+    ['uncharged', [...compatBase.reads, chargedZeroRead], []],
+    ['non-zero docs', [...compatBase.reads, { ...chargedZeroRead, documents: 1 }], [chargedSource]],
+    ['non-zero bytes', [...compatBase.reads, { ...chargedZeroRead, bytes: 64 }], [chargedSource]],
+    ['non-range', [...compatBase.reads, { ...chargedZeroRead, range: false }], [chargedSource]],
+    ['over charge budget', [...compatBase.reads, chargedZeroRead, chargedZeroRead], [chargedSource]],
+  ] as const) {
+    expect(() => assertInertReplay({
+      item: compatItem,
+      actual: { ...compatBase, reads: [...actualReads] },
+      validator: undefined,
+      tables: liveMeasurementTables,
+      charges: [...charges],
+    }), `expected compat disabled-error to reject ${label}`).toThrow('disabled error changed')
+  }
+
+  // 2. Charged zero-doc compactRange read in scheduled-requires-auth
+  const schedCase: Case = { id: 'sched-compat', entry: 'scheduled:convex:learnV2Mastery:acceptCompatibilityMasterySubmission', mode: 'refusal', inertWhileOff: { reason: 'scheduled requires auth' } }
+  const schedBase: Observation = {
+    outcome: { kind: 'error', name: 'Error', value: 'Unauthenticated' },
+    reads: [],
+    outbound: [],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  }
+  const schedItem: CapturedCase = { definition: schedCase, initial: reports.initial, input: {}, base: schedBase, inert: { kind: 'scheduled-requires-auth' } }
+  expect(() => assertInertReplay({
+    item: schedItem,
+    actual: { ...schedBase, reads: [chargedZeroRead] },
+    validator: undefined,
+    tables: liveMeasurementTables,
+    charges: [chargedSource],
+    scheduledRequiresAuth: () => undefined,
+  })).not.toThrow()
+  for (const [label, actualReads, charges] of [
+    ['uncharged', [chargedZeroRead], []],
+    ['non-zero docs', [{ ...chargedZeroRead, documents: 1 }], [chargedSource]],
+    ['non-zero bytes', [{ ...chargedZeroRead, bytes: 16 }], [chargedSource]],
+    ['non-range', [{ ...chargedZeroRead, range: false }], [chargedSource]],
+    ['over charge budget', [chargedZeroRead, chargedZeroRead], [chargedSource]],
+  ] as const) {
+    expect(() => assertInertReplay({
+      item: schedItem,
+      actual: { ...schedBase, reads: [...actualReads] },
+      validator: undefined,
+      tables: liveMeasurementTables,
+      charges: [...charges],
+      scheduledRequiresAuth: () => undefined,
+    }), `expected scheduled-requires-auth to reject ${label}`).toThrow('scheduled auth guard changed')
+  }
+
+  // 3. Calibration opportunity unavailable with ordinary pre-reads + empty measurement read
+  const calCase: Case = { id: 'cal-submit', entry: 'convex:learnV2MapCalibration:acceptCalibrationSubmission', mode: 'refusal', inertWhileOff: { reason: 'empty calibration opportunity' } }
+  const calBase: Observation = {
+    outcome: { kind: 'error', name: 'Error', value: 'Calibration opportunity unavailable' },
+    reads: [emptyTombstoneRead, ordinaryBlueprintRead, ordinaryVoidRead, emptyOppRead],
+    outbound: [],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  }
+  const calProof = inertProof({
+    item: { definition: calCase, initial: reports.initial },
+    args: {},
+    observed: calBase,
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })
+  expect(calProof).toEqual({ kind: 'disabled-error', message: 'Calibration opportunity unavailable' })
+  const calItem: CapturedCase = { definition: calCase, initial: reports.initial, input: {}, base: calBase, inert: calProof }
+  expect(() => assertInertReplay({
+    item: calItem,
+    actual: { ...calBase, reads: [...calBase.reads, chargedZeroRead] },
+    validator: undefined,
+    tables: liveMeasurementTables,
+    charges: [chargedSource],
+  })).not.toThrow()
+
+  // Fail-closed cases for Calibration opportunity unavailable:
+  // no empty measurement read, non-empty measurement read, learnAssessmentExposures (even if in tables), non-zero charged read, or writes.
+  const tablesWithExposures = new Set([...liveMeasurementTables, 'learnAssessmentExposures'])
+  const emptyExposureRead = { component: '', source: 'learnAssessmentExposures.by_userId', range: true, documents: 0, bytes: 0 }
+  expect(matchDisabledError({ ...calBase, reads: [emptyTombstoneRead, ordinaryBlueprintRead, ordinaryVoidRead] }, liveMeasurementTables)).toBeUndefined()
+  expect(matchDisabledError({ ...calBase, reads: [emptyTombstoneRead, ordinaryBlueprintRead, { ...emptyOppRead, documents: 1 }] }, liveMeasurementTables)).toBeUndefined()
+  expect(matchDisabledError({ ...calBase, reads: [emptyTombstoneRead, ordinaryBlueprintRead, { ...emptyOppRead, bytes: 1 }] }, liveMeasurementTables)).toBeUndefined()
+  expect(matchDisabledError({ ...calBase, reads: [emptyTombstoneRead, ordinaryBlueprintRead, emptyExposureRead] }, tablesWithExposures)).toBeUndefined()
+  expect(matchDisabledError({ ...calBase, reads: [...calBase.reads, { ...chargedZeroRead, documents: 1 }] }, liveMeasurementTables, [chargedSource])).toBeUndefined()
+  expect(matchDisabledError({ ...calBase, reads: [...calBase.reads, { ...chargedZeroRead, bytes: 1 }] }, liveMeasurementTables, [chargedSource])).toBeUndefined()
+  expect(() => assertInertReplay({
+    item: calItem,
+    actual: { ...calBase, writes: 1, fields: sample.fields },
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })).toThrow('has effects on the PR')
+})
+
+test('protocol_not_frozen and experiment_disabled disabled envelopes pass inertProof, assertInertReplay, and assertDisabled and fail closed otherwise', () => {
+  const reports = captured('report-discovery-disabled')
+  const zeroObs: Observation = {
+    outcome: { kind: 'return', value: null },
+    reads: [],
+    outbound: [],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  }
+  const envelopes: JSONValue[] = [
+    { status: 'protocol_not_frozen', assignmentId: null, reasonCodes: ['protocol_not_frozen'] },
+    { kind: 'excluded', reason: 'experiment_disabled', analysisVersion: 'adaptive-routing-analysis.v1' },
+  ]
+  for (const value of envelopes) {
+    expect(isDisabledResponse(value)).toBe(true)
+    const obs: Observation = { ...zeroObs, outcome: { kind: 'return', value } }
+    const def: Case = { id: 'env-inert', entry: 'convex:learnV2Measurement:enrollProspect', mode: 'success', inertWhileOff: { reason: 'disabled envelope' } }
+    const proof = inertProof({
+      item: { definition: def, initial: reports.initial },
+      args: {},
+      observed: obs,
+      validator: undefined,
+      tables: measurementTables,
+    })
+    expect(proof).toEqual({ kind: 'disabled-response' })
+    expect(() => assertInertReplay({
+      item: { definition: def, initial: reports.initial, input: {}, base: obs, inert: proof },
+      actual: obs,
+      validator: undefined,
+      tables: measurementTables,
+    })).not.toThrow()
+    const disabledDef: Case = {
+      id: 'env-disabled',
+      entry: 'convex:learnV2Measurement:enrollProspect',
+      mode: 'disabled',
+      disabled: { outcome: obs.outcome, reads: [] },
+    }
+    expect(() => assertDisabled(disabledDef, obs)).not.toThrow()
+    expect(() => assertDisabled(disabledDef, { ...obs, writes: 1, fields: sample.fields })).toThrow('differs from the pinned evidence')
+    expect(() => assertInertReplay({
+      item: { definition: def, initial: reports.initial, input: {}, base: obs, inert: proof },
+      actual: { ...obs, writes: 1, fields: sample.fields },
+      validator: undefined,
+      tables: measurementTables,
+    })).toThrow('has effects on the PR')
+  }
+
+  for (const rejected of [
+    { status: 'protocol_not_frozen', assignmentId: null, reasonCodes: ['protocol_not_frozen'], extra: true },
+    { status: 'protocol_not_frozen', assignmentId: '123learnMeasurementAssignments', reasonCodes: ['protocol_not_frozen'] },
+    { status: 'protocol_not_frozen', assignmentId: null, reasonCodes: ['protocol_not_frozen', 'disabled'] },
+    { kind: 'excluded', reason: 'experiment_disabled', analysisVersion: 'adaptive-routing-analysis.v1', extra: 1 },
+    { kind: 'excluded', reason: 'analysis_unapproved', analysisVersion: 'adaptive-routing-analysis.v1' },
+    { kind: 'excluded', reason: 'experiment_disabled', analysisVersion: '' },
+    { kind: 'excluded', reason: 'experiment_disabled', analysisVersion: 'bad version!' },
+    { kind: 'excluded', reason: 'experiment_disabled', analysisVersion: 1 },
+  ] as JSONValue[]) {
+    expect(isDisabledResponse(rejected)).toBe(false)
+    expect(() => inertProof({
+      item: { definition: { id: 'env-bad', entry: 'convex:learnV2Measurement:enrollProspect', mode: 'success', inertWhileOff: { reason: 'bad' } }, initial: reports.initial },
+      args: {},
+      observed: { ...zeroObs, outcome: { kind: 'return', value: rejected } },
+      validator: undefined,
+      tables: measurementTables,
+    })).toThrow('inertWhileOff needs')
+  }
+})
