@@ -2688,3 +2688,133 @@ test('proved-module call-site report prints every sorted entry call site without
     `  convex:items:list -> query [proved]`,
   ])
 })
+
+test('custom-named and aliased builder registrations do not leak into sibling exports while genuine module side effects still propagate', async () => {
+  const list = fixtureEntry('foldersMixed', 'list', 'query')
+  const deleteFolder = fixtureEntry('foldersMixed', 'deleteFolder', 'mutation')
+  const cleanupFolder = fixtureEntry('foldersMixed', 'cleanupFolder', 'mutation')
+  const purgeReceipts = fixtureEntry('foldersMixed', 'purgeReceipts', 'mutation')
+  const readOnlyAction = fixtureEntry('foldersMixed', 'readOnlyAction', 'action')
+  const pilotList = fixtureEntry('pilotMixed', 'list', 'query')
+  const pilotDelete = fixtureEntry('pilotMixed', 'deleteFolder', 'mutation')
+  const bootList = fixtureEntry('withSideEffect', 'list', 'query')
+  const configList = fixtureEntry('withExportedSideEffect', 'list', 'query')
+  const entries = new Map([
+    list, deleteFolder, cleanupFolder, purgeReceipts, readOnlyAction,
+    pilotList, pilotDelete, bootList, configList,
+  ].map(entry => [entry.id, entry]))
+
+  const pilotWrapper = 'convex/lib/pilotSpaceFunctions.ts'
+  const helpersFile = 'convex/lib/folderHelpers.ts'
+  const bootFile = 'convex/lib/bootHook.ts'
+  const helpersSource = (del = '1', clean = '1') => [
+    `export async function deleteHelper(ctx: any) { return await ctx.db.insert('rateLimitBuckets', { count: ${del} }) }`,
+    `export async function cleanupHelper(ctx: any) { return await ctx.db.insert('rateLimitBuckets', { count: ${clean} }) }`,
+  ].join('\n')
+  const bootSource = (tag = 'v1') => `export function initGlobal(name: string) { return name + '${tag}' }\n`
+
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': `${generatedFixture}export const internalMutation = d => d\n`,
+    [pilotWrapper]: [
+      `import { mutation as mutationBuilder, query as queryBuilder, internalMutation as internalMutationBuilder } from '../_generated/server'`,
+      `export const query = (d: any) => queryBuilder(d)`,
+      `export const mutation = (d: any) => mutationBuilder(d)`,
+      `export const pilotMutation = (d: any) => mutationBuilder(d)`,
+      `export const pilotInternalMutation = (d: any) => internalMutationBuilder(d)`,
+    ].join('\n'),
+    [helpersFile]: helpersSource(),
+    [bootFile]: bootSource(),
+    'convex/foldersMixed.ts': [
+      `import { action as baseAction, internalMutation as baseInternalMutation, query as baseQuery } from './_generated/server'`,
+      `import { pilotInternalMutation as cleanupMutation, pilotMutation } from './lib/pilotSpaceFunctions'`,
+      `import { cleanupHelper, deleteHelper } from './lib/folderHelpers'`,
+      `export const list = baseQuery({ args: {}, handler: async (ctx: any) => ctx.db.query('folders').collect() })`,
+      `export const deleteFolder = pilotMutation({ args: {}, handler: async (ctx: any) => deleteHelper(ctx) })`,
+      `export const cleanupFolder = cleanupMutation({ args: {}, handler: async (ctx: any) => cleanupHelper(ctx) })`,
+      `export const purgeReceipts = baseInternalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  for (const row of await ctx.db.query('learnResponseCommandReceipts').take(8)) await ctx.db.delete(row._id)`,
+      `} })`,
+      `export const readOnlyAction = baseAction({ args: {}, handler: async () => 'ok' })`,
+    ].join('\n'),
+    'convex/pilotMixed.ts': [
+      `import { pilotMutation, query } from './lib/pilotSpaceFunctions'`,
+      `export const list = query({ args: {}, handler: async (ctx: any) => ctx.db.query('folders').collect() })`,
+      `export const deleteFolder = pilotMutation({ args: {}, handler: async (ctx: any) => ctx.db.insert('rateLimitBuckets', {}) })`,
+    ].join('\n'),
+    'convex/withSideEffect.ts': [
+      `import { query } from './_generated/server'`,
+      `import { initGlobal } from './lib/bootHook'`,
+      `const boot = initGlobal('loaded')`,
+      `export const list = query({ args: {}, handler: async () => 'ok' })`,
+    ].join('\n'),
+    'convex/withExportedSideEffect.ts': [
+      `import { query } from './_generated/server'`,
+      `import { initGlobal } from './lib/bootHook'`,
+      `export const config = initGlobal('exported')`,
+      `export const list = query({ args: {}, handler: async () => 'ok' })`,
+    ].join('\n'),
+  }
+
+  await withTempWorkspace(base, async (dir) => {
+    // (a) Editing a helper used only by a custom-named or aliased builder leaves sibling exports unaffected
+    // and does not leak ordinary tables / writes into sibling Proof-(c) mutations or read-only actions.
+    writeFileSync(join(dir, helpersFile), helpersSource('2', '1'), 'utf8')
+    const helperEdited = await dispositionResolver(dir, [helpersFile], entries, { baseSource: file => base[file] })
+    expect(helperEdited.affected(deleteFolder)).toContain(`${helpersFile}#deleteHelper`)
+    expect(helperEdited.affected(list)).toBeUndefined()
+    expect(helperEdited.affected(cleanupFolder)).toBeUndefined()
+    expect(helperEdited.affected(purgeReceipts)).toBeUndefined()
+    expect(helperEdited.affected(readOnlyAction)).toBeUndefined()
+    expect(helperEdited.measurementOnly(purgeReceipts, measurementTables)).toBeUndefined()
+    expect(helperEdited.mayWrite(readOnlyAction)).toBe(false)
+
+    writeFileSync(join(dir, helpersFile), helpersSource('1', '2'), 'utf8')
+    const aliasedHelperEdited = await dispositionResolver(dir, [helpersFile], entries, { baseSource: file => base[file] })
+    expect(aliasedHelperEdited.affected(cleanupFolder)).toContain(`${helpersFile}#cleanupHelper`)
+    expect(aliasedHelperEdited.affected(list)).toBeUndefined()
+    expect(aliasedHelperEdited.affected(deleteFolder)).toBeUndefined()
+    writeFileSync(join(dir, helpersFile), helpersSource(), 'utf8')
+
+    // (b) Proving query/mutation while leaving pilotMutation unproved does not pollute sibling query exports.
+    const prBase = (file: string) => file === pilotWrapper ? undefined : base[file]
+    const partialProved = provedStatus(pilotWrapper, ['query', 'mutation'], {
+      builders: { query: 'query', mutation: 'mutation', pilotMutation: 'mutation' },
+      gaps: [['pilotMutation', 'no suite case for pilotMutation']],
+    })
+    const partialResolver = await dispositionResolver(dir, [pilotWrapper], entries, { proved: partialProved, baseSource: prBase })
+    expect(partialResolver.affected(pilotList)).toBeUndefined()
+    expect(partialResolver.provedCalls(pilotList)).toEqual([
+      { caller: 'convex/pilotMixed.ts', module: pilotWrapper, symbol: 'query', proved: true },
+    ])
+    expect(partialResolver.affected(pilotDelete)).toContain('no suite case for pilotMutation')
+    expect(partialResolver.provedCalls(pilotDelete)).toContainEqual(
+      { caller: 'convex/pilotMixed.ts', module: pilotWrapper, symbol: 'pilotMutation', proved: false },
+    )
+
+    // Same isolation even when pilotMutation is not listed in proved builders at all.
+    const unlistedProved = provedStatus(pilotWrapper, ['query', 'mutation'], {
+      builders: { query: 'query', mutation: 'mutation' },
+    })
+    const unlistedResolver = await dispositionResolver(dir, [pilotWrapper], entries, { proved: unlistedProved, baseSource: prBase })
+    expect(unlistedResolver.affected(pilotList)).toBeUndefined()
+    expect(unlistedResolver.provedCalls(pilotList)).toEqual([
+      { caller: 'convex/pilotMixed.ts', module: pilotWrapper, symbol: 'query', proved: true },
+    ])
+    expect(unlistedResolver.affected(pilotDelete)).toContain('no suite case for pilotMutation')
+
+    // (c) Genuine top-level module-load side effects still propagate to all sibling exports.
+    writeFileSync(join(dir, bootFile), bootSource('v2'), 'utf8')
+    const bootEdited = await dispositionResolver(dir, [bootFile], entries, { baseSource: file => base[file] })
+    expect(bootEdited.affected(bootList)).toContain(`${bootFile}#initGlobal`)
+    expect(bootEdited.affected(configList)).toContain(`${bootFile}#initGlobal`)
+  })
+
+  // Live check on dev: defineTeachingMutation declarations in convex/quizzes.ts must not leak into drainQuizDeletion.
+  const manifestModule = 'shared/learn-v2-measurement-storage-manifest.ts'
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations, {
+    unimport: await serverUnimportPromise,
+    nitroRuntime,
+    proved: provedStatus(manifestModule, ['LEARN_MEASUREMENT_CAPABILITIES']),
+  })
+  expect(liveResolver.provedCalls(registrations.get('scheduled:convex:quizzes:drainQuizDeletion')!)).toEqual([])
+})

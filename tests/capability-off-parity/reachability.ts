@@ -32,11 +32,14 @@ const dbTableMethods = new Set(['query', 'insert', 'get', 'patch', 'replace', 'd
 const indexMethods = new Set(['withIndex', 'withSearchIndex', 'withVectorIndex'])
 const storageMethods = new Set(['store', 'delete', 'get', 'getUrl', 'getMetadata', 'generateUploadUrl'])
 const unconditionalWriteMethods = new Set(['mutation', 'runMutation', 'insert', 'patch', 'runAfter', 'runAt'])
-const convexHandlerWrappers = new Set(['query', 'mutation', 'action', 'internalQuery', 'internalMutation', 'internalAction', 'httpAction', 'defineTeachingRead'])
+const convexHandlerWrappers = new Set([
+  'query', 'mutation', 'action', 'internalQuery', 'internalMutation', 'internalAction', 'httpAction',
+  'defineTeachingRead', 'defineTeachingMutation',
+])
 const pureConstructors = new Set(['Set', 'Map', 'RegExp', 'URL', 'TextEncoder', 'TextDecoder'])
 const pureCallees = new Set([
   'Symbol', 'query', 'mutation', 'action', 'internalQuery', 'internalMutation', 'internalAction', 'httpAction',
-  'defineTeachingRead', 'disclosureLiterals', 'createClient', 'defineEventHandler', 'defineLearnV2Handler',
+  'defineTeachingRead', 'defineTeachingMutation', 'disclosureLiterals', 'createClient', 'defineEventHandler', 'defineLearnV2Handler',
 ])
 const builtin = new Set(builtinModules.flatMap(name => [name, `node:${name}`]))
 const runtimeSource = /\.[cm]?[jt]sx?$/u
@@ -97,6 +100,7 @@ type ModuleLookup = {
   teachingDeliveryResult?: () => boolean | undefined
   resolveExportedType?: (file: string, exportName: string, seen?: Set<string>) => Set<ReceiverRole>
   resolveExportedReturnRoles?: (file: string, exportName: string, seen?: Set<string>) => Set<ReceiverRole>
+  provedModules?: ReadonlyMap<string, ProvedStatus>
 }
 
 type Scope = {
@@ -631,27 +635,31 @@ function isStringEqualityCheck(node: ts.PropertyAccessExpression) {
   return ts.isStringLiteralLike(unwrapExpression(other))
 }
 
-function isConvexQueryDefinitionArg(node: ts.PropertyAccessExpression) {
+function isConvexQueryDefinitionArg(node: ts.PropertyAccessExpression, isRegistrationCall?: (call: ts.CallExpression) => boolean) {
   if (node.name.text !== 'query') return false
   const parent = node.parent
   return ts.isCallExpression(parent) && parent.arguments[0] === node
-    && ts.isIdentifier(parent.expression)
-    && (parent.expression.text === 'query' || parent.expression.text === 'internalQuery')
+    && ((ts.isIdentifier(parent.expression)
+      && (parent.expression.text === 'query' || parent.expression.text === 'internalQuery'))
+    || Boolean(isRegistrationCall?.(parent)))
 }
 
-function isConvexHandlerFunction(fn: ts.FunctionLikeDeclarationBase): boolean {
+function isConvexHandlerFunction(fn: ts.FunctionLikeDeclarationBase, isRegistrationCall?: (call: ts.CallExpression) => boolean): boolean {
   const parent = fn.parent
   if (!parent) return false
   if (ts.isCallExpression(parent) && parent.arguments[0] === fn) {
     const callee = unwrapExpression(parent.expression)
     if (ts.isIdentifier(callee) && convexHandlerWrappers.has(callee.text)) return true
+    if (isRegistrationCall?.(parent)) return true
   }
   if ((ts.isPropertyAssignment(parent) || ts.isMethodDeclaration(parent))
     && parent.name && ts.isIdentifier(parent.name) && parent.name.text === 'handler'
     && ts.isObjectLiteralExpression(parent.parent)
     && ts.isCallExpression(parent.parent.parent)) {
-    const callee = unwrapExpression(parent.parent.parent.expression)
+    const call = parent.parent.parent
+    const callee = unwrapExpression(call.expression)
     if (ts.isIdentifier(callee) && convexHandlerWrappers.has(callee.text)) return true
+    if (isRegistrationCall?.(call)) return true
   }
   return false
 }
@@ -1449,6 +1457,67 @@ function analyseParsedModule(
 
   for (const item of headerUnresolved) unknown(item.label, item.node, item.mayWrite)
 
+  const registeredLocalNames = new Set<string>()
+  for (const reg of registrations.values()) {
+    if (reg.kind !== 'convex' || reg.source !== file.fileName) continue
+    const expName = entryExportSymbol(reg)
+    const exp = moduleExports.get(expName)
+    if (exp?.kind === 'local') {
+      for (const localName of exp.names) registeredLocalNames.add(localName)
+    }
+  }
+
+  function importedCallTarget(expr: ts.CallExpression): { specifier: string, imported: string } | undefined {
+    const callee = unwrapExpression(expr.expression)
+    if (ts.isIdentifier(callee)) {
+      const imp = imports.get(callee.text)
+      return imp && imp.imported !== '*' ? { specifier: imp.specifier, imported: imp.imported } : undefined
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+      const obj = unwrapExpression(callee.expression)
+      if (ts.isIdentifier(obj)) {
+        const imp = imports.get(obj.text)
+        if (imp?.imported === '*') return { specifier: imp.specifier, imported: callee.name.text }
+      }
+    }
+    return undefined
+  }
+
+  function isDirectBuilderCall(expr: ts.CallExpression): boolean {
+    const target = importedCallTarget(expr)
+    if (!target) return false
+    const resolved = resolveCached(target.specifier)
+    if (!resolved) return false
+    if (resolved === generatedServer) return builderKinds.has(target.imported) || target.imported === 'httpAction'
+    return Boolean(context?.provedModules?.get(resolved)?.builders[target.imported])
+  }
+
+  function isConvexRegistrationCall(expr: ts.CallExpression): boolean {
+    if (expr.arguments.length < 1) return false
+    if (isDirectBuilderCall(expr)) return true
+    if (!importedCallTarget(expr)) return false
+    let current: ts.Node = expr
+    while (current.parent && (ts.isParenthesizedExpression(current.parent) || ts.isAsExpression(current.parent)
+      || ts.isSatisfiesExpression(current.parent) || ts.isNonNullExpression(current.parent))) {
+      current = current.parent
+    }
+    const decl = current.parent
+    return Boolean(decl && ts.isVariableDeclaration(decl) && decl.initializer === current
+      && ts.isIdentifier(decl.name) && registeredLocalNames.has(decl.name.text)
+      && decl.parent && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & NF.Const) !== 0)
+  }
+
+  function isExcludedRegistrationSideEffect(node: ts.Node): boolean {
+    if (!ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name) || !node.initializer) return false
+    const isConst = Boolean(node.parent && ts.isVariableDeclarationList(node.parent)
+      && (node.parent.flags & NF.Const) !== 0)
+    if (!isConst) return false
+    const init = unwrapExpression(node.initializer)
+    return ts.isCallExpression(init) && isConvexRegistrationCall(init)
+  }
+
+  const effectiveSideEffects = sideEffects.filter(node => !isExcludedRegistrationSideEffect(node))
+
   // Determine the subset of AST root nodes reachable from `symbol` (or whole file for '*').
   let rootsToAnalyse: ts.Node[]
   if (symbol === '*') {
@@ -1458,15 +1527,15 @@ function analyseParsedModule(
     if (!exp) {
       if (wildcardReexports.length) {
         for (const reexport of wildcardReexports) dependency(reexport.specifier, symbol, reexport.node, true)
-        rootsToAnalyse = [...sideEffects]
+        rootsToAnalyse = [...effectiveSideEffects]
       } else {
         rootsToAnalyse = [file]
       }
     } else if (exp.kind === 'reexport') {
       dependency(exp.specifier, exp.imported, exp.node, true)
-      rootsToAnalyse = [...sideEffects]
+      rootsToAnalyse = [...effectiveSideEffects]
     } else {
-      const worklist: ts.Node[] = [exp.node, ...sideEffects]
+      const worklist: ts.Node[] = [exp.node, ...effectiveSideEffects]
       const visitedLocal = new Set<string>(exp.names)
       const collected = new Set<ts.Node>()
       const visitedImports = new Set<string>()
@@ -2222,7 +2291,7 @@ function analyseParsedModule(
       const constraintRoles = rolesFromTypeNode(tp.constraint, typeAliases, fnScope, resolveTypeName)
       if (constraintRoles.size) fnScope.typeParams.set(tp.name.text, constraintRoles)
     }
-    const isConvexHandler = isConvexHandlerFunction(fn)
+    const isConvexHandler = isConvexHandlerFunction(fn, isConvexRegistrationCall)
     const propagated = localParamRoles.get(fn)
     fn.parameters.forEach((param, index) => {
       const roles = rolesFromTypeNode(param.type, typeAliases, fnScope, resolveTypeName)
@@ -2666,7 +2735,7 @@ function analyseParsedModule(
           visitBindingPattern(param.name, fnScope, writeActive)
           if (param.name.kind !== SK.Identifier) {
             const pRoles = rolesFromTypeNode(param.type, typeAliases, fnScope, resolveTypeName)
-            if (isConvexHandlerFunction(fn) && index === 0) pRoles.add('ctx')
+            if (isConvexHandlerFunction(fn, isConvexRegistrationCall) && index === 0) pRoles.add('ctx')
             const fromCall = propagated?.get(index)
             if (fromCall) unionInto(pRoles, fromCall)
             if (param.initializer) unionInto(pRoles, inferRoles(param.initializer, fnScope))
@@ -2809,7 +2878,7 @@ function analyseParsedModule(
             const isDirectCallee = pa.parent?.kind === SK.CallExpression && (pa.parent as ts.CallExpression).expression === pa
             const isTypeOfOnly = pa.parent?.kind === SK.TypeOfExpression
             const isSafeCompare = isStringEqualityCheck(pa)
-            const isQueryDef = isConvexQueryDefinitionArg(pa)
+            const isQueryDef = isConvexQueryDefinitionArg(pa, isConvexRegistrationCall)
             if (!isDirectCallee && !isTypeOfOnly && !isSafeCompare && !isQueryDef) {
               unknown(`Unresolved aliased dispatch/write property ${name}`, pa, true)
             }
@@ -3533,6 +3602,7 @@ export async function dispositionResolver(
     teachingDeliveryResult,
     resolveExportedType,
     resolveExportedReturnRoles,
+    provedModules,
   }
 
   function dependencies(file: string, symbol = '*'): Edges {
