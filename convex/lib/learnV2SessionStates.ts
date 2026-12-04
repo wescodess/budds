@@ -46,6 +46,7 @@ export function projectLearnSessionState(row: Doc<'learnSessionStates'>): Sessio
 const FULL_SESSION_BYTES = 1024 * 1024
 const transactionLegacyReads = new WeakMap<ReadCtx['meta'], LegacyReads>()
 const transactionStates = new WeakMap<ReadCtx['meta'], Map<Session['_id'], Promise<Doc<'learnSessionStates'> | null>>>()
+const transactionOrdinarySessions = new WeakMap<ReadCtx['meta'], Set<Session['_id']>>()
 
 export function legacyLearnSessionReads(ctx: ReadCtx): LegacyReads {
   const existing = transactionLegacyReads.get(ctx.meta)
@@ -71,6 +72,13 @@ async function compactSession(ctx: ReadCtx, id: Id<'studySessions'>) {
 
 function clearReadSessionState(ctx: MutationCtx, id: Session['_id']) {
   transactionStates.get(ctx.meta)?.delete(id)
+  transactionOrdinarySessions.get(ctx.meta)?.delete(id)
+}
+
+function rememberOrdinarySession(ctx: ReadCtx, id: Session['_id']) {
+  const ids = transactionOrdinarySessions.get(ctx.meta) ?? new Set()
+  ids.add(id)
+  transactionOrdinarySessions.set(ctx.meta, ids)
 }
 
 export async function readLearnSessionFromOriginal(ctx: ReadCtx, row: Session) {
@@ -86,6 +94,7 @@ export async function readPreviouslyLoadedLearnSessionState(ctx: ReadCtx, id: Se
 export async function getLearnSession(ctx: ReadCtx, id: Id<'studySessions'>, legacy?: LegacyReads) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
     const raw = await ctx.db.get(id)
+    if (raw && !raw.hasCompactState) rememberOrdinarySession(ctx, raw._id)
     return raw && await readLearnSessionFromOriginal(ctx, raw)
   }
   const state = await compactSession(ctx, id)
@@ -179,6 +188,11 @@ export async function patchLearnSession(ctx: MutationCtx, target: Id<'studySessi
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses && typeof target !== 'string' && !target.hasCompactState) {
     await ctx.db.patch(id, patch)
     if (terminal) await releaseLearnPlanPin(ctx, target.workPlanPinId, target.userId, { studySessionId: id })
+    return
+  }
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && typeof target === 'string' && transactionOrdinarySessions.get(ctx.meta)?.has(id)
+    && !transactionLegacyReads.get(ctx.meta)?.sessions.has(id)) {
+    await ctx.db.patch(id, patch)
     return
   }
   const state = await compactSession(ctx, id)
