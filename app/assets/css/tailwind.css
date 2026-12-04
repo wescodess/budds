@@ -89,6 +89,8 @@
   --input: oklch(0.61 0.008 73.6);
   --ring: #d7a533;
   --ring: oklch(0.769 0.163 75.8);
+  --learn-focus-ring: #b45309;
+  --learn-focus-ring: oklch(0.555 0.163 48.998);
   --chart-1: #d7a533;
   --chart-1: oklch(0.769 0.163 75.8);
   --chart-2: #36b27c;
@@ -184,6 +186,7 @@
   --input: oklch(1 0 0 / 38%);
   --ring: #d7a533;
   --ring: oklch(0.769 0.163 75.8);
+  --learn-focus-ring: var(--ring);
   --chart-1: #d7a533;
   --chart-1: oklch(0.769 0.163 75.8);
   --chart-2: #36b27c;
@@ -253,7 +256,6 @@
   --learn-success: var(--success);
   --learn-attention: var(--warning);
   --learn-error: var(--destructive);
-  --learn-focus-ring: var(--ring);
 }
 
 @layer base {
