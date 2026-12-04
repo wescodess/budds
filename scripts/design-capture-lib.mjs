@@ -15,13 +15,19 @@ const alive = pid => {
 }
 const inspectionError = lock => new Error(`Cannot verify disposable stack identity: ${lock}. No unverified group was signalled. After manually confirming all capture processes have stopped, remove this lock directory and retry.`)
 
+const recordedIdentity = ({ pid, startedAt, pgid, command }) => ({ pid, startedAt, pgid, command })
+// A zombie or exiting process loses its argv in `ps` (`<defunct>` / `[comm]`),
+// which must not be misclassified as PID reuse while its group is still live.
+const isExitingProcess = (state, command) => /^[ZX]/u.test(state) || state.includes('E') || command.endsWith('<defunct>') || /^\[[^\]]+\]$/u.test(command)
+
 function processIdentity(pid, lock) {
   let output
-  try { output = execFileSync('ps', ['-ww', '-o', 'lstart=,pgid=,command=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 2000, maxBuffer: 4 * 1024 * 1024 }) }
+  try { output = execFileSync('ps', ['-ww', '-o', 'stat=,lstart=,pgid=,command=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 2000, maxBuffer: 4 * 1024 * 1024 }) }
   catch { if (!alive(pid)) return null; throw inspectionError(lock) }
-  const match = output.trim().match(/^(\w{3}\s+\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(\d+)\s+(.+)$/u)
-  if (!match) throw inspectionError(lock)
-  return { pid, startedAt: match[1], pgid: Number(match[2]), command: match[3] }
+  const match = output.trim().match(/^(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(\d+)\s+(.+)$/u)
+  if (!match) { if (!alive(pid)) return null; throw inspectionError(lock) }
+  const [, state, startedAt, pgid, command] = match
+  return { pid, startedAt, pgid: Number(pgid), command, exiting: isExitingProcess(state, command) }
 }
 
 function processTable(lock) {
@@ -44,7 +50,8 @@ function groupState(group, lock) {
       || typeof recorded.startedAt !== 'string' || !recorded.startedAt || typeof recorded.command !== 'string' || !recorded.command) throw inspectionError(lock)
     const current = processIdentity(recorded.pid, lock)
     if (!current) continue
-    if (current.startedAt === recorded.startedAt && current.command === recorded.command && current.pgid === group.pid) return true
+    if (current.startedAt === recorded.startedAt && current.pgid === group.pid
+      && (current.command === recorded.command || current.exiting)) return true
     reused ||= recorded.pid === group.pid
   }
   // A different leader proves PID reuse. An absent leader with unknown surviving
@@ -66,7 +73,10 @@ function snapshotGroups(stack, groups, lock) {
   for (const row of rows) if (descendants.has(row.pid) && descendants.has(row.pgid)) owned.add(row.pgid)
   const result = new Map(groups.map(group => [group.pid, group]))
   for (const pid of owned) {
-    const identities = rows.filter(row => row.pgid === pid).map(row => processIdentity(row.pid, lock)).filter(Boolean).filter(identity => identity.pgid === pid)
+    const identities = rows.filter(row => row.pgid === pid)
+      .map(row => processIdentity(row.pid, lock))
+      .filter(identity => identity && identity.pgid === pid && !identity.exiting)
+      .map(recordedIdentity)
     if (identities.length) result.set(pid, { pid, identities })
   }
   return [...result.values()]
@@ -144,7 +154,7 @@ export async function acquireCaptureStackLock(lock = join(tmpdir(), `budds-desig
       const identity = processIdentity(pid, lock)
       if (identity) {
         if (identity.pgid !== pid || !identity.command.includes('e2e-process-owner.mjs')) throw inspectionError(lock)
-        group.identities.push(identity)
+        group.identities.push(recordedIdentity(identity))
         save()
       }
     }
@@ -212,7 +222,7 @@ export async function acquireCaptureStackLock(lock = join(tmpdir(), `budds-desig
     const identity = processIdentity(pid, lock)
     if (!identity || identity.pgid !== pid || !identity.command.includes('e2e-stack.mjs')) throw inspectionError(lock)
     owner.stackPid = pid
-    owner.stackGroups = [{ pid, identities: [identity] }]
+    owner.stackGroups = [{ pid, identities: [recordedIdentity(identity)] }]
     save()
     // One initial snapshot preserves identities of children already in the stack group.
     owner.stackGroups = snapshotGroups(owner.stackGroups[0], owner.stackGroups, lock)
@@ -408,7 +418,8 @@ export function stopChild(child, timeoutMs = 30_000, recordedGroup) {
       return
     }
     const identity = recordedGroup ? null : processIdentity(child.pid, lock)
-    const group = recordedGroup || (identity?.pgid === child.pid ? snapshotGroups({ pid: child.pid, identities: [identity] }, [], lock).find(group => group.pid === child.pid) : null)
+    const initialGroup = identity?.pgid === child.pid ? { pid: child.pid, identities: [recordedIdentity(identity)] } : null
+    const group = recordedGroup || (initialGroup ? snapshotGroups(initialGroup, [initialGroup], lock).find(group => group.pid === child.pid) : null)
     if (!group) { if (alive(-child.pid)) throw inspectionError(lock); return }
     const exited = child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : once(child, 'exit')
     await signalStackGroup(group, 'SIGTERM', lock)

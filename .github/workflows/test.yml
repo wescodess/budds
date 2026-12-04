@@ -84,6 +84,49 @@ jobs:
       - name: Audit all dependencies
         run: pnpm audit
 
+  test-unit:
+    name: Test (unit ${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: quality
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ matrix.shard == 1 && '0' || '1' }}
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9.12.3
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - name: Install application dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Run unit tests (shard ${{ matrix.shard }}/4)
+        run: |
+          set -o pipefail
+          pnpm exec vitest run --shard=${{ matrix.shard }}/4 2>&1 | tee test-output.log
+      - name: Verify pinned Learn parity goldens
+        if: matrix.shard == 1
+        run: node scripts/verify-learn-v2-parity-goldens.mjs
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-log-unit-${{ matrix.shard }}
+          path: test-output.log
+          if-no-files-found: ignore
+          retention-days: 14
+
   test:
     name: Test (${{ matrix.suite }})
     runs-on: ubuntu-latest
@@ -92,13 +135,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [unit, component, audio-component, audio-worker, laya-worker]
+        suite: [component, audio-component, audio-worker, laya-worker]
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: ${{ matrix.suite == 'unit' && '0' || '1' }}
       - name: Install pnpm
         uses: pnpm/action-setup@v6
         with:
@@ -120,14 +162,6 @@ jobs:
       - name: Install Laya evaluator dependencies
         if: matrix.suite == 'laya-worker'
         run: pnpm --dir workers/laya-evaluator install --frozen-lockfile
-      - name: Run unit tests
-        if: matrix.suite == 'unit'
-        run: |
-          set -o pipefail
-          pnpm test 2>&1 | tee test-output.log
-      - name: Verify pinned Learn parity goldens
-        if: matrix.suite == 'unit'
-        run: node scripts/verify-learn-v2-parity-goldens.mjs
       - name: Run component tests
         if: matrix.suite == 'component'
         run: |
@@ -167,7 +201,7 @@ jobs:
     name: Production build
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: test
+    needs: quality
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -355,7 +389,7 @@ jobs:
     name: Scheduled burn-in
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    needs: build
+    needs: [test-unit, test, build]
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
       - name: Checkout
@@ -392,13 +426,14 @@ jobs:
     name: CI gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [security, quality, test, build, learn-v2-beta, learn-v2-calendar, learn-v2-browser, burn-in]
+    needs: [security, quality, test-unit, test, build, learn-v2-beta, learn-v2-calendar, learn-v2-browser, burn-in]
     if: always()
     steps:
       - name: Publish summary and enforce gate
         env:
           SECURITY_RESULT: ${{ needs.security.result }}
           QUALITY_RESULT: ${{ needs.quality.result }}
+          TEST_UNIT_RESULT: ${{ needs.test-unit.result }}
           TEST_RESULT: ${{ needs.test.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           LEARN_V2_BETA_RESULT: ${{ needs.learn-v2-beta.result }}
@@ -411,6 +446,7 @@ jobs:
             echo
             echo "- Secret history scan: $SECURITY_RESULT"
             echo "- Quality: $QUALITY_RESULT"
+            echo "- Unit tests (4 shards): $TEST_UNIT_RESULT"
             echo "- Tests: $TEST_RESULT"
             echo "- Production build: $BUILD_RESULT"
             echo "- Learn V2 beta gate: $LEARN_V2_BETA_RESULT"
@@ -421,6 +457,7 @@ jobs:
 
           test "$SECURITY_RESULT" = 'success'
           test "$QUALITY_RESULT" = 'success'
+          test "$TEST_UNIT_RESULT" = 'success'
           test "$TEST_RESULT" = 'success'
           test "$BUILD_RESULT" = 'success'
           test "$LEARN_V2_BETA_RESULT" = 'success'

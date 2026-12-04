@@ -22,6 +22,7 @@ async function warmStartup() {
 }
 
 beforeEach(() => {
+  if (typeof window === 'undefined') return
   startup ??= warmStartup()
   return startup
 })

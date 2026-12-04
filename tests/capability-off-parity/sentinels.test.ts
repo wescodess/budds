@@ -32,7 +32,7 @@ import { assertInertReplay, inertProof, isDisabledResponse, isMeasurementPlaneTa
 import { createServerUnimportFromDirs, resolveNitroRuntime, type NitroRegistration } from './nitro-config'
 import { markNitroHandler } from './nitro-runtime'
 import { analyseSource, assertIsolatedEfforts, dispositionResolver, isRuntimeChange } from './reachability'
-import type { CapturedCase, CapturedProof, Case, ExtraRead, Golden, Observation, ProofObservation, Registration } from './model'
+import type { CapturedCase, CapturedProof, Case, ExtraRead, Golden, Observation, OutboundResponder, ProofObservation, Registration } from './model'
 import type { ProofEnvironment, ProvedCase, ProvedModule, ProvedModuleSummary, ProvedStatus } from './proved'
 import { assertAdditiveSchema, describeSchemaChanges, schemaExport } from './schema'
 
@@ -6596,6 +6596,313 @@ test('class immutability rejects static get/set accessors and inherited mutable 
       writeFileSync(join(dir, 'convex/cls693.ts'), mkSrc(2), 'utf8')
       const res = await dispositionResolver(dir, ['convex/cls693.ts'], entries, { baseSource: file => localBase[file] })
       expect(res.affected(keep), `expected ${label} to propagate mutable state`).toMatch(expectedPattern)
+    }
+  })
+})
+
+test('sequential once and bodyIncludes outbound responders replay deterministically across runs and fail closed on extra calls', async () => {
+  expect(() => validateOutboundResponders([{ url: 'https://api.example.invalid/chat', status: 200, bodyIncludes: '' }]))
+    .toThrow('bodyIncludes must be a non-empty string')
+  expect(() => validateOutboundResponders([{ url: 'https://api.example.invalid/chat', status: 200, bodyIncludes: 123 as unknown as string }]))
+    .toThrow('bodyIncludes must be a non-empty string')
+  expect(() => validateOutboundResponders([{ url: 'https://api.example.invalid/chat', status: 200, once: 'yes' as unknown as boolean }]))
+    .toThrow('once must be a boolean')
+
+  const endpoint = 'https://api.example.invalid/openrouter/v1/chat/completions'
+  const sequentialResponders: OutboundResponder[] = [
+    { method: 'POST', url: endpoint, once: true, status: 200, headers: { 'content-type': 'application/json' }, body: '{"step":1,"utterances":["hi"]}' },
+    { method: 'POST', url: endpoint, once: true, status: 200, headers: { 'content-type': 'application/json' }, body: '{"step":2,"summary":"done"}' },
+  ]
+  const snapshotBefore = JSON.stringify(sequentialResponders)
+  validateOutboundResponders(sequentialResponders)
+
+  const fakeRegistry = { entries: new Map(), http: { lookup: () => undefined } } as unknown as Parameters<typeof installFetch>[0]
+  const fakeBackend = {} as Backend
+  const def: Case = { id: 'sequential-outbound-sentinel', entry: 'nitro:POST /api/audio-overview/interject', mode: 'success' }
+
+  async function runSession(responders: OutboundResponder[], run: () => Promise<unknown>): Promise<Observation> {
+    installFetch(fakeRegistry, fakeBackend, { outbound: responders })
+    try {
+      const { result, trace } = await observe(run)
+      return {
+        outcome: { kind: 'return', value: result as JSONValue },
+        reads: trace.reads,
+        outbound: trace.outbound,
+        writes: trace.writes,
+        scheduled: trace.scheduled,
+        fields: [],
+        queue: [],
+      }
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  }
+
+  const twoSequentialPosts = async () => {
+    const first = await fetch(endpoint, { method: 'POST', body: '{"phase":"dialogue"}' })
+    const second = await fetch(endpoint, { method: 'POST', body: '{"phase":"recap"}' })
+    return [await first.text(), await second.text()]
+  }
+
+  // Run 1 (base) and Run 2 (head) reuse the exact same responders array without mutation.
+  const baseObs = await runSession(sequentialResponders, twoSequentialPosts)
+  const headObs = await runSession(sequentialResponders, twoSequentialPosts)
+  expect(JSON.stringify(sequentialResponders)).toBe(snapshotBefore)
+  expect(baseObs.outcome).toEqual({
+    kind: 'return',
+    value: ['{"step":1,"utterances":["hi"]}', '{"step":2,"summary":"done"}'],
+  })
+  expect(() => compareObservation(def, headObs, baseObs)).not.toThrow()
+
+  // A 3rd call to the same URL fails closed once both once responders are consumed.
+  await expect(runSession(sequentialResponders, async () => {
+    await twoSequentialPosts()
+    try {
+      await fetch(endpoint, { method: 'POST', body: '{"phase":"extra"}' })
+    } catch {
+      return 'swallowed'
+    }
+  })).rejects.toThrow('unconfigured outbound request to https://api.example.invalid')
+
+  // bodyIncludes discriminates same-URL POST payloads and fails closed on unmatched body.
+  const bodyMatchedResponders: OutboundResponder[] = [
+    { method: 'POST', url: endpoint, bodyIncludes: '"schema":"recap"', once: true, status: 200, body: '{"matched":"recap"}' },
+    { method: 'POST', url: endpoint, bodyIncludes: '"schema":"utterances"', once: true, status: 200, body: '{"matched":"utterances"}' },
+  ]
+  validateOutboundResponders(bodyMatchedResponders)
+
+  const bodyMatchedObs = await runSession(bodyMatchedResponders, async () => {
+    const a = await fetch(endpoint, { method: 'POST', body: '{"schema":"utterances","q":"1"}' })
+    const b = await fetch(endpoint, { method: 'POST', body: '{"schema":"recap","q":"2"}' })
+    return [await a.text(), await b.text()]
+  })
+  expect(bodyMatchedObs.outcome).toEqual({
+    kind: 'return',
+    value: ['{"matched":"utterances"}', '{"matched":"recap"}'],
+  })
+  await expect(runSession(bodyMatchedResponders, async () => {
+    try {
+      await fetch(endpoint, { method: 'POST', body: '{"schema":"unknown"}' })
+    } catch {
+      return 'swallowed'
+    }
+  })).rejects.toThrow('unconfigured outbound request to https://api.example.invalid')
+
+  // Tavily search env pin is enabled with deterministic CI-only non-secret config.
+  expect(environment.LEARN_V2_TAVILY_SEARCH_ENABLED).toBe('true')
+  expect(environment.TAVILY_API_KEY).toBe('ci-only-tavily-api-key')
+  expect(Object.hasOwn(environment, 'TAVILY_PROJECT_ID')).toBe(true)
+  expect(environment.TAVILY_PROJECT_ID).toBeNull()
+})
+
+test('readModuleForAnalysis reads unchanged server/utils/* modules symmetrically with baseLookup without false evaluation-order taint', async () => {
+  const keep = fixtureEntry('srv696', 'keep', 'query')
+  const serverCaller = fixtureEntry('srv696', 'serverCaller', 'query')
+  const writerEntry = fixtureEntry('srv696', 'writer', 'mutation')
+  const entries = new Map([keep, serverCaller, writerEntry].map(e => [e.id, e]))
+
+  const mkConvex = (tag: string, withImpure = false) => [
+    `import { mutation, query } from './_generated/server'`,
+    `import { normalizeQuery } from '../server/utils/pureQuery'`,
+    ...(withImpure ? [`import { marker } from '../server/utils/impureBoot'`] : []),
+    `export const keep = query({ args: {}, handler: async () => 'untouched' })`,
+    `export const serverCaller = query({ args: {}, handler: async () => normalizeQuery('hello') })`,
+    `export const writer = mutation({ args: {}, handler: async () => ({ q: normalizeQuery('hello'), tag: '${tag}'${withImpure ? ', m: marker()' : ''} }) })`,
+  ].join('\n')
+
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'server/utils/pureQuery.ts': [
+      `export const MAX_QUERY_LEN = 128`,
+      `export function normalizeQuery(q: string) { return q.trim().slice(0, MAX_QUERY_LEN) }`,
+    ].join('\n'),
+    'server/utils/impureBoot.ts': [
+      `const booted: string[] = []`,
+      `booted.push('init')`,
+      `export function marker() { return booted.length }`,
+    ].join('\n'),
+    'convex/srv696.ts': mkConvex('v1'),
+  }
+
+  await withTempWorkspace(base, async (dir) => {
+    // 1. Without unimport (injectedSources empty), editing `writer` in a Convex file that imports an unchanged
+    //    load-pure `server/utils/*` module must NOT taint untouched sibling `keep` with evaluation-order drift,
+    //    while `serverCaller` (whose call graph enters `server/utils/*`) still fails closed without unimport.
+    writeFileSync(join(dir, 'convex/srv696.ts'), mkConvex('v2'), 'utf8')
+    const res = await dispositionResolver(dir, ['convex/srv696.ts'], entries, { baseSource: file => base[file] })
+    expect(res.affected(writerEntry)).toContain('convex/srv696.ts#writer')
+    expect(res.affected(keep)).toBeUndefined()
+    expect(res.affected(serverCaller)).toContain('unimport')
+
+    // 2. With unimport prepared, both `keep` and `serverCaller` remain unaffected.
+    const synUnimport = await createServerUnimportFromDirs([join(dir, 'server/utils')])
+    const withUnimportRes = await dispositionResolver(dir, ['convex/srv696.ts'], entries, {
+      baseSource: file => base[file],
+      unimport: synUnimport,
+    })
+    expect(withUnimportRes.affected(writerEntry)).toContain('convex/srv696.ts#writer')
+    expect(withUnimportRes.affected(keep)).toBeUndefined()
+    expect(withUnimportRes.affected(serverCaller)).toBeUndefined()
+
+    // 3. Fail-closed: adding an impure `server/utils/*` import still triggers `(module evaluation order changed)`.
+    writeFileSync(join(dir, 'convex/srv696.ts'), mkConvex('v2', true), 'utf8')
+    const impureRes = await dispositionResolver(dir, ['convex/srv696.ts'], entries, { baseSource: file => base[file] })
+    expect(impureRes.affected(keep)).toContain('module evaluation order changed')
+  })
+})
+
+test('class immutability treats locked convex/values#ConvexError as a stateless parent class while rejecting shadowed or mutable variants', async () => {
+  const keep = fixtureEntry('convexErr696', 'keep', 'query')
+  const writerEntry = fixtureEntry('convexErr696', 'writer', 'mutation')
+  const entries = new Map([keep, writerEntry].map(e => [e.id, e]))
+
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'node_modules/convex/values.js': `export class ConvexError extends Error {}\nexport const v = { string: () => ({}) }\n`,
+    'convex/lib/budgetErrors.ts': [
+      `import { ConvexError } from 'convex/values'`,
+      `import { ConvexError as LockedCE } from 'convex/values'`,
+      `import * as vals from 'convex/values'`,
+      `export class ArtifactProjectionBudgetError extends ConvexError {}`,
+      `export class AliasedBudgetError extends LockedCE {}`,
+      `export class NamespacedBudgetError extends vals.ConvexError {}`,
+      `export class DerivedBudgetError extends ArtifactProjectionBudgetError {}`,
+      `export class MutableConvexBudgetError extends ConvexError { static count = 0 }`,
+      `export class AccessorConvexBudgetError extends ConvexError { static get count() { return 0 } static set count(_v: number) {} }`,
+      `export { ConvexError as ReexportedConvexError } from 'convex/values'`,
+    ].join('\n'),
+    'convex/lib/reexportDefaultConvexError.ts': [
+      `import { ConvexError } from 'convex/values'`,
+      `export default ConvexError`,
+    ].join('\n'),
+    'convex/lib/fakeValues.ts': `export class ConvexError extends Error { static count = 0 }\n`,
+    'convex/lib/shadowConvexError.ts': [
+      `class ConvexError { static count = 0 }`,
+      `export class ShadowedConvexErrorSub extends ConvexError {}`,
+    ].join('\n'),
+    'convex/lib/fakeImportConvexError.ts': [
+      `import { ConvexError } from './fakeValues'`,
+      `export class FakeImportedConvexErrorSub extends ConvexError {}`,
+    ].join('\n'),
+    'convex/lib/unimportedConvexError.ts': [
+      `declare class ConvexError extends Error {}`,
+      `export class UnimportedConvexErrorSub extends ConvexError {}`,
+    ].join('\n'),
+    'convex/convexErr696.ts': '',
+  }
+
+  await withTempWorkspace(base, async (dir) => {
+    // 1. Cross-file stateless ConvexError subclasses (named, aliased, namespace, derived, re-exported) stay immutable.
+    for (const [modPath, importClause, clsName] of [
+      ['./lib/budgetErrors', `{ ArtifactProjectionBudgetError }`, 'ArtifactProjectionBudgetError'],
+      ['./lib/budgetErrors', `{ AliasedBudgetError }`, 'AliasedBudgetError'],
+      ['./lib/budgetErrors', `{ NamespacedBudgetError }`, 'NamespacedBudgetError'],
+      ['./lib/budgetErrors', `{ DerivedBudgetError }`, 'DerivedBudgetError'],
+      ['./lib/budgetErrors', `{ ReexportedConvexError }`, 'ReexportedConvexError'],
+      ['./lib/reexportDefaultConvexError', `DefaultConvexError`, 'DefaultConvexError'],
+    ] as const) {
+      const mkSrc = (tag: string) => [
+        `import { mutation, query } from './_generated/server'`,
+        `import ${importClause} from '${modPath}'`,
+        `export const keep = query({ args: {}, handler: async () => ${clsName}.name })`,
+        `export const writer = mutation({ args: {}, handler: async () => ({ n: ${clsName}.name, tag: '${tag}' }) })`,
+      ].join('\n')
+      const okBase = { ...base, 'convex/convexErr696.ts': mkSrc('v1') }
+      writeFileSync(join(dir, 'convex/convexErr696.ts'), mkSrc('v2'), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/convexErr696.ts'], entries, { baseSource: file => okBase[file] })
+      expect(res.affected(writerEntry)).toContain('convex/convexErr696.ts#writer')
+      expect(res.affected(keep), `expected ${clsName} to stay immutable`).toBeUndefined()
+    }
+
+    // 2. Same-file declarations in emittedModule (`isImmutableEmittedClass`) extending locked ConvexError stay immutable.
+    for (const [label, declBlock, clsName] of [
+      [
+        'local named ConvexError subclass',
+        `import { ConvexError } from 'convex/values'\nclass LocalBudgetError extends ConvexError {}`,
+        'LocalBudgetError',
+      ],
+      [
+        'local namespace ConvexError subclass',
+        `import * as vals from 'convex/values'\nclass LocalNsBudgetError extends vals.ConvexError {}`,
+        'LocalNsBudgetError',
+      ],
+      [
+        'local subclass of re-exported ConvexError',
+        `import { ReexportedConvexError } from './lib/budgetErrors'\nclass LocalReexportSub extends ReexportedConvexError {}`,
+        'LocalReexportSub',
+      ],
+      [
+        'local subclass of default-re-exported ConvexError',
+        `import DefaultConvexError from './lib/reexportDefaultConvexError'\nclass LocalDefaultSub extends DefaultConvexError {}`,
+        'LocalDefaultSub',
+      ],
+    ] as const) {
+      const mkSrc = (val: number) => [
+        `import { mutation, query } from './_generated/server'`,
+        declBlock,
+        `export const keep = query({ args: {}, handler: async () => ${clsName}.name })`,
+        `export const writer = mutation({ args: {}, handler: async () => ({ n: ${clsName}.name, val: ${val} }) })`,
+      ].join('\n')
+      const localBase = { ...base, 'convex/convexErr696.ts': mkSrc(1) }
+      writeFileSync(join(dir, 'convex/convexErr696.ts'), mkSrc(2), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/convexErr696.ts'], entries, { baseSource: file => localBase[file] })
+      expect(res.affected(writerEntry)).toContain('convex/convexErr696.ts#writer')
+      expect(res.affected(keep), `expected ${label} to stay immutable`).toBeUndefined()
+    }
+
+    // 3. Fail-closed (cross-file): mutable static field, static accessor, local shadow, fake local import, and unimported global.
+    for (const [modPath, clsName] of [
+      ['./lib/budgetErrors', 'MutableConvexBudgetError'],
+      ['./lib/budgetErrors', 'AccessorConvexBudgetError'],
+      ['./lib/shadowConvexError', 'ShadowedConvexErrorSub'],
+      ['./lib/fakeImportConvexError', 'FakeImportedConvexErrorSub'],
+      ['./lib/unimportedConvexError', 'UnimportedConvexErrorSub'],
+    ] as const) {
+      const mkSrc = (val: number) => [
+        `import { mutation, query } from './_generated/server'`,
+        `import { ${clsName} } from '${modPath}'`,
+        `export const keep = query({ args: {}, handler: async () => (${clsName} as any).count })`,
+        `export const writer = mutation({ args: {}, handler: async () => ((${clsName} as any).count + ${val}) })`,
+      ].join('\n')
+      const mutBase = { ...base, 'convex/convexErr696.ts': mkSrc(1) }
+      writeFileSync(join(dir, 'convex/convexErr696.ts'), mkSrc(2), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/convexErr696.ts'], entries, { baseSource: file => mutBase[file] })
+      expect(res.affected(keep), `expected imported ${clsName} to stay mutable`).toContain(`shares mutable ${clsName}`)
+    }
+
+    // 4. Fail-closed (same-file in emittedModule): shadowed local ConvexError, fake local import, unimported global, and mutable static field.
+    for (const [label, declBlock, clsName] of [
+      [
+        'local shadowed ConvexError',
+        `class ConvexError { static count = 0 }\nclass LocalShadowSub extends ConvexError {}`,
+        'LocalShadowSub',
+      ],
+      [
+        'local fake-imported ConvexError',
+        `import { ConvexError } from './lib/fakeValues'\nclass LocalFakeSub extends ConvexError {}`,
+        'LocalFakeSub',
+      ],
+      [
+        'local unimported ConvexError',
+        `declare class ConvexError extends Error {}\nclass LocalUnimportedSub extends ConvexError {}`,
+        'LocalUnimportedSub',
+      ],
+      [
+        'local ConvexError subclass with mutable static field',
+        `import { ConvexError } from 'convex/values'\nclass LocalMutSub extends ConvexError { static count = 0 }`,
+        'LocalMutSub',
+      ],
+    ] as const) {
+      const mkSrc = (val: number) => [
+        `import { mutation, query } from './_generated/server'`,
+        declBlock,
+        `export const keep = query({ args: {}, handler: async () => (${clsName} as any).count })`,
+        `export const writer = mutation({ args: {}, handler: async () => ((${clsName} as any).count + ${val}) })`,
+      ].join('\n')
+      const localBase = { ...base, 'convex/convexErr696.ts': mkSrc(1) }
+      writeFileSync(join(dir, 'convex/convexErr696.ts'), mkSrc(2), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/convexErr696.ts'], entries, { baseSource: file => localBase[file] })
+      expect(res.affected(keep), `expected ${label} to stay mutable`).toMatch(new RegExp(`shares mutable (?:${clsName}|ConvexError)`, 'u'))
     }
   })
 })

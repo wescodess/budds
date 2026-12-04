@@ -575,42 +575,58 @@ export const get = query({
   },
 })
 
+const TERMINAL_TASK_STATUSES = new Set(['completed', 'failed', 'cancelled'])
+const TERMINAL_TASK_CLEANUP_BATCH_SIZE = 100
+const TERMINAL_TASK_RETENTION_MS = 24 * 60 * 60 * 1000
+
 export const cleanupTerminalTasks = internalMutation({
-  args: {},
-  handler: async (ctx) => {
-    const twentyFourHoursAgo = Date.now() - 24 * 60 * 60 * 1000
+  args: {
+    cursor: v.optional(v.union(v.string(), v.null())),
+    cutoff: v.optional(v.number()),
+  },
+  returns: v.object({ deleted: v.number() }),
+  handler: async (ctx, args): Promise<{ deleted: number }> => {
+    const twentyFourHoursAgo = Date.now() - TERMINAL_TASK_RETENTION_MS
+    const cutoff = args.cutoff !== undefined && Number.isFinite(args.cutoff)
+      ? Math.min(args.cutoff, twentyFourHoursAgo)
+      : twentyFourHoursAgo
 
-    const terminalStatuses = ['completed', 'failed', 'cancelled']
+    const page = await ctx.db
+      .query('tasks')
+      .withIndex('by_completedAt', (q) =>
+        q.gt('completedAt', undefined).lt('completedAt', cutoff),
+      )
+      .paginate({
+        cursor: args.cursor ?? null,
+        numItems: TERMINAL_TASK_CLEANUP_BATCH_SIZE,
+      })
+
     let totalDeleted = 0
-
-    for (const status of terminalStatuses) {
-      while (true) {
-        const batch = await ctx.db
-          .query('tasks')
-          .withIndex('by_status', (q) => q.eq('status', status))
-          .take(100)
-
-        const old = batch.filter(
-          (t) => t.completedAt && t.completedAt < twentyFourHoursAgo,
-        )
-        if (old.length === 0) break
-
-        let deletedThisBatch = 0
-        for (const task of old) {
-          if (task.type === 'audio-overview-generation') {
-            const durableJob = await ctx.db
-              .query('audioOverviewJobs')
-              .withIndex('by_taskId', q => q.eq('taskId', task._id))
-              .unique()
-            if (durableJob) continue
-          }
-          await ctx.db.delete(task._id)
-          totalDeleted += 1
-          deletedThisBatch += 1
-        }
-
-        if (batch.length < 100 || deletedThisBatch === 0) break
+    for (const task of page.page) {
+      if (!TERMINAL_TASK_STATUSES.has(task.status)) continue
+      if (
+        typeof task.completedAt !== 'number'
+        || !Number.isFinite(task.completedAt)
+        || task.completedAt >= cutoff
+      ) {
+        continue
       }
+      if (task.type === 'audio-overview-generation') {
+        const durableJob = await ctx.db
+          .query('audioOverviewJobs')
+          .withIndex('by_taskId', q => q.eq('taskId', task._id))
+          .unique()
+        if (durableJob) continue
+      }
+      await ctx.db.delete(task._id)
+      totalDeleted += 1
+    }
+
+    if (!page.isDone) {
+      await ctx.scheduler.runAfter(0, internal.tasks.cleanupTerminalTasks, {
+        cursor: page.continueCursor,
+        cutoff,
+      })
     }
 
     return { deleted: totalDeleted }

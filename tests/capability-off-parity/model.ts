@@ -38,6 +38,8 @@ export type OutboundResponder = {
   method?: string
   url?: string
   urlPrefix?: string
+  bodyIncludes?: string
+  once?: boolean
   status: number
   headers?: Record<string, string>
   body?: string

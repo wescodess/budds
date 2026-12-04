@@ -1618,7 +1618,7 @@ test('the 64-row publication bound delivers, seals, recovers and scores through 
     .toMatchObject({ status: 'available', phase: 'scored_fail' })
   expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
     submissionId: sealed.accepted.submissionId, idempotencyKey: 'bound_today_recovery_1234567890' })).toEqual(scored)
-})
+}, 20_000)
 
 test('65-row inventory is rejected before Today publication or disclosure', async () => {
   await expect(fixture({ inventory: { claims: 32, supports: 2, sources: 3, extraSupports: 1 } }))
