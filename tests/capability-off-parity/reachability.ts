@@ -3067,7 +3067,7 @@ function analyseParsedModule(
                   })()
                 : undefined
             if (fn && fn.parameters.length === 0 && !fn.asteriskToken
-              && !(ts.isFunctionDeclaration(fn) && fn.name && capabilityBindings.has(fn.name.text))
+              && !((ts.isFunctionDeclaration(fn) || ts.isFunctionExpression(fn)) && fn.name && capabilityBindings.has(fn.name.text))
               && !(ts.canHaveModifiers(fn) && ts.getModifiers(fn)?.some(m => m.kind === SK.AsyncKeyword))) {
               let retExpr: ts.Expression | undefined
               if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body)) retExpr = fn.body
@@ -4771,6 +4771,7 @@ function analyseParsedModule(
   function isCapabilityOffEarlyReturnSkippingParam(target: ResolvedCallable, paramName: string): boolean {
     const { mod, fn } = target
     if (!fn.body || !ts.isBlock(fn.body) || fn.asteriskToken) return false
+    if (!ts.isArrowFunction(fn) && hasIdentifierReference(fn, 'arguments')) return false
     if (fn.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken)) return false
     const first = isUnshadowedCapOffIf(fn.body.statements[0], fn, mod)
     if (!first) return false
@@ -4842,9 +4843,14 @@ function analyseParsedModule(
         if (exp.kind === 'local' && exp.names.includes(symName)) return false
       }
       const symDecl = isTopLevelConstSymbol(mod, symName)
-      if (!symDecl) return false
+      if (!symDecl || !symDecl.parent || !ts.isVariableDeclarationList(symDecl.parent)
+        || symDecl.parent.declarations.length !== 1) return false
       for (const stmt of mod.parsed.file.statements) {
-        if ((stmt.pos <= fn.pos && fn.end <= stmt.end) || stmt === symDecl.parent?.parent) continue
+        if (stmt === symDecl.parent.parent) continue
+        if (stmt.pos <= fn.pos && fn.end <= stmt.end) {
+          if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.length !== 1) return false
+          continue
+        }
         if (!hasIdentifierReference(stmt, symName)) continue
         let otherFn: ts.FunctionLikeDeclarationBase | undefined
         if (ts.isFunctionDeclaration(stmt) && stmt.body) otherFn = stmt
@@ -4855,11 +4861,19 @@ function analyseParsedModule(
             if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) otherFn = init
           }
         }
-        if (!otherFn || !otherFn.body || !ts.isBlock(otherFn.body)) return false
+        if (!otherFn || !otherFn.body || !ts.isBlock(otherFn.body) || otherFn.asteriskToken) return false
+        if (otherFn.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken)) return false
         const capIf = isUnshadowedCapOffIf(otherFn.body.statements[0], otherFn, mod)
         if (!capIf || hasIdentifierReference(capIf.expression, symName)) return false
         const earlyRet = singleReturnFromStatement(capIf.thenStatement)
-        if (!earlyRet || (earlyRet.expression && hasIdentifierReference(earlyRet.expression, symName))) return false
+        if (!earlyRet) return false
+        if (earlyRet.expression) {
+          const retExpr = unwrapExpression(earlyRet.expression)
+          if (hasIdentifierReference(retExpr, symName)) return false
+          const isSimpleReturn = retExpr.kind === SK.NullKeyword || retExpr.kind === SK.TrueKeyword || retExpr.kind === SK.FalseKeyword
+            || ts.isNumericLiteral(retExpr) || ts.isStringLiteralLike(retExpr) || ts.isIdentifier(retExpr)
+          if (!isSimpleReturn) return false
+        }
       }
       // Return expression must require `scopeVar` to be defined (non-optional access on `scopeVar`,
       // e.g. `scope?.userId === userId && scope.db === ctx.db`, or `Boolean(scope)` / `scope !== undefined`).
@@ -4884,11 +4898,32 @@ function analyseParsedModule(
     return result
   }
 
-  function isDeadPrivateSymbolIf(node: ts.IfStatement, mod: CallableModule): boolean {
+  function isDeadPrivateSymbolIf(node: ts.IfStatement, mod: CallableModule, trackedNames: ReadonlySet<string>): boolean {
     const cond = unwrapExpression(node.expression)
-    if (!ts.isCallExpression(cond) || !ts.isIdentifier(cond.expression)) return false
+    if (!ts.isCallExpression(cond) || !ts.isIdentifier(cond.expression) || cond.arguments.length < 1) return false
+    const arg0 = cond.arguments[0]!
+    if (ts.isSpreadElement(arg0)) return false
+    const arg0Expr = unwrapExpression(arg0)
+    if (!ts.isIdentifier(arg0Expr) || !trackedNames.has(arg0Expr.text)) return false
     const resolved = resolveCallableAtNode(mod, cond.expression)
     return Boolean(resolved && isPrivateCapabilityOffSymbolPredicate(resolved))
+  }
+
+  function isSafeIdentityWrapperCallSite(call: ts.CallExpression, trackedName: string, allowIdentityReassign: boolean): boolean {
+    let outer: ts.Node = call
+    while (outer.parent && isTransparentExpressionWrapper(outer.parent)) outer = outer.parent
+    const parent = outer.parent
+    if (!parent) return false
+    if ((ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)) && parent.expression === outer) return true
+    if (allowIdentityReassign && ts.isBinaryExpression(parent) && parent.operatorToken.kind === SK.EqualsToken && parent.right === outer) {
+      const lhs = unwrapExpression(parent.left)
+      if (!ts.isIdentifier(lhs) || lhs.text !== trackedName) return false
+      let assignOuter: ts.Node = parent
+      while (assignOuter.parent && isTransparentExpressionWrapper(assignOuter.parent)) assignOuter = assignOuter.parent
+      const assignParent = assignOuter.parent
+      return Boolean(assignParent && (ts.isExpressionStatement(assignParent) || ts.isVoidExpression(assignParent)) && assignParent.expression === assignOuter)
+    }
+    return false
   }
 
   function ctxUsesAreGuardSafeInNode(
@@ -4897,10 +4932,11 @@ function analyseParsedModule(
     allowIdentityReassign: boolean,
     mod: CallableModule = currentModule,
   ): boolean {
+    const trackedNames = new Set([name])
     let ok = true
     const walk = (n: ts.Node) => {
       if (!ok || isTypeSyntaxNode(n)) return
-      if (ts.isIfStatement(n) && isDeadPrivateSymbolIf(n, mod)) {
+      if (ts.isIfStatement(n) && isDeadPrivateSymbolIf(n, mod, trackedNames)) {
         walk(n.expression)
         if (n.elseStatement) walk(n.elseStatement)
         return
@@ -4959,10 +4995,11 @@ function analyseParsedModule(
     if (cached !== undefined) return { risky: cached, cut: false }
     if (visiting.has(key)) return { risky: false, cut: true }
     if (depth > 16) return { risky: true, cut: false }
-    if (index === 0 && isCapabilityOffIdentityOnParam0(target)) return { risky: false, cut: false }
+    if (!ts.isArrowFunction(fn) && hasIdentifierReference(fn, 'arguments')) return { risky: true, cut: false }
+    if (fn.parameters.some(p => p.dotDotDotToken)) return { risky: true, cut: false }
     const param = fn.parameters[index]
     if (!param) return { risky: false, cut: false }
-    if (param.dotDotDotToken || param.initializer || !ts.isIdentifier(param.name)) return { risky: true, cut: false }
+    if (param.initializer || !ts.isIdentifier(param.name)) return { risky: true, cut: false }
     const pName = param.name.text
     if (isCapabilityOffEarlyReturnSkippingParam(target, pName)) return { risky: false, cut: false }
     if (bindingDeclarationsOf(fn, pName).some(decl => decl !== param)) return { risky: true, cut: false }
@@ -4970,7 +5007,7 @@ function analyseParsedModule(
     if (!ctxUsesAreGuardSafe(fn, pName, false, mod)) return { risky: true, cut: false }
     visiting.add(key)
     try {
-      const outcome = forwardedNamesMayBeMutated(fn, mod, new Set([pName]), depth, visiting)
+      const outcome = forwardedNamesMayBeMutated(fn, mod, new Set([pName]), depth, visiting, false)
       if (!outcome.cut) forwardedMutationCache.set(key, outcome.risky)
       return outcome
     } finally {
@@ -4978,7 +5015,14 @@ function analyseParsedModule(
     }
   }
 
-  function forwardedNamesMayBeMutated(root: ts.Node, mod: CallableModule, names: Set<string>, depth: number, visiting: Set<string>): { risky: boolean, cut: boolean } {
+  function forwardedNamesMayBeMutated(
+    root: ts.Node,
+    mod: CallableModule,
+    names: Set<string>,
+    depth: number,
+    visiting: Set<string>,
+    allowIdentityReassign = false,
+  ): { risky: boolean, cut: boolean } {
     for (const n of names) {
       if (hasPropertyMutationInSubtree(root, n)) return { risky: true, cut: false }
     }
@@ -4986,7 +5030,7 @@ function analyseParsedModule(
     let cut = false
     const walk = (n: ts.Node) => {
       if (risky || isTypeSyntaxNode(n)) return
-      if (ts.isIfStatement(n) && isDeadPrivateSymbolIf(n, mod)) {
+      if (ts.isIfStatement(n) && isDeadPrivateSymbolIf(n, mod, names)) {
         walk(n.expression)
         if (n.elseStatement) walk(n.elseStatement)
         return
@@ -5019,6 +5063,12 @@ function analyseParsedModule(
             risky = true
             return
           }
+          if (argIndex === 0
+            && unwrapExpression(arg) === rootId
+            && isCapabilityOffIdentityOnParam0(resolved)
+            && isSafeIdentityWrapperCallSite(n, rootId.text, allowIdentityReassign)) {
+            continue
+          }
           const sub = forwardedParamMayBeMutated(resolved, argIndex, depth + 1, visiting)
           if (sub.cut) cut = true
           if (sub.risky) {
@@ -5037,11 +5087,13 @@ function analyseParsedModule(
   // never property-mutated, and never forwarded to a callee that mutates or aliases it.
   function guardChainParamSafe(target: ResolvedCallable, param: ts.ParameterDeclaration, name: string): boolean {
     const { mod, fn } = target
+    if (!ts.isArrowFunction(fn) && hasIdentifierReference(fn, 'arguments')) return false
+    if (fn.parameters.some(p => p.dotDotDotToken)) return false
     if (param.initializer || param.dotDotDotToken) return false
     if (bindingDeclarationsOf(fn, name).some(decl => decl !== param)) return false
     if (isNameMutatedInSubtree(fn, name) || hasPropertyMutationInSubtree(fn, name)) return false
     if (!ctxUsesAreGuardSafe(fn, name, false, mod)) return false
-    return !forwardedNamesMayBeMutated(fn, mod, new Set([name]), 0, new Set()).risky
+    return !forwardedNamesMayBeMutated(fn, mod, new Set([name]), 0, new Set(), false).risky
   }
 
   function isVerifiedConvexHandler(fn: ts.FunctionLikeDeclarationBase): boolean {
@@ -5130,13 +5182,13 @@ function analyseParsedModule(
       return isOnlyIdentityCtxReassigned(fn, id.text)
         && !hasPropertyMutationInSubtree(fn, id.text)
         && ctxUsesAreGuardSafe(fn, id.text, true, currentModule)
-        && !forwardedNamesMayBeMutated(fn, currentModule, new Set([id.text]), 0, new Set()).risky
+        && !forwardedNamesMayBeMutated(fn, currentModule, new Set([id.text]), 0, new Set(), true).risky
     }
     for (const node of prefix) {
       if (!isOnlyIdentityCtxReassignedInNode(node, id.text)) return false
       if (hasPropertyMutationInSubtree(node, id.text)) return false
       if (!ctxUsesAreGuardSafeInNode(node, id.text, true, currentModule)) return false
-      if (forwardedNamesMayBeMutated(node, currentModule, new Set([id.text]), 0, new Set()).risky) return false
+      if (forwardedNamesMayBeMutated(node, currentModule, new Set([id.text]), 0, new Set(), true).risky) return false
     }
     return true
   }
@@ -5187,7 +5239,9 @@ function analyseParsedModule(
           let access: ts.Node = p
           while (access.parent && isTransparentExpressionWrapper(access.parent)) access = access.parent
           const call = access.parent
-          if (call && ts.isCallExpression(call) && call.expression === access) {
+          if (call && ts.isTaggedTemplateExpression(call) && call.tag === access) {
+            risky = true
+          } else if (call && ts.isCallExpression(call) && call.expression === access) {
             if (!arrayLengthSafeMethods.has(p.name.text)) risky = true
           } else if (isWriteTarget(p)) {
             risky = true
@@ -5196,7 +5250,8 @@ function analyseParsedModule(
           let access: ts.Node = p
           while (access.parent && isTransparentExpressionWrapper(access.parent)) access = access.parent
           const call = access.parent
-          if (call && ts.isCallExpression(call) && call.expression === access) {
+          if ((call && ts.isCallExpression(call) && call.expression === access)
+            || (call && ts.isTaggedTemplateExpression(call) && call.tag === access)) {
             risky = true
           } else if (isWriteTarget(p)) {
             risky = true
