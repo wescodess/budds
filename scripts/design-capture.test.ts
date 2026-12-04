@@ -256,7 +256,7 @@ describe('verified stack group ownership', () => {
       await expect(acquireCaptureStackLock(lock)).rejects.toThrow('Another route capture owns')
       process.kill(-backendPid, 'SIGTERM')
       await stopping
-      await vi.waitFor(() => expect(() => process.kill(-backendPid, 0)).toThrow(), { timeout: 2000 })
+      expect(() => process.kill(-backendPid, 0)).toThrow()
       const next = await acquireCaptureStackLock(lock)
       await next()
     }
@@ -291,6 +291,94 @@ describe('verified stack group ownership', () => {
     }
     finally {
       vi.restoreAllMocks()
+      for (const pid of [stack.pid!, backendPid]) try { process.kill(-pid, 'SIGKILL') } catch { /* Only this test's groups. */ }
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it.each(['[node] <defunct>', '<defunct>'])('holds the lock while an exiting or zombie leader still has a live group: %s', async defunctCommand => {
+    const root = await mkdtemp(join(tmpdir(), 'design-capture-zombie-'))
+    const lock = join(root, 'stack.lock')
+    const { stack, backendPid } = await detachedStack(root)
+    let stopping: Promise<unknown> | undefined
+    let reportZombie = false
+    try {
+      vi.resetModules()
+      const actualChildProcess = await vi.importActual<typeof import('node:child_process')>('node:child_process')
+      vi.doMock('node:child_process', () => ({
+        ...actualChildProcess,
+        execFileSync(file: string, args?: readonly string[], options?: Parameters<typeof execFileSync>[2]) {
+          const output = actualChildProcess.execFileSync(file, args, options)
+          if (reportZombie && file === 'ps' && Array.isArray(args) && args.includes(String(backendPid)) && typeof output === 'string') {
+            return output.replace(/^((?:\S+\s+)?)(\w{3}\s+\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4}\s+\d+\s+)(.+)$/mu, (_, state, middle) => `${state ? 'Z+ ' : ''}${middle}${defunctCommand}`)
+          }
+          return output
+        },
+      }))
+      const mockedLib = await import('./design-capture-lib.mjs')
+      const release = await mockedLib.acquireCaptureStackLock(lock)
+      release.recordStack(stack.pid)
+      reportZombie = true
+      let released = false
+      stopping = mockedLib.stopCaptureStack(stack, release).then(() => { released = true })
+      await once(stack, 'exit')
+      await new Promise(resolve => setTimeout(resolve, 100))
+      expect(released).toBe(false)
+      expect(() => process.kill(-backendPid, 0)).not.toThrow()
+      await expect(mockedLib.acquireCaptureStackLock(lock)).rejects.toThrow('Another route capture owns')
+      process.kill(-backendPid, 'SIGTERM')
+      await stopping
+      expect(released).toBe(true)
+      expect(() => process.kill(-backendPid, 0)).toThrow()
+      const next = await mockedLib.acquireCaptureStackLock(lock)
+      await next()
+    }
+    finally {
+      reportZombie = false
+      vi.doUnmock('node:child_process')
+      vi.resetModules()
+      for (const pid of [stack.pid!, backendPid]) try { process.kill(-pid, 'SIGKILL') } catch { /* Only this test's groups. */ }
+      await stopping?.catch(() => {})
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('refuses stale lock takeover while a recorded leader is a zombie', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'design-capture-zombie-stale-'))
+    const lock = join(root, 'stack.lock')
+    const { stack, backendPid } = await detachedStack(root)
+    let reportZombie = false
+    try {
+      vi.resetModules()
+      const actualChildProcess = await vi.importActual<typeof import('node:child_process')>('node:child_process')
+      vi.doMock('node:child_process', () => ({
+        ...actualChildProcess,
+        execFileSync(file: string, args?: readonly string[], options?: Parameters<typeof execFileSync>[2]) {
+          const output = actualChildProcess.execFileSync(file, args, options)
+          if (reportZombie && file === 'ps' && Array.isArray(args) && args.includes(String(backendPid)) && typeof output === 'string') {
+            return output.replace(/^((?:\S+\s+)?)(\w{3}\s+\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4}\s+\d+\s+)(.+)$/mu, (_, state, middle) => `${state ? 'Z+ ' : ''}${middle}[node] <defunct>`)
+          }
+          return output
+        },
+      }))
+      const mockedLib = await import('./design-capture-lib.mjs')
+      const release = await mockedLib.acquireCaptureStackLock(lock)
+      release.recordStack(stack.pid)
+      await staleOwner(lock)
+      stack.kill('SIGKILL')
+      await once(stack, 'exit')
+      reportZombie = true
+      await expect(mockedLib.acquireCaptureStackLock(lock)).rejects.toThrow(`PID/PGID ${backendPid}`)
+      expect(() => process.kill(-backendPid, 0)).not.toThrow()
+      process.kill(-backendPid, 'SIGTERM')
+      await vi.waitFor(() => expect(() => process.kill(-backendPid, 0)).toThrow(), { timeout: 2000 })
+      const recovered = await mockedLib.acquireCaptureStackLock(lock)
+      await recovered()
+    }
+    finally {
+      reportZombie = false
+      vi.doUnmock('node:child_process')
+      vi.resetModules()
       for (const pid of [stack.pid!, backendPid]) try { process.kill(-pid, 'SIGKILL') } catch { /* Only this test's groups. */ }
       await rm(root, { recursive: true, force: true })
     }
