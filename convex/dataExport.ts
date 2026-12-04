@@ -7,7 +7,7 @@ import { mutation, query } from './_generated/server'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
 import { requireAuth } from './lib/auth'
-import { getLiveFolder } from './lib/folderAncestry'
+import { createLiveFolderChecker, filterLiveFolders, getLiveFolder } from './lib/folderAncestry'
 import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { PERSONAL_EXPORT_COLLECTIONS } from './lib/learnV2PersonalExportCollections'
 import { personalResponsePage } from './lib/learnV2PersonalExportPage'
@@ -116,17 +116,33 @@ export const getUserDataPage = query({
     if (args.collection in PERSONAL_METADATA) {
       const collection = args.collection as keyof typeof PERSONAL_METADATA
       const result = await ctx.db.query(collection).withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      return { ...result, page: result.page.map(row => ({ ...privateFields(row, PERSONAL_METADATA[collection]),
+      let rows = result.page
+      if (collection === 'learningVoids') {
+        const liveFolders = createLiveFolderChecker(ctx, userId)
+        const liveRows = []
+        for (const row of rows) {
+          if ('folderId' in row && row.folderId && await liveFolders.isFolderIdLive(row.folderId)) liveRows.push(row)
+        }
+        rows = liveRows
+      }
+      return { ...result, page: rows.map(row => ({ ...privateFields(row, PERSONAL_METADATA[collection]),
         ...(collection === 'learningThreadArtifacts' && 'status' in row && row.status === 'deleted' ? { title: '[deleted]', summary: '' } : {}) })) }
     }
 
     const result = await (async () => {
     switch (args.collection) {
-      case 'folders':
-        return await ctx.db.query('folders').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+      case 'folders': {
+        const page = await ctx.db.query('folders').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return { ...page, page: await filterLiveFolders(ctx, userId, page.page) }
+      }
       case 'documents': {
         const page = await ctx.db.query('documents').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-        return { ...page, page: page.page.map(({ hasTodayAuthorities: _authority, indexingStartedAt: _indexing, ...document }) => document) }
+        const liveFolders = createLiveFolderChecker(ctx, userId)
+        const liveDocs = []
+        for (const { hasTodayAuthorities: _authority, indexingStartedAt: _indexing, ...document } of page.page) {
+          if (await liveFolders.isFolderIdLive(document.folderId)) liveDocs.push(document)
+        }
+        return { ...page, page: liveDocs }
       }
       case 'conversations':
         return await ctx.db.query('conversations').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
@@ -215,9 +231,14 @@ export const getUserDataPage = query({
         return await ctx.db.query('audioOverviewJobTurns').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'audioOverviews': {
         const result = await ctx.db.query('audioOverviews').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const liveFolders = createLiveFolderChecker(ctx, userId)
+        const liveOverviews = []
+        for (const { shareToken: _shareToken, ...overview } of result.page) {
+          if (await liveFolders.isFolderIdLive(overview.folderId)) liveOverviews.push(overview)
+        }
         return {
           ...result,
-          page: result.page.map(({ shareToken: _shareToken, ...overview }) => overview),
+          page: liveOverviews,
         }
       }
       case 'audioOverviewInterjections':
@@ -271,7 +292,12 @@ export const getUserDataPage = query({
       // provider identifiers, quota details, and job internals out of export.
       case 'learningVoids': {
         const result = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-        return { ...result, page: result.page.map(({ hasWorkPlanPins: _pinned, ...row }) => row) }
+        const liveFolders = createLiveFolderChecker(ctx, userId)
+        const liveVoids = []
+        for (const { hasWorkPlanPins: _pinned, ...row } of result.page) {
+          if (await liveFolders.isFolderIdLive(row.folderId)) liveVoids.push(row)
+        }
+        return { ...result, page: liveVoids }
       }
       case 'learnBlueprints': return await ctx.db.query('learnBlueprints').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'learnBlueprintRevisions': { const result = await ctx.db.query('learnBlueprintRevisions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts); return { ...result, page: result.page.map(({ generationInputDigest: _generationInputDigest, generationRequestId: _generationRequestId, ...row }) => row) } }

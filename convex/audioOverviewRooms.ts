@@ -105,6 +105,7 @@ export const getForConversation = query({
     if (!userId) return null
     const conversation = await ctx.db.get(args.conversationId)
     if (!conversation || conversation.userId !== userId) return null
+    if (!(await getLiveFolder(ctx, userId, conversation.folderId))) return null
     return await ctx.db
       .query('audioOverviewRooms')
       .withIndex('by_userId_and_conversationId', q => q

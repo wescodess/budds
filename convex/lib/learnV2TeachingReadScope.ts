@@ -1,4 +1,5 @@
 import { LearnTeachingScopeError, LearnBlueprintAuthorityError } from '../../shared/learn-v2-errors'
+import { getLiveFolder } from './folderAncestry'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
 import type { LearnArtifactReference } from '../../shared/learn-v2-artifact-lineage'
@@ -106,8 +107,8 @@ export async function teachingReadScope(ctx: QueryCtx, userId: string, targets: 
   }
   async function blueprintSources(blueprint: Doc<'learnBlueprintRevisions'>, depth: number, allowUnaccepted: boolean) {
     const learningVoid = await ctx.db.get(blueprint.learningVoidId)
-    const folder = learningVoid && await ctx.db.get(learningVoid.folderId)
-    if (!learningVoid || learningVoid.userId !== userId || learningVoid.status === 'archived' || !folder || folder.userId !== userId) unavailable()
+    const folder = learningVoid && await getLiveFolder(ctx, userId, learningVoid.folderId)
+    if (!learningVoid || learningVoid.userId !== userId || learningVoid.status === 'archived' || !folder) unavailable()
     // These references still establish check relevance when a source row is
     // metadata only. Body authority belongs to the selected projection below.
     add({ kind: 'learning_void', id: learningVoid._id })
@@ -350,8 +351,8 @@ export async function teachingReadScope(ctx: QueryCtx, userId: string, targets: 
       }
       case 'learning_void': {
         const row = await ctx.db.get(value.id)
-        const folder = row && await ctx.db.get(row.folderId)
-        if (!row || row.userId !== userId || row.status === 'archived' || !folder || folder.userId !== userId) unavailable()
+        const folder = row && await getLiveFolder(ctx, userId, row.folderId)
+        if (!row || row.userId !== userId || row.status === 'archived' || !folder) unavailable()
         let blueprint: Doc<'learnBlueprintRevisions'> | null
         if (row.activeBlueprintRevisionId) blueprint = await requireActiveBlueprint(ctx, userId, row)
         else {
@@ -436,15 +437,7 @@ export async function teachingReadScope(ctx: QueryCtx, userId: string, targets: 
       for (const id of snapshotDocuments) {
         const document = await ctx.db.get(id)
         if (!document || document.userId !== userId || document.status !== 'success') unavailable()
-        let folderId: Id<'folders'> | undefined = document.folderId
-        const ancestors = new Set<string>()
-        while (folderId) {
-          if (ancestors.has(folderId) || ancestors.size >= 8) unavailable()
-          ancestors.add(folderId)
-          const folder: Doc<'folders'> | null = await ctx.db.get(folderId)
-          if (!folder || folder.userId !== userId) unavailable()
-          folderId = folder.parentId
-        }
+        if (!(await getLiveFolder(ctx, userId, document.folderId))) unavailable()
       }
       const input = { artifacts: [...snapshotDocuments].map(id => ({ kind: 'document' as const, id })) }
       const admission = authenticated === userId

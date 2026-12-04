@@ -86,6 +86,7 @@ const getCourseScopedOverviewRead = defineTeachingRead({
     if (!userId) return null
     const overview = await ctx.db.get(args.id)
     if (!overview || overview.userId !== userId) return null
+    if (!(await getLiveFolder(ctx, userId, overview.folderId))) return null
 
     await assertAudioTeaching(ctx, overview, true)
     const turnUrls: (string | null)[] = []
@@ -163,6 +164,7 @@ export const listByRoom = query({
     if (!userId) return []
     const room = await ctx.db.get(args.roomId)
     if (!room || room.userId !== userId) return []
+    if (!(await getLiveFolder(ctx, userId, room.folderId))) return []
 
     const rows = await ctx.db
       .query('audioOverviews')
@@ -200,6 +202,7 @@ const getWithTurnsRead = defineTeachingRead({
     if (!userId) return null
     const overview = await ctx.db.get(args.id)
     if (!overview || overview.userId !== userId) return null
+    if (!(await getLiveFolder(ctx, userId, overview.folderId))) return null
 
     await assertAudioTeaching(ctx, overview, true)
     return overview
@@ -214,6 +217,7 @@ export const getInterjectionMetadata = query({
     const userId = await getOptionalAuthUserId(ctx)
     const row = await ctx.db.get(args.id)
     if (!userId || !row || row.userId !== userId) return null
+    if (!(await getLiveFolder(ctx, userId, row.folderId))) return null
     return { _id: row._id, title: row.title, status: row.status, folderId: row.folderId,
       episodeId: row.episodeId, scopeDocIds: row.scopeDocIds, hostNames: row.hostNames, voiceProfile: row.voiceProfile }
   },
@@ -228,6 +232,7 @@ const getTurnUrlsRead = defineTeachingRead({
     if (!userId) return null
     const overview = await ctx.db.get(args.id)
     if (!overview || overview.userId !== userId) return null
+    if (!(await getLiveFolder(ctx, userId, overview.folderId))) return null
 
     await assertAudioTeaching(ctx, overview, true)
     const urls: (string | null)[] = []
@@ -394,6 +399,7 @@ export const publishOverview = mutation({
     const userId = await requireAuth(ctx)
     const overview = await ctx.db.get(args.id)
     if (!overview || overview.userId !== userId) throw new Error('Audio overview not found')
+    if (!(await getLiveFolder(ctx, userId, overview.folderId))) throw new Error('Audio overview not found')
     if (overview.status !== 'ready') throw new Error('Audio overview is not ready to share')
 
     await assertAudioTeaching(ctx, overview, true)

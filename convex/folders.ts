@@ -5,7 +5,10 @@ import type { QueryCtx, MutationCtx } from './_generated/server'
 import { internalMutation, mutation, query } from './_generated/server'
 import { internal } from './_generated/api'
 import { enqueueDocumentCleanup } from './accountDeletion'
-import { cancelActiveAudioOverviewTasksForFolders } from './tasks'
+import {
+  cancelActiveAudioOverviewTasksForFolders,
+  cancelActiveAudioOverviewTasksWithDeadFolders,
+} from './tasks'
 import { DEFAULT_COLOR_KEY, isValidColorKey } from './folderPalette'
 import { DEFAULT_ICON_KEY, isValidIconKey } from './folderIcons'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
@@ -68,7 +71,15 @@ export const listAllFolders = query({
       .query('folders')
       .withIndex('by_userId', (q) => q.eq('userId', userId))
       .take(500)
-    return await filterLiveFolders(ctx, userId, folders)
+    const live = await filterLiveFolders(ctx, userId, folders)
+    if (folders.length < 500 || live.length >= 500) {
+      return live
+    }
+    const expanded = await ctx.db
+      .query('folders')
+      .withIndex('by_userId', (q) => q.eq('userId', userId))
+      .take(2000)
+    return (await filterLiveFolders(ctx, userId, expanded)).slice(0, 500)
   },
 })
 
@@ -423,8 +434,8 @@ async function startBoundedFolderDeletion(
 ) {
   const now = Date.now()
   const reportRevokedAt = await revokeMeasurementReports(ctx, userId, [rootFolderId])
-  await cancelActiveAudioOverviewTasksForFolders(ctx, userId, new Set([String(rootFolderId)]))
   await ctx.db.delete(rootFolderId)
+  await cancelActiveAudioOverviewTasksWithDeadFolders(ctx, userId)
 
   const jobId = await ctx.db.insert('folderDeletionJobs', {
     userId,
@@ -716,6 +727,8 @@ export const runFolderDeletionBatch = internalMutation({
             })
           }
           await ctx.db.delete(child._id)
+          descendantIdsForRevocation.push(child._id)
+          foldersNeedingTaskCancel.push(child._id)
           discoveredFolders++
           entryTouched = true
         }
@@ -820,9 +833,6 @@ export const runFolderDeletionBatch = internalMutation({
         }
 
         foldersNeedingTaskCancel.push(entry.folderId)
-        if (entry.folderId !== job.rootFolderId) {
-          descendantIdsForRevocation.push(entry.folderId)
-        }
 
         const folderReportRevokedAt = entry.folderId === job.rootFolderId
           ? reportRevokedAt

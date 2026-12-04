@@ -1,4 +1,5 @@
 import type { Doc, Id } from '../_generated/dataModel'
+import { getLiveFolder } from './folderAncestry'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { ConvexError } from 'convex/values'
 import { LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -29,8 +30,8 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
 }) {
   if (args.documentId) {
     const document = await ctx.db.get(args.documentId)
-    const folder = document && await ctx.db.get(document.folderId)
-    if (!document || document.userId !== userId || document.status !== 'success' || !folder || folder.userId !== userId) throw new Error('Export authorization unavailable')
+    const folder = document && await getLiveFolder(ctx, userId, document.folderId)
+    if (!document || document.userId !== userId || document.status !== 'success' || !folder) throw new Error('Export authorization unavailable')
   }
   const inventory = await inventoryDigest(ctx, userId, args.documentId)
   const completeReceiptHash = await privacyDigest('personal-export-complete')

@@ -6,7 +6,7 @@ import { internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import type { QueryCtx } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
-import { getLiveFolder } from './lib/folderAncestry'
+import { createLiveFolderChecker, getLiveFolder } from './lib/folderAncestry'
 import { getOrCreateProfile } from './learnProfile'
 import { runCourseDeletionSteps } from './courseDeletion'
 
@@ -31,9 +31,13 @@ export const create = mutation({
 
     if (args.sourceType === 'folder') {
       if (args.documentIds && args.documentIds.length > 0) {
+        const liveFolders = createLiveFolderChecker(ctx, userId, [folder])
         for (const docId of args.documentIds) {
           const doc = await ctx.db.get(docId)
           if (!doc || doc.userId !== userId) throw new Error('Document not found')
+          if (doc.folderId !== args.folderId && !(await liveFolders.isFolderIdLive(doc.folderId))) {
+            throw new Error('Document not found')
+          }
           resolvedDocs.push({ documentId: docId, folderId: args.folderId })
         }
       } else {

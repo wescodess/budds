@@ -1,4 +1,5 @@
 import type { Doc } from '../_generated/dataModel'
+import { getLiveFolder } from './folderAncestry'
 import type { MutationCtx } from '../_generated/server'
 import { LEARN_SYSTEM_DUE_WORK_LATE } from '../../shared/learn-v2-delayed-check'
 import { usesTodayAdmissionClose } from './learnV2TodayAdmission'
@@ -27,7 +28,7 @@ async function planWorkScopeLoss(ctx: MutationCtx, pin: Doc<'learnPlanWorkPins'>
     return 'canvas_not_admitted'
   const learningVoid = await ctx.db.get(pin.learningVoidId)
   if (learningVoid?.userId !== pin.userId || learningVoid.status === 'archived') return LEARN_SYSTEM_DUE_WORK_LATE
-  return (await ctx.db.get(learningVoid.folderId))?.userId === pin.userId ? null : LEARN_SYSTEM_DUE_WORK_LATE
+  return await getLiveFolder(ctx, pin.userId, learningVoid.folderId) ? null : LEARN_SYSTEM_DUE_WORK_LATE
 }
 
 async function lostAssessmentAuthority(ctx: MutationCtx, row: Doc<'learnAssessmentOpportunities'>, pin: Doc<'learnPlanWorkPins'>) {

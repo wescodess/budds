@@ -1,4 +1,5 @@
 import { hasLearnCarriedSessionAuthority } from './learnV2FixedChecks'
+import { MAX_FOLDER_ANCESTRY_DEPTH } from './folderAncestry'
 import { acceptedPlanRecordRevision, readLearnSessionPlanPin } from './learnV2PlanPins'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { propagatesResponseReadBudget } from './learnV2PrivacyReadContext'
@@ -344,7 +345,7 @@ async function liveFolder(scope: Invocation, userId: string, id: Id<'folders'>) 
     let current: Id<'folders'> | undefined = id
     const seen = new Set<string>()
     while (current) {
-      if (seen.has(current) || seen.size >= 16) unavailable()
+      if (seen.has(current) || seen.size >= MAX_FOLDER_ANCESTRY_DEPTH) unavailable()
       seen.add(current)
       const folder: Doc<'folders'> | null = await scope.get(current)
       if (!folder || folder.userId !== userId) unavailable()
@@ -787,7 +788,10 @@ async function sourceAvailable(scope: Invocation, userId: string, source: Depend
       const document = await liveDocument(scope, userId, source.documentId, indexingDocument)
       return document.sourceRevision === source.sourceRevision
     }
-    if (source.kind === 'folder') return (await scope.get(source.folderId))?.userId === userId
+    if (source.kind === 'folder') {
+      await liveFolder(scope, userId, source.folderId)
+      return true
+    }
     const snapshot = await scope.get(source.sourceSnapshotId)
     if (!snapshot || snapshot.userId !== userId || snapshot.status !== 'user_accepted' || (snapshot.effectiveStatus ?? snapshot.status) !== 'user_accepted'
       || snapshot.evidencePurgedAt !== undefined || snapshot.rightsStatus !== 'permitted' || snapshot.conflictStatus !== 'clear'

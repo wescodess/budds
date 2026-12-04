@@ -1,4 +1,5 @@
 import { makeFunctionReference } from 'convex/server'
+import { getLiveFolder } from './lib/folderAncestry'
 import { getLearnSession, legacyLearnSessionReads } from './lib/learnV2SessionStates'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import type { Doc } from './_generated/dataModel'
@@ -584,7 +585,7 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
     const now = Date.now()
     const candidates: Candidate[] = []
     for (const session of sessions) {
-      if (gated && !await hasTodayReadRoom(ctx, 7)) return readLimit
+      if (gated && !await hasTodayReadRoom(ctx, 9)) return readLimit
       if (!LEARN_MEASUREMENT_CAPABILITIES.responses && isStoredDedicatedLearnCheck(session)
         && (session.hasCompactState || session.assessmentPurpose === 'measurement_cold' || session.status === 'in_progress')
         && await resolveStoredMeasurementWork(ctx, { userId, session })) continue
@@ -606,7 +607,7 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
       }
       const plan = await ctx.db.get(session.studyPlanRevisionId); const root = plan && await ctx.db.get(plan.studyPlanId)
       const blueprint = plan?.blueprintRevisionId && await ctx.db.get(plan.blueprintRevisionId); const objective = await ctx.db.get(session.primaryObjectiveId)
-      const voidRow = plan && await ctx.db.get(plan.learningVoidId); const folder = voidRow && await ctx.db.get(voidRow.folderId)
+      const voidRow = plan && await ctx.db.get(plan.learningVoidId); const folder = voidRow && await getLiveFolder(ctx, userId, voidRow.folderId)
       const currentPlan = plan && root && await readLearnSessionPlanAuthority(ctx, userId, session, plan, root)
       if (!plan || !root || !blueprint || !objective || !voidRow || !folder || plan.userId !== userId || root.userId !== userId || blueprint.userId !== userId || objective.userId !== userId || voidRow.userId !== userId || folder.userId !== userId || !currentPlan || blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision || objective.blueprintRevisionId !== blueprint._id) continue
       try { await requireActiveBlueprint(ctx, userId, voidRow, blueprint._id) }

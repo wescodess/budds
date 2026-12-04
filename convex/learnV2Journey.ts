@@ -1,4 +1,5 @@
 import { makeFunctionReference } from 'convex/server'
+import { getLiveFolder } from './lib/folderAncestry'
 import { getLearnSession, legacyLearnSessionReads } from './lib/learnV2SessionStates'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
@@ -39,8 +40,8 @@ type BlueprintRow = Doc<'learnBlueprintRevisions'>
 async function ownedVoid(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, id: Id<'learningVoids'>) {
   const row = await ctx.db.get(id)
   if (!row || row.userId !== userId) return null
-  const folder = await ctx.db.get(row.folderId)
-  return folder?.userId === userId ? { row, folder } : null
+  const folder = await getLiveFolder(ctx, userId, row.folderId)
+  return folder ? { row, folder } : null
 }
 
 async function currentBlueprint(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, voidRow: VoidRow) {

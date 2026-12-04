@@ -1,4 +1,5 @@
 import { getLearnSession } from './learnV2SessionStates'
+import { getLiveFolder } from './folderAncestry'
 import { z } from 'zod'
 import { LearnInputValidationError } from '../../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_ITEM_LIMITS as itemLimits } from '../../shared/learn-v2-measurement-item-limits'
@@ -141,12 +142,12 @@ export async function canReadSourceEvidence(ctx: ReadCtx, source: Doc<'learnSour
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return source.userId === userId
   if (source.userId !== userId || source.evidencePurgedAt !== undefined || (source.effectiveStatus ?? source.status) === 'unavailable') return false
   const voidRow = await ctx.db.get(source.learningVoidId)
-  if (!voidRow || voidRow.userId !== userId || (await ctx.db.get(voidRow.folderId))?.userId !== userId) return false
+  if (!voidRow || voidRow.userId !== userId || !(await getLiveFolder(ctx, userId, voidRow.folderId))) return false
   const identity = await ctx.db.get(source.sourceIdentityId)
   if (!identity || identity.userId !== userId || identity.learningVoidId !== source.learningVoidId || identity.tombstonedAt !== undefined) return false
   if (identity.folderDocumentId) {
     const document = await ctx.db.get(identity.folderDocumentId)
-    if (!document || document.userId !== userId || (await ctx.db.get(document.folderId))?.userId !== userId
+    if (!document || document.userId !== userId || !(await getLiveFolder(ctx, userId, document.folderId))
       || source.contentHash !== document.contentHash || source.sourceRevision !== document.sourceRevision) return false
   }
   return true
@@ -160,7 +161,7 @@ export async function readSourceReviewTitle(ctx: ReadCtx, userId: string, source
     let title = identity.title
     if (identity.origin === 'folder_document') {
       const document = identity.folderDocumentId ? await scoped.db.get(identity.folderDocumentId) : null
-      if (!document || document.userId !== userId || (await scoped.db.get(document.folderId))?.userId !== userId) return null
+      if (!document || document.userId !== userId || !(await getLiveFolder(scoped, userId, document.folderId))) return null
       title = document.filename
     }
     return title?.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 300) || null
@@ -232,7 +233,7 @@ export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmen
   const sealedCancellation = postSeal && row.phase === 'cancelled' && submission?.userId === userId && submission.scopeKind === 'v2'
     && 'assessmentOpportunityId' in submission && submission.assessmentOpportunityId === row._id
     && row.deliveryGrantId !== undefined && submission.deliveryGrantId === row.deliveryGrantId
-  let accessAvailable = Boolean(owned && (await ctx.db.get(voidRow!.folderId))?.userId === userId)
+  let accessAvailable = Boolean(owned && await getLiveFolder(ctx, userId, voidRow!.folderId))
   let pinsMatch = Boolean(owned && blueprint!.recordRevision === row.blueprintRecordRevision
     && objective!.depth === row.depth && (row.phase !== 'cancelled' || sealedCancellation)
     && (row.phase !== 'invalid' || postSeal && row.submissionId !== undefined) && row.invalidatedAt === undefined)
@@ -360,7 +361,7 @@ export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmen
 export async function canReadAssessmentTeaching(ctx: ReadCtx, learningVoidId: Id<'learningVoids'>): Promise<boolean> {
   const userId = await requireAuth(ctx)
   const voidRow = await ctx.db.get(learningVoidId)
-  if (!voidRow || voidRow.userId !== userId || (await ctx.db.get(voidRow.folderId))?.userId !== userId) return false
+  if (!voidRow || voidRow.userId !== userId || !(await getLiveFolder(ctx, userId, voidRow.folderId))) return false
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return true
   const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(9)
   if (rows.length > 8) return false

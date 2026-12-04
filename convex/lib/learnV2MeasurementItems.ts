@@ -1,4 +1,5 @@
 import { getLearnSession } from './learnV2SessionStates'
+import { getLiveFolder } from './folderAncestry'
 import { invalidateTodayAuthority } from './learnV2TodayAdmission'
 import { appendTodayDependencyEvent } from './learnV2TodayWindow'
 import { measurementSupportPins, readMeasurementClaims, readMeasurementSupports } from './learnV2MeasurementEvidenceReads'
@@ -107,8 +108,8 @@ export async function requireMeasurementScope(ctx: QueryCtx | MutationCtx, userI
     || blueprint.learningVoidId !== learningVoid._id || objective.blueprintRevisionId !== blueprint._id || blueprint.recordRevision !== scope.blueprintRecordRevision
     || objective.depth !== scope.depth || !objective.assessmentContract || typeof objective.assessmentContract === 'string'
     || objective.assessmentContract.version !== scope.assessmentContractVersion || await measurementDigest(objective.assessmentContract) !== scope.assessmentContractDigest) fail('pins_mismatch')
-  const folder = await ctx.db.get(learningVoid.folderId)
-  if (!folder || folder.userId !== userId) fail('evidence_unavailable')
+  const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+  if (!folder) fail('evidence_unavailable')
   await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id)
 }
 export async function sessionMeasurementScope(ctx: QueryCtx | MutationCtx, userId: string, session: Doc<'studySessions'>) {

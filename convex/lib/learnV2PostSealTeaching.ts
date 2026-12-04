@@ -1,4 +1,5 @@
 import { releaseLearnPlanPin } from './learnV2PlanPins'
+import { getLiveFolder } from './folderAncestry'
 import { z } from 'zod'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -70,11 +71,11 @@ function normalizeDependencies(values: Dependency[]): Dependency[] {
 }
 
 async function liveDependency(ctx: ReadCtx, userId: string, dependency: Dependency) {
-  if (dependency.kind === 'folder') return (await ctx.db.get(dependency.folderId))?.userId === userId
+  if (dependency.kind === 'folder') return Boolean(await getLiveFolder(ctx, userId, dependency.folderId))
   if (dependency.kind === 'document') {
     const document = await ctx.db.get(dependency.documentId)
     return document?.userId === userId && document.status === 'success' && documentHasCurrentRevision(document)
-      && document.sourceRevision === dependency.sourceRevision && (await ctx.db.get(document.folderId))?.userId === userId
+      && document.sourceRevision === dependency.sourceRevision && Boolean(await getLiveFolder(ctx, userId, document.folderId))
   }
   const source = await ctx.db.get(dependency.sourceSnapshotId)
   if (!source || source.userId !== userId || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted'

@@ -16,7 +16,7 @@ import type { Doc } from "./_generated/dataModel";
 import { enqueueDocumentCleanup } from "./accountDeletion";
 import { requireAudioOverviewOrchestrationCredential } from "./lib/audioOverviewOrchestrationAuth";
 import { getOptionalAuthUserId, requireAuth } from "./lib/auth";
-import { getLiveFolder } from "./lib/folderAncestry";
+import { createLiveFolderChecker, getLiveFolder, isFolderAncestryLive } from "./lib/folderAncestry";
 
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 
@@ -272,6 +272,9 @@ export const prepareAudioOverviewSourceRepair = mutation({
     if (!document || document.userId !== userId) {
       throw new Error("Document not found");
     }
+    if (!(await getLiveFolder(ctx, userId, document.folderId))) {
+      throw new Error("Document not found");
+    }
     if (document.r2Key !== args.expectedR2Key) {
       throw new Error(
         "Source changed while immutable identity was being prepared",
@@ -341,8 +344,10 @@ export const countsByFolder = query({
       .withIndex("by_userId", (q) => q.eq("userId", userId))
       .collect();
 
+    const liveFolders = createLiveFolderChecker(ctx, userId);
     const counts = new Map<string, number>();
     for (const d of docs) {
+      if (!(await liveFolders.isFolderIdLive(d.folderId))) continue;
       const key = d.folderId as unknown as string;
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
@@ -623,13 +628,24 @@ export const moveDocument = mutation({
       throw new Error("Document is already in this folder");
     }
 
-    const destFolder = await getLiveFolder(ctx, userId, args.destinationFolderId);
-    if (!destFolder) {
+    const destFolder = await ctx.db.get(args.destinationFolderId);
+    if (!destFolder || destFolder.userId !== userId) {
       throw new Error("Folder not found");
     }
 
-    const srcFolder = await getLiveFolder(ctx, userId, doc.folderId);
-    if (!srcFolder) {
+    const srcFolder = await ctx.db.get(doc.folderId);
+    if (!srcFolder || srcFolder.userId !== userId) {
+      throw new Error("Document not found");
+    }
+
+    const knownFolders = new Map<string, Doc<"folders">>([
+      [String(destFolder._id), destFolder],
+      [String(srcFolder._id), srcFolder],
+    ]);
+    if (!(await isFolderAncestryLive(ctx, userId, destFolder, knownFolders))) {
+      throw new Error("Folder not found");
+    }
+    if (!(await isFolderAncestryLive(ctx, userId, srcFolder, knownFolders))) {
       throw new Error("Document not found");
     }
 

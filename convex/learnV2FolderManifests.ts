@@ -1,4 +1,5 @@
 import { paginationOptsValidator } from "convex/server";
+import { createLiveFolderChecker, getLiveFolder } from "./lib/folderAncestry";
 import { v } from "convex/values";
 import {
   internalMutation,
@@ -105,8 +106,8 @@ async function voidFor(
   const learningVoid = await ctx.db.get(id);
   if (!learningVoid || learningVoid.userId !== userId)
     throw new Error("Learning Void not found");
-  const root = await ctx.db.get(learningVoid.folderId);
-  if (!root || root.userId !== userId)
+  const root = await getLiveFolder(ctx, userId, learningVoid.folderId);
+  if (!root)
     throw new Error("Learning Void folder not found");
   return { learningVoid, root };
 }
@@ -298,10 +299,9 @@ async function refreshFolderForCapture(
 ) {
   if (!captured.folderId)
     throw new Error("Selected folder was deleted during source capture");
-  const live = await ctx.db.get(captured.folderId);
+  const live = await getLiveFolder(ctx, manifest.userId, captured.folderId);
   if (
     !live ||
-    live.userId !== manifest.userId ||
     !(await inside(ctx, manifest.userId, manifest.rootFolderId, live._id))
   )
     throw new Error(
@@ -497,8 +497,8 @@ export const continueCapture = internalMutation({
           throw new Error(
             "Selected document changed or left the Learning Void root subtree",
           );
-        const actualFolder = await ctx.db.get(document.folderId);
-        if (!actualFolder || actualFolder.userId !== manifest.userId)
+        const actualFolder = await getLiveFolder(ctx, manifest.userId, document.folderId);
+        if (!actualFolder)
           throw new Error("Selected document folder is unavailable");
         const folder = await addFolder(ctx, manifest, actualFolder, 0, false);
         const currentFolder = await refreshFolderForCapture(
@@ -711,24 +711,28 @@ export const listManifestFolders = query({
         q.eq("userId", m.userId).eq("manifestId", m._id),
       )
       .paginate(cap(a.paginationOpts));
+    const liveFolders = createLiveFolderChecker(ctx, m.userId);
+    const page = [];
+    for (const {
+      childCursor: _childCursor,
+      documentCursor: _documentCursor,
+      stage: _stage,
+      ...folder
+    } of result.page) {
+      if (!folder.folderId || await liveFolders.isFolderIdLive(folder.folderId)) {
+        page.push(folder);
+      } else {
+        page.push({
+          ...folder,
+          folderId: undefined,
+          parentFolderId: undefined,
+          name: undefined,
+        });
+      }
+    }
     return {
       ...result,
-      page: await Promise.all(
-        result.page.map(async ({
-          childCursor: _childCursor,
-          documentCursor: _documentCursor,
-          stage: _stage,
-          ...folder
-        }) => {
-          if (!folder.folderId || await ctx.db.get(folder.folderId)) return folder;
-          return {
-            ...folder,
-            folderId: undefined,
-            parentFolderId: undefined,
-            name: undefined,
-          };
-        }),
-      ),
+      page,
     };
   },
 });

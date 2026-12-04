@@ -1,4 +1,5 @@
 import type { Doc, Id } from '../_generated/dataModel'
+import { getLiveFolder } from './folderAncestry'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { internal } from '../_generated/api'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
@@ -54,8 +55,8 @@ export async function getQuizAttemptAssessments(ctx: QueryCtx | MutationCtx, att
 }
 
 export async function isQuizGradingParentEligible(ctx: QueryCtx | MutationCtx, quiz: Doc<'quizzes'>) {
-  const folder = await ctx.db.get(quiz.folderId)
-  if (!folder || folder.userId !== quiz.userId) return false
+  const folder = await getLiveFolder(ctx, quiz.userId, quiz.folderId)
+  if (!folder) return false
   if (quiz.courseScoped !== true && quiz.courseId === undefined) return true
   // Legacy course quizzes have no bounded parent lookup and cannot accept rubric work.
   if (!quiz.courseId) return false

@@ -1,22 +1,29 @@
 import type { Doc, Id } from '../_generated/dataModel'
-import type { MutationCtx, QueryCtx } from '../_generated/server'
 
-const MAX_FOLDER_ANCESTRY_DEPTH = 16
+export const MAX_FOLDER_ANCESTRY_DEPTH = 16
+
+export type FolderReadContext = {
+  db: {
+    get: (id: Id<'folders'>) => Promise<Doc<'folders'> | null>
+  }
+}
 
 export async function isFolderAncestryLive(
-  ctx: QueryCtx | MutationCtx,
+  ctx: FolderReadContext,
   userId: string,
   folder: Doc<'folders'>,
+  knownFolders?: ReadonlyMap<string, Doc<'folders'>>,
 ): Promise<boolean> {
   if (folder.userId !== userId) return false
   let current: Id<'folders'> | undefined = folder.parentId
   const seen = new Set<string>([String(folder._id)])
   while (current) {
-    if (seen.has(String(current)) || seen.size >= MAX_FOLDER_ANCESTRY_DEPTH) {
+    const key = String(current)
+    if (seen.has(key) || seen.size >= MAX_FOLDER_ANCESTRY_DEPTH) {
       return false
     }
-    seen.add(String(current))
-    const ancestor = await ctx.db.get(current)
+    seen.add(key)
+    const ancestor = knownFolders?.get(key) ?? await ctx.db.get(current)
     if (!ancestor || ancestor.userId !== userId) return false
     current = ancestor.parentId
   }
@@ -24,30 +31,40 @@ export async function isFolderAncestryLive(
 }
 
 export async function getLiveFolder(
-  ctx: QueryCtx | MutationCtx,
+  ctx: FolderReadContext,
   userId: string,
   folderId: Id<'folders'>,
+  knownFolders?: ReadonlyMap<string, Doc<'folders'>>,
 ): Promise<Doc<'folders'> | null> {
-  const folder = await ctx.db.get(folderId)
-  if (!folder || !(await isFolderAncestryLive(ctx, userId, folder))) {
+  const folder = knownFolders?.get(String(folderId)) ?? await ctx.db.get(folderId)
+  if (!folder || !(await isFolderAncestryLive(ctx, userId, folder, knownFolders))) {
     return null
   }
   return folder
 }
 
-export async function filterLiveFolders(
-  ctx: QueryCtx | MutationCtx,
+export function createLiveFolderChecker(
+  ctx: FolderReadContext,
   userId: string,
-  folders: readonly Doc<'folders'>[],
-): Promise<Doc<'folders'>[]> {
-  if (folders.length === 0) return []
-  const byId = new Map<string, Doc<'folders'>>()
-  for (const folder of folders) {
-    byId.set(String(folder._id), folder)
+  initialFolders?: Iterable<Doc<'folders'>>,
+) {
+  const byId = new Map<string, Doc<'folders'> | null>()
+  if (initialFolders) {
+    for (const folder of initialFolders) {
+      byId.set(String(folder._id), folder)
+    }
   }
   const liveCache = new Map<string, boolean>()
 
-  const checkLive = async (
+  const loadFolder = async (folderId: Id<'folders'>): Promise<Doc<'folders'> | null> => {
+    const key = String(folderId)
+    if (byId.has(key)) return byId.get(key) ?? null
+    const loaded = await ctx.db.get(folderId)
+    byId.set(key, loaded)
+    return loaded
+  }
+
+  const checkLiveId = async (
     folderId: Id<'folders'>,
     visiting: Set<string>,
   ): Promise<boolean> => {
@@ -59,31 +76,45 @@ export async function filterLiveFolders(
     }
     visiting.add(key)
 
-    let folder = byId.get(key)
-    if (!folder) {
-      const loaded = await ctx.db.get(folderId)
-      if (!loaded || loaded.userId !== userId) {
-        liveCache.set(key, false)
-        return false
-      }
-      folder = loaded
-      byId.set(key, loaded)
-    }
-    else if (folder.userId !== userId) {
+    const folder = await loadFolder(folderId)
+    if (!folder || folder.userId !== userId) {
       liveCache.set(key, false)
       return false
     }
 
     const isLive = folder.parentId === undefined
       ? true
-      : await checkLive(folder.parentId, visiting)
+      : await checkLiveId(folder.parentId, visiting)
     liveCache.set(key, isLive)
     return isLive
   }
 
+  return {
+    async isFolderIdLive(folderId: Id<'folders'>): Promise<boolean> {
+      return await checkLiveId(folderId, new Set())
+    },
+    async isFolderLive(folder: Doc<'folders'>): Promise<boolean> {
+      const key = String(folder._id)
+      if (!byId.has(key)) byId.set(key, folder)
+      return await checkLiveId(folder._id, new Set())
+    },
+    async getLiveFolder(folderId: Id<'folders'>): Promise<Doc<'folders'> | null> {
+      if (!(await checkLiveId(folderId, new Set()))) return null
+      return byId.get(String(folderId)) ?? null
+    },
+  }
+}
+
+export async function filterLiveFolders(
+  ctx: FolderReadContext,
+  userId: string,
+  folders: readonly Doc<'folders'>[],
+): Promise<Doc<'folders'>[]> {
+  if (folders.length === 0) return []
+  const checker = createLiveFolderChecker(ctx, userId, folders)
   const live: Doc<'folders'>[] = []
   for (const folder of folders) {
-    if (await checkLive(folder._id, new Set())) {
+    if (await checker.isFolderLive(folder)) {
       live.push(folder)
     }
   }

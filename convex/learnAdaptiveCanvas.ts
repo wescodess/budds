@@ -1,6 +1,7 @@
 import { makeFunctionReference } from 'convex/server'
 import { advanceLearnSessionBinding, deleteLearnSession, getLearnSession, insertLearnSession, legacyLearnSessionReads, patchLearnSession } from './lib/learnV2SessionStates'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
+import { getLiveFolder } from './lib/folderAncestry'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../shared/learn-v2-errors'
 import { ZodError } from 'zod'
 import { MeasurementValidationError, getValidatedMeasurementFamily } from './lib/learnV2MeasurementItems'
@@ -700,8 +701,8 @@ const attachCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunc
       || plan.userId !== userId || learningVoid.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
       || !currentPlan || blueprint.status !== 'accepted'
       || plan.blueprintRecordRevision !== blueprint.recordRevision || objective.blueprintRevisionId !== blueprint._id) throw new Error('Ready study session is not current')
-    const folder = await ctx.db.get(learningVoid.folderId)
-    if (!folder || folder.userId !== userId || typeof objective.assessmentContract !== 'object') throw new Error('Ready study session is not current')
+    const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+    if (!folder || typeof objective.assessmentContract !== 'object') throw new Error('Ready study session is not current')
     await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id)
     const now = Date.now()
     const timezone = session.timezone ?? plan.timezone ?? 'UTC'
@@ -867,7 +868,7 @@ async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string
       generationInputs: activity.generationInputs, decisionInputs: activity.decisionInputs,
       replacesActivityId: activity.replacesActivityId, canonicalInputSnapshot: activity.canonicalInputSnapshot, inputDigest: activity.inputDigest,
     })
-    const folder = await ctx.db.get(learningVoid.folderId)
+    const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(17)
     const scoredAttempt = activity.masteryAttemptId && await ctx.db.get(activity.masteryAttemptId)
     const selectedOverride = await ctx.db.query('learnActivityOverrides')

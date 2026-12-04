@@ -11,7 +11,7 @@ import {
 } from './lib/audioOverviewPolicy'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
-import { getLiveFolder } from './lib/folderAncestry'
+import { createLiveFolderChecker, getLiveFolder } from './lib/folderAncestry'
 
 async function requireIdentity(ctx: QueryCtx | MutationCtx) {
   return await requireAuth(ctx)
@@ -112,11 +112,15 @@ export async function reserveAudioOverviewTask(
       throw new Error('Explicit scope exceeds the source limit')
     }
     const seen = new Set<string>()
+    const liveFolders = createLiveFolderChecker(ctx, userId, [folder])
     for (const documentId of args.scope.documentIds) {
       if (seen.has(documentId)) continue
       seen.add(documentId)
       const document = await ctx.db.get(documentId)
       if (!document || document.userId !== userId || document.status !== 'success') {
+        throw new Error('Source not found or not ready')
+      }
+      if (document.folderId !== args.folderId && !(await liveFolders.isFolderIdLive(document.folderId))) {
         throw new Error('Source not found or not ready')
       }
       const identity = frozenSourceIdentity(document)
@@ -230,6 +234,47 @@ export async function cancelActiveAudioOverviewTasksForFolders(
         folderIds.has(String(document.folderId)),
       ) ?? false
       if (!primaryFolderDeleted && !referencedFolderDeleted) continue
+      await ctx.db.patch(task._id, {
+        status: 'cancelled',
+        updatedAt: now,
+        completedAt: now,
+      })
+      await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.cancelForTask, { taskId: task._id })
+      cancelled += 1
+    }
+  }
+  return cancelled
+}
+
+export async function cancelActiveAudioOverviewTasksWithDeadFolders(
+  ctx: MutationCtx,
+  userId: string,
+): Promise<number> {
+  const now = Date.now()
+  let cancelled = 0
+  const liveFolders = createLiveFolderChecker(ctx, userId)
+  for (const status of ['pending', 'running'] as const) {
+    const tasks = await ctx.db
+      .query('tasks')
+      .withIndex('by_userId_and_type_and_status', q => q
+        .eq('userId', userId)
+        .eq('type', 'audio-overview-generation')
+        .eq('status', status))
+      .take(100)
+    for (const task of tasks) {
+      let shouldCancel = false
+      if (task.folderId && !(await liveFolders.isFolderIdLive(task.folderId))) {
+        shouldCancel = true
+      }
+      if (!shouldCancel && task.audioOverviewRequest) {
+        for (const document of task.audioOverviewRequest.documents) {
+          if (!(await liveFolders.isFolderIdLive(document.folderId))) {
+            shouldCancel = true
+            break
+          }
+        }
+      }
+      if (!shouldCancel) continue
       await ctx.db.patch(task._id, {
         status: 'cancelled',
         updatedAt: now,
