@@ -234,7 +234,7 @@
     "review-gate": {
       "source": "./.agents/skills/review-gate",
       "sourceType": "local",
-      "computedHash": "f692a4e6d5e3569c1184e9de506fb4942847aa3ae5769fc127ac6454c5d5f3c1"
+      "computedHash": "20a80b8a1490e16c82f83deff017efb94fc87aa33f47b76e847da0f14eb2ea75"
     },
     "scaffold-exercises": {
       "source": "mattpocock/skills",

@@ -34,7 +34,7 @@ Before an implementation PR is ready or merged, have the orchestrator run [revie
 ### UI design and routing
 
 Before new UI/UX or a material visual or interaction change, run [ui-design-gate](.agents/skills/ui-design-gate/SKILL.md): show five visual concepts and wait for the human dev to choose one and confirm satisfaction before UI code starts.
-All UI/UX work, including UI fixes, runs on Opus 5.5 (`claudeAgent`, `claude-opus-5-5`); other work can go to Gemini 4 Neon (`antigravity`, `gemini-4-neon`). When Neon quota is exhausted, non-UI work follows the approved fallback ladder (`antigravity`/`gemini-4-neon` -> `antigravity`/`claude-opus-5-5` -> `claudeAgent`/`claude-opus-5-5`, paced at `<= 4` active Neon runs) and returns to Neon once quota resets. One exception: Gemini 4 Neon may judge UI screenshots, read-only, under the [Design Climb](docs/design/climb.md); judge output is never approval. Follow the skill's routing and approval rules.
+All UI/UX work, including UI fixes, runs on Opus 5.5 (`claudeAgent`, `claude-opus-5-5`); other work can go to Gemini 4 Neon (`antigravity`, `gemini-4-neon`). When Neon quota is exhausted, non-UI work follows the approved fallback ladder (`antigravity`/`gemini-4-neon` -> `antigravity`/`claude-opus-5-5` -> `claudeAgent`/`claude-opus-5-5`, paced at `<= 4–5` active Neon runs across both Macs) and returns to Neon once quota resets. One exception: Gemini 4 Neon may judge UI screenshots, read-only, under the [Design Climb](docs/design/climb.md); judge output is never approval. Follow the skill's routing and approval rules.
 
 ### Design skills
 
