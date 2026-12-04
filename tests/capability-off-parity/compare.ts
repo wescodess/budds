@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { JSONValue } from 'convex/values'
 import type { ReadTrace, Snapshot } from './convex-test-adapter'
-import type { Artifact, CapturedCase, Case, CompactRangeAllowance, FieldChange, Golden, Observation, Registration } from './model'
+import type { Artifact, CapturedCase, Case, CompactRangeAllowance, ExtraRead, FieldChange, Golden, Observation, Registration } from './model'
 
 function ordered(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(ordered)
@@ -76,6 +76,17 @@ function normalizeCompactRanges(compactRange: Case['compactRange']): Array<Requi
   })
 }
 
+function withCharges(allowances: Array<Required<CompactRangeAllowance>>, charges: readonly ExtraRead[]) {
+  const merged = allowances.map(item => ({ ...item }))
+  for (const charge of charges) {
+    const [checked] = normalizeCompactRanges({ ...charge, maxExtra: 1 })
+    const existing = merged.find(item => item.component === checked!.component && item.source === checked!.source)
+    if (existing) existing.maxExtra = Math.min(MAX_COMPACT_RANGE_ENTRIES, existing.maxExtra + 1)
+    else merged.push(checked!)
+  }
+  return merged
+}
+
 function validateReadSavings(definition: Case) {
   if (!definition.allowReadSavings) return
   if (typeof definition.allowReadSavings.reason !== 'string' || !definition.allowReadSavings.reason.trim()) {
@@ -129,7 +140,7 @@ function isNonIncreasingSubset(actual: ReadTrace[], baseline: ReadTrace[]): bool
   return true
 }
 
-export function compareObservation(definition: Case, actual: Observation, expected: Observation) {
+export function compareObservation(definition: Case, actual: Observation, expected: Observation, charges: readonly ExtraRead[] = []) {
   const { reads, ...sample } = actual
   const { reads: baseline, ...pinned } = expected
   for (const key of ['outcome', 'outbound', 'fields', 'queue', 'writes', 'scheduled'] as const) {
@@ -142,7 +153,7 @@ export function compareObservation(definition: Case, actual: Observation, expect
   }
   if (isDeepStrictEqual(reads, baseline)) return
   validateReadSavings(definition)
-  const allowances = normalizeCompactRanges(definition.compactRange)
+  const allowances = withCharges(normalizeCompactRanges(definition.compactRange), charges)
   if (!allowances.length && !definition.allowReadSavings) {
     assertExact(`${definition.id} read costs and index names`, reads, baseline)
     return
@@ -243,6 +254,24 @@ export function assertCapturedArtifact(recorded: Golden, recaptured: Golden, bas
   if (canonicalJson(recorded) !== canonicalJson(recaptured)) throw new Error('Committed evidence differs from a fresh capture on the pinned base')
 }
 
+export function functionTarget(entry: Registration | undefined, entries: ReadonlyMap<string, Registration>) {
+  if (!entry) return
+  const target = entry.kind === 'cron' || entry.kind === 'scheduled' ? entries.get(entry.target) : entry
+  return target && (target.kind === 'convex' || target.kind === 'component') ? target : undefined
+}
+
+export function assertInertDefinition(item: Pick<CapturedCase, 'definition'>, exists: boolean, entry: Registration | undefined, entries: ReadonlyMap<string, Registration>) {
+  const { definition } = item
+  if (!definition.inertWhileOff) return
+  if (typeof definition.inertWhileOff.reason !== 'string' || !definition.inertWhileOff.reason.trim()) {
+    throw new Error(`${definition.id} inertWhileOff requires a non-empty reason`)
+  }
+  if (!exists || definition.mode === 'disabled' || definition.disabled || definition.compactRange || definition.allowReadSavings
+    || !functionTarget(entry, entries)) {
+    throw new Error(`${definition.id} inertWhileOff needs an existing base Convex function and exact evidence`)
+  }
+}
+
 export function assertCaseInventory(definitions: Case[], evidence: CapturedCase[], base: ReadonlyMap<string, Registration>) {
   const ids = new Set<string>()
   const captured = new Map(evidence.map(item => [item.definition.id, item]))
@@ -258,6 +287,7 @@ export function assertCaseInventory(definitions: Case[], evidence: CapturedCase[
     }
     normalizeCompactRanges(definition.compactRange)
     validateReadSavings(definition)
+    assertInertDefinition({ definition }, exists, base.get(definition.entry), base)
     ids.add(definition.id)
   }
   if (!ids.size || ids.size !== evidence.length) throw new Error('Deleted or unexecuted parity case')
@@ -403,9 +433,10 @@ export function assertCoverage(
     }
     if ((!previous || reason) && !cases.length) uncovered.push(`${entry.id} (${reason})`)
     if (previous && cases.length && writer(entry) &&
-      !cases.some(item => item.definition.mode === 'success' && item.base && successful(item.base)
-        && item.base.writes > 0 && (item.base.fields.length > 0 || item.base.queue.length > 0))) {
-      throw new Error(`Writer ${entry.id} needs an executed base success case with persisted writes`)
+      !cases.some(item => (item.definition.mode === 'success' && item.base && successful(item.base)
+        && item.base.writes > 0 && (item.base.fields.length > 0 || item.base.queue.length > 0))
+        || (item.definition.inertWhileOff && item.inert && item.base))) {
+      throw new Error(`Writer ${entry.id} needs an executed base success case with persisted writes or a proved inertWhileOff case`)
     }
   }
   if (uncovered.length) throw new Error(`Uncovered registrations (${uncovered.length}):\n${uncovered.slice(0, 30).join('\n')}`)

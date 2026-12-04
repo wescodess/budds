@@ -80,13 +80,40 @@ export type Case = {
   mode: 'success' | 'refusal' | 'disabled'
   compactRange?: CompactRangeAllowance | CompactRangeAllowance[]
   allowReadSavings?: { reason: string }
+  inertWhileOff?: { reason: string }
   disabled?: { outcome: Outcome, reads: ReadTrace[] }
 }
+export type InertProof =
+  | { kind: 'disabled-response' }
+  | { kind: 'measurement-id', path: string[], table: string }
+  | { kind: 'measurement-only' }
 export type CapturedCase = {
   definition: Case
   initial: Snapshot
   input: Input
   base: Observation | null
+  inert?: InertProof
+}
+export type BuilderKind = 'query' | 'mutation' | 'action' | 'internalQuery' | 'internalMutation' | 'internalAction'
+export type ExtraRead = { component: string, source: string }
+export type ProvedCaseSummary = { id: string, export: string, kind?: BuilderKind }
+export type ProvedModuleSummary = {
+  module: string
+  builders?: Record<string, BuilderKind>
+  extraRead?: ExtraRead
+  cases: ProvedCaseSummary[]
+}
+export type ProofObservation = Observation & {
+  entered: boolean
+  called: boolean
+  validators?: { args: JSONValue, returns: JSONValue }
+}
+export type CapturedProof = {
+  module: string
+  case: ProvedCaseSummary
+  initial: Snapshot
+  input: Input
+  base: ProofObservation
 }
 export type Artifact = {
   version: 1
@@ -95,6 +122,8 @@ export type Artifact = {
   registrations: Registration[]
   schema: JSONValue
   cases: CapturedCase[]
+  provedModules?: ProvedModuleSummary[]
+  proved?: CapturedProof[]
 }
 
 export type Golden = Omit<Artifact, 'schema'> & { schemaDigest: string }
