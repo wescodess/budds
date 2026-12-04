@@ -1194,6 +1194,31 @@ test('anchors capability manifest and verifies server/utils/teaching-delivery.ts
     writeFileSync(join(dir, 'shared/learn-v2-measurement-storage-manifest.ts'), 'export const LEARN_MEASUREMENT_CAPABILITIES = { responses: true } as const\n', 'utf8')
     const manifestOnResolver = await dispositionResolver(dir, [], localRegs, { unimport: noopUnimport })
     expect(manifestOnResolver.mayWrite(routeEntry)).toBe(true)
+
+    // Destructured or mutated LEARN_MEASUREMENT_CAPABILITIES in manifest also fails closed.
+    writeFileSync(
+      join(dir, 'shared/learn-v2-measurement-storage-manifest.ts'),
+      'export const { LEARN_MEASUREMENT_CAPABILITIES } = { LEARN_MEASUREMENT_CAPABILITIES: { responses: false } as const }\n',
+      'utf8',
+    )
+    const destructuredManifestResolver = await dispositionResolver(dir, [], localRegs, { unimport: noopUnimport })
+    expect(destructuredManifestResolver.mayWrite(routeEntry)).toBe(true)
+
+    writeFileSync(
+      join(dir, 'shared/learn-v2-measurement-storage-manifest.ts'),
+      'export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false }\n;(LEARN_MEASUREMENT_CAPABILITIES as any).responses = true\n',
+      'utf8',
+    )
+    const propMutatedManifestResolver = await dispositionResolver(dir, [], localRegs, { unimport: noopUnimport })
+    expect(propMutatedManifestResolver.mayWrite(routeEntry)).toBe(true)
+
+    writeFileSync(
+      join(dir, 'shared/learn-v2-measurement-storage-manifest.ts'),
+      'export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false }\nObject.assign(LEARN_MEASUREMENT_CAPABILITIES, { responses: true })\n',
+      'utf8',
+    )
+    const assignMutatedManifestResolver = await dispositionResolver(dir, [], localRegs, { unimport: noopUnimport })
+    expect(assignMutatedManifestResolver.mayWrite(routeEntry)).toBe(true)
   })
 })
 
@@ -1429,6 +1454,9 @@ test('treats partial-param and optional-param Nitro routes as overlapping and re
   expect(nitroRoutesCanOverlap({ method: 'GET', route: '/api/items/:id?' }, { method: 'GET', route: '/api/items/123' })).toBe(true)
   expect(nitroRoutesCanOverlap({ method: 'GET', route: '/api/items/:id?' }, { method: 'GET', route: '/api/items/123/extra' })).toBe(false)
   expect(nitroRoutesCanOverlap({ method: 'GET', route: '/api/items/:id?' }, { method: 'GET', route: '/api/other' })).toBe(false)
+  // Symmetric overlap when both routes contain optional-param segments.
+  expect(nitroRoutesCanOverlap({ method: 'GET', route: '/api/:a?/y' }, { method: 'GET', route: '/api/:b?/x/y' })).toBe(true)
+  expect(nitroRoutesCanOverlap({ method: 'GET', route: '/api/:b?/x/y' }, { method: 'GET', route: '/api/:a?/y' })).toBe(true)
 
   expect(() => validateOutboundResponders([{ url: '', urlPrefix: 'https://api.example.invalid', status: 200 }]))
     .toThrow('exactly one of url or urlPrefix')
@@ -1436,4 +1464,202 @@ test('treats partial-param and optional-param Nitro routes as overlapping and re
     .toThrow('non-empty string')
   expect(() => validateOutboundResponders([{ urlPrefix: '', status: 200 }]))
     .toThrow('non-empty string')
+})
+
+test('visits destructuring defaults/computed keys, tracks rest/nested/Reflect patterns, rejects opaque Proxy delegation, and handles outer Symbol shadowing + hoisted/chained roles', () => {
+  // P1 #1: destructuring defaults, computed keys, object rest, nested array/object, and Reflect destructuring.
+  const defaultVarWrite = analyseSource(
+    'convex/destructure-default-write.ts',
+    `export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) { const { x = ctx.db.delete(id) } = {} as any; return x }`,
+    () => undefined,
+    registrations,
+  )
+  expect(defaultVarWrite.writes).toBe(true)
+
+  const defaultParamApiRef = analyseSource(
+    'convex/destructure-param-api.ts',
+    `
+      import { api } from './_generated/api'
+      export function run({ ref = api.rateLimits.consume }: any = {}) { return ref }
+    `,
+    () => 'convex/_generated/api.js',
+    registrations,
+  )
+  expect(defaultParamApiRef.writes).toBe(true)
+  expect(defaultParamApiRef.files.has('convex/rateLimits.ts')).toBe(true)
+
+  const defaultParamWrite = analyseSource(
+    'convex/destructure-param-write.ts',
+    `export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>, { x = ctx.db.delete(id) }: any = {}) { return x }`,
+    () => undefined,
+    registrations,
+  )
+  expect(defaultParamWrite.writes).toBe(true)
+
+  const computedKeyWrite = analyseSource(
+    'convex/destructure-computed-key-write.ts',
+    `export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>, obj: any) { const { [ctx.db.delete(id) as any]: unused } = obj; return unused }`,
+    () => undefined,
+    registrations,
+  )
+  expect(computedKeyWrite.writes).toBe(true)
+
+  const defaultReceiverRole = analyseSource(
+    'convex/destructure-default-role.ts',
+    `export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) { const { x = ctx.db } = {} as any; return x.delete(id) }`,
+    () => undefined,
+    registrations,
+  )
+  expect(defaultReceiverRole.writes).toBe(true)
+
+  const objectRestDb = analyseSource(
+    'convex/destructure-rest-db.ts',
+    `export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) { const { ...d } = ctx.db; return d.delete(id) }`,
+    () => undefined,
+    registrations,
+  )
+  expect(objectRestDb.writes).toBe(true)
+
+  const nestedArrayObjectDestructure = analyseSource(
+    'convex/destructure-array-object.ts',
+    `export function run(ctx: MutationCtx) { const [{ insert }] = [ctx.db]; return insert('rateLimitBuckets', {}) }`,
+    () => undefined,
+    registrations,
+  )
+  expect(nestedArrayObjectDestructure.unresolved.size).toBeGreaterThan(0)
+  expect(nestedArrayObjectDestructure.writes).toBe(true)
+
+  const nestedReflectDestructure = analyseSource(
+    'convex/destructure-global-reflect.ts',
+    `export function run(ctx: MutationCtx) { const { Reflect: { get } } = globalThis; return get(ctx, 'runMutation') }`,
+    () => undefined,
+    registrations,
+  )
+  expect(nestedReflectDestructure.unresolved.size).toBeGreaterThan(0)
+  expect(nestedReflectDestructure.writes).toBe(true)
+
+  // P1 #2: delegated Proxy Reflect.get with empty-role receiver fails closed.
+  const opaqueBoxProxy = analyseSource(
+    'convex/proxy-opaque-box.ts',
+    `
+      export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) {
+        const box = { w: ctx.db }
+        const p = new Proxy({}, { get(_t, prop) { return Reflect.get(box.w, prop) } })
+        return (p as any).delete(id)
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(opaqueBoxProxy.unresolved.size).toBeGreaterThan(0)
+  expect(opaqueBoxProxy.writes).toBe(true)
+
+  const opaqueTargetPropProxy = analyseSource(
+    'convex/proxy-opaque-target-prop.ts',
+    `
+      export function run(ctx: MutationCtx, key: string, id: Id<'rateLimitBuckets'>) {
+        const box = { w: ctx.db }
+        const p = new Proxy(box, { get(t, prop) { return Reflect.get(t.w, prop) } })
+        return (p as any)[key](id)
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(opaqueTargetPropProxy.unresolved.size).toBeGreaterThan(0)
+  expect(opaqueTargetPropProxy.writes).toBe(true)
+
+  // P2 #1: outer-scope hoisted var Symbol + named FunctionExpression / ClassExpression shadowing.
+  const outerHoistedVarSymbol = analyseSource(
+    'convex/symbol-outer-var.ts',
+    `
+      export function outer(ctx: MutationCtx, flag: boolean) {
+        if (flag) { var Symbol = (x: string) => x }
+        const inner = () => {
+          const sym = Symbol('runMutation')
+          return Reflect.get(ctx, sym)
+        }
+        return inner()
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(outerHoistedVarSymbol.unresolved.size).toBeGreaterThan(0)
+  expect(outerHoistedVarSymbol.writes).toBe(true)
+
+  const namedFnExprSymbol = analyseSource(
+    'convex/symbol-named-fn-expr.ts',
+    `
+      export const run = function Symbol(ctx: MutationCtx) {
+        const sym = (Symbol as any)('runMutation')
+        return Reflect.get(ctx, sym)
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(namedFnExprSymbol.unresolved.size).toBeGreaterThan(0)
+  expect(namedFnExprSymbol.writes).toBe(true)
+
+  const namedClassExprSymbol = analyseSource(
+    'convex/symbol-named-class-expr.ts',
+    `
+      export const C = class Symbol {
+        run(ctx: MutationCtx) {
+          const sym = (Symbol as any)('runMutation')
+          return Reflect.get(ctx, sym)
+        }
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(namedClassExprSymbol.unresolved.size).toBeGreaterThan(0)
+  expect(namedClassExprSymbol.writes).toBe(true)
+
+  // P2 #2: hoisted functions / closures referencing later-initialized or later-assigned outer bindings + chained assignment.
+  const hoistedLaterConst = analyseSource(
+    'convex/hoisted-later-const.ts',
+    `
+      export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) {
+        function wipe() { return target.delete(id) }
+        const target = ctx.db
+        return wipe()
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(hoistedLaterConst.writes).toBe(true)
+
+  const closureLaterLet = analyseSource(
+    'convex/closure-later-let.ts',
+    `
+      export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) {
+        let target: any
+        const wipe = () => target.delete(id)
+        target = ctx.db
+        return wipe()
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(closureLaterLet.writes).toBe(true)
+
+  const chainedAssignment = analyseSource(
+    'convex/chained-assignment.ts',
+    `
+      export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) {
+        let a: any
+        let b: any
+        b = (a = ctx.db)
+        return b.delete(id)
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(chainedAssignment.writes).toBe(true)
 })

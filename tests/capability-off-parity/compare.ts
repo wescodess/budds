@@ -278,6 +278,8 @@ export function nitroRoutesCanOverlap(
       result = match(i + 1, j) || (j < b.length && match(i, j + 1))
     } else if (sb?.kind === 'catchall') {
       result = match(i, j + 1) || (i < a.length && match(i + 1, j))
+    } else if (sa?.kind === 'optional-param' && sb?.kind === 'optional-param') {
+      result = match(i + 1, j) || match(i, j + 1) || match(i + 1, j + 1)
     } else if (sa?.kind === 'optional-param') {
       result = match(i + 1, j) || (j < b.length && match(i + 1, j + 1))
     } else if (sb?.kind === 'optional-param') {
