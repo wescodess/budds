@@ -11,6 +11,8 @@ import type { todayCheckPointersValidator } from '~~/convex/lib/learnV2PublicCon
 import { api } from '#convex/api'
 import { getErrorMessage } from '~~/shared/errors'
 import { useOnlineStatus } from '~/composables/useOnlineStatus'
+import { isVerificationIncomplete, useVerificationRetry } from '~/composables/useVerificationRetry'
+import type { LearnTodayPlanNotice } from '~/utils/learn-today-plan'
 
 type Candidate = {
   studySessionId: string
@@ -33,6 +35,11 @@ type Candidate = {
 type TodayCheckEnvelope = Infer<typeof todayCheckPointersValidator>
 type Block = { kind: string, content: string, order?: number }
 type SessionContent = { revision: number, blocks: Block[], adaptivePresentation?: { purpose: string, reasonCode: string, requiredAction: { kind: 'continue', label: string }, composition: { type: 'cited_explanation', testId: string, heading: string, explanation: string } } } | null
+const SAVED_UNSCORED_CODES = new Set(['scoring_pending', 'retryable_failure', 'reconciliation_required', 'invalid', 'disabled', 'unavailable', 'provider_outcome_requires_reconciliation'])
+type SubmitResult =
+  | Feedback & { status: 'completed' }
+  | { status: 'in_progress' }
+  | { status: 'denied' | 'blocked' | 'invalid', code: string, retryable: boolean }
 type Feedback = {
   scorePercent?: number
   state?: string
@@ -41,7 +48,7 @@ type Feedback = {
   feedback?: { criterionResults: Array<{ key: string, label: string, awarded: boolean, message: string }>, misconceptionFeedback: Array<{ tag: string, message: string }> }
 }
 
-const { candidate, checkPointers = null, checkLock = null } = defineProps<{ candidate: Candidate, checkPointers?: TodayCheckEnvelope | null, checkLock?: LearnTodayCheckPointer | null }>()
+const { candidate, checkPointers = null, checkLock = null, planNotice = null } = defineProps<{ candidate: Candidate, checkPointers?: TodayCheckEnvelope | null, checkLock?: LearnTodayCheckPointer | null, planNotice?: LearnTodayPlanNotice | null }>()
 const emit = defineEmits<{ leave: [], started: [], completed: [] }>()
 const { isOnline } = useOnlineStatus()
 
@@ -70,6 +77,13 @@ const feedback = ref<Feedback | null>(null)
 const scorePending = ref(false)
 const startKey = ref<string | null>(null)
 const submitKey = ref<string | null>(null)
+const submitRetry = useVerificationRetry(isOnline)
+let unwrittenSubmitPayload: string | null = null
+watch(() => candidate.studySessionId, () => {
+  submitRetry.cancel()
+  submitKey.value = null
+  unwrittenSubmitPayload = null
+})
 const reduceMotion = ref(false)
 const enhancedContrast = ref(false)
 const hideTimeGuidance = ref(false)
@@ -89,6 +103,9 @@ const checkLists = computed(() => checkPointers || lessonLock.value ? [lessonLoc
 const listedChecks = shallowRef<LearnTodayCheckPointer[]>([])
 const lockHeader = computed(() => lessonLock.value ? listedChecks.value.find(check => check.reference === lessonLock.value!.reference) ?? lessonLock.value : null)
 const lockHeaders = computed(() => lockHeader.value ? [lockHeader.value] : [])
+const planNotices = computed(() => planNotice && !started.value ? [planNotice] : [])
+watch(() => checkLists.value.length, (length) => { if (!length) listedChecks.value = [] })
+const planContext = computed(() => checkLists.value.length && (lessonLock.value || listedChecks.value.some(check => check.state === 'ready')) ? 'check' as const : 'session' as const)
 let meaningfulStartRetryAttempt = 0
 let meaningfulStartRetryTimer: ReturnType<typeof setTimeout> | undefined
 let meaningfulStartDisposed = false
@@ -110,6 +127,7 @@ onScopeDispose(() => { if (LEARN_MEASUREMENT_CAPABILITIES.responses) contentGene
 watch(contentRevoked, (revoked) => {
   if (!revoked) return
   contentGeneration++
+  submitRetry.cancel()
   hint.value = null
   reveal.value = null
   if (feedback.value?.feedback) feedback.value = { ...feedback.value, feedback: undefined }
@@ -246,13 +264,33 @@ async function submit() {
   if (!isOnline.value || busy.value || !canContinue.value) return
   busy.value = true; error.value = null
   const generation = contentGeneration
+  const sessionId = candidate.studySessionId
+  const stale = () => submitRetry.disposed() || generation !== contentGeneration || contentRevoked.value || candidate.studySessionId !== sessionId
+  const response = transferResponse.value.trim()
+  const payload = JSON.stringify([response, confidence.value])
+  if (unwrittenSubmitPayload !== null && unwrittenSubmitPayload !== payload) submitKey.value = null
+  unwrittenSubmitPayload = null
   submitKey.value ??= makeKey('learn-v2-attempt')
   try {
-    const result = await submitMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: sessionRevision.value, expectedContentRevision: contentRevision.value, expectedPlanRecordRevision: candidate.planRecordRevision, expectedBlueprintRecordRevision: candidate.blueprintRecordRevision, response: transferResponse.value.trim(), confidence: confidence.value as number, idempotencyKey: submitKey.value, ...assessmentAddress(assessmentOpportunityId.value) }) as Feedback & { status: 'completed' | 'in_progress' }
-    if (generation !== contentGeneration || contentRevoked.value) return
-    if (result.status === 'in_progress') { scorePending.value = true; notice.value = 'Scoring is still in progress. Use retry to reconcile this attempt.'; return }
+    const args = { studySessionId: sessionId as never, expectedSessionRevision: sessionRevision.value, expectedContentRevision: contentRevision.value, expectedPlanRecordRevision: candidate.planRecordRevision, expectedBlueprintRecordRevision: candidate.blueprintRecordRevision, response, confidence: confidence.value as number, idempotencyKey: submitKey.value, ...assessmentAddress(assessmentOpportunityId.value) }
+    const result = await submitRetry.run(() => submitMutation.mutate(args)) as SubmitResult
+    if (stale()) return
+    if (isVerificationIncomplete(result)) {
+      unwrittenSubmitPayload = payload
+      error.value = 'Could not submit your response. Try again.'
+      return
+    }
+    if (result.status === 'in_progress' || (result.status === 'blocked' && SAVED_UNSCORED_CODES.has(result.code))) { scorePending.value = true; notice.value = 'Scoring is still in progress. Use retry to reconcile this attempt.'; return }
+    if (result.status !== 'completed') {
+      if (!result.retryable) submitKey.value = null
+      error.value = 'Could not submit your response. Try again.'
+      return
+    }
     feedback.value = result; scorePending.value = false; emit('completed'); move('feedback')
-  } catch (cause) { error.value = getErrorMessage(cause, 'Could not submit your response. Try again.') }
+  } catch (cause) {
+    if (stale()) return
+    error.value = getErrorMessage(cause, 'Could not submit your response. Try again.')
+  }
   finally { busy.value = false }
 }
 async function retryScore() { await submit() }
@@ -294,6 +332,7 @@ async function retryScore() { await submit() }
 
     <div class="mt-5 space-y-4">
       <LearnV2MeasurementTodayChecks v-for="(lock, index) in checkLists" :key="index" :envelope="checkPointers" :lock @checks="listedChecks = $event" />
+      <LearnV2TodayPlanNotice v-for="plan in planNotices" :key="plan.kind" :notice="plan" :context="planContext" />
       <p v-if="!isOnline" id="learn-v2-offline-notice" data-testid="learn-v2-offline-notice" role="status" class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm leading-6 text-amber-100 forced-colors:border-current">Server-scored sessions require a connection. No offline attempt is queued.</p>
       <p v-if="contentPaused" role="status" data-testid="learn-v2-content-paused" class="flex items-start gap-2 rounded-lg border border-border px-4 py-3 text-sm leading-6 text-foreground forced-colors:border-current"><CircleAlert class="mt-1 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ contentPaused.message }}</span></p>
       <p v-if="error" role="alert" data-testid="learn-v2-error" class="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm leading-6 text-destructive forced-colors:border-current">{{ error }}</p>
