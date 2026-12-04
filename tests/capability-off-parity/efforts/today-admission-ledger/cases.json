@@ -8,6 +8,11 @@
       { "component": "", "source": "learnMeasurementTodayLedgers.by_userId", "range": true, "documents": 0, "bytes": 0 },
       { "component": "", "source": "users.by_tokenIdentifier", "range": true, "documents": 1, "bytes": 190 }
     ] } },
+  { "id": "presentation-budget-disabled", "entry": "convex:learnV2Today:recordPresentationWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "status": "unavailable" } }, "reads": [] } },
+  { "id": "scheduled-presentation-budget-disabled", "entry": "scheduled:convex:learnV2Today:recordPresentationWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "status": "unavailable" } }, "reads": [] } },
+
   { "id": "access-availability-disabled", "entry": "convex:learnV2Access:setTodayDeliveryAvailability", "mode": "disabled",
     "disabled": { "outcome": { "kind": "return", "value": { "enabled": false } }, "reads": [] } },
   { "id": "scheduled-access-availability-disabled", "entry": "scheduled:convex:learnV2Access:setTodayDeliveryAvailability", "mode": "disabled",
@@ -16,15 +21,7 @@
     "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [] } },
   { "id": "scheduled-access-coverage-disabled", "entry": "scheduled:convex:learnV2Access:recordTodayDeliveryCoverage", "mode": "disabled",
     "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [] } },
-  { "id": "presentation-budget-disabled", "entry": "convex:learnV2Today:recordPresentationWithinBudget", "mode": "disabled",
-    "disabled": { "outcome": { "kind": "return", "value": { "status": "disabled" } }, "reads": [
-      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
-      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
-      { "component": "", "source": "learnMeasurementTodayLedgers.by_userId", "range": true, "documents": 0, "bytes": 0 },
-      { "component": "", "source": "users.by_tokenIdentifier", "range": true, "documents": 1, "bytes": 190 }
-    ] } },
-  { "id": "scheduled-presentation-budget-disabled", "entry": "scheduled:convex:learnV2Today:recordPresentationWithinBudget", "mode": "disabled",
-    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Learn V2 access denied" }, "reads": [] } },
+
   { "id": "plan-expiry-budget-disabled", "entry": "convex:learnV2Plans:markExpiredWithinBudget", "mode": "disabled",
     "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Learning Void not found" }, "reads": [
       { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
@@ -49,5 +46,170 @@
       { "component": "", "source": "users.by_tokenIdentifier", "range": true, "documents": 1, "bytes": 190 }
     ] } },
   { "id": "scheduled-plan-reflow-budget-disabled", "entry": "scheduled:convex:learnV2Plans:reflowWithinBudget", "mode": "disabled",
-    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Learn V2 access denied" }, "reads": [] } }
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Learn V2 access denied" }, "reads": [] } },
+
+  { "id": "due-legacy-sweep-disabled", "entry": "convex:learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [
+      { "component": "", "source": "learnAssessmentOpportunities.byTodayAdmissionWorkPlanPinIdPhaseContextKindPurposeKindCloseAt", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+  { "id": "scheduled-due-legacy-sweep-disabled", "entry": "scheduled:convex:learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [
+      { "component": "", "source": "learnAssessmentOpportunities.byTodayAdmissionWorkPlanPinIdPhaseContextKindPurposeKindCloseAt", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+  { "id": "due-legacy-close-disabled", "entry": "convex:learnV2MeasurementDueWork:closeLegacyDelayedCheck", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [
+      { "component": "", "source": "learnAssessmentOpportunities.by_id", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+  { "id": "scheduled-due-legacy-close-disabled", "entry": "scheduled:convex:learnV2MeasurementDueWork:closeLegacyDelayedCheck", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [
+      { "component": "", "source": "learnAssessmentOpportunities.by_id", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+  { "id": "due-retry-budget-disabled", "entry": "convex:learnV2MeasurementDueWork:retryAdmissionWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [] } },
+  { "id": "scheduled-due-retry-budget-disabled", "entry": "scheduled:convex:learnV2MeasurementDueWork:retryAdmissionWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [] } },
+  { "id": "due-retry-admission-disabled", "entry": "convex:learnV2MeasurementDueWork:retryTodayCheckAdmission", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [] } },
+  { "id": "scheduled-due-retry-admission-disabled", "entry": "scheduled:convex:learnV2MeasurementDueWork:retryTodayCheckAdmission", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [] } },
+  { "id": "due-authority-change-disabled", "entry": "convex:learnV2MeasurementDueWork:applyTodayAuthorityChange", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [
+      { "component": "", "source": "learnMeasurementDueWork.by_id", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+  { "id": "scheduled-due-authority-change-disabled", "entry": "scheduled:convex:learnV2MeasurementDueWork:applyTodayAuthorityChange", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [
+      { "component": "", "source": "learnMeasurementDueWork.by_id", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+  { "id": "due-retire-void-work-disabled", "entry": "convex:learnV2MeasurementDueWork:retireVoidCheckWork", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [
+      { "component": "", "source": "learnMeasurementDueWork.by_id", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+  { "id": "scheduled-due-retire-void-work-disabled", "entry": "scheduled:convex:learnV2MeasurementDueWork:retireVoidCheckWork", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [
+      { "component": "", "source": "learnMeasurementDueWork.by_id", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+  { "id": "due-close-invalidated-disabled", "entry": "convex:learnV2MeasurementDueWork:closeInvalidatedTodayAdmission", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [
+      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "learnMeasurementTodayAuthorities.by_id", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+  { "id": "scheduled-due-close-invalidated-disabled", "entry": "scheduled:convex:learnV2MeasurementDueWork:closeInvalidatedTodayAdmission", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [
+      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "learnMeasurementTodayAuthorities.by_id", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+  { "id": "due-today-work-batch-disabled", "entry": "convex:learnV2MeasurementDueWork:processTodayWorkBatch", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [
+      { "component": "", "source": "learnMeasurementDueWork.by_id", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+  { "id": "scheduled-due-today-work-batch-disabled", "entry": "scheduled:convex:learnV2MeasurementDueWork:processTodayWorkBatch", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [
+      { "component": "", "source": "learnMeasurementDueWork.by_id", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+  { "id": "due-materialize-budget-disabled", "entry": "convex:learnV2MeasurementDueWork:materializeEligibilityWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "complete": false, "cursor": null, "processed": 0, "sequence": 0, "status": "unavailable" } }, "reads": [] } },
+  { "id": "scheduled-due-materialize-budget-disabled", "entry": "scheduled:convex:learnV2MeasurementDueWork:materializeEligibilityWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "complete": false, "cursor": null, "processed": 0, "sequence": 0, "status": "unavailable" } }, "reads": [] } },
+
+  { "id": "canvas-prepare-budget-disabled", "entry": "convex:learnAdaptiveCanvas:prepareCanvasWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "not_admitted", "observations": "no_observations", "reasonCode": "assessment_unavailable" } }, "reads": [] } },
+  { "id": "scheduled-canvas-prepare-budget-disabled", "entry": "scheduled:convex:learnAdaptiveCanvas:prepareCanvasWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "not_admitted", "observations": "no_observations", "reasonCode": "assessment_unavailable" } }, "reads": [] } },
+  { "id": "canvas-start-budget-disabled", "entry": "convex:learnAdaptiveCanvas:startCanvasWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "not_admitted", "observations": "no_observations", "reasonCode": "assessment_unavailable" } }, "reads": [] } },
+  { "id": "scheduled-canvas-start-budget-disabled", "entry": "scheduled:convex:learnAdaptiveCanvas:startCanvasWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "not_admitted", "observations": "no_observations", "reasonCode": "assessment_unavailable" } }, "reads": [] } },
+  { "id": "canvas-attach-budget-disabled", "entry": "convex:learnAdaptiveCanvas:attachWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "not_admitted", "observations": "no_observations", "reasonCode": "assessment_unavailable" } }, "reads": [] } },
+  { "id": "scheduled-canvas-attach-budget-disabled", "entry": "scheduled:convex:learnAdaptiveCanvas:attachWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "not_admitted", "observations": "no_observations", "reasonCode": "assessment_unavailable" } }, "reads": [] } },
+  { "id": "canvas-deliver-budget-disabled", "entry": "convex:learnAdaptiveCanvas:deliverCanvasWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "admission": { "reasonCode": "unavailable", "status": "denied", "version": "learn-v2.help-admission.v1" }, "value": null } }, "reads": [] } },
+  { "id": "scheduled-canvas-deliver-budget-disabled", "entry": "scheduled:convex:learnAdaptiveCanvas:deliverCanvasWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "admission": { "reasonCode": "unavailable", "status": "denied", "version": "learn-v2.help-admission.v1" }, "value": null } }, "reads": [] } },
+  { "id": "canvas-submit-budget-disabled", "entry": "convex:learnAdaptiveCanvas:submitCanvasWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "retryable", "reasonCode": "verification_incomplete", "version": "learn-v2.responses.v1" } }, "reads": [] } },
+  { "id": "scheduled-canvas-submit-budget-disabled", "entry": "scheduled:convex:learnAdaptiveCanvas:submitCanvasWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "retryable", "reasonCode": "verification_incomplete", "version": "learn-v2.responses.v1" } }, "reads": [] } },
+
+  { "id": "assessment-grant-budget-disabled", "entry": "convex:learnV2Assessments:grantWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "reasonCodes": ["assessment_unavailable"], "status": "unavailable", "version": "learn-v2.public-api.v1" } }, "reads": [] } },
+  { "id": "scheduled-assessment-grant-budget-disabled", "entry": "scheduled:convex:learnV2Assessments:grantWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "reasonCodes": ["assessment_unavailable"], "status": "unavailable", "version": "learn-v2.public-api.v1" } }, "reads": [] } },
+  { "id": "assessment-deliver-budget-disabled", "entry": "convex:learnV2Assessments:deliverAssessmentWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "admission": { "reasonCode": "unavailable", "status": "denied", "version": "learn-v2.help-admission.v1" }, "value": null } }, "reads": [] } },
+  { "id": "scheduled-assessment-deliver-budget-disabled", "entry": "scheduled:convex:learnV2Assessments:deliverAssessmentWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "admission": { "reasonCode": "unavailable", "status": "denied", "version": "learn-v2.help-admission.v1" }, "value": null } }, "reads": [] } },
+  { "id": "assessment-delivery-disabled", "entry": "convex:learnV2Assessments:getAssessmentDelivery", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "admission": { "reasonCode": "unavailable", "status": "denied", "version": "learn-v2.help-admission.v1" }, "value": null } }, "reads": [
+      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "learnAssessmentOpportunities.by_id", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+  { "id": "assessment-state-deliver-budget-disabled", "entry": "convex:learnV2Assessments:deliverAssessmentStateWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "admission": { "reasonCode": "unavailable", "status": "denied", "version": "learn-v2.help-admission.v1" }, "value": null } }, "reads": [] } },
+  { "id": "scheduled-assessment-state-deliver-budget-disabled", "entry": "scheduled:convex:learnV2Assessments:deliverAssessmentStateWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "admission": { "reasonCode": "unavailable", "status": "denied", "version": "learn-v2.help-admission.v1" }, "value": null } }, "reads": [] } },
+  { "id": "assessment-state-delivery-disabled", "entry": "convex:learnV2Assessments:getAssessmentStateDelivery", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "admission": { "reasonCode": "unavailable", "status": "denied", "version": "learn-v2.help-admission.v1" }, "value": null } }, "reads": [
+      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "learnAssessmentOpportunities.by_id", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+
+  { "id": "mastery-accept-budget-disabled", "entry": "convex:learnV2Mastery:acceptMasteryWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "retryable", "reasonCode": "verification_incomplete", "version": "learn-v2.responses.v1" } }, "reads": [] } },
+  { "id": "scheduled-mastery-accept-budget-disabled", "entry": "scheduled:convex:learnV2Mastery:acceptMasteryWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "retryable", "reasonCode": "verification_incomplete", "version": "learn-v2.responses.v1" } }, "reads": [] } },
+  { "id": "mastery-compat-budget-disabled", "entry": "convex:learnV2Mastery:acceptCompatibilityWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "retryable", "reasonCode": "verification_incomplete", "version": "learn-v2.responses.v1" } }, "reads": [] } },
+  { "id": "scheduled-mastery-compat-budget-disabled", "entry": "scheduled:convex:learnV2Mastery:acceptCompatibilityWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "retryable", "reasonCode": "verification_incomplete", "version": "learn-v2.responses.v1" } }, "reads": [] } },
+  { "id": "mastery-stored-today-budget-disabled", "entry": "convex:learnV2Mastery:acceptStoredTodayWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "retryable", "reasonCode": "verification_incomplete", "version": "learn-v2.responses.v1" } }, "reads": [] } },
+  { "id": "scheduled-mastery-stored-today-budget-disabled", "entry": "scheduled:convex:learnV2Mastery:acceptStoredTodayWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "retryable", "reasonCode": "verification_incomplete", "version": "learn-v2.responses.v1" } }, "reads": [] } },
+  { "id": "mastery-stored-today-disabled", "entry": "convex:learnV2Mastery:acceptStoredTodayMasterySubmission", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [
+      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "learnAssessmentOpportunities.by_id", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+  { "id": "scheduled-mastery-stored-today-disabled", "entry": "scheduled:convex:learnV2Mastery:acceptStoredTodayMasterySubmission", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Unauthenticated" }, "reads": [] } },
+
+  { "id": "responses-accept-budget-disabled", "entry": "convex:learnV2Responses:acceptResponseWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "retryable", "reasonCode": "verification_incomplete", "version": "learn-v2.responses.v1" } }, "reads": [] } },
+  { "id": "scheduled-responses-accept-budget-disabled", "entry": "scheduled:convex:learnV2Responses:acceptResponseWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "kind": "retryable", "reasonCode": "verification_incomplete", "version": "learn-v2.responses.v1" } }, "reads": [] } },
+  { "id": "responses-terminalize-budget-disabled", "entry": "convex:learnV2Responses:terminalizeResponseWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "reasonCodes": ["unavailable"], "status": "unavailable", "version": "learn-v2.public-api.v1" } }, "reads": [] } },
+  { "id": "scheduled-responses-terminalize-budget-disabled", "entry": "scheduled:convex:learnV2Responses:terminalizeResponseWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "reasonCodes": ["unavailable"], "status": "unavailable", "version": "learn-v2.public-api.v1" } }, "reads": [] } },
+
+  { "id": "journey-mission-budget-disabled", "entry": "convex:learnV2Journey:deliverMissionWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "admission": { "reasonCode": "unavailable", "status": "denied", "version": "learn-v2.help-admission.v1" }, "value": null } }, "reads": [] } },
+  { "id": "scheduled-journey-mission-budget-disabled", "entry": "scheduled:convex:learnV2Journey:deliverMissionWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "admission": { "reasonCode": "unavailable", "status": "denied", "version": "learn-v2.help-admission.v1" }, "value": null } }, "reads": [] } },
+  { "id": "journey-current-mission-budget-disabled", "entry": "convex:learnV2Journey:deliverCurrentMissionWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "admission": { "reasonCode": "unavailable", "status": "denied", "version": "learn-v2.help-admission.v1" }, "value": null } }, "reads": [] } },
+  { "id": "scheduled-journey-current-mission-budget-disabled", "entry": "scheduled:convex:learnV2Journey:deliverCurrentMissionWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "admission": { "reasonCode": "unavailable", "status": "denied", "version": "learn-v2.help-admission.v1" }, "value": null } }, "reads": [] } },
+
+  { "id": "study-start-budget-disabled", "entry": "convex:learnV2SessionContent:startStudyWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "reasonCode": "evidence_unavailable", "status": "unavailable" } }, "reads": [] } },
+  { "id": "scheduled-study-start-budget-disabled", "entry": "scheduled:convex:learnV2SessionContent:startStudyWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "reasonCode": "evidence_unavailable", "status": "unavailable" } }, "reads": [] } },
+  { "id": "study-deliver-budget-disabled", "entry": "convex:learnV2SessionContent:deliverStudyWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "admission": { "reasonCode": "unavailable", "status": "denied", "version": "learn-v2.help-admission.v1" }, "value": null } }, "reads": [] } },
+  { "id": "scheduled-study-deliver-budget-disabled", "entry": "scheduled:convex:learnV2SessionContent:deliverStudyWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "admission": { "reasonCode": "unavailable", "status": "denied", "version": "learn-v2.help-admission.v1" }, "value": null } }, "reads": [] } },
+
+  { "id": "documents-commit-ingestion-failure-disabled", "entry": "convex:documents:commitIngestionFailure", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "status": "already_unavailable" } }, "reads": [
+      { "component": "", "source": "documents.by_id", "range": true, "documents": 0, "bytes": 0 }
+    ] } },
+  { "id": "scheduled-documents-commit-ingestion-failure-disabled", "entry": "scheduled:convex:documents:commitIngestionFailure", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "status": "already_unavailable" } }, "reads": [
+      { "component": "", "source": "documents.by_id", "range": true, "documents": 0, "bytes": 0 }
+    ] } }
 ]
