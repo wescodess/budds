@@ -2004,3 +2004,474 @@ describe('server-decided report view', () => {
     expect(await ready(foreign)).toMatchObject({ report: { manifest: { reportRunId: runId } }, outcome: null, announcement: null })
   })
 })
+
+describe('scoped report revocation', () => {
+  async function grantOwnerLearnV2(f: Awaited<ReturnType<typeof fixture>>) {
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    await f.t.run(async (ctx) => {
+      const existing = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER)).unique()
+      if (!existing) {
+        await ctx.db.insert('users', {
+          tokenIdentifier: OWNER,
+          name: 'Learner 1',
+          learnV2Entitlement: { enabled: true, updatedAt: REPORT_NOW },
+        })
+      } else {
+        await ctx.db.patch(existing._id, { learnV2Entitlement: { enabled: true, updatedAt: REPORT_NOW } })
+      }
+    })
+  }
+
+  async function startSealedAndBuildingRuns(f: Awaited<ReturnType<typeof fixture>>) {
+    const sealedRunId = await f.begin()
+    expect(await f.complete(sealedRunId)).toMatchObject({ status: 'sealed' })
+    await drainScheduled(f.t)
+    vi.setSystemTime(REPORT_NOW + 1)
+    const buildingRunId = await f.begin({
+      cutoff: REPORT_NOW + 1,
+      idempotencyKey: 'report-fixture-command-in-progress',
+    })
+    await f.t.mutation(internal.learnV2MeasurementReports.pinReportOwners, { reportRunId: buildingRunId })
+    return { sealedRunId, buildingRunId }
+  }
+
+  test('deleting unrelated documents, failed uploads, unrelated folders, and unrelated sources preserves seals and in-progress builds', async () => {
+    const f = await fixture()
+    await grantOwnerLearnV2(f)
+    const owner = f.sources[0]!
+    const learner = f.t.withIdentity({ tokenIdentifier: OWNER })
+    const { sealedRunId, buildingRunId } = await startSealedAndBuildingRuns(f)
+
+    const unrelated = await f.t.run(async (ctx) => {
+      const plainDocId = await ctx.db.insert('documents', {
+        userId: OWNER,
+        folderId: owner.folderId,
+        filename: 'unrelated-notes.md',
+        fileSize: 128,
+        status: 'success',
+        sourceRevision: 'sha256:unrelated',
+        contentHash: 'unrelated',
+      })
+      const personalLineageId = await ctx.db.insert('learnArtifactLineages', {
+        ...owner.base,
+        evidenceStatus: 'available',
+        artifact: { kind: 'document', id: plainDocId },
+        key: 'whole',
+        revision: 'sha256:unrelated',
+        payloadDigest: 'a'.repeat(64),
+        lineageVersion: 'learn-v2.artifact-lineage.v1',
+        manifestDigest: 'b'.repeat(64),
+        classification: 'genuine_personal_work',
+        authority: 'personal_authorship',
+        authorityVersion: 'learn-v2.artifact-preparation.v1',
+        derivation: 'original',
+        originCount: 0,
+        caseCount: 0,
+        sourceCount: 1,
+      })
+      await ctx.db.insert('learnArtifactSourceLinks', {
+        ...owner.base,
+        evidenceStatus: 'available',
+        lineageId: personalLineageId,
+        dependency: { kind: 'document', documentId: plainDocId, sourceRevision: 'sha256:unrelated' },
+      })
+
+      const failedUserDocId = await ctx.db.insert('documents', {
+        userId: OWNER,
+        folderId: owner.folderId,
+        filename: 'broken-upload.pdf',
+        fileSize: 64,
+        status: 'failed',
+        failureReason: 'Parse failed',
+      })
+      const failedInternalDocId = await ctx.db.insert('documents', {
+        userId: OWNER,
+        folderId: owner.folderId,
+        filename: 'broken-upload-internal.pdf',
+        fileSize: 64,
+        status: 'failed',
+        failureReason: 'Parse failed',
+      })
+
+      const unrelatedFolderId = await ctx.db.insert('folders', {
+        userId: OWNER,
+        name: 'Unrelated Folder',
+        documentCount: 1,
+      })
+      const unrelatedSubfolderId = await ctx.db.insert('folders', {
+        userId: OWNER,
+        name: 'Unrelated Subfolder',
+        parentId: unrelatedFolderId,
+        documentCount: 1,
+      })
+      await ctx.db.insert('documents', {
+        userId: OWNER,
+        folderId: unrelatedFolderId,
+        filename: 'folder-note.txt',
+        fileSize: 32,
+        status: 'success',
+      })
+      await ctx.db.insert('documents', {
+        userId: OWNER,
+        folderId: unrelatedSubfolderId,
+        filename: 'subfolder-note.txt',
+        fileSize: 32,
+        status: 'success',
+      })
+
+      const unrelatedIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: OWNER,
+        learningVoidId: owner.learningVoidId,
+        origin: 'user_url',
+        externalKey: 'unrelated-url-source',
+        canonicalUrl: 'https://example.com/unrelated',
+        publicLocator: 'https://example.com/',
+      })
+      const unrelatedSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: OWNER,
+        learningVoidId: owner.learningVoidId,
+        sourceIdentityId: unrelatedIdentityId,
+        blueprintRevisionId: owner.scope.blueprintRevisionId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        conflictStatus: 'clear',
+        createdAt: REPORT_NOW,
+      })
+      await ctx.db.insert('learnSourceExcerpts', {
+        userId: OWNER,
+        sourceSnapshotId: unrelatedSnapshotId,
+        locator: 'https://example.com/',
+        excerpt: 'Unused reading excerpt',
+        rightsStatus: 'permitted',
+      })
+
+      return { plainDocId, failedUserDocId, failedInternalDocId, unrelatedFolderId, unrelatedSnapshotId }
+    })
+
+    await learner.mutation(api.documents.deleteDocument, { id: unrelated.plainDocId })
+    await learner.mutation(api.documents.deleteDocument, { id: unrelated.failedUserDocId })
+    await f.t.mutation(internal.documents.removeFailedDocument, { id: unrelated.failedInternalDocId })
+    await learner.mutation(api.folders.deleteFolder, { id: unrelated.unrelatedFolderId })
+    await learner.mutation(api.learnV2Sources.markUnavailable, {
+      sourceSnapshotId: unrelated.unrelatedSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'unrelated-source-mark-unavailable-01',
+      reason: 'source_deleted',
+    })
+
+    const watermarkBeforeDrain = await f.t.run(ctx => ctx.db.get(owner.watermarkId))
+    expect(watermarkBeforeDrain?.reportRevokedAt).toBeUndefined()
+
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: sealedRunId }))
+      .toMatchObject({ status: 'sealed', reportRunId: sealedRunId })
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: sealedRunId, cursor: null }))
+      .toMatchObject({ status: 'aggregate_page' })
+
+    await drainScheduled(f.t)
+
+    const scheduled = await f.t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
+    expect(scheduled.some(job => job.name === 'learnV2Retention:invalidateReportRows')).toBe(false)
+    expect(await f.t.run(ctx => ctx.db.get(sealedRunId))).toMatchObject({ status: 'sealed' })
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: sealedRunId }))
+      .toMatchObject({ status: 'sealed', reportRunId: sealedRunId })
+    expect(await f.t.run(ctx => ctx.db.get(buildingRunId))).toMatchObject({ status: 'sealed' })
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: buildingRunId }))
+      .toMatchObject({ status: 'sealed', reportRunId: buildingRunId })
+  }, 30_000)
+
+  test.each([
+    'backing_document',
+    'folder_containing_backing_document',
+    'direct_document_evidence_link',
+    'source_mark_unavailable',
+    'source_excerpt_support',
+  ] as const)('deleting measurement-relevant %s revokes earlier seals and fails in-progress builds', async scenario => {
+    const f = await fixture()
+    await grantOwnerLearnV2(f)
+    const owner = f.sources[0]!
+    const learner = f.t.withIdentity({ tokenIdentifier: OWNER })
+    const { sealedRunId, buildingRunId } = await startSealedAndBuildingRuns(f)
+
+    if (scenario === 'backing_document') {
+      await learner.mutation(api.documents.deleteDocument, { id: owner.documentId })
+    } else if (scenario === 'folder_containing_backing_document') {
+      const otherFolderId = await f.t.run(async (ctx) => {
+        const folderId = await ctx.db.insert('folders', { userId: OWNER, name: 'External Source Folder', documentCount: 1 })
+        await ctx.db.patch(owner.documentId, { folderId })
+        return folderId
+      })
+      await learner.mutation(api.folders.deleteFolder, { id: otherFolderId })
+    } else if (scenario === 'direct_document_evidence_link') {
+      const linkedDocId = await f.t.run(async (ctx) => {
+        const docId = await ctx.db.insert('documents', {
+          userId: OWNER,
+          folderId: owner.folderId,
+          filename: 'direct-evidence.md',
+          fileSize: 64,
+          status: 'success',
+          sourceRevision: 'sha256:direct',
+          contentHash: 'direct',
+        })
+        await ctx.db.insert('learnResponseEvidenceLinks', {
+          ...owner.base,
+          learningVoidId: owner.learningVoidId,
+          aggregate: { learningVoidId: owner.learningVoidId },
+          submissionId: owner.outcomes[0]!.submissionId,
+          evidenceStatus: 'available',
+          dependency: { kind: 'document', documentId: docId, sourceRevision: 'sha256:direct' },
+        })
+        return docId
+      })
+      await learner.mutation(api.documents.deleteDocument, { id: linkedDocId })
+    } else if (scenario === 'source_mark_unavailable') {
+      await f.t.run(ctx => ctx.db.patch(owner.sourceSnapshotId, { blueprintRevisionId: owner.scope.blueprintRevisionId }))
+      await learner.mutation(api.learnV2Sources.markUnavailable, {
+        sourceSnapshotId: owner.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: 'relevant-source-mark-unavailable-01',
+        reason: 'source_deleted',
+      })
+    } else {
+      const excerptIdentityId = await f.t.run(async (ctx) => {
+        const identityId = await ctx.db.insert('learnSourceIdentities', {
+          userId: OWNER,
+          learningVoidId: owner.learningVoidId,
+          origin: 'user_url',
+          externalKey: 'excerpt-only-support',
+          canonicalUrl: 'https://example.com/excerpt-support',
+          publicLocator: 'https://example.com/',
+        })
+        const snapshotId = await ctx.db.insert('learnSourceSnapshots', {
+          userId: OWNER,
+          learningVoidId: owner.learningVoidId,
+          sourceIdentityId: identityId,
+          revision: 1,
+          recordRevision: 1,
+          status: 'user_accepted',
+          effectiveStatus: 'user_accepted',
+          rightsStatus: 'permitted',
+          conflictStatus: 'clear',
+          createdAt: REPORT_NOW,
+        })
+        const excerptId = await ctx.db.insert('learnSourceExcerpts', {
+          userId: OWNER,
+          sourceSnapshotId: snapshotId,
+          locator: 'https://example.com/',
+          excerpt: 'Supported claim text',
+          rightsStatus: 'permitted',
+        })
+        const existingSupport = (await ctx.db.get(owner.rows.learnMeasurementSupports))!
+        const { _id, _creationTime, ...supportFields } = existingSupport
+        await ctx.db.insert('learnMeasurementSupports', {
+          ...supportFields,
+          sourceSnapshotId: owner.sourceSnapshotId,
+          sourceExcerptId: excerptId,
+        })
+        return identityId
+      })
+      await f.t.mutation(internal.learnV2Retention.purgeSourceEvidence, { userId: OWNER, sourceIdentityId: excerptIdentityId })
+    }
+
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: sealedRunId }))
+      .toEqual(failedReceipt)
+    await f.t.action(internal.learnV2MeasurementReports.buildReportBatch, { reportRunId: buildingRunId })
+    expect(await f.t.run(ctx => ctx.db.get(buildingRunId))).toMatchObject({ status: 'failed', reasonCode: 'source_invalidated' })
+    await drainScheduled(f.t)
+    expect(await f.t.run(ctx => ctx.db.get(sealedRunId))).toMatchObject({ status: 'stale', reasonCode: 'source_invalidated' })
+  }, 30_000)
+
+  test.each(['account_deletion', 'void_folder_deletion', 'void_foundation_deletion'] as const)('%s still triggers full revocation', async kind => {
+    const f = await fixture()
+    const learner = f.t.withIdentity({ tokenIdentifier: OWNER })
+    const { sealedRunId, buildingRunId } = await startSealedAndBuildingRuns(f)
+
+    if (kind === 'account_deletion') {
+      await learner.mutation(internal.accountDeletion.deleteCurrentUser, {})
+    } else {
+      const emptyVoidFolderId = await f.t.run(async (ctx) => {
+        const folderId = await ctx.db.insert('folders', { userId: OWNER, name: 'Empty Void Folder', documentCount: 0 })
+        await ctx.db.insert('learningVoids', {
+          userId: OWNER,
+          folderId,
+          title: 'Separate Void without measurement rows',
+          status: 'draft',
+          revision: 1,
+          createdAt: REPORT_NOW,
+          updatedAt: REPORT_NOW,
+        })
+        return folderId
+      })
+      if (kind === 'void_folder_deletion') {
+        await learner.mutation(api.folders.deleteFolder, { id: emptyVoidFolderId })
+      } else {
+        await f.t.mutation(internal.learnV2Retention.deleteFolderFoundation, { userId: OWNER, folderId: emptyVoidFolderId })
+      }
+    }
+
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: sealedRunId }))
+      .toEqual(failedReceipt)
+    await f.t.action(internal.learnV2MeasurementReports.buildReportBatch, { reportRunId: buildingRunId })
+    expect(await f.t.run(ctx => ctx.db.get(buildingRunId))).toMatchObject({ status: 'failed', reasonCode: 'source_invalidated' })
+  }, 30_000)
+
+  test.each([
+    'document_identities_overflow',
+    'source_snapshots_overflow',
+    'snapshot_excerpts_overflow',
+    'artifact_links_overflow',
+    'folder_docs_overflow',
+  ] as const)('fails closed and revokes when bounded relevance probe hits %s', async overflowCase => {
+    const f = await fixture()
+    await grantOwnerLearnV2(f)
+    const owner = f.sources[0]!
+    const learner = f.t.withIdentity({ tokenIdentifier: OWNER })
+    const { sealedRunId, buildingRunId } = await startSealedAndBuildingRuns(f)
+
+    if (overflowCase === 'document_identities_overflow') {
+      const docId = await f.t.run(async (ctx) => {
+        const id = await ctx.db.insert('documents', { userId: OWNER, folderId: owner.folderId, filename: 'many-identities.md', fileSize: 16, status: 'success' })
+        for (let index = 0; index < 9; index++) {
+          await ctx.db.insert('learnSourceIdentities', {
+            userId: OWNER,
+            learningVoidId: owner.learningVoidId,
+            origin: 'folder_document',
+            externalKey: `many-id-${index}`,
+            folderDocumentId: id,
+          })
+        }
+        return id
+      })
+      await learner.mutation(api.documents.deleteDocument, { id: docId })
+    } else if (overflowCase === 'source_snapshots_overflow') {
+      const snapshotId = await f.t.run(async (ctx) => {
+        const identityId = await ctx.db.insert('learnSourceIdentities', {
+          userId: OWNER,
+          learningVoidId: owner.learningVoidId,
+          origin: 'user_url',
+          externalKey: 'many-snapshots-source',
+          canonicalUrl: 'https://example.com/many-snapshots',
+          publicLocator: 'https://example.com/',
+        })
+        let lastSnapshotId!: Id<'learnSourceSnapshots'>
+        for (let index = 0; index < 9; index++) {
+          lastSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+            userId: OWNER,
+            learningVoidId: owner.learningVoidId,
+            sourceIdentityId: identityId,
+            blueprintRevisionId: owner.scope.blueprintRevisionId,
+            revision: index + 1,
+            recordRevision: 1,
+            status: 'user_accepted',
+            effectiveStatus: 'user_accepted',
+            rightsStatus: 'permitted',
+            conflictStatus: 'clear',
+            createdAt: REPORT_NOW,
+          })
+        }
+        return lastSnapshotId
+      })
+      await learner.mutation(api.learnV2Sources.markUnavailable, {
+        sourceSnapshotId: snapshotId,
+        expectedRevision: 1,
+        idempotencyKey: 'overflow-snapshots-mark-unavailable-01',
+        reason: 'source_deleted',
+      })
+    } else if (overflowCase === 'snapshot_excerpts_overflow') {
+      const snapshotId = await f.t.run(async (ctx) => {
+        const identityId = await ctx.db.insert('learnSourceIdentities', {
+          userId: OWNER,
+          learningVoidId: owner.learningVoidId,
+          origin: 'user_url',
+          externalKey: 'many-excerpts-source',
+          canonicalUrl: 'https://example.com/many-excerpts',
+          publicLocator: 'https://example.com/',
+        })
+        const snapId = await ctx.db.insert('learnSourceSnapshots', {
+          userId: OWNER,
+          learningVoidId: owner.learningVoidId,
+          sourceIdentityId: identityId,
+          blueprintRevisionId: owner.scope.blueprintRevisionId,
+          revision: 1,
+          recordRevision: 1,
+          status: 'user_accepted',
+          effectiveStatus: 'user_accepted',
+          rightsStatus: 'permitted',
+          conflictStatus: 'clear',
+          createdAt: REPORT_NOW,
+        })
+        for (let index = 0; index < 9; index++) {
+          await ctx.db.insert('learnSourceExcerpts', {
+            userId: OWNER,
+            sourceSnapshotId: snapId,
+            locator: 'https://example.com/',
+            excerpt: `Excerpt ${index}`,
+            rightsStatus: 'permitted',
+          })
+        }
+        return snapId
+      })
+      await learner.mutation(api.learnV2Sources.markUnavailable, {
+        sourceSnapshotId: snapshotId,
+        expectedRevision: 1,
+        idempotencyKey: 'overflow-excerpts-mark-unavailable-01',
+        reason: 'source_deleted',
+      })
+    } else if (overflowCase === 'artifact_links_overflow') {
+      const docId = await f.t.run(async (ctx) => {
+        const id = await ctx.db.insert('documents', {
+          userId: OWNER,
+          folderId: owner.folderId,
+          filename: 'many-artifact-links.md',
+          fileSize: 16,
+          status: 'success',
+          sourceRevision: 'sha256:many-links',
+          contentHash: 'many-links',
+        })
+        const lineageId = await ctx.db.insert('learnArtifactLineages', {
+          ...owner.base,
+          evidenceStatus: 'available',
+          artifact: { kind: 'document', id },
+          key: 'whole',
+          revision: 'sha256:many-links',
+          payloadDigest: 'a'.repeat(64),
+          lineageVersion: 'learn-v2.artifact-lineage.v1',
+          manifestDigest: 'b'.repeat(64),
+          classification: 'genuine_personal_work',
+          authority: 'personal_authorship',
+          authorityVersion: 'learn-v2.artifact-preparation.v1',
+          derivation: 'original',
+          originCount: 0,
+          caseCount: 0,
+          sourceCount: 9,
+        })
+        for (let index = 0; index < 9; index++) {
+          await ctx.db.insert('learnArtifactSourceLinks', {
+            ...owner.base,
+            evidenceStatus: 'available',
+            lineageId,
+            dependency: { kind: 'document', documentId: id, sourceRevision: 'sha256:many-links' },
+          })
+        }
+        return id
+      })
+      await learner.mutation(api.documents.deleteDocument, { id: docId })
+    } else {
+      const folderId = await f.t.run(async (ctx) => {
+        const id = await ctx.db.insert('folders', { userId: OWNER, name: 'Large Unrelated Folder', documentCount: 6 })
+        for (let index = 0; index < 6; index++) {
+          await ctx.db.insert('documents', { userId: OWNER, folderId: id, filename: `doc-${index}.md`, fileSize: 16, status: 'success' })
+        }
+        return id
+      })
+      await learner.mutation(api.folders.deleteFolder, { id: folderId })
+    }
+
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: sealedRunId }))
+      .toEqual(failedReceipt)
+    await f.t.action(internal.learnV2MeasurementReports.buildReportBatch, { reportRunId: buildingRunId })
+    expect(await f.t.run(ctx => ctx.db.get(buildingRunId))).toMatchObject({ status: 'failed', reasonCode: 'source_invalidated' })
+  }, 30_000)
+})

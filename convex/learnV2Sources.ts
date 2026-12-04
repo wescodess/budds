@@ -1154,7 +1154,11 @@ async function terminalCommand(ctx: MutationCtx, args: {
         tombstonedAt: identity.tombstonedAt ?? now,
       })
     }
-    const reportRevokedAt = await revokeMeasurementReports(ctx, args.userId, [source._id, source.sourceIdentityId])
+    const reportRevokedAt = await revokeMeasurementReports(ctx, args.userId, [source._id, source.sourceIdentityId], {
+      kind: 'sourceIdentity',
+      sourceIdentityId: source.sourceIdentityId,
+      sourceSnapshotId: source._id,
+    })
     await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, {
       userId: args.userId,
       sourceIdentityId: source.sourceIdentityId,
