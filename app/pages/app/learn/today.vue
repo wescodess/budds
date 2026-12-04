@@ -63,6 +63,12 @@ const checkLock = computed(() => {
   const parsed = assessment?.kind === 'check' && assessment.check ? learnTodayCheckPointerSchema.safeParse(assessment.check) : null
   return parsed?.success && parsed.data.state === 'ready' ? parsed.data : null
 })
+const todayRoot = useTemplateRef<HTMLElement>('todayRoot')
+useTodayCheckPresentation({
+  root: todayRoot,
+  firstPage: () => allowed.value ? today.data?.value as FunctionReturnType<typeof api.learnV2Today.getToday> | null | undefined : null,
+  nativeSessionId: () => sessionActive.value || checkLock.value ? null : liveCandidate.value?.studySessionId,
+})
 function beginSession() {
   retainedCandidate.value = liveCandidate.value ?? retainedCandidate.value
   sessionActive.value = true
@@ -78,7 +84,7 @@ function leaveSession() {
 </script>
 
 <template>
-  <main class="min-h-full">
+  <main ref="todayRoot" class="min-h-full">
     <section v-if="checkingAccess" data-testid="learn-v2-today-access-pending" class="mx-auto max-w-2xl p-6" aria-live="polite"><h1 class="text-2xl font-semibold">Today</h1><p class="mt-2 text-muted-foreground">Checking access…</p></section>
     <section v-else-if="!allowed" data-testid="learn-v2-today-denied" class="mx-auto max-w-2xl p-6"><h1 class="text-2xl font-semibold">Today</h1><p class="mt-2 text-muted-foreground">This learning experience is not available for this account.</p></section>
     <section v-else-if="!result || result.status === 'pending'" data-testid="learn-v2-today-pending" class="mx-auto max-w-2xl p-6" aria-live="polite"><h1 class="text-2xl font-semibold">Today</h1><p class="mt-2 text-muted-foreground">{{ result?.reason ?? 'Preparing your study session…' }}</p><LearnV2MeasurementTodayChecks v-for="(envelope, index) in listedPointers" :key="index" class="mt-5" :envelope /></section>
