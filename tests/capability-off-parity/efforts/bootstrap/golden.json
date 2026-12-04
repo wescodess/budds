@@ -1,5 +1,5 @@
 {
-  "base": "91f60967c57f58eae17dbecae85aac0ddf685945",
+  "base": "49ecd65d853acbab1be69e56be9fa1cc68fdda7c",
   "cases": [
     {
       "base": {
@@ -904,9 +904,683 @@
           "path": "/learn-v2/calendar/webhook"
         }
       }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "grants": [],
+            "isComplete": true,
+            "status": "disabled",
+            "version": "learn-v2.measurement-report.v3"
+          }
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2MeasurementReports:discoverReports",
+        "id": "report-discovery-disabled",
+        "inertWhileOff": {
+          "reason": "Report discovery returns the disabled envelope while reports are off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "disabled-response"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 3,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "version": "learn-v2.measurement-report.v3"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "family_revision_conflict"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "learnMeasurementFamilies.by_id"
+          }
+        ],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2MeasurementItems:invalidateFamily",
+        "id": "family-invalidation-absent",
+        "inertWhileOff": {
+          "reason": "Measurement families cannot exist while measurement is off"
+        },
+        "mode": "refusal"
+      },
+      "inert": {
+        "kind": "measurement-id",
+        "path": [
+          "familyId"
+        ],
+        "table": "learnMeasurementFamilies"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedRecordRevision": 1,
+          "familyId": "99999999learnMeasurementFamilies",
+          "reasonCode": "retired",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "deleted": 0
+          }
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "learnResponseCommandReceipts.by_result_kind_and_expiresAt"
+          }
+        ],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "cron:purge expired Learn V2 response rejections",
+        "id": "cron-purges-response-rejections",
+        "inertWhileOff": {
+          "reason": "Only measurement-plane response receipts are read and deleted"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "measurement-only"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {}
     }
   ],
   "environment": "a1e97c151a0b294996c73132f01b103a294cd540f2699302ebf9910a4c81c4b5",
+  "proved": [
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "https://fixture.invalid|learner"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireAuth",
+        "id": "require-signed-in",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/auth.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Unauthenticated"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireAuth",
+        "id": "require-anonymous",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/auth.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Account deletion is in progress"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 173,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "requireAuth",
+        "id": "require-tombstoned",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "accountDeletionJobs": {
+                "0000000010000accountDeletionJobs": {
+                  "_creationTime": 1790856000000,
+                  "_id": "0000000010000accountDeletionJobs",
+                  "phase": "documents",
+                  "startedAt": 1790856000000,
+                  "status": "active",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/auth.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": null
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "getOptionalAuthUserId",
+        "id": "optional-anonymous",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/auth.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "https://fixture.invalid|learner"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "getOptionalAuthUserId",
+        "id": "optional-signed-in-action",
+        "kind": "action"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/auth.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Account deletion is in progress"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 173,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "getOptionalAuthUserId",
+        "id": "optional-tombstoned-action",
+        "kind": "action"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "accountDeletionJobs": {
+                "0000000010000accountDeletionJobs": {
+                  "_creationTime": 1790856000000,
+                  "_id": "0000000010000accountDeletionJobs",
+                  "phase": "documents",
+                  "startedAt": 1790856000000,
+                  "status": "active",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/auth.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "delivery": false,
+            "enrollment": false,
+            "reports": false,
+            "responses": false,
+            "scoring": false,
+            "todayCanvasChecks": false
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "LEARN_MEASUREMENT_CAPABILITIES",
+        "id": "capabilities-off"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "shared/learn-v2-measurement-storage-manifest.ts"
+    }
+  ],
+  "provedModules": [
+    {
+      "cases": [
+        {
+          "export": "requireAuth",
+          "id": "require-signed-in",
+          "kind": "query"
+        },
+        {
+          "export": "requireAuth",
+          "id": "require-anonymous",
+          "kind": "query"
+        },
+        {
+          "export": "requireAuth",
+          "id": "require-tombstoned",
+          "kind": "mutation"
+        },
+        {
+          "export": "getOptionalAuthUserId",
+          "id": "optional-anonymous",
+          "kind": "query"
+        },
+        {
+          "export": "getOptionalAuthUserId",
+          "id": "optional-signed-in-action",
+          "kind": "action"
+        },
+        {
+          "export": "getOptionalAuthUserId",
+          "id": "optional-tombstoned-action",
+          "kind": "action"
+        }
+      ],
+      "module": "convex/lib/auth.ts"
+    },
+    {
+      "cases": [
+        {
+          "export": "LEARN_MEASUREMENT_CAPABILITIES",
+          "id": "capabilities-off"
+        }
+      ],
+      "module": "shared/learn-v2-measurement-storage-manifest.ts"
+    }
+  ],
   "registrations": [
     {
       "argsDigest": "6d211ddded17c0385e5c08c0b3e3e7a61b0f5b75a5c02912ae4ede96bad847f2",
@@ -6675,6 +7349,17 @@
       "kind": "convex",
       "path": "learnV2MeasurementReports:readReportManifest",
       "returnsDigest": "f6429dacbe44a0e4d62b384acae28eafc2290455044837c04f7bcc2f2d5a5bbd",
+      "source": "convex/learnV2MeasurementReports.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "cc62230425ca5a691012bd56e9a816f88b504b1adbced566affa8045345c00a6",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2MeasurementReports:readReportView",
+      "kind": "convex",
+      "path": "learnV2MeasurementReports:readReportView",
+      "returnsDigest": "601b96e1c6c8cb707ca9b7c3791780732dba4f198ae4c7c52a82495934f9aac4",
       "source": "convex/learnV2MeasurementReports.ts",
       "visibility": "public"
     },

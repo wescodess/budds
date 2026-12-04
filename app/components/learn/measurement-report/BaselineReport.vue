@@ -2,11 +2,10 @@
 import { ChevronRight, Clock, Download, Info, Lock, RefreshCw, TriangleAlert } from '@lucide/vue'
 import type { Component } from 'vue'
 import {
-  BANNER_TITLES, formatDate, formatDateTime, groupMeasures, legacyAudit, populationColumns, populationLabel, populationOf,
+  BANNER_TITLES, formatDate, formatDateTime, groupMeasures, legacyAudit, populationColumns, populationLabel, populationOf, recoveryFor,
   type PopulationKey, type Tone,
 } from './model'
 import type { ReportSession, ReportView } from './reportSession'
-import { recoveryFor } from './reportDecision'
 
 const { session } = defineProps<{ session: ReportSession | null }>()
 const DENIED: ReportView = { kind: 'denied' }
@@ -17,7 +16,7 @@ const announcing = computed(() => !!session?.visibleEvent.value)
 const building = computed(() => session?.building.value ?? null)
 const requesting = computed(() => session?.state.requesting ?? false)
 const exporting = computed(() => session?.state.exporting ?? false)
-const rechecking = computed(() => session?.state.rechecking ?? false)
+const rechecking = computed(() => session?.state.loading ?? false)
 const canRefresh = computed(() => session?.canRefresh.value ?? false)
 const canExport = computed(() => session?.canExport.value ?? false)
 const refreshBlock = computed(() => session ? session.refreshBlock.value : 'Refresh needs a viewer grant.')
@@ -46,7 +45,7 @@ const root = useTemplateRef<HTMLElement>('root')
 const RETRY_BUTTONS = ['baseline-error-retry', 'baseline-list-retry', 'baseline-unconfirmed-retry', 'baseline-recover-retry']
 const ACTION_BUTTONS = ['baseline-refresh', 'baseline-export', ...RETRY_BUTTONS]
 const copying = ref(false)
-const refreshOpen = computed(() => ['building', 'unknown'].includes(session?.state.request?.exact ?? ''))
+const refreshOpen = computed(() => !!session?.state.refresh)
 const settled = computed(() => !rechecking.value && !requesting.value && !exporting.value && !copying.value)
 const usableButton = (id: string) => {
   const button = root.value?.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)
@@ -62,7 +61,7 @@ function recoverFocus() {
   const working = view.value.kind === 'loading' || (stranded === 'baseline-refresh' && (!!building.value || refreshOpen.value || !!session?.outcomeOpen))
   const waiting = !settled.value || (!usableButton(stranded) && working)
   const recovery = RETRY_BUTTONS.map(usableButton).find(Boolean)
-  const holdTarget = stranded === 'baseline-refresh' && !!session?.outcomeOpen && view.value.kind !== 'error'
+  const holdTarget = stranded === 'baseline-refresh' && !!session?.outcomeOpen && view.value.kind !== 'error' && !!session?.polling
   if (settled.value && waiting && recovery && !usableButton(stranded) && !holdTarget) {
     if (lost || now === heading.value) {
       recovery.focus()
@@ -102,12 +101,7 @@ async function exportMenuClosed(event: Event) {
   await nextTick()
   if (settled.value) recoverFocus()
 }
-const fallbackShown = computed(() => {
-  const range = session?.targetRange.value
-  const query = sealed.value?.manifest.query
-  return !!query && sealed.value!.manifest.reportRunId !== session?.target.value
-    && !!range && query.enrollmentStartAt === range.start && query.enrollmentEndAt === range.end
-})
+const fallbackShown = computed(() => !!sealed.value?.fallback)
 const retryHint = computed(() => rechecking.value ? '' : ' Try again in a moment.')
 const offersRetry = computed(() => view.value.kind === 'error' || listIncomplete.value || !!sealed.value?.latestUnconfirmed || recovery.value === 'retry')
 const noticeBody = computed(() => {

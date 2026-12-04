@@ -1,7 +1,7 @@
 import { basename } from 'node:path'
 import { convexTest } from 'convex-test'
 import { type FunctionReference, makeFunctionReference } from 'convex/server'
-import { convexToJson } from 'convex/values'
+import { convexToJson, type JSONValue } from 'convex/values'
 import authComponent from '@convex-dev/better-auth/convex.config'
 import authTest from '@convex-dev/better-auth/test'
 import app from '../../convex/convex.config'
@@ -10,7 +10,7 @@ import http from '../../convex/http'
 import schema from '../../convex/schema'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { fingerprint } from './compare'
-import { enter } from './convex-test-adapter'
+import { markHandler } from './convex-test-adapter'
 import type { FunctionKind, RegisteredFunction, Registration } from './model'
 import { schemaExport } from './schema'
 import type { NitroRegistration } from './nitro-config'
@@ -54,19 +54,6 @@ function discoverFunction(value: unknown, source: string, component: string, pat
   }
 }
 
-function markHandler(value: object, id: string) {
-  return new Proxy(value, {
-    get(target, property, receiver) {
-      const attribute: unknown = Reflect.get(target, property, receiver)
-      if (property !== '_handler' || typeof attribute !== 'function') return attribute
-      return (...args: unknown[]) => {
-        enter(id)
-        return Reflect.apply(attribute, target, args)
-      }
-    },
-  })
-}
-
 function wrapHttp(router: typeof http) {
   return new Proxy(router, {
     get(target, property, receiver) {
@@ -81,7 +68,7 @@ function wrapHttp(router: typeof http) {
   })
 }
 
-async function discoverModules(modules: Loaders, component: string) {
+async function discoverModules(modules: Loaders, component: string, validators: Map<string, JSONValue>) {
   const registered: RegisteredFunction[] = []
   const measured = await Promise.all(Object.entries(loadersForRuntime(modules)).map(async ([file, load]) => {
     if (file.includes(generated)) return [file, load] as const
@@ -95,6 +82,7 @@ async function discoverModules(modules: Loaders, component: string) {
         return [name, value === http ? wrapHttp(http) : value]
       }
       registered.push(registration)
+      validators.set(registration.id, JSON.parse(Reflect.apply(Reflect.get(value as object, 'exportArgs') as () => string, value, [])) as JSONValue)
       return [name, markHandler(value as object, registration.id)]
     })
     return [file, async () => Object.fromEntries(instrumented)] as const
@@ -128,13 +116,14 @@ export async function discover(nitro: NitroRegistration[]) {
   }
   const children = Reflect.get(app, '_childComponents') as [string, object, unknown, string | undefined][] | undefined
   if (!children?.length) throw new Error('Missing Convex installed component registry')
+  const validators = new Map<string, JSONValue>()
   const installed = await Promise.all(children.map(async ([name, component, , prefix]) => {
     if (component !== authComponent || prefix || Reflect.get(component, '_childComponents')?.length !== 0) {
       throw new Error(`Add a parity adapter for the registered Convex component ${name}`)
     }
-    return { name, ...await discoverModules(productionAuthModules(authTest.modules), name) }
+    return { name, ...await discoverModules(productionAuthModules(authTest.modules), name, validators) }
   }))
-  const root = await discoverModules(rootModules, '')
+  const root = await discoverModules(rootModules, '', validators)
   const functions = [...root.registered, ...installed.flatMap(component => component.registered)]
   const targets = new Map(functions.map(entry => [entry.id, entry]))
   // Scheduled jobs run without user identity; only internal mutations and
@@ -167,9 +156,10 @@ export async function discover(nitro: NitroRegistration[]) {
     ...installed.map(component => [component.name, schemaExport(authTest.schema)]),
   ])
   return {
-    entries, schemas, http, nitro,
-    backend() {
-      const t = convexTest({ schema, modules: root.loaders, transactionLimits: true })
+    entries, schemas, http, nitro, validators,
+    backend(probe?: Record<string, unknown>) {
+      const modules = probe ? { ...root.loaders, '../../convex/parityProbe.ts': async () => probe } : root.loaders
+      const t = convexTest({ schema, modules, transactionLimits: true })
       for (const component of installed) t.registerComponent(component.name, authTest.schema, component.loaders)
       return t
     },

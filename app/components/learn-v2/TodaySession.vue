@@ -275,7 +275,7 @@ async function retryScore() { await submit() }
           <p data-testid="learn-v2-session-reason" class="mt-2 text-sm leading-6 text-muted-foreground">{{ candidate.reason }}</p>
           <LearnV2MeasurementTodayCheckHeader v-for="pointer in lockHeaders" :key="pointer.reference" :pointer />
         </div>
-        <button type="button" data-testid="learn-v2-leave" class="inline-flex shrink-0 items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm font-medium text-muted-foreground transition-colors hover:border-stone-600 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none forced-colors:border-current" @click="emit('leave')">
+        <button type="button" data-testid="learn-v2-leave" class="inline-flex shrink-0 items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm font-medium text-muted-foreground transition-colors hover:border-stone-600 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] motion-reduce:transition-none forced-colors:border-current" @click="emit('leave')">
           <ArrowLeft class="h-4 w-4" aria-hidden="true" />
           <span class="hidden sm:inline">Back to workspace</span><span class="sm:hidden">Leave</span>
         </button>
@@ -299,12 +299,12 @@ async function retryScore() { await submit() }
       <p v-if="error" role="alert" data-testid="learn-v2-error" class="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm leading-6 text-destructive forced-colors:border-current">{{ error }}</p>
 
       <details data-testid="learn-v2-evidence-context" class="rounded-lg border border-border bg-card/50 px-4 py-3 text-sm text-muted-foreground forced-colors:border-current">
-        <summary class="flex min-h-6 cursor-pointer list-none items-center gap-2 font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><ShieldCheck class="h-4 w-4 text-primary" aria-hidden="true" />Evidence in this session</summary>
+        <summary class="flex min-h-6 cursor-pointer list-none items-center gap-2 font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)]"><ShieldCheck class="h-4 w-4 text-primary" aria-hidden="true" />Evidence in this session</summary>
         <p class="mt-2 leading-6">Budds only publishes this session from evidence accepted for this learning plan. Source details appear with supported material when they are available.</p>
       </details>
 
       <details data-testid="learn-v2-accessibility-preferences" class="rounded-lg border border-border px-4 py-3 text-sm forced-colors:border-current">
-        <summary class="min-h-6 cursor-pointer content-center font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">Session preferences</summary>
+        <summary class="min-h-6 cursor-pointer content-center font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)]">Session preferences</summary>
         <div class="mt-3 grid gap-2 text-muted-foreground">
           <label class="flex items-center gap-2"><input v-model="reduceMotion" type="checkbox" data-testid="learn-v2-reduce-motion" class="accent-primary"> Reduce motion</label>
           <label class="flex items-center gap-2"><input v-model="enhancedContrast" type="checkbox" data-testid="learn-v2-enhanced-contrast" class="accent-primary"> Increase contrast</label>

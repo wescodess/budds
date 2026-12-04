@@ -202,6 +202,28 @@ describe('Canvas check', () => {
       expect(wrapper.find('[data-testid="learn-canvas-check-question"]').exists()).toBe(false)
     })
 
+    it.each(['cancelled', 'abandoned'] as const)('moves focus from the answer to the unavailable heading when an open check is %s', async (phase) => {
+      const wrapper = await mountCheck()
+      ;(wrapper.get('[data-testid="learn-canvas-check-answer"]').element as HTMLTextAreaElement).focus()
+      assessmentData.value = assessment(phase, null, 3)
+      await flushPromises()
+      const heading = wrapper.get('[data-testid="learn-canvas-check-unavailable"] h2')
+      expect(heading.attributes('tabindex')).toBe('-1')
+      await vi.waitFor(() => expect(document.activeElement).toBe(heading.element))
+    })
+
+    it.each(['cancelled', 'abandoned'] as const)('leaves focus outside the check alone when an open check is %s', async (phase) => {
+      const wrapper = await mountCheck()
+      const outside = document.createElement('button')
+      document.body.appendChild(outside)
+      outside.focus()
+      assessmentData.value = assessment(phase, null, 3)
+      await flushPromises()
+      expectNeutralUnavailableCard(wrapper)
+      expect(document.activeElement).toBe(outside)
+      outside.remove()
+    })
+
     it.each(['cancelled', 'abandoned', 'preparing'] as const)('shows the unavailable card and no question for a delivered check in %s', async (phase) => {
       assessmentData.value = assessment(phase, null, 2)
       const wrapper = await mountCheck()

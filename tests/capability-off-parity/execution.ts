@@ -24,7 +24,7 @@ async function httpOutcome(response: Response): Promise<Outcome> {
   return { kind: 'http', status: response.status, headers, body: Buffer.from(await response.arrayBuffer()).toString('base64') }
 }
 
-function errorOutcome(error: unknown): Outcome {
+export function errorOutcome(error: unknown): Outcome {
   if (error instanceof ReferenceError || error instanceof SyntaxError || (error instanceof Error && /convexTest.*does not support/u.test(error.message))) throw error
   if (error instanceof ConvexError) return { kind: 'error', name: error.name, value: convexToJson(error.data) }
   if (error instanceof Error) return { kind: 'error', name: error.name, value: error.message }

@@ -24,8 +24,8 @@ describe('Report transport', () => {
   it('keeps each overlapping rejection with its own call', async () => {
     let transport: ReportTransport | null = null
     await mountSuspended(defineComponent({ setup: () => { transport = useReportTransport(); return () => h('div') } }))
-    const first = transport!.readManifest('run_a' as never).catch((error: { data?: { code?: string } }) => error.data?.code)
-    const second = transport!.readManifest('run_b' as never).catch((error: { data?: { code?: string } }) => error.data?.code)
+    const first = transport!.readCells('run_a' as never, null).catch((error: { data?: { code?: string } }) => error.data?.code)
+    const second = transport!.view(null).catch((error: { data?: { code?: string } }) => error.data?.code)
     pending[0]!.reject(coded('report_access_denied'))
     pending[1]!.reject(coded('report_operational_failure'))
     expect(await first).toBe('report_access_denied')

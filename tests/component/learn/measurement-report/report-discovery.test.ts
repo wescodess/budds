@@ -7,7 +7,7 @@ import { flushPromises } from '@vue/test-utils'
 import { mockNuxtImport, mountSuspended } from '@nuxt/test-utils/runtime'
 import { getFunctionName } from 'convex/server'
 import type { LearnV2ReportDiscovery } from '~~/convex/lib/learnV2PublicContract'
-import { FIXTURE_NOW, SCENARIOS, admission, aggregatePage, cellPages, discovery, sealedManifest } from '~~/tests/fixtures/learn-v2-baseline-dashboard'
+import { FIXTURE_NOW, SCENARIOS, admission, aggregatePage, cellPages, discovery, noGrantView, reportView, sealedManifest } from '~~/tests/fixtures/learn-v2-baseline-dashboard'
 import { SidebarProvider } from '~/components/ui/sidebar'
 import SidebarItem from '~/components/learn/measurement-report/SidebarItem.vue'
 import { HANDSHAKE_MS } from '~/components/learn/measurement-report/useReportViewer'
@@ -42,9 +42,18 @@ mockNuxtImport('useUserSession', () => () => {
 const FULL = admission('published', 'not_admitted', 'not_admitted')
 const sealed = sealedManifest('run_sealed', { populationAdmission: FULL })
 const pages = cellPages('run_sealed', SCENARIOS.complete())
+const refusal = (code: string) => Object.assign(new ConvexError({ code, message: 'redacted' }), { message: 'Server Error' })
+async function view(principal: string | null, args: { refresh?: string }) {
+  if (server.denyDiscovery) throw refusal('report_access_denied')
+  const found = await server.discover(principal) as LearnV2ReportDiscovery
+  const now = found.serverTime ?? Date.now()
+  const grant = found.status === 'available' ? found.grants.find(entry => entry.expiresAt > now) : undefined
+  if (!grant) return noGrantView(now)
+  return reportView({ now, expiresAt: grant.expiresAt, enrollableFrom: grant.enrollableFrom, request: args.refresh ?? null, inline: 8,
+    ...(grant.latestRun ? { target: { id: grant.latestRun.reportRunId, status: 'sealed' as const }, seal: { manifest: sealed, cells: SCENARIOS.complete() } } : {}) })
+}
 async function report(name: string, principal: string | null, args: { cursor?: string | null }) {
-  if (server.deny) throw Object.assign(new ConvexError({ code: server.denyCode, message: 'redacted' }), { message: 'Server Error' })
-  if (name.endsWith('readReportManifest')) return sealed
+  if (server.deny) throw refusal(server.denyCode)
   const page = pages[args.cursor ? Number(args.cursor) / 8 : 0]!
   if (name.endsWith('readReportCells')) return page
   if (name.endsWith('downloadReportPage')) {
@@ -55,11 +64,12 @@ async function report(name: string, principal: string | null, args: { cursor?: s
 }
 mockNuxtImport('useConvex', () => () => ({
   getAuth: () => auth.installed ? { token: jwt(auth.installed), decoded: { sub: auth.installed.subject } } : undefined,
-  mutation: async (reference: never, args: { cursor?: string | null }) => {
+  mutation: async (reference: never, args: { cursor?: string | null, refresh?: string }) => {
     const name = getFunctionName(reference)
     const principal = auth.subject
     server.calls.push({ name, principal })
-    if (name.endsWith('discoverReports') && server.denyDiscovery) throw Object.assign(new ConvexError({ code: 'report_access_denied', message: 'redacted' }), { message: 'Server Error' })
+    if (name.endsWith('readReportView')) return view(principal, args)
+    if (name.endsWith('discoverReports') && server.denyDiscovery) throw refusal('report_access_denied')
     return name.endsWith('discoverReports') ? server.discover(principal) : report(name, principal, args)
   },
 }))
@@ -74,6 +84,7 @@ const grantFor = (expiresAt = FIXTURE_NOW + 30 * DAY): LearnV2ReportDiscovery =>
 }
 const empty = (): LearnV2ReportDiscovery => ({ ...discovery(), grants: [] })
 const calls = (principal: string, suffix: string) => server.calls.filter(call => call.principal === principal && call.name.endsWith(suffix))
+const discoveries = (principal: string) => server.calls.filter(call => call.principal === principal && /(discoverReports|readReportView)$/.test(call.name))
 
 function authRef<T>(key: string, value: T): Ref<T> {
   const app = useNuxtApp() as unknown as Record<string, unknown>
@@ -171,7 +182,7 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     const user = nextUser()
     signIn(user)
     await settle()
-    expect(calls(user, 'discoverReports')).toHaveLength(2)
+    expect(discoveries(user)).toHaveLength(2)
     expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
     await settle()
@@ -227,7 +238,7 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     await page.get('[data-testid="baseline-discovery-retry"]').trigger('click')
     await settle()
     neutral()
-    expect(calls(user, 'discoverReports').length).toBeGreaterThanOrEqual(2)
+    expect(discoveries(user).length).toBeGreaterThanOrEqual(2)
     server.discover = async () => empty()
     await page.get('[data-testid="baseline-discovery-retry"]').trigger('click')
     await settle()
@@ -250,7 +261,7 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     expect(page.text()).not.toMatch(/baseline|report/i)
     await page.get('[data-testid="baseline-auth-reload"]').trigger('click')
     expect(reload).toHaveBeenCalledTimes(1)
-    expect(calls(user, 'discoverReports')).toHaveLength(0)
+    expect(discoveries(user)).toHaveLength(0)
   })
 
   it('regression: offers Reload when the Convex sign-in handshake never completes for an installed credential', async () => {
@@ -271,7 +282,7 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     await settle()
     expect(status(page)).toBe('auth_failed')
     expect(page.find('[data-testid="baseline-auth-reload"]').exists()).toBe(true)
-    expect(calls(user, 'discoverReports')).toHaveLength(0)
+    expect(discoveries(user)).toHaveLength(0)
     token(user)
     convex.ready.value = true
     convex.authenticated.value = true
@@ -315,8 +326,8 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     await settle()
     expect(page.find('[data-testid="baseline-heading"]').exists()).toBe(true)
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
-    let release: (value: unknown) => void = () => {}
-    server.discover = () => new Promise((resolve) => { release = resolve })
+    const releases: ((value: unknown) => void)[] = []
+    server.discover = () => new Promise((resolve) => { releases.push(resolve) })
     server.deny = true
     await page.get('[data-testid="baseline-refresh"]').trigger('click')
     await settle()
@@ -325,7 +336,8 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     server.deny = false
     const renewed = grantFor()
     server.discover = async () => ({ ...renewed, grants: renewed.grants.map(grant => ({ ...grant, viewerGrantId: 'grant_renewed' as never })) })
-    release(await server.discover(user))
+    const answer = await server.discover(user)
+    for (const release of releases) release(answer)
     await settle()
     await settle()
     expect(page.find('[data-testid="baseline-heading"]').exists()).toBe(true)
@@ -369,13 +381,13 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     mounted.splice(mounted.indexOf(page), 1)
     server.deny = false
     server.discover = async () => grantFor()
-    const before = calls(user, 'discoverReports').length
-    const reads = calls(user, 'readReportManifest').length
+    const before = discoveries(user).length
+    const reads = calls(user, 'readReportView').length
     token(user, Date.now() + 2 * TOKEN_LIFETIME)
     await settle()
     await settle()
-    expect(calls(user, 'discoverReports').length).toBeGreaterThan(before)
-    expect(calls(user, 'readReportManifest')).toHaveLength(reads)
+    expect(discoveries(user).length).toBeGreaterThan(before)
+    expect(calls(user, 'readReportView')).toHaveLength(reads)
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
   })
 
@@ -440,12 +452,12 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     convex.ready.value = true
     const { page } = await mountPage()
     expect(status(page)).toBe('auth_failed')
-    expect(calls(user, 'discoverReports')).toHaveLength(0)
+    expect(discoveries(user)).toHaveLength(0)
     install(user)
     window.dispatchEvent(new Event('online'))
     await settle()
     await settle()
-    expect(calls(user, 'discoverReports')).toHaveLength(2)
+    expect(discoveries(user)).toHaveLength(2)
     expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
   })
 
@@ -458,7 +470,7 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     convex.ready.value = false
     const { page } = await mountPage()
     await settle()
-    expect(calls(user, 'discoverReports').length).toBeGreaterThan(0)
+    expect(discoveries(user).length).toBeGreaterThan(0)
     expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
   })
 
@@ -485,10 +497,10 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
     expect(showError).not.toHaveBeenCalled()
 
-    const before = calls(user, 'discoverReports').length
+    const before = discoveries(user).length
     signIn(user)
     await settle()
-    expect(calls(user, 'discoverReports').length).toBe(before + 2)
+    expect(discoveries(user).length).toBe(before + 2)
     expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
   })
 
@@ -511,8 +523,8 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
 
     token(second)
     await settle()
-    expect(calls(second, 'discoverReports')).toHaveLength(2)
-    expect(calls(second, 'readReportManifest')).toHaveLength(0)
+    expect(discoveries(second)).toHaveLength(2)
+    expect(calls(second, 'readReportCells')).toHaveLength(0)
     expect(status(page)).toBe('not_found')
     expect(showError).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 404 }))
   })
@@ -542,8 +554,8 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     await settle()
     for (const release of releases) release(grantFor())
     await settle()
-    expect(calls(first, 'readReportManifest')).toHaveLength(0)
-    expect(calls(second, 'readReportManifest')).toHaveLength(0)
+    expect(calls(first, 'readReportCells')).toHaveLength(0)
+    expect(calls(second, 'readReportCells')).toHaveLength(0)
     expect(page.find('[data-testid="baseline-report"]').exists()).toBe(false)
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
   })
@@ -553,14 +565,14 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     server.discover = async () => grantFor(FIXTURE_NOW)
     signIn(user)
     const { page, sidebar } = await mountPage()
-    expect(calls(user, 'readReportManifest')).toHaveLength(0)
+    expect(calls(user, 'readReportCells')).toHaveLength(0)
     expect(page.find('[data-testid="baseline-report"]').exists()).toBe(false)
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
     expect(showError).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 404 }))
   })
 
   it('ends the session at grant expiry and raises no 404 until replacement discovery settles', async () => {
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] })
     vi.setSystemTime(FIXTURE_NOW)
     const user = nextUser()
     server.discover = async () => grantFor(FIXTURE_NOW + 60_000)
@@ -690,14 +702,14 @@ describe('Baseline report account mismatch', () => {
     const reload = vi.spyOn(window.location, 'reload').mockImplementation(() => {})
     await settle()
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
-    const before = calls(user, 'discoverReports').length
+    const before = discoveries(user).length
     window.dispatchEvent(new Event('pagehide'))
     await settle()
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
     window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
     await settle()
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
-    expect(calls(user, 'discoverReports').length).toBe(before + 1)
+    expect(discoveries(user).length).toBe(before + 1)
     expect(reload).not.toHaveBeenCalled()
   })
 })
@@ -729,15 +741,19 @@ describe('Baseline report authority follows the installed Convex credential', ()
     expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
   })
 
-  it('ends the session when the installed token has expired by the server-time sample', async () => {
+  it('hides the report and disables its actions when the installed token has expired by the server-time sample', async () => {
     server.discover = async () => ({ ...grantFor(), serverTime: FIXTURE_NOW })
     const user = nextUser()
     signIn(user)
     const { page } = await mountPage()
+    const reads = discoveries(user).length
     install(user, FIXTURE_NOW - 1_000)
     document.dispatchEvent(new Event('visibilitychange'))
     await settle()
-    expect(page.find('[data-testid="baseline-report"]').exists()).toBe(false)
+    expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(page.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(page.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(discoveries(user)).toHaveLength(reads)
   })
 
   it('regression: runs discovery and shows the report with a browser clock 20 minutes ahead and a freshly issued token', async () => {
@@ -747,7 +763,7 @@ describe('Baseline report authority follows the installed Convex credential', ()
     token(user, FIXTURE_NOW + 15 * 60_000)
     session(user)
     const { page } = await mountPage()
-    expect(calls(user, 'discoverReports').length).toBeGreaterThan(0)
+    expect(discoveries(user).length).toBeGreaterThan(0)
     expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
     expect(page.find('[data-testid="baseline-report-pending"]').exists()).toBe(false)
   })
@@ -760,7 +776,7 @@ describe('Baseline report authority follows the installed Convex credential', ()
     token(user, FIXTURE_NOW + 30_000)
     session(user)
     const { page } = await mountPage()
-    expect(calls(user, 'discoverReports')).toHaveLength(2)
+    expect(discoveries(user)).toHaveLength(2)
     expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
     await vi.advanceTimersByTimeAsync(29_000)
     expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
@@ -779,7 +795,7 @@ describe('Baseline report authority follows the installed Convex credential', ()
     token(user, FIXTURE_NOW + 15 * 60_000)
     session(user)
     await mountPage()
-    expect(calls(user, 'discoverReports').length).toBeGreaterThan(0)
+    expect(discoveries(user).length).toBeGreaterThan(0)
     expect(showError).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 404 }))
   })
 

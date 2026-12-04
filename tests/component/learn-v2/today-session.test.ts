@@ -108,6 +108,15 @@ describe('LearnV2TodaySession', () => {
       expect(wrapper.get(`[data-testid="${id}"] summary`).classes()).toContain('min-h-6')
     }
   })
+
+  it('draws the Leave and disclosure focus rings with the Learn focus token', async () => {
+    const wrapper = await mount()
+    for (const selector of ['[data-testid="learn-v2-leave"]', '[data-testid="learn-v2-evidence-context"] summary', '[data-testid="learn-v2-accessibility-preferences"] summary']) {
+      const classes = wrapper.get(selector).classes()
+      expect(classes, selector).toContain('focus-visible:ring-[var(--learn-focus-ring)]')
+      expect(classes, selector).not.toContain('focus-visible:ring-ring')
+    }
+  })
   it('acknowledges first value only after supported content is rendered', async () => {
     content.value = null
     const wrapper = await mount(); await startSession(wrapper)
