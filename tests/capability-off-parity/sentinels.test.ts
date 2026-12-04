@@ -3491,3 +3491,144 @@ test('per-function diffing propagates imported cross-module mutable bindings to 
     expect(aliasEdited.affected(unrelated)).toBeUndefined()
   })
 })
+
+test('mutable import aliasing preserves base bindings on rebind, follows re-exported namespaces, and canonicalizes local multi-exports', async () => {
+  const writer = fixtureEntry('aliasCases', 'writer', 'mutation')
+  const reader = fixtureEntry('aliasCases', 'reader', 'query')
+  const otherReader = fixtureEntry('aliasCases', 'otherReader', 'query')
+  const unrelated = fixtureEntry('aliasCases', 'unrelated', 'query')
+  const entries = new Map([writer, reader, otherReader, unrelated].map(e => [e.id, e]))
+
+  // 1. Rebinding a local alias on head (to an immutable export, another mutable export, or a builder)
+  //    must not hide its base binding when propagating shared mutable state to an unchanged sibling alias.
+  const storeSource = [
+    `export const sharedCache = new Map<string, number>()`,
+    `export const otherCache = new Map<string, number>()`,
+    `export const IMMUTABLE_LIMIT = 10`,
+  ].join('\n')
+  const rebindBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sharedStore.ts': storeSource,
+    'convex/aliasCases.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `import { sharedCache as cacheA, sharedCache as cacheB, otherCache as otherB } from './lib/sharedStore'`,
+      `export const writer = mutation({ args: {}, handler: async () => { cacheA.set('k', 1); return 1 } })`,
+      `export const reader = query({ args: {}, handler: async () => cacheB.get('k') ?? 0 })`,
+      `export const otherReader = query({ args: {}, handler: async () => otherB.get('k') ?? 0 })`,
+      `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(rebindBase, async (dir) => {
+    // 1a. Rebound to immutable constant on head.
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `import { IMMUTABLE_LIMIT as cacheA, sharedCache as cacheB, otherCache as otherB } from './lib/sharedStore'`,
+      `export const writer = mutation({ args: {}, handler: async () => cacheA })`,
+      `export const reader = query({ args: {}, handler: async () => cacheB.get('k') ?? 0 })`,
+      `export const otherReader = query({ args: {}, handler: async () => otherB.get('k') ?? 0 })`,
+      `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+    ].join('\n'), 'utf8')
+    const reboundImmutable = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => rebindBase[file] })
+    expect(reboundImmutable.affected(reader)).toContain('shares mutable cacheB')
+    expect(reboundImmutable.affected(otherReader)).toBeUndefined()
+    expect(reboundImmutable.affected(unrelated)).toBeUndefined()
+
+    // 1b. Rebound to another mutable export on head while writer touches both base (sharedCache) and head (otherCache).
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `import { otherCache as cacheA, sharedCache as cacheB, otherCache as otherB } from './lib/sharedStore'`,
+      `export const writer = mutation({ args: {}, handler: async () => { cacheA.set('k', 1); return 1 } })`,
+      `export const reader = query({ args: {}, handler: async () => cacheB.get('k') ?? 0 })`,
+      `export const otherReader = query({ args: {}, handler: async () => otherB.get('k') ?? 0 })`,
+      `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+    ].join('\n'), 'utf8')
+    const reboundMutable = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => rebindBase[file] })
+    expect(reboundMutable.affected(reader)).toContain('shares mutable cacheB')
+    expect(reboundMutable.affected(otherReader)).toContain('shares mutable otherB')
+    expect(reboundMutable.affected(unrelated)).toBeUndefined()
+
+    // 1c. Rebound to a Convex builder on head.
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), [
+      `import { mutation, query, query as cacheA } from './_generated/server'`,
+      `import { sharedCache as cacheB, otherCache as otherB } from './lib/sharedStore'`,
+      `export const writer = cacheA({ args: {}, handler: async () => 1 })`,
+      `export const reader = query({ args: {}, handler: async () => cacheB.get('k') ?? 0 })`,
+      `export const otherReader = query({ args: {}, handler: async () => otherB.get('k') ?? 0 })`,
+      `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+    ].join('\n'), 'utf8')
+    const reboundBuilder = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => rebindBase[file] })
+    expect(reboundBuilder.affected(reader)).toContain('shares mutable cacheB')
+    expect(reboundBuilder.affected(otherReader)).toBeUndefined()
+    expect(reboundBuilder.affected(unrelated)).toBeUndefined()
+  })
+
+  // 2. Re-exported namespace (`export * as storeNs from './sharedStore'`) matches imports from sharedStore
+  //    via originFile without coupling unrelated exports defined in the re-export module.
+  const nsSource = (writerBody: string, readerBody = `sharedCache.get('k') ?? 0`) => [
+    `import { mutation, query } from './_generated/server'`,
+    `import { reexportOnlyCache, storeNs } from './lib/reexport'`,
+    `import { sharedCache } from './lib/sharedStore'`,
+    `export const writer = mutation({ args: {}, handler: async () => { ${writerBody}; return 1 } })`,
+    `export const reader = query({ args: {}, handler: async () => ${readerBody} })`,
+    `export const otherReader = query({ args: {}, handler: async () => reexportOnlyCache.get('k') ?? 0 })`,
+    `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+  ].join('\n')
+  const nsBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sharedStore.ts': storeSource,
+    'convex/lib/reexport.ts': [
+      `export * as storeNs from './sharedStore'`,
+      `export const reexportOnlyCache = new Map<string, number>()`,
+    ].join('\n'),
+    'convex/aliasCases.ts': nsSource(`storeNs.sharedCache.set('k', 1)`),
+  }
+  await withTempWorkspace(nsBase, async (dir) => {
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), nsSource(`storeNs.sharedCache.set('k', 2)`), 'utf8')
+    const nsToNamed = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => nsBase[file] })
+    expect(nsToNamed.affected(reader)).toContain('shares mutable sharedCache')
+    expect(nsToNamed.affected(otherReader)).toBeUndefined()
+    expect(nsToNamed.affected(unrelated)).toBeUndefined()
+
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), nsSource(`storeNs.sharedCache.set('k', 1)`, `(sharedCache.get('k') ?? 0) + 1`), 'utf8')
+    const namedToNs = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => nsBase[file] })
+    expect(namedToNs.affected(writer)).toContain('shares mutable storeNs')
+    expect(namedToNs.affected(otherReader)).toBeUndefined()
+    expect(namedToNs.affected(unrelated)).toBeUndefined()
+  })
+
+  // 3. Multiple exports of the same local declaration (`export default` + named, and `export { local as a, local as b }`)
+  //    canonicalize to the same origin.
+  const multiSource = (patch: { writer?: string, otherReader?: string } = {}) => [
+    `import { mutation, query } from './_generated/server'`,
+    `import defaultCache, { aliasOne, aliasTwo, sharedCache } from './lib/multiExport'`,
+    `export const writer = mutation({ args: {}, handler: async () => { ${patch.writer ?? `defaultCache.set('k', 1)`}; return 1 } })`,
+    `export const reader = query({ args: {}, handler: async () => sharedCache.get('k') ?? 0 })`,
+    `export const otherReader = query({ args: {}, handler: async () => { ${patch.otherReader ?? `aliasOne.set('k', 1)`}; return 1 } })`,
+    `export const unrelated = query({ args: {}, handler: async () => aliasTwo.get('k') ?? 0 })`,
+  ].join('\n')
+  const multiBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/multiExport.ts': [
+      `export const sharedCache = new Map<string, number>()`,
+      `export default sharedCache`,
+      `const internalCache = new Map<string, number>()`,
+      `export { internalCache as aliasOne, internalCache as aliasTwo }`,
+    ].join('\n'),
+    'convex/aliasCases.ts': multiSource(),
+  }
+  await withTempWorkspace(multiBase, async (dir) => {
+    // 3a. Editing writer touching defaultCache marks reader touching named sharedCache, leaving aliasOne/aliasTwo untouched.
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), multiSource({ writer: `defaultCache.set('k', 2)` }), 'utf8')
+    const defaultToNamed = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => multiBase[file] })
+    expect(defaultToNamed.affected(reader)).toContain('shares mutable sharedCache')
+    expect(defaultToNamed.affected(otherReader)).toBeUndefined()
+    expect(defaultToNamed.affected(unrelated)).toBeUndefined()
+
+    // 3b. Editing otherReader touching aliasOne marks unrelated touching aliasTwo, leaving sharedCache untouched.
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), multiSource({ otherReader: `aliasOne.set('k', 2)` }), 'utf8')
+    const renamedLocal = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => multiBase[file] })
+    expect(renamedLocal.affected(unrelated)).toContain('shares mutable aliasTwo')
+    expect(renamedLocal.affected(writer)).toBeUndefined()
+    expect(renamedLocal.affected(reader)).toBeUndefined()
+  })
+})

@@ -3231,23 +3231,45 @@ export async function dispositionResolver(
     return status ? `[proved module ${next.file}: ${gapFor(status, next.symbol)}] ` : ''
   }
 
-  function resolveExportOrigin(targetFile: string, exportName: string, seen = new Set<string>()): { file: string, exportName: string } | undefined {
-    if (targetFile === 'npm:locked' || /^convex\/_generated\//u.test(targetFile) || exportName === '*' || !runtimeSource.test(targetFile)) {
+  function resolveExportOrigin(
+    targetFile: string,
+    exportName: string,
+    seen = new Set<string>(),
+    requireFound = false,
+  ): { file: string, exportName: string } | undefined {
+    if (targetFile === 'npm:locked' || /^convex\/_generated\//u.test(targetFile) || !runtimeSource.test(targetFile)) {
+      return requireFound ? undefined : { file: targetFile, exportName }
+    }
+    if (exportName === '*') {
       return { file: targetFile, exportName }
     }
     const key = `${targetFile}::${exportName}`
     if (seen.has(key)) return undefined
     seen.add(key)
     const mod = readModuleForAnalysis(targetFile)
-    if (!mod) return { file: targetFile, exportName }
+    if (!mod) return requireFound ? undefined : { file: targetFile, exportName }
     const exp = mod.parsed.exports.get(exportName)
-    if (!exp) return { file: targetFile, exportName }
+    if (!exp) {
+      if (exportName !== 'default') {
+        for (const wild of mod.parsed.wildcardReexports) {
+          const nextFile = mod.resolve(wild.specifier)
+          if (!nextFile) continue
+          const found = resolveExportOrigin(nextFile, exportName, seen, true)
+          if (found) return found
+        }
+      }
+      return requireFound ? undefined : { file: targetFile, exportName }
+    }
     if (exp.kind === 'reexport') {
       const nextFile = mod.resolve(exp.specifier)
       return nextFile ? resolveExportOrigin(nextFile, exp.imported, seen) : undefined
     }
-    if (exp.names.length === 1 && !mod.parsed.localDecls.has(exp.names[0]!)) {
-      const imp = mod.parsed.imports.get(exp.names[0]!)
+    if (exp.names.length === 1) {
+      const localName = exp.names[0]!
+      if (mod.parsed.localDecls.has(localName)) {
+        return { file: targetFile, exportName: `local:${localName}` }
+      }
+      const imp = mod.parsed.imports.get(localName)
       if (imp) {
         const nextFile = mod.resolve(imp.specifier)
         return nextFile ? resolveExportOrigin(nextFile, imp.imported, seen) : undefined
@@ -3255,7 +3277,10 @@ export async function dispositionResolver(
     }
     if (ts.isExportAssignment(exp.node)) {
       const expr = unwrapExpression(exp.node.expression)
-      if (ts.isIdentifier(expr) && !mod.parsed.localDecls.has(expr.text)) {
+      if (ts.isIdentifier(expr)) {
+        if (mod.parsed.localDecls.has(expr.text)) {
+          return { file: targetFile, exportName: `local:${expr.text}` }
+        }
         const imp = mod.parsed.imports.get(expr.text)
         if (imp) {
           const nextFile = mod.resolve(imp.specifier)
@@ -3264,6 +3289,41 @@ export async function dispositionResolver(
       }
     }
     return { file: targetFile, exportName }
+  }
+
+  function namespaceFiles(startFile: string): Set<string> {
+    const files = new Set<string>()
+    const pending = [startFile]
+    while (pending.length) {
+      const current = pending.pop()!
+      if (files.has(current)) continue
+      files.add(current)
+      if (current === 'npm:locked' || /^convex\/_generated\//u.test(current) || !runtimeSource.test(current)) continue
+      const mod = readModuleForAnalysis(current)
+      if (!mod) continue
+      for (const exp of mod.parsed.exports.values()) {
+        if (exp.kind === 'reexport') {
+          const next = mod.resolve(exp.specifier)
+          if (next && !files.has(next)) pending.push(next)
+        } else if (exp.names.length === 1 && !mod.parsed.localDecls.has(exp.names[0]!)) {
+          const imp = mod.parsed.imports.get(exp.names[0]!)
+          const next = imp ? mod.resolve(imp.specifier) : undefined
+          if (next && !files.has(next)) pending.push(next)
+        } else if (ts.isExportAssignment(exp.node)) {
+          const expr = unwrapExpression(exp.node.expression)
+          if (ts.isIdentifier(expr) && !mod.parsed.localDecls.has(expr.text)) {
+            const imp = mod.parsed.imports.get(expr.text)
+            const next = imp ? mod.resolve(imp.specifier) : undefined
+            if (next && !files.has(next)) pending.push(next)
+          }
+        }
+      }
+      for (const wild of mod.parsed.wildcardReexports) {
+        const next = mod.resolve(wild.specifier)
+        if (next && !files.has(next)) pending.push(next)
+      }
+    }
+    return files
   }
 
   function isKnownImmutableOrFunctionExport(targetFile: string, exportName: string, seen = new Set<string>()): boolean {
@@ -3361,7 +3421,7 @@ export async function dispositionResolver(
           && was.imported === binding.imported
           && now.imported === binding.imported)
       }
-      if (ok) usedBuilders.add(local)
+      if (ok) usedBuilders.add(`${local}\u0000${resolved}\u0000${binding.imported}`)
       return ok
     }
     const base = emittedModule(baseParsed, builder), head = emittedModule(headParsed, builder)
@@ -3390,63 +3450,98 @@ export async function dispositionResolver(
     for (const name of new Set([...base.functions.keys(), ...head.functions.keys()])) {
       if (base.functions.get(name)?.text !== head.functions.get(name)?.text) changed.set(name, `${file}#${name}`)
     }
-    const mutable = new Set(head.state.filter(unit => unit.mutable).flatMap(unit => unit.names))
-    type MutableImportInfo = { local: string, directFile?: string, originFile?: string, originKey?: string, isNamespace: boolean }
+    const localMutableState = new Set(head.state.filter(unit => unit.mutable).flatMap(unit => unit.names))
+    type MutableSide = 'head' | 'base'
+    type MutableImportInfo = {
+      key: string
+      side: MutableSide
+      local: string
+      directFile?: string
+      originFile?: string
+      originKey: string
+      isNamespace: boolean
+      nsFiles?: Set<string>
+    }
     const mutableImports: MutableImportInfo[] = []
-    const seenBindingLocals = new Set<string>()
-    for (const bindings of [head.bindings, base.bindings]) {
+    const mutableByKey = new Map<string, MutableImportInfo>()
+    for (const [side, bindings] of [['head', head.bindings], ['base', base.bindings]] as const) {
       for (const [local, binding] of bindings) {
-        if (seenBindingLocals.has(local) || usedBuilders.has(local)) continue
-        seenBindingLocals.add(local)
         const resolved = resolveDependency(file, path, binding.specifier)
+        if (resolved && usedBuilders.has(`${local}\u0000${resolved}\u0000${binding.imported}`)) continue
         if (!resolved || !isKnownImmutableOrFunctionExport(resolved, binding.imported)) {
-          mutable.add(local)
           const origin = resolved ? resolveExportOrigin(resolved, binding.imported) : undefined
-          mutableImports.push({
+          const isNamespace = binding.imported === '*' || origin?.exportName === '*'
+          const nsRoot = isNamespace ? (origin?.file ?? resolved) : undefined
+          const info: MutableImportInfo = {
+            key: `${side}:${local}`,
+            side,
             local,
             directFile: resolved,
             originFile: origin?.file,
-            originKey: origin ? `${origin.file}::${origin.exportName}` : (resolved ? `${resolved}::${binding.imported}` : undefined),
-            isNamespace: binding.imported === '*' || origin?.exportName === '*',
-          })
+            originKey: origin
+              ? `${origin.file}::${origin.exportName}`
+              : (resolved ? `${resolved}::${binding.imported}` : `unresolved:${binding.specifier}::${binding.imported}`),
+            isNamespace,
+            nsFiles: nsRoot ? namespaceFiles(nsRoot) : undefined,
+          }
+          mutableImports.push(info)
+          mutableByKey.set(info.key, info)
         }
       }
     }
     const mutableAliases = new Map<string, Set<string>>()
+    const linkMutable = (aKey: string, bKey: string) => {
+      if (!mutableAliases.has(aKey)) mutableAliases.set(aKey, new Set())
+      if (!mutableAliases.has(bKey)) mutableAliases.set(bKey, new Set())
+      mutableAliases.get(aKey)!.add(bKey)
+      mutableAliases.get(bKey)!.add(aKey)
+    }
+    const namespaceCovers = (ns: MutableImportInfo, other: MutableImportInfo) => {
+      if (!ns.isNamespace || !ns.nsFiles?.size) return false
+      if (other.isNamespace && other.nsFiles?.size) {
+        for (const f of other.nsFiles) {
+          if (ns.nsFiles.has(f)) return true
+        }
+        return false
+      }
+      return Boolean((other.directFile && ns.nsFiles.has(other.directFile))
+        || (other.originFile && ns.nsFiles.has(other.originFile)))
+    }
     for (let i = 0; i < mutableImports.length; i += 1) {
       const a = mutableImports[i]!
       for (let j = i + 1; j < mutableImports.length; j += 1) {
         const b = mutableImports[j]!
-        const sameOrigin = Boolean(a.originKey && a.originKey === b.originKey)
-        const aNamespaceMatchesB = a.isNamespace && Boolean(a.directFile && (b.directFile === a.directFile || b.originFile === a.directFile))
-        const bNamespaceMatchesA = b.isNamespace && Boolean(b.directFile && (a.directFile === b.directFile || a.originFile === b.directFile))
-        if (sameOrigin || aNamespaceMatchesB || bNamespaceMatchesA) {
-          if (!mutableAliases.has(a.local)) mutableAliases.set(a.local, new Set())
-          if (!mutableAliases.has(b.local)) mutableAliases.set(b.local, new Set())
-          mutableAliases.get(a.local)!.add(b.local)
-          mutableAliases.get(b.local)!.add(a.local)
+        if (a.originKey === b.originKey || namespaceCovers(a, b) || namespaceCovers(b, a)) {
+          linkMutable(a.key, b.key)
         }
       }
     }
     const changedMutable = () => {
       const touched = new Map<string, string>()
+      const visitedMutable = new Set<string>()
       const seen = new Set<string>()
       const pending = [...changed.entries()].map(([name, reason]) => ({ name, reason }))
-      const markMutable = (ref: string, reason: string) => {
-        if (touched.has(ref)) return
-        touched.set(ref, reason)
-        for (const alias of mutableAliases.get(ref) ?? []) {
-          markMutable(alias, reason)
+      const markImportKey = (key: string, reason: string) => {
+        if (visitedMutable.has(key)) return
+        visitedMutable.add(key)
+        const info = mutableByKey.get(key)
+        if (info?.side === 'head' && !touched.has(info.local)) {
+          touched.set(info.local, reason)
+        }
+        for (const aliasKey of mutableAliases.get(key) ?? []) {
+          markImportKey(aliasKey, reason)
         }
       }
       while (pending.length) {
         const { name, reason } = pending.pop()!
         if (seen.has(name)) continue
         seen.add(name)
-        for (const unit of [head.functions.get(name), base.functions.get(name)]) {
+        for (const [side, unit] of [['head', head.functions.get(name)], ['base', base.functions.get(name)]] as const) {
           if (!unit) continue
           for (const ref of unit.refs) {
-            if (mutable.has(ref)) markMutable(ref, reason)
+            if (localMutableState.has(ref) && !touched.has(ref)) touched.set(ref, reason)
+            const importKey = `${side}:${ref}`
+            if (mutableByKey.has(importKey)) markImportKey(importKey, reason)
             if (!seen.has(ref) && (head.functions.has(ref) || base.functions.has(ref))) pending.push({ name: ref, reason })
           }
         }
