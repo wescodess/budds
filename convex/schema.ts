@@ -501,7 +501,8 @@ export default defineSchema({
     .index('by_userId_and_folderId', ['userId', 'folderId'])
     .index('by_userId', ['userId'])
     .index('by_userId_and_type_and_status', ['userId', 'type', 'status'])
-    .index('by_status', ['status']),
+    .index('by_status', ['status'])
+    .index('by_completedAt', ['completedAt']),
 
   audioOverviewJobs: defineTable({
     userId: v.string(),
