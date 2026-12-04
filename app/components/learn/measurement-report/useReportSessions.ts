@@ -3,8 +3,7 @@ import { api } from '#convex/api'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
 import type { ReportDiscovery, ReportTransport } from './model'
-import { screenFor } from './reportDecision'
-import { createReportSession, credentialOf, type ReportSession, type ServerClock, type SessionEnd } from './reportSession'
+import { createReportSession, type ReportSession, type SessionEnd } from './reportSession'
 import { useReportTransport } from './useReportTransport'
 import { HANDSHAKE_MS, useReportViewer, type ReportViewer } from './useReportViewer'
 
@@ -16,101 +15,93 @@ export type ReportSessionOptions = {
   viewer?: ReportViewer
   discover?: () => Promise<ReportDiscovery>
   transport?: ReportTransport
-  now?: () => number
   reload?: () => void
 }
+type Refusal = { account: string, at: number, reason: 'denied' | 'unauthorized' }
 
-const RESTART: readonly SessionEnd[] = ['expired', 'token_expired', 'clock', 'grant_changed']
 let controllers = 0
 
 export function useReportSessions(options: ReportSessionOptions): ReportSessions {
   const enabled = options.enabled ?? LEARN_MEASUREMENT_CAPABILITIES.reports
   const session = shallowRef<ReportSession | null>(null)
   const deniedAccount = useState<string | null>('learn-report-denied-account', () => null)
-  const refused = useState<{ account: string, at: number, reason: 'denied' | 'unauthorized' } | null>('learn-report-refused-account', () => null)
-  const discoveries = useState('learn-report-discovery-clock', () => 0)
+  const refused = useState<Refusal | null>('learn-report-refused-account', () => null)
+  const clock = useState('learn-report-discovery-clock', () => 0)
   const invalidation = useState('learn-report-grant-invalidation', () => ({ epoch: 0, origin: 0 }))
   const active = enabled && import.meta.client
-  const client = active && (!options.viewer || !options.discover) ? useConvex() : null
+  const needsClient = !options.viewer || (options.full ? !options.transport : !options.discover)
+  const client = active && needsClient ? useConvex() : null
   const viewer = active ? options.viewer ?? useReportViewer(client!) : null
   const discover = options.discover
     ?? (() => client!.mutation(api.learnV2MeasurementReports.discoverReports, { version: LEARN_V2_MEASUREMENT_REPORT_VERSION }))
   const transport = active && options.full ? options.transport ?? useReportTransport() : null
   const id = ++controllers
-  const denied = computed(() => !!viewer?.account.value && deniedAccount.value === viewer.account.value)
+  const account = () => viewer?.account.value ?? null
+  const denied = computed(() => !!account() && deniedAccount.value === account())
+  const gated = computed(() => !!account() && refused.value?.account === account())
   const reload = options.reload ?? (() => window.location.reload())
   const hidden = ref(false)
-  const clock: { value: ServerClock } = { value: null }
   const mismatch = computed(() => viewer?.mismatch.value ?? false)
-  let closed = false
   const signedOut = ref(false)
-  let spent: string | null = null
-  const runRefusals = new Map<string, Map<string, 'refused' | 'closed'>>()
-  const refusalsOf = (account: string) => runRefusals.get(account) ?? runRefusals.set(account, new Map()).get(account)!
+  let closed = false
 
   function end(target: ReportSession, reason: SessionEnd) {
     if (session.value !== target) return
     session.value = null
-    if (reason === 'denied') deniedAccount.value = viewer?.account.value ?? null
+    if (reason === 'denied') deniedAccount.value = account()
     if (reason === 'unauthorized') {
       signedOut.value = true
       void Promise.resolve(viewer?.refresh?.()).catch(() => {})
     }
-    if (reason === 'token_expired') spent = target.credential
-    if (reason === 'expired' || reason === 'grant_changed') invalidation.value = { epoch: invalidation.value.epoch + 1, origin: id }
-    if (RESTART.includes(reason)) queueMicrotask(open)
   }
 
   function open() {
     session.value?.destroy('invalidated')
     if (!viewer || closed || hidden.value || mismatch.value || denied.value) return
     const authority = viewer.current()
-    if (!authority || credentialOf(authority) === spent) return
+    if (!authority) return
     signedOut.value = false
     const next = createReportSession({
-      authority, discover, transport, now: options.now, onEnd: end, clock,
+      authority, discover, transport, onEnd: end,
       owns: principal => viewer.current()?.principal === principal,
+      current: () => viewer.current(),
+      stamp: () => ++clock.value,
       onNoGrant: () => { invalidation.value = { epoch: invalidation.value.epoch + 1, origin: id } },
-      stamp: () => ++discoveries.value,
-      onGrantRefused: (reason) => {
-        const at = ++discoveries.value
-        refused.value = { account: viewer.account.value ?? '', at, reason }
-        return at
+      onRefused: (reason) => {
+        refused.value = { account: account() ?? '', at: ++clock.value, reason }
+        return clock.value
       },
-      onGrantConfirmed: (listedFrom) => {
-        if (refused.value && refused.value.account === (viewer.account.value ?? '') && listedFrom > refused.value.at) refused.value = null
+      onConfirmed: (startedAt) => {
+        if (refused.value && refused.value.account === (account() ?? '') && startedAt > refused.value.at) refused.value = null
       },
-      runRefusals: refusalsOf(authority.principal),
-      installed: () => viewer.current(),
     })
     session.value = next
     void next.start()
   }
 
-  function retry() {
-    open()
-  }
-
   if (viewer) {
-    watch(() => viewer.authority.value?.principal ?? null, () => open(), { immediate: true })
+    watch(denied, (value) => {
+      if (value) session.value?.destroy('denied')
+      else if (!session.value) open()
+    })
+    watch(refused, (next, previous) => {
+      if (denied.value || !next || next.at === previous?.at || next.account !== (account() ?? '')) return
+      session.value?.refusedElsewhere(next.at, next.reason)
+    })
+    watch(() => viewer.authority.value?.principal ?? null, (principal) => {
+      if (!principal || session.value?.principal !== principal) open()
+    }, { immediate: true })
     watch(() => viewer.authority.value?.expiresAt, () => {
       const authority = viewer.authority.value
       if (!authority) return
       if (session.value?.principal === authority.principal) session.value.renew(authority)
       else if (!session.value) open()
     })
-    watch(viewer.account, (account) => {
-      if (account && deniedAccount.value && deniedAccount.value !== account) deniedAccount.value = null
-    })
-    watch(refused, (next, previous) => {
-      if (next && next.at !== previous?.at && next.account === (viewer.account.value ?? '')) session.value?.refusedElsewhere(next.at, next.reason)
-    })
-    watch(denied, (value) => {
-      if (value) session.value?.destroy('denied')
-      else if (!session.value) open()
+    watch(viewer.account, (next) => {
+      if (next && deniedAccount.value && deniedAccount.value !== next) deniedAccount.value = null
     })
     watch(() => invalidation.value.epoch, () => {
-      if (invalidation.value.origin !== id && session.value) open()
+      if (invalidation.value.origin !== id && session.value) void session.value.load()
     })
     watch(mismatch, (value) => {
       if (value) session.value?.destroy('authority')
@@ -143,11 +134,11 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     })
   }
 
-  const waitingForCredential = computed(() => !!viewer?.account.value && !session.value && !signedOut.value && !mismatch.value && !denied.value && !hidden.value)
+  const waitingForCredential = computed(() => !!account() && (!session.value || session.value.state.expired) && !signedOut.value && !mismatch.value && !denied.value && !hidden.value)
   const credentialLate = ref(false)
   let credentialTimer: ReturnType<typeof setTimeout> | undefined
   if (viewer) {
-    watch(() => [waitingForCredential.value, viewer.account.value] as const, ([waiting]) => {
+    watch(() => [waitingForCredential.value, account()] as const, ([waiting]) => {
       clearTimeout(credentialTimer)
       credentialLate.value = false
       if (!waiting) return
@@ -166,12 +157,13 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     if (!enabled) return 'off'
     const current = session.value
     if (!current && signedOut.value && !mismatch.value) return 'signed_out'
-    if (!current && (viewer?.stalled?.value || credentialLate.value) && !mismatch.value && !denied.value) return 'auth_failed'
-    const phase = !current ? 'waiting'
-      : (current.state.grantRefused || (!!viewer?.account.value && refused.value?.account === viewer.account.value)) && current.state.phase === 'ready'
-        ? !current.state.rechecking && (current.state.discoveryErrored || current.state.facts.attempt?.ok === false) ? 'failed' : 'waiting'
-        : ({ discovering: 'waiting', ready: 'active', no_grant: 'not_found', failed: 'failed' } as const)[current.state.phase]
-    return screenFor(mismatch.value ? 'mismatch' : denied.value ? 'denied' : 'live', phase) as ReportStatus
+    if ((!current || current.state.expired) && (viewer?.stalled?.value || credentialLate.value) && !mismatch.value && !denied.value) return 'auth_failed'
+    if (mismatch.value) return 'mismatch'
+    if (denied.value) return 'denied'
+    if (!current) return 'waiting'
+    const phase = current.state.phase
+    if (phase === 'ready') return gated.value ? 'waiting' : 'active'
+    return ({ discovering: 'waiting', no_grant: 'not_found', failed: 'failed' } as const)[phase]
   })
-  return { status, session, retry, reload }
+  return { status, session, retry: open, reload }
 }

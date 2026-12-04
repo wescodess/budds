@@ -436,7 +436,7 @@ useHorizontalSwipeGesture({
             </div>
           </UiSidebarGroupContent>
         </UiSidebarGroup>
-        <LearnMeasurementReportSidebarItem v-if="LEARN_MEASUREMENT_CAPABILITIES.reports" />
+        <LazyLearnMeasurementReportSidebarItem v-if="LEARN_MEASUREMENT_CAPABILITIES.reports" />
       </UiSidebarContent>
 
       <div class="border-t border-sidebar-border p-3">
