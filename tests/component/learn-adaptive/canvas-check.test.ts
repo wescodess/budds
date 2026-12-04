@@ -354,6 +354,20 @@ describe('Canvas check', () => {
       expect(wrapper.emitted('leave')).toHaveLength(1)
     })
 
+    it('moves focus to the entry heading when a refused Start removes the focused button', async () => {
+      assessmentData.value = ready()
+      attach.mockResolvedValueOnce({ kind: 'not_admitted', reasonCode: 'outside_window', observations: 'no_observations' })
+      const wrapper = await mountCheck({ canvas: awaiting() })
+      const startButton = wrapper.get('[data-testid="learn-canvas-check-start"]')
+      ;(startButton.element as HTMLButtonElement).focus()
+      await startButton.trigger('click')
+      await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-canvas-check-start"]').exists()).toBe(false))
+      const heading = wrapper.get('[data-testid="learn-canvas-check-entry"] h2')
+      await vi.waitFor(() => expect(document.activeElement).toBe(heading.element))
+      expect(heading.attributes('tabindex')).toBe('-1')
+      expect(wrapper.get('[data-testid="learn-canvas-check-start-error"]').attributes('role')).toBe('alert')
+    })
+
     it('lets the awaiting-start check take precedence over the blocked projection around it', async () => {
       assessmentData.value = ready()
       deliveryData.value = null
@@ -593,7 +607,7 @@ describe('Canvas check', () => {
       workData.value = workState()
       const wrapper = await mountCheck()
       expect(receiptKind(wrapper)).toBe('saved')
-      const status = wrapper.get('[data-testid="learn-canvas-check-receipt"] [role="status"]')
+      const status = wrapper.get('[data-testid="learn-canvas-check-receipt-status"]')
       expect(status.text()).toContain('Getting your result. It will appear here.')
       expect(status.get('svg').classes()).toContain('text-[var(--learn-attention)]')
       expect(status.get('svg').classes()).toContain('animate-spin')
@@ -1615,7 +1629,8 @@ describe('Canvas check', () => {
         await flushPromises()
       }
       expect(publishFeedbackCommand).toHaveBeenCalledTimes(3)
-      expect(wrapper.find('[data-testid="learn-canvas-check-feedback-publishing"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="learn-canvas-check-feedback-publishing"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="learn-canvas-check-feedback-unavailable"]').text()).toBe('Feedback isn’t available right now.')
     })
 
     it('scores a sealed answer whose phase arrived while another command was busy', async () => {
@@ -1815,7 +1830,7 @@ describe('Canvas check', () => {
       assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
-      const line = wrapper.get('[data-testid="learn-canvas-check-receipt"] [role="status"] > div')
+      const line = wrapper.get('[data-testid="learn-canvas-check-receipt-status"] > div')
       expect(line.text()).toBe('Getting your result. It will appear here.')
       expect(line.classes()).toContain('text-foreground')
       expect(line.classes()).not.toContain('text-muted-foreground')
@@ -2199,6 +2214,185 @@ describe('Canvas check', () => {
       const wrapper = await mountCheck()
       expect(wrapper.get('[data-testid="learn-canvas-check-loading"]').attributes('role')).toBe('status')
       expect(wrapper.find('[data-testid="learn-canvas-check-open"]').exists()).toBe(false)
+    })
+  })
+
+  describe('arriving at a result and settling feedback', () => {
+    const closedProjection = () => serverSavedCheckCanvas({ opportunityId: OPPORTUNITY, phase: 'invalid',
+      receipt: serverCheckReceipt({ reference: 'check_ref_1', state: 'closed', answer: ANSWER, confidence: 4, submissionId: SUBMISSION, postSealOpportunityId: OPPORTUNITY }) })
+    const publishingRead = () => learnPostSealTeachingSchema.parse({ version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'available', assessmentOpportunityId: OPPORTUNITY,
+      feedback: null, lesson: null, practice: null, availability: { feedback: 'feedback_publishing', practice: { status: 'not_opened' }, help: null } })
+    const announcers = (text: string) => [...document.querySelectorAll('[role="status"], [role="alert"], [aria-live]')].filter(element => element.textContent?.includes(text))
+
+    it.each([
+      ['passed', 'Passed: you still had it'],
+      ['not_yet', 'Not yet: part of this slipped'],
+      ['invalid', 'This check won’t count'],
+    ] as const)('focuses and announces a %s receipt the check opens on, once', async (kind, title) => {
+      ;(document.activeElement as HTMLElement | null)?.blur()
+      workData.value = workState()
+      let props: Record<string, unknown> = {}
+      if (kind === 'invalid') {
+        teachingData.value = unavailableTeaching('test_open')
+        props = { canvas: closedProjection() }
+      }
+      else {
+        assessmentData.value = scored(kind === 'passed' ? 'scored_pass' : 'scored_fail')
+        resultData.value = result([kind === 'passed' ? 'pass' : 'needs_review'])
+      }
+      const wrapper = await mountCheck(props)
+      expect(receiptKind(wrapper)).toBe(kind)
+      const heading = wrapper.get('[data-testid="learn-canvas-check-receipt"] h2')
+      expect(heading.text()).toBe(title)
+      await vi.waitFor(() => expect(document.activeElement).toBe(heading.element))
+      expect(wrapper.get('p.sr-only[aria-live="polite"]').text()).toBe(title)
+      expect(announcers(title)).toHaveLength(1)
+      expect(wrapper.get('[data-testid="learn-canvas-check-receipt-status"]').attributes('role')).toBeUndefined()
+    })
+
+    it('leaves focus alone when arriving on a saved receipt', async () => {
+      ;(document.activeElement as HTMLElement | null)?.blur()
+      assessmentData.value = sealed('scoring_pending')
+      workData.value = workState()
+      const wrapper = await mountCheck()
+      await flushPromises()
+      expect(receiptKind(wrapper)).toBe('saved')
+      expect(document.activeElement).toBe(document.body)
+      expect(wrapper.get('p.sr-only[aria-live="polite"]').text()).toBe('')
+    })
+
+    it('announces a receipt that changes in place exactly once, from the notice region', async () => {
+      assessmentData.value = sealed('scoring_pending')
+      workData.value = workState()
+      const wrapper = await mountCheck()
+      expect(receiptKind(wrapper)).toBe('saved')
+      assessmentData.value = sealed('retryable_failure')
+      await flushPromises()
+      expect(receiptKind(wrapper)).toBe('scoring_failed')
+      expect(wrapper.get('p.sr-only[aria-live="polite"]').text()).toBe('Scoring stopped before it finished')
+      expect(announcers('Scoring stopped before it finished')).toHaveLength(1)
+    })
+
+    async function mountWithHeldPublish() {
+      let release!: () => void
+      publishFeedbackCommand.mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve(teachingData.value) }))
+      const wrapper = await mountCheck()
+      await flushPromises()
+      expect(publishFeedbackCommand).toHaveBeenCalledOnce()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      return { wrapper, release }
+    }
+
+    it('settles feedback that stays publishing after three attempts to a plain line, and lets Not yet go back to Today', async () => {
+      try {
+        assessmentData.value = scored('scored_fail')
+        resultData.value = result(['needs_review'])
+        workData.value = workState()
+        teachingData.value = publishingRead()
+        publishFeedbackCommand.mockImplementation(async () => teachingData.value)
+        const { wrapper, release } = await mountWithHeldPublish()
+        expect(wrapper.get('[data-testid="learn-canvas-check-feedback-publishing"]').text()).toBe('Getting feedback on your answer.')
+        expect(wrapper.find('[data-testid="learn-canvas-check-receipt"] [data-testid="learn-canvas-check-leave"]').exists()).toBe(false)
+        release()
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(2000)
+        expect(publishFeedbackCommand).toHaveBeenCalledTimes(2)
+        await vi.advanceTimersByTimeAsync(4000)
+        expect(publishFeedbackCommand).toHaveBeenCalledTimes(3)
+        await flushPromises()
+        expect(wrapper.find('[data-testid="learn-canvas-check-feedback-publishing"]').exists()).toBe(false)
+        const line = wrapper.get('[data-testid="learn-canvas-check-feedback-unavailable"]')
+        expect(line.text()).toBe('Feedback isn’t available right now.')
+        expect(line.attributes('role')).toBe('status')
+        expect(line.find('svg').exists()).toBe(false)
+        const back = wrapper.get('[data-testid="learn-canvas-check-receipt"] [data-testid="learn-canvas-check-leave"]')
+        expect(back.text()).toBe('Back to Today')
+        await back.trigger('click')
+        expect(wrapper.emitted('today')).toHaveLength(1)
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(publishFeedbackCommand).toHaveBeenCalledTimes(3)
+        teachingData.value = teachingAvailable({ practice: null })
+        await flushPromises()
+        expect(wrapper.find('[data-testid="learn-canvas-check-feedback-unavailable"]').exists()).toBe(false)
+        expect(wrapper.find('[data-testid="learn-canvas-check-feedback"]').exists()).toBe(true)
+        expect(wrapper.find('[data-testid="learn-canvas-check-lesson"]').exists()).toBe(true)
+      }
+      finally { vi.useRealTimers() }
+    })
+
+    it('stops retrying publication once it settles, without spending the remaining attempts', async () => {
+      try {
+        assessmentData.value = scored('scored_pass')
+        resultData.value = result(['pass'])
+        workData.value = workState()
+        teachingData.value = publishingRead()
+        publishFeedbackCommand.mockImplementation(async () => {
+          teachingData.value = teachingAvailable({ lesson: null, practice: null })
+          return teachingData.value
+        })
+        const { wrapper, release } = await mountWithHeldPublish()
+        release()
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(2000)
+        await flushPromises()
+        expect(publishFeedbackCommand).toHaveBeenCalledTimes(2)
+        expect(wrapper.find('[data-testid="learn-canvas-check-feedback"]').exists()).toBe(true)
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(publishFeedbackCommand).toHaveBeenCalledTimes(2)
+      }
+      finally { vi.useRealTimers() }
+    })
+
+    it('never schedules or sends publication after the check unmounts with a request in flight', async () => {
+      try {
+        assessmentData.value = scored('scored_pass')
+        resultData.value = result(['pass'])
+        workData.value = workState()
+        teachingData.value = publishingRead()
+        publishFeedbackCommand.mockImplementation(async () => teachingData.value)
+        const { wrapper, release } = await mountWithHeldPublish()
+        wrappers.splice(wrappers.indexOf(wrapper), 1)
+        followers.delete(wrapper)
+        wrapper.unmount()
+        release()
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(10_000)
+        expect(publishFeedbackCommand).toHaveBeenCalledOnce()
+      }
+      finally { vi.useRealTimers() }
+    })
+
+    it('drops a pending publication retry when the learner goes offline, and resumes once back online', async () => {
+      try {
+        assessmentData.value = scored('scored_pass')
+        resultData.value = result(['pass'])
+        workData.value = workState()
+        teachingData.value = publishingRead()
+        publishFeedbackCommand.mockImplementation(async () => teachingData.value)
+        const { wrapper, release } = await mountWithHeldPublish()
+        release()
+        await flushPromises()
+        expect(vi.getTimerCount()).toBe(1)
+        isOnline.value = false
+        await flushPromises()
+        expect(vi.getTimerCount()).toBe(0)
+        await vi.advanceTimersByTimeAsync(10_000)
+        expect(publishFeedbackCommand).toHaveBeenCalledOnce()
+        expect(wrapper.find('[data-testid="learn-canvas-check-feedback-publishing"]').exists()).toBe(true)
+        isOnline.value = true
+        await flushPromises()
+        expect(publishFeedbackCommand).toHaveBeenCalledTimes(2)
+      }
+      finally { vi.useRealTimers() }
+    })
+
+    it('keeps inline citation markers at the 24px inline target size', async () => {
+      assessmentData.value = scored('scored_fail')
+      resultData.value = result(['needs_review'])
+      workData.value = workState()
+      const wrapper = await mountCheck()
+      const marker = wrapper.get('[data-testid="learn-canvas-check-feedback"] button')
+      expect(marker.classes()).toEqual(expect.arrayContaining(['h-6', 'min-w-6']))
     })
   })
 })
