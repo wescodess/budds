@@ -20,12 +20,14 @@ export type ProvedCase = {
 export type ProvedModule = {
   module: string
   builders?: Record<string, BuilderKind>
+  routeWrappers?: readonly string[]
   extraRead?: ExtraRead
   cases?: ProvedCase[]
 }
 export type ProvedStatus = {
   module: string
   builders: Readonly<Record<string, BuilderKind>>
+  routeWrappers?: readonly string[]
   extraRead?: ExtraRead
   proved: ReadonlySet<string>
   gaps: ReadonlyMap<string, string>
@@ -37,8 +39,8 @@ export type ProofEnvironment = {
 }
 
 const kinds: readonly BuilderKind[] = ['query', 'mutation', 'action', 'internalQuery', 'internalMutation', 'internalAction']
-const reservedModules = /^convex\/(?:_generated\/|schema\.ts$|http\.ts$|crons\.ts$|convex\.config\.ts$|auth\.config\.ts$)/u
-const modulePath = /^(?:convex|shared)\/(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)*\.(?:[cm]?[jt]s)$/u
+const reservedModules = /^(?:convex\/(?:_generated\/|schema\.ts$|http\.ts$|crons\.ts$|convex\.config\.ts$|auth\.config\.ts$)|server\/(?:plugins\/|modules\/|auth\.config\.ts$))/u
+const modulePath = /^(?:convex|shared|server)\/(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)*\.(?:[cm]?[jt]s)$/u
 const caseId = /^[a-z0-9][a-z0-9-]*$/u
 const probeId = 'parity-probe'
 const probeReference = 'parityProbe:probe'
@@ -58,11 +60,18 @@ export function registeredKind(value: unknown): BuilderKind | undefined {
 export function summarizeProvedModules(modules: readonly ProvedModule[]): ProvedModuleSummary[] {
   const seen = new Set<string>()
   return modules.map((definition) => {
-    const { module, builders, extraRead, cases = [] } = definition
+    const { module, builders, routeWrappers, extraRead, cases = [] } = definition
     if (!modulePath.test(module) || reservedModules.test(module) || seen.has(module)) throw new Error(`Invalid or duplicate proved module ${module}`)
     seen.add(module)
     for (const [name, kind] of Object.entries(builders ?? {})) {
       if (!name || !kinds.includes(kind)) throw new Error(`Invalid builder ${name} in proved module ${module}`)
+    }
+    const wrapperSet = new Set<string>()
+    for (const name of routeWrappers ?? []) {
+      if (!module.startsWith('server/') || !name || wrapperSet.has(name) || builders?.[name]) {
+        throw new Error(`Invalid route wrapper ${name || '(empty)'} in proved module ${module}`)
+      }
+      wrapperSet.add(name)
     }
     if (extraRead && (!extraRead.source || /\.(?:by_id|by_creation_time|read_for_write)$/u.test(extraRead.source) || typeof extraRead.component !== 'string')) {
       throw new Error(`Invalid extraRead for proved module ${module}`)
@@ -72,13 +81,24 @@ export function summarizeProvedModules(modules: readonly ProvedModule[]): Proved
       if (!caseId.test(item.id) || ids.has(item.id) || !item.export) throw new Error(`Invalid or duplicate proved case ${module}#${item.id}`)
       ids.add(item.id)
       const builder = builders?.[item.export]
-      if (builder ? (item.kind && item.kind !== builder) || !item.handler : item.handler ? !item.kind || !kinds.includes(item.kind) : item.kind || item.args || item.returns) {
+      const routeWrapper = wrapperSet.has(item.export)
+      if (routeWrapper) {
+        if (!item.handler || item.kind || item.args || item.returns) {
+          throw new Error(`Proved route wrapper case ${module}#${item.id} needs only a handler`)
+        }
+      } else if (builder ? (item.kind && item.kind !== builder) || !item.handler : item.handler ? !item.kind || !kinds.includes(item.kind) : item.kind || item.args || item.returns) {
         throw new Error(`Proved case ${module}#${item.id} needs a handler with one builder kind, or no handler for a value export`)
       }
       const kind = builder ?? item.kind
       return { id: item.id, export: item.export, ...(kind ? { kind } : {}) } satisfies ProvedCaseSummary
     })
-    return { module, ...(builders ? { builders: { ...builders } } : {}), ...(extraRead ? { extraRead: { ...extraRead } } : {}), cases: summary }
+    return {
+      module,
+      ...(builders ? { builders: { ...builders } } : {}),
+      ...(wrapperSet.size ? { routeWrappers: [...wrapperSet] } : {}),
+      ...(extraRead ? { extraRead: { ...extraRead } } : {}),
+      cases: summary,
+    }
   })
 }
 
@@ -100,6 +120,7 @@ function plain(value: unknown, at: string): JSONValue {
 
 async function resolveTarget(environment: ProofEnvironment, summary: ProvedModuleSummary, item: ProvedCaseSummary, side: 'base' | 'head') {
   if (summary.builders?.[item.export] && side === 'base') return Reflect.get(generated, item.kind!) as unknown
+  if (summary.routeWrappers?.includes(item.export) && side === 'base') return ((fn: unknown) => fn) as unknown
   const namespace = await environment.load(summary.module)
   if (!namespace) throw new Error(`Proved module ${summary.module} is absent on the ${side}`)
   if (!Object.hasOwn(namespace, item.export)) throw new Error(`Proved module ${summary.module} has no export ${item.export} on the ${side}`)
@@ -132,6 +153,62 @@ export async function executeProvedCase(options: {
     if (typeof target === 'function') throw new Error(`${label} proves a function export without a handler`)
     const outcome: Outcome = { kind: 'return', value: plain(target, label) }
     return { outcome, reads: [], outbound: [], writes: 0, scheduled: 0, fields: [], queue: [], entered: false, called: false }
+  }
+  const routeWrapper = Boolean(summary.routeWrappers?.includes(item.export))
+  if (routeWrapper) {
+    if (typeof target !== 'function') throw new Error(`${label} route wrapper export is not a function`)
+    const handler = definition.handler as (event: unknown, input: Input) => unknown
+    return await withCaseClock(async () => {
+      const globalObj = globalThis as Record<string, unknown>
+      const hadDefine = Object.hasOwn(globalObj, 'defineEventHandler')
+      const previousDefine = globalObj.defineEventHandler
+      if (!hadDefine) globalObj.defineEventHandler = (fn: unknown) => fn
+      try {
+        let called = false
+        const wrapped = Reflect.apply(target as (fn: (event: unknown) => unknown) => unknown, undefined, [
+          (event: unknown) => {
+            called = true
+            return handler(event, input)
+          },
+        ])
+        if (typeof wrapped !== 'function') throw new Error(`${label} route wrapper did not return a handler function on the ${side}`)
+        const t = environment.backend({})
+        const state = backendState(t)
+        state.restore(initial)
+        const before = await state.snapshot()
+        installFetch(environment.fetchRegistry, t, input)
+        const headers = new Headers(input.request?.headers)
+        const event = {
+          context: { ...(input.identity ? { convexToken: 'parity-fixture-token' } : {}) },
+          headers,
+          node: {
+            req: {
+              method: input.request?.method ?? 'GET',
+              url: input.request?.path ?? '/',
+              headers: Object.fromEntries(headers.entries()),
+            },
+          },
+        }
+        const { result: outcome, trace } = await observe(async (): Promise<Outcome> => {
+          try {
+            const value = await Reflect.apply(wrapped as (ev: unknown) => unknown, undefined, [event])
+            return { kind: 'return', value: plain(value ?? null, label) }
+          } catch (error) {
+            return errorOutcome(error)
+          }
+        })
+        const after = await state.snapshot()
+        const reads = trace.reads.sort((a, b) => {
+          const left = canonicalJson(a), right = canonicalJson(b)
+          return left < right ? -1 : left > right ? 1 : 0
+        })
+        return { outcome, reads, outbound: trace.outbound, writes: trace.writes, scheduled: trace.scheduled, ...effects(before, after),
+          entered: true, called }
+      } finally {
+        if (!hadDefine) delete globalObj.defineEventHandler
+        else globalObj.defineEventHandler = previousDefine
+      }
+    })
   }
   const builder = !!summary.builders?.[item.export]
   if (builder && typeof target !== 'function') throw new Error(`${label} builder export is not a function`)
@@ -216,15 +293,30 @@ export function provedStatuses(summaries: readonly ProvedModuleSummary[], eviden
     }
     for (const [name, observations] of byExport) {
       const kind = summary.builders?.[name]
+      const routeWrapper = Boolean(summary.routeWrappers?.includes(name))
       const values = observations.every(item => !item.validators)
-      const missing = kind ? missingBehaviours(kind, observations)
-        : values || (observations.some(item => item.called) && !observations.some(item => item.validators && item.entered !== item.called))
-          ? [] : ['a call to the export in every entered case']
+      const missing = kind
+        ? missingBehaviours(kind, observations)
+        : routeWrapper
+          ? ([
+              ['a returned result', (item: ProofObservation) => item.entered && item.called && item.outcome.kind === 'return'],
+              ['a handler error', (item: ProofObservation) => item.entered && item.called && item.outcome.kind === 'error'],
+            ] as const).filter(([, test]) => !observations.some(test)).map(([label]) => label)
+          : values || (observations.some(item => item.called) && !observations.some(item => item.validators && item.entered !== item.called))
+            ? []
+            : ['a call to the export in every entered case']
       if (missing.length) gaps.set(name, `suite lacks ${missing.join(', ')}`)
       else proved.add(name)
     }
     if (!summary.cases.length) gaps.set('*', 'no equivalence suite')
-    statuses.set(summary.module, { module: summary.module, builders: summary.builders ?? {}, extraRead: summary.extraRead, proved, gaps })
+    statuses.set(summary.module, {
+      module: summary.module,
+      builders: summary.builders ?? {},
+      ...(summary.routeWrappers?.length ? { routeWrappers: [...summary.routeWrappers] } : {}),
+      extraRead: summary.extraRead,
+      proved,
+      gaps,
+    })
   }
   return statuses
 }
