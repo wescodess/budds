@@ -1,7 +1,7 @@
 # DESIGN.md — Budds Visual Design System
 
 **Direction:** Warm Focus
-**Last Updated:** 2026-04-09
+**Last Updated:** 2026-11-06
 
 ---
 
@@ -43,17 +43,40 @@ A **Void** is a dedicated, full-screen workspace for a single learning interacti
 | `--accent-foreground` | `#1c1917` | `oklch(0.168 0.008 49.0)` | Text on accent |
 | `--destructive` | `#fb7185` | `oklch(0.704 0.165 11.2)` | Delete actions, error states |
 | `--border` | `rgba(250, 250, 249, 0.12)` | `oklch(1 0 0 / 12%)` | Dividers, component borders |
-| `--input` | `rgba(250, 250, 249, 0.15)` | `oklch(1 0 0 / 15%)` | Input field borders |
+| `--input` | `rgba(255, 255, 255, 0.38)` | `oklch(1 0 0 / 38%)` | Input and control borders, at least 3:1 on every surface. Light: `oklch(0.61 0.008 73.6)` (`#86827e`) |
 | `--ring` | `#f59e0b` | `oklch(0.769 0.163 75.8)` | Focus ring, amber |
 
-### Functional Colors (not in CSS tokens — use directly)
+### Functional Colors
 
-| Purpose | Hex | Usage |
-|---------|-----|-------|
-| Success | `#6ee7b7` | File indexed, upload complete, quiz passed |
-| Warning | `#fb923c` | Processing states, ingestion in progress |
-| Citation badge | `#f59e0b` | Inline citation pills [1] [2] |
-| Source highlight | `rgba(245, 158, 11, 0.1)` | Background tint on highlighted source passages |
+These tokens already exist in `app/assets/css/tailwind.css`. Use the semantic token for the state, not a new hue.
+
+| Token | Light | Dark |
+|-------|-------|------|
+| `--warning` | `oklch(0.762 0.152 55.5)` | Same |
+| `--success` | `oklch(0.765 0.154 162.48)` | Same |
+| `--destructive` | `oklch(0.577 0.245 27.325)` | `oklch(0.704 0.165 11.2)` |
+| `--learn-attention` | `var(--warning)` | Same |
+| `--learn-error` | `var(--destructive)` | Same |
+| `--learn-focus-ring` | `oklch(0.555 0.163 48.998)` (`#b45309`) | `var(--ring)` |
+| `--learn-success` | `var(--success)` | Same |
+
+| State | Color | Where it goes |
+|-------|-------|---------------|
+| Processing, scoring, in progress | `--warning` | The status icon or spinner |
+| Needs attention, recoverable, won't count, couldn't confirm, not yet | `--learn-attention` (= `--warning`) | The status icon |
+| Error, failed | `--destructive` (`--learn-error`) | The status icon; destructive text only where it already meets AA |
+| Success, passed, saved-and-scored | `text-green-700 dark:text-green-400` (approved in quiz-grading-results; holds contrast on light cards) | Status icons; `--success` / `--learn-success` for non-icon marks such as fills and borders |
+| Actions, active, focus, citations | Amber primary only | Actions, active marks, focus rings, citation badges |
+| Neutral metadata (timestamps, "saved", counts) | `--muted-foreground` / `--foreground` | Text and icon |
+
+- The icon or mark carries the state color. The text that names the state uses `text-foreground`, because warning and success are below AA as text on light cards. Light `--muted-foreground` is `oklch(0.510 0.013 58.1)` (`#6c645f`): 4.98:1 on `--card` and 5.29:1 on `--background` ([#633](https://github.com/wescodess/budds/issues/633)). Keep `text-muted-foreground` for secondary detail only.
+- Visible text beside the icon always names the state on its own ("Getting your result", "Not yet", "This check won't count"). The color is a second cue, never the only one: in the light theme `--warning` and `--success` icons fall below the 3:1 non-text contrast a sole carrier of meaning needs.
+- A busy spinner inside a button inherits the button's color; it is not a status.
+- A state from the first four rows never renders with only a neutral icon.
+- The `status-tone` check in `pnpm design:capture` measures icons in visible `role="status"` and `role="alert"` regions. Mark genuine neutral metadata with `data-tone="neutral"` on the region or an ancestor.
+- Existing owner-approved surfaces keep their approved icon colors until changed through the UI design gate. In [quiz-grading-results](docs/design/quiz-grading-results/decision.md), partial `text-yellow-700 dark:text-yellow-400` and "Your call" `text-foreground` are approved exceptions recorded in its decision.md. Its checking and not-checked icons use `text-muted-foreground`, as shown in [approved.html](docs/design/quiz-grading-results/approved.html) and [`ResultIcon.vue`](app/components/quiz/ResultIcon.vue), not recorded in decision.md. All are existing debt for `status-tone` if that surface is captured.
+
+Citation badges use `--primary`; source highlights use `rgba(245, 158, 11, 0.1)` as a background tint.
 
 ### Sidebar Tokens
 
@@ -184,7 +207,7 @@ Mobile (<768px):
   - Menu options: Add Files (upload icon), Rename Folder (pencil), Delete Folder (trash, destructive color)
   - `+ New Folder` text button at tree bottom
 - **Files section:** below divider, lists files with status dot + filename + size
-  - Green dot = indexed, amber spinner = processing, red dot = failed
+  - Green dot = indexed, `--warning` spinner = processing, red dot = failed
 
 ### Chat Void
 
@@ -232,7 +255,9 @@ All buttons use `--radius-lg` (12px). Hover states darken/lighten by ~10%.
 ### Inputs
 
 - Background: `--card`
-- Border: 1px `--input`
+- Border: 1px `--input`, at least 3:1 against the page, cards, `--muted`, `--secondary` and every folder-tinted surface in both themes (WCAG 1.4.11). The [input border contrast test](tests/component/global/input-border-contrast.test.ts) enforces it, including the folder palette in `app/utils/folder-theme.ts`
+- Folder-tinted dark `--input` is translucent like the global token: white tinted toward the folder colour at 41% alpha (`rgb(r g b / 0.41)`)
+- Dark fills use `dark:bg-input/8` and `dark:hover:bg-input/12`, so placeholder `--muted-foreground` stays at 4.5:1 or above on filled fields on the page, cards and every folder colour
 - Focus: 2px ring in `--ring` (amber)
 - Radius: `--radius-lg`
 - Placeholder text: `--muted-foreground`
@@ -254,7 +279,8 @@ All buttons use `--radius-lg` (12px). Hover states darken/lighten by ~10%.
 - All text meets WCAG 2.1 AA minimum 4.5:1 contrast ratio
 - Amber (#f59e0b) on dark backgrounds (#1c1917) = ~8.5:1 contrast
 - Warm white (#fafaf9) on dark backgrounds = ~16:1 contrast
-- Focus indicators use visible amber ring on all interactive elements
+- Focus indicators use visible amber ring on all interactive elements, at least 3:1 against the adjacent surface (WCAG 1.4.11). The light `--ring` is below 3:1 on light surfaces, so Learn controls use `--learn-focus-ring`, a darker amber in the light theme. The [Learn focus ring test](tests/component/global/learn-focus-ring-contrast.test.ts) enforces it
+- Folder-tinted primary fills pick `--primary-foreground` (`#0b0b0b` or white) by WCAG relative luminance in `app/utils/folder-theme.ts`. Where neither label holds 4.5:1 on the fill and its `hover:bg-primary/90` or `hover:opacity-90` state, the fill shifts slightly away from the label. The [primary label contrast test](tests/component/global/primary-label-contrast.test.ts) covers all 20 folder colours in both themes
 - Keyboard navigation: all features accessible without mouse
 - Screen reader: ARIA labels on voids, drawers, folder tree
 - `prefers-reduced-motion`: disable transitions, render streaming text instantly

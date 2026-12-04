@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { getFunctionName } from 'convex/server'
 
@@ -7,6 +7,7 @@ const recordMeaningfulStart = vi.fn()
 const assist = vi.fn()
 const submit = vi.fn()
 const content = ref<any>(null)
+const contentError = ref<Error | null>(null)
 const isOnline = ref(true)
 
 mockNuxtImport('useOnlineStatus', () => () => ({ isOnline }))
@@ -19,9 +20,25 @@ mockNuxtImport('useConvexMutation', () => (reference: any) => {
   return { mutate: vi.fn() }
 })
 mockNuxtImport('useConvexAction', () => (reference: any) => ({ mutate: getFunctionName(reference)?.includes('submitMasteryAttempt') ? submit : vi.fn() }))
-mockNuxtImport('useConvexQuery', () => (reference: any) => ({ data: getFunctionName(reference)?.includes('getSessionContent') ? content : ref(null) }))
+mockNuxtImport('useConvexQuery', () => (reference: any) => getFunctionName(reference)?.includes('getSessionContent') ? { data: content, error: contentError } : { data: ref(null) })
+
+function ownSessionMount<T extends { unmount: () => void }>(create: (check: () => void, finish: () => void) => Promise<T>): Promise<T> {
+  let finished = false
+  let wrapper: T | undefined
+  const check = () => { if (finished) throw new Error('Session fixture finished') }
+  const finish = () => { finished = true; wrapper?.unmount(); wrapper = undefined }
+  onTestFinished(finish)
+  return create(check, finish).then(mounted => {
+    if (finished) { mounted.unmount(); check() }
+    wrapper = mounted
+    return mounted
+  })
+}
 
 const path = ['~', 'components', 'learn-v2', 'TodaySession.vue'].join('/')
+
+beforeAll(async () => { await import(path) })
+
 const candidate = { studySessionId: 'session_1', sessionRevision: 1, contentRevision: 2, planRecordRevision: 3, blueprintRecordRevision: 4, objectiveTitle: 'Explain gravity', estimatedMinutes: 12, scheduledStartAt: 0, timezone: 'America/Toronto', reason: 'due', progress: { retained: 0, independent: 0, total: 1 } }
 const blocks = ['retrieval', 'objective', 'cold_attempt', 'explanation', 'worked_example', 'faded_example', 'independent_application', 'confidence_teach_back'].map((kind, order) => ({ kind, order, content: `${kind} content` }))
 const adaptivePresentation = { purpose: 'Read the supported explanation and continue.', reasonCode: 'accepted_evidence_explanation', requiredAction: { kind: 'continue', label: 'Continue' }, composition: { type: 'cited_explanation', testId: 'learn-primitive-cited-explanation', heading: 'Supported concept', explanation: 'The accepted evidence supports this explanation.' } }
@@ -33,9 +50,17 @@ describe('LearnV2TodaySession', () => {
     assist.mockReset().mockResolvedValue({ revision: 3, assistance: { content: 'Server assistance' } })
     submit.mockReset().mockResolvedValue({ status: 'completed', scorePercent: 80, state: 'independent', nextReviewAt: Date.UTC(2026, 8, 24, 13), feedback: { criterionResults: [{ key: 'accuracy', label: 'Accuracy', awarded: true, message: 'Accuracy: criterion met.' }], misconceptionFeedback: [] } })
     content.value = { revision: 2, blocks, adaptivePresentation }
+    contentError.value = null
     isOnline.value = true
   })
-  async function mount() { const Comp = await import(path); return await mountSuspended(Comp.default, { props: { candidate } }) }
+  function mount(captureFinish?: (finish: () => void) => void) {
+    return ownSessionMount(async (check, finish) => {
+      captureFinish?.(finish)
+      const Comp = await import(path)
+      check()
+      return mountSuspended(Comp.default, { props: { candidate }, route: '/login' })
+    })
+  }
   async function startSession(wrapper: any) { await wrapper.find('[data-testid="learn-v2-start"]').trigger('click'); await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1)) }
   async function reachConfidence(wrapper: any) {
     await wrapper.find('[data-testid="learn-v2-continue"]').trigger('click')
@@ -67,6 +92,30 @@ describe('LearnV2TodaySession', () => {
     await wrapper.find('textarea[aria-label="Your prediction"]').setValue('prediction')
     await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
     expect(wrapper.get('[data-testid="learn-v2-assistance-consequence"]').text()).toContain('guided')
+  })
+  it('names the Leave button by its visible text and gives each disclosure summary a 24px target', async () => {
+    const wrapper = await mount()
+    const leave = wrapper.get('[data-testid="learn-v2-leave"]')
+    expect(leave.attributes('aria-label')).toBeUndefined()
+    expect(leave.attributes('aria-labelledby')).toBeUndefined()
+    const labels = leave.findAll('span').map((span: any) => ({ text: span.text(), classes: span.classes() }))
+    expect(labels).toEqual([
+      { text: 'Back to workspace', classes: ['hidden', 'sm:inline'] },
+      { text: 'Leave', classes: ['sm:hidden'] },
+    ])
+    expect(leave.get('svg').attributes('aria-hidden')).toBe('true')
+    for (const id of ['learn-v2-evidence-context', 'learn-v2-accessibility-preferences']) {
+      expect(wrapper.get(`[data-testid="${id}"] summary`).classes()).toContain('min-h-6')
+    }
+  })
+
+  it('draws the Leave and disclosure focus rings with the Learn focus token', async () => {
+    const wrapper = await mount()
+    for (const selector of ['[data-testid="learn-v2-leave"]', '[data-testid="learn-v2-evidence-context"] summary', '[data-testid="learn-v2-accessibility-preferences"] summary']) {
+      const classes = wrapper.get(selector).classes()
+      expect(classes, selector).toContain('focus-visible:ring-[var(--learn-focus-ring)]')
+      expect(classes, selector).not.toContain('focus-visible:ring-ring')
+    }
   })
   it('acknowledges first value only after supported content is rendered', async () => {
     content.value = null
@@ -194,5 +243,62 @@ describe('LearnV2TodaySession', () => {
     const wrapper = await mount(); await startSession(wrapper); await reachConfidence(wrapper)
     await wrapper.find('textarea[aria-label="Teach it back"]').setValue('teach'); await wrapper.find('input[value="5"]').setValue(); await wrapper.find('[data-testid="learn-v2-submit"]').trigger('click')
     await vi.waitFor(() => expect(wrapper.text()).toContain('Score: 80%')); expect(wrapper.text()).toContain('Accuracy: criterion met.'); expect(submit).toHaveBeenCalledWith(expect.objectContaining({ response: 'transfer answer' })); expect(wrapper.find('[data-testid="learn-v2-live"]').attributes('aria-live')).toBe('polite'); await wrapper.find('[data-testid="learn-v2-next-review"]').trigger('click'); expect(wrapper.find('[data-testid="learn-v2-next-review-panel"]').text()).not.toContain('No further review')
+  })
+
+  it('matches dev while responses are off: a stale query error never hides content that later arrives', async () => {
+    content.value = null
+    contentError.value = new Error('SSR query failed')
+    const wrapper = await mount(); await startSession(wrapper)
+    expect(wrapper.text()).toContain('Preparing the supported material')
+    content.value = { revision: 2, blocks, adaptivePresentation }
+    await vi.waitFor(() => expect(wrapper.get('[data-testid="learn-v2-phase-retrieval"]').text()).toContain('retrieval content'))
+    expect(contentError.value).not.toBeNull()
+    expect(wrapper.find('[data-testid="learn-v2-content-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="learn-v2-content-paused"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="learn-v2-continue"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('ignores denial-shaped errors while responses are off', async () => {
+    content.value = { revision: 2, blocks, adaptivePresentation }
+    contentError.value = Object.assign(new Error('denied'), { data: { admission: { status: 'denied', reasonCode: 'test_open' } } })
+    const wrapper = await mount(); await startSession(wrapper)
+    expect(wrapper.get('[data-testid="learn-v2-phase-retrieval"]').text()).toContain('retrieval content')
+    expect(wrapper.find('[data-testid="learn-v2-content-paused"]').exists()).toBe(false)
+  })
+
+  it('fixture teardown prevents a prior retry from reaching the next mock', async () => {
+    let release!: () => void
+    let finish!: () => void
+    recordMeaningfulStart.mockImplementationOnce(() => new Promise((_resolve, reject) => {
+      release = () => reject(new Error('late fixture acknowledgement'))
+    }))
+    const wrapper = await mount(retire => { finish = retire })
+    await startSession(wrapper)
+    await vi.waitFor(() => expect(recordMeaningfulStart).toHaveBeenCalledTimes(1))
+    finish()
+    recordMeaningfulStart.mockReset().mockResolvedValue({ status: 'recorded', replayed: false })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    release()
+    await vi.advanceTimersByTimeAsync(75)
+    expect(recordMeaningfulStart).not.toHaveBeenCalled()
+  })
+
+})
+
+
+describe('Session fixture ownership', () => {
+  it('unmounts a late predecessor without continuing into the successor', async () => {
+    const nextTestWork = vi.fn()
+    let release!: (wrapper: { unmount: () => void }) => void
+    let finish!: () => void
+    const pending = new Promise<{ unmount: () => void }>(resolve => { release = resolve })
+    const result = ownSessionMount((_check, retire) => { finish = retire; return pending }).then(nextTestWork)
+    finish()
+    const unmount = vi.fn()
+    release({ unmount })
+    await expect(result).rejects.toEqual(new Error('Session fixture finished'))
+    expect(unmount).toHaveBeenCalledTimes(1)
+    expect(nextTestWork).not.toHaveBeenCalled()
   })
 })

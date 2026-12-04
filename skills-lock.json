@@ -163,12 +163,12 @@
     "implement": {
       "source": "./.agents/skills/implement",
       "sourceType": "local",
-      "computedHash": "4736f2337300fc87788ef07b965269807f416671af9d92e0955a3a2d8603a172"
+      "computedHash": "415518263a53cb0610e4e18fdfceb60eb1a3c646595c60cdf5e8af194f36da3d"
     },
     "implement-spec": {
       "source": "./.agents/skills/implement-spec",
       "sourceType": "local",
-      "computedHash": "faa8b640d32829a3dca8e0d77c2c96ea453d1a1e6b20eb8b2032cf73442ccc4a"
+      "computedHash": "7606dfb3bbd8d4a8bba0c7fe22da4b8f4b69af3602c5967e173023456c460234"
     },
     "improve-codebase-architecture": {
       "source": "mattpocock/skills",
@@ -234,7 +234,7 @@
     "review-gate": {
       "source": "./.agents/skills/review-gate",
       "sourceType": "local",
-      "computedHash": "cdbb51969e4257b79e6565609362d70b844d82209757150c24edad802593cf81"
+      "computedHash": "b815d9cc9d2f8e72a40dc4540aba135acf71e7427ec9decf150c8315788239bd"
     },
     "scaffold-exercises": {
       "source": "mattpocock/skills",
@@ -313,7 +313,7 @@
     "ui-design-gate": {
       "source": "./.agents/skills/ui-design-gate",
       "sourceType": "local",
-      "computedHash": "5e4684641a741ae62a91bcc8dba5c83d35a8976d68b60bc7a76890ebedf35fe1"
+      "computedHash": "28c0b58a30a0c59fb45a6a4a9096f98fa8f8a2f9688a4a63521537920bc22d7b"
     },
     "user-research": {
       "source": "anthropics/knowledge-work-plugins",

@@ -1,27 +1,46 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
-import { afterAll, beforeEach, describe, expect, test, vi } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import schema from './schema'
 import { composeAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
-
-const pilotFixture = vi.hoisted(() => ({ approved: false }))
-vi.mock('../shared/adaptive-v2-pilot-policy', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../shared/adaptive-v2-pilot-policy')>()
-  const approved = { ...actual.ADAPTIVE_V2_PILOT_MANIFEST, pilotApproved: true,
-    cohort: { ...actual.ADAPTIVE_V2_PILOT_MANIFEST.cohort, subjectHashes: ['sha256:3dcadcd97535d79753fb6bb2909f96bdd4588933bc9faadea9992b691233cfa2'] },
-    modelPolicies: [{ model: 'test/mastery-model', inputUsdPerMillionTokens: 0.1, outputUsdPerMillionTokens: 0.1 }] }
-  return { ...actual, adaptiveV2PilotDecision: (configuredVersion: unknown, input: Parameters<typeof actual.adaptiveV2PilotDecision>[1]) =>
-    actual.adaptiveV2PilotDecision(configuredVersion, input, pilotFixture.approved ? approved : actual.ADAPTIVE_V2_PILOT_MANIFEST) }
-})
+import { ADAPTIVE_V2_PILOT_MANIFEST } from '../shared/adaptive-v2-pilot-policy'
+import { seedMeasurementStorage, STORAGE_CANARIES } from '../tests/fixtures/learn-v2-measurement-storage'
+import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import { appendActivityResponseTargets } from '../tests/fixtures/learn-v2-activity-responses'
+import { tracePrivacyReads, invokePrivacyQuery, privacyHistoryFixture, addDistinctActivitySources } from '../tests/fixtures/learn-v2-privacy-reads'
+import { getCanvas } from './learnAdaptiveCanvas'
+import { seedFixedCheckPlan } from '../tests/fixtures/learn-v2-fixed-check-plan'
+import { getThread, listResumeCandidates } from './learnAdaptive'
+import { storedPlan } from './learnAdaptiveRecovery'
+import * as privacyReads from './lib/learnV2PrivacyReadContext'
 
 const modules = import.meta.glob('./**/*.ts')
 const OWNER = { tokenIdentifier: 'https://auth.example.com|canvas-owner' }
 const OTHER = { tokenIdentifier: 'https://auth.example.com|canvas-other' }
 const originalFlag = process.env.LEARN_V2_ENABLED
+const originalManifest = structuredClone(ADAPTIVE_V2_PILOT_MANIFEST)
+const measurementPolicy = vi.hoisted(() => ({ responses: false }))
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
+  const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES,
+    get responses() { return measurementPolicy.responses } } }
+})
 
-beforeEach(() => { process.env.LEARN_V2_ENABLED = 'true'; pilotFixture.approved = false })
+beforeEach(() => { process.env.LEARN_V2_ENABLED = 'true'; measurementPolicy.responses = false })
+afterEach(() => { Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, originalManifest); vi.useRealTimers(); vi.restoreAllMocks() })
 afterAll(() => { if (originalFlag === undefined) delete process.env.LEARN_V2_ENABLED; else process.env.LEARN_V2_ENABLED = originalFlag })
+
+async function approveSyntheticPilot() {
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(['adaptive-v2-rollback-owner.tokenIdentifier-sha256.v1', OWNER.tokenIdentifier]))))
+  Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, {
+    pilotApproved: true,
+    cohort: { ...originalManifest.cohort, subjectHashes: ['sha256:3dcadcd97535d79753fb6bb2909f96bdd4588933bc9faadea9992b691233cfa2'] },
+    modelPolicies: [{ model: 'test/mastery-model', inputUsdPerMillionTokens: 0.1, outputUsdPerMillionTokens: 0.1 }],
+    productControls: { ...originalManifest.productControls, maxDispatchesPerHour: 4, maxDispatchesPerDay: 8, maxConcurrent: 2, maxReservedMicroUsdPerDay: 100_000 },
+    rollback: { ...originalManifest.rollback, ownerSubjectHash: `sha256:${Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')}` },
+  })
+}
 
 async function fixture() {
   const t = convexTest(schema, modules)
@@ -70,11 +89,325 @@ async function fixture() {
 }
 
 describe('ready V2 adaptive Canvas', () => {
+  test.each([false, true])('ordinary Canvas keeps dev read and submit behavior after reflow with responses=%s', async responses => {
+    vi.useFakeTimers(); vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
+    const { t, owner, ids } = await fixture()
+    const planId = await t.run(async ctx => {
+      const session = (await ctx.db.get(ids.studySessionId))!
+      const { futureId } = await seedFixedCheckPlan(ctx, OWNER.tokenIdentifier, { studyPlanRevisionId: session.studyPlanRevisionId,
+        studySessionId: session._id, objectiveId: session.primaryObjectiveId }, Date.now())
+      await ctx.db.delete(futureId)
+      await ctx.db.patch(session._id, { status: 'ready', missedAt: undefined,
+        scheduledStartAt: Date.now(), scheduledEndAt: Date.now() + 30 * 60_000 })
+      await ctx.db.patch(session.studyPlanRevisionId, { acceptedAt: Date.now() })
+      return session.studyPlanRevisionId
+    })
+    const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId,
+      expectedSessionRevision: 2, idempotencyKey: 'ordinary_canvas_reflow_attach_12345' })
+    if (attached.kind !== 'attached') throw new Error('Expected ordinary Canvas attachment')
+    await owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: ids.studySessionId,
+      expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'ordinary_canvas_reflow_start_12345' })
+    const before = (await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }))!
+    expect(before.status).toBe('started')
+    measurementPolicy.responses = responses
+    const reflow = await owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: planId,
+      expectedPlanRecordRevision: 5, idempotencyKey: 'ordinary_canvas_reflow_12345' })
+    expect(await t.run(ctx => ctx.db.get(ids.studySessionId))).not.toHaveProperty('carriedPlanRevisionId')
+    await t.run(ctx => ctx.db.patch(ids.studySessionId, { carriedPlanRevisionId: reflow.successorPlanRevisionId! }))
+    expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({
+      status: 'blocked', recoveryState: 'stale', responsePrompt: null })
+    const submission = owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { studySessionId: ids.studySessionId,
+      threadId: attached.threadId, activityId: attached.activityId, expectedSessionRevision: before.session.revision,
+      expectedRevision: before.thread.revision, response: 'Earth attracts the apple.', confidence: 4,
+      idempotencyKey: 'ordinary_canvas_after_reflow_submit_12345' })
+    if (responses) await expect(submission).resolves.toEqual({ version: 'learn-v2.responses.v1', kind: 'rejected', reasonCode: 'unavailable' })
+    else await expect(submission).rejects.toThrow('Started Canvas activity is unavailable')
+  })
+
+  test('thread and resume readers skip saved-answer work, share a budget and retain safe thread metadata', async () => {
+    const { t, owner, ids } = await fixture()
+    const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'budget-thread-readers-control' })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
+    const history = await privacyHistoryFixture(t, OWNER.tokenIdentifier, 16, 1)
+    await addDistinctActivitySources(history, 64)
+    await t.run(async ctx => {
+      const { _id: _threadId, _creationTime: _threadTime, ...thread } = (await ctx.db.get(attached.threadId))!
+      const activity = (await ctx.db.get(thread.currentActivityId!))!
+      const { _id: _activityId, _creationTime: _activityTime, ...activityFields } = activity
+      const original = storedPlan(activity)
+      for (let index = 0; index < 16; index++) {
+        const threadId = await ctx.db.insert('learningThreads', { ...thread, currentActivityId: undefined })
+        const composed = await composeAdaptiveActivityPlan({ ...original, threadId: String(threadId), activityId: `budget-readiness-${index}`,
+          replacesActivityId: original.replacesActivityId ?? undefined,
+          primitiveSequence: original.primitivePlan.map(block => ({ type: block.type, action: block.action, props: block.props })) })
+        const activityId = await ctx.db.insert('learningThreadActivities', { ...activityFields, threadId, activityId: composed.activityId,
+          primitivePlan: composed.primitivePlan, canonicalInputSnapshot: composed.canonicalInputSnapshot, inputDigest: composed.inputDigest,
+          masteryAttemptId: history.legacyAttemptId })
+        await ctx.db.patch(threadId, { currentActivityId: activityId })
+      }
+    })
+    const live = await owner.run(async ctx => {
+      const traced = tracePrivacyReads(ctx)
+      const rows = await invokePrivacyQuery(listResumeCandidates, traced.ctx, {})
+      expect(rows.length).toBeGreaterThan(8)
+      expect(traced.stats.calls).toBeLessThan(500)
+      expect(traced.stats.byTable['query:learnSourceExcerpts']).toBe(2)
+      return rows
+    })
+    const create = privacyReads.createResponsePrivacyReadContext
+    const spy = vi.spyOn(privacyReads, 'createResponsePrivacyReadContext').mockImplementation((ctx, owner) => create(ctx, owner, 56))
+    await owner.run(async ctx => {
+      const traced = tracePrivacyReads(ctx)
+      const rows = await invokePrivacyQuery(listResumeCandidates, traced.ctx, {})
+      expect(traced.stats.calls).toBeLessThanOrEqual(56 + 16)
+      expect(new Set(rows.map(row => row.threadId))).toEqual(new Set(live.map(row => row.threadId)))
+      expect(rows).toEqual(expect.arrayContaining([expect.objectContaining({ currentActivity: null, evidenceState: 'unavailable' })]))
+    })
+    spy.mockImplementation((ctx, owner) => create(ctx, owner, 8))
+    await owner.run(async ctx => {
+      const traced = tracePrivacyReads(ctx)
+      const thread = await invokePrivacyQuery(getThread, traced.ctx, { threadId: attached.threadId })
+      expect(traced.stats.calls).toBeLessThanOrEqual(8 + 16)
+      expect(thread).toMatchObject({ thread: { id: attached.threadId, evidenceState: 'unavailable' }, currentActivity: null, completion: null, history: [] })
+      expect(JSON.stringify(thread)).not.toContain(STORAGE_CANARIES.answer)
+    })
+  }, 30_000)
+
+  test('Canvas bounds authority reads and retains safe session metadata when its budget denies the saved answer', async () => {
+    const { t, owner, ids } = await fixture()
+    const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'budget-canvas-authority-control' })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
+    await t.run(async ctx => {
+      const thread = (await ctx.db.get(attached.threadId))!
+      const documentId = await ctx.db.insert('documents', { userId: OWNER.tokenIdentifier, folderId: ids.folderId, filename: 'budget-scope.txt', fileSize: 1, status: 'success' })
+      await ctx.db.patch(thread._id, { sourceScope: { kind: 'document', sourceId: String(documentId) } })
+      await ctx.db.patch(thread.currentActivityId!, { submittedResponse: STORAGE_CANARIES.answer, submittedConfidence: 4 })
+    })
+    const liveCalls = await owner.run(async ctx => {
+      const traced = tracePrivacyReads(ctx)
+      const canvas = await invokePrivacyQuery(getCanvas, traced.ctx, { threadId: attached.threadId })
+      expect(canvas?.savedResponse).toMatchObject({ response: STORAGE_CANARIES.answer })
+      expect(traced.stats.calls).toBeLessThan(privacyReads.RESPONSE_PRIVACY_READ_BUDGET)
+      return traced.stats.calls
+    })
+    const create = privacyReads.createResponsePrivacyReadContext
+    const spy = vi.spyOn(privacyReads, 'createResponsePrivacyReadContext')
+    for (const limit of [liveCalls - 4, 14]) {
+      spy.mockImplementation((ctx, owner) => create(ctx, owner, limit))
+      await owner.run(async ctx => {
+        const traced = tracePrivacyReads(ctx)
+        const canvas = await invokePrivacyQuery(getCanvas, traced.ctx, { threadId: attached.threadId }).catch((error: unknown) => { expect(String(error)).toMatch(/unavailable/); return null })
+        expect(traced.stats.calls).toBeLessThanOrEqual(liveCalls)
+        if (canvas) expect(canvas).toMatchObject({ thread: { id: attached.threadId }, session: { studySessionId: ids.studySessionId }, savedResponse: null })
+        expect(JSON.stringify(canvas)).not.toContain(STORAGE_CANARIES.answer)
+      })
+    }
+  })
+
+  test.each(['body_purged', 'direct_document_deleted', 'unrelated_slots', 'unrelated_canvas_slots', 'unrelated_opportunities', 'activity_overflow'] as const)('Canvas and Journey preserve retained body authority through %s', async revocation => {
+    vi.useFakeTimers()
+    const { t, owner, ids } = await fixture()
+    const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canonical-copy-attach' })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
+    const f = await t.run(ctx => seedMeasurementStorage(ctx, OWNER.tokenIdentifier))
+    const prepared = await t.run(async ctx => {
+      const thread = (await ctx.db.get(attached.threadId))!
+      const content = (await ctx.db.get(ids.sessionContentId))!
+      const plan = (await ctx.db.get(content.studyPlanRevisionId!))!
+      const canvas = { threadId: thread._id, threadRevision: thread.revision, activityId: thread.currentActivityId!, activityRevision: 1,
+        planVersion: 'learn-adaptive.activity-plan.v1', replayVersion: 'learn-adaptive.activity-replay.v1', rendererVersion: 'learn-adaptive.renderer.v1',
+        evaluationVersion: 'learn-adaptive.evaluation.v1', pilotConfigurationVersion: 'pilot.v1' }
+      const pins = { ...f.scope, learningVoidId: ids.learningVoidId, blueprintRevisionId: content.blueprintRevisionId!, objectiveId: content.objectiveId!,
+        blueprintRecordRevision: 3, contextPins: { ...f.scope.contextPins, studyPlanId: plan.studyPlanId, studyPlanRevisionId: plan._id,
+          studySessionId: ids.studySessionId, sessionContentId: content._id, canvas } }
+      await ctx.db.patch(f.rows.learnResponses, pins)
+      await ctx.db.patch(f.rows.learnAssessmentOpportunities, pins)
+      await ctx.db.patch(f.rows.learnResponseBodies, { learningVoidId: ids.learningVoidId })
+      await ctx.db.patch(f.rows.learnResponseEvidenceLinks, { learningVoidId: ids.learningVoidId, aggregate: { learningVoidId: ids.learningVoidId },
+        dependency: { kind: 'snapshot', sourceSnapshotId: ids.sourceSnapshotId, sourceSnapshotRevision: 1, sourceRecordRevision: 1, supportManifestDigest: 'support-hash' } })
+      const attemptId = await ctx.db.insert('masteryAttempts', { userId: OWNER.tokenIdentifier, blueprintRevisionId: pins.blueprintRevisionId,
+        objectiveId: pins.objectiveId, sessionContentId: content._id, submissionId: f.rows.learnResponses, attemptedAt: 123,
+        idempotencyKey: 'canonical-copy-attempt', response: STORAGE_CANARIES.answer, confidence: 4, serverScorePercent: 80 })
+      await ctx.db.patch(thread.currentActivityId!, { submittedResponse: STORAGE_CANARIES.answer, submittedConfidence: 4, masteryAttemptId: attemptId })
+      const documentId = await ctx.db.insert('documents', { userId: OWNER.tokenIdentifier, folderId: ids.folderId, filename: 'direct.txt', fileSize: 1,
+        status: 'success', sourceRevision: `sha256:${'a'.repeat(64)}`, contentHash: 'a'.repeat(64) })
+      await ctx.db.patch(thread._id, { sourceScope: { kind: 'document', sourceId: String(documentId) } })
+      return { activityId: thread.currentActivityId!, documentId, blueprintRevisionId: pins.blueprintRevisionId }
+    })
+    const canvasArgs = { threadId: attached.threadId }
+    expect((await owner.query(api.learnAdaptiveCanvas.getCanvas, canvasArgs))?.savedResponse).toMatchObject({ response: STORAGE_CANARIES.answer })
+    expect((await owner.query(api.learnV2Journey.getMission, { learningVoidId: ids.learningVoidId }))?.mastery[0]?.attempts[0]).toMatchObject({ response: STORAGE_CANARIES.answer })
+    if (revocation.startsWith('unrelated') || revocation === 'activity_overflow') {
+      const targetFixture = { t, userId: OWNER.tokenIdentifier, threadId: attached.threadId, activityId: prepared.activityId, submissionId: f.rows.learnResponses }
+      const kind = revocation === 'unrelated_slots' ? 'standalone' : revocation === 'unrelated_opportunities' ? 'opportunity' : 'canvas_slot'
+      await appendActivityResponseTargets(targetFixture, 63, revocation === 'activity_overflow', kind)
+      expect((await owner.query(api.learnAdaptiveCanvas.getCanvas, canvasArgs))?.savedResponse).toMatchObject({ response: STORAGE_CANARIES.answer })
+      await appendActivityResponseTargets(targetFixture, 1, revocation === 'activity_overflow', kind)
+      const canvas = await owner.query(api.learnAdaptiveCanvas.getCanvas, canvasArgs)
+      expect(canvas).toMatchObject({ thread: { id: attached.threadId }, session: { studySessionId: ids.studySessionId }, activity: { planRevision: 1 } })
+      const attempt = (await owner.query(api.learnV2Journey.getMission, { learningVoidId: ids.learningVoidId }))?.mastery[0]?.attempts[0]
+      if (revocation === 'activity_overflow') {
+        expect(canvas?.savedResponse).toBeNull()
+        expect(attempt).toMatchObject({ serverScorePercent: 80, confidence: 4, bodyAvailability: 'unavailable' })
+        expect(attempt).not.toHaveProperty('response')
+      } else {
+        expect(canvas?.savedResponse).toMatchObject({ response: STORAGE_CANARIES.answer })
+        expect(attempt).toMatchObject({ response: STORAGE_CANARIES.answer })
+      }
+      return
+    }
+    if (revocation === 'body_purged') await t.mutation(internal.learnV2Retention.purgeResponseCopies, { userId: OWNER.tokenIdentifier, submissionId: f.rows.learnResponses })
+    else await owner.mutation(api.documents.deleteDocument, { id: prepared.documentId })
+    expect((await t.run(ctx => ctx.db.get(prepared.activityId)))?.submittedResponse).toBe(STORAGE_CANARIES.answer)
+    for (const cleanup of [false, true]) {
+      if (cleanup) await t.finishAllScheduledFunctions(vi.runAllTimers)
+      expect((await owner.query(api.learnAdaptiveCanvas.getCanvas, canvasArgs))?.savedResponse).toBeNull()
+      const journey = await owner.query(api.learnV2Journey.getMission, { learningVoidId: ids.learningVoidId })
+      expect(journey?.mastery[0]?.attempts[0]).toMatchObject({ serverScorePercent: 80, confidence: 4, bodyAvailability: 'unavailable' })
+      expect(journey?.mastery[0]?.attempts[0]).not.toHaveProperty('response')
+      const authorizationId = await authorizeExport(owner)
+      const page = await owner.query(api.dataExport.getUserDataPage, { authorizationId, collection: 'learningThreadActivities', paginationOpts: { cursor: null, numItems: 16 } })
+      expect(page.page.find(row => row._id === prepared.activityId)).not.toHaveProperty('submittedResponse')
+      const review = await owner.query(api.learnV2Sources.listSourceReview, { blueprintRevisionId: prepared.blueprintRevisionId, paginationOpts: { cursor: null, numItems: 8 } })
+      // Ordinary source review remains available while responses are off.
+      expect(review.page.find(row => row._id === ids.sourceSnapshotId)?.excerpt).toBe('Gravity attracts masses.')
+      expect((await t.run(ctx => ctx.db.query('learnSourceExcerpts').withIndex('by_userId_and_sourceSnapshotId', q => q
+        .eq('userId', OWNER.tokenIdentifier).eq('sourceSnapshotId', ids.sourceSnapshotId)).unique()))?.excerpt).toBe('Gravity attracts masses.')
+      expect(JSON.stringify(review)).not.toContain(STORAGE_CANARIES.answer)
+    }
+    expect((await t.run(ctx => ctx.db.get(prepared.activityId)))?.submittedResponse).toBeUndefined()
+  })
+
+  test.each(['tombstone', 'source_unavailable', 'document_deleted', 'document_replaced', 'document_hash_replaced', 'document_object_replaced', 'folder_deleted', 'archived', 'evidence_purged'] as const)('Canvas, journey and source review deny %s before scheduled cleanup', async revocation => {
+    vi.useFakeTimers()
+    const { t, owner, ids } = await fixture()
+    const privateText = 'private-response-rubric-cache-canary'
+    const publicCriterion = 'Explain the capability accurately using the accepted evidence.'
+    const response = 'My retained answer about gravity.'
+    const prepared = await t.run(async ctx => {
+      const content = (await ctx.db.get(ids.sessionContentId))!
+      const source = (await ctx.db.get(ids.sourceSnapshotId))!
+      const documentId = await ctx.db.insert('documents', { userId: OWNER.tokenIdentifier, folderId: ids.folderId,
+        filename: 'gravity.txt', fileSize: 1, status: 'success', contentHash: 'a'.repeat(64), sourceRevision: `sha256:${'a'.repeat(64)}`, r2Key: 'canvas/gravity.txt' })
+      await ctx.db.patch(source.sourceIdentityId, { origin: 'folder_document', folderDocumentId: documentId })
+      await ctx.db.patch(source._id, { blueprintRevisionId: content.blueprintRevisionId, contentHash: 'a'.repeat(64), sourceRevision: `sha256:${'a'.repeat(64)}`, objectKey: 'canvas/gravity.txt' })
+      await ctx.db.patch(ids.laterSourceSnapshotId, { blueprintRevisionId: content.blueprintRevisionId })
+      await ctx.db.patch(content.objectiveId!, { assessmentContract: { version: 'learn-v2.assessment.v1', kind: 'bounded_rubric', responseFormat: 'short_text',
+        instructions: 'Explain from the evidence.', passingScorePercent: 80, criteria: [{ key: 'correct', description: publicCriterion, weightPercent: 100 }] } })
+      await ctx.db.patch(content.studyPlanRevisionId!, {
+        inputSnapshot: JSON.stringify({ version: 'learn-v2.schedule-input.v1', timezone: 'UTC', startLocalDate: '2026-11-06', targetLocalDate: null,
+          sessionMinutes: 25, minRestMinutes: 720, availability: [{ weekday: 1, start: '18:00', end: '20:00' }], blackoutDates: [], reviewIntervalsDays: [1, 3], privateRubric: privateText }),
+        resultSnapshot: JSON.stringify({ version: 'learn-v2.scheduler.v1', status: 'feasible', reasonCodes: ['capacity_available'], alternatives: [], privateCache: privateText }),
+      })
+      const attemptId = await ctx.db.insert('masteryAttempts', { userId: OWNER.tokenIdentifier, blueprintRevisionId: content.blueprintRevisionId,
+        objectiveId: content.objectiveId!, kind: 'calibration', attemptedAt: 123, serverScorePercent: 80, confidence: 4, usedHint: false, usedReveal: false,
+        idempotencyKey: 'read-privacy-calibration', activityContractVersion: 'learn-v2.calibration-attempt.v1', rubricVersion: 'rubric.v1', scorerVersion: 'scorer.v1',
+        response, sourceSnapshotIdsJson: JSON.stringify([source._id]),
+        requestFingerprint: JSON.stringify({ response: privateText }), rubricSnapshot: privateText, criterionResultsJson: privateText,
+        feedbackProjectionJson: privateText, contentRevisionPinsJson: privateText })
+      return { documentId, sourceIdentityId: source.sourceIdentityId, objectiveId: content.objectiveId!, blueprintRevisionId: content.blueprintRevisionId!, attemptId }
+    })
+    const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'read-privacy-attach' })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
+    const activityId = await t.run(async ctx => {
+      const thread = (await ctx.db.get(attached.threadId))!
+      await ctx.db.patch(thread.currentActivityId!, { submittedResponse: response, submittedConfidence: 4 })
+      return thread.currentActivityId!
+    })
+    const canvasArgs = { threadId: attached.threadId }
+    const journeyArgs = { learningVoidId: ids.learningVoidId }
+    const reviewArgs = { blueprintRevisionId: prepared.blueprintRevisionId, paginationOpts: { cursor: null, numItems: 8 } }
+    const liveCanvas = await owner.query(api.learnAdaptiveCanvas.getCanvas, canvasArgs)
+    expect(liveCanvas).toMatchObject({ status: 'ready', savedResponse: { response, confidence: 4 } })
+    expect(liveCanvas?.activity.fallback.body).not.toBe('')
+    const liveJourney = await owner.query(api.learnV2Journey.getMission, journeyArgs)
+    expect(liveJourney?.sources.items.find(row => row._id === ids.sourceSnapshotId)?.excerpt?.text).toBe('Gravity attracts masses.')
+    expect(liveJourney?.calibration.attempts[0]).toMatchObject({ response, serverScorePercent: 80, confidence: 4 })
+    expect(liveJourney?.calibration.items[0]?.prompt).toBeNull()
+    expect(liveJourney?.map?.objectives[0]).toMatchObject({ _id: prepared.objectiveId, sourceLinks: expect.any(Array), prerequisiteObjectiveIds: [] })
+    expect(liveJourney?.map?.objectives[0]).not.toHaveProperty('assessmentContract')
+    expect(liveJourney?.calibration.items[0]).not.toHaveProperty('rubric')
+    expect(liveJourney?.calibration.attempts[0]).toMatchObject({ rubricVersion: 'rubric.v1', scorerVersion: 'scorer.v1' })
+    expect(liveJourney?.mastery[0]?.attempts[0]).toEqual(liveJourney?.calibration.attempts[0])
+    expect(liveJourney?.plan.accepted).toMatchObject({ inputSnapshot: expect.stringContaining('UTC'), resultSnapshot: expect.stringContaining('capacity_available') })
+    expect(JSON.stringify(liveJourney)).not.toContain(privateText)
+    expect((await owner.query(api.learnV2Sources.listSourceReview, reviewArgs)).page.find(row => row._id === ids.sourceSnapshotId)).toMatchObject({ excerpt: 'Gravity attracts masses.', rights: { access: 'available' } })
+    // A stale legacy fallback remains stored until the continuation runs.
+    await t.run(async ctx => { const activity = (await ctx.db.get(activityId))!; await ctx.db.patch(activityId, { fallback: { ...activity.fallback, body: privateText } }) })
+    if (revocation === 'source_unavailable') await owner.mutation(api.learnV2Sources.markUnavailable, { sourceSnapshotId: ids.sourceSnapshotId, expectedRevision: 1, idempotencyKey: 'read-privacy-revoke', reason: 'access_lost' })
+    if (revocation === 'document_deleted') await owner.mutation(api.documents.deleteDocument, { id: prepared.documentId })
+    if (revocation === 'document_replaced') await t.mutation(internal.documents.updateDocumentStatus, { id: prepared.documentId, status: 'success', sourceRevision: 'document.r2' })
+    if (revocation === 'document_hash_replaced') await t.mutation(internal.documents.updateDocumentStatus, { id: prepared.documentId, status: 'success', contentHash: 'b'.repeat(64) })
+    if (revocation === 'document_object_replaced') await t.mutation(internal.documents.updateDocumentStatus, { id: prepared.documentId, status: 'success', r2Key: 'read-privacy/relocated.txt' })
+    if (revocation === 'folder_deleted') await owner.mutation(api.folders.deleteFolder, { id: ids.folderId })
+    if (revocation === 'archived') await owner.mutation(api.learnV2Lifecycle.transitionLearningVoid, { learningVoidId: ids.learningVoidId, expectedRevision: 1, status: 'archived', idempotencyKey: 'read-privacy-archive' })
+    if (revocation === 'tombstone' || revocation === 'evidence_purged') {
+      await t.mutation(internal.learnV2Retention.purgeSourceEvidence, { userId: OWNER.tokenIdentifier, sourceIdentityId: prepared.sourceIdentityId })
+      if (revocation === 'tombstone') {
+        expect(await t.run(ctx => ctx.db.get(ids.sourceSnapshotId))).toMatchObject({ effectiveStatus: 'user_accepted' })
+        expect(await t.run(ctx => ctx.db.get(ids.sourceSnapshotId))).not.toHaveProperty('evidencePurgedAt')
+      }
+      else {
+        // Finish only the source's bounded mutation. Dependent body/cache
+        // continuations remain scheduled and never run in this regression.
+        for (let batch = 0; batch < 8 && (await t.run(ctx => ctx.db.get(ids.sourceSnapshotId)))?.evidencePurgedAt === undefined; batch++) {
+          await t.mutation(internal.learnV2Retention.purgeSourceEvidence, { userId: OWNER.tokenIdentifier, sourceIdentityId: prepared.sourceIdentityId })
+        }
+        expect(await t.run(ctx => ctx.db.get(ids.sourceSnapshotId))).toHaveProperty('evidencePurgedAt')
+      }
+    }
+    const canvas = await owner.query(api.learnAdaptiveCanvas.getCanvas, canvasArgs)
+    expect(canvas).toMatchObject({ status: 'blocked', thread: { id: attached.threadId }, savedResponse: null, responsePrompt: null,
+      activity: { primitive: null, fallback: { body: '' } } })
+    expect(JSON.stringify(canvas)).not.toContain(privateText)
+    const mission = await owner.query(api.learnV2Journey.getMission, journeyArgs).catch((error: unknown) => { expect(String(error)).toMatch(/unavailable/); return null })
+    if (revocation === 'folder_deleted') expect(mission).toBeNull()
+    else if (mission) {
+      expect(mission).toMatchObject({ learningVoid: { _id: ids.learningVoidId }, calibration: { attempts: [{ serverScorePercent: 80, confidence: 4, bodyAvailability: 'unavailable' }] } })
+      expect(mission?.sources.items.find(row => row._id === ids.sourceSnapshotId)?.excerpt).toBeNull()
+      expect(mission?.calibration.items[0]?.prompt).toBeNull()
+      expect(mission?.calibration.items[0]).not.toHaveProperty('rubric')
+      expect(mission?.map?.objectives[0]).not.toHaveProperty('assessmentContract')
+      expect(JSON.stringify(mission)).not.toContain(response)
+      expect(JSON.stringify(mission)).not.toContain(privateText)
+      expect(mission?.mastery[0]?.attempts[0]).not.toHaveProperty('response')
+    }
+    if (revocation === 'folder_deleted' || revocation === 'archived') await expect(owner.query(api.learnV2Sources.listSourceReview, reviewArgs)).rejects.toThrow('Learning Void not found')
+    else {
+      const review = await owner.query(api.learnV2Sources.listSourceReview, reviewArgs).catch((error: unknown) => { expect(String(error)).toMatch(/unavailable/); return null })
+      if (review) expect(review.page.find(row => row._id === ids.sourceSnapshotId)).toMatchObject({ _id: ids.sourceSnapshotId, excerpt: null, rights: { access: 'evidence_unavailable' } })
+    }
+    expect(await t.run(ctx => ctx.db.get(prepared.attemptId))).toMatchObject({ response, serverScorePercent: 80, attemptedAt: 123, confidence: 4 })
+  })
+
+  test('a stale or blocked stage receipt pins its key while a fresh key commits exactly once', async () => {
+    const { owner, ids } = await fixture()
+    const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-receipt-attach-0001' })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
+    await owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'canvas-receipt-start-0001' })
+    const stage = (idempotencyKey: string, expectedRevision: number) => owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
+      threadId: attached.threadId, activityId: attached.activityId, studySessionId: ids.studySessionId,
+      expectedSessionRevision: 3, expectedRevision, response: 'Earth attracts the apple.', confidence: 4, idempotencyKey,
+    })
+    await owner.mutation(api.learnAdaptive.leaveThread, { threadId: attached.threadId, expectedRevision: 2, idempotencyKey: 'canvas-receipt-leave-0001' })
+    expect(await stage('canvas-receipt-stale-0001', 2)).toMatchObject({ kind: 'conflict', code: 'stale_revision', actualRevision: 3 })
+    expect(await stage('canvas-receipt-stale-0001', 3)).toMatchObject({ kind: 'conflict', code: 'duplicate_key' })
+    expect(await stage('canvas-receipt-paused-0001', 3)).toMatchObject({ kind: 'blocked', code: 'thread_not_active', retryable: false })
+    await owner.mutation(api.learnAdaptive.resumeThread, { threadId: attached.threadId, expectedRevision: 3, idempotencyKey: 'canvas-receipt-resume-0001' })
+    expect(await stage('canvas-receipt-paused-0001', 3)).toMatchObject({ kind: 'blocked', code: 'thread_not_active' })
+    expect(await stage('canvas-receipt-paused-0001', 4)).toMatchObject({ kind: 'conflict', code: 'duplicate_key' })
+    const committed = await stage('canvas-receipt-fresh-0001', 4)
+    expect(committed).toMatchObject({ kind: 'ok', revision: 5 })
+    expect(await stage('canvas-receipt-fresh-0001', 4)).toEqual(committed)
+    await expect(stage('canvas-receipt-after-ack-0001', 5)).rejects.toThrow(/Started Canvas activity is unavailable/)
+  })
+
   test('lifecycle transitions preserve the attached session pins and V2 authority', async () => {
     const { t, owner, ids } = await fixture()
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
       studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-lifecycle-attach-0001',
     })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     const before = await t.run(async ctx => {
       const thread = await ctx.db.get(attached.threadId)
       return { thread, activity: thread?.currentActivityId ? await ctx.db.get(thread.currentActivityId) : null,
@@ -111,6 +444,7 @@ describe('ready V2 adaptive Canvas', () => {
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
       studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-anchor-attach-0001',
     })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     expect(await owner.query(api.learnAdaptive.getThread, { threadId: attached.threadId })).toMatchObject({ thread: {
       authorityKind: 'v2_mission', learningVoidId: ids.learningVoidId,
     } })
@@ -133,6 +467,7 @@ describe('ready V2 adaptive Canvas', () => {
     const { t, owner, ids } = await fixture()
     const args = { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-owner-replay-0001' }
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, args)
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     const activityId = await t.run(async ctx => (await ctx.db.get(attached.threadId))!.currentActivityId!)
     await t.run(ctx => ctx.db.patch(activityId, { userId: OTHER.tokenIdentifier }))
     await expect(owner.mutation(api.learnAdaptiveCanvas.attachReadySession, args)).rejects.toThrow(/unavailable/i)
@@ -143,6 +478,7 @@ describe('ready V2 adaptive Canvas', () => {
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
       studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-anchor-stage-0001',
     })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     await owner.mutation(api.learnV2SessionContent.startStudySession, {
       studySessionId: ids.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'canvas-anchor-start-0001',
     })
@@ -158,6 +494,7 @@ describe('ready V2 adaptive Canvas', () => {
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
       studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-controls-attach-0001',
     })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     const ready = await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })
     expect(ready?.activity.evidenceScope).toEqual({ version: 'learn-adaptive.canvas-evidence-scope.v1', integrityState: 'accepted', sourceRefs: [String(ids.sourceSnapshotId), String(ids.laterSourceSnapshotId)] })
     expect(ready?.activity.primitive?.type === 'cited_explanation' ? ready.activity.primitive.props.sourceRefs : null).toEqual([String(ids.sourceSnapshotId)])
@@ -175,6 +512,7 @@ describe('ready V2 adaptive Canvas', () => {
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
       studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-render-attach-0001',
     })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     const input = { threadId: attached.threadId, activityId: attached.activityId, expectedPlanRevision: 1, reasonCode: 'unsafe_url' as const }
     await expect(other.mutation(api.learnAdaptiveCanvas.reportRenderFailure, input)).rejects.toThrow()
     await expect(owner.mutation(api.learnAdaptiveCanvas.reportRenderFailure, { ...input, expectedPlanRevision: 2 })).rejects.toThrow(/authority/i)
@@ -195,17 +533,18 @@ describe('ready V2 adaptive Canvas', () => {
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
       studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-folder-source-authority1',
     })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     const read = async () => await owner.query(api.learnAdaptive.getThread, { threadId: attached.threadId })
     expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ status: 'ready' })
 
     await t.run(ctx => ctx.db.patch(ids.folderId, { userId: OTHER.tokenIdentifier }))
-    expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ status: 'ready' })
-    expect(await read()).toMatchObject({ thread: { evidenceState: 'unavailable' }, nextAction: { kind: 'recover', activityId: attached.activityId } })
+    expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ status: 'blocked', savedResponse: null, responsePrompt: null, activity: { primitive: null, fallback: { body: '' } } })
+    expect(await read()).toMatchObject({ thread: { evidenceState: 'unavailable' }, nextAction: { kind: 'recover', label: 'Review your Void', activityId: attached.activityId } })
 
     await t.run(ctx => ctx.db.patch(ids.folderId, { userId: OWNER.tokenIdentifier }))
     expect(await read()).toMatchObject({ thread: { evidenceState: 'ready' }, nextAction: { kind: 'continue' } })
     await t.run(ctx => ctx.db.delete(ids.folderId))
-    expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ status: 'ready' })
+    expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ status: 'blocked', savedResponse: null, responsePrompt: null, activity: { primitive: null, fallback: { body: '' } } })
     expect(await read()).toMatchObject({ thread: { evidenceState: 'unavailable' }, nextAction: { kind: 'recover', activityId: attached.activityId } })
   })
 
@@ -214,6 +553,7 @@ describe('ready V2 adaptive Canvas', () => {
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
       studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-document-source-authority1',
     })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     const documentId = await t.run(async ctx => {
       const documentId = await ctx.db.insert('documents', { userId: OWNER.tokenIdentifier, folderId: ids.folderId, filename: 'Gravity.pdf', status: 'success', fileSize: 123 })
       await ctx.db.patch(attached.threadId, { sourceScope: { kind: 'document', sourceId: String(documentId) } })
@@ -224,12 +564,12 @@ describe('ready V2 adaptive Canvas', () => {
     expect(await read()).toMatchObject({ thread: { evidenceState: 'ready' }, nextAction: { kind: 'continue' } })
 
     await t.run(ctx => ctx.db.patch(documentId, { userId: OTHER.tokenIdentifier }))
-    expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ status: 'ready' })
+    expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ status: 'blocked', savedResponse: null, responsePrompt: null, activity: { primitive: null, fallback: { body: '' } } })
     expect(await read()).toMatchObject({ thread: { evidenceState: 'unavailable' }, nextAction: { kind: 'recover', activityId: attached.activityId } })
 
     await t.run(ctx => ctx.db.patch(documentId, { userId: OWNER.tokenIdentifier }))
     await t.run(ctx => ctx.db.delete(documentId))
-    expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ status: 'ready' })
+    expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ status: 'blocked', savedResponse: null, responsePrompt: null, activity: { primitive: null, fallback: { body: '' } } })
     expect(await read()).toMatchObject({ thread: { evidenceState: 'unavailable' }, nextAction: { kind: 'recover', activityId: attached.activityId } })
   })
 
@@ -238,6 +578,7 @@ describe('ready V2 adaptive Canvas', () => {
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
       studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-thread-live-authority1',
     })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     const read = async () => await owner.query(api.learnAdaptive.getThread, { threadId: attached.threadId })
     expect(await read()).toMatchObject({ thread: { evidenceState: 'ready' }, nextAction: { kind: 'continue', activityId: attached.activityId } })
 
@@ -279,6 +620,7 @@ describe('ready V2 adaptive Canvas', () => {
     if (needFirst.kind !== 'created') throw new Error('Expected independent need-first draft')
     await expect(other.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-foreign-ready-0001' })).rejects.toThrow(/unavailable/i)
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-attach-ready-0001' })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     expect(attached).toMatchObject({ kind: 'attached', replayed: false })
     expect(await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-attach-ready-0001' })).toMatchObject({ threadId: attached.threadId, replayed: true })
     expect(await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-attach-ready-0002' })).toMatchObject({ threadId: attached.threadId, replayed: true })
@@ -313,11 +655,12 @@ describe('ready V2 adaptive Canvas', () => {
   })
 
   test('rejects scoring input that differs from the atomically staged response', async () => {
-    pilotFixture.approved = true
+    await approveSyntheticPilot()
     process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST = 'adaptive-v2-pilot.v1'
     try {
       const { t, owner, ids } = await fixture()
       const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-match-attach-0001' })
+      if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
       await owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'canvas-match-start-0001' })
       const staged = await owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { threadId: attached.threadId, activityId: attached.activityId, studySessionId: ids.studySessionId, expectedSessionRevision: 3, expectedRevision: 2, response: '  Earth attracts the apple.  ', confidence: 4, idempotencyKey: 'canvas-match-stage-0001' })
       expect(await owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { threadId: attached.threadId, activityId: attached.activityId, studySessionId: ids.studySessionId, expectedSessionRevision: 3, expectedRevision: 2, response: 'Earth attracts the apple.', confidence: 4, idempotencyKey: 'canvas-match-stage-0001' })).toEqual(staged)
@@ -328,7 +671,7 @@ describe('ready V2 adaptive Canvas', () => {
       expect(await t.run(ctx => ctx.db.query('learnJobs').withIndex('by_userId', q => q.eq('userId', OWNER.tokenIdentifier)).take(1))).toEqual([])
     }
     finally {
-      pilotFixture.approved = false
+      Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, originalManifest)
       delete process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST
     }
   })
@@ -336,6 +679,7 @@ describe('ready V2 adaptive Canvas', () => {
   test('later prompt claim invalidation blocks rendering and guarded submission', async () => {
     const { t, owner, ids } = await fixture()
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-attach-later-claim-0001' })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     await owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'canvas-shared-later-start-0001' })
     await t.run(async ctx => { await ctx.db.patch(ids.laterSourceSnapshotId, { effectiveStatus: 'rejected', recordRevision: 2 }) })
     expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ status: 'blocked', responsePrompt: null, activity: { primitive: null } })
@@ -345,6 +689,7 @@ describe('ready V2 adaptive Canvas', () => {
   test('a comparison response selects exactly one of two pinned sources with a rationale', async () => {
     const { t, owner, ids } = await fixture()
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-comparison-attach-0001' })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     await owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'canvas-comparison-start-0001' })
     await t.run(async ctx => {
       const thread = (await ctx.db.get(attached.threadId))!
@@ -380,6 +725,7 @@ describe('ready V2 adaptive Canvas', () => {
   ])('projects a bounded %s reason when pinned evidence can no longer support comparison', async (expected, update) => {
     const { t, owner, ids } = await fixture()
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: `canvas-${expected}-attach-0001` })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     await t.run(async ctx => {
       const support = (await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentClaimId', ids.laterClaimId)).unique())!
       await ctx.db.patch(support._id, update)
@@ -390,6 +736,7 @@ describe('ready V2 adaptive Canvas', () => {
   test('keeps the signed comparison kind available for local draft recovery while evidence blocks rendering', async () => {
     const { t, owner, ids } = await fixture()
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-comparison-draft-attach-0001' })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     const supportId = await t.run(async ctx => {
       const thread = (await ctx.db.get(attached.threadId))!
       const activity = (await ctx.db.get(thread.currentActivityId!))!
@@ -422,6 +769,7 @@ describe('ready V2 adaptive Canvas', () => {
   test('stages an independent application only when its prompt matches the scored content', async () => {
     const { t, owner, ids } = await fixture()
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-application-attach-0001' })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     await owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'canvas-application-start-0001' })
     const prompt = await t.run(async ctx => {
       const thread = (await ctx.db.get(attached.threadId))!
@@ -451,6 +799,7 @@ describe('ready V2 adaptive Canvas', () => {
 
     const afterAttach = await fixture()
     const attached = await afterAttach.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: afterAttach.ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-extra-support-attach-0001' })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     await afterAttach.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: afterAttach.ids.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'canvas-extra-support-start-0001' })
     await afterAttach.t.run(async ctx => {
       await ctx.db.insert('learnClaimSupports', { userId: OWNER.tokenIdentifier, sessionContentClaimId: afterAttach.ids.laterClaimId, sourceExcerptId: afterAttach.ids.laterExcerptId, sourceSnapshotId: afterAttach.ids.laterSourceSnapshotId, entailment: 'entailed', verifierVersion: 'learn-v2.entailment.v2', confidence: 0.95, conflictStatus: 'unresolved', evidenceStatus: 'evidence_available' })
@@ -463,6 +812,7 @@ describe('ready V2 adaptive Canvas', () => {
   test('an ended activity cannot attach the same session content again', async () => {
     const { t, owner, ids } = await fixture()
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-ended-attach-0001' })
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
     await t.run(async ctx => {
       const activity = await ctx.db.query('learningThreadActivities').withIndex('by_userId_and_activityId', q => q.eq('userId', OWNER.tokenIdentifier).eq('activityId', attached.activityId)).unique()
       if (!activity) throw new Error('Expected activity')
@@ -472,7 +822,7 @@ describe('ready V2 adaptive Canvas', () => {
   })
 
   test('approved pilot admits staged response only through existing V2 job and attempt authority', async () => {
-    pilotFixture.approved = true
+    await approveSyntheticPilot()
     process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST = 'adaptive-v2-pilot.v1'
     process.env.OPENROUTER_API_KEY = 'test-key'
     process.env.CF_ACCOUNT_ID = 'test-account'
@@ -482,6 +832,7 @@ describe('ready V2 adaptive Canvas', () => {
     try {
       const { t, owner, ids } = await fixture()
       const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-admit-attach-0001' })
+      if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
       expect(await owner.query(api.learnAdaptive.getThread, { threadId: attached.threadId })).toMatchObject({
         completion: null, thread: { authorityKind: 'v2_mission', learningVoidId: ids.learningVoidId },
       })
@@ -507,8 +858,16 @@ describe('ready V2 adaptive Canvas', () => {
       expect(await owner.query(api.learnAdaptive.getThread, { threadId: attached.threadId })).toMatchObject({
         thread: { authorityKind: 'v2_mission', learningVoidId: ids.learningVoidId, evidenceState: 'ready' },
         completion: { status: 'passed', basis: 'server_scored_representative_task', activityId: attached.activityId },
-        nextAction: { kind: 'open_v2_mission', reasonCode: 'representative_pass', activityId: attached.activityId },
+        nextAction: { kind: 'open_v2_mission', label: 'Choose your next move in your Void', reasonCode: 'representative_pass', activityId: attached.activityId },
       })
+      const persistedAction = { kind: 'open_v2_mission', reasonCode: 'representative_pass', activityId: attached.activityId }
+      const persistLabel = (label: string) => t.run(ctx => ctx.db.patch(attached.threadId, { nextAction: { ...persistedAction, label } }))
+      await persistLabel('Choose your next move in your learning mission')
+      expect((await owner.query(api.learnAdaptive.getThread, { threadId: attached.threadId }))?.nextAction).toEqual({ ...persistedAction, label: 'Choose your next move in your Void' })
+      expect((await t.run(ctx => ctx.db.get(attached.threadId)))?.nextAction?.label).toBe('Choose your next move in your learning mission')
+      await persistLabel('Review your learning mission')
+      expect((await owner.query(api.learnAdaptive.getThread, { threadId: attached.threadId }))?.nextAction).toEqual({ ...persistedAction, label: 'Review your learning mission' })
+      await persistLabel('Choose your next move in your Void')
       expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ status: 'feedback' })
       await t.run(ctx => ctx.db.patch(ids.studySessionId, { startedSessionContentRevision: 2 }))
       expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ status: 'blocked' })
@@ -526,7 +885,7 @@ describe('ready V2 adaptive Canvas', () => {
       })
     }
     finally {
-      pilotFixture.approved = false
+      Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, originalManifest)
       delete process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST
       delete process.env.OPENROUTER_API_KEY
       delete process.env.CF_ACCOUNT_ID

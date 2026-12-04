@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { toast } from 'vue-sonner'
 import { getErrorMessage } from '~~/shared/errors'
+import { voidFailureMessage } from '~/utils/learn-v1-errors'
 import { PanelRight, Pencil, FolderPlus, ListTodo, Mic, ArrowLeftRight } from '@lucide/vue'
 import type { Id } from '~~/convex/_generated/dataModel'
 import type { VoidType } from '~/components/voids/CreateVoidDialog.vue'
@@ -137,7 +138,7 @@ const showDeleteVoidDialog = computed({
 const deleteVoidDescription = computed(() => {
   if (!voidDeleteTarget.value) return ''
   const label = voidDeleteTarget.value.title || 'this void'
-  const kindMap: Record<string, string> = { flashcards: 'flash card set', 'audio-overview': 'audio overview', quiz: 'quiz', chat: 'chat', course: 'course' }
+  const kindMap: Record<string, string> = { flashcards: 'flash card set', 'audio-overview': 'audio overview', quiz: 'quiz', chat: 'chat', course: 'Void' }
   const kind = kindMap[voidDeleteTarget.value.type] ?? 'void'
   return `Delete "${label}"? This will permanently remove the ${kind}.`
 })
@@ -146,11 +147,12 @@ async function confirmDeleteVoid() {
   const target = voidDeleteTarget.value
   if (!target || deletingVoid.value) return
   deletingVoid.value = true
+  let deletionPending = false
   try {
     if (target.type === 'chat') await deleteConversation(target.id as Id<'conversations'>)
     else if (target.type === 'flashcards') await deleteFlashcardRoom(target.id as Id<'flashcardRooms'>)
     else if (target.type === 'audio-overview') await deleteAudioOverviewRoom(target.id as Id<'audioOverviewRooms'>)
-    else if (target.type === 'course') await deleteCourse(target.id as Id<'courses'>)
+    else if (target.type === 'course') deletionPending = (await deleteCourse(target.id as Id<'courses'>)).pending
     else await deleteQuiz(target.id as Id<'quizzes'>)
 
     const currentPath = route.path
@@ -158,11 +160,12 @@ async function confirmDeleteVoid() {
       await navigateTo(`/app/folders/${folderId.value}/chat`)
     }
     voidDeleteTarget.value = null
-    const kindLabels: Record<string, string> = { flashcards: 'Flash card set', 'audio-overview': 'Audio Overview', quiz: 'Quiz', chat: 'Chat', course: 'Course' }
+    const kindLabels: Record<string, string> = { flashcards: 'Flash card set', 'audio-overview': 'Audio Overview', quiz: 'Quiz', chat: 'Chat', course: 'Void' }
     const kind = kindLabels[target.type] ?? 'Void'
-    toast.success(`${kind} deleted`)
+    if (deletionPending) toast(`${kind} deletion started`)
+    else toast.success(`${kind} deleted`)
   } catch (e) {
-    toast.error(unwrapConvexError(e) || 'Failed to delete void')
+    toast.error(voidFailureMessage(unwrapConvexError(e), 'Failed to delete void'))
   } finally {
     deletingVoid.value = false
   }

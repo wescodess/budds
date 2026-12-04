@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { getFunctionName } from 'convex/server'
 import { adaptiveRecoveryCopy } from '~~/shared/learn-adaptive-recovery'
@@ -22,6 +22,10 @@ const base = {
   activity: { id: 'diagnostic:thread_1', status: 'eligible', planRevision: 1, primitive: { contractVersion: 'learn-adaptive.activity-contract.v1', rendererVersion: 'learn-adaptive.renderer.v1', type: 'diagnostic_prompt', action: 'submit_response', testId: 'learn-primitive-diagnostic-prompt', props: { prompt: 'What do you already know?', responseFormat: 'short_text', assistance: 'none' } }, response: null,
     requiredAction: { kind: 'submit_response', label: 'Save response' } },
 }
+
+beforeAll(async () => {
+  await import('~/components/learn-adaptive/DiagnosticCanvas.vue')
+})
 
 describe('standalone diagnostic Canvas', () => {
   beforeEach(() => { continueDraft.mockReset().mockResolvedValue({ kind: 'ok' }); submit.mockReset().mockResolvedValue({ kind: 'ok' }); renderAck.mockReset().mockResolvedValue({ status: 'recorded' }); renderFailure.mockReset().mockResolvedValue({ recorded: true }); applyOverride.mockReset().mockResolvedValue({ kind: 'ok', revision: 3, value: { fixedNextPlan: { version: 'learn-adaptive.fixed-next-plan.v1', inputOption: 'time_45', nextActivity: 'continue_with_time', availableTime: '45', difficulty: 'same', maxNewActivities: 1, authority: 'server_revalidate_at_boundary' } } }); isOnline.value = true; sessionStorage.clear() })
@@ -233,5 +237,15 @@ describe('standalone diagnostic Canvas', () => {
     await wrapper.get('[data-testid="learn-diagnostic-submit"]').trigger('click')
     await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(2))
     expect(submit.mock.calls[0]![0].idempotencyKey).not.toBe(submit.mock.calls[1]![0].idempotencyKey)
+  })
+
+  it('names its container Void in the header and the conflict recovery', async () => {
+    continueDraft.mockResolvedValueOnce({ kind: 'conflict' })
+    const Comp = await import('~/components/learn-adaptive/DiagnosticCanvas.vue')
+    const wrapper = await mountSuspended(Comp.default, { props: { canvas: { ...base, status: 'draft', activity: null } } })
+    expect(wrapper.text()).toContain('Void · refresh')
+    await wrapper.get('[data-testid="learn-diagnostic-start"]').trigger('click')
+    await vi.waitFor(() => expect(wrapper.get('[data-testid="learn-diagnostic-error"]').text()).toBe('This Void changed. Reload it to continue.'))
+    expect(wrapper.text()).not.toMatch(/\b(thread|mission)s?\b/i)
   })
 })

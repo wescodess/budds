@@ -16,7 +16,7 @@ Communication to and from subagents should be sparse. Communicate primarily thro
 
 Before starting any UI ticket, run [ui-design-gate](../ui-design-gate/SKILL.md). Read the saved human-approved HTML and decision note before writing UI code. Keep independent non-UI work moving while approval waits.
 
-Route all UI/UX work, including UI fixes, to Opus 5.5 (`claudeAgent`, `claude-opus-5-5`); other tickets can go to Sol 6.1 (`codex`, `gpt-6.1-sol`). Follow the gate's delegation and handback rules.
+Route all UI/UX work, including UI fixes, to Opus 5.5 (`claudeAgent`, `claude-opus-5-5`); other tickets can go to Gemini 4 Neon (`antigravity`, `gemini-4-neon`), using the quota fallback ladder in [review-gate](../review-gate/SKILL.md) when Neon quota is exhausted. Follow the gate's delegation and handback rules.
 
 ## Steps
 

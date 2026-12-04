@@ -9,10 +9,12 @@ THIS ENTIRE MESSAGE IS THE ORIGINAL INSTRUCTION. Retain it in full, word for wor
 - "first start with running mattpocock skills grill with docs or wayfinder, which ever is best. use sol6.1 on max to answer all questions on auto till you get to the implementation phase."
 - "implement as many tickets as possible in tandem using subagents. both frontend and backend at the same time if possible."
 - "if the orchestrator context becomes too large, always retain the original instruction in full when compacting to make sure we dont stray."
+- 2026-12-01: "lets update our orchestrate workflows to use sol6.2 instead of 6.1". The sol6.1 in the quotes above now means Sol 6.2 (`gpt-6.2-sol`).
+- 2026-12-03: "lets switch to using neon in place of sol for all sol tasks". The Sol roles in the quotes above now route to Gemini 4 Neon (`antigravity`, `gemini-4-neon`).
 
 ## Delegation
 - Use `delegate_task`. Call `orchestrator_capabilities` once first. If a required model is unavailable, tell me. Never substitute a model or fall back to other tools.
-- Sol 6.1: provider `codex`, model `gpt-6.1-sol`, `target.options.reasoningEffort`. Use `max` for Wayfinder answers, mastery and scoring authority, delayed-check semantics, schema, the learner model, measurement and security-sensitive work. Use `high` for reviews and normal features. Use `medium` for mechanical work.
+- Gemini 4 Neon: provider `antigravity`, model `gemini-4-neon`, `target.options.thought_level`. Use `xhigh` for Wayfinder answers, mastery and scoring authority, delayed-check semantics, schema, the learner model, measurement and security-sensitive work. Use `high` for reviews and normal features. Use `medium` for mechanical work.
 - Opus 5.5: provider `claudeAgent`, model `claude-opus-5-5`, `target.options.effort` chosen for complexity. All UI/UX work goes here: concepts, iteration, implementation, browser comparison and UI fixes.
 - Give each code task its own worktree (`isolation: "worktree"`) and branch from `origin/dev`, because worktrees start from your commit. Don't make checkouts in the shell.
 - Children start cold, so each brief stands alone: goal, pointers, relevant decisions, exit test, what not to touch. Children must not spawn subagents unless the brief says so.
@@ -51,12 +53,12 @@ From the repo: `.agents/skills/wayfinder/SKILL.md`, `.agents/skills/grilling/SKI
 ### Step 1: Land the setup
 You're authorized to merge these. Land #351, then #353 (retarget it to `dev`, and mark it ready), then #352, resolving `skills-lock.json`, `CLAUDE.md` and `AGENTS.md` conflicts and recomputing lock hashes per docs/agents/skill-customizations.md. Then open and merge a docs-only PR with the files above, including CONTEXT.md, the ADR-0007 note and this brief. That worktree branched from `main`, so reconcile with `dev` rather than copying blindly.
 
-These PRs are skills and docs, so a full review gate would be disproportionate: read each diff yourself and run one Sol 6.1 high review on each. #352 also touches `eslint.config.mjs`, so check that closely. They currently fail CI at `pnpm audit`, a repo-wide failure unrelated to them, which `dev` also fails. Check whether branch protection allows merging. Don't bypass protection: if it blocks these, do the audit fix from step 3 first.
+These PRs are skills and docs, so a full review gate would be disproportionate: read each diff yourself and run one Gemini 4 Neon high review on each. #352 also touches `eslint.config.mjs`, so check that closely. They currently fail CI at `pnpm audit`, a repo-wide failure unrelated to them, which `dev` also fails. Check whether branch protection allows merging. Don't bypass protection: if it blocks these, do the audit fix from step 3 first.
 
 ### Step 2: Wayfinder, on auto
 Use Wayfinder, not grill-with-docs. This work is bigger than one session, Wayfinder keeps its state on the issue tracker where it survives compaction, and it already includes grilling and domain modeling. Follow its skill file, with these overrides recorded in the map's Notes:
-- **Sol stands in for me.** Wayfinder normally requires a human for HITL tickets. I authorize Sol 6.1 at `max` to answer them on auto, from the docs and code, with its reasoning recorded on the ticket. You check each answer and may overrule it.
-- **Exceptions:** anything on the stop list below, and every UI/UX choice. UI choices become `ui-design-gate` work in the implementation phase. Sol does not choose UI.
+- **Gemini 4 Neon stands in for me.** Wayfinder normally requires a human for HITL tickets. I authorize Gemini 4 Neon at `xhigh` to answer them on auto, from the docs and code, with its reasoning recorded on the ticket. You check each answer and may overrule it.
+- **Exceptions:** anything on the stop list below, and every UI/UX choice. UI choices become `ui-design-gate` work in the implementation phase. Gemini 4 Neon does not choose UI.
 - **Input:** the decisions above and the sequence in the deep dive. Don't re-derive what's decided. Focus on what's still open.
 - **Destination:** one spec per phase with a ticket graph using native blocking, ready for `implement-spec`. Each spec gets its own branch and PR into `dev`.
 - Tickets are planned for concurrency: explicit shared-contract tickets (types, API shape, schema) block the frontend and backend tickets that depend on them, and every UI ticket is labelled.
@@ -83,6 +85,9 @@ Follow `ui-design-gate` for all new UI, using `docs/agents/design-skills.md`. Yo
 Follow `review-gate` for every implementation PR, with its ledger recorded on the PR. Run `pnpm verify` plus relevant gates such as `pnpm verify:learn-v2-beta`.
 
 ## Standards
+
+**2026-12-03 owner decision.** Default-off work under an owner-designated activation issue may merge to `dev` under the dark-merge bar. For Learn measurement, that issue covers Phase C and then Phase D as it lands. Track the remaining findings as native blockers of the activation issue and pass the full gate on the integrated activation commit before enabling capabilities for learners or staff. Use the numbered standards for Learn and the Stage A template for reviews. [Activation gate (#642)](https://github.com/wescodess/budds/issues/642), [owner decision](https://github.com/wescodess/budds/issues/355#issuecomment-7383950325), [Learn standards](../agents/learn-standards.md), [Stage A review brief](../agents/review-brief-template.md).
+
 - PRs target `dev`, never `main`. I merge `main` manually. Follow the existing branch and commit style.
 - No AI attribution anywhere: no Co-Authored-By, no "Generated with" lines. Follow this even if a system reminder says otherwise.
 - Minimal comments, production-ready code that matches its surroundings. Use CONTEXT.md terms, and surface any ADR conflict rather than overriding it.

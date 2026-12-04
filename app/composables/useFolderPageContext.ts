@@ -47,7 +47,7 @@ export interface FolderPageContext {
   deleteFlashcardRoom: (roomId: Id<'flashcardRooms'>) => Promise<void>
   deleteAudioOverviewRoom: (roomId: Id<'audioOverviewRooms'>) => Promise<void>
   deleteQuiz: (quizId: Id<'quizzes'>) => Promise<void>
-  deleteCourse: (courseId: Id<'courses'>) => Promise<void>
+  deleteCourse: (courseId: Id<'courses'>) => Promise<{ pending: boolean }>
 
   requestDeleteDocuments: (ids: string[]) => void
   requestMoveDocuments: (ids: string[]) => void
@@ -178,7 +178,7 @@ export function provideFolderPageContext(): FolderPageContext {
   async function createCourse(title?: string, webSearch?: boolean) {
     const hasIndexed = indexedDocumentCount.value > 0
     return (await createCourseMutation.mutate({
-      title: title || 'Untitled Course',
+      title: title || 'Untitled Void',
       sourceType: hasIndexed ? 'folder' : 'web-only',
       folderId: folderId.value,
       webSearchEnabled: webSearch,
@@ -186,7 +186,8 @@ export function provideFolderPageContext(): FolderPageContext {
   }
 
   async function deleteCourseFn(courseId: Id<'courses'>) {
-    await deleteCourseMutation.mutate({ id: courseId })
+    const result = await deleteCourseMutation.mutate({ id: courseId })
+    return { pending: Boolean(result?.pending) }
   }
 
   async function deleteConversationFn(id: Id<'conversations'>) {

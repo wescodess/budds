@@ -1,9 +1,13 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import { flushPromises } from '@vue/test-utils'
 import { createAssistantMessage, createUserMessage, createSources } from '../../support/factories/chat.factory'
+import { contrastRatio, parseColor, tailwindColor } from '../../support/contrast'
 
 const chatMessagePath = ['~', 'components', 'chat', 'Message.vue'].join('/')
+
+// Load the component graph in the hook budget rather than the first test's 5s.
+beforeAll(async () => { await import(chatMessagePath) })
 
 describe('ChatMessage — AC #1, #2', () => {
   it('[P0] should render user message with bg-muted and right-aligned', async () => {
@@ -63,6 +67,26 @@ describe('ChatMessage — AC #1, #2', () => {
     expect(wrapper.text()).toContain('2')
     expect(wrapper.text()).not.toContain(':citation[')
     expect(wrapper.html()).not.toContain('<citation')
+  })
+
+  it('[P1] gives an unlabelled fenced code block inside a quote AA text on the fixed code fill', async () => {
+    const ChatMessage = await import(chatMessagePath)
+    const wrapper = await mountSuspended(ChatMessage.default, {
+      props: { role: 'assistant', content: 'Quoted example:\n\n> ```\n> plain code\n> ```' },
+    })
+
+    await vi.waitFor(() => {
+      expect(wrapper.find('blockquote pre code').exists()).toBe(true)
+    }, { timeout: 3000, interval: 100 })
+    expect(wrapper.find('blockquote pre code').text()).toContain('plain code')
+
+    const classes = wrapper.get('.prose-chat').classes()
+    expect(classes).toContain('[&_blockquote]:text-muted-foreground')
+    const fill = classes.find(name => name.startsWith('[&_pre]:bg-['))?.match(/#[0-9a-f]{6}/i)?.[0]
+    const text = classes.find(name => /^\[&_pre\]:text-[a-z]+-\d+$/.test(name))?.replace('[&_pre]:text-', '')
+    expect(fill).toBe('#0f0d0c')
+    expect(text).toBeDefined()
+    expect(contrastRatio(parseColor(tailwindColor(text!)), parseColor(fill!))).toBeGreaterThanOrEqual(4.5)
   })
 
   it('[P1] should wrap message list in role="log" with aria-label', async () => {

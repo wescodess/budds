@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { flushPromises } from '@vue/test-utils'
 
@@ -13,6 +13,10 @@ mockNuxtImport('$fetch', () => fetchMock)
 
 const resultsViewPath = ['~', 'components', 'quiz', 'ResultsView.vue'].join('/')
 
+beforeAll(async () => {
+  await import(resultsViewPath)
+})
+
 function attempt(status: 'pending' | 'available') {
   return {
     score: 0,
@@ -20,6 +24,7 @@ function attempt(status: 'pending' | 'available') {
     percentage: 0,
     startedAt: 1,
     completedAt: 2,
+    status: 'completed',
     results: [{
       questionId: 'question_1',
       questionText: 'Describe ATP.',

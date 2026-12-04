@@ -1,5 +1,9 @@
+// Registered help admission is exercised in server/api/help-admission.test.ts.
+import { getFunctionName, type FunctionReference } from 'convex/server'
 import { vi, describe, test, expect, beforeEach } from 'vitest'
+vi.mock('../../utils/learn-v2-help-admission', () => ({ createHelpAdmissionGuard: () => async () => {}, assertHelpAdmission: () => {} }))
 
+const mockTeachingScope = vi.hoisted(() => vi.fn(async () => []))
 const mockMutation = vi.fn()
 const mockQuery = vi.fn()
 const mockSetAuth = vi.fn()
@@ -35,7 +39,9 @@ vi.mock('convex/browser', () => {
   return {
     ConvexHttpClient: class MockConvexHttpClient {
       setAuth = mockSetAuth
-      query = mockQuery
+      query(reference: FunctionReference<'query'>, args: unknown) {
+        return getFunctionName(reference) === 'documents:getTeachingScope' ? mockTeachingScope() : mockQuery(reference, args)
+      }
       mutation = mockMutation
     },
   }
@@ -107,6 +113,7 @@ function textCompletionResponse(content: string) {
 
 describe('POST /api/course/generate-section', () => {
   beforeEach(() => {
+    mockTeachingScope.mockReset().mockResolvedValue([])
     vi.mocked(globalThis.readBody).mockReset()
     vi.mocked(globalThis.searchDocuments).mockReset()
     vi.mocked(globalThis.generateCompletion).mockReset()
@@ -122,6 +129,15 @@ describe('POST /api/course/generate-section', () => {
     mockUploadAudio.mockClear()
   })
 
+
+  test.each(['measurement', 'private_scoring', 'unknown'])('rejects %s input before retrieval or generation', async () => {
+    vi.mocked(globalThis.readBody).mockResolvedValue({ courseId: 'course_123', sectionId: 'section_123', taskId: 'task_456' })
+    mockTeachingScope.mockRejectedValueOnce(new Error('Teaching input is unavailable'))
+    await expect(handler(makeEvent())).rejects.toThrow('Teaching input is unavailable')
+    expect(globalThis.searchDocuments).not.toHaveBeenCalled()
+    expect(globalThis.generateCompletion).not.toHaveBeenCalled()
+    expect(mockMutation).not.toHaveBeenCalled()
+  })
   test('rejects missing courseId', async () => {
     vi.mocked(globalThis.readBody).mockResolvedValue({})
     const err = await (handler(makeEvent()) as Promise<any>).catch((e: any) => e)
@@ -159,6 +175,33 @@ describe('POST /api/course/generate-section', () => {
     const result = await handler(makeEvent())
     expect(result.status).toBe('ready')
     expect(mockMutation).toHaveBeenCalled()
+  })
+
+  test('rejects invalid rubric sources while retaining valid rubrics and legacy question fallbacks', async () => {
+    vi.mocked(globalThis.readBody).mockResolvedValue({ courseId: 'course_123', sectionId: 'section_123' })
+    mockQuery
+      .mockResolvedValueOnce(mockCourse())
+      .mockResolvedValueOnce([mockSection()])
+      .mockResolvedValueOnce([{ folderId: 'folder_123', documentId: 'doc_1' }])
+    vi.mocked(globalThis.searchDocuments).mockResolvedValue({ data: [
+      { id: '1', content: 'A source fact.', score: 1, attributes: { filename: 'source.pdf' } },
+      { id: '2', content: 'Another fact.', score: 1, attributes: { filename: 'other.pdf' } },
+    ] })
+    const gradingCriteria = [{ key: 'fact', description: 'States the source fact.', weightPercent: 100 }]
+    const base = { order: 0, question: 'State the fact.', type: 'free-response', correctAnswer: 'A source fact.', sourceIndex: 0, gradingCriteria }
+    vi.mocked(globalThis.generateCompletion).mockResolvedValue(textCompletionResponse(JSON.stringify({
+      title: 'Quiz', questions: [base, { ...base, order: 1, sourceIndex: 99 }, {
+        ...base, order: 2, type: 'multiple-choice', options: ['A', 'B', 'C', 'D'], correctAnswer: 'A', sourceIndex: 99,
+      }],
+    })))
+    mockMutation.mockResolvedValue({ status: 'ready', blockCount: 2 })
+
+    await handler(makeEvent())
+
+    expect(mockMutation).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ quizData: expect.objectContaining({ questions: [
+      expect.objectContaining({ gradingCriteria, sourceChunkContent: 'A source fact.' }),
+      expect.objectContaining({ gradingCriteria: undefined, sourceChunkContent: 'Another fact.' }),
+    ] }) }))
   })
 
   test('characterizes V1 publishing model-generated text after empty document retrieval', async () => {
@@ -502,4 +545,9 @@ describe('section-text-prompt', () => {
 
     expect(messages[0].content).toContain('step-by-step')
   })
+})
+
+vi.mock('../../../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
+  const original = await importOriginal<typeof import('../../../shared/learn-v2-measurement-storage-manifest')>()
+  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, responses: true } }
 })

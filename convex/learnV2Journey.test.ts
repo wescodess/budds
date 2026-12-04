@@ -1,8 +1,9 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
-import { afterEach, describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import schema from './schema'
+import { seedMeasurementStorage, STORAGE_CANARIES } from '../tests/fixtures/learn-v2-measurement-storage'
 
 const modules = import.meta.glob('./**/*.ts')
 const owner = { tokenIdentifier: 'https://auth.example.com|journey-owner', name: 'Journey Owner' }
@@ -10,6 +11,7 @@ const other = { tokenIdentifier: 'https://auth.example.com|journey-other', name:
 
 const previousGate = process.env.LEARN_V2_ENABLED
 afterEach(() => {
+  vi.useRealTimers()
   if (previousGate === undefined) delete process.env.LEARN_V2_ENABLED
   else process.env.LEARN_V2_ENABLED = previousGate
 })
@@ -26,12 +28,95 @@ async function setup() {
 }
 
 describe('Learn V2 public journey read model', () => {
+  test.each([32, 33])('capability-off Hub and Mission retain the %s ordinary-session boundary', async count => {
+    const { t, asOwner, learningVoid } = await setup()
+    await t.run(async ctx => {
+      const userId = owner.tokenIdentifier
+      const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId: learningVoid!._id, revision: 1, createdAt: 1 })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId, blueprintId, learningVoidId: learningVoid!._id,
+        revision: 1, recordRevision: 1, status: 'accepted', createdAt: 1, updatedAt: 1 })
+      await ctx.db.patch(learningVoid!._id, { activeBlueprintRevisionId: blueprintRevisionId, status: 'scheduled' })
+      const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0, title: 'Bounded ordinary work' })
+      const studyPlanId = await ctx.db.insert('studyPlans', { userId, learningVoidId: learningVoid!._id, revision: 1, createdAt: 1 })
+      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { userId, studyPlanId, learningVoidId: learningVoid!._id,
+        blueprintRevisionId, blueprintRecordRevision: 1, status: 'accepted', revision: 1, recordRevision: 1, createdAt: 1 })
+      await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
+      for (let index = 0; index < count; index++) await ctx.db.insert('studySessions', { userId, studyPlanRevisionId,
+        primaryObjectiveId: objectiveId, status: 'planned', revision: 1, scheduledStartAt: 1_800_000_000_000 + index })
+    })
+    const hub = asOwner.query(api.learnV2Journey.listHub, {})
+    if (count === 33) await expect(hub).rejects.toThrow('Learn V2 sessions exceed their bounded contract')
+    else expect(await hub).toMatchObject({ items: [{ nextAction: 'study_session', nextScheduledAt: 1_800_000_000_000 }] })
+    const mission = asOwner.query(api.learnV2Journey.getMission, { learningVoidId: learningVoid!._id })
+    if (count === 33) await expect(mission).rejects.toThrow('Learn V2 sessions exceed their bounded contract')
+    else {
+      const result = (await mission)!
+      expect(result.plan.sessions).toHaveLength(32)
+      expect(result.plan).not.toHaveProperty('fixedChecks')
+    }
+  })
+
+  test('keeps live canonical answer history and denies its purged body before alias cleanup', async () => {
+    vi.useFakeTimers()
+    const { t, asOwner } = await setup()
+    const f = await t.run(ctx => seedMeasurementStorage(ctx, owner.tokenIdentifier))
+    const attemptId = await t.run(async ctx => {
+      await ctx.db.patch(f.scope.blueprintRevisionId, { status: 'accepted' })
+      await ctx.db.patch(f.learningVoidId, { activeBlueprintRevisionId: f.scope.blueprintRevisionId })
+      await ctx.db.patch(f.scope.objectiveId, { assessmentContract: { version: 'learn-v2.assessment.v1', kind: 'bounded_rubric', responseFormat: 'short_text',
+        instructions: 'Existing editable calibration instructions.', passingScorePercent: 80, criteria: [{ key: 'correct', description: 'Existing public criterion.', weightPercent: 100 }] } })
+      return await ctx.db.insert('masteryAttempts', { userId: owner.tokenIdentifier, blueprintRevisionId: f.scope.blueprintRevisionId,
+        objectiveId: f.scope.objectiveId, submissionId: f.rows.learnResponses, kind: 'calibration', attemptedAt: 123,
+        idempotencyKey: 'canonical-history', response: STORAGE_CANARIES.answer, confidence: 3, serverScorePercent: 80,
+        usedHint: false, usedReveal: false, rubricVersion: 'rubric.v1', scorerVersion: 'scorer.v1',
+        rubricSnapshot: STORAGE_CANARIES.rubric, contentRevisionPinsJson: STORAGE_CANARIES.locator })
+    })
+    const args = { learningVoidId: f.learningVoidId }
+    const live = await asOwner.query(api.learnV2Journey.getMission, args)
+    // Ownership of the contract does not establish a calibration delivery.
+    expect(live?.calibration.items[0]).not.toHaveProperty('rubric')
+    expect(live?.map?.objectives[0]).not.toHaveProperty('assessmentContract')
+    expect(live?.calibration.items[0]?.prompt).toBeNull()
+    expect(live?.calibration.attempts[0]).toMatchObject({ _id: attemptId, response: STORAGE_CANARIES.answer,
+      submissionId: f.rows.learnResponses, rubricVersion: 'rubric.v1', scorerVersion: 'scorer.v1', bodyAvailability: 'available' })
+    expect(live?.mastery[0]?.attempts[0]).toEqual(live?.calibration.attempts[0])
+    expect(JSON.stringify(live)).not.toContain(STORAGE_CANARIES.rubric)
+    expect(JSON.stringify(live)).not.toContain(STORAGE_CANARIES.locator)
+    await t.mutation(internal.documents.updateDocumentStatus, { id: f.documentId, status: 'failed' })
+    expect(await t.run(ctx => ctx.db.get(f.rows.learnResponseBodies))).toMatchObject({ payload: { text: STORAGE_CANARIES.answer } })
+    const unavailable = await asOwner.query(api.learnV2Journey.getMission, args)
+    expect(unavailable?.calibration.attempts[0]).toMatchObject({ _id: attemptId, serverScorePercent: 80, bodyAvailability: 'unavailable' })
+    expect(JSON.stringify(unavailable)).not.toContain(STORAGE_CANARIES.answer)
+    await t.mutation(internal.documents.updateDocumentStatus, { id: f.documentId, status: 'success' })
+    expect((await asOwner.query(api.learnV2Journey.getMission, args))?.calibration.attempts[0]).toHaveProperty('response', STORAGE_CANARIES.answer)
+    await t.mutation(internal.learnV2Retention.purgeResponseCopies, { userId: owner.tokenIdentifier, submissionId: f.rows.learnResponses })
+    expect(await t.run(ctx => ctx.db.get(attemptId))).toMatchObject({ response: STORAGE_CANARIES.answer })
+    const purged = await asOwner.query(api.learnV2Journey.getMission, args)
+    expect(purged?.calibration.attempts[0]).toMatchObject({ _id: attemptId, serverScorePercent: 80, confidence: 3,
+      attemptedAt: 123, rubricVersion: 'rubric.v1', scorerVersion: 'scorer.v1', bodyAvailability: 'unavailable' })
+    expect(purged?.calibration.attempts[0]).not.toHaveProperty('response')
+    expect(purged?.mastery[0]?.attempts[0]).not.toHaveProperty('response')
+    expect(JSON.stringify(purged)).not.toContain(STORAGE_CANARIES.answer)
+  })
+
   test('returns bounded hub and current mission projections for the owner', async () => {
     const setupResult = await setup()
     await expect(setupResult.asOwner.query(api.learnV2Journey.listHub, {})).resolves.toMatchObject({ items: [{ _id: setupResult.learningVoid._id, title: 'Journey mission', status: 'draft', nextAction: 'source_selection' }] })
     const mission = await setupResult.asOwner.query(api.learnV2Journey.getMission, { learningVoidId: setupResult.learningVoid._id })
     expect(mission).toMatchObject({ learningVoid: { _id: setupResult.learningVoid._id, title: 'Journey mission' }, nextAction: 'source_selection', sources: { counts: { total: 0 } }, map: null, plan: { root: null }, calibration: { attempts: [], completed: false } })
     expect(await setupResult.asOwner.query(api.learnV2Journey.getCurrentMission, {})).toMatchObject({ learningVoid: { _id: setupResult.learningVoid._id } })
+  })
+
+  test('rejects a V1 course ID while the owned V2 destination still loads', async () => {
+    const { asOwner, folderId, learningVoid } = await setup()
+    const { courseId } = await asOwner.mutation(api.courses.create, {
+      title: 'V1 source', sourceType: 'web-only', folderId,
+    })
+    await expect(asOwner.query(api.learnV2Journey.getMission, {
+      learningVoidId: courseId as never,
+    })).rejects.toThrow()
+    expect(await asOwner.query(api.learnV2Journey.getMission, { learningVoidId: learningVoid._id }))
+      .toMatchObject({ learningVoid: { _id: learningVoid._id } })
   })
 
   test('keeps pre-acceptance setup usable but resolves accepted authority only from the active pointer', async () => {

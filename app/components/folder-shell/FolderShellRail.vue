@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useTeachingQuery } from '~/composables/useTeachingQuery'
+
 import {
   Users,
   BookOpen,
@@ -13,6 +15,7 @@ import {
   LogOut,
   ChevronsLeft,
   ChevronsRight,
+  CircleAlert,
   Eye,
   Trash2,
 } from '@lucide/vue'
@@ -72,10 +75,13 @@ const { data: quizzesData } = useConvexQuery(
   computed(() => ({ folderId: props.folderId })),
 )
 
-const { data: coursesData } = useConvexQuery(
+const coursesQuery = useTeachingQuery(
   api.courses.listByFolder,
   computed(() => ({ folderId: props.folderId })),
 )
+
+const { data: coursesData } = coursesQuery
+const coursesFailure = computed(() => coursesQuery.failure.value)
 
 const voids = computed<VoidItem[]>(() => {
   const folderIdStr = props.folderId as unknown as string
@@ -110,7 +116,7 @@ const voids = computed<VoidItem[]>(() => {
   const courseItems = ((coursesData.value as Doc<'courses'>[] | undefined) ?? []).map<VoidItem>(c => ({
     id: c._id as string,
     type: 'course',
-    title: c.title?.trim() || 'Course',
+    title: c.title?.trim() || 'Void',
     updatedAt: (c.updatedAt as number) ?? (c.createdAt as number) ?? (c._creationTime as number) ?? 0,
   }))
   return [...chats, ...flashes, ...audioRooms, ...quizs, ...courseItems].sort((a, b) => b.updatedAt - a.updatedAt)
@@ -303,6 +309,10 @@ useHorizontalSwipeGesture({
           data-testid="rail-item-learn"
           @click="emit('navigate-learn')"
         />
+        <template v-if="coursesFailure && !resolvedCompact">
+          <p v-if="!coursesFailure.retryable" role="status" data-testid="rail-courses-read-paused" class="flex items-start gap-2 px-2 py-1 text-xs leading-5 text-foreground"><CircleAlert class="mt-0.5 size-3.5 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ coursesFailure.message }}</span></p>
+          <p v-else role="alert" data-testid="rail-courses-read-error" class="px-2 py-1 text-xs leading-5 text-destructive">Could not load courses. <button type="button" data-testid="rail-courses-read-retry" class="font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="coursesQuery.refresh?.()">Try again</button></p>
+        </template>
 
         <div class="my-3 h-px bg-border/60" />
         <div
@@ -330,7 +340,7 @@ useHorizontalSwipeGesture({
                     <div class="border-b border-border/60 px-3 py-2">
                       <p class="truncate text-sm font-medium text-foreground">{{ v.title }}</p>
                       <p class="mt-0.5 text-[11px] uppercase tracking-wide text-muted-foreground">
-                        {{ v.type === 'chat' ? 'Chat' : v.type === 'flashcards' ? 'Flash cards' : v.type === 'audio-overview' ? 'Audio Overview' : v.type === 'course' ? 'Course' : 'Quiz' }}
+                        {{ v.type === 'chat' ? 'Chat' : v.type === 'flashcards' ? 'Flash cards' : v.type === 'audio-overview' ? 'Audio Overview' : v.type === 'course' ? 'Learn' : 'Quiz' }}
                       </p>
                     </div>
                     <button

@@ -15,6 +15,9 @@ const modules = import.meta.glob('./**/*.ts')
 const siteUrl = 'http://localhost:3002'
 const convexSiteUrl = 'http://localhost:3211'
 
+vi.stubEnv('CONVEX_SITE_URL', convexSiteUrl)
+await import('./auth')
+
 function createTestBackend() {
   const t = convexTest(schema, modules)
   betterAuthTest.register(t)
@@ -29,19 +32,30 @@ function decodeBase64Url(value: string) {
   return Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), character => character.charCodeAt(0))
 }
 
+function configureTestEnvironment() {
+  vi.stubEnv('NODE_ENV', 'development')
+  vi.stubEnv('TEST', 'false')
+  vi.stubEnv('SITE_URL', siteUrl)
+  vi.stubEnv('CONVEX_SITE_URL', convexSiteUrl)
+  vi.stubEnv('CONVEX_CLOUD_URL', 'http://localhost:3210')
+  vi.stubEnv('BETTER_AUTH_SECRET', 'ci-only-better-auth-secret-000000000000')
+  vi.stubEnv('GOOGLE_CLIENT_ID', 'ci-only-google-client-id')
+  vi.stubEnv('GOOGLE_CLIENT_SECRET', 'ci-only-google-client-secret')
+  vi.stubEnv('BUDDS_E2E_MODE', 'true')
+  vi.stubEnv('BUDDS_E2E_AUTH_TOKEN', 'ci-only-local-auth-test-000000000000')
+}
+
+configureTestEnvironment()
+const warmBackend = createTestBackend()
+const warmResponse = await warmBackend.fetch('/api/auth/sign-in/social', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json', origin: siteUrl },
+  body: JSON.stringify({ provider: 'google', callbackURL: '/app' }),
+})
+if (warmResponse.status !== 200) throw new Error('Auth fixture warm-up failed')
+
 describe('Better Auth with the Convex adapter', () => {
-  beforeEach(() => {
-    vi.stubEnv('NODE_ENV', 'development')
-    vi.stubEnv('TEST', 'false')
-    vi.stubEnv('SITE_URL', siteUrl)
-    vi.stubEnv('CONVEX_SITE_URL', convexSiteUrl)
-    vi.stubEnv('CONVEX_CLOUD_URL', 'http://localhost:3210')
-    vi.stubEnv('BETTER_AUTH_SECRET', 'ci-only-better-auth-secret-000000000000')
-    vi.stubEnv('GOOGLE_CLIENT_ID', 'ci-only-google-client-id')
-    vi.stubEnv('GOOGLE_CLIENT_SECRET', 'ci-only-google-client-secret')
-    vi.stubEnv('BUDDS_E2E_MODE', 'true')
-    vi.stubEnv('BUDDS_E2E_AUTH_TOKEN', 'ci-only-local-auth-test-000000000000')
-  })
+  beforeEach(configureTestEnvironment)
 
   afterEach(() => vi.unstubAllEnvs())
 
@@ -62,6 +76,31 @@ describe('Better Auth with the Convex adapter', () => {
     expect(authorization.searchParams.get('state')).toBeTruthy()
     expect(authorization.searchParams.get('code_challenge_method')).toBe('S256')
     expect((await signIn('https://untrusted.invalid/app')).status).toBe(403)
+  })
+
+  test('returns a cancelled Google sign-in to login with the original Void destination intact', async () => {
+    const t = createTestBackend()
+    const callbackURL = '/app/learn/void/thread_1?activity=older#history'
+    const errorCallbackURL = `/login?${new URLSearchParams({ redirect: callbackURL })}`
+    const signIn = await t.fetch('/api/auth/sign-in/social', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: siteUrl },
+      body: JSON.stringify({ provider: 'google', callbackURL, errorCallbackURL }),
+    })
+    expect(signIn.status).toBe(200)
+    const { url } = await signIn.json()
+    const state = new URL(url).searchParams.get('state')
+    expect(state).toBeTruthy()
+
+    const query = new URLSearchParams({ state: state!, error: 'access_denied' })
+    const cancelled = await t.fetch(`/api/auth/callback/google?${query}`, {
+      headers: { cookie: cookies(signIn), origin: siteUrl },
+      redirect: 'manual',
+    })
+    expect(cancelled.status).toBe(302)
+    const location = new URL(cancelled.headers.get('location')!, siteUrl)
+    expect(location.pathname).toBe('/login')
+    expect(Object.fromEntries(location.searchParams)).toEqual({ redirect: callbackURL, error: 'access_denied' })
   })
 
   test('creates a local session, verifies a Convex JWT, and revokes both paths on sign-out', async () => {

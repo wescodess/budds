@@ -40,7 +40,7 @@ All seven skills in Anthropic's Design plugin are installed, alongside the seven
 | `web-artifacts-builder` | Standalone React HTML artifacts. |
 | `webapp-testing` | Playwright guidance for rendered UI validation. |
 
-Choose the skills that fit the task. Installation does not make every skill a required step. For new Budds UI, follow the project UI design gate: five visual concepts, human selection, iteration, and explicit satisfaction before implementation. UI design and implementation use Opus 5.5 under that gate.
+Choose the skills that fit the task. Installation does not make every skill a required step. For new Budds UI, follow the project UI design gate: five visual concepts, human selection, iteration, and explicit satisfaction before implementation. UI design and implementation use Opus 5.5 under that gate. One exception: Gemini 4 Neon may judge UI screenshots, read-only, under the [Design Climb](../design/climb.md); judge output is never approval.
 
 The Design plugin's optional connector reference is preserved at [`.agents/CONNECTORS.md`](../../.agents/CONNECTORS.md), with a Claude symlink so upstream relative links resolve. These skills also work from supplied screenshots, files, and descriptions. Installing them configures no MCP servers or external integrations.
 
@@ -63,12 +63,13 @@ Look at the rendered screen in dark and light themes first, then scan the diff.
 - [ ] Citations stay prominent and link to their source.
 - [ ] Motion answers a user action and respects reduced motion. No pulsing, hover lifts, or fade-up on every section.
 - [ ] No streaks, points, guilt loops, countdowns, tours, or "what's new" modals.
+- [ ] Status icons and spinners carry the [state color](../../DESIGN.md#functional-colors); `text-foreground` text names the state, button spinners inherit the button, and only genuine neutral metadata opts out with `data-tone="neutral"`.
 - [ ] Loading, empty, error, and disabled states exist. An empty state offers one clear next action.
 - [ ] Long titles, a count of 1, and a 320px width all hold up.
 - [ ] Copy uses plain verbs and sentence case. Errors say what happened and how to fix it. No "unlock" or "elevate".
 - [ ] Tailwind utilities only, with no `<style>` block.
 
-Existing drift, do not copy it (counts of `app/` files, 2026-11-05): `uppercase tracking` 45, `Sparkles` icon 14, `backdrop-blur` 10, gradients 5, `hover:scale` or `hover:-translate` 5, `<style>` 5, violet in `quiz/ReviewPanel.vue`.
+Existing drift, do not copy it: `pnpm design:ratchet` fails on any rise, and `docs/design/ratchet-baseline.json` holds the current counts.
 
 ## Conflicts with `DESIGN.md`
 

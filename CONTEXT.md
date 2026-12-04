@@ -86,6 +86,12 @@ _Avoid_: Confidence level, trust score
 An assessment item held out of all teaching and practice, used only to test unassisted capability.
 _Avoid_: Quiz question, practice item
 
+**Teaching Epoch (`epochId` + `digest`)**:
+An immutable snapshot of teaching behavior and compatibility policies, identified by its opaque `epochId` together with its canonical `digest`. Treatment work carries an internal reference to its teaching epoch (withheld from learner exports so presence or value cannot reveal the arm); unstamped work follows the frozen baseline on `dev`.
+
+**Measurement Epoch (`epoch`)**:
+One field of the Phase C measurement protocol and one dimension of the measurement report stratum. It sits alongside separate protocol version, cohort version, baseline SHA, flow, surface, case allocation, scorer, and clock pins, which govern measurement independently of the teaching epoch.
+
 **Verified Learning Gain**:
 The change in unassisted score from a cold attempt to a delayed check on a new, equivalent item.
 _Avoid_: Progress, completion, mastery percentage

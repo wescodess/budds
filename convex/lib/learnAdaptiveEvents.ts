@@ -5,11 +5,32 @@ import {
   SECOND_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION,
   PREVIOUS_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION,
   FOURTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION,
+  FIFTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION,
   LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION,
   validateLearnActivityEventInput,
-  type LearnActivityEventInput,
+  type LearnActivityEventInput, learnMeasurementEventSemanticKey, validateLearnMeasurementEventInput, type LearnMeasurementEventInput
 } from '../../shared/learn-adaptive-events'
 import { canonicalAdaptiveActivityJson } from '../../shared/learn-adaptive-activity-plan'
+import { privacyDigest } from './learnV2ResponsePrivacy'
+
+export async function writeLearnMeasurementEvent(ctx: MutationCtx, userId: string,
+  input: Omit<LearnMeasurementEventInput, 'semanticKey'>) {
+  const event = validateLearnMeasurementEventInput({ ...input, semanticKey: learnMeasurementEventSemanticKey(input) })
+  const opportunity = await ctx.db.get(event.assessmentOpportunityId)
+  if (!opportunity || opportunity.userId !== userId || opportunity.learningVoidId !== event.learningVoidId
+    || opportunity.blueprintRevisionId !== event.blueprintRevisionId || opportunity.objectiveId !== event.objectiveId
+    || event.submissionId && opportunity.submissionId !== event.submissionId
+    || event.attemptId && opportunity.authoritativeAttemptId !== event.attemptId) throw new Error('Learn event authority unavailable')
+  const dedupeKeyHash = await privacyDigest([event.taxonomyVersion, userId, event.semanticKey])
+  const prior = await ctx.db.query('learnActivityEvents').withIndex('by_userId_and_dedupeKeyHash', q => q.eq('userId', userId).eq('dedupeKeyHash', dedupeKeyHash)).unique()
+  const { semanticKey: _key, ...fields } = event
+  if (prior) {
+    const { _id: _id, _creationTime: _time, userId: _user, dedupeKeyHash: _hash, ...saved } = prior
+    if (canonicalAdaptiveActivityJson(saved) !== canonicalAdaptiveActivityJson(fields)) throw new Error('Learn event identity conflicts')
+    return prior._id
+  }
+  return await ctx.db.insert('learnActivityEvents', { userId, ...fields, dedupeKeyHash })
+}
 
 type WriteEventInput = LearnActivityEventInput & {
   userId: string
@@ -22,7 +43,7 @@ async function digest(value: string) {
   return `sha256:${[...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')}`
 }
 
-type EventTaxonomyVersion = typeof LEGACY_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION | typeof SECOND_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION | typeof PREVIOUS_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION | typeof FOURTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION | typeof LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION
+type EventTaxonomyVersion = typeof LEGACY_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION | typeof SECOND_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION | typeof PREVIOUS_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION | typeof FOURTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION | typeof FIFTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION | typeof LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION
 
 export async function learnActivityEventDedupeHash(input: { userId: string, threadId: Id<'learningThreads'>, eventVersion: string, semanticKey: string, taxonomyVersion?: EventTaxonomyVersion }) {
   const taxonomyVersion = input.taxonomyVersion ?? LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION
@@ -31,11 +52,13 @@ export async function learnActivityEventDedupeHash(input: { userId: string, thre
   if (taxonomyVersion === LEGACY_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION || taxonomyVersion === SECOND_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION) {
     if (input.eventVersion === 'canvas_render_failure.v1') throw new Error('Canvas render failures are unavailable in an older event taxonomy')
   }
-  if (taxonomyVersion !== FOURTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION && taxonomyVersion !== LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION
+  if (taxonomyVersion !== FOURTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION && taxonomyVersion !== FIFTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION && taxonomyVersion !== LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION
     && (input.eventVersion === 'contribution_recorded.v1' || input.eventVersion === 'contribution_rejected.v1'))
     throw new Error('Contributions are unavailable in an older event taxonomy')
-  if (taxonomyVersion !== LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION && input.eventVersion.startsWith('cross_feature_activity_'))
+  if (taxonomyVersion !== LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION && taxonomyVersion !== FIFTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION && input.eventVersion.startsWith('cross_feature_activity_'))
     throw new Error('Cross-feature activity events are unavailable in an older event taxonomy')
+  if (taxonomyVersion !== LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION && input.eventVersion === 'experiment_assignment.v1')
+    throw new Error('Experiment assignments are unavailable in an older event taxonomy')
   return await digest(JSON.stringify([taxonomyVersion, input.userId, String(input.threadId), input.eventVersion, input.semanticKey]))
 }
 
@@ -48,15 +71,17 @@ export async function writeLearnActivityEvent(ctx: MutationCtx, input: WriteEven
     const activity = await ctx.db.get(activityId)
     if (!activity || activity.userId !== userId || activity.threadId !== threadId) throw new Error('Adaptive event activity authority is unavailable')
   }
-  const lookupVersions: EventTaxonomyVersion[] = event.eventType.startsWith('cross_feature_activity_')
+  const lookupVersions: EventTaxonomyVersion[] = event.eventType === 'experiment_assignment'
     ? [LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION]
+    : event.eventType.startsWith('cross_feature_activity_')
+    ? [LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, FIFTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION]
     : event.eventType === 'contribution_recorded' || event.eventType === 'contribution_rejected'
-      ? [LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, FOURTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION]
+      ? [LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, FIFTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, FOURTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION]
     : event.eventType === 'canvas_render_failure'
-      ? [LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, FOURTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, PREVIOUS_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION]
+      ? [LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, FIFTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, FOURTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, PREVIOUS_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION]
       : event.eventType === 'routing_decision'
-        ? [LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, FOURTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, PREVIOUS_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, SECOND_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION]
-        : [LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, FOURTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, PREVIOUS_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, SECOND_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, LEGACY_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION]
+        ? [LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, FIFTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, FOURTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, PREVIOUS_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, SECOND_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION]
+        : [LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, FIFTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, FOURTH_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, PREVIOUS_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, SECOND_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION, LEGACY_LEARN_ACTIVITY_EVENT_TAXONOMY_VERSION]
   const matches = [] as Doc<'learnActivityEvents'>[]
   for (const taxonomyVersion of lookupVersions) {
     const hash = await learnActivityEventDedupeHash({ userId, threadId, eventVersion: event.eventVersion,

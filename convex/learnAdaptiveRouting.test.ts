@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { convexTest } from 'convex-test'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { api, internal } from './_generated/api'
@@ -95,6 +96,7 @@ async function factualFixture(twoSources = false) {
   const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
     studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'routing-factual-attach-0001',
   })
+  if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
   return { t, owner, ids, attached }
 }
 
@@ -505,7 +507,7 @@ describe('server-authorized adaptive routing decisions', () => {
       threadId, expectedRevision: 1, idempotencyKey: 'routing-export-delete-0001',
     })
     if (decided.kind !== 'ok') throw new Error('Expected decision')
-    const exported = await owner.query(api.dataExport.getUserDataPage, {
+    const exported = await owner.query(api.dataExport.getUserDataPage, { authorizationId: await authorizeExport(owner),
       collection: 'learnActivityDecisions', paginationOpts: { cursor: null, numItems: 100 },
     })
     expect(exported.page).toHaveLength(1)

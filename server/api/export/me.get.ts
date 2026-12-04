@@ -1,75 +1,15 @@
 import { ConvexHttpClient } from 'convex/browser'
+import { ConvexError } from 'convex/values'
 import { Zip, ZipDeflate, ZipPassThrough } from 'fflate'
+import { PERSONAL_EXPORT_COLLECTIONS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { api } from '../../../convex/_generated/api'
 import type { Id } from '../../../convex/_generated/dataModel'
 import { requireRateLimit } from '../../utils/rate-limit'
 
 const EXPORT_PAGE_SIZE = 8
 
-const EXPORT_COLLECTIONS = [
-  'folders',
-  'documents',
-  'conversations',
-  'messages',
-  'quizzes',
-  'quizQuestions',
-  'quizAttempts',
-  'quizAnswerAssessments',
-  'flashcardSets',
-  'flashcards',
-  'flashcardRooms',
-  'flashcardRoomCards',
-  'flashcardRoomVersions',
-  'flashcardVersionCards',
-  'courses',
-  'courseSections',
-  'learnProfile',
-  'tasks',
-  'reviewItems',
-  'reviewSessions',
-  'calendarConnections',
-  'calendarEvents',
-  'audioOverviewJobs',
-  'audioOverviewSourceManifests',
-  'audioOverviewSourceManifestEntries',
-  'audioOverviewOutlines',
-  'audioOverviewLearningObjectives',
-  'audioOverviewOutlineSources',
-  'audioOverviewClaimLedgers',
-  'audioOverviewClaims',
-  'audioOverviewClaimSources',
-  'audioOverviewEpisodes',
-  'audioOverviewScenes',
-  'audioOverviewUtterances',
-  'audioOverviewUtteranceSources',
-  'audioOverviewUtteranceClaims',
-  'audioOverviewAudioArtifacts',
-  'audioOverviewSceneQualityGates',
-  'audioOverviewAlignments',
-  'audioOverviewAlignmentSegments',
-  'audioOverviewJobTurns',
-  'audioOverviews',
-  'audioOverviewInterjections',
-  'audioOverviewInterjectionsV2',
-  'audioOverviewInterjectionUtterances',
-  'audioOverviewInterjectionSources',
-  'learningVoids', 'learnBlueprints', 'learnBlueprintRevisions',
-  'learnMilestones', 'learnObjectives', 'learnObjectivePrerequisites',
-  'learnSourceIdentities', 'learnSourceSnapshots',
-  'learnFolderSourceManifests', 'learnFolderSourceManifestFolders',
-  'learnFolderSourceManifestEntries', 'learnSourceExcerpts',
-  'learnObjectiveSources', 'learnClaimSupports', 'masteryAttempts',
-  'masteryRecords', 'studyPlans', 'studyPlanRevisions', 'studySessions',
-  'studySessionRetrievalObjectives', 'sessionContent', 'sessionContentBlocks',
-  'sessionContentClaims', 'calendarProjections', 'reminderPolicies',
-  'searchQuotaBuckets', 'searchReservations', 'learnJobs',
-  'learnLifecycleReceipts',
-  'learnPlanCommandReceipts',
-  'learnPlanAuditEvents',
-  'learnSourceFetchLeases',
-  'learnSourceFetchRateEvents',
-  'learnSourceCommandReceipts',
-] as const
+export const EXPORT_COLLECTIONS = PERSONAL_EXPORT_COLLECTIONS
 
 type ExportCollection = typeof EXPORT_COLLECTIONS[number]
 type ExportRow = Record<string, unknown> & { _id: string }
@@ -124,6 +64,31 @@ export default defineEventHandler(async (event) => {
   const client = new ConvexHttpClient(convexUrl)
   client.setAuth(token)
 
+  const authorize = async () => {
+    let authorization = await client.mutation(api.dataExport.authorizePersonalExport, {})
+    while (!authorization.done) {
+      const next = await client.mutation(api.dataExport.authorizePersonalExport, {
+        authorizationId: authorization.authorizationId, cursor: authorization.cursor ?? undefined,
+      })
+      if (!next.done && next.cursor === authorization.cursor) throw new Error('Export authorization did not advance')
+      authorization = next
+    }
+    return authorization.authorizationId
+  }
+  let authorizationId = await authorize()
+  let reauthorizations = 0
+  const authorizedRead = async <R>(read: (authorizationId: Id<'learnAssessmentExposures'>) => Promise<R>): Promise<R> => {
+    while (true) {
+      try { return await read(authorizationId) }
+      catch (error) {
+        if (!(error instanceof ConvexError) || typeof error.data !== 'object' || error.data === null
+          || !('code' in error.data) || error.data.code !== 'personal_export_inventory_changed' || reauthorizations >= 3) throw error
+        reauthorizations++
+        authorizationId = await authorize()
+      }
+    }
+  }
+
   let metadata
   try {
     metadata = await client.query(api.dataExport.getExportMetadata, {})
@@ -171,10 +136,10 @@ export default defineEventHandler(async (event) => {
     let cursor: string | null = null
 
     while (true) {
-      const result = await client.query(api.dataExport.getUserDataPage, {
-        collection,
-        paginationOpts: { cursor, numItems: EXPORT_PAGE_SIZE },
-      }) as ExportPage
+      const paginationOpts = { cursor, numItems: EXPORT_PAGE_SIZE }
+      const result: ExportPage = await authorizedRead(authorizationId => collection === 'learnResponseCommandReceipts'
+        ? client.mutation(api.dataExport.getResponseReceiptPage, { authorizationId, paginationOpts })
+        : client.query(api.dataExport.getUserDataPage, { collection, authorizationId, paginationOpts }))
 
       for (const row of result.page) yield row
       if (result.isDone) return
@@ -189,10 +154,11 @@ export default defineEventHandler(async (event) => {
     for await (const attempt of readCollection('quizAttempts')) {
       let cursor: string | null = null
       while (true) {
-        const result = await client.query(api.dataExport.getAttemptAnswersPage, {
+        const result = await authorizedRead(authorizationId => client.query(api.dataExport.getAttemptAnswersPage, {
           attemptId: attempt._id as Id<'quizAttempts'>,
+          authorizationId,
           paginationOpts: { cursor, numItems: EXPORT_PAGE_SIZE },
-        }) as ExportPage | null
+        })) as ExportPage | null
         if (!result) break
 
         for (const row of result.page) yield row
@@ -209,10 +175,11 @@ export default defineEventHandler(async (event) => {
     for await (const course of readCollection('courses')) {
       let cursor: string | null = null
       while (true) {
-        const result = await client.query(api.dataExport.getCourseSourceDocsPage, {
+        const result = await authorizedRead(authorizationId => client.query(api.dataExport.getCourseSourceDocsPage, {
           courseId: course._id as Id<'courses'>,
+          authorizationId,
           paginationOpts: { cursor, numItems: EXPORT_PAGE_SIZE },
-        }) as ExportPage | null
+        })) as ExportPage | null
         if (!result) break
 
         for (const row of result.page) yield row
@@ -259,15 +226,7 @@ export default defineEventHandler(async (event) => {
       return
     }
 
-    let urlInfo: { url: string | null, filename: string } | null
-
-    try {
-      urlInfo = await client.query(api.dataExport.getDocumentDownloadUrl, { documentId })
-    }
-    catch {
-      unresolvedDocuments.push(String(documentId))
-      return
-    }
+    const urlInfo = await authorizedRead(authorizationId => client.query(api.dataExport.getDocumentDownloadUrl, { documentId, authorizationId }))
 
     if (!urlInfo?.url) {
       unresolvedDocuments.push(String(documentId))
@@ -321,7 +280,16 @@ export default defineEventHandler(async (event) => {
       }
 
       await addJsonValue('manifest.json', {
-        schemaVersion: 9,
+        schemaVersion: 11,
+        assessmentDisclosure: {
+          version: 'learn-v2.assessment-disclosure.v1',
+          omittedCategories: ['private_scoring', 'unseen_forms', 'private_evidence', 'provider_payloads'],
+        },
+        measurementStorage: {
+          version: LEARN_MEASUREMENT_STORAGE_VERSION,
+          policies: LEARN_MEASUREMENT_STORAGE_MANIFEST.map(entry => ({ collection: entry.table, projection: entry.export })),
+          omitted: ['unseen_prompts', 'keys', 'private_rubrics', 'solutions', 'private_evidence', 'scorer_payloads', 'assignment_seeds', 'viewer_grants'],
+        },
         exportedAt: new Date().toISOString(),
         userId: metadata.userId,
         user: metadata.user,

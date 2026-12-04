@@ -1,13 +1,23 @@
 import { convexTest } from 'convex-test'
-import { describe, expect, test } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { v } from 'convex/values'
+import { internalMutation } from './_generated/server'
 import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
+import { seedFixedCheckPlan } from '../tests/fixtures/learn-v2-fixed-check-plan'
 import { LEARN_V2_MASTERY_LOOP_BLOCKS, learnV2SessionCandidateFailureReason, normalizeLearnV2SessionContentProviderOutput, validateLearnV2EntailmentDecisions, validateLearnV2SessionContentCandidate } from '../shared/learn-v2-session-content'
 
 const sourceId = 'source-snapshot-1'
 const identity = { tokenIdentifier: 'https://auth.example.com|session-content-owner', name: 'Session Content Owner' }
 const modules = import.meta.glob('./**/*.ts')
+const policy = vi.hoisted(() => ({ responses: false }))
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
+  const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES, get responses() { return policy.responses } } }
+})
+beforeEach(() => { policy.responses = false })
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers() })
 const candidate = () => ({
   version: 'learn-v2.session-content.v1',
   generatorVersion: 'session-content-test',
@@ -24,9 +34,20 @@ function verifierDecisionsJson(snapshotId: Id<'learnSourceSnapshots'>, excerptId
   return JSON.stringify({ version: 'learn-v2.entailment.v2', decisions: input.claims.flatMap(claim => claim.supportSourceSnapshotIds.map(sourceSnapshotId => ({ claimOrder: claim.order, sourceSnapshotId: sourceSnapshotId === sourceId ? String(snapshotId) : sourceSnapshotId, sourceExcerptId: String(excerptId), decision: 'entailed', verifierVersion: 'learn-v2.entailment.v2', confidence: 0.9 }))) })
 }
 
-async function seedGenerationGraph() {
+async function seedGenerationGraph(commitFailure?: 'unexpected' | 'limit') {
   process.env.LEARN_V2_ENABLED = 'true'
-  const t = convexTest(schema, modules)
+  const t = commitFailure ? convexTest({ schema, transactionLimits: true, modules: { ...modules,
+    './learnV2SessionContent.ts': async () => ({ ...await import('./learnV2SessionContent'), commitSessionContentCandidate: internalMutation({
+      args: { tokenIdentifier: v.string(), jobId: v.id('learnJobs'), leaseToken: v.string(), expectedRevision: v.number(), candidateJson: v.string(), verifierDecisionsJson: v.string() },
+      handler: async (ctx, args) => {
+        const job = (await ctx.db.get(args.jobId))!
+        await ctx.db.patch(job.learningVoidId!, { title: 'Uncommitted publication marker' })
+        if (commitFailure === 'unexpected') throw new Error('Injected publication commit failure')
+        for (let read = 0; read < 4200; read++) await ctx.db.get(args.jobId)
+        throw new Error('Expected native transaction limit')
+      },
+    }) }),
+  } }) : convexTest(schema, modules)
   const owner = t.withIdentity(identity)
   await owner.mutation(api.users.upsertUser, {})
   await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: identity.tokenIdentifier, enabled: true })
@@ -60,7 +81,99 @@ async function leaseAndBegin(t: ReturnType<typeof convexTest>, jobId: Id<'learnJ
   return { lease, begun }
 }
 
+test.each([1, 2])('ordinary started content keeps dev behavior through %s reflows with measurement off', async count => {
+  vi.useFakeTimers(); vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
+  const f = await seedGenerationGraph()
+  const { lease, begun } = await leaseAndBegin(f.t, f.graph.jobId)
+  const published = await f.t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
+    tokenIdentifier: identity.tokenIdentifier, jobId: f.graph.jobId, leaseToken: lease.leaseToken, expectedRevision: begun.revision,
+    candidateJson: JSON.stringify(candidate()).replaceAll(sourceId, String(f.graph.snapshotId)),
+    verifierDecisionsJson: verifierDecisionsJson(f.graph.snapshotId, f.graph.excerptId) })
+  if (published.status !== 'ready') throw new Error('Expected published content')
+  await f.t.run(async ctx => {
+    const { futureId } = await seedFixedCheckPlan(ctx, identity.tokenIdentifier, { studyPlanRevisionId: f.graph.planRevisionId,
+      studySessionId: f.graph.sessionId, objectiveId: f.graph.objectiveId }, Date.now())
+    await ctx.db.delete(futureId)
+    await ctx.db.patch(f.graph.sessionId, { status: 'ready', missedAt: undefined, scheduledStartAt: Date.now(), scheduledEndAt: Date.now() + 30 * 60_000 })
+    await ctx.db.patch(f.graph.planRevisionId, { acceptedAt: Date.now() })
+    await ctx.db.patch(f.graph.blueprintRevisionId, { acceptedAt: Date.now() })
+  })
+  const start = { studySessionId: f.graph.sessionId, expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'ordinary_before_reflow_12345' }
+  expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, start)).toMatchObject({ status: 'in_progress' })
+  const before = await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: f.graph.sessionId })
+  expect(before).not.toBeNull()
+  let planId = f.graph.planRevisionId
+  for (let index = 0; index < count; index++) {
+    const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: planId,
+      expectedPlanRecordRevision: 1, idempotencyKey: `ordinary_started_reflow_${index}_12345` })
+    if (!reflow.successorPlanRevisionId) throw new Error('Expected reflow successor')
+    planId = reflow.successorPlanRevisionId
+    expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: f.graph.sessionId })).toBeNull()
+    const sessions = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+      q.eq('userId', identity.tokenIdentifier).eq('studyPlanRevisionId', planId)).take(8))
+    expect(sessions).toEqual([expect.objectContaining({ status: 'in_progress' })])
+    expect(sessions[0]).not.toHaveProperty('startedSessionContentId')
+    expect(sessions[0]).not.toHaveProperty('assessmentOpportunityId')
+    expect(sessions[0]).not.toHaveProperty('carriedPlanRevisionId')
+  }
+})
+
+test.each([false, true])('ordinary empty started shell permits unrelated reflow with responses=%s', async responses => {
+  vi.useFakeTimers(); vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
+  policy.responses = responses
+  const f = await seedGenerationGraph()
+  const futureId = await f.t.run(async ctx => {
+    const { futureId } = await seedFixedCheckPlan(ctx, identity.tokenIdentifier, { studyPlanRevisionId: f.graph.planRevisionId,
+      studySessionId: f.graph.sessionId, objectiveId: f.graph.objectiveId }, Date.now())
+    await ctx.db.patch(f.graph.sessionId, { status: 'in_progress', missedAt: undefined,
+      scheduledStartAt: Date.now(), scheduledEndAt: Date.now() + 30 * 60_000 })
+    await ctx.db.patch(f.graph.planRevisionId, { acceptedAt: Date.now() })
+    return futureId
+  })
+  const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.planRevisionId,
+    expectedPlanRecordRevision: 1, idempotencyKey: 'ordinary_empty_shell_reflow_12345' })
+  expect(reflow.changedSessionIds).toContain(String(futureId))
+  expect((await f.t.run(ctx => ctx.db.get(f.graph.planId)))!.activeRevisionId).toBe(reflow.successorPlanRevisionId)
+  const sessions = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+    q.eq('userId', identity.tokenIdentifier).eq('studyPlanRevisionId', reflow.successorPlanRevisionId!)).take(8))
+  expect(sessions).toEqual(expect.arrayContaining([expect.objectContaining({ status: 'in_progress' }), expect.objectContaining({ status: 'planned' })]))
+  expect(sessions.every(row => !row.carriedPlanRevisionId && !row.startedSessionContentId && !row.assessmentOpportunityId)).toBe(true)
+})
+
 describe('Learn V2 session-content publication contract', () => {
+  test.each([false, true].flatMap(responses => (['unexpected', 'limit'] as const).map(failure => ({ responses, failure }))))(
+    'final publication $failure leaves an immediate retry with responses=$responses', async ({ responses, failure }) => {
+      policy.responses = responses
+      vi.useFakeTimers()
+      for (const name of ['OPENROUTER_API_KEY', 'CF_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID']) vi.stubEnv(name, 'synthetic-unused')
+      const f = await seedGenerationGraph(failure)
+      await f.t.run(ctx => ctx.db.patch(f.graph.jobId, { providerEnabled: true, providerModel: 'synthetic/model' }))
+      let request = 0
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ id: `synthetic-generation-${++request}`, model: 'synthetic/model',
+        choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: request === 1
+          ? JSON.stringify(candidate()).replaceAll(sourceId, String(f.graph.snapshotId))
+          : verifierDecisionsJson(f.graph.snapshotId, f.graph.excerptId) } }] }))))
+      const action = f.owner.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+        tokenIdentifier: identity.tokenIdentifier, jobId: f.graph.jobId, expectedRevision: 1 })
+      if (responses) await expect(action).rejects.toThrow(failure === 'limit' ? 'Too many index ranges' : 'Injected publication commit failure')
+      else expect(await action).toEqual({ status: 'generation_failed' })
+      expect(await f.t.run(ctx => ctx.db.get(f.graph.jobId))).toMatchObject({ status: 'failed', terminalReason: 'session_content_commit_failed' })
+      expect(await f.t.run(ctx => ctx.db.get(f.graph.sessionId))).toMatchObject({ status: 'generation_failed', revision: 2, auditReasonCode: 'session_content_commit_failed' })
+      expect(await f.t.run(ctx => ctx.db.get(f.graph.voidId))).toMatchObject({ title: 'Learn' })
+      expect(await f.owner.mutation(api.learnV2SessionContent.retrySessionContentGeneration, { studySessionId: f.graph.sessionId,
+        expectedSessionRevision: 2, idempotencyKey: 'immediate_publication_retry_1234567890' })).toMatchObject({ status: 'pending', sessionRevision: 3 })
+    })
+
+  test('a purged objective contract produces a clean session-generation error', async () => {
+    const { t, graph } = await seedGenerationGraph()
+    const { lease, begun } = await leaseAndBegin(t, graph.jobId)
+    const input = { tokenIdentifier: identity.tokenIdentifier, jobId: graph.jobId, leaseToken: lease.leaseToken, expectedRevision: begun.revision }
+    await expect(t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, input)).resolves.toHaveProperty('objective.assessmentRubric')
+    await t.mutation(internal.learnV2Retention.purgeLegacyObjectiveCopies, { userId: identity.tokenIdentifier,
+      sourceSnapshotId: graph.snapshotId, objectiveId: graph.objectiveId })
+    await expect(t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, input)).rejects.toThrow('objective_rubric_unavailable')
+  })
+
   test('accepts the complete evidence-bound mastery loop', () => {
     expect(validateLearnV2SessionContentCandidate(candidate(), [sourceId])).toMatchObject({
       version: 'learn-v2.session-content.v1',
@@ -312,6 +425,9 @@ describe('Learn V2 session-content publication contract', () => {
       expect.objectContaining({ _id: graph.jobId, status: 'failed', terminalReason: 'provider_outcome_reviewed_no_candidate' }),
       expect.objectContaining({ status: 'queued', expectedSessionRevision: 3, attempts: 0 }),
     ]))
+    await t.mutation(internal.learnV2Retention.purgeLegacySourceCopies, { userId: identity.tokenIdentifier, sourceSnapshotId: graph.snapshotId, phase: 'plan_receipts' })
+    await expect(owner.mutation(api.learnV2SessionContent.retrySessionContentGeneration, { studySessionId: graph.sessionId, expectedSessionRevision: 2,
+      idempotencyKey: 'retry-session-generation' })).resolves.toMatchObject({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
   })
 
   test('starts only the exact published revision and returns the durable receipt only to its owner', async () => {
@@ -336,6 +452,8 @@ describe('Learn V2 session-content publication contract', () => {
     await other.mutation(api.users.upsertUser, {})
     await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: otherIdentity.tokenIdentifier, enabled: true })
     await expect(other.mutation(api.learnV2SessionContent.startStudySession, args)).rejects.toThrow(/Study session is not ready/)
+    await t.mutation(internal.learnV2Retention.purgeLegacySourceCopies, { userId: identity.tokenIdentifier, sourceSnapshotId: graph.snapshotId, phase: 'plan_receipts' })
+    await expect(owner.mutation(api.learnV2SessionContent.startStudySession, args)).resolves.toMatchObject({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
   })
 
   test('records first value only after the linked adaptive content is rendered and operable', async () => {

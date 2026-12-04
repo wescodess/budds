@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { getFunctionName } from 'convex/server'
 import { nextTick } from 'vue'
@@ -26,6 +26,10 @@ mockNuxtImport('useConvex', () => () => ({ query: (_reference: unknown, args: { 
 const path = ['~', 'components', 'learn-adaptive', 'LearningHome.vue'].join('/')
 const ordinaryKey = (owner = 'owner_1') => `budds.learn.adaptive-draft.v1:${owner}`
 const pasteKey = (owner = 'owner_1') => `budds.learn.adaptive-paste.v1:${owner}`
+
+beforeAll(async () => {
+  await import(path)
+})
 
 describe('need-first LearningHome', () => {
   beforeEach(() => {
@@ -56,7 +60,7 @@ describe('need-first LearningHome', () => {
     expect(wrapper.get('[data-testid="learn-adaptive-primary-resume"]').text()).toContain('The final step')
     expect(wrapper.get('[data-testid="learn-adaptive-worth-revisiting"]').text()).toContain('Revisit gravity')
     expect(wrapper.get('[data-testid="learn-adaptive-worth-revisiting"]').text()).toContain('Explain gravity')
-    expect(wrapper.get('[data-testid="learn-adaptive-worth-revisiting"] a').text()).toBe('Review capability in thread')
+    expect(wrapper.get('[data-testid="learn-adaptive-worth-revisiting"] a').text()).toBe('Review capability in Void')
     expect(wrapper.get('[data-testid="learn-adaptive-worth-revisiting"]').text()).not.toContain('Changed source')
     expect(wrapper.get('[data-testid="learn-adaptive-worth-revisiting"]').text()).not.toContain('Recent notes')
     resumeCandidates.value = resumeCandidates.value.filter(item => item.reason !== 'needs_review')
@@ -66,7 +70,7 @@ describe('need-first LearningHome', () => {
     await nextTick()
     expect(wrapper.get('[data-testid="learn-adaptive-primary-resume"]').text()).toContain('Worth revisiting')
     expect(wrapper.get('[data-testid="learn-adaptive-primary-resume"]').text()).toContain('Explain gravity needs review')
-    expect(wrapper.get('[data-testid="learn-adaptive-primary-resume"] a').text()).toBe('Review capability in thread')
+    expect(wrapper.get('[data-testid="learn-adaptive-primary-resume"] a').text()).toBe('Review capability in Void')
     resumeCandidates.value = [{ ownerId: 'owner_1', threadId: 'thread_review', outcome: 'Finish gravity check', reason: 'unfinished_activity', unresolvedPoint: null, nextAction: { label: 'Finish response' }, reviewCapability: 'Explain gravity' }]
     await nextTick()
     expect(wrapper.get('[data-testid="learn-adaptive-primary-resume"] a').text()).toBe('Continue')
@@ -89,6 +93,83 @@ describe('need-first LearningHome', () => {
     await wrapper.get('[data-testid="learn-adaptive-outcome"]').setValue('Explain the key idea in my own words')
   }
 
+  it('names the new learning form and labels its goal, outcome, time, and material choices', async () => {
+    const wrapper = await mount()
+    expect(wrapper.get('form').attributes('aria-label')).toBe('Start a Void')
+    for (const [selector, label] of [
+      ['[data-testid="learn-adaptive-need"]', 'Your goal or question'],
+      ['[data-testid="learn-adaptive-outcome"]', 'Useful outcome'],
+      ['[data-testid="learn-adaptive-time"]', 'Time available'],
+    ]) {
+      const field = wrapper.get(selector!).element as HTMLInputElement
+      expect(Array.from(field.labels ?? []).map(item => item.textContent).join(' ')).toContain(label)
+    }
+    expect(wrapper.findAll('fieldset legend').map(legend => legend.text())).toContain('Optional material')
+    for (const [value, label] of [['none', 'No material'], ['folder', 'folder'], ['document', 'document'], ['url', 'url'], ['pasted', 'pasted']]) {
+      const input = wrapper.get(`input[type="radio"][value="${value}"]`).element as HTMLInputElement
+      expect(input.labels?.[0]?.textContent?.trim()).toBe(label)
+    }
+    wrapper.unmount()
+  })
+
+  it('names the Resume, Worth revisiting, and Learning history regions with their visible headings', async () => {
+    resumeCandidates.value = [
+      { ownerId: 'owner_1', threadId: 'thread_1', outcome: 'Finish the proof', reason: 'unfinished_activity', unresolvedPoint: 'The last step', nextAction: { label: 'Continue' } },
+      { ownerId: 'owner_1', threadId: 'thread_2', outcome: 'Review gravity', reason: 'needs_review', unresolvedPoint: null, nextAction: { label: 'Review capability' }, reviewCapability: 'Explain gravity' },
+    ]
+    const wrapper = await mount()
+    for (const [testId, name] of [['learn-adaptive-primary-resume', 'Resume'], ['learn-adaptive-worth-revisiting', 'Worth revisiting'], ['learn-adaptive-thread-history', 'Learning history']]) {
+      const region = wrapper.get(`section[data-testid="${testId}"]`)
+      const heading = wrapper.get(`#${region.attributes('aria-labelledby')}`)
+      expect(heading.text()).toBe(name)
+      expect(heading.isVisible()).toBe(true)
+    }
+    wrapper.unmount()
+  })
+
+  it('announces saving a new learning thread until its creation settles', async () => {
+    const wrapper = await mount()
+    await wrapper.setProps({ busy: true })
+    expect(wrapper.findAll('[role="status"][aria-live="polite"]').map(status => status.text())).toContain('Saving your Void…')
+    expect(wrapper.get('[data-testid="learn-adaptive-start"]').attributes('disabled')).toBeDefined()
+    await wrapper.setProps({ busy: false, serverError: 'Your thread could not be saved. Try again.' })
+    expect(wrapper.findAll('[role="status"][aria-live="polite"]').map(status => status.text())).not.toContain('Saving your Void…')
+    expect(wrapper.get('[role="alert"]').text()).toBe('Your thread could not be saved. Try again.')
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['folder', [['learn-adaptive-folder', 'Folder']]],
+    ['document', [['learn-adaptive-document-folder', 'Folder'], ['learn-adaptive-document', 'Document']]],
+    ['url', [['learn-adaptive-url', 'URL']]],
+    ['pasted', [['learn-adaptive-paste', 'Pasted material']]],
+  ] as const)('labels the additional fields when %s material is selected', async (kind, fields) => {
+    const wrapper = await mount()
+    await wrapper.get(`input[type="radio"][value="${kind}"]`).setValue()
+    for (const [testId, label] of fields) {
+      const field = wrapper.get(`[data-testid="${testId}"]`).element as HTMLInputElement
+      expect(Array.from(field.labels ?? []).map(item => item.textContent).join(' ')).toContain(label)
+    }
+    wrapper.unmount()
+  })
+
+  it('moves DOM focus to the invalid URL and links its announced correction while preserving the goal', async () => {
+    const component = await import(path)
+    const wrapper = await mountSuspended(component.default, { attachTo: document.body })
+    try {
+      await wrapper.get('[data-testid="learn-adaptive-need"]').setValue('Understand the argument in this article')
+      await wrapper.get('input[type="radio"][value="url"]').setValue()
+      const field = wrapper.get('[data-testid="learn-adaptive-url"]')
+      await field.setValue('invalid')
+      await wrapper.get('form').trigger('submit')
+      expect(document.activeElement).toBe(field.element)
+      expect(field.attributes('aria-invalid')).toBe('true')
+      expect(document.getElementById(field.attributes('aria-describedby')!)?.textContent).toContain('URL')
+      expect((wrapper.get('[data-testid="learn-adaptive-need"]').element as HTMLTextAreaElement).value).toBe('Understand the argument in this article')
+    }
+    finally { wrapper.unmount() }
+  })
+
   it('does not subscribe to documents without a selected folder', async () => {
     const wrapper = await mount()
     expect(documentSubscriptions).not.toHaveBeenCalled()
@@ -104,13 +185,32 @@ describe('need-first LearningHome', () => {
     const list = wrapper.get('[data-testid="learn-adaptive-primary-resume"]')
     expect(list.text()).toContain('Unfinished activity')
     expect(list.text()).toContain('Why does the orbit curve?')
-    expect(list.get('a').attributes('href')).toBe('/app/learn/thread/thread_1')
+    expect(list.get('a').attributes('href')).toBe('/app/learn/void/thread_1')
     await list.get('a').trigger('click')
     expect(wrapper.emitted('resume')?.[0]).toEqual(['thread_1'])
     expect(wrapper.element.querySelector('[data-testid="learn-adaptive-primary-resume"]')?.compareDocumentPosition(wrapper.element.querySelector('form')!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
     currentUser.value = { _id: 'owner_2' }
     await nextTick()
     expect(wrapper.find('[data-testid="learn-adaptive-primary-resume"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('links Resume, Worth revisiting, and history to the canonical Void and leaves modified clicks to the browser', async () => {
+    resumeCandidates.value = [
+      { ownerId: 'owner_1', threadId: 'thread/primary', outcome: 'Finish a proof', reason: 'unfinished_activity', unresolvedPoint: null, nextAction: { label: 'Continue' } },
+      { ownerId: 'owner_1', threadId: 'thread_review', outcome: 'Revisit gravity', reason: 'needs_review', unresolvedPoint: null, nextAction: { label: 'Review capability' }, reviewCapability: 'Explain gravity' },
+    ]
+    const wrapper = await mount()
+    await vi.waitFor(() => expect(wrapper.get('[data-testid="learn-adaptive-thread-history"]').text()).toContain('Recent work'))
+    const resume = wrapper.get('[data-testid="learn-adaptive-primary-resume"] a')
+    expect(resume.attributes('href')).toBe('/app/learn/void/thread%2Fprimary')
+    expect(wrapper.get('[data-testid="learn-adaptive-worth-revisiting"] a').attributes('href')).toBe('/app/learn/void/thread_review')
+    expect(wrapper.get('[data-testid="learn-adaptive-thread-history"] a').attributes('href')).toBe('/app/learn/void/thread_recent')
+    for (const modifier of ['metaKey', 'ctrlKey', 'shiftKey', 'altKey'] as const) await resume.trigger('click', { [modifier]: true })
+    await resume.trigger('click', { button: 1 })
+    expect(wrapper.emitted('resume')).toBeUndefined()
+    await resume.trigger('click')
+    expect(wrapper.emitted('resume')).toEqual([['thread/primary']])
     wrapper.unmount()
   })
 
