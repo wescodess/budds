@@ -1,5 +1,5 @@
 {
-  "base": "5964f4c6e947ba0257566f91bf4c6ce3396262a6",
+  "base": "1daac61d8c8cc9c9f03d317d6881552f3def31f5",
   "cases": [
     {
       "base": null,
@@ -140878,7 +140878,7 @@
               ],
               [
                 "user-agent",
-                "aws-sdk-js/3.1029.0 ua/2.1 os/darwin#25.5.0 lang/js md/nodejs#24.20.0 md/tsc#5.9.3 api/s3#3.1029.0 m/N,Z,b,U,E,e"
+                "aws-sdk-js/3.1029.0 ua/2.1 os/<parity> lang/js md/nodejs#<parity> md/tsc#5.9.3 api/s3#3.1029.0 m/N,Z,b,U,E,e"
               ],
               [
                 "x-amz-checksum-crc32",
@@ -141134,7 +141134,7 @@
               ],
               [
                 "user-agent",
-                "aws-sdk-js/3.1029.0 ua/2.1 os/darwin#25.5.0 lang/js md/nodejs#24.20.0 md/tsc#5.9.3 api/s3#3.1029.0 m/N,Z,b,U,E,e"
+                "aws-sdk-js/3.1029.0 ua/2.1 os/<parity> lang/js md/nodejs#<parity> md/tsc#5.9.3 api/s3#3.1029.0 m/N,Z,b,U,E,e"
               ],
               [
                 "x-amz-checksum-crc32",
