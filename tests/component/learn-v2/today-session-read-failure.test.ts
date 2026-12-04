@@ -11,6 +11,7 @@ vi.mock('#shared/learn-v2-measurement-storage-manifest', async (importOriginal) 
 
 const start = vi.fn()
 const assist = vi.fn()
+const submitAttempt = vi.fn()
 const isOnline = ref(true)
 const content = teachingRead('learnV2SessionContent:getSessionContent')
 
@@ -22,7 +23,7 @@ mockNuxtImport('useConvexMutation', () => (reference: any) => {
   if (name.includes('recordAssistanceUse')) return { mutate: assist }
   return { mutate: vi.fn().mockResolvedValue({ status: 'recorded' }) }
 })
-mockNuxtImport('useConvexAction', () => () => ({ mutate: vi.fn() }))
+mockNuxtImport('useConvexAction', () => (reference: any) => ({ mutate: getFunctionName(reference)?.includes('submitMasteryAttempt') ? submitAttempt : vi.fn() }))
 
 const path = ['~', 'components', 'learn-v2', 'TodaySession.vue'].join('/')
 const candidate = { studySessionId: 'session_1', sessionRevision: 1, contentRevision: 2, planRecordRevision: 3, blueprintRecordRevision: 4, objectiveTitle: 'Explain gravity', estimatedMinutes: 12, scheduledStartAt: 0, timezone: 'America/Toronto', reason: 'due', progress: { retained: 0, independent: 0, total: 1 } }
@@ -35,6 +36,7 @@ describe('LearnV2TodaySession with responses on', () => {
     resetTeachingReads()
     start.mockReset().mockResolvedValue({ sessionContentRevision: 2 })
     assist.mockReset().mockResolvedValue({ revision: 3, assistance: { content: 'Server assistance' } })
+    submitAttempt.mockReset()
     isOnline.value = true
   })
   async function mount() { const Comp = await import(path); return await mountSuspended(Comp.default, { props: { candidate } }) }
@@ -73,6 +75,37 @@ describe('LearnV2TodaySession with responses on', () => {
     content.error.value = null
     await nextTick()
     expect(wrapper.text()).not.toContain('Server assistance')
+  })
+
+  it('cancels an incomplete-verification submit backoff when the content is revoked', async () => {
+    content.data.value = { revision: 2, blocks, adaptivePresentation }
+    submitAttempt.mockResolvedValue({ status: 'blocked', code: 'verification_incomplete', message: 'The response could not be accepted.', retryable: true })
+    const wrapper = await mount(); await startSession(wrapper)
+    await vi.waitFor(() => expect(wrapper.text()).toContain('retrieval content'))
+    await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
+    await wrapper.find('textarea[aria-label="Your prediction"]').setValue('prediction')
+    await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
+    await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
+    await wrapper.find('textarea[aria-label="Your faded-practice response"]').setValue('faded response')
+    await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
+    await wrapper.find('textarea[aria-label="Your transfer response"]').setValue('transfer answer')
+    await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
+    await wrapper.find('textarea[aria-label="Teach it back"]').setValue('teach')
+    await wrapper.find('input[value="4"]').setValue()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await wrapper.get('[data-testid="learn-v2-submit"]').trigger('click')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(submitAttempt).toHaveBeenCalledTimes(1)
+      content.error.value = deniedRead('unavailable')
+      await nextTick()
+      await vi.advanceTimersByTimeAsync(60_000)
+    }
+    finally { vi.useRealTimers() }
+    expect(submitAttempt).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="learn-v2-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="learn-v2-feedback"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 
   it('says plainly when disclosure is unknown', async () => {

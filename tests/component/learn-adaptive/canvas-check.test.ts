@@ -584,6 +584,220 @@ describe('Canvas check', () => {
     })
   })
 
+  describe('incomplete verification', () => {
+    const retryable = () => learnResponseReceiptSchema.parse({ kind: 'retryable', version: LEARN_V2_RESPONSE_CONTRACT_VERSION, reasonCode: 'verification_incomplete' })
+    const submitButton = (wrapper: VueWrapper) => wrapper.get('[data-testid="learn-canvas-check-submit"]')
+    const submitError = (wrapper: VueWrapper) => wrapper.find('[data-testid="learn-canvas-check-submit-error"]')
+    function release(wrapper: VueWrapper) {
+      wrappers.splice(wrappers.indexOf(wrapper), 1)
+      followers.delete(wrapper)
+      wrapper.unmount()
+    }
+    async function withFakeTimers(run: () => Promise<void>) {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try { await run() }
+      finally { vi.useRealTimers() }
+    }
+
+    it('retries automatically with the same key and payload until the answer seals', async () => {
+      accept.mockResolvedValueOnce(retryable()).mockResolvedValueOnce(retryable())
+      const wrapper = await mountCheck()
+      await fillAnswer(wrapper)
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(accept).toHaveBeenCalledTimes(1)
+        expect(submitButton(wrapper).text()).toContain('Submitting…')
+        expect(submitError(wrapper).exists()).toBe(false)
+        await vi.advanceTimersByTimeAsync(499)
+        expect(accept).toHaveBeenCalledTimes(1)
+        await vi.advanceTimersByTimeAsync(1)
+        expect(accept).toHaveBeenCalledTimes(2)
+        await vi.advanceTimersByTimeAsync(1_500)
+        expect(accept).toHaveBeenCalledTimes(3)
+      })
+      expect(acceptArgs(1)).toEqual(acceptArgs(0))
+      expect(acceptArgs(2)).toEqual(acceptArgs(0))
+      await vi.waitFor(() => expect(receiptKind(wrapper)).toBe('saved'))
+      expect(submitError(wrapper).exists()).toBe(false)
+      await vi.waitFor(() => expect(score).toHaveBeenCalledOnce())
+    })
+
+    it('settles on the submit-again row after bounded retries and reuses the key for a manual retry', async () => {
+      accept.mockResolvedValueOnce(retryable()).mockResolvedValueOnce(retryable()).mockResolvedValueOnce(retryable()).mockResolvedValueOnce(retryable())
+      const wrapper = await mountCheck()
+      await fillAnswer(wrapper)
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(submitButton(wrapper).attributes('aria-disabled')).toBe('true')
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(accept).toHaveBeenCalledTimes(1)
+        await vi.advanceTimersByTimeAsync(500 + 1_500 + 4_000)
+        expect(accept).toHaveBeenCalledTimes(4)
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(accept).toHaveBeenCalledTimes(4)
+      })
+      expect(new Set(accept.mock.calls.map(([args]) => JSON.stringify(args))).size).toBe(1)
+      expect(submitError(wrapper).attributes('role')).toBe('alert')
+      expect(submitError(wrapper).text()).toContain('Your answer wasn’t submitted')
+      expect(submitError(wrapper).text()).toContain('It’s still here on this device. Submit again.')
+      expect(wrapper.text()).not.toContain('changed in another session')
+      expect(wrapper.find('[data-testid="learn-canvas-check-receipt"]').exists()).toBe(false)
+      expect((wrapper.get('[data-testid="learn-canvas-check-answer"]').element as HTMLTextAreaElement).value).toBe(ANSWER)
+      expect(submitButton(wrapper).attributes('aria-disabled')).toBeUndefined()
+      expect(score).not.toHaveBeenCalled()
+      await submitButton(wrapper).trigger('click')
+      await vi.waitFor(() => expect(accept).toHaveBeenCalledTimes(5))
+      expect(acceptArgs(4)).toEqual(acceptArgs(0))
+      await vi.waitFor(() => expect(receiptKind(wrapper)).toBe('saved'))
+    })
+
+    it('rotates the key when the answer changes after retries run out', async () => {
+      accept.mockResolvedValueOnce(retryable()).mockResolvedValueOnce(retryable()).mockResolvedValueOnce(retryable()).mockResolvedValueOnce(retryable())
+      const wrapper = await mountCheck()
+      await fillAnswer(wrapper)
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(6_000)
+      })
+      await vi.waitFor(() => expect(submitError(wrapper).exists()).toBe(true))
+      await wrapper.get('[data-testid="learn-canvas-check-answer"]').setValue(`${ANSWER} More.`)
+      await submitButton(wrapper).trigger('click')
+      await vi.waitFor(() => expect(accept).toHaveBeenCalledTimes(5))
+      expect(acceptArgs(4).idempotencyKey).not.toBe(acceptArgs(0).idempotencyKey)
+    })
+
+    it('stops retrying while offline and keeps the key for the learner to submit again', async () => {
+      accept.mockResolvedValueOnce(retryable())
+      const wrapper = await mountCheck()
+      await fillAnswer(wrapper)
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        isOnline.value = false
+        await nextTick()
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(accept).toHaveBeenCalledTimes(1)
+        expect(submitError(wrapper).text()).toContain('You’re offline.')
+        isOnline.value = true
+        await nextTick()
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(accept).toHaveBeenCalledTimes(1)
+      })
+      await submitButton(wrapper).trigger('click')
+      await vi.waitFor(() => expect(accept).toHaveBeenCalledTimes(2))
+      expect(acceptArgs(1)).toEqual(acceptArgs(0))
+    })
+
+    it('cancels the backoff when the check is sealed elsewhere without unmounting', async () => {
+      accept.mockResolvedValue(retryable())
+      const wrapper = await mountCheck()
+      await fillAnswer(wrapper)
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(accept).toHaveBeenCalledTimes(1)
+        assessmentData.value = sealed()
+        workData.value = workState()
+        await nextTick()
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(accept).toHaveBeenCalledTimes(1)
+      await vi.waitFor(() => expect(receiptKind(wrapper)).toBe('saved'))
+      expect(submitError(wrapper).exists()).toBe(false)
+    })
+
+    it('retries an incomplete practice submit with the same key, then keeps it for a manual retry', async () => {
+      acceptPractice.mockResolvedValueOnce(retryable()).mockResolvedValueOnce(retryable()).mockResolvedValueOnce(retryable()).mockResolvedValueOnce(retryable())
+      assessmentData.value = sealed('scoring_pending')
+      workData.value = workState()
+      const wrapper = await mountCheck()
+      await wrapper.get('[data-testid="learn-canvas-check-practice-answer"]').setValue('Habitat sets the range.')
+      await withFakeTimers(async () => {
+        await wrapper.get('[data-testid="learn-canvas-check-practice-submit"]').trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(acceptPractice).toHaveBeenCalledTimes(1)
+        expect(wrapper.find('[data-testid="learn-canvas-check-practice-error"]').exists()).toBe(false)
+        await vi.advanceTimersByTimeAsync(500 + 1_500 + 4_000)
+        expect(acceptPractice).toHaveBeenCalledTimes(4)
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(acceptPractice).toHaveBeenCalledTimes(4)
+      })
+      expect(new Set(acceptPractice.mock.calls.map(([args]) => JSON.stringify(args))).size).toBe(1)
+      expect(wrapper.get('[data-testid="learn-canvas-check-practice-error"]').text()).toBe('Submission did not confirm. Your draft remains here. Retry submission to reconcile it.')
+      await wrapper.get('[data-testid="learn-canvas-check-practice-submit"]').trigger('click')
+      await vi.waitFor(() => expect(acceptPractice).toHaveBeenCalledTimes(5))
+      expect(acceptPractice.mock.calls[4]![0]).toEqual(acceptPractice.mock.calls[0]![0])
+      await vi.waitFor(() => expect(wrapper.get('[data-testid="learn-canvas-check-practice-saved"]').text()).toBe('Response submitted.'))
+    })
+
+    it('rotates the practice key when the practice answer changes after retries run out', async () => {
+      acceptPractice.mockResolvedValueOnce(retryable()).mockResolvedValueOnce(retryable()).mockResolvedValueOnce(retryable()).mockResolvedValueOnce(retryable())
+      assessmentData.value = sealed('scoring_pending')
+      workData.value = workState()
+      const wrapper = await mountCheck()
+      await wrapper.get('[data-testid="learn-canvas-check-practice-answer"]').setValue('Habitat sets the range.')
+      await withFakeTimers(async () => {
+        await wrapper.get('[data-testid="learn-canvas-check-practice-submit"]').trigger('click')
+        await vi.advanceTimersByTimeAsync(6_000)
+      })
+      await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-canvas-check-practice-error"]').exists()).toBe(true))
+      await wrapper.get('[data-testid="learn-canvas-check-practice-answer"]').setValue('Habitat and temperature set the range.')
+      await wrapper.get('[data-testid="learn-canvas-check-practice-submit"]').trigger('click')
+      await vi.waitFor(() => expect(acceptPractice).toHaveBeenCalledTimes(5))
+      expect(acceptPractice.mock.calls[4]![0].idempotencyKey).not.toBe(acceptPractice.mock.calls[0]![0].idempotencyKey)
+    })
+
+    it('cancels a practice backoff on unmount', async () => {
+      acceptPractice.mockResolvedValue(retryable())
+      assessmentData.value = sealed('scoring_pending')
+      workData.value = workState()
+      const wrapper = await mountCheck()
+      await wrapper.get('[data-testid="learn-canvas-check-practice-answer"]').setValue('Habitat sets the range.')
+      await withFakeTimers(async () => {
+        await wrapper.get('[data-testid="learn-canvas-check-practice-submit"]').trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        release(wrapper)
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(acceptPractice).toHaveBeenCalledTimes(1)
+    })
+
+    it('cancels the backoff on unmount without another submit or score', async () => {
+      accept.mockResolvedValue(retryable())
+      const wrapper = await mountCheck()
+      await fillAnswer(wrapper)
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(accept).toHaveBeenCalledTimes(1)
+        release(wrapper)
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(accept).toHaveBeenCalledTimes(1)
+      expect(score).not.toHaveBeenCalled()
+    })
+
+    it.each([['incomplete', retryable], ['sealed', acceptedReceipt]] as const)('fires no command after unmount when an in-flight submit resolves %s', async (_name, outcome) => {
+      let finish!: (value: unknown) => void
+      accept.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve })).mockResolvedValue(retryable())
+      const wrapper = await mountCheck()
+      await fillAnswer(wrapper)
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(accept).toHaveBeenCalledTimes(1)
+        release(wrapper)
+        finish(outcome())
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(accept).toHaveBeenCalledTimes(1)
+      expect(score).not.toHaveBeenCalled()
+    })
+  })
+
   describe('scoring recovery', () => {
     it('starts scoring the saved submission once, with a stable URL-safe key', async () => {
       const wrapper = await mountCheck()
