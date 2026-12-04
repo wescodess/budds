@@ -496,6 +496,11 @@ test('Canvas purpose survives frozen-cohort rollback while timing and post-seal 
   expect(legacyAssessment.assessmentPurpose).toBe('measurement_cold')
   policy.pointers = false
   expect((await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: opened.attached.threadId }))?.assessment).toEqual(legacyAssessment)
+  policy.responses = false
+  const unsubmittedOff = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: opened.attached.threadId })
+  expect(unsubmittedOff?.checkReceipt).toBeUndefined()
+  expect(unsubmittedOff?.assessment).not.toHaveProperty('assessmentPurpose')
+  policy.responses = true
   policy.pointers = true
   await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, opened.stage)
   const enabled = (await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: opened.attached.threadId }))!
@@ -526,8 +531,8 @@ test('Canvas purpose survives frozen-cohort rollback while timing and post-seal 
   expect(closed?.assessment).toBeUndefined()
   policy.responses = false
   const responsesOff = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: opened.attached.threadId, checkReference: row.delayedCheckId })
-  expect(responsesOff?.checkReceipt).toBeUndefined()
-  expect(responsesOff?.assessment).not.toHaveProperty('assessmentPurpose')
+  expect(responsesOff?.checkReceipt).toEqual(closed?.checkReceipt)
+  expect(responsesOff?.assessment).toBeUndefined()
   policy.responses = true
   policy.pointers = true
   const foreign = f.t.withIdentity({ tokenIdentifier: 'foreign-owner', subject: 'foreign' })

@@ -1276,7 +1276,7 @@ async function loadSavedCheckCanvas(ctx: QueryCtx | MutationCtx, userId: string,
   ctx = measurementReadContext(ctx, userId)
   const saved = await savedCanvasCheckForThread(ctx, userId, threadId, options.checkReference)
   if (!saved) return null
-  const { thread, response, opportunity } = saved
+  const { thread, response, opportunity, canvasNativeReceipt } = saved
   if (response.contextPins.kind !== 'session' || !response.contextPins.canvas) return null
   const pins = response.contextPins
   const [owner, activity, session] = await Promise.all([
@@ -1294,7 +1294,8 @@ async function loadSavedCheckCanvas(ctx: QueryCtx | MutationCtx, userId: string,
     body: { bodyAvailability: 'unavailable', reasonCode: 'evidence_unavailable' },
   }) : saved.receipt
   const receipt = learnCanvasCheckReceiptSchema.parse({ ...baseReceipt, ...timing,
-    postSealReference: { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, assessmentOpportunityId: opportunity._id } })
+    ...(canvasNativeReceipt || todayCanvasChecksEnabled()
+      ? { postSealReference: { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, assessmentOpportunityId: opportunity._id } } : {}) })
   const status = receipt.state === 'closed' ? 'blocked' as const
     : receipt.state === 'result_unconfirmed' ? 'reconciling' as const
       : receipt.state === 'result_ready' ? 'feedback' as const

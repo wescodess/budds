@@ -593,13 +593,13 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
         if (check && check.userId !== userId) continue
         if (isTestOnlyMeasurementSession(session)) {
           if (!check) continue
+          if (check.contextPins.kind === 'session' && check.contextPins.canvas && todayCanvasChecksEnabled()) continue
           const assignment = check.assignmentId ? await ctx.db.get(check.assignmentId) : null
           if (check.assignmentId && assignment?.userId !== userId) continue
+          if (check.contextPins.kind === 'session' && check.contextPins.canvas && isFrozenTodayCanvasAssignment(assignment)) continue
           const work = await resolveStoredMeasurementWork(ctx, { userId, assessment: check, session, assignment })
           if (!work?.fixed) continue
           if (await usesTodayAdmission(ctx, check, assignment) && check._id !== native?.row._id) continue
-          if (check.contextPins.kind === 'session' && check.contextPins.canvas
-            && (todayCanvasChecksEnabled() || isFrozenTodayCanvasAssignment(assignment))) continue
         }
         if (session.assessmentPurpose === 'measurement_delayed' && (!check || check.contextPins.kind === 'session' && check.contextPins.canvas
           || check.submissionId || now >= check.closeAt)) continue
