@@ -1,4 +1,4 @@
-import { computed, effectScope, nextTick, shallowReactive, type ComputedRef } from 'vue'
+import { computed, effectScope, nextTick, shallowReactive, watch, type ComputedRef } from 'vue'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
 import {
   ANNOUNCEMENTS, BANNER_TITLES, formatDateTime, reasonText, shortDigest,
@@ -143,6 +143,10 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (block === 'before_frozen') return 'Nothing to refresh: this enrollment range ends before the protocol was frozen.'
       return null
     })
+    watch(viewKey, (key) => {
+      if (state.notice && state.notice.view !== key) state.notice = null
+      if (state.event?.text && state.event.view !== key) state.event = null
+    })
     const notice = computed(() => state.notice && state.notice.view === viewKey.value ? state.notice : null)
     const visibleEvent = computed(() => {
       const value = state.event
@@ -226,6 +230,10 @@ export function createReportSession(deps: ReportSessionDeps) {
 
   function load(action: ReportAction | null = null): Promise<void> {
     if (!alive) return Promise.resolve()
+    if (!deps.owns(principal)) {
+      destroy('authority')
+      return Promise.resolve()
+    }
     const order = ++issued
     startedAt = deps.stamp()
     const stamp = startedAt
@@ -239,6 +247,8 @@ export function createReportSession(deps: ReportSessionDeps) {
         if (!owns()) { if (alive && !deps.owns(principal)) destroy('authority'); return }
         if (fetched === 'no_grant') {
           const lost = state.phase === 'ready'
+          cancelExport()
+          if (action) clearPending(action)
           state.phase = 'no_grant'
           state.result = null
           state.cells = null
@@ -254,6 +264,8 @@ export function createReportSession(deps: ReportSessionDeps) {
             return resetForRecovery()
           }
           stopTimers()
+          cancelExport()
+          if (action) clearPending(action)
           Object.assign(state, { phase: 'failed', result: null, cells: null })
           return
         }
@@ -283,7 +295,7 @@ export function createReportSession(deps: ReportSessionDeps) {
           schedule()
         }
       }
-      if (action) await finish(action, order === issued ? settledOutcome() : {})
+      if (action) await finish(action, () => order === issued ? settledOutcome() : {})
     })()
     running = attempt
     return attempt.finally(() => { if (running === attempt) running = null })
@@ -309,15 +321,18 @@ export function createReportSession(deps: ReportSessionDeps) {
     }
     resetForRecovery()
   }
+  function clearPending(action: ReportAction) {
+    if (state.event?.action === action && !state.event.text) state.event = null
+  }
   function cancelExport() {
     exports++
     state.exporting = false
-    if (state.event?.action === 'export' && !state.event.text) state.event = null
+    clearPending('export')
   }
   function cancelRefresh() {
     refreshes++
     state.requesting = false
-    if (state.event?.action === 'refresh' && !state.event.text) state.event = null
+    clearPending('refresh')
   }
   function resetForRecovery() {
     stopTimers()
@@ -347,7 +362,8 @@ export function createReportSession(deps: ReportSessionDeps) {
     const outcome = typeof settle === 'function' ? settle() : settle
     if (outcome.notice) state.notice = { ...outcome.notice, ...scoped(action) }
     const text = outcome.text ?? outcome.notice?.title
-    state.event = text ? { text, ...scoped(action) } : state.event?.action === action && !state.event.text ? null : state.event
+    if (text) state.event = { text, ...scoped(action) }
+    else clearPending(action)
   }
   function settledOutcome(): Outcome {
     const current = view.value

@@ -88,7 +88,9 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
       if (denied.value || !next || next.at === previous?.at || next.account !== (account() ?? '')) return
       session.value?.refusedElsewhere(next.at, next.reason)
     })
-    watch(() => viewer.authority.value?.principal ?? null, () => open(), { immediate: true })
+    watch(() => viewer.authority.value?.principal ?? null, (principal) => {
+      if (!principal || session.value?.principal !== principal) open()
+    }, { immediate: true })
     watch(() => viewer.authority.value?.expiresAt, () => {
       const authority = viewer.authority.value
       if (!authority) return
