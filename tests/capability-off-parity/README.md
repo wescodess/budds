@@ -29,7 +29,7 @@ A base-existing writer that cannot write while capabilities are off can declare 
 - (d) The writer's resolved call graph is statically read-only with zero Convex writes, component calls, unresolved calls, or opaque dependencies.
 - (e) A `scheduled:` or `cron:` entry whose target registration handler unconditionally checks `ctx.auth.getUserIdentity()` and throws when `null` before any branch, loop, write, or effect, and whose base/PR execution throws with zero reads.
 
-Measurement-plane tables are the root schema tables matching `isLearnMeasurementCollection` plus `learnMeasurementDueWorkCursors` and `learnMeasurementReportAccessAudits`. Replay requires zero effects on the PR, the exact base outcome and reads, and the same proof on the PR. Ordinary state permits only strictly verified granted `learn-v2.personal-export.v1` authorization rows in `learnAssessmentExposures`. The bootstrap covers Proofs (a)-(c) with `discoverReports`, `invalidateFamily` and the `purge expired Learn V2 response rejections` cron.
+Measurement-plane tables for Proofs (b) and (c) are the root schema tables matching `isLearnMeasurementCollection` plus `learnMeasurementDueWorkCursors` and `learnMeasurementReportAccessAudits`, excluding `learnAssessmentExposures` (since ordinary state permits strictly verified granted `learn-v2.personal-export.v1` authorization rows in `learnAssessmentExposures`). Replay requires zero effects on the PR, the exact base outcome, exact base reads (or a non-increasing read subset when `allowReadSavings` is declared with a reason), and the same proof on the PR. The bootstrap covers Proofs (a)-(c) with `discoverReports`, `invalidateFamily` and the `purge expired Learn V2 response rejections` cron.
 
 ## Proved modules and wrappers
 
