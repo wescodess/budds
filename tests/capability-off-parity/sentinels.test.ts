@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { convexTest } from 'convex-test'
-import { defineSchema, defineTable } from 'convex/server'
+import { defineSchema, defineTable, makeFunctionReference } from 'convex/server'
 import { convexToJson, v, type JSONValue, type PropertyValidators } from 'convex/values'
 import { expect, test, vi } from 'vitest'
 import { assertOrdinaryState, backendState, observe, type Backend, type Snapshot } from './convex-test-adapter'
@@ -2893,5 +2893,219 @@ test('registration calls with impure top-level arguments stay in effectiveSideEf
     expect(resolver.affected(teachingSibling)).toContain(`${eagerLib}#buildArgs`)
     expect(resolver.mayWrite(teachingAction)).toBe(true)
     expect(resolver.measurementOnly(teachingPurge, measurementTables)).toMatch(/row insert|ordinary table rateLimitBuckets/u)
+  })
+})
+
+test('capture verifies already-present proved builder wrappers so Proof (c) writers stay provable and fails closed otherwise', async () => {
+  const wrapInternal = (reads: number) => ({
+    internalMutation: (definition: ProbeDefinition) => Reflect.apply(live.generated.internalMutation, undefined, [{
+      ...definition,
+      handler: async (ctx: QueryCtx & MutationCtx, args: unknown) => {
+        for (let read = 0; read < reads; read += 1) {
+          await ctx.db.query('learnMeasurementFamilies').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', 'capability-off')).first()
+        }
+        return definition.handler(ctx, args)
+      },
+    }]),
+  })
+  const cleanupRef = makeFunctionReference<'mutation'>('rateLimits:cleanupExpired')
+  const mutationCases: ProvedCase[] = [
+    {
+      id: 'mut-read-write-schedule',
+      export: 'internalMutation',
+      args: { key: v.string() },
+      setup: seedBucket,
+      handler: async (ctx: MutationCtx, args: { key: string }) => {
+        const row = await ctx.db.query('rateLimitBuckets').withIndex('by_key', q => q.eq('key', args.key)).first()
+        if (row) await ctx.db.patch(row._id, { count: row.count + 1 })
+        await ctx.scheduler.runAfter(0, cleanupRef, {})
+        return row?.count ?? null
+      },
+    },
+    { id: 'mut-handler-error', export: 'internalMutation', handler: async () => { throw new Error('probe refusal') } },
+    { id: 'mut-validation', export: 'internalMutation', args: { key: v.string() }, setup: async () => ({ args: { key: 7 } }), handler: async () => null },
+  ]
+  const captureAndVerify = async (cases: ProvedCase[], baseWrapper: Record<string, unknown> | undefined) => {
+    const [summary] = live.proved.summarizeProvedModules([{
+      module: wrapperModule,
+      builders: { internalMutation: 'internalMutation' },
+      extraRead: wrapperRead,
+      cases,
+    }])
+    const environment: ProofEnvironment = { backend: probe => live.head.backend(probe), load: async () => baseWrapper, fetchRegistry: live.head }
+    const proofs: CapturedProof[] = []
+    for (const item of summary!.cases) {
+      const definition = cases.find(candidate => candidate.id === item.id)!
+      const { initial, input } = await withCaseClock(async () => {
+        const t = live.head.backend()
+        const state = backendState(t)
+        const input = definition.setup ? await definition.setup(t) : {}
+        return { initial: await state.snapshot(), input }
+      })
+      const base = await live.proved.executeProvedCase({ environment, summary: summary!, item, definition, side: 'base', initial, input })
+      proofs.push({ module: wrapperModule, case: item, initial, input, base })
+    }
+    return await live.proved.verifyBaseProvedBuilders({
+      environment,
+      summaries: [summary!],
+      proofs,
+      caseOf: (_mod, id) => cases.find(candidate => candidate.id === id)!,
+    })
+  }
+
+  const purgeEntry = fixtureEntry('wrappedPurge', 'purgeReceipts', 'mutation')
+  const entries = new Map([[purgeEntry.id, purgeEntry]])
+  const item = {
+    definition: { id: 'wrapped-purge', entry: purgeEntry.id, mode: 'success', inertWhileOff: { reason: 'fixture' } } as Case,
+    initial: captured('cron-purges-response-rejections').initial,
+  }
+  const observed = { ...quiet, outcome: { kind: 'return', value: { deleted: 0 } } } as Observation
+
+  await withTempWorkspace({
+    'convex/_generated/server.js': `${generatedFixture}export const internalMutation = d => d\n`,
+    [wrapperModule]: [
+      `import { internalMutation as internalMutationBuilder } from '../_generated/server'`,
+      `export const internalMutation = (definition: any) => internalMutationBuilder({ ...definition, handler: async (ctx: any, args: any) => {`,
+      `  const marker = await ctx.db.query('rateLimitBuckets').first()`,
+      `  if (marker && args.pilot) await ctx.db.insert('rateLimitBuckets', { key: 'pilot' })`,
+      `  return definition.handler(ctx, args)`,
+      `} })`,
+    ].join('\n'),
+    'convex/wrappedPurge.ts': [
+      `import { internalMutation } from './lib/capabilityWrapper'`,
+      `export const purgeReceipts = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  for (const row of await ctx.db.query('learnResponseCommandReceipts').take(8)) await ctx.db.delete(row._id)`,
+      `  return { deleted: 0 }`,
+      `} })`,
+    ].join('\n'),
+  }, async (dir) => {
+    // Verified wrapper already present on base -> Proof (c) succeeds on capture.
+    const verified = await captureAndVerify(mutationCases, wrapInternal(1))
+    expect(verified.get(wrapperModule)?.proved.has('internalMutation')).toBe(true)
+    const graphWithProof = await dispositionResolver(dir, [], entries, { proved: verified })
+    expect(inertProof({ item, args: {}, observed, validator: emptyArgs, tables: measurementTables,
+      measurementOnly: () => graphWithProof.measurementOnly(purgeEntry, measurementTables) })).toEqual({ kind: 'measurement-only' })
+
+    // Unproved / incomplete suite (missing required mutation floor) -> fails closed on capture.
+    const incomplete = await captureAndVerify(mutationCases.slice(1), wrapInternal(1))
+    expect(incomplete.get(wrapperModule)?.proved.has('internalMutation')).toBe(false)
+    const graphUnproved = await dispositionResolver(dir, [], entries, { proved: incomplete })
+    expect(() => inertProof({ item, args: {}, observed, validator: emptyArgs, tables: measurementTables,
+      measurementOnly: () => graphUnproved.measurementOnly(purgeEntry, measurementTables) })).toThrow(/row insert|ordinary table rateLimitBuckets/u)
+
+    // Wrapper failing equivalence on base (2 reads > 1 extraRead) -> verifyBaseProvedBuilders rejects capture.
+    await expect(captureAndVerify(mutationCases, wrapInternal(2))).rejects.toThrow('differs from the pinned evidence')
+
+    // PR-only wrapper absent on base -> verifyBaseProvedBuilders returns empty without throwing.
+    const absentOnBase = await captureAndVerify(mutationCases, undefined)
+    expect(absentOnBase.size).toBe(0)
+  })
+})
+
+test('emittedModule treats 1-arg registrations with impure object-literal expressions as module state affecting siblings', async () => {
+  const list = fixtureEntry('eagerReg', 'list', 'query')
+  const save = fixtureEntry('eagerReg', 'save', 'mutation')
+  const entries = new Map([list, save].map(entry => [entry.id, entry]))
+  const baseWithEagerArg: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/eagerReg.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `function buildArgs() { return { tag: 'v1' } }`,
+      `export const list = query({ args: {}, handler: async () => 'ok' })`,
+      `export const save = mutation({ args: buildArgs(), handler: async (ctx: any) => ctx.db.insert('rateLimitBuckets', {}) })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(baseWithEagerArg, async (dir) => {
+    // Editing the helper called eagerly inside save's 1-arg object literal must mark sibling list affected.
+    writeFileSync(join(dir, 'convex/eagerReg.ts'), baseWithEagerArg['convex/eagerReg.ts']!.replace(`'v1'`, `'v2'`), 'utf8')
+    const editedHelper = await dispositionResolver(dir, ['convex/eagerReg.ts'], entries, { baseSource: file => baseWithEagerArg[file] })
+    expect(editedHelper.affected(list)).toContain('top-level statement reaches changed buildArgs')
+    expect(editedHelper.affected(save)).toBeDefined()
+  })
+
+  const basePure: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/eagerReg.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `function buildArgs() { return { tag: 'v1' } }`,
+      `function handlerHelper() { return 'v1' }`,
+      `export const list = query({ args: {}, handler: async () => 'ok' })`,
+      `export const save = mutation({ args: {}, handler: async () => handlerHelper() })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(basePure, async (dir) => {
+    // Pure registration stays isolated when only save's handler helper changes.
+    writeFileSync(join(dir, 'convex/eagerReg.ts'), basePure['convex/eagerReg.ts']!.replace(`function handlerHelper() { return 'v1' }`, `function handlerHelper() { return 'v2' }`), 'utf8')
+    const pureEdited = await dispositionResolver(dir, ['convex/eagerReg.ts'], entries, { baseSource: file => basePure[file] })
+    expect(pureEdited.affected(list)).toBeUndefined()
+    expect(pureEdited.affected(save)).toContain('convex/eagerReg.ts#handlerHelper')
+
+    // Adding an eager impure call inside save's object literal marks sibling list affected.
+    writeFileSync(join(dir, 'convex/eagerReg.ts'), basePure['convex/eagerReg.ts']!.replace(`save = mutation({ args: {}`, `save = mutation({ args: buildArgs()`), 'utf8')
+    const madeImpure = await dispositionResolver(dir, ['convex/eagerReg.ts'], entries, { baseSource: file => basePure[file] })
+    expect(madeImpure.affected(list)).toContain('top-level statement changed')
+  })
+})
+
+test('does not double-charge extraRead for entries already wrapped by the same proved builder on base', async () => {
+  const alreadyWrapped = fixtureEntry('alreadyWrapped', 'list', 'query')
+  const newlyWrapped = fixtureEntry('newlyWrapped', 'list', 'query')
+  const mixedExisting = fixtureEntry('mixedWrap', 'existing', 'query')
+  const mixedMigrated = fixtureEntry('mixedWrap', 'migrated', 'query')
+  const entries = new Map([alreadyWrapped, newlyWrapped, mixedExisting, mixedMigrated].map(entry => [entry.id, entry]))
+  const wrapperCode = [
+    `import { query as queryBuilder } from '../_generated/server'`,
+    `export const query = (d: any) => queryBuilder(d)`,
+  ].join('\n')
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    [wrapperModule]: wrapperCode,
+    'convex/alreadyWrapped.ts': [
+      `import { query } from './lib/capabilityWrapper'`,
+      `export const list = query({ args: {}, handler: async () => 'ok' })`,
+    ].join('\n'),
+    'convex/newlyWrapped.ts': [
+      `import { query } from './_generated/server'`,
+      `export const list = query({ args: {}, handler: async () => 'ok' })`,
+    ].join('\n'),
+    'convex/mixedWrap.ts': [
+      `import { query as baseQuery } from './_generated/server'`,
+      `import { query as wrappedQuery } from './lib/capabilityWrapper'`,
+      `export const existing = wrappedQuery({ args: {}, handler: async () => 'existing' })`,
+      `export const migrated = baseQuery({ args: {}, handler: async () => 'migrated' })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace({
+    ...base,
+    'convex/newlyWrapped.ts': [
+      `import { query } from './lib/capabilityWrapper'`,
+      `export const list = query({ args: {}, handler: async () => 'ok' })`,
+    ].join('\n'),
+    'convex/mixedWrap.ts': [
+      `import { query as wrappedQuery } from './lib/capabilityWrapper'`,
+      `export const existing = wrappedQuery({ args: {}, handler: async () => 'existing' })`,
+      `export const migrated = wrappedQuery({ args: {}, handler: async () => 'migrated' })`,
+    ].join('\n'),
+  }, async (dir) => {
+    const proved = provedStatus(wrapperModule, ['query'], { builders: { query: 'query' }, extraRead: wrapperRead })
+    const resolver = await dispositionResolver(dir, ['convex/newlyWrapped.ts', 'convex/mixedWrap.ts'], entries, {
+      baseRegistrations: entries,
+      proved,
+      baseSource: file => base[file],
+    })
+    // Entries already wrapped on base get zero extra charge (exact parity required).
+    expect(resolver.charges(alreadyWrapped)).toEqual([])
+    expect(resolver.charges(mixedExisting)).toEqual([])
+    // Newly wrapped entries still receive the wrapper's extraRead allowance.
+    expect(resolver.charges(newlyWrapped)).toEqual([wrapperRead])
+    expect(resolver.charges(mixedMigrated)).toEqual([wrapperRead])
+
+    // Confirm compareObservation rejects a second extra read on the already-wrapped base entry.
+    const wrapperReadTrace = { component: wrapperRead.component, source: wrapperRead.source, range: true, documents: 0, bytes: 0 }
+    const baseObs: Observation = { ...quiet, reads: [wrapperReadTrace] }
+    const def: Case = { id: 'already-wrapped-case', entry: alreadyWrapped.id, mode: 'success' }
+    expect(() => compareObservation(def, baseObs, baseObs, resolver.charges(alreadyWrapped))).not.toThrow()
+    expect(() => compareObservation(def, { ...quiet, reads: [wrapperReadTrace, wrapperReadTrace] }, baseObs, resolver.charges(alreadyWrapped)))
+      .toThrow('differs from the pinned evidence')
   })
 })

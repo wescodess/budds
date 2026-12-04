@@ -237,9 +237,50 @@ export function assertProvedInventory(summaries: readonly ProvedModuleSummary[],
   if (!isDeepStrictEqual(expected, captured)) throw new Error('Deleted or unexecuted proved module case')
 }
 
+export async function verifyBaseProvedBuilders(options: {
+  environment: ProofEnvironment
+  summaries: readonly ProvedModuleSummary[]
+  proofs: readonly CapturedProof[]
+  caseOf: (module: string, id: string) => ProvedCase
+}): Promise<Map<string, ProvedStatus>> {
+  const { environment, summaries, proofs, caseOf } = options
+  const verifiedSummaries: ProvedModuleSummary[] = []
+  const verifiedProofs: CapturedProof[] = []
+  for (const summary of summaries) {
+    if (!summary.builders || !Object.keys(summary.builders).length) continue
+    const loaded = await environment.load(summary.module)
+    if (!loaded) continue
+    const moduleProofs: CapturedProof[] = []
+    for (const captured of proofs) {
+      if (captured.module !== summary.module || !summary.builders[captured.case.export]) continue
+      if (!Object.hasOwn(loaded, captured.case.export)) continue
+      const actual = await executeProvedCase({
+        environment,
+        summary,
+        item: captured.case,
+        definition: caseOf(summary.module, captured.case.id),
+        side: 'head',
+        initial: captured.initial,
+        input: captured.input,
+      })
+      compareProof(summary, captured.case, actual, captured.base)
+      moduleProofs.push(captured)
+    }
+    if (moduleProofs.length) {
+      verifiedSummaries.push(summary)
+      verifiedProofs.push(...moduleProofs)
+    }
+  }
+  return provedStatuses(verifiedSummaries, verifiedProofs)
+}
+
 export type ProvedCallSite = { entry: string, caller: string, module: string, symbol: string, proved: boolean }
 
-export function formatProvedModuleReport(status: ProvedStatus, calls: readonly ProvedCallSite[]): string[] {
+export function formatProvedModuleReport(
+  status: ProvedStatus,
+  calls: readonly ProvedCallSite[],
+  chargedEntries?: ReadonlySet<string>,
+): string[] {
   const byEntry = new Map<string, Map<string, boolean>>()
   for (const call of calls) {
     if (call.module !== status.module) continue
@@ -268,7 +309,7 @@ export function formatProvedModuleReport(status: ProvedStatus, calls: readonly P
       else uncovered.add(symbol)
       return `${symbol} [${isProved ? 'proved' : 'uncovered'}]`
     })
-    if (status.extraRead && anyProved) charged += 1
+    if (status.extraRead && (chargedEntries ? chargedEntries.has(entry) : anyProved)) charged += 1
     lines.push(`  ${entry} -> ${parts.join(', ')}`)
   }
   const exportsUsed = [...allExports].sort(cmp)

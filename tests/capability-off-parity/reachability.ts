@@ -239,7 +239,7 @@ function emittedModule(
   const print = (node: ts.Node) => printer.printNode(ts.EmitHint.Unspecified, node, emitted)
   const module: EmittedModule = { bindings, order, sideEffects, functions: new Map(), state: [], exports: new Map(), wildcard: false }
   const registration = (node: ts.Expression | undefined, exportedName: string | undefined) => !!node && ts.isCallExpression(node) && ts.isIdentifier(node.expression)
-    && node.arguments.length === 1 && ts.isObjectLiteralExpression(node.arguments[0]!)
+    && node.arguments.length === 1 && ts.isObjectLiteralExpression(node.arguments[0]!) && isPureExpression(node.arguments[0]!)
     && module.bindings.has(node.expression.text) && builder(node.expression.text, module.bindings.get(node.expression.text)!, exportedName)
   const addFunction = (name: string, text: string, node: ts.Node) => {
     if (module.functions.has(name)) return false
@@ -3995,10 +3995,66 @@ export async function dispositionResolver(
     return { crossed, calls }
   }
 
+  const baseParsedModules = new Map<string, ParsedModule>()
+  const baseEdges = new Map<string, Edges>()
+  const baseLookup: ModuleLookup = {
+    readModule: (file) => {
+      const source = baseSource?.(file)
+      if (source === undefined) return undefined
+      let parsed = baseParsedModules.get(file)
+      if (!parsed) {
+        parsed = parseModule(file, source)
+        baseParsedModules.set(file, parsed)
+      }
+      const p = resolve(root, file)
+      return { parsed, resolve: specifier => resolveDependency(file, p, specifier) }
+    },
+    provedModules,
+  }
+
+  function baseDependencies(file: string, symbol = '*'): Edges | undefined {
+    const key = `${file}::${symbol}`
+    if (baseEdges.has(key)) return baseEdges.get(key)
+    const mod = baseLookup.readModule(file)
+    if (!mod) return undefined
+    const result = analyseParsedModule(mod.parsed, symbol, mod.resolve, baseRegistrations ?? registrations, baseLookup)
+    baseEdges.set(key, result)
+    return result
+  }
+
+  function reachedBuilderOnBase(entry: Registration, module: string): boolean {
+    if (!baseSource || baseSource(module) === undefined) return false
+    const status = provedModules.get(module)
+    if (!status || !Object.keys(status.builders).length) return false
+    if (baseRegistrations && !baseRegistrations.has(entry.id)) return false
+    const baseRegs = baseRegistrations ?? registrations
+    const baseEntry = baseRegs.get(entry.id) ?? entry
+    const start = 'target' in baseEntry ? baseRegs.get(baseEntry.target) : baseEntry
+    if (!start) return false
+    const visited = new Set<string>()
+    const pending: EdgeTarget[] = [{ file: start.source, symbol: entryExportSymbol(start) }]
+    while (pending.length) {
+      const { file, symbol } = pending.pop()!
+      const key = `${file}::${symbol}`
+      if (visited.has(key)) continue
+      visited.add(key)
+      if (file.endsWith('.json') || file.startsWith('npm:') || file.startsWith('virtual:') || !runtimeSource.test(file)
+        || lockedFrameworkAffected(file).known) continue
+      const deps = baseDependencies(file, symbol)
+      if (!deps) continue
+      for (const next of deps.targets) {
+        if (next.file === module && status.builders[next.symbol]) return true
+        if (next.file !== module) pending.push(next)
+      }
+    }
+    return false
+  }
+
   function charges(entry: Registration): ExtraRead[] {
     return [...provedClosure(entry).crossed].sort().flatMap((module) => {
       const extraRead = provedModules.get(module)?.extraRead
-      return extraRead ? [extraRead] : []
+      if (!extraRead || reachedBuilderOnBase(entry, module)) return []
+      return [extraRead]
     })
   }
 

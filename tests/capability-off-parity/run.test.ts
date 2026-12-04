@@ -80,7 +80,27 @@ test('capture or replay registered capability-off cases', async () => {
     if (!load || !request.output) throw new Error('Missing base capture setup or output')
     const { setup } = await withPinnedEnvironment(load)
     if (Object.keys(setup).sort().join() !== definitions.map(e => e.id).sort().join()) throw new Error('Case and base setup registry differ')
-    const graph = await dispositionResolver(process.cwd(), [], registry.entries, { unimport, nitroRuntime: nitroRuntime ?? undefined })
+    const proofs: CapturedProof[] = []
+    for (const summary of summaries) {
+      for (const item of summary.cases) {
+        const definition = provedCase(summary.module, item.id)
+        const { initial, input } = await execution.withCaseClock(async () => {
+          const t = registry.backend()
+          const state = backendState(t)
+          const input = definition.setup ? await definition.setup(t) : {}
+          return { initial: await state.snapshot(), input }
+        })
+        assertOrdinaryState(initial)
+        const base = await proved.executeProvedCase({ environment: proofEnvironment, summary, item, definition, side: 'base', initial, input })
+        proofs.push({ module: summary.module, case: item, initial, input, base })
+      }
+    }
+    const baseProved = await proved.verifyBaseProvedBuilders({ environment: proofEnvironment, summaries, proofs, caseOf: provedCase })
+    const graph = await dispositionResolver(process.cwd(), [], registry.entries, {
+      unimport,
+      nitroRuntime: nitroRuntime ?? undefined,
+      proved: baseProved,
+    })
     for (const definition of definitions) {
       const { initial, input } = await execution.withCaseClock(async () => {
         const t = registry.backend()
@@ -102,21 +122,6 @@ test('capture or replay registered capability-off cases', async () => {
     assertCaseInventory(definitions, evidence, registry.entries)
     assertCoverage(registry.entries, registry.entries, evidence.filter(item => item.base), () => undefined,
       entry => isWriter(entry, registry.entries, evidence))
-    const proofs: CapturedProof[] = []
-    for (const summary of summaries) {
-      for (const item of summary.cases) {
-        const definition = provedCase(summary.module, item.id)
-        const { initial, input } = await execution.withCaseClock(async () => {
-          const t = registry.backend()
-          const state = backendState(t)
-          const input = definition.setup ? await definition.setup(t) : {}
-          return { initial: await state.snapshot(), input }
-        })
-        assertOrdinaryState(initial)
-        const base = await proved.executeProvedCase({ environment: proofEnvironment, summary, item, definition, side: 'base', initial, input })
-        proofs.push({ module: summary.module, case: item, initial, input, base })
-      }
-    }
     const artifact: Artifact = { version: 1, base: request.base, environment: environmentPin,
       registrations: ids, schema: registry.schemas, cases: evidence, ...(summaries.length ? { provedModules: summaries, proved: proofs } : {}) }
     writeFileSync(request.output, canonicalJson(artifact))
@@ -133,8 +138,11 @@ test('capture or replay registered capability-off cases', async () => {
   proved.assertProvedInventory(summaries, artifact.provedModules, artifact.proved)
   for (const captured of artifact.proved ?? []) {
     const summary = summaries.find(item => item.module === captured.module)!
-    // A recorded base predates a wrapper its effort introduced; the effort's own head run proved it.
-    if (!head && summary.builders?.[captured.case.export] && !await loadSource(summary.module)) continue
+    // A recorded base predates a wrapper or builder export its effort introduced; the effort's own head run proved it.
+    if (!head && summary.builders?.[captured.case.export]) {
+      const loaded = await loadSource(summary.module)
+      if (!loaded || !Object.hasOwn(loaded, captured.case.export)) continue
+    }
     const actual = await proved.executeProvedCase({ environment: proofEnvironment, summary, item: captured.case,
       definition: provedCase(summary.module, captured.case.id), side: 'head', initial: captured.initial, input: captured.input })
     proved.compareProof(summary, captured.case, actual, captured.base)
@@ -172,7 +180,11 @@ test('capture or replay registered capability-off cases', async () => {
     const calls = ids.flatMap(entry => resolver.provedCalls(entry)
       .filter(call => call.module === status.module)
       .map(call => ({ ...call, entry: entry.id })))
-    for (const line of proved.formatProvedModuleReport(status, calls)) console.info(line)
+    const chargedEntries = status.extraRead
+      ? new Set(ids.filter(entry => resolver.charges(entry).some(charge =>
+          charge.component === status.extraRead!.component && charge.source === status.extraRead!.source)).map(entry => entry.id))
+      : undefined
+    for (const line of proved.formatProvedModuleReport(status, calls, chargedEntries)) console.info(line)
   }
   assertCoverage(before, registry.entries, evidence, affected,
     entry => isWriter(entry, registry.entries, evidence) || (!!affected(entry) && resolver.mayWrite(entry)))
