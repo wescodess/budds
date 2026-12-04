@@ -290,7 +290,7 @@ describe('LearnV2TodaySession', () => {
     ['non-retryable blocked', { status: 'blocked', code: 'adaptive_gate_unavailable', message: 'Adaptive scoring is unavailable.', retryable: false }, true],
     ['denied', { status: 'denied', code: 'adaptive_activity_authority_unavailable', message: 'Adaptive scoring is unavailable.', retryable: false }, true],
     ['invalid', { status: 'invalid', code: 'unavailable', message: 'The response could not be accepted.', retryable: false }, true],
-    ['retryable blocked', { status: 'blocked', code: 'retryable_failure', message: 'Scoring is pending.', retryable: true }, false],
+    ['retryable blocked', { status: 'blocked', code: 'adaptive_concurrency_cap', message: 'Adaptive scoring is unavailable.', retryable: true }, false],
   ] as const)('keeps a result that is %s out of feedback and offers a retry', async (_name, outcome, rotates) => {
     submit.mockReset().mockResolvedValueOnce(outcome).mockResolvedValueOnce({ status: 'completed', scorePercent: 80, state: 'independent' })
     const wrapper = await mount({ assessmentOpportunityId: 'opportunity_1' }); await reachSubmit(wrapper)
@@ -304,6 +304,25 @@ describe('LearnV2TodaySession', () => {
     await wrapper.find('[data-testid="learn-v2-submit"]').trigger('click')
     await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(2))
     expect(submit.mock.calls[1]![0].idempotencyKey === submit.mock.calls[0]![0].idempotencyKey).toBe(!rotates)
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Score: 80%'))
+    expect(wrapper.emitted('completed')).toHaveLength(1)
+  })
+  it.each([
+    ['scoring_pending', false], ['retryable_failure', true], ['reconciliation_required', false], ['invalid', false], ['disabled', false], ['unavailable', false],
+    ['provider_outcome_requires_reconciliation', false],
+  ] as const)('keeps the key and offers Retry scoring when a saved response returns blocked %s', async (code, retryable) => {
+    submit.mockReset().mockResolvedValueOnce({ status: 'blocked', code, message: 'Scoring is pending.', retryable })
+      .mockResolvedValueOnce({ status: 'completed', scorePercent: 80, state: 'independent' })
+    const wrapper = await mount({ assessmentOpportunityId: 'opportunity_1' }); await reachSubmit(wrapper)
+    await wrapper.find('[data-testid="learn-v2-submit"]').trigger('click')
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-v2-score-pending"]').exists()).toBe(true))
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="learn-v2-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="learn-v2-feedback"]').exists()).toBe(false)
+    expect(wrapper.emitted('completed')).toBeUndefined()
+    await wrapper.find('[data-testid="learn-v2-score-retry"]').trigger('click')
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(2))
+    expect(submit.mock.calls[1]![0]).toEqual(submit.mock.calls[0]![0])
     await vi.waitFor(() => expect(wrapper.text()).toContain('Score: 80%'))
     expect(wrapper.emitted('completed')).toHaveLength(1)
   })

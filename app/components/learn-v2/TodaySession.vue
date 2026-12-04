@@ -34,6 +34,7 @@ type Candidate = {
 type TodayCheckEnvelope = Infer<typeof todayCheckPointersValidator>
 type Block = { kind: string, content: string, order?: number }
 type SessionContent = { revision: number, blocks: Block[], adaptivePresentation?: { purpose: string, reasonCode: string, requiredAction: { kind: 'continue', label: string }, composition: { type: 'cited_explanation', testId: string, heading: string, explanation: string } } } | null
+const SAVED_UNSCORED_CODES = new Set(['scoring_pending', 'retryable_failure', 'reconciliation_required', 'invalid', 'disabled', 'unavailable', 'provider_outcome_requires_reconciliation'])
 type SubmitResult =
   | Feedback & { status: 'completed' }
   | { status: 'in_progress' }
@@ -275,7 +276,7 @@ async function submit() {
       error.value = 'Could not submit your response. Try again.'
       return
     }
-    if (result.status === 'in_progress') { scorePending.value = true; notice.value = 'Scoring is still in progress. Use retry to reconcile this attempt.'; return }
+    if (result.status === 'in_progress' || (result.status === 'blocked' && SAVED_UNSCORED_CODES.has(result.code))) { scorePending.value = true; notice.value = 'Scoring is still in progress. Use retry to reconcile this attempt.'; return }
     if (result.status !== 'completed') {
       if (!result.retryable) submitKey.value = null
       error.value = 'Could not submit your response. Try again.'
