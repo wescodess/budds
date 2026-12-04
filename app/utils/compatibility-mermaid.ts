@@ -103,24 +103,6 @@ function extractBrackets(code: string, labels: string[], tally: Tally): string {
   return groups[0]!
 }
 
-/** Replaces every asymmetric `id>label]` shape, left to right, as Mermaid reads them. */
-function extractAsymmetric(code: string, labels: string[], tally: Tally): string {
-  spend(tally, code.length)
-  let result = ''
-  let copied = 0
-  for (let at = code.indexOf('>'); at >= 0; at = code.indexOf('>', at + 1)) {
-    const owner = at === copied ? (copied ? '\0' : '') : code.slice(Math.max(copied, at - 2), at)
-    if (!asymmetricOwner.test(owner)) continue
-    const end = code.indexOf(']', at)
-    if (end < 0) break
-    labels.push(code.slice(at + 1, end))
-    result += `${code.slice(copied, at)}\0`
-    copied = end + 1
-    at = end
-  }
-  return result + code.slice(copied)
-}
-
 /** Finds the first `close` at or after each offset, so every edge attempt is constant time. */
 function nextOccurrences(code: string, close: string): Int32Array {
   const next = new Int32Array(code.length + 1).fill(-1)
@@ -130,16 +112,42 @@ function nextOccurrences(code: string, close: string): Int32Array {
   return next
 }
 
-/** A label ends at the first closing operator; surrounding whitespace is read once. */
-function extractInlineEdges(code: string, edge: InlineEdge, labels: string[], tally: Tally): string {
-  spend(tally, 2 * code.length)
-  const next = nextOccurrences(code, edge.close)
+/**
+ * Reads inline edge labels and asymmetric `id>label]` shapes left to right, as
+ * Mermaid's lexer meets them, so neither can open inside the other's label.
+ */
+function extractFlowLabels(code: string, labels: string[], tally: Tally): string {
+  spend(tally, (2 * inlineEdges.length + 1) * code.length)
+  const closes = inlineEdges.map(edge => nextOccurrences(code, edge.close))
+  const closed = inlineEdges.map(() => false)
+  let asymmetricClosed = false
   let result = ''
   let copied = 0
-  for (let at = 0; at + 1 < code.length; at++) {
-    if (code[at] !== edge.open[0] || code[at + 1] !== edge.open[1] || charIn('-=.', code[at - 1]) || edge.blocked(code, at + 2)) continue
-    const close = next[at + 2]!
-    if (close < 0) break
+  let replaced: string | undefined
+  const before = (at: number) => at === copied ? replaced : code[at - 1]
+  for (let at = 0; at < code.length; at++) {
+    if (code[at] === '>' && !asymmetricClosed && asymmetricOwner.test(before(at) ?? '')) {
+      const end = code.indexOf(']', at)
+      if (end < 0) {
+        asymmetricClosed = true
+        continue
+      }
+      labels.push(code.slice(at + 1, end))
+      result += `${code.slice(copied, at)}\0`
+      copied = end + 1
+      replaced = '\0'
+      at = end
+      continue
+    }
+    if (charIn('-=.', before(at))) continue
+    const index = inlineEdges.findIndex((edge, i) => !closed[i] && code[at] === edge.open[0] && code[at + 1] === edge.open[1] && !edge.blocked(code, at + 2))
+    if (index < 0) continue
+    const edge = inlineEdges[index]!
+    const close = closes[index]![at + 2]!
+    if (close < 0) {
+      closed[index] = true
+      continue
+    }
     let start = at + 2
     while (start < close && isSpace(code[start])) start++
     let end = close
@@ -150,6 +158,7 @@ function extractInlineEdges(code: string, edge: InlineEdge, labels: string[], ta
     if (charIn('xo>', code[after])) after++
     result += `${code.slice(copied, at)} --> `
     copied = after
+    replaced = ' '
     at = after - 1
   }
   return result + code.slice(copied)
@@ -162,10 +171,8 @@ function flowchartView(statement: string, tally: Tally): { code: string; labels:
     labels.push(label)
     return replacement
   })
-  let code = extractBrackets(extract(pipeLabel, '\0', extract(quotedLabel, '\0', statement)), labels, tally)
-  for (const edge of inlineEdges) code = extractInlineEdges(code, edge, labels, tally)
-  code = extractAsymmetric(code, labels, tally)
-  return { code, labels }
+  const code = extractBrackets(extract(pipeLabel, '\0', extract(quotedLabel, '\0', statement)), labels, tally)
+  return { code: extractFlowLabels(code, labels, tally), labels }
 }
 
 function flowchartStatement(statement: string, tally: Tally): boolean {

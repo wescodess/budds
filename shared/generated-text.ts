@@ -76,10 +76,11 @@ const literalLine = new RegExp(String.raw`<[a-z/!?]|(?:^|\s):+[\w-]+|${reference
 const referenceKey = (label: string) => label.trim().replace(/\s+/g, ' ').toLowerCase()
 export const referenceLabels = (source: string) => new Set(Array.from(source.matchAll(new RegExp(referenceDefinition, 'gm')), match => referenceKey(match[1]!)))
 
+// A backslash before a line ending is a hard break, not an escape.
 function escapedOffsets(source: string): Uint8Array {
   const escaped = new Uint8Array(source.length)
   for (let i = 0; i < source.length; i++) {
-    if (source.charCodeAt(i) === 92 && i + 1 < source.length) escaped[++i] = 1
+    if (source.charCodeAt(i) === 92 && i + 1 < source.length && source[i + 1] !== '\n' && source[i + 1] !== '\r') escaped[++i] = 1
   }
   return escaped
 }
@@ -158,7 +159,7 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
   let stops: Record<'space' | 'quote' | 'apostrophe' | 'angleClose' | 'angleBreak' | 'open' | 'close' | 'depth' | 'drops', Int32Array> | undefined
   const stop = () => stops ??= {
     space: nextOf(source, ' \t\n\r\f\v'), quote: nextOf(source, '"', escaped), apostrophe: nextOf(source, "'", escaped),
-    angleClose: nextOf(source, '>', escaped), angleBreak: nextOf(source, '<\n', escaped),
+    angleClose: nextOf(source, '>', escaped), angleBreak: nextOf(source, '<\n\r', escaped),
     open: nextOf(source, '(', escaped), close: nextOf(source, ')', escaped), ...parenthesisDepths(source, escaped),
   }
   // A CommonMark inline link: `(`, optional destination, optional quoted or

@@ -57,6 +57,12 @@ describe('passive generated content policy', () => {
     '[a](x "( [a](x "( ") Source 2',
     '[a](x "[a](x ") Source 2',
     '[a](<([a](<(>) Source 2',
+    '[Source 1](<1\\\nSource 2>)',
+    '[Source 1](<1\\\r\nSource 2>)',
+    '[Source 1](<1\\\rSource 2>)',
+    '[Source 1](<1\rSource 2>)',
+    '[Source 1](<1\\>Source 2\n>)',
+    '[Source 1](x "a\\\nSource 2")',
   ])('grants the same fallback citations as the rich render for %j', async (source) => {
     expect(fallbackCitations(source)).toEqual(await richCitations(source))
   })
@@ -73,6 +79,16 @@ describe('passive generated content policy', () => {
     expect(await richCitations(source)).toEqual([])
     expect(fallbackCitations(source)).toEqual([])
     expect(normalizeAssistantCitations(source)).toBe(source)
+  })
+
+  it.each([
+    ['[Source 1](<1\\\nSource 2>)', '[1](<1\\\n[2]>)'],
+    ['[Source 1](<1\\\rSource 2>)', '[1](<1\\\r[2]>)'],
+    // A line containing `<a` stays literal as possible HTML, so only the next line is cited.
+    ['[Source 1](<a\\\nSource 2>)', '[Source 1](<a\\\n[2]>)'],
+  ])('ends an angle destination at a line break even after a backslash in %j', (source, expected) => {
+    expect(normalizeAssistantCitations(source)).toBe(expected)
+    expect(normalizeAssistantCitations(expected)).toBe(expected)
   })
 
   it('keeps a link with an opening parenthesis in its title literal while citing what follows', () => {
@@ -411,6 +427,14 @@ describe('V1 and chat Mermaid source grammar', () => {
     ['flowchart TD\nA== foo<br>bar ==> B>baz]', { description: 'Diagram' }],
     ['flowchart TD\nA-. foo<br>bar .-> B>baz]', { description: 'Diagram' }],
     ['flowchart TD\nA-- foo<br>bar --> B>baz <b>x</b>]', null],
+    ['flowchart TD\nA>x > 0 -- positive] --> B', null],
+    ['flowchart TD\nA>a -> b -- step] --> B', null],
+    ['flowchart TD\nA>x > 0 == positive] ==> B', null],
+    ['flowchart TD\nA>x > 0 -. positive] .-> B', null],
+    ['flowchart TD\nA>foo -- bar -- baz] --> B', { description: 'Diagram' }],
+    ['flowchart TD\nA>one -- two] --> B>three]', { description: 'Diagram' }],
+    ['flowchart TD\nA>foo<br>bar -- end] --> B', { description: 'Diagram' }],
+    ['flowchart TD\nA-- one --> B-- two --> C>three]', { description: 'Diagram' }],
   ])('reads every asymmetric node label in %j', (source, expected) => {
     expect(validateCompatibilityMermaid(source)).toEqual(expected)
   })
