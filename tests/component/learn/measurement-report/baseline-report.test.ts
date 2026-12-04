@@ -1153,10 +1153,12 @@ describe('Baseline report: a grant that expired before the response arrived', ()
 })
 
 describe('Baseline report: superseded and cancelled work stays quiet', () => {
-  it('stops paging a superseded read', async () => {
-    const { api, reports } = await mount(sealedSpec())
+  it('stops paging a superseded read before its next continuation page', async () => {
+    const cells = SCENARIOS.threePopulations()
+    expect(cells.length).toBeGreaterThan(16)
+    const { api, reports } = await mount(sealedSpec(seal('run_sealed', cells)))
     const session = reports().session.value!
-    const page = deferred<LearnV2ReportCells>()
+    const page = deferred()
     const original = api.readCells.getMockImplementation()!
     api.readCells.mockImplementationOnce(async (id, cursor) => {
       await page.promise
@@ -1164,13 +1166,12 @@ describe('Baseline report: superseded and cancelled work stays quiet', () => {
     })
     void session.load()
     await flushPromises()
-    const before = api.readCells.mock.calls.length
     await session.load()
     const after = api.readCells.mock.calls.length
     page.resolve()
     await flushPromises()
     expect(api.readCells.mock.calls.length).toBe(after)
-    expect(after).toBeGreaterThan(before)
+    expect(api.readCells.mock.calls.slice(-3).map(([, cursor]) => cursor)).toEqual(['8', '8', '16'])
   })
 
   it('a cancelled export neither raises a notice nor rereads when its page fails', async () => {
@@ -1190,5 +1191,128 @@ describe('Baseline report: superseded and cancelled work stays quiet', () => {
     expect(created).toHaveLength(0)
     request.resolve({ version: VERSION, status: 'unavailable', reasonCodes: ['protocol_not_frozen'] })
     await flushPromises()
+  })
+})
+
+describe('Baseline report: cancelled exports stay cancelled', () => {
+  function heldDownloads(api: Api) {
+    const holds: ReturnType<typeof deferred>[] = []
+    const original = api.download.getMockImplementation()!
+    api.download.mockImplementation(async (id, cursor) => {
+      const hold = deferred()
+      holds.push(hold)
+      await hold.promise
+      return original(id, cursor)
+    })
+    return { holds, original }
+  }
+
+  it('ignores a receipt for an export that Refresh cancelled', async () => {
+    const { created } = exportSpies()
+    const { wrapper, api } = await mount(sealedSpec())
+    const page = deferred<never>()
+    api.download.mockImplementationOnce(async () => {
+      await page.promise.catch(() => {})
+      return failedReceipt() as never
+    })
+    const request = deferred<LearnV2ReportRequest>()
+    api.request.mockReturnValueOnce(request.promise)
+    await startExport(wrapper)
+    await click(wrapper, 'baseline-refresh')
+    const reads = api.view.mock.calls.length
+    page.reject(new Error('settled'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-notice"]').exists()).toBe(false)
+    expect(api.view).toHaveBeenCalledTimes(reads)
+    expect(created).toHaveLength(0)
+    request.resolve({ version: VERSION, status: 'unavailable', reasonCodes: ['protocol_not_frozen'] })
+    await flushPromises()
+  })
+
+  it('keeps an export cancelled by recovery from clobbering the next export', async () => {
+    const { created, names } = exportSpies()
+    const { wrapper, api, reports } = await mount(sealedSpec())
+    const session = reports().session.value!
+    const { holds } = heldDownloads(api)
+    await startExport(wrapper)
+    expect(holds).toHaveLength(1)
+    const refusal = useState<{ account: string, at: number, reason: string } | null>('learn-report-refused-account')
+    const stamps = useState<number>('learn-report-discovery-clock')
+    refusal.value = { account: 'viewer-a', at: ++stamps.value, reason: 'denied' }
+    await flushPromises()
+    expect(session.state.exporting).toBe(false)
+    expect(attr(wrapper, 'baseline-report', 'data-view')).toBe('sealed')
+    await startExport(wrapper)
+    expect(holds).toHaveLength(2)
+    expect(session.state.exporting).toBe(true)
+    holds[0]!.resolve()
+    await flushPromises()
+    expect(session.state.exporting).toBe(true)
+    expect(api.download).toHaveBeenCalledTimes(2)
+    for (let index = 1; index < 10 && !created.length; index++) {
+      holds[index]!.resolve()
+      await flushPromises()
+    }
+    expect(created).toHaveLength(1)
+    expect(names).toEqual(['baseline-report-run_sealed.json'])
+  })
+
+  it('stops an export when a read replaces the shown seal', async () => {
+    const { created } = exportSpies()
+    const { wrapper, api, set, reports } = await mount(sealedSpec())
+    const { holds } = heldDownloads(api)
+    await startExport(wrapper)
+    set(sealedSpec(seal('run_next', SCENARIOS.complete(), { cutoff: FIXTURE_NOW })))
+    await reports().session.value!.load()
+    expect(reports().session.value!.state.exporting).toBe(false)
+    holds[0]!.resolve()
+    await flushPromises()
+    expect(api.download).toHaveBeenCalledTimes(1)
+    expect(created).toHaveLength(0)
+    expect(wrapper.find('[data-testid="baseline-banner-notice"]').exists()).toBe(false)
+  })
+
+  it('stops an export when the token expires', async () => {
+    const now = clock()
+    const { created } = exportSpies()
+    const { wrapper, api, reports } = await mount(sealedSpec(), { now, authority: { principal: 'viewer-a', expiresAt: FIXTURE_NOW + 5_000 } })
+    const { holds } = heldDownloads(api)
+    await startExport(wrapper)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(reports().session.value!.state.exporting).toBe(false)
+    holds[0]!.resolve()
+    await flushPromises()
+    expect(api.download).toHaveBeenCalledTimes(1)
+    expect(created).toHaveLength(0)
+  })
+})
+
+describe('Baseline report: token expiry supersedes reads', () => {
+  it('aborts an in-flight read without paging further or settling the open Refresh', async () => {
+    const now = clock()
+    const cells = SCENARIOS.threePopulations()
+    const { wrapper, api, set, reports } = await mount(sealedSpec(seal('run_sealed', cells)), { now, authority: { principal: 'viewer-a', expiresAt: FIXTURE_NOW + POLL_MS + 1_000 } })
+    const session = reports().session.value!
+    set({ target: { id: 'run_next', status: 'building', cutoff: FIXTURE_NOW }, seal: seal('run_sealed', cells) })
+    await click(wrapper, 'baseline-refresh')
+    expect(session.state.refresh).toBe('run_next')
+    set(sealedSpec(seal('run_next', cells, { cutoff: FIXTURE_NOW })))
+    const page = deferred()
+    const original = api.readCells.getMockImplementation()!
+    api.readCells.mockImplementationOnce(async (id, cursor) => {
+      await page.promise
+      return original(id, cursor)
+    })
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(session.state.loading).toBe(true)
+    const pages = api.readCells.mock.calls.length
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(session.state.expired).toBe(true)
+    expect(session.state.loading).toBe(false)
+    page.resolve()
+    await flushPromises()
+    expect(api.readCells).toHaveBeenCalledTimes(pages)
+    expect(session.state.refresh).toBe('run_next')
+    expect(text(wrapper, 'baseline-live')).not.toBe('The new report sealed and is now shown.')
   })
 })

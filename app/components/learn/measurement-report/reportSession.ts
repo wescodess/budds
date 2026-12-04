@@ -80,6 +80,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   let failures = 0
   let refusedSeal: string | null = null
   let refreshes = 0
+  let exports = 0
   let staleGrant = false
   let ownRefusal: number | null = null
   let pollTimer: ReturnType<typeof setTimeout> | undefined
@@ -255,6 +256,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         }
         staleGrant = false
         const previous = viewKey.value
+        if (state.result?.report?.manifest.reportRunId !== fetched.value?.report?.manifest.reportRunId) cancelExport()
         state.result = fetched.value
         state.cells = fetched.cells
         state.grantExpiresAt = fetched.grantExpiresAt
@@ -301,9 +303,20 @@ export function createReportSession(deps: ReportSessionDeps) {
     }
     resetForRecovery()
   }
+  function cancelExport() {
+    exports++
+    state.exporting = false
+    if (state.event?.action === 'export' && !state.event.text) state.event = null
+  }
+  function cancelRefresh() {
+    refreshes++
+    state.requesting = false
+  }
   function resetForRecovery() {
     stopTimers()
-    Object.assign(state, { phase: 'discovering', result: null, cells: null, unconfirmed: false, notice: null, event: null, selected: null, requesting: false, exporting: false })
+    cancelExport()
+    cancelRefresh()
+    Object.assign(state, { phase: 'discovering', result: null, cells: null, unconfirmed: false, notice: null, event: null, selected: null })
     void load()
   }
   function refusedElsewhere(at: number, reason: 'denied' | 'unauthorized') {
@@ -362,7 +375,8 @@ export function createReportSession(deps: ReportSessionDeps) {
     const cutoff = serverNow()
     if (!current || !range || cutoff === null || !canRefresh.value || !deps.transport) return
     if (cutoff < range.end) return void load()
-    refreshes++
+    cancelExport()
+    const requestId = ++refreshes
     state.requesting = true
     begin('refresh')
     let outcome: { notice?: RefreshNotice } = {}
@@ -372,27 +386,30 @@ export function createReportSession(deps: ReportSessionDeps) {
         enrollmentStartAt: range.start, enrollmentEndAt: range.end, cutoff,
       })))
       if (!owns()) return
+      if (response.status === 'requested') state.refresh = response.reportRunId
+      if (requestId !== refreshes) return
       if (response.status === 'disabled') return resetForRecovery()
       if (response.status === 'requested') {
-        state.refresh = response.reportRunId
         state.requesting = false
         await load()
         return
       }
       const reason = response.reasonCodes[0] ?? response.status
       if (reason === 'protocol_not_frozen') await load()
-      if (!owns()) return
+      if (!owns() || requestId !== refreshes) return
       const unfrozen = reason === 'protocol_not_frozen' && (state.result?.grant.enrollableFrom ?? Infinity) > range.start
       outcome = { notice: unfrozen
         ? { tone: 'warning', title: 'Refresh didn’t start: the protocol isn’t frozen', body: 'The owner has to freeze the baseline protocol in #362 before a new report can be built.' }
         : { tone: 'warning', title: 'Refresh didn’t start', body: reason === 'protocol_not_frozen' ? 'The report couldn’t start.' : `${reasonText(reason)}.`, recovery: reason === 'protocol_not_frozen' ? 'repeat' : undefined } }
     } catch (error) {
-      if (refusalOf(error) || !owns()) return
+      if (refusalOf(error) || !owns() || requestId !== refreshes) return
       outcome = { notice: { tone: 'destructive', title: 'Refresh didn’t start', body: 'The request failed.', recovery: 'repeat' } }
       void load()
     } finally {
-      if (alive) state.requesting = false
-      if (owns()) await finish('refresh', outcome)
+      if (alive && requestId === refreshes) {
+        state.requesting = false
+        if (owns()) await finish('refresh', outcome)
+      }
     }
   }
 
@@ -400,17 +417,17 @@ export function createReportSession(deps: ReportSessionDeps) {
     const current = view.value
     if (current.kind !== 'sealed' || !canExport.value || !deps.transport) return null
     const seal = current.manifest
+    const exportId = ++exports
     state.exporting = true
     begin('export')
     let pending = true
-    const generation = refreshes
     const unexpired = () => {
       const now = serverNow()
       return now !== null && !state.expired && now < credential.expiresAt && (state.grantExpiresAt === null || now < state.grantExpiresAt)
     }
-    const active = () => owns() && generation === refreshes && !state.expired
+    const active = () => owns() && exportId === exports && !state.expired && state.result?.report?.manifest.reportRunId === seal.reportRunId
     const live = () => active() && view.value.kind === 'sealed' && view.value.manifest.reportRunId === seal.reportRunId && !!result.value?.exportable
-      && !state.loading && !state.requesting && generation === refreshes && unexpired()
+      && !state.loading && !state.requesting && unexpired()
     const done = (outcome: { text?: string, notice?: RefreshNotice }, check: () => boolean = () => true) => {
       pending = false
       return check() ? finish('export', outcome) : finish('export', {})
@@ -449,8 +466,10 @@ export function createReportSession(deps: ReportSessionDeps) {
       await done({ notice: { tone: 'destructive', title: 'Export failed', body: 'Nothing was downloaded.' } })
       return null
     } finally {
-      if (alive) state.exporting = false
-      if (pending) void done({})
+      if (alive && exportId === exports) {
+        state.exporting = false
+        if (pending) void done({})
+      }
     }
   }
 
@@ -477,7 +496,11 @@ export function createReportSession(deps: ReportSessionDeps) {
   function expire() {
     const now = serverNow()
     if (now === null || credential.expiresAt > now) return false
+    issued++
     state.expired = true
+    state.loading = false
+    cancelExport()
+    cancelRefresh()
     stopTimers()
     return true
   }
