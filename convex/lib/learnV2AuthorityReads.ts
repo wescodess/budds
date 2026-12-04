@@ -140,6 +140,7 @@ export function budgetLearnMutation<Args extends PropertyValidators, Result, Una
   dispatch: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<unknown>,
   definition: { args: Args, handler: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result> }, unavailable: Unavailable,
   observeRefusal?: (ctx: MutationCtx, args: ObjectType<Args>, result?: Result, error?: unknown) => Promise<boolean>,
+  options?: { allowWhileResponsesOff?: boolean },
 ) {
   const execute = async (ctx: MutationCtx, args: ObjectType<Args>) => {
     const result = await definition.handler(ctx, args)
@@ -149,6 +150,7 @@ export function budgetLearnMutation<Args extends PropertyValidators, Result, Una
   }
   return {
     internal: { ...definition, handler: async (ctx: MutationCtx, args: ObjectType<Args>) => {
+      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable
       try { return await execute(learnReadContext(ctx), args) }
       catch (error) {
         if (!isLearnReadIncomplete(error)) throw error

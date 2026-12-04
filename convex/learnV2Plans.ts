@@ -394,7 +394,7 @@ const bulkExpiryOperation = {
 }
 const bulkExpiry = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Plans:markExpiredWithinBudget'), args), {
   args: bulkExpiryOperation.args, handler: (ctx, args) => bulkExpiryOperation.handler(ctx, args, true),
-}, schedulingUnavailable)
+}, schedulingUnavailable, undefined, { allowWhileResponsesOff: true })
 export const markExpiredWithinBudget = internalMutation({ ...bulkExpiry.internal, returns: schedulingReceipt })
 export const markExpiredSessionsMissed = mutation({
   args: bulkExpiryOperation.args, returns: schedulingReceipt,
@@ -530,7 +530,7 @@ const sessionExpiryOperation = {
 }
 const sessionExpiry = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Plans:markSessionMissedWithinBudget'), args), {
   args: sessionExpiryOperation.args, handler: (ctx, args) => sessionExpiryOperation.handler(ctx, args, true),
-}, schedulingUnavailable)
+}, schedulingUnavailable, undefined, { allowWhileResponsesOff: true })
 export const markSessionMissedWithinBudget = internalMutation({ ...sessionExpiry.internal, returns: schedulingReceipt })
 export const markStudySessionMissed = mutation({
   args: sessionExpiryOperation.args, returns: schedulingReceipt,

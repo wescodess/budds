@@ -1,6 +1,7 @@
 import { v } from 'convex/values'
 import { internalMutation, query } from './_generated/server'
 import { internal } from './_generated/api'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { getLearnV2PublicStatus } from './lib/learnV2Access'
 import { invalidateTodayAuthority, recordTodayAvailabilityCoverage, setTodayAvailability, todayAdmissionEnabled } from './lib/learnV2TodayAdmission'
@@ -12,7 +13,10 @@ export const status = query({
 
 export const setTodayDeliveryAvailability = internalMutation({
   args: { enabled: v.boolean() }, returns: v.object({ enabled: v.boolean() }),
-  handler: async (ctx, { enabled }) => ({ enabled: !!await setTodayAvailability(ctx, enabled, true) }),
+  handler: async (ctx, { enabled }) => {
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { enabled: false }
+    return { enabled: !!await setTodayAvailability(ctx, enabled, true) }
+  },
 })
 
 export const recordTodayDeliveryCoverage = internalMutation({
