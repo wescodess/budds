@@ -1,0 +1,610 @@
+[
+  {
+    "id": "pilot-action-target-ordinary-folder",
+    "entry": "convex:learnV2PilotSpaces:assertActionTarget",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "pilot-route-target-ordinary-folder",
+    "entry": "convex:learnV2PilotSpaces:assertRouteTarget",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotFolderTombstones.by_folderId",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "pilot-space-read-off",
+    "entry": "convex:learnV2PilotSpaces:get",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": []
+    }
+  },
+  {
+    "id": "pilot-space-create-off",
+    "entry": "convex:learnV2PilotSpaces:create",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": []
+    }
+  },
+  {
+    "id": "scheduled-pilot-space-create-off",
+    "entry": "scheduled:convex:learnV2PilotSpaces:create",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": []
+    }
+  },
+  {
+    "id": "pilot-manifest-ordinary-void",
+    "entry": "convex:learnV2PilotSpaces:publishCanvasManifest",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learningVoids.by_id",
+          "range": true,
+          "documents": 1,
+          "bytes": 246
+        }
+      ]
+    }
+  },
+  {
+    "id": "scheduled-pilot-manifest-ordinary-void",
+    "entry": "scheduled:convex:learnV2PilotSpaces:publishCanvasManifest",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learningVoids.by_id",
+          "range": true,
+          "documents": 1,
+          "bytes": 246
+        }
+      ]
+    }
+  },
+  {
+    "id": "pilot-withdraw-missing-proof",
+    "entry": "convex:learnV2PilotSpaces:withdrawProof",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnSeparationProofs.by_id",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "scheduled-pilot-withdraw-missing-proof",
+    "entry": "scheduled:convex:learnV2PilotSpaces:withdrawProof",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnSeparationProofs.by_id",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "pilot-close-checks-missing-marker",
+    "entry": "convex:learnV2PilotSpaces:closeWithdrawnChecks",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotFolderTombstones.by_id",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "scheduled-pilot-close-checks-missing-marker",
+    "entry": "scheduled:convex:learnV2PilotSpaces:closeWithdrawnChecks",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotFolderTombstones.by_id",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "pilot-resume-withdrawals-idle",
+    "entry": "convex:learnV2PilotSpaces:resumeStaleWithdrawals",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotFolderTombstones.by_evidenceWithdrawal_updatedAt",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        },
+        {
+          "component": "",
+          "source": "learnSeparationProofs.by_withdrawal_updatedAt",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "scheduled-pilot-resume-withdrawals-idle",
+    "entry": "scheduled:convex:learnV2PilotSpaces:resumeStaleWithdrawals",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotFolderTombstones.by_evidenceWithdrawal_updatedAt",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        },
+        {
+          "component": "",
+          "source": "learnSeparationProofs.by_withdrawal_updatedAt",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "cron-pilot-resume-withdrawals-idle",
+    "entry": "cron:resume stale pilot proof withdrawals",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotFolderTombstones.by_evidenceWithdrawal_updatedAt",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        },
+        {
+          "component": "",
+          "source": "learnSeparationProofs.by_withdrawal_updatedAt",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "pilot-clear-frontier-missing-marker",
+    "entry": "convex:learnV2PilotRetirement:clearInventoryFrontier",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotInventoryFrontiers.by_markerId_and_walkId_and_depth",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        },
+        {
+          "component": "",
+          "source": "learnPilotInventoryWalkOwners.by_markerId_and_walkId_and_userId",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "scheduled-pilot-clear-frontier-missing-marker",
+    "entry": "scheduled:convex:learnV2PilotRetirement:clearInventoryFrontier",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotInventoryFrontiers.by_markerId_and_walkId_and_depth",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        },
+        {
+          "component": "",
+          "source": "learnPilotInventoryWalkOwners.by_markerId_and_walkId_and_userId",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "pilot-inventory-page-missing-marker",
+    "entry": "convex:learnV2PilotRetirement:readActivationInventoryPage",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "error",
+        "name": "Error",
+        "value": "Pilot inventory scope unavailable"
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotFolderTombstones.by_id",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "scheduled-pilot-inventory-page-missing-marker",
+    "entry": "scheduled:convex:learnV2PilotRetirement:readActivationInventoryPage",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "error",
+        "name": "Error",
+        "value": "Pilot inventory scope unavailable"
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotFolderTombstones.by_id",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "pilot-retirement-batch-missing-marker",
+    "entry": "convex:learnV2PilotRetirement:runBatch",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotFolderTombstones.by_id",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "scheduled-pilot-retirement-batch-missing-marker",
+    "entry": "scheduled:convex:learnV2PilotRetirement:runBatch",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotFolderTombstones.by_id",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "pilot-retirement-resume-idle",
+    "entry": "convex:learnV2PilotRetirement:resumeStale",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotFolderTombstones.by_retirementUpdatedAt",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "scheduled-pilot-retirement-resume-idle",
+    "entry": "scheduled:convex:learnV2PilotRetirement:resumeStale",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotFolderTombstones.by_retirementUpdatedAt",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "cron-pilot-retirement-resume-idle",
+    "entry": "cron:resume stale pilot retirement",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": null
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "learnPilotFolderTombstones.by_retirementUpdatedAt",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "pilot-delete-void-ordinary",
+    "entry": "convex:learnV2PilotRetirement:deleteVoid",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "error",
+        "name": "Error",
+        "value": "Learning Void is unavailable"
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "accountDeletionJobs.by_userId",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        },
+        {
+          "component": "",
+          "source": "learnPilotFolderTombstones.by_learningVoidId",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "pilot-file-chat-off",
+    "entry": "convex:learnV2Assistance:authorizeFileChat",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "error",
+        "name": "Error",
+        "value": "Teaching input is unavailable"
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "accountDeletionJobs.by_userId",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "pilot-lesson-missing-session",
+    "entry": "convex:learnV2SessionContent:publishPilotLesson",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "error",
+        "name": "Error",
+        "value": "comparison_coverage_unknown"
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "studySessions.by_id",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "scheduled-pilot-lesson-missing-session",
+    "entry": "scheduled:convex:learnV2SessionContent:publishPilotLesson",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "error",
+        "name": "Error",
+        "value": "comparison_coverage_unknown"
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "studySessions.by_id",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "pilot-cleanup-missing-row",
+    "entry": "convex:documentActions:performPilotCleanupAttempt",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": {
+          "ok": true
+        }
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "pendingCleanup.by_id",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "scheduled-pilot-cleanup-missing-row",
+    "entry": "scheduled:convex:documentActions:performPilotCleanupAttempt",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": {
+          "ok": true
+        }
+      },
+      "reads": [
+        {
+          "component": "",
+          "source": "pendingCleanup.by_id",
+          "range": true,
+          "documents": 0,
+          "bytes": 0
+        }
+      ]
+    }
+  }
+]
