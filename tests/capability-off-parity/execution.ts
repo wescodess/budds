@@ -7,6 +7,7 @@ import { backendState, currentTrace, observe, type Backend, type Snapshot } from
 import { canonicalJson, effects } from './compare'
 import { CLOCK, CONVEX, matchOutboundResponse, serializeOutboundRequest, SITE, validateOutboundResponders, withPinnedEnvironment } from './environment'
 import type { Case, FunctionKind, Input, Observation, Outcome, RegisteredFunction, Registration } from './model'
+import { createSyntheticCloudflarePlatform } from './nitro-runtime'
 import type { discover } from './registry'
 
 type Registry = Awaited<ReturnType<typeof discover>>
@@ -94,6 +95,13 @@ export function installFetch(registry: Pick<Registry, 'entries' | 'http'>, t: Ba
   })
 }
 
+export function createNitroFetchContext(pending: Promise<unknown>[]) {
+  return {
+    waitUntil: (work: Promise<unknown>) => pending.push(work),
+    _platform: createSyntheticCloudflarePlatform(),
+  }
+}
+
 async function execute(registry: Registry, t: Backend, entry: Registration, input: Input) {
   if (entry.kind === 'nitro-plugin' || entry.kind === 'nitro-module' || entry.kind === 'nitro-error-handler') {
     throw new Error(`Cannot execute ${entry.kind} directly: ${entry.id}`)
@@ -113,7 +121,7 @@ async function execute(registry: Registry, t: Backend, entry: Registration, inpu
     const response = await nitroApp.localFetch(request.path, {
       ...init,
       headers: { host: new URL(SITE).host, ...request.headers },
-      context: { waitUntil: (work: Promise<unknown>) => pending.push(work) },
+      context: createNitroFetchContext(pending),
     })
     await Promise.all(pending)
     return await httpOutcome(response)

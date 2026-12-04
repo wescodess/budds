@@ -87,6 +87,7 @@ export type Case = {
   mode: 'success' | 'refusal' | 'disabled'
   compactRange?: CompactRangeAllowance | CompactRangeAllowance[]
   allowReadSavings?: { reason: string }
+  allowEmptyMeasurementReads?: { reason: string }
   allowIndexSubstitution?: IndexSubstitutionAllowance[]
   inertWhileOff?: { reason: string }
   disabled?: { outcome: Outcome, reads: ReadTrace[] }
