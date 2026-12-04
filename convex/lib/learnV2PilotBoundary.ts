@@ -5,7 +5,7 @@ import { PILOT_GENERATION_OFF } from '../../shared/learn-v2-pilot-space'
 import { internal } from '../_generated/api'
 import type { Doc, Id, TableNames } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import { contributionSourceReference, isPilotScopedTable, pilotScopeFields, referenceTargets, retirementReferences, supportsPilotTag, type PilotTarget } from './learnV2PilotReferences'
+import { contributionSourceReference, getPilotScopeFields, isPilotScopedTable, referenceTargets, retirementReferences, supportsPilotTag, type PilotTarget } from './learnV2PilotReferences'
 import { recordPilotSurfaceMutation } from './learnV2PilotSurfaceFacts'
 import { hasPilotExportTag, type PersonalExportCollection } from './learnV2PersonalExportCollections'
 
@@ -160,7 +160,12 @@ const primary = new Set(['pilotSpaceId', 'learningVoidId', 'folderId', 'parentId
   'dependency.documentId', 'dependency.sourceSnapshotId', 'dependency.sourceExcerptId', 'aggregate.learningVoidId',
   'aggregate.threadId', 'contentBlocks.entityId', 'metadata.source.documentId', 'taskId', 'jobTurnId',
   'helpScope.references.id', 'interjectionContext.overviewId', 'interjectionContext.interjectionId'])
-const parents = new Map([...pilotScopeFields].map(([table, fields]) => [table, fields.filter(({ path }) => primary.has(path))]))
+let cachedParents: Map<string, ReturnType<typeof getPilotScopeFields> extends Map<string, infer V> ? V : never> | undefined
+function getParents() {
+  if (cachedParents) return cachedParents
+  cachedParents = new Map([...getPilotScopeFields()].map(([table, fields]) => [table, fields.filter(({ path }) => primary.has(path))]))
+  return cachedParents
+}
 
 type ScopeRow = { _id: string, userId?: unknown }
 
@@ -174,7 +179,7 @@ export function assertStoredOrdinaryScope(row: unknown) {
 }
 
 function storedParents(table: string, row: unknown) {
-  return [...referenceTargets(parents.get(table) ?? [], row),
+  return [...referenceTargets(getParents().get(table) ?? [], row),
     ...(table === 'learningThreadContributions' ? [contributionSourceReference(row)].filter(target => target !== null) : [])]
 }
 

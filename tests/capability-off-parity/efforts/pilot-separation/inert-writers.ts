@@ -299,4 +299,39 @@ export const inertWritersSetup = {
       },
     }
   },
+  async 'assistance-admit-help'(t) {
+    await ordinaryUser(t, learner)
+    return {
+      identity: learner,
+      args: {
+        version: 'learn-v2.help-admission.v1',
+        kind: 'chat',
+        idempotencyKey: 'parity_admit_help_01',
+        scope: null,
+      },
+    }
+  },
+  async 'assistance-deliver-help'(t) {
+    await ordinaryUser(t, learner)
+    return {
+      identity: learner,
+      args: {
+        version: 'learn-v2.help-admission.v1',
+        kind: 'chat',
+        idempotencyKey: 'parity_deliver_help_01',
+        scope: null,
+      },
+    }
+  },
+  async 'assistance-authorize-assistance'(t) {
+    await ordinaryUser(t, learner)
+    return {
+      identity: learner,
+      args: {
+        version: 'learn-v2.public-api.v1',
+        kind: 'chat',
+        idempotencyKey: 'parity_authorize_assistance_01',
+      },
+    }
+  },
 } satisfies Record<string, (t: Backend) => Promise<Input>>

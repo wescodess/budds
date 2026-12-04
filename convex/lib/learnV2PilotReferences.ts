@@ -151,23 +151,34 @@ const taskResultFields: Reference[] = [
   { path: 'result.finalArtifactId', tables: ['audioOverviewAudioArtifacts'] },
 ]
 
-export const pilotScopeFields = new Map(Object.entries(schema.tables).map(([table, definition]) =>
-  [table, [...scopeFields(definition.validator), ...(table === 'tasks' ? taskResultFields : [])]
-    .filter(({ path }) => !excludedFields(table, path))]))
+let cachedPilotScopeFields: Map<string, Reference[]> | undefined
+export function getPilotScopeFields(): Map<string, Reference[]> {
+  if (cachedPilotScopeFields) return cachedPilotScopeFields
+  cachedPilotScopeFields = new Map(Object.entries(schema.tables).map(([table, definition]) =>
+    [table, [...scopeFields(definition.validator), ...(table === 'tasks' ? taskResultFields : [])]
+      .filter(({ path }) => !excludedFields(table, path))]))
+  return cachedPilotScopeFields
+}
 
-const scopedTables = new Set(['folders', 'learningVoids'])
-let found = true
-while (found) {
-  found = false
-  for (const [table, fields] of pilotScopeFields) {
-    if (scopedTables.has(table) || !fields.some(({ tables }) => tables.some(target => scopedTables.has(target)))) continue
-    scopedTables.add(table)
-    found = true
+let cachedScopedTables: Set<string> | undefined
+function getScopedTables(): Set<string> {
+  if (cachedScopedTables) return cachedScopedTables
+  const tables = new Set(['folders', 'learningVoids'])
+  let found = true
+  while (found) {
+    found = false
+    for (const [table, fields] of getPilotScopeFields()) {
+      if (tables.has(table) || !fields.some(({ tables: refs }) => refs.some(target => tables.has(target)))) continue
+      tables.add(table)
+      found = true
+    }
   }
+  cachedScopedTables = tables
+  return cachedScopedTables
 }
 
 export function isPilotScopedTable(table: string) {
-  return scopedTables.has(table)
+  return getScopedTables().has(table)
 }
 
 export function* pilotTargets(validator: GenericValidator, value: unknown) {
@@ -199,7 +210,7 @@ export function pendingCleanupReference(row: unknown): PilotTarget | null {
 }
 
 export function* retirementReferences(table: string, row: unknown) {
-  yield* referenceTargets(pilotScopeFields.get(table) ?? [], row)
+  yield* referenceTargets(getPilotScopeFields().get(table) ?? [], row)
   if (table === 'learningThreadContributions') {
     const source = contributionSourceReference(row)
     if (source) yield source

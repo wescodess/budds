@@ -63,8 +63,8 @@ const unknown: SeparationDecision = { decision: 'unknown', coverage: 'unknown' }
 const small = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve',
   'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen']
 const tens = ['twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety']
-const compounds = new RegExp(`\\b(${tens.join('|')})(?:[- ](${small.slice(1, 10).join('|')}))?\\b`, 'gu')
-const units = new RegExp(`\\b(${[...small, 'dozen'].join('|')})\\b`, 'gu')
+const compounds = /\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[- ](one|two|three|four|five|six|seven|eight|nine))?\b/gu
+const units = /\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|dozen)\b/gu
 
 function normalizeQuantities(text: string) {
   return normalizeLearnCasePrompt(text)

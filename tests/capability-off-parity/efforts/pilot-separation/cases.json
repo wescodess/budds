@@ -2261,5 +2261,133 @@
     "inertWhileOff": {
       "reason": "Offline cache payload teaching delivery returns the ordinary teaching delivery envelope while responses are off"
     }
+  },
+  {
+    "id": "assistance-admit-help",
+    "entry": "convex:learnV2Assistance:admitHelp",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Help admission returns the ordinary help-admission envelope while responses are off"
+    },
+    "allowReadSavings": {
+      "reason": "admitScopedLearnHelp consolidates the duplicate accountDeletionJobs.by_userId read on the capability-off ordinary path"
+    }
+  },
+  {
+    "id": "assistance-deliver-help",
+    "entry": "convex:learnV2Assistance:deliverHelp",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Help delivery returns the ordinary help-admission envelope while responses are off"
+    },
+    "allowReadSavings": {
+      "reason": "admitScopedLearnHelp consolidates the duplicate accountDeletionJobs.by_userId read on the capability-off ordinary path"
+    }
+  },
+  {
+    "id": "assistance-authorize-assistance",
+    "entry": "convex:learnV2Assistance:authorizeAssistance",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Assistance authorization returns the disabled envelope while responses are off"
+    }
+  },
+  {
+    "id": "nitro-course-generate-outline",
+    "entry": "nitro:POST /api/course/generate-outline",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+        "maxExtra": 16
+      }
+    ]
+  },
+  {
+    "id": "nitro-course-generate-section",
+    "entry": "nitro:POST /api/course/generate-section",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+        "maxExtra": 16
+      }
+    ]
+  },
+  {
+    "id": "nitro-flashcards-generate",
+    "entry": "nitro:POST /api/flashcards/generate",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_folderId",
+        "maxExtra": 16
+      },
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+        "maxExtra": 16
+      }
+    ]
+  },
+  {
+    "id": "nitro-quiz-generate",
+    "entry": "nitro:POST /api/quiz/generate",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_folderId",
+        "maxExtra": 16
+      },
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+        "maxExtra": 16
+      }
+    ]
+  },
+  {
+    "id": "nitro-rag-chat",
+    "entry": "nitro:POST /api/rag/chat",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_folderId",
+        "maxExtra": 16
+      },
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+        "maxExtra": 16
+      }
+    ],
+    "allowReadSavings": {
+      "reason": "Scoped chat skips the redundant admitHelp mutation RPC when capabilities are off while checking pilot separation via resolveScope"
+    }
+  },
+  {
+    "id": "nitro-audio-overview-generate",
+    "entry": "nitro:POST /api/audio-overview/generate",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_folderId",
+        "maxExtra": 16
+      },
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+        "maxExtra": 16
+      }
+    ],
+    "allowReadSavings": {
+      "reason": "Audio overview generation skips capability-off admitHelp RPCs and reuses task documents from reserveAudioOverviewTask"
+    }
   }
 ]

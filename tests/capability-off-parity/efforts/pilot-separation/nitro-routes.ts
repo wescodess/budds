@@ -7,6 +7,66 @@ import { missingId, ordinaryCourse, signedBetterAuthSession } from './fixtures'
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
 const GOOGLE_TIMEZONE_URL = 'https://www.googleapis.com/calendar/v3/users/me/settings/timezone'
+const AI_GATEWAY_URL = `https://gateway.ai.cloudflare.com/v1/${environment.CF_ACCOUNT_ID}/${environment.CLOUDFLARE_AI_GATEWAY_ID}/openrouter/v1/chat/completions`
+const AI_SEARCH_URL = `https://api.cloudflare.com/client/v4/accounts/${environment.CF_ACCOUNT_ID}/autorag/rags/${environment.CLOUDFLARE_AI_SEARCH_INSTANCE}/search`
+const AUDIO_WORKER_START_URL = 'https://audio-overview-worker.internal/start'
+const SYNTHETIC_HASH = 'a'.repeat(64)
+
+function aiCompletionResponder(content: string, model = 'google/gemini-2.5-flash') {
+  return {
+    method: 'POST',
+    url: AI_GATEWAY_URL,
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      id: 'parity-completion-01',
+      model,
+      choices: [{
+        index: 0,
+        message: { role: 'assistant', content },
+        finish_reason: 'stop',
+      }],
+      usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
+    }),
+  }
+}
+
+function aiSearchResponder(userId: string, folderId: string, documentId: string) {
+  return {
+    method: 'POST',
+    url: AI_SEARCH_URL,
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      success: true,
+      result: {
+        search_query: 'ordinary study topic',
+        data: [
+          {
+            file_id: `${documentId}-1`,
+            filename: 'notes.txt',
+            score: 0.92,
+            content: [
+              { id: 'chunk-0', type: 'text', text: 'Gravity pulls masses toward each other proportional to their mass.', score: 0.92 },
+              { id: 'chunk-1', type: 'text', text: 'Orbital velocity balances gravitational attraction and inertia.', score: 0.88 },
+            ],
+            attributes: {
+              filename: 'notes.txt',
+              file: {
+                userid: userId,
+                folderid: folderId,
+                documentid: documentId,
+                filename: 'notes.txt',
+                contenthash: SYNTHETIC_HASH,
+                sourcerevision: `sha256:${SYNTHETIC_HASH}`,
+              },
+            },
+          },
+        ],
+      },
+    }),
+  }
+}
 const LEARN_V2_CALENDAR_SCOPE = [
   'https://www.googleapis.com/auth/calendar.events.owned',
   'https://www.googleapis.com/auth/calendar.events.freebusy',
@@ -263,6 +323,311 @@ export const nitroRoutesSetup = {
         headers: { cookie, origin: SITE, 'content-type': 'application/json' },
         body: JSON.stringify({ folderId: '' }),
       },
+    }
+  },
+  async 'nitro-course-generate-outline'(t) {
+    const { cookie, identity, userId } = await signedBetterAuthSession(t)
+    const { courseId, taskId } = await t.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Outline folder', documentCount: 0 })
+      const courseId = await ctx.db.insert('courses', {
+        userId,
+        folderId,
+        title: 'Ordinary Web Course',
+        status: 'generating',
+        sourceType: 'web-only',
+        sourceConfidence: { docCount: 0, webPercent: 100 },
+        pace: 'steady',
+        outlineSections: [],
+        completedSectionCount: 0,
+        totalSectionCount: 0,
+        webSearchEnabled: true,
+        createdAt: CLOCK,
+        updatedAt: CLOCK,
+      })
+      const taskId = await ctx.db.insert('tasks', {
+        userId,
+        folderId,
+        type: 'course-outline-generation',
+        title: 'Generate outline',
+        status: 'pending',
+        createdAt: CLOCK,
+        updatedAt: CLOCK,
+      })
+      return { courseId, taskId }
+    })
+    return {
+      identity,
+      request: {
+        method: 'POST',
+        path: '/api/course/generate-outline',
+        headers: { cookie, origin: SITE, 'content-type': 'application/json' },
+        body: JSON.stringify({ courseId, taskId }),
+      },
+      outbound: [
+        aiCompletionResponder(JSON.stringify({
+          sections: [
+            { title: 'Foundations', description: 'Core concepts.', knowledgeType: 'conceptual', order: 0 },
+          ],
+        }), 'openai/gpt-4o'),
+      ],
+    }
+  },
+  async 'nitro-course-generate-section'(t) {
+    const { cookie, identity, userId } = await signedBetterAuthSession(t)
+    const { courseId, sectionId, taskId } = await t.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Section folder', documentCount: 0 })
+      const courseId = await ctx.db.insert('courses', {
+        userId,
+        folderId,
+        title: 'Ordinary Section Course',
+        status: 'ready',
+        sourceType: 'web-only',
+        sourceConfidence: { docCount: 0, webPercent: 100 },
+        pace: 'steady',
+        outlineSections: [{ title: 'Foundations', description: 'Core concepts.', knowledgeType: 'factual', order: 0 }],
+        completedSectionCount: 0,
+        totalSectionCount: 1,
+        webSearchEnabled: true,
+        createdAt: CLOCK,
+        updatedAt: CLOCK,
+      })
+      const taskId = await ctx.db.insert('tasks', {
+        userId,
+        folderId,
+        type: 'course-section-generation',
+        title: 'Generate section',
+        status: 'pending',
+        createdAt: CLOCK,
+        updatedAt: CLOCK,
+      })
+      const sectionId = await ctx.db.insert('courseSections', {
+        courseId,
+        userId,
+        order: 0,
+        title: 'Foundations',
+        knowledgeType: 'factual',
+        status: 'generating',
+        masteryLevel: 'new',
+        contentBlocks: [],
+        taskId,
+      })
+      return { courseId, sectionId, taskId }
+    })
+    return {
+      identity,
+      request: {
+        method: 'POST',
+        path: '/api/course/generate-section',
+        headers: { cookie, origin: SITE, 'content-type': 'application/json' },
+        body: JSON.stringify({ courseId, sectionId, taskId }),
+      },
+      outbound: [
+        aiCompletionResponder(JSON.stringify({
+          title: 'Foundations',
+          questions: [{
+            order: 0,
+            question: 'Gravity attracts mass.',
+            type: 'true_false',
+            options: ['True', 'False'],
+            correctAnswer: 'True',
+            explanation: 'Gravity attracts mass.',
+            sourceIndex: 0,
+          }],
+          cards: [{
+            order: 0,
+            front: 'What attracts mass?',
+            back: 'Gravity.',
+            sourceIndex: 0,
+          }],
+        })),
+      ],
+    }
+  },
+  async 'nitro-flashcards-generate'(t) {
+    const { cookie, identity, userId } = await signedBetterAuthSession(t)
+    const { folderId, documentId, roomId, taskId } = await t.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Flashcards folder', documentCount: 1 })
+      const documentId = await ctx.db.insert('documents', {
+        userId,
+        folderId,
+        filename: 'notes.txt',
+        status: 'success',
+        fileSize: 120,
+        contentHash: SYNTHETIC_HASH,
+        sourceRevision: `sha256:${SYNTHETIC_HASH}`,
+      })
+      const roomId = await ctx.db.insert('flashcardRooms', {
+        userId,
+        folderId,
+        title: 'Ordinary Deck Room',
+        updatedAt: CLOCK,
+      })
+      const taskId = await ctx.db.insert('tasks', {
+        userId,
+        folderId,
+        type: 'flashcards-generation',
+        title: 'Generate flashcards',
+        status: 'pending',
+        createdAt: CLOCK,
+        updatedAt: CLOCK,
+      })
+      return { folderId, documentId, roomId, taskId }
+    })
+    return {
+      identity,
+      request: {
+        method: 'POST',
+        path: '/api/flashcards/generate',
+        headers: { cookie, origin: SITE, 'content-type': 'application/json' },
+        body: JSON.stringify({ folderId, roomId, taskId, cardCount: 6 }),
+      },
+      outbound: [
+        aiSearchResponder(userId, String(folderId), String(documentId)),
+        aiCompletionResponder(JSON.stringify({
+          title: 'Ordinary Deck',
+          cards: [{ order: 0, front: 'What does gravity pull?', back: 'Masses toward each other.', sourceIndex: 0 }],
+        })),
+      ],
+    }
+  },
+  async 'nitro-quiz-generate'(t) {
+    const { cookie, identity, userId } = await signedBetterAuthSession(t)
+    const { folderId, documentId, taskId } = await t.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Quiz folder', documentCount: 1 })
+      const documentId = await ctx.db.insert('documents', {
+        userId,
+        folderId,
+        filename: 'notes.txt',
+        status: 'success',
+        fileSize: 120,
+        contentHash: SYNTHETIC_HASH,
+        sourceRevision: `sha256:${SYNTHETIC_HASH}`,
+      })
+      const taskId = await ctx.db.insert('tasks', {
+        userId,
+        folderId,
+        type: 'quiz-generation',
+        title: 'Generate quiz',
+        status: 'pending',
+        createdAt: CLOCK,
+        updatedAt: CLOCK,
+      })
+      return { folderId, documentId, taskId }
+    })
+    return {
+      identity,
+      request: {
+        method: 'POST',
+        path: '/api/quiz/generate',
+        headers: { cookie, origin: SITE, 'content-type': 'application/json' },
+        body: JSON.stringify({ folderId, taskId, questionCount: 3 }),
+      },
+      outbound: [
+        aiSearchResponder(userId, String(folderId), String(documentId)),
+        aiCompletionResponder(JSON.stringify({
+          title: 'Ordinary Quiz',
+          questions: [{
+            order: 0,
+            question: 'Gravity pulls masses together.',
+            type: 'true_false',
+            options: ['True', 'False'],
+            correctAnswer: 'True',
+            explanation: 'Confirmed by notes.',
+            sourceIndex: 0,
+          }],
+        })),
+      ],
+    }
+  },
+  async 'nitro-rag-chat'(t) {
+    const { cookie, identity, userId } = await signedBetterAuthSession(t)
+    const { folderId, documentId } = await t.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Chat folder', documentCount: 1 })
+      const documentId = await ctx.db.insert('documents', {
+        userId,
+        folderId,
+        filename: 'notes.txt',
+        status: 'success',
+        fileSize: 120,
+        r2Key: 'ordinary/notes.txt',
+        contentHash: SYNTHETIC_HASH,
+        sourceRevision: `sha256:${SYNTHETIC_HASH}`,
+      })
+      return { folderId, documentId }
+    })
+    return {
+      identity,
+      request: {
+        method: 'POST',
+        path: '/api/rag/chat',
+        headers: { cookie, origin: SITE, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          folderId,
+          query: 'Explain gravity',
+          model: 'google/gemini-2.5-flash',
+          stream: false,
+          scope: { folderIds: [folderId] },
+        }),
+      },
+      outbound: [
+        aiSearchResponder(userId, String(folderId), String(documentId)),
+        {
+          method: 'GET',
+          urlPrefix: 'https://r2.parity.invalid/',
+          status: 200,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+          body: 'Gravity pulls masses toward each other proportional to their mass.',
+        },
+        aiCompletionResponder('Gravity pulls masses together.'),
+      ],
+    }
+  },
+  async 'nitro-audio-overview-generate'(t) {
+    const { cookie, identity, userId } = await signedBetterAuthSession(t)
+    const { folderId, documentId, roomId } = await t.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Audio folder', documentCount: 1 })
+      const documentId = await ctx.db.insert('documents', {
+        userId,
+        folderId,
+        filename: 'notes.txt',
+        status: 'success',
+        fileSize: 120,
+        contentHash: SYNTHETIC_HASH,
+        sourceRevision: `sha256:${SYNTHETIC_HASH}`,
+      })
+      const roomId = await ctx.db.insert('audioOverviewRooms', {
+        userId,
+        folderId,
+        title: 'Ordinary Audio Room',
+        createdAt: CLOCK,
+        updatedAt: CLOCK,
+      })
+      return { folderId, documentId, roomId }
+    })
+    return {
+      identity,
+      request: {
+        method: 'POST',
+        path: '/api/audio-overview/generate',
+        headers: { cookie, origin: SITE, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          folderId,
+          roomId,
+          scope: { mode: 'explicit', documentIds: [documentId] },
+          preferences: { lengthMinutes: 5, complexity: 'beginner' },
+          hostNames: { hostA: 'Alex', hostB: 'Sam' },
+          idempotencyKey: 'parity_nitro_audio_generate_01',
+        }),
+      },
+      outbound: [
+        {
+          method: 'POST',
+          url: AUDIO_WORKER_START_URL,
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ started: true }),
+        },
+      ],
     }
   },
 } satisfies Record<string, (t: Backend) => Promise<Input>>

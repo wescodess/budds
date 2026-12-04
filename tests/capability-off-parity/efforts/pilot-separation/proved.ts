@@ -8,6 +8,7 @@ import type { Backend } from '../../convex-test-adapter'
 import { CLOCK } from '../../environment'
 import type { ProvedCase, ProvedModule } from '../../proved'
 import { missingId } from './fixtures'
+import { helperProvedModules } from './proved-helpers'
 
 const IDENTITY = { name: 'Ordinary learner', tokenIdentifier: 'https://fixture.invalid|proved-learner' }
 const SIGNED_IN = async () => ({ identity: IDENTITY })
@@ -649,4 +650,5 @@ export const provedModules: ProvedModule[] = [
       },
     ],
   },
+  ...helperProvedModules,
 ]
