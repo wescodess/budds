@@ -1591,5 +1591,250 @@
     "id": "nitro-quiz-assess-attempt",
     "entry": "nitro:POST /api/quiz/assess-attempt",
     "mode": "success"
+  },
+  {
+    "id": "reports-build-batch-off",
+    "entry": "convex:learnV2MeasurementReports:buildReportBatch",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Measurement report runs cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "scheduled-reports-build-batch-off",
+    "entry": "scheduled:convex:learnV2MeasurementReports:buildReportBatch",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Measurement report runs cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "retention-purge-response-copies",
+    "entry": "convex:learnV2Retention:purgeResponseCopies",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Measurement responses cannot exist while responses are off"
+    }
+  },
+  {
+    "id": "scheduled-retention-purge-response-copies",
+    "entry": "scheduled:convex:learnV2Retention:purgeResponseCopies",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Measurement responses cannot exist while responses are off"
+    }
+  },
+  {
+    "id": "measurement-items-invalidate-family",
+    "entry": "convex:learnV2MeasurementItems:invalidateFamily",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Measurement families cannot exist while measurement is off"
+    }
+  },
+  {
+    "id": "scheduled-measurement-items-invalidate-family",
+    "entry": "scheduled:convex:learnV2MeasurementItems:invalidateFamily",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Measurement families cannot exist while measurement is off"
+    }
+  },
+  {
+    "id": "mastery-score-submission",
+    "entry": "convex:learnV2Mastery:scoreMasterySubmission",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Measurement responses cannot exist while scoring and responses are off"
+    }
+  },
+  {
+    "id": "mastery-begin-sealed-scoring",
+    "entry": "convex:learnV2Mastery:beginSealedMasteryScoring",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Measurement responses cannot exist while scoring is off"
+    }
+  },
+  {
+    "id": "scheduled-mastery-begin-sealed-scoring",
+    "entry": "scheduled:convex:learnV2Mastery:beginSealedMasteryScoring",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Measurement responses cannot exist while scoring is off"
+    }
+  },
+  {
+    "id": "mastery-register-sealed-scoring",
+    "entry": "convex:learnV2Mastery:registerSealedMasteryScoring",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Measurement responses cannot exist while scoring is off"
+    }
+  },
+  {
+    "id": "scheduled-mastery-register-sealed-scoring",
+    "entry": "scheduled:convex:learnV2Mastery:registerSealedMasteryScoring",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Measurement responses cannot exist while scoring is off"
+    }
+  },
+  {
+    "id": "mastery-record-scoring-receipt",
+    "entry": "convex:learnV2Mastery:recordMasteryScoringReceipt",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Measurement scoring executions cannot exist while scoring is off"
+    }
+  },
+  {
+    "id": "scheduled-mastery-record-scoring-receipt",
+    "entry": "scheduled:convex:learnV2Mastery:recordMasteryScoringReceipt",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Measurement scoring executions cannot exist while scoring is off"
+    }
+  },
+  {
+    "id": "mastery-fail-sealed-scoring",
+    "entry": "convex:learnV2Mastery:failSealedMasteryScoring",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Measurement responses cannot exist while scoring is off"
+    }
+  },
+  {
+    "id": "scheduled-mastery-fail-sealed-scoring",
+    "entry": "scheduled:convex:learnV2Mastery:failSealedMasteryScoring",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Measurement responses cannot exist while scoring is off"
+    }
+  },
+  {
+    "id": "mastery-commit-sealed-attempt",
+    "entry": "convex:learnV2Mastery:commitSealedMasteryAttempt",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Measurement responses and scoring executions cannot exist while scoring is off"
+    }
+  },
+  {
+    "id": "scheduled-mastery-commit-sealed-attempt",
+    "entry": "scheduled:convex:learnV2Mastery:commitSealedMasteryAttempt",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Measurement responses and scoring executions cannot exist while scoring is off"
+    }
+  },
+  {
+    "id": "adaptive-canvas-record-submission-outcome",
+    "entry": "convex:learnAdaptiveCanvas:recordCanvasSubmissionOutcome",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Measurement responses cannot exist while responses are off"
+    }
+  },
+  {
+    "id": "scheduled-adaptive-canvas-record-submission-outcome",
+    "entry": "scheduled:convex:learnAdaptiveCanvas:recordCanvasSubmissionOutcome",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Measurement responses cannot exist while responses are off"
+    }
+  },
+  {
+    "id": "due-work-continue-sweep",
+    "entry": "convex:learnV2MeasurementDueWork:continueDelayedCheckSweep",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Delayed-check sweep returns the disabled envelope while measurement capabilities are off"
+    }
+  },
+  {
+    "id": "scheduled-due-work-continue-sweep",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:continueDelayedCheckSweep",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Delayed-check sweep returns the disabled envelope while measurement capabilities are off"
+    }
+  },
+  {
+    "id": "due-work-process",
+    "entry": "convex:learnV2MeasurementDueWork:processDelayedCheckWork",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Delayed-check work items cannot exist while measurement capabilities are off"
+    }
+  },
+  {
+    "id": "scheduled-due-work-process",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:processDelayedCheckWork",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Delayed-check work items cannot exist while measurement capabilities are off"
+    }
+  },
+  {
+    "id": "due-work-apply",
+    "entry": "convex:learnV2MeasurementDueWork:applyDelayedCheckWork",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Delayed-check work items cannot exist while measurement capabilities are off"
+    }
+  },
+  {
+    "id": "scheduled-due-work-apply",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:applyDelayedCheckWork",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Delayed-check work items cannot exist while measurement capabilities are off"
+    }
+  },
+  {
+    "id": "due-work-materialize-eligibility",
+    "entry": "convex:learnV2MeasurementDueWork:materializeDelayedCheckEligibility",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Cron-initiated eligibility materialization returns the disabled envelope while capabilities are off"
+    }
+  },
+  {
+    "id": "scheduled-due-work-materialize-eligibility",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:materializeDelayedCheckEligibility",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Cron-initiated eligibility materialization returns the disabled envelope while capabilities are off"
+    }
+  },
+  {
+    "id": "assistance-authorize-practice",
+    "entry": "convex:learnV2Assistance:authorizePracticeAssistance",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Post-seal assessment opportunities and response slots cannot exist while responses are off"
+    }
+  },
+  {
+    "id": "cron-materialize-delayed-checks",
+    "entry": "cron:materialize Learn V2 delayed checks",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Delayed-check cron returns the disabled envelope while measurement capabilities are off"
+    }
+  },
+  {
+    "id": "cron-purge-response-rejections",
+    "entry": "cron:purge expired Learn V2 response rejections",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Only measurement-plane response receipts are read and deleted"
+    }
+  },
+  {
+    "id": "cron-purge-report-access-audits",
+    "entry": "cron:purge expired report access audits",
+    "mode": "success"
   }
 ]

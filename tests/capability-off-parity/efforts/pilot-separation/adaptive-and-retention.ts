@@ -403,25 +403,3 @@ export const adaptiveAndRetentionSetup = {
     }
   },
 } satisfies Record<string, (t: Backend) => Promise<Input>>
-
-// Ready for #683 inertWhileOff: buildReportBatch returns null immediately when
-// LEARN_MEASUREMENT_CAPABILITIES.reports is false, yet static reachability still
-// classifies it as a writer requiring persisted writes.
-export const reportsPendingInertWhileOffSetup = {
-  async 'reports-build-batch-off'(t: Backend): Promise<Input> {
-    await ordinaryUser(t, learner)
-    return {
-      args: {
-        reportRunId: missingId('learnMeasurementReportRuns') as Id<'learnMeasurementReportRuns'>,
-      },
-    }
-  },
-  async 'scheduled-reports-build-batch-off'(t: Backend): Promise<Input> {
-    await ordinaryUser(t, learner)
-    return {
-      args: {
-        reportRunId: missingId('learnMeasurementReportRuns') as Id<'learnMeasurementReportRuns'>,
-      },
-    }
-  },
-} satisfies Record<string, (t: Backend) => Promise<Input>>
