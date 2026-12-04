@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { toast } from 'vue-sonner'
 import { getErrorMessage } from '~~/shared/errors'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '~~/shared/learn-v2-measurement-storage-manifest'
 import { useMediaQuery } from '@vueuse/core'
 import {
   FolderOpen,
@@ -435,6 +436,7 @@ useHorizontalSwipeGesture({
             </div>
           </UiSidebarGroupContent>
         </UiSidebarGroup>
+        <LearnMeasurementReportSidebarItem v-if="LEARN_MEASUREMENT_CAPABILITIES.reports" />
       </UiSidebarContent>
 
       <div class="border-t border-sidebar-border p-3">

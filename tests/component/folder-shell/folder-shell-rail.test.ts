@@ -10,6 +10,8 @@ const mockCoursesError = ref<Error | null>(null)
 mockNuxtImport('useUserSession', () => {
   return () => ({
     signOut: vi.fn(),
+    loggedIn: ref(true),
+    ready: ref(true),
   })
 })
 
@@ -58,7 +60,7 @@ describe('FolderShellRail', () => {
     expect(wrapper.get('[data-testid="rail-item-knowledge"]').exists()).toBe(true)
   })
 
-  it('[P2] names an untitled V1 record Course', async () => {
+  it('[P2] names an untitled V1 record Void', async () => {
     mockMatchMedia({ mobile: false, touch: false })
     mockCourses.value = [{ _id: 'course-1', title: '  ', createdAt: 1 }]
     const Rail = (await import('~/components/folder-shell/FolderShellRail.vue')).default
@@ -81,7 +83,40 @@ describe('FolderShellRail', () => {
       },
     })
 
-    expect(wrapper.get('[data-testid="rail-void-course-course-1"]').text()).toBe('Course')
+    expect(wrapper.get('[data-testid="rail-void-course-course-1"]').text()).toBe('Void')
+    mockCourses.value = []
+  })
+
+  it('[P2] badges a V1 record as Learn in the compact touch details', async () => {
+    mockMatchMedia({ mobile: false, touch: true })
+    mockCourses.value = [{ _id: 'course-1', title: 'Cell biology', createdAt: 1 }]
+    const Rail = (await import('~/components/folder-shell/FolderShellRail.vue')).default
+
+    const wrapper = await mountSuspended(Rail, {
+      attachTo: document.body,
+      props: {
+        folderId: 'folder-1' as any,
+        folder: {
+          _id: 'folder-1',
+          name: 'Biology 101',
+          color: null,
+        } as any,
+        activeTab: 'learn',
+        activeConversationId: null,
+        activeVoidId: null,
+        compact: true,
+        hidden: false,
+        mobileExpanded: false,
+        drawerSection: null,
+      },
+    })
+
+    const item = wrapper.findAllComponents({ name: 'FolderShellRailItem' }).find(node => node.props('label') === 'Cell biology')!
+    ;(item.vm as unknown as { popoverOpen: boolean }).popoverOpen = true
+    await vi.waitFor(() => expect([...document.body.querySelectorAll('p')].some(node => node.textContent?.trim() === 'Cell biology')).toBe(true))
+    const badge = [...document.body.querySelectorAll('p')].find(node => node.previousElementSibling?.textContent?.trim() === 'Cell biology')
+    expect(badge?.textContent?.trim()).toBe('Learn')
+    wrapper.unmount()
     mockCourses.value = []
   })
 

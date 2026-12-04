@@ -78,6 +78,31 @@ describe('Better Auth with the Convex adapter', () => {
     expect((await signIn('https://untrusted.invalid/app')).status).toBe(403)
   })
 
+  test('returns a cancelled Google sign-in to login with the original Void destination intact', async () => {
+    const t = createTestBackend()
+    const callbackURL = '/app/learn/void/thread_1?activity=older#history'
+    const errorCallbackURL = `/login?${new URLSearchParams({ redirect: callbackURL })}`
+    const signIn = await t.fetch('/api/auth/sign-in/social', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: siteUrl },
+      body: JSON.stringify({ provider: 'google', callbackURL, errorCallbackURL }),
+    })
+    expect(signIn.status).toBe(200)
+    const { url } = await signIn.json()
+    const state = new URL(url).searchParams.get('state')
+    expect(state).toBeTruthy()
+
+    const query = new URLSearchParams({ state: state!, error: 'access_denied' })
+    const cancelled = await t.fetch(`/api/auth/callback/google?${query}`, {
+      headers: { cookie: cookies(signIn), origin: siteUrl },
+      redirect: 'manual',
+    })
+    expect(cancelled.status).toBe(302)
+    const location = new URL(cancelled.headers.get('location')!, siteUrl)
+    expect(location.pathname).toBe('/login')
+    expect(Object.fromEntries(location.searchParams)).toEqual({ redirect: callbackURL, error: 'access_denied' })
+  })
+
   test('creates a local session, verifies a Convex JWT, and revokes both paths on sign-out', async () => {
     const t = createTestBackend()
     const signedUp = await t.fetch('/api/auth/sign-up/email', {

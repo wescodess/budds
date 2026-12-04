@@ -5,6 +5,7 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   schedule:
     - cron: '0 6 * * 0'
   workflow_dispatch:
@@ -207,6 +208,8 @@ jobs:
         uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Install pnpm
         uses: pnpm/action-setup@v6
         with:
@@ -225,6 +228,13 @@ jobs:
           pnpm test:learn-v2:component
       - name: Replay D1 parent goldens
         run: pnpm exec vitest run --config tests/fixtures/c4-off-parity/d1.config.ts
+      - name: Check capability-off parity
+        env:
+          PARITY_DEV_COMMIT: ${{ github.base_ref == 'dev' && github.event.pull_request.base.sha || 'origin/dev' }}
+          PARITY_REQUIRE_EFFORT: ${{ contains(github.event.pull_request.labels.*.name, 'learn-dark-merge') }}
+        run: |
+          node tests/capability-off-parity/gate.mjs check
+          node tests/capability-off-parity/gate.mjs sentinels
 
   learn-v2-long-contracts:
     name: Learn V2 long contracts (${{ matrix.suite }})

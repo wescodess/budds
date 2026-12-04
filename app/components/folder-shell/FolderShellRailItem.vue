@@ -101,7 +101,7 @@ const longPressStop = onLongPress(
         <span
           v-if="count !== undefined && count !== null"
           :class="[
-            'relative z-10 shrink-0 overflow-hidden rounded-full bg-muted text-[10px] font-medium text-muted-foreground transition-[max-width,opacity,transform,padding] duration-200 ease-out',
+            'relative z-10 shrink-0 overflow-hidden rounded-full bg-muted text-[10px] font-medium text-foreground transition-[max-width,opacity,transform,padding] duration-200 ease-out',
             compact ? 'max-w-0 translate-x-1 px-0 py-0 opacity-0' : 'max-w-12 translate-x-0 px-1.5 py-px opacity-100',
           ]"
         >
@@ -154,7 +154,7 @@ const longPressStop = onLongPress(
         <span
           v-if="count !== undefined && count !== null"
           :class="[
-            'relative z-10 shrink-0 overflow-hidden rounded-full bg-muted text-[10px] font-medium text-muted-foreground transition-[max-width,opacity,transform,padding] duration-200 ease-out',
+            'relative z-10 shrink-0 overflow-hidden rounded-full bg-muted text-[10px] font-medium text-foreground transition-[max-width,opacity,transform,padding] duration-200 ease-out',
             compact ? 'max-w-0 translate-x-1 px-0 py-0 opacity-0' : 'max-w-12 translate-x-0 px-1.5 py-px opacity-100',
           ]"
         >
@@ -220,7 +220,7 @@ const longPressStop = onLongPress(
     <span
       v-if="count !== undefined && count !== null"
       :class="[
-        'relative z-10 shrink-0 overflow-hidden rounded-full bg-muted text-[10px] font-medium text-muted-foreground transition-[max-width,opacity,transform,padding] duration-200 ease-out',
+        'relative z-10 shrink-0 overflow-hidden rounded-full bg-muted text-[10px] font-medium text-foreground transition-[max-width,opacity,transform,padding] duration-200 ease-out',
         compact ? 'max-w-0 translate-x-1 px-0 py-0 opacity-0' : 'max-w-12 translate-x-0 px-1.5 py-px opacity-100',
       ]"
     >

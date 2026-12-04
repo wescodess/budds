@@ -153,6 +153,14 @@ async function fillAnswer(wrapper: VueWrapper, text = ANSWER) {
 }
 function acceptArgs(call = 0) { return accept.mock.calls[call]![0] as { threadId: string, activityId: string, studySessionId: string, expectedSessionRevision: number, expectedRevision: number, response: string, confidence: number, idempotencyKey: string } }
 
+function expectNeutralUnavailableCard(wrapper: VueWrapper) {
+  const card = wrapper.get('[data-testid="learn-canvas-check-unavailable"]')
+  expect(card.get('h2').text()).toBe('Your check isn’t ready yet')
+  expect(card.get('p').text()).toBe('This check isn’t available right now. Keep studying as usual.')
+  expect(card.text()).not.toMatch(/Today|will show|replacement|another check|haven’t seen/i)
+  expect(card.get('[data-testid="learn-canvas-check-leave"]').text()).toBe('Back to Learn')
+}
+
 describe('Canvas check', () => {
   beforeEach(() => {
     assessmentData.value = open()
@@ -185,10 +193,19 @@ describe('Canvas check', () => {
   })
 
   describe('admission', () => {
+    it.each(['cancelled', 'abandoned'] as const)('shows the same neutral card when an opened check is then %s', async (phase) => {
+      const wrapper = await mountCheck()
+      expect(wrapper.find('[data-testid="learn-canvas-check-question"]').exists()).toBe(true)
+      assessmentData.value = assessment(phase, null, 3)
+      await nextTick()
+      expectNeutralUnavailableCard(wrapper)
+      expect(wrapper.find('[data-testid="learn-canvas-check-question"]').exists()).toBe(false)
+    })
+
     it.each(['cancelled', 'abandoned', 'preparing'] as const)('shows the unavailable card and no question for a delivered check in %s', async (phase) => {
       assessmentData.value = assessment(phase, null, 2)
       const wrapper = await mountCheck()
-      expect(wrapper.find('[data-testid="learn-canvas-check-unavailable"]').text()).toContain('Your check isn’t ready yet')
+      expectNeutralUnavailableCard(wrapper)
       expect(wrapper.find('[data-testid="learn-canvas-check-question"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="learn-canvas-check-start"]').exists()).toBe(false)
       expect(todayCommands).not.toHaveBeenCalled()

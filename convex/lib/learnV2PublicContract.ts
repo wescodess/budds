@@ -269,7 +269,7 @@ const reportRunReference = v.object({
   enrollmentStartAt: v.number(), enrollmentEndAt: v.number(), cutoff: v.number(),
 })
 export const reportDiscoveryValidator = v.object({
-  ...reportDiscoveryArgs, status: literals(['available', 'disabled']), isComplete: v.boolean(),
+  ...reportDiscoveryArgs, status: literals(['available', 'disabled']), isComplete: v.boolean(), serverTime: v.optional(v.number()),
   grants: v.array(v.object({
     viewerGrantId: requestReportArgs.viewerGrantId, cohortVersion: v.string(), epoch: v.string(), protocolVersion: v.string(), expiresAt: v.number(),
     enrollableFrom: v.number(), latestRun: v.union(reportRunReference, v.null()),

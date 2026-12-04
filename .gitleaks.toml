@@ -28,6 +28,13 @@ paths = ['''(?:^|/)tests/fixtures/c4-off-parity/c5-state-dev-[0-9a-f]{8}\.json$'
 regexes = ['''(?m)^[ \t]*"idempotencyKey"[ \t]*:[ \t]*"(?:[^"\\\r\n]|\\.)*"[ \t]*,?[ \t\r]*$''']
 
 [[allowlists]]
+description = "SHA-256 of the synthetic calendar webhook notification in the capability-off bootstrap"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(?:^|/)tests/capability-off-parity/efforts/bootstrap/golden\.json$''']
+regexes = ['''^3890a32f0496b38e4b1e6b65d342487dd172c87fca9aba3b2dd55ec4a2b8cc50$''']
+
+[[allowlists]]
 description = "Scorer corpus fixtures hold SHA-256 content digests, not credentials"
 targetRules = ["generic-api-key"]
 paths = ['''(?:^|/)tests/fixtures/learn-v2-scorer/(?:corpus|manifest)\.v1\.json$''']

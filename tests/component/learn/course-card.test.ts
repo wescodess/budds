@@ -86,7 +86,7 @@ describe('CourseCard', () => {
   it('names the course in its progress label', async () => {
     const Comp = await import(componentPath)
     const wrapper = await mountSuspended(Comp.default, { props: { course: baseCourse } })
-    expect(wrapper.find('[role="progressbar"]').attributes('aria-label')).toBe('Course progress: 42%')
+    expect(wrapper.find('[role="progressbar"]').attributes('aria-label')).toBe('Void progress: 42%')
   })
 
   it('shows no status badge for ready courses', async () => {
