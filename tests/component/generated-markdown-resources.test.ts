@@ -425,6 +425,13 @@ describe('fallback scanner work', () => {
     ['colon runs', `${':'.repeat(30_000)} ${':'.repeat(29_000)}`],
     ['line-ending frontmatter', `---${'\n'.repeat(59_000)}`],
     ['frontmatter-like lines', '--- x\n'.repeat(10_000)],
+    ['unclosed definition titles', '[a]: b "\n'.repeat(7_000)],
+    ['multiline definitions', '[a\nb]:\nc\n'.repeat(6_000)],
+    ['multiline labels', '[x\n]\n'.repeat(10_000)],
+    ['fences in list items', '- a\n  ```\n'.repeat(5_000)],
+    ['indented fences ended by quotes', '    ```\n> \n'.repeat(5_000)],
+    ['blank list items', '-\n\n'.repeat(15_000)],
+    ['table rows', '| a | b |\n|---|---|\n'.repeat(3_000)],
   ])('stays linear on %s', async (_name, source) => {
     expect(source.length).toBeLessThanOrEqual(limits.source)
     const started = performance.now()

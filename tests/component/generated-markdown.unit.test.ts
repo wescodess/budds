@@ -220,6 +220,70 @@ describe('passive generated content policy', () => {
     expect(normalizeAssistantCitations(expected)).toBe(expected)
   })
 
+  it.each([
+    'hello\n    ```\n    foo\n```\nSource 2',
+    '    ```\n> \n```\n> Source 2',
+    '    ```\n- x\n```\nSource 2',
+    '    ~~~\n    x\n~~~\nSource 2',
+    '- a\n  ```\n  foo\n```\nSource 2',
+    '1. a\n   ```\n   foo\n```\nSource 2',
+    '> - a\n>   ```\n>   foo\n```\nSource 2',
+    '-\n  ```\n  foo\n```\nSource 2',
+    '- a\n  ~~~\n  foo\n~~~\nSource 2',
+    '> hello\n> 2. ```\n> foo\n```\nSource 2',
+    '- hello\n  2. ```\n  foo\n```\nSource 2',
+    '1. \n    \n    (Source 1)',
+    '>     x\n      Source 2\n2.  \tx Source 1',
+  ])('reads indented fences, list items and quotes as CommonMark nests them in %j', async (source) => {
+    expect(await richCitations(source)).toEqual([])
+    expect(fallbackCitations(source)).toEqual([])
+    expect(normalizeAssistantCitations(source)).toBe(source)
+  })
+
+  it('never cites inside a paragraph whose code span a nested list item may close', async () => {
+    const source = '> `a\n> 2. ```\n> Source 1'
+    expect(await richCitations(source)).toEqual([1])
+    expect(fallbackCitations(source)).toEqual([])
+    expect(normalizeAssistantCitations(source)).toBe(source)
+  })
+
+  it.each([
+    '[a\nb]: https://example.com "Source 1"',
+    '[a\nb]: javascript:alert(1) "Source 1"',
+    '> [a\n> b]: https://example.com "Source 2"',
+    '[a]: https://example.com\n"Source 2"',
+    '[a]:\nhttps://example.com "Source 2"',
+    '> - [a]:\n\t>     "Source 2"',
+  ])('keeps a reference definition spanning lines literal in %j', async (source) => {
+    expect(await richCitations(source)).toEqual([])
+    expect(fallbackCitations(source)).toEqual([])
+    expect(normalizeAssistantCitations(source)).toBe(source)
+  })
+
+  it.each([
+    ['[Source 1: x\n]\n    Source 2', '[1]\n    [2]'],
+    ['[Source 1: x\n]\n2. ~~~\n   Source 2\n   ~~~', '[1]\n2. ~~~\n   [2]\n   ~~~'],
+    ['[Source 1: a\r][a]: https://x.test\r\n\t> (Source 2)<', '[1][a]: https://x.test\r\n\t> [2]<'],
+  ])('normalizes a citation spanning a line break exactly once in %j', (source, expected) => {
+    expect(normalizeAssistantCitations(source)).toBe(expected)
+    expect(normalizeAssistantCitations(expected)).toBe(expected)
+  })
+
+  it.each([
+    ['[Source 1: x\n\n]', '[[1]: x\n\n]'],
+    ['[Source 1: x\r\n\r\n]', '[[1]: x\r\n\r\n]'],
+  ])('never joins a citation label across a blank line in %j', (source, expected) => {
+    expect(normalizeAssistantCitations(source)).toBe(expected)
+  })
+
+  it.each([
+    ['> a\n    Source 1', [1]],
+    ['a | b\n--|--\nc | d\n    Source 1', []],
+  ])('reads lazy paragraph lines and table rows as CommonMark does in %j', async (source, citations) => {
+    expect(await richCitations(source)).toEqual(citations)
+    expect(fallbackCitations(source)).toEqual(citations)
+  })
+
   it('closes a parenthesized title at its first parenthesis, so text after it ends the link', () => {
     expect(normalizeAssistantCitations('[Source 1](https://example.invalid (a (b) Source 2))')).toBe('[1](https://example.invalid (a (b) [2]))')
   })
@@ -663,6 +727,60 @@ describe('V1 and chat Mermaid source grammar', () => {
     'classDiagram\ndirection LR\nclass A',
   ])('admits a direction on its own line in %j', (source) => {
     expect(validateCompatibilityMermaid(source)).toEqual({ description: 'Diagram' })
+  })
+
+  it.each([
+    'click A href "/internal/admin"',
+    'style A fill:#f00',
+    'classDef c fill:#f00',
+    'class C0',
+    'accDescr: second',
+  ])('refuses a class statement %j behind an empty label', (statement) => {
+    expect(validateCompatibilityMermaid(`classDiagram\nclass A\n"" ${statement}`)).toBeNull()
+  })
+
+  it.each([
+    'A"1"--"2"B',
+    'A"1"-->B',
+    'A~T~"1" -- B',
+    'C0 ~T~ --> D0',
+    'A < -- B',
+    'A * -- B',
+    'A o -- B',
+    'A () -- B',
+  ])('admits and counts the class relation %j however it is spaced', (relation) => {
+    expect(validateCompatibilityMermaid(`classDiagram\n${relation}`)).toEqual({ description: 'Diagram' })
+    expect(validateCompatibilityMermaid(`classDiagram\n${`${relation}\n`.repeat(70)}`)).toBeNull()
+  })
+
+  it('admits a spaced generic class member', () => {
+    expect(validateCompatibilityMermaid('classDiagram\nC0 ~T~ : +x')).toEqual({ description: 'Diagram' })
+  })
+
+  it('bounds class namespaces by depth and count', () => {
+    const nested = (depth: number) => `classDiagram\n${Array.from({ length: depth }, (_, i) => `namespace N${i} {\n`).join('')}class Z\n${'}\n'.repeat(depth)}`
+    const sequential = (count: number) => `classDiagram\n${Array.from({ length: count }, (_, i) => `namespace N${i} {\nclass C${i}\n}`).join('\n')}`
+    expect(validateCompatibilityMermaid(nested(4))).toEqual({ description: 'Diagram' })
+    expect(validateCompatibilityMermaid(nested(5))).toBeNull()
+    expect(validateCompatibilityMermaid(nested(10))).toBeNull()
+    expect(validateCompatibilityMermaid(sequential(3))).toEqual({ description: 'Diagram' })
+    expect(validateCompatibilityMermaid(sequential(35))).toBeNull()
+    expect(validateCompatibilityMermaid(`classDiagram\n${Array.from({ length: 35 }, (_, i) => `namespace N${i} {\nclass A\n}`).join('\n')}`)).toBeNull()
+  })
+
+  it.each(['end ""', 'end A', 'end'])('refuses subgraphs opened behind empty labels and closed by %j', (close) => {
+    const depth = 20
+    expect(validateCompatibilityMermaid(`flowchart TD\n${Array.from({ length: depth }, (_, i) => `"" subgraph s${i}`).join('\n')}\nA\n${`${close}\n`.repeat(depth)}`)).toBeNull()
+    expect(validateCompatibilityMermaid(`flowchart TD\nsubgraph s\nA\n${close}`)).toEqual(close === 'end' ? { description: 'Diagram' } : null)
+  })
+
+  it('counts notes, activations and central connections as sequence messages', () => {
+    expect(validateCompatibilityMermaid('sequenceDiagram\nA->>+B: m\nNote over A: x\nactivate A\ndeactivate A\nB-->>-A: r')).toEqual({ description: 'Diagram' })
+    expect(validateCompatibilityMermaid(`sequenceDiagram\n${'Note over A: x\n'.repeat(100)}`)).toBeNull()
+    expect(validateCompatibilityMermaid(`sequenceDiagram\nA->>B: hi\n${'activate A\n'.repeat(150)}`)).toBeNull()
+    expect(validateCompatibilityMermaid(`sequenceDiagram\n${'A->>+B: m\nB-->>-A: r\n'.repeat(20)}`)).toBeNull()
+    expect(validateCompatibilityMermaid('sequenceDiagram\nA()->>()B: hi')).toBeNull()
+    expect(validateCompatibilityMermaid(`sequenceDiagram\n${'A()->>()B: hi\n'.repeat(30)}`)).toBeNull()
   })
 
   it('counts half-arrow sequence messages and every edge of an endpoint group', () => {

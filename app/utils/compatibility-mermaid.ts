@@ -41,7 +41,8 @@ const refusedStatements: Record<Family, readonly string[]> = {
   class: ['click', 'call', 'callback', 'link', 'href', 'style', 'classDef', 'cssClass'],
   mindmap: [],
 }
-const flowchartKeywords = new Set(refusedStatements.flowchart)
+// Mermaid's flowchart lexer tries these before a node name at every token start, so `end-x` or `""end` still reads `end`.
+const flowchartKeyword = /(?:(?:call|href|click)(?:\s|$)|(?:style|default|linkStyle|interpolate|classDef|class|flowchart-elk|swimlane-beta|graph|flowchart|subgraph|end|_self|_blank|_parent|_top)\b)/y
 const colourBlock = /^(?:rect|box)\b/i
 const longerIdentifier = /^-?[\p{L}\p{N}_]/u
 const classMemberUse = /^\s*[(:]/
@@ -76,7 +77,7 @@ const nodeCharacter = /[A-Za-z0-9!"#$%&'*+.`?\\_/]/
 const idBreak = /[\s"[\](){}|]/
 type EdgeFamily = 'solid' | 'thick' | 'dotted'
 type Frame = 'text' | 'trapezoid' | 'ellipse'
-type FlowStatement = { text: string; code: string; labels: string[] }
+type FlowStatement = { text: string; code: string; labels: string[]; keywords: string[] }
 const describes = /acc(?:Title|Descr)\s*:/y
 
 function runLengths(code: string, char: string): Int32Array {
@@ -112,11 +113,13 @@ function flowchartStatements(line: string, tally: Tally): FlowStatement[] | null
   const statements: FlowStatement[] = []
   let labels: string[] = []
   let code: string[] = []
+  let keywords: string[] = []
   let statementStart = 0
   const endStatement = (end: number) => {
-    statements.push({ text: s.slice(statementStart, end), code: code.join(''), labels })
+    statements.push({ text: s.slice(statementStart, end), code: code.join(''), labels, keywords })
     labels = []
     code = []
+    keywords = []
     statementStart = end + 1
   }
 
@@ -200,7 +203,7 @@ function flowchartStatements(line: string, tally: Tally): FlowStatement[] | null
     if (char === 'a' && describes.test(s)) {
       // Mermaid reads the rest of the line as the title or description, `;` included.
       endStatement(at)
-      statements.push({ text: s.slice(at), code: '', labels: [] })
+      statements.push({ text: s.slice(at), code: '', labels: [], keywords: [] })
       return statements
     }
     if (char === '"') {
@@ -214,6 +217,14 @@ function flowchartStatements(line: string, tally: Tally): FlowStatement[] | null
     if (isSpace(char)) {
       code.push(char)
       at++
+      continue
+    }
+    flowchartKeyword.lastIndex = at
+    const keyword = flowchartKeyword.exec(s)
+    if (keyword) {
+      keywords.push(keyword[0].trim())
+      code.push(keyword[0])
+      at += keyword[0].length
       continue
     }
     const edgeId = lastAt[at]!
@@ -311,7 +322,9 @@ function flowchartStatement(statement: string, tally: Tally, view?: FlowStatemen
   if (opensSubgraph ? statement.includes('\\') : statement.replace(slantedShape, '').includes('\\')) return false
   const lexed = view ?? flowchartStatements(statement, tally)?.[0]
   if (!lexed || lexed.text.trim() !== statement) return false
-  const { code, labels } = lexed
+  const { code, labels, keywords } = lexed
+  // A keyword anywhere but at the start of its own statement would open or close a block, or style a node, unseen.
+  if (keywords.length > 1 || (keywords.length && !(statement === 'end' || (opensSubgraph && keywords[0] === 'subgraph')))) return false
   // Any `>` left outside a link would open label text Mermaid draws without it, and
   // a `;` left in code (inside an edge identifier) would hide a statement from these checks.
   if (tagLike.test(code) || labels.some(flowLabelRefused) || /[>;]/.test(code.replace(flowLink, ' '))) return false
@@ -325,7 +338,6 @@ function flowchartStatement(statement: string, tally: Tally, view?: FlowStatemen
   const groups = code.split(flowLink).map(group => group.split('&').length)
   for (let at = 1; at < groups.length; at++) tally.edges += groups[at - 1]! * groups[at]!
   for (const id of code.replace(flowLink, ' ').split(/[\s&\0]+/)) {
-    if (flowchartKeywords.has(id)) return false
     if (id) tally.entities.add(id)
   }
   return true
@@ -347,16 +359,17 @@ const trimmedStart = (text: string, start: number, end: number) => {
 }
 
 /** `sender arrow receiver: text`, read in one pass: everything before the first colon, then the leftmost arrow. */
-function sequenceMessage(statement: string): [string, string, string] | null {
+function sequenceMessage(statement: string): { from: string; to: string; text: string; activates: boolean } | null {
   const colon = statement.indexOf(':')
   if (colon < 0) return null
   const head = statement.slice(0, colon)
   const arrow = sequenceArrow.exec(head)
   if (!arrow) return null
   let receiver = arrow.index + arrow[0].length
-  if (charIn('+-', head[receiver])) receiver++
+  const activates = charIn('+-', head[receiver])
+  if (activates) receiver++
   receiver = trimmedStart(head, receiver, head.length)
-  return [head.slice(0, trimmedEnd(head, 0, arrow.index)), head.slice(receiver, trimmedEnd(head, receiver, head.length)), statement.slice(colon + 1)]
+  return { from: head.slice(0, trimmedEnd(head, 0, arrow.index)), to: head.slice(receiver, trimmedEnd(head, receiver, head.length)), text: statement.slice(colon + 1), activates }
 }
 
 /** `participant Name as Alias`; the name ends at the first whitespace run followed by `as`. */
@@ -379,6 +392,13 @@ const sequenceBlock = /^(?:loop|alt|opt|par|par_over|critical|break)(?:\s|$)/i
 function sequenceStatement(statement: string, tally: Tally): boolean {
   // Mermaid reads the rest of the line as a comment, which would silently cut the text.
   if (statement.includes('#')) return false
+  const declared = sequenceDeclaration(statement)
+  if (declared) {
+    tally.entities.add(declared[0])
+    return !tagLike.test(declared[0]) && !labelHasMarkup(declared[1])
+  }
+  // Everything else draws something, notes, activations and block edges included, so each counts as an edge.
+  tally.edges++
   if (/^end$/i.test(statement)) return --tally.depth >= 0
   if (sequenceBlock.test(statement)) {
     if (tagLike.test(statement)) return false
@@ -390,28 +410,31 @@ function sequenceStatement(statement: string, tally: Tally): boolean {
     targets.forEach(target => tally.entities.add(target))
     return !tagLike.test(note[2]!) && !labelHasMarkup(note[3]!)
   }
-  const declared = sequenceDeclaration(statement)
-  if (declared) {
-    tally.entities.add(declared[0])
-    return !tagLike.test(declared[0]) && !labelHasMarkup(declared[1])
-  }
   const message = sequenceMessage(statement)
   if (message) {
-    tally.edges++
-    tally.entities.add(message[0]).add(message[1])
-    return !tagLike.test(message[0]) && !tagLike.test(message[1]) && !labelHasMarkup(message[2])
+    // A `()` central connection draws messages of its own.
+    if (/[()]/.test(message.from + message.to)) return false
+    if (message.activates) tally.edges++
+    tally.entities.add(message.from).add(message.to)
+    return !tagLike.test(message.from) && !tagLike.test(message.to) && !labelHasMarkup(message.text)
   }
   // Anything else could be a message this scan does not count, so only known commands pass.
   return sequenceCommand.test(statement) && !tagLike.test(statement)
 }
 
 const classAnnotation = /<<\w+>>/g
-const classDeclaration = /^class\s+(`[^`]+`|[^\s{["~:]+)/
-const classRelation = /^(`[^`]+`|[^\s"~:]+)(?:~[^~]*~)?(?:\s+"[^"]*")?\s*(?:<\||\*|o|<|\(\))?(?:--|\.\.)(?:\|>|\*|o|>|\(\))?\s*(?:"[^"]*"\s*)?(`[^`]+`|[^\s"~:]+)/
-const classMemberOf = /^(`[^`]+`|[^\s"~:]+)(?:~[^~]*~)?\s*:/
-const classAnnotated = /^<<\w+>>\s+(\S+)/
-const classNoteFor = /^note\s+for\s+(\S+)/
+const className = '(`[^`]+`|[\\p{L}\\p{N}_]+(?:[-.][\\p{L}\\p{N}_]+)*)'
+const classGeneric = String.raw`(?:\s*~[^~]*~)?`
+const classCardinality = String.raw`(?:\s*"[^"]*")?`
+const classLine = String.raw`\s*(?:<\||\*|o|<|\(\))?\s*(?:--|\.\.)\s*(?:\|>|\*|o|>|\(\))?`
+const classDeclaration = new RegExp(String.raw`^class\s+${className}${classGeneric}(?:\s*\["[^"]*"\])?(?:\s*<<\w+>>)?\s*(\{.*)?$`, 'u')
+const classRelation = new RegExp(String.raw`^${className}${classGeneric}${classCardinality}${classLine}${classCardinality}\s*${className}${classGeneric}\s*(?::.*)?$`, 'u')
+const classMemberOf = new RegExp(String.raw`^${className}${classGeneric}\s*:`, 'u')
+const classAnnotated = new RegExp(String.raw`^<<\w+>>\s*${className}$`, 'u')
+const classNote = new RegExp(String.raw`^note(?:\s+for\s+${className})?\s+"[^"]*"$`, 'u')
+const classNamespace = new RegExp(String.raw`^namespace\s+${className}\s*\{$`, 'u')
 
+/** Only the statements below pass; anything else could draw, link or style what this scan does not see. */
 function classStatement(statement: string, tally: Tally): boolean {
   if (tagLike.test(statement.replace(classAnnotation, ''))) return false
   if (tally.classBody) {
@@ -419,11 +442,21 @@ function classStatement(statement: string, tally: Tally): boolean {
     tally.classBody = false
     return !statement.slice(statement.indexOf('}') + 1).trim()
   }
+  if (statement === '}') return --tally.depth >= 0
+  if (flowDirection.test(statement)) return true
+  const namespace = classNamespace.exec(statement)
+  if (namespace) {
+    tally.entities.add(`namespace:${namespace[1]}`)
+    return ++tally.depth <= MAX_BLOCK_DEPTH
+  }
   const declared = classDeclaration.exec(statement)
   if (declared) {
     tally.entities.add(declared[1]!)
-    tally.classBody = /\{\s*$/.test(statement)
-    return true
+    const body = declared[2]
+    if (!body) return true
+    const close = body.indexOf('}')
+    if (close < 0) tally.classBody = true
+    return close < 0 || (!body.slice(1, close).includes('{') && !body.slice(close + 1).trim())
   }
   const related = classRelation.exec(statement)
   if (related) {
@@ -431,9 +464,15 @@ function classStatement(statement: string, tally: Tally): boolean {
     tally.entities.add(related[1]!).add(related[2]!)
     return true
   }
-  const named = classMemberOf.exec(statement) ?? classAnnotated.exec(statement) ?? classNoteFor.exec(statement)
+  const note = classNote.exec(statement)
+  if (note) {
+    tally.entities.add(`note:${tally.entities.size}`)
+    if (note[1]) tally.entities.add(note[1])
+    return true
+  }
+  const named = classMemberOf.exec(statement) ?? classAnnotated.exec(statement)
   if (named) tally.entities.add(named[1]!)
-  return true
+  return Boolean(named)
 }
 
 function mindmapStatement(statement: string, tally: Tally): boolean {

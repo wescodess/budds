@@ -64,6 +64,8 @@ describe('normalizeAssistantCitations', () => {
       '\t', '\n2. ```\n', '\n1234567890. ```\n', '\n- > ~~~\n', '  > ', '[a\nb]', '\n[a\nb]: https://e.invalid\n',
       '"', "'", '`', '``', '\\', '\\[', ' ', '\n', '\n\n', '    ', '> ', '- ', '```\n', 'x', '{', '}', '{.c}', ':', '<b>', '<',
       'https://e.invalid/', '\n[a]: https://e.invalid\n', '\n[text]: https://e.invalid\n', '\n[1]: https://e.invalid\n', '---\n', '_', '*',
+      '[Source 2: a', '\n]', '\n]\n', '\n    ```', '\n    ~~~', '\n2. ~~~\n', '\n- a\n  ', '\n1. a\n   ', '\n|---|', '| a |', '"Source 2"',
+      '\n"', ']:', '[a]:\n', ' https://e.invalid\n', '===', '-', '\n> - ', '(Source 2)<', '\t> ',
     ]
     let seed = 497
     const random = () => (seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648) / 2_147_483_648
