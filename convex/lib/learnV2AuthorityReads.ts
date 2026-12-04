@@ -1,6 +1,6 @@
 import type { Doc, Id, TableNames } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import { makeFunctionReference, type DefaultFunctionArgs, type PaginationOptions } from 'convex/server'
+import type { PaginationOptions } from 'convex/server'
 import { ConvexError, getDocumentSize, type ObjectType, type PropertyValidators, type Value } from 'convex/values'
 import { PrivacyReadBudgetExceeded, remainingPrivacyReadBudget } from './learnV2PrivacyReadContext'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -137,10 +137,10 @@ export async function withLearnReadBudget<T extends ReadCtx, Result, Unavailable
 }
 
 export function budgetLearnMutation<Args extends PropertyValidators, Result, Unavailable>(
-  name: string, definition: { args: Args, handler: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result> }, unavailable: Unavailable,
+  dispatch: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<unknown>,
+  definition: { args: Args, handler: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result> }, unavailable: Unavailable,
   observeRefusal?: (ctx: MutationCtx, args: ObjectType<Args>, result?: Result, error?: unknown) => Promise<boolean>,
 ) {
-  const operation = makeFunctionReference<'mutation', DefaultFunctionArgs, Result>(name)
   const execute = async (ctx: MutationCtx, args: ObjectType<Args>) => {
     const result = await definition.handler(ctx, args)
     // Completed refusals can reuse the access and binding reads in this transaction.
@@ -158,7 +158,7 @@ export function budgetLearnMutation<Args extends PropertyValidators, Result, Una
     public: { args: definition.args, handler: async (ctx: MutationCtx, args: ObjectType<Args>) => {
       const bounded = LEARN_MEASUREMENT_CAPABILITIES.responses
       if (!bounded && !observeRefusal) return await definition.handler(ctx, args)
-      try { return bounded ? await ctx.runMutation(operation, args) : await execute(ctx, args) }
+      try { return bounded ? await dispatch(ctx, args) as Result : await execute(ctx, args) }
       catch (error) {
         if (bounded && isLearnReadBudgetExceeded(error) || await observeRefusal?.(ctx, args, undefined, error)) return unavailable
         throw error

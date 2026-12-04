@@ -1,3 +1,4 @@
+import { makeFunctionReference } from 'convex/server'
 import { getLearnSession, legacyLearnSessionReads } from './lib/learnV2SessionStates'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
@@ -332,7 +333,7 @@ const getMissionTeaching = defineTeachingRead({
   metadataFallback: (ctx, args) => mission(ctx, args.learningVoidId, true),
 }, { hasContent: value => Boolean(value?.sources.items.some(row => row.excerpt)), metadataBeforeAdmission: true })
 const missionUnavailable = { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' }, value: null } as const
-const missionDelivery = budgetLearnMutation('learnV2Journey:deliverMissionWithinBudget', getMissionTeaching.delivery, missionUnavailable)
+const missionDelivery = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Journey:deliverMissionWithinBudget'), args), getMissionTeaching.delivery, missionUnavailable)
 export const getMission = query({ ...getMissionTeaching.query,
   handler: (ctx, args) => withLearnReadBudget(ctx, ctx => getMissionTeaching.query.handler(ctx, args), null) })
 export const deliverMissionWithinBudget = internalMutation({ ...getMissionTeaching.delivery, ...missionDelivery.internal })
@@ -349,7 +350,7 @@ const getCurrentMissionTeaching = defineTeachingRead({
   handler: ctx => mission(ctx),
   metadataFallback: ctx => mission(ctx, undefined, true),
 }, { hasContent: value => Boolean(value?.sources.items.some(row => row.excerpt)), metadataBeforeAdmission: true })
-const currentDelivery = budgetLearnMutation('learnV2Journey:deliverCurrentMissionWithinBudget', getCurrentMissionTeaching.delivery, missionUnavailable)
+const currentDelivery = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Journey:deliverCurrentMissionWithinBudget'), args), getCurrentMissionTeaching.delivery, missionUnavailable)
 export const getCurrentMission = query({ ...getCurrentMissionTeaching.query,
   handler: (ctx, args) => withLearnReadBudget(ctx, ctx => getCurrentMissionTeaching.query.handler(ctx, args), null) })
 export const deliverCurrentMissionWithinBudget = internalMutation({ ...getCurrentMissionTeaching.delivery, ...currentDelivery.internal })

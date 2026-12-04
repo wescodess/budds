@@ -1,3 +1,4 @@
+import { makeFunctionReference } from 'convex/server'
 import { internalMutation, mutation, query, type MutationCtx } from './_generated/server'
 import { requireAuth } from './lib/auth'
 import {
@@ -16,7 +17,7 @@ export async function acceptResponseForOwner(
   return await acceptLearnResponseForOwner(ctx, tokenIdentifier, input)
 }
 
-const slotResponse = budgetLearnMutation('learnV2Responses:acceptResponseWithinBudget', {
+const slotResponse = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Responses:acceptResponseWithinBudget'), args), {
   args: acceptResponseArgs.fields,
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
@@ -36,7 +37,7 @@ export const getResponseState = query({
   },
 })
 
-const terminalization = budgetLearnMutation('learnV2Responses:terminalizeResponseWithinBudget', {
+const terminalization = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Responses:terminalizeResponseWithinBudget'), args), {
   args: terminalizeResponseArgs,
   handler: async (ctx, args): Promise<LearnV2Terminalization> => {
     const userId = await requireAuth(ctx)

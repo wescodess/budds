@@ -1,3 +1,4 @@
+import { makeFunctionReference } from 'convex/server'
 import { advanceLearnSessionBinding, getLearnSession, patchLearnSession, readPreviouslyLoadedLearnSessionState } from './lib/learnV2SessionStates'
 import { isKnownAiGatewayFailure,
   classifyAiGatewayFailure,
@@ -1428,7 +1429,7 @@ export const retrySessionContentGeneration = mutation({
   },
 });
 
-const studyStart = budgetLearnMutation('learnV2SessionContent:startStudyWithinBudget', {
+const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2SessionContent:startStudyWithinBudget'), args), {
   args: {
     studySessionId: v.id("studySessions"),
     expectedSessionRevision: v.number(),
@@ -1843,7 +1844,7 @@ export const getSessionContent = query({
   }, null),
 });
 
-const studyDelivery = budgetLearnMutation('learnV2SessionContent:deliverStudyWithinBudget', {
+const studyDelivery = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2SessionContent:deliverStudyWithinBudget'), args), {
   args: getSessionContentRead.delivery.args,
   handler: async (ctx, args) => {
     const gate = await todayContentGate(ctx, args.studySessionId, true);

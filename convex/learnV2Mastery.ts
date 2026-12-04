@@ -1,3 +1,4 @@
+import { makeFunctionReference } from 'convex/server'
 import { advanceLearnSessionBinding, getLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
 import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
@@ -1199,7 +1200,7 @@ async function acceptMasteryResponse(
   return receipt
 }
 
-const masterySubmission = budgetLearnMutation('learnV2Mastery:acceptMasteryWithinBudget', {
+const masterySubmission = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Mastery:acceptMasteryWithinBudget'), args), {
   args: { tokenIdentifier: v.string(), ...acceptMasterySubmissionArgs.fields },
   handler: (ctx, { tokenIdentifier, submission }) => acceptMasteryResponse(ctx, tokenIdentifier, { submission }),
 }, retryableResponseReceipt)
@@ -1380,7 +1381,7 @@ async function acceptCompatibilityResponse(ctx: MutationCtx, args: MasteryAttemp
   return { ...receipt, replayed: opportunity.submissionId !== undefined }
 }
 
-const compatibilityMasterySubmission = budgetLearnMutation('learnV2Mastery:acceptCompatibilityWithinBudget', {
+const compatibilityMasterySubmission = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Mastery:acceptCompatibilityWithinBudget'), args), {
   args: compatibilityMasteryArgs,
   handler: async (ctx, args) => {
     if (await requireAuth(ctx) !== args.tokenIdentifier) throw new Error('Learn access denied')
@@ -1394,7 +1395,7 @@ const compatibilityMasterySubmission = budgetLearnMutation('learnV2Mastery:accep
 export const acceptCompatibilityWithinBudget = internalMutation(compatibilityMasterySubmission.internal)
 export const acceptCompatibilityMasterySubmission = internalMutation(compatibilityMasterySubmission.public)
 
-const storedTodayMasterySubmission = budgetLearnMutation('learnV2Mastery:acceptStoredTodayWithinBudget', {
+const storedTodayMasterySubmission = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Mastery:acceptStoredTodayWithinBudget'), args), {
   args: { ...compatibilityMasteryArgs, assessmentOpportunityId: v.id('learnAssessmentOpportunities') },
   handler: async (ctx, args) => {
     if (await requireAuth(ctx) !== args.tokenIdentifier) throw new Error('Learn access denied')

@@ -1,3 +1,4 @@
+import { makeFunctionReference } from 'convex/server'
 import { getLearnSession, legacyLearnSessionReads } from './lib/learnV2SessionStates'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import type { Doc } from './_generated/dataModel'
@@ -526,7 +527,7 @@ function pendingAdmissionPointers(checks: LearnTodayCheckPointer[], inventory: {
 const presentationStatus = v.object({ status: v.union(v.literal('disabled'), v.literal('unavailable'), v.literal('recorded')) })
 const validPresentation = (revision: number, afterRevision: number) =>
   validAdmissionCursor(afterRevision) && Number.isSafeInteger(revision) && revision > afterRevision
-const checkPresentation = budgetLearnMutation('learnV2Today:recordPresentationWithinBudget', {
+const checkPresentation = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Today:recordPresentationWithinBudget'), args), {
   args: { assessmentOpportunityId: v.id('learnAssessmentOpportunities'), ledgerRevision: v.number(), admissionCursor: v.optional(v.number()) },
   handler: async (ctx, args) => {
     const userId = await requireLearnV2MutationAccess(ctx)

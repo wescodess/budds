@@ -1,3 +1,4 @@
+import { makeFunctionReference } from 'convex/server'
 import { getLearnSession, legacyLearnSessionReads, patchLearnSession, promoteLearnSession, promoteReadLearnLegacySessions } from './lib/learnV2SessionStates'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
@@ -391,7 +392,7 @@ const bulkExpiryOperation = {
     return response
   },
 }
-const bulkExpiry = budgetLearnMutation('learnV2Plans:markExpiredWithinBudget', {
+const bulkExpiry = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Plans:markExpiredWithinBudget'), args), {
   args: bulkExpiryOperation.args, handler: (ctx, args) => bulkExpiryOperation.handler(ctx, args, true),
 }, schedulingUnavailable)
 export const markExpiredWithinBudget = internalMutation({ ...bulkExpiry.internal, returns: schedulingReceipt })
@@ -527,7 +528,7 @@ const sessionExpiryOperation = {
     return response
   },
 }
-const sessionExpiry = budgetLearnMutation('learnV2Plans:markSessionMissedWithinBudget', {
+const sessionExpiry = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Plans:markSessionMissedWithinBudget'), args), {
   args: sessionExpiryOperation.args, handler: (ctx, args) => sessionExpiryOperation.handler(ctx, args, true),
 }, schedulingUnavailable)
 export const markSessionMissedWithinBudget = internalMutation({ ...sessionExpiry.internal, returns: schedulingReceipt })

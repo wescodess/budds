@@ -163,7 +163,7 @@ export const continueDelayedCheckSweep = internalMutation({
   },
 })
 
-const retryAdmission = budgetLearnMutation('learnV2MeasurementDueWork:retryAdmissionWithinBudget', {
+const retryAdmission = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:retryAdmissionWithinBudget'), args), {
   args: { userId: v.string() },
   handler: async (ctx, { userId }) => {
     await retryTodayAdmissionForOwner(ctx, userId)
@@ -453,7 +453,7 @@ export const applyDelayedCheckWork = internalMutation({
   },
 })
 
-const materializeDue = budgetLearnMutation('learnV2MeasurementDueWork:materializeEligibilityWithinBudget', {
+const materializeDue = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:materializeEligibilityWithinBudget'), args), {
   args: { userId: v.string(), cursor: v.optional(v.union(v.string(), v.null())), through: v.optional(v.number()), expectedSequence: v.optional(v.number()), coverageComplete: v.optional(v.boolean()), fromCron: v.optional(v.boolean()) },
   handler: async (ctx, input) => {
     if (input.fromCron && !learnDueWorkEnabled()) return { status: 'disabled' as const, cursor: null, processed: 0, sequence: 0, complete: false }

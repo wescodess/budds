@@ -1,3 +1,4 @@
+import { makeFunctionReference } from 'convex/server'
 import { advanceLearnSessionBinding, deleteLearnSession, getLearnSession, insertLearnSession, legacyLearnSessionReads, patchLearnSession } from './lib/learnV2SessionStates'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../shared/learn-v2-errors'
@@ -267,7 +268,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
   return await complete(threadId, opportunity._id, sessionContentId)
 }
 
-const prepareCanvas = budgetLearnMutation('learnAdaptiveCanvas:prepareCanvasWithinBudget', {
+const prepareCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnAdaptiveCanvas:prepareCanvasWithinBudget'), args), {
   args: canvasAttachmentArgs,
   handler: async (ctx, args) => await prepareCanvasSessionForOwner(ctx, args),
 }, canvasReadLimit, observeCanvasSessionRefusal)
@@ -276,7 +277,7 @@ const prepareCanvasResult = v.union(canvasNotAdmitted,
 export const prepareCanvasWithinBudget = internalMutation({ ...prepareCanvas.internal, returns: prepareCanvasResult })
 export const prepareCanvasSession = mutation({ ...prepareCanvas.public, returns: prepareCanvasResult })
 
-const startCanvas = budgetLearnMutation('learnAdaptiveCanvas:startCanvasWithinBudget', {
+const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnAdaptiveCanvas:startCanvasWithinBudget'), args), {
   args: { studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), expectedContentRevision: v.number(), idempotencyKey: v.string() },
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveMutationAccess(ctx)
@@ -636,7 +637,7 @@ async function storedCanvasDuringRollback(ctx: MutationCtx, session: Doc<'studyS
 // thread from an owned ready session; need-first draft promotion is a separate
 // continuation and must not be inferred from the matching title or folder.
 // The client chooses a session, never a plan, evidence reference, provider, or score.
-const attachCanvas = budgetLearnMutation('learnAdaptiveCanvas:attachWithinBudget', {
+const attachCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnAdaptiveCanvas:attachWithinBudget'), args), {
   args: canvasAttachmentArgs,
   handler: async (ctx, args) => {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
@@ -1452,7 +1453,7 @@ export const getCanvas = query({ ...getCanvasRead.query, handler: (ctx, args) =>
   if (value?.status === 'blocked' || !value) await observe()
   return value
 }, null) })
-const canvasDelivery = budgetLearnMutation('learnAdaptiveCanvas:deliverCanvasWithinBudget', { ...getCanvasRead.delivery, handler: async (ctx, args) => {
+const canvasDelivery = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnAdaptiveCanvas:deliverCanvasWithinBudget'), args), { ...getCanvasRead.delivery, handler: async (ctx, args) => {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await getCanvasRead.delivery.handler(ctx, args)
   const ownerId = await savedCanvasOwner(ctx)
   const saved = ownerId ? await loadSavedCheckCanvas(ctx, ownerId, args.threadId, args) : null
@@ -1511,7 +1512,7 @@ export const reportRenderFailure = mutation({
   },
 })
 
-const canvasSubmission = budgetLearnMutation('learnAdaptiveCanvas:submitCanvasWithinBudget', {
+const canvasSubmission = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnAdaptiveCanvas:submitCanvasWithinBudget'), args), {
   args: { threadId: v.id('learningThreads'), activityId: v.string(), studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(),
     expectedRevision: v.number(), response: v.string(), confidence: v.number(), idempotencyKey: v.string(),
     assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')) },

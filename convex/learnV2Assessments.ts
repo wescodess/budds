@@ -1,3 +1,4 @@
+import { makeFunctionReference, type DefaultFunctionArgs } from 'convex/server'
 import { internalMutation, query, mutation, type MutationCtx, type QueryCtx } from './_generated/server'
 import { v } from 'convex/values'
 import type { Id } from './_generated/dataModel'
@@ -46,7 +47,7 @@ async function observeGrantRefusal(ctx: MutationCtx, args: GrantRequest, result?
   return await queueTodayDeliveryInterruption(ctx, { surface: 'today', opportunityId: args.assessmentOpportunityId,
     opportunityRevision: args.expectedRevision, idempotencyKey: args.idempotencyKey }, error)
 }
-const grantAssessment = budgetLearnMutation('learnV2Assessments:grantWithinBudget', {
+const grantAssessment = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Assessments:grantWithinBudget'), args), {
   args: grantAssessmentDeliveryArgs,
   handler: (ctx, args): Promise<LearnV2DeliveryGrant> => grantTodayAssessment(ctx, args),
 }, assessmentUnavailable, observeGrantRefusal)
@@ -72,7 +73,7 @@ const assessmentReadRefused = (value: LearnV2AssessmentDelivery | LearnV2Assessm
 const unavailableDelivery = { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied' as const, reasonCode: 'unavailable' as const }, value: null }
 
 function todayAssessmentRead<Result extends LearnV2AssessmentDelivery | LearnV2AssessmentState>(
-  name: string, read: (ctx: QueryCtx | MutationCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: 'today', onOpenAdmission: () => void) => Promise<Result>,
+  dispatch: (ctx: MutationCtx, args: DefaultFunctionArgs) => Promise<unknown>, read: (ctx: QueryCtx | MutationCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: 'today', onOpenAdmission: () => void) => Promise<Result>,
 ) {
   const args = assessmentReferenceArgs
   const readForOwner = async (ctx: QueryCtx | MutationCtx, input: { version: typeof LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: Id<'learnAssessmentOpportunities'> }, onOpenAdmission: () => void) => {
@@ -80,7 +81,7 @@ function todayAssessmentRead<Result extends LearnV2AssessmentDelivery | LearnV2A
     const request = parsePublicLearnRequest(assessmentReferenceSchema, input)
     return await read(ctx, userId, request.assessmentOpportunityId, 'today', onOpenAdmission)
   }
-  const delivery = budgetLearnMutation(name, {
+  const delivery = budgetLearnMutation(dispatch, {
     args: { ...args, idempotencyKey: v.string() },
     handler: async (ctx, { idempotencyKey, ...input }) => {
       if (!idempotencyKey.trim() || idempotencyKey.length > 128) return unavailableDelivery
@@ -114,8 +115,8 @@ function todayAssessmentRead<Result extends LearnV2AssessmentDelivery | LearnV2A
     }, assessmentUnavailable) } }
 }
 
-const assessmentRead = todayAssessmentRead('learnV2Assessments:deliverAssessmentWithinBudget', readLearnAssessmentForOwner)
-const assessmentStateRead = todayAssessmentRead('learnV2Assessments:deliverAssessmentStateWithinBudget', readLearnAssessmentStateForOwner)
+const assessmentRead = todayAssessmentRead((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Assessments:deliverAssessmentWithinBudget'), args), readLearnAssessmentForOwner)
+const assessmentStateRead = todayAssessmentRead((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Assessments:deliverAssessmentStateWithinBudget'), args), readLearnAssessmentStateForOwner)
 const assessmentDeliveryResult = v.object({ admission: helpAdmissionValidator, value: v.union(v.null(), assessmentDeliveryValidator) })
 const assessmentStateDeliveryResult = v.object({ admission: helpAdmissionValidator, value: v.union(v.null(), assessmentStateValidator) })
 export const getAssessment = query({ ...assessmentRead.query, returns: assessmentDeliveryValidator })
