@@ -1058,7 +1058,7 @@ test('validates outbound HTTP responders, rejects host-prefix confusion and stat
   const def: Case = { id: 'outbound-drift-sentinel', entry: 'nitro:POST /api/chat/general', mode: 'success' }
 
   async function runObservedFetch(run: () => Promise<unknown>): Promise<Observation> {
-    installFetch(fakeRegistry, fakeBackend, { outbound: responders })
+    const cleanup = installFetch(fakeRegistry, fakeBackend, { outbound: responders })
     try {
       const { result, trace } = await observe(run)
       return {
@@ -1071,6 +1071,7 @@ test('validates outbound HTTP responders, rejects host-prefix confusion and stat
         queue: [],
       }
     } finally {
+      cleanup()
       vi.unstubAllGlobals()
     }
   }
@@ -6623,7 +6624,7 @@ test('sequential once and bodyIncludes outbound responders replay deterministica
   const def: Case = { id: 'sequential-outbound-sentinel', entry: 'nitro:POST /api/audio-overview/interject', mode: 'success' }
 
   async function runSession(responders: OutboundResponder[], run: () => Promise<unknown>): Promise<Observation> {
-    installFetch(fakeRegistry, fakeBackend, { outbound: responders })
+    const cleanup = installFetch(fakeRegistry, fakeBackend, { outbound: responders })
     try {
       const { result, trace } = await observe(run)
       return {
@@ -6636,6 +6637,7 @@ test('sequential once and bodyIncludes outbound responders replay deterministica
         queue: [],
       }
     } finally {
+      cleanup()
       vi.unstubAllGlobals()
     }
   }
@@ -7410,130 +7412,169 @@ test('installFetch routes direct node:http and node:https requests identically t
       status: 200,
       body: 'slot-2',
     },
+    {
+      method: 'GET',
+      url: 'https://ingest.parity.invalid/v1/abort-mid-response',
+      status: 200,
+      body: 'payload-to-abort',
+    },
   ]
 
   // Re-installing installFetch without intermediate restore is idempotent and does not stack spies.
-  const staleCleanup = installFetch(fakeRegistry, fakeBackend, { outbound: [] })
-  const cleanup = installFetch(fakeRegistry, fakeBackend, { outbound: responders })
+  let cleanup: () => void = () => {}
   try {
-    expect(http.request).not.toBe(originalHttpReq)
-    expect(httpRequest).toBe(http.request)
-    expect(httpGet).toBe(http.get)
-    expect(httpsRequest).toBe(https.request)
-    expect(httpsGet).toBe(https.get)
+    const staleCleanup = installFetch(fakeRegistry, fakeBackend, { outbound: [] })
+    cleanup = installFetch(fakeRegistry, fakeBackend, { outbound: responders })
+    try {
+      expect(http.request).not.toBe(originalHttpReq)
+      expect(httpRequest).toBe(http.request)
+      expect(httpGet).toBe(http.get)
+      expect(httpsRequest).toBe(https.request)
+      expect(httpsGet).toBe(https.get)
 
-    // Calling the superseded cleanup must not disturb the active installation.
-    staleCleanup()
-    expect(httpsRequest).toBe(https.request)
+      // Calling the superseded cleanup must not disturb the active installation.
+      staleCleanup()
+      expect(httpsRequest).toBe(https.request)
 
-    const { result, trace } = await observe(async () => {
-      // Direct node:http request with multiple write() chunks (string + Uint8Array) + end(Buffer) + query string + headers.
-      const postReq = httpRequest({
-        hostname: 'ingest.parity.invalid',
-        port: 8080,
-        path: '/v1/chunks?mode=stream&v=1',
-        method: 'POST',
-        headers: { 'X-Custom': 'alpha', 'Content-Type': 'application/json' },
+      const { result, trace } = await observe(async () => {
+        // Direct node:http request with multiple write() chunks (string + Uint8Array) + end(Buffer) + query string + headers.
+        // Mutating caller buffers immediately after write()/end() must not corrupt queued bytes.
+        const postReq = httpRequest({
+          hostname: 'ingest.parity.invalid',
+          port: 8080,
+          path: '/v1/chunks?mode=stream&v=1',
+          method: 'POST',
+          headers: { 'X-Custom': 'alpha', 'Content-Type': 'application/json' },
+        })
+        const postPromise = collectNodeResponse(postReq)
+        const reusableUint8 = new TextEncoder().encode('"part":"two"')
+        const reusableBuf = Buffer.from('}')
+        postReq.write('{"part":"one",')
+        postReq.write(reusableUint8)
+        postReq.end(reusableBuf)
+        reusableUint8.fill(0x58)
+        reusableBuf.fill(0x59)
+        const postRes = await postPromise
+
+        // Direct node:https get() with URL instance and query string.
+        const getPromise = collectNodeResponse(httpsGet(new URL('https://ingest.parity.invalid/v1/status?check=1'), {
+          headers: { 'X-Check': 'yes' },
+        }))
+        const getRes = await getPromise
+
+        // Shared consumed Set across fetch() and https.request() with once + bodyIncludes.
+        const fetchRes = await fetch('https://shared.parity.invalid/v1/queue', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{"slot":"first"}',
+        })
+        const nodeSecondReq = https.request('https://shared.parity.invalid/v1/queue', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+        })
+        const nodeSecondPromise = collectNodeResponse(nodeSecondReq)
+        nodeSecondReq.end('{"slot":"second"}')
+        const nodeSecondRes = await nodeSecondPromise
+
+        // Destroying an in-flight request mid-response emits 'aborted' and errors the response stream.
+        let abortedEvent = false
+        const midAbortError = await new Promise<NodeJS.ErrnoException>((resolveErr, rejectErr) => {
+          const abortReq = https.get('https://ingest.parity.invalid/v1/abort-mid-response')
+          abortReq.once('error', rejectErr)
+          abortReq.once('response', (res) => {
+            res.once('aborted', () => {
+              abortedEvent = true
+            })
+            res.once('error', err => resolveErr(err as NodeJS.ErrnoException))
+            res.once('end', () => rejectErr(new Error('Expected mid-response abort to error stream')))
+            abortReq.destroy()
+          })
+        })
+
+        return {
+          postRes,
+          getRes,
+          sharedBodies: [await fetchRes.text(), nodeSecondRes.body],
+          abortedEvent,
+          midAbortCode: midAbortError.code,
+          midAbortMessage: midAbortError.message,
+        }
       })
-      const postPromise = collectNodeResponse(postReq)
-      postReq.write('{"part":"one",')
-      postReq.write(new TextEncoder().encode('"part":"two"'))
-      postReq.end(Buffer.from('}'))
-      const postRes = await postPromise
 
-      // Direct node:https get() with URL instance and query string.
-      const getPromise = collectNodeResponse(httpsGet(new URL('https://ingest.parity.invalid/v1/status?check=1'), {
-        headers: { 'X-Check': 'yes' },
-      }))
-      const getRes = await getPromise
-
-      // Shared consumed Set across fetch() and https.request() with once + bodyIncludes.
-      const fetchRes = await fetch('https://shared.parity.invalid/v1/queue', {
+      expect(result.postRes.statusCode).toBe(201)
+      expect(result.postRes.statusMessage).toBe('Created')
+      expect(result.postRes.headers['x-reply']).toBe('chunked-ok')
+      expect(result.postRes.body).toBe('{"accepted":true}')
+      expect(result.getRes.statusCode).toBe(200)
+      expect(result.getRes.headers['x-transport']).toBe('https-get')
+      expect(result.getRes.body).toBe('healthy')
+      expect(result.sharedBodies).toEqual(['slot-1', 'slot-2'])
+      expect(result.abortedEvent).toBe(true)
+      expect(result.midAbortCode).toBe('ECONNRESET')
+      expect(result.midAbortMessage).toBe('aborted')
+      expect(trace.outbound).toHaveLength(5)
+      expect(trace.outbound[0]).toEqual({
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: '{"slot":"first"}',
+        url: 'http://ingest.parity.invalid:8080/v1/chunks?mode=stream&v=1',
+        headers: [['content-type', 'application/json'], ['x-custom', 'alpha']],
+        body: Buffer.from('{"part":"one","part":"two"}').toString('base64'),
       })
-      const nodeSecondReq = https.request('https://shared.parity.invalid/v1/queue', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
+      expect(trace.outbound[1]).toEqual({
+        method: 'GET',
+        url: 'https://ingest.parity.invalid/v1/status?check=1',
+        headers: [['x-check', 'yes']],
+        body: '',
       })
-      const nodeSecondPromise = collectNodeResponse(nodeSecondReq)
-      nodeSecondReq.end('{"slot":"second"}')
-      const nodeSecondRes = await nodeSecondPromise
 
-      return {
-        postRes,
-        getRes,
-        sharedBodies: [await fetchRes.text(), nodeSecondRes.body],
-      }
-    })
+      // Consumed once responders fail closed for both node:https and unconfigured origins.
+      let nodeError = ''
+      await expect(observe(async () => {
+        const req = https.request('https://shared.parity.invalid/v1/queue', { method: 'POST' })
+        const pending = collectNodeResponse(req)
+        req.end('{"slot":"second"}')
+        try {
+          await pending
+        } catch (error) {
+          nodeError = error instanceof Error ? error.message : String(error)
+          return 'swallowed'
+        }
+        return 'unexpected'
+      })).rejects.toThrow('unconfigured outbound request to https://shared.parity.invalid')
+      expect(nodeError).toBe('Parity gates use synthetic transports')
+    } finally {
+      cleanup()
+    }
 
-    expect(result.postRes.statusCode).toBe(201)
-    expect(result.postRes.statusMessage).toBe('Created')
-    expect(result.postRes.headers['x-reply']).toBe('chunked-ok')
-    expect(result.postRes.body).toBe('{"accepted":true}')
-    expect(result.getRes.statusCode).toBe(200)
-    expect(result.getRes.headers['x-transport']).toBe('https-get')
-    expect(result.getRes.body).toBe('healthy')
-    expect(result.sharedBodies).toEqual(['slot-1', 'slot-2'])
-    expect(trace.outbound).toHaveLength(4)
-    expect(trace.outbound[0]).toEqual({
-      method: 'POST',
-      url: 'http://ingest.parity.invalid:8080/v1/chunks?mode=stream&v=1',
-      headers: [['content-type', 'application/json'], ['x-custom', 'alpha']],
-      body: Buffer.from('{"part":"one","part":"two"}').toString('base64'),
-    })
-    expect(trace.outbound[1]).toEqual({
-      method: 'GET',
-      url: 'https://ingest.parity.invalid/v1/status?check=1',
-      headers: [['x-check', 'yes']],
-      body: '',
-    })
+    // Returned cleanup restores node:http, node:https (default + ESM live bindings), and globalThis.fetch.
+    expect(http.request).toBe(originalHttpReq)
+    expect(http.get).toBe(originalHttpGetFn)
+    expect(https.request).toBe(originalHttpsReq)
+    expect(https.get).toBe(originalHttpsGetFn)
+    expect(httpRequest).toBe(originalHttpReq)
+    expect(httpGet).toBe(originalHttpGetFn)
+    expect(httpsRequest).toBe(originalHttpsReq)
+    expect(httpsGet).toBe(originalHttpsGetFn)
+    expect(globalThis.fetch).toBe(originalFetch)
 
-    // Consumed once responders fail closed for both node:https and unconfigured origins.
-    let nodeError = ''
-    await expect(observe(async () => {
-      const req = https.request('https://shared.parity.invalid/v1/queue', { method: 'POST' })
-      const pending = collectNodeResponse(req)
-      req.end('{"slot":"second"}')
-      try {
-        await pending
-      } catch (error) {
-        nodeError = error instanceof Error ? error.message : String(error)
-        return 'swallowed'
-      }
-      return 'unexpected'
-    })).rejects.toThrow('unconfigured outbound request to https://shared.parity.invalid')
-    expect(nodeError).toBe('Parity gates use synthetic transports')
+    // Automatic restoration via vi.restoreAllMocks() (as used by withCaseClock) also restores ESM bindings cleanly.
+    cleanup = installFetch(fakeRegistry, fakeBackend, { outbound: [] })
+    expect(httpsRequest).not.toBe(originalHttpsReq)
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    expect(http.request).toBe(originalHttpReq)
+    expect(http.get).toBe(originalHttpGetFn)
+    expect(https.request).toBe(originalHttpsReq)
+    expect(https.get).toBe(originalHttpsGetFn)
+    expect(httpRequest).toBe(originalHttpReq)
+    expect(httpGet).toBe(originalHttpGetFn)
+    expect(httpsRequest).toBe(originalHttpsReq)
+    expect(httpsGet).toBe(originalHttpsGetFn)
+    expect(globalThis.fetch).toBe(originalFetch)
   } finally {
     cleanup()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
   }
-
-  // Returned cleanup restores node:http, node:https (default + ESM live bindings), and globalThis.fetch.
-  expect(http.request).toBe(originalHttpReq)
-  expect(http.get).toBe(originalHttpGetFn)
-  expect(https.request).toBe(originalHttpsReq)
-  expect(https.get).toBe(originalHttpsGetFn)
-  expect(httpRequest).toBe(originalHttpReq)
-  expect(httpGet).toBe(originalHttpGetFn)
-  expect(httpsRequest).toBe(originalHttpsReq)
-  expect(httpsGet).toBe(originalHttpsGetFn)
-  expect(globalThis.fetch).toBe(originalFetch)
-
-  // Automatic restoration via vi.restoreAllMocks() (as used by withCaseClock) also restores ESM bindings cleanly.
-  installFetch(fakeRegistry, fakeBackend, { outbound: [] })
-  expect(httpsRequest).not.toBe(originalHttpsReq)
-  vi.restoreAllMocks()
-  vi.unstubAllGlobals()
-  expect(http.request).toBe(originalHttpReq)
-  expect(http.get).toBe(originalHttpGetFn)
-  expect(https.request).toBe(originalHttpsReq)
-  expect(https.get).toBe(originalHttpsGetFn)
-  expect(httpRequest).toBe(originalHttpReq)
-  expect(httpGet).toBe(originalHttpGetFn)
-  expect(httpsRequest).toBe(originalHttpsReq)
-  expect(httpsGet).toBe(originalHttpsGetFn)
-  expect(globalThis.fetch).toBe(originalFetch)
 })
 
 test('consumer smoke: real documentActions:ingestText uploads to synthetic R2, updates status to indexing, and schedules startDocumentIndexing', async () => {

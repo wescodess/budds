@@ -21,14 +21,26 @@ const transportHeaders = new Set(['connection', 'keep-alive', 'transfer-encoding
 
 // Bind a delegator before @smithy/uuid caches `node:crypto.randomUUID.bind(crypto)`
 // so AWS SDK invocation IDs stay deterministic inside `withCaseClock`.
-const originalNodeRandomUUID = nodeCrypto.randomUUID
-let activeRandomUUID: (() => `${string}-${string}-${string}-${string}-${string}`) | null = null
-const delegatedNodeRandomUUID: typeof nodeCrypto.randomUUID = function randomUUID(options) {
-  if (activeRandomUUID) return activeRandomUUID()
-  return originalNodeRandomUUID(options)
+const PARITY_RANDOM_UUID_STATE = Symbol.for('budds.parity.nodeRandomUUIDState')
+const PARITY_RANDOM_UUID_WRAPPED = Symbol.for('budds.parity.nodeRandomUUIDWrapped')
+type ParityRandomUUIDState = {
+  active: (() => `${string}-${string}-${string}-${string}-${string}`) | null
 }
-nodeCrypto.randomUUID = delegatedNodeRandomUUID
-syncBuiltinESMExports()
+const globalRegistry = globalThis as Record<PropertyKey, unknown>
+const randomUUIDState = (globalRegistry[PARITY_RANDOM_UUID_STATE] as ParityRandomUUIDState | undefined)
+  ?? (globalRegistry[PARITY_RANDOM_UUID_STATE] = { active: null } satisfies ParityRandomUUIDState)
+if (!(PARITY_RANDOM_UUID_WRAPPED in nodeCrypto.randomUUID)) {
+  const originalNodeRandomUUID = nodeCrypto.randomUUID
+  const delegatedNodeRandomUUID: typeof nodeCrypto.randomUUID = Object.assign(
+    function randomUUID(options?: nodeCrypto.RandomUUIDOptions) {
+      if (randomUUIDState.active) return randomUUIDState.active()
+      return originalNodeRandomUUID(options)
+    },
+    { [PARITY_RANDOM_UUID_WRAPPED]: true },
+  )
+  nodeCrypto.randomUUID = delegatedNodeRandomUUID
+  syncBuiltinESMExports()
+}
 
 const originalHttpRequest = http.request
 const originalHttpGet = http.get
@@ -68,6 +80,21 @@ const restoreProxy = new Proxy(restoreAnchor, {
   defineProperty(target, prop, descriptor) {
     const ok = Reflect.defineProperty(target, prop, descriptor)
     if (prop === 'hook' && descriptor.value === originalRestoreHook) {
+      restoreNodeHttp()
+    }
+    return ok
+  },
+  set(target, prop, value, receiver) {
+    const ok = Reflect.set(target, prop, value, receiver)
+    if (prop === 'hook' && value === originalRestoreHook) {
+      restoreNodeHttp()
+    }
+    return ok
+  },
+  deleteProperty(target, prop) {
+    const ok = Reflect.deleteProperty(target, prop)
+    if (prop === 'hook') {
+      target.hook = originalRestoreHook
       restoreNodeHttp()
     }
     return ok
@@ -348,11 +375,9 @@ class SyntheticClientRequest extends Writable {
   }
 
   override _write(chunk: Buffer | string | Uint8Array, encoding: BufferEncoding, callback: (error?: Error | null) => void) {
-    const buffer = Buffer.isBuffer(chunk)
-      ? chunk
-      : typeof chunk === 'string'
-        ? Buffer.from(chunk, encoding === ('buffer' as BufferEncoding) ? 'utf8' : encoding)
-        : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+    const buffer = typeof chunk === 'string'
+      ? Buffer.from(chunk, encoding === ('buffer' as BufferEncoding) ? 'utf8' : encoding)
+      : Buffer.from(chunk)
     this.chunks.push(buffer)
     callback()
   }
@@ -365,8 +390,12 @@ class SyntheticClientRequest extends Writable {
 
   override _destroy(error: Error | null, callback: (error?: Error | null) => void) {
     if (this.response && !this.response.complete && !this.response.destroyed) {
-      this.response.aborted = true
-      this.response.destroy()
+      const response = this.response
+      response.aborted = true
+      response.emit('aborted')
+      if (!response.destroyed) {
+        response.destroy(error ?? Object.assign(new Error('aborted'), { code: 'ECONNRESET' }))
+      }
     }
     callback(error)
   }
@@ -386,6 +415,7 @@ class SyntheticClientRequest extends Writable {
   private async dispatch() {
     await Promise.resolve()
     if (this.destroyed || this.signal?.aborted) return
+    let incoming: SyntheticIncomingMessage
     try {
       if (this.socketPath) {
         currentTrace()?.unsupported.push(`unconfigured outbound unix socket request to ${this.socketPath}`)
@@ -402,17 +432,18 @@ class SyntheticClientRequest extends Writable {
       if (this.destroyed || this.signal?.aborted) return
       const responseBody = Buffer.from(await response.arrayBuffer())
       if (this.destroyed || this.signal?.aborted) return
-      const incoming = new SyntheticIncomingMessage(response, responseBody)
+      incoming = new SyntheticIncomingMessage(response, responseBody)
       this.response = incoming
       incoming.once('close', () => {
         if (!this.destroyed) this.destroy()
       })
-      this.emit('response', incoming)
     } catch (error) {
       if (this.destroyed) return
       const failure = error instanceof Error ? error : new Error(String(error))
       this.destroy(failure)
+      return
     }
+    this.emit('response', incoming)
   }
 }
 
@@ -430,28 +461,28 @@ function createSyntheticNodeRequest(
 }
 
 const interceptedHttpRequest: typeof http.request = function request(this: unknown, ...args: unknown[]) {
-  if (activeNodeHttp && globalThis.fetch === activeNodeHttp.fetch) {
+  if (activeNodeHttp) {
     return createSyntheticNodeRequest('http:', false, activeNodeHttp.fetch, args)
   }
   return Reflect.apply(originalHttpRequest, this, args)
 }
 
 const interceptedHttpGet: typeof http.get = function get(this: unknown, ...args: unknown[]) {
-  if (activeNodeHttp && globalThis.fetch === activeNodeHttp.fetch) {
+  if (activeNodeHttp) {
     return createSyntheticNodeRequest('http:', true, activeNodeHttp.fetch, args)
   }
   return Reflect.apply(originalHttpGet, this, args)
 }
 
 const interceptedHttpsRequest: typeof https.request = function request(this: unknown, ...args: unknown[]) {
-  if (activeNodeHttp && globalThis.fetch === activeNodeHttp.fetch) {
+  if (activeNodeHttp) {
     return createSyntheticNodeRequest('https:', false, activeNodeHttp.fetch, args)
   }
   return Reflect.apply(originalHttpsRequest, this, args)
 }
 
 const interceptedHttpsGet: typeof https.get = function get(this: unknown, ...args: unknown[]) {
-  if (activeNodeHttp && globalThis.fetch === activeNodeHttp.fetch) {
+  if (activeNodeHttp) {
     return createSyntheticNodeRequest('https:', true, activeNodeHttp.fetch, args)
   }
   return Reflect.apply(originalHttpsGet, this, args)
@@ -511,7 +542,9 @@ function convexHttpEntry(registry: Registry, pathname: string, method: string) {
 export function installFetch(registry: Pick<Registry, 'entries' | 'http'>, t: Backend, input: Input) {
   validateOutboundResponders(input.outbound)
   const consumed = new Set<number>()
-  const previousFetch = activeNodeHttp ? activeNodeHttp.previousFetch : globalThis.fetch
+  const previousFetch = activeNodeHttp && globalThis.fetch === activeNodeHttp.fetch
+    ? activeNodeHttp.previousFetch
+    : globalThis.fetch
   const syntheticFetch: SyntheticFetch = async (incoming: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(incoming, init)
     const uri = new URL(request.url)
@@ -623,12 +656,12 @@ export async function withCaseClock<T>(run: () => Promise<T>) {
   })
   const fixedUuid = '713ae309-2f7a-44ab-8036-f86728f11d28' as const
   vi.spyOn(crypto, 'randomUUID').mockReturnValue(fixedUuid)
-  const previousRandomUUID = activeRandomUUID
-  activeRandomUUID = () => fixedUuid
+  const previousRandomUUID = randomUUIDState.active
+  randomUUIDState.active = () => fixedUuid
   try {
     return await withPinnedEnvironment(run)
   } finally {
-    activeRandomUUID = previousRandomUUID
+    randomUUIDState.active = previousRandomUUID
     vi.useRealTimers()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
