@@ -4623,3 +4623,399 @@ test('gate.mjs CLI exits 1 with usage message on an unknown subcommand', () => {
   expect(result.status).toBe(1)
   expect(result.stderr).toMatch(/Usage:.*capture.*check.*sentinels/iu)
 })
+
+test('matchDisabledError allows empty requireAuth tombstone read alongside empty measurement read and rejects other ordinary reads', () => {
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const emptyOppRead = { component: '', source: 'learnAssessmentOpportunities.by_userId', range: true, documents: 0, bytes: 0 }
+  const emptyTombstoneRead = { component: '', source: 'accountDeletionJobs.by_userId', range: true, documents: 0, bytes: 0 }
+  const baseErr: Observation = {
+    outcome: { kind: 'error', name: 'Error', value: 'Learn assessment opportunity unavailable' },
+    reads: [emptyTombstoneRead, emptyOppRead],
+    outbound: [],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  }
+
+  expect(matchDisabledError(baseErr, liveMeasurementTables)).toEqual({ message: 'Learn assessment opportunity unavailable' })
+  // Rejects non-empty tombstone read
+  expect(matchDisabledError({
+    ...baseErr,
+    reads: [{ ...emptyTombstoneRead, documents: 1 }, emptyOppRead],
+  }, liveMeasurementTables)).toBeUndefined()
+  // Rejects wrong index on accountDeletionJobs
+  expect(matchDisabledError({
+    ...baseErr,
+    reads: [{ ...emptyTombstoneRead, source: 'accountDeletionJobs.by_id' }, emptyOppRead],
+  }, liveMeasurementTables)).toBeUndefined()
+  // Rejects tombstone read without any empty measurement-plane read
+  expect(matchDisabledError({
+    ...baseErr,
+    reads: [emptyTombstoneRead],
+  }, liveMeasurementTables)).toBeUndefined()
+  // Rejects unrelated ordinary table even if empty
+  expect(matchDisabledError({
+    ...baseErr,
+    reads: [{ component: '', source: 'folders.by_userId', range: true, documents: 0, bytes: 0 }, emptyOppRead],
+  }, liveMeasurementTables)).toBeUndefined()
+})
+
+test('nested mutations, escaping sub-object aliases, and pure factory return objects stay mutable and propagate across siblings', async () => {
+  const keep = fixtureEntry('nestedMut', 'keep', 'query')
+  const reader = fixtureEntry('nestedMut', 'reader', 'query')
+  const writer = fixtureEntry('nestedMut', 'writer', 'mutation')
+  const entries = new Map([keep, reader, writer].map(e => [e.id, e]))
+
+  // 1. Nested mutations & escaping sub-object aliases on non-exported plain containers
+  const cases: Array<{ label: string, decl: string, baseWriter: string, headWriter: string, readerExpr: string }> = [
+    {
+      label: 'STATE.items.push',
+      decl: `const STATE = { items: [] as string[], nested: { count: 0 } }`,
+      baseWriter: `STATE.items.push('a'); return 1`,
+      headWriter: `STATE.items.push('b'); return 1`,
+      readerExpr: `STATE.items.length`,
+    },
+    {
+      label: 'STATE.nested.count =',
+      decl: `const STATE = { items: [] as string[], nested: { count: 0 } }`,
+      baseWriter: `STATE.nested.count = 1; return 1`,
+      headWriter: `STATE.nested.count = 2; return 1`,
+      readerExpr: `STATE.nested.count`,
+    },
+    {
+      label: 'STATE.items[0] =',
+      decl: `const STATE = { items: ['a'] as string[], nested: { count: 0 } }`,
+      baseWriter: `STATE.items[0] = 'x'; return 1`,
+      headWriter: `STATE.items[0] = 'y'; return 1`,
+      readerExpr: `STATE.items[0]`,
+    },
+    {
+      label: 'const ref = STATE.nested; ref.count =',
+      decl: `const STATE = { items: [] as string[], nested: { count: 0 } }`,
+      baseWriter: `const ref = STATE.nested; ref.count = 1; return 1`,
+      headWriter: `const ref = STATE.nested; ref.count = 2; return 1`,
+      readerExpr: `STATE.nested.count`,
+    },
+    {
+      label: 'for..of nested item mutation',
+      decl: `const ARR = [{ count: 0 }]`,
+      baseWriter: `for (const item of ARR) item.count += 1; return 1`,
+      headWriter: `for (const item of ARR) item.count += 2; return 1`,
+      readerExpr: `ARR.length`,
+    },
+    {
+      label: 'shallow spread escaping nested object',
+      decl: `const STATE = { nested: { count: 0 } }`,
+      baseWriter: `const copy = { ...STATE }; copy.nested.count = 1; return 1`,
+      headWriter: `const copy = { ...STATE }; copy.nested.count = 2; return 1`,
+      readerExpr: `STATE.nested.count`,
+    },
+    {
+      label: 'ARR.slice() / ARR.at(0) escaping nested object',
+      decl: `const ARR = [{ count: 0 }]`,
+      baseWriter: `ARR.slice()[0]!.count = 1; ARR.at(0)!.count = 1; return 1`,
+      headWriter: `ARR.slice()[0]!.count = 2; ARR.at(0)!.count = 2; return 1`,
+      readerExpr: `ARR.length`,
+    },
+  ]
+
+  for (const tc of cases) {
+    const mkSrc = (writerBody: string) => [
+      `import { mutation, query } from './_generated/server'`,
+      tc.decl,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => ${tc.readerExpr} })`,
+      `export const writer = mutation({ args: {}, handler: async () => { ${writerBody} } })`,
+    ].join('\n')
+    const base: Record<string, string> = {
+      'convex/_generated/server.js': generatedFixture,
+      'convex/nestedMut.ts': mkSrc(tc.baseWriter),
+    }
+    await withTempWorkspace(base, async (dir) => {
+      writeFileSync(join(dir, 'convex/nestedMut.ts'), mkSrc(tc.headWriter), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/nestedMut.ts'], entries, { baseSource: file => base[file] })
+      expect(res.affected(reader), `expected ${tc.label} to propagate mutable state to reader`).toContain('shares mutable')
+      expect(res.affected(keep), `expected ${tc.label} to leave unrelated keep unaffected`).toBeUndefined()
+    })
+  }
+
+  // 2. Imported pure factory returning a fresh mutable object (`const STATE = createCounterState()` & `export const STATE = createCounterState()`)
+  for (const exportedDecl of [false, true]) {
+    const mkFactorySrc = (val: number) => [
+      `import { mutation, query } from './_generated/server'`,
+      `import { createCounterState } from './lib/counterFactory'`,
+      `${exportedDecl ? 'export ' : ''}const STATE = createCounterState()`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => STATE.count })`,
+      `export const writer = mutation({ args: {}, handler: async () => { STATE.count = ${val}; return STATE.count } })`,
+    ].join('\n')
+    const base: Record<string, string> = {
+      'convex/_generated/server.js': generatedFixture,
+      'convex/lib/counterFactory.ts': `export function createCounterState() { return { count: 0 } }\n`,
+      'convex/nestedMut.ts': mkFactorySrc(1),
+    }
+    await withTempWorkspace(base, async (dir) => {
+      writeFileSync(join(dir, 'convex/nestedMut.ts'), mkFactorySrc(2), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/nestedMut.ts'], entries, { baseSource: file => base[file] })
+      expect(res.affected(reader), `expected exported=${exportedDecl} factory state to propagate`).toContain('shares mutable STATE')
+      expect(res.affected(keep)).toBeUndefined()
+    })
+  }
+})
+
+test('evalCapabilityBool folds local const aliases of off-capability predicates while leaving mutated let unfolded', async () => {
+  const foldedTernary: Registration = { id: 'nitro:GET /api/learn/section-cache-payload', kind: 'nitro', method: 'GET', route: '/api/learn/section-cache-payload', source: 'server/api/learn/section-cache-payload.get.ts', lazy: false }
+  const foldedFlag: Registration = { id: 'nitro:POST /api/course/generate-section', kind: 'nitro', method: 'POST', route: '/api/course/generate-section', source: 'server/api/course/generate-section.post.ts', lazy: false }
+  const unfoldedLet: Registration = { id: 'nitro:GET /api/learn/mutated-flag', kind: 'nitro', method: 'GET', route: '/api/learn/mutated-flag', source: 'server/api/learn/mutated-flag.get.ts', lazy: false }
+  const synQuery = fixtureEntry('sectionData', 'read', 'query')
+  const synMut = fixtureEntry('sectionData', 'write', 'mutation')
+  const entries = new Map<string, Registration>([foldedTernary, foldedFlag, unfoldedLet, synQuery, synMut].map(e => [e.id, e]))
+
+  await withTempWorkspace({
+    'convex/_generated/server.js': generatedFixture,
+    'convex/_generated/api.js': `export const api = { sectionData: { read: 'sectionData:read', write: 'sectionData:write' } }\n`,
+    'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+    'convex/sectionData.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `export const read = query({ args: {}, handler: async () => 'ok' })`,
+      `export const write = mutation({ args: {}, handler: async (ctx: any) => ctx.db.insert('folders', {}) })`,
+    ].join('\n'),
+    'server/utils/teaching-delivery.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `export function needsTeachingDelivery() { return LEARN_MEASUREMENT_CAPABILITIES.responses }`,
+    ].join('\n'),
+    'server/api/learn/section-cache-payload.get.ts': [
+      `import { api } from '../../../convex/_generated/api'`,
+      `import { needsTeachingDelivery } from '../../utils/teaching-delivery'`,
+      `export default defineEventHandler(async (event: any) => {`,
+      `  const enabled = needsTeachingDelivery()`,
+      `  return enabled ? await event.context.client.mutation(api.sectionData.write, {}) : await event.context.client.query(api.sectionData.read, {})`,
+      `})`,
+    ].join('\n'),
+    'server/api/course/generate-section.post.ts': [
+      `import { api } from '../../../convex/_generated/api'`,
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../../shared/learn-v2-measurement-storage-manifest'`,
+      `export default defineEventHandler(async (event: any) => {`,
+      `  const authorizeTeaching = LEARN_MEASUREMENT_CAPABILITIES.responses`,
+      `  if (authorizeTeaching) await event.context.client.mutation(api.sectionData.write, {})`,
+      `  return await event.context.client.query(api.sectionData.read, {})`,
+      `})`,
+    ].join('\n'),
+    'server/api/learn/mutated-flag.get.ts': [
+      `import { api } from '../../../convex/_generated/api'`,
+      `import { needsTeachingDelivery } from '../../utils/teaching-delivery'`,
+      `export default defineEventHandler(async (event: any) => {`,
+      `  let enabled = needsTeachingDelivery()`,
+      `  enabled = true`,
+      `  return enabled ? await event.context.client.mutation(api.sectionData.write, {}) : await event.context.client.query(api.sectionData.read, {})`,
+      `})`,
+    ].join('\n'),
+  }, async (dir) => {
+    const synUnimport = await createServerUnimportFromDirs([join(dir, 'server/utils')])
+    const res = await dispositionResolver(dir, [], entries, { unimport: synUnimport, nitroRuntime })
+    expect(res.mayWrite(foldedTernary)).toBe(false)
+    expect(res.mayWrite(foldedFlag)).toBe(false)
+    expect(res.mayWrite(unfoldedLet)).toBe(true)
+  })
+})
+
+test('scheduledRequiresAuth handles unconditional if-condition requireAuth, requires await, and distinguishes null from undefined', async () => {
+  const unimport = await serverUnimportPromise
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations, { unimport, nitroRuntime })
+
+  // Live dev scheduled internalMutations using `if (await requireAuth(ctx) !== args.tokenIdentifier) throw ...`
+  const schedCompat = registrations.get('scheduled:convex:learnV2Mastery:acceptCompatibilityMasterySubmission')!
+  const schedCalib = registrations.get('scheduled:convex:learnV2MapCalibration:acceptCalibrationSubmission')!
+  expect(schedCompat).toBeDefined()
+  expect(schedCalib).toBeDefined()
+  expect(liveResolver.scheduledRequiresAuth(schedCompat)).toBeUndefined()
+  expect(liveResolver.scheduledRequiresAuth(schedCalib)).toBeUndefined()
+
+  const synTarget = { ...fixtureEntry('schedEdge', 'run', 'mutation'), visibility: 'internal' as const }
+  const synSched: Registration = { id: `scheduled:${synTarget.id}`, kind: 'scheduled', source: synTarget.source, target: synTarget.id }
+  const synEntries = new Map<string, Registration>([[synTarget.id, synTarget], [synSched.id, synSched]])
+
+  const helpers = [
+    `export async function getOptNull(ctx: any) { const id = await ctx.auth.getUserIdentity(); if (!id) return null; return id.tokenIdentifier }`,
+    `export async function getOptUndef(ctx: any) { const id = await ctx.auth.getUserIdentity(); if (!id) return; return id.tokenIdentifier }`,
+    `export async function reqAuth(ctx: any) { const u = await getOptNull(ctx); if (!u) throw new Error('unauth'); return u }`,
+  ].join('\n')
+
+  await withTempWorkspace({
+    'convex/_generated/server.js': `${generatedFixture}export const internalMutation = d => d\n`,
+    'convex/lib/authEdge.ts': helpers,
+    'convex/schedEdge.ts': `import { internalMutation } from './_generated/server'\nexport const run = internalMutation({ args: {}, handler: async () => null })\n`,
+  }, async (dir) => {
+    const check = async (source: string) => {
+      writeFileSync(join(dir, 'convex/schedEdge.ts'), source, 'utf8')
+      return (await dispositionResolver(dir, [], synEntries)).scheduledRequiresAuth(synSched)
+    }
+
+    // Passes: unconditional `if (await reqAuth(ctx) !== args.tokenIdentifier) throw ...`
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { reqAuth } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any, args: any) => { if (await reqAuth(ctx) !== args.tokenIdentifier) throw new Error('denied'); await ctx.db.insert('folders', {}) } })`,
+    )).toBeUndefined()
+
+    // Passes: undefined-returning helper with `!u`, `u == null`, or `u === undefined`
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { getOptUndef } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any) => { const u = await getOptUndef(ctx); if (u === undefined) throw new Error('no') } })`,
+    )).toBeUndefined()
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { getOptUndef } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any) => { const u = await getOptUndef(ctx); if (u == null) throw new Error('no') } })`,
+    )).toBeUndefined()
+
+    // Fails closed: short-circuited RHS in `||` or `&&`
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { reqAuth } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any, args: any) => { if (args.skip || (await reqAuth(ctx)) !== args.tokenIdentifier) throw new Error('denied') } })`,
+    )).toBeDefined()
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { reqAuth } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any, args: any) => { if (args.enforce && (await reqAuth(ctx)) !== args.tokenIdentifier) throw new Error('denied') } })`,
+    )).toBeDefined()
+
+    // Fails closed: unawaited `ctx.auth.getUserIdentity()` or unawaited async auth helper
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any) => { const id = ctx.auth.getUserIdentity(); if (!id) throw new Error('no') } })`,
+    )).toBeDefined()
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { reqAuth } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any) => { const u = reqAuth(ctx); if (!u) throw new Error('no') } })`,
+    )).toBeDefined()
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { reqAuth } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any, args: any) => { if (reqAuth(ctx) !== args.tokenIdentifier) throw new Error('no') } })`,
+    )).toBeDefined()
+
+    // Fails closed: helper returning `undefined` paired with strict `=== null` (undefined === null is false)
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { getOptUndef } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any) => { const u = await getOptUndef(ctx); if (u === null) throw new Error('no') } })`,
+    )).toBeDefined()
+  })
+})
+
+test('purity evaluators reject assignments, ++/--, impure Array.from/replace callbacks, Object.freeze(imported), spoofed v, and unproved builder modules', async () => {
+  const keep = fixtureEntry('purityHard', 'keep', 'query')
+  const edited = fixtureEntry('purityHard', 'edited', 'query')
+  const entries = new Map([keep, edited].map(e => [e.id, e]))
+
+  const baseFiles: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sharedObj.ts': `export const shared = { booted: false, count: 0 }\nexport function register(x: unknown) { shared.count += 1; return x }\n`,
+    'convex/lib/fakeV.ts': `let hits = 0\nexport const v = { boot: () => { hits += 1; return hits } }\n`,
+    'convex/lib/unprovedBuilder.ts': [
+      `import { query as genQuery } from '../_generated/server'`,
+      `let booted = 0`,
+      `const init = () => { booted += 1; return booted }`,
+      `init()`,
+      `export const query = (d: any) => genQuery(d)`,
+    ].join('\n'),
+    'convex/purityHard.ts': [
+      `import { query } from './_generated/server'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = query({ args: {}, handler: async () => 'v1' })`,
+    ].join('\n'),
+  }
+
+  // 1. Each impure initializer added to an imported module MUST fail `isModuleLoadPure` (marking `keep` affected).
+  const impureModules: Record<string, string> = {
+    'assign.ts': `import { shared } from './sharedObj'\nexport const OK = (shared.booted = true)\n`,
+    'inc.ts': `import { shared } from './sharedObj'\nexport const N = ++shared.count\n`,
+    'arrFrom.ts': `import { register } from './sharedObj'\nexport const XS = Array.from([1, 2], x => register(x))\n`,
+    'replaceCb.ts': `import { register } from './sharedObj'\nexport const S = 'a'.replace(/a/, () => String(register('a')))\n`,
+    'replaceId.ts': `import { register } from './sharedObj'\nexport const S = 'a'.replace(/a/, register as any)\n`,
+    'freezeImported.ts': `import { shared } from './sharedObj'\nexport const F = Object.freeze(shared)\n`,
+    'spoofV.ts': `import { v } from './fakeV'\nexport const X = v.boot()\n`,
+    'localV.ts': `import { register } from './sharedObj'\nconst v = { boot: () => register(1) }\nexport const X = v.boot()\n`,
+  }
+
+  await withTempWorkspace(baseFiles, async (dir) => {
+    for (const [filename, content] of Object.entries(impureModules)) {
+      writeFileSync(join(dir, 'convex/lib', filename), content, 'utf8')
+      const importName = filename.replace('.ts', '')
+      writeFileSync(join(dir, 'convex/purityHard.ts'), [
+        `import { query } from './_generated/server'`,
+        `import * as m from './lib/${importName}'`,
+        `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+        `export const edited = query({ args: {}, handler: async () => Boolean(m) })`,
+      ].join('\n'), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/purityHard.ts'], entries, { baseSource: file => baseFiles[file] })
+      expect(res.affected(keep), `expected ${filename} to fail load-purity`).toContain('module evaluation order changed')
+    }
+
+    // Same impure initializers directly in-file MUST fall into module.state (top-level statement changed), affecting `keep`.
+    for (const stmt of [
+      `const OK = (shared.booted = true)`,
+      `const N = ++shared.count`,
+      `const XS = Array.from([1, 2], x => register(x))`,
+      `const S = 'a'.replace(/a/, () => String(register('a')))`,
+      `const F = Object.freeze(shared)`,
+    ]) {
+      const localBase: Record<string, string> = {
+        ...baseFiles,
+        'convex/purityHard.ts': [
+          `import { query } from './_generated/server'`,
+          `import { register, shared } from './lib/sharedObj'`,
+          `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+          `export const edited = query({ args: {}, handler: async () => Boolean(register && shared) })`,
+        ].join('\n'),
+      }
+      writeFileSync(join(dir, 'convex/purityHard.ts'), `${localBase['convex/purityHard.ts']!}\n${stmt}\n`, 'utf8')
+      const res = await dispositionResolver(dir, ['convex/purityHard.ts'], entries, { baseSource: file => localBase[file] })
+      expect(res.affected(keep), `expected in-file ${stmt} to fail closed`).toContain('top-level statement changed')
+    }
+
+    // Unproved builder module registered in `provedModules` (with empty `proved` set) MUST NOT be trusted as load-pure.
+    const unprovedMap = provedStatus('convex/lib/unprovedBuilder.ts', [], {
+      builders: { query: 'query' },
+      gaps: [['query', 'no suite case for query']],
+    })
+    writeFileSync(join(dir, 'convex/purityHard.ts'), [
+      `import { query } from './_generated/server'`,
+      `import { query as unprovedQuery } from './lib/unprovedBuilder'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = unprovedQuery({ args: {}, handler: async () => 'v2' })`,
+    ].join('\n'), 'utf8')
+    const unprovedRes = await dispositionResolver(dir, ['convex/purityHard.ts'], entries, {
+      baseSource: file => baseFiles[file],
+      proved: unprovedMap,
+    })
+    expect(unprovedRes.affected(keep)).toContain('module evaluation order changed')
+  })
+})
+
+test('resolveConstantTableStrings rejects shadowed parameters and exported non-frozen tuples while accepting frozen exports', async () => {
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const synPurge = fixtureEntry('shadowTuple', 'purge', 'mutation')
+  const entries = new Map([[synPurge.id, synPurge]])
+
+  await withTempWorkspace({
+    'convex/_generated/server.js': generatedFixture,
+    'convex/shadowTuple.ts': `import { mutation } from './_generated/server'\nexport const purge = mutation({ args: {}, handler: async () => null })\n`,
+  }, async (dir) => {
+    // 1. Parameter shadowing top-level `const TABLES` MUST fail closed (`unresolved table access`)
+    writeFileSync(join(dir, 'convex/shadowTuple.ts'), [
+      `import { mutation } from './_generated/server'`,
+      `const TABLES = ['learnPostSealTeachingSources'] as const`,
+      `async function run(ctx: any, TABLES: readonly string[], i: number) { return await ctx.db.query(TABLES[i]!).collect() }`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => run(ctx, args.tables, args.i) })`,
+    ].join('\n'), 'utf8')
+    const shadowed = await dispositionResolver(dir, [], entries)
+    expect(shadowed.measurementOnly(synPurge, liveMeasurementTables)).toContain('unresolved table access')
+
+    // 2. Exported non-frozen tuple MUST fail closed (`unresolved table access`)
+    writeFileSync(join(dir, 'convex/shadowTuple.ts'), [
+      `import { mutation } from './_generated/server'`,
+      `export const TABLES = ['learnPostSealTeachingSources'] as const`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+    ].join('\n'), 'utf8')
+    const exportedUnfrozen = await dispositionResolver(dir, [], entries)
+    expect(exportedUnfrozen.measurementOnly(synPurge, liveMeasurementTables)).toContain('unresolved table access')
+
+    // 3. Exported `Object.freeze([...])` tuple passes
+    writeFileSync(join(dir, 'convex/shadowTuple.ts'), [
+      `import { mutation } from './_generated/server'`,
+      `export const TABLES = Object.freeze(['learnPostSealTeachingSources'] as const)`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+    ].join('\n'), 'utf8')
+    const exportedFrozen = await dispositionResolver(dir, [], entries)
+    expect(exportedFrozen.measurementOnly(synPurge, liveMeasurementTables)).toBeUndefined()
+  })
+})

@@ -79,18 +79,25 @@ function sourceTableName(source: string): string | undefined {
   return dot > 0 ? source.slice(0, dot) : undefined
 }
 
+const allowedAuthTombstoneReadSource = 'accountDeletionJobs.by_userId'
+
 export function matchDisabledError(observed: Observation, tables: ReadonlySet<string>): { message: string } | undefined {
   if (observed.outcome.kind !== 'error' || typeof observed.outcome.value !== 'string') return
   const message = observed.outcome.value
   const rule = DISABLED_ERRORS.find(entry => entry.message === message)
   if (!rule) return
   if (rule.requireEmptyMeasurementRead) {
-    if (!observed.reads.length) return
-    const allEmptyMeasurement = observed.reads.every((read) => {
+    let sawEmptyMeasurement = false
+    for (const read of observed.reads) {
+      if (read.component !== '' || read.documents !== 0) return
       const table = sourceTableName(read.source)
-      return read.component === '' && read.documents === 0 && Boolean(table && tables.has(table))
-    })
-    if (!allEmptyMeasurement) return
+      if (table && tables.has(table)) {
+        sawEmptyMeasurement = true
+      } else if (read.source !== allowedAuthTombstoneReadSource) {
+        return
+      }
+    }
+    if (!sawEmptyMeasurement) return
   } else if (observed.reads.length !== 0) {
     return
   }

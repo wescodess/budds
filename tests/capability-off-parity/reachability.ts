@@ -45,8 +45,16 @@ const pureCallees = new Set([
 const pureLockedSpecifiers = new Set(['convex/values', 'convex/server', 'zod'])
 const pureRegistrationFactories = new Set(['Symbol', 'makeFunctionReference', 'defineTeachingRead', 'defineTeachingMutation', 'disclosureLiterals'])
 const pureReadMethods = new Set([
-  'join', 'trim', 'split', 'slice', 'concat', 'replace',
+  'join', 'trim', 'split', 'slice', 'concat',
   'has', 'includes', 'startsWith', 'endsWith', 'indexOf', 'toLowerCase', 'toUpperCase', 'at',
+])
+const nonEscapingQueryMethods = new Set([
+  'includes', 'indexOf', 'lastIndexOf', 'some', 'every', 'join',
+  'has', 'startsWith', 'endsWith', 'trim', 'toLowerCase', 'toUpperCase',
+])
+const safeImmutableReadMethods = new Set([
+  'includes', 'indexOf', 'lastIndexOf', 'find', 'some', 'every', 'map', 'filter',
+  'flatMap', 'slice', 'join', 'concat', 'entries', 'keys', 'values', 'at', 'test',
 ])
 const mutatingPropertyMethods = new Set([
   'push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin',
@@ -393,8 +401,14 @@ function emittedModule(
       return true
     }
     if (ts.isClassExpression(expr)) return isPureClassLike(expr, isPureConstValue)
-    if (ts.isPrefixUnaryExpression(expr)) return isPureConstValue(expr.operand)
-    if (ts.isBinaryExpression(expr)) return isPureConstValue(expr.left) && isPureConstValue(expr.right)
+    if (ts.isPrefixUnaryExpression(expr)) {
+      return expr.operator !== SK.PlusPlusToken && expr.operator !== SK.MinusMinusToken
+        && isPureConstValue(expr.operand)
+    }
+    if (ts.isBinaryExpression(expr)) {
+      return !isAssignmentOperator(expr.operatorToken.kind)
+        && isPureConstValue(expr.left) && isPureConstValue(expr.right)
+    }
     if (ts.isConditionalExpression(expr)) {
       return isPureConstValue(expr.condition) && isPureConstValue(expr.whenTrue) && isPureConstValue(expr.whenFalse)
     }
@@ -420,20 +434,20 @@ function emittedModule(
       if (isRegistrationCall(expr, undefined) || isPureFactoryCall(expr)) return true
       const callee = unwrapExpression(expr.expression)
       if (ts.isPropertyAccessExpression(callee)) {
-        const root = unwrapExpression(callee.expression)
-        if (ts.isIdentifier(root) && (root.text === 'Object' || root.text === 'Array')) {
-          return ['freeze', 'fromEntries', 'keys', 'values', 'entries', 'from'].includes(callee.name.text)
-            && expr.arguments.every(isPureConstValue)
-        }
-        if (pureReadMethods.has(callee.name.text)) {
-          return isPureConstValue(callee.expression) && expr.arguments.every(isPureConstValue)
-        }
-        if (['map', 'filter', 'flatMap'].includes(callee.name.text)) {
-          return isPureConstValue(callee.expression) && expr.arguments.length >= 1
-            && isPureCallback(expr.arguments[0]!, isPureConstValue)
-            && expr.arguments.slice(1).every(isPureConstValue)
-        }
+        return isPurePropertyMethodCall(expr, callee, isPureConstValue)
       }
+    }
+    return false
+  }
+  const isKnownImmutableFactoryCall = (node: ts.CallExpression): boolean => {
+    if (!ts.isIdentifier(node.expression)) return false
+    const name = node.expression.text
+    if (name === 'Symbol' && !module.bindings.has(name)) {
+      return node.arguments.every(isPureConstValue)
+    }
+    const binding = module.bindings.get(name)
+    if (binding && binding.specifier === 'convex/server' && binding.imported === 'makeFunctionReference') {
+      return node.arguments.every(isPureConstValue)
     }
     return false
   }
@@ -442,7 +456,7 @@ function emittedModule(
     if (isPrimitiveValueExpr(expr) || ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) return true
     if (ts.isCallExpression(expr)) {
       if (isPureValidatorChain(expr, isPureConstValue, module.bindings)) return true
-      if (isRegistrationCall(expr, undefined) || isPureFactoryCall(expr)) return true
+      if (isRegistrationCall(expr, undefined) || isKnownImmutableFactoryCall(expr)) return true
       const callee = unwrapExpression(expr.expression)
       if (ts.isPropertyAccessExpression(callee)) {
         const root = unwrapExpression(callee.expression)
@@ -461,6 +475,18 @@ function emittedModule(
     }
     return false
   }
+  const isShallowContainerOfDeeplyImmutable = (node: ts.Expression): boolean => {
+    const expr = unwrapExpression(node)
+    if (ts.isObjectLiteralExpression(expr)) {
+      return expr.properties.every(prop =>
+        (ts.isPropertyAssignment(prop) && isDeeplyImmutableExpr(prop.initializer))
+        || ts.isMethodDeclaration(prop))
+    }
+    if (ts.isArrayLiteralExpression(expr)) {
+      return expr.elements.every(el => !ts.isSpreadElement(el) && isDeeplyImmutableExpr(el))
+    }
+    return false
+  }
   const classifyConst = (
     declaration: ts.VariableDeclaration,
     exported: boolean,
@@ -473,10 +499,10 @@ function emittedModule(
     }
     if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return 'immutable'
     if (ts.isCallExpression(init) && isRegistrationCall(init, exported ? name : undefined)) return 'immutable'
-    if (ts.isCallExpression(init) && isPureFactoryCall(init)) return 'immutable'
     if (!isPureConstValue(init)) return 'impure'
     if (isDeeplyImmutableExpr(init)) return 'immutable'
-    if (!exported && !isBindingPotentiallyMutated(emitted, name, declaration)) return 'immutable'
+    const contentsDeeplyImmutable = isShallowContainerOfDeeplyImmutable(init)
+    if (!exported && !isBindingPotentiallyMutated(emitted, name, declaration, contentsDeeplyImmutable)) return 'immutable'
     return 'mutable-pure'
   }
   const addUnit = (name: string, text: string, node: ts.Node, mutable = false) => {
@@ -769,10 +795,9 @@ function isPureValidatorChain(
   if (ts.isIdentifier(current)) {
     if (bindings) {
       const bound = bindings.get(current.text)
-      if (bound) {
-        return (bound.specifier === 'convex/values' && bound.imported === 'v')
-          || (bound.specifier === 'zod' && (bound.imported === 'z' || bound.imported === 'default'))
-      }
+      if (!bound) return false
+      return (bound.specifier === 'convex/values' && bound.imported === 'v')
+        || (bound.specifier === 'zod' && (bound.imported === 'z' || bound.imported === 'default'))
     }
     return current.text === 'v' || current.text === 'z'
   }
@@ -787,6 +812,75 @@ function isPureValidatorChain(
       }
       return false
     }
+  }
+  return false
+}
+
+function isFreshLocalValueExpr(node: ts.Expression): boolean {
+  const expr = unwrapExpression(node)
+  if (ts.isObjectLiteralExpression(expr) || ts.isArrayLiteralExpression(expr)) return true
+  if (ts.isNewExpression(expr)) {
+    return ts.isIdentifier(expr.expression) && pureConstructors.has(expr.expression.text)
+  }
+  if (ts.isCallExpression(expr)) {
+    const callee = unwrapExpression(expr.expression)
+    if (ts.isPropertyAccessExpression(callee)) {
+      const root = unwrapExpression(callee.expression)
+      const method = callee.name.text
+      if (ts.isIdentifier(root) && root.text === 'Object') {
+        if (method === 'freeze') return expr.arguments.length === 1 && isFreshLocalValueExpr(expr.arguments[0]!)
+        return ['fromEntries', 'keys', 'values', 'entries'].includes(method)
+      }
+      if (ts.isIdentifier(root) && root.text === 'Array' && method === 'from') return true
+      if (['map', 'filter', 'flatMap', 'slice', 'concat'].includes(method)) return true
+    }
+  }
+  return false
+}
+
+function isNonCallableReplaceArg(node: ts.Expression, checkExpr: (expr: ts.Expression) => boolean): boolean {
+  const expr = unwrapExpression(node)
+  if (ts.isStringLiteralLike(expr)) return true
+  if (ts.isTemplateExpression(expr)) return expr.templateSpans.every(span => checkExpr(span.expression))
+  return isPrimitiveValueExpr(expr)
+}
+
+function isPurePropertyMethodCall(
+  expr: ts.CallExpression,
+  callee: ts.PropertyAccessExpression,
+  checkExpr: (expr: ts.Expression) => boolean,
+): boolean {
+  const root = unwrapExpression(callee.expression)
+  const method = callee.name.text
+  if (ts.isIdentifier(root) && root.text === 'Object') {
+    if (method === 'freeze') {
+      return expr.arguments.length === 1 && isFreshLocalValueExpr(expr.arguments[0]!) && checkExpr(expr.arguments[0]!)
+    }
+    if (['fromEntries', 'keys', 'values', 'entries'].includes(method)) {
+      return expr.arguments.every(checkExpr)
+    }
+  }
+  if (ts.isIdentifier(root) && root.text === 'Array' && method === 'from') {
+    if (expr.arguments.length === 1) return checkExpr(expr.arguments[0]!)
+    if (expr.arguments.length === 2) {
+      return checkExpr(expr.arguments[0]!) && isPureCallback(expr.arguments[1]!, checkExpr)
+    }
+    return false
+  }
+  if (pureReadMethods.has(method)) {
+    return checkExpr(callee.expression) && expr.arguments.every(checkExpr)
+  }
+  if (method === 'replace' || method === 'replaceAll') {
+    if (expr.arguments.length !== 2) return false
+    const rep = expr.arguments[1]!
+    return checkExpr(callee.expression)
+      && checkExpr(expr.arguments[0]!)
+      && (isNonCallableReplaceArg(rep, checkExpr) || isPureCallback(rep, checkExpr))
+  }
+  if (['map', 'filter', 'flatMap'].includes(method)) {
+    return checkExpr(callee.expression) && expr.arguments.length >= 1
+      && isPureCallback(expr.arguments[0]!, checkExpr)
+      && expr.arguments.slice(1).every(checkExpr)
   }
   return false
 }
@@ -825,8 +919,14 @@ function isPureExpression(node: ts.Expression): boolean {
     return true
   }
   if (ts.isClassExpression(expr)) return isPureClassLike(expr, isPureExpression)
-  if (ts.isPrefixUnaryExpression(expr)) return isPureExpression(expr.operand)
-  if (ts.isBinaryExpression(expr)) return isPureExpression(expr.left) && isPureExpression(expr.right)
+  if (ts.isPrefixUnaryExpression(expr)) {
+    return expr.operator !== SK.PlusPlusToken && expr.operator !== SK.MinusMinusToken
+      && isPureExpression(expr.operand)
+  }
+  if (ts.isBinaryExpression(expr)) {
+    return !isAssignmentOperator(expr.operatorToken.kind)
+      && isPureExpression(expr.left) && isPureExpression(expr.right)
+  }
   if (ts.isConditionalExpression(expr)) {
     return isPureExpression(expr.condition) && isPureExpression(expr.whenTrue) && isPureExpression(expr.whenFalse)
   }
@@ -856,19 +956,7 @@ function isPureExpression(node: ts.Expression): boolean {
     const callee = unwrapExpression(expr.expression)
     if (ts.isIdentifier(callee) && pureCallees.has(callee.text)) return expr.arguments.every(isPureExpression)
     if (ts.isPropertyAccessExpression(callee)) {
-      const root = unwrapExpression(callee.expression)
-      if (ts.isIdentifier(root) && (root.text === 'Object' || root.text === 'Array')) {
-        return ['freeze', 'fromEntries', 'keys', 'values', 'entries', 'from'].includes(callee.name.text)
-          && expr.arguments.every(isPureExpression)
-      }
-      if (pureReadMethods.has(callee.name.text)) {
-        return isPureExpression(callee.expression) && expr.arguments.every(isPureExpression)
-      }
-      if (['map', 'filter', 'flatMap'].includes(callee.name.text)) {
-        return isPureExpression(callee.expression) && expr.arguments.length >= 1
-          && isPureCallback(expr.arguments[0]!, isPureExpression)
-          && expr.arguments.slice(1).every(isPureExpression)
-      }
+      return isPurePropertyMethodCall(expr, callee, isPureExpression)
     }
   }
   return false
@@ -885,8 +973,14 @@ function isPrimitiveValueExpr(node: ts.Expression | undefined): boolean {
   const expr = unwrapExpression(node)
   if (primitive(expr) || ts.isBigIntLiteral(expr) || expr.kind === SK.UndefinedKeyword) return true
   if (ts.isRegularExpressionLiteral(expr)) return isImmutableRegex(expr)
-  if (ts.isPrefixUnaryExpression(expr)) return isPrimitiveValueExpr(expr.operand)
-  if (ts.isBinaryExpression(expr)) return isPrimitiveValueExpr(expr.left) && isPrimitiveValueExpr(expr.right)
+  if (ts.isPrefixUnaryExpression(expr)) {
+    return expr.operator !== SK.PlusPlusToken && expr.operator !== SK.MinusMinusToken
+      && isPrimitiveValueExpr(expr.operand)
+  }
+  if (ts.isBinaryExpression(expr)) {
+    return !isAssignmentOperator(expr.operatorToken.kind)
+      && isPrimitiveValueExpr(expr.left) && isPrimitiveValueExpr(expr.right)
+  }
   if (ts.isConditionalExpression(expr)) {
     return isPrimitiveValueExpr(expr.condition) && isPrimitiveValueExpr(expr.whenTrue) && isPrimitiveValueExpr(expr.whenFalse)
   }
@@ -895,57 +989,113 @@ function isPrimitiveValueExpr(node: ts.Expression | undefined): boolean {
 }
 
 // Conservative check: returns true if a non-exported plain object/array const binding
-// is mutated, passed into a mutating method, aliased, returned, or handed to an unknown call.
-function isBindingPotentiallyMutated(sourceFile: ts.SourceFile, name: string, ownDecl: ts.VariableDeclaration): boolean {
+// is mutated (directly or via nested properties/elements), passed into a mutating method,
+// or escapes a potentially mutable sub-object reference.
+function isBindingPotentiallyMutated(
+  sourceFile: ts.SourceFile,
+  name: string,
+  ownDecl: ts.VariableDeclaration,
+  contentsDeeplyImmutable: boolean,
+): boolean {
   let risky = false
+  const isTransparentWrapper = (n: ts.Node) =>
+    ts.isParenthesizedExpression(n) || ts.isNonNullExpression(n)
+    || ts.isAsExpression(n) || ts.isSatisfiesExpression(n)
+  const isNonEscapingComparisonOp = (kind: ts.SyntaxKind) => [
+    SK.EqualsEqualsEqualsToken, SK.ExclamationEqualsEqualsToken,
+    SK.EqualsEqualsToken, SK.ExclamationEqualsToken,
+    SK.LessThanToken, SK.LessThanEqualsToken,
+    SK.GreaterThanToken, SK.GreaterThanEqualsToken,
+    SK.InKeyword, SK.InstanceOfKeyword,
+  ].includes(kind)
   const scan = (node: ts.Node) => {
     if (risky || isTypeSyntaxNode(node)) return
     if (ts.isIdentifier(node) && node.text === name) {
-      const parent = node.parent
-      if (parent === ownDecl && ownDecl.name === node) return
-      if (parent && ts.isPropertyAccessExpression(parent) && parent.name === node) return
-      if (parent && ts.isPropertyAssignment(parent) && parent.name === node) return
-      if (parent && ts.isBindingElement(parent) && parent.propertyName === node) return
-      if (parent && ts.isImportSpecifier(parent) && parent.propertyName === node) return
-      if (parent && ts.isExportSpecifier(parent)) {
+      const immediateParent = node.parent
+      if (immediateParent === ownDecl && ownDecl.name === node) return
+      if (immediateParent && ts.isPropertyAccessExpression(immediateParent) && immediateParent.name === node) return
+      if (immediateParent && ts.isPropertyAssignment(immediateParent) && immediateParent.name === node) return
+      if (immediateParent && ts.isBindingElement(immediateParent) && immediateParent.propertyName === node) return
+      if (immediateParent && ts.isImportSpecifier(immediateParent) && immediateParent.propertyName === node) return
+      if (immediateParent && ts.isExportSpecifier(immediateParent)) {
         risky = true
         return
       }
-      // Allow read-only property/element reads (not left-hand side of assignment/delete/update).
-      if (parent && (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node) {
-        const gp = parent.parent
-        if (gp && ts.isBinaryExpression(gp) && isAssignmentOperator(gp.operatorToken.kind) && gp.left === parent) {
+      // Walk up chained property/element accesses and transparent wrappers (parens, `!`, `as`, `satisfies`).
+      let outer: ts.Node = node
+      let accessDepth = 0
+      while (outer.parent) {
+        const p = outer.parent
+        if (isTransparentWrapper(p)) {
+          outer = p
+          continue
+        }
+        if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === outer) {
+          outer = p
+          accessDepth += 1
+          continue
+        }
+        break
+      }
+      const parent = outer.parent
+      if (accessDepth > 0) {
+        // Reject any assignment, update, delete, or for-in/for-of target at any nesting depth.
+        if (parent && ts.isBinaryExpression(parent) && isAssignmentOperator(parent.operatorToken.kind) && parent.left === outer) {
           risky = true
           return
         }
-        if (gp && (ts.isPrefixUnaryExpression(gp) || ts.isPostfixUnaryExpression(gp))
-          && (gp.operator === SK.PlusPlusToken || gp.operator === SK.MinusMinusToken)) {
+        if (parent && (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+          && (parent.operator === SK.PlusPlusToken || parent.operator === SK.MinusMinusToken)) {
           risky = true
           return
         }
-        if (gp && ts.isDeleteExpression(gp)) {
+        if (parent && ts.isDeleteExpression(parent)) {
           risky = true
           return
         }
-        if (ts.isPropertyAccessExpression(parent) && gp && ts.isCallExpression(gp) && gp.expression === parent) {
-          if (mutatingPropertyMethods.has(parent.name.text)) {
+        if (parent && (ts.isForInStatement(parent) || ts.isForOfStatement(parent)) && parent.initializer === outer) {
+          risky = true
+          return
+        }
+        // Check method calls on the chain (`STATE.items.push('a')`, `ARR.slice()`, `TABLES.includes(...)`).
+        if (parent && ts.isCallExpression(parent) && parent.expression === outer) {
+          const unwrappedOuter = ts.isExpression(outer) ? unwrapExpression(outer) : outer
+          if (!ts.isPropertyAccessExpression(unwrappedOuter)) {
             risky = true
             return
           }
-          // Non-mutating read methods like .includes/.indexOf/.length/.map/.filter/.slice/.join are safe.
-          if (!['includes', 'indexOf', 'lastIndexOf', 'find', 'some', 'every', 'map', 'filter', 'flatMap', 'slice', 'join', 'concat', 'entries', 'keys', 'values', 'at'].includes(parent.name.text)) {
+          const method = unwrappedOuter.name.text
+          if (mutatingPropertyMethods.has(method)) {
+            risky = true
+            return
+          }
+          const allowedMethods = contentsDeeplyImmutable ? safeImmutableReadMethods : nonEscapingQueryMethods
+          if (!allowedMethods.has(method)) {
             risky = true
           }
           return
         }
+        // Property/element read: safe when contents are deeply immutable; otherwise only safe
+        // for non-escaping primitive inspections (`.length`, `typeof`, `!`, comparison, `if (x)`).
+        if (contentsDeeplyImmutable) return
+        const unwrappedOuter = ts.isExpression(outer) ? unwrapExpression(outer) : outer
+        if (ts.isPropertyAccessExpression(unwrappedOuter) && unwrappedOuter.name.text === 'length') return
+        if (parent && ts.isTypeOfExpression(parent)) return
+        if (parent && ts.isPrefixUnaryExpression(parent)
+          && (parent.operator === SK.ExclamationToken || parent.operator === SK.PlusToken || parent.operator === SK.MinusToken)) {
+          return
+        }
+        if (parent && ts.isBinaryExpression(parent) && isNonEscapingComparisonOp(parent.operatorToken.kind)) return
+        if (parent && ts.isIfStatement(parent) && parent.expression === outer) return
+        risky = true
         return
       }
-      // Allow spread into a fresh literal (`{ ...x }`, `[...x]`) or `for (const item of x)`.
-      if (parent && (ts.isSpreadAssignment(parent) || ts.isSpreadElement(parent))) return
-      if (parent && ts.isForOfStatement(parent) && parent.expression === node) return
-      // Allow passing as property value of a known registration config object (`{ args: sharedArgs }`)
-      // or direct argument to a known read-only callee (`v.*`, `z.*`, `Object.keys`, `Array.isArray`, builders).
-      if (parent && ts.isPropertyAssignment(parent) && parent.initializer === node
+      // Bare identifier uses (no property/element access chain).
+      if (contentsDeeplyImmutable) {
+        if (parent && (ts.isSpreadAssignment(parent) || ts.isSpreadElement(parent))) return
+        if (parent && ts.isForOfStatement(parent) && parent.expression === outer) return
+      }
+      if (parent && ts.isPropertyAssignment(parent) && parent.initializer === outer
         && parent.parent && ts.isObjectLiteralExpression(parent.parent)) {
         const gp = parent.parent.parent
         if (gp && ts.isCallExpression(gp)) {
@@ -953,7 +1103,7 @@ function isBindingPotentiallyMutated(sourceFile: ts.SourceFile, name: string, ow
           if (ts.isIdentifier(callee) && readOnlyBindingCallees.has(callee.text)) return
         }
       }
-      if (parent && ts.isShorthandPropertyAssignment(parent) && parent.name === node
+      if (parent && ts.isShorthandPropertyAssignment(parent) && parent.name === outer
         && parent.parent && ts.isObjectLiteralExpression(parent.parent)) {
         const gp = parent.parent.parent
         if (gp && ts.isCallExpression(gp)) {
@@ -961,14 +1111,18 @@ function isBindingPotentiallyMutated(sourceFile: ts.SourceFile, name: string, ow
           if (ts.isIdentifier(callee) && readOnlyBindingCallees.has(callee.text)) return
         }
       }
-      if (parent && ts.isCallExpression(parent) && parent.arguments.includes(node)) {
+      if (parent && ts.isCallExpression(parent) && parent.arguments.includes(outer as ts.Expression)) {
         const callee = unwrapExpression(parent.expression)
         if (ts.isIdentifier(callee) && readOnlyBindingCallees.has(callee.text)) return
         if (ts.isPropertyAccessExpression(callee)) {
           const root = unwrapExpression(callee.expression)
-          if (ts.isIdentifier(root) && (root.text === 'v' || root.text === 'z')) return
-          if (ts.isIdentifier(root) && root.text === 'Object' && ['keys', 'values', 'entries', 'freeze'].includes(callee.name.text)) return
-          if (ts.isIdentifier(root) && root.text === 'Array' && ['isArray', 'from'].includes(callee.name.text)) return
+          if (ts.isIdentifier(root) && root.text === 'Object' && callee.name.text === 'keys') return
+          if (ts.isIdentifier(root) && root.text === 'Array' && callee.name.text === 'isArray') return
+          if (contentsDeeplyImmutable) {
+            if (ts.isIdentifier(root) && (root.text === 'v' || root.text === 'z')) return
+            if (ts.isIdentifier(root) && root.text === 'Object' && ['values', 'entries'].includes(callee.name.text)) return
+            if (ts.isIdentifier(root) && root.text === 'Array' && callee.name.text === 'from') return
+          }
         }
       }
       risky = true
@@ -2156,23 +2310,38 @@ function analyseParsedModule(
   }
   const rootScope = buildRootScope()
 
-  function evalCapabilityBool(expr: ts.Expression, scope: Scope): boolean | undefined {
+  function evalCapabilityBool(expr: ts.Expression, scope: Scope, seen = new Set<ts.Node>()): boolean | undefined {
     const inner = unwrapExpression(expr)
+    if (ts.isIdentifier(inner)) {
+      const bound = lookupBinding(scope, inner.text)
+      if (bound?.info.isConst && !bound.info.mutated && bound.info.constInit && !seen.has(bound.info.constInit)) {
+        const owner = bound.scope.owner ?? file
+        if (!isNameMutatedInSubtree(owner, inner.text)) {
+          seen.add(bound.info.constInit)
+          try {
+            return evalCapabilityBool(bound.info.constInit, bound.scope, seen)
+          } finally {
+            seen.delete(bound.info.constInit)
+          }
+        }
+      }
+      return undefined
+    }
     if (ts.isPrefixUnaryExpression(inner) && inner.operator === ts.SyntaxKind.ExclamationToken) {
-      const val = evalCapabilityBool(inner.operand, scope)
+      const val = evalCapabilityBool(inner.operand, scope, seen)
       return val === undefined ? undefined : !val
     }
     if (ts.isBinaryExpression(inner)) {
       if (inner.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
-        const left = evalCapabilityBool(inner.left, scope)
-        const right = evalCapabilityBool(inner.right, scope)
+        const left = evalCapabilityBool(inner.left, scope, seen)
+        const right = evalCapabilityBool(inner.right, scope, seen)
         if (left === false || right === false) return false
         if (left === true && right === true) return true
         return undefined
       }
       if (inner.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
-        const left = evalCapabilityBool(inner.left, scope)
-        const right = evalCapabilityBool(inner.right, scope)
+        const left = evalCapabilityBool(inner.left, scope, seen)
+        const right = evalCapabilityBool(inner.right, scope, seen)
         if (left === true || right === true) return true
         if (left === false && right === false) return false
         return undefined
@@ -3538,15 +3707,27 @@ function analyseParsedModule(
       }
       return out
     }
+    if (TS.isCallExpression(inner) && inner.arguments.length === 1) {
+      const callee = unwrapExpression(inner.expression)
+      if (TS.isPropertyAccessExpression(callee) && callee.name.text === 'freeze') {
+        const root = unwrapExpression(callee.expression)
+        if (TS.isIdentifier(root) && root.text === 'Object') {
+          return resolveConstantTableStrings(inner.arguments[0]!, scope, depth + 1)
+        }
+      }
+    }
     if (TS.isElementAccessExpression(inner)) {
       const target = unwrapExpression(inner.expression)
       if (TS.isIdentifier(target)) {
         const bound = lookupBinding(scope, target.text)
-        if (bound?.info.isConst && !bound.info.mutated && bound.info.constInit) {
-          const ownerNode = bound.scope.owner ?? file
-          if (!hasPropertyMutationInSubtree(ownerNode, target.text) && !isArrayMutatedInSubtree(ownerNode, target.text)) {
-            return resolveConstantTableStrings(bound.info.constInit, bound.scope, depth + 1)
+        if (bound && bound.scope !== rootScope) {
+          if (bound.info.isConst && !bound.info.mutated && bound.info.constInit) {
+            const ownerNode = bound.scope.owner ?? file
+            if (!hasPropertyMutationInSubtree(ownerNode, target.text) && !isArrayMutatedInSubtree(ownerNode, target.text)) {
+              return resolveConstantTableStrings(bound.info.constInit, bound.scope, depth + 1)
+            }
           }
+          return undefined
         }
         const decls = localDecls.get(target.text)
         if (decls?.length === 1) {
@@ -3557,6 +3738,19 @@ function analyseParsedModule(
             && !isNameMutatedInSubtree(file, target.text)
             && !hasPropertyMutationInSubtree(file, target.text)
             && !isArrayMutatedInSubtree(file, target.text)) {
+            const isExported = Boolean(
+              (decl.parent.parent && TS.isVariableStatement(decl.parent.parent) && hasExportModifier(decl.parent.parent))
+              || [...parsed.exports.values()].some(exp => exp.kind === 'local' && exp.names.includes(target.text)),
+            )
+            if (isExported) {
+              const init = unwrapExpression(decl.initializer)
+              if (!TS.isCallExpression(init) || init.arguments.length !== 1) return undefined
+              const freezeCallee = unwrapExpression(init.expression)
+              if (!TS.isPropertyAccessExpression(freezeCallee) || freezeCallee.name.text !== 'freeze') return undefined
+              const freezeRoot = unwrapExpression(freezeCallee.expression)
+              if (!TS.isIdentifier(freezeRoot) || freezeRoot.text !== 'Object') return undefined
+              return resolveConstantTableStrings(init.arguments[0]!, rootScope, depth + 1)
+            }
             return resolveConstantTableStrings(decl.initializer, rootScope, depth + 1)
           }
         }
@@ -3957,8 +4151,12 @@ export async function dispositionResolver(
     }
     const check = (child: ts.Expression) => isPureModuleInitExpr(child, mod, side, allowContainers, depth)
     if (ts.isClassExpression(expr)) return isPureClassLike(expr, check)
-    if (ts.isPrefixUnaryExpression(expr)) return check(expr.operand)
-    if (ts.isBinaryExpression(expr)) return check(expr.left) && check(expr.right)
+    if (ts.isPrefixUnaryExpression(expr)) {
+      return expr.operator !== SK.PlusPlusToken && expr.operator !== SK.MinusMinusToken && check(expr.operand)
+    }
+    if (ts.isBinaryExpression(expr)) {
+      return !isAssignmentOperator(expr.operatorToken.kind) && check(expr.left) && check(expr.right)
+    }
     if (ts.isConditionalExpression(expr)) return check(expr.condition) && check(expr.whenTrue) && check(expr.whenFalse)
     if (ts.isTemplateExpression(expr)) return expr.templateSpans.every(span => check(span.expression))
     if (ts.isArrayLiteralExpression(expr)) {
@@ -3980,7 +4178,7 @@ export async function dispositionResolver(
         && (expr.arguments ?? []).every(check)
     }
     if (ts.isCallExpression(expr)) {
-      if (isPureValidatorChain(expr, check)) return true
+      if (isPureValidatorChain(expr, check, mod.parsed.imports)) return true
       const callee = unwrapExpression(expr.expression)
       if (ts.isIdentifier(callee)) {
         if (!expr.arguments.every(check)) return false
@@ -3989,7 +4187,7 @@ export async function dispositionResolver(
         if (imp) {
           const targetFile = mod.resolve(imp.specifier)
           if (targetFile === generatedServer && builderKinds.has(imp.imported)) return true
-          if (targetFile && provedModules.get(targetFile)?.builders[imp.imported]) return true
+          if (targetFile && provedBuilderEdge({ file: targetFile, symbol: imp.imported })) return true
           if (depth < 3 && targetFile && runtimeSource.test(targetFile)) {
             const resolvedFn = resolveFunctionDeclForSide(targetFile, imp.imported, side)
             if (resolvedFn && isPureHelperBody(resolvedFn.fn, resolvedFn.mod, side, allowContainers, depth)) return true
@@ -4013,22 +4211,17 @@ export async function dispositionResolver(
         return false
       }
       if (ts.isPropertyAccessExpression(callee)) {
-        const root = unwrapExpression(callee.expression)
-        if (ts.isIdentifier(root) && (root.text === 'Object' || root.text === 'Array')) {
-          return ['freeze', 'fromEntries', 'keys', 'values', 'entries', 'from'].includes(callee.name.text)
-            && expr.arguments.every(check)
-        }
-        if (pureReadMethods.has(callee.name.text)) {
-          return check(callee.expression) && expr.arguments.every(check)
-        }
-        if (['map', 'filter', 'flatMap'].includes(callee.name.text)) {
-          return check(callee.expression) && expr.arguments.length >= 1
-            && isPureCallback(expr.arguments[0]!, check)
-            && expr.arguments.slice(1).every(check)
-        }
+        return isPurePropertyMethodCall(expr, callee, check)
       }
     }
     return false
+  }
+
+  function hasAllProvedBuilders(file: string): boolean {
+    const status = provedModules.get(file)
+    if (!status) return false
+    const builderNames = Object.keys(status.builders)
+    return builderNames.length > 0 && builderNames.every(name => status.proved.has(name))
   }
 
   function isModuleLoadPure(
@@ -4040,7 +4233,7 @@ export async function dispositionResolver(
     if (!resolved) return false
     if (resolved === 'npm:locked') return builtin.has(specifier) || pureLockedSpecifiers.has(specifier)
     if (/^convex\/_generated\//u.test(resolved) || resolved.endsWith('.json')) return true
-    if (Object.keys(provedModules.get(resolved)?.builders ?? {}).length > 0) return true
+    if (hasAllProvedBuilders(resolved)) return true
     if (!runtimeSource.test(resolved)) return false
     const cacheKey = `${side}:${resolved}`
     if (moduleLoadPureCache.has(cacheKey)) return moduleLoadPureCache.get(cacheKey)!
@@ -4170,7 +4363,7 @@ export async function dispositionResolver(
       if (!resolved) return false
       if (resolved === 'npm:locked') return binding.specifier === 'convex/server' && binding.imported === 'makeFunctionReference'
       if (resolved === generatedServer && builderKinds.has(binding.imported)) return true
-      if (provedModules.get(resolved)?.builders[binding.imported]) return true
+      if (provedBuilderEdge({ file: resolved, symbol: binding.imported })) return true
       if (!runtimeSource.test(resolved)) return false
       const resolvedFn = resolveFunctionDeclForSide(resolved, binding.imported, side)
       return Boolean(resolvedFn && isPureHelperBody(resolvedFn.fn, resolvedFn.mod, side, false, 0))
@@ -4188,7 +4381,7 @@ export async function dispositionResolver(
         const key = !resolved || resolved === 'npm:locked' ? `module:${spec}` : resolved
         if (seenOrder.has(key)) continue
         seenOrder.add(key)
-        if (key === generatedServer || Object.keys(provedModules.get(key)?.builders ?? {}).length > 0) continue
+        if (key === generatedServer || hasAllProvedBuilders(key)) continue
         if (isModuleLoadPure(spec, resolved, side)) continue
         ordered.push(key)
       }
@@ -5318,11 +5511,12 @@ export async function dispositionResolver(
     const firstParam = handlerFn.parameters[0]
     if (!firstParam || !ts.isIdentifier(firstParam.name)) return `${entry.id} handler does not bind ctx as a plain identifier`
 
-    const isGetUserIdentity = (expr: ts.Expression, ctxName: string): boolean => {
-      let cur = unwrapExpression(expr)
-      if (ts.isAwaitExpression(cur)) cur = unwrapExpression(cur.expression)
-      if (!ts.isCallExpression(cur) || cur.arguments.length !== 0) return false
-      const callee = unwrapExpression(cur.expression)
+    const isAwaitedGetUserIdentity = (expr: ts.Expression, ctxName: string): boolean => {
+      const cur = unwrapExpression(expr)
+      if (!ts.isAwaitExpression(cur)) return false
+      const inner = unwrapExpression(cur.expression)
+      if (!ts.isCallExpression(inner) || inner.arguments.length !== 0) return false
+      const callee = unwrapExpression(inner.expression)
       if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'getUserIdentity') return false
       const auth = unwrapExpression(callee.expression)
       if (!ts.isPropertyAccessExpression(auth) || auth.name.text !== 'auth') return false
@@ -5330,25 +5524,44 @@ export async function dispositionResolver(
       return ts.isIdentifier(recv) && recv.text === ctxName
     }
 
-    const alwaysTruthyWhenNull = (expr: ts.Expression, nullVars: ReadonlySet<string>, ctxName: string): boolean => {
+    type UnauthOutcome = 'throw' | 'null' | 'undefined'
+
+    const isUndefinedExpr = (n: ts.Expression) =>
+      n.kind === SK.UndefinedKeyword || (ts.isIdentifier(n) && n.text === 'undefined')
+
+    const alwaysTruthyWhenUnauth = (
+      expr: ts.Expression,
+      unauthVars: ReadonlyMap<string, 'null' | 'undefined'>,
+      ctxName: string,
+    ): boolean => {
       const cur = unwrapExpression(expr)
       if (ts.isPrefixUnaryExpression(cur) && cur.operator === SK.ExclamationToken) {
         const op = unwrapExpression(cur.operand)
-        if (ts.isIdentifier(op) && nullVars.has(op.text)) return true
-        if (isGetUserIdentity(op, ctxName)) return true
+        if (ts.isIdentifier(op) && unauthVars.has(op.text)) return true
+        if (isAwaitedGetUserIdentity(op, ctxName)) return true
       }
       if (ts.isBinaryExpression(cur)) {
         const op = cur.operatorToken.kind
         if (op === SK.BarBarToken) {
           // Only left-hand side is guaranteed to short-circuit before RHS runs.
-          return alwaysTruthyWhenNull(cur.left, nullVars, ctxName)
+          return alwaysTruthyWhenUnauth(cur.left, unauthVars, ctxName)
         }
-        if (op === SK.EqualsEqualsEqualsToken || op === SK.EqualsEqualsToken) {
+        if (op === SK.EqualsEqualsToken || op === SK.EqualsEqualsEqualsToken) {
           const left = unwrapExpression(cur.left)
           const right = unwrapExpression(cur.right)
-          const isNullLit = (n: ts.Expression) => n.kind === SK.NullKeyword || (op === SK.EqualsEqualsToken && n.kind === SK.UndefinedKeyword)
-          if (ts.isIdentifier(left) && nullVars.has(left.text) && isNullLit(right)) return true
-          if (ts.isIdentifier(right) && nullVars.has(right.text) && isNullLit(left)) return true
+          const matchesLiteral = (varKind: 'null' | 'undefined', lit: ts.Expression) => {
+            if (op === SK.EqualsEqualsToken) return lit.kind === SK.NullKeyword || isUndefinedExpr(lit)
+            return (varKind === 'null' && lit.kind === SK.NullKeyword)
+              || (varKind === 'undefined' && isUndefinedExpr(lit))
+          }
+          if (ts.isIdentifier(left)) {
+            const kind = unauthVars.get(left.text)
+            if (kind && matchesLiteral(kind, right)) return true
+          }
+          if (ts.isIdentifier(right)) {
+            const kind = unauthVars.get(right.text)
+            if (kind && matchesLiteral(kind, left)) return true
+          }
         }
       }
       return false
@@ -5369,16 +5582,19 @@ export async function dispositionResolver(
       return false
     }
 
-    const alwaysReturnsNull = (stmt: ts.Statement): boolean => {
-      const isNullRet = (s: ts.Statement) => {
-        if (!ts.isReturnStatement(s)) return false
-        if (!s.expression) return true
+    const unauthReturnKind = (stmt: ts.Statement): 'null' | 'undefined' | undefined => {
+      const kindOf = (s: ts.Statement): 'null' | 'undefined' | undefined => {
+        if (!ts.isReturnStatement(s)) return undefined
+        if (!s.expression) return 'undefined'
         const val = unwrapExpression(s.expression)
-        return val.kind === SK.NullKeyword || val.kind === SK.UndefinedKeyword
+        if (val.kind === SK.NullKeyword) return 'null'
+        if (isUndefinedExpr(val)) return 'undefined'
+        return undefined
       }
-      if (isNullRet(stmt)) return true
-      if (ts.isBlock(stmt) && stmt.statements.length === 1) return isNullRet(stmt.statements[0]!)
-      return false
+      const direct = kindOf(stmt)
+      if (direct) return direct
+      if (ts.isBlock(stmt) && stmt.statements.length === 1) return kindOf(stmt.statements[0]!)
+      return undefined
     }
 
     const resolveHelperFn = (
@@ -5415,22 +5631,23 @@ export async function dispositionResolver(
       currentMod: { parsed: ParsedModule, resolve: (specifier: string) => string | undefined },
       fn: ts.FunctionLikeDeclarationBase,
       ctxParamIndex: number,
-      mode: 'throw' | 'return-null',
       seen: Set<string>,
-    ): boolean => {
+    ): UnauthOutcome | undefined => {
       const param = fn.parameters[ctxParamIndex]
-      if (!param || !ts.isIdentifier(param.name) || !fn.body) return false
+      if (!param || !ts.isIdentifier(param.name) || !fn.body) return undefined
       const ctxName = param.name.text
-      const visitKey = `${currentFile}:${fn.pos}:${ctxParamIndex}:${mode}`
-      if (seen.has(visitKey)) return false
+      const visitKey = `${currentFile}:${fn.pos}:${ctxParamIndex}`
+      if (seen.has(visitKey)) return undefined
       seen.add(visitKey)
 
-      const matchHelperCall = (expr: ts.Expression): {
+      const matchHelperCall = (expr: ts.Expression, requireAwait: boolean): {
         helper: { file: string, mod: { parsed: ParsedModule, resolve: (specifier: string) => string | undefined }, fn: ts.FunctionLikeDeclarationBase }
         ctxArgIndex: number
       } | undefined => {
         let cur = unwrapExpression(expr)
-        if (ts.isAwaitExpression(cur)) cur = unwrapExpression(cur.expression)
+        const awaited = ts.isAwaitExpression(cur)
+        if (awaited) cur = unwrapExpression(cur.expression)
+        if (requireAwait && !awaited) return undefined
         if (!ts.isCallExpression(cur) || !ts.isIdentifier(cur.expression)) return undefined
         const ctxArgIndex = cur.arguments.findIndex((arg) => {
           const unwrapped = unwrapExpression(arg)
@@ -5442,57 +5659,85 @@ export async function dispositionResolver(
         return helper ? { helper, ctxArgIndex } : undefined
       }
 
-      if (!ts.isBlock(fn.body)) {
-        const called = matchHelperCall(fn.body)
-        return Boolean(called && checkFunction(called.helper.file, called.helper.mod, called.helper.fn, called.ctxArgIndex, mode, seen))
+      const exprUnconditionallyThrowsAuth = (expr: ts.Expression): boolean => {
+        const cur = unwrapExpression(expr)
+        const called = matchHelperCall(cur, true)
+        if (called && checkFunction(called.helper.file, called.helper.mod, called.helper.fn, called.ctxArgIndex, seen) === 'throw') {
+          return true
+        }
+        if (ts.isPrefixUnaryExpression(cur) && cur.operator !== SK.PlusPlusToken && cur.operator !== SK.MinusMinusToken) {
+          return exprUnconditionallyThrowsAuth(cur.operand)
+        }
+        if (ts.isTypeOfExpression(cur) || ts.isVoidExpression(cur)) {
+          return exprUnconditionallyThrowsAuth(cur.expression)
+        }
+        if (ts.isConditionalExpression(cur)) {
+          return exprUnconditionallyThrowsAuth(cur.condition)
+        }
+        if (ts.isBinaryExpression(cur) && !isAssignmentOperator(cur.operatorToken.kind)) {
+          if (exprUnconditionallyThrowsAuth(cur.left)) return true
+          const op = cur.operatorToken.kind
+          if ((op === SK.EqualsEqualsEqualsToken || op === SK.ExclamationEqualsEqualsToken
+            || op === SK.EqualsEqualsToken || op === SK.ExclamationEqualsToken)
+            && isPureExpression(cur.left)) {
+            return exprUnconditionallyThrowsAuth(cur.right)
+          }
+        }
+        return false
       }
 
-      const nullVars = new Set<string>()
+      if (!ts.isBlock(fn.body)) {
+        // Concise arrow body returns the helper's Promise directly to the Convex runtime / awaiting caller.
+        const called = matchHelperCall(fn.body, false)
+        return called ? checkFunction(called.helper.file, called.helper.mod, called.helper.fn, called.ctxArgIndex, seen) : undefined
+      }
+
+      const unauthVars = new Map<string, 'null' | 'undefined'>()
       for (const stmt of fn.body.statements) {
         if (ts.isVariableStatement(stmt)) {
-          if ((stmt.declarationList.flags & NF.Const) === 0) return false
+          if ((stmt.declarationList.flags & NF.Const) === 0) return undefined
           for (const decl of stmt.declarationList.declarations) {
-            if (!ts.isIdentifier(decl.name) || !decl.initializer) return false
-            if (isGetUserIdentity(decl.initializer, ctxName)) {
-              nullVars.add(decl.name.text)
+            if (!ts.isIdentifier(decl.name) || !decl.initializer) return undefined
+            if (isAwaitedGetUserIdentity(decl.initializer, ctxName)) {
+              unauthVars.set(decl.name.text, 'null')
               continue
             }
-            const called = matchHelperCall(decl.initializer)
+            const called = matchHelperCall(decl.initializer, true)
             if (called) {
-              if (mode === 'throw' && checkFunction(called.helper.file, called.helper.mod, called.helper.fn, called.ctxArgIndex, 'throw', seen)) {
-                return true
-              }
-              if (checkFunction(called.helper.file, called.helper.mod, called.helper.fn, called.ctxArgIndex, 'return-null', seen)) {
-                nullVars.add(decl.name.text)
+              const outcome = checkFunction(called.helper.file, called.helper.mod, called.helper.fn, called.ctxArgIndex, seen)
+              if (outcome === 'throw') return 'throw'
+              if (outcome === 'null' || outcome === 'undefined') {
+                unauthVars.set(decl.name.text, outcome)
                 continue
               }
-              return false
+              return undefined
             }
-            if (!isPureExpression(decl.initializer)) return false
+            if (!isPureExpression(decl.initializer)) return undefined
           }
           continue
         }
         if (ts.isExpressionStatement(stmt)) {
-          const called = matchHelperCall(stmt.expression)
-          if (called && mode === 'throw'
-            && checkFunction(called.helper.file, called.helper.mod, called.helper.fn, called.ctxArgIndex, 'throw', seen)) {
-            return true
+          const called = matchHelperCall(stmt.expression, true)
+          if (called && checkFunction(called.helper.file, called.helper.mod, called.helper.fn, called.ctxArgIndex, seen) === 'throw') {
+            return 'throw'
           }
-          return false
+          return undefined
         }
         if (ts.isIfStatement(stmt)) {
-          if (alwaysTruthyWhenNull(stmt.expression, nullVars, ctxName)) {
-            if (mode === 'throw' && alwaysThrows(stmt.thenStatement)) return true
-            if (mode === 'return-null' && alwaysReturnsNull(stmt.thenStatement)) return true
+          if (exprUnconditionallyThrowsAuth(stmt.expression)) return 'throw'
+          if (alwaysTruthyWhenUnauth(stmt.expression, unauthVars, ctxName)) {
+            if (alwaysThrows(stmt.thenStatement)) return 'throw'
+            const retKind = unauthReturnKind(stmt.thenStatement)
+            if (retKind) return retKind
           }
-          return false
+          return undefined
         }
-        return false
+        return undefined
       }
-      return false
+      return undefined
     }
 
-    const ok = checkFunction(target.source, mod, handlerFn, 0, 'throw', new Set())
+    const ok = checkFunction(target.source, mod, handlerFn, 0, new Set()) === 'throw'
     return ok ? undefined : `${entry.id} does not unconditionally guard on ctx.auth.getUserIdentity() before any branch or effect`
   }
 
