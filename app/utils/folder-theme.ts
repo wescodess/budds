@@ -7,10 +7,12 @@ function hexToRgb(hex: string): Rgb {
   return { r: (int >> 16) & 255, g: (int >> 8) & 255, b: int & 255 }
 }
 
-function mix(a: Rgb, b: Rgb, t: number) {
+function mix(a: Rgb, b: Rgb, t: number, alpha?: number) {
   const ch = (x: number, y: number) => Math.round(x * (1 - t) + y * t)
-  return `rgb(${ch(a.r, b.r)} ${ch(a.g, b.g)} ${ch(a.b, b.b)})`
+  return `rgb(${ch(a.r, b.r)} ${ch(a.g, b.g)} ${ch(a.b, b.b)}${alpha === undefined ? '' : ` / ${alpha}`})`
 }
+
+const DARK_INPUT_ALPHA = 0.41
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value))
@@ -26,7 +28,7 @@ export function folderThemeVars(hex: string, isDarkMode: boolean): Record<string
         secondary: { r: 34, g: 30, b: 28 },
         muted: { r: 38, g: 34, b: 31 },
         accent: { r: 52, g: 46, b: 42 },
-        input: { r: 46, g: 41, b: 38 },
+        input: { r: 255, g: 255, b: 255 },
         sidebar: { r: 18, g: 16, b: 15 },
         sidebarAccent: { r: 42, g: 38, b: 34 },
         border: { r: 88, g: 80, b: 73 },
@@ -34,7 +36,7 @@ export function folderThemeVars(hex: string, isDarkMode: boolean): Record<string
         cardMix: clamp(0.24 - ((0.2126 * tint.r + 0.7152 * tint.g + 0.0722 * tint.b) / 255) * 0.14, 0.08, 0.24),
         mutedMix: clamp(0.28 - ((0.2126 * tint.r + 0.7152 * tint.g + 0.0722 * tint.b) / 255) * 0.14, 0.1, 0.28),
         accentMix: clamp(0.34 - ((0.2126 * tint.r + 0.7152 * tint.g + 0.0722 * tint.b) / 255) * 0.16, 0.14, 0.34),
-        inputMix: clamp(0.26 - ((0.2126 * tint.r + 0.7152 * tint.g + 0.0722 * tint.b) / 255) * 0.12, 0.1, 0.26),
+        inputMix: clamp(0.13 - ((0.2126 * tint.r + 0.7152 * tint.g + 0.0722 * tint.b) / 255) * 0.06, 0.05, 0.13),
         sidebarMix: clamp(0.24 - ((0.2126 * tint.r + 0.7152 * tint.g + 0.0722 * tint.b) / 255) * 0.16, 0.08, 0.24),
         borderMix: clamp(0.36 - ((0.2126 * tint.r + 0.7152 * tint.g + 0.0722 * tint.b) / 255) * 0.12, 0.14, 0.36),
       }
@@ -45,7 +47,7 @@ export function folderThemeVars(hex: string, isDarkMode: boolean): Record<string
         secondary: { r: 243, g: 236, b: 229 },
         muted: { r: 240, g: 233, b: 225 },
         accent: { r: 235, g: 225, b: 214 },
-        input: { r: 226, g: 217, b: 208 },
+        input: { r: 122, g: 118, b: 114 },
         sidebar: { r: 244, g: 238, b: 231 },
         sidebarAccent: { r: 236, g: 227, b: 217 },
         border: { r: 214, g: 205, b: 194 },
@@ -80,7 +82,7 @@ export function folderThemeVars(hex: string, isDarkMode: boolean): Record<string
     '--muted-foreground': mutedText,
     '--accent': mix(palette.accent, tint, palette.accentMix),
     '--accent-foreground': text,
-    '--input': mix(palette.input, tint, palette.inputMix),
+    '--input': mix(palette.input, tint, palette.inputMix, isDarkMode ? DARK_INPUT_ALPHA : undefined),
     '--sidebar': mix(palette.sidebar, tint, palette.sidebarMix),
     '--sidebar-foreground': text,
     '--sidebar-accent': mix(palette.sidebarAccent, tint, palette.accentMix),
