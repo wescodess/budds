@@ -6272,3 +6272,330 @@ test('inert Proofs (b) and (c) exclude learnAssessmentExposures even when passed
     })).toThrow('ordinary table learnAssessmentExposures')
   })
 })
+
+test('isPureValidatorChain validates direct zod root factories and chained builder methods while rejecting parse/config/setErrorMap', async () => {
+  const keep = fixtureEntry('zod693', 'keep', 'query')
+  const reader = fixtureEntry('zod693', 'reader', 'query')
+  const writerEntry = fixtureEntry('zod693', 'writer', 'mutation')
+  const entries = new Map([keep, reader, writerEntry].map(e => [e.id, e]))
+
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/zodPure.ts': [
+      `import { z } from 'zod'`,
+      `export const OBJ = z.object({ a: z.string() })`,
+      `export const COERCED = z.coerce.number().int().min(1)`,
+      `export const TRIMMED = z.string().trim().min(1)`,
+    ].join('\n'),
+    'convex/zod693.ts': [
+      `import { z } from 'zod'`,
+      `import { mutation, query } from './_generated/server'`,
+      `const BASE_OBJ = z.object({ a: z.string() })`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => Boolean(BASE_OBJ) })`,
+      `export const writer = mutation({ args: {}, handler: async () => 'v1' })`,
+    ].join('\n'),
+  }
+
+  await withTempWorkspace(base, async (dir) => {
+    symlinkSync(resolve(repoRoot, 'node_modules'), join(dir, 'node_modules'))
+
+    // 1. Honest `z.object(...)`, `z.coerce.number().int().min(1)`, and `z.string().trim().min(1)` pass both emittedModule and isModuleLoadPure.
+    writeFileSync(join(dir, 'convex/zod693.ts'), [
+      `import { z } from 'zod'`,
+      `import { mutation, query } from './_generated/server'`,
+      `import { COERCED, OBJ, TRIMMED } from './lib/zodPure'`,
+      `const BASE_OBJ = z.object({ a: z.string() })`,
+      `const LOCAL_COERCED = z.coerce.number().int().min(1)`,
+      `const LOCAL_TRIMMED = z.string().trim().min(1)`,
+      `export const keep = query({ args: {}, handler: async () => ({ o: Boolean(OBJ), c: Boolean(COERCED), t: Boolean(TRIMMED) }) })`,
+      `export const reader = query({ args: {}, handler: async () => ({ b: Boolean(BASE_OBJ), c: Boolean(LOCAL_COERCED), t: Boolean(LOCAL_TRIMMED) }) })`,
+      `export const writer = mutation({ args: {}, handler: async () => ({ o: Boolean(OBJ), c: Boolean(COERCED), t: Boolean(TRIMMED), v: 'v2' }) })`,
+    ].join('\n'), 'utf8')
+    const okBase = {
+      ...base,
+      'convex/zod693.ts': [
+        `import { z } from 'zod'`,
+        `import { mutation, query } from './_generated/server'`,
+        `import { COERCED, OBJ, TRIMMED } from './lib/zodPure'`,
+        `const BASE_OBJ = z.object({ a: z.string() })`,
+        `const LOCAL_COERCED = z.coerce.number().int().min(1)`,
+        `const LOCAL_TRIMMED = z.string().trim().min(1)`,
+        `export const keep = query({ args: {}, handler: async () => ({ o: Boolean(OBJ), c: Boolean(COERCED), t: Boolean(TRIMMED) }) })`,
+        `export const reader = query({ args: {}, handler: async () => ({ b: Boolean(BASE_OBJ), c: Boolean(LOCAL_COERCED), t: Boolean(LOCAL_TRIMMED) }) })`,
+        `export const writer = mutation({ args: {}, handler: async () => ({ o: Boolean(OBJ), c: Boolean(COERCED), t: Boolean(TRIMMED), v: 'v1' }) })`,
+      ].join('\n'),
+    }
+    const okRes = await dispositionResolver(dir, ['convex/zod693.ts'], entries, { baseSource: file => okBase[file] })
+    expect(okRes.affected(writerEntry)).toContain('convex/zod693.ts#writer')
+    expect(okRes.affected(keep)).toBeUndefined()
+    expect(okRes.affected(reader)).toBeUndefined()
+
+    // 2. Fail-closed: `.parse(...)`, `.config(...)`, `.setErrorMap(...)`, and `z.coerce.number().parse(...)`
+    //    must fail BOTH emittedModule (`top-level statement changed`) AND isModuleLoadPure (`module evaluation order changed`).
+    const badExprs = [
+      `z.number().int().parse(1)`,
+      `z.object({ a: z.string() }).parse({ a: 'x' })`,
+      `z.string().refine(() => { recordLoad(); return true }).parse('x')`,
+      `z.config({ jitless: true })`,
+      `z.setErrorMap(() => ({ message: 'x' }))`,
+      `z.coerce.number().parse('1')`,
+    ]
+    for (const expr of badExprs) {
+      // Direct in file -> fails emittedModule
+      writeFileSync(join(dir, 'convex/zod693.ts'), [
+        `import { z } from 'zod'`,
+        `import { mutation, query } from './_generated/server'`,
+        `let loads = 0`,
+        `function recordLoad() { loads += 1 }`,
+        `const BASE_OBJ = z.object({ a: z.string() })`,
+        `const BAD = ${expr}`,
+        `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+        `export const reader = query({ args: {}, handler: async () => ({ b: Boolean(BASE_OBJ), bad: Boolean(BAD), loads }) })`,
+        `export const writer = mutation({ args: {}, handler: async () => 'v1' })`,
+      ].join('\n'), 'utf8')
+      const directRes = await dispositionResolver(dir, ['convex/zod693.ts'], entries, { baseSource: file => base[file] })
+      expect(directRes.affected(keep), `expected emittedModule fallback for: ${expr}`).toContain('top-level statement changed')
+
+      // Imported from helper module -> fails isModuleLoadPure
+      writeFileSync(join(dir, 'convex/lib/zodBad.ts'), [
+        `import { z } from 'zod'`,
+        `let loads = 0`,
+        `function recordLoad() { loads += 1 }`,
+        `export const BAD = ${expr}`,
+        `export function getLoads() { return loads }`,
+      ].join('\n'), 'utf8')
+      writeFileSync(join(dir, 'convex/zod693.ts'), [
+        `import { z } from 'zod'`,
+        `import { mutation, query } from './_generated/server'`,
+        `import { BAD } from './lib/zodBad'`,
+        `const BASE_OBJ = z.object({ a: z.string() })`,
+        `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+        `export const reader = query({ args: {}, handler: async () => ({ b: Boolean(BASE_OBJ), bad: Boolean(BAD) }) })`,
+        `export const writer = mutation({ args: {}, handler: async () => 'v1' })`,
+      ].join('\n'), 'utf8')
+      const modRes = await dispositionResolver(dir, ['convex/zod693.ts'], entries, { baseSource: file => base[file] })
+      expect(modRes.affected(keep), `expected isModuleLoadPure fallback for: ${expr}`).toContain('module evaluation order changed')
+    }
+  })
+})
+
+test('local validator const resolution respects lexical shadowing in function and callback parameters across emittedModule, isModuleLoadPure, and analyseParsedModule', async () => {
+  const keep = fixtureEntry('shadow693', 'keep', 'query')
+  const reader = fixtureEntry('shadow693', 'reader', 'query')
+  const entries = new Map([keep, reader].map(e => [e.id, e]))
+
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/runner.ts': `let hits = 0\nexport const runner = { trim: () => { hits += 1; return 'a' }, optional: () => { hits += 1; return 'b' } }\nexport function getHits() { return hits }\n`,
+    'convex/shadow693.ts': [
+      `import { z } from 'zod'`,
+      `import { query } from './_generated/server'`,
+      `const schema = z.string()`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => Boolean(schema) })`,
+    ].join('\n'),
+  }
+
+  await withTempWorkspace(base, async (dir) => {
+    symlinkSync(resolve(repoRoot, 'node_modules'), join(dir, 'node_modules'))
+
+    // Honest unshadowed local validator const stays pure.
+    writeFileSync(join(dir, 'convex/shadow693.ts'), [
+      `import { z } from 'zod'`,
+      `import { query } from './_generated/server'`,
+      `const schema = z.string()`,
+      `const optSchema = schema.optional()`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => Boolean(optSchema) })`,
+    ].join('\n'), 'utf8')
+    const honestRes = await dispositionResolver(dir, ['convex/shadow693.ts'], entries, { baseSource: file => base[file] })
+    expect(honestRes.affected(keep)).toBeUndefined()
+    expect(honestRes.affected(reader)).toContain('convex/shadow693.ts#')
+
+    // Shadowed function parameter (`normalize(schema)`) and `.map()` callback parameter (`schema => schema.optional()`)
+    // must fail closed in emittedModule, isModuleLoadPure, and analyseParsedModule side-effect tracking.
+    const shadowedCases: Array<[string, string, boolean]> = [
+      [
+        'function parameter shadowing top-level schema (zod builder .optional)',
+        `function normalize(schema: any) { return schema.optional() }\nconst VAL = normalize(runner)`,
+        true,
+      ],
+      [
+        'function parameter shadowing top-level schema (.trim not treated as validator helper)',
+        `function normalize(schema: any) { return schema.trim() }\nconst VAL = normalize(runner)`,
+        false,
+      ],
+      [
+        'map callback parameter shadowing top-level schema',
+        `const VAL = [runner].map((schema: any) => schema.optional())`,
+        true,
+      ],
+    ]
+    for (const [label, snippet, expectLoadImpure] of shadowedCases) {
+      // 1. Direct in emittedModule -> top-level statement changed
+      const directSrc = [
+        `import { z } from 'zod'`,
+        `import { query } from './_generated/server'`,
+        `import { runner } from './lib/runner'`,
+        `const schema = z.string()`,
+        snippet,
+        `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+        `export const reader = query({ args: {}, handler: async () => Boolean(VAL) })`,
+      ].join('\n')
+      writeFileSync(join(dir, 'convex/shadow693.ts'), directSrc, 'utf8')
+      const directRes = await dispositionResolver(dir, ['convex/shadow693.ts'], entries, { baseSource: file => base[file] })
+      expect(directRes.affected(keep), `expected emittedModule fallback for ${label}`).toContain('top-level statement changed')
+
+      // 2. analyseParsedModule side-effect tracking -> editing runner invalidates untouched sibling `keep`
+      const unchangedBase = {
+        ...base,
+        'convex/shadow693.ts': directSrc,
+      }
+      writeFileSync(join(dir, 'convex/lib/runner.ts'), base['convex/lib/runner.ts']!.replace(`hits += 1`, `hits += 2`), 'utf8')
+      const sideEffectRes = await dispositionResolver(dir, ['convex/lib/runner.ts'], entries, { baseSource: file => unchangedBase[file] })
+      expect(sideEffectRes.affected(keep), `expected analyseParsedModule side-effect tracking for ${label}`).toContain('convex/lib/runner.ts')
+      writeFileSync(join(dir, 'convex/lib/runner.ts'), base['convex/lib/runner.ts']!, 'utf8')
+
+      // 3. Imported module -> fails isModuleLoadPure (for Zod-only builder methods that cannot pass pureReadMethods)
+      if (expectLoadImpure) {
+        writeFileSync(join(dir, 'convex/lib/shadowMod.ts'), [
+          `import { z } from 'zod'`,
+          `import { runner } from './runner'`,
+          `const schema = z.string()`,
+          snippet,
+          `export const OUT = VAL`,
+        ].join('\n'), 'utf8')
+        writeFileSync(join(dir, 'convex/shadow693.ts'), [
+          `import { z } from 'zod'`,
+          `import { query } from './_generated/server'`,
+          `import { OUT } from './lib/shadowMod'`,
+          `const schema = z.string()`,
+          `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+          `export const reader = query({ args: {}, handler: async () => Boolean(schema) && Boolean(OUT) })`,
+        ].join('\n'), 'utf8')
+        const loadRes = await dispositionResolver(dir, ['convex/shadow693.ts'], entries, { baseSource: file => base[file] })
+        expect(loadRes.affected(keep), `expected isModuleLoadPure fallback for ${label}`).toContain('module evaluation order changed')
+      }
+    }
+  })
+})
+
+test('class immutability rejects static get/set accessors and inherited mutable static state via extends while allowing stateless Error subclasses', async () => {
+  const keep = fixtureEntry('cls693', 'keep', 'query')
+  const writerEntry = fixtureEntry('cls693', 'writer', 'mutation')
+  const entries = new Map([keep, writerEntry].map(e => [e.id, e]))
+
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/baseErrors.ts': [
+      `let _c = 0`,
+      `export class LearnAccessError extends Error {}`,
+      `export class DerivedLearnAccessError extends LearnAccessError {}`,
+      `export class Counter { static get count() { return _c } static set count(v: number) { _c = v } }`,
+      `export class MutableBaseError extends Error { static count = 0 }`,
+      `export class SubError extends MutableBaseError {}`,
+    ].join('\n'),
+    'convex/lib/shadowError.ts': [
+      `class Error { static count = 0 }`,
+      `export class ShadowedErrorSub extends Error {}`,
+    ].join('\n'),
+    'convex/cls693.ts': '',
+  }
+
+  await withTempWorkspace(base, async (dir) => {
+    // 1. Honest `LearnAccessError extends Error` and `DerivedLearnAccessError extends LearnAccessError` stay immutable.
+    for (const clsName of ['LearnAccessError', 'DerivedLearnAccessError'] as const) {
+      const mkSrc = (tag: string) => [
+        `import { mutation, query } from './_generated/server'`,
+        `import { ${clsName} } from './lib/baseErrors'`,
+        `export const keep = query({ args: {}, handler: async () => ${clsName}.name })`,
+        `export const writer = mutation({ args: {}, handler: async () => ({ n: ${clsName}.name, tag: '${tag}' }) })`,
+      ].join('\n')
+      const okBase = { ...base, 'convex/cls693.ts': mkSrc('v1') }
+      writeFileSync(join(dir, 'convex/cls693.ts'), mkSrc('v2'), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/cls693.ts'], entries, { baseSource: file => okBase[file] })
+      expect(res.affected(writerEntry)).toContain('convex/cls693.ts#writer')
+      expect(res.affected(keep), `expected ${clsName} to stay immutable`).toBeUndefined()
+    }
+
+    // 2. Fail-closed (cross-file imports): static get/set (`Counter`), inherited static field (`SubError`),
+    //    and shadowed built-in `Error` (`ShadowedErrorSub`) all remain mutable.
+    for (const [modPath, clsName] of [
+      ['./lib/baseErrors', 'Counter'],
+      ['./lib/baseErrors', 'SubError'],
+      ['./lib/shadowError', 'ShadowedErrorSub'],
+    ] as const) {
+      const mkSrc = (tag: string) => [
+        `import { mutation, query } from './_generated/server'`,
+        `import { ${clsName} } from '${modPath}'`,
+        `export const keep = query({ args: {}, handler: async () => ${clsName}.count })`,
+        `export const writer = mutation({ args: {}, handler: async () => { ${clsName}.count = ${tag}; return 1 } })`,
+      ].join('\n')
+      const mutBase = { ...base, 'convex/cls693.ts': mkSrc('1') }
+      writeFileSync(join(dir, 'convex/cls693.ts'), mkSrc('2'), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/cls693.ts'], entries, { baseSource: file => mutBase[file] })
+      expect(res.affected(keep), `expected imported ${clsName} to stay mutable`).toContain(`shares mutable ${clsName}`)
+    }
+
+    // 3. Positive (same-file declarations in emittedModule): local stateless `extends Error` and
+    //    `extends LearnAccessError` (verified immutable import) stay immutable.
+    for (const [label, declBlock, targetName] of [
+      ['local stateless Error subclass', `class LocalOkError extends Error {}`, 'LocalOkError'],
+      [
+        'local subclass of immutable imported Error subclass',
+        `import { LearnAccessError } from './lib/baseErrors'\nclass LocalOkSub extends LearnAccessError {}`,
+        'LocalOkSub',
+      ],
+    ] as const) {
+      const mkSrc = (val: number) => [
+        `import { mutation, query } from './_generated/server'`,
+        declBlock,
+        `export const keep = query({ args: {}, handler: async () => ${targetName}.name })`,
+        `export const writer = mutation({ args: {}, handler: async () => ({ n: ${targetName}.name, val: ${val} }) })`,
+      ].join('\n')
+      const localBase = { ...base, 'convex/cls693.ts': mkSrc(1) }
+      writeFileSync(join(dir, 'convex/cls693.ts'), mkSrc(2), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/cls693.ts'], entries, { baseSource: file => localBase[file] })
+      expect(res.affected(writerEntry)).toContain('convex/cls693.ts#writer')
+      expect(res.affected(keep), `expected ${label} to stay immutable`).toBeUndefined()
+    }
+
+    // 4. Fail-closed (same-file declarations in emittedModule): local `static get/set` and `extends MutableBaseError`
+    //    (both local and imported base) propagate mutable state to siblings referencing the subclass.
+    //    Note: pass `writer` as calling a method (`writer` does not assign `targetName.count = ...` directly on the
+    //    subclass identifier) so we specifically prove `isImmutableEmittedClass` catches static accessors & inherited
+    //    static state rather than merely `hasPropertyMutationInSubtree`.
+    for (const [label, declBlock, targetName, expectedPattern] of [
+      [
+        'local static get/set accessor class',
+        `class LocalCounter { static get count() { return 0 } static set count(_v: number) {} }`,
+        'LocalCounter',
+        /shares mutable LocalCounter/u,
+      ],
+      [
+        'local subclass extending local mutable base',
+        `class LocalBase extends Error { static count = 0 }\nclass LocalSub extends LocalBase {}`,
+        'LocalSub',
+        /shares mutable (?:LocalSub|LocalBase)/u,
+      ],
+      [
+        'local subclass extending imported mutable base',
+        `import { MutableBaseError } from './lib/baseErrors'\nclass ImportedSub extends MutableBaseError {}`,
+        'ImportedSub',
+        /shares mutable (?:ImportedSub|MutableBaseError)/u,
+      ],
+    ] as const) {
+      const mkSrc = (val: number) => [
+        `import { mutation, query } from './_generated/server'`,
+        declBlock,
+        `export const keep = query({ args: {}, handler: async () => ${targetName}.count })`,
+        `export const writer = mutation({ args: {}, handler: async () => (${targetName}.count + ${val}) })`,
+      ].join('\n')
+      const localBase = { ...base, 'convex/cls693.ts': mkSrc(1) }
+      writeFileSync(join(dir, 'convex/cls693.ts'), mkSrc(2), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/cls693.ts'], entries, { baseSource: file => localBase[file] })
+      expect(res.affected(keep), `expected ${label} to propagate mutable state`).toMatch(expectedPattern)
+    }
+  })
+})

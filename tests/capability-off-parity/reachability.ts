@@ -48,12 +48,33 @@ const pureReadMethods = new Set([
 const schemaRootCallees = new Set(['defineSchema', 'defineTable'])
 const schemaTableMethods = new Set(['index', 'searchIndex', 'vectorIndex'])
 const schemaTableOnlyCallees = new Set(['defineTable'])
+const zodRootFactories = new Set([
+  'string', 'number', 'bigint', 'boolean', 'date', 'symbol', 'undefined', 'null',
+  'void', 'any', 'unknown', 'never', 'nan', 'literal', 'enum', 'nativeEnum',
+  'object', 'strictObject', 'looseObject', 'array', 'tuple', 'record', 'map', 'set',
+  'union', 'discriminatedUnion', 'intersection', 'custom', 'instanceof', 'lazy',
+  'promise', 'function', 'preprocess', 'pipe', 'templateLiteral', 'file',
+  'email', 'url', 'uuid', 'guid', 'cuid', 'cuid2', 'ulid', 'ipv4', 'ipv6',
+  'cidrv4', 'cidrv6', 'base64', 'base64url', 'e164', 'jwt', 'int', 'int32',
+  'uint32', 'float32', 'float64', 'int64', 'uint64', 'stringbool', 'json',
+])
+const zodCoerceFactories = new Set([
+  'string', 'number', 'boolean', 'bigint', 'date',
+])
 const zodBuilderMethods = new Set([
-  'optional', 'nullable', 'nullish', 'default', 'refine', 'superRefine',
-  'readonly', 'describe', 'brand', 'pick', 'omit', 'extend', 'safeExtend', 'merge',
-  'partial', 'required', 'passthrough', 'strict', 'strip', 'catchall',
-  'array', 'or', 'and', 'pipe', 'transform', 'catch',
-  'min', 'max', 'int', 'finite', 'nonempty', 'regex', 'trim',
+  'optional', 'nullable', 'nullish', 'default', 'prefault', 'nonoptional',
+  'refine', 'superRefine', 'check', 'readonly', 'describe', 'brand',
+  'pick', 'omit', 'extend', 'safeExtend', 'merge', 'partial', 'required',
+  'passthrough', 'strict', 'strip', 'catchall', 'keyof',
+  'array', 'or', 'and', 'pipe', 'transform', 'catch', 'overwrite',
+  'min', 'max', 'length', 'gt', 'gte', 'lt', 'lte', 'positive', 'nonnegative',
+  'negative', 'nonpositive', 'multipleOf', 'step', 'int', 'finite', 'safe',
+  'nonempty', 'regex', 'includes', 'startsWith', 'endsWith', 'trim',
+  'toLowerCase', 'toUpperCase', 'normalize', 'lowercase', 'uppercase',
+  'email', 'url', 'uuid', 'cuid', 'cuid2', 'ulid', 'datetime', 'date', 'time', 'ip',
+])
+const statelessBuiltinErrorClasses = new Set([
+  'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'AggregateError',
 ])
 const nonEscapingQueryMethods = new Set([
   'includes', 'indexOf', 'lastIndexOf', 'join',
@@ -390,11 +411,13 @@ function emittedModule(
   isAnchoredImmutableConst?: (name: string) => boolean,
   isImportedValidator?: (binding: { specifier: string, imported: string }, convexOnly?: boolean) => boolean,
   isImportedValidatorHelper?: (binding: { specifier: string, imported: string }, convexOnly?: boolean) => boolean,
+  isImportedImmutableClass?: (binding: { specifier: string, imported: string }) => boolean,
 ): EmittedModule | undefined {
   const { emitted, printer, bindings, order, sideEffects } = parsed
   const print = (node: ts.Node) => printer.printNode(ts.EmitHint.Unspecified, node, emitted)
   const module: EmittedModule = { bindings, order, sideEffects, functions: new Map(), state: [], exports: new Map(), wildcard: false }
   const emittedLocalConsts = new Map<string, ts.VariableDeclaration>()
+  const emittedLocalClasses = new Map<string, ts.ClassDeclaration>()
   const emittedLocalDeclCounts = new Map<string, number>()
   for (const stmt of emitted.statements) {
     if (ts.isVariableStatement(stmt)) {
@@ -403,8 +426,21 @@ function emittedModule(
         if (ts.isIdentifier(decl.name)) {
           emittedLocalDeclCounts.set(decl.name.text, (emittedLocalDeclCounts.get(decl.name.text) ?? 0) + 1)
           if (isConst && decl.initializer) emittedLocalConsts.set(decl.name.text, decl)
+        } else {
+          const boundNames: string[] = []
+          collectBoundNames(decl.name, boundNames)
+          for (const boundName of boundNames) {
+            emittedLocalDeclCounts.set(boundName, (emittedLocalDeclCounts.get(boundName) ?? 0) + 1)
+          }
         }
       }
+    } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      emittedLocalDeclCounts.set(stmt.name.text, (emittedLocalDeclCounts.get(stmt.name.text) ?? 0) + 1)
+    } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+      emittedLocalDeclCounts.set(stmt.name.text, (emittedLocalDeclCounts.get(stmt.name.text) ?? 0) + 1)
+      emittedLocalClasses.set(stmt.name.text, stmt)
+    } else if (ts.isEnumDeclaration(stmt)) {
+      emittedLocalDeclCounts.set(stmt.name.text, (emittedLocalDeclCounts.get(stmt.name.text) ?? 0) + 1)
     }
   }
   const resolveEmittedLocalConst = (name: string): { decl: ts.VariableDeclaration, init: ts.Expression } | undefined => {
@@ -460,8 +496,9 @@ function emittedModule(
       if (binding) {
         return !isNameShadowedAt(expr, expr.text, 'import') && Boolean(isImportedValidator?.(binding, false))
       }
+      if (isNameShadowedAt(expr, expr.text, 'top-level-local')) return false
       const local = resolveEmittedLocalConst(expr.text)
-      if (!local) return false
+      if (!local || hasPropertyMutationInSubtree(emitted, expr.text)) return false
       const localInit = unwrapExpression(local.init)
       if (ts.isCallExpression(localInit)) {
         return isLocalValidatorHelperCall(localInit)
@@ -622,6 +659,60 @@ function emittedModule(
     if (!exported && !isBindingPotentiallyMutated(emitted, name, declaration, contentsDeeplyImmutable, module.bindings, isReadOnlyCallee)) return 'immutable'
     return 'mutable-pure'
   }
+  const isImmutableEmittedClass = (stmt: ts.ClassDeclaration, seen = new Set<string>()): boolean => {
+    if (!isPureClassLike(stmt, isPureConstValue) || hasMutableStaticMember(stmt)) return false
+    const name = stmt.name?.text
+    if (name) {
+      if (seen.has(name)) return false
+      seen.add(name)
+      if (isNameMutatedInSubtree(emitted, name) || hasPropertyMutationInSubtree(emitted, name)) {
+        seen.delete(name)
+        return false
+      }
+    }
+    let ok = true
+    for (const baseExpr of extendsExpressions(stmt)) {
+      const base = unwrapExpression(baseExpr)
+      if (ts.isIdentifier(base)) {
+        const binding = module.bindings.get(base.text)
+        if (binding) {
+          if (binding.imported === '*' || isNameShadowedAt(base, base.text, 'import')
+            || !isImportedImmutableClass?.(binding)) {
+            ok = false
+            break
+          }
+          continue
+        }
+        if (emittedLocalClasses.has(base.text) && emittedLocalDeclCounts.get(base.text) === 1
+          && !isNameShadowedAt(base, base.text, 'top-level-local')) {
+          if (!isImmutableEmittedClass(emittedLocalClasses.get(base.text)!, seen)) {
+            ok = false
+            break
+          }
+          continue
+        }
+        if (!emittedLocalDeclCounts.has(base.text)
+          && statelessBuiltinErrorClasses.has(base.text)
+          && !isNameShadowedAt(base, base.text, 'global')) {
+          continue
+        }
+        ok = false
+        break
+      }
+      if (ts.isPropertyAccessExpression(base) && ts.isIdentifier(base.expression)) {
+        const ns = base.expression
+        const binding = module.bindings.get(ns.text)
+        if (binding?.imported === '*' && !isNameShadowedAt(ns, ns.text, 'import')
+          && isImportedImmutableClass?.({ specifier: binding.specifier, imported: base.name.text })) {
+          continue
+        }
+      }
+      ok = false
+      break
+    }
+    if (name) seen.delete(name)
+    return ok
+  }
   const addUnit = (name: string, text: string, node: ts.Node, mutable = false) => {
     if (module.functions.has(name)) return false
     module.functions.set(name, { names: [name], text, mutable, refs: references(node) })
@@ -640,8 +731,7 @@ function emittedModule(
     }
     if (ts.isClassDeclaration(statement) && statement.name && isPureClassLike(statement, isPureConstValue)) {
       const name = statement.name.text
-      const hasStaticField = statement.members.some(member => ts.isPropertyDeclaration(member) && hasStaticModifier(member))
-      const mutable = hasStaticField || hasPropertyMutationInSubtree(emitted, name)
+      const mutable = !isImmutableEmittedClass(statement)
       if (!addUnit(name, print(statement), statement, mutable)) return
       if (exported) module.exports.set(isDefault ? 'default' : name, name)
       continue
@@ -873,6 +963,22 @@ function hasStaticModifier(node: ts.Node) {
   return ts.canHaveModifiers(node) && Boolean(ts.getModifiers(node)?.some(modifier => modifier.kind === SK.StaticKeyword))
 }
 
+function hasMutableStaticMember(node: ts.ClassLikeDeclaration): boolean {
+  return node.members.some(member =>
+    ts.isClassStaticBlockDeclaration(member)
+    || ((ts.isPropertyDeclaration(member) || ts.isAccessor(member)) && hasStaticModifier(member)))
+}
+
+function extendsExpressions(node: ts.ClassLikeDeclaration): ts.Expression[] {
+  const out: ts.Expression[] = []
+  for (const clause of node.heritageClauses ?? []) {
+    if (clause.token === SK.ExtendsKeyword) {
+      for (const item of clause.types) out.push(item.expression)
+    }
+  }
+  return out
+}
+
 function isSimpleHeritageExpr(expr: ts.Expression): boolean {
   let cur = unwrapExpression(expr)
   while (ts.isPropertyAccessExpression(cur)) cur = unwrapExpression(cur.expression)
@@ -930,11 +1036,10 @@ function isVerifiedConvexValuesRoot(
   return false
 }
 
-function isVerifiedValidatorRoot(
+function isVerifiedZodRoot(
   rootExpr: ts.Expression,
   bindings?: ReadonlyMap<string, { specifier: string, imported: string }>,
 ): boolean {
-  if (isVerifiedConvexValuesRoot(rootExpr, bindings)) return true
   if (!bindings) return false
   if (ts.isIdentifier(rootExpr)) {
     const bound = bindings.get(rootExpr.text)
@@ -1038,6 +1143,7 @@ function isStaticConvexValidatorObject(
         return !isNameShadowedAt(val, val.text, 'import') && Boolean(isImportedConvexValidator?.(bound))
       }
       if (resolveLocalConst && depth < 3) {
+        if (isNameShadowedAt(val, val.text, 'top-level-local')) return false
         const local = resolveLocalConst(val.text)
         if (!local || hasPropertyMutationInSubtree(rootNode, val.text)) return false
         const localInit = unwrapExpression(local.init)
@@ -1067,6 +1173,7 @@ function isStaticConvexValidatorObject(
         return isConvexValidatorExpr(target.expression)
       }
       if (!resolveLocalConst || !ts.isIdentifier(target)) return false
+      if (isNameShadowedAt(target, target.text, 'top-level-local')) return false
       const local = resolveLocalConst(target.text)
       if (!local || isBindingPotentiallyMutated(rootNode, target.text, local.decl, true, bindings, isReadOnlyCallee)) return false
       return isStaticConvexValidatorObject(
@@ -1101,7 +1208,18 @@ function isPureValidatorChain(
     current = unwrapExpression(callee.expression)
   }
   if (!methods.length) return false
-  if (isVerifiedValidatorRoot(current, bindings)) return true
+  if (isVerifiedConvexValuesRoot(current, bindings)) return true
+  if (isVerifiedZodRoot(current, bindings)) {
+    const rootMethod = methods[methods.length - 1]!
+    return zodRootFactories.has(rootMethod)
+      && methods.slice(0, -1).every(method => zodBuilderMethods.has(method))
+  }
+  if (ts.isPropertyAccessExpression(current) && current.name.text === 'coerce'
+    && isVerifiedZodRoot(unwrapExpression(current.expression), bindings)) {
+    const rootMethod = methods[methods.length - 1]!
+    return zodCoerceFactories.has(rootMethod)
+      && methods.slice(0, -1).every(method => zodBuilderMethods.has(method))
+  }
   if (isValidatorValueRoot && methods.every(method => zodBuilderMethods.has(method))) {
     return isValidatorValueRoot(current)
   }
@@ -1466,7 +1584,8 @@ function isBindingPotentiallyMutated(
             return
           }
           if (contentsDeeplyImmutable) {
-            if (isVerifiedValidatorRoot(root, bindings)) return
+            if (isVerifiedConvexValuesRoot(root, bindings)) return
+            if (isVerifiedZodRoot(root, bindings) && zodRootFactories.has(callee.name.text)) return
             if (ts.isIdentifier(root) && root.text === 'Object' && ['values', 'entries'].includes(callee.name.text)
               && !isNameShadowedAt(root, 'Object', 'global')) {
               return
@@ -2668,20 +2787,15 @@ function analyseParsedModule(
         const resolved = resolveCached(imp.specifier)
         return Boolean(resolved && runtimeSource.test(resolved) && context?.isValidatorExport?.(resolved, imp.imported, false))
       }
+      if (isNameShadowedAt(expr, expr.text, 'top-level-local')) return false
       const locals = localDecls.get(expr.text)
       if (locals?.length === 1) {
         const decl = locals[0]!
         if (ts.isVariableDeclaration(decl) && decl.initializer
           && decl.parent && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & NF.Const) !== 0
-          && !isNameMutatedInSubtree(file, expr.text)) {
+          && !isNameMutatedInSubtree(file, expr.text)
+          && !hasPropertyMutationInSubtree(file, expr.text)) {
           const localInit = unwrapExpression(decl.initializer)
-          if (ts.isCallExpression(localInit)) {
-            return isPureValidatorChain(localInit, checkChild, imports, nestedOpts.isValidatorValueRoot)
-              || (ts.isIdentifier(localInit.expression) && !imports.has(localInit.expression.text)
-                && !isNameShadowedAt(localInit.expression, localInit.expression.text, 'top-level-local')
-                && Boolean(context?.isPureValidatorHelper?.(file.fileName, localInit.expression.text))
-                && localInit.arguments.every(arg => checkCallArg(arg, checkChild)))
-          }
           return isParsedValidatorValueRoot(localInit, depth + 1)
         }
       }
@@ -4689,19 +4803,10 @@ export async function dispositionResolver(
           const nextFile = mod.resolve(imp.specifier)
           return Boolean(nextFile && runtimeSource.test(nextFile) && isKnownValidatorExport(nextFile, imp.imported, side, false))
         }
+        if (isNameShadowedAt(expr, expr.text, 'top-level-local')) return false
         const local = resolveModuleLocalConst(mod, expr.text)
-        if (!local) return false
+        if (!local || hasPropertyMutationInSubtree(mod.parsed.file, expr.text)) return false
         const localInit = unwrapExpression(local.init)
-        if (ts.isCallExpression(localInit)) {
-          const callee = unwrapExpression(localInit.expression)
-          if (ts.isIdentifier(callee) && !mod.parsed.imports.has(callee.text)
-            && !isNameShadowedAt(callee, callee.text, 'top-level-local')
-            && isPureValidatorHelperForSide(mod.parsed.file.fileName, callee.text, side, false)
-            && localInit.arguments.every(arg => checkCallArg(arg, check))) {
-            return true
-          }
-          return isPureValidatorChain(localInit, check, mod.parsed.imports, child => walk(child, refDepth + 1))
-        }
         return walk(localInit, refDepth + 1)
       }
       return false
@@ -4817,7 +4922,8 @@ export async function dispositionResolver(
             const decl = decls[0]!
             if (ts.isVariableDeclaration(decl) && decl.initializer && ts.isIdentifier(decl.name)
               && decl.parent && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & NF.Const) !== 0
-              && !isNameMutatedInSubtree(mod.parsed.file, decl.name.text)) {
+              && !isNameMutatedInSubtree(mod.parsed.file, decl.name.text)
+              && !hasPropertyMutationInSubtree(mod.parsed.file, decl.name.text)) {
               const init = unwrapExpression(decl.initializer)
               const check = (child: ts.Expression) => isPureModuleInitExpr(child, mod, side, false, 1)
               if (ts.isCallExpression(init)) {
@@ -4837,6 +4943,127 @@ export async function dispositionResolver(
     }
     seen.delete(key)
     if (seen.size === 0) validatorExportCache.set(key, ok)
+    return ok
+  }
+
+  const immutableClassExportCache = new Map<string, boolean>()
+
+  function isImmutableClassDeclInMod(
+    decl: ts.ClassDeclaration,
+    mod: { parsed: ParsedModule, resolve: (specifier: string) => string | undefined },
+    side: 'head' | 'base',
+    seen: Set<string>,
+  ): boolean {
+    const checkPure = (child: ts.Expression) => isPureModuleInitExpr(child, mod, side, false, 1)
+    if (!isPureClassLike(decl, checkPure) || hasMutableStaticMember(decl)) return false
+    const name = decl.name?.text
+    if (name) {
+      const localKey = `${side}:${mod.parsed.file.fileName}::local:${name}`
+      if (seen.has(localKey)) return false
+      seen.add(localKey)
+      if (isNameMutatedInSubtree(mod.parsed.file, name) || hasPropertyMutationInSubtree(mod.parsed.file, name)) {
+        seen.delete(localKey)
+        return false
+      }
+    }
+    let ok = true
+    for (const baseExpr of extendsExpressions(decl)) {
+      const base = unwrapExpression(baseExpr)
+      if (ts.isIdentifier(base)) {
+        const imp = mod.parsed.imports.get(base.text)
+        if (imp) {
+          if (imp.imported === '*' || isNameShadowedAt(base, base.text, 'import')) {
+            ok = false
+            break
+          }
+          const nextFile = mod.resolve(imp.specifier)
+          if (!nextFile || !runtimeSource.test(nextFile) || !isKnownImmutableClassExport(nextFile, imp.imported, side, seen)) {
+            ok = false
+            break
+          }
+          continue
+        }
+        const locals = mod.parsed.localDecls.get(base.text)
+        if (locals?.length) {
+          if (locals.length !== 1 || !ts.isClassDeclaration(locals[0]!)
+            || isNameShadowedAt(base, base.text, 'top-level-local')
+            || !isImmutableClassDeclInMod(locals[0]!, mod, side, seen)) {
+            ok = false
+            break
+          }
+          continue
+        }
+        if (statelessBuiltinErrorClasses.has(base.text) && !isNameShadowedAt(base, base.text, 'global')) {
+          continue
+        }
+        ok = false
+        break
+      }
+      if (ts.isPropertyAccessExpression(base) && ts.isIdentifier(base.expression)) {
+        const ns = base.expression
+        const imp = mod.parsed.imports.get(ns.text)
+        if (imp?.imported === '*' && !isNameShadowedAt(ns, ns.text, 'import')) {
+          const nextFile = mod.resolve(imp.specifier)
+          if (nextFile && runtimeSource.test(nextFile) && isKnownImmutableClassExport(nextFile, base.name.text, side, seen)) {
+            continue
+          }
+        }
+      }
+      ok = false
+      break
+    }
+    if (name) seen.delete(`${side}:${mod.parsed.file.fileName}::local:${name}`)
+    return ok
+  }
+
+  function isKnownImmutableClassExport(
+    targetFile: string,
+    exportName: string,
+    side: 'head' | 'base',
+    seen = new Set<string>(),
+  ): boolean {
+    if (!runtimeSource.test(targetFile) || exportName === '*') return false
+    const key = `${side}:${targetFile}::${exportName}`
+    if (immutableClassExportCache.has(key)) return immutableClassExportCache.get(key)!
+    if (seen.has(key)) return false
+    seen.add(key)
+    let ok = false
+    const mod = readModuleForSide(targetFile, side)
+    if (mod && mod.parsed.headerUnresolved.length === 0) {
+      const exp = mod.parsed.exports.get(exportName)
+      if (exp) {
+        if (exp.kind === 'reexport') {
+          const nextFile = mod.resolve(exp.specifier)
+          ok = Boolean(nextFile && isKnownImmutableClassExport(nextFile, exp.imported, side, seen))
+        } else if (exp.names.length === 1 && !mod.parsed.localDecls.has(exp.names[0]!)) {
+          const imp = mod.parsed.imports.get(exp.names[0]!)
+          const nextFile = imp ? mod.resolve(imp.specifier) : undefined
+          ok = Boolean(nextFile && imp && isKnownImmutableClassExport(nextFile, imp.imported, side, seen))
+        } else {
+          const decls = exp.names.length ? exp.names.flatMap(name => mod.parsed.localDecls.get(name) ?? []) : [exp.node]
+          if (decls.length === 1) {
+            const decl = decls[0]!
+            if (ts.isClassDeclaration(decl)) {
+              ok = isImmutableClassDeclInMod(decl, mod, side, seen)
+            } else if (ts.isExportAssignment(decl)) {
+              const expr = unwrapExpression(decl.expression)
+              if (ts.isIdentifier(expr)) {
+                const locals = mod.parsed.localDecls.get(expr.text)
+                if (locals?.length === 1 && ts.isClassDeclaration(locals[0]!)) {
+                  ok = isImmutableClassDeclInMod(locals[0]!, mod, side, seen)
+                } else {
+                  const imp = mod.parsed.imports.get(expr.text)
+                  const nextFile = imp ? mod.resolve(imp.specifier) : undefined
+                  ok = Boolean(nextFile && imp && isKnownImmutableClassExport(nextFile, imp.imported, side, seen))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    seen.delete(key)
+    if (seen.size === 0) immutableClassExportCache.set(key, ok)
     return ok
   }
 
@@ -4907,11 +5134,7 @@ export async function dispositionResolver(
         return !decl.name || !isNameMutatedInSubtree(mod.parsed.file, decl.name.text)
       }
       if (ts.isClassDeclaration(decl)) {
-        if (!isPureClassLike(decl, checkPure)) return false
-        const hasStaticField = decl.members.some(member => ts.isPropertyDeclaration(member) && hasStaticModifier(member))
-        if (hasStaticField) return false
-        return !decl.name || (!isNameMutatedInSubtree(mod.parsed.file, decl.name.text)
-          && !hasPropertyMutationInSubtree(mod.parsed.file, decl.name.text))
+        return isImmutableClassDeclInMod(decl, mod, 'head', new Set([`head:${targetFile}::${exportName}`]))
       }
       if (ts.isExportAssignment(decl)) {
         const expr = unwrapExpression(decl.expression)
@@ -5362,6 +5585,10 @@ export async function dispositionResolver(
       const resolved = resolveDependency(file, path, binding.specifier)
       return Boolean(resolved && runtimeSource.test(resolved) && isKnownValidatorHelperExport(resolved, binding.imported, side, convexOnly))
     }
+    const makeImportedImmutableClass = (side: 'head' | 'base') => (binding: { specifier: string, imported: string }) => {
+      const resolved = resolveDependency(file, path, binding.specifier)
+      return Boolean(resolved && runtimeSource.test(resolved) && isKnownImmutableClassExport(resolved, binding.imported, side))
+    }
     const base = emittedModule(
       baseParsed,
       makeBuilder('base'),
@@ -5372,6 +5599,7 @@ export async function dispositionResolver(
       makeAnchoredImmutableConst('base'),
       makeImportedValidator('base'),
       makeImportedValidatorHelper('base'),
+      makeImportedImmutableClass('base'),
     )
     const head = emittedModule(
       headParsed,
@@ -5383,6 +5611,7 @@ export async function dispositionResolver(
       makeAnchoredImmutableConst('head'),
       makeImportedValidator('head'),
       makeImportedValidatorHelper('head'),
+      makeImportedImmutableClass('head'),
     )
     if (!base || !head) return whole(file)
     if (base.wildcard || head.wildcard) return whole(`${file} (export * re-export)`)
