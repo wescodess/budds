@@ -4,7 +4,7 @@ import { isAbsolute, relative, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import ts from 'typescript'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
-import type { ExtraRead, Registration } from './model'
+import type { ExtraRead, RegisteredFunction, Registration } from './model'
 import type { ServerUnimport } from './nitro-config'
 import type { ProvedStatus } from './proved'
 import type { SchemaChanges } from './schema'
@@ -66,7 +66,7 @@ const ctxContainerFactories = new Set(['createResponsePrivacyReadContext'])
 const CAPABILITY_MANIFEST_PATH = 'shared/learn-v2-measurement-storage-manifest.ts'
 const TEACHING_DELIVERY_PATH = 'server/utils/teaching-delivery.ts'
 
-type ReceiverRole = 'ctx' | 'db' | 'storage' | 'scheduler' | 'client' | 'generated' | 'reflect' | 'global'
+type ReceiverRole = 'ctx' | 'db' | 'system' | 'storage' | 'scheduler' | 'client' | 'generated' | 'reflect' | 'global'
 
 type InitSource =
   | { kind: 'expr', expr: ts.Expression }
@@ -132,6 +132,8 @@ export type Edges = {
   dynamicTables: boolean
   inserts: boolean
   storage: boolean
+  schedulerCancel: boolean
+  dbSystem: boolean
 }
 
 export type DispositionOptions = {
@@ -176,10 +178,15 @@ function primitive(node: ts.Expression | undefined) {
     || (ts.isPrefixUnaryExpression(node) && ts.isNumericLiteral(node.operand)))
 }
 
-// Type-only edits, comments and formatting do not reach the emitted module.
-// Functions and registrations are compared one by one; every other top-level
-// statement is module state compared as a whole.
-function emittedModule(file: string, source: string, builder: (local: string, binding: { specifier: string, imported: string }) => boolean): EmittedModule | undefined {
+type ParsedEmitted = {
+  emitted: ts.SourceFile
+  printer: ts.Printer
+  bindings: Map<string, { specifier: string, imported: string }>
+  order: string[]
+  sideEffects: string[]
+}
+
+function parseEmitted(file: string, source: string): ParsedEmitted | undefined {
   const output = ts.transpileModule(source, {
     fileName: file,
     reportDiagnostics: false,
@@ -187,21 +194,22 @@ function emittedModule(file: string, source: string, builder: (local: string, bi
   }).outputText
   const emitted = ts.createSourceFile(`${file}.mjs`, output, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS)
   const printer = ts.createPrinter({ removeComments: true })
-  const print = (node: ts.Node) => printer.printNode(ts.EmitHint.Unspecified, node, emitted)
-  const module: EmittedModule = { bindings: new Map(), order: [], sideEffects: [], functions: new Map(), state: [], exports: new Map(), wildcard: false }
+  const bindings = new Map<string, { specifier: string, imported: string }>()
+  const order: string[] = []
+  const sideEffects: string[] = []
   for (const statement of emitted.statements) {
     if (!ts.isImportDeclaration(statement)) continue
     if (!ts.isStringLiteral(statement.moduleSpecifier)) return
     const specifier = statement.moduleSpecifier.text
-    module.order.push(specifier)
+    order.push(specifier)
     const clause = statement.importClause
     if (!clause) {
-      module.sideEffects.push(specifier)
+      sideEffects.push(specifier)
       continue
     }
     const bind = (local: string, imported: string) => {
-      if (module.bindings.has(local)) return false
-      module.bindings.set(local, { specifier, imported })
+      if (bindings.has(local)) return false
+      bindings.set(local, { specifier, imported })
       return true
     }
     if (clause.name && !bind(clause.name.text, 'default')) return
@@ -213,9 +221,22 @@ function emittedModule(file: string, source: string, builder: (local: string, bi
       }
     }
   }
-  const registration = (node: ts.Expression | undefined) => !!node && ts.isCallExpression(node) && ts.isIdentifier(node.expression)
+  return { emitted, printer, bindings, order, sideEffects }
+}
+
+// Type-only edits, comments and formatting do not reach the emitted module.
+// Functions and registrations are compared one by one; every other top-level
+// statement is module state compared as a whole.
+function emittedModule(
+  parsed: ParsedEmitted,
+  builder: (local: string, binding: { specifier: string, imported: string }, exportedName?: string) => boolean,
+): EmittedModule | undefined {
+  const { emitted, printer, bindings, order, sideEffects } = parsed
+  const print = (node: ts.Node) => printer.printNode(ts.EmitHint.Unspecified, node, emitted)
+  const module: EmittedModule = { bindings, order, sideEffects, functions: new Map(), state: [], exports: new Map(), wildcard: false }
+  const registration = (node: ts.Expression | undefined, exportedName: string | undefined) => !!node && ts.isCallExpression(node) && ts.isIdentifier(node.expression)
     && node.arguments.length === 1 && ts.isObjectLiteralExpression(node.arguments[0]!)
-    && module.bindings.has(node.expression.text) && builder(node.expression.text, module.bindings.get(node.expression.text)!)
+    && module.bindings.has(node.expression.text) && builder(node.expression.text, module.bindings.get(node.expression.text)!, exportedName)
   const addFunction = (name: string, text: string, node: ts.Node) => {
     if (module.functions.has(name)) return false
     module.functions.set(name, { names: [name], text, mutable: false, refs: references(node) })
@@ -234,7 +255,8 @@ function emittedModule(file: string, source: string, builder: (local: string, bi
     }
     if (ts.isVariableStatement(statement) && (statement.declarationList.flags & NF.Const)
       && statement.declarationList.declarations.every(item => ts.isIdentifier(item.name) && item.initializer
-        && (ts.isArrowFunction(item.initializer) || ts.isFunctionExpression(item.initializer) || registration(item.initializer)))) {
+        && (ts.isArrowFunction(item.initializer) || ts.isFunctionExpression(item.initializer)
+          || registration(item.initializer, exported ? item.name.text : undefined)))) {
       for (const declaration of statement.declarationList.declarations) {
         const name = (declaration.name as ts.Identifier).text
         if (!addFunction(name, `${exported ? 'export ' : ''}const ${print(declaration)}`, declaration)) return
@@ -250,9 +272,9 @@ function emittedModule(file: string, source: string, builder: (local: string, bi
     } else if ((ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)) && statement.name) {
       names.push(statement.name.text)
     }
-    if (exported) for (const name of names) module.exports.set(name, null)
-    if (exported && isDefault) module.exports.set('default', null)
-    if (ts.isExportAssignment(statement)) module.exports.set('default', null)
+    if (exported) for (const name of names) module.exports.set(name, name)
+    if (exported && isDefault) module.exports.set('default', names[0] ?? null)
+    if (ts.isExportAssignment(statement)) module.exports.set('default', ts.isIdentifier(statement.expression) ? statement.expression.text : null)
     if (ts.isExportDeclaration(statement)) {
       if (!statement.exportClause) module.wildcard = true
       else if (ts.isNamedExports(statement.exportClause)) {
@@ -373,11 +395,17 @@ function rolesFromTypeNode(
   }
   if (ts.isIndexedAccessTypeNode(node)) {
     const objRoles = rolesFromTypeNode(node.objectType, typeAliases, scope, resolveTypeName)
-    if (objRoles.has('ctx') && ts.isLiteralTypeNode(node.indexType) && ts.isStringLiteral(node.indexType.literal)) {
+    if (ts.isLiteralTypeNode(node.indexType) && ts.isStringLiteral(node.indexType.literal)) {
       const key = node.indexType.literal.text
-      if (key === 'db') out.add('db')
-      else if (key === 'storage') out.add('storage')
-      else if (key === 'scheduler') out.add('scheduler')
+      if (objRoles.has('ctx')) {
+        if (key === 'db') out.add('db')
+        else if (key === 'storage') out.add('storage')
+        else if (key === 'scheduler') out.add('scheduler')
+      }
+      if (objRoles.has('db') && key === 'system') {
+        out.add('db')
+        out.add('system')
+      }
     }
     return out
   }
@@ -1014,6 +1042,10 @@ function subRolesForProperty(sourceRoles: Set<ReceiverRole>, prop: string): Set<
   else if (prop === 'storage') out.add('storage')
   else if (prop === 'scheduler') out.add('scheduler')
   else if (prop === 'ctx') out.add('ctx')
+  else if (sourceRoles.has('db') && prop === 'system') {
+    out.add('db')
+    out.add('system')
+  }
   return out
 }
 
@@ -1350,6 +1382,8 @@ function analyseParsedModule(
     dynamicTables: false,
     inserts: false,
     storage: false,
+    schedulerCancel: false,
+    dbSystem: false,
   }
   const seenTargets = new Set<string>()
   const seenWriteTargets = new Set<string>()
@@ -2506,6 +2540,7 @@ function analyseParsedModule(
         } else if (key && sensitiveProps.has(key) && (sourceRoles.size > 0 || unambiguousConvexProps.has(key))) {
           unknown(`Unresolved destructured dispatch/write property ${key}`, element, true)
         }
+        if (key === 'system' && sourceRoles.has('db')) edges.dbSystem = true
         const childRoles = key ? subRolesForProperty(sourceRoles, key) : new Set<ReceiverRole>()
         const propInits = key ? objectLiteralPropertyInits(initSources, key, scope) : []
         const childSources: InitSource[] = propInits.map(expr => ({ kind: 'expr', expr }))
@@ -2747,6 +2782,9 @@ function analyseParsedModule(
       case SK.PropertyAccessExpression: {
         const pa = node as ts.PropertyAccessExpression
         const name = pa.name.text
+        if (name === 'system' && inferRoles(unwrapExpression(pa.expression), scope).has('db')) {
+          edges.dbSystem = true
+        }
         if (reflectMethods.has(name) || indirectMethods.has(name) || sensitiveProps.has(name)) {
           const receiver = unwrapExpression(pa.expression)
           const recvRoles = inferRoles(receiver, scope)
@@ -2788,7 +2826,8 @@ function analyseParsedModule(
           const key = argExpr.text
           if ((recvRoles.has('reflect') && reflectMethods.has(key))
             || recvRoles.has('generated')
-            || (recvRoles.size > 0 && (sensitiveProps.has(key) || key === 'db' || key === 'storage' || key === 'scheduler'))
+            || (recvRoles.size > 0 && (sensitiveProps.has(key) || key === 'db' || key === 'storage' || key === 'scheduler'
+              || (key === 'system' && recvRoles.has('db'))))
             || unambiguousConvexProps.has(key)) {
             unknown('Unresolved computed dispatch/write edge', ea, true)
           }
@@ -2815,6 +2854,8 @@ function analyseParsedModule(
             const recvRoles = inferRoles(receiver, scope)
             if (storageMethods.has(method) && recvRoles.has('storage')) edges.storage = true
             if (method === 'insert' && recvRoles.has('db')) edges.inserts = true
+            if (dbTableMethods.has(method) && recvRoles.has('system')) edges.dbSystem = true
+            if (method === 'cancel' && recvRoles.has('scheduler')) edges.schedulerCancel = true
             if (dbTableMethods.has(method) && recvRoles.has('db')) {
               const tableArg = call.arguments[0]
               if (tableArg && TS.isStringLiteralLike(tableArg)) edges.tables.add(tableArg.text)
@@ -2974,6 +3015,23 @@ export async function dispositionResolver(
     return !!provedModules.get(next.file)?.proved.has(next.symbol)
   }
 
+  function provedBuilderEdge(next: EdgeTarget) {
+    return provedEdge(next) && !!provedModules.get(next.file)?.builders[next.symbol]
+  }
+
+  const registeredByTarget = new Map<string, RegisteredFunction[]>()
+  const registeredBySource = new Map<string, RegisteredFunction[]>()
+  for (const reg of registrations.values()) {
+    if (reg.kind !== 'convex' && reg.kind !== 'component') continue
+    const targetKey = `${reg.source}::${entryExportSymbol(reg)}`
+    const byTarget = registeredByTarget.get(targetKey)
+    if (byTarget) byTarget.push(reg)
+    else registeredByTarget.set(targetKey, [reg])
+    const bySource = registeredBySource.get(reg.source)
+    if (bySource) bySource.push(reg)
+    else registeredBySource.set(reg.source, [reg])
+  }
+
   function provedNote(next: EdgeTarget) {
     const status = provedModules.get(next.file)
     return status ? `[proved module ${next.file}: ${gapFor(status, next.symbol)}] ` : ''
@@ -2992,11 +3050,32 @@ export async function dispositionResolver(
       const found = resolveDependency(file, path, specifier)
       return !found || found === 'npm:locked' ? `module:${specifier}` : found
     }
-    const builder = (_local: string, binding: { specifier: string, imported: string }) => {
-      const resolved = target(binding.specifier)
-      return resolved === generatedServer ? builderKinds.has(binding.imported) : !!provedModules.get(resolved)?.builders[binding.imported]
+    const baseParsed = parseEmitted(file, before)
+    const headParsed = parseEmitted(file, readFileSync(path, 'utf8'))
+    if (!baseParsed || !headParsed) return whole(file)
+    const convexExports = (map: ReadonlyMap<string, Registration>) => new Set(
+      [...map.values()]
+        .filter(entry => entry.kind === 'convex' && entry.source === file)
+        .map(entry => entryExportSymbol(entry)),
+    )
+    const headConvexExports = convexExports(registrations)
+    const baseConvexExports = baseRegistrations ? convexExports(baseRegistrations) : undefined
+    const builder = (local: string, binding: { specifier: string, imported: string }, exportedName?: string) => {
+      const resolved = resolveDependency(file, path, binding.specifier)
+      if (!resolved) return false
+      if (resolved === generatedServer) return builderKinds.has(binding.imported)
+      if (provedModules.get(resolved)?.builders[binding.imported]) return true
+      if (!exportedName || !baseConvexExports?.has(exportedName) || !headConvexExports.has(exportedName)) return false
+      if (resolved !== 'npm:locked' && allChanges.has(resolved)) return false
+      const was = baseParsed.bindings.get(local)
+      const now = headParsed.bindings.get(local)
+      return !!was && !!now
+        && resolveDependency(file, path, was.specifier) === resolved
+        && resolveDependency(file, path, now.specifier) === resolved
+        && was.imported === binding.imported
+        && now.imported === binding.imported
     }
-    const base = emittedModule(file, before, builder), head = emittedModule(file, readFileSync(path, 'utf8'), builder)
+    const base = emittedModule(baseParsed, builder), head = emittedModule(headParsed, builder)
     if (!base || !head) return whole(file)
     if (base.wildcard || head.wildcard) return whole(`${file} (export * re-export)`)
     const evaluation = (module: EmittedModule) => [...new Set(module.order.map(target))]
@@ -3023,13 +3102,32 @@ export async function dispositionResolver(
       if (base.functions.get(name)?.text !== head.functions.get(name)?.text) changed.set(name, `${file}#${name}`)
     }
     const mutable = new Set(head.state.filter(unit => unit.mutable).flatMap(unit => unit.names))
+    const changedMutable = () => {
+      const touched = new Map<string, string>()
+      const seen = new Set<string>()
+      const pending = [...changed.entries()].map(([name, reason]) => ({ name, reason }))
+      while (pending.length) {
+        const { name, reason } = pending.pop()!
+        if (seen.has(name)) continue
+        seen.add(name)
+        for (const unit of [head.functions.get(name), base.functions.get(name)]) {
+          if (!unit) continue
+          for (const ref of unit.refs) {
+            if (mutable.has(ref) && !touched.has(ref)) touched.set(ref, reason)
+            if (!seen.has(ref) && (head.functions.has(ref) || base.functions.has(ref))) pending.push({ name: ref, reason })
+          }
+        }
+      }
+      return touched
+    }
+    let touchedMutable = changedMutable()
     for (let grew = true; grew;) {
       grew = false
       for (const [name, unit] of head.functions) {
         if (changed.has(name)) continue
         for (const ref of unit.refs) {
           const reason = imports.get(ref) ?? (changed.has(ref) ? `${file}#${name} -> ${changed.get(ref)}` : undefined)
-            ?? (mutable.has(ref) && [...changed.keys()].some(other => head.functions.get(other)?.refs.has(ref))
+            ?? (touchedMutable.has(ref)
               ? `${file}#${name} (shares mutable ${ref} with a changed function)` : undefined)
           if (reason) {
             changed.set(name, reason)
@@ -3038,9 +3136,15 @@ export async function dispositionResolver(
           }
         }
       }
+      if (grew) touchedMutable = changedMutable()
+    }
+    for (const [ref, source] of touchedMutable) {
+      if (!changed.has(ref) && [...head.exports.values()].includes(ref)) {
+        changed.set(ref, `${file}#${ref} (mutable binding touched by changed ${source})`)
+      }
     }
     for (const unit of head.state) {
-      const ref = [...unit.refs].find(name => changed.has(name) || imports.has(name))
+      const ref = [...unit.refs].find(name => changed.has(name) || imports.has(name) || touchedMutable.has(name))
       if (ref) return whole(`${file} (top-level statement reaches changed ${ref})`)
     }
     return { changed, imports, exports: head.exports }
@@ -3447,6 +3551,8 @@ export async function dispositionResolver(
         dynamicTables: false,
         inserts: false,
         storage: false,
+        schedulerCancel: false,
+        dbSystem: false,
       }
       edges.set(key, failClosed)
       return failClosed
@@ -3702,6 +3808,7 @@ export async function dispositionResolver(
     }
     let hitCycle = false
     for (const next of result.writeTargets) {
+      if (provedBuilderEdge(next)) continue
       const sub = walkMayWrite(next.file, next.symbol, visited, stack, cycleNodes)
       if (sub.writes) {
         stack.delete(key)
@@ -3837,6 +3944,11 @@ export async function dispositionResolver(
       const key = `${file}::${symbol}`
       if (visited.has(key)) continue
       visited.add(key)
+      const matched = symbol === '*' ? (registeredBySource.get(file) ?? []) : (registeredByTarget.get(key) ?? [])
+      const disallowed = matched.find(reg => reg.kind === 'component' || reg.functionKind === 'action')
+      if (disallowed) {
+        return `${file}: reaches ${disallowed.kind === 'component' ? 'component' : 'action'} ${disallowed.id}`
+      }
       if (file === 'npm:locked' || file.endsWith('.json')) continue
       if (file.startsWith('npm:') || file.startsWith('virtual:') || !runtimeSource.test(file) || lockedFrameworkAffected(file).known) {
         return `opaque dependency ${file}`
@@ -3845,10 +3957,13 @@ export async function dispositionResolver(
       const ordinary = [...edges.tables].find(table => !tables.has(table))
       const problem = edges.unresolved.size ? [...edges.unresolved][0] : edges.dynamicTables ? 'unresolved table access'
         : edges.components.size ? 'component access' : edges.inserts ? 'row insert' : edges.storage ? 'file storage access'
-          : ordinary ? `ordinary table ${ordinary}` : undefined
+          : edges.schedulerCancel ? 'scheduler cancel' : edges.dbSystem ? 'system table access'
+            : ordinary ? `ordinary table ${ordinary}` : undefined
       if (problem) return `${file}: ${problem}`
       touched += edges.tables.size
-      pending.push(...edges.targets)
+      for (const next of edges.targets) {
+        if (!provedBuilderEdge(next)) pending.push(next)
+      }
     }
     return touched ? undefined : `${entry.id} touches no measurement-plane table`
   }

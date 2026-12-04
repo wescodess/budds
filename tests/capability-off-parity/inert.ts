@@ -8,15 +8,17 @@ const versionSlot = '<version>'
 const versionValue = /^[a-z0-9][a-z0-9.:_-]{0,79}$/iu
 
 export const DISABLED_RESPONSES: readonly JSONValue[] = Object.freeze<JSONValue[]>([
-  null,
   { status: 'disabled' },
   { status: 'disabled', reasonCodes: ['disabled'] },
   { status: 'disabled', assignmentId: null, reasonCodes: ['disabled'] },
   { status: 'disabled', reasonCode: 'disabled', checks: [] },
   { status: 'disabled', reasonCode: 'disabled', checks: [], isDone: true, continueCursor: null },
   { status: 'disabled', cursor: null, processed: 0, sequence: 0, complete: false },
+  { status: 'disabled', visited: 0, scheduledLearners: 0, continued: false },
+  { version: versionSlot, status: 'disabled', reasonCodes: ['disabled'] },
   { version: versionSlot, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] },
   { version: versionSlot, status: 'disabled', grants: [], isComplete: true },
+  { kind: 'rejected', version: versionSlot, reasonCode: 'disabled' },
 ])
 
 function record(value: JSONValue | undefined): value is Record<string, JSONValue> {
@@ -24,9 +26,10 @@ function record(value: JSONValue | undefined): value is Record<string, JSONValue
 }
 
 export function isDisabledResponse(value: JSONValue) {
+  if (!record(value)) return false
   return DISABLED_RESPONSES.some((template) => {
     if (!record(template) || template.version !== versionSlot) return isDeepStrictEqual(template, value)
-    if (!record(value) || typeof value.version !== 'string' || !versionValue.test(value.version)) return false
+    if (typeof value.version !== 'string' || !versionValue.test(value.version)) return false
     return isDeepStrictEqual({ ...template, version: value.version }, value)
   })
 }

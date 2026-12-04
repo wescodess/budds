@@ -25,7 +25,7 @@ A base-existing writer that cannot write while capabilities are off can declare 
 
 - (a) The base returns an allowlisted capability-disabled envelope (`DISABLED_RESPONSES` in `inert.ts`). A `version` slot accepts only a short version token.
 - (b) The function's argument validator requires a `v.id()` of a measurement-plane table, and the case passes a syntactically valid ID for that table that the captured state does not hold.
-- (c) The writer's resolved call graph touches only measurement-plane tables and never inserts, so it can act only on rows ordinary state cannot hold. File storage, component calls, opaque dependencies, unresolved dispatch, dynamic table names, actions, an ordinary-table ID argument or any ordinary table fail. The graph must touch at least one measurement-plane table.
+- (c) The writer's resolved call graph touches only measurement-plane tables and never inserts, so it can act only on rows ordinary state cannot hold. File storage, component calls, scheduler cancellations, system table access, opaque dependencies, unresolved dispatch, dynamic table names, actions (direct or scheduled), an ordinary-table ID argument or any ordinary table fail. The graph must touch at least one measurement-plane table.
 
 Measurement-plane tables are the root schema tables matching `isLearnMeasurementCollection`. Replay requires zero effects on the PR, the exact base outcome and reads, and the same proof on the PR: the envelope stays allowlisted, the ID stays required, or the call graph stays measurement-only. The bootstrap covers all three with `discoverReports`, `invalidateFamily` and the `purge expired Learn V2 response rejections` cron.
 

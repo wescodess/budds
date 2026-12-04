@@ -168,14 +168,11 @@ test('capture or replay registered capability-off cases', async () => {
     if (fingerprint(entry) !== fingerprint(before.get(entry.id))) return 'registration metadata changed'
     return nitroAffected(entry) ?? resolver.affected(entry)
   }
-  for (const status of statuses.values()) {
-    const calls = ids.flatMap(entry => resolver.provedCalls(entry).filter(call => call.module === status.module).map(call => ({ ...call, entry: entry.id })))
-    const sites = new Set(calls.map(call => `${call.caller}::${call.symbol}`))
-    const uncovered = [...new Set(calls.filter(call => !call.proved).map(call => call.symbol))].sort()
-    const charged = status.extraRead ? new Set(calls.filter(call => call.proved).map(call => call.entry)).size : 0
-    console.info(`Proved ${status.module}: ${sites.size} call sites use ${[...new Set(calls.map(call => call.symbol))].sort().join(', ') || 'nothing'}`
-      + `${uncovered.length ? `; uncovered ${uncovered.join(', ')}` : ''}`
-      + `${status.extraRead ? `; ${status.extraRead.source} charged to ${charged} entries` : ''}`)
+  for (const status of [...statuses.values()].sort((a, b) => a.module < b.module ? -1 : a.module > b.module ? 1 : 0)) {
+    const calls = ids.flatMap(entry => resolver.provedCalls(entry)
+      .filter(call => call.module === status.module)
+      .map(call => ({ ...call, entry: entry.id })))
+    for (const line of proved.formatProvedModuleReport(status, calls)) console.info(line)
   }
   assertCoverage(before, registry.entries, evidence, affected,
     entry => isWriter(entry, registry.entries, evidence) || (!!affected(entry) && resolver.mayWrite(entry)))

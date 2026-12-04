@@ -236,3 +236,45 @@ export function assertProvedInventory(summaries: readonly ProvedModuleSummary[],
   const captured = (evidence ?? []).map(item => `${item.module}#${item.case.id}`)
   if (!isDeepStrictEqual(expected, captured)) throw new Error('Deleted or unexecuted proved module case')
 }
+
+export type ProvedCallSite = { entry: string, caller: string, module: string, symbol: string, proved: boolean }
+
+export function formatProvedModuleReport(status: ProvedStatus, calls: readonly ProvedCallSite[]): string[] {
+  const byEntry = new Map<string, Map<string, boolean>>()
+  for (const call of calls) {
+    if (call.module !== status.module) continue
+    let symbols = byEntry.get(call.entry)
+    if (!symbols) {
+      symbols = new Map()
+      byEntry.set(call.entry, symbols)
+    }
+    const existing = symbols.get(call.symbol)
+    if (existing === undefined || (!call.proved && existing)) symbols.set(call.symbol, call.proved)
+  }
+  const cmp = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
+  const entries = [...byEntry.keys()].sort(cmp)
+  const allExports = new Set<string>()
+  const uncovered = new Set<string>()
+  let charged = 0
+  const lines: string[] = []
+  for (const entry of entries) {
+    const symbols = byEntry.get(entry)!
+    const names = [...symbols.keys()].sort(cmp)
+    let anyProved = false
+    const parts = names.map((symbol) => {
+      allExports.add(symbol)
+      const isProved = symbols.get(symbol)!
+      if (isProved) anyProved = true
+      else uncovered.add(symbol)
+      return `${symbol} [${isProved ? 'proved' : 'uncovered'}]`
+    })
+    if (status.extraRead && anyProved) charged += 1
+    lines.push(`  ${entry} -> ${parts.join(', ')}`)
+  }
+  const exportsUsed = [...allExports].sort(cmp)
+  const uncoveredList = [...uncovered].sort(cmp)
+  const header = `Proved ${status.module}: ${entries.length} call sites use ${exportsUsed.join(', ') || 'nothing'}`
+    + `${uncoveredList.length ? `; uncovered ${uncoveredList.join(', ')}` : ''}`
+    + `${status.extraRead ? `; ${status.extraRead.source} charged to ${charged} entries` : ''}`
+  return [header, ...lines]
+}

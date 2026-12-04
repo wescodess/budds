@@ -1982,9 +1982,23 @@ test('inertWhileOff fails closed on effects, unlisted envelopes and validators w
   expect(() => inertProof({ item, args, observed: { ...refused, scheduled: 1 }, validator, tables: measurementTables })).toThrow('has effects on the base')
 
   expect(isDisabledResponse({ version: 'learn-v2.measurement-report.v3', status: 'disabled', grants: [], isComplete: true })).toBe(true)
+  const allowedEnvelopes: JSONValue[] = [
+    { version: 'learn-v2.public-api.v1', status: 'disabled', reasonCodes: ['disabled'] },
+    { kind: 'rejected', version: 'learn-v2.responses.v1', reasonCode: 'disabled' },
+    { status: 'disabled', visited: 0, scheduledLearners: 0, continued: false },
+  ]
+  for (const value of allowedEnvelopes) {
+    expect(isDisabledResponse(value)).toBe(true)
+    expect(inertProof({ item, args: {}, observed: { ...quiet, outcome: { kind: 'return', value } }, validator: emptyArgs, tables: measurementTables }))
+      .toEqual({ kind: 'disabled-response' })
+  }
   const unlisted: JSONValue[] = [
+    null,
     { status: 'disabled', reasonCodes: ['disabled'], extra: true },
     { status: 'off' },
+    { status: 'disabled', visited: 1, scheduledLearners: 0, continued: false },
+    { kind: 'rejected', version: 'learn-v2.responses.v1', reasonCode: 'invalid_request' },
+    { version: 'not a version', status: 'disabled', reasonCodes: ['disabled'] },
     { version: 'not a version', status: 'disabled', grants: [], isComplete: true },
     { version: 'v1', status: 'disabled', grants: [{ reportRunId: 'x' }], isComplete: true },
   ]
@@ -1993,6 +2007,18 @@ test('inertWhileOff fails closed on effects, unlisted envelopes and validators w
     expect(() => inertProof({ item, args: {}, observed: { ...quiet, outcome: { kind: 'return', value } }, validator: emptyArgs, tables: measurementTables }))
       .toThrow('needs an allowlisted disabled response')
   }
+  // A void/null-returning writer still qualifies under Proof (b) when a measurement-plane ID is required.
+  const reportRunIdValidator: JSONValue = {
+    type: 'object',
+    value: { reportRunId: { fieldType: { type: 'id', tableName: 'learnMeasurementReportRuns' }, optional: false } },
+  }
+  expect(inertProof({
+    item,
+    args: { reportRunId: '99999999999999999learnMeasurementReportRuns' },
+    observed: quiet,
+    validator: reportRunIdValidator,
+    tables: measurementTables,
+  })).toEqual({ kind: 'measurement-id', path: ['reportRunId'], table: 'learnMeasurementReportRuns' })
 
   const ordinaryId = { type: 'object', value: { bucketId: { fieldType: { type: 'id', tableName: 'rateLimitBuckets' }, optional: false } } }
   expect(requiredMeasurementIds(ordinaryId, measurementTables)).toEqual([])
@@ -2047,44 +2073,88 @@ test('inertWhileOff is only accepted on an existing base Convex function with ex
 })
 
 test('inertWhileOff proof (c) needs a resolved call graph that only touches measurement-plane tables', async () => {
-  const names = ['measurement', 'ordinary', 'dynamic', 'insert', 'helper', 'background']
+  const names = [
+    'measurement', 'selfScheduled', 'ordinary', 'dynamic', 'insert', 'helper',
+    'background', 'schedulesAction', 'schedulesComponent', 'cancelsScheduler',
+    'readsSystemGet', 'readsSystemQuery', 'readsSystemDestructured',
+  ]
   const entries = new Map<string, Registration>(names.map(name => [`convex:purge:${name}`, {
     id: `convex:purge:${name}`, kind: 'convex', source: 'convex/purge.ts', path: `purge:${name}`, component: '',
     functionKind: name === 'background' ? 'action' : 'mutation', visibility: 'internal', argsDigest: '', returnsDigest: '',
   }]))
+  entries.set('component:betterAuth/adapter:create', {
+    id: 'component:betterAuth/adapter:create', kind: 'component', source: 'convex/lib/fakeComponent.ts', path: 'adapter:create',
+    component: 'betterAuth', functionKind: 'mutation', visibility: 'internal', argsDigest: '', returnsDigest: '',
+  })
   await withTempWorkspace({
     'convex/_generated/server.js': 'export const internalMutation = d => d\nexport const internalAction = d => d\n',
+    'convex/_generated/api.js': 'export const internal = {}\nexport const components = {}\n',
+    'convex/lib/fakeComponent.ts': 'export const create = async () => null\n',
     'convex/lib/receipts.ts': [
       `export async function purge(ctx: any) { for (const row of await ctx.db.query('learnResponseCommandReceipts').take(8)) await ctx.db.delete(row._id) }`,
       `export async function audit(ctx: any) { return await ctx.db.query('rateLimitBuckets').first() }`,
     ].join('\n'),
     'convex/purge.ts': [
+      `import { internal, components } from './_generated/api'`,
       `import { internalAction, internalMutation } from './_generated/server'`,
       `import { audit, purge } from './lib/receipts'`,
       `export const measurement = internalMutation({ args: {}, handler: async (ctx: any) => purge(ctx) })`,
+      `export const selfScheduled = internalMutation({ args: {}, handler: async (ctx: any) => { await purge(ctx); await ctx.scheduler.runAfter(0, internal.purge.measurement, {}) } })`,
       `export const ordinary = internalMutation({ args: {}, handler: async (ctx: any) => { await purge(ctx); return await ctx.db.query('rateLimitBuckets').first() } })`,
       `export const dynamic = internalMutation({ args: {}, handler: async (ctx: any, args: any) => ctx.db.query(args.table).first() })`,
       `export const insert = internalMutation({ args: {}, handler: async (ctx: any) => ctx.db.insert('learnResponseCommandReceipts', {}) })`,
       `export const helper = internalMutation({ args: {}, handler: async (ctx: any) => { await purge(ctx); return audit(ctx) } })`,
       `export const background = internalAction({ args: {}, handler: async () => null })`,
+      `export const schedulesAction = internalMutation({ args: {}, handler: async (ctx: any) => { await purge(ctx); await ctx.scheduler.runAfter(0, internal.purge.background, {}) } })`,
+      `export const schedulesComponent = internalMutation({ args: {}, handler: async (ctx: any) => { await purge(ctx); await ctx.scheduler.runAfter(0, components.betterAuth.adapter.create, {}) } })`,
+      `export const cancelsScheduler = internalMutation({ args: {}, handler: async (ctx: any) => { const row = await ctx.db.query('learnResponseCommandReceipts').first(); if (row?.jobId) await ctx.scheduler.cancel(row.jobId) } })`,
+      `export const readsSystemGet = internalMutation({ args: {}, handler: async (ctx: any) => { const row = await ctx.db.query('learnResponseCommandReceipts').first(); return row?.jobId ? await ctx.db.system.get(row.jobId) : null } })`,
+      `export const readsSystemQuery = internalMutation({ args: {}, handler: async (ctx: any) => { await purge(ctx); return await ctx.db.system.query('_scheduled_functions').first() } })`,
+      `export const readsSystemDestructured = internalMutation({ args: {}, handler: async (ctx: any) => { await purge(ctx); const { system } = ctx.db; return await system.get('job' as any) } })`,
     ].join('\n'),
   }, async (dir) => {
     const resolver = await dispositionResolver(dir, [], entries)
     const reason = (name: string) => resolver.measurementOnly(entries.get(`convex:purge:${name}`)!, measurementTables)
     expect(reason('measurement')).toBeUndefined()
+    expect(reason('selfScheduled')).toBeUndefined()
     expect(reason('ordinary')).toContain('ordinary table rateLimitBuckets')
     expect(reason('dynamic')).toMatch(/unresolved/iu)
     expect(reason('insert')).toContain('row insert')
     expect(reason('helper')).toContain('ordinary table rateLimitBuckets')
     expect(reason('background')).toContain('not a root query or mutation')
+    expect(reason('schedulesAction')).toContain('reaches action convex:purge:background')
+    expect(reason('schedulesComponent')).toMatch(/component/iu)
+    expect(reason('cancelsScheduler')).toContain('scheduler cancel')
+    expect(reason('readsSystemGet')).toContain('system table access')
+    expect(reason('readsSystemQuery')).toContain('system table access')
+    expect(reason('readsSystemDestructured')).toContain('system table access')
+    // ctx.db.system.query(...) is recognized as a db table query rather than an unresolved dispatch edge.
+    const sysAnalysis = analyseSource(
+      'convex/sys-read.ts',
+      `export async function readJobs(ctx: MutationCtx) { const sys = ctx.db.system; return await sys.query('_scheduled_functions').first() }`,
+      () => undefined,
+      entries,
+    )
+    expect([...sysAnalysis.unresolved]).toEqual([])
+    expect(sysAnalysis.dbSystem).toBe(true)
+    expect(sysAnalysis.tables.has('_scheduled_functions')).toBe(true)
+
     const item = { definition: { id: 'purge-sentinel', entry: 'convex:purge:ordinary', mode: 'success', inertWhileOff: { reason: 'fixture' } } as Case, initial: captured('cron-purges-response-rejections').initial }
     const observed = { ...quiet, outcome: { kind: 'return', value: { deleted: 0 } } } as Observation
     expect(inertProof({ item, args: {}, observed, validator: emptyArgs, tables: measurementTables, measurementOnly: () => reason('measurement') }))
+      .toEqual({ kind: 'measurement-only' })
+    expect(inertProof({ item, args: {}, observed, validator: emptyArgs, tables: measurementTables, measurementOnly: () => reason('selfScheduled') }))
       .toEqual({ kind: 'measurement-only' })
     expect(() => inertProof({ item, args: {}, observed, validator: emptyArgs, tables: measurementTables, measurementOnly: () => reason('ordinary') }))
       .toThrow('ordinary table rateLimitBuckets')
     expect(() => inertProof({ item, args: {}, observed, validator: emptyArgs, tables: measurementTables, measurementOnly: () => reason('dynamic') }))
       .toThrow(/unresolved/iu)
+    expect(() => inertProof({ item, args: {}, observed, validator: emptyArgs, tables: measurementTables, measurementOnly: () => reason('schedulesAction') }))
+      .toThrow('reaches action convex:purge:background')
+    expect(() => inertProof({ item, args: {}, observed, validator: emptyArgs, tables: measurementTables, measurementOnly: () => reason('cancelsScheduler') }))
+      .toThrow('scheduler cancel')
+    expect(() => inertProof({ item, args: {}, observed, validator: emptyArgs, tables: measurementTables, measurementOnly: () => reason('readsSystemGet') }))
+      .toThrow('system table access')
   })
 })
 
@@ -2194,12 +2264,12 @@ test('a proved wrapper suite must reach every behaviour of every builder kind it
   expect(() => live.proved.summarizeProvedModules([{ module: 'convex/_generated/server.ts' }])).toThrow('Invalid or duplicate proved module')
 })
 
-function fixtureEntry(module: string, name: string, functionKind: 'query' | 'mutation' = 'query'): Registration {
+function fixtureEntry(module: string, name: string, functionKind: 'query' | 'mutation' | 'action' = 'query'): Registration {
   return { id: `convex:${module}:${name}`, kind: 'convex', source: `convex/${module}.ts`, path: `${module}:${name}`, component: '',
     functionKind, visibility: 'public', argsDigest: '', returnsDigest: '' }
 }
 
-function provedStatus(module: string, proved: string[], options: { builders?: Record<string, 'query' | 'mutation'>, gaps?: [string, string][], extraRead?: ExtraRead } = {}) {
+function provedStatus(module: string, proved: string[], options: { builders?: ProvedStatus['builders'], gaps?: [string, string][], extraRead?: ExtraRead } = {}) {
   const status: ProvedStatus = { module, builders: options.builders ?? {}, extraRead: options.extraRead, proved: new Set(proved), gaps: new Map(options.gaps) }
   return new Map([[module, status]])
 }
@@ -2403,4 +2473,218 @@ test('literal function names resolve against the head registry while computed na
   expect([...analyse('return ctx.runMutation(internal.parityHeadOnly.run, {})', pinned)].join()).toContain('convex:parityHeadOnly:run')
   expect(analyse('return ctx.runMutation(internal.parityHeadOnly[name], {})', head).size).toBeGreaterThan(0)
   expect(analyse('return ctx.runMutation(makeFunctionReference(name), {})', head).size).toBeGreaterThan(0)
+})
+
+test('measurementOnly and mayWrite skip proved builder wrappers while keeping non-builder proved modules fail-closed', async () => {
+  const purgeWrapped = fixtureEntry('wrapped', 'purgeWrapped', 'mutation')
+  const purgeCallsHelper = fixtureEntry('wrapped', 'purgeCallsHelper', 'mutation')
+  const readAction = fixtureEntry('wrapped', 'readAction', 'action')
+  const entries = new Map([purgeWrapped, purgeCallsHelper, readAction].map(entry => [entry.id, entry]))
+  const helperModule = 'convex/lib/authHelper.ts'
+  await withTempWorkspace({
+    'convex/_generated/server.js': `${generatedFixture}export const internalMutation = d => d\n`,
+    [wrapperModule]: [
+      `import { action as actionBuilder, internalMutation as internalMutationBuilder } from '../_generated/server'`,
+      `export const internalMutation = (definition: any) => internalMutationBuilder({ ...definition, handler: async (ctx: any, args: any) => {`,
+      `  const marker = await ctx.db.query('rateLimitBuckets').first()`,
+      `  if (marker && args.pilot) await ctx.db.insert('rateLimitBuckets', { key: 'pilot' })`,
+      `  return definition.handler(ctx, args)`,
+      `} })`,
+      `export const action = (definition: any) => actionBuilder({ ...definition, handler: async (ctx: any, args: any) => {`,
+      `  if (args.pilot) await ctx.db.insert('rateLimitBuckets', { key: 'pilot' })`,
+      `  return definition.handler(ctx, args)`,
+      `} })`,
+    ].join('\n'),
+    [helperModule]: `export async function checkAuth(ctx: any) { return await ctx.db.query('accountDeletionJobs').first() }\n`,
+    'convex/wrapped.ts': [
+      `import { action, internalMutation } from './lib/capabilityWrapper'`,
+      `import { checkAuth } from './lib/authHelper'`,
+      `export const purgeWrapped = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  for (const row of await ctx.db.query('learnResponseCommandReceipts').take(8)) await ctx.db.delete(row._id)`,
+      `} })`,
+      `export const purgeCallsHelper = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  await checkAuth(ctx)`,
+      `  return await ctx.db.query('learnResponseCommandReceipts').first()`,
+      `} })`,
+      `export const readAction = action({ args: {}, handler: async () => 'ok' })`,
+    ].join('\n'),
+  }, async (dir) => {
+    const proved = new Map<string, ProvedStatus>([
+      [wrapperModule, {
+        module: wrapperModule,
+        builders: { internalMutation: 'internalMutation', action: 'action' },
+        proved: new Set(['internalMutation', 'action']),
+        gaps: new Map(),
+      }],
+      [helperModule, {
+        module: helperModule,
+        builders: {},
+        proved: new Set(['checkAuth']),
+        gaps: new Map(),
+      }],
+    ])
+    const withProof = await dispositionResolver(dir, [], entries, { proved })
+    expect(withProof.measurementOnly(purgeWrapped, measurementTables)).toBeUndefined()
+    expect(withProof.mayWrite(readAction)).toBe(false)
+    // Non-builder proved modules stay fail-closed for Proof (c).
+    expect(withProof.measurementOnly(purgeCallsHelper, measurementTables)).toContain('ordinary table accountDeletionJobs')
+
+    // Unproved builder wrapper fails Proof (c) and marks the wrapped action mayWrite.
+    const unproved = await dispositionResolver(dir, [], entries)
+    expect(unproved.measurementOnly(purgeWrapped, measurementTables)).toMatch(/row insert|ordinary table rateLimitBuckets/u)
+    expect(unproved.mayWrite(readAction)).toBe(true)
+
+    const partial = await dispositionResolver(dir, [], entries, {
+      proved: provedStatus(wrapperModule, [], { builders: { internalMutation: 'internalMutation', action: 'action' } }),
+    })
+    expect(partial.measurementOnly(purgeWrapped, measurementTables)).toMatch(/row insert|ordinary table rateLimitBuckets/u)
+    expect(partial.mayWrite(readAction)).toBe(true)
+  })
+})
+
+test('per-function change detection stays granular on files wrapped by an already-landed unchanged builder module', async () => {
+  const list = fixtureEntry('wrappedItems', 'list', 'query')
+  const add = fixtureEntry('wrappedItems', 'add', 'mutation')
+  const entries = new Map([list, add].map(entry => [entry.id, entry]))
+  const existingWrapper = 'convex/lib/pilotSpaceFunctions.ts'
+  const itemsSource = (addBody: string, extra = '') => [
+    `import { mutation, query } from './lib/pilotSpaceFunctions'`,
+    `export const list = query({ args: {}, handler: async (ctx: any) => ctx.db.query('rateLimitBuckets').collect() })`,
+    `export const add = mutation({ args: {}, handler: async (ctx: any) => ${addBody} })`,
+    extra,
+  ].join('\n')
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    [existingWrapper]: [
+      `import { mutation as mutationBuilder, query as queryBuilder } from '../_generated/server'`,
+      `export const query = (d: any) => queryBuilder(d)`,
+      `export const mutation = (d: any) => mutationBuilder(d)`,
+    ].join('\n'),
+    'convex/wrappedItems.ts': itemsSource(`ctx.db.insert('rateLimitBuckets', { count: 1 })`),
+  }
+  await withTempWorkspace({
+    ...base,
+    'convex/wrappedItems.ts': itemsSource(`ctx.db.insert('rateLimitBuckets', { count: 2 })`),
+  }, async (dir) => {
+    const resolver = await dispositionResolver(dir, ['convex/wrappedItems.ts'], entries, {
+      baseRegistrations: entries,
+      baseSource: (file: string) => base[file],
+    })
+    expect(resolver.affected(list)).toBeUndefined()
+    expect(resolver.affected(add)).toContain('convex/wrappedItems.ts#add')
+
+    // Fails closed if the wrapper module itself changed without proof.
+    const wrapperEdited = await dispositionResolver(dir, ['convex/wrappedItems.ts', existingWrapper], entries, {
+      baseRegistrations: entries,
+      baseSource: (file: string) => base[file],
+    })
+    expect(wrapperEdited.affected(list)).toBeDefined()
+    expect(wrapperEdited.affected(add)).toBeDefined()
+
+    // Fails closed when a registration is missing from baseRegistrations.
+    const missingBase = await dispositionResolver(dir, ['convex/wrappedItems.ts'], entries, {
+      baseRegistrations: new Map([[list.id, list]]),
+      baseSource: (file: string) => base[file],
+    })
+    expect(missingBase.affected(list)).toContain('top-level statement changed')
+  })
+})
+
+test('shared mutable state propagation covers dropped or deleted writers and exported mutable bindings', async () => {
+  const writerEntry = fixtureEntry('mutableState', 'writer', 'mutation')
+  const readerEntry = fixtureEntry('mutableState', 'reader', 'query')
+  const pureEntry = fixtureEntry('mutableState', 'pure', 'query')
+  const readExportedCache = fixtureEntry('cacheConsumer', 'readExportedCache', 'query')
+  const callPureExport = fixtureEntry('cacheConsumer', 'callPureExport', 'query')
+  const entries = new Map([writerEntry, readerEntry, pureEntry, readExportedCache, callPureExport].map(entry => [entry.id, entry]))
+
+  const mutableBase = [
+    `import { mutation, query } from './_generated/server'`,
+    `const cache = new Map<string, number>()`,
+    `export const writer = mutation({ args: {}, handler: async () => { cache.set('a', 1); return 1 } })`,
+    `export const reader = query({ args: {}, handler: async () => cache.get('a') ?? 0 })`,
+    `export const pure = query({ args: {}, handler: async () => 42 })`,
+  ].join('\n')
+  const cacheLibBase = [
+    `export const sharedCache = new Map<string, number>()`,
+    `export function seedCache() { sharedCache.set('a', 1) }`,
+    `export function pureHelper() { return 7 }`,
+  ].join('\n')
+  const consumerSource = [
+    `import { query } from './_generated/server'`,
+    `import { pureHelper, sharedCache } from './lib/sharedCache'`,
+    `export const readExportedCache = query({ args: {}, handler: async () => sharedCache.get('a') ?? 0 })`,
+    `export const callPureExport = query({ args: {}, handler: async () => pureHelper() })`,
+  ].join('\n')
+
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/mutableState.ts': mutableBase,
+    'convex/lib/sharedCache.ts': cacheLibBase,
+    'convex/cacheConsumer.ts': consumerSource,
+  }
+  await withTempWorkspace(base, async (dir) => {
+    // 1. Writer stops referencing shared mutable state -> sibling reader must still be marked affected.
+    writeFileSync(join(dir, 'convex/mutableState.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `const cache = new Map<string, number>()`,
+      `export const writer = mutation({ args: {}, handler: async () => 0 })`,
+      `export const reader = query({ args: {}, handler: async () => cache.get('a') ?? 0 })`,
+      `export const pure = query({ args: {}, handler: async () => 42 })`,
+    ].join('\n'), 'utf8')
+    const droppedRef = await dispositionResolver(dir, ['convex/mutableState.ts'], entries, { baseSource: file => base[file] })
+    expect(droppedRef.affected(readerEntry)).toContain('shares mutable cache')
+    expect(droppedRef.affected(pureEntry)).toBeUndefined()
+
+    // 2. Writer is deleted completely -> sibling reader must still be marked affected.
+    writeFileSync(join(dir, 'convex/mutableState.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `const cache = new Map<string, number>()`,
+      `export const reader = query({ args: {}, handler: async () => cache.get('a') ?? 0 })`,
+      `export const pure = query({ args: {}, handler: async () => 42 })`,
+    ].join('\n'), 'utf8')
+    const deletedWriter = await dispositionResolver(dir, ['convex/mutableState.ts'], entries, { baseSource: file => base[file] })
+    expect(deletedWriter.affected(readerEntry)).toContain('shares mutable cache')
+    expect(deletedWriter.affected(pureEntry)).toBeUndefined()
+
+    // 3. Exported mutable binding touched by an edited or deleted function marks external importers affected.
+    writeFileSync(join(dir, 'convex/lib/sharedCache.ts'), [
+      `export const sharedCache = new Map<string, number>()`,
+      `export function seedCache() { sharedCache.set('a', 2) }`,
+      `export function pureHelper() { return 7 }`,
+    ].join('\n'), 'utf8')
+    const editedExported = await dispositionResolver(dir, ['convex/lib/sharedCache.ts'], entries, { baseSource: file => base[file] })
+    expect(editedExported.affected(readExportedCache)).toContain('sharedCache')
+    expect(editedExported.affected(callPureExport)).toBeUndefined()
+
+    writeFileSync(join(dir, 'convex/lib/sharedCache.ts'), [
+      `export const sharedCache = new Map<string, number>()`,
+      `export function pureHelper() { return 7 }`,
+    ].join('\n'), 'utf8')
+    const deletedExportedWriter = await dispositionResolver(dir, ['convex/lib/sharedCache.ts'], entries, { baseSource: file => base[file] })
+    expect(deletedExportedWriter.affected(readExportedCache)).toContain('sharedCache')
+    expect(deletedExportedWriter.affected(callPureExport)).toBeUndefined()
+  })
+})
+
+test('proved-module call-site report prints every sorted entry call site without collapsing siblings in one file', () => {
+  const status: ProvedStatus = {
+    module: wrapperModule,
+    builders: { query: 'query', mutation: 'mutation' },
+    extraRead: wrapperRead,
+    proved: new Set(['query']),
+    gaps: new Map([['mutation', 'no suite case for mutation']]),
+  }
+  const lines = live.proved.formatProvedModuleReport(status, [
+    { entry: 'convex:items:list', caller: 'convex/items.ts', module: wrapperModule, symbol: 'query', proved: true },
+    { entry: 'convex:items:add', caller: 'convex/items.ts', module: wrapperModule, symbol: 'mutation', proved: false },
+    { entry: 'convex:items:add', caller: 'convex/lib/helper.ts', module: wrapperModule, symbol: 'query', proved: true },
+    { entry: 'convex:items:count', caller: 'convex/items.ts', module: wrapperModule, symbol: 'query', proved: true },
+  ])
+  expect(lines).toEqual([
+    `Proved ${wrapperModule}: 3 call sites use mutation, query; uncovered mutation; ${wrapperRead.source} charged to 3 entries`,
+    `  convex:items:add -> mutation [uncovered], query [proved]`,
+    `  convex:items:count -> query [proved]`,
+    `  convex:items:list -> query [proved]`,
+  ])
 })
