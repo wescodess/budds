@@ -1533,16 +1533,18 @@ describe('Mastery fixture ownership', () => {
     expect(ADAPTIVE_V2_PILOT_MANIFEST).toEqual(original)
   })
 
-  test('an unaborted query retains its native late error', async () => {
+  test('an unaborted query retains its native late error', () => {
     const signal = masteryTestSignal
     let release!: () => void
     const pending = new Promise<void>(resolve => { release = resolve })
+    onTestFinished(async () => {
+      expect(signal.aborted).toBe(false)
+      release()
+      await expect(result).rejects.toEqual(new Error('Late successful Mastery query'))
+      expect(signal.aborted).toBe(false)
+    })
     const result = waitForMastery(signal, pending).then(() => {
       throw new Error('Late successful Mastery query')
     })
-    expect(signal.aborted).toBe(false)
-    release()
-    await expect(result).rejects.toEqual(new Error('Late successful Mastery query'))
-    expect(signal.aborted).toBe(false)
   })
 })

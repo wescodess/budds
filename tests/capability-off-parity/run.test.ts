@@ -184,7 +184,7 @@ test('capture or replay registered capability-off cases', async () => {
     if (!head && !base) continue
     const entry = registry.entries.get(definition.entry)
     const actual = await execution.executeFromSnapshot(registry, definition, initial, input)
-    if (base) compareObservation(definition, actual, base, entry ? resolver.charges(entry) : [], { addedIndexes: schemaChanges.addedIndexes })
+    if (base) compareObservation(definition, actual, base, entry ? resolver.charges(entry) : [], { addedIndexes: schemaChanges.addedIndexes, inertProved: Boolean(item.inert) })
     else assertDisabled(definition, actual)
     if (definition.inertWhileOff && entry) {
       const target = functionTarget(entry, registry.entries)

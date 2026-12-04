@@ -4515,6 +4515,7 @@ export async function dispositionResolver(
   const parsedModules = new Map<string, ParsedModule>()
   const edges = new Map<string, Edges>()
   const injectedSources = new Map<string, string>()
+  const baseInjectedSources = new Map<string, string>()
   const nitroRuntime = resolverOptions?.nitroRuntime
   const unimport = resolverOptions?.unimport
   const baseRegistrations = resolverOptions?.baseRegistrations
@@ -6238,19 +6239,42 @@ export async function dispositionResolver(
   }
 
   async function prepareServerFile(file: string) {
-    if (!unimport || !file.startsWith('server/') || !runtimeSource.test(file) || injectedSources.has(file)) return
-    const path = resolve(root, file)
-    if (!existsSync(path)) return
-    const raw = readFileSync(path, 'utf8')
-    const { code } = await unimport.injectImports(raw)
-    injectedSources.set(file, code)
-    parsedModules.delete(file)
+    if (!unimport || !file.startsWith('server/') || !runtimeSource.test(file)) return
+    let rawHead: string | undefined
+    if (!injectedSources.has(file)) {
+      const path = resolve(root, file)
+      if (existsSync(path)) {
+        rawHead = readFileSync(path, 'utf8')
+        const { code } = await unimport.injectImports(rawHead)
+        injectedSources.set(file, code)
+        parsedModules.delete(file)
+      }
+    }
+    if (baseSource && !baseInjectedSources.has(file)) {
+      const rawBase = baseSource(file)
+      if (rawBase !== undefined) {
+        if (rawHead !== undefined && rawBase === rawHead && injectedSources.has(file)) {
+          baseInjectedSources.set(file, injectedSources.get(file)!)
+        } else {
+          const { code } = await unimport.injectImports(rawBase)
+          baseInjectedSources.set(file, code)
+        }
+      }
+    }
   }
 
   if (unimport) {
     const serverEntries = new Set<string>()
     for (const entry of registrations.values()) {
       if (entry.source.startsWith('server/')) serverEntries.add(entry.source)
+    }
+    if (baseRegistrations) {
+      for (const entry of baseRegistrations.values()) {
+        if (entry.source.startsWith('server/')) serverEntries.add(entry.source)
+      }
+    }
+    for (const file of allChanges) {
+      if (file.startsWith('server/') && runtimeSource.test(file)) serverEntries.add(file)
     }
     const serverDir = resolve(root, 'server')
     if (existsSync(serverDir)) {
@@ -6600,7 +6624,7 @@ export async function dispositionResolver(
     readModule: (file) => {
       let parsed = baseParsedModules.get(file)
       if (!parsed) {
-        const source = baseSource?.(file)
+        const source = baseInjectedSources.get(file) ?? baseSource?.(file)
         if (source === undefined) return undefined
         parsed = parseModule(file, source)
         baseParsedModules.set(file, parsed)
