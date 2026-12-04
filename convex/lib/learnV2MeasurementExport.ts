@@ -1,4 +1,5 @@
 import type { Doc, Id } from '../_generated/dataModel'
+import { getLiveFolder } from './folderAncestry'
 import type { QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_STORAGE_LIMITS, type LEARN_MEASUREMENT_STORAGE_MANIFEST, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
 import { isExpiredLearnRejectionReceipt } from '../../shared/learn-v2-responses'
@@ -95,8 +96,8 @@ async function bodyIsAvailable(ctx: QueryCtx, userId: string, body: Doc<'learnRe
       if (!source || source.userId !== userId || source.status !== 'success' || source.sourceRevision !== dependency.sourceRevision) return false
     }
     else {
-      const source = await ctx.db.get(dependency.folderId)
-      if (!source || source.userId !== userId) return false
+      const source = await getLiveFolder(ctx, userId, dependency.folderId)
+      if (!source) return false
     }
   }
   return true

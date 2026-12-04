@@ -1,4 +1,5 @@
 import type { Doc } from '../_generated/dataModel'
+import { getLiveFolder } from './folderAncestry'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_CANVAS_CHECK_TIMING_VERSION, LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION, LEARN_TODAY_CHECK_POINTER_VERSION, todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
 import { privacyRead } from './learnV2PrivacyReadContext'
@@ -34,7 +35,7 @@ export async function todayCheckLabel(ctx: QueryCtx | MutationCtx, userId: strin
   const [objective, blueprint, learningVoid] = await Promise.all([
     ctx.db.get(opportunity.objectiveId), ctx.db.get(opportunity.blueprintRevisionId), ctx.db.get(opportunity.learningVoidId),
   ])
-  const folder = learningVoid && await ctx.db.get(learningVoid.folderId)
+  const folder = learningVoid && await getLiveFolder(ctx, userId, learningVoid.folderId)
   const visible = objective && blueprint && learningVoid && folder
     && [objective, blueprint, learningVoid, folder].every(row => row.userId === userId)
     && objective.blueprintRevisionId === blueprint._id && blueprint.learningVoidId === learningVoid._id

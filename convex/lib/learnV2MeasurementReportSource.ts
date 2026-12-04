@@ -1,4 +1,5 @@
 import type { Doc, Id } from '../_generated/dataModel'
+import { getLiveFolder } from './folderAncestry'
 import type { QueryCtx } from '../_generated/server'
 import {
   deriveLearnReportComputationKeys, learnReportEpisodeSnapshotSchema, learnReportFirstClaimSnapshotSchema,
@@ -51,9 +52,9 @@ async function dependencyAvailable(ctx: QueryCtx, userId: string, dependency: Do
   if (dependency.kind === 'document') {
     const document = await ctx.db.get(dependency.documentId)
     if (!document || document.userId !== userId || document.status !== 'success' || !documentHasCurrentRevision(document, dependency.sourceRevision)) return false
-    return (await ctx.db.get(document.folderId))?.userId === userId
+    return Boolean(await getLiveFolder(ctx, userId, document.folderId))
   }
-  return (await ctx.db.get(dependency.folderId))?.userId === userId
+  return Boolean(await getLiveFolder(ctx, userId, dependency.folderId))
 }
 export async function validateLearnReportEvidenceBatch(ctx: QueryCtx, userId: string, submissionId: Id<'learnResponses'>,
   linkIds: Id<'learnResponseEvidenceLinks'>[]) {
@@ -171,8 +172,8 @@ async function scopeAvailable(ctx: QueryCtx, userId: string, row: { learningVoid
   const [voidRow, blueprint, objective] = await Promise.all([ctx.db.get(row.learningVoidId), ctx.db.get(row.blueprintRevisionId), ctx.db.get(row.objectiveId)])
   if (!voidRow || !blueprint || !objective || voidRow.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
     || blueprint.learningVoidId !== voidRow._id || objective.blueprintRevisionId !== blueprint._id) incomplete('source_invalidated')
-  const folder = await ctx.db.get(voidRow.folderId)
-  if (folder?.userId !== userId) incomplete('source_invalidated')
+  const folder = await getLiveFolder(ctx, userId, voidRow.folderId)
+  if (!folder) incomplete('source_invalidated')
 }
 
 export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMeasurementReportRuns'>, approval: LearnReportApproval,

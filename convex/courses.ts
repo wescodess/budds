@@ -6,6 +6,7 @@ import { internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import type { QueryCtx } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { createLiveFolderChecker, getLiveFolder } from './lib/folderAncestry'
 import { getOrCreateProfile } from './learnProfile'
 import { runCourseDeletionSteps } from './courseDeletion'
 
@@ -23,16 +24,20 @@ export const create = mutation({
     const userId = await requireAuth(ctx)
     const now = Date.now()
 
-    const folder = await ctx.db.get(args.folderId)
-    if (!folder || folder.userId !== userId) throw new Error('Folder not found')
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) throw new Error('Folder not found')
 
     let resolvedDocs: Array<{ documentId: Id<'documents'>; folderId: Id<'folders'> }> = []
 
     if (args.sourceType === 'folder') {
       if (args.documentIds && args.documentIds.length > 0) {
+        const liveFolders = createLiveFolderChecker(ctx, userId, [folder])
         for (const docId of args.documentIds) {
           const doc = await ctx.db.get(docId)
           if (!doc || doc.userId !== userId) throw new Error('Document not found')
+          if (doc.folderId !== args.folderId && !(await liveFolders.isFolderIdLive(doc.folderId))) {
+            throw new Error('Document not found')
+          }
           resolvedDocs.push({ documentId: docId, folderId: args.folderId })
         }
       } else {
@@ -255,8 +260,8 @@ export const updatePace = mutation({
 async function ownedV1CourseLinkTarget(ctx: QueryCtx, userId: string, courseId: Id<'courses'>) {
   const course = await ctx.db.get(courseId)
   if (!course || course.userId !== userId || course.status === 'deleting') return null
-  const folder = await ctx.db.get(course.folderId)
-  if (!folder || folder.userId !== userId) return null
+  const folder = await getLiveFolder(ctx, userId, course.folderId)
+  if (!folder) return null
   return { courseId: course._id, folderId: folder._id, title: course.title }
 }
 

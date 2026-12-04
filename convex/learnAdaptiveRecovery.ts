@@ -4,6 +4,7 @@ import { v } from 'convex/values'
 import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireAdaptiveMutationAccess, requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
+import { getLiveFolder } from './lib/folderAncestry'
 import { composeAdaptiveActivityPlan, replayAdaptiveActivityPlan, type AdaptiveEvidenceState, type ComposedAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
 import { adaptiveRecoveryCopy } from '../shared/learn-adaptive-recovery'
 import { executeAdaptiveThreadCommand } from './learnAdaptiveCommands'
@@ -17,13 +18,13 @@ const DIAGNOSTIC_ROUTER_VERSION = 'learn-adaptive.preparing-diagnostic.v1'
 
 export async function liveEvidenceState(ctx: QueryCtx | MutationCtx, thread: Doc<'learningThreads'>): Promise<AdaptiveEvidenceState> {
   if (thread.sourceScope.kind === 'folder') {
-    const folder = await ctx.db.get(thread.sourceScope.sourceId as Id<'folders'>)
-    if (!folder || folder.userId !== thread.userId) return 'unavailable'
+    const folder = await getLiveFolder(ctx, thread.userId, thread.sourceScope.sourceId as Id<'folders'>)
+    if (!folder) return 'unavailable'
   }
   if (thread.sourceScope.kind === 'document') {
     const document = await ctx.db.get(thread.sourceScope.sourceId as Id<'documents'>)
-    const folder = document && await ctx.db.get(document.folderId)
-    if (!document || document.userId !== thread.userId || !folder || folder.userId !== thread.userId) return 'unavailable'
+    const folder = document && await getLiveFolder(ctx, thread.userId, document.folderId)
+    if (!document || document.userId !== thread.userId || !folder) return 'unavailable'
   }
   return thread.evidenceState
 }

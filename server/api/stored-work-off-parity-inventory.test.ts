@@ -36,6 +36,63 @@ const allowedCompactRange: Readonly<Record<string, string>> = {
   'learnV2Plans:reflowFutureIncomplete': 'learnAssessmentOpportunities.userIdLearningVoidIdStudyPlanIdWorkPlanPinIdContextKindPhase',
 }
 
+type FolderLivenessReadDelta = Readonly<{ bytes: number, documents: number, ranges: number }>
+
+const SINGLE_ROOT_FOLDER_READ: FolderLivenessReadDelta = { bytes: 160, documents: 1, ranges: 1 }
+
+// Exact read-cost deltas for V1 registrations where bounded folder-deletion
+// ancestry verification (#634/#639) loads the owning folder row that dev at
+// 89c4fee7 did not read. Outcome, writes, index traces, persisted changes,
+// and scheduled jobs still require exact equality against 89c4fee7.
+const folderLivenessReadDeltas: Readonly<Record<string, FolderLivenessReadDelta>> = {
+  'GET /api/audio-overview/media/:artifactId': SINGLE_ROOT_FOLDER_READ,
+  'GET /api/audio-overview/public/:token/media': SINGLE_ROOT_FOLDER_READ,
+  'GET /api/export/me': { bytes: 0, documents: 0, ranges: 4 },
+  'POST /api/audio-overview/generate': SINGLE_ROOT_FOLDER_READ,
+  'POST /api/audio-overview/interject': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviewInterjections:create': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviewInterjections:getTurnUrls': { bytes: 778, documents: 2, ranges: 2 },
+  'audioOverviewInterjections:getTurnUrlsDelivery': { bytes: 778, documents: 2, ranges: 2 },
+  'audioOverviewInterjections:listByOverview': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviewInterjections:listByOverviewDelivery': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviewRooms:getForConversation': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviewV2:getPlaybackForOwner': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviewV2:getPlaybackForOwnerDelivery': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviewV2:resolveMediaByShareToken': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviewV2:resolveMediaByShareTokenDelivery': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviewV2:resolveMediaByShareTokenPreparation': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviewV2:resolveMediaForOwner': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviewV2:resolveMediaForOwnerDelivery': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviewV2:resolveMediaForOwnerPreparation': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviews:getCourseScopedOverview': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviews:getCourseScopedOverviewDelivery': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviews:getInterjectionMetadata': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviews:getTurnUrls': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviews:getTurnUrlsDelivery': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviews:getWithTurns': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviews:getWithTurnsDelivery': SINGLE_ROOT_FOLDER_READ,
+  'audioOverviews:publishOverview': SINGLE_ROOT_FOLDER_READ,
+  'conversations:getConversation': SINGLE_ROOT_FOLDER_READ,
+  'conversations:getMostRecentForFolder': SINGLE_ROOT_FOLDER_READ,
+  'documents:countsByFolder': SINGLE_ROOT_FOLDER_READ,
+  'documents:listDocumentsByFolder': SINGLE_ROOT_FOLDER_READ,
+  'folders:listChildFolders': SINGLE_ROOT_FOLDER_READ,
+}
+
+function withFolderLivenessDelta(name: string, expected: Sample): Sample {
+  const delta = folderLivenessReadDeltas[name]
+  if (!delta) return expected
+  return {
+    ...expected,
+    cost: {
+      ...expected.cost,
+      bytes: expected.cost.bytes + delta.bytes,
+      documents: expected.cost.documents + delta.documents,
+      ranges: expected.cost.ranges + delta.ranges,
+    },
+  }
+}
+
 function loadGolden() {
   return JSON.parse(readFileSync(new URL('../../tests/fixtures/c4-off-parity/c5-registration-dev-89c4fee7.json', import.meta.url), 'utf8')) as Golden
 }
@@ -99,8 +156,11 @@ test('every affected registration replays pinned capability-off evidence', { tim
     const sample = await runRegistrationCase(registration, owner => { mock.owner = owner })
     assertExpectedPath(name, sample)
     if (!hasDevPeer) assertDisabled(name, sample)
-    assertExactParity(name, sample, expected, hasDevPeer ? allowedCompactRange[name] : undefined)
+    assertExactParity(name, sample, hasDevPeer ? withFolderLivenessDelta(name, expected) : expected, hasDevPeer ? allowedCompactRange[name] : undefined)
     executed.add(name)
+  }
+  for (const name of Object.keys(folderLivenessReadDeltas)) {
+    expect(executed.has(name), `Unused folder-liveness read delta: ${name}`).toBe(true)
   }
   requireRegistrationEvidence(affected, executed, new Set(), dev, new Set(Object.keys(disabled)))
   expect([...executed].filter(name => dev.has(name)).sort()).toEqual(Object.keys(cases).sort())

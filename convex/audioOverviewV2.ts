@@ -12,6 +12,7 @@ import { mainUtteranceVerificationId } from '../shared/audio-overview-grounding'
 import { estimateAudioOverviewCostMicrousd } from './lib/audioOverviewPolicy'
 import { hasAccountDeletionTombstone, rejectAccountDeletion } from './lib/accountDeletionTombstone'
 import { getOptionalAuthUserId } from './lib/auth'
+import { getLiveFolder } from './lib/folderAncestry'
 
 const speakerValidator = v.union(v.literal('host_a'), v.literal('host_b'))
 
@@ -880,6 +881,7 @@ const getPlaybackForOwnerRead = defineTeachingRead({
     if (!userId) return null
     const overview = await ctx.db.get(args.overviewId)
     if (!overview || overview.userId !== userId) return null
+    if (!(await getLiveFolder(ctx, userId, overview.folderId))) return null
     await assertAudioTeaching(ctx, overview, true)
     return await loadPlaybackProjection(ctx, overview)
   },
@@ -904,8 +906,8 @@ const getPlaybackByShareTokenRead = defineTeachingRead({
       .unique()
     if (!overview || !overview.publishedAt || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
-    const folder = await ctx.db.get(overview.folderId)
-    if (!folder || folder.userId !== overview.userId) return null
+    const folder = await getLiveFolder(ctx, overview.userId, overview.folderId)
+    if (!folder) return null
     await assertAudioTeaching(ctx, overview, false)
     const projection = await loadPlaybackProjection(ctx, overview)
     if (!projection) return null
@@ -978,6 +980,7 @@ const resolveMediaForOwnerRead = defineTeachingRead({
       || overview.userId !== userId
       || overview.status !== 'ready'
       || overview.finalArtifactId !== artifact._id) return null
+    if (!(await getLiveFolder(ctx, userId, overview.folderId))) return null
     await assertAudioTeaching(ctx, overview, true)
     return mediaMetadata(artifact)
   },
@@ -1006,6 +1009,7 @@ const resolveMediaByShareTokenRead = defineTeachingRead({
       || !overview.episodeId
       || !overview.finalArtifactId) return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
+    if (!(await getLiveFolder(ctx, overview.userId, overview.folderId))) return null
     await assertAudioTeaching(ctx, overview, false)
     const artifact = await ctx.db.get(overview.finalArtifactId)
     if (!isPublishedFinalArtifact(artifact)

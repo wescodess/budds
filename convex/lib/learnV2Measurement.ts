@@ -1,4 +1,5 @@
 import { insertLearnPinnedAssessment, patchLearnAssessment, retireLearnPlanPinWork } from './learnV2PlanPins'
+import { getLiveFolder } from './folderAncestry'
 import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import { getLearnSession } from './learnV2SessionStates'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
@@ -54,7 +55,7 @@ export async function requireMeasurementSession(ctx: ReadCtx, userId: string, re
   const learningVoid = plan && await ctx.db.get(plan.learningVoidId)
   const objective = session && await ctx.db.get(session.primaryObjectiveId)
   const blueprint = objective && await ctx.db.get(objective.blueprintRevisionId)
-  const folder = learningVoid && await ctx.db.get(learningVoid.folderId)
+  const folder = learningVoid && await getLiveFolder(ctx, userId, learningVoid.folderId)
   if (!session || !revision || !plan || !learningVoid || !objective || !blueprint || !folder
     || [session, revision, plan, learningVoid, objective, blueprint, folder].some(row => row.userId !== userId)
     || revision.learningVoidId !== learningVoid._id || blueprint.learningVoidId !== learningVoid._id) throw new Error('Learn measurement scope unavailable')

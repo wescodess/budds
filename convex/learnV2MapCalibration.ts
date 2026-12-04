@@ -1,4 +1,5 @@
 import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
+import { getLiveFolder } from './lib/folderAncestry'
 import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
 import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
 import { v, type Infer } from 'convex/values'
@@ -81,8 +82,8 @@ function calibrationJobObjective(ctx: MutationCtx, job: Doc<'learnJobs'>) {
 async function requireLiveVoid(ctx: MutationCtx | QueryCtx, userId: string, learningVoidId: Id<'learningVoids'>) {
   const learningVoid = await ctx.db.get(learningVoidId)
   if (!learningVoid || learningVoid.userId !== userId) throw new Error('Learning Void not found')
-  const folder = await ctx.db.get(learningVoid.folderId)
-  if (!folder || folder.userId !== userId) throw new Error('Learning Void folder not found')
+  const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+  if (!folder) throw new Error('Learning Void folder not found')
   return learningVoid
 }
 

@@ -3,6 +3,7 @@ import { v } from 'convex/values'
 import { mutation, query, type MutationCtx } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
+import { getLiveFolder } from './lib/folderAncestry'
 import { executeAdaptiveThreadCommand } from './learnAdaptiveCommands'
 import { adaptiveIntent, disclosureLiterals } from './lib/learnV2AssessmentDisclosure'
 import {
@@ -46,14 +47,14 @@ function decisionInput(thread: Doc<'learningThreads'>): InitialDecisionInput {
 
 async function requireLiveSourceAnchor(ctx: MutationCtx, thread: Doc<'learningThreads'>, userId: string) {
   if (thread.sourceScope.kind === 'folder') {
-    const folder = await ctx.db.get(thread.sourceScope.sourceId as Id<'folders'>)
-    if (!folder || folder.userId !== userId) throw new Error('Selected source is unavailable')
+    const folder = await getLiveFolder(ctx, userId, thread.sourceScope.sourceId as Id<'folders'>)
+    if (!folder) throw new Error('Selected source is unavailable')
   }
   if (thread.sourceScope.kind === 'document') {
     const document = await ctx.db.get(thread.sourceScope.sourceId as Id<'documents'>)
     if (!document || document.userId !== userId) throw new Error('Selected source is unavailable')
-    const folder = await ctx.db.get(document.folderId)
-    if (!folder || folder.userId !== userId) throw new Error('Selected source is unavailable')
+    const folder = await getLiveFolder(ctx, userId, document.folderId)
+    if (!folder) throw new Error('Selected source is unavailable')
   }
 }
 

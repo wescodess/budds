@@ -2,6 +2,7 @@ import { v } from 'convex/values'
 import { mutation, type MutationCtx } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireLearnV2MutationAccess } from './lib/learnV2Access'
+import { getLiveFolder } from './lib/folderAncestry'
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128
 const MAX_LEGACY_SOURCE_ROWS = 100
@@ -51,8 +52,8 @@ export const upgradeLegacyCourse = mutation({
 
     const course = await ctx.db.get(args.legacyCourseId)
     if (!course || course.userId !== userId) throw new Error('Legacy course not found')
-    const folder = await ctx.db.get(course.folderId)
-    if (!folder || folder.userId !== userId) throw new Error('Legacy course folder not found')
+    const folder = await getLiveFolder(ctx, userId, course.folderId)
+    if (!folder) throw new Error('Legacy course folder not found')
     const title = course.title.trim()
     if (title.length === 0 || title.length > MAX_TITLE_LENGTH) throw new Error('Legacy course title is invalid')
 
@@ -72,8 +73,8 @@ export const upgradeLegacyCourse = mutation({
       if (source.userId !== userId || !source.documentId) throw new Error('Document not found')
       const document = await ctx.db.get(source.documentId)
       if (!document || document.userId !== userId) throw new Error('Document not found')
-      const documentFolder = await ctx.db.get(document.folderId)
-      if (!documentFolder || documentFolder.userId !== userId) throw new Error('Document folder not found')
+      const documentFolder = await getLiveFolder(ctx, userId, document.folderId)
+      if (!documentFolder) throw new Error('Document folder not found')
       if (!seenDocumentIds.has(String(document._id))) {
         seenDocumentIds.add(String(document._id))
         selectedDocuments.push(document)

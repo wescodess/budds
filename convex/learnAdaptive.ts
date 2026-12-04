@@ -1,4 +1,5 @@
 import { readLearnSessionAssessment, releaseLearnPlanPin } from './lib/learnV2PlanPins'
+import { getLiveFolder } from './lib/folderAncestry'
 import { resolveStoredMeasurementWork } from './lib/learnV2StoredWork'
 import { matchesLearnCanvasActivity } from './lib/learnV2CanvasBinding'
 import { readLearnActiveWorkPlan } from './lib/learnV2FixedChecks'
@@ -95,7 +96,7 @@ export async function loadContributionSource(ctx: QueryCtx | MutationCtx, userId
     const row = await ctx.db.get(source.id)
     if (!row || row.userId !== userId) return null
     const conversation = await ctx.db.get(row.conversationId)
-    if (!conversation || conversation.userId !== userId || (await ctx.db.get(conversation.folderId))?.userId !== userId) return null
+    if (!conversation || conversation.userId !== userId || !(await getLiveFolder(ctx, userId, conversation.folderId))) return null
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
       const access = await messageReplayAccess(ctx, userId, row)
       if (!access.ownText || row.role !== 'user') return null
@@ -106,14 +107,14 @@ export async function loadContributionSource(ctx: QueryCtx | MutationCtx, userId
     const row = await ctx.db.get(source.id)
     if (!row || row.userId !== userId) return null
     const room = await ctx.db.get(row.roomId)
-    if (!room || room.userId !== userId || (await ctx.db.get(room.folderId))?.userId !== userId) return null
+    if (!room || room.userId !== userId || !(await getLiveFolder(ctx, userId, room.folderId))) return null
     await assertTeachingInputs(ctx, userId, [{ kind: 'flashcard_version', id: row._id }])
     return { revision: await contributionDigest(JSON.stringify(row)) }
   }
   if (source.feature === 'quiz') {
     const row = await ctx.db.get(source.id)
     if (!row || row.userId !== userId || row.status !== 'ready' || row.deletedAt !== undefined
-      || (await ctx.db.get(row.folderId))?.userId !== userId) return null
+      || !(await getLiveFolder(ctx, userId, row.folderId))) return null
     const questions = await ctx.db.query('quizQuestions')
       .withIndex('by_quizId', q => q.eq('quizId', row._id)).take(201)
     if (questions.length > 200 || questions.some(question => question.userId !== userId)) return null
@@ -124,12 +125,12 @@ export async function loadContributionSource(ctx: QueryCtx | MutationCtx, userId
   }
   if (source.feature === 'podcast') {
     const row = await ctx.db.get(source.id)
-    if (!row || row.userId !== userId || row.status !== 'ready' || (await ctx.db.get(row.folderId))?.userId !== userId) return null
+    if (!row || row.userId !== userId || row.status !== 'ready' || !(await getLiveFolder(ctx, userId, row.folderId))) return null
     await assertAudioTeaching(ctx, row)
     return { revision: await contributionDigest(JSON.stringify(row)) }
   }
   const row = await ctx.db.get(source.id)
-  if (!row || row.userId !== userId || (await ctx.db.get(row.folderId))?.userId !== userId) return null
+  if (!row || row.userId !== userId || !(await getLiveFolder(ctx, userId, row.folderId))) return null
   if (row.status !== 'success') return null
   await assertTeachingInputs(ctx, userId, [{ kind: 'document', id: row._id }])
   return { revision: await contributionDigest(JSON.stringify(row)) }

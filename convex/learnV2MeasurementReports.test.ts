@@ -861,7 +861,7 @@ describe('viewer grants and current revocation', () => {
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: runId, cursor: null })).toEqual(failedReceipt)
   }, 30_000)
 
-  test.each([false, true])('deletes a 332-subfolder tree at the scheduler limit with reports enabled=%s', async reports => {
+  test.each([false, true])('deletes a 332-subfolder tree in bounded batches with reports enabled=%s', async reports => {
     capabilities.reports = reports
     const f = await fixture(reports ? 5 : 0, 'scored', {}, true)
     const reportRunId = reports ? await f.begin() : null
@@ -876,10 +876,10 @@ describe('viewer grants and current revocation', () => {
       return rootId
     })
     const learner = f.t.withIdentity({ tokenIdentifier: OWNER })
-    await expect(learner.mutation(api.folders.deleteFolder, { id: rootId })).resolves.toEqual({ deletedFolders: 333, deletedDocuments: 0 })
+    await expect(learner.mutation(api.folders.deleteFolder, { id: rootId })).resolves.toEqual({ deletedFolders: 1, deletedDocuments: 0, pending: true })
     const scheduled = () => f.t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
     const jobs = (await scheduled()).filter(job => job.state.kind === 'pending')
-    expect(jobs).toHaveLength(1000)
+    expect(jobs).toHaveLength(1)
     expect(jobs.some(job => job.name === 'learnV2Retention:invalidateReportRows')).toBe(false)
     expect(await f.t.run(ctx => ctx.db.get(rootId))).toBeNull()
     if (reportRunId) {
@@ -893,6 +893,12 @@ describe('viewer grants and current revocation', () => {
       await f.t.finishInProgressScheduledFunctions()
     }
     expect((await scheduled()).some(job => job.name === 'learnV2Retention:invalidateReportRows')).toBe(reports)
+    const remainingSubtree = await f.t.run(ctx =>
+      ctx.db.query('folders').withIndex('by_userId_and_parentId', q => q.eq('userId', OWNER).eq('parentId', rootId)).collect(),
+    )
+    expect(remainingSubtree).toEqual([])
+    expect(await f.t.run(ctx => ctx.db.query('folderDeletionJobs').collect())).toEqual([])
+    expect(await f.t.run(ctx => ctx.db.query('folderDeletionQueue').collect())).toEqual([])
     if (reportRunId) expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ status: 'stale' })
   }, 60_000)
 

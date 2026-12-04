@@ -16,6 +16,7 @@ import type { Doc } from "./_generated/dataModel";
 import { enqueueDocumentCleanup } from "./accountDeletion";
 import { requireAudioOverviewOrchestrationCredential } from "./lib/audioOverviewOrchestrationAuth";
 import { getOptionalAuthUserId, requireAuth } from "./lib/auth";
+import { createLiveFolderChecker, getLiveFolder, isFolderAncestryLive } from "./lib/folderAncestry";
 
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 
@@ -52,8 +53,8 @@ export const createDocument = mutation({
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
 
-    const folder = await ctx.db.get(args.folderId);
-    if (!folder || folder.userId !== userId) {
+    const folder = await getLiveFolder(ctx, userId, args.folderId);
+    if (!folder) {
       throw new Error("Folder not found");
     }
 
@@ -120,8 +121,8 @@ export const createDocumentFromSource = mutation({
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
 
-    const folder = await ctx.db.get(args.folderId);
-    if (!folder || folder.userId !== userId) {
+    const folder = await getLiveFolder(ctx, userId, args.folderId);
+    if (!folder) {
       throw new Error("Folder not found");
     }
 
@@ -182,8 +183,8 @@ export const createDocumentFromText = mutation({
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
 
-    const folder = await ctx.db.get(args.folderId);
-    if (!folder || folder.userId !== userId) {
+    const folder = await getLiveFolder(ctx, userId, args.folderId);
+    if (!folder) {
       throw new Error("Folder not found");
     }
 
@@ -236,6 +237,7 @@ export const listDocumentsByFolder = query({
   handler: async (ctx, args): Promise<Doc<"documents">[]> => {
     const userId = await getOptionalAuthUserId(ctx);
     if (!userId) return [];
+    if (!(await getLiveFolder(ctx, userId, args.folderId))) return [];
 
     const documents = await ctx.db
       .query("documents")
@@ -268,6 +270,9 @@ export const prepareAudioOverviewSourceRepair = mutation({
 
     const document = await ctx.db.get(args.documentId);
     if (!document || document.userId !== userId) {
+      throw new Error("Document not found");
+    }
+    if (!(await getLiveFolder(ctx, userId, document.folderId))) {
       throw new Error("Document not found");
     }
     if (document.r2Key !== args.expectedR2Key) {
@@ -339,8 +344,10 @@ export const countsByFolder = query({
       .withIndex("by_userId", (q) => q.eq("userId", userId))
       .collect();
 
+    const liveFolders = createLiveFolderChecker(ctx, userId);
     const counts = new Map<string, number>();
     for (const d of docs) {
+      if (!(await liveFolders.isFolderIdLive(d.folderId))) continue;
       const key = d.folderId as unknown as string;
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
@@ -627,6 +634,20 @@ export const moveDocument = mutation({
     }
 
     const srcFolder = await ctx.db.get(doc.folderId);
+    if (!srcFolder || srcFolder.userId !== userId) {
+      throw new Error("Document not found");
+    }
+
+    const knownFolders = new Map<string, Doc<"folders">>([
+      [String(destFolder._id), destFolder],
+      [String(srcFolder._id), srcFolder],
+    ]);
+    if (!(await isFolderAncestryLive(ctx, userId, destFolder, knownFolders))) {
+      throw new Error("Folder not found");
+    }
+    if (!(await isFolderAncestryLive(ctx, userId, srcFolder, knownFolders))) {
+      throw new Error("Document not found");
+    }
 
     const shouldReindex = doc.status === "success" || doc.status === "indexing";
     if (doc.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [doc._id]);
@@ -684,8 +705,8 @@ export const getTeachingScope = query({
       if (links.length > 64 || links.some(link => link.userId !== userId)) teachingUnavailable()
       ids = links.flatMap(link => link.documentId ? [link.documentId] : [])
     } else if (args.folderId) {
-      const folder = await ctx.db.get(args.folderId)
-      if (!folder || folder.userId !== userId) teachingUnavailable()
+      const folder = await getLiveFolder(ctx, userId, args.folderId)
+      if (!folder) teachingUnavailable()
       if (!ids) {
         const documents = await ctx.db.query('documents').withIndex('by_folderId', q => q.eq('folderId', folder._id)).take(65)
         if (documents.length > 64) teachingUnavailable()

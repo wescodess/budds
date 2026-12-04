@@ -8,6 +8,7 @@ import { mutation, query, internalMutation } from './_generated/server'
 import type { Id, Doc } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { getLiveFolder } from './lib/folderAncestry'
 
 const sourceInput = v.optional(
   v.object({
@@ -190,8 +191,8 @@ export const createCourseScopedRoom = internalMutation({
   handler: async (ctx, args) => {
     const userId = LEARN_MEASUREMENT_CAPABILITIES.responses ? await requireAuth(ctx) : args.userId
     if (userId !== args.userId) throw new Error('Learn access denied')
-    const folder = LEARN_MEASUREMENT_CAPABILITIES.responses ? await ctx.db.get(args.folderId) : null
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses && (!folder || folder.userId !== userId)) throw new Error('Folder not found')
+    const folder = LEARN_MEASUREMENT_CAPABILITIES.responses ? await getLiveFolder(ctx, userId, args.folderId) : null
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && !folder) throw new Error('Folder not found')
     const title = normalizeTitle(args.title, 'Section Flashcards')
     const now = Date.now()
 
@@ -257,8 +258,8 @@ export const createRoom = mutation({
   handler: async (ctx, args) => {
     const userId = await requireIdentity(ctx)
 
-    const folder = await ctx.db.get(args.folderId)
-    if (!folder || folder.userId !== userId) {
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) {
       throw new Error('Folder not found')
     }
 
@@ -298,8 +299,8 @@ export const listRoomsByFolder = query({
   handler: async (ctx, args) => {
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return []
-    const folder = await ctx.db.get(args.folderId)
-    if (!folder || folder.userId !== userId) return []
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) return []
 
     const allRooms = await ctx.db
       .query('flashcardRooms')
