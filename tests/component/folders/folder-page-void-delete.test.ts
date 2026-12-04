@@ -83,7 +83,9 @@ async function mountAndDeleteCourse() {
 
 describe('folder page Void deletion', () => {
   it('names a V1 record course in the deletion description and toast', async () => {
-    mockDeleteCourse.mockResolvedValue(undefined)
+    mockToast.mockReset()
+    mockToast.success.mockReset()
+    mockDeleteCourse.mockResolvedValue({ pending: false })
     const Comp = await import(pagePath)
     const wrapper = await mountSuspended(Comp.default, {
       attachTo: document.body,
@@ -119,6 +121,17 @@ describe('folder page Void deletion', () => {
       expect(mockDeleteCourse).toHaveBeenCalledWith('course_1')
       expect(mockToast.success).toHaveBeenCalledWith('Void deleted')
     })
+    expect(mockToast).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('announces that deletion started while the background pass is still pending', async () => {
+    mockToast.mockReset()
+    mockToast.success.mockReset()
+    mockDeleteCourse.mockResolvedValue({ pending: true })
+    const wrapper = await mountAndDeleteCourse()
+    await vi.waitFor(() => expect(mockToast).toHaveBeenCalledWith('Void deletion started'))
+    expect(mockToast.success).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

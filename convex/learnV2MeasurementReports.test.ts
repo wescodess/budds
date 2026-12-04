@@ -2168,3 +2168,171 @@ describe('report access audits', () => {
     }
   })
 })
+
+describe('server-decided report view', () => {
+  const readView = (caller: { mutation: typeof f0.viewer.mutation }, refresh?: Id<'learnMeasurementReportRuns'>) =>
+    caller.mutation(api.learnV2MeasurementReports.readReportView, { version, ...(refresh ? { refresh } : {}) })
+  let f0: Awaited<ReturnType<typeof fixture>>
+  const ready = async (refresh?: Id<'learnMeasurementReportRuns'>) => {
+    const view = await readView(f0.viewer, refresh)
+    if (view.status !== 'ready') throw new Error(JSON.stringify(view))
+    return view
+  }
+  const clearAudits = () => f0.t.run(async (ctx) => { for (const row of await ctx.db.query('learnMeasurementReportAccessAudits').take(129)) await ctx.db.delete(row._id) })
+
+  test('keeps dev\'s off-state surface: a disabled envelope, uncoded errors, no audit and no log', async () => {
+    f0 = await fixture()
+    const runId = await f0.begin()
+    await f0.complete(runId)
+    await clearAudits()
+    capabilities.reports = false
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+    expect(await readView(f0.viewer)).toEqual({ version, status: 'disabled' })
+    expect(await readView(f0.viewer, runId)).toEqual({ version, status: 'disabled' })
+    const unauthenticated = await readView(f0.t).then(() => null, (error: Error & { data?: unknown }) => error)
+    expect(unauthenticated!.data).toBeUndefined()
+    expect(unauthenticated!.message).toContain('Unauthenticated')
+    expect(await reportAudits(f0)).toEqual([])
+    expect(log).not.toHaveBeenCalled()
+  })
+
+  test('returns no grant without an audit row for a signed-in principal without a viewer grant', async () => {
+    f0 = await fixture()
+    await f0.complete(await f0.begin())
+    await clearAudits()
+    expect(await readView(f0.t.withIdentity(FOREIGN))).toEqual({ version, status: 'no_grant', serverTime: REPORT_NOW })
+    expect(await reportAudits(f0)).toEqual([])
+    const refused = await readView(f0.t).then(() => null, (error: Error & { data?: { code?: string } }) => error)
+    expect(refused!.data?.code).toBe('report_unauthenticated')
+  })
+
+  test('decides a sealed report in one audited step with its manifest, every cell and the allowed actions', async () => {
+    f0 = await fixture(9)
+    const runId = await f0.begin()
+    const manifest = await f0.complete(runId)
+    const cells = await allCells(f0, runId)
+    await clearAudits()
+    const view = await ready()
+    expect(view).toMatchObject({
+      view: { kind: 'sealed', fallback: false, latestUnavailable: false, latestUnconfirmed: false },
+      report: { manifest, cursor: null }, building: null, outcome: null, announcement: null, exportable: true, poll: false,
+      grant: { viewerGrantId: f0.grantId, enrollableFrom: REPORT_START - 1 },
+      refresh: { enabled: true, range: { start: REPORT_START, end: REPORT_END }, block: null, opensAt: null },
+      run: { reportRunId: runId, enrollmentStartAt: REPORT_START, enrollmentEndAt: REPORT_END, cutoff: REPORT_NOW },
+    })
+    expect(view.report!.cells).toEqual(cells)
+    expect((await reportAudits(f0)).map(({ action, status, reportRunId }) => ({ action, status, reportRunId })))
+      .toEqual([{ action: 'manifest', status: 'sealed', reportRunId: runId }, { action: 'page', status: 'read', reportRunId: runId }])
+  })
+
+  test('keeps the same-range seal under a build, settles the Refresh it names and announces each step once', async () => {
+    f0 = await fixture()
+    const first = await f0.begin()
+    await f0.complete(first)
+    vi.setSystemTime(REPORT_NOW + 60_000)
+    const next = await f0.begin({ idempotencyKey: 'report-fixture-command-0002', cutoff: REPORT_NOW + 60_000 })
+    expect(await ready()).toMatchObject({
+      view: { kind: 'sealed', fallback: true, latestUnconfirmed: false }, report: { manifest: { reportRunId: first } },
+      building: { reportRunId: next, cutoff: REPORT_NOW + 60_000 }, outcome: null, announcement: null, exportable: false, poll: true,
+      refresh: { enabled: false, block: null },
+    })
+    expect(await ready(next)).toMatchObject({ outcome: 'open', announcement: 'building', poll: true })
+    await f0.complete(next)
+    expect(await ready(next)).toMatchObject({
+      view: { kind: 'sealed', fallback: false }, report: { manifest: { reportRunId: next } }, building: null,
+      outcome: 'sealed', announcement: 'sealed', exportable: true, poll: false, refresh: { enabled: true },
+    })
+    expect(await ready()).toMatchObject({ outcome: null, announcement: null })
+  })
+
+  test('a first build announces itself, and a run that ends settles the Refresh with the unavailable state', async () => {
+    f0 = await fixture()
+    const runId = await f0.begin()
+    expect(await ready(runId)).toMatchObject({
+      view: { kind: 'placeholder', placeholder: 'building' }, report: null, outcome: 'open', announcement: 'building_first', poll: true, refresh: { enabled: false },
+    })
+    await f0.t.mutation(internal.learnV2MeasurementReports.failReport, { reportRunId: runId, reason: 'fixture_failure' })
+    expect(await ready(runId)).toMatchObject({
+      view: { kind: 'placeholder', placeholder: 'failed' }, building: null, outcome: 'ended', announcement: 'ended', poll: false,
+      refresh: { enabled: true, range: { start: REPORT_START, end: REPORT_END } }, exportable: false,
+    })
+  })
+
+  test('shows a readable earlier seal as the fallback when the latest run was invalidated', async () => {
+    f0 = await fixture()
+    const first = await f0.begin()
+    await f0.complete(first)
+    vi.setSystemTime(REPORT_NOW + 60_000)
+    const latest = await f0.begin({ idempotencyKey: 'report-fixture-command-0002', cutoff: REPORT_NOW + 60_000 })
+    await f0.complete(latest)
+    await f0.t.run(ctx => ctx.db.patch(latest, { codeVersion: 'learn-v2.report-code.c6.2.v5' }))
+    expect(await ready(latest)).toMatchObject({
+      view: { kind: 'sealed', fallback: true, latestUnavailable: true }, report: { manifest: { reportRunId: first } },
+      building: null, outcome: 'ended', announcement: 'ended', exportable: true, poll: false, refresh: { enabled: true },
+    })
+  })
+
+  test('round 42b: a closed building run settles its build and re-enables Refresh where the range allows', async () => {
+    f0 = await fixture()
+    const first = await f0.begin()
+    await f0.complete(first)
+    vi.setSystemTime(REPORT_NOW + 60_000)
+    const building = await f0.begin({ idempotencyKey: 'report-fixture-command-0002', cutoff: REPORT_NOW + 60_000 })
+    expect(await ready(building)).toMatchObject({ building: { reportRunId: building }, outcome: 'open', refresh: { enabled: false } })
+    await f0.t.run(ctx => ctx.db.patch(building, { approvalDigest: 'sha256:closed' }))
+    await expect(f0.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: building })).rejects.toThrow()
+    expect(await ready(building)).toMatchObject({
+      view: { kind: 'sealed', fallback: false }, report: { manifest: { reportRunId: first } }, run: { reportRunId: first },
+      building: null, outcome: 'ended', announcement: 'ended', poll: false, exportable: true, refresh: { enabled: true, block: null },
+    })
+  })
+
+  test('a report list that cannot be read completely keeps the seal unconfirmed with Refresh and Export off', async () => {
+    f0 = await fixture()
+    const runId = await f0.begin()
+    await f0.complete(runId)
+    await f0.t.run(async (ctx) => {
+      for (let index = 0; index < 4; index++) await ctx.db.insert('learnMeasurementReportViewerGrants', { userId: VIEWER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1', createdAt: REPORT_NOW, cohortVersion: 'cohort.other', epoch: 'other-epoch',
+        principalBindingVersion: 'binding.fixture', grantVersion: 'grant.v1', status: 'active', grantedAt: REPORT_NOW - 1000, expiresAt: REPORT_NOW + index + 1 })
+    })
+    expect(await ready(runId)).toMatchObject({
+      view: { kind: 'sealed', latestUnconfirmed: true }, outcome: 'open', announcement: null, exportable: false,
+      refresh: { enabled: false, block: 'list_incomplete' },
+    })
+  })
+
+  test('a seal whose pages fail verification is a retryable error, never an unavailable report', async () => {
+    f0 = await fixture()
+    const runId = await f0.begin()
+    await f0.complete(runId)
+    await f0.t.run(async (ctx) => {
+      const cell = (await ctx.db.query('learnMeasurementReportCells').withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', runId)).first())!
+      await ctx.db.patch(cell._id, { stratum: { ...cell.stratum, entryPoint: 'fixture_corruption' } })
+    })
+    await clearAudits()
+    expect(await ready()).toMatchObject({ view: { kind: 'error' }, report: null, exportable: false, poll: false, refresh: { enabled: false } })
+    expect((await reportAudits(f0)).map(row => row.status)).toEqual(['sealed', 'failed'])
+  })
+
+  test('a view whose audit cannot be written fails closed with a coded operational failure', async () => {
+    f0 = await fixture()
+    await f0.complete(await f0.begin())
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+    vi.spyOn(reportAudit, 'writeReportAccessAudit').mockRejectedValueOnce(new Error('private-audit-error-canary'))
+    const failure = await readView(f0.viewer).then(() => null, (error: Error & { data?: { code?: string } }) => error)
+    expect(failure!.data?.code).toBe('report_operational_failure')
+    expect(log.mock.calls).toEqual([[{ status: 'failed' }]])
+  })
+
+  test('a Refresh run from another principal is ignored and never read', async () => {
+    f0 = await fixture()
+    const runId = await f0.begin()
+    await f0.complete(runId)
+    const foreign = await f0.t.run(async (ctx) => {
+      const { _id, _creationTime, ...run } = (await ctx.db.get(runId))!
+      return ctx.db.insert('learnMeasurementReportRuns', { ...run, userId: FOREIGN.tokenIdentifier })
+    })
+    expect(await ready(foreign)).toMatchObject({ report: { manifest: { reportRunId: runId } }, outcome: null, announcement: null })
+  })
+})

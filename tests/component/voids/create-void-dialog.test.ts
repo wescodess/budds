@@ -22,6 +22,19 @@ describe('CreateVoidDialog', () => {
     w.unmount()
   })
 
+  it('paints the enabled Learn submit with the primary label pair the folder contrast test covers', async () => {
+    const w = await mountSuspended(CreateVoidDialog, { props: baseProps, attachTo: document.body })
+    document.body.querySelector<HTMLButtonElement>('[data-testid="void-type-course"]')?.click()
+    await w.vm.$nextTick()
+    const submit = document.body.querySelector<HTMLButtonElement>('[data-testid="create-void-submit"]')!
+    expect(submit.disabled).toBe(false)
+    expect(submit.textContent?.trim()).toBe('Create Void')
+    const classes = [...submit.classList]
+    expect(classes).toEqual(expect.arrayContaining(['bg-primary', 'text-primary-foreground', 'hover:bg-primary/90']))
+    expect(classes.filter(name => /^(hover:)?(bg|text)-/.test(name) && !['bg-primary', 'text-primary-foreground', 'hover:bg-primary/90', 'text-sm'].includes(name))).toEqual([])
+    w.unmount()
+  })
+
   it('submit button is disabled until a type is selected', async () => {
     const w = await mountSuspended(CreateVoidDialog, { props: baseProps, attachTo: document.body })
     const submit = document.body.querySelector<HTMLButtonElement>('[data-testid="create-void-submit"]')

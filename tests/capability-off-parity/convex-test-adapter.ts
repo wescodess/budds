@@ -35,6 +35,19 @@ export function enter(id: string) {
   currentTrace()?.entered.add(id)
 }
 
+export function markHandler(value: object, id: string) {
+  return new Proxy(value, {
+    get(target, property, receiver) {
+      const attribute: unknown = Reflect.get(target, property, receiver)
+      if (property !== '_handler' || typeof attribute !== 'function') return attribute
+      return (...args: unknown[]) => {
+        enter(id)
+        return Reflect.apply(attribute, target, args)
+      }
+    },
+  })
+}
+
 type ReadSource = { type: string, tableName?: string, indexName?: string }
 
 function readSource(source: ReadSource) {

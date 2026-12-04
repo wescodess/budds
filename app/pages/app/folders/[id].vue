@@ -147,11 +147,12 @@ async function confirmDeleteVoid() {
   const target = voidDeleteTarget.value
   if (!target || deletingVoid.value) return
   deletingVoid.value = true
+  let deletionPending = false
   try {
     if (target.type === 'chat') await deleteConversation(target.id as Id<'conversations'>)
     else if (target.type === 'flashcards') await deleteFlashcardRoom(target.id as Id<'flashcardRooms'>)
     else if (target.type === 'audio-overview') await deleteAudioOverviewRoom(target.id as Id<'audioOverviewRooms'>)
-    else if (target.type === 'course') await deleteCourse(target.id as Id<'courses'>)
+    else if (target.type === 'course') deletionPending = (await deleteCourse(target.id as Id<'courses'>)).pending
     else await deleteQuiz(target.id as Id<'quizzes'>)
 
     const currentPath = route.path
@@ -161,7 +162,8 @@ async function confirmDeleteVoid() {
     voidDeleteTarget.value = null
     const kindLabels: Record<string, string> = { flashcards: 'Flash card set', 'audio-overview': 'Audio Overview', quiz: 'Quiz', chat: 'Chat', course: 'Void' }
     const kind = kindLabels[target.type] ?? 'Void'
-    toast.success(`${kind} deleted`)
+    if (deletionPending) toast(`${kind} deletion started`)
+    else toast.success(`${kind} deleted`)
   } catch (e) {
     toast.error(voidFailureMessage(unwrapConvexError(e), 'Failed to delete void'))
   } finally {

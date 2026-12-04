@@ -57,6 +57,7 @@ These tokens already exist in `app/assets/css/tailwind.css`. Use the semantic to
 | `--destructive` | `oklch(0.577 0.245 27.325)` | `oklch(0.704 0.165 11.2)` |
 | `--learn-attention` | `var(--warning)` | Same |
 | `--learn-error` | `var(--destructive)` | Same |
+| `--learn-focus-ring` | `oklch(0.555 0.163 48.998)` (`#b45309`) | `var(--ring)` |
 | `--learn-success` | `var(--success)` | Same |
 
 | State | Color | Where it goes |
@@ -278,7 +279,8 @@ All buttons use `--radius-lg` (12px). Hover states darken/lighten by ~10%.
 - All text meets WCAG 2.1 AA minimum 4.5:1 contrast ratio
 - Amber (#f59e0b) on dark backgrounds (#1c1917) = ~8.5:1 contrast
 - Warm white (#fafaf9) on dark backgrounds = ~16:1 contrast
-- Focus indicators use visible amber ring on all interactive elements
+- Focus indicators use visible amber ring on all interactive elements, at least 3:1 against the adjacent surface (WCAG 1.4.11). The light `--ring` is below 3:1 on light surfaces, so Learn controls use `--learn-focus-ring`, a darker amber in the light theme. The [Learn focus ring test](tests/component/global/learn-focus-ring-contrast.test.ts) enforces it
+- Folder-tinted primary fills pick `--primary-foreground` (`#0b0b0b` or white) by WCAG relative luminance in `app/utils/folder-theme.ts`. Where neither label holds 4.5:1 on the fill and its `hover:bg-primary/90` or `hover:opacity-90` state, the fill shifts slightly away from the label. The [primary label contrast test](tests/component/global/primary-label-contrast.test.ts) covers all 20 folder colours in both themes
 - Keyboard navigation: all features accessible without mouse
 - Screen reader: ARIA labels on voids, drawers, folder tree
 - `prefers-reduced-motion`: disable transitions, render streaming text instantly

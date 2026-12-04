@@ -5,24 +5,32 @@ import {
   type LearnPublishedReportMetric, type LearnReportPopulationAdmission,
 } from '#shared/learn-v2-measurement-report'
 import type {
-  LearnV2AggregateExport, LearnV2Report, LearnV2ReportCells, LearnV2ReportDiscovery, LearnV2ReportRequest,
+  LearnV2AggregateExport, LearnV2Report, LearnV2ReportCells, LearnV2ReportDiscovery, LearnV2ReportRequest, LearnV2ReportView,
 } from '~~/convex/lib/learnV2PublicContract'
 
 export type ReportCell = LearnPublishedReportMetric
-export type ReportManifest = LearnV2Report
 export type SealedManifest = Extract<LearnV2Report, { status: 'sealed' }>
-export type UnavailableManifest = Exclude<LearnV2Report, { status: 'sealed' }>
 export type ReportDiscovery = LearnV2ReportDiscovery
-export type DiscoveredGrant = ReportDiscovery['grants'][number]
-export type RunSummary = NonNullable<DiscoveredGrant['latestRun']>
+export type ReportViewResult = LearnV2ReportView
+export type ReadyView = Extract<LearnV2ReportView, { status: 'ready' }>
+export type ViewGrant = ReadyView['grant']
+export type RunSummary = NonNullable<ReadyView['run']>
 export type PopulationAdmission = LearnReportPopulationAdmission[number]
-export type RequestArgs = { viewerGrantId: DiscoveredGrant['viewerGrantId'], idempotencyKey: string, enrollmentStartAt: number, enrollmentEndAt: number, cutoff: number }
+export type RequestArgs = { viewerGrantId: ViewGrant['viewerGrantId'], idempotencyKey: string, enrollmentStartAt: number, enrollmentEndAt: number, cutoff: number }
 
 export interface ReportTransport {
-  readManifest: (reportRunId: RunSummary['reportRunId'], exactRun?: boolean) => Promise<LearnV2Report>
+  view: (refresh: RunSummary['reportRunId'] | null) => Promise<LearnV2ReportView>
   readCells: (reportRunId: RunSummary['reportRunId'], cursor: string | null) => Promise<LearnV2ReportCells>
   request: (args: RequestArgs) => Promise<LearnV2ReportRequest>
   download: (reportRunId: RunSummary['reportRunId'], cursor: string | null) => Promise<LearnV2AggregateExport>
+}
+
+export const ANNOUNCEMENTS: Record<NonNullable<ReadyView['announcement']>, string> = {
+  sealed: 'The new report sealed and is now shown.',
+  ended: 'The refresh didn’t finish.',
+  displaced: 'A newer report replaced this refresh.',
+  building: 'Building a new report. The sealed report stays visible until it finishes.',
+  building_first: 'Building a new report. Results appear here when it seals.',
 }
 
 export const POPULATIONS = [
@@ -233,13 +241,7 @@ export function shortDigest(value: string) {
   return match ? `${match[1]}${match[2]}…${match[3]}` : value
 }
 
-export type PlaceholderKind = 'protocol_not_frozen' | 'failed' | 'building' | 'no_report' | 'list_incomplete'
-export function placeholderOf(manifest: UnavailableManifest): PlaceholderKind {
-  if (manifest.status === 'failed') return 'failed'
-  if (manifest.status === 'disabled' || manifest.reasonCodes.includes('protocol_not_frozen')) return 'protocol_not_frozen'
-  if (manifest.status === 'building') return 'building'
-  return 'failed'
-}
+export type PlaceholderKind = Extract<ReadyView['view'], { kind: 'placeholder' }>['placeholder']
 export const PLACEHOLDER_TILE: Record<PlaceholderKind, { status: StatusKey, note: string }> = {
   protocol_not_frozen: { status: 'protocol_not_frozen', note: 'Nothing measured' },
   failed: { status: 'report_failed', note: 'No sealed report' },
@@ -259,4 +261,16 @@ export function entryPoints(cells: readonly ReportCell[]) {
   const canvas = new Set<string>()
   for (const cell of cells) (cell.stratum.flow === 'v2_canvas' ? canvas : today).add(cell.stratum.entryPoint)
   return { today: [...today].sort(), canvas: [...canvas].sort() }
+}
+
+export type RecoveryView = { kind: 'loading' | 'denied' | 'error' | 'sealed' | 'placeholder', placeholder?: PlaceholderKind, latestUnavailable?: boolean, latestUnconfirmed?: boolean, building: boolean, canRefresh: boolean }
+export type Recovery = 'success' | 'in_progress' | 'terminal' | 'retry' | 'refresh'
+
+export function recoveryFor(view: RecoveryView): Recovery {
+  if (view.kind === 'loading') return 'in_progress'
+  if (view.kind === 'denied') return 'terminal'
+  if (view.kind === 'error' || view.latestUnconfirmed || view.placeholder === 'list_incomplete') return 'retry'
+  if (view.building || view.placeholder === 'building') return 'in_progress'
+  if (view.kind === 'sealed' && !view.latestUnavailable) return 'success'
+  return view.canRefresh ? 'refresh' : 'retry'
 }

@@ -54,6 +54,14 @@ describe('FolderLearnPage', () => {
     expect(btn.text()).toBe('Create a Void from this folder')
   })
 
+  it('makes the empty-state action a 44px primary button on the folder primary label pair', async () => {
+    const Comp = await import(pagePath)
+    const wrapper = await mountSuspended(Comp.default)
+    const classes = wrapper.get('[data-testid="folder-learn-create-link"]').classes()
+    expect(classes).toEqual(expect.arrayContaining(['min-h-11', 'bg-primary', 'text-primary-foreground']))
+    expect(classes).not.toContain('text-primary')
+  })
+
   it('renders course grid when courses exist', async () => {
     mockCourses.value = [
       { _id: 'course_1', folderId: 'folder_test', title: 'Organic Chemistry', completedSectionCount: 3, totalSectionCount: 10, pace: 'steady', status: 'ready' },
