@@ -22,8 +22,8 @@ const HASH = `sha256:${'a'.repeat(64)}`
 beforeEach(() => { policy.responses = true; vi.stubEnv('LEARN_V2_ENABLED', 'true'); vi.useFakeTimers(); vi.setSystemTime(1_800_000_000_001) })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks() })
 
-async function fixture(testOnly = true) {
-  const t = convexTest(schema, modules)
+async function fixture(testOnly = true, transactionLimits = false) {
+  const t = convexTest({ schema, modules, transactionLimits })
   for (const identity of [OWNER, FOREIGN]) {
     await t.withIdentity(identity).mutation(api.users.upsertUser, {})
     await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: identity.tokenIdentifier, enabled: true })
@@ -59,6 +59,41 @@ async function fixture(testOnly = true) {
 }
 
 describe('registered server-derived help admission', () => {
+  test('wide conversation history returns an incomplete denial without writing exposure', async () => {
+    const s = await fixture(true, true)
+    vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'message-fixture-secret')
+    const id = await s.owner.mutation(api.conversations.createConversation, { folderId: s.f.folderId, title: 'Long conversation' })
+    for (let index = 0; index < 17; index++) {
+      await s.owner.mutation(api.messages.appendMessage, { conversationId: id, role: 'user', content: 'x'.repeat(990 * 1024) })
+    }
+    const before = await s.exposures()
+    const result = await s.owner.mutation(async ctx => ({
+      receipt: await ctx.runMutation(api.learnV2Assistance.admitHelp, { ...command, scope: { references: [{ kind: 'conversation', id }] } }),
+      metrics: await ctx.meta.getTransactionMetrics(),
+    }))
+    expect(result.receipt).toMatchObject({ status: 'denied', reasonCode: 'disclosure_unknown' })
+    expect(result.metrics.bytesRead.used).toBeGreaterThan(14 * 1024 * 1024)
+    expect(result.metrics.bytesRead.remaining).toBeGreaterThan(0)
+    expect(await s.exposures()).toEqual(before)
+    console.info('round-5-budget', 'wide conversation help', result.metrics.bytesRead.used,
+      result.metrics.documentsRead.used, result.metrics.databaseQueries.used)
+  }, 30_000)
+
+  test('the 501st conversation message defers help admission and delivery without writing exposure', async () => {
+    const s = await fixture(true, true)
+    vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'message-fixture-secret')
+    const id = await s.owner.mutation(api.conversations.createConversation, { folderId: s.f.folderId, title: 'Long conversation' })
+    for (let index = 0; index < 501; index++) {
+      await s.owner.mutation(api.messages.appendMessage, { conversationId: id, role: 'user', content: 'Learner question' })
+    }
+    const before = await s.exposures()
+    const scope = { references: [{ kind: 'conversation' as const, id }] }
+    for (const endpoint of [api.learnV2Assistance.admitHelp, api.learnV2Assistance.deliverHelp]) {
+      expect(await s.owner.mutation(endpoint, { ...command, scope })).toMatchObject({ status: 'denied', reasonCode: 'disclosure_unknown' })
+      expect(await s.exposures()).toEqual(before)
+    }
+  }, 45_000)
+
   test('ordinary with no open check needs no scope and creates no exposure', async () => {
     const s = await fixture()
     await s.t.run(ctx => ctx.db.patch(s.f.rows.learnAssessmentOpportunities, { phase: 'submitted_sealed', submissionId: s.f.rows.learnResponses }))
@@ -131,14 +166,16 @@ describe('registered server-derived help admission', () => {
     expect(await s.admit([{ kind: 'source_snapshot', id: s.f.sourceSnapshotId }])).toMatchObject({ status: 'denied', reasonCode: 'unavailable' })
     await expect(s.t.mutation(api.learnV2Assistance.admitHelp, { ...command, scope: null })).rejects.toThrow(/authenticated/)
   })
-  test('bounded source overflow is unknown rather than proof of unrelated work', async () => {
-    const s = await fixture()
+  test('bounded source overflow leaves help exposure unchanged', async () => {
+    const s = await fixture(true, true)
     await s.t.run(async ctx => {
       const { _id: _id, _creationTime: _time, ...row } = (await ctx.db.get(s.f.sourceSnapshotId))!
       for (let index = 0; index < LEARN_HELP_LIMITS.sources; index++) await ctx.db.insert('learnSourceSnapshots', { ...row, revision: index + 2 })
     })
     const separate = await s.owner.mutation(api.folders.createFolder, { name: 'Separate' })
+    const before = await s.exposures()
     expect(await s.admit([{ kind: 'folder', id: separate }])).toMatchObject({ status: 'denied', reasonCode: 'disclosure_unknown' })
+    expect(await s.exposures()).toEqual(before)
   })
   test('parent folder scope includes a check in a child folder, without treating sibling folders as the same scope', async () => {
     const s = await fixture()

@@ -1,0 +1,2867 @@
+{
+  "now": 1804431600000,
+  "actions": [
+    {
+      "id": "000000000000000000000010000users",
+      "table": "users",
+      "value": {
+        "learnAdaptiveExperienceEntitlement": {
+          "enabled": true,
+          "updatedAt": 1804431600000
+        },
+        "learnV2Entitlement": {
+          "enabled": true,
+          "updatedAt": 1804431600000
+        },
+        "name": "Unknown",
+        "tokenIdentifier": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "0000000000000000000010001folders",
+      "table": "folders",
+      "value": {
+        "documentCount": 0,
+        "name": "Synthetic rules",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "0000000000000010002learningVoids",
+      "table": "learningVoids",
+      "value": {
+        "activeBlueprintRevisionId": "000010004learnBlueprintRevisions",
+        "createdAt": 1804431600000,
+        "folderId": "0000000000000000000010001folders",
+        "revision": 2,
+        "status": "scheduled",
+        "title": "Synthetic capability",
+        "updatedAt": 1804431600000,
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00000000000010003learnBlueprints",
+      "table": "learnBlueprints",
+      "value": {
+        "createdAt": 1804431600000,
+        "learningVoidId": "0000000000000010002learningVoids",
+        "revision": 1,
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "000010004learnBlueprintRevisions",
+      "table": "learnBlueprintRevisions",
+      "value": {
+        "acceptedAt": 1804431600000,
+        "blueprintId": "00000000000010003learnBlueprints",
+        "createdAt": 1804431600000,
+        "learningVoidId": "0000000000000010002learningVoids",
+        "recordRevision": 1,
+        "revision": 1,
+        "status": "accepted",
+        "updatedAt": 1804431600000,
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00000000000010005learnObjectives",
+      "table": "learnObjectives",
+      "value": {
+        "assessmentContract": {
+          "criteria": [
+            {
+              "description": "PRIVATE-ORDINARY-RUBRIC",
+              "key": "accuracy",
+              "weightPercent": 100
+            }
+          ],
+          "instructions": "Apply the source rule.",
+          "kind": "machine_checkable",
+          "passingScorePercent": 80,
+          "responseFormat": "short_text",
+          "version": "learn-v2.assessment.v1"
+        },
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "depth": "working",
+        "order": 0,
+        "title": "Apply a rule",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "0000000000000000010006studyPlans",
+      "table": "studyPlans",
+      "value": {
+        "activeRevisionId": "00000000010007studyPlanRevisions",
+        "createdAt": 1804431600000,
+        "learningVoidId": "0000000000000010002learningVoids",
+        "revision": 1,
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00000000010007studyPlanRevisions",
+      "table": "studyPlanRevisions",
+      "value": {
+        "acceptedAt": 1804431600000,
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "createdAt": 1804431600000,
+        "feasibility": "feasible",
+        "inputSnapshot": "{\"version\":\"learn-v2.schedule-input.v1\",\"nowUtcMs\":1804431600000,\"timezone\":\"UTC\",\"startLocalDate\":\"2027-03-07\",\"targetLocalDate\":\"2027-03-21\",\"sessionMinutes\":30,\"minRestMinutes\":0,\"availability\":[{\"weekday\":1,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":2,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":3,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":4,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":5,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":6,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":7,\"start\":\"08:00\",\"end\":\"20:00\"}],\"blackoutDates\":[],\"reviewIntervalsDays\":[],\"retainedReviews\":[],\"objectives\":[{\"id\":\"00000000000010005learnObjectives\",\"order\":0,\"estimatedMinutes\":60,\"prerequisiteIds\":[],\"priority\":\"new_learning\"}]}",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "recordRevision": 1,
+        "resultSnapshot": "{\"version\":\"learn-v2.scheduler.v1\",\"status\":\"feasible\",\"timezone\":\"UTC\",\"placements\":[{\"id\":\"learning:00000000000010005learnObjectives:1\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1804431600000,\"endUtcMs\":1804433400000,\"localDate\":\"2027-03-07\",\"offsetMinutes\":0,\"priority\":\"new_learning\"},{\"id\":\"learning:00000000000010005learnObjectives:2\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1804433400000,\"endUtcMs\":1804435200000,\"localDate\":\"2027-03-07\",\"offsetMinutes\":0,\"priority\":\"new_learning\"}],\"bufferBlocks\":[{\"localDate\":\"2027-03-07\",\"startUtcMs\":1804443120000,\"endUtcMs\":1804449600000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-08\",\"startUtcMs\":1804529520000,\"endUtcMs\":1804536000000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-09\",\"startUtcMs\":1804615920000,\"endUtcMs\":1804622400000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-10\",\"startUtcMs\":1804702320000,\"endUtcMs\":1804708800000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-11\",\"startUtcMs\":1804788720000,\"endUtcMs\":1804795200000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-12\",\"startUtcMs\":1804875120000,\"endUtcMs\":1804881600000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-13\",\"startUtcMs\":1804961520000,\"endUtcMs\":1804968000000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-14\",\"startUtcMs\":1805047920000,\"endUtcMs\":1805054400000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-15\",\"startUtcMs\":1805134320000,\"endUtcMs\":1805140800000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-16\",\"startUtcMs\":1805220720000,\"endUtcMs\":1805227200000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-17\",\"startUtcMs\":1805307120000,\"endUtcMs\":1805313600000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-18\",\"startUtcMs\":1805393520000,\"endUtcMs\":1805400000000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-19\",\"startUtcMs\":1805479920000,\"endUtcMs\":1805486400000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-20\",\"startUtcMs\":1805566320000,\"endUtcMs\":1805572800000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-21\",\"startUtcMs\":1805652720000,\"endUtcMs\":1805659200000,\"offsetMinutes\":0}],\"earliestCompletionLocalDate\":\"2027-03-07\",\"capacity\":{\"requiredMinutes\":60,\"totalAvailableMinutes\":10800,\"usableMinutesAfterBuffer\":9180,\"reservedBufferMinutes\":1620,\"unallocatedMinutes\":10740},\"reasonCodes\":[\"capacity_available\",\"prerequisites_ordered\",\"reviews_spaced\",\"buffer_reserved\"],\"alternatives\":[]}",
+        "revision": 1,
+        "schedulerVersion": "learn-v2.scheduler.v1",
+        "status": "accepted",
+        "studyPlanId": "0000000000000000010006studyPlans",
+        "timezone": "UTC",
+        "updatedAt": 1804431600000,
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "0000000000000010008studySessions",
+      "table": "studySessions",
+      "value": {
+        "placementId": "ordinary-past",
+        "placementKind": "learning",
+        "primaryObjectiveId": "00000000000010005learnObjectives",
+        "revision": 2,
+        "scheduledEndAt": 1804433400000,
+        "scheduledStartAt": 1804431600000,
+        "schedulerVersion": "learn-v2.scheduler.v1",
+        "schedulingPriority": "new_learning",
+        "status": "ready",
+        "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+        "timezone": "UTC",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00000010009learnSourceIdentities",
+      "table": "learnSourceIdentities",
+      "value": {
+        "externalKey": "synthetic-rule.v1",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "origin": "user_url",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "000000010010learnSourceSnapshots",
+      "table": "learnSourceSnapshots",
+      "value": {
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "conflictStatus": "clear",
+        "contentHash": "sha256:0bfa880f775550b578ca5e03d56d8e0db7ede71df9fb535f107b05c4780c6233",
+        "createdAt": 1804431600000,
+        "effectiveStatus": "user_accepted",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "recordRevision": 1,
+        "revision": 1,
+        "rightsStatus": "permitted",
+        "sourceIdentityId": "00000010009learnSourceIdentities",
+        "sourceRevision": "source.v1",
+        "status": "user_accepted",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "0000000010011learnSourceExcerpts",
+      "table": "learnSourceExcerpts",
+      "value": {
+        "excerpt": "Synthetic rule: total equals groups multiplied by members per group. Source worked example: 2 groups of 3 yield 6.",
+        "locator": "rule:1",
+        "rightsStatus": "permitted",
+        "sourceSnapshotId": "000000010010learnSourceSnapshots",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00000010012learnObjectiveSources",
+      "table": "learnObjectiveSources",
+      "value": {
+        "coverage": "strong",
+        "objectiveId": "00000000000010005learnObjectives",
+        "sourceSnapshotId": "000000010010learnSourceSnapshots",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "000010013learnAssessmentCatalogs",
+      "table": "learnAssessmentCatalogs",
+      "value": {
+        "catalogRevision": 4,
+        "createdAt": 1804431600000,
+        "historyBasisVersion": "synthetic.history.v1",
+        "historyCompleteness": "prospective_complete",
+        "historyCoverageWatermark": "synthetic.coverage.v1",
+        "instrumentationEpoch": "synthetic.epoch.v1",
+        "measurementCapability": {
+          "enabled": true
+        },
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00010014learnMeasurementFamilies",
+      "table": "learnMeasurementFamilies",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "coreFormCount": 3,
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "equivalenceDescriptor": {
+          "contentCoverage": "One accepted synthetic rule",
+          "criteriaDigest": "sha256:576062f5aacfda0788b8b16960cb954ea1b5abbc214d7422a7d1cc539334f161",
+          "difficultyPrior": "Unverified outside this fixture.",
+          "operation": "Apply multiplication",
+          "rationale": "Synthetic comparability fixture only.",
+          "responseModality": "bounded_rubric",
+          "scoreScale": "percent_0_100",
+          "thresholdVersion": "learn-v2.mastery-threshold.v1",
+          "transferDemand": "A different hypothetical case"
+        },
+        "equivalenceVersion": "equivalence.v1",
+        "evidenceStatus": "available",
+        "familyKey": "family",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "reasonCode": "offline_contract_only",
+        "recordRevision": 4,
+        "revision": 1,
+        "status": "provisional_equivalent",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "totalFormCount": 3,
+        "userId": "https://auth.example|measurement-publisher",
+        "validationArtifactDigest": "sha256:3a5ac53a9e3635b00cb253719d7dcdacbc683bc883145bb05a5d09359c96547b",
+        "validationId": "10043learnMeasurementValidations"
+      }
+    },
+    {
+      "reserve": 1
+    },
+    {
+      "id": "000000010016learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "caseKey": "measurement:sha256:f9fce08d7886985c322597492ec5ad822407667928e0e564d2eb31ce360440c9",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "identityValidationId": "10046learnMeasurementValidations",
+        "reservedAt": 1804431600000,
+        "scenarioFingerprint": "b08bef1d8f18610c31c86d01961429fa42e8c66090e4175aa0a45311bbe4c199",
+        "solutionFingerprint": "9a9bd1c5ffeff0fa9d1460affc3bffb0346de060353781209faa37b0c6297acb",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "measurement_reserved",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00000010017learnMeasurementItems",
+      "table": "learnMeasurementItems",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "caseId": "000000010016learnAssessmentCases",
+        "catalogRevision": 1,
+        "createdAt": 1804431600000,
+        "declaredStimulus": "Hypothetical givens: groups=3, size=5.",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "familyId": "00010014learnMeasurementFamilies",
+        "familyRevision": 1,
+        "formLabel": "A",
+        "generationJobId": "00000000000000000010015learnJobs",
+        "generatorVersion": "fixture.generation.v1",
+        "inputDigest": "sha256:6e43ff3ea915c044996593548d95570db4b2f72e46cebd4034dc626c8e5995a2",
+        "itemKey": "family:A",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "prompt": "Hypothetical A: find the total using the declared givens.",
+        "promptDigest": "sha256:c83e6ab14c2bae7228582de8b2d02bc777bd61af6298c8303bd16a53a65e8ad0",
+        "publicationValidationId": "10047learnMeasurementValidations",
+        "reserve": false,
+        "responseSpec": {
+          "kind": "bounded_rubric",
+          "maxCodeUnits": 12000,
+          "version": "response.v1"
+        },
+        "revision": 1,
+        "scoringSpecDigest": "sha256:3cb7a77474d74a8804499835703087a4f57f88d71b0ccf8c3fe23ee73e9dfd00",
+        "scoringSpecId": "10018learnMeasurementScoringSpecs",
+        "scoringSpecRevision": 1,
+        "status": "published",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "10018learnMeasurementScoringSpecs",
+      "table": "learnMeasurementScoringSpecs",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "derivation": "3 * 5 follows the source multiplication rule.",
+        "digest": "sha256:3cb7a77474d74a8804499835703087a4f57f88d71b0ccf8c3fe23ee73e9dfd00",
+        "evidenceStatus": "available",
+        "itemId": "00000010017learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "payload": {
+          "criteria": [
+            {
+              "description": "PRIVATE-RUBRIC-CANARY",
+              "key": "private-criterion",
+              "weightPercent": 100
+            }
+          ],
+          "keyInsufficientReason": "The capability requires written reasoning.",
+          "kind": "bounded_rubric"
+        },
+        "referenceSolution": "PRIVATE-SOLUTION-A: 3 * 5 = 15.",
+        "revision": 1,
+        "scoringBinding": {
+          "configurationDigest": "sha256:5ef8b26f3307ad892e3ad9ee68001f9e3b3ee79565a3e5241e5f08ad2614b669",
+          "configurationId": "post-seal.synthetic",
+          "configurationVersion": "post-seal.synthetic.v1",
+          "endpoint": null,
+          "guardVersion": "learn-v2.scoring-receipt-guard.v3",
+          "kind": "model",
+          "parserVersion": "learn-v2.mastery-parser.v2",
+          "promptVersion": "learn-v2.measurement-rubric-prompt.v1",
+          "requestedModel": "synthetic/model",
+          "responseSchemaVersion": "learn-v2.mastery-response-schema.v1",
+          "routingMode": "legacy_auto",
+          "scorerVersion": "learn-v2.measurement-rubric-scorer.v1",
+          "thresholdPercent": 80,
+          "thresholdVersion": "learn-v2.mastery-threshold.v1",
+          "transitionVersion": "learn-v2.mastery-transition.v1"
+        },
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "0000010019learnMeasurementClaims",
+      "table": "learnMeasurementClaims",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claim": "stimulus uses the multiplication rule.",
+        "claimDigest": "sha256:d48f8d99049dc79e4b4eb2ebde9b2681c1449854bbc891fad645065e8e9ab139",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "evidenceStatus": "available",
+        "itemId": "00000010017learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "order": 0,
+        "part": "stimulus",
+        "revision": 1,
+        "scoringSpecId": "10018learnMeasurementScoringSpecs",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00010020learnMeasurementSupports",
+      "table": "learnMeasurementSupports",
+      "value": {
+        "accessStatus": "available",
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claimId": "0000010019learnMeasurementClaims",
+        "conflictStatus": "none",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "entailment": "entailed",
+        "evidenceStatus": "available",
+        "excerptDigest": "sha256:ec3fbfe597033ed52f859cdcf8d8db6c8c14d10ae9b2e441b9757e49e9765dcc",
+        "itemId": "00000010017learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "locatorDigest": "sha256:5ddbd4248a0eb2a8de8aef9596bf4e8238878ee82fe6ab28349b8b7f8dda611f",
+        "objectiveId": "00000000000010005learnObjectives",
+        "rightsStatus": "permitted",
+        "scoringSpecId": "10018learnMeasurementScoringSpecs",
+        "sourceContentHash": "sha256:0bfa880f775550b578ca5e03d56d8e0db7ede71df9fb535f107b05c4780c6233",
+        "sourceExcerptId": "0000000010011learnSourceExcerpts",
+        "sourceRecordRevision": 1,
+        "sourceRevision": "source.v1",
+        "sourceSnapshotId": "000000010010learnSourceSnapshots",
+        "sourceSnapshotRevision": 1,
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "supportDigest": "sha256:b18a516140e34655df67c3844759b74172282d29b5528d8e1f2104457aa7aee3",
+        "supportRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "verifierModel": "deterministic-fixture",
+        "verifierVersion": "fixture.rule-verifier.v1"
+      }
+    },
+    {
+      "id": "0000010021learnMeasurementClaims",
+      "table": "learnMeasurementClaims",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claim": "rubric uses the multiplication rule.",
+        "claimDigest": "sha256:13fb74233c3446a8a7ff5dd6c5a5844a9e6b9a302c7a3da4bda42c5d5165133f",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "evidenceStatus": "available",
+        "itemId": "00000010017learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "order": 1,
+        "part": "rubric",
+        "revision": 1,
+        "scoringSpecId": "10018learnMeasurementScoringSpecs",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00010022learnMeasurementSupports",
+      "table": "learnMeasurementSupports",
+      "value": {
+        "accessStatus": "available",
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claimId": "0000010021learnMeasurementClaims",
+        "conflictStatus": "none",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "entailment": "entailed",
+        "evidenceStatus": "available",
+        "excerptDigest": "sha256:ec3fbfe597033ed52f859cdcf8d8db6c8c14d10ae9b2e441b9757e49e9765dcc",
+        "itemId": "00000010017learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "locatorDigest": "sha256:5ddbd4248a0eb2a8de8aef9596bf4e8238878ee82fe6ab28349b8b7f8dda611f",
+        "objectiveId": "00000000000010005learnObjectives",
+        "rightsStatus": "permitted",
+        "scoringSpecId": "10018learnMeasurementScoringSpecs",
+        "sourceContentHash": "sha256:0bfa880f775550b578ca5e03d56d8e0db7ede71df9fb535f107b05c4780c6233",
+        "sourceExcerptId": "0000000010011learnSourceExcerpts",
+        "sourceRecordRevision": 1,
+        "sourceRevision": "source.v1",
+        "sourceSnapshotId": "000000010010learnSourceSnapshots",
+        "sourceSnapshotRevision": 1,
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "supportDigest": "sha256:b18a516140e34655df67c3844759b74172282d29b5528d8e1f2104457aa7aee3",
+        "supportRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "verifierModel": "deterministic-fixture",
+        "verifierVersion": "fixture.rule-verifier.v1"
+      }
+    },
+    {
+      "id": "0000010023learnMeasurementClaims",
+      "table": "learnMeasurementClaims",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claim": "solution uses the multiplication rule.",
+        "claimDigest": "sha256:f796e2e519731cc5c6d83b7a19ea217a71ffee441a3b66e3270903e3491b9d3b",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "evidenceStatus": "available",
+        "itemId": "00000010017learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "order": 2,
+        "part": "solution",
+        "revision": 1,
+        "scoringSpecId": "10018learnMeasurementScoringSpecs",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00010024learnMeasurementSupports",
+      "table": "learnMeasurementSupports",
+      "value": {
+        "accessStatus": "available",
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claimId": "0000010023learnMeasurementClaims",
+        "conflictStatus": "none",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "entailment": "entailed",
+        "evidenceStatus": "available",
+        "excerptDigest": "sha256:ec3fbfe597033ed52f859cdcf8d8db6c8c14d10ae9b2e441b9757e49e9765dcc",
+        "itemId": "00000010017learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "locatorDigest": "sha256:5ddbd4248a0eb2a8de8aef9596bf4e8238878ee82fe6ab28349b8b7f8dda611f",
+        "objectiveId": "00000000000010005learnObjectives",
+        "rightsStatus": "permitted",
+        "scoringSpecId": "10018learnMeasurementScoringSpecs",
+        "sourceContentHash": "sha256:0bfa880f775550b578ca5e03d56d8e0db7ede71df9fb535f107b05c4780c6233",
+        "sourceExcerptId": "0000000010011learnSourceExcerpts",
+        "sourceRecordRevision": 1,
+        "sourceRevision": "source.v1",
+        "sourceSnapshotId": "000000010010learnSourceSnapshots",
+        "sourceSnapshotRevision": 1,
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "supportDigest": "sha256:b18a516140e34655df67c3844759b74172282d29b5528d8e1f2104457aa7aee3",
+        "supportRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "verifierModel": "deterministic-fixture",
+        "verifierVersion": "fixture.rule-verifier.v1"
+      }
+    },
+    {
+      "id": "000000010025learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "caseKey": "measurement:sha256:3fe844c345a470527e50d0915225b4844739e3ff859c614a61abf9824bbbe85e",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "identityValidationId": "10050learnMeasurementValidations",
+        "reservedAt": 1804431600000,
+        "scenarioFingerprint": "56ba74db5e419b66e7498407a286318489d7fe049e577ded1478387c71a5dac3",
+        "solutionFingerprint": "af3c15e49c469052e4653e1119fdd5cefb9b87b2622700a0967f1c712a90cf56",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "measurement_reserved",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00000010026learnMeasurementItems",
+      "table": "learnMeasurementItems",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "caseId": "000000010025learnAssessmentCases",
+        "catalogRevision": 1,
+        "createdAt": 1804431600000,
+        "declaredStimulus": "Hypothetical givens: groups=4, size=6.",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "familyId": "00010014learnMeasurementFamilies",
+        "familyRevision": 1,
+        "formLabel": "B",
+        "generationJobId": "00000000000000000010015learnJobs",
+        "generatorVersion": "fixture.generation.v1",
+        "inputDigest": "sha256:6e43ff3ea915c044996593548d95570db4b2f72e46cebd4034dc626c8e5995a2",
+        "itemKey": "family:B",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "prompt": "Hypothetical B: find the total using the declared givens.",
+        "promptDigest": "sha256:4805603378245ae242998b2da774f76726f67cf9461b2263e02755d39dbdc0c1",
+        "publicationValidationId": "10051learnMeasurementValidations",
+        "reserve": false,
+        "responseSpec": {
+          "kind": "bounded_rubric",
+          "maxCodeUnits": 12000,
+          "version": "response.v1"
+        },
+        "revision": 1,
+        "scoringSpecDigest": "sha256:f7cf22f47f96e102c470a49d5efdcac431e1c7ea285bfc2b411e45f900fbc5fd",
+        "scoringSpecId": "10027learnMeasurementScoringSpecs",
+        "scoringSpecRevision": 1,
+        "status": "published",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "10027learnMeasurementScoringSpecs",
+      "table": "learnMeasurementScoringSpecs",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "derivation": "4 * 6 follows the source multiplication rule.",
+        "digest": "sha256:f7cf22f47f96e102c470a49d5efdcac431e1c7ea285bfc2b411e45f900fbc5fd",
+        "evidenceStatus": "available",
+        "itemId": "00000010026learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "payload": {
+          "criteria": [
+            {
+              "description": "PRIVATE-RUBRIC-CANARY",
+              "key": "private-criterion",
+              "weightPercent": 100
+            }
+          ],
+          "keyInsufficientReason": "The capability requires written reasoning.",
+          "kind": "bounded_rubric"
+        },
+        "referenceSolution": "PRIVATE-SOLUTION-B: 4 * 6 = 24.",
+        "revision": 1,
+        "scoringBinding": {
+          "configurationDigest": "sha256:5ef8b26f3307ad892e3ad9ee68001f9e3b3ee79565a3e5241e5f08ad2614b669",
+          "configurationId": "post-seal.synthetic",
+          "configurationVersion": "post-seal.synthetic.v1",
+          "endpoint": null,
+          "guardVersion": "learn-v2.scoring-receipt-guard.v3",
+          "kind": "model",
+          "parserVersion": "learn-v2.mastery-parser.v2",
+          "promptVersion": "learn-v2.measurement-rubric-prompt.v1",
+          "requestedModel": "synthetic/model",
+          "responseSchemaVersion": "learn-v2.mastery-response-schema.v1",
+          "routingMode": "legacy_auto",
+          "scorerVersion": "learn-v2.measurement-rubric-scorer.v1",
+          "thresholdPercent": 80,
+          "thresholdVersion": "learn-v2.mastery-threshold.v1",
+          "transitionVersion": "learn-v2.mastery-transition.v1"
+        },
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "0000010028learnMeasurementClaims",
+      "table": "learnMeasurementClaims",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claim": "stimulus uses the multiplication rule.",
+        "claimDigest": "sha256:d48f8d99049dc79e4b4eb2ebde9b2681c1449854bbc891fad645065e8e9ab139",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "evidenceStatus": "available",
+        "itemId": "00000010026learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "order": 0,
+        "part": "stimulus",
+        "revision": 1,
+        "scoringSpecId": "10027learnMeasurementScoringSpecs",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00010029learnMeasurementSupports",
+      "table": "learnMeasurementSupports",
+      "value": {
+        "accessStatus": "available",
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claimId": "0000010028learnMeasurementClaims",
+        "conflictStatus": "none",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "entailment": "entailed",
+        "evidenceStatus": "available",
+        "excerptDigest": "sha256:ec3fbfe597033ed52f859cdcf8d8db6c8c14d10ae9b2e441b9757e49e9765dcc",
+        "itemId": "00000010026learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "locatorDigest": "sha256:5ddbd4248a0eb2a8de8aef9596bf4e8238878ee82fe6ab28349b8b7f8dda611f",
+        "objectiveId": "00000000000010005learnObjectives",
+        "rightsStatus": "permitted",
+        "scoringSpecId": "10027learnMeasurementScoringSpecs",
+        "sourceContentHash": "sha256:0bfa880f775550b578ca5e03d56d8e0db7ede71df9fb535f107b05c4780c6233",
+        "sourceExcerptId": "0000000010011learnSourceExcerpts",
+        "sourceRecordRevision": 1,
+        "sourceRevision": "source.v1",
+        "sourceSnapshotId": "000000010010learnSourceSnapshots",
+        "sourceSnapshotRevision": 1,
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "supportDigest": "sha256:b18a516140e34655df67c3844759b74172282d29b5528d8e1f2104457aa7aee3",
+        "supportRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "verifierModel": "deterministic-fixture",
+        "verifierVersion": "fixture.rule-verifier.v1"
+      }
+    },
+    {
+      "id": "0000010030learnMeasurementClaims",
+      "table": "learnMeasurementClaims",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claim": "rubric uses the multiplication rule.",
+        "claimDigest": "sha256:13fb74233c3446a8a7ff5dd6c5a5844a9e6b9a302c7a3da4bda42c5d5165133f",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "evidenceStatus": "available",
+        "itemId": "00000010026learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "order": 1,
+        "part": "rubric",
+        "revision": 1,
+        "scoringSpecId": "10027learnMeasurementScoringSpecs",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00010031learnMeasurementSupports",
+      "table": "learnMeasurementSupports",
+      "value": {
+        "accessStatus": "available",
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claimId": "0000010030learnMeasurementClaims",
+        "conflictStatus": "none",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "entailment": "entailed",
+        "evidenceStatus": "available",
+        "excerptDigest": "sha256:ec3fbfe597033ed52f859cdcf8d8db6c8c14d10ae9b2e441b9757e49e9765dcc",
+        "itemId": "00000010026learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "locatorDigest": "sha256:5ddbd4248a0eb2a8de8aef9596bf4e8238878ee82fe6ab28349b8b7f8dda611f",
+        "objectiveId": "00000000000010005learnObjectives",
+        "rightsStatus": "permitted",
+        "scoringSpecId": "10027learnMeasurementScoringSpecs",
+        "sourceContentHash": "sha256:0bfa880f775550b578ca5e03d56d8e0db7ede71df9fb535f107b05c4780c6233",
+        "sourceExcerptId": "0000000010011learnSourceExcerpts",
+        "sourceRecordRevision": 1,
+        "sourceRevision": "source.v1",
+        "sourceSnapshotId": "000000010010learnSourceSnapshots",
+        "sourceSnapshotRevision": 1,
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "supportDigest": "sha256:b18a516140e34655df67c3844759b74172282d29b5528d8e1f2104457aa7aee3",
+        "supportRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "verifierModel": "deterministic-fixture",
+        "verifierVersion": "fixture.rule-verifier.v1"
+      }
+    },
+    {
+      "id": "0000010032learnMeasurementClaims",
+      "table": "learnMeasurementClaims",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claim": "solution uses the multiplication rule.",
+        "claimDigest": "sha256:f796e2e519731cc5c6d83b7a19ea217a71ffee441a3b66e3270903e3491b9d3b",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "evidenceStatus": "available",
+        "itemId": "00000010026learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "order": 2,
+        "part": "solution",
+        "revision": 1,
+        "scoringSpecId": "10027learnMeasurementScoringSpecs",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00010033learnMeasurementSupports",
+      "table": "learnMeasurementSupports",
+      "value": {
+        "accessStatus": "available",
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claimId": "0000010032learnMeasurementClaims",
+        "conflictStatus": "none",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "entailment": "entailed",
+        "evidenceStatus": "available",
+        "excerptDigest": "sha256:ec3fbfe597033ed52f859cdcf8d8db6c8c14d10ae9b2e441b9757e49e9765dcc",
+        "itemId": "00000010026learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "locatorDigest": "sha256:5ddbd4248a0eb2a8de8aef9596bf4e8238878ee82fe6ab28349b8b7f8dda611f",
+        "objectiveId": "00000000000010005learnObjectives",
+        "rightsStatus": "permitted",
+        "scoringSpecId": "10027learnMeasurementScoringSpecs",
+        "sourceContentHash": "sha256:0bfa880f775550b578ca5e03d56d8e0db7ede71df9fb535f107b05c4780c6233",
+        "sourceExcerptId": "0000000010011learnSourceExcerpts",
+        "sourceRecordRevision": 1,
+        "sourceRevision": "source.v1",
+        "sourceSnapshotId": "000000010010learnSourceSnapshots",
+        "sourceSnapshotRevision": 1,
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "supportDigest": "sha256:b18a516140e34655df67c3844759b74172282d29b5528d8e1f2104457aa7aee3",
+        "supportRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "verifierModel": "deterministic-fixture",
+        "verifierVersion": "fixture.rule-verifier.v1"
+      }
+    },
+    {
+      "id": "000000010034learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "caseKey": "measurement:sha256:9fe3b240017eb1e3aff012c8ec48410b7c48fabdbfc1da7a207bcbe318d60c2b",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "identityValidationId": "10054learnMeasurementValidations",
+        "reservedAt": 1804431600000,
+        "scenarioFingerprint": "7c83a726d39b74235d37aaa6a5b82f52a84b9a9e40186812e35a39ad771ff023",
+        "solutionFingerprint": "23ad619dfe1fc0d7e2fea281292a8c9e0af12ff97d1e44df01d77c0d841892a3",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "measurement_reserved",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00000010035learnMeasurementItems",
+      "table": "learnMeasurementItems",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "caseId": "000000010034learnAssessmentCases",
+        "catalogRevision": 1,
+        "createdAt": 1804431600000,
+        "declaredStimulus": "Hypothetical givens: groups=5, size=7.",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "familyId": "00010014learnMeasurementFamilies",
+        "familyRevision": 1,
+        "formLabel": "C",
+        "generationJobId": "00000000000000000010015learnJobs",
+        "generatorVersion": "fixture.generation.v1",
+        "inputDigest": "sha256:6e43ff3ea915c044996593548d95570db4b2f72e46cebd4034dc626c8e5995a2",
+        "itemKey": "family:C",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "prompt": "Hypothetical C: find the total using the declared givens.",
+        "promptDigest": "sha256:757f9af651e26370014e75377bb42a485d43b89459fe71d30a1bfb14e46317c2",
+        "publicationValidationId": "10055learnMeasurementValidations",
+        "reserve": false,
+        "responseSpec": {
+          "kind": "bounded_rubric",
+          "maxCodeUnits": 12000,
+          "version": "response.v1"
+        },
+        "revision": 1,
+        "scoringSpecDigest": "sha256:246662b9984575f47bb44db6410f2d14621acab7c0032a8fff31f7e9efdd003b",
+        "scoringSpecId": "10036learnMeasurementScoringSpecs",
+        "scoringSpecRevision": 1,
+        "status": "published",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "10036learnMeasurementScoringSpecs",
+      "table": "learnMeasurementScoringSpecs",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "derivation": "5 * 7 follows the source multiplication rule.",
+        "digest": "sha256:246662b9984575f47bb44db6410f2d14621acab7c0032a8fff31f7e9efdd003b",
+        "evidenceStatus": "available",
+        "itemId": "00000010035learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "payload": {
+          "criteria": [
+            {
+              "description": "PRIVATE-RUBRIC-CANARY",
+              "key": "private-criterion",
+              "weightPercent": 100
+            }
+          ],
+          "keyInsufficientReason": "The capability requires written reasoning.",
+          "kind": "bounded_rubric"
+        },
+        "referenceSolution": "PRIVATE-SOLUTION-C: 5 * 7 = 35.",
+        "revision": 1,
+        "scoringBinding": {
+          "configurationDigest": "sha256:5ef8b26f3307ad892e3ad9ee68001f9e3b3ee79565a3e5241e5f08ad2614b669",
+          "configurationId": "post-seal.synthetic",
+          "configurationVersion": "post-seal.synthetic.v1",
+          "endpoint": null,
+          "guardVersion": "learn-v2.scoring-receipt-guard.v3",
+          "kind": "model",
+          "parserVersion": "learn-v2.mastery-parser.v2",
+          "promptVersion": "learn-v2.measurement-rubric-prompt.v1",
+          "requestedModel": "synthetic/model",
+          "responseSchemaVersion": "learn-v2.mastery-response-schema.v1",
+          "routingMode": "legacy_auto",
+          "scorerVersion": "learn-v2.measurement-rubric-scorer.v1",
+          "thresholdPercent": 80,
+          "thresholdVersion": "learn-v2.mastery-threshold.v1",
+          "transitionVersion": "learn-v2.mastery-transition.v1"
+        },
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "0000010037learnMeasurementClaims",
+      "table": "learnMeasurementClaims",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claim": "stimulus uses the multiplication rule.",
+        "claimDigest": "sha256:d48f8d99049dc79e4b4eb2ebde9b2681c1449854bbc891fad645065e8e9ab139",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "evidenceStatus": "available",
+        "itemId": "00000010035learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "order": 0,
+        "part": "stimulus",
+        "revision": 1,
+        "scoringSpecId": "10036learnMeasurementScoringSpecs",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00010038learnMeasurementSupports",
+      "table": "learnMeasurementSupports",
+      "value": {
+        "accessStatus": "available",
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claimId": "0000010037learnMeasurementClaims",
+        "conflictStatus": "none",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "entailment": "entailed",
+        "evidenceStatus": "available",
+        "excerptDigest": "sha256:ec3fbfe597033ed52f859cdcf8d8db6c8c14d10ae9b2e441b9757e49e9765dcc",
+        "itemId": "00000010035learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "locatorDigest": "sha256:5ddbd4248a0eb2a8de8aef9596bf4e8238878ee82fe6ab28349b8b7f8dda611f",
+        "objectiveId": "00000000000010005learnObjectives",
+        "rightsStatus": "permitted",
+        "scoringSpecId": "10036learnMeasurementScoringSpecs",
+        "sourceContentHash": "sha256:0bfa880f775550b578ca5e03d56d8e0db7ede71df9fb535f107b05c4780c6233",
+        "sourceExcerptId": "0000000010011learnSourceExcerpts",
+        "sourceRecordRevision": 1,
+        "sourceRevision": "source.v1",
+        "sourceSnapshotId": "000000010010learnSourceSnapshots",
+        "sourceSnapshotRevision": 1,
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "supportDigest": "sha256:b18a516140e34655df67c3844759b74172282d29b5528d8e1f2104457aa7aee3",
+        "supportRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "verifierModel": "deterministic-fixture",
+        "verifierVersion": "fixture.rule-verifier.v1"
+      }
+    },
+    {
+      "id": "0000010039learnMeasurementClaims",
+      "table": "learnMeasurementClaims",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claim": "rubric uses the multiplication rule.",
+        "claimDigest": "sha256:13fb74233c3446a8a7ff5dd6c5a5844a9e6b9a302c7a3da4bda42c5d5165133f",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "evidenceStatus": "available",
+        "itemId": "00000010035learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "order": 1,
+        "part": "rubric",
+        "revision": 1,
+        "scoringSpecId": "10036learnMeasurementScoringSpecs",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00010040learnMeasurementSupports",
+      "table": "learnMeasurementSupports",
+      "value": {
+        "accessStatus": "available",
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claimId": "0000010039learnMeasurementClaims",
+        "conflictStatus": "none",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "entailment": "entailed",
+        "evidenceStatus": "available",
+        "excerptDigest": "sha256:ec3fbfe597033ed52f859cdcf8d8db6c8c14d10ae9b2e441b9757e49e9765dcc",
+        "itemId": "00000010035learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "locatorDigest": "sha256:5ddbd4248a0eb2a8de8aef9596bf4e8238878ee82fe6ab28349b8b7f8dda611f",
+        "objectiveId": "00000000000010005learnObjectives",
+        "rightsStatus": "permitted",
+        "scoringSpecId": "10036learnMeasurementScoringSpecs",
+        "sourceContentHash": "sha256:0bfa880f775550b578ca5e03d56d8e0db7ede71df9fb535f107b05c4780c6233",
+        "sourceExcerptId": "0000000010011learnSourceExcerpts",
+        "sourceRecordRevision": 1,
+        "sourceRevision": "source.v1",
+        "sourceSnapshotId": "000000010010learnSourceSnapshots",
+        "sourceSnapshotRevision": 1,
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "supportDigest": "sha256:b18a516140e34655df67c3844759b74172282d29b5528d8e1f2104457aa7aee3",
+        "supportRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "verifierModel": "deterministic-fixture",
+        "verifierVersion": "fixture.rule-verifier.v1"
+      }
+    },
+    {
+      "id": "0000010041learnMeasurementClaims",
+      "table": "learnMeasurementClaims",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claim": "solution uses the multiplication rule.",
+        "claimDigest": "sha256:f796e2e519731cc5c6d83b7a19ea217a71ffee441a3b66e3270903e3491b9d3b",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "evidenceStatus": "available",
+        "itemId": "00000010035learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "order": 2,
+        "part": "solution",
+        "revision": 1,
+        "scoringSpecId": "10036learnMeasurementScoringSpecs",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00010042learnMeasurementSupports",
+      "table": "learnMeasurementSupports",
+      "value": {
+        "accessStatus": "available",
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "claimId": "0000010041learnMeasurementClaims",
+        "conflictStatus": "none",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "entailment": "entailed",
+        "evidenceStatus": "available",
+        "excerptDigest": "sha256:ec3fbfe597033ed52f859cdcf8d8db6c8c14d10ae9b2e441b9757e49e9765dcc",
+        "itemId": "00000010035learnMeasurementItems",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "locatorDigest": "sha256:5ddbd4248a0eb2a8de8aef9596bf4e8238878ee82fe6ab28349b8b7f8dda611f",
+        "objectiveId": "00000000000010005learnObjectives",
+        "rightsStatus": "permitted",
+        "scoringSpecId": "10036learnMeasurementScoringSpecs",
+        "sourceContentHash": "sha256:0bfa880f775550b578ca5e03d56d8e0db7ede71df9fb535f107b05c4780c6233",
+        "sourceExcerptId": "0000000010011learnSourceExcerpts",
+        "sourceRecordRevision": 1,
+        "sourceRevision": "source.v1",
+        "sourceSnapshotId": "000000010010learnSourceSnapshots",
+        "sourceSnapshotRevision": 1,
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "supportDigest": "sha256:b18a516140e34655df67c3844759b74172282d29b5528d8e1f2104457aa7aee3",
+        "supportRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "verifierModel": "deterministic-fixture",
+        "verifierVersion": "fixture.rule-verifier.v1"
+      }
+    },
+    {
+      "id": "10043learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "comparable_forms",
+        "comparedCatalogRevision": 1,
+        "corpusDigest": "sha256:aec735a6f5b0b38cf8ec354982e056cbbeaf6286f99e8125740dd989d4a5dd4a",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:3a5ac53a9e3635b00cb253719d7dcdacbc683bc883145bb05a5d09359c96547b",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "offline_contract_only",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "familyId": "00010014learnMeasurementFamilies",
+          "kind": "family"
+        },
+        "subjectDigest": "sha256:8c9f27817e5ae9fd52c49061573906bd8957dc5c7b05c72fdd110fd505cb562e",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "10044learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "source_key_correctness",
+        "comparedCatalogRevision": 1,
+        "corpusDigest": "sha256:aec735a6f5b0b38cf8ec354982e056cbbeaf6286f99e8125740dd989d4a5dd4a",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:3a5ac53a9e3635b00cb253719d7dcdacbc683bc883145bb05a5d09359c96547b",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "offline_contract_only",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "itemId": "00000010017learnMeasurementItems",
+          "kind": "item"
+        },
+        "subjectDigest": "sha256:8c9f27817e5ae9fd52c49061573906bd8957dc5c7b05c72fdd110fd505cb562e",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "10045learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "source_key_correctness",
+        "comparedCatalogRevision": 1,
+        "corpusDigest": "sha256:aec735a6f5b0b38cf8ec354982e056cbbeaf6286f99e8125740dd989d4a5dd4a",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:3a5ac53a9e3635b00cb253719d7dcdacbc683bc883145bb05a5d09359c96547b",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "offline_contract_only",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "kind": "scoring_spec",
+          "scoringSpecId": "10018learnMeasurementScoringSpecs"
+        },
+        "subjectDigest": "sha256:8c9f27817e5ae9fd52c49061573906bd8957dc5c7b05c72fdd110fd505cb562e",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "10046learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "same_case_novelty",
+        "comparedCatalogRevision": 1,
+        "corpusDigest": "sha256:aec735a6f5b0b38cf8ec354982e056cbbeaf6286f99e8125740dd989d4a5dd4a",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:3a5ac53a9e3635b00cb253719d7dcdacbc683bc883145bb05a5d09359c96547b",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "offline_contract_only",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "caseId": "000000010016learnAssessmentCases",
+          "kind": "case"
+        },
+        "subjectDigest": "sha256:8c9f27817e5ae9fd52c49061573906bd8957dc5c7b05c72fdd110fd505cb562e",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "10047learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "publication",
+        "comparedCatalogRevision": 1,
+        "corpusDigest": "sha256:aec735a6f5b0b38cf8ec354982e056cbbeaf6286f99e8125740dd989d4a5dd4a",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:3a5ac53a9e3635b00cb253719d7dcdacbc683bc883145bb05a5d09359c96547b",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "offline_contract_only",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "itemId": "00000010017learnMeasurementItems",
+          "kind": "item"
+        },
+        "subjectDigest": "sha256:8c9f27817e5ae9fd52c49061573906bd8957dc5c7b05c72fdd110fd505cb562e",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "10048learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "source_key_correctness",
+        "comparedCatalogRevision": 1,
+        "corpusDigest": "sha256:aec735a6f5b0b38cf8ec354982e056cbbeaf6286f99e8125740dd989d4a5dd4a",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:3a5ac53a9e3635b00cb253719d7dcdacbc683bc883145bb05a5d09359c96547b",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "offline_contract_only",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "itemId": "00000010026learnMeasurementItems",
+          "kind": "item"
+        },
+        "subjectDigest": "sha256:8c9f27817e5ae9fd52c49061573906bd8957dc5c7b05c72fdd110fd505cb562e",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "10049learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "source_key_correctness",
+        "comparedCatalogRevision": 1,
+        "corpusDigest": "sha256:aec735a6f5b0b38cf8ec354982e056cbbeaf6286f99e8125740dd989d4a5dd4a",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:3a5ac53a9e3635b00cb253719d7dcdacbc683bc883145bb05a5d09359c96547b",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "offline_contract_only",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "kind": "scoring_spec",
+          "scoringSpecId": "10027learnMeasurementScoringSpecs"
+        },
+        "subjectDigest": "sha256:8c9f27817e5ae9fd52c49061573906bd8957dc5c7b05c72fdd110fd505cb562e",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "10050learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "same_case_novelty",
+        "comparedCatalogRevision": 1,
+        "corpusDigest": "sha256:aec735a6f5b0b38cf8ec354982e056cbbeaf6286f99e8125740dd989d4a5dd4a",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:3a5ac53a9e3635b00cb253719d7dcdacbc683bc883145bb05a5d09359c96547b",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "offline_contract_only",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "caseId": "000000010025learnAssessmentCases",
+          "kind": "case"
+        },
+        "subjectDigest": "sha256:8c9f27817e5ae9fd52c49061573906bd8957dc5c7b05c72fdd110fd505cb562e",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "10051learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "publication",
+        "comparedCatalogRevision": 1,
+        "corpusDigest": "sha256:aec735a6f5b0b38cf8ec354982e056cbbeaf6286f99e8125740dd989d4a5dd4a",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:3a5ac53a9e3635b00cb253719d7dcdacbc683bc883145bb05a5d09359c96547b",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "offline_contract_only",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "itemId": "00000010026learnMeasurementItems",
+          "kind": "item"
+        },
+        "subjectDigest": "sha256:8c9f27817e5ae9fd52c49061573906bd8957dc5c7b05c72fdd110fd505cb562e",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "10052learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "source_key_correctness",
+        "comparedCatalogRevision": 1,
+        "corpusDigest": "sha256:aec735a6f5b0b38cf8ec354982e056cbbeaf6286f99e8125740dd989d4a5dd4a",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:3a5ac53a9e3635b00cb253719d7dcdacbc683bc883145bb05a5d09359c96547b",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "offline_contract_only",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "itemId": "00000010035learnMeasurementItems",
+          "kind": "item"
+        },
+        "subjectDigest": "sha256:8c9f27817e5ae9fd52c49061573906bd8957dc5c7b05c72fdd110fd505cb562e",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "10053learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "source_key_correctness",
+        "comparedCatalogRevision": 1,
+        "corpusDigest": "sha256:aec735a6f5b0b38cf8ec354982e056cbbeaf6286f99e8125740dd989d4a5dd4a",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:3a5ac53a9e3635b00cb253719d7dcdacbc683bc883145bb05a5d09359c96547b",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "offline_contract_only",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "kind": "scoring_spec",
+          "scoringSpecId": "10036learnMeasurementScoringSpecs"
+        },
+        "subjectDigest": "sha256:8c9f27817e5ae9fd52c49061573906bd8957dc5c7b05c72fdd110fd505cb562e",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "10054learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "same_case_novelty",
+        "comparedCatalogRevision": 1,
+        "corpusDigest": "sha256:aec735a6f5b0b38cf8ec354982e056cbbeaf6286f99e8125740dd989d4a5dd4a",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:3a5ac53a9e3635b00cb253719d7dcdacbc683bc883145bb05a5d09359c96547b",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "offline_contract_only",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "caseId": "000000010034learnAssessmentCases",
+          "kind": "case"
+        },
+        "subjectDigest": "sha256:8c9f27817e5ae9fd52c49061573906bd8957dc5c7b05c72fdd110fd505cb562e",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "10055learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "publication",
+        "comparedCatalogRevision": 1,
+        "corpusDigest": "sha256:aec735a6f5b0b38cf8ec354982e056cbbeaf6286f99e8125740dd989d4a5dd4a",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:3a5ac53a9e3635b00cb253719d7dcdacbc683bc883145bb05a5d09359c96547b",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "offline_contract_only",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "itemId": "00000010035learnMeasurementItems",
+          "kind": "item"
+        },
+        "subjectDigest": "sha256:8c9f27817e5ae9fd52c49061573906bd8957dc5c7b05c72fdd110fd505cb562e",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "reserve": 1
+    },
+    {
+      "id": "000000010057learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "caseKey": "measurement:sha256:27c48618a67b7c27c1f08f32bf00bc125a0a87d8d4d9f96b2ce7d08ffd6776c5",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "identityValidationId": "10058learnMeasurementValidations",
+        "scenarioFingerprint": "7f52235d1d385ab99b25a31cd490f813520ee0fe8b06266b7ee4a5ed715d1d65",
+        "solutionFingerprint": "7f52235d1d385ab99b25a31cd490f813520ee0fe8b06266b7ee4a5ed715d1d65",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "10058learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "same_case_novelty",
+        "comparedCatalogRevision": 2,
+        "corpusDigest": "sha256:8c8774c805aa3102349f0a91669b3b6fa735b078674b76c6cc0a9089f469786d",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:1f49f1d1dc7d532ede78d22309eb94c3e7c7f6711dcd2886bf2c1bd9f1b11693",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "instructional_holdout_checked",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "caseId": "000000010057learnAssessmentCases",
+          "kind": "case"
+        },
+        "subjectDigest": "sha256:27c48618a67b7c27c1f08f32bf00bc125a0a87d8d4d9f96b2ce7d08ffd6776c5",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "000000010059learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "caseKey": "measurement:sha256:03136174a53dc12993ce039debb35770b6968468ac7d8762f3c3701263a9c1ae",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "identityValidationId": "10060learnMeasurementValidations",
+        "scenarioFingerprint": "bb223791eaf9ab39e60212c5a9cbefe1dad2c3a735ad1e63b84815410d4077e4",
+        "solutionFingerprint": "bb223791eaf9ab39e60212c5a9cbefe1dad2c3a735ad1e63b84815410d4077e4",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "10060learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "same_case_novelty",
+        "comparedCatalogRevision": 2,
+        "corpusDigest": "sha256:8c8774c805aa3102349f0a91669b3b6fa735b078674b76c6cc0a9089f469786d",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:1f49f1d1dc7d532ede78d22309eb94c3e7c7f6711dcd2886bf2c1bd9f1b11693",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "instructional_holdout_checked",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "caseId": "000000010059learnAssessmentCases",
+          "kind": "case"
+        },
+        "subjectDigest": "sha256:03136174a53dc12993ce039debb35770b6968468ac7d8762f3c3701263a9c1ae",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "000000010061learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "caseKey": "measurement:sha256:920b8d2b90a4e63e9750726c83bfba549bbdf37aeb62b6daa4a61e8210f93e41",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "identityValidationId": "10062learnMeasurementValidations",
+        "scenarioFingerprint": "7cf56be4ff42436033d7cf29e615e3de7a6e33c6a8363d1fcdb099be3d58c0b5",
+        "solutionFingerprint": "7cf56be4ff42436033d7cf29e615e3de7a6e33c6a8363d1fcdb099be3d58c0b5",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "10062learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "same_case_novelty",
+        "comparedCatalogRevision": 2,
+        "corpusDigest": "sha256:8c8774c805aa3102349f0a91669b3b6fa735b078674b76c6cc0a9089f469786d",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:1f49f1d1dc7d532ede78d22309eb94c3e7c7f6711dcd2886bf2c1bd9f1b11693",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "instructional_holdout_checked",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "caseId": "000000010061learnAssessmentCases",
+          "kind": "case"
+        },
+        "subjectDigest": "sha256:920b8d2b90a4e63e9750726c83bfba549bbdf37aeb62b6daa4a61e8210f93e41",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "000000010063learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "caseKey": "measurement:sha256:c097073507b8ce01f147775a471e037613e5bb8350826c6af233f1412e13de00",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "identityValidationId": "10064learnMeasurementValidations",
+        "scenarioFingerprint": "ca7b6f655f58b00e2714af52c6e81c69f918a56fece70b7997773350df13929f",
+        "solutionFingerprint": "ca7b6f655f58b00e2714af52c6e81c69f918a56fece70b7997773350df13929f",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "10064learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "same_case_novelty",
+        "comparedCatalogRevision": 2,
+        "corpusDigest": "sha256:8c8774c805aa3102349f0a91669b3b6fa735b078674b76c6cc0a9089f469786d",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:1f49f1d1dc7d532ede78d22309eb94c3e7c7f6711dcd2886bf2c1bd9f1b11693",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "instructional_holdout_checked",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "caseId": "000000010063learnAssessmentCases",
+          "kind": "case"
+        },
+        "subjectDigest": "sha256:c097073507b8ce01f147775a471e037613e5bb8350826c6af233f1412e13de00",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "000000010065learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "caseKey": "measurement:sha256:86688ddbcb1e6b167f57cd4b8c966d4be094b7299fb59a63aef28bc6c5354586",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "identityValidationId": "10066learnMeasurementValidations",
+        "scenarioFingerprint": "a15db72f087a307ef244845c643c56ae0887d06e7ec5406c9e374c6a85a61d6e",
+        "solutionFingerprint": "a15db72f087a307ef244845c643c56ae0887d06e7ec5406c9e374c6a85a61d6e",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "10066learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "same_case_novelty",
+        "comparedCatalogRevision": 2,
+        "corpusDigest": "sha256:8c8774c805aa3102349f0a91669b3b6fa735b078674b76c6cc0a9089f469786d",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:1f49f1d1dc7d532ede78d22309eb94c3e7c7f6711dcd2886bf2c1bd9f1b11693",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "instructional_holdout_checked",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "caseId": "000000010065learnAssessmentCases",
+          "kind": "case"
+        },
+        "subjectDigest": "sha256:86688ddbcb1e6b167f57cd4b8c966d4be094b7299fb59a63aef28bc6c5354586",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "000000010067learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "caseKey": "measurement:sha256:9a023249811b8f724527de68d106cff138e4d039ca5e7174c759f784f72b1194",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "identityValidationId": "10068learnMeasurementValidations",
+        "scenarioFingerprint": "c55eb693891682dcd69e84aa2ecd4dc01be71b53697ad7c20766864bebf0878c",
+        "solutionFingerprint": "c55eb693891682dcd69e84aa2ecd4dc01be71b53697ad7c20766864bebf0878c",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "10068learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "same_case_novelty",
+        "comparedCatalogRevision": 2,
+        "corpusDigest": "sha256:8c8774c805aa3102349f0a91669b3b6fa735b078674b76c6cc0a9089f469786d",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:1f49f1d1dc7d532ede78d22309eb94c3e7c7f6711dcd2886bf2c1bd9f1b11693",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "instructional_holdout_checked",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "caseId": "000000010067learnAssessmentCases",
+          "kind": "case"
+        },
+        "subjectDigest": "sha256:9a023249811b8f724527de68d106cff138e4d039ca5e7174c759f784f72b1194",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "000000010069learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "caseKey": "measurement:sha256:0d96118429f8d8baa4ed8f5d95a6712816f83416b898fca176c0a6d3b8513e46",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "identityValidationId": "10070learnMeasurementValidations",
+        "scenarioFingerprint": "110ad6683bd2db47f87359f2c2e45b4749dbc0b33da5e2c7be682dea11133775",
+        "solutionFingerprint": "110ad6683bd2db47f87359f2c2e45b4749dbc0b33da5e2c7be682dea11133775",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "10070learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "same_case_novelty",
+        "comparedCatalogRevision": 2,
+        "corpusDigest": "sha256:8c8774c805aa3102349f0a91669b3b6fa735b078674b76c6cc0a9089f469786d",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:1f49f1d1dc7d532ede78d22309eb94c3e7c7f6711dcd2886bf2c1bd9f1b11693",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "instructional_holdout_checked",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "caseId": "000000010069learnAssessmentCases",
+          "kind": "case"
+        },
+        "subjectDigest": "sha256:0d96118429f8d8baa4ed8f5d95a6712816f83416b898fca176c0a6d3b8513e46",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "000000010071learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "caseKey": "measurement:sha256:7b34943fbab18d8e13a835c1436b33af2962cbda333fa6558d09608f8ba9ca58",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "identityValidationId": "10072learnMeasurementValidations",
+        "scenarioFingerprint": "4530eefe26e6edbe434d41cbd64894f8d1f0a9b85e724b976a5d0d0bbef23b26",
+        "solutionFingerprint": "4530eefe26e6edbe434d41cbd64894f8d1f0a9b85e724b976a5d0d0bbef23b26",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "10072learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "same_case_novelty",
+        "comparedCatalogRevision": 2,
+        "corpusDigest": "sha256:8c8774c805aa3102349f0a91669b3b6fa735b078674b76c6cc0a9089f469786d",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:1f49f1d1dc7d532ede78d22309eb94c3e7c7f6711dcd2886bf2c1bd9f1b11693",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "instructional_holdout_checked",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "caseId": "000000010071learnAssessmentCases",
+          "kind": "case"
+        },
+        "subjectDigest": "sha256:7b34943fbab18d8e13a835c1436b33af2962cbda333fa6558d09608f8ba9ca58",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "000000010073learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "caseKey": "measurement:sha256:342d222cf9236b62bbd4f5bc177fa3086248f00d9646fe0c026a084d97ed98eb",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "identityValidationId": "10074learnMeasurementValidations",
+        "scenarioFingerprint": "d77df174eeae90a1277db8999b9bc71dc63327c498527df963040f31c473f80c",
+        "solutionFingerprint": "d77df174eeae90a1277db8999b9bc71dc63327c498527df963040f31c473f80c",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "10074learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "same_case_novelty",
+        "comparedCatalogRevision": 2,
+        "corpusDigest": "sha256:8c8774c805aa3102349f0a91669b3b6fa735b078674b76c6cc0a9089f469786d",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:1f49f1d1dc7d532ede78d22309eb94c3e7c7f6711dcd2886bf2c1bd9f1b11693",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "instructional_holdout_checked",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "caseId": "000000010073learnAssessmentCases",
+          "kind": "case"
+        },
+        "subjectDigest": "sha256:342d222cf9236b62bbd4f5bc177fa3086248f00d9646fe0c026a084d97ed98eb",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "000000010075learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "caseKey": "measurement:sha256:6a671753874fe9d32876aefe3f25dff7f140bc6d8d30f23f5a13087e48054495",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "identityValidationId": "10076learnMeasurementValidations",
+        "scenarioFingerprint": "845e9ef20851fbd136811312f5e67eb31471d448592e0570581d855ebb60ca21",
+        "solutionFingerprint": "845e9ef20851fbd136811312f5e67eb31471d448592e0570581d855ebb60ca21",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "10076learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "same_case_novelty",
+        "comparedCatalogRevision": 2,
+        "corpusDigest": "sha256:8c8774c805aa3102349f0a91669b3b6fa735b078674b76c6cc0a9089f469786d",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:1f49f1d1dc7d532ede78d22309eb94c3e7c7f6711dcd2886bf2c1bd9f1b11693",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "instructional_holdout_checked",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "caseId": "000000010075learnAssessmentCases",
+          "kind": "case"
+        },
+        "subjectDigest": "sha256:6a671753874fe9d32876aefe3f25dff7f140bc6d8d30f23f5a13087e48054495",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "000000010077learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "caseKey": "measurement:sha256:d119d8d28b890c8133fa6492956a9a13503ad4ce1f359753a26bb45e188e6124",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "identityValidationId": "10078learnMeasurementValidations",
+        "scenarioFingerprint": "d36289bbf4f531bb06623bb63f0f439a59cfcb8af90b1f998182ab95b7221551",
+        "solutionFingerprint": "d36289bbf4f531bb06623bb63f0f439a59cfcb8af90b1f998182ab95b7221551",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "10078learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "same_case_novelty",
+        "comparedCatalogRevision": 2,
+        "corpusDigest": "sha256:8c8774c805aa3102349f0a91669b3b6fa735b078674b76c6cc0a9089f469786d",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:1f49f1d1dc7d532ede78d22309eb94c3e7c7f6711dcd2886bf2c1bd9f1b11693",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "instructional_holdout_checked",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "caseId": "000000010077learnAssessmentCases",
+          "kind": "case"
+        },
+        "subjectDigest": "sha256:d119d8d28b890c8133fa6492956a9a13503ad4ce1f359753a26bb45e188e6124",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "000000010079learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "caseKey": "measurement:sha256:146ccd5676a32ffa53a7883f6538d85f3f4a97cc3f09037517e34271bcb2969b",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "identityValidationId": "10080learnMeasurementValidations",
+        "scenarioFingerprint": "67f24c918ba3207387fd49005fb0453f53fbcb8f6bdfe65e3205893b6a519b7c",
+        "solutionFingerprint": "67f24c918ba3207387fd49005fb0453f53fbcb8f6bdfe65e3205893b6a519b7c",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "10080learnMeasurementValidations",
+      "table": "learnMeasurementValidations",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "check": "same_case_novelty",
+        "comparedCatalogRevision": 2,
+        "corpusDigest": "sha256:8c8774c805aa3102349f0a91669b3b6fa735b078674b76c6cc0a9089f469786d",
+        "coverageWatermark": "synthetic.coverage.v1",
+        "createdAt": 1804431600000,
+        "decision": "pass",
+        "depth": "working",
+        "evidenceStatus": "available",
+        "harnessArtifactDigest": "sha256:1f49f1d1dc7d532ede78d22309eb94c3e7c7f6711dcd2886bf2c1bd9f1b11693",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "promptVersion": "learn-v2.measurement-publication.v1",
+        "reasonCode": "instructional_holdout_checked",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "subject": {
+          "caseId": "000000010079learnAssessmentCases",
+          "kind": "case"
+        },
+        "subjectDigest": "sha256:146ccd5676a32ffa53a7883f6538d85f3f4a97cc3f09037517e34271bcb2969b",
+        "subjectRevision": 1,
+        "userId": "https://auth.example|measurement-publisher",
+        "validatorModel": null,
+        "validatorVersion": "learn-v2.measurement-publication.v1"
+      }
+    },
+    {
+      "id": "000000000000010081sessionContent",
+      "table": "sessionContent",
+      "value": {
+        "assessmentRubricSnapshot": "{\"version\":\"learn-v2.assessment.v1\",\"kind\":\"machine_checkable\",\"responseFormat\":\"short_text\",\"instructions\":\"Apply the source rule.\",\"passingScorePercent\":80,\"criteria\":[{\"key\":\"accuracy\",\"description\":\"PRIVATE-ORDINARY-RUBRIC\",\"weightPercent\":100}]}",
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "candidateDigest": "sha256:5b03d466ff98e4db5627ad5a257174e16abda651ad78dae79062a3c72878be67",
+        "createdAt": 1804431600000,
+        "generatorVersion": "synthetic.teaching.v1",
+        "inputDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "objectiveId": "00000000000010005learnObjectives",
+        "providerModel": "synthetic/model",
+        "publishedAt": 1804431600000,
+        "revision": 1,
+        "status": "published",
+        "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+        "studySessionId": "0000000000000010008studySessions",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "000000010082sessionContentBlocks",
+      "table": "sessionContentBlocks",
+      "value": {
+        "claimOrdersJson": "[0]",
+        "content": "TEACHING-CANARY-retrieval: a separate practice case.",
+        "kind": "retrieval",
+        "order": 0,
+        "sessionContentId": "000000000000010081sessionContent",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "000000010083sessionContentBlocks",
+      "table": "sessionContentBlocks",
+      "value": {
+        "claimOrdersJson": "[0]",
+        "content": "TEACHING-CANARY-objective: a separate practice case.",
+        "kind": "objective",
+        "order": 1,
+        "sessionContentId": "000000000000010081sessionContent",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "000000010084sessionContentBlocks",
+      "table": "sessionContentBlocks",
+      "value": {
+        "claimOrdersJson": "[0]",
+        "content": "TEACHING-CANARY-cold_attempt: a separate practice case.",
+        "kind": "cold_attempt",
+        "order": 2,
+        "sessionContentId": "000000000000010081sessionContent",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "000000010085sessionContentBlocks",
+      "table": "sessionContentBlocks",
+      "value": {
+        "claimOrdersJson": "[0]",
+        "content": "TEACHING-CANARY-explanation: a separate practice case.",
+        "kind": "explanation",
+        "order": 3,
+        "sessionContentId": "000000000000010081sessionContent",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "000000010086sessionContentBlocks",
+      "table": "sessionContentBlocks",
+      "value": {
+        "claimOrdersJson": "[0]",
+        "content": "TEACHING-CANARY-worked_example: a separate practice case.",
+        "kind": "worked_example",
+        "order": 4,
+        "sessionContentId": "000000000000010081sessionContent",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "000000010087sessionContentBlocks",
+      "table": "sessionContentBlocks",
+      "value": {
+        "claimOrdersJson": "[0]",
+        "content": "TEACHING-CANARY-faded_example: A workshop has four rows with eight chairs each. Calculate the seating capacity.",
+        "kind": "faded_example",
+        "order": 5,
+        "sessionContentId": "000000000000010081sessionContent",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "000000010088sessionContentBlocks",
+      "table": "sessionContentBlocks",
+      "value": {
+        "claimOrdersJson": "[0]",
+        "content": "TEACHING-CANARY-independent_application: Seven parcels contain eleven spare parts apiece. Determine the shipment inventory.",
+        "kind": "independent_application",
+        "order": 6,
+        "sessionContentId": "000000000000010081sessionContent",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "000000010089sessionContentBlocks",
+      "table": "sessionContentBlocks",
+      "value": {
+        "claimOrdersJson": "[0]",
+        "content": "TEACHING-CANARY-confidence_teach_back: a separate practice case.",
+        "kind": "confidence_teach_back",
+        "order": 7,
+        "sessionContentId": "000000000000010081sessionContent",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "000000010090sessionContentBlocks",
+      "table": "sessionContentBlocks",
+      "value": {
+        "claimOrdersJson": "[0]",
+        "content": "TEACHING-CANARY-misconception_feedback: a separate practice case.",
+        "kind": "misconception_feedback",
+        "order": 8,
+        "sessionContentId": "000000000000010081sessionContent",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "000000010091sessionContentBlocks",
+      "table": "sessionContentBlocks",
+      "value": {
+        "claimOrdersJson": "[0]",
+        "content": "TEACHING-CANARY-next_review: a separate practice case.",
+        "kind": "next_review",
+        "order": 9,
+        "sessionContentId": "000000000000010081sessionContent",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "000000010092sessionContentClaims",
+      "table": "sessionContentClaims",
+      "value": {
+        "claim": "TEACHING-CLAIM-CANARY: the source supports the separate practice case.",
+        "confidence": 0.99,
+        "order": 0,
+        "sessionContentId": "000000000000010081sessionContent",
+        "userId": "https://auth.example|measurement-publisher",
+        "verifierVersion": "learn-v2.entailment.v2"
+      }
+    },
+    {
+      "id": "00000000010093learnClaimSupports",
+      "table": "learnClaimSupports",
+      "value": {
+        "confidence": 0.99,
+        "conflictStatus": "clear",
+        "entailment": "entailed",
+        "evidenceStatus": "evidence_available",
+        "sessionContentClaimId": "000000010092sessionContentClaims",
+        "sourceExcerptId": "0000000010011learnSourceExcerpts",
+        "sourceSnapshotId": "000000010010learnSourceSnapshots",
+        "userId": "https://auth.example|measurement-publisher",
+        "verifierVersion": "learn-v2.entailment.v2"
+      }
+    },
+    {
+      "id": "000000010094learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "artifactIdentityValidationId": "00010144learnArtifactValidations",
+        "caseKey": "instructional:36166f9f81a889e368a975c739acdb7b76d5423cd6a0c7f187aa92614aeeab29",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "scenarioFingerprint": "0fb98f666a85e77a0f0d5681512918cce4711ae206400f07d0ed7c3689d2ead3",
+        "solutionFingerprint": "0fb98f666a85e77a0f0d5681512918cce4711ae206400f07d0ed7c3689d2ead3",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "reserve": 4
+    },
+    {
+      "id": "000000010099learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "artifactIdentityValidationId": "00010145learnArtifactValidations",
+        "caseKey": "instructional:da175f3709ed88339ec5d5c2e4a45dec3e29409ba3fb92a3bdc60f1a2258bae9",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "scenarioFingerprint": "38cd5c86a8044e5b0f62e73f3a6cc89be74a33cdde86088ceb3998f88eb10443",
+        "solutionFingerprint": "38cd5c86a8044e5b0f62e73f3a6cc89be74a33cdde86088ceb3998f88eb10443",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "reserve": 4
+    },
+    {
+      "id": "000000010104learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "artifactIdentityValidationId": "00010146learnArtifactValidations",
+        "caseKey": "instructional:22a8f22f037f05e2de8a4c6af573e601d2ce50342f5cd1dc0cbcc98b036e19b9",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "scenarioFingerprint": "10411184e98cb7ffd91b45aa39e92c633c2d1605bfa32090f28c494bcbbb8d2a",
+        "solutionFingerprint": "10411184e98cb7ffd91b45aa39e92c633c2d1605bfa32090f28c494bcbbb8d2a",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "reserve": 4
+    },
+    {
+      "id": "000000010109learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "artifactIdentityValidationId": "00010147learnArtifactValidations",
+        "caseKey": "instructional:2c5d8f279f085ff46f4ceb326b63d7f25ea43909e2fbc72a63550ac7d8605945",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "scenarioFingerprint": "d166ab70e19a527888da545954103fb0ebe3aafeda5f37857e452239f8158e37",
+        "solutionFingerprint": "d166ab70e19a527888da545954103fb0ebe3aafeda5f37857e452239f8158e37",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "reserve": 4
+    },
+    {
+      "id": "000000010114learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "artifactIdentityValidationId": "00010148learnArtifactValidations",
+        "caseKey": "instructional:ef167da0d5353b847b400d250c2babcbf93bc9e60802e136f671820db8f5f99a",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "scenarioFingerprint": "edb0525c9e1d4c7b61d56c28d1e55469da23b905ad462de7f157f0becf3d767e",
+        "solutionFingerprint": "edb0525c9e1d4c7b61d56c28d1e55469da23b905ad462de7f157f0becf3d767e",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "reserve": 4
+    },
+    {
+      "id": "000000010119learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "artifactIdentityValidationId": "00010149learnArtifactValidations",
+        "caseKey": "instructional:e54b1f24c50976f2fbea272861996c1300235147dfaa6b150a403d441daa3dd2",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "scenarioFingerprint": "43b81edd8941dc3d38d40c0952e1ff69fa72ac429040589affa508d46f0adab0",
+        "solutionFingerprint": "43b81edd8941dc3d38d40c0952e1ff69fa72ac429040589affa508d46f0adab0",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "reserve": 4
+    },
+    {
+      "id": "000000010124learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "artifactIdentityValidationId": "00010150learnArtifactValidations",
+        "caseKey": "instructional:992928b00d29d66829b6e007318b63e74dfd09ef9b4e8370e5a9702d2482cbf4",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "scenarioFingerprint": "79763e687e0565dcdc566cb10ad92681a1dbbc4c87d0847082ba6ee238e5e65a",
+        "solutionFingerprint": "79763e687e0565dcdc566cb10ad92681a1dbbc4c87d0847082ba6ee238e5e65a",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "reserve": 4
+    },
+    {
+      "id": "000000010129learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "artifactIdentityValidationId": "00010151learnArtifactValidations",
+        "caseKey": "instructional:383d00c5a0d10d964030277b9adccea4f7fb9cd7b69c519d7d65e03f10ca4cfd",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "scenarioFingerprint": "24dceee46722db7f6d61c730ed8bc2409c728614015764f14f5e0635bfd439e2",
+        "solutionFingerprint": "24dceee46722db7f6d61c730ed8bc2409c728614015764f14f5e0635bfd439e2",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "reserve": 4
+    },
+    {
+      "id": "000000010134learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "artifactIdentityValidationId": "00010152learnArtifactValidations",
+        "caseKey": "instructional:fc0f4392a015cd25e2cf81c24ef2e66b307ff49dfa0024c4579e3472af68e049",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "scenarioFingerprint": "1d9ce2c6784b6f1671bfe7a9da3813a124ecc857f3013ce400aa75908250a439",
+        "solutionFingerprint": "1d9ce2c6784b6f1671bfe7a9da3813a124ecc857f3013ce400aa75908250a439",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "reserve": 4
+    },
+    {
+      "id": "000000010139learnAssessmentCases",
+      "table": "learnAssessmentCases",
+      "value": {
+        "artifactIdentityValidationId": "00010153learnArtifactValidations",
+        "caseKey": "instructional:36c469401c0213f2a1286583db7dae9693ad388450908330f2b285aa96802119",
+        "createdAt": 1804431600000,
+        "identityPolicyVersion": "learn-v2.instructional-case.v1",
+        "scenarioFingerprint": "60c7315cffa51198d44c15fc281417608cccbd3050d8a42aacee5e72373544d3",
+        "solutionFingerprint": "60c7315cffa51198d44c15fc281417608cccbd3050d8a42aacee5e72373544d3",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "usageClass": "instructional",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "reserve": 15
+    },
+    {
+      "id": "0000000000000010155studySessions",
+      "table": "studySessions",
+      "value": {
+        "assessmentOpportunityId": "10164learnAssessmentOpportunities",
+        "assessmentPurpose": "measurement_cold",
+        "assistanceRevision": 0,
+        "placementKind": "review",
+        "primaryObjectiveId": "00000000000010005learnObjectives",
+        "revision": 3,
+        "scheduledEndAt": 1804435200000,
+        "scheduledStartAt": 1804431600000,
+        "schedulerVersion": "learn-v2.delayed-delivery.v1",
+        "schedulingPriority": "due_review",
+        "startedSessionContentId": "000000000000010156sessionContent",
+        "startedSessionContentRevision": 2,
+        "status": "in_progress",
+        "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+        "timezone": "UTC",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "000000000000010156sessionContent",
+      "table": "sessionContent",
+      "value": {
+        "assessmentOpportunityId": "10164learnAssessmentOpportunities",
+        "assessmentPurpose": "measurement_cold",
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "createdAt": 1804431600000,
+        "generatorVersion": "learn-v2.canvas-preparation.v1",
+        "inputDigest": "sha256:eded55d7e41a2588326d8d22105fd9633c7d86260437ed4dcfe08f097d87913e",
+        "objectiveId": "00000000000010005learnObjectives",
+        "providerModel": "synthetic/model",
+        "publishedAt": 1804431600000,
+        "revision": 2,
+        "status": "published",
+        "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+        "studySessionId": "0000000000000010155studySessions",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00000000000010157learningThreads",
+      "table": "learningThreads",
+      "value": {
+        "authorityKind": "v2_mission",
+        "availableTime": "15",
+        "createdAt": 1804431600000,
+        "currentActivityId": "00010158learningThreadActivities",
+        "evidenceState": "ready",
+        "intent": "master",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "lifecycle": "active",
+        "originalNeed": "Complete the assigned check.",
+        "outcome": "Assigned check",
+        "outcomeProvenance": "explicit",
+        "revision": 1,
+        "sourceScope": {
+          "kind": "none"
+        },
+        "updatedAt": 1804431600000,
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "id": "00010158learningThreadActivities",
+      "table": "learningThreadActivities",
+      "value": {
+        "accessibilityMetadata": {
+          "focusTargetTestId": "learn-primitive-independent-application",
+          "heading": "Assigned check",
+          "instructions": "Submit your response.",
+          "liveRegionMode": "polite"
+        },
+        "activityClass": "factual",
+        "activityId": "assessment:10164learnAssessmentOpportunities",
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "boundaryOrdinal": 1,
+        "canonicalInputSnapshot": "{\"accessibilityMetadata\":{\"focusTargetTestId\":\"learn-primitive-independent-application\",\"heading\":\"Assigned check\",\"instructions\":\"Submit your response.\",\"liveRegionMode\":\"polite\"},\"activityClass\":\"factual\",\"activityId\":\"assessment:10164learnAssessmentOpportunities\",\"assessmentReference\":{\"assessmentOpportunityId\":\"10164learnAssessmentOpportunities\",\"claims\":[{\"claimDigest\":\"sha256:d48f8d99049dc79e4b4eb2ebde9b2681c1449854bbc891fad645065e8e9ab139\",\"claimId\":\"0000010019learnMeasurementClaims\",\"revision\":1},{\"claimDigest\":\"sha256:13fb74233c3446a8a7ff5dd6c5a5844a9e6b9a302c7a3da4bda42c5d5165133f\",\"claimId\":\"0000010021learnMeasurementClaims\",\"revision\":1},{\"claimDigest\":\"sha256:f796e2e519731cc5c6d83b7a19ea217a71ffee441a3b66e3270903e3491b9d3b\",\"claimId\":\"0000010023learnMeasurementClaims\",\"revision\":1}],\"deliveryGrantId\":\"00010169learnAssessmentExposures\",\"item\":{\"itemId\":\"00000010017learnMeasurementItems\",\"itemRevision\":1,\"promptDigest\":\"sha256:c83e6ab14c2bae7228582de8b2d02bc777bd61af6298c8303bd16a53a65e8ad0\"},\"responseSpec\":{\"kind\":\"bounded_rubric\",\"maxCodeUnits\":12000,\"version\":\"response.v1\"},\"version\":\"learn-adaptive.assessment-plan.v1\"},\"boundaryOrdinal\":1,\"contractVersion\":\"learn-adaptive.activity-contract.v1\",\"decisionInputs\":{\"assistance\":\"none\",\"availableTime\":\"15\",\"confidence\":null,\"intentRevision\":1,\"priorActivityId\":null,\"priorAttemptId\":null,\"priorOutcome\":null,\"routerVersion\":\"learn-adaptive.assessment-plan.v1\",\"sourceInputs\":[],\"sourceState\":\"ready\"},\"evaluationContract\":{\"kind\":\"server_scored\",\"passingScorePercent\":80,\"responseFormat\":\"short_text\",\"version\":\"learn-adaptive.evaluation.v1\"},\"evidenceReferences\":[],\"fallback\":{\"body\":\"This activity could not be replayed safely.\",\"kind\":\"text_card\",\"primaryAction\":{\"label\":\"Continue safely\",\"type\":\"continue_safe\"},\"testId\":\"learn-activity-fallback\",\"title\":\"Activity unavailable\",\"version\":\"learn-adaptive.text-card-fallback.v1\"},\"fallbackVersion\":\"learn-adaptive.text-card-fallback.v1\",\"generationInputs\":{\"generatorVersion\":\"learn-v2.canvas-preparation.v1\",\"sessionContentInputDigest\":\"sha256:eded55d7e41a2588326d8d22105fd9633c7d86260437ed4dcfe08f097d87913e\",\"sessionContentRevision\":2},\"intent\":\"master\",\"objectiveId\":\"00000000000010005learnObjectives\",\"pins\":{\"blueprintRevisionId\":\"000010004learnBlueprintRevisions\",\"learningVoidId\":\"0000000000000010002learningVoids\",\"objectiveId\":\"00000000000010005learnObjectives\",\"sessionContentId\":\"000000000000010156sessionContent\"},\"planRevision\":1,\"planVersion\":\"learn-adaptive.activity-plan.v1\",\"primitivePlan\":[],\"purpose\":\"Complete the assigned check.\",\"reasonCode\":\"assessment_check\",\"rendererVersion\":\"learn-adaptive.renderer.v1\",\"replacesActivityId\":null,\"replayVersion\":\"learn-adaptive.activity-replay.v1\",\"requiredAction\":{\"kind\":\"submit_response\",\"label\":\"Submit response\"},\"sequenceValidationVersion\":\"learn-adaptive.primitive-sequence-validation.v1\",\"threadId\":\"00000000000010157learningThreads\",\"validationVersion\":\"learn-adaptive.primitive-validation.v1\"}",
+        "contractVersion": "learn-adaptive.activity-contract.v1",
+        "createdAt": 1804431600000,
+        "decisionInputs": {
+          "assistance": "none",
+          "availableTime": "15",
+          "confidence": null,
+          "intentRevision": 1,
+          "priorActivityId": null,
+          "priorAttemptId": null,
+          "priorOutcome": null,
+          "routerVersion": "learn-adaptive.assessment-plan.v1",
+          "sourceInputs": [],
+          "sourceState": "ready"
+        },
+        "evaluationContract": {
+          "kind": "server_scored",
+          "passingScorePercent": 80,
+          "responseFormat": "short_text",
+          "version": "learn-adaptive.evaluation.v1"
+        },
+        "evidenceReferences": [],
+        "fallback": {
+          "body": "This activity could not be replayed safely.",
+          "kind": "text_card",
+          "primaryAction": {
+            "label": "Continue safely",
+            "type": "continue_safe"
+          },
+          "testId": "learn-activity-fallback",
+          "title": "Activity unavailable",
+          "version": "learn-adaptive.text-card-fallback.v1"
+        },
+        "fallbackVersion": "learn-adaptive.text-card-fallback.v1",
+        "generationInputs": {
+          "generatorVersion": "learn-v2.canvas-preparation.v1",
+          "sessionContentInputDigest": "sha256:eded55d7e41a2588326d8d22105fd9633c7d86260437ed4dcfe08f097d87913e",
+          "sessionContentRevision": 2
+        },
+        "inputDigest": "sha256:441ccf8e71b2b4df164445bf747f9f2c49ddb39b5599267be6728f6c50c9bcc6",
+        "intent": "master",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "planRevision": 1,
+        "planVersion": "learn-adaptive.activity-plan.v1",
+        "primitivePlan": [],
+        "purpose": "Complete the assigned check.",
+        "reasonCode": "assessment_check",
+        "rendererVersion": "learn-adaptive.renderer.v1",
+        "replacesActivityId": null,
+        "replayVersion": "learn-adaptive.activity-replay.v1",
+        "requiredAction": {
+          "kind": "submit_response",
+          "label": "Submit response"
+        },
+        "sequenceValidationVersion": "learn-adaptive.primitive-sequence-validation.v1",
+        "sessionContentId": "000000000000010156sessionContent",
+        "status": "started",
+        "threadId": "00000000000010157learningThreads",
+        "updatedAt": 1804431600000,
+        "userId": "https://auth.example|measurement-publisher",
+        "validationVersion": "learn-adaptive.primitive-validation.v1"
+      }
+    },
+    {
+      "id": "10159learnMeasurementAssignments",
+      "table": "learnMeasurementAssignments",
+      "value": {
+        "allocation": {
+          "cold": {
+            "caseId": "000000010016learnAssessmentCases",
+            "equivalenceVersion": "equivalence.v1",
+            "familyId": "00010014learnMeasurementFamilies",
+            "familyRevision": 1,
+            "formLabel": "A",
+            "itemId": "00000010017learnMeasurementItems",
+            "itemRevision": 1,
+            "noveltyPolicyVersion": "learn-v2.instructional-case.v1",
+            "promptDigest": "sha256:c83e6ab14c2bae7228582de8b2d02bc777bd61af6298c8303bd16a53a65e8ad0",
+            "publicationValidationId": "10047learnMeasurementValidations",
+            "scoringSpecDigest": "sha256:3cb7a77474d74a8804499835703087a4f57f88d71b0ccf8c3fe23ee73e9dfd00",
+            "scoringSpecId": "10018learnMeasurementScoringSpecs",
+            "scoringSpecRevision": 1,
+            "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115"
+          },
+          "day30": {
+            "caseId": "000000010025learnAssessmentCases",
+            "equivalenceVersion": "equivalence.v1",
+            "familyId": "00010014learnMeasurementFamilies",
+            "familyRevision": 1,
+            "formLabel": "B",
+            "itemId": "00000010026learnMeasurementItems",
+            "itemRevision": 1,
+            "noveltyPolicyVersion": "learn-v2.instructional-case.v1",
+            "promptDigest": "sha256:4805603378245ae242998b2da774f76726f67cf9461b2263e02755d39dbdc0c1",
+            "publicationValidationId": "10051learnMeasurementValidations",
+            "scoringSpecDigest": "sha256:f7cf22f47f96e102c470a49d5efdcac431e1c7ea285bfc2b411e45f900fbc5fd",
+            "scoringSpecId": "10027learnMeasurementScoringSpecs",
+            "scoringSpecRevision": 1,
+            "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115"
+          },
+          "day7": {
+            "caseId": "000000010034learnAssessmentCases",
+            "equivalenceVersion": "equivalence.v1",
+            "familyId": "00010014learnMeasurementFamilies",
+            "familyRevision": 1,
+            "formLabel": "C",
+            "itemId": "00000010035learnMeasurementItems",
+            "itemRevision": 1,
+            "noveltyPolicyVersion": "learn-v2.instructional-case.v1",
+            "promptDigest": "sha256:757f9af651e26370014e75377bb42a485d43b89459fe71d30a1bfb14e46317c2",
+            "publicationValidationId": "10055learnMeasurementValidations",
+            "scoringSpecDigest": "sha256:246662b9984575f47bb44db6410f2d14621acab7c0032a8fff31f7e9efdd003b",
+            "scoringSpecId": "10036learnMeasurementScoringSpecs",
+            "scoringSpecRevision": 1,
+            "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115"
+          },
+          "kind": "three_case",
+          "order": "ACB"
+        },
+        "allocationVersion": "learn-v2.uniform-form-order.v1",
+        "anchorAt": 1804431600000,
+        "anchorEventId": "sha256:f2e0ed2b0c5e9be42b15543fe1b4848553e5398aacb18a5d9e997d555a2be67f",
+        "anchorKind": "enrollment",
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "assignmentKey": "sha256:f2e0ed2b0c5e9be42b15543fe1b4848553e5398aacb18a5d9e997d555a2be67f",
+        "baselineSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "cohortVersion": "synthetic.cohort.v1",
+        "createdAt": 1804431600000,
+        "depth": "working",
+        "enrollmentAt": 1804431600000,
+        "enrollmentTimezone": "UTC",
+        "entryPoint": "canvas",
+        "epoch": "synthetic.epoch.v1",
+        "evidenceStatus": "available",
+        "exclusionReasons": [],
+        "familyId": "00010014learnMeasurementFamilies",
+        "familyRevision": 1,
+        "flow": "v2_canvas",
+        "historyBasisVersion": "synthetic.history.v1",
+        "historyStatus": "prospectively_unexposed",
+        "instrumentationEpoch": "synthetic.epoch.v1",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "protocolStatus": "frozen",
+        "protocolVersion": "synthetic.delivery-protocol.v1",
+        "randomizationSeed": "9b31c043",
+        "responseKind": "bounded_rubric",
+        "schedulingPolicyVersion": "synthetic.calendar.v1",
+        "scoringBinding": {
+          "configurationDigest": "sha256:5ef8b26f3307ad892e3ad9ee68001f9e3b3ee79565a3e5241e5f08ad2614b669",
+          "configurationId": "post-seal.synthetic",
+          "configurationVersion": "post-seal.synthetic.v1",
+          "endpoint": null,
+          "guardVersion": "learn-v2.scoring-receipt-guard.v3",
+          "kind": "model",
+          "parserVersion": "learn-v2.mastery-parser.v2",
+          "promptVersion": "learn-v2.measurement-rubric-prompt.v1",
+          "requestedModel": "synthetic/model",
+          "responseSchemaVersion": "learn-v2.mastery-response-schema.v1",
+          "routingMode": "legacy_auto",
+          "scorerVersion": "learn-v2.measurement-rubric-scorer.v1",
+          "thresholdPercent": 80,
+          "thresholdVersion": "learn-v2.mastery-threshold.v1",
+          "transitionVersion": "learn-v2.mastery-transition.v1"
+        },
+        "sequenceIndex": 1,
+        "status": "admitted",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "userId": "https://auth.example|measurement-publisher",
+        "windowPolicyDigest": "sha256:92f16c15c3a8dff83b6df2da96bf28bbed503e48b202c8c019f684ca4b6eaefc"
+      }
+    },
+    {
+      "reserve": 4
+    },
+    {
+      "id": "10164learnAssessmentOpportunities",
+      "table": "learnAssessmentOpportunities",
+      "value": {
+        "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+        "assessmentContractVersion": "learn-v2.assessment.v1",
+        "assessmentPins": {
+          "itemPins": {
+            "caseId": "000000010016learnAssessmentCases",
+            "equivalenceVersion": "equivalence.v1",
+            "familyId": "00010014learnMeasurementFamilies",
+            "familyRevision": 1,
+            "formLabel": "A",
+            "itemId": "00000010017learnMeasurementItems",
+            "itemRevision": 1,
+            "noveltyPolicyVersion": "learn-v2.instructional-case.v1",
+            "promptDigest": "sha256:c83e6ab14c2bae7228582de8b2d02bc777bd61af6298c8303bd16a53a65e8ad0",
+            "publicationValidationId": "10047learnMeasurementValidations",
+            "scoringSpecDigest": "sha256:3cb7a77474d74a8804499835703087a4f57f88d71b0ccf8c3fe23ee73e9dfd00",
+            "scoringSpecId": "10018learnMeasurementScoringSpecs",
+            "scoringSpecRevision": 1,
+            "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115"
+          },
+          "kind": "measurement"
+        },
+        "assignmentId": "10159learnMeasurementAssignments",
+        "blueprintRecordRevision": 1,
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "checkSequence": 0,
+        "closeAt": 1804435200000,
+        "contextPins": {
+          "canvas": {
+            "activityId": "00010158learningThreadActivities",
+            "activityRevision": 1,
+            "evaluationVersion": "learn-adaptive.evaluation.v1",
+            "pilotConfigurationVersion": "adaptive-v2-pilot.v1",
+            "planVersion": "learn-adaptive.activity-plan.v1",
+            "rendererVersion": "learn-adaptive.renderer.v1",
+            "replayVersion": "learn-adaptive.activity-replay.v1",
+            "threadId": "00000000000010157learningThreads",
+            "threadRevision": 1
+          },
+          "contentInputDigest": "sha256:eded55d7e41a2588326d8d22105fd9633c7d86260437ed4dcfe08f097d87913e",
+          "contentRevision": 2,
+          "generatorVersion": "learn-v2.canvas-preparation.v1",
+          "kind": "session",
+          "planRecordRevision": 1,
+          "planRevision": 1,
+          "sessionContentId": "000000000000010156sessionContent",
+          "sessionRevision": 3,
+          "studyPlanId": "0000000000000000010006studyPlans",
+          "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+          "studySessionId": "0000000000000010155studySessions"
+        },
+        "createdAt": 1804431600000,
+        "delayedCheckId": "sha256:645ecc4a835e02f5cfe0ffe2c32541345b27b45cc897ff825be5c82c3f10afa8",
+        "deliveryGrantId": "00010169learnAssessmentExposures",
+        "deliveryPins": {
+          "confidenceRequested": true,
+          "version": "learn-v2.response-delivery-pins.v1"
+        },
+        "depth": "working",
+        "dueAt": 1804431600000,
+        "eligibilityPolicyVersion": "learn-v2.measurement-eligibility.v1",
+        "evidenceStatus": "available",
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "openAt": 1804431600000,
+        "operationalEligibility": "eligible",
+        "originalSlot": true,
+        "phase": "test_open",
+        "purpose": {
+          "assignmentId": "10159learnMeasurementAssignments",
+          "kind": "measurement_cold",
+          "protocolVersion": "synthetic.delivery-protocol.v1"
+        },
+        "revision": 2,
+        "scopeKind": "v2",
+        "scoringBinding": {
+          "configurationDigest": "sha256:5ef8b26f3307ad892e3ad9ee68001f9e3b3ee79565a3e5241e5f08ad2614b669",
+          "configurationId": "post-seal.synthetic",
+          "configurationVersion": "post-seal.synthetic.v1",
+          "endpoint": null,
+          "guardVersion": "learn-v2.scoring-receipt-guard.v3",
+          "kind": "model",
+          "parserVersion": "learn-v2.mastery-parser.v2",
+          "promptVersion": "learn-v2.measurement-rubric-prompt.v1",
+          "requestedModel": "synthetic/model",
+          "responseSchemaVersion": "learn-v2.mastery-response-schema.v1",
+          "routingMode": "legacy_auto",
+          "scorerVersion": "learn-v2.measurement-rubric-scorer.v1",
+          "thresholdPercent": 80,
+          "thresholdVersion": "learn-v2.mastery-threshold.v1",
+          "transitionVersion": "learn-v2.mastery-transition.v1"
+        },
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    },
+    {
+      "reserve": 4
+    },
+    {
+      "id": "00010169learnAssessmentExposures",
+      "table": "learnAssessmentExposures",
+      "value": {
+        "activityId": "00010158learningThreadActivities",
+        "assessmentOpportunityId": "10164learnAssessmentOpportunities",
+        "assignmentId": "10159learnMeasurementAssignments",
+        "blueprintRevisionId": "000010004learnBlueprintRevisions",
+        "caseId": "000000010016learnAssessmentCases",
+        "createdAt": 1804431600000,
+        "deliveryReceiptHash": "sha256:0180587604a28287b504bfe9daab243c772a68c7b853350819fb0cab371a4580",
+        "familyId": "00010014learnMeasurementFamilies",
+        "formLabel": "A",
+        "itemId": "00000010017learnMeasurementItems",
+        "itemRevision": 1,
+        "learningVoidId": "0000000000000010002learningVoids",
+        "objectiveId": "00000000000010005learnObjectives",
+        "policyVersion": "learn-v2.assessment-disclosure.v1",
+        "projectionDigest": "sha256:c83e6ab14c2bae7228582de8b2d02bc777bd61af6298c8303bd16a53a65e8ad0",
+        "provenanceVersion": "learn-v2.assessment-delivery.canvas.v1",
+        "purpose": "cold_measurement",
+        "serverTime": 1804431600000,
+        "status": "granted",
+        "storageVersion": "learn-v2.measurement-storage.v1",
+        "studySessionId": "0000000000000010155studySessions",
+        "threadId": "00000000000010157learningThreads",
+        "userId": "https://auth.example|measurement-publisher"
+      }
+    }
+  ],
+  "studyPlanId": "0000000000000000010006studyPlans",
+  "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+  "studySessionId": "0000000000000010155studySessions",
+  "assessmentOpportunityId": "10164learnAssessmentOpportunities",
+  "threadId": "00000000000010157learningThreads",
+  "activityId": "assessment:10164learnAssessmentOpportunities"
+}

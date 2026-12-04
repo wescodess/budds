@@ -1,3 +1,4 @@
+import { getLearnSession } from './learnV2SessionStates'
 import { z } from 'zod'
 import { LearnInputValidationError } from '../../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_ITEM_LIMITS as itemLimits } from '../../shared/learn-v2-measurement-item-limits'
@@ -5,6 +6,8 @@ import { responsePrivacyReadContext, privacyRead } from './learnV2PrivacyReadCon
 import { v, type PropertyValidators, type ObjectType } from 'convex/values'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority } from './learnV2FixedChecks'
+import { matchesEndedSealedCanvasThread, readLearnAssessmentPlanPin } from './learnV2PlanPins'
+import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx, MutationCtx } from '../_generated/server'
 import { requireAuth } from './auth'
@@ -249,17 +252,18 @@ export async function resolveAssessmentDisclosureContextForOwner(ctx: ReadCtx, u
   const contextPins = row.contextPins
   if (contextPins.kind !== 'calibration') {
     const [root, plan] = await Promise.all([ctx.db.get(contextPins.studyPlanId), ctx.db.get(contextPins.studyPlanRevisionId)])
-    const carriedSession = contextPins.kind === 'session' && (row.purpose.kind === 'independent_application' || row.purpose.kind === 'retained_transfer')
-      ? await ctx.db.get(contextPins.studySessionId) : null
-    const frozenPlan = plan && ((row.purpose.kind === 'measurement_cold' || row.purpose.kind === 'measurement_delayed')
+    const carriedSession = !row.workPlanPinId && contextPins.kind === 'session' && (row.purpose.kind === 'independent_application' || row.purpose.kind === 'retained_transfer')
+      ? await getLearnSession(ctx, contextPins.studySessionId) : null
+    const frozenPlan = plan && (row.workPlanPinId ? await readLearnAssessmentPlanPin(ctx, row, plan, postSeal || row.submissionId !== undefined)
+      : (row.purpose.kind === 'measurement_cold' || row.purpose.kind === 'measurement_delayed')
       && await hasLearnReflowPlanAuthority(ctx, userId, plan, contextPins.planRecordRevision)
       || carriedSession && await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, plan, contextPins.planRecordRevision))
     pinsMatch &&= Boolean(root?.userId === userId && plan?.userId === userId && plan.studyPlanId === root._id
       && root.learningVoidId === row.learningVoidId && plan.learningVoidId === row.learningVoidId
       && plan.blueprintRevisionId === row.blueprintRevisionId && plan.revision === contextPins.planRevision
-      && (plan.recordRevision === contextPins.planRecordRevision || frozenPlan) && plan.blueprintRecordRevision === row.blueprintRecordRevision)
+      && (frozenPlan || !row.workPlanPinId && plan.recordRevision === contextPins.planRecordRevision) && plan.blueprintRecordRevision === row.blueprintRecordRevision)
     if (contextPins.kind === 'session') {
-      const [session, content] = await Promise.all([ctx.db.get(contextPins.studySessionId), ctx.db.get(contextPins.sessionContentId)])
+      const [session, content] = await Promise.all([getLearnSession(ctx, contextPins.studySessionId), ctx.db.get(contextPins.sessionContentId)])
       pinsMatch &&= Boolean(session?.userId === userId && content?.userId === userId
         && session.studyPlanRevisionId === contextPins.studyPlanRevisionId && session.primaryObjectiveId === row.objectiveId
         && content.studySessionId === session._id && content.studyPlanRevisionId === contextPins.studyPlanRevisionId
@@ -273,7 +277,8 @@ export async function resolveAssessmentDisclosureContextForOwner(ctx: ReadCtx, u
         accessAvailable &&= Boolean(thread?.userId === userId && thread.authorityKind === 'v2_mission'
           && thread.learningVoidId === row.learningVoidId && thread.deletionStartedAt === undefined
           && activity?.userId === userId && activity.threadId === thread._id && await hasAdaptiveExperienceAccess(ctx, userId))
-        pinsMatch &&= Boolean(thread?.revision === canvas.threadRevision && activity?.planRevision === canvas.activityRevision
+        const endedAfterSeal = postSeal && matchesEndedSealedCanvasThread(row, thread, submission ?? null)
+        pinsMatch &&= Boolean((thread && matchesLearnCanvasThreadRevision(thread, canvas) || endedAfterSeal) && activity?.planRevision === canvas.activityRevision
           && activity.sessionContentId === contextPins.sessionContentId && activity.objectiveId === row.objectiveId
           && activity.blueprintRevisionId === row.blueprintRevisionId && activity.planVersion === canvas.planVersion
           && activity.replayVersion === canvas.replayVersion && activity.rendererVersion === canvas.rendererVersion
@@ -612,7 +617,8 @@ export const ASSESSMENT_DISCLOSURE_OTHER_OWNERS = {
   'C5.5 #436': ['learnAdaptiveCanvas.attachReadySession', 'learnAdaptiveCanvas.getCanvas', 'learnAdaptiveCanvas.submitCanvasResponse', 'learnAdaptiveCanvas.loadReadyCanvas'],
   'C5.3 #434': ['learnV2Mastery.recordAssistanceUse', 'learnV2Mastery.submitMasteryAttempt', 'learnV2Mastery.submitMasteryAttemptForOwner', 'learnV2Mastery.feedback'],
   'C2.1 #424': ['learnV2Responses.getResponseState', 'learnV2MapCalibration.submitCalibrationAttempt', 'learnV2MapCalibration.replaceDraftMap', 'learnV2MapCalibration.acceptBlueprintMap', 'learnV2MapCalibration.completeCalibration'],
-  'C5.1 #432 / C5.4 #435': ['learnV2Assessments.getAssessment', 'learnV2Assessments.getAssessmentState', 'learnV2Assessments.grantAssessmentDelivery'],
+  'C5.1 #432 / C5.4 #435': ['learnV2Assessments.getAssessment', 'learnV2Assessments.getAssessmentDelivery', 'learnV2Assessments.getAssessmentState',
+    'learnV2Assessments.getAssessmentStateDelivery', 'learnV2Assessments.grantAssessmentDelivery'],
   'C2.2 #425': ['dataExport.getUserDataPage', 'dataExport.getResponseReceiptPage', 'dataExport.getExportMetadata', 'dataExport.getAttemptAnswersPage', 'dataExport.getCourseSourceDocsPage', 'dataExport.getDocumentDownloadUrl', 'server/api/export/me.get.ts'],
   'C4.2 #430': ['learnV2SearchActions.searchPublicWeb', 'learnV2SourceActions.fetchSource', 'learnV2SourceActions.fetchAndPrepareSourceForReview',
     'messages.listByConversation', 'conversations.getConversation', 'conversations.listRecentForUser', 'conversations.getMostRecentForFolder',

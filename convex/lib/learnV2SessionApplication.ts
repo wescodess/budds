@@ -1,21 +1,22 @@
+import { patchLearnSession } from './learnV2SessionStates'
 import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
-import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { baselineMasteryScoringArtifacts } from '../../server/utils/learn-v2-mastery-scorer'
 import { sessionMeasurementScope } from './learnV2MeasurementItems'
 import { assessmentCasesForPair, normalizedInstructionalCaseFingerprints } from './learnV2ArtifactLineage'
 import { equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
-import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
+import { readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady'
 import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
 import { grantLearnAssessmentDeliveryForOwner } from './learnV2AssessmentDelivery'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
+import { insertLearnPinnedAssessment, readLearnPlanPinCatalog, releaseLearnPlanPin } from './learnV2PlanPins'
 
 export async function bindSessionApplication(ctx: MutationCtx, userId: string, session: Doc<'studySessions'>, content: Doc<'sessionContent'>, surface: 'today' | 'canvas' = 'today') {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.enrollment || !LEARN_MEASUREMENT_CAPABILITIES.delivery) return
-  const catalog = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).unique()
-  if (!catalog?.measurementCapability?.enabled) return
+  const catalog = await readLearnPlanPinCatalog(ctx, userId)
+  if (!catalog) return
   const historyKnown = catalog.historyCompleteness === 'prospective_complete' && !!catalog.historyBasisVersion
     && !!catalog.historyCoverageWatermark && !!catalog.instrumentationEpoch && session._creationTime >= catalog.createdAt
   const existing = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q =>
@@ -24,7 +25,8 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
   const { scope, plan, learningVoid } = await sessionMeasurementScope(ctx, userId, session)
   const pilotSpaceId = hasStoredPilotScope(learningVoid) ? learningVoid._id : undefined
   if (content.pilotSpaceId !== pilotSpaceId) throw new Error('Learn application evidence unavailable')
-  if (!await isLearnV2ContentEvidenceReady(ctx, userId, content, scope.learningVoidId)) return
+  const sourceIds = await readLearnV2ContentEvidenceSources(ctx, userId, content, scope.learningVoidId)
+  if (!sourceIds) return
   if (session.status !== 'in_progress' || session.startedSessionContentId !== content._id || !content.inputDigest || !content.generatorVersion) throw new Error('Learn application evidence unavailable')
   const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(17)
   const prompts = blocks.filter(block => block.kind === 'independent_application' && block.content)
@@ -43,7 +45,7 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
   for (const claim of claims) supports.push(...await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id)).take(9))
   const now = Date.now()
   if (pilotSpaceId) ctx = await withPilotMembership(ctx, userId, pilotSpaceId)
-  const id = await ctx.db.insert('learnAssessmentOpportunities', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
+  const id = await insertLearnPinnedAssessment(ctx, { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
     ...scope, scopeKind: 'v2', evidenceStatus: 'available',
     contextPins: { kind: 'session', studyPlanId: plan.studyPlanId, studyPlanRevisionId: plan._id, planRevision: plan.revision,
       planRecordRevision: plan.recordRevision!, studySessionId: session._id, sessionRevision: session.revision,
@@ -53,10 +55,15 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
       rubricVersion: rubric.version, rubricDigest: await privacyDigest(rubric), supportManifestDigest: await privacyDigest(supports) },
     scoringBinding: binding, phase: 'ready', revision: 1, eligibilityPolicyVersion: 'learn-v2.session-application.v1', operationalEligibility: 'eligible',
     openAt: now, closeAt: Math.min(session.scheduledEndAt === undefined ? 8_640_000_000_000_000 : session.scheduledEndAt + 1, 8_640_000_000_000_000),
-    checkSequence: 0, originalSlot: true, deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true } })
-  await ctx.db.patch(session._id, { assessmentPurpose: 'independent_application', assessmentOpportunityId: id,
+    checkSequence: 0, originalSlot: true, deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true } },
+  { plan, boundSession: surface !== 'canvas', sourceSnapshotIds: [...sourceIds], catalog })
+  await releaseLearnPlanPin(ctx, session.workPlanPinId, userId, { studySessionId: session._id })
+  await patchLearnSession(ctx, session._id, { assessmentPurpose: 'independent_application', assessmentOpportunityId: id,
     assistanceRevision: session.assistanceRevision ?? (historyKnown ? 0 : undefined) })
-  if (surface === 'canvas') return id
+  if (surface === 'canvas') {
+    if (session.canvasColdCheckId) await ctx.db.patch('studyPlans', plan.studyPlanId, { hasCanvasContinuations: true })
+    return id
+  }
   const grant = await grantLearnAssessmentDeliveryForOwner(ctx, userId, { assessmentOpportunityId: id, expectedRevision: 1,
     idempotencyKey: (await privacyDigest(['learn-v2.session-application.v1', session._id])).slice(7), flow: 'today' })
   if (grant.status !== 'granted') throw new Error(`Learn application delivery unavailable: ${grant.status === 'unavailable' ? grant.reasonCodes.join(',') : 'disabled'}`)

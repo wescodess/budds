@@ -506,6 +506,7 @@ const evidenceDrawerProps = computed(() => ({
 }))
 
 function leave() { void router.push(safeDestination.value) }
+function leaveCanvas() { void router.push(checkBound.value ? '/app/learn' : safeDestination.value) }
 function goToday() { void router.push('/app/learn/today') }
 </script>
 
@@ -635,7 +636,7 @@ function goToday() { void router.push('/app/learn/today') }
           <NuxtLink :to="safeDestination" class="mt-3 inline-flex min-h-11 items-center text-sm text-[var(--learn-action)] underline">{{ safeDestinationLabel }}</NuxtLink>
         </div>
         <div v-show="currentCanvasVisible">
-          <LearnAdaptiveReadySessionCanvas v-if="canvas" :key="checkBound ? `${ownerId}:${canvas.thread.id}:check` : `${ownerId}:${canvas.thread.id}:${canvas.activity.id}`" :canvas="canvas as never" :authoritative-revision="Math.max(thread.thread.revision, canvas.thread.revision)" :show-header="false" :active="currentCanvasVisible" @leave="leave" @today="goToday" @inspect-evidence="inspectEvidence" @inspect-citation="inspectCitation" />
+          <LearnAdaptiveReadySessionCanvas v-if="canvas" :key="checkBound ? `${ownerId}:${canvas.thread.id}:check` : `${ownerId}:${canvas.thread.id}:${canvas.activity.id}`" :canvas="canvas as never" :authoritative-revision="Math.max(thread.thread.revision, canvas.thread.revision)" :show-header="false" :active="currentCanvasVisible" @leave="leaveCanvas" @today="goToday" @inspect-evidence="inspectEvidence" @inspect-citation="inspectCitation" />
           <LearnAdaptiveArtifactWorkspace v-else-if="artifact" :key="`${ownerId}:${artifact.thread.id}:${artifact.activity.id}`" :canvas="artifact as never" :authoritative-revision="Math.max(thread.thread.revision, artifact.thread.revision)" :active="currentCanvasVisible" @leave="leave" />
           <LearnAdaptiveReflectionNextMove v-else-if="reflection" :key="`${ownerId}:${reflection.thread.id}:${reflection.activity.id}`" :canvas="reflection as never" :authoritative-revision="Math.max(thread.thread.revision, reflection.thread.revision)" :active="currentCanvasVisible" @leave="leave" />
           <LearnAdaptiveDiagnosticCanvas v-else-if="diagnostic" :key="`${ownerId}:${diagnostic.thread.id}:${diagnostic.activity?.id ?? 'draft'}`" :canvas="diagnostic as never" :authoritative-revision="Math.max(thread.thread.revision, diagnostic.thread.revision)" :show-header="false" :active="currentCanvasVisible" @leave="leave" />

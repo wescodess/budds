@@ -1,6 +1,7 @@
 import { LEARN_SYSTEM_CHECK_CAPACITY, LEARN_SYSTEM_DUE_WORK_LATE } from '../../shared/learn-v2-delayed-check'
 import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
+import { patchLearnAssessment } from './learnV2PlanPins'
 import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForOwner } from './learnV2PilotBoundary'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 
@@ -48,7 +49,8 @@ export async function recordPilotDeliveryDenial(ctx: MutationCtx, row: Opportuni
 }
 
 const protectedCheckWrite = Symbol('protectedCheckWrite')
-type CheckState = Pick<Opportunity, 'phase' | 'operationalEligibility' | 'eligibleAt' | 'reasonCode' | 'replacementBinding' | 'revision'>
+type CheckState = Pick<Opportunity, 'phase' | 'operationalEligibility' | 'eligibleAt' | 'reasonCode' | 'replacementBinding' | 'revision'
+  | 'todayAdmission' | 'todayCapacityWaited' | 'todayWindowOutcome'>
 type ProgressPatch = Partial<Omit<CheckState, 'phase'>> & { phase?: Exclude<Opportunity['phase'], FailurePhase> }
 type ClosurePatch = Partial<CheckState> & { phase: FailurePhase }
 
@@ -77,7 +79,7 @@ export function protectLearnCheckWrites<Ctx extends QueryCtx | MutationCtx>(ctx:
 async function patchCheckState(ctx: MutationCtx, row: Opportunity, fields: Partial<CheckState>) {
   const permits = Reflect.get(ctx, protectedCheckWrite) as WeakSet<object> | undefined
   permits?.add(fields)
-  try { await ctx.db.patch(row._id, fields) }
+  try { await patchLearnAssessment(ctx, row, fields) }
   finally { permits?.delete(fields) }
 }
 

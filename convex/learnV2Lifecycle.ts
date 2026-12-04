@@ -1,4 +1,5 @@
 import { hasObservedPilotAuthority, hasStoredPilotScope, pilotPartitionPage } from './lib/learnV2PilotBoundary'
+import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
 import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
@@ -160,6 +161,7 @@ export const transitionLearningVoid = mutation({
     }
     assertUnguardedTransition('learningVoid', row.status, args.status)
     const revision = row.revision + 1
+    if (args.status === 'archived' && row.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [row._id])
     await ctx.db.patch(row._id, { status: args.status, revision, lastIdempotencyKey: args.idempotencyKey, updatedAt: Date.now() })
     await persistReceipt(ctx, { userId, learningVoidId: row._id, idempotencyKey: args.idempotencyKey, command: 'transitionLearningVoid', requestFingerprint, revision, status: args.status, blueprintRevisionId: row.activeBlueprintRevisionId })
     return learningVoidOutcome({ learningVoidId: row._id, status: args.status, revision, activeBlueprintRevisionId: row.activeBlueprintRevisionId })
@@ -268,6 +270,7 @@ export const transitionBlueprintRevision = mutation({
     const learningVoid = await requireLiveOwnedVoid(ctx, userId, row.learningVoidId)
     const now = Date.now()
     const recordRevision = row.recordRevision + 1
+    if (args.status === 'superseded' && learningVoid.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [row._id], now)
     if (args.status === 'active') {
       if (args.expectedVoidRevision === undefined) throw new Error('Activation requires an expected Learning Void revision')
       if (learningVoid.revision !== args.expectedVoidRevision) throw new Error('Learning Void revision conflict')

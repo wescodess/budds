@@ -23,9 +23,14 @@ export async function canvasCheckTiming(ctx: QueryCtx | MutationCtx, userId: str
 }
 
 export async function todayCheckLabel(ctx: QueryCtx | MutationCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>,
-  pointerVersion: string) {
+  pointerVersion: string, admitted = false) {
   if (!todayCanvasChecksEnabled() || pointerVersion !== LEARN_TODAY_CHECK_POINTER_VERSION) return { version: LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION }
   const timing = await timingForCheck(ctx, userId, opportunity)
+  if (admitted) {
+    const objective = await ctx.db.get(opportunity.objectiveId)
+    const visible = objective?.userId === userId && objective.blueprintRevisionId === opportunity.blueprintRevisionId && objective.title.trim().length > 0
+    return { version: LEARN_TODAY_CHECK_POINTER_VERSION, timing, ...(visible ? { topic: objective.title } : {}) }
+  }
   const [objective, blueprint, learningVoid] = await Promise.all([
     ctx.db.get(opportunity.objectiveId), ctx.db.get(opportunity.blueprintRevisionId), ctx.db.get(opportunity.learningVoidId),
   ])

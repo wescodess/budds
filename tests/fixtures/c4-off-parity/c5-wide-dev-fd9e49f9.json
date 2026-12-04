@@ -1,0 +1,8 @@
+{
+  "today": "sha256:4b54154b5330029704186880be23faddcf5f92cc19878572ccdcb2ef67398c3c",
+  "hub": "sha256:4352b01f72969d16fa6c799960aad18b168e8928c2ccdae644cfc0fb3382dc54",
+  "mission": "sha256:25191a20978be655cf20fe37c0cd8c78db25a8bc12feeab4706ef2b77023340f",
+  "currentMission": "sha256:25191a20978be655cf20fe37c0cd8c78db25a8bc12feeab4706ef2b77023340f",
+  "missionDelivery": "sha256:57efe98038d28c7a7d84ea9c66e6f8b957199f5ea17233e5ef1acabf26da923a",
+  "currentMissionDelivery": "sha256:57efe98038d28c7a7d84ea9c66e6f8b957199f5ea17233e5ef1acabf26da923a"
+}

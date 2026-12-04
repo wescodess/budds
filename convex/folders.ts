@@ -339,7 +339,7 @@ export const deleteFolder = pilotMutation({
 
     const descendants = await collectDescendants(ctx, userId, args.id)
     const folderIds: Id<'folders'>[] = [...descendants.map((d) => d._id), args.id]
-    const reportRevokedAt = await revokeMeasurementReports(ctx, userId)
+    const reportRevokedAt = await revokeMeasurementReports(ctx, userId, folderIds)
 
     await cancelActiveAudioOverviewTasksForFolders(
       ctx,

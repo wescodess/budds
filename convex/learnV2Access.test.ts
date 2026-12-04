@@ -250,4 +250,25 @@ describe('Learn Anything V2 access and rollback gate', () => {
       existing: false,
     })
   })
+
+  test.each([false, true])(
+    'setTodayDeliveryAvailability(%s) is inert with zero reads or writes while measurement capabilities are off',
+    async (enabled) => {
+      process.env.LEARN_V2_ENABLED = 'true'
+      const t = convexTest(schema, modules)
+
+      const { value, metrics } = await t.mutation(async ctx => ({
+        value: await ctx.runMutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled }),
+        metrics: await ctx.meta.getTransactionMetrics(),
+      }))
+
+      expect(value).toEqual({ enabled: false })
+      expect(metrics.databaseQueries.used).toBe(0)
+      expect(metrics.documentsRead.used).toBe(0)
+      expect(metrics.documentsWritten.used).toBe(0)
+      expect(metrics.functionsScheduled.used).toBe(0)
+      expect(await t.run(ctx => ctx.db.query('learnMeasurementTodayAvailability').take(2))).toEqual([])
+      expect(await t.run(ctx => ctx.db.query('learnMeasurementTodayAvailabilityEnds').take(2))).toEqual([])
+    },
+  )
 })

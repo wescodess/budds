@@ -1,14 +1,15 @@
 import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
-import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest } from './learnV2MeasurementAssignment'
+import { getFrozenLearnMeasurementProtocol, matchesLearnMeasurementWindowPolicy } from './learnV2MeasurementAssignment'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 
 type Opportunity = Doc<'learnAssessmentOpportunities'>
 type Assignment = Doc<'learnMeasurementAssignments'>
 
-export async function measurementAllocationMatches(ctx: QueryCtx | MutationCtx, userId: string, row: Opportunity, assignment: Assignment) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || assignment.status !== 'admitted' || assignment.userId !== userId || row.userId !== userId
+export async function measurementAllocationMatches(ctx: QueryCtx | MutationCtx, userId: string, row: Opportunity, assignment: Assignment,
+  storedBinding = false) {
+  if ((!LEARN_MEASUREMENT_CAPABILITIES.responses && !storedBinding) || assignment.status !== 'admitted' || assignment.userId !== userId || row.userId !== userId
     || row.assignmentId !== assignment._id || !('assignmentId' in row.purpose) || row.purpose.assignmentId !== assignment._id
     || row.assessmentPins.kind !== 'measurement' || row.learningVoidId !== assignment.learningVoidId
     || row.blueprintRevisionId !== assignment.blueprintRevisionId || row.objectiveId !== assignment.objectiveId
@@ -23,10 +24,12 @@ export async function measurementAllocationMatches(ctx: QueryCtx | MutationCtx, 
   if (!row.replacesOpportunityId) return !row.replacementReason && (row.purpose.kind === 'measurement_cold' || row.originalSlot)
     && await privacyDigest(assigned) === await privacyDigest(row.assessmentPins.itemPins)
   if (row.purpose.kind !== 'measurement_delayed' || row.originalSlot || row.checkSequence !== 0 || !row.replacementReason) return false
-  const protocol = getFrozenLearnMeasurementProtocol()
-  if (!protocol || protocol.version !== assignment.protocolVersion || protocol.epoch !== assignment.epoch
-    || await measurementWindowPolicyDigest(protocol) !== assignment.windowPolicyDigest
-    || !protocol.replacementReasons.some(reason => reason === row.replacementReason)) return false
+  if (!storedBinding) {
+    const protocol = getFrozenLearnMeasurementProtocol()
+    if (!protocol || protocol.version !== assignment.protocolVersion || protocol.epoch !== assignment.epoch
+      || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest)
+      || !protocol.replacementReasons.some(reason => reason === row.replacementReason)) return false
+  }
   const original = await ctx.db.get(row.replacesOpportunityId)
   if (!original || original.userId !== userId || original.assignmentId !== assignment._id || !original.originalSlot
     || original.replacesOpportunityId || original.replacementBinding?.assessmentOpportunityId !== row._id || original.submissionId || original.authoritativeAttemptId

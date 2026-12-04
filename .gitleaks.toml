@@ -20,9 +20,25 @@ paths = [
 ]
 
 [[allowlists]]
+description = "Deterministic idempotency keys in captured C4 parity state fixtures"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = ['''(?:^|/)tests/fixtures/c4-off-parity/c5-state-dev-[0-9a-f]{8}\.json$''']
+regexes = ['''(?m)^[ \t]*"idempotencyKey"[ \t]*:[ \t]*"(?:[^"\\\r\n]|\\.)*"[ \t]*,?[ \t\r]*$''']
+
+[[allowlists]]
 description = "Capability-off parity golden fixtures hold synthetic digests and CI-only fixture tokens, not credentials"
 targetRules = ["generic-api-key"]
 paths = ['''(?:^|/)tests/capability-off-parity/efforts/[^/]+/golden\.json$''']
+
+[[allowlists]]
+description = "Synthetic Better Auth convex_jwt cookie signed with test-only parity key in captured capability-off parity golden"
+targetRules = ["jwt"]
+condition = "AND"
+regexTarget = "line"
+paths = ['''(?:^|/)tests/capability-off-parity/efforts/today-admission-ledger/golden\.json$''']
+regexes = ['''better-auth\.convex_jwt=''']
 
 [[allowlists]]
 description = "Scorer corpus fixtures hold SHA-256 content digests, not credentials"

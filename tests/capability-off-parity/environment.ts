@@ -246,9 +246,29 @@ export function validateOutboundResponders(responders: OutboundResponder[] | und
   }
 }
 
+const AWS_SDK_JS_USER_AGENT = /^aws-sdk-js\/\S+/u
+const AWS_SDK_HOST_USER_AGENT_TOKENS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/(?<=^|\s)os\/\S+/gu, 'os/<parity>'],
+  [/(?<=^|\s)md\/nodejs#\S+/gu, 'md/nodejs#<parity>'],
+  [/(?<=^|\s)md\/arch#\S+/gu, 'md/arch#<parity>'],
+  [/(?<=^|\s)exec-env\/\S+/gu, 'exec-env/<parity>'],
+]
+
+function normalizeOutboundHeaderValue(key: string, value: string): string {
+  if (key.toLowerCase() !== 'user-agent' || !AWS_SDK_JS_USER_AGENT.test(value)) return value
+  let normalized = value
+  for (const [pattern, replacement] of AWS_SDK_HOST_USER_AGENT_TOKENS) {
+    normalized = normalized.replace(pattern, replacement)
+  }
+  return normalized
+}
+
 export async function serializeOutboundRequest(request: Request): Promise<OutboundRequest> {
   const headers = [...request.headers.entries()]
-    .map(([key, value]) => [key.toLowerCase(), value] as [string, string])
+    .map(([key, value]) => {
+      const normalizedKey = key.toLowerCase()
+      return [normalizedKey, normalizeOutboundHeaderValue(normalizedKey, value)] as [string, string]
+    })
     .sort(([leftKey, leftVal], [rightKey, rightVal]) =>
       leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : leftVal < rightVal ? -1 : leftVal > rightVal ? 1 : 0)
   const body = Buffer.from(await request.arrayBuffer()).toString('base64')

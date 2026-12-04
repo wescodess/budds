@@ -135,7 +135,8 @@ export function* referenceTargets(fields: Iterable<Reference>, value: unknown): 
 }
 
 const excludedFields = (table: string, path: string) =>
-  table === 'users' && path === 'pilotLearningVoidId'
+  table === 'users' && (path === 'pilotLearningVoidId' || path.startsWith('activeTodayAdmissions.'))
+  || table === 'learnMeasurementSourceWatermarks' && path === 'todayLedgerId'
   || table === 'folders' && path.startsWith('referenceScope.')
   || table === 'searchQuotaBuckets' && path !== 'learningVoidId'
 

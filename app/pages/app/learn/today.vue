@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { FunctionReturnType } from 'convex/server'
 import type { Infer } from 'convex/values'
 import type { todayCheckPointersValidator } from '~~/convex/lib/learnV2PublicContract'
 import { api } from '#convex/api'
@@ -7,7 +8,10 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-sto
 import { LEARN_TODAY_CHECK_POINTER_VERSION, learnTodayCheckPointerSchema } from '#shared/learn-v2-today-check'
 
 type TodayCheckEnvelope = Infer<typeof todayCheckPointersValidator>
-type TodayResult = ({ status: 'ready', sessionId: string, sessionRevision: number, content: { revision: number }, plan: { recordRevision: number, blueprintRecordRevision: number }, objective: { title: string, capability?: string | null, estimatedMinutes?: number | null }, scheduledStartAt: number, scheduledEndAt?: number | null, timezone: string, mastery?: { state?: string, nextReviewAt?: number | null }, nextScheduledAt?: number | null, assessment?: { kind: string, check?: unknown } } | { status: 'pending' | 'blocked' | 'empty', reason?: string, sessionId?: string, sessionRevision?: number, canRetryGeneration?: boolean, nextScheduledAt?: number | null }) & { checkPointers?: TodayCheckEnvelope }
+type TodayResult = ({ status: 'ready', sessionId: string, sessionRevision: number, content: { revision: number }, plan: { recordRevision: number, blueprintRecordRevision: number }, objective: { title: string, capability?: string | null, estimatedMinutes?: number | null }, scheduledStartAt: number, scheduledEndAt?: number | null, timezone: string, mastery?: { state?: string, nextReviewAt?: number | null }, nextScheduledAt?: number | null, assessment?: { kind: string, check?: unknown } } | { status: 'pending' | 'blocked' | 'empty', reason?: string, sessionId?: string, sessionRevision?: number, canRetryGeneration?: boolean, nextScheduledAt?: number | null }) & {
+  checkPointers?: TodayCheckEnvelope
+  admittedChecks?: FunctionReturnType<typeof api.learnV2Today.getToday>['admittedChecks']
+}
 const { allowed, checkingAccess } = useLearnV2Access()
 const today = import.meta.client ? useConvexQuery(api.learnV2Today.getToday, LEARN_MEASUREMENT_CAPABILITIES.responses ? { pointerVersion: LEARN_TODAY_CHECK_POINTER_VERSION } : {}, { enabled: allowed }) : { data: ref<TodayResult | null>(null) }
 const retryMutation = import.meta.client ? useConvexMutation(api.learnV2SessionContent.retrySessionContentGeneration) : { mutate: async () => ({}) }
@@ -44,7 +48,8 @@ async function retryGeneration() {
 const liveCandidate = computed(() => {
   if (result.value?.status !== 'ready') return null
   const row = result.value
-  return { studySessionId: row.sessionId, sessionRevision: row.sessionRevision, contentRevision: row.content.revision, planRecordRevision: row.plan.recordRevision, blueprintRecordRevision: row.plan.blueprintRecordRevision, objectiveTitle: row.objective.title, capability: row.objective.capability ?? undefined, estimatedMinutes: row.objective.estimatedMinutes ?? 10, scheduledStartAt: row.scheduledStartAt, scheduledEndAt: row.scheduledEndAt ?? undefined, timezone: row.timezone, reason: 'today', masteryState: row.mastery?.state, nextScheduledAt: row.nextScheduledAt ?? row.mastery?.nextReviewAt ?? undefined, progress: { retained: 0, independent: 0, total: 0 } }
+  const admission = row.admittedChecks?.find(({ destination }) => destination.kind === 'today' && destination.studySessionId === row.sessionId)
+  return { studySessionId: row.sessionId, assessmentOpportunityId: admission?.assessmentOpportunityId, sessionRevision: row.sessionRevision, contentRevision: row.content.revision, planRecordRevision: row.plan.recordRevision, blueprintRecordRevision: row.plan.blueprintRecordRevision, objectiveTitle: row.objective.title, capability: row.objective.capability ?? undefined, estimatedMinutes: row.objective.estimatedMinutes ?? 10, scheduledStartAt: row.scheduledStartAt, scheduledEndAt: row.scheduledEndAt ?? undefined, timezone: row.timezone, reason: 'today', masteryState: row.mastery?.state, nextScheduledAt: row.nextScheduledAt ?? row.mastery?.nextReviewAt ?? undefined, progress: { retained: 0, independent: 0, total: 0 } }
 })
 const retainedCandidate = shallowRef<NonNullable<typeof liveCandidate.value> | null>(null)
 watch(liveCandidate, (value) => {
@@ -57,6 +62,12 @@ const checkLock = computed(() => {
   const assessment = LEARN_MEASUREMENT_CAPABILITIES.responses && result.value?.status === 'ready' ? result.value.assessment : null
   const parsed = assessment?.kind === 'check' && assessment.check ? learnTodayCheckPointerSchema.safeParse(assessment.check) : null
   return parsed?.success && parsed.data.state === 'ready' ? parsed.data : null
+})
+const todayRoot = useTemplateRef<HTMLElement>('todayRoot')
+useTodayCheckPresentation({
+  root: todayRoot,
+  firstPage: () => allowed.value ? today.data?.value as FunctionReturnType<typeof api.learnV2Today.getToday> | null | undefined : null,
+  nativeSessionId: () => sessionActive.value || checkLock.value ? null : liveCandidate.value?.studySessionId,
 })
 function beginSession() {
   retainedCandidate.value = liveCandidate.value ?? retainedCandidate.value
@@ -73,7 +84,7 @@ function leaveSession() {
 </script>
 
 <template>
-  <main class="min-h-full">
+  <main ref="todayRoot" class="min-h-full">
     <section v-if="checkingAccess" data-testid="learn-v2-today-access-pending" class="mx-auto max-w-2xl p-6" aria-live="polite"><h1 class="text-2xl font-semibold">Today</h1><p class="mt-2 text-muted-foreground">Checking access…</p></section>
     <section v-else-if="!allowed" data-testid="learn-v2-today-denied" class="mx-auto max-w-2xl p-6"><h1 class="text-2xl font-semibold">Today</h1><p class="mt-2 text-muted-foreground">This learning experience is not available for this account.</p></section>
     <section v-else-if="!result || result.status === 'pending'" data-testid="learn-v2-today-pending" class="mx-auto max-w-2xl p-6" aria-live="polite"><h1 class="text-2xl font-semibold">Today</h1><p class="mt-2 text-muted-foreground">{{ result?.reason ?? 'Preparing your study session…' }}</p><LearnV2MeasurementTodayChecks v-for="(envelope, index) in listedPointers" :key="index" class="mt-5" :envelope /></section>

@@ -237,6 +237,9 @@ export async function registerPilotMember(ctx: MutationCtx, pilot: OwnedPilot, t
 }
 
 const membershipWriter = Symbol('pilotMembershipWriter')
+export function isPilotWriteContext(ctx: ReadCtx) {
+  return Reflect.get(ctx, membershipWriter) !== undefined
+}
 const pilotRootTables = new Set<TableNames>(['folders', 'learningVoids', 'learnBlueprints', 'learnBlueprintRevisions', 'learnObjectives'])
 export const taggableLegacyPilotTables = [
   'courses', 'courseDeletionJobs', 'reviewItems', 'conversations', 'tasks', 'documents', 'quizzes', 'audioOverviews', 'flashcardRooms',

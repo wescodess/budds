@@ -125,7 +125,8 @@ export async function exportMeasurementPage(
     const rows = await personalArchiveRows(ctx, userId, collection, result.page)
     return { ...result, page: rows.map(({ _id, _creationTime, stimulusHash }) => ({ _id, _creationTime, stimulusHash })) as ExportRow[] }
   }
-  if (collection === 'learnMeasurementReportCells' || collection === 'learnMeasurementReportRows' || collection === 'learnMeasurementReportRuns') {
+  if (collection === 'learnMeasurementReportCells' || collection === 'learnMeasurementReportRows'
+    || collection === 'learnMeasurementReportRuns' || collection === 'learnMeasurementTodayWindowEvents') {
     return { page: [], isDone: true, continueCursor: '' }
   }
   if (collection === 'learnMeasurementDueWork') {

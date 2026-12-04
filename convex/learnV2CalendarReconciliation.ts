@@ -1,4 +1,5 @@
 import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { getLearnSession } from './lib/learnV2SessionStates'
 import { v } from 'convex/values'
 import { isDedicatedLearnCheck } from './lib/learnV2FixedChecks'
 import { internalAction, internalMutation, internalQuery, mutation, query } from './lib/pilotSpaceFunctions'
@@ -39,7 +40,7 @@ export const rejectProposal = mutation({ args: { proposalId: v.id('calendarRecon
   if (!row || row.userId !== userId || row.status !== 'open') throw new Error('Calendar reconciliation proposal not found')
   if (row.expiresAt <= Date.now()) throw new Error('Calendar proposal is expired; review the current Budds plan')
   const projection = await ctx.db.get(row.projectionId)
-  const session = projection ? await ctx.db.get(projection.studySessionId) : null
+  const session = projection ? await getLearnSession(ctx, projection.studySessionId) : null
   const plan = projection?.studyPlanRevisionId ? await ctx.db.get(projection.studyPlanRevisionId) : null
   if (!projection || !session || !plan || projection.userId !== userId || session.revision !== row.expectedSessionRevision || (plan.recordRevision ?? 1) !== row.expectedPlanRecordRevision) throw new Error('Calendar proposal is stale; review the current Budds plan')
   // Rejecting a provider suggestion does not recreate the Google event. Keep
@@ -161,7 +162,7 @@ export const recordExternalChange = internalMutation({ args: { calendarConnectio
   if (!projection || projection.calendarConnectionId !== connection._id || !['projected', 'reconciliation_needed'].includes(projection.status)) return null
   const providerUpdatedAt = args.providerUpdatedAt ?? Date.now()
   if ((projection.lastProviderUpdatedAt ?? 0) >= providerUpdatedAt) return null
-  const session = await ctx.db.get(projection.studySessionId)
+  const session = await getLearnSession(ctx, projection.studySessionId)
   if (!session || session.userId !== connection.userId || session.pilotScoped) return null
   if (isDedicatedLearnCheck(session)) return null
   if (args.kind === 'moved' && (args.proposedStartAt === undefined || args.proposedEndAt === undefined || args.proposedEndAt <= args.proposedStartAt)) return null

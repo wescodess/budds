@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { JSONValue } from 'convex/values'
 import { isLearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest.ts'
 import type { ReadTrace, Snapshot } from './convex-test-adapter'
-import type { CapturedCase, InertProof, Observation, Registration } from './model'
+import type { CapturedCase, ExtraRead, InertProof, Observation, Registration } from './model'
 
 const versionSlot = '<version>'
 const learnV2VersionSlot = '<learn-v2-version>'
@@ -13,6 +13,7 @@ export const DISABLED_RESPONSES: readonly JSONValue[] = Object.freeze<JSONValue[
   { status: 'disabled' },
   { status: 'disabled', reasonCodes: ['disabled'] },
   { status: 'disabled', assignmentId: null, reasonCodes: ['disabled'] },
+  { status: 'protocol_not_frozen', assignmentId: null, reasonCodes: ['protocol_not_frozen'] },
   { status: 'disabled', reasonCode: 'disabled', checks: [] },
   { status: 'disabled', reasonCode: 'disabled', checks: [], isDone: true, continueCursor: null },
   { status: 'disabled', cursor: null, processed: 0, sequence: 0, complete: false },
@@ -25,12 +26,18 @@ export const DISABLED_RESPONSES: readonly JSONValue[] = Object.freeze<JSONValue[
   { version: learnV2VersionSlot, status: 'ordinary' },
   { allowed: false, kind: 'blocked', code: 'pilot_manifest_not_approved' },
   { kind: 'blocked', code: 'pilot_manifest_not_approved', retryable: false },
+  { kind: 'excluded', reason: 'experiment_disabled', analysisVersion: versionSlot },
 ])
 
-export const DISABLED_ERRORS: ReadonlyArray<{ message: string, requireEmptyMeasurementRead: boolean }> = Object.freeze([
+export const DISABLED_ERRORS: ReadonlyArray<{
+  message: string
+  requireEmptyMeasurementRead: boolean
+  allowOrdinaryPreReads?: boolean
+}> = Object.freeze([
   { message: 'Local Adaptive Learn test control unavailable', requireEmptyMeasurementRead: false },
   { message: 'measurement_disabled', requireEmptyMeasurementRead: true },
   { message: 'Learn assessment opportunity unavailable', requireEmptyMeasurementRead: true },
+  { message: 'Calibration opportunity unavailable', requireEmptyMeasurementRead: true, allowOrdinaryPreReads: true },
 ])
 
 const extraMeasurementPlaneTables = new Set([
@@ -94,6 +101,10 @@ export function isDisabledResponse(value: JSONValue) {
       if (typeof value.version !== 'string' || !learnV2VersionValue.test(value.version)) return false
       return isDeepStrictEqual({ ...template, version: value.version }, value)
     }
+    if (template.analysisVersion === versionSlot) {
+      if (typeof value.analysisVersion !== 'string' || !versionValue.test(value.analysisVersion)) return false
+      return isDeepStrictEqual({ ...template, analysisVersion: value.analysisVersion }, value)
+    }
     return isDeepStrictEqual(template, value)
   })
 }
@@ -104,25 +115,63 @@ function sourceTableName(source: string): string | undefined {
 }
 
 const allowedAuthTombstoneReadSource = 'accountDeletionJobs.by_userId'
+const disallowedChargeIndexPattern = /\.(?:by_id|by_creation_time|read_for_write)$/u
 
-export function matchDisabledError(observed: Observation, tables: ReadonlySet<string>): { message: string } | undefined {
+function stripChargedZeroDocReads(reads: readonly ReadTrace[], charges: readonly ExtraRead[]): ReadTrace[] {
+  if (!charges.length) return [...reads]
+  const budgets = new Map<string, number>()
+  for (const charge of charges) {
+    if (!charge.source || disallowedChargeIndexPattern.test(charge.source)) continue
+    const key = `${charge.component}\u0000${charge.source}`
+    budgets.set(key, (budgets.get(key) ?? 0) + 1)
+  }
+  const remaining: ReadTrace[] = []
+  for (const read of reads) {
+    if (read.range && read.documents === 0 && read.bytes === 0) {
+      const key = `${read.component}\u0000${read.source}`
+      const left = budgets.get(key) ?? 0
+      if (left > 0) {
+        budgets.set(key, left - 1)
+        continue
+      }
+    }
+    remaining.push(read)
+  }
+  return remaining
+}
+
+export function matchDisabledError(
+  observed: Observation,
+  tables: ReadonlySet<string>,
+  charges: readonly ExtraRead[] = [],
+): { message: string } | undefined {
   if (observed.outcome.kind !== 'error' || typeof observed.outcome.value !== 'string') return
   const message = observed.outcome.value
   const rule = DISABLED_ERRORS.find(entry => entry.message === message)
   if (!rule) return
+  const reads = stripChargedZeroDocReads(observed.reads, charges)
+  const chargedKeys = new Set(charges.map(charge => `${charge.component}\u0000${charge.source}`))
   if (rule.requireEmptyMeasurementRead) {
     let sawEmptyMeasurement = false
-    for (const read of observed.reads) {
-      if (read.component !== '' || read.documents !== 0) return
+    for (const read of reads) {
+      if (read.component !== '') return
+      if (chargedKeys.has(`${read.component}\u0000${read.source}`)) return
       const table = sourceTableName(read.source)
-      if (table && tables.has(table)) {
+      if (table && isEmptyInOrdinaryStateMeasurementTable(table, tables)) {
+        if (read.documents !== 0 || read.bytes !== 0) return
         sawEmptyMeasurement = true
-      } else if (read.source !== allowedAuthTombstoneReadSource) {
+      } else if (table && (ordinaryAllowedMeasurementTables.has(table) || isLearnMeasurementCollection(table) || extraMeasurementPlaneTables.has(table))) {
+        return
+      } else if (read.source === allowedAuthTombstoneReadSource) {
+        if (read.documents !== 0 || read.bytes !== 0) return
+      } else if (rule.allowOrdinaryPreReads && table) {
+        continue
+      } else {
         return
       }
     }
     if (!sawEmptyMeasurement) return
-  } else if (observed.reads.length !== 0) {
+  } else if (reads.length !== 0) {
     return
   }
   return { message: rule.message }
@@ -237,11 +286,11 @@ export function inertProof(options: {
   if (id) return { kind: 'measurement-id', path: id.path, table: id.table, ...(id.array ? { array: true } : {}) }
   const reason = measurementOnlyReason(validator, tables, options.measurementOnly)
   if (!reason) return { kind: 'measurement-only' }
-  if (options.readOnly && options.readOnly() === undefined) return { kind: 'read-only-call-graph' }
   if (observed.outcome.kind === 'error' && observed.reads.length === 0
     && options.scheduledRequiresAuth && options.scheduledRequiresAuth() === undefined) {
     return { kind: 'scheduled-requires-auth' }
   }
+  if (options.readOnly && options.readOnly() === undefined) return { kind: 'read-only-call-graph' }
   throw new Error(`${definition.id} inertWhileOff needs an allowlisted disabled response, a required measurement-plane id argument, `
     + `or a measurement-only call graph (${reason})`)
 }
@@ -251,11 +300,12 @@ export function assertInertReplay(options: {
   actual: Observation
   validator: JSONValue | undefined
   tables: ReadonlySet<string>
+  charges?: readonly ExtraRead[]
   measurementOnly?: () => string | undefined
   readOnly?: () => string | undefined
   scheduledRequiresAuth?: () => string | undefined
 }) {
-  const { item, actual, validator, tables } = options
+  const { item, actual, validator, tables, charges = [] } = options
   if (!item.definition.inertWhileOff) return
   const id = item.definition.id
   if (!item.inert || !item.base) throw new Error(`${id} inertWhileOff evidence is missing its base proof`)
@@ -265,7 +315,7 @@ export function assertInertReplay(options: {
     throw new Error(`${id} inertWhileOff disabled response changed on the PR`)
   }
   if (proof.kind === 'disabled-error') {
-    const matched = matchDisabledError(actual, tables)
+    const matched = matchDisabledError(actual, tables, charges)
     if (!matched || matched.message !== proof.message) {
       throw new Error(`${id} inertWhileOff disabled error changed on the PR`)
     }
@@ -283,7 +333,8 @@ export function assertInertReplay(options: {
   }
   if (proof.kind === 'scheduled-requires-auth') {
     const authReason = options.scheduledRequiresAuth ? options.scheduledRequiresAuth() : 'no call-graph analysis'
-    if (actual.outcome.kind !== 'error' || actual.reads.length !== 0 || authReason) {
+    const remainingReads = stripChargedZeroDocReads(actual.reads, charges)
+    if (actual.outcome.kind !== 'error' || remainingReads.length !== 0 || authReason) {
       throw new Error(`${id} inertWhileOff scheduled auth guard changed on the PR${authReason ? ` (${authReason})` : ''}`)
     }
   }

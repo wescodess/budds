@@ -47,7 +47,7 @@ export function createResponsePrivacyReadContext<T extends ReadCtx>(ctx: T, user
         return result
       }
       if (property === 'query') return (...args: unknown[]) => {
-        charge()
+        if (args[0] !== 'learnSessionStates') charge()
         return Reflect.apply(method, target, args)
       }
       return method.bind(target)

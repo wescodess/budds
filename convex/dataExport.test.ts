@@ -485,8 +485,10 @@ describe('dataExport paginated queries', () => {
         const blueprintId = await ctx.db.insert('learnBlueprints', { userId: USER_A.tokenIdentifier, learningVoidId: voidId, revision: 1, createdAt: 1 })
         const revisionId = await ctx.db.insert('learnBlueprintRevisions', { userId: USER_A.tokenIdentifier, blueprintId, learningVoidId: voidId, revision: 1, recordRevision: 1, status: 'draft', generationInputDigest: 'sha256:private-generation-input', generationRequestId: 'private-generation-request', createdAt: 1, updatedAt: 1 })
         const objectiveId = await ctx.db.insert('learnObjectives', { userId: USER_A.tokenIdentifier, blueprintRevisionId: revisionId, order: 1, title: 'Objective' })
-        const planId = await ctx.db.insert('studyPlans', { userId: USER_A.tokenIdentifier, learningVoidId: voidId, revision: 1, createdAt: 1 })
+        const planId = await ctx.db.insert('studyPlans', { userId: USER_A.tokenIdentifier, learningVoidId: voidId, revision: 1, createdAt: 1,
+          hasCarriedApplications: false })
         const planRevisionId = await ctx.db.insert('studyPlanRevisions', { userId: USER_A.tokenIdentifier, studyPlanId: planId, learningVoidId: voidId, revision: 1, status: 'draft', createdAt: 1 })
+        await ctx.db.patch(planId, { legacyCarriesConverted: true, legacyCarryConversion: { headRevisionId: planRevisionId, cursor: 'internal', pending: [] } })
         const sessionId = await ctx.db.insert('studySessions', { userId: USER_A.tokenIdentifier, studyPlanRevisionId: planRevisionId, primaryObjectiveId: objectiveId, status: 'planned', revision: 1, scheduledStartAt: 1 })
         const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: USER_A.tokenIdentifier, learningVoidId: voidId, origin: 'folder_document', externalKey: `document:${docId}?token=identity-secret`, canonicalUrl: 'https://user:password@example.com/capability/identity-secret?token=secret#fragment', publicLocator: 'https://example.com/capability/identity-secret?token=secret#fragment', privateLocator: 'https://example.com/capability/identity-secret?token=secret#fragment', folderDocumentId: docId, title: 'private-source.txt' })
         const manifestId = await ctx.db.insert('learnFolderSourceManifests', { userId: USER_A.tokenIdentifier, learningVoidId: voidId, blueprintRevisionId: revisionId, rootFolderId: folderId, expectedVoidRevision: 1, expectedBlueprintRecordRevision: 1, recordRevision: 2, status: 'frozen', coverage: 'complete', idempotencyKey: 'private-manifest-key', requestFingerprint: 'private-manifest-fingerprint', explicitDocumentIds: [docId], explicitDocumentCursor: 1, nextFolderOrder: 1, nextEntryOrder: 1, entryCount: 1, availableCount: 1, unavailableCount: 0, createdAt: 1, frozenAt: 2 })
@@ -549,6 +551,12 @@ describe('dataExport paginated queries', () => {
         await ctx.db.insert('learnPlanAuditEvents', { userId: USER_A.tokenIdentifier, learningVoidId: ids.voidId, reasonCode: 'preview_feasible', details: '{"pinned":true}', createdAt: 1 })
       })
       for (const collection of collections) expect((await asUser.query(api.dataExport.getUserDataPage, { authorizationId: await authorizeExport(asUser), collection, paginationOpts: { cursor: null, numItems: 8 } })).page).toHaveLength(1)
+      const studyPlan = (await asUser.query(api.dataExport.getUserDataPage, {
+        authorizationId: await authorizeExport(asUser), collection: 'studyPlans', paginationOpts: { cursor: null, numItems: 8 },
+      })).page[0]
+      expect(studyPlan).not.toHaveProperty('hasCarriedApplications')
+      expect(studyPlan).not.toHaveProperty('legacyCarriesConverted')
+      expect(studyPlan).not.toHaveProperty('legacyCarryConversion')
       expect((await asUser.query(api.dataExport.getUserDataPage, { authorizationId: await authorizeExport(asUser), collection: 'learnSourceExcerpts', paginationOpts: { cursor: null, numItems: 8 } })).page[0]).not.toHaveProperty('excerpt')
       expect((await asUser.query(api.dataExport.getUserDataPage, { authorizationId: await authorizeExport(asUser), collection: 'learnSourceExcerpts', paginationOpts: { cursor: null, numItems: 8 } })).page[0]).not.toHaveProperty('privateLocator')
       const blueprintRevision = (await asUser.query(api.dataExport.getUserDataPage, { authorizationId: await authorizeExport(asUser), collection: 'learnBlueprintRevisions', paginationOpts: { cursor: null, numItems: 8 } })).page[0]

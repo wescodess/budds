@@ -4,6 +4,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 type ReadCtx = QueryCtx | MutationCtx
 export type ArtifactLineageInvocation<C extends ReadCtx = ReadCtx> = {
   ctx: QueryCtx
+  pinnedInstructionalContentId?: Id<'sessionContent'>
   memo<T>(key: string, operation: () => Promise<T>): Promise<T>
   get<T extends TableNames>(id: Id<T>): Promise<Doc<T> | null>
   read<T>(operation: () => Promise<T>): Promise<T>
@@ -17,7 +18,8 @@ export function copyArtifactLineageValue<T>(value: T): T {
   return value
 }
 
-export async function withArtifactLineageInvocation<C extends ReadCtx, R>(ctx: C, operation: (scope: ArtifactLineageInvocation<C>) => Promise<R>): Promise<R> {
+export async function withArtifactLineageInvocation<C extends ReadCtx, R>(ctx: C, operation: (scope: ArtifactLineageInvocation<C>) => Promise<R>,
+  pinnedInstructionalContentId?: Id<'sessionContent'>): Promise<R> {
   const memory = new Map<string, unknown>()
   let generation = 0
   let active = true
@@ -33,6 +35,7 @@ export async function withArtifactLineageInvocation<C extends ReadCtx, R>(ctx: C
   }
   const scope: ArtifactLineageInvocation<C> = {
     ctx,
+    pinnedInstructionalContentId,
     memo,
     get: id => memo(`row:${id}`, () => ctx.db.get(id)),
     async read(read) { requireActive(); return copyArtifactLineageValue(await read()) },

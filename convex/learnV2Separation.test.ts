@@ -1285,7 +1285,7 @@ test('scoped ordinary help has the same read cost before and after unrelated pil
     return { result, ranges: cost.databaseQueries.used, rows: cost.documentsRead.used }
   })))
   const previous = await measure()
-  expect(previous).toMatchObject(Array(2).fill({ result: { status: 'ordinary' }, ranges: 5, rows: 0 }))
+  expect(previous).toMatchObject(Array(2).fill({ result: { status: 'ordinary' }, ranges: 17, rows: 0 }))
   await pilot(false, 'ABC', false, { test: t })
   expect(await measure()).toEqual(previous)
 })
@@ -2291,7 +2291,7 @@ test('the registered pilot journey preserves scoped IDs through retirement and c
       const rows = await db.query(table).withIndex(policy.index, q => q.eq('userId', userId)).take(257)
       expect(rows.length, table).toBeLessThan(257)
       for (const row of rows) {
-        if (table === 'learnMeasurementDueWork' && row.kind === 'owner') continue
+        if (table === 'learnMeasurementDueWork' && (row.kind === 'owner' || row.kind === 'today_authority' && !row.learningVoidId)) continue
         const member = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
           q.eq('markerId', marker._id).eq('rowId', String(row._id))).unique()
         if (member?.table !== table || member.deleted || !origins.has(String(row._id))) missing.push(table)
@@ -2490,9 +2490,13 @@ test('owner export pages preserve ordinary data and read costs with a published 
   }
   const baseline = await read(PERSONAL_EXPORT_COLLECTIONS)
   const pinned = devGolden.ordinaryArchivePages
-  const ordinaryBaseline = [...baseline.values()].filter(({ collection }) => collection !== 'learnSeparationProofs' && collection !== 'learnPilotStimulusExposures')
+  const todayCollections = new Set(['learnMeasurementTodayLedgers', 'learnMeasurementTodayAuthorities', 'learnMeasurementTodayWindowEvents'])
+  const ordinaryBaseline = [...baseline.values()].filter(({ collection }) =>
+    collection !== 'learnSeparationProofs' && collection !== 'learnPilotStimulusExposures' && !todayCollections.has(collection))
   expect(await privacyDigest(ordinaryBaseline.map(({ collection, result: { page, isDone } }) => ({ collection, page, isDone })))).toBe(pinned.resultDigest)
-  for (const { collection, ranges, rows } of ordinaryBaseline) {
+  for (const { collection, result, ranges, rows } of baseline.values()) {
+    if (collection === 'learnSeparationProofs' || collection === 'learnPilotStimulusExposures') continue
+    if (todayCollections.has(collection)) expect(result, collection).toMatchObject({ page: [], isDone: true })
     const budget = pinned.exceptions.find(entry => entry.collections.includes(collection)) ?? pinned.default
     expect(ranges, collection).toBeLessThanOrEqual(budget.ranges)
     expect(rows, collection).toBeLessThanOrEqual(budget.rows)

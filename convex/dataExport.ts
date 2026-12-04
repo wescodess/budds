@@ -1,3 +1,4 @@
+import { readLearnSessionFromOriginal } from './lib/learnV2SessionStates'
 import { paginationOptsValidator, type PaginationResult } from 'convex/server'
 import { v } from 'convex/values'
 import { isLearnMeasurementCollection, LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
@@ -132,6 +133,11 @@ export const getUserDataPage = pilotQuery({
       const result = await ordinaryPage('learnActivityDecisions')
       return { ...result, page: result.page.map(exportDecision) }
     }
+    if (args.collection === 'studySessions') {
+      const result = await ordinaryPage('studySessions')
+      const rows = await Promise.all(result.page.map(row => readLearnSessionFromOriginal(ctx, row)))
+      return { ...result, page: rows.flatMap(row => row?.userId === userId ? [privateFields(row, PERSONAL_METADATA.studySessions)] : []) }
+    }
     if (args.collection in PERSONAL_METADATA) {
       const collection = args.collection as keyof typeof PERSONAL_METADATA
       const result = await ordinaryPage(collection)
@@ -143,6 +149,10 @@ export const getUserDataPage = pilotQuery({
     switch (args.collection) {
       case 'folders':
         return await ordinaryPage('folders')
+      case 'documents': {
+        const page = await ordinaryPage('documents')
+        return { ...page, page: page.page.map(({ hasTodayAuthorities: _authority, indexingStartedAt: _indexing, ...document }) => document) }
+      }
       case 'conversations':
         return await ordinaryPage('conversations')
       case 'quizzes':
@@ -278,7 +288,10 @@ export const getUserDataPage = pilotQuery({
         return await ordinaryPage('learnAdaptiveThreadDeletionJobs')
       // Retention-class redaction deliberately keeps protected evidence,
       // provider identifiers, quota details, and job internals out of export.
-      case 'learningVoids': return await ordinaryPage('learningVoids')
+      case 'learningVoids': {
+        const result = await ordinaryPage('learningVoids')
+        return { ...result, page: result.page.map(({ hasWorkPlanPins: _pinned, ...row }) => row) }
+      }
       case 'learnBlueprints': return await ordinaryPage('learnBlueprints')
       case 'learnBlueprintRevisions': { const result = await ordinaryPage('learnBlueprintRevisions'); return { ...result, page: result.page.map(({ generationInputDigest: _generationInputDigest, generationRequestId: _generationRequestId, ...row }) => row) } }
       case 'learnMilestones': return await ordinaryPage('learnMilestones')
@@ -297,9 +310,12 @@ export const getUserDataPage = pilotQuery({
       case 'learnObjectiveSources': return await ordinaryPage('learnObjectiveSources')
       case 'learnClaimSupports': { const result = await ordinaryPage('learnClaimSupports'); return { ...result, page: result.page.map(({ sessionContentClaimId: _claimId, sourceExcerptId: _excerptId, ...row }) => row) } }
       case 'masteryRecords': return await ordinaryPage('masteryRecords')
-      case 'studyPlans': return await ordinaryPage('studyPlans')
+      case 'studyPlans': {
+        const result = await ordinaryPage('studyPlans')
+        return { ...result, page: result.page.map(({ hasCarriedApplications: _carried, hasWorkPlanPins: _pinned,
+          legacyCarriesConverted: _converted, legacyCarryConversion: _conversion, ...plan }) => plan) }
+      }
       case 'studyPlanRevisions': return await ordinaryPage('studyPlanRevisions')
-      case 'studySessions': return await ordinaryPage('studySessions')
       case 'studySessionRetrievalObjectives': return await ordinaryPage('studySessionRetrievalObjectives')
       case 'sessionContent': return await ordinaryPage('sessionContent')
       case 'sessionContentBlocks': return await ordinaryPage('sessionContentBlocks')

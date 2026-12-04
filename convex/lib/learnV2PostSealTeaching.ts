@@ -1,3 +1,4 @@
+import { releaseLearnPlanPin } from './learnV2PlanPins'
 import { z } from 'zod'
 import { ConvexError } from 'convex/values'
 import { hasStoredPilotScope, withStoredPilotMembership } from './learnV2PilotBoundary'
@@ -196,8 +197,10 @@ async function blockAuthority(ctx: ReadCtx, userId: string, authority: Authority
   if (lineages.length !== 1) deny()
   const lineage = lineages[0]!
   if (lineage.pilotSpaceId !== content.pilotSpaceId) deny()
+  const pinnedInstruction = authority.row.workPlanPinId && content._id === await instructionalContent(ctx, userId, authority)
+    ? content._id : undefined
   const bound = await resolveArtifactLineageForOwner(ctx, userId, { reference: {
-    artifact: { kind: 'session_block', id: blockId }, key: lineage.key, revision: lineage.revision, payloadDigest: lineage.payloadDigest } }, content.pilotSpaceId !== undefined)
+    artifact: { kind: 'session_block', id: blockId }, key: lineage.key, revision: lineage.revision, payloadDigest: lineage.payloadDigest } }, pinnedInstruction, content.pilotSpaceId !== undefined)
   if (bound.status !== 'bound' || bound.classification !== 'teaching' || !bound.instructionalRegistered
     || bound.cases.length !== 1 || bound.cases.some(value => value.usageClass !== 'instructional')) deny()
   const checkCaseId = authority.row.assessmentPins.kind === 'measurement' ? authority.row.assessmentPins.itemPins.caseId : authority.row.assessmentPins.caseId
@@ -624,6 +627,8 @@ export async function publishPostSealTeachingForOwner(ctx: MutationCtx, userId: 
       source.content.status === 'available' ? source.content.payload : undefined)
     if (source.content.status === 'available') {
       await verifyPublication(ctx, userId, { ...source, content: source.content }, { teachingSourceId: source._id }, teaching.dependencies, teaching.validationDigest)
+      writing = true
+      await releaseLearnPlanPin(ctx, authority.row.workPlanPinId, userId, { assessmentOpportunityId: authority.row._id })
       return { status: 'published' as const }
     }
     if ((await sourceLinks(ctx, userId, { teachingSourceId: source._id })).length) deny()
@@ -635,6 +640,7 @@ export async function publishPostSealTeachingForOwner(ctx: MutationCtx, userId: 
     ctx = await withStoredPilotMembership(ctx, authority.row)
     await writeLinks(ctx, userId, source.learningVoidId, { teachingSourceId: source._id }, teaching.dependencies, now)
     await ctx.db.patch(source._id, { sourceDependencyCount: teaching.dependencies.length, content })
+    await releaseLearnPlanPin(ctx, authority.row.workPlanPinId, userId, { assessmentOpportunityId: authority.row._id })
     return { status: 'published' as const }
   } catch (error) {
     if (writing) throw error

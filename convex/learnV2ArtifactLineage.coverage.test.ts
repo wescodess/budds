@@ -53,6 +53,8 @@ const coverage = {
       status: 'Lifecycle admission is checked separately; it is not teaching content.',
       failureReason: 'Failure diagnostics are separate from current lifecycle admission.',
       indexJobId: 'Index attempt identity does not change backing content.',
+      indexingStartedAt: 'The Today ledger checks this timestamp for availability. Backing content is pinned separately.',
+      hasTodayAuthorities: 'Internal marker for journaling authority loss to affected Today checks.',
       taskId: 'Workflow parent; current artifact/source access is checked separately.',
     },
   },
@@ -202,6 +204,7 @@ const coverage = {
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
       pilotScoped: 'Family admission verifies the family scope against the live Void.',
+      hasTodayAuthorities: 'Internal marker for journaling family evidence loss to affected Today checks.',
       storageVersion: 'Storage format marker, not teaching content.',
       createdAt: 'Creation time is operational; returned content ordering is pinned separately.',
       evidenceStatus: 'Current evidence availability is checked separately from the immutable pin.',

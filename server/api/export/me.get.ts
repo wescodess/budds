@@ -11,6 +11,8 @@ import { requireRateLimit } from '../../utils/rate-limit'
 const EXPORT_PAGE_SIZE = 8
 
 export const EXPORT_COLLECTIONS = PERSONAL_EXPORT_COLLECTIONS
+const TODAY_OPERATIONAL_COLLECTIONS = new Set(['learnMeasurementTodayLedgers', 'learnMeasurementTodayAuthorities', 'learnMeasurementTodayWindowEvents'])
+const includeCollection = (collection: string) => LEARN_MEASUREMENT_CAPABILITIES.responses || !TODAY_OPERATIONAL_COLLECTIONS.has(collection)
 
 type ExportCollection = typeof EXPORT_COLLECTIONS[number]
 type ExportRow = Record<string, unknown> & { _id: string }
@@ -285,7 +287,7 @@ export default definePilotRoute(async (event) => {
 
   ;(async () => {
     try {
-      for (const collection of EXPORT_COLLECTIONS) {
+      for (const collection of EXPORT_COLLECTIONS.filter(includeCollection)) {
         const pilotCollection = Object.hasOwn(PILOT_EXPORT_FLAGS, collection)
         if (collection === 'learnSeparationProofs' && !LEARN_MEASUREMENT_CAPABILITIES.responses) continue
         if (pilotCollection && !metadata.pilotCollections?.some(table => table === collection)) continue
@@ -308,7 +310,8 @@ export default definePilotRoute(async (event) => {
         },
         measurementStorage: {
           version: LEARN_MEASUREMENT_STORAGE_VERSION,
-          policies: LEARN_MEASUREMENT_STORAGE_MANIFEST.filter(entry => !Object.hasOwn(PILOT_EXPORT_FLAGS, entry.table) || Object.hasOwn(counts, entry.table))
+          policies: LEARN_MEASUREMENT_STORAGE_MANIFEST.filter(entry =>
+            includeCollection(entry.table) && (!Object.hasOwn(PILOT_EXPORT_FLAGS, entry.table) || Object.hasOwn(counts, entry.table)))
             .map(entry => ({ collection: entry.table, projection: entry.export })),
           omitted: ['unseen_prompts', 'keys', 'private_rubrics', 'solutions', 'private_evidence', 'scorer_payloads', 'assignment_seeds', 'viewer_grants'],
         },

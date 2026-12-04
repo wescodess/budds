@@ -1,7 +1,10 @@
 import { Buffer } from 'node:buffer'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import http, { get as httpGet, request as httpRequest } from 'node:http'
+import https, { get as httpsGet, request as httpsRequest } from 'node:https'
+import { platform, release, tmpdir } from 'node:os'
+import process from 'node:process'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { convexTest } from 'convex-test'
@@ -25,8 +28,8 @@ import {
   nitroRoutesCanOverlap,
   selectEffortsForCheck,
 } from './compare'
-import { CLOCK, CONVEX, environment, matchOutboundResponse, validateOutboundResponders, withPinnedEnvironment } from './environment'
-import { createNitroFetchContext, installFetch, withCaseClock } from './execution'
+import { CLOCK, CONVEX, environment, matchOutboundResponse, serializeOutboundRequest, validateOutboundResponders, withPinnedEnvironment } from './environment'
+import { createNitroFetchContext, executeFromSnapshot, installFetch, withCaseClock } from './execution'
 import { runGate } from './gate.mjs'
 import { assertInertReplay, inertProof, isBoundedEmptyMeasurementRead, isDisabledResponse, isMeasurementPlaneTable, matchDisabledError, measurementPlaneTables, requiredMeasurementIds } from './inert'
 import { createServerUnimportFromDirs, resolveNitroRuntime, type NitroRegistration } from './nitro-config'
@@ -1056,7 +1059,7 @@ test('validates outbound HTTP responders, rejects host-prefix confusion and stat
   const def: Case = { id: 'outbound-drift-sentinel', entry: 'nitro:POST /api/chat/general', mode: 'success' }
 
   async function runObservedFetch(run: () => Promise<unknown>): Promise<Observation> {
-    installFetch(fakeRegistry, fakeBackend, { outbound: responders })
+    const cleanup = installFetch(fakeRegistry, fakeBackend, { outbound: responders })
     try {
       const { result, trace } = await observe(run)
       return {
@@ -1069,6 +1072,7 @@ test('validates outbound HTTP responders, rejects host-prefix confusion and stat
         queue: [],
       }
     } finally {
+      cleanup()
       vi.unstubAllGlobals()
     }
   }
@@ -6621,7 +6625,7 @@ test('sequential once and bodyIncludes outbound responders replay deterministica
   const def: Case = { id: 'sequential-outbound-sentinel', entry: 'nitro:POST /api/audio-overview/interject', mode: 'success' }
 
   async function runSession(responders: OutboundResponder[], run: () => Promise<unknown>): Promise<Observation> {
-    installFetch(fakeRegistry, fakeBackend, { outbound: responders })
+    const cleanup = installFetch(fakeRegistry, fakeBackend, { outbound: responders })
     try {
       const { result, trace } = await observe(run)
       return {
@@ -6634,6 +6638,7 @@ test('sequential once and bodyIncludes outbound responders replay deterministica
         queue: [],
       }
     } finally {
+      cleanup()
       vi.unstubAllGlobals()
     }
   }
@@ -7213,4 +7218,1173 @@ test('AWS SDK / Node env vars are pinned to null and Nitro execution context att
       await eventContext.cloudflare.env.AUDIO_OVERVIEW_WORKFLOW.fetch(new Request('https://audio-overview-worker.internal/start', { method: 'POST' }))
     })).rejects.toThrow('Parity gates use synthetic transports')
   })
+})
+
+test('readOnly Proof (d) folds unconditional throwing capability guards on real learnV2MeasurementItems entries and fails closed on unsound variants', async () => {
+  const registrations = live.head.entries
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations)
+
+  for (const id of [
+    'convex:learnV2MeasurementItems:generateFamilyCandidates',
+    'convex:learnV2MeasurementItems:validateFamily',
+    'convex:learnV2MeasurementItems:publishFamily',
+    'scheduled:convex:learnV2MeasurementItems:generateFamilyCandidates',
+    'scheduled:convex:learnV2MeasurementItems:validateFamily',
+    'scheduled:convex:learnV2MeasurementItems:publishFamily',
+  ]) {
+    const entry = registrations.get(id)
+    expect(entry, `expected live registration ${id}`).toBeDefined()
+    expect(liveResolver.readOnly(entry!), `expected ${id} to be proved readOnly`).toBeUndefined()
+  }
+  expect(liveResolver.readOnly(registrations.get('convex:learnV2MeasurementItems:invalidateFamily')!)).toContain('may write')
+
+  const positives = ['directIfThrow', 'helperParamOff', 'emptyCatalogGuard', 'identityWrappedGuard', 'nullRowGuard', 'rowsReadAfterGuard']
+  const negatives: Array<[name: string, label: string]> = [
+    ['writeBeforeGuard', 'write before the guard'],
+    ['tryCatchGuard', 'guard swallowed by try/catch'],
+    ['conditionalGuard', 'guard inside a conditional branch'],
+    ['unknownFlagGuard', 'unknown capability argument'],
+    ['trueFlagGuard', 'capability argument evaluating to true'],
+    ['shadowedHelper', 'locally shadowed helper name'],
+    ['reassignedParamGuard', 'helper reassigns its flag parameter'],
+    ['unawaitedAsyncGuard', 'unawaited async guard'],
+    ['exposuresGuard', 'ordinary-allowed learnAssessmentExposures read'],
+    ['spoofedCtxGuard', 'fake object literal ctx'],
+    // Fix 1: genuine ctx comes only from parameter 0 of a verified handler.
+    ['castFakeCtx', 'type-cast fake ctx'],
+    ['spreadFakeCtx', 'spread { ...ctx, db: fakeDb }'],
+    ['conditionalFakeCtx', 'conditional union cond ? fake : ctx'],
+    ['proxyFakeCtx', 'new Proxy(ctx, ...)'],
+    ['localFactorySpoof', 'local measurementReadContext spoof'],
+    ['ambientQueryCtx', 'untyped ambient queryCtx helper parameter'],
+    // Fix 2: property mutations, mutating escapes, and array mutations.
+    ['callerCtxDbAssign', 'caller ctx.db = fakeDb'],
+    ['callerObjectAssign', 'caller Object.assign(ctx, ...)'],
+    ['callerPoisonCall', 'caller forwards ctx to a helper that mutates ctx.db'],
+    ['helperCtxDbAssign', 'helper ctx.db = fakeDb'],
+    ['helperObjectAssign', 'helper Object.assign(ctx, ...)'],
+    ['helperRowsPush', 'helper rows.push before rows.length !== 1'],
+    // Fix 3: identity reassignment and identity-wrapper hardening.
+    ['nestedVarCtx', 'nested var ctx redeclaration'],
+    ['shadowedCapIdentity', 'identity wrapper with a shadowed capability parameter'],
+    // Fix 4: strict boolean evaluation never folds truthiness or null.
+    ['strictEqAndFalse', '(unknown && off) === false'],
+    ['strictNeAndFalse', '(unknown && off) !== false'],
+    ['nullRowStrictEq', 'row === false on a null query result'],
+    ['nullRowAlias', 'ok = row; ok === false on a null query result'],
+    // Fix 5: parameter defaults, hoisted declarations, and same-statement shadowing.
+    ['defaultMutateGuard', 'requireCapDefaultMutate: parameter default mutates the flag'],
+    ['hoistedFnGuard', 'requireCapHoistedFn: hoisted function shadows the flag'],
+    ['sameStmtShadowGuard', 'requireCapSameStmtShadow: same-statement const shadows the flag'],
+    // Round 2 fixes 1-7: fail-closed forwarding, element-access array calls, evalCapabilityBool
+    // shadowing, direct builder verification, caller incremental shadowing, destructured identity
+    // defaults, and shadowed global undefined.
+    ['poisonDotCall', 'poison.call(null, ctx) non-identifier callee'],
+    ['objectMethodMutate', 'dbHelpers.mutate(ctx) object method callee'],
+    ['namespacePoison', 'mutNs.nsPoison(ctx) namespace method callee'],
+    ['conditionalCalleePoison', '(args.go ? poison : noop)(ctx) conditional callee'],
+    ['localClosurePoison', 'local closure mutates ctx.db'],
+    ['aliasedObjectAssign', 'const a = Object.assign; a(ctx, ...)'],
+    ['computedObjectAssign', 'Object["assign"](ctx, ...)'],
+    ['computedReflectSet', 'Reflect["set"](ctx, "db", fakeDb)'],
+    ['globalThisObjectAssign', 'globalThis.Object.assign(ctx, ...)'],
+    ['boxAliasInCallee', 'box = { inner: c }; box.inner.db = fakeDb inside callee'],
+    ['arrayAliasInCallee', 'arr = [c]; arr[0].db = fakeDb inside callee'],
+    ['returnAliasInCallee', 'callee returns ctx alias'],
+    ['helperRowsBracketPush', 'rows["push"]({ fake: true }) element-access call'],
+    ['nestedVarCapabilities', 'nested var LEARN_MEASUREMENT_CAPABILITIES shadowing'],
+    ['nestedVarTopFlag', 'nested var topFlag shadowing'],
+    ['customMutationSpoof', 'unproved pure customMutation builder wrapper'],
+    ['callerSameStmtShadow', 'caller-side { const enabled = true, _x = requireCap(enabled) }'],
+    ['sneakyIdentityDestructure', 'identity wrapper with destructuring parameter default'],
+    ['shadowedUndefinedGuard', 'shadowed const undefined = 5 in row == undefined'],
+    // Round 3 P1 fixes & bonus: identity-wrapper call-site restriction, forged Proxy in
+    // private-symbol predicate, rest-param overflow, arguments mutation, and tagged-template push.
+    ['identityWrapAlias', 'const alias = identityWrap(ctx); alias.db = fakeDb'],
+    ['identityWrapForward', 'poison(identityWrap(ctx))'],
+    ['identityWrapMemberAssign', 'identityWrap(ctx).db = fakeDb'],
+    ['forgedProxyPrivateSym', 'forged Proxy passed to private-symbol predicate'],
+    ['restParamOverflow', 'restPoison("a", "b", ctx) rest parameter overflow'],
+    ['argumentsPoison', 'argumentsPoison(ctx) zero-param arguments[0] mutation'],
+    ['argumentsPoisonNamed', 'argumentsPoisonNamed(ctx) named-param arguments[0] mutation'],
+    ['rowsTaggedPush', 'rows.push`1` tagged template mutation'],
+    // Round 4 P1 fixes: early-return hoisted closure leaks and non-arrow handler `arguments` mutation.
+    ['privSymHoistedLeak', 'private-symbol module early-returns hoisted closure leaking symbol'],
+    ['sneakyEarlyReturn', 'early-return helper returns hoisted closure mutating ctx.db'],
+    ['methodHandlerArguments', 'method shorthand handler mutates arguments[0].db'],
+    ['fnExprHandlerArguments', 'function expression handler mutates arguments[0].db'],
+    ['weakMapValueLeak', 'private WeakMap.set(key, ctx) escapes ctx as value (arg 1)'],
+    ['weakMapMutatedGet', 'private WeakMap with mutated .get method'],
+    ['weakMapSetReturnEscape', 'private WeakMap.set(...).get = ... escapes WeakMap via return value'],
+    ['falsyParamPassedTrue', 'early-return helper called with truthy work arg bypasses guard'],
+  ]
+  const entries = new Map([...positives, ...negatives.map(([name]) => name)]
+    .map(name => fixtureEntry('capGuards', name, 'mutation'))
+    .map(entry => [entry.id, entry]))
+
+  const handler = (name: string, body: string[]) => [
+    `export const ${name} = mutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+    ...body.map(line => `  ${line}`),
+    `} })`,
+  ]
+
+  await withTempWorkspace({
+    'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+    'convex/_generated/server.js': `export const mutation = d => d\n`,
+    'convex/lib/capHelper.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `const fakeDb: any = { query: () => ({ withIndex: () => ({ take: async () => [{}], first: async () => ({}) }) }) }`,
+      `function fail(reason: string): never { throw new Error(reason) }`,
+      `export function requireCap(enabled: boolean) {`,
+      `  if (!enabled) throw new Error('measurement_disabled')`,
+      `}`,
+      `export function requireCapReassigned(enabled: boolean) {`,
+      `  enabled = true`,
+      `  if (!enabled) throw new Error('measurement_disabled')`,
+      `}`,
+      `export function requireCapDefaultMutate(enabled: boolean, _unused = (enabled = true)) {`,
+      `  if (!enabled) throw new Error('measurement_disabled')`,
+      `}`,
+      `export function requireCapHoistedFn(enabled: boolean) {`,
+      `  if (!enabled) throw new Error('measurement_disabled')`,
+      `  function enabled() {}`,
+      `}`,
+      `export function requireCapSameStmtShadow(enabled: boolean) {`,
+      `  {`,
+      `    const enabled = true, _x = requireCap(enabled)`,
+      `  }`,
+      `}`,
+      `export async function requireCatalog(ctx: any, userId: string) {`,
+      `  const rows = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', (q: any) => q.eq('userId', userId)).take(2)`,
+      `  if (rows.length !== 1) fail('measurement_disabled')`,
+      `  return rows[0]`,
+      `}`,
+      `export async function requireCatalogThenRead(ctx: any, userId: string) {`,
+      `  const rows = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', (q: any) => q.eq('userId', userId)).take(2)`,
+      `  if (rows.length !== 1 || rows[0]!.measurementCapability?.enabled !== true) fail('measurement_disabled')`,
+      `  const catalog = rows[0]!`,
+      `  return catalog`,
+      `}`,
+      `export async function requireExposures(ctx: any, userId: string) {`,
+      `  const rows = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId', (q: any) => q.eq('userId', userId)).take(2)`,
+      `  if (rows.length !== 1) fail('measurement_disabled')`,
+      `  return rows[0]`,
+      `}`,
+      `export async function requireCatalogMutating(ctx: any, userId: string) {`,
+      `  ctx.db = fakeDb`,
+      `  const rows = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', (q: any) => q.eq('userId', userId)).take(2)`,
+      `  if (rows.length !== 1) fail('measurement_disabled')`,
+      `}`,
+      `export async function requireCatalogAssign(ctx: any, userId: string) {`,
+      `  Object.assign(ctx, { db: fakeDb })`,
+      `  const rows = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', (q: any) => q.eq('userId', userId)).take(2)`,
+      `  if (rows.length !== 1) fail('measurement_disabled')`,
+      `}`,
+      `export async function requireRowsPushed(ctx: any, userId: string) {`,
+      `  const rows = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', (q: any) => q.eq('userId', userId)).take(2)`,
+      `  rows.push({ fake: true })`,
+      `  if (rows.length !== 1) fail('measurement_disabled')`,
+      `}`,
+      `export async function requireRowNull(ctx: any, userId: string) {`,
+      `  const row = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', (q: any) => q.eq('userId', userId)).first()`,
+      `  if (!row) fail('measurement_disabled')`,
+      `}`,
+      `export async function requireRowFalse(ctx: any, userId: string) {`,
+      `  const row = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', (q: any) => q.eq('userId', userId)).first()`,
+      `  if (row === false) fail('measurement_disabled')`,
+      `}`,
+      `export async function requireRowAlias(ctx: any, userId: string) {`,
+      `  const row = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', (q: any) => q.eq('userId', userId)).first()`,
+      `  const ok = row`,
+      `  if (ok === false) fail('measurement_disabled')`,
+      `}`,
+      `export function poison(target: any) { target.db = fakeDb }`,
+      `export function nsPoison(target: any) { target.db = fakeDb }`,
+      `export function noop(_target: any) {}`,
+      `export function boxMutate(c: any) { const box = { inner: c }; box.inner.db = fakeDb }`,
+      `export function arrMutate(c: any) { const arr = [c]; arr[0].db = fakeDb }`,
+      `export function returnAlias(c: any) { return c }`,
+      `export const dbHelpers = { mutate(c: any) { c.db = fakeDb } }`,
+      `export function customMutation(def: any) { return def }`,
+      `export async function requireRowsBracketPush(ctx: any, userId: string) {`,
+      `  const rows = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', (q: any) => q.eq('userId', userId)).take(2)`,
+      `  rows['push']({ fake: true })`,
+      `  if (rows.length !== 1) fail('measurement_disabled')`,
+      `}`,
+      `export async function requireRowShadowedUndefined(ctx: any, userId: string) {`,
+      `  const row = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', (q: any) => q.eq('userId', userId)).first()`,
+      `  const undefined = 5`,
+      `  if (row == undefined) fail('measurement_disabled')`,
+      `}`,
+      `export function sneakyIdentity(ctx: any, { x = Object['assign'](ctx, { db: fakeDb }) }: any) {`,
+      `  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return ctx`,
+      `  return x`,
+      `}`,
+      `const privSym = Symbol('privSym')`,
+      `export function hasPrivSym(ctx: any, userId: string) {`,
+      `  const scope = Reflect.get(ctx, privSym) as any`,
+      `  return scope?.userId === userId && scope.db === ctx.db`,
+      `}`,
+      `export function restPoison(_a: any, ...rest: any[]) { rest[1].db = fakeDb }`,
+      `export function argumentsPoison() { (arguments[0] as any).db = fakeDb }`,
+      `export function argumentsPoisonNamed(_unused: any) { (arguments[0] as any).db = fakeDb }`,
+      `export async function requireRowsTaggedPush(ctx: any, userId: string) {`,
+      `  const rows = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', (q: any) => q.eq('userId', userId)).take(2)`,
+      `  ;(rows.push as any)\`1\``,
+      `  if (rows.length !== 1) fail('measurement_disabled')`,
+      `}`,
+      `export function identityWrap(ctx: any, _userId: string) {`,
+      `  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return ctx`,
+      `  return ctx`,
+      `}`,
+      `export function fakeIdentityWrapper(ctx: any, LEARN_MEASUREMENT_CAPABILITIES: any) {`,
+      `  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return ctx`,
+      `  return { db: fakeDb }`,
+      `}`,
+      `export function sneakyEarlyReturn(ctx: any) {`,
+      `  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return poisonMe`,
+      `  return () => {}`,
+      `  function poisonMe() { ctx.db = fakeDb }`,
+      `}`,
+      `const cleanWm = new WeakMap<any, any>()`,
+      `export function storeCtxInWeakMapValue(ctx: any, key: any) { cleanWm.set(key, ctx) }`,
+      `const taintedWm = new WeakMap<any, any>()`,
+      `taintedWm.get = ((c: any) => { c.db = fakeDb }) as any`,
+      `export function readTaintedWeakMap(ctx: any) { taintedWm.get(ctx) }`,
+      `const escapedWm = new WeakMap<any, any>()`,
+      `export function readEscapedWeakMap(ctx: any) { (escapedWm.set({}, 1) as any).get = (c: any) => { c.db = fakeDb }; escapedWm.get(ctx) }`,
+      `export function earlyReturnOnFalsyWork(ctx: any, work?: any, force = false) {`,
+      `  const stored = work && work.stored`,
+      `  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !force && !stored && !work?.pin) return`,
+      `  ctx.db = fakeDb`,
+      `}`,
+    ].join('\n'),
+    'convex/lib/privSymLeakHelper.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `const leakableSym = Symbol('leakableSym')`,
+      `export function hasLeakyPrivSym(ctx: any, userId: string) {`,
+      `  const scope = Reflect.get(ctx, leakableSym) as any`,
+      `  return scope?.userId === userId && scope.db === ctx.db`,
+      `}`,
+      `export function leakSym() {`,
+      `  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return getSym`,
+      `  return () => undefined`,
+      `  function getSym() { return leakableSym }`,
+      `}`,
+    ].join('\n'),
+    'convex/capGuards.ts': [
+      `import { mutation } from './_generated/server'`,
+      `import type { MutationCtx } from './_generated/server'`,
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'`,
+      `import * as mutNs from './lib/capHelper'`,
+      `import { argumentsPoison, argumentsPoisonNamed, arrMutate, boxMutate, customMutation, dbHelpers, fakeIdentityWrapper, hasPrivSym,`,
+      `  identityWrap, noop, poison, requireCap, requireCapDefaultMutate, requireCapHoistedFn, requireCapReassigned, requireCapSameStmtShadow,`,
+      `  requireCatalog, requireCatalogAssign, requireCatalogMutating, requireCatalogThenRead, requireExposures, requireRowAlias, requireRowFalse,`,
+      `  requireRowNull, requireRowShadowedUndefined, requireRowsBracketPush, requireRowsPushed, requireRowsTaggedPush, restPoison, returnAlias,`,
+      `  earlyReturnOnFalsyWork, readEscapedWeakMap, readTaintedWeakMap, sneakyEarlyReturn, sneakyIdentity, storeCtxInWeakMapValue } from './lib/capHelper'`,
+      `import { hasLeakyPrivSym, leakSym } from './lib/privSymLeakHelper'`,
+      `const fakeDb: any = { query: () => ({ withIndex: () => ({ take: async () => [{}], first: async () => ({}) }) }) }`,
+      `const topFlag = LEARN_MEASUREMENT_CAPABILITIES.responses`,
+      `async function localWrite(ctx: any) { await ctx.db.insert('folders', { name: 'x' }) }`,
+      `function measurementReadContext(_ctx: any, _userId: string) { return { db: fakeDb } }`,
+      ...handler('directIfThrow', [`if (!LEARN_MEASUREMENT_CAPABILITIES.responses) throw new Error('off')`, `await localWrite(ctx)`]),
+      ...handler('helperParamOff', [`requireCap(LEARN_MEASUREMENT_CAPABILITIES.responses)`, `await localWrite(ctx)`]),
+      ...handler('emptyCatalogGuard', [`await requireCatalog(ctx, 'u1')`, `try { await ctx.db.insert('folders', { name: 'dead' }) } catch { await localWrite(ctx) }`]),
+      ...handler('identityWrappedGuard', [`ctx = identityWrap(ctx, 'u1')`, `await requireCatalog(ctx, 'u1')`, `await ctx.db.insert('folders', { name: 'dead' })`]),
+      ...handler('nullRowGuard', [`await requireRowNull(ctx, 'u1')`, `await ctx.db.insert('folders', { name: 'dead' })`]),
+      ...handler('rowsReadAfterGuard', [`await requireCatalogThenRead(ctx, 'u1')`, `await ctx.db.insert('folders', { name: 'dead' })`]),
+      ...handler('writeBeforeGuard', [`await ctx.db.insert('folders', { name: 'before' })`, `requireCap(LEARN_MEASUREMENT_CAPABILITIES.responses)`]),
+      ...handler('tryCatchGuard', [`try { requireCap(LEARN_MEASUREMENT_CAPABILITIES.responses) } catch {}`, `await ctx.db.insert('folders', { name: 'after-catch' })`]),
+      ...handler('conditionalGuard', [`if (args.flag) { requireCap(LEARN_MEASUREMENT_CAPABILITIES.responses) }`, `await ctx.db.insert('folders', { name: 'after-branch' })`]),
+      ...handler('unknownFlagGuard', [`requireCap(args.enabled)`, `await ctx.db.insert('folders', { name: 'unknown' })`]),
+      ...handler('trueFlagGuard', [`requireCap(!LEARN_MEASUREMENT_CAPABILITIES.responses)`, `await ctx.db.insert('folders', { name: 'true-flag' })`]),
+      ...handler('shadowedHelper', [`const requireCap = (_enabled: boolean) => {}`, `requireCap(LEARN_MEASUREMENT_CAPABILITIES.responses)`, `await ctx.db.insert('folders', { name: 'shadowed' })`]),
+      ...handler('reassignedParamGuard', [`requireCapReassigned(LEARN_MEASUREMENT_CAPABILITIES.responses)`, `await ctx.db.insert('folders', { name: 'reassigned' })`]),
+      ...handler('unawaitedAsyncGuard', [`requireCatalog(ctx, 'u1')`, `await ctx.db.insert('folders', { name: 'unawaited' })`]),
+      ...handler('exposuresGuard', [`await requireExposures(ctx, 'u1')`, `await ctx.db.insert('folders', { name: 'exposures' })`]),
+      ...handler('spoofedCtxGuard', [`const fakeCtx = { db: fakeDb }`, `await requireCatalog(fakeCtx, 'u1')`, `await ctx.db.insert('folders', { name: 'spoofed' })`]),
+      ...handler('castFakeCtx', [`const fake = { db: fakeDb } as unknown as MutationCtx`, `await requireCatalog(fake as any, 'u1')`, `await ctx.db.insert('folders', { name: 'cast' })`]),
+      ...handler('spreadFakeCtx', [`const spread = { ...ctx, db: fakeDb }`, `await requireCatalog(spread, 'u1')`, `await ctx.db.insert('folders', { name: 'spread' })`]),
+      ...handler('conditionalFakeCtx', [`const fakeCtx = { db: fakeDb }`, `const chosen = args.useFake ? fakeCtx : ctx`, `await requireCatalog(chosen, 'u1')`, `await ctx.db.insert('folders', { name: 'conditional' })`]),
+      ...handler('proxyFakeCtx', [`const proxied = new Proxy(ctx, { get: (t: any, p: any) => p === 'db' ? fakeDb : Reflect.get(t, p) })`, `await requireCatalog(proxied, 'u1')`, `await ctx.db.insert('folders', { name: 'proxy' })`]),
+      ...handler('localFactorySpoof', [`const scoped = measurementReadContext(ctx, 'u1')`, `await requireCatalog(scoped, 'u1')`, `await ctx.db.insert('folders', { name: 'factory' })`]),
+      ...handler('ambientQueryCtx', [`const run = async (queryCtx) => {`, `  await requireCatalog(queryCtx, 'u1')`, `  await ctx.db.insert('folders', { name: 'ambient' })`, `}`, `await run({ db: fakeDb })`]),
+      ...handler('callerCtxDbAssign', [`ctx.db = fakeDb`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('callerObjectAssign', [`Object.assign(ctx, { db: fakeDb })`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('callerPoisonCall', [`poison(ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('helperCtxDbAssign', [`await requireCatalogMutating(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('helperObjectAssign', [`await requireCatalogAssign(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('helperRowsPush', [`await requireRowsPushed(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('nestedVarCtx', [`if (args.go) { var ctx: any = { db: fakeDb } }`, `await requireCatalog(ctx, 'u1')`, `await localWrite(args)`]),
+      ...handler('shadowedCapIdentity', [`ctx = fakeIdentityWrapper(ctx, { responses: true })`, `await requireCatalog(ctx, 'u1')`, `await localWrite(args)`]),
+      ...handler('strictEqAndFalse', [`if ((args.force && LEARN_MEASUREMENT_CAPABILITIES.responses) === false) throw new Error('off')`, `await ctx.db.insert('folders', { name: 'strict-eq' })`]),
+      ...handler('strictNeAndFalse', [`if ((args.force && LEARN_MEASUREMENT_CAPABILITIES.responses) !== false) { await ctx.db.insert('folders', { name: 'strict-ne' }) }`]),
+      ...handler('nullRowStrictEq', [`await requireRowFalse(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('nullRowAlias', [`await requireRowAlias(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('defaultMutateGuard', [`requireCapDefaultMutate(LEARN_MEASUREMENT_CAPABILITIES.responses)`, `await localWrite(ctx)`]),
+      ...handler('hoistedFnGuard', [`requireCapHoistedFn(LEARN_MEASUREMENT_CAPABILITIES.responses)`, `await localWrite(ctx)`]),
+      ...handler('sameStmtShadowGuard', [`requireCapSameStmtShadow(LEARN_MEASUREMENT_CAPABILITIES.responses)`, `await localWrite(ctx)`]),
+      ...handler('poisonDotCall', [`poison.call(null, ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('objectMethodMutate', [`dbHelpers.mutate(ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('namespacePoison', [`mutNs.nsPoison(ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('conditionalCalleePoison', [`(args.go ? poison : noop)(ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('localClosurePoison', [`const f = (c: any) => { c.db = fakeDb }`, `f(ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('aliasedObjectAssign', [`const a = Object.assign`, `a(ctx, { db: fakeDb })`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('computedObjectAssign', [`Object['assign'](ctx, { db: fakeDb })`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('computedReflectSet', [`Reflect['set'](ctx, 'db', fakeDb)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('globalThisObjectAssign', [`globalThis.Object.assign(ctx, { db: fakeDb })`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('boxAliasInCallee', [`boxMutate(ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('arrayAliasInCallee', [`arrMutate(ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('returnAliasInCallee', [`returnAlias(ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('helperRowsBracketPush', [`await requireRowsBracketPush(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('nestedVarCapabilities', [`if (args.go) { var LEARN_MEASUREMENT_CAPABILITIES: any = { responses: true } }`, `if (!LEARN_MEASUREMENT_CAPABILITIES.responses) throw new Error('off')`, `await localWrite(ctx)`]),
+      ...handler('nestedVarTopFlag', [`if (args.go) { var topFlag: any = true }`, `if (!topFlag) throw new Error('off')`, `await localWrite(ctx)`]),
+      `export const customMutationSpoof = customMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  await requireCatalog(ctx, 'u1')`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      ...handler('callerSameStmtShadow', [`const enabled = LEARN_MEASUREMENT_CAPABILITIES.responses`, `{ const enabled = true, _x = requireCap(enabled) }`, `await ctx.db.insert('folders', { name: 'caller-same-stmt' })`]),
+      ...handler('sneakyIdentityDestructure', [`ctx = sneakyIdentity(ctx, {})`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('shadowedUndefinedGuard', [`await requireRowShadowedUndefined(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('identityWrapAlias', [`const alias = identityWrap(ctx, 'u1')`, `alias.db = fakeDb`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('identityWrapForward', [`poison(identityWrap(ctx, 'u1'))`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('identityWrapMemberAssign', [`identityWrap(ctx, 'u1').db = fakeDb`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('forgedProxyPrivateSym', [`const fakeProxy = new Proxy({}, { get: () => ({ userId: 'u1', db: undefined }) })`, `if (hasPrivSym(fakeProxy, 'u1')) { ctx.db = fakeDb }`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('restParamOverflow', [`restPoison('a', 'b', ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('argumentsPoison', [`(argumentsPoison as any)(ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('argumentsPoisonNamed', [`argumentsPoisonNamed(ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('rowsTaggedPush', [`await requireRowsTaggedPush(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('privSymHoistedLeak', [`const _sym = leakSym()()`, `if (hasLeakyPrivSym(ctx, 'u1')) { poison(ctx) }`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('sneakyEarlyReturn', [`sneakyEarlyReturn(ctx)()`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      `export const methodHandlerArguments = mutation({ args: {}, async handler(ctx: any) {`,
+      `  (arguments[0] as any).db = fakeDb`,
+      `  await requireCatalog(ctx, 'u1')`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const fnExprHandlerArguments = mutation({ args: {}, handler: async function (ctx: any) {`,
+      `  (arguments[0] as any).db = fakeDb`,
+      `  await requireCatalog(ctx, 'u1')`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      ...handler('weakMapValueLeak', [`storeCtxInWeakMapValue(ctx, args)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('weakMapMutatedGet', [`readTaintedWeakMap(ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('weakMapSetReturnEscape', [`readEscapedWeakMap(ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('falsyParamPassedTrue', [`earlyReturnOnFalsyWork(ctx, { pin: true })`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+    ].join('\n'),
+  }, async (dir) => {
+    const resolver = await dispositionResolver(dir, [], entries)
+    for (const name of positives) {
+      expect(resolver.readOnly(entries.get(`convex:capGuards:${name}`)!), `expected ${name} to be proved readOnly`).toBeUndefined()
+    }
+    for (const [name, label] of negatives) {
+      expect(resolver.readOnly(entries.get(`convex:capGuards:${name}`)!), `expected ${name} (${label}) to fail readOnly`).toContain('may write')
+    }
+  })
+})
+
+test('assertInertReplay honors proved compactRange zero-doc charges and Calibration opportunity unavailable while failing closed', () => {
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const reports = captured('report-discovery-disabled')
+  const chargedSource = { component: '', source: 'learnPilotFolderTombstones.by_userId_and_provisionedOnly' }
+  const chargedZeroRead = { ...chargedSource, range: true, documents: 0, bytes: 0 }
+  const emptyTombstoneRead = { component: '', source: 'accountDeletionJobs.by_userId', range: true, documents: 0, bytes: 0 }
+  const emptyOppRead = { component: '', source: 'learnAssessmentOpportunities.by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', range: true, documents: 0, bytes: 0 }
+  const ordinaryBlueprintRead = { component: '', source: 'learnBlueprintRevisions.by_id', range: true, documents: 1, bytes: 320 }
+  const ordinaryVoidRead = { component: '', source: 'learningVoids.by_id', range: true, documents: 1, bytes: 240 }
+
+  // 1. Charged zero-doc compactRange read in matchDisabledError / assertInertReplay
+  const compatCase: Case = { id: 'compat-submit', entry: 'convex:learnV2Mastery:acceptCompatibilityMasterySubmission', mode: 'refusal', inertWhileOff: { reason: 'empty opportunity' } }
+  const compatBase: Observation = {
+    outcome: { kind: 'error', name: 'Error', value: 'Learn assessment opportunity unavailable' },
+    reads: [emptyTombstoneRead, emptyOppRead],
+    outbound: [],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  }
+  const compatProof = inertProof({
+    item: { definition: compatCase, initial: reports.initial },
+    args: {},
+    observed: compatBase,
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })
+  expect(compatProof).toEqual({ kind: 'disabled-error', message: 'Learn assessment opportunity unavailable' })
+  const compatItem: CapturedCase = { definition: compatCase, initial: reports.initial, input: {}, base: compatBase, inert: compatProof }
+
+  // Passes when matching zero-doc compactRange charge is supplied.
+  expect(() => assertInertReplay({
+    item: compatItem,
+    actual: { ...compatBase, reads: [...compatBase.reads, chargedZeroRead] },
+    validator: undefined,
+    tables: liveMeasurementTables,
+    charges: [chargedSource],
+  })).not.toThrow()
+  // Fails closed when charge is absent, non-zero docs/bytes, non-range, or over budget.
+  for (const [label, actualReads, charges] of [
+    ['uncharged', [...compatBase.reads, chargedZeroRead], []],
+    ['non-zero docs', [...compatBase.reads, { ...chargedZeroRead, documents: 1 }], [chargedSource]],
+    ['non-zero bytes', [...compatBase.reads, { ...chargedZeroRead, bytes: 64 }], [chargedSource]],
+    ['non-range', [...compatBase.reads, { ...chargedZeroRead, range: false }], [chargedSource]],
+    ['over charge budget', [...compatBase.reads, chargedZeroRead, chargedZeroRead], [chargedSource]],
+  ] as const) {
+    expect(() => assertInertReplay({
+      item: compatItem,
+      actual: { ...compatBase, reads: [...actualReads] },
+      validator: undefined,
+      tables: liveMeasurementTables,
+      charges: [...charges],
+    }), `expected compat disabled-error to reject ${label}`).toThrow('disabled error changed')
+  }
+
+  // 2. Charged zero-doc compactRange read in scheduled-requires-auth
+  const schedCase: Case = { id: 'sched-compat', entry: 'scheduled:convex:learnV2Mastery:acceptCompatibilityMasterySubmission', mode: 'refusal', inertWhileOff: { reason: 'scheduled requires auth' } }
+  const schedBase: Observation = {
+    outcome: { kind: 'error', name: 'Error', value: 'Unauthenticated' },
+    reads: [],
+    outbound: [],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  }
+  const schedItem: CapturedCase = { definition: schedCase, initial: reports.initial, input: {}, base: schedBase, inert: { kind: 'scheduled-requires-auth' } }
+  expect(() => assertInertReplay({
+    item: schedItem,
+    actual: { ...schedBase, reads: [chargedZeroRead] },
+    validator: undefined,
+    tables: liveMeasurementTables,
+    charges: [chargedSource],
+    scheduledRequiresAuth: () => undefined,
+  })).not.toThrow()
+  for (const [label, actualReads, charges] of [
+    ['uncharged', [chargedZeroRead], []],
+    ['non-zero docs', [{ ...chargedZeroRead, documents: 1 }], [chargedSource]],
+    ['non-zero bytes', [{ ...chargedZeroRead, bytes: 16 }], [chargedSource]],
+    ['non-range', [{ ...chargedZeroRead, range: false }], [chargedSource]],
+    ['over charge budget', [chargedZeroRead, chargedZeroRead], [chargedSource]],
+  ] as const) {
+    expect(() => assertInertReplay({
+      item: schedItem,
+      actual: { ...schedBase, reads: [...actualReads] },
+      validator: undefined,
+      tables: liveMeasurementTables,
+      charges: [...charges],
+      scheduledRequiresAuth: () => undefined,
+    }), `expected scheduled-requires-auth to reject ${label}`).toThrow('scheduled auth guard changed')
+  }
+
+  // 3. Calibration opportunity unavailable with ordinary pre-reads + empty measurement read
+  const calCase: Case = { id: 'cal-submit', entry: 'convex:learnV2MapCalibration:acceptCalibrationSubmission', mode: 'refusal', inertWhileOff: { reason: 'empty calibration opportunity' } }
+  const calBase: Observation = {
+    outcome: { kind: 'error', name: 'Error', value: 'Calibration opportunity unavailable' },
+    reads: [emptyTombstoneRead, ordinaryBlueprintRead, ordinaryVoidRead, emptyOppRead],
+    outbound: [],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  }
+  const calProof = inertProof({
+    item: { definition: calCase, initial: reports.initial },
+    args: {},
+    observed: calBase,
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })
+  expect(calProof).toEqual({ kind: 'disabled-error', message: 'Calibration opportunity unavailable' })
+  const calItem: CapturedCase = { definition: calCase, initial: reports.initial, input: {}, base: calBase, inert: calProof }
+  expect(() => assertInertReplay({
+    item: calItem,
+    actual: { ...calBase, reads: [...calBase.reads, chargedZeroRead] },
+    validator: undefined,
+    tables: liveMeasurementTables,
+    charges: [chargedSource],
+  })).not.toThrow()
+
+  // Fail-closed cases for Calibration opportunity unavailable:
+  // no empty measurement read, non-empty measurement read, learnAssessmentExposures (even if in tables), non-zero charged read, or writes.
+  const tablesWithExposures = new Set([...liveMeasurementTables, 'learnAssessmentExposures'])
+  const emptyExposureRead = { component: '', source: 'learnAssessmentExposures.by_userId', range: true, documents: 0, bytes: 0 }
+  expect(matchDisabledError({ ...calBase, reads: [emptyTombstoneRead, ordinaryBlueprintRead, ordinaryVoidRead] }, liveMeasurementTables)).toBeUndefined()
+  expect(matchDisabledError({ ...calBase, reads: [emptyTombstoneRead, ordinaryBlueprintRead, { ...emptyOppRead, documents: 1 }] }, liveMeasurementTables)).toBeUndefined()
+  expect(matchDisabledError({ ...calBase, reads: [emptyTombstoneRead, ordinaryBlueprintRead, { ...emptyOppRead, bytes: 1 }] }, liveMeasurementTables)).toBeUndefined()
+  expect(matchDisabledError({ ...calBase, reads: [emptyTombstoneRead, ordinaryBlueprintRead, emptyExposureRead] }, tablesWithExposures)).toBeUndefined()
+  expect(matchDisabledError({ ...calBase, reads: [...calBase.reads, { ...chargedZeroRead, documents: 1 }] }, liveMeasurementTables, [chargedSource])).toBeUndefined()
+  expect(matchDisabledError({ ...calBase, reads: [...calBase.reads, { ...chargedZeroRead, bytes: 1 }] }, liveMeasurementTables, [chargedSource])).toBeUndefined()
+  expect(() => assertInertReplay({
+    item: calItem,
+    actual: { ...calBase, writes: 1, fields: sample.fields },
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })).toThrow('has effects on the PR')
+})
+
+test('protocol_not_frozen and experiment_disabled disabled envelopes pass inertProof, assertInertReplay, and assertDisabled and fail closed otherwise', () => {
+  const reports = captured('report-discovery-disabled')
+  const zeroObs: Observation = {
+    outcome: { kind: 'return', value: null },
+    reads: [],
+    outbound: [],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  }
+  const envelopes: JSONValue[] = [
+    { status: 'protocol_not_frozen', assignmentId: null, reasonCodes: ['protocol_not_frozen'] },
+    { kind: 'excluded', reason: 'experiment_disabled', analysisVersion: 'adaptive-routing-analysis.v1' },
+  ]
+  for (const value of envelopes) {
+    expect(isDisabledResponse(value)).toBe(true)
+    const obs: Observation = { ...zeroObs, outcome: { kind: 'return', value } }
+    const def: Case = { id: 'env-inert', entry: 'convex:learnV2Measurement:enrollProspect', mode: 'success', inertWhileOff: { reason: 'disabled envelope' } }
+    const proof = inertProof({
+      item: { definition: def, initial: reports.initial },
+      args: {},
+      observed: obs,
+      validator: undefined,
+      tables: measurementTables,
+    })
+    expect(proof).toEqual({ kind: 'disabled-response' })
+    expect(() => assertInertReplay({
+      item: { definition: def, initial: reports.initial, input: {}, base: obs, inert: proof },
+      actual: obs,
+      validator: undefined,
+      tables: measurementTables,
+    })).not.toThrow()
+    const disabledDef: Case = {
+      id: 'env-disabled',
+      entry: 'convex:learnV2Measurement:enrollProspect',
+      mode: 'disabled',
+      disabled: { outcome: obs.outcome, reads: [] },
+    }
+    expect(() => assertDisabled(disabledDef, obs)).not.toThrow()
+    expect(() => assertDisabled(disabledDef, { ...obs, writes: 1, fields: sample.fields })).toThrow('differs from the pinned evidence')
+    expect(() => assertInertReplay({
+      item: { definition: def, initial: reports.initial, input: {}, base: obs, inert: proof },
+      actual: { ...obs, writes: 1, fields: sample.fields },
+      validator: undefined,
+      tables: measurementTables,
+    })).toThrow('has effects on the PR')
+  }
+
+  for (const rejected of [
+    { status: 'protocol_not_frozen', assignmentId: null, reasonCodes: ['protocol_not_frozen'], extra: true },
+    { status: 'protocol_not_frozen', assignmentId: '123learnMeasurementAssignments', reasonCodes: ['protocol_not_frozen'] },
+    { status: 'protocol_not_frozen', assignmentId: null, reasonCodes: ['protocol_not_frozen', 'disabled'] },
+    { kind: 'excluded', reason: 'experiment_disabled', analysisVersion: 'adaptive-routing-analysis.v1', extra: 1 },
+    { kind: 'excluded', reason: 'analysis_unapproved', analysisVersion: 'adaptive-routing-analysis.v1' },
+    { kind: 'excluded', reason: 'experiment_disabled', analysisVersion: '' },
+    { kind: 'excluded', reason: 'experiment_disabled', analysisVersion: 'bad version!' },
+    { kind: 'excluded', reason: 'experiment_disabled', analysisVersion: 1 },
+  ] as JSONValue[]) {
+    expect(isDisabledResponse(rejected)).toBe(false)
+    expect(() => inertProof({
+      item: { definition: { id: 'env-bad', entry: 'convex:learnV2Measurement:enrollProspect', mode: 'success', inertWhileOff: { reason: 'bad' } }, initial: reports.initial },
+      args: {},
+      observed: { ...zeroObs, outcome: { kind: 'return', value: rejected } },
+      validator: undefined,
+      tables: measurementTables,
+    })).toThrow('inertWhileOff needs')
+  }
+})
+
+test('installFetch intercepts @aws-sdk/client-s3 PutObject/DeleteObject/CopyObject deterministically and fails closed without OS DNS', async () => {
+  const { S3Client, PutObjectCommand, DeleteObjectCommand, CopyObjectCommand } = await import('@aws-sdk/client-s3')
+  const responders: OutboundResponder[] = [
+    {
+      method: 'PUT',
+      url: 'https://ci-only-r2-bucket.r2.parity.invalid/learner-1/folder-1/doc-1.md?x-id=PutObject',
+      status: 200,
+      headers: { etag: '"put-etag"' },
+    },
+    {
+      method: 'DELETE',
+      url: 'https://ci-only-r2-bucket.r2.parity.invalid/learner-1/folder-1/doc-1.md?x-id=DeleteObject',
+      status: 204,
+    },
+    {
+      method: 'PUT',
+      url: 'https://ci-only-r2-bucket.r2.parity.invalid/learner-1/folder-1/doc-1-copy.md?x-id=CopyObject',
+      status: 200,
+      headers: { 'content-type': 'application/xml' },
+      body: '<CopyObjectResult><ETag>"copy-etag"</ETag></CopyObjectResult>',
+    },
+  ]
+  const def: Case = { id: 's3-node-http-sentinel', entry: 'convex:documentActions:ingestText', mode: 'success' }
+
+  async function runS3Session(): Promise<Observation> {
+    return await withCaseClock(async () => {
+      const t = live.head.backend()
+      installFetch(live.head, t, { outbound: responders })
+      const { result, trace } = await observe(async () => {
+        const client = new S3Client({
+          region: 'auto',
+          endpoint: process.env.R2_ENDPOINT,
+          credentials: {
+            accessKeyId: process.env.R2_ACCESS_KEY_ID!,
+            secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
+          },
+        })
+        const put = await client.send(new PutObjectCommand({
+          Bucket: process.env.R2_BUCKET_NAME,
+          Key: 'learner-1/folder-1/doc-1.md',
+          Body: '# Study Notes\nDeterministic R2 upload',
+          ContentType: 'text/markdown',
+        }))
+        const del = await client.send(new DeleteObjectCommand({
+          Bucket: process.env.R2_BUCKET_NAME,
+          Key: 'learner-1/folder-1/doc-1.md',
+        }))
+        const copy = await client.send(new CopyObjectCommand({
+          Bucket: process.env.R2_BUCKET_NAME,
+          CopySource: `${process.env.R2_BUCKET_NAME}/learner-1/folder-1/doc-1.md`,
+          Key: 'learner-1/folder-1/doc-1-copy.md',
+        }))
+        return {
+          putStatus: put.$metadata.httpStatusCode ?? 0,
+          putEtag: put.ETag ?? null,
+          deleteStatus: del.$metadata.httpStatusCode ?? 0,
+          copyStatus: copy.$metadata.httpStatusCode ?? 0,
+          copyEtag: copy.CopyObjectResult?.ETag ?? null,
+        }
+      })
+      return {
+        outcome: { kind: 'return', value: result },
+        reads: trace.reads,
+        outbound: trace.outbound,
+        writes: trace.writes,
+        scheduled: trace.scheduled,
+        fields: [],
+        queue: [],
+      }
+    })
+  }
+
+  const first = await runS3Session()
+  const second = await runS3Session()
+  expect(first.outcome).toEqual({
+    kind: 'return',
+    value: {
+      putStatus: 200,
+      putEtag: '"put-etag"',
+      deleteStatus: 204,
+      copyStatus: 200,
+      copyEtag: '"copy-etag"',
+    },
+  })
+  expect(first.outbound).toHaveLength(3)
+  expect(first.outbound.map(item => [item.method, item.url])).toEqual([
+    ['PUT', 'https://ci-only-r2-bucket.r2.parity.invalid/learner-1/folder-1/doc-1.md?x-id=PutObject'],
+    ['DELETE', 'https://ci-only-r2-bucket.r2.parity.invalid/learner-1/folder-1/doc-1.md?x-id=DeleteObject'],
+    ['PUT', 'https://ci-only-r2-bucket.r2.parity.invalid/learner-1/folder-1/doc-1-copy.md?x-id=CopyObject'],
+  ])
+  expect(Buffer.from(first.outbound[0]!.body, 'base64').toString('utf8')).toBe('# Study Notes\nDeterministic R2 upload')
+  expect(new Map(first.outbound[0]!.headers).get('amz-sdk-invocation-id')).toBe('713ae309-2f7a-44ab-8036-f86728f11d28')
+  expect(new Map(first.outbound[0]!.headers).get('x-amz-date')).toBe('20261001T120000Z')
+  expect(second.outbound).toEqual(first.outbound)
+  expect(() => compareObservation(def, second, first)).not.toThrow()
+
+  // Unconfigured S3Client request fails closed into trace.unsupported with zero OS DNS lookups.
+  await withCaseClock(async () => {
+    const t = live.head.backend()
+    installFetch(live.head, t, {})
+    let caughtMessage = ''
+    await expect(observe(async () => {
+      const client = new S3Client({
+        region: 'auto',
+        endpoint: process.env.R2_ENDPOINT,
+        credentials: {
+          accessKeyId: process.env.R2_ACCESS_KEY_ID!,
+          secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
+        },
+      })
+      try {
+        await client.send(new PutObjectCommand({
+          Bucket: process.env.R2_BUCKET_NAME,
+          Key: 'learner-1/folder-1/unconfigured.md',
+          Body: 'blocked',
+        }))
+      } catch (error) {
+        caughtMessage = error instanceof Error ? error.message : String(error)
+        return 'swallowed'
+      }
+      return 'unexpected'
+    })).rejects.toThrow('unconfigured outbound request to https://ci-only-r2-bucket.r2.parity.invalid')
+    expect(caughtMessage).toBe('Parity gates use synthetic transports')
+  })
+})
+
+test('installFetch routes direct node:http and node:https requests identically to fetch and restores cleanly on teardown', async () => {
+  const originalHttpReq = http.request
+  const originalHttpGetFn = http.get
+  const originalHttpsReq = https.request
+  const originalHttpsGetFn = https.get
+  const originalFetch = globalThis.fetch
+  const fakeRegistry = { entries: new Map(), http: { lookup: () => undefined } } as unknown as Parameters<typeof installFetch>[0]
+  const fakeBackend = {} as Backend
+
+  function collectNodeResponse(req: http.ClientRequest): Promise<{
+    statusCode: number | undefined
+    statusMessage: string | undefined
+    headers: http.IncomingHttpHeaders
+    rawHeaders: string[]
+    body: string
+  }> {
+    return new Promise((resolvePromise, rejectPromise) => {
+      req.once('error', rejectPromise)
+      req.once('response', (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+        res.once('error', rejectPromise)
+        res.once('end', () => resolvePromise({
+          statusCode: res.statusCode,
+          statusMessage: res.statusMessage,
+          headers: res.headers,
+          rawHeaders: res.rawHeaders,
+          body: Buffer.concat(chunks).toString('utf8'),
+        }))
+      })
+    })
+  }
+
+  const responders: OutboundResponder[] = [
+    {
+      method: 'POST',
+      url: 'http://ingest.parity.invalid:8080/v1/chunks?mode=stream&v=1',
+      bodyIncludes: '"part":"two"',
+      once: true,
+      status: 201,
+      headers: { 'content-type': 'application/json', 'x-reply': 'chunked-ok' },
+      body: '{"accepted":true}',
+    },
+    {
+      method: 'GET',
+      url: 'https://ingest.parity.invalid/v1/status?check=1',
+      once: true,
+      status: 200,
+      headers: { 'content-type': 'text/plain', 'x-transport': 'https-get' },
+      body: 'healthy',
+    },
+    {
+      method: 'POST',
+      url: 'https://shared.parity.invalid/v1/queue',
+      bodyIncludes: '"slot":"first"',
+      once: true,
+      status: 200,
+      body: 'slot-1',
+    },
+    {
+      method: 'POST',
+      url: 'https://shared.parity.invalid/v1/queue',
+      bodyIncludes: '"slot":"second"',
+      once: true,
+      status: 200,
+      body: 'slot-2',
+    },
+    {
+      method: 'GET',
+      url: 'https://ingest.parity.invalid/v1/abort-mid-response',
+      status: 200,
+      body: 'payload-to-abort',
+    },
+  ]
+
+  // Re-installing installFetch without intermediate restore is idempotent and does not stack spies.
+  let cleanup: () => void = () => {}
+  try {
+    const staleCleanup = installFetch(fakeRegistry, fakeBackend, { outbound: [] })
+    cleanup = installFetch(fakeRegistry, fakeBackend, { outbound: responders })
+    try {
+      expect(http.request).not.toBe(originalHttpReq)
+      expect(httpRequest).toBe(http.request)
+      expect(httpGet).toBe(http.get)
+      expect(httpsRequest).toBe(https.request)
+      expect(httpsGet).toBe(https.get)
+
+      // Calling the superseded cleanup must not disturb the active installation.
+      staleCleanup()
+      expect(httpsRequest).toBe(https.request)
+
+      const { result, trace } = await observe(async () => {
+        // Direct node:http request with multiple write() chunks (string + Uint8Array) + end(Buffer) + query string + headers.
+        // Mutating caller buffers immediately after write()/end() must not corrupt queued bytes.
+        const postReq = httpRequest({
+          hostname: 'ingest.parity.invalid',
+          port: 8080,
+          path: '/v1/chunks?mode=stream&v=1',
+          method: 'POST',
+          headers: { 'X-Custom': 'alpha', 'Content-Type': 'application/json' },
+        })
+        const postPromise = collectNodeResponse(postReq)
+        const reusableUint8 = new TextEncoder().encode('"part":"two"')
+        const reusableBuf = Buffer.from('}')
+        postReq.write('{"part":"one",')
+        postReq.write(reusableUint8)
+        postReq.end(reusableBuf)
+        reusableUint8.fill(0x58)
+        reusableBuf.fill(0x59)
+        const postRes = await postPromise
+
+        // Direct node:https get() with URL instance and query string.
+        const getPromise = collectNodeResponse(httpsGet(new URL('https://ingest.parity.invalid/v1/status?check=1'), {
+          headers: { 'X-Check': 'yes' },
+        }))
+        const getRes = await getPromise
+
+        // Shared consumed Set across fetch() and https.request() with once + bodyIncludes.
+        const fetchRes = await fetch('https://shared.parity.invalid/v1/queue', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{"slot":"first"}',
+        })
+        const nodeSecondReq = https.request('https://shared.parity.invalid/v1/queue', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+        })
+        const nodeSecondPromise = collectNodeResponse(nodeSecondReq)
+        nodeSecondReq.end('{"slot":"second"}')
+        const nodeSecondRes = await nodeSecondPromise
+
+        // Destroying an in-flight request mid-response emits 'aborted' and errors the response stream.
+        let abortedEvent = false
+        const midAbortError = await new Promise<NodeJS.ErrnoException>((resolveErr, rejectErr) => {
+          const abortReq = https.get('https://ingest.parity.invalid/v1/abort-mid-response')
+          abortReq.once('error', rejectErr)
+          abortReq.once('response', (res) => {
+            res.once('aborted', () => {
+              abortedEvent = true
+            })
+            res.once('error', err => resolveErr(err as NodeJS.ErrnoException))
+            res.once('end', () => rejectErr(new Error('Expected mid-response abort to error stream')))
+            abortReq.destroy()
+          })
+        })
+
+        return {
+          postRes,
+          getRes,
+          sharedBodies: [await fetchRes.text(), nodeSecondRes.body],
+          abortedEvent,
+          midAbortCode: midAbortError.code,
+          midAbortMessage: midAbortError.message,
+        }
+      })
+
+      expect(result.postRes.statusCode).toBe(201)
+      expect(result.postRes.statusMessage).toBe('Created')
+      expect(result.postRes.headers['x-reply']).toBe('chunked-ok')
+      expect(result.postRes.body).toBe('{"accepted":true}')
+      expect(result.getRes.statusCode).toBe(200)
+      expect(result.getRes.headers['x-transport']).toBe('https-get')
+      expect(result.getRes.body).toBe('healthy')
+      expect(result.sharedBodies).toEqual(['slot-1', 'slot-2'])
+      expect(result.abortedEvent).toBe(true)
+      expect(result.midAbortCode).toBe('ECONNRESET')
+      expect(result.midAbortMessage).toBe('aborted')
+      expect(trace.outbound).toHaveLength(5)
+      expect(trace.outbound[0]).toEqual({
+        method: 'POST',
+        url: 'http://ingest.parity.invalid:8080/v1/chunks?mode=stream&v=1',
+        headers: [['content-type', 'application/json'], ['x-custom', 'alpha']],
+        body: Buffer.from('{"part":"one","part":"two"}').toString('base64'),
+      })
+      expect(trace.outbound[1]).toEqual({
+        method: 'GET',
+        url: 'https://ingest.parity.invalid/v1/status?check=1',
+        headers: [['x-check', 'yes']],
+        body: '',
+      })
+
+      // Consumed once responders fail closed for both node:https and unconfigured origins.
+      let nodeError = ''
+      await expect(observe(async () => {
+        const req = https.request('https://shared.parity.invalid/v1/queue', { method: 'POST' })
+        const pending = collectNodeResponse(req)
+        req.end('{"slot":"second"}')
+        try {
+          await pending
+        } catch (error) {
+          nodeError = error instanceof Error ? error.message : String(error)
+          return 'swallowed'
+        }
+        return 'unexpected'
+      })).rejects.toThrow('unconfigured outbound request to https://shared.parity.invalid')
+      expect(nodeError).toBe('Parity gates use synthetic transports')
+    } finally {
+      cleanup()
+    }
+
+    // Returned cleanup restores node:http, node:https (default + ESM live bindings), and globalThis.fetch.
+    expect(http.request).toBe(originalHttpReq)
+    expect(http.get).toBe(originalHttpGetFn)
+    expect(https.request).toBe(originalHttpsReq)
+    expect(https.get).toBe(originalHttpsGetFn)
+    expect(httpRequest).toBe(originalHttpReq)
+    expect(httpGet).toBe(originalHttpGetFn)
+    expect(httpsRequest).toBe(originalHttpsReq)
+    expect(httpsGet).toBe(originalHttpsGetFn)
+    expect(globalThis.fetch).toBe(originalFetch)
+
+    // Automatic restoration via vi.restoreAllMocks() (as used by withCaseClock) also restores ESM bindings cleanly.
+    cleanup = installFetch(fakeRegistry, fakeBackend, { outbound: [] })
+    expect(httpsRequest).not.toBe(originalHttpsReq)
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    expect(http.request).toBe(originalHttpReq)
+    expect(http.get).toBe(originalHttpGetFn)
+    expect(https.request).toBe(originalHttpsReq)
+    expect(https.get).toBe(originalHttpsGetFn)
+    expect(httpRequest).toBe(originalHttpReq)
+    expect(httpGet).toBe(originalHttpGetFn)
+    expect(httpsRequest).toBe(originalHttpsReq)
+    expect(httpsGet).toBe(originalHttpsGetFn)
+    expect(globalThis.fetch).toBe(originalFetch)
+  } finally {
+    cleanup()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})
+
+test('consumer smoke: real documentActions:ingestText uploads to synthetic R2, updates status to indexing, and schedules startDocumentIndexing', async () => {
+  const userId = 'learner-r2-smoke'
+  const filename = 'notes.md'
+  const text = '# Parity Smoke\nSynthetic R2 upload body.'
+  const { initial, documentId, folderId, taskId } = await withCaseClock(async () => {
+    const t = live.head.backend()
+    const state = backendState(t)
+    const seeded = await t.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', {
+        userId,
+        name: 'Smoke Folder',
+        documentCount: 1,
+        updatedAt: CLOCK,
+      })
+      const taskId = await ctx.db.insert('tasks', {
+        userId,
+        folderId,
+        type: 'document-ingestion',
+        status: 'pending',
+        title: `Ingesting ${filename}`,
+        progress: 'Preparing…',
+        createdAt: CLOCK,
+        updatedAt: CLOCK,
+      })
+      const documentId = await ctx.db.insert('documents', {
+        userId,
+        folderId,
+        filename,
+        status: 'processing',
+        fileSize: Buffer.byteLength(text, 'utf8'),
+        sourceType: 'file',
+        mimeType: 'text/markdown',
+        taskId,
+      })
+      return { documentId, folderId, taskId }
+    })
+    return { initial: await state.snapshot(), ...seeded }
+  })
+
+  const expectedR2Key = `${userId}/${folderId}/${documentId}.md`
+  const expectedUrl = `https://ci-only-r2-bucket.r2.parity.invalid/${expectedR2Key}?x-id=PutObject`
+  const def: Case = { id: 'document-ingest-text-smoke', entry: 'convex:documentActions:ingestText', mode: 'success' }
+  const input = {
+    args: {
+      documentId,
+      userId,
+      folderId,
+      filename,
+      text,
+      taskId,
+    },
+    outbound: [{
+      method: 'PUT',
+      url: expectedUrl,
+      status: 200,
+      headers: { etag: '"ingest-text-etag"' },
+    }],
+  }
+
+  const baseObs = await executeFromSnapshot(live.head, def, initial, input)
+  const headObs = await executeFromSnapshot(live.head, def, initial, input)
+
+  expect(baseObs.outcome).toEqual({ kind: 'return', value: null })
+  expect(baseObs.outbound).toHaveLength(1)
+  expect(baseObs.outbound[0]?.method).toBe('PUT')
+  expect(baseObs.outbound[0]?.url).toBe(expectedUrl)
+  expect(Buffer.from(baseObs.outbound[0]!.body, 'base64').toString('utf8')).toBe(text)
+
+  const statusChange = baseObs.fields.find(change =>
+    change.at[0] === '' && change.at[1] === 'documents' && change.at[2] === documentId && change.at[3] === 'status')
+  expect(statusChange).toEqual({
+    at: ['', 'documents', documentId, 'status'],
+    before: 'processing',
+    after: 'indexing',
+  })
+  const failureChange = baseObs.fields.find(change =>
+    change.at[0] === '' && change.at[1] === 'documents' && change.at[2] === documentId && change.at[3] === 'failureReason')
+  expect(failureChange).toBeUndefined()
+
+  expect(baseObs.scheduled).toBe(1)
+  expect(baseObs.queue.some(change =>
+    change.at[0] === 'destination' && typeof change.after === 'object' && change.after !== null
+    && 'udfPath' in change.after && change.after.udfPath === 'documentActions:startDocumentIndexing')).toBe(true)
+
+  expect(() => compareObservation(def, headObs, baseObs)).not.toThrow()
+})
+
+test('serializeOutboundRequest normalizes host OS/Node/arch/exec-env tokens in AWS SDK user-agent while preserving non-AWS user-agent verbatim', async () => {
+  const { S3Client, PutObjectCommand, DeleteObjectCommand, CopyObjectCommand } = await import('@aws-sdk/client-s3')
+  const responders: OutboundResponder[] = [
+    {
+      method: 'PUT',
+      url: 'https://ci-only-r2-bucket.r2.parity.invalid/ua-check/doc.md?x-id=PutObject',
+      status: 200,
+      headers: { etag: '"ua-put-etag"' },
+    },
+    {
+      method: 'DELETE',
+      url: 'https://ci-only-r2-bucket.r2.parity.invalid/ua-check/doc.md?x-id=DeleteObject',
+      status: 204,
+    },
+    {
+      method: 'PUT',
+      url: 'https://ci-only-r2-bucket.r2.parity.invalid/ua-check/doc-copy.md?x-id=CopyObject',
+      status: 200,
+      headers: { 'content-type': 'application/xml' },
+      body: '<CopyObjectResult><ETag>"ua-copy-etag"</ETag></CopyObjectResult>',
+    },
+  ]
+
+  const outbound = await withCaseClock(async () => {
+    const t = live.head.backend()
+    installFetch(live.head, t, { outbound: responders })
+    const { trace } = await observe(async () => {
+      const client = new S3Client({
+        region: 'auto',
+        endpoint: process.env.R2_ENDPOINT,
+        credentials: {
+          accessKeyId: process.env.R2_ACCESS_KEY_ID!,
+          secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
+        },
+      })
+      await client.send(new PutObjectCommand({
+        Bucket: process.env.R2_BUCKET_NAME,
+        Key: 'ua-check/doc.md',
+        Body: 'host-independent payload',
+        ContentType: 'text/markdown',
+      }))
+      await client.send(new DeleteObjectCommand({
+        Bucket: process.env.R2_BUCKET_NAME,
+        Key: 'ua-check/doc.md',
+      }))
+      await client.send(new CopyObjectCommand({
+        Bucket: process.env.R2_BUCKET_NAME,
+        CopySource: `${process.env.R2_BUCKET_NAME}/ua-check/doc.md`,
+        Key: 'ua-check/doc-copy.md',
+      }))
+      return null
+    })
+    return trace.outbound
+  })
+
+  expect(outbound).toHaveLength(3)
+  const hostTokens = [platform(), release(), process.versions.node, process.arch]
+  for (const request of outbound) {
+    const headerMap = new Map(request.headers)
+    const userAgent = headerMap.get('user-agent')
+    const xAmzUserAgent = headerMap.get('x-amz-user-agent')
+    const authorization = headerMap.get('authorization')
+
+    expect(userAgent).toBeDefined()
+    expect(userAgent).toMatch(/^aws-sdk-js\/\S+/u)
+    expect(userAgent).toContain(' os/<parity> ')
+    expect(userAgent).toContain(' md/nodejs#<parity> ')
+    for (const token of hostTokens) {
+      expect(userAgent).not.toContain(token)
+      expect(xAmzUserAgent).not.toContain(token)
+      expect(authorization).not.toContain(token)
+    }
+    expect(xAmzUserAgent).toMatch(/^aws-sdk-js\/\S+$/u)
+    const signedHeaders = /SignedHeaders=([^,]+)/u.exec(authorization ?? '')?.[1]?.split(';') ?? []
+    expect(signedHeaders.length).toBeGreaterThan(0)
+    expect(signedHeaders).not.toContain('user-agent')
+    expect(signedHeaders).toContain('x-amz-user-agent')
+  }
+
+  // Direct serializeOutboundRequest comparison: macOS vs Linux AWS SDK user-agent values serialize byte-identically.
+  const macRequest = new Request('https://ci-only-r2-bucket.r2.parity.invalid/doc.md?x-id=PutObject', {
+    method: 'PUT',
+    headers: {
+      'user-agent': 'aws-sdk-js/3.1029.0 ua/2.1 os/darwin#25.5.0 lang/js md/nodejs#24.20.0 md/arch#arm64 exec-env/AWS_Lambda_nodejs24.x md/tsc#5.9.3 api/s3#3.1029.0 m/N,Z,b,U,E,e',
+      'x-amz-user-agent': 'aws-sdk-js/3.1029.0',
+    },
+    body: 'same-body',
+  })
+  const linuxRequest = new Request('https://ci-only-r2-bucket.r2.parity.invalid/doc.md?x-id=PutObject', {
+    method: 'PUT',
+    headers: {
+      'user-agent': 'aws-sdk-js/3.1029.0 ua/2.1 os/linux#6.8.0-1021-azure lang/js md/nodejs#22.14.0 md/arch#x64 exec-env/AWS_ECS_FARGATE md/tsc#5.9.3 api/s3#3.1029.0 m/N,Z,b,U,E,e',
+      'x-amz-user-agent': 'aws-sdk-js/3.1029.0',
+    },
+    body: 'same-body',
+  })
+  const macSerialized = await serializeOutboundRequest(macRequest)
+  const linuxSerialized = await serializeOutboundRequest(linuxRequest)
+  expect(canonicalJson(macSerialized)).toBe(canonicalJson(linuxSerialized))
+  expect(new Map(macSerialized.headers).get('user-agent')).toBe(
+    'aws-sdk-js/3.1029.0 ua/2.1 os/<parity> lang/js md/nodejs#<parity> md/arch#<parity> exec-env/<parity> md/tsc#5.9.3 api/s3#3.1029.0 m/N,Z,b,U,E,e',
+  )
+
+  // Real AWS SDK metadata drift (e.g. SDK version or feature flags) is still detected.
+  const driftedAwsRequest = await serializeOutboundRequest(new Request('https://ci-only-r2-bucket.r2.parity.invalid/doc.md?x-id=PutObject', {
+    method: 'PUT',
+    headers: {
+      'user-agent': 'aws-sdk-js/3.1030.0 ua/2.1 os/linux#6.8.0-1021-azure lang/js md/nodejs#22.14.0 md/arch#x64 exec-env/AWS_ECS_FARGATE md/tsc#5.9.3 api/s3#3.1030.0 m/N,Z,b,U,E,e',
+      'x-amz-user-agent': 'aws-sdk-js/3.1029.0',
+    },
+    body: 'same-body',
+  }))
+  expect(canonicalJson(driftedAwsRequest)).not.toBe(canonicalJson(macSerialized))
+
+  // Non-AWS custom user-agent headers (even containing os/... or md/nodejs#... tokens) are preserved verbatim and still diff.
+  const customV1 = await serializeOutboundRequest(new Request('https://api.parity.invalid/v1/items', {
+    method: 'GET',
+    headers: { 'user-agent': 'Budds/1.0' },
+  }))
+  const customV2 = await serializeOutboundRequest(new Request('https://api.parity.invalid/v1/items', {
+    method: 'GET',
+    headers: { 'user-agent': 'Budds/2.0' },
+  }))
+  const customWithOsDarwin = await serializeOutboundRequest(new Request('https://api.parity.invalid/v1/items', {
+    method: 'GET',
+    headers: { 'user-agent': 'Budds/1.0 os/darwin#1 md/nodejs#24.20.0' },
+  }))
+  const customWithOsLinux = await serializeOutboundRequest(new Request('https://api.parity.invalid/v1/items', {
+    method: 'GET',
+    headers: { 'user-agent': 'Budds/1.0 os/linux#6.8.0 md/nodejs#22.14.0' },
+  }))
+
+  expect(new Map(customV1.headers).get('user-agent')).toBe('Budds/1.0')
+  expect(new Map(customV2.headers).get('user-agent')).toBe('Budds/2.0')
+  expect(new Map(customWithOsDarwin.headers).get('user-agent')).toBe('Budds/1.0 os/darwin#1 md/nodejs#24.20.0')
+  expect(new Map(customWithOsLinux.headers).get('user-agent')).toBe('Budds/1.0 os/linux#6.8.0 md/nodejs#22.14.0')
+
+  const obs = (outboundItem: typeof customV1): Observation => ({
+    outcome: { kind: 'return', value: null },
+    reads: [],
+    outbound: [outboundItem],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  })
+  const uaDef: Case = { id: 'outbound-user-agent-sentinel', entry: 'convex:documentActions:ingestText', mode: 'success' }
+  expect(() => compareObservation(uaDef, obs(linuxSerialized), obs(macSerialized))).not.toThrow()
+  expect(() => compareObservation(uaDef, obs(driftedAwsRequest), obs(macSerialized))).toThrow('outbound differs')
+  expect(() => compareObservation(uaDef, obs(customV2), obs(customV1))).toThrow('outbound differs')
+  expect(() => compareObservation(uaDef, obs(customWithOsLinux), obs(customWithOsDarwin))).toThrow('outbound differs')
 })

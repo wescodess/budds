@@ -208,6 +208,9 @@ describe('adaptive thread route isolation', () => {
     expect(wrapper.get('[data-testid="learn-canvas-scoring-safe-action"]').text()).toBe('Back to Learn')
     expect(wrapper.get('[data-testid="learn-canvas-scoring-safe-action"]').classes()).toContain('min-h-11')
     expect(wrapper.text()).not.toContain('Mastery achieved')
+    const push = vi.spyOn(wrapper.vm.$router, 'push').mockResolvedValue(undefined)
+    await wrapper.get('[data-testid="learn-canvas-scoring-safe-action"]').trigger('click')
+    expect(push).toHaveBeenLastCalledWith('/app/learn/void_1')
     wrapper.unmount()
   })
 
@@ -1098,7 +1101,7 @@ describe('adaptive thread route isolation', () => {
       wrapper.unmount()
     })
 
-    it('routes Today actions to Today and the Learn exit to the Void', async () => {
+    it('routes Today actions to Today and the Back to Learn exit to Learn', async () => {
       const Page = await import(path)
       projection.value = missionThread()
       checkTeaching.value = null
@@ -1119,7 +1122,7 @@ describe('adaptive thread route isolation', () => {
       const entry = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       const entryPush = vi.spyOn(entry.vm.$router, 'push').mockResolvedValue(undefined)
       await entry.get('[data-testid="learn-canvas-check-entry"] [data-testid="learn-canvas-check-leave"]').trigger('click')
-      expect(entryPush).toHaveBeenLastCalledWith('/app/learn/void_1')
+      expect(entryPush).toHaveBeenLastCalledWith('/app/learn')
       entry.unmount()
     })
 

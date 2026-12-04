@@ -1,4 +1,5 @@
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
+import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { createResponsePrivacyReadContext, privacyRead } from './lib/learnV2PrivacyReadContext'
@@ -1043,6 +1044,7 @@ async function terminalCommand(ctx: MutationCtx, args: {
   idempotencyKey: string
   command: 'accept_source' | 'reject_source' | 'mark_unavailable'
   reason?: string
+  ownerHasTodayAdmissions?: boolean
 }) {
   validateKey(args.idempotencyKey)
   validateRevision(args.expectedRevision)
@@ -1083,6 +1085,7 @@ async function terminalCommand(ctx: MutationCtx, args: {
     requireSourceTransition(source.status, 'rejected')
     recordRevision = incrementRecordRevision(source.recordRevision)
     status = 'rejected'
+    if (args.ownerHasTodayAdmissions) await invalidateTodayAuthority(ctx, args.userId, [source._id, source.sourceIdentityId], now)
     await ctx.db.patch(source._id, {
       status,
       effectiveStatus: status,
@@ -1150,7 +1153,7 @@ async function terminalCommand(ctx: MutationCtx, args: {
         tombstonedAt: identity.tombstonedAt ?? now,
       })
     }
-    const reportRevokedAt = await revokeMeasurementReports(ctx, args.userId)
+    const reportRevokedAt = await revokeMeasurementReports(ctx, args.userId, [source._id, source.sourceIdentityId])
     await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, {
       userId: args.userId,
       sourceIdentityId: source.sourceIdentityId,
@@ -1185,7 +1188,11 @@ export const acceptSource = mutation({
 export const rejectSource = mutation({
   args: { sourceSnapshotId: v.id('learnSourceSnapshots'), expectedRevision: v.number(), idempotencyKey: v.string() },
   returns: sourceReceipt,
-  handler: async (ctx, args) => terminalCommand(ctx, { ...args, userId: await requireLearnV2MutationAccess(ctx), command: 'reject_source' }),
+  handler: async (ctx, args) => {
+    let ownerHasTodayAdmissions = false
+    const userId = await requireLearnV2MutationAccess(ctx, owner => { ownerHasTodayAdmissions = owner?.hasTodayAdmissions === true })
+    return await terminalCommand(ctx, { ...args, userId, ownerHasTodayAdmissions, command: 'reject_source' })
+  },
 })
 
 export const markUnavailable = mutation({

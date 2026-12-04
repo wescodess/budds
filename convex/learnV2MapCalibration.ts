@@ -1,3 +1,4 @@
+import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
 import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
 import { v, type Infer } from 'convex/values'
@@ -284,6 +285,7 @@ export const acceptBlueprintMap = mutation({
     }
     if (previousActive && previousActive._id !== blueprint._id) {
       if (previousActive.status !== 'accepted' && previousActive.status !== 'active') throw new Error('Active Blueprint pointer is stale')
+      if (learningVoid.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [previousActive._id], now)
       await ctx.db.patch(previousActive._id, { status: 'superseded', recordRevision: previousActive.recordRevision + 1, updatedAt: now })
     }
     await ctx.db.patch(blueprint._id, { status: 'accepted', recordRevision, acceptedAt: now, updatedAt: now })
@@ -518,6 +520,7 @@ export const submitCalibrationAttempt = action({
     if (!identity) throw new Error('Learn V2 access denied')
     if (LEARN_MEASUREMENT_CAPABILITIES.scoring) {
       const accepted = await ctx.runMutation(internal.learnV2MapCalibration.acceptCalibrationSubmission, { tokenIdentifier: identity.tokenIdentifier, ...args })
+      if (accepted.kind === 'retryable') return { status: 'retryable_failure', reasonCode: accepted.reasonCode }
       if (accepted.kind !== 'accepted') return { status: 'invalid', reasonCode: accepted.reasonCode }
       return await scoreMasterySubmissionForOwner(ctx, identity.tokenIdentifier, { version: LEARN_V2_PUBLIC_API_VERSION,
         submissionId: accepted.submissionId, idempotencyKey: (await privacyDigest(args.idempotencyKey)).slice(7) })

@@ -134,8 +134,9 @@ export async function seedMeasurementStorage(ctx: Pick<MutationCtx, 'db'>, userI
     learnResponseEvidenceLinks: linkId, learnResponseIntegrityEvents: integrityId, learnResponseCommandReceipts: receiptId,
     learnScoringExecutions: executionId, learnMeasurementReportFacts: factId, learnMeasurementSourceWatermarks: watermarkId,
     learnMeasurementReportRuns: runId, learnMeasurementReportRows: rowId, learnMeasurementReportCells: cellId, learnMeasurementReportViewerGrants: viewerGrantId,
-  } satisfies { [Table in Exclude<LearnMeasurementCollection, `learnPostSeal${string}` | 'learnMeasurementDueWork' | 'learnSeparationProofs' | 'learnPilotStimulusExposures'>]: Id<Table> }
-  return { rows, folderId, documentId, learningVoidId, sourceIdentityId, sourceSnapshotId, sourceExcerptId, threadId, activityId, studySessionId, scope, itemPins, scoringBinding, assistanceSnapshot, validitySnapshot, base, reportKeys }
+  } satisfies { [Table in Exclude<LearnMeasurementCollection, `learnPostSeal${string}` | `learnMeasurementToday${string}` | 'learnMeasurementDueWork' | 'learnSeparationProofs' | 'learnPilotStimulusExposures'>]: Id<Table> }
+  return { rows, folderId, documentId, learningVoidId, sourceIdentityId, sourceSnapshotId, sourceExcerptId, threadId, activityId,
+    studySessionId, studyPlanId, studyPlanRevisionId, scope, itemPins, scoringBinding, assistanceSnapshot, validitySnapshot, base, reportKeys }
 }
 
 export async function seedSeparationProof(ctx: Pick<MutationCtx, 'db'>, f: Awaited<ReturnType<typeof seedMeasurementStorage>>) {
@@ -164,7 +165,16 @@ export async function seedCompleteMeasurementStorage(ctx: Pick<MutationCtx, 'db'
   const proofId = await seedSeparationProof(ctx, f)
   const stimulusHash = await privacyDigest(['synthetic-pilot', userId])
   const stimulusId = await ctx.db.insert('learnPilotStimulusExposures', { userId, stimulusHash })
+  const todayAuthorityId = await ctx.db.insert('learnMeasurementTodayAuthorities', { ...f.base, learningVoidId: f.learningVoidId,
+    opportunityId: f.rows.learnAssessmentOpportunities, revision: 1, dependencyKeys: [f.sourceSnapshotId],
+    studyPlanId: f.studyPlanId, activePlanRevisionId: f.studyPlanRevisionId, planDistance: 0 })
+  const todayLedgerId = await ctx.db.insert('learnMeasurementTodayLedgers', { ...f.base, entries: [], revision: 0 })
+  const todayWindowEventId = await ctx.db.insert('learnMeasurementTodayWindowEvents', { ...f.base, learningVoidId: f.learningVoidId,
+    opportunityId: f.rows.learnAssessmentOpportunities, kind: 'interrupted', cause: 'authority', effectiveAt: f.base.createdAt })
+  await ctx.db.patch(f.rows.learnMeasurementSourceWatermarks, { todayLedgerId })
+  await ctx.db.patch(f.learningVoidId, { hasTodayAuthorities: true })
   const rows = { ...f.rows, learnSeparationProofs: proofId, learnPilotStimulusExposures: stimulusId, learnMeasurementDueWork: dueWorkId, learnPostSealTeachingSources: postSeal.teachingSourceId, learnPostSealPracticeBindings: postSeal.practiceBindingId,
+    learnMeasurementTodayAuthorities: todayAuthorityId, learnMeasurementTodayLedgers: todayLedgerId, learnMeasurementTodayWindowEvents: todayWindowEventId,
     learnPostSealHelpReceipts: postSeal.helpReceiptId, learnPostSealSourceLinks: postSeal.sourceLinkIds[0]!,
   } satisfies { [Table in LearnMeasurementCollection]: Id<Table> }
   return { ...f, rows, postSeal }

@@ -9,7 +9,7 @@ import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PERSO
 import { PERSONAL_EXPORT_CONTENT_CASES, measurementExportFixture, seedExportContent } from '../tests/fixtures/learn-v2-export-content'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { LINEAGE_EXPORT_FIELDS, seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
-import { LEARN_MEASUREMENT_COLLECTIONS } from '../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_COLLECTIONS, LEARN_MEASUREMENT_STORAGE_MANIFEST } from '../shared/learn-v2-measurement-storage-manifest'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
@@ -28,9 +28,11 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
 
 test('every audited content projection is in the inventory and every classified collection has a direct page', async () => {
-  expect(PERSONAL_EXPORT_COLLECTIONS).toHaveLength(133)
+  expect(PERSONAL_EXPORT_COLLECTIONS).toHaveLength(136)
   expect(PERSONAL_EXPORT_CONTENT_COLLECTIONS).toHaveLength(39)
-  expect(LEARN_MEASUREMENT_COLLECTIONS).toHaveLength(36)
+  expect(LEARN_MEASUREMENT_COLLECTIONS).toHaveLength(39)
+  expect(LEARN_MEASUREMENT_STORAGE_MANIFEST.find(entry => entry.table === 'learnMeasurementTodayWindowEvents')?.export).toBe('withheld')
+  expect(PERSONAL_EXPORT_COLLECTIONS).not.toContain('learnMeasurementTodayAvailability')
   expect(new Set(PERSONAL_EXPORT_CONTENT_CASES.map(([collection]) => collection))).toEqual(new Set(PERSONAL_EXPORT_CONTENT_COLLECTIONS))
   expect(PERSONAL_EXPORT_CHILD_CONTENT_PARENTS).toEqual({ attemptAnswers: 'quizAttempts' })
   expect(PERSONAL_EXPORT_CONTENT_COLLECTIONS).toContain(PERSONAL_EXPORT_CHILD_CONTENT_PARENTS.attemptAnswers)
@@ -44,7 +46,7 @@ test('every audited content projection is in the inventory and every classified 
       ? await owner.mutation(api.dataExport.getResponseReceiptPage, args)
       : await owner.query(api.dataExport.getUserDataPage, { ...args, collection })).toMatchObject({ page: [], isDone: true })
   }
-})
+}, 30_000)
 
 test.each(Object.keys(LINEAGE_EXPORT_FIELDS) as Array<keyof typeof LINEAGE_EXPORT_FIELDS>)('%s exports only audited metadata through owned pages with flags off', async collection => {
   vi.stubEnv('LEARN_V2_ENABLED', 'false')

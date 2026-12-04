@@ -37,6 +37,7 @@ const ownerIndexes: Partial<Record<TableNames, string>> = {
   audioOverviewAlignments: 'by_userId_and_status',
   audioOverviewInterjectionsV2: 'by_userId_and_audioOverviewId_and_idempotencyKey',
   learnMeasurementReportRows: 'by_userId_and_invalidatedAt',
+  learnPlanWorkPins: 'by_userId_and_learningVoidId_and_releasedAt',
 }
 type TablePolicy = { kind: 'authority' | 'attempt' } | { kind: 'owner', index: string }
 export const retirementTablePolicy: Record<string, TablePolicy> = Object.fromEntries(Object.keys(schema.tables)
@@ -442,7 +443,7 @@ export const readActivationInventoryPage = internalMutation({
     const resolver = inventoryResolver(ctx, markerId, new Set([...roots.keys(), markerId]), page.page, priorWalk, savedFilter)
     const { follow, checkpoint, enrollmentAnchorsMatch } = resolver
     const allowedPilotTable = table === 'learnPilotAccessLosses' || table === 'learnPilotCanvasManifestEvents'
-      || /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
+      || /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Session|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
     let unresolvedRows = 0, rowsChecked = 0
     for (const entry of membershipPage?.page ?? []) {
       const id = membershipTarget(ctx, entry)

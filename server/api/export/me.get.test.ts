@@ -237,7 +237,7 @@ describe('GET /api/export/me', () => {
       const result = await f.owner.mutation(api.dataExport.authorizePersonalExport, args)
       if (!incompatible || result.cursor === null) return result
       incompatible = false
-      const cursor = result.cursor.replace('v1:', 'v0:')
+      const cursor = `learn-export:v0:${result.cursor}`
       const hash = await privacyDigest(cursor)
       await f.t.run(ctx => ctx.db.patch(result.authorizationId, { deliveryReceiptHash: hash }))
       return { ...result, cursor }
@@ -245,8 +245,10 @@ describe('GET /api/export/me', () => {
     mockExportData({ userId: f.tokenIdentifier })
     const entries = unzipSync(await handler(makeEvent('fixture-jwt')))
     expect(entries['manifest.json']).toBeDefined()
-    expect(authorizeExportMock.mock.calls.map(([args]) => args.cursor?.split(':').slice(0, 2).join(':') ?? null))
-      .toEqual([null, 'learn-export:v0', null, 'learn-export:v1'])
+    expect(authorizeExportMock.mock.calls.map(([args]) => args.cursor?.startsWith('learn-export:')
+      ? args.cursor.split(':').slice(0, 2).join(':')
+      : args.cursor ? 'native' : null))
+      .toEqual([null, 'learn-export:v0', null, 'native'])
     const exposures = await f.t.run(ctx => ctx.db.query('learnAssessmentExposures').withIndex('by_userId', q =>
       q.eq('userId', f.tokenIdentifier)).take(16))
     const recorded = exposures.filter(row => row.status === 'unknown').map(row => row.assessmentOpportunityId)
@@ -620,7 +622,9 @@ describe('GET /api/export/me', () => {
 
   test('ZIP and Convex share the classified collection inventory and preserve permitted work and withhold copies without source authority', async () => {
     expect(EXPORT_COLLECTIONS).toBe(PERSONAL_EXPORT_COLLECTIONS)
-    expect(EXPORT_COLLECTIONS).toHaveLength(133)
+    expect(EXPORT_COLLECTIONS).toHaveLength(136)
+    expect(EXPORT_COLLECTIONS).toEqual(expect.arrayContaining(['learnMeasurementTodayLedgers', 'learnMeasurementTodayAuthorities', 'learnMeasurementTodayWindowEvents']))
+    expect(EXPORT_COLLECTIONS).not.toContain('learnMeasurementTodayAvailability')
     expect(PERSONAL_EXPORT_CONTENT_COLLECTIONS).toHaveLength(39)
     expect(new Set(PERSONAL_EXPORT_CONTENT_CASES.map(([collection]) => collection))).toEqual(new Set(PERSONAL_EXPORT_CONTENT_COLLECTIONS))
     vi.stubEnv('LEARN_V2_ENABLED', 'false')

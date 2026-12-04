@@ -20,6 +20,7 @@ crons.interval('cleanup undispatched Learn V2 searches', { minutes: 5 }, interna
 crons.interval('recover expired Learn V2 blueprint jobs', { minutes: 5 }, internal.learnV2Blueprints.recoverExpiredBlueprintJobs, {})
 crons.interval('recover expired Learn V2 session-content jobs', { minutes: 5 }, internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
 crons.interval('materialize Learn V2 delayed checks', { minutes: 1 }, makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:sweepDelayedCheckEligibility'), {})
+crons.interval('record Learn V2 delivery coverage', { minutes: 1 }, internal.learnV2Access.recordTodayDeliveryCoverage, {})
 crons.interval('recover expired Learn V2 mastery scoring jobs', { minutes: 5 }, internal.learnV2Mastery.recoverExpiredMasteryScoringJobs, {})
 crons.interval('cleanup Learn V2 mastery scoring rate events', { hours: 1 }, internal.learnV2Mastery.cleanupExpiredMasteryScoringRateEvents, {})
 crons.interval('expire Learn V2 calendar reconciliation proposals', { hours: 1 }, internal.learnV2CalendarReconciliation.expireProposals, {})

@@ -1,4 +1,5 @@
 import { hasLearnCarriedSessionAuthority } from './learnV2FixedChecks'
+import { acceptedPlanRecordRevision, readLearnSessionPlanPin } from './learnV2PlanPins'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { PrivacyReadBudgetExceeded, propagatesResponseReadBudget } from './learnV2PrivacyReadContext'
 import { normalizeLearnCasePrompt } from '../../shared/learn-v2-case-prompt'
@@ -593,19 +594,22 @@ async function liveSessionBlock(scope: Invocation, userId: string, row: Artifact
   if (!block || block.userId !== userId) unavailable()
   const content = await scope.get(block.sessionContentId)
   if (!content || content.userId !== userId || content.status !== 'published') unavailable()
+  const pinnedInstruction = scope.pinnedInstructionalContentId === content._id
   const session = await scope.get(content.studySessionId)
-  if (!session || session.userId !== userId || !['ready', 'in_progress', 'completed'].includes(session.status)) unavailable()
+  if (!session || session.userId !== userId || !pinnedInstruction && !['ready', 'in_progress', 'completed'].includes(session.status)) unavailable()
   const plan = await scope.get(session.studyPlanRevisionId)
   if (!plan || plan.userId !== userId || !plan.blueprintRevisionId) unavailable()
-  const carried = await hasLearnCarriedSessionAuthority(ctx, userId, session, plan)
-  if (plan.status !== 'accepted' && !carried) unavailable()
   const stable = await scope.get(plan.studyPlanId)
   const learningVoid = await liveVoid(scope, userId, plan.learningVoidId)
+  const current = plan.status === 'accepted' && stable?.activeRevisionId === plan._id
+  const carried = !current && (pinnedInstruction && acceptedPlanRecordRevision(plan) !== undefined
+    || await readLearnSessionPlanPin(ctx, session, plan, undefined, session.status === 'completed')
+    || await hasLearnCarriedSessionAuthority(ctx, userId, session, plan))
   // Mirrors learnV2SessionContent.getSessionContent and learnAdaptiveCanvas.loadReadyCanvas.
-  if (!stable || stable.userId !== userId || stable.learningVoidId !== learningVoid._id || (stable.activeRevisionId !== plan._id && !carried)
+  if (!stable || stable.userId !== userId || stable.learningVoidId !== learningVoid._id || (!current && !carried)
     || content.studyPlanRevisionId !== plan._id || content.blueprintRevisionId !== plan.blueprintRevisionId
     || content.objectiveId !== session.primaryObjectiveId
-    || (session.status !== 'ready' && (session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision))) unavailable()
+    || (!pinnedInstruction && session.status !== 'ready' && (session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision))) unavailable()
   try {
     const blueprint = await requireActiveBlueprint(ctx, userId, learningVoid, plan.blueprintRevisionId)
     if (blueprint.recordRevision !== plan.blueprintRecordRevision) unavailable()
@@ -1071,14 +1075,14 @@ async function lookup(operation: () => Promise<LearnArtifactLookupResult>, retry
   }
 }
 
-export async function resolveArtifactLineageForOwner(ctx: ReadCtx, userId: string, input: unknown, retryOnBudget = false): Promise<LearnArtifactLookupResult> {
+export async function resolveArtifactLineageForOwner(ctx: ReadCtx, userId: string, input: unknown, pinnedInstructionalContentId?: Id<'sessionContent'>, retryOnBudget = false): Promise<LearnArtifactLookupResult> {
   return withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
     const ctx = scope.ctx
     return lookup(async () => {
       if (await requireAuth(ctx) !== userId) throw new Error('Learn access denied')
       return resolveForOwner(scope, userId, input)
     }, retryOnBudget)
-  })
+  }, pinnedInstructionalContentId)
 }
 
 export async function resolveArtifactLineageForRecord(ctx: ReadCtx, record: LearnArtifactOwnerRecord, input: unknown): Promise<LearnArtifactLookupResult> {

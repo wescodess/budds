@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useTeachingQuery } from '~/composables/useTeachingQuery'
+import { assessmentAddress, studySessionAssistanceArgs } from '~/utils/learn-session-requests'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
@@ -13,6 +14,7 @@ import { useOnlineStatus } from '~/composables/useOnlineStatus'
 
 type Candidate = {
   studySessionId: string
+  assessmentOpportunityId?: string
   sessionRevision: number
   contentRevision: number
   planRecordRevision: number
@@ -51,6 +53,8 @@ const submitMutation = import.meta.client ? useConvexAction(api.learnV2Mastery.s
 const started = ref(false)
 const sessionRevision = ref(candidate.sessionRevision)
 const contentRevision = ref(candidate.contentRevision)
+const grantedAssessmentId = ref<string | null>(null)
+const assessmentOpportunityId = computed(() => grantedAssessmentId.value ?? candidate.assessmentOpportunityId)
 const phase = ref<'start' | 'retrieval' | 'prediction' | 'teaching' | 'fading' | 'transfer' | 'confidence' | 'feedback' | 'next_review'>('start')
 const prediction = ref('')
 const fadedResponse = ref('')
@@ -96,7 +100,7 @@ function makeKey(prefix: string) {
 }
 
 const contentQuery = import.meta.client
-  ? useTeachingQuery(api.learnV2SessionContent.getSessionContent, { studySessionId: candidate.studySessionId as never }, { enabled: started })
+  ? useTeachingQuery(api.learnV2SessionContent.getSessionContent, () => ({ studySessionId: candidate.studySessionId as never, ...assessmentAddress(assessmentOpportunityId.value) }), { enabled: started })
   : { data: ref<SessionContent>(null), failure: computed(() => null), refresh: async () => {} }
 const contentFailure = computed(() => contentQuery.failure.value)
 const contentPaused = computed(() => contentFailure.value && !contentFailure.value.retryable ? contentFailure.value : null)
@@ -206,7 +210,7 @@ async function start() {
   startKey.value ??= makeKey('learn-v2-start')
   const requestedVersion = authoritativeVersion
   try {
-    const result = await startMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: sessionRevision.value, expectedContentRevision: contentRevision.value, idempotencyKey: startKey.value }) as { sessionContentRevision?: number, status?: string, assessment?: { kind?: string, check?: unknown } }
+    const result = await startMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: sessionRevision.value, expectedContentRevision: contentRevision.value, idempotencyKey: startKey.value, ...assessmentAddress(assessmentOpportunityId.value) }) as { sessionContentRevision?: number, status?: string, assessment?: { kind?: string, check?: unknown }, deliveryGrant?: { status: string, assessmentOpportunityId?: string } | null }
     const lock = canvasLock(result)
     if (lock) {
       startKey.value = null
@@ -217,6 +221,7 @@ async function start() {
     }
     sessionRevision.value += 1
     contentRevision.value = result.sessionContentRevision ?? contentRevision.value
+    if (result.deliveryGrant?.status === 'granted') grantedAssessmentId.value = result.deliveryGrant.assessmentOpportunityId ?? null
     started.value = true
     emit('started')
     move('retrieval')
@@ -228,7 +233,7 @@ async function assistance(kind: 'substantive_hint' | 'answer_reveal') {
   busy.value = true; error.value = null
   const generation = contentGeneration
   try {
-    const result = await assistanceMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: sessionRevision.value, kind }) as { revision: number, assistance: { content: string } }
+    const result = await assistanceMutation.mutate(studySessionAssistanceArgs(candidate.studySessionId, sessionRevision.value, kind, assessmentOpportunityId.value)) as { revision: number, assistance: { content: string } }
     sessionRevision.value = result.revision
     if (generation !== contentGeneration || contentRevoked.value) return
     if (kind === 'substantive_hint') hint.value = result.assistance.content
@@ -243,7 +248,7 @@ async function submit() {
   const generation = contentGeneration
   submitKey.value ??= makeKey('learn-v2-attempt')
   try {
-    const result = await submitMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: sessionRevision.value, expectedContentRevision: contentRevision.value, expectedPlanRecordRevision: candidate.planRecordRevision, expectedBlueprintRecordRevision: candidate.blueprintRecordRevision, response: transferResponse.value.trim(), confidence: confidence.value as number, idempotencyKey: submitKey.value }) as Feedback & { status: 'completed' | 'in_progress' }
+    const result = await submitMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: sessionRevision.value, expectedContentRevision: contentRevision.value, expectedPlanRecordRevision: candidate.planRecordRevision, expectedBlueprintRecordRevision: candidate.blueprintRecordRevision, response: transferResponse.value.trim(), confidence: confidence.value as number, idempotencyKey: submitKey.value, ...assessmentAddress(assessmentOpportunityId.value) }) as Feedback & { status: 'completed' | 'in_progress' }
     if (generation !== contentGeneration || contentRevoked.value) return
     if (result.status === 'in_progress') { scorePending.value = true; notice.value = 'Scoring is still in progress. Use retry to reconcile this attempt.'; return }
     feedback.value = result; scorePending.value = false; emit('completed'); move('feedback')
@@ -270,7 +275,7 @@ async function retryScore() { await submit() }
           <p data-testid="learn-v2-session-reason" class="mt-2 text-sm leading-6 text-muted-foreground">{{ candidate.reason }}</p>
           <LearnV2MeasurementTodayCheckHeader v-for="pointer in lockHeaders" :key="pointer.reference" :pointer />
         </div>
-        <button type="button" data-testid="learn-v2-leave" class="inline-flex shrink-0 items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm font-medium text-muted-foreground transition-colors hover:border-stone-600 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] motion-reduce:transition-none forced-colors:border-current" @click="emit('leave')">
+        <button type="button" data-testid="learn-v2-leave" class="inline-flex min-h-11 shrink-0 items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm font-medium text-muted-foreground transition-colors hover:border-stone-600 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] motion-reduce:transition-none forced-colors:border-current" @click="emit('leave')">
           <ArrowLeft class="h-4 w-4" aria-hidden="true" />
           <span class="hidden sm:inline">Back to workspace</span><span class="sm:hidden">Leave</span>
         </button>
@@ -293,14 +298,14 @@ async function retryScore() { await submit() }
       <p v-if="contentPaused" role="status" data-testid="learn-v2-content-paused" class="flex items-start gap-2 rounded-lg border border-border px-4 py-3 text-sm leading-6 text-foreground forced-colors:border-current"><CircleAlert class="mt-1 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ contentPaused.message }}</span></p>
       <p v-if="error" role="alert" data-testid="learn-v2-error" class="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm leading-6 text-destructive forced-colors:border-current">{{ error }}</p>
 
-      <details data-testid="learn-v2-evidence-context" class="rounded-lg border border-border bg-card/50 px-4 py-3 text-sm text-muted-foreground forced-colors:border-current">
-        <summary class="flex min-h-6 cursor-pointer list-none items-center gap-2 font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)]"><ShieldCheck class="h-4 w-4 text-primary" aria-hidden="true" />Evidence in this session</summary>
-        <p class="mt-2 leading-6">Budds only publishes this session from evidence accepted for this learning plan. Source details appear with supported material when they are available.</p>
+      <details data-testid="learn-v2-evidence-context" class="rounded-lg border border-border bg-card/50 px-4 text-sm text-muted-foreground forced-colors:border-current">
+        <summary class="flex min-h-11 cursor-pointer list-none items-center gap-2 font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)]"><ShieldCheck class="h-4 w-4 text-primary" aria-hidden="true" />Evidence in this session</summary>
+        <p class="mt-1 pb-3 leading-6">Budds only publishes this session from evidence accepted for this learning plan. Source details appear with supported material when they are available.</p>
       </details>
 
-      <details data-testid="learn-v2-accessibility-preferences" class="rounded-lg border border-border px-4 py-3 text-sm forced-colors:border-current">
-        <summary class="min-h-6 cursor-pointer content-center font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)]">Session preferences</summary>
-        <div class="mt-3 grid gap-2 text-muted-foreground">
+      <details data-testid="learn-v2-accessibility-preferences" class="rounded-lg border border-border px-4 text-sm forced-colors:border-current">
+        <summary class="min-h-11 cursor-pointer content-center font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)]">Session preferences</summary>
+        <div class="mt-1 grid gap-2 pb-3 text-muted-foreground">
           <label class="flex items-center gap-2"><input v-model="reduceMotion" type="checkbox" data-testid="learn-v2-reduce-motion" class="accent-primary"> Reduce motion</label>
           <label class="flex items-center gap-2"><input v-model="enhancedContrast" type="checkbox" data-testid="learn-v2-enhanced-contrast" class="accent-primary"> Increase contrast</label>
           <label class="flex items-center gap-2"><input v-model="hideTimeGuidance" type="checkbox" data-testid="learn-v2-hide-time" class="accent-primary"> Hide time guidance</label>
