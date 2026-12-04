@@ -265,12 +265,13 @@ export function useCanvasCheck(options: {
     }
     busy.value = true
     let id: string | null = null
+    const opportunityId = options.binding().assessmentOpportunityId
     try {
       const args = canvasCheckSubmitArgs(options.binding(), { response: text, confidence: confidence.value!, idempotencyKey: submitKey! })
       const receipt = args ? await submitRetry.run(() => submitMutation.mutate(args)) : undefined
-      if (submitRetry.disposed()) return { sealed: false }
+      if (submitRetry.disposed() || options.binding().assessmentOpportunityId !== opportunityId) return { sealed: false }
       if (isVerificationIncomplete(receipt)) {
-        if (!options.binding().submissionId) submitFailure.value = options.isOnline.value ? 'request' : 'offline'
+        if (view.value.kind === 'open' && !options.binding().submissionId) submitFailure.value = options.isOnline.value ? 'request' : 'offline'
       }
       else if (receipt?.kind === 'accepted' && 'phase' in receipt && receipt.phase === 'submitted_sealed' && receipt.version === LEARN_V2_RESPONSE_CONTRACT_VERSION) {
         local.value = { submissionId: receipt.submissionId, acceptedAt: receipt.acceptedAt, answer: text }
@@ -285,11 +286,15 @@ export function useCanvasCheck(options: {
         else if (receipt?.kind !== 'rejected' || (receipt.reasonCode !== 'already_accepted' && receipt.reasonCode !== 'idempotency_conflict')) submitFailure.value = 'request'
       }
     }
-    catch { if (!options.binding().submissionId) submitFailure.value = 'request' }
+    catch {
+      if (!submitRetry.disposed() && options.binding().assessmentOpportunityId === opportunityId && !options.binding().submissionId) submitFailure.value = 'request'
+    }
     finally { busy.value = false }
     if (id && !submitRetry.disposed()) void score(id)
     return { sealed: id !== null }
   }
+
+  watch(() => [view.value.kind === 'open', options.binding().assessmentOpportunityId, options.binding().submissionId].join(':'), () => submitRetry.cancel())
 
   function retryScore() {
     const id = submissionId.value
@@ -387,6 +392,12 @@ export function useCanvasCheck(options: {
   const helpKeys = new Map<string, string>()
   let practiceKey: string | null = null
   let practicePayload: string | null = null
+  const practiceRetry = useVerificationRetry(options.isOnline)
+  watch(() => practice.value ? `${practice.value.responseSlotId}:${practice.value.revision}` : null, () => {
+    practiceRetry.cancel()
+    practiceKey = null
+    practicePayload = null
+  })
 
   async function openPractice() {
     if (practice.value) return true
@@ -426,20 +437,24 @@ export function useCanvasCheck(options: {
     }
     practiceBusy.value = true
     practiceFailed.value = false
+    const stale = () => practiceRetry.disposed() || practice.value?.responseSlotId !== current.responseSlotId || practice.value.revision !== current.revision
+    const args = {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: practiceKey!,
+      response: { target: { responseSlotId: current.responseSlotId }, expectedRevision: current.revision, payload: { kind: 'text' as const, text } },
+    }
     try {
-      const receipt = await acceptPracticeMutation.mutate({
-        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
-        idempotencyKey: practiceKey!,
-        response: { target: { responseSlotId: current.responseSlotId }, expectedRevision: current.revision, payload: { kind: 'text', text } },
-      })
+      const receipt = await practiceRetry.run(() => acceptPracticeMutation.mutate(args))
+      if (stale()) return
       if (receipt?.kind === 'accepted' || (receipt?.kind === 'rejected' && receipt.reasonCode === 'already_accepted')) practiceAcceptedHere.value = true
+      else if (isVerificationIncomplete(receipt)) practiceFailed.value = true
       else {
         practiceKey = null
         practicePayload = null
         practiceFailed.value = true
       }
     }
-    catch { practiceFailed.value = true }
+    catch { if (!stale()) practiceFailed.value = true }
     finally { practiceBusy.value = false }
   }
 

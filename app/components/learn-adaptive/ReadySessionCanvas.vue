@@ -117,7 +117,11 @@ const startKey = ref<string | null>(null)
 const stageKey = ref<string | null>(null)
 const stageRetry = useVerificationRetry(isOnline)
 let unwrittenStagePayload: string | null = null
-watch(() => props.canvas.activity.id, () => stageRetry.cancel())
+watch(() => props.canvas.activity.id, () => {
+  stageRetry.cancel()
+  stageKey.value = null
+  unwrittenStagePayload = null
+})
 const scoreKey = ref<string | null>(null)
 const meaningfulStartRecorded = ref(false)
 const meaningfulStartPending = ref(false)
@@ -453,7 +457,10 @@ async function submit() {
     staged.value = true
     stageSucceeded = true
   }
-  catch { error.value = 'Submission did not confirm. Your draft remains here. Retry submission to reconcile it.' }
+  catch {
+    if (stageRetry.disposed() || props.canvas.activity.id !== activityId) return
+    error.value = 'Submission did not confirm. Your draft remains here. Retry submission to reconcile it.'
+  }
   finally { busy.value = false }
   if (stageSucceeded) await score(submissionSnapshot)
 }

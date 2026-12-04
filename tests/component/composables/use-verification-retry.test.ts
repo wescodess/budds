@@ -97,6 +97,31 @@ describe('useVerificationRetry', () => {
     scope.stop()
   })
 
+  it('leaves no pending timer when a later retry rejects', async () => {
+    const { scope, retry } = setup()
+    const attempt = vi.fn().mockResolvedValueOnce(incomplete).mockRejectedValueOnce(new Error('network'))
+    const result = retry.run(attempt)
+    const settled = expect(result).rejects.toThrow('network')
+    await vi.advanceTimersByTimeAsync(VERIFICATION_RETRY_DELAYS_MS[0])
+    await settled
+    expect(attempt).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(0)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(attempt).toHaveBeenCalledTimes(2)
+    scope.stop()
+  })
+
+  it('leaves no pending timer when a later retry throws synchronously', async () => {
+    const { scope, retry } = setup()
+    const attempt = vi.fn().mockResolvedValueOnce(incomplete).mockImplementationOnce(() => { throw new Error('boom') })
+    const result = retry.run(attempt)
+    const settled = expect(result).rejects.toThrow('boom')
+    await vi.advanceTimersByTimeAsync(VERIFICATION_RETRY_DELAYS_MS[0])
+    await settled
+    expect(vi.getTimerCount()).toBe(0)
+    scope.stop()
+  })
+
   it('abandons an in-flight run on cancel', async () => {
     const { scope, retry } = setup()
     let finish!: (value: unknown) => void

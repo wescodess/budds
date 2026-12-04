@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
+import { flushPromises } from '@vue/test-utils'
 import { getFunctionName } from 'convex/server'
 import { prepareAdaptiveCommand } from '~~/shared/adaptive-command-authority'
 import { adaptiveRecoveryCopy } from '~~/shared/learn-adaptive-recovery'
@@ -889,6 +890,36 @@ describe('ready adaptive Canvas', () => {
         await vi.advanceTimersByTimeAsync(60_000)
       })
       expect(stage).toHaveBeenCalledTimes(1)
+      expect(wrapper.text()).not.toContain('Submission did not confirm')
+      wrapper.unmount()
+    })
+
+    it('uses a fresh key for a submit on the new activity after a mid-backoff activity change', async () => {
+      stage.mockResolvedValueOnce(retryable).mockResolvedValue({ kind: 'ok', revision: 3 })
+      const wrapper = await answered()
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        await wrapper.setProps({ canvas: { ...started, activity: { ...started.activity, id: 'ready-session:session_2' } } })
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(stage).toHaveBeenCalledTimes(1)
+      await submitButton(wrapper).trigger('click')
+      await vi.waitFor(() => expect(stage).toHaveBeenCalledTimes(2))
+      expect(stage.mock.calls[1]?.[0]).toMatchObject({ activityId: 'ready-session:session_2', response: 'My answer.', confidence: 4 })
+      expect(stage.mock.calls[1]?.[0].idempotencyKey).not.toBe(stage.mock.calls[0]?.[0].idempotencyKey)
+      wrapper.unmount()
+    })
+
+    it('drops a late transport failure from the previous activity', async () => {
+      let fail!: (cause: Error) => void
+      stage.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject }))
+      const wrapper = await answered()
+      await submitButton(wrapper).trigger('click')
+      await vi.waitFor(() => expect(stage).toHaveBeenCalledTimes(1))
+      await wrapper.setProps({ canvas: { ...started, activity: { ...started.activity, id: 'ready-session:session_2' } } })
+      fail(new Error('timeout before commit'))
+      await flushPromises()
       expect(wrapper.text()).not.toContain('Submission did not confirm')
       wrapper.unmount()
     })
