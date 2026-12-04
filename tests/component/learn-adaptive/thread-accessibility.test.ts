@@ -253,6 +253,6 @@ describe('mounted Home and Thread accessibility', () => {
     const routes = page.get('[data-testid="learn-legacy-handoffs"]')
     expect(routes.text()).toContain('Classic Voids remain in each folder\'s Learn tab.')
     expect(routes.get('[data-testid="learn-legacy-v1-home"]').text()).toBe('Open your folders for classic Voids')
-    expect(routes.text()).toContain('Your existing courses and learning missions remain available.')
+    expect(routes.text()).toContain('Your existing Voids remain available.')
   })
 })

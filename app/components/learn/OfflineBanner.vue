@@ -19,9 +19,9 @@ const { isOnline } = useOnlineStatus()
       data-testid="offline-banner"
       role="status"
       aria-live="polite"
-      class="flex items-center justify-center gap-2 bg-amber-500/10 px-4 py-2 text-sm text-amber-700 dark:text-amber-200"
+      class="flex items-center justify-center gap-2 bg-amber-500/10 px-4 py-2 text-sm text-foreground dark:text-amber-200"
     >
-      <WifiOff class="h-4 w-4 shrink-0" />
+      <WifiOff class="h-4 w-4 shrink-0 text-amber-700 dark:text-current" aria-hidden="true" />
       <span>You're offline. Completed sections are available.</span>
     </div>
   </Transition>

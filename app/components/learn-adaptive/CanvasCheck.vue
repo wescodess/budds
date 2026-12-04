@@ -189,7 +189,7 @@ async function openPractice() {
 
     <section v-else-if="view.kind === 'unavailable'" data-testid="learn-canvas-check-unavailable" :aria-labelledby="`${id}-unavailable`" :class="card">
       <h2 :id="`${id}-unavailable`" class="font-dm-sans text-xl font-semibold text-foreground focus:outline-none">Your check isn’t ready yet</h2>
-      <p class="mt-2 max-w-xl text-[15px] leading-7 text-muted-foreground">Budds needs a question you haven’t seen before, and it isn’t ready. Keep studying as usual; the check will show on Today when it is.</p>
+      <p class="mt-2 max-w-xl text-[15px] leading-7 text-muted-foreground">This check isn’t available right now. Keep studying as usual.</p>
       <div class="mt-6 flex flex-wrap gap-3"><button type="button" data-testid="learn-canvas-check-leave" :class="primaryAction" @click="emit('leave')">Back to Learn<ChevronRight class="h-4 w-4 shrink-0" aria-hidden="true" /></button></div>
     </section>
 
