@@ -2965,8 +2965,11 @@ function analyseParsedModule(
   }
   const rootScope = buildRootScope()
 
-  function evalCapabilityBool(expr: ts.Expression, scope: Scope, seen = new Set<ts.Node>()): boolean | undefined {
+  // `strict` evaluates the exact boolean value; otherwise only truthiness is known.
+  // `unknown && false` is falsy, but its value is not necessarily the boolean `false`.
+  function evalCapabilityBool(expr: ts.Expression, scope: Scope, seen = new Set<ts.Node>(), strict = false): boolean | undefined {
     const inner = unwrapExpression(expr)
+    if (strict && (inner.kind === SK.TrueKeyword || inner.kind === SK.FalseKeyword)) return inner.kind === SK.TrueKeyword
     if (ts.isIdentifier(inner)) {
       const bound = lookupBinding(scope, inner.text)
       if (bound?.info.isConst && !bound.info.mutated && bound.info.constInit && !seen.has(bound.info.constInit)) {
@@ -2974,7 +2977,7 @@ function analyseParsedModule(
         if (!isNameMutatedInSubtree(owner, inner.text)) {
           seen.add(bound.info.constInit)
           try {
-            return evalCapabilityBool(bound.info.constInit, bound.scope, seen)
+            return evalCapabilityBool(bound.info.constInit, bound.scope, seen, strict)
           } finally {
             seen.delete(bound.info.constInit)
           }
@@ -2983,35 +2986,38 @@ function analyseParsedModule(
       return undefined
     }
     if (ts.isPrefixUnaryExpression(inner) && inner.operator === ts.SyntaxKind.ExclamationToken) {
-      const val = evalCapabilityBool(inner.operand, scope, seen)
+      const val = evalCapabilityBool(inner.operand, scope, seen, false)
       return val === undefined ? undefined : !val
     }
     if (ts.isBinaryExpression(inner)) {
       if (inner.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
-        const left = evalCapabilityBool(inner.left, scope, seen)
-        const right = evalCapabilityBool(inner.right, scope, seen)
+        const left = evalCapabilityBool(inner.left, scope, seen, strict)
+        if (strict) {
+          if (left === false) return false
+          return left === true ? evalCapabilityBool(inner.right, scope, seen, true) : undefined
+        }
+        const right = evalCapabilityBool(inner.right, scope, seen, false)
         if (left === false || right === false) return false
         if (left === true && right === true) return true
         return undefined
       }
       if (inner.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
-        const left = evalCapabilityBool(inner.left, scope, seen)
-        const right = evalCapabilityBool(inner.right, scope, seen)
+        const left = evalCapabilityBool(inner.left, scope, seen, strict)
+        if (strict) {
+          if (left === true) return true
+          return left === false ? evalCapabilityBool(inner.right, scope, seen, true) : undefined
+        }
+        const right = evalCapabilityBool(inner.right, scope, seen, false)
         if (left === true || right === true) return true
         if (left === false && right === false) return false
         return undefined
       }
       if (inner.operatorToken.kind === SK.EqualsEqualsEqualsToken || inner.operatorToken.kind === SK.ExclamationEqualsEqualsToken) {
-        const isEq = inner.operatorToken.kind === SK.EqualsEqualsEqualsToken
-        const leftLit = unwrapExpression(inner.left)
-        const rightLit = unwrapExpression(inner.right)
-        if (rightLit.kind === SK.TrueKeyword || rightLit.kind === SK.FalseKeyword) {
-          const left = evalCapabilityBool(inner.left, scope, seen)
-          if (left !== undefined) return isEq ? left === (rightLit.kind === SK.TrueKeyword) : left !== (rightLit.kind === SK.TrueKeyword)
-        }
-        if (leftLit.kind === SK.TrueKeyword || leftLit.kind === SK.FalseKeyword) {
-          const right = evalCapabilityBool(inner.right, scope, seen)
-          if (right !== undefined) return isEq ? right === (leftLit.kind === SK.TrueKeyword) : right !== (leftLit.kind === SK.TrueKeyword)
+        // Fold only when both operands are exact booleans.
+        const left = evalCapabilityBool(inner.left, scope, seen, true)
+        const right = left === undefined ? undefined : evalCapabilityBool(inner.right, scope, seen, true)
+        if (left !== undefined && right !== undefined) {
+          return inner.operatorToken.kind === SK.EqualsEqualsEqualsToken ? left === right : left !== right
         }
       }
     }
@@ -4571,57 +4577,97 @@ function analyseParsedModule(
     return undefined
   }
 
-  function isCapabilityOffIdentityOnParam0(target: ResolvedCallable): boolean {
-    const { mod, fn } = target
-    if (!fn.body || !ts.isBlock(fn.body) || fn.asteriskToken) return false
-    if (ts.canHaveModifiers(fn) && ts.getModifiers(fn)?.some(m => m.kind === SK.AsyncKeyword)) return false
-    const p0 = fn.parameters[0]
-    if (!p0 || p0.dotDotDotToken || !ts.isIdentifier(p0.name)) return false
-    const p0Name = p0.name.text
-    if (isNameMutatedInSubtree(fn.body, p0Name)) return false
-    const first = fn.body.statements[0]
-    if (!first || !ts.isIfStatement(first)) return false
-    const flags = context?.capabilityFlags ? context.capabilityFlags() : LEARN_MEASUREMENT_CAPABILITIES
-    if (!flags) return false
-    const capBindings = capabilityBindingsFor(mod)
-    if (evalCapabilityFlagExpr(first.expression, capBindings, flags) !== true) return false
-    const ret = ts.isReturnStatement(first.thenStatement)
-      ? first.thenStatement
-      : ts.isBlock(first.thenStatement) && first.thenStatement.statements.length === 1 && ts.isReturnStatement(first.thenStatement.statements[0]!)
-        ? first.thenStatement.statements[0]!
-        : undefined
-    if (!ret?.expression) return false
-    const returned = unwrapExpression(ret.expression)
-    return ts.isIdentifier(returned) && returned.text === p0Name
+  // Every binding declaration of `name` inside `root`: parameters (including nested functions),
+  // var/let/const/catch declarations, and function, class, or enum declarations.
+  function bindingDeclarationsOf(root: ts.Node, name: string): ts.Node[] {
+    const found: ts.Node[] = []
+    const binds = (bindingName: ts.BindingName) => {
+      const names: string[] = []
+      collectBoundNames(bindingName, names)
+      return names.includes(name)
+    }
+    const walk = (n: ts.Node) => {
+      if (isTypeSyntaxNode(n)) return
+      if ((ts.isParameter(n) || ts.isVariableDeclaration(n)) && binds(n.name)) found.push(n)
+      else if ((ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isClassDeclaration(n)
+        || ts.isClassExpression(n) || ts.isEnumDeclaration(n)) && n.name?.text === name) {
+        found.push(n)
+      }
+      forEachChild(n, walk)
+    }
+    walk(root)
+    return found
   }
 
-  function isOnlyIdentityCtxReassigned(owner: ts.Node, name: string, scope: Scope): boolean {
+  function hasAsyncModifier(fn: ts.FunctionLikeDeclarationBase) {
+    return Boolean(ts.canHaveModifiers(fn) && ts.getModifiers(fn)?.some(m => m.kind === SK.AsyncKeyword))
+  }
+
+  const identityWrapperCache = new WeakMap<ts.Node, boolean>()
+  // A resolved wrapper whose first statement returns parameter 0 unchanged while the
+  // unshadowed module capability import is off, with no parameter defaults that run first.
+  function isCapabilityOffIdentityOnParam0(target: ResolvedCallable): boolean {
+    const { mod, fn } = target
+    const cached = identityWrapperCache.get(fn)
+    if (cached !== undefined) return cached
+    const result = (() => {
+      if (!fn.body || !ts.isBlock(fn.body) || fn.asteriskToken || hasAsyncModifier(fn)) return false
+      if (fn.parameters.some(p => p.initializer || p.dotDotDotToken)) return false
+      const p0 = fn.parameters[0]
+      if (!p0 || !ts.isIdentifier(p0.name)) return false
+      const p0Name = p0.name.text
+      if (bindingDeclarationsOf(fn, p0Name).some(decl => decl !== p0)) return false
+      if (isNameMutatedInSubtree(fn, p0Name) || hasPropertyMutationInSubtree(fn, p0Name)) return false
+      const first = fn.body.statements[0]
+      if (!first || !ts.isIfStatement(first)) return false
+      const flags = context?.capabilityFlags ? context.capabilityFlags() : LEARN_MEASUREMENT_CAPABILITIES
+      if (!flags) return false
+      const capBindings = capabilityBindingsFor(mod)
+      for (const cap of capBindings) {
+        if (bindingDeclarationsOf(fn, cap).length) return false
+      }
+      let capsUnshadowed = true
+      const checkCaps = (n: ts.Node) => {
+        if (!capsUnshadowed) return
+        if (ts.isIdentifier(n) && capBindings.has(n.text) && isIdentifierReference(n) && isNameShadowedAt(n, n.text, 'import')) {
+          capsUnshadowed = false
+          return
+        }
+        forEachChild(n, checkCaps)
+      }
+      checkCaps(first.expression)
+      if (!capsUnshadowed) return false
+      if (evalCapabilityFlagExpr(first.expression, capBindings, flags) !== true) return false
+      const ret = ts.isReturnStatement(first.thenStatement)
+        ? first.thenStatement
+        : ts.isBlock(first.thenStatement) && first.thenStatement.statements.length === 1 && ts.isReturnStatement(first.thenStatement.statements[0]!)
+          ? first.thenStatement.statements[0]!
+          : undefined
+      if (!ret?.expression) return false
+      const returned = unwrapExpression(ret.expression)
+      return ts.isIdentifier(returned) && returned.text === p0Name
+    })()
+    identityWrapperCache.set(fn, result)
+    return result
+  }
+
+  // `name` is only ever reassigned as `name = verifiedIdentityWrapper(name, ...)`, and no other
+  // declaration (nested var, hoisted function, inner parameter, ...) of `name` exists in `owner`.
+  function isOnlyIdentityCtxReassigned(owner: ts.FunctionLikeDeclarationBase, name: string): boolean {
+    const p0 = owner.parameters[0]
+    if (!p0 || bindingDeclarationsOf(owner, name).some(decl => decl !== p0)) return false
     let ok = true
     const walk = (n: ts.Node) => {
       if (!ok) return
       if (ts.isBinaryExpression(n) && isAssignmentOperator(n.operatorToken.kind)) {
         const lhs = unwrapExpression(n.left)
         if (ts.isIdentifier(lhs) && lhs.text === name) {
-          if (n.operatorToken.kind !== SK.EqualsToken) {
-            ok = false
-            return
-          }
           const rhs = unwrapExpression(n.right)
-          if (!ts.isCallExpression(rhs) || !ts.isIdentifier(rhs.expression) || rhs.arguments.length < 1) {
-            ok = false
-            return
-          }
-          const firstArg = unwrapExpression(rhs.arguments[0]!)
-          if (!ts.isIdentifier(firstArg) || firstArg.text !== name) {
-            ok = false
-            return
-          }
-          const calleeBound = lookupBinding(scope, rhs.expression.text)
-          if (calleeBound && calleeBound.scope !== rootScope) {
-            ok = false
-            return
-          }
-          const resolved = resolveCallableAtNode(currentModule, rhs.expression)
+          const firstArg = ts.isCallExpression(rhs) && rhs.arguments[0] ? unwrapExpression(rhs.arguments[0]) : undefined
+          const resolved = n.operatorToken.kind === SK.EqualsToken && ts.isCallExpression(rhs) && ts.isIdentifier(rhs.expression)
+            && firstArg && ts.isIdentifier(firstArg) && firstArg.text === name
+            ? resolveCallableAtNode(currentModule, rhs.expression)
+            : undefined
           if (!resolved || !isCapabilityOffIdentityOnParam0(resolved)) {
             ok = false
             return
@@ -4655,27 +4701,292 @@ function analyseParsedModule(
     return ok
   }
 
-  function isGenuineDbCtx(expr: ts.Expression, scope: Scope): { hasCtx: boolean, hasDb: boolean } {
-    const inner = unwrapExpression(expr)
-    if (ts.isIdentifier(inner)) {
-      const bound = lookupBinding(scope, inner.text)
-      if (!bound) return { hasCtx: false, hasDb: false }
-      const hasCtx = bound.info.roles.has('ctx')
-      const hasDb = bound.info.roles.has('db')
-      if (!hasCtx && !hasDb) return { hasCtx: false, hasDb: false }
-      if (!bound.info.mutated && !isNameMutatedInSubtree(bound.scope.owner ?? file, inner.text)) {
-        return { hasCtx, hasDb }
+  function chainRootIdentifier(expr: ts.Expression): ts.Identifier | undefined {
+    let cur = unwrapExpression(expr)
+    while (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) cur = unwrapExpression(cur.expression)
+    return ts.isIdentifier(cur) ? cur : undefined
+  }
+
+  function isTransparentExpressionWrapper(n: ts.Node) {
+    return ts.isParenthesizedExpression(n) || ts.isNonNullExpression(n) || ts.isAsExpression(n)
+      || ts.isSatisfiesExpression(n) || ts.isTypeAssertionExpression(n)
+  }
+
+  // Within a guard-chain function, `name` may only be the base of a property chain that is
+  // immediately called (`ctx.db.get(...)`), a direct call argument, or (when allowed) the target
+  // of a verified identity reassignment. Aliases, spreads, proxies, returns, and conditionals fail.
+  function ctxUsesAreGuardSafe(fn: ts.FunctionLikeDeclarationBase, name: string, allowIdentityReassign: boolean): boolean {
+    let ok = true
+    const walk = (n: ts.Node) => {
+      if (!ok || isTypeSyntaxNode(n)) return
+      if (ts.isIdentifier(n) && n.text === name && isIdentifierReference(n)) {
+        let outer: ts.Node = n
+        while (outer.parent) {
+          const p = outer.parent
+          if (isTransparentExpressionWrapper(p)) {
+            outer = p
+            continue
+          }
+          if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === outer) {
+            outer = p
+            continue
+          }
+          break
+        }
+        const p = outer.parent
+        const isMethodCall = Boolean(p && ts.isCallExpression(p) && p.expression === outer && outer !== n)
+        const isArgument = Boolean(p && ts.isCallExpression(p) && p.arguments.some(arg => arg === outer))
+        const isIdentityTarget = allowIdentityReassign && outer === n && Boolean(p && ts.isBinaryExpression(p)
+          && p.operatorToken.kind === SK.EqualsToken && p.left === n)
+        if (!isMethodCall && !isArgument && !isIdentityTarget) ok = false
+        return
       }
-      if (hasCtx && bound.scope.owner && isOnlyIdentityCtxReassigned(bound.scope.owner, inner.text, scope)) {
-        return { hasCtx: true, hasDb: false }
-      }
-      return { hasCtx: false, hasDb: false }
+      forEachChild(n, walk)
     }
-    if (ts.isPropertyAccessExpression(inner) && inner.name.text === 'db') {
-      const base = isGenuineDbCtx(inner.expression, scope)
-      if (base.hasCtx) return { hasCtx: false, hasDb: true }
+    walk(fn)
+    return ok
+  }
+
+  // Const/let aliases of `names` (or of property chains or `new Proxy(...)` wrappers rooted at them).
+  function expandCtxAliases(root: ts.Node, names: Set<string>) {
+    const rootedAt = (expr: ts.Expression): boolean => {
+      const inner = unwrapExpression(expr)
+      if (ts.isNewExpression(inner) && inner.arguments?.[0]) return rootedAt(inner.arguments[0])
+      const id = chainRootIdentifier(inner)
+      return Boolean(id && names.has(id.text))
+    }
+    let changed = true
+    while (changed) {
+      changed = false
+      const add = (bindingName: ts.BindingName) => {
+        const bound: string[] = []
+        collectBoundNames(bindingName, bound)
+        for (const alias of bound) {
+          if (!names.has(alias)) {
+            names.add(alias)
+            changed = true
+          }
+        }
+      }
+      const walk = (n: ts.Node) => {
+        if (ts.isVariableDeclaration(n) && n.initializer && rootedAt(n.initializer)) add(n.name)
+        else if (ts.isBinaryExpression(n) && n.operatorToken.kind === SK.EqualsToken && rootedAt(n.right)) {
+          const assigned = new Set<string>()
+          collectAssignedIdentifiers(n.left, assigned)
+          for (const alias of assigned) {
+            if (!names.has(alias)) {
+              names.add(alias)
+              changed = true
+            }
+          }
+        }
+        forEachChild(n, walk)
+      }
+      walk(root)
+    }
+  }
+
+  const forwardedMutationCache = new Map<string, boolean>()
+  // Parameter `index` of a resolved callee (transitively through resolvable calls it forwards
+  // the value to) is never the root of a property mutation (`x.db = ...`, `Object.assign(x, ...)`).
+  function forwardedParamMayBeMutated(target: ResolvedCallable, index: number, depth: number, visiting: Set<string>): { risky: boolean, cut: boolean } {
+    const { mod, fn } = target
+    const key = `${mod.parsed.file.fileName}:${fn.pos}:${index}`
+    const cached = forwardedMutationCache.get(key)
+    if (cached !== undefined) return { risky: cached, cut: false }
+    if (visiting.has(key)) return { risky: false, cut: true }
+    if (depth > 16) return { risky: true, cut: false }
+    const param = fn.parameters[index]
+    if (!param) return { risky: false, cut: false }
+    if (param.dotDotDotToken) return { risky: true, cut: false }
+    visiting.add(key)
+    try {
+      const names = new Set<string>()
+      const bound: string[] = []
+      collectBoundNames(param.name, bound)
+      for (const n of bound) names.add(n)
+      const outcome = forwardedNamesMayBeMutated(fn, mod, names, depth, visiting)
+      if (!outcome.cut) forwardedMutationCache.set(key, outcome.risky)
+      return outcome
+    } finally {
+      visiting.delete(key)
+    }
+  }
+
+  function forwardedNamesMayBeMutated(root: ts.Node, mod: CallableModule, names: Set<string>, depth: number, visiting: Set<string>): { risky: boolean, cut: boolean } {
+    expandCtxAliases(root, names)
+    for (const n of names) {
+      if (hasPropertyMutationInSubtree(root, n)) return { risky: true, cut: false }
+    }
+    let risky = false
+    let cut = false
+    const walk = (n: ts.Node) => {
+      if (risky) return
+      if (ts.isCallExpression(n)) {
+        const callee = unwrapExpression(n.expression)
+        n.arguments.forEach((arg, argIndex) => {
+          if (risky || ts.isSpreadElement(arg)) return
+          const rootId = chainRootIdentifier(arg)
+          if (!rootId || !names.has(rootId.text) || !ts.isIdentifier(callee)) return
+          const resolved = resolveCallableAtNode(mod, callee)
+          if (!resolved) return
+          const sub = forwardedParamMayBeMutated(resolved, argIndex, depth + 1, visiting)
+          if (sub.cut) cut = true
+          if (sub.risky) risky = true
+        })
+      }
+      forEachChild(n, walk)
+    }
+    walk(root)
+    return { risky, cut }
+  }
+
+  // Guard-chain function parameter that carries a genuine ctx/db: unaliased, never reassigned,
+  // never property-mutated, and never forwarded to a resolvable callee that mutates it.
+  function guardChainParamSafe(target: ResolvedCallable, param: ts.ParameterDeclaration, name: string): boolean {
+    const { mod, fn } = target
+    if (param.initializer || param.dotDotDotToken) return false
+    if (bindingDeclarationsOf(fn, name).some(decl => decl !== param)) return false
+    if (isNameMutatedInSubtree(fn, name) || hasPropertyMutationInSubtree(fn, name)) return false
+    if (!ctxUsesAreGuardSafe(fn, name, false)) return false
+    return !forwardedNamesMayBeMutated(fn, mod, new Set([name]), 0, new Set()).risky
+  }
+
+  function isVerifiedConvexHandler(fn: ts.FunctionLikeDeclarationBase): boolean {
+    const holder = ts.isMethodDeclaration(fn) ? fn : fn.parent
+    if (!holder || !(ts.isPropertyAssignment(holder) || ts.isMethodDeclaration(holder))) return false
+    if (ts.isPropertyAssignment(holder) && (unwrapExpression(holder.initializer) as ts.Node) !== fn) return false
+    if (!ts.isIdentifier(holder.name) || holder.name.text !== 'handler') return false
+    const object = holder.parent
+    if (!object || !ts.isObjectLiteralExpression(object)) return false
+    const call = object.parent
+    return Boolean(call && ts.isCallExpression(call) && call.arguments[0] === object && isVerifiedRegistrationOrBuilderCall(call))
+  }
+
+  // Resolve `id` syntactically to parameter 0 of a verified Convex handler (never from type
+  // annotations, inferred receiver roles, or factory names).
+  function resolveVerifiedHandlerParam0(id: ts.Identifier): ts.FunctionLikeDeclarationBase | undefined {
+    const name = id.text
+    let current: ts.Node | undefined = id.parent
+    while (current) {
+      if (ts.isSourceFile(current)) return undefined
+      if (ts.isFunctionLike(current) && !isTypeSyntaxNode(current)) {
+        const fn = current as ts.FunctionLikeDeclarationBase
+        const bindingIndex = fn.parameters.findIndex((p) => {
+          const names: string[] = []
+          collectBoundNames(p.name, names)
+          return names.includes(name)
+        })
+        if (bindingIndex >= 0) {
+          const p0 = fn.parameters[0]!
+          if (bindingIndex !== 0 || p0.dotDotDotToken || p0.initializer || !ts.isIdentifier(p0.name)) return undefined
+          if (!isVerifiedConvexHandler(fn)) return undefined
+          if (bindingDeclarationsOf(fn, name).some(decl => decl !== p0)) return undefined
+          return fn
+        }
+        if ((ts.isFunctionExpression(fn) || ts.isFunctionDeclaration(fn)) && fn.name?.text === name) return undefined
+        if (fn.body && bodyHasHoistedVar(fn.body, name)) return undefined
+      } else if (ts.isBlock(current)) {
+        if (statementListDeclaresName(current, current.statements, name, false)) return undefined
+      } else if (ts.isCaseBlock(current)) {
+        if (current.clauses.some(c => statementListDeclaresName(c, c.statements, name, false))) return undefined
+      } else if (ts.isCatchClause(current) && current.variableDeclaration) {
+        const names: string[] = []
+        collectBoundNames(current.variableDeclaration.name, names)
+        if (names.includes(name)) return undefined
+      } else if ((ts.isForStatement(current) || ts.isForInStatement(current) || ts.isForOfStatement(current))
+        && current.initializer && ts.isVariableDeclarationList(current.initializer)
+        && varDeclListBindsName(current.initializer, name)) {
+        return undefined
+      } else if (ts.isClassExpression(current) && current.name?.text === name) {
+        return undefined
+      }
+      current = current.parent
+    }
+    return undefined
+  }
+
+  const genuineHandlerCtxCache = new WeakMap<ts.Node, Map<string, boolean>>()
+  function isGenuineHandlerCtx(id: ts.Identifier): boolean {
+    const fn = resolveVerifiedHandlerParam0(id)
+    if (!fn) return false
+    let byName = genuineHandlerCtxCache.get(fn)
+    if (!byName) {
+      byName = new Map()
+      genuineHandlerCtxCache.set(fn, byName)
+    }
+    const cached = byName.get(id.text)
+    if (cached !== undefined) return cached
+    const ok = isOnlyIdentityCtxReassigned(fn, id.text)
+      && !hasPropertyMutationInSubtree(fn, id.text)
+      && ctxUsesAreGuardSafe(fn, id.text, true)
+      && !forwardedNamesMayBeMutated(fn, currentModule, new Set([id.text]), 0, new Set()).risky
+    byName.set(id.text, ok)
+    return ok
+  }
+
+  function genuineCtxArgFacts(expr: ts.Expression): { hasCtx: boolean, hasDb: boolean } {
+    const inner = unwrapExpression(expr)
+    if (ts.isIdentifier(inner)) return { hasCtx: isGenuineHandlerCtx(inner), hasDb: false }
+    if (ts.isPropertyAccessExpression(inner) && !inner.questionDotToken && inner.name.text === 'db') {
+      const base = unwrapExpression(inner.expression)
+      if (ts.isIdentifier(base) && isGenuineHandlerCtx(base)) return { hasCtx: false, hasDb: true }
     }
     return { hasCtx: false, hasDb: false }
+  }
+
+  // Ordinary state holds no measurement rows, so a query result's `.length` stays 0 only while the
+  // array itself is never written, resized, aliased, or passed to anything.
+  const arrayLengthSafeMethods = new Set([...safeImmutableReadMethods, 'forEach', 'reduce', 'findIndex', 'findLast', 'findLastIndex'])
+  function isArrayLengthPotentiallyMutated(root: ts.Node, name: string): boolean {
+    let risky = false
+    const isWriteTarget = (target: ts.Node): boolean => {
+      let cur = target
+      while (cur.parent) {
+        const p: ts.Node = cur.parent
+        if (isTransparentExpressionWrapper(p) || ts.isArrayLiteralExpression(p) || ts.isSpreadElement(p) || ts.isSpreadAssignment(p)) {
+          cur = p
+          continue
+        }
+        if (ts.isPropertyAssignment(p) && p.initializer === cur && ts.isObjectLiteralExpression(p.parent)) {
+          cur = p.parent
+          continue
+        }
+        if (ts.isBinaryExpression(p)) return isAssignmentOperator(p.operatorToken.kind) && p.left === cur
+        if ((ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p))
+          && (p.operator === SK.PlusPlusToken || p.operator === SK.MinusMinusToken)) return true
+        if (ts.isDeleteExpression(p)) return true
+        if ((ts.isForInStatement(p) || ts.isForOfStatement(p)) && p.initializer === cur) return true
+        return false
+      }
+      return false
+    }
+    const walk = (n: ts.Node) => {
+      if (risky || isTypeSyntaxNode(n)) return
+      if (ts.isIdentifier(n) && n.text === name && isIdentifierReference(n)) {
+        let outer: ts.Node = n
+        while (outer.parent && isTransparentExpressionWrapper(outer.parent)) outer = outer.parent
+        const p = outer.parent
+        if (p && ts.isPropertyAccessExpression(p) && p.expression === outer) {
+          let access: ts.Node = p
+          while (access.parent && isTransparentExpressionWrapper(access.parent)) access = access.parent
+          const call = access.parent
+          if (call && ts.isCallExpression(call) && call.expression === access) {
+            if (!arrayLengthSafeMethods.has(p.name.text)) risky = true
+          } else if (isWriteTarget(p)) {
+            risky = true
+          }
+        } else if (p && ts.isElementAccessExpression(p) && p.expression === outer) {
+          if (isWriteTarget(p)) risky = true
+        } else {
+          risky = true
+        }
+        return
+      }
+      forEachChild(n, walk)
+    }
+    walk(root)
+    return risky
   }
 
   function lookupHelperBool(env: HelperEnv, name: string): boolean | undefined {
@@ -4721,7 +5032,7 @@ function analyseParsedModule(
         if (!tableArg || !TS.isStringLiteralLike(tableArg) || !isMeasurementPlaneTable(tableArg.text)) return undefined
         const dbRecv = unwrapExpression(cur.expression.expression)
         if (ts.isIdentifier(dbRecv) && lookupHelperSet(env, dbRecv.text, 'dbVars')) return kind
-        if (ts.isPropertyAccessExpression(dbRecv) && dbRecv.name.text === 'db') {
+        if (ts.isPropertyAccessExpression(dbRecv) && !dbRecv.questionDotToken && dbRecv.name.text === 'db') {
           const ctxRecv = unwrapExpression(dbRecv.expression)
           if (ts.isIdentifier(ctxRecv) && lookupHelperSet(env, ctxRecv.text, 'ctxVars')) return kind
         }
@@ -4736,26 +5047,28 @@ function analyseParsedModule(
   function evalHelperNumber(expr: ts.Expression, env: HelperEnv): number | undefined {
     const inner = unwrapExpression(expr)
     if (ts.isNumericLiteral(inner)) return Number(inner.text)
-    if (ts.isPropertyAccessExpression(inner) && inner.name.text === 'length') {
+    if (ts.isPropertyAccessExpression(inner) && !inner.questionDotToken && inner.name.text === 'length') {
       const target = unwrapExpression(inner.expression)
       if (ts.isIdentifier(target) && lookupHelperSet(env, target.text, 'emptyArrayVars')) return 0
     }
     return undefined
   }
 
-  function evalHelperBool(expr: ts.Expression, env: HelperEnv, mod: CallableModule): boolean | undefined {
+  // `strict` evaluates the exact boolean value (safe for `===`, bindings, and argument facts);
+  // otherwise only truthiness. A null query result is falsy but never `=== false`.
+  function evalHelperBool(expr: ts.Expression, env: HelperEnv, mod: CallableModule, strict = false): boolean | undefined {
     const inner = unwrapExpression(expr)
     if (inner.kind === SK.TrueKeyword) return true
     if (inner.kind === SK.FalseKeyword) return false
     if (ts.isIdentifier(inner)) {
       const b = lookupHelperBool(env, inner.text)
       if (b !== undefined) return b
-      if (lookupHelperSet(env, inner.text, 'nullVars')) return false
+      if (!strict && lookupHelperSet(env, inner.text, 'nullVars')) return false
       return undefined
     }
     if (ts.isPropertyAccessExpression(inner)) {
       const recv = unwrapExpression(inner.expression)
-      if (ts.isIdentifier(recv) && capabilityBindingsFor(mod).has(recv.text)
+      if (!inner.questionDotToken && ts.isIdentifier(recv) && capabilityBindingsFor(mod).has(recv.text)
         && !isShadowedInHelperEnv(env, recv.text) && !isNameShadowedAt(recv, recv.text, 'import')) {
         const flags: Readonly<Record<string, boolean>> | undefined = context?.capabilityFlags ? context.capabilityFlags() : LEARN_MEASUREMENT_CAPABILITIES
         const flag = inner.name.text
@@ -4766,21 +5079,21 @@ function analyseParsedModule(
     if (ts.isPrefixUnaryExpression(inner) && inner.operator === SK.ExclamationToken) {
       const n = evalHelperNumber(inner.operand, env)
       if (n !== undefined) return n === 0
-      const b = evalHelperBool(inner.operand, env, mod)
+      const b = evalHelperBool(inner.operand, env, mod, false)
       return b === undefined ? undefined : !b
     }
     if (ts.isBinaryExpression(inner)) {
       const op = inner.operatorToken.kind
       if (op === SK.BarBarToken) {
-        const left = evalHelperBool(inner.left, env, mod)
+        const left = evalHelperBool(inner.left, env, mod, strict)
         if (left === true) return true
-        if (left === false) return evalHelperBool(inner.right, env, mod)
+        if (left === false) return evalHelperBool(inner.right, env, mod, strict)
         return undefined
       }
       if (op === SK.AmpersandAmpersandToken) {
-        const left = evalHelperBool(inner.left, env, mod)
+        const left = evalHelperBool(inner.left, env, mod, strict)
         if (left === false) return false
-        if (left === true) return evalHelperBool(inner.right, env, mod)
+        if (left === true) return evalHelperBool(inner.right, env, mod, strict)
         return undefined
       }
       const leftNum = evalHelperNumber(inner.left, env)
@@ -4804,13 +5117,46 @@ function analyseParsedModule(
         if (ts.isIdentifier(leftU) && lookupHelperSet(env, leftU.text, 'nullVars') && isNullish(rightU)) return isEq
         if (ts.isIdentifier(rightU) && lookupHelperSet(env, rightU.text, 'nullVars') && isNullish(leftU)) return isEq
         if (op === SK.EqualsEqualsEqualsToken || op === SK.ExclamationEqualsEqualsToken) {
-          const lb = evalHelperBool(inner.left, env, mod)
-          const rb = evalHelperBool(inner.right, env, mod)
+          const lb = evalHelperBool(inner.left, env, mod, true)
+          const rb = lb === undefined ? undefined : evalHelperBool(inner.right, env, mod, true)
           if (lb !== undefined && rb !== undefined) return isEq ? lb === rb : lb !== rb
         }
       }
     }
     return undefined
+  }
+
+  function newHelperEnv(parent?: HelperEnv): HelperEnv {
+    return { parent, bools: new Map(), ctxVars: new Set(), dbVars: new Set(), emptyArrayVars: new Set(), nullVars: new Set(), shadowed: new Set() }
+  }
+
+  function functionVarNames(body: ts.Node): Set<string> {
+    const names = new Set<string>()
+    const walk = (n: ts.Node) => {
+      if (n !== body && (ts.isFunctionLike(n) || isTypeSyntaxNode(n))) return
+      if (ts.isVariableDeclarationList(n) && (n.flags & (NF.Let | NF.Const)) === 0) {
+        for (const decl of n.declarations) {
+          const bound: string[] = []
+          collectBoundNames(decl.name, bound)
+          for (const b of bound) names.add(b)
+        }
+      }
+      forEachChild(n, walk)
+    }
+    walk(body)
+    return names
+  }
+
+  function blockScopedNames(stmts: readonly ts.Statement[]): string[] {
+    const names: string[] = []
+    for (const stmt of stmts) {
+      if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) collectBoundNames(decl.name, names)
+      } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt) || ts.isEnumDeclaration(stmt)) && stmt.name) {
+        names.push(stmt.name.text)
+      }
+    }
+    return names
   }
 
   function checkFunctionThrows(
@@ -4826,29 +5172,41 @@ function analyseParsedModule(
     if (seen.has(visitKey)) return undefined
     seen.add(visitKey)
     try {
-      const isAsync = Boolean(ts.canHaveModifiers(fn) && ts.getModifiers(fn)?.some(m => m.kind === SK.AsyncKeyword))
-      const env: HelperEnv = {
-        bools: new Map(),
-        ctxVars: new Set(),
-        dbVars: new Set(),
-        emptyArrayVars: new Set(),
-        nullVars: new Set(),
-        shadowed: new Set(),
-      }
+      const body = fn.body
+      const isAsync = hasAsyncModifier(fn)
+      const env = newHelperEnv()
       fn.parameters.forEach((param, index) => {
-        if (param.dotDotDotToken) return
         const names: string[] = []
         collectBoundNames(param.name, names)
         for (const n of names) env.shadowed.add(n)
-        if (!ts.isIdentifier(param.name)) return
+        if (param.dotDotDotToken || param.initializer || !ts.isIdentifier(param.name)) return
         const pName = param.name.text
-        if (isNameMutatedInSubtree(fn.body!, pName)) return
+        // Scan the whole function (parameter defaults included) and reject any other declaration.
+        if (isNameMutatedInSubtree(fn, pName) || bindingDeclarationsOf(fn, pName).some(decl => decl !== param)) return
         const fact = argFacts[index]
         if (!fact) return
         if (fact.bool !== undefined) env.bools.set(pName, fact.bool)
-        if (fact.hasCtx) env.ctxVars.add(pName)
-        if (fact.hasDb) env.dbVars.add(pName)
+        if ((fact.hasCtx || fact.hasDb) && guardChainParamSafe(target, param, pName)) {
+          if (fact.hasCtx) env.ctxVars.add(pName)
+          if (fact.hasDb) env.dbVars.add(pName)
+        }
       })
+
+      const argFactsIn = (args: ts.NodeArray<ts.Expression>, curEnv: HelperEnv): CallArgFact[] => {
+        const facts: CallArgFact[] = []
+        for (const arg of args) {
+          if (ts.isSpreadElement(arg)) break
+          const u = unwrapExpression(arg)
+          const base = ts.isPropertyAccessExpression(u) && !u.questionDotToken && u.name.text === 'db' ? unwrapExpression(u.expression) : undefined
+          facts.push({
+            bool: evalHelperBool(arg, curEnv, mod, true),
+            hasCtx: ts.isIdentifier(u) && lookupHelperSet(curEnv, u.text, 'ctxVars'),
+            hasDb: (ts.isIdentifier(u) && lookupHelperSet(curEnv, u.text, 'dbVars'))
+              || Boolean(base && ts.isIdentifier(base) && lookupHelperSet(curEnv, base.text, 'ctxVars')),
+          })
+        }
+        return facts
+      }
 
       const exprThrowsInHelper = (expr: ts.Expression, curEnv: HelperEnv): ThrowKind | undefined => {
         let cur = unwrapExpression(expr)
@@ -4863,44 +5221,15 @@ function analyseParsedModule(
         if (isShadowedInHelperEnv(curEnv, callee.text)) return undefined
         const resolved = resolveCallableAtNode(mod, callee)
         if (!resolved) return undefined
-        const nextFacts: CallArgFact[] = []
-        for (const arg of cur.arguments) {
-          if (ts.isSpreadElement(arg)) break
-          const u = unwrapExpression(arg)
-          const hasCtx = ts.isIdentifier(u) && lookupHelperSet(curEnv, u.text, 'ctxVars')
-          const hasDb = (ts.isIdentifier(u) && lookupHelperSet(curEnv, u.text, 'dbVars'))
-            || (ts.isPropertyAccessExpression(u) && u.name.text === 'db'
-              && ts.isIdentifier(unwrapExpression(u.expression))
-              && lookupHelperSet(curEnv, (unwrapExpression(u.expression) as ts.Identifier).text, 'ctxVars'))
-          nextFacts.push({ bool: evalHelperBool(arg, curEnv, mod), hasCtx, hasDb })
-        }
-        const res = checkFunctionThrows(resolved, nextFacts, seen, depth + 1)
+        const res = checkFunctionThrows(resolved, argFactsIn(cur.arguments, curEnv), seen, depth + 1)
         if (!res) return undefined
         if (res === 'async-throw' && !awaited) return undefined
         return isAsync || awaited ? 'async-throw' : res
       }
 
-      if (!ts.isBlock(fn.body)) {
-        const inner = unwrapExpression(fn.body)
-        if (ts.isCallExpression(inner) && ts.isIdentifier(inner.expression) && !isShadowedInHelperEnv(env, inner.expression.text)) {
-          const resolved = resolveCallableAtNode(mod, inner.expression)
-          if (resolved) {
-            const nextFacts: CallArgFact[] = []
-            for (const arg of inner.arguments) {
-              if (ts.isSpreadElement(arg)) break
-              const u = unwrapExpression(arg)
-              const hasCtx = ts.isIdentifier(u) && lookupHelperSet(env, u.text, 'ctxVars')
-              const hasDb = (ts.isIdentifier(u) && lookupHelperSet(env, u.text, 'dbVars'))
-                || (ts.isPropertyAccessExpression(u) && u.name.text === 'db'
-                  && ts.isIdentifier(unwrapExpression(u.expression))
-                  && lookupHelperSet(env, (unwrapExpression(u.expression) as ts.Identifier).text, 'ctxVars'))
-              nextFacts.push({ bool: evalHelperBool(arg, env, mod), hasCtx, hasDb })
-            }
-            const res = checkFunctionThrows(resolved, nextFacts, seen, depth + 1)
-            if (res) return isAsync ? 'async-throw' : res
-          }
-        }
-        return exprThrowsInHelper(fn.body, env)
+      if (!ts.isBlock(body)) {
+        const res = exprThrowsInHelper(body, env)
+        return res && isAsync ? 'async-throw' : res
       }
 
       const stmtMayReturn = (stmt: ts.Statement, curEnv: HelperEnv): boolean => {
@@ -4913,46 +5242,56 @@ function analyseParsedModule(
         return containsReturnInSameFunction(stmt)
       }
 
-      const blockThrows = (stmts: readonly ts.Statement[], parentEnv: HelperEnv): ThrowKind | undefined => {
-        const curEnv: HelperEnv = {
-          parent: parentEnv,
-          bools: new Map(),
-          ctxVars: new Set(),
-          dbVars: new Set(),
-          emptyArrayVars: new Set(),
-          nullVars: new Set(),
-          shadowed: new Set(),
+      // Each declarator is analysed with the bindings of the declarators before it in place.
+      const varStatementThrows = (stmt: ts.VariableStatement, curEnv: HelperEnv): ThrowKind | undefined => {
+        const isConst = (stmt.declarationList.flags & NF.Const) !== 0
+        for (const decl of stmt.declarationList.declarations) {
+          if (decl.initializer) {
+            const res = exprThrowsInHelper(decl.initializer, curEnv)
+            if (res) return res
+          }
+          const names: string[] = []
+          collectBoundNames(decl.name, names)
+          for (const n of names) {
+            curEnv.shadowed.add(n)
+            curEnv.bools.delete(n)
+            curEnv.ctxVars.delete(n)
+            curEnv.dbVars.delete(n)
+            curEnv.emptyArrayVars.delete(n)
+            curEnv.nullVars.delete(n)
+          }
+          if (isConst && ts.isIdentifier(decl.name) && decl.initializer && !isNameMutatedInSubtree(fn, decl.name.text)) {
+            const name = decl.name.text
+            const qKind = matchEmptyMeasurementQuery(decl.initializer, curEnv)
+            if (qKind === 'empty-array') {
+              if (!isArrayLengthPotentiallyMutated(fn, name)) curEnv.emptyArrayVars.add(name)
+            } else if (qKind === 'null') {
+              curEnv.nullVars.add(name)
+            } else {
+              const b = evalHelperBool(decl.initializer, curEnv, mod, true)
+              if (b !== undefined) curEnv.bools.set(name, b)
+            }
+          }
         }
+        return undefined
+      }
+
+      const fnVarNames = functionVarNames(body)
+      const blockThrows = (stmts: readonly ts.Statement[], parentEnv: HelperEnv, isFunctionBody = false): ThrowKind | undefined => {
+        const curEnv = newHelperEnv(parentEnv)
+        // Hoisted `var`/function declarations and same-block let/const shadow outer bindings
+        // before any statement of this block runs.
+        if (isFunctionBody) for (const n of fnVarNames) curEnv.shadowed.add(n)
+        for (const n of blockScopedNames(stmts)) curEnv.shadowed.add(n)
         for (const stmt of stmts) {
+          if (ts.isVariableStatement(stmt)) {
+            const kind = varStatementThrows(stmt, curEnv)
+            if (kind) return kind
+            continue
+          }
           const kind = stmtThrows(stmt, curEnv)
           if (kind) return kind
           if (stmtMayReturn(stmt, curEnv)) return undefined
-          if (ts.isVariableStatement(stmt)) {
-            const isConst = (stmt.declarationList.flags & NF.Const) !== 0
-            for (const decl of stmt.declarationList.declarations) {
-              const names: string[] = []
-              collectBoundNames(decl.name, names)
-              for (const n of names) {
-                curEnv.shadowed.add(n)
-                curEnv.bools.delete(n)
-                curEnv.ctxVars.delete(n)
-                curEnv.dbVars.delete(n)
-                curEnv.emptyArrayVars.delete(n)
-                curEnv.nullVars.delete(n)
-              }
-              if (isConst && ts.isIdentifier(decl.name) && decl.initializer && !isNameMutatedInSubtree(fn.body!, decl.name.text)) {
-                const qKind = matchEmptyMeasurementQuery(decl.initializer, curEnv)
-                if (qKind === 'empty-array') curEnv.emptyArrayVars.add(decl.name.text)
-                else if (qKind === 'null') curEnv.nullVars.add(decl.name.text)
-                else {
-                  const b = evalHelperBool(decl.initializer, curEnv, mod)
-                  if (b !== undefined) curEnv.bools.set(decl.name.text, b)
-                }
-              }
-            }
-          } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-            curEnv.shadowed.add(stmt.name.text)
-          }
         }
         return undefined
       }
@@ -4960,15 +5299,7 @@ function analyseParsedModule(
       const stmtThrows = (stmt: ts.Statement, curEnv: HelperEnv): ThrowKind | undefined => {
         if (ts.isThrowStatement(stmt)) return isAsync ? 'async-throw' : 'sync-throw'
         if (ts.isExpressionStatement(stmt)) return exprThrowsInHelper(stmt.expression, curEnv)
-        if (ts.isVariableStatement(stmt)) {
-          for (const decl of stmt.declarationList.declarations) {
-            if (decl.initializer) {
-              const res = exprThrowsInHelper(decl.initializer, curEnv)
-              if (res) return res
-            }
-          }
-          return undefined
-        }
+        if (ts.isVariableStatement(stmt)) return varStatementThrows(stmt, newHelperEnv(curEnv))
         if (ts.isBlock(stmt)) return blockThrows(stmt.statements, curEnv)
         if (ts.isIfStatement(stmt)) {
           const condThrow = exprThrowsInHelper(stmt.expression, curEnv)
@@ -4995,7 +5326,7 @@ function analyseParsedModule(
         return undefined
       }
 
-      return blockThrows(fn.body.statements, env)
+      return blockThrows(body.statements, env, true)
     } finally {
       seen.delete(visitKey)
     }
@@ -5018,9 +5349,9 @@ function analyseParsedModule(
     const argFacts: CallArgFact[] = []
     for (const arg of cur.arguments) {
       if (ts.isSpreadElement(arg)) break
-      const ctxInfo = isGenuineDbCtx(arg, scope)
+      const ctxInfo = genuineCtxArgFacts(arg)
       argFacts.push({
-        bool: evalCapabilityBool(arg, scope),
+        bool: evalCapabilityBool(arg, scope, undefined, true),
         hasCtx: ctxInfo.hasCtx,
         hasDb: ctxInfo.hasDb,
       })
