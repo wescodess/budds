@@ -17,6 +17,7 @@ import {
   isLockedNuxtRenderer,
   nitroInventoryAffected,
   nitroRoutesCanOverlap,
+  selectEffortsForCheck,
 } from './compare'
 import { CONVEX, matchOutboundResponse, validateOutboundResponders, withPinnedEnvironment } from './environment'
 import { installFetch } from './execution'
@@ -1866,4 +1867,61 @@ test('tracks cross-module delegated Proxy returns, multi-source defaults/spreads
   )
   expect(nestedGlobalThisReflect.unresolved.size).toBeGreaterThan(0)
   expect(nestedGlobalThisReflect.writes).toBe(true)
+})
+
+test('root docs, agent/editor folders and non-runtime tooling files leave every registration unaffected', async () => {
+  const unimport = await serverUnimportPromise
+  const docsAndTooling = [
+    'CONTEXT.md', 'DESIGN.md', 'README.md', 'CLAUDE.md', 'CONTRIBUTING.md', 'SECURITY.md',
+    'skills-lock.json', 'stitch.json', '_bmad-output/example.md', '.windsurf/rules.md',
+    '.cursor/rules.mdc', '.vscode/settings.json', '.gitignore', '.editorconfig', 'eslint.config.mjs',
+  ]
+  for (const file of docsAndTooling) expect(isRuntimeChange(file), file).toBe(false)
+  const resolver = await dispositionResolver(repoRoot, docsAndTooling, registrations, { unimport, nitroRuntime })
+  const affected = [...registrations.values()].filter(entry => resolver.affected(entry))
+  expect(affected.map(entry => entry.id)).toEqual([])
+  expect(registrations.size).toBe(975)
+
+  // Runtime configs and unknown root files still fail closed with a global impact.
+  for (const file of ['nuxt.config.ts', 'package.json', 'pnpm-lock.yaml', 'tsconfig.json', 'wrangler.toml', 'convex.json', 'unknown-root.ts']) {
+    expect(isRuntimeChange(file), file).toBe(true)
+    const globalResolver = await dispositionResolver(repoRoot, [file], registrations, { unimport, nitroRuntime })
+    expect(globalResolver.affected(registrations.get('convex:folders:listAllFolders')!), file).toContain(`shared runtime input changed: ${file}`)
+  }
+})
+
+test('a harness change alongside an active effort re-checks bootstrap and every committed effort', () => {
+  const committedEfforts = ['bootstrap', 'learn-620', 'learn-624']
+
+  const harnessAndEffort = selectEffortsForCheck({
+    changedFiles: ['tests/capability-off-parity/environment.ts', 'tests/capability-off-parity/efforts/learn-620/cases.json'],
+    committedEfforts,
+  })
+  expect(harnessAndEffort.harnessChanged).toBe(true)
+  expect(harnessAndEffort.active).toEqual(['learn-620'])
+  expect(harnessAndEffort.efforts).toEqual([
+    { effort: 'learn-620', replayHead: true },
+    { effort: 'bootstrap', replayHead: false },
+    { effort: 'learn-624', replayHead: false },
+  ])
+
+  // Harness-only edits also replay every committed effort against its recorded base.
+  const harnessOnly = selectEffortsForCheck({ changedFiles: ['tests/capability-off-parity/gate.mjs'], committedEfforts })
+  expect(harnessOnly.active).toEqual([])
+  expect(harnessOnly.efforts.map(item => item.effort).sort()).toEqual(committedEfforts)
+  expect(harnessOnly.efforts.every(item => !item.replayHead)).toBe(true)
+
+  // Effort-only edits keep the existing behaviour: only the active effort replays on the head.
+  expect(selectEffortsForCheck({
+    changedFiles: ['tests/capability-off-parity/efforts/learn-624/setup.ts', 'convex/rateLimits.ts'],
+    committedEfforts,
+  }).efforts).toEqual([{ effort: 'learn-624', replayHead: true }])
+
+  // No effort and no harness change replays bootstrap at its recorded base.
+  expect(selectEffortsForCheck({ changedFiles: ['convex/rateLimits.ts', 'CONTEXT.md'], committedEfforts }).efforts)
+    .toEqual([{ effort: 'bootstrap', replayHead: false }])
+
+  // An explicitly requested effort is active.
+  expect(selectEffortsForCheck({ changedFiles: [], committedEfforts, requested: 'learn-620' }).efforts)
+    .toEqual([{ effort: 'learn-620', replayHead: true }])
 })

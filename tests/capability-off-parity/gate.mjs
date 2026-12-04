@@ -1,8 +1,8 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { cpSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { assertCapturedArtifact, canonicalJson, goldenFromCapture } from './compare.ts'
+import { assertCapturedArtifact, canonicalJson, goldenFromCapture, selectEffortsForCheck } from './compare.ts'
 
 const harness = 'tests/capability-off-parity'
 const root = resolve(import.meta.dirname, '../..')
@@ -64,6 +64,15 @@ function recordedBase(path) {
   return base
 }
 
+function listCommittedEfforts() {
+  const effortsDir = join(root, harness, 'efforts')
+  if (!existsSync(effortsDir)) return []
+  return readdirSync(effortsDir, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && existsSync(join(effortsDir, entry.name, 'golden.json')))
+    .map(entry => entry.name)
+    .sort()
+}
+
 try {
   if (command === 'sentinels') {
     testTree(root, { mode: 'sentinels' })
@@ -75,20 +84,22 @@ try {
     const base = git('merge-base', '--all', latest, 'HEAD')
     if (!/^[a-f0-9]{40}$/u.test(base)) throw new Error('Expected one merge base with dev')
     const changed = filesChanged(base)
-    const activated = [...new Set(changed.flatMap(file => {
-      const match = /^tests\/capability-off-parity\/efforts\/([^/]+)\//u.exec(file)
-      return match ? [match[1]] : []
-    }))]
-    if (requested) activated.push(requested)
-    const active = [...new Set(activated)]
-    if (process.env.PARITY_REQUIRE_EFFORT === 'true' && !active.length) throw new Error('The dark merge has no parity effort folder')
+    const selection = selectEffortsForCheck({
+      changedFiles: changed,
+      committedEfforts: listCommittedEfforts(),
+      requested,
+    })
+    if (process.env.PARITY_REQUIRE_EFFORT === 'true' && !selection.active.length) {
+      throw new Error('The dark merge has no parity effort folder')
+    }
     const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'budds-capability-off-')))
     try {
-      const effortNames = command === 'capture' ? [requested] : active.length ? active : ['bootstrap']
+      const selectedEfforts = command === 'capture'
+        ? [{ effort: requested, replayHead: true }]
+        : selection.efforts
       const archivePaths = new Map()
-      for (const effort of effortNames) {
+      for (const { effort, replayHead } of selectedEfforts) {
         const golden = artifact(effort)
-        const replayHead = active.includes(effort)
         const pin = replayHead || command === 'capture' ? base : recordedBase(golden)
         if (command === 'check' && (recordedBase(golden) !== pin || git('merge-base', pin, latest) !== pin)) {
           throw new Error(`Recorded base for ${effort} must be the merge base with dev`)

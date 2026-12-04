@@ -104,9 +104,13 @@ type Scope = {
   typeParams: Map<string, Set<ReceiverRole>>
 }
 
+const nonRuntimePrefix = /^(?:tests\/|e2e\/|scripts\/|_bmad-output\/|\.github\/|\.agents\/|\.claude\/|\.windsurf\/|\.cursor\/|\.vscode\/)/u
+const nonRuntimeRootFile = /^(?:AGENTS\.md|CLAUDE\.md|CONTEXT\.md|CONTRIBUTING\.md|DESIGN\.md|README\.md|SECURITY\.md|THIRD_PARTY_NOTICES\.md|CHANGELOG\.md|LICENSE(?:\.[A-Za-z0-9-]+)?|\.gitleaks\.toml|\.gitignore|\.editorconfig|\.prettier(?:rc(?:\.[^/]+)?|ignore)|eslint\.config\.[cm]?[jt]s|playwright\.config\.[cm]?[jt]s|skills-lock\.json|stitch\.json|\.stitch-project\.json)$/u
+
 export function isRuntimeChange(file: string) {
   // Only paths whose role is known to be outside the application are ignored.
-  return !/^(?:tests\/|e2e\/|scripts\/|\.github\/|\.agents\/|\.claude\/|\.gitleaks\.toml$|AGENTS\.md$)/u.test(file)
+  return !nonRuntimePrefix.test(file)
+    && !nonRuntimeRootFile.test(file)
     && !docOnlyPath.test(file)
     && !/\.(?:test|spec)\.[cm]?[jt]sx?$/u.test(file)
     && !/^vitest[.\w-]*\.ts$/u.test(file)

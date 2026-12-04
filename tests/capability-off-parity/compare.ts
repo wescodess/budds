@@ -204,6 +204,40 @@ export function goldenFromCapture({ schema, ...artifact }: Artifact): Golden {
   return { ...artifact, schemaDigest: fingerprint(schema) }
 }
 
+const harnessPrefix = 'tests/capability-off-parity/'
+const effortFile = /^tests\/capability-off-parity\/efforts\/([^/]+)\//u
+
+export type SelectedEffort = { effort: string, replayHead: boolean }
+
+// Active efforts (changed or requested) replay on the PR head against the merge base.
+// A harness change outside `efforts/` can invalidate any committed evidence, so every
+// committed effort is then also replayed against its recorded base.
+export function selectEffortsForCheck(options: {
+  changedFiles: readonly string[]
+  committedEfforts: readonly string[]
+  requested?: string
+}): { active: string[], harnessChanged: boolean, efforts: SelectedEffort[] } {
+  const active = new Set<string>()
+  let harnessChanged = false
+  for (const file of options.changedFiles) {
+    const match = effortFile.exec(file)
+    if (match) active.add(match[1]!)
+    else if (file.startsWith(harnessPrefix)) harnessChanged = true
+  }
+  if (options.requested) active.add(options.requested)
+  const selected = new Set(active)
+  if (harnessChanged) {
+    for (const effort of [...options.committedEfforts].sort()) selected.add(effort)
+    selected.add('bootstrap')
+  }
+  if (!selected.size) selected.add('bootstrap')
+  return {
+    active: [...active],
+    harnessChanged,
+    efforts: [...selected].map(effort => ({ effort, replayHead: active.has(effort) })),
+  }
+}
+
 export function assertCapturedArtifact(recorded: Golden, recaptured: Golden, base: string) {
   if (recorded.base !== base || recaptured.base !== base) throw new Error('Golden base differs from the PR merge base')
   if (canonicalJson(recorded) !== canonicalJson(recaptured)) throw new Error('Committed evidence differs from a fresh capture on the pinned base')
