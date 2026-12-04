@@ -1,6 +1,7 @@
 import { v } from 'convex/values'
 import { mutation, query } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { getLiveFolder } from './lib/folderAncestry'
 import { scheduleAudioOverviewDeletion } from './audioOverviews'
 
 function normalizedTitle(value: string | undefined): string {
@@ -15,8 +16,8 @@ export const create = mutation({
   },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
-    const folder = await ctx.db.get(args.folderId)
-    if (!folder || folder.userId !== userId) throw new Error('Folder not found')
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) throw new Error('Folder not found')
 
     if (args.conversationId) {
       const conversation = await ctx.db.get(args.conversationId)
@@ -50,8 +51,8 @@ export const listByFolder = query({
   handler: async (ctx, args) => {
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return []
-    const folder = await ctx.db.get(args.folderId)
-    if (!folder || folder.userId !== userId) return []
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) return []
     return await ctx.db
       .query('audioOverviewRooms')
       .withIndex('by_userId_and_folderId', q => q.eq('userId', userId).eq('folderId', args.folderId))
@@ -64,8 +65,8 @@ export const ensureLegacyImport = mutation({
   args: { folderId: v.id('folders') },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
-    const folder = await ctx.db.get(args.folderId)
-    if (!folder || folder.userId !== userId) throw new Error('Folder not found')
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) throw new Error('Folder not found')
     const folderOverviews = await ctx.db
       .query('audioOverviews')
       .withIndex('by_userId_and_folderId', q => q.eq('userId', userId).eq('folderId', args.folderId))

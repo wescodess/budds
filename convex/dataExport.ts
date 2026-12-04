@@ -7,6 +7,7 @@ import { mutation, query } from './_generated/server'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
 import { requireAuth } from './lib/auth'
+import { getLiveFolder } from './lib/folderAncestry'
 import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { PERSONAL_EXPORT_COLLECTIONS } from './lib/learnV2PersonalExportCollections'
 import { personalResponsePage } from './lib/learnV2PersonalExportPage'
@@ -433,8 +434,8 @@ export const getDocumentDownloadUrl = query({
     const doc = await ctx.db.get('documents', args.documentId)
     if (!doc || doc.userId !== userId) return null
     await requirePersonalExportAuthorization(ctx, userId, args.authorizationId, doc._id)
-    const folder = await ctx.db.get(doc.folderId)
-    if (doc.status !== 'success' || !folder || folder.userId !== userId) return null
+    const folder = await getLiveFolder(ctx, userId, doc.folderId)
+    if (doc.status !== 'success' || !folder) return null
 
     const url = doc.fileId ? await ctx.storage.getUrl(doc.fileId) : null
     return { url, filename: doc.filename }

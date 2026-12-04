@@ -354,7 +354,13 @@ async function deleteDirectUserBatch(ctx: MutationCtx, table: DirectUserTable, u
     case 'audioOverviewRooms': return await deleteRows(ctx, await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
     case 'rateLimitBuckets': return await deleteRows(ctx, await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
     case 'tasks': return await deleteRows(ctx, await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
-    case 'folders': return await deleteRows(ctx, await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
+    case 'folders': {
+      const queueRows = await ctx.db.query('folderDeletionQueue').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
+      if (queueRows.length > 0) return await deleteRows(ctx, queueRows)
+      const deletionJobs = await ctx.db.query('folderDeletionJobs').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
+      if (deletionJobs.length > 0) return await deleteRows(ctx, deletionJobs)
+      return await deleteRows(ctx, await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
+    }
   }
 }
 

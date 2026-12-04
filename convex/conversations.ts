@@ -2,6 +2,7 @@ import { v } from 'convex/values'
 import { internal } from './_generated/api'
 import { mutation, query } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { getLiveFolder } from './lib/folderAncestry'
 import { scheduleAudioOverviewDeletion } from './audioOverviews'
 
 export const listRecentForUser = query({
@@ -65,8 +66,8 @@ export const createConversation = mutation({
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
 
-    const folder = await ctx.db.get(args.folderId)
-    if (!folder || folder.userId !== userId) {
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) {
       throw new Error('Folder not found')
     }
 

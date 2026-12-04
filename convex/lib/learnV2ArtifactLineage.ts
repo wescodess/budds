@@ -341,7 +341,15 @@ export async function artifactPayloadDigest(payload: unknown) { return canonical
 
 async function liveFolder(scope: Invocation, userId: string, id: Id<'folders'>) {
   return validated(scope, ['folder', userId, id], async () => {
-    if ((await scope.get(id))?.userId !== userId) unavailable()
+    let current: Id<'folders'> | undefined = id
+    const seen = new Set<string>()
+    while (current) {
+      if (seen.has(current) || seen.size >= 16) unavailable()
+      seen.add(current)
+      const folder: Doc<'folders'> | null = await scope.get(current)
+      if (!folder || folder.userId !== userId) unavailable()
+      current = folder.parentId
+    }
   })
 }
 

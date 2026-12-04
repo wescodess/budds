@@ -8,6 +8,7 @@ import { internalMutation, mutation, query } from './_generated/server'
 import type { Id } from './_generated/dataModel'
 import type { MutationCtx } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { getLiveFolder } from './lib/folderAncestry'
 import { releaseUploadOwnership } from './audioOverviewUploads'
 import { stageV2OverviewDeletion } from './audioOverviewV2'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
@@ -122,8 +123,8 @@ export const listByFolder = query({
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return []
 
-    const folder = await ctx.db.get(args.folderId)
-    if (!folder || folder.userId !== userId) return []
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) return []
 
     const collection = ctx.db
       .query('audioOverviews')
@@ -442,8 +443,8 @@ const getByShareTokenRead = defineTeachingRead({
       .unique()
     if (!overview || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
-    const folder = await ctx.db.get(overview.folderId)
-    if (!folder || folder.userId !== overview.userId) return null
+    const folder = await getLiveFolder(ctx, overview.userId, overview.folderId)
+    if (!folder) return null
 
     const ids = overview.sourceDocumentIds ?? []
     const sourceFilenames: string[] = []
@@ -488,8 +489,8 @@ const getTurnUrlsByShareTokenRead = defineTeachingRead({
       .unique()
     if (!overview || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
-    const folder = await ctx.db.get(overview.folderId)
-    if (!folder || folder.userId !== overview.userId) return null
+    const folder = await getLiveFolder(ctx, overview.userId, overview.folderId)
+    if (!folder) return null
 
     await assertAudioTeaching(ctx, overview, false)
     const urls: (string | null)[] = []

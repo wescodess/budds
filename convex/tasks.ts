@@ -11,6 +11,7 @@ import {
 } from './lib/audioOverviewPolicy'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { getLiveFolder } from './lib/folderAncestry'
 
 async function requireIdentity(ctx: QueryCtx | MutationCtx) {
   return await requireAuth(ctx)
@@ -82,8 +83,8 @@ export async function reserveAudioOverviewTask(
   userId: string,
   args: AudioOverviewReservationArgs,
 ) {
-  const folder = await ctx.db.get(args.folderId)
-  if (!folder || folder.userId !== userId) throw new Error('Folder not found')
+  const folder = await getLiveFolder(ctx, userId, args.folderId)
+  if (!folder) throw new Error('Folder not found')
   const room = await ctx.db.get(args.roomId)
   if (!room || room.userId !== userId || room.folderId !== args.folderId) {
     throw new Error('Audio Overview room not found')
@@ -272,8 +273,8 @@ export const create = mutation({
   handler: async (ctx, args) => {
     const userId = await requireIdentity(ctx)
 
-    const folder = await ctx.db.get(args.folderId)
-    if (!folder || folder.userId !== userId) {
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) {
       throw new Error('Folder not found')
     }
 
@@ -542,8 +543,8 @@ export const listByFolder = query({
   handler: async (ctx, args) => {
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return []
-    const folder = await ctx.db.get(args.folderId)
-    if (!folder || folder.userId !== userId) return []
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) return []
 
     const thirtyMinutesAgo = Date.now() - 30 * 60 * 1000
 

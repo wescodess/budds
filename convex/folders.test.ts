@@ -411,7 +411,8 @@ describe('folders.renameFolder', () => {
 })
 
 describe('folders.deleteFolder', () => {
-  it.each([false, true])('deletes 333 folders at the native scheduling limit with responses enabled=%s', async enabled => {
+  it.each([false, true])('deletes 333 folders in bounded batches well below the scheduling limit with responses enabled=%s', async enabled => {
+    vi.useFakeTimers()
     const t = convexTest({ schema, modules, transactionLimits: true })
     const asUser = t.withIdentity(TEST_IDENTITY)
     const root = await asUser.mutation(api.folders.createFolder, { name: 'Large folder tree' })
@@ -424,13 +425,22 @@ describe('folders.deleteFolder', () => {
       const deleted = await asUser.mutation(async ctx => ({
         value: await ctx.runMutation(api.folders.deleteFolder, { id: root }), metrics: await ctx.meta.getTransactionMetrics(),
       }))
-      expect(deleted.value).toEqual({ deletedFolders: 333, deletedDocuments: 0 })
-      expect(deleted.metrics.functionsScheduled.used).toBe(1000)
+      expect(deleted.value).toEqual({ deletedFolders: 1, deletedDocuments: 0, pending: true })
+      expect(deleted.metrics.functionsScheduled.used).toBe(1)
       expect(await asUser.query(api.folders.listAllFolders, {})).toEqual([])
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+      const remainingFolders = await t.run(ctx => ctx.db.query('folders').withIndex('by_userId', q =>
+        q.eq('userId', TEST_IDENTITY.tokenIdentifier)).collect())
+      expect(remainingFolders).toEqual([])
+      expect(await t.run(ctx => ctx.db.query('folderDeletionJobs').collect())).toEqual([])
+      expect(await t.run(ctx => ctx.db.query('folderDeletionQueue').collect())).toEqual([])
       const queued = await t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId', q =>
         q.eq('userId', TEST_IDENTITY.tokenIdentifier)).take(2))
       expect(queued).toEqual([])
-    } finally { measurement.enabled = false }
+    } finally {
+      measurement.enabled = false
+      vi.useRealTimers()
+    }
   }, 30_000)
 
   it('[P0] should delete a leaf folder', async () => {
@@ -765,6 +775,328 @@ describe('folders.deleteFolder cascade (story 5.2)', () => {
     })
     expect(rows).toHaveLength(0)
   })
+})
+
+describe('folders.deleteFolder bounded cascade (#634 & #639)', () => {
+  it('[P0] deletes a 334+ nested/wide folder tree within scheduler limits and rejects writes into deleting descendants (#634)', async () => {
+    vi.useFakeTimers()
+    try {
+      const t = convexTest({ schema, modules, transactionLimits: true })
+      const asUser = t.withIdentity(TEST_IDENTITY)
+      const root = await asUser.mutation(api.folders.createFolder, { name: 'Root 334+' })
+      const sibling = await asUser.mutation(api.folders.createFolder, { name: 'Unrelated Sibling' })
+      let sampleChildId: any
+      let sampleGrandchildId: any
+      await t.run(async ctx => {
+        for (let i = 0; i < 34; i++) {
+          const child = await ctx.db.insert('folders', {
+            userId: TEST_IDENTITY.tokenIdentifier,
+            parentId: root,
+            name: `Child ${i}`,
+            documentCount: 0,
+          })
+          if (i === 0) sampleChildId = child
+          for (let j = 0; j < 10; j++) {
+            const grandchild = await ctx.db.insert('folders', {
+              userId: TEST_IDENTITY.tokenIdentifier,
+              parentId: child,
+              name: `Grandchild ${i}-${j}`,
+              documentCount: 0,
+            })
+            if (i === 0 && j === 0) sampleGrandchildId = grandchild
+          }
+        }
+      })
+
+      const deleted = await asUser.mutation(async ctx => ({
+        value: await ctx.runMutation(api.folders.deleteFolder, { id: root }),
+        metrics: await ctx.meta.getTransactionMetrics(),
+      }))
+
+      expect(deleted.value).toEqual({ deletedFolders: 1, deletedDocuments: 0, pending: true })
+      expect(deleted.metrics.functionsScheduled.used).toBe(1)
+
+      // Immediate visibility and write rejection across the entire deleting subtree
+      expect(await asUser.query(api.folders.getFolder, { id: root })).toBeNull()
+      expect(await asUser.query(api.folders.getFolder, { id: sampleChildId })).toBeNull()
+      expect(await asUser.query(api.folders.getFolder, { id: sampleGrandchildId })).toBeNull()
+      expect(await asUser.query(api.folders.listChildFolders, { parentId: root })).toEqual([])
+      expect(await asUser.query(api.folders.listChildFolders, { parentId: sampleChildId })).toEqual([])
+      const visibleFolders = await asUser.query(api.folders.listAllFolders, {})
+      expect(visibleFolders.map((f: any) => f._id)).toEqual([sibling])
+
+      await expect(
+        asUser.mutation(api.folders.createSubfolder, { name: 'Late Child', parentId: sampleChildId }),
+      ).rejects.toThrow(/Parent folder not found/)
+      await expect(
+        asUser.mutation(api.folders.renameFolder, { id: sampleGrandchildId, name: 'Late Rename' }),
+      ).rejects.toThrow(/Folder not found/)
+      await expect(
+        asUser.mutation(api.documents.createDocumentFromText, {
+          folderId: sampleGrandchildId,
+          filename: 'late.md',
+          text: 'should fail',
+        }),
+      ).rejects.toThrow(/Folder not found/)
+
+      // Drain every batch manually to verify per-batch scheduling bounds
+      const job = await t.run(ctx =>
+        ctx.db.query('folderDeletionJobs').withIndex('by_rootFolderId', q => q.eq('rootFolderId', root)).unique(),
+      )
+      expect(job).not.toBeNull()
+      let batchCount = 0
+      while (true) {
+        const currentJob = await t.run(ctx => ctx.db.get(job!._id))
+        if (!currentJob) break
+        batchCount++
+        expect(batchCount).toBeLessThan(100)
+        const step = await t.mutation(async ctx => ({
+          value: await ctx.runMutation(internal.folders.runFolderDeletionBatch, {
+            jobId: currentJob._id,
+            generation: currentJob.generation,
+          }),
+          metrics: await ctx.meta.getTransactionMetrics(),
+        }))
+        expect(step.metrics.functionsScheduled.used).toBeLessThan(100)
+        expect(step.metrics.bytesRead.used).toBeLessThan(12 * 1024 * 1024)
+        if (step.value.state === 'complete') break
+      }
+
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+      const remainingFolders = await t.run(ctx =>
+        ctx.db.query('folders').withIndex('by_userId', q => q.eq('userId', TEST_IDENTITY.tokenIdentifier)).collect(),
+      )
+      expect(remainingFolders.map((f: any) => f._id)).toEqual([sibling])
+      expect(await t.run(ctx => ctx.db.query('folderDeletionJobs').collect())).toEqual([])
+      expect(await t.run(ctx => ctx.db.query('folderDeletionQueue').collect())).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  }, 30_000)
+
+  it('[P0] deletes a folder with 17+ large documents within per-transaction read-byte limits and cleans storage + pendingCleanup (#639)', async () => {
+    vi.useFakeTimers()
+    try {
+      const t = convexTest({ schema, modules, transactionLimits: true })
+      const asUser = t.withIdentity(TEST_IDENTITY)
+      const folderId = await asUser.mutation(api.folders.createFolder, { name: 'Heavy Documents' })
+      const unrelatedFolder = await asUser.mutation(api.folders.createFolder, { name: 'Keep Me' })
+      const largeUrl = `https://example.com/${'a'.repeat(950_000)}`
+
+      const createdDocIds: any[] = []
+      const storageIds: any[] = []
+      for (let i = 0; i < 18; i++) {
+        const docId = await asUser.mutation(api.documents.createDocumentFromSource, {
+          folderId,
+          filename: `large-doc-${i}.html`,
+          sourceType: 'website',
+          sourceUrl: largeUrl,
+        })
+        createdDocIds.push(docId)
+        if (i < 4) {
+          const fileId = await t.run(ctx => ctx.storage.store(new Blob([`blob-${i}`], { type: 'text/plain' })))
+          storageIds.push(fileId)
+          await t.run(ctx => ctx.db.patch(docId, {
+            status: 'success',
+            fileId,
+            r2Key: `${TEST_IDENTITY.tokenIdentifier}/${docId}.txt`,
+          }))
+        }
+      }
+
+      const unrelatedDocId = await asUser.mutation(api.documents.createDocumentFromSource, {
+        folderId: unrelatedFolder,
+        filename: 'keep.html',
+        sourceType: 'website',
+        sourceUrl: 'https://example.com/keep',
+      })
+
+      const deleted = await asUser.mutation(async ctx => ({
+        value: await ctx.runMutation(api.folders.deleteFolder, { id: folderId }),
+        metrics: await ctx.meta.getTransactionMetrics(),
+      }))
+
+      expect(deleted.value).toEqual({ deletedFolders: 1, deletedDocuments: 0, pending: true })
+      expect(deleted.metrics.bytesRead.used).toBeLessThan(12 * 1024 * 1024)
+      expect(deleted.metrics.functionsScheduled.used).toBe(1)
+      expect(await asUser.query(api.folders.getFolder, { id: folderId })).toBeNull()
+      expect(await asUser.query(api.documents.listDocumentsByFolder, { folderId })).toEqual([])
+
+      // Moving a document out of the deleting folder must be rejected immediately
+      await expect(
+        asUser.mutation(api.documents.moveDocument, {
+          id: createdDocIds[0],
+          destinationFolderId: unrelatedFolder,
+        }),
+      ).rejects.toThrow(/Document not found/)
+
+      // Step through cascade batches directly to verify every single transaction respects byte limits
+      const job = await t.run(ctx =>
+        ctx.db.query('folderDeletionJobs').withIndex('by_rootFolderId', q => q.eq('rootFolderId', folderId)).unique(),
+      )
+      expect(job).not.toBeNull()
+      while (true) {
+        const currentJob = await t.run(ctx => ctx.db.get(job!._id))
+        if (!currentJob) break
+        const step = await t.mutation(async ctx => ({
+          value: await ctx.runMutation(internal.folders.runFolderDeletionBatch, {
+            jobId: currentJob._id,
+            generation: currentJob.generation,
+          }),
+          metrics: await ctx.meta.getTransactionMetrics(),
+        }))
+        expect(step.metrics.bytesRead.used).toBeLessThan(12 * 1024 * 1024)
+        expect(step.metrics.functionsScheduled.used).toBeLessThan(100)
+        if (step.value.state === 'complete') break
+      }
+
+      const remainingDocs = await t.run(ctx =>
+        ctx.db.query('documents').withIndex('by_userId', q => q.eq('userId', TEST_IDENTITY.tokenIdentifier)).collect(),
+      )
+      expect(remainingDocs.map((d: any) => d._id)).toEqual([unrelatedDocId])
+
+      const remainingFolders = await t.run(ctx =>
+        ctx.db.query('folders').withIndex('by_userId', q => q.eq('userId', TEST_IDENTITY.tokenIdentifier)).collect(),
+      )
+      expect(remainingFolders.map((f: any) => f._id)).toEqual([unrelatedFolder])
+
+      for (const fileId of storageIds) {
+        expect(await t.run(ctx => ctx.storage.getUrl(fileId))).toBeNull()
+      }
+
+      const pendingRows = await t.run(ctx =>
+        ctx.db.query('pendingCleanup').withIndex('by_userId', q => q.eq('userId', TEST_IDENTITY.tokenIdentifier)).collect(),
+      )
+      expect(pendingRows.filter(r => r.kind === 'r2')).toHaveLength(4)
+      expect(pendingRows.filter(r => r.kind === 'ai-search')).toHaveLength(4)
+
+      expect(await t.run(ctx => ctx.db.query('folderDeletionJobs').collect())).toEqual([])
+      expect(await t.run(ctx => ctx.db.query('folderDeletionQueue').collect())).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  }, 30_000)
+
+  it('[P0] is idempotent across stale generations, resumes stalled jobs, and isolates other owners', async () => {
+    vi.useFakeTimers()
+    try {
+      const t = convexTest({ schema, modules, transactionLimits: true })
+      const asUserA = t.withIdentity(TEST_IDENTITY)
+      const asUserB = t.withIdentity(OTHER_IDENTITY)
+
+      const rootA = await asUserA.mutation(api.folders.createFolder, { name: 'User A Large' })
+      const rootB = await asUserB.mutation(api.folders.createFolder, { name: 'User B Safe' })
+      const childB = await asUserB.mutation(api.folders.createSubfolder, { name: 'User B Child', parentId: rootB })
+
+      await t.run(async ctx => {
+        for (let i = 0; i < 20; i++) {
+          const child = await ctx.db.insert('folders', {
+            userId: TEST_IDENTITY.tokenIdentifier,
+            parentId: rootA,
+            name: `A-Child-${i}`,
+            documentCount: 0,
+          })
+          await ctx.db.insert('audioOverviewRooms', {
+            userId: TEST_IDENTITY.tokenIdentifier,
+            folderId: child,
+            title: `Room ${i}`,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          })
+        }
+      })
+
+      const started = await asUserA.mutation(api.folders.deleteFolder, { id: rootA })
+      expect(started).toEqual({ deletedFolders: 1, deletedDocuments: 0, pending: true })
+
+      const job = (await t.run(ctx =>
+        ctx.db.query('folderDeletionJobs').withIndex('by_rootFolderId', q => q.eq('rootFolderId', rootA)).unique(),
+      ))!
+      expect(job).not.toBeNull()
+
+      // Stale generation invocation is a safe no-op
+      const staleResult = await t.mutation(internal.folders.runFolderDeletionBatch, {
+        jobId: job._id,
+        generation: 999,
+      })
+      expect(staleResult).toEqual({ state: 'stale' })
+
+      // Advance one batch, then simulate a stalled job (>15 minutes old)
+      const firstBatch = await t.mutation(internal.folders.runFolderDeletionBatch, {
+        jobId: job._id,
+        generation: job.generation,
+      })
+      expect(firstBatch.state).toBe('running')
+
+      await t.run(ctx => ctx.db.patch(job._id, { updatedAt: Date.now() - 20 * 60 * 1000 }))
+      const resumed = await t.mutation(internal.folders.resumeStaleFolderDeletionJobs, {})
+      expect(resumed).toEqual({ resumed: 1 })
+
+      // Drain scheduled functions to completion
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+      // Post-completion invocation is idempotent
+      const afterDone = await t.mutation(internal.folders.runFolderDeletionBatch, { jobId: job._id })
+      expect(afterDone).toEqual({ state: 'complete' })
+
+      // User A's folders, rooms, and job rows are completely gone
+      expect(await t.run(ctx => ctx.db.query('folders').withIndex('by_userId', q => q.eq('userId', TEST_IDENTITY.tokenIdentifier)).collect())).toEqual([])
+      expect(await t.run(ctx => ctx.db.query('audioOverviewRooms').withIndex('by_userId', q => q.eq('userId', TEST_IDENTITY.tokenIdentifier)).collect())).toEqual([])
+      expect(await t.run(ctx => ctx.db.query('folderDeletionJobs').collect())).toEqual([])
+      expect(await t.run(ctx => ctx.db.query('folderDeletionQueue').collect())).toEqual([])
+
+      // User B's folders are completely untouched
+      const userBFolders = await asUserB.query(api.folders.listAllFolders, {})
+      expect(userBFolders.map((f: any) => f._id).sort()).toEqual([rootB, childB].sort())
+    } finally {
+      vi.useRealTimers()
+    }
+  }, 30_000)
+
+  it('[P1] delegates cleanly when account deletion starts mid-cascade', async () => {
+    vi.useFakeTimers()
+    try {
+      const t = convexTest({ schema, modules, transactionLimits: true })
+      const asUser = t.withIdentity(TEST_IDENTITY)
+      const root = await asUser.mutation(api.folders.createFolder, { name: 'Root Mid Account Delete' })
+      await t.run(async ctx => {
+        for (let i = 0; i < 25; i++) {
+          await ctx.db.insert('folders', {
+            userId: TEST_IDENTITY.tokenIdentifier,
+            parentId: root,
+            name: `Child ${i}`,
+            documentCount: 0,
+          })
+        }
+      })
+
+      await asUser.mutation(api.folders.deleteFolder, { id: root })
+      const job = (await t.run(ctx =>
+        ctx.db.query('folderDeletionJobs').withIndex('by_rootFolderId', q => q.eq('rootFolderId', root)).unique(),
+      ))!
+      expect(job).not.toBeNull()
+
+      // Start account deletion tombstone while folder deletion is still active
+      await t.run(ctx => ctx.db.insert('accountDeletionJobs', {
+        userId: TEST_IDENTITY.tokenIdentifier,
+        status: 'active',
+        phase: 'folders',
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      }))
+
+      const result = await t.mutation(internal.folders.runFolderDeletionBatch, {
+        jobId: job._id,
+        generation: job.generation,
+      })
+      expect(result).toEqual({ state: 'delegated' })
+      expect(await t.run(ctx => ctx.db.query('folderDeletionJobs').collect())).toEqual([])
+      expect(await t.run(ctx => ctx.db.query('folderDeletionQueue').collect())).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  }, 30_000)
 })
 
 describe('folders.createFolder metadata', () => {
