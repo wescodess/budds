@@ -5,6 +5,7 @@ import { folderThemeVars } from '~/utils/folder-theme'
 import { appToken, contrastRatio, parseColor } from '../../support/contrast'
 
 const componentPath = ['~', 'components', 'learn', 'CreateCourseCard.vue'].join('/')
+const LIGHT_FOCUS_RING = 'oklch(0.555 0.163 48.998)'
 const TOKENS = ['foreground', 'muted-foreground', 'card', 'background', 'input', 'primary']
 
 async function mountCard() {
@@ -45,6 +46,28 @@ describe('CreateCourseCard', () => {
     const button = wrapper.find('[data-testid="create-course-card"]')
     await button.trigger('click')
     expect(wrapper.emitted('create')).toHaveLength(1)
+  })
+
+  it('draws its focus ring with the Learn focus token, not the folder-tinted ring', async () => {
+    const classes = (await mountCard()).get('[data-testid="create-course-card"]').classes()
+    expect(classes).toContain('focus-visible:ring-[var(--learn-focus-ring)]')
+    expect(classes).not.toContain('focus-visible:ring-ring')
+  })
+
+  it.each(FOLDER_COLORS.flatMap(color => [['light', false, LIGHT_FOCUS_RING], ['dark', true, appToken('.dark', 'ring')]].map(([theme, dark, ring]) => ({ key: color.key, hex: color.hex, theme, dark: dark as boolean, ring: ring as string }))))(
+    'keeps the focus ring at 3:1 against the $key tile and page in $theme', async ({ hex, dark, ring }) => {
+      const { surface } = await tilePairs()
+      const vars = folderThemeVars(hex, dark)
+      for (const name of [surface, 'background']) {
+        expect(contrastRatio(parseColor(ring), parseColor(vars[`--${name}`]!)), name).toBeGreaterThanOrEqual(3)
+      }
+    })
+
+  it.each([['light', ':root', LIGHT_FOCUS_RING], ['dark', '.dark', appToken('.dark', 'ring')]] as const)('keeps the focus ring at 3:1 against the global %s tile and page', async (_theme, scope, ring) => {
+    const { surface } = await tilePairs()
+    for (const name of [surface, 'background']) {
+      expect(contrastRatio(parseColor(ring), parseColor(appToken(scope, name))), name).toBeGreaterThanOrEqual(3)
+    }
   })
 
   it.each([['light', ':root'], ['dark', '.dark']] as const)('keeps the label at AA and the icon at 3:1 on the global %s tile', async (_theme, scope) => {
