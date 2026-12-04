@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { JSONValue } from 'convex/values'
 import type { ReadTrace, Snapshot } from './convex-test-adapter'
+import { isBoundedEmptyMeasurementRead } from './inert.ts'
 import type { Artifact, CapturedCase, Case, CompactRangeAllowance, ExtraRead, FieldChange, Golden, IndexSubstitutionAllowance, Observation, Registration } from './model'
 
 function ordered(value: unknown): unknown {
@@ -91,6 +92,16 @@ function validateReadSavings(definition: Case) {
   if (!definition.allowReadSavings) return
   if (typeof definition.allowReadSavings.reason !== 'string' || !definition.allowReadSavings.reason.trim()) {
     throw new Error(`${definition.id} allowReadSavings requires a non-empty reason`)
+  }
+}
+
+function validateEmptyMeasurementReads(definition: Case) {
+  if (!definition.allowEmptyMeasurementReads) return
+  if (typeof definition.allowEmptyMeasurementReads.reason !== 'string' || !definition.allowEmptyMeasurementReads.reason.trim()) {
+    throw new Error(`${definition.id} allowEmptyMeasurementReads requires a non-empty reason`)
+  }
+  if (!definition.inertWhileOff) {
+    throw new Error(`${definition.id} allowEmptyMeasurementReads requires inertWhileOff`)
   }
 }
 
@@ -210,7 +221,7 @@ export function compareObservation(
   actual: Observation,
   expected: Observation,
   charges: readonly ExtraRead[] = [],
-  options?: { addedIndexes?: ReadonlyMap<string, readonly string[]> },
+  options?: { addedIndexes?: ReadonlyMap<string, readonly string[]>, inertProved?: boolean },
 ) {
   const { reads: rawReads, ...sample } = actual
   const { reads: baseline, ...pinned } = expected
@@ -222,12 +233,22 @@ export function compareObservation(
       throw new Error(`${definition.id} ${key} differs from the pinned evidence${mismatch ? ` at ${mismatch.at.join('/')}` : ''}`)
     }
   }
+  validateReadSavings(definition)
+  validateEmptyMeasurementReads(definition)
   if (isDeepStrictEqual(rawReads, baseline)) return
   const reads = applyIndexSubstitutions(definition, rawReads, options?.addedIndexes)
   if (isDeepStrictEqual(reads, baseline)) return
-  validateReadSavings(definition)
   const allowances = withCharges(normalizeCompactRanges(definition.compactRange), charges)
-  if (!allowances.length && !definition.allowReadSavings) {
+  const allowEmptyMeasurement = Boolean(
+    definition.allowEmptyMeasurementReads
+    && options?.inertProved !== false
+    && actual.writes === 0
+    && actual.scheduled === 0
+    && actual.fields.length === 0
+    && actual.queue.length === 0
+    && actual.outbound.length === 0,
+  )
+  if (!allowances.length && !definition.allowReadSavings && !allowEmptyMeasurement) {
     assertExact(`${definition.id} read costs and index names`, reads, baseline)
     return
   }
@@ -243,12 +264,19 @@ export function compareObservation(
     }
     if (remainingBase.length === 0) {
       const budgets = allowances.map(item => ({ ...item }))
+      let emptyMeasurementBudget = allowEmptyMeasurement ? MAX_COMPACT_RANGE_ENTRIES : 0
       const allAllowed = remainingActual.every((read) => {
         if (!read.range || read.bytes !== 0 || read.documents !== 0) return false
         const allowance = budgets.find(item => item.component === read.component && item.source === read.source && item.maxExtra > 0)
-        if (!allowance) return false
-        allowance.maxExtra--
-        return true
+        if (allowance) {
+          allowance.maxExtra--
+          return true
+        }
+        if (emptyMeasurementBudget > 0 && isBoundedEmptyMeasurementRead(read)) {
+          emptyMeasurementBudget--
+          return true
+        }
+        return false
       })
       if (allAllowed) return
     }
@@ -270,12 +298,35 @@ export function compareObservation(
       }
     }
   }
+  if (allowEmptyMeasurement) {
+    let emptyMeasurementBudget = MAX_COMPACT_RANGE_ENTRIES
+    const baseCounts = new Map<string, number>()
+    for (const read of baseline) {
+      const key = readGroupKey(read)
+      baseCounts.set(key, (baseCounts.get(key) ?? 0) + 1)
+    }
+    const actualCounts = new Map<string, number>()
+    for (const read of remainingActual) {
+      const key = readGroupKey(read)
+      actualCounts.set(key, (actualCounts.get(key) ?? 0) + 1)
+    }
+    for (let i = remainingActual.length - 1; i >= 0 && emptyMeasurementBudget > 0; i--) {
+      const read = remainingActual[i]!
+      if (!isBoundedEmptyMeasurementRead(read)) continue
+      const key = readGroupKey(read)
+      const extraCount = (actualCounts.get(key) ?? 0) - (baseCounts.get(key) ?? 0)
+      if (extraCount <= 0) continue
+      remainingActual.splice(i, 1)
+      actualCounts.set(key, (actualCounts.get(key) ?? 0) - 1)
+      emptyMeasurementBudget--
+    }
+  }
   if (isNonIncreasingSubset(remainingActual, baseline)) return
   assertExact(`${definition.id} read costs and index names`, reads, baseline)
 }
 
 export function assertDisabled(definition: Case, actual: Observation) {
-  if (!definition.disabled || definition.compactRange || definition.allowReadSavings || definition.allowIndexSubstitution || definition.mode !== 'disabled')
+  if (!definition.disabled || definition.compactRange || definition.allowReadSavings || definition.allowEmptyMeasurementReads || definition.allowIndexSubstitution || definition.mode !== 'disabled')
     throw new Error(`${definition.id} needs exact disabled evidence`)
   if (definition.disabled.reads.length > 16 || definition.disabled.reads.reduce((count, read) => count + read.documents, 0) > 16
     || definition.disabled.reads.reduce((count, read) => count + read.bytes, 0) > 65_536) {
@@ -357,6 +408,7 @@ export function assertInertDefinition(item: Pick<CapturedCase, 'definition'>, ex
     throw new Error(`${definition.id} inertWhileOff requires a non-empty reason`)
   }
   validateReadSavings(definition)
+  validateEmptyMeasurementReads(definition)
   if (!exists || definition.mode === 'disabled' || definition.disabled || definition.compactRange
     || definition.allowIndexSubstitution || !functionTarget(entry, entries)) {
     throw new Error(`${definition.id} inertWhileOff needs an existing base Convex function and exact evidence`)
@@ -373,11 +425,12 @@ export function assertCaseInventory(definitions: Case[], evidence: CapturedCase[
     assertExact(`Case definition ${definition.id}`, definition, item?.definition)
     const exists = base.has(definition.entry)
     if (exists ? (!item?.base || definition.mode === 'disabled' || definition.disabled) :
-      (item?.base !== null || definition.mode !== 'disabled' || !definition.disabled || definition.compactRange || definition.allowReadSavings || definition.allowIndexSubstitution)) {
+      (item?.base !== null || definition.mode !== 'disabled' || !definition.disabled || definition.compactRange || definition.allowReadSavings || definition.allowEmptyMeasurementReads || definition.allowIndexSubstitution)) {
       throw new Error(`Base registration or evidence mismatch for ${definition.id}`)
     }
     normalizeCompactRanges(definition.compactRange)
     validateReadSavings(definition)
+    validateEmptyMeasurementReads(definition)
     normalizeIndexSubstitutions(definition.allowIndexSubstitution)
     assertInertDefinition({ definition }, exists, base.get(definition.entry), base)
     ids.add(definition.id)
