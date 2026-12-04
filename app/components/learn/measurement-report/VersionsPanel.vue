@@ -3,9 +3,9 @@ import {
   FALSE_MASTERY_NEXT_DELAYED_VERSION, LEARN_REPORT_PUBLICATION_POLICY_VERSION, LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION,
   LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION, LEARN_V2_REPORT_SENSITIVITY_POLICY_VERSION, VERIFIED_LEARNING_GAIN_VERSION,
 } from '#shared/learn-v2-measurement-report'
-import { entryPoints, formatTimeRange, shortDigest, type DiscoveredGrant, type ReportCell, type SealedManifest } from './model'
+import { entryPoints, formatTimeRange, shortDigest, type ReportCell, type ViewGrant, type SealedManifest } from './model'
 
-const { manifest, grant, cells } = defineProps<{ manifest: SealedManifest | null, grant: DiscoveredGrant | null, cells: ReportCell[] }>()
+const { manifest, grant, cells } = defineProps<{ manifest: SealedManifest | null, grant: ViewGrant | null, cells: ReportCell[] }>()
 
 const rows = computed(() => {
   const scope = manifest?.query ?? grant

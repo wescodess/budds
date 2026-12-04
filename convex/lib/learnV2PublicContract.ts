@@ -318,6 +318,38 @@ export const aggregateExportValidator = v.union(reportUnavailableValidator, v.ob
   manifest: v.object({ reportRunId: v.id('learnMeasurementReportRuns'), query: reportQuery, provenance, ...reportAdmissionFields }), page: reportCells,
 }))
 
+export const REPORT_VIEW_PLACEHOLDERS = ['protocol_not_frozen', 'failed', 'building', 'no_report', 'list_incomplete'] as const
+export const REPORT_VIEW_ANNOUNCEMENTS = ['sealed', 'ended', 'displaced', 'building', 'building_first'] as const
+export const REPORT_VIEW_OUTCOMES = ['open', 'sealed', 'ended', 'displaced'] as const
+export const REPORT_REFRESH_BLOCKS = ['protocol', 'list_incomplete', 'opens_after', 'enrollment_open', 'before_frozen'] as const
+export const reportViewArgs = { version: reportReferenceArgs.version, refresh: v.optional(reportReferenceArgs.reportRunId) }
+export const reportViewSchema = z.strictObject({ version: z.literal(LEARN_V2_MEASUREMENT_REPORT_VERSION), refresh: learnIdSchema<'learnMeasurementReportRuns'>().optional() })
+const reportRange = v.object({ start: v.number(), end: v.number() })
+export const reportViewValidator = v.union(
+  v.object({ version: reportReferenceArgs.version, status: v.literal('disabled') }),
+  v.object({ version: reportReferenceArgs.version, status: v.literal('no_grant'), serverTime: v.number() }),
+  v.object({
+    version: reportReferenceArgs.version, status: v.literal('ready'), serverTime: v.number(),
+    grant: v.object({ viewerGrantId: requestReportArgs.viewerGrantId, cohortVersion: v.string(), epoch: v.string(), protocolVersion: v.string(), enrollableFrom: v.number(), expiresAt: v.number() }),
+    view: v.union(
+      v.object({ kind: v.literal('sealed'), fallback: v.boolean(), latestUnavailable: v.boolean(), latestUnconfirmed: v.boolean() }),
+      v.object({ kind: v.literal('placeholder'), placeholder: literals(REPORT_VIEW_PLACEHOLDERS) }),
+      v.object({ kind: v.literal('error') }),
+    ),
+    report: v.union(v.null(), v.object({
+      manifest: v.object({ version: reportReferenceArgs.version, status: v.literal('sealed'), reportRunId: reportReferenceArgs.reportRunId, query: reportQuery, provenance, ...reportAdmissionFields }),
+      cells: v.array(learnReportMetricValidator), cursor: nullableString,
+    })),
+    run: v.union(reportRunReference, v.null()),
+    building: v.union(v.object({ reportRunId: reportReferenceArgs.reportRunId, cutoff: v.number() }), v.null()),
+    outcome: v.union(literals(REPORT_VIEW_OUTCOMES), v.null()),
+    announcement: v.union(literals(REPORT_VIEW_ANNOUNCEMENTS), v.null()),
+    refresh: v.object({ enabled: v.boolean(), range: v.union(reportRange, v.null()), block: v.union(literals(REPORT_REFRESH_BLOCKS), v.null()), opensAt: v.union(v.number(), v.null()) }),
+    exportable: v.boolean(),
+    poll: v.boolean(),
+  }),
+)
+
 const capability = v.object({ status: literals(['disabled', 'unavailable', 'available']), reasonCodes: v.array(v.string()) })
 export const featureReadinessValidator = v.object({
   version: v.literal(LEARN_V2_PUBLIC_API_VERSION), status: literals(['disabled', 'unavailable', 'ready_to_collect']),
@@ -344,6 +376,7 @@ export type LearnV2ReportDiscovery = Infer<typeof reportDiscoveryValidator>
 export type LearnV2Report = Infer<typeof reportValidator>
 export type LearnV2ReportCells = Infer<typeof reportCellsValidator>
 export type LearnV2AggregateExport = Infer<typeof aggregateExportValidator>
+export type LearnV2ReportView = Infer<typeof reportViewValidator>
 
 export function parsePublicLearnRequest<S extends z.ZodType>(schema: S, input: unknown): z.output<S> {
   try { return parseLearnContract(schema, input) }
