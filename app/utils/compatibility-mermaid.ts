@@ -163,8 +163,8 @@ function flowchartView(statement: string, tally: Tally): { code: string; labels:
     return replacement
   })
   let code = extractBrackets(extract(pipeLabel, '\0', extract(quotedLabel, '\0', statement)), labels, tally)
-  code = extractAsymmetric(code, labels, tally)
   for (const edge of inlineEdges) code = extractInlineEdges(code, edge, labels, tally)
+  code = extractAsymmetric(code, labels, tally)
   return { code, labels }
 }
 

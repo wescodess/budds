@@ -76,24 +76,25 @@ const literalLine = new RegExp(String.raw`<[a-z/!?]|(?:^|\s):+[\w-]+|${reference
 const referenceKey = (label: string) => label.trim().replace(/\s+/g, ' ').toLowerCase()
 export const referenceLabels = (source: string) => new Set(Array.from(source.matchAll(new RegExp(referenceDefinition, 'gm')), match => referenceKey(match[1]!)))
 
-// Index every delimiter once instead of searching nested suffixes repeatedly.
-function delimiterEnds(source: string): Uint32Array {
+function escapedOffsets(source: string): Uint8Array {
   const escaped = new Uint8Array(source.length)
   for (let i = 0; i < source.length; i++) {
     if (source.charCodeAt(i) === 92 && i + 1 < source.length) escaped[++i] = 1
   }
+  return escaped
+}
+
+// Index every bracket once instead of searching nested suffixes repeatedly.
+function bracketEnds(source: string, escaped: Uint8Array): Uint32Array {
   const ends = new Uint32Array(source.length)
-  const brackets: number[] = []
-  const parentheses: number[] = []
+  const closers: number[] = []
   for (let i = source.length - 1; i >= 0; i--) {
     const char = source.charCodeAt(i)
-    if (char === 93 && !escaped[i]) brackets.push(i + 1)
-    if (char === 41 && !escaped[i]) parentheses.push(i + 1)
-    const stack = char === 91 ? brackets : char === 40 ? parentheses : null
-    if (stack) {
-      ends[i] = stack.at(-1) ?? 0
+    if (char === 93 && !escaped[i]) closers.push(i + 1)
+    if (char === 91) {
+      ends[i] = closers.at(-1) ?? 0
       // A scan beginning at an escaped opener still sees its following suffix.
-      if (!escaped[i]) stack.pop()
+      if (!escaped[i]) closers.pop()
     }
   }
   return ends
@@ -101,11 +102,32 @@ function delimiterEnds(source: string): Uint32Array {
 
 const backtickRun = /`+/y
 
-/** For each offset, the first index at or after it whose character is in `chars`, or -1. */
-function nextOf(source: string, chars: string): Int32Array {
+/** For each offset, the first index at or after it whose character is in `chars` and not escaped, or -1. */
+function nextOf(source: string, chars: string, escaped?: Uint8Array): Int32Array {
   const next = new Int32Array(source.length + 1).fill(-1)
-  for (let i = source.length - 1; i >= 0; i--) next[i] = chars.includes(source[i]!) ? i : next[i + 1]!
+  for (let i = source.length - 1; i >= 0; i--) next[i] = chars.includes(source[i]!) && !escaped?.[i] ? i : next[i + 1]!
   return next
+}
+
+/**
+ * Unescaped parenthesis depth before each offset, and for each offset the first
+ * later offset where depth falls below it, or -1. The character before that is
+ * the `)` closing a bare destination starting there.
+ */
+function parenthesisDepths(source: string, escaped: Uint8Array): { depth: Int32Array; drops: Int32Array } {
+  const depth = new Int32Array(source.length + 1)
+  for (let i = 0; i < source.length; i++) {
+    const char = escaped[i] ? '' : source[i]
+    depth[i + 1] = depth[i]! + (char === '(' ? 1 : char === ')' ? -1 : 0)
+  }
+  const drops = new Int32Array(source.length + 1).fill(-1)
+  const lower: number[] = []
+  for (let i = source.length; i >= 0; i--) {
+    while (lower.length && depth[lower.at(-1)!]! >= depth[i]!) lower.pop()
+    drops[i] = lower.at(-1) ?? -1
+    lower.push(i)
+  }
+  return { depth, drops }
 }
 
 // This lexer grants only citation controls in refused text. Everything else is
@@ -114,7 +136,8 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
   const literal = (): GeneratedTextSegment[] => [{ type: 'text', value: source }]
   if (!sourceCount || source.length > GENERATED_MARKDOWN_LIMITS.source) return literal()
   const labels = references ?? referenceLabels(source)
-  const ends = delimiterEnds(source)
+  const escaped = escapedOffsets(source)
+  const ends = bracketEnds(source, escaped)
   // Escaped openers can share a label end, so its following whitespace is read once.
   const suffixStarts = new Uint32Array(source.length + 1)
   const suffixStartAfter = (labelEnd: number) => {
@@ -132,37 +155,44 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
     referenceWork -= Math.max(0, end - start)
     return referenceWork >= 0 && labels.has(referenceKey(source.slice(start, end)))
   }
-  let stops: { space: Int32Array; quote: Int32Array; apostrophe: Int32Array; angleClose: Int32Array; angleBreak: Int32Array } | undefined
+  let stops: Record<'space' | 'quote' | 'apostrophe' | 'angleClose' | 'angleBreak' | 'open' | 'close' | 'depth' | 'drops', Int32Array> | undefined
   const stop = () => stops ??= {
-    space: nextOf(source, ' \t\n\r\f\v'), quote: nextOf(source, '"'), apostrophe: nextOf(source, "'"),
-    angleClose: nextOf(source, '>'), angleBreak: nextOf(source, '<\n'),
+    space: nextOf(source, ' \t\n\r\f\v'), quote: nextOf(source, '"', escaped), apostrophe: nextOf(source, "'", escaped),
+    angleClose: nextOf(source, '>', escaped), angleBreak: nextOf(source, '<\n', escaped),
+    open: nextOf(source, '(', escaped), close: nextOf(source, ')', escaped), ...parenthesisDepths(source, escaped),
   }
   // A CommonMark inline link: `(`, optional destination, optional quoted or
-  // parenthesized title, `)`. Anything else, such as `(Source 2)`, is text.
-  // An unclosed `(` keeps the rest literal, like an unclosed label.
+  // parenthesized title, `)`. Parentheses inside a title or `<...>` destination
+  // do not close it, and escaped characters never delimit. Anything else, such
+  // as `(Source 2)`, is text. With no `)` left, the rest stays literal.
   const inlineLinkEnd = (open: number) => {
-    const end = ends[open]!
-    if (!end) return source.length
-    const close = end - 1
-    let at = suffixStartAfter(open + 1)
-    if (at >= close) return end
-    const { space, quote, apostrophe, angleClose, angleBreak } = stop()
-    if (source[at] === '<') {
-      const angle = angleClose[at + 1]!
-      const broken = angleBreak[at + 1]!
-      if (angle < 0 || angle >= close || (broken >= 0 && broken < angle)) return 0
-      at = angle + 1
-    } else {
-      const spaceAt = space[at]!
-      at = spaceAt < 0 || spaceAt > close ? close : spaceAt
+    const { space, quote, apostrophe, angleClose, angleBreak, open: opening, close, depth, drops } = stop()
+    const closedAt = (at: number) => source[at] === ')' && !escaped[at] ? at + 1 : 0
+    const parse = () => {
+      const start = suffixStartAfter(open + 1)
+      if (closedAt(start)) return start + 1
+      let destinationEnd: number
+      if (source[start] === '<') {
+        const angle = angleClose[start + 1]!
+        const broken = angleBreak[start + 1]!
+        if (angle < 0 || (broken >= 0 && broken < angle)) return 0
+        destinationEnd = angle + 1
+      } else {
+        const drop = drops[start]!
+        const spaceAt = space[start]! < 0 ? source.length : space[start]!
+        if (drop >= 0 && drop - 1 < spaceAt) return drop
+        if (depth[spaceAt] !== depth[start]) return 0
+        destinationEnd = spaceAt
+      }
+      const title = suffixStartAfter(destinationEnd)
+      if (closedAt(title)) return title + 1
+      if (title === destinationEnd) return 0
+      const titleClose = source[title] === '"' ? quote[title + 1]!
+        : source[title] === "'" ? apostrophe[title + 1]!
+          : source[title] === '(' && (opening[title + 1]! < 0 || opening[title + 1]! > close[title + 1]!) ? close[title + 1]! : -1
+      return titleClose < 0 ? 0 : closedAt(suffixStartAfter(titleClose + 1))
     }
-    const title = suffixStartAfter(at)
-    if (title >= close) return end
-    if (title === at) return 0
-    const titleEnd = source[title] === '"' ? quote[title + 1]! + 1
-      : source[title] === "'" ? apostrophe[title + 1]! + 1
-        : source[title] === '(' ? ends[title]! : 0
-    return titleEnd > title && titleEnd <= close && suffixStartAfter(titleEnd) === close ? end : 0
+    return parse() || (close[open + 1]! < 0 ? source.length : 0)
   }
   // `[text][label]` and `[text][]` are links only when the label is defined.
   const referenceLinkEnd = (open: number, labelEnd: number) => {

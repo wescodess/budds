@@ -7,6 +7,11 @@ import { compatibleDiagrams, disguisedRefusals, mermaidQuadraticSources, mermaid
 import { normalizeAssistantCitations } from '~/utils/normalize-assistant-citations'
 
 const context = { applicationOrigins: ['https://budds-ci.invalid'], sourceCount: 2 }
+const citationIndexes = (node: MDCNode): number[] => node.type === 'element' && node.tag === 'citation'
+  ? [node.props!.index as number]
+  : 'children' in node ? (node.children ?? []).flatMap(citationIndexes) : []
+const richCitations = async (source: string) => (await parseGeneratedMarkdown(source, { ...context, sourceCount: 3 })).body!.children.flatMap(citationIndexes)
+const fallbackCitations = (source: string) => generatedTextFallback(source, 3).flatMap(segment => segment.type === 'citation' ? [segment.index] : [])
 
 describe('passive generated content policy', () => {
   it('rebuilds only approved fields, with no generated data or heading IDs', async () => {
@@ -46,13 +51,33 @@ describe('passive generated content policy', () => {
     '[1](https://example.invalid/a) (Source 2)',
     '[label [1]] [ref]\n\n[ref]: https://example.invalid\nTail [2]',
     '[label [1]]\n\n  [ref]\n\n[ref]: https://example.invalid\nTail [2]',
+    '[Source 1](https://example.invalid "a ( Source 2") Tail Source 3',
+    '[a](x "\\" [a](x "\\" ) Source 2',
+    '[a](<\\>[a](<\\>>) Source 2',
+    '[a](x "( [a](x "( ") Source 2',
+    '[a](x "[a](x ") Source 2',
+    '[a](<([a](<(>) Source 2',
   ])('grants the same fallback citations as the rich render for %j', async (source) => {
-    const citations = (node: MDCNode): number[] => node.type === 'element' && node.tag === 'citation'
-      ? [node.props!.index as number]
-      : 'children' in node ? (node.children ?? []).flatMap(citations) : []
-    const rich = (await parseGeneratedMarkdown(source, { ...context, sourceCount: 3 })).body!
-    const fallback = generatedTextFallback(source, 3).flatMap(segment => segment.type === 'citation' ? [segment.index] : [])
-    expect(fallback).toEqual(rich.children.flatMap(citations))
+    expect(fallbackCitations(source)).toEqual(await richCitations(source))
+  })
+
+  it.each([
+    '[Source 1](https://budds-ci.invalid/app "foo \\"Source 2\\"")',
+    '[Source 1](javascript:alert(1) "foo ) Source 2")',
+    '[Source 1](/internal/path "foo \\"Source 2\\"")',
+    "[Source 1](https://example.invalid 'foo \\'Source 2\\'') **x**{.canary}",
+    '[Source 1](<1)Source 2>) **x**{.canary}',
+    '[Source 1](<1\\>Source 2>) **x**{.canary}',
+    '[Source 1](https://example.invalid "a ) Source 2")',
+  ])('reads escaped and parenthesized link titles and destinations as one link in %j', async (source) => {
+    expect(await richCitations(source)).toEqual([])
+    expect(fallbackCitations(source)).toEqual([])
+    expect(normalizeAssistantCitations(source)).toBe(source)
+  })
+
+  it('keeps a link with an opening parenthesis in its title literal while citing what follows', () => {
+    expect(normalizeAssistantCitations('[Source 1](https://example.invalid "a ( Source 2") Tail Source 3'))
+      .toBe('[Source 1](https://example.invalid "a ( Source 2") Tail [3]')
   })
 
   it('treats a parenthesized source after a label as text, not a link destination', () => {
@@ -156,6 +181,10 @@ describe('passive generated content policy', () => {
       ['x_{i}', 'x_{i}'],
       ['a_{i} b_{j}', 'a_{i} b_{j}'],
       ['x_{i} y_{j}', 'x_{i} y_{j}'],
+      ['x_{}', 'x_{}'],
+      ['x_{ }', 'x_{ }'],
+      ['x_{\t}', 'x_{\t}'],
+      ['x_{i} y_{}', 'x_{i} y_{}'],
       ['$\\sum_{i=1}^{n} x_{i}$', '$\\sum_{i=1}^{n} x_{i}$'],
       ['x*{i}', 'x*{i}'],
       ['word{.canary}', 'word{.canary}'],
@@ -193,6 +222,16 @@ describe('passive generated content policy', () => {
       'x_{i} y_{:innerHTML="evil"}',
       'x_{i}\ny_{.canary}',
       '$x_{i}$ y_{.canary}',
+      'x_{i} y_{.canary} z_{}',
+      'x_{i} y_{:innerHTML="evil"} z_{}',
+      'x_{.canary} y_{} **bold**',
+      'x_{.canary} y_{ }',
+      '**x**{}',
+      '*x*{ }',
+      '`x`{}',
+      '[x](https://example.invalid){}',
+      '[1]{}',
+      'Fact [1]{ } here',
     ])('refuses the attribute, binding or component form %j to literal text', async (source) => {
       const result = await parseGeneratedMarkdown(source, context)
       expect(result.body!.children).toHaveLength(1)
@@ -368,6 +407,10 @@ describe('V1 and chat Mermaid source grammar', () => {
     ['flowchart TD\nA>one] --> B>two <b>three</b>]', null],
     ['flowchart TD\nA>one] --> B>two<br>three]', { description: 'Diagram' }],
     ['flowchart TD\nA>one] --> B>two] --> C>three]', { description: 'Diagram' }],
+    ['flowchart TD\nA-- foo<br>bar --> B>baz]', { description: 'Diagram' }],
+    ['flowchart TD\nA== foo<br>bar ==> B>baz]', { description: 'Diagram' }],
+    ['flowchart TD\nA-. foo<br>bar .-> B>baz]', { description: 'Diagram' }],
+    ['flowchart TD\nA-- foo<br>bar --> B>baz <b>x</b>]', null],
   ])('reads every asymmetric node label in %j', (source, expected) => {
     expect(validateCompatibilityMermaid(source)).toEqual(expected)
   })

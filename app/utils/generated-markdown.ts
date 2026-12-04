@@ -221,9 +221,11 @@ export async function parseGeneratedMarkdown(source: string, context: GeneratedM
     }
     const rebuild = (node: MarkdownNode, depth: number, inLink = false): MDCNode[] => {
       if (++count > GENERATED_MARKDOWN_LIMITS.nodes || depth > GENERATED_MARKDOWN_LIMITS.depth) throw new Error('tree')
-      const hasAttributes = Object.keys(node.attributes ?? {}).length > 0
-      if ((hasAttributes && node.type !== 'text') || Object.keys(node.fmAttributes ?? {}).length) throw new Error('attributes')
+      // MDC marks even an empty `{}` group with an attributes object; bracketed text always carries one.
+      const hasAttributes = node.attributes != null
+      if ((hasAttributes && node.type !== 'text' && node.type !== 'textComponent') || Object.keys(node.fmAttributes ?? {}).length) throw new Error('attributes')
       if (node.type === 'textComponent' && node.name === 'span' && node.position) {
+        if (Object.keys(node.attributes ?? {}).length || markdown[node.position.end.offset] === '{') throw new Error('attributes')
         const original = markdown.slice(node.position.start.offset, node.position.end.offset)
         if (!/^\[[^{}\n]*\]$/.test(original)) throw new Error('component')
         return inLink ? [text(original)] : citationNodes(original, context.sourceCount)

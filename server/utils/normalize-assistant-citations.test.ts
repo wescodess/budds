@@ -59,7 +59,7 @@ describe('normalizeAssistantCitations', () => {
     const atoms = [
       'Source 1', 'source 2', '(Source 1)', '(Sources 2)', '[Source 1]', '[Source 2: a]', '[Source 1: x\n]', '[Source 0]',
       '[1]', '[2]', '[a]', '[text]', '[', ']', '(', ')', '[]', '(x)', '(x "t")', "(x 't')", '(x (t))', '(<u>)', '(<Source 2>)',
-      '(x "`y")', '(<`y>)',
+      '(x "`y")', '(<`y>)', '\\"', "\\'", '\\)', '\\>', '(x "a ) b")', '(x "a ( b")', '(<a)b>)', '(<a\\>b>)', '(x "\\"")',
       '"', "'", '`', '``', '\\', '\\[', ' ', '\n', '\n\n', '    ', '> ', '- ', '```\n', 'x', '{', '}', '{.c}', ':', '<b>', '<',
       'https://e.invalid/', '\n[a]: https://e.invalid\n', '\n[text]: https://e.invalid\n', '\n[1]: https://e.invalid\n', '---\n', '_', '*',
     ]
@@ -77,6 +77,13 @@ describe('normalizeAssistantCitations', () => {
     ['escaped openers sharing whitespace', `${'\\['.repeat(15_000)}]${whitespace}x (Source 2)`, `${'\\['.repeat(15_000)}]${whitespace}x [2]`],
     ['a whitespace-filled closed label', `[Source 1: y${whitespace}\nx] (Source 2)`, `[[1]: y${whitespace}\nx] [2]`],
     ['open labels sharing one line end', `${'[Source 1: a '.repeat(3_000)}\n\nx] (Source 2)`, `${'[Source 1: a '.repeat(3_000)}\n\nx] (Source 2)`],
+    ...[
+      ['escaped title quotes', `${'[a](x "\\" '.repeat(6_398)})`],
+      ['escaped angle closes', `${'[a](<\\>'.repeat(9_141)}>)`],
+      ['parentheses in titles', `${'[a](x "( '.repeat(7_108)}")`],
+      ['unclosed titles', `${'[a](x "'.repeat(9_141)})`],
+      ['parentheses in angle destinations', `${'[a](<('.repeat(10_664)}>)`],
+    ].map(([name, links]) => [`link ${name}`, `${links} Source 2`, `${links} [2]`]),
   ])('stays bounded on %s', (_name, source, expected) => {
     const started = performance.now()
     expect(normalizeAssistantCitations(source)).toBe(expected)
