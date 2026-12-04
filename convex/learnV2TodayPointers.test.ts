@@ -4327,6 +4327,184 @@ test('Canvas due checks resume from the last verified row after the native docum
   expect(ids).toEqual(checks.map(row => row._id).sort())
 }, 30_000)
 
+test('Canvas due checks do not repeat a returned ready check after it starts between pages', async () => {
+  const { f, checks } = await todayAdmissionFixture(2, undefined, 'canvas', 4)
+  const read = (cursor?: string) => f.owner.query(ctx => ctx.runQuery(api.learnAdaptiveCanvas.listDueChecks,
+    cursor === undefined ? {} : { cursor }, { transactionLimits: { documentsRead: 100 } }))
+  const first = await read()
+  expect(first).toMatchObject({ status: 'unavailable', reasonCode: 'today_preparation_budget', continueCursor: expect.any(String) })
+  expect(first.checks).toHaveLength(1)
+  const returned = first.checks[0]!
+  const attached = await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+    studySessionId: returned.studySessionId, expectedSessionRevision: returned.sessionRevision,
+    idempotencyKey: `due_checks_start_between_pages_${returned.assessmentOpportunityId}`,
+  })
+  expect(attached).toMatchObject({ kind: 'attached' })
+  expect(await f.t.run(ctx => ctx.db.get(returned.assessmentOpportunityId))).toMatchObject({ phase: 'test_open', deliveryGrantId: expect.any(String) })
+  const seen = [...first.checks]
+  let cursor = first.continueCursor
+  let pages = 1
+  while (cursor !== undefined) {
+    const page = await read(cursor)
+    seen.push(...page.checks)
+    cursor = page.continueCursor
+    expect(++pages).toBeLessThan(8)
+  }
+  const ids = seen.map(row => row.assessmentOpportunityId)
+  expect(ids).toHaveLength(checks.length)
+  expect(new Set(ids).size).toBe(checks.length)
+  expect([...ids].sort()).toEqual(checks.map(row => row._id).sort())
+}, 30_000)
+
+test('Canvas due checks paginate interleaved ready and test_open phases in stable key order without duplicates or omissions', async () => {
+  const { f, checks } = await todayAdmissionFixture(2, undefined, 'canvas')
+  Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, { endsAt: new Date(NOW + 70 * 86_400_000).toISOString() })
+  const day30 = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('by_userId', q => q.eq('userId', userId)).take(16)))
+    .filter(row => row.horizonDays === 30)
+  expect(day30).toHaveLength(2)
+  vi.setSystemTime(day30[0]!.openAt + 1000)
+  await runLearnDueCron(f.t)
+  const allChecks = [...checks, ...day30]
+  const sorted = allChecks.sort((a, b) =>
+    a.openAt - b.openAt || (a.delayedCheckId < b.delayedCheckId ? -1 : a.delayedCheckId > b.delayedCheckId ? 1 : 0))
+  expect(sorted[0]!.openAt).toBe(sorted[1]!.openAt)
+  expect(sorted[1]!.openAt).toBeLessThan(sorted[2]!.openAt)
+  // Interleave phases across both same-openAt and distinct-openAt keys: [test_open, ready, test_open, ready].
+  const firstOpened = await attach(f, sorted[0]!, true)
+  await attach(f, sorted[2]!, true)
+  const read = (cursor?: string) => f.owner.query(ctx => ctx.runQuery(api.learnAdaptiveCanvas.listDueChecks,
+    cursor === undefined ? {} : { cursor }, { transactionLimits: { documentsRead: 125 } }))
+  const page1 = await read()
+  expect(page1).toMatchObject({ status: 'unavailable', reasonCode: 'today_preparation_budget', continueCursor: expect.any(String) })
+  expect(page1.checks.map(row => row.assessmentOpportunityId)).toEqual([sorted[0]!._id])
+  // Between page 1 and page 2: settle check 0 (submitted_sealed) and start check 1 (ready -> test_open).
+  expect((await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, firstOpened.stage)).kind).toBe('accepted')
+  await attach(f, sorted[1]!, true)
+  const seen = [...page1.checks]
+  let cursor = page1.continueCursor
+  let pages = 1
+  while (cursor !== undefined) {
+    const page = await read(cursor)
+    seen.push(...page.checks)
+    cursor = page.continueCursor
+    expect(++pages).toBeLessThan(12)
+  }
+  const ids = seen.map(row => row.assessmentOpportunityId)
+  expect(ids).toEqual(sorted.map(row => row._id))
+}, 45_000)
+
+test('Canvas due checks reject foreign, tampered, legacy, and stale cursors', async () => {
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'canvas-due-cursor-hmac-secret')
+  const { f, checks } = await todayAdmissionFixture(2, undefined, 'canvas', 4)
+  const read = (cursor?: string) => f.owner.query(ctx => ctx.runQuery(api.learnAdaptiveCanvas.listDueChecks,
+    cursor === undefined ? {} : { cursor }, { transactionLimits: { documentsRead: 100 } }))
+  const first = await read()
+  expect(first.continueCursor).toBeTruthy()
+  const cursor = first.continueCursor!
+  const parsed = JSON.parse(cursor) as Record<string, unknown>
+
+  // Foreign authenticated caller with adaptive entitlement cannot use another learner's cursor.
+  const foreignIdentity = { tokenIdentifier: 'https://foreign.example|canvas-due-cursor', subject: 'foreign-due-cursor' }
+  await f.t.run(ctx => ctx.db.insert('users', {
+    tokenIdentifier: foreignIdentity.tokenIdentifier, name: 'Foreign Learner', email: 'foreign-due@example.com',
+    learnV2Entitlement: { enabled: true, updatedAt: Date.now() },
+    learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: Date.now() },
+  }))
+  const foreign = f.t.withIdentity(foreignIdentity)
+  await expect(foreign.query(api.learnAdaptiveCanvas.listDueChecks, { cursor })).rejects.toThrow('Invalid Canvas due continuation')
+
+  // Tampered payload, extra keys, legacy phase cursor, malformed JSON, and overlong cursor are rejected.
+  const position = parsed.position as { openAt: number, reference: string }
+  const tamperedCases = [
+    JSON.stringify({ ...parsed, position: { ...position, openAt: position.openAt - 1 } }),
+    JSON.stringify({ ...parsed, position: { ...position, reference: `${position.reference}-tampered` } }),
+    JSON.stringify({ ...parsed, startedAt: Number(parsed.startedAt) + 1 }),
+    JSON.stringify({ ...parsed, extra: true }),
+    JSON.stringify({ ...parsed, tag: `hmac-sha256:${'0'.repeat(64)}` }),
+    JSON.stringify({ ...parsed, tag: await privacyDigest(['learn-v2.canvas-due-cursor.v1', userId, parsed.startedAt, position]) }),
+    JSON.stringify({ phase: 'ready', openAt: checks[0]!.openAt, reference: checks[0]!.delayedCheckId }),
+    '{not-json',
+    'x'.repeat(2049),
+  ]
+  for (const invalid of tamperedCases) {
+    await expect(f.owner.query(api.learnAdaptiveCanvas.listDueChecks, { cursor: invalid })).rejects.toThrow('Invalid Canvas due continuation')
+  }
+
+  // Secret rotation invalidates an existing HMAC-protected cursor.
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'rotated-canvas-due-cursor-secret')
+  await expect(f.owner.query(api.learnAdaptiveCanvas.listDueChecks, { cursor })).rejects.toThrow('Invalid Canvas due continuation')
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'canvas-due-cursor-hmac-secret')
+
+  // Stale cursor past TTL is rejected.
+  const issuedAt = Date.now()
+  vi.setSystemTime(issuedAt + 3_600_001)
+  await expect(f.owner.query(api.learnAdaptiveCanvas.listDueChecks, { cursor })).rejects.toThrow('Invalid Canvas due continuation')
+
+  // Within TTL, the original cursor still succeeds cleanly.
+  vi.setSystemTime(issuedAt + 1000)
+  const resumed = await read(cursor)
+  expect(resumed).toMatchObject({ status: 'available', reasonCode: null })
+  expect(resumed.checks).toHaveLength(1)
+  expect(resumed.checks[0]!.assessmentOpportunityId).not.toBe(first.checks[0]!.assessmentOpportunityId)
+}, 30_000)
+
+test('Canvas due checks handle empty and exact-boundary discovery pages across ready and test_open', async () => {
+  const emptyFixture = await fixture()
+  expect(await emptyFixture.owner.query(api.learnAdaptiveCanvas.listDueChecks, {})).toEqual({
+    status: 'available', reasonCode: null, checks: [],
+  })
+
+  const { f, checks } = await todayAdmissionFixture(1, undefined, 'canvas')
+  Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, { endsAt: new Date(NOW + 70 * 86_400_000).toISOString() })
+  const day30 = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('by_userId', q => q.eq('userId', userId)).take(16)))
+    .find(row => row.horizonDays === 30)!
+  vi.setSystemTime(day30.openAt + 1000)
+  await runLearnDueCron(f.t)
+  const sorted = [checks[0]!, day30]
+  expect(sorted[0]!.openAt).toBeLessThan(sorted[1]!.openAt)
+  const firstCheck = (await readTodayDomainState(f, sorted[0]!)).row
+  const secondCheck = (await readTodayDomainState(f, sorted[1]!)).row
+  await attach(f, sorted[1]!, true)
+  const { _id, _creationTime, contextPins, ...fields } = firstCheck
+  if (contextPins.kind !== 'session') throw new Error('Expected session pins')
+  await f.t.run(async ctx => {
+    for (let i = 0; i < 30; i++) {
+      await ctx.db.insert('learnAssessmentOpportunities', {
+        ...fields,
+        phase: i % 2 === 0 ? 'ready' : 'test_open',
+        openAt: firstCheck.openAt + 500,
+        delayedCheckId: `boundary-filler-${String(i).padStart(2, '0')}`,
+        contextPins: { ...contextPins, canvas: undefined },
+      })
+    }
+  })
+
+  // Exactly 32 rows across ready + test_open completes in a single page with no continuation.
+  const exact = await f.owner.query(api.learnAdaptiveCanvas.listDueChecks, {})
+  expect(exact.status).toBe('available')
+  expect(exact.continueCursor).toBeUndefined()
+  expect(new Set(exact.checks.map(row => row.assessmentOpportunityId))).toEqual(new Set(sorted.map(row => row._id)))
+
+  // Adding a 33rd row triggers discovery_limit; starting page 1's ready check before page 2 yields the 33rd-row check without repeating page 1's check.
+  await f.t.run(ctx => ctx.db.insert('learnAssessmentOpportunities', {
+    ...fields,
+    phase: 'ready',
+    openAt: firstCheck.openAt + 500,
+    delayedCheckId: 'boundary-filler-30',
+    contextPins: { ...contextPins, canvas: undefined },
+  }))
+  const page1 = await f.owner.query(api.learnAdaptiveCanvas.listDueChecks, {})
+  expect(page1).toMatchObject({ status: 'unavailable', reasonCode: 'discovery_limit', continueCursor: expect.any(String) })
+  expect(page1.checks.map(row => row.assessmentOpportunityId)).toEqual([firstCheck._id])
+  await attach(f, sorted[0]!, true)
+  const page2 = await f.owner.query(api.learnAdaptiveCanvas.listDueChecks, { cursor: page1.continueCursor })
+  expect(page2).toMatchObject({ status: 'available', reasonCode: null })
+  expect(page2.continueCursor).toBeUndefined()
+  expect(page2.checks.map(row => row.assessmentOpportunityId)).toEqual([secondCheck._id])
+}, 45_000)
+
 test('saved Canvas checks retain their receipt and Today pointer through rollback', async () => {
   const { f, check } = await presentedTodayCheck('canvas', 4)
   const opened = await attach(f, check, true)
