@@ -1381,19 +1381,33 @@ async function acceptCompatibilityResponse(ctx: MutationCtx, args: MasteryAttemp
   return { ...receipt, replayed: opportunity.submissionId !== undefined }
 }
 
+async function acceptCompatibilityAuthorized(ctx: MutationCtx, args: MasteryAttemptRequest & {
+  tokenIdentifier: string
+  adaptiveAdmission?: AdaptiveAdmissionContext
+}) {
+  validateAttemptRequest(args)
+  const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q =>
+    q.eq('userId', args.tokenIdentifier).eq('contextPins.studySessionId', args.studySessionId)).take(3)
+  if (rows.length !== 1) throw new Error('Learn assessment opportunity unavailable')
+  return await acceptCompatibilityResponse(ctx, args, rows[0]!)
+}
+
 const compatibilityMasterySubmission = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Mastery:acceptCompatibilityWithinBudget'), args), {
   args: compatibilityMasteryArgs,
   handler: async (ctx, args) => {
     if (await requireAuth(ctx) !== args.tokenIdentifier) throw new Error('Learn access denied')
-    validateAttemptRequest(args)
-    const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q =>
-      q.eq('userId', args.tokenIdentifier).eq('contextPins.studySessionId', args.studySessionId)).take(3)
-    if (rows.length !== 1) throw new Error('Learn assessment opportunity unavailable')
-    return await acceptCompatibilityResponse(ctx, args, rows[0]!)
+    return await acceptCompatibilityAuthorized(ctx, args)
   },
 }, retryableResponseReceipt)
 export const acceptCompatibilityWithinBudget = internalMutation(compatibilityMasterySubmission.internal)
-export const acceptCompatibilityMasterySubmission = internalMutation(compatibilityMasterySubmission.public)
+export const acceptCompatibilityMasterySubmission = internalMutation({
+  args: compatibilityMasteryArgs,
+  handler: async (ctx, args) => {
+    if (await requireAuth(ctx) !== args.tokenIdentifier) throw new Error('Learn access denied')
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) return await compatibilityMasterySubmission.public.handler(ctx, args)
+    return await acceptCompatibilityAuthorized(ctx, args)
+  },
+})
 
 const storedTodayMasterySubmission = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Mastery:acceptStoredTodayWithinBudget'), args), {
   args: { ...compatibilityMasteryArgs, assessmentOpportunityId: v.id('learnAssessmentOpportunities') },
