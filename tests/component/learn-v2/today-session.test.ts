@@ -22,13 +22,13 @@ mockNuxtImport('useConvexMutation', () => (reference: any) => {
 mockNuxtImport('useConvexAction', () => (reference: any) => ({ mutate: getFunctionName(reference)?.includes('submitMasteryAttempt') ? submit : vi.fn() }))
 mockNuxtImport('useConvexQuery', () => (reference: any) => getFunctionName(reference)?.includes('getSessionContent') ? { data: content, error: contentError } : { data: ref(null) })
 
-function ownSessionMount<T extends { unmount: () => void }>(create: (check: () => void, finish: () => void) => Promise<T>): Promise<T> {
+function ownSessionMount<T extends { unmount: () => void }>(create: (check: () => void) => Promise<T>): Promise<T> {
   let finished = false
   let wrapper: T | undefined
   const check = () => { if (finished) throw new Error('Session fixture finished') }
   const finish = () => { finished = true; wrapper?.unmount(); wrapper = undefined }
   onTestFinished(finish)
-  return create(check, finish).then(mounted => {
+  return create(check).then(mounted => {
     if (finished) { mounted.unmount(); check() }
     wrapper = mounted
     return mounted
@@ -53,9 +53,8 @@ describe('LearnV2TodaySession', () => {
     contentError.value = null
     isOnline.value = true
   })
-  function mount(captureFinish?: (finish: () => void) => void) {
-    return ownSessionMount(async (check, finish) => {
-      captureFinish?.(finish)
+  function mount() {
+    return ownSessionMount(async check => {
       const Comp = await import(path)
       check()
       return mountSuspended(Comp.default, { props: { candidate }, route: '/login' })
@@ -269,37 +268,41 @@ describe('LearnV2TodaySession', () => {
 
   it('fixture teardown prevents a prior retry from reaching the next mock', async () => {
     let release!: () => void
-    let finish!: () => void
     recordMeaningfulStart.mockImplementationOnce(() => new Promise((_resolve, reject) => {
       release = () => reject(new Error('late fixture acknowledgement'))
     }))
-    const wrapper = await mount(retire => { finish = retire })
+    onTestFinished(async () => {
+      recordMeaningfulStart.mockReset().mockResolvedValue({ status: 'recorded', replayed: false })
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        release()
+        await vi.advanceTimersByTimeAsync(75)
+        expect(recordMeaningfulStart).not.toHaveBeenCalled()
+      }
+      finally {
+        vi.useRealTimers()
+      }
+    })
+    const wrapper = await mount()
     await startSession(wrapper)
     await vi.waitFor(() => expect(recordMeaningfulStart).toHaveBeenCalledTimes(1))
-    finish()
-    recordMeaningfulStart.mockReset().mockResolvedValue({ status: 'recorded', replayed: false })
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    onTestFinished(() => { vi.useRealTimers() })
-    release()
-    await vi.advanceTimersByTimeAsync(75)
-    expect(recordMeaningfulStart).not.toHaveBeenCalled()
   })
 
 })
 
 
 describe('Session fixture ownership', () => {
-  it('unmounts a late predecessor without continuing into the successor', async () => {
+  it('unmounts a late predecessor without continuing into the successor', () => {
     const nextTestWork = vi.fn()
     let release!: (wrapper: { unmount: () => void }) => void
-    let finish!: () => void
     const pending = new Promise<{ unmount: () => void }>(resolve => { release = resolve })
-    const result = ownSessionMount((_check, retire) => { finish = retire; return pending }).then(nextTestWork)
-    finish()
-    const unmount = vi.fn()
-    release({ unmount })
-    await expect(result).rejects.toEqual(new Error('Session fixture finished'))
-    expect(unmount).toHaveBeenCalledTimes(1)
-    expect(nextTestWork).not.toHaveBeenCalled()
+    onTestFinished(async () => {
+      const unmount = vi.fn()
+      release({ unmount })
+      await expect(result).rejects.toEqual(new Error('Session fixture finished'))
+      expect(unmount).toHaveBeenCalledTimes(1)
+      expect(nextTestWork).not.toHaveBeenCalled()
+    })
+    const result = ownSessionMount(() => pending).then(nextTestWork)
   })
 })
