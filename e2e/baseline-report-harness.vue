@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue'
+import { ConvexError } from 'convex/values'
 import ReportScreen from '~/components/learn/measurement-report/ReportScreen.vue'
 import type { ReportTransport } from '~/components/learn/measurement-report/model'
 import { useReportSessions } from '~/components/learn/measurement-report/useReportSessions'
-import type { LearnV2Report, LearnV2ReportDiscovery } from '~~/convex/lib/learnV2PublicContract'
+import type { LearnV2ReportView } from '~~/convex/lib/learnV2PublicContract'
 import {
-  FIXTURE_NOW, SCENARIOS, admission, aggregatePage, cellPages, discovery, failedReceipt, sealedManifest, unavailableManifest,
+  FIXTURE_NOW, SCENARIOS, admission, aggregatePage, cellPages, discovery, reportView, sealedManifest, type ViewSpec,
 } from '~~/tests/fixtures/learn-v2-baseline-dashboard'
 
 definePageMeta({ layout: 'default', navActive: 'baseline-report' })
@@ -24,45 +25,50 @@ const ready = ref(false)
 const failed = ref<string | null>(null)
 
 const FULL = admission('published', 'not_admitted', 'not_admitted')
-const sealed = { reportRunId: 'run_sealed' }
-type Run = { manifest: LearnV2Report, exact?: LearnV2Report, cells?: ReturnType<typeof SCENARIOS.complete> }
-const building: Run = { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() }
-const fixtures: Record<State, { discovery: LearnV2ReportDiscovery, runs: Record<string, Run | Error>, ready: string }> = {
-  'complete': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
-  'partial': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() } }, ready: '[data-view=sealed]' },
-  'three-populations': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: admission('published', 'published', 'published') }), cells: SCENARIOS.threePopulations() } }, ready: '[data-view=sealed]' },
-  'withheld': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: admission('published', 'withheld', 'not_admitted') }), cells: SCENARIOS.partial() } }, ready: '[data-view=sealed]' },
-  'unreported': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed'), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
-  'protocol': { discovery: discovery({ reportRunId: 'run_x' }), runs: { run_x: { manifest: unavailableManifest('disabled', ['disabled', 'protocol_not_frozen']) } }, ready: '[data-placeholder=protocol_not_frozen]' },
-  'failed': { discovery: discovery({ reportRunId: 'run_x' }), runs: { run_x: { manifest: failedReceipt() } }, ready: '[data-placeholder=failed]' },
-  'no-report': { discovery: discovery(), runs: {}, ready: '[data-placeholder=no_report]' },
-  'building': { discovery: discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs: { run_sealed: building, run_next: { ...building, exact: unavailableManifest('building', ['report_building']) } }, ready: '[data-view=sealed]' },
-  'building-first': { discovery: discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs: { run_next: { manifest: unavailableManifest('building', ['report_building']) } }, ready: '[data-placeholder=building]' },
-  'denied': { discovery: discovery(sealed), runs: { run_sealed: new Error('Learn access denied') }, ready: '[data-view=denied]' },
-  'refresh-declined': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
-  'drawer': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() } }, ready: '[data-view=sealed]' },
-  'loading': { discovery: discovery(sealed), runs: {}, ready: '[data-view=loading]' },
+const seal = (populationAdmission: ReturnType<typeof admission> | undefined, cells: ReturnType<typeof SCENARIOS.complete>) =>
+  ({ manifest: sealedManifest('run_sealed', populationAdmission ? { populationAdmission } : {}), cells })
+const own = (populationAdmission: ReturnType<typeof admission> | undefined, cells: ReturnType<typeof SCENARIOS.complete>): ViewSpec =>
+  ({ target: { id: 'run_sealed', status: 'sealed' }, seal: seal(populationAdmission, cells) })
+const protocol = (): LearnV2ReportView => {
+  const base = reportView({ target: { id: 'run_x', status: 'ended' } })
+  return base.status === 'ready' ? { ...base, view: { kind: 'placeholder', placeholder: 'protocol_not_frozen' }, refresh: { enabled: false, range: null, block: 'protocol', opensAt: null } } : base
+}
+const fixtures: Record<State, { view: () => LearnV2ReportView, ready: string }> = {
+  'complete': { view: () => reportView(own(FULL, SCENARIOS.complete())), ready: '[data-view=sealed]' },
+  'partial': { view: () => reportView(own(FULL, SCENARIOS.partial())), ready: '[data-view=sealed]' },
+  'three-populations': { view: () => reportView(own(admission('published', 'published', 'published'), SCENARIOS.threePopulations())), ready: '[data-view=sealed]' },
+  'withheld': { view: () => reportView(own(admission('published', 'withheld', 'not_admitted'), SCENARIOS.partial())), ready: '[data-view=sealed]' },
+  'unreported': { view: () => reportView(own(undefined, SCENARIOS.complete())), ready: '[data-view=sealed]' },
+  'protocol': { view: protocol, ready: '[data-placeholder=protocol_not_frozen]' },
+  'failed': { view: () => reportView({ target: { id: 'run_x', status: 'ended' } }), ready: '[data-placeholder=failed]' },
+  'no-report': { view: () => reportView(), ready: '[data-placeholder=no_report]' },
+  'building': { view: () => reportView({ target: { id: 'run_next', status: 'building', cutoff: FIXTURE_NOW }, seal: seal(FULL, SCENARIOS.partial()) }), ready: '[data-view=sealed]' },
+  'building-first': { view: () => reportView({ target: { id: 'run_next', status: 'building', cutoff: FIXTURE_NOW } }), ready: '[data-placeholder=building]' },
+  'denied': { view: () => { throw Object.assign(new ConvexError({ code: 'report_access_denied', message: 'redacted' }), { message: 'Server Error' }) }, ready: '[data-view=denied]' },
+  'refresh-declined': { view: () => reportView(own(FULL, SCENARIOS.complete())), ready: '[data-view=sealed]' },
+  'drawer': { view: () => reportView(own(FULL, SCENARIOS.partial())), ready: '[data-view=sealed]' },
+  'loading': { view: () => reportView(own(FULL, SCENARIOS.partial())), ready: '[data-view=loading]' },
 }
 const fixture = fixtures[state]
-const read = (id: string) => {
-  const run = fixture.runs[id]
-  if (run instanceof Error) throw run
-  if (!run) throw new Error(`Unknown fixture run ${id}`)
-  return run
+const shown = () => {
+  const value = fixture.view()
+  return value.status === 'ready' && value.report ? value.report.manifest : sealedManifest('run_sealed')
 }
-const pageAt = (id: string, cursor: string | null) => cellPages(id, read(id).cells ?? [])[cursor === null ? 0 : Number(cursor) / 8]!
+const cellsOf = () => state === 'complete' || state === 'unreported' || state === 'refresh-declined' ? SCENARIOS.complete() : state === 'three-populations' ? SCENARIOS.threePopulations() : SCENARIOS.partial()
+const pageAt = (cursor: string | null) => cellPages('run_sealed', cellsOf())[cursor === null ? 0 : Number(cursor) / 8]!
 const transport: ReportTransport = {
-  readManifest: async (id, exactRun) => state === 'loading' ? new Promise(() => {}) : (exactRun && read(id).exact) || read(id).manifest,
-  readCells: async (id, cursor) => read(id).manifest.status === 'sealed' ? pageAt(id, cursor) : read(id).manifest,
+  view: async () => fixture.view(),
+  readCells: async (_id, cursor) => pageAt(cursor),
   request: async () => ({ version: 'learn-v2.measurement-report.v3', status: 'unavailable', reasonCodes: ['protocol_not_frozen'] }),
-  download: async (id, cursor) => aggregatePage(read(id).manifest, pageAt(id, cursor)),
+  download: async (_id, cursor) => aggregatePage(shown(), pageAt(cursor)),
 }
-const authority = computed(() => ({ principal: 'fixture-viewer', expiresAt: Number.MAX_SAFE_INTEGER }))
+const authority = computed(() => ({ principal: 'fixture-viewer', expiresAt: state === 'loading' ? FIXTURE_NOW : Number.MAX_SAFE_INTEGER }))
 const reports = useReportSessions({
-  full: true, enabled: true, transport, now: () => FIXTURE_NOW,
+  full: true, enabled: true, transport,
   viewer: { authority, account: computed(() => authority.value.principal), current: () => authority.value, mismatch: computed(() => false) },
-  discover: async () => fixture.discovery,
+  discover: async () => discovery({ reportRunId: 'run_sealed' }),
 })
+const screen = state === 'loading' ? { ...reports, status: computed(() => 'active' as const) } : reports
 
 async function until(selector: string) {
   for (let attempt = 0; attempt < 200; attempt++) {
@@ -93,7 +99,7 @@ onMounted(async () => {
   <div data-testid="baseline-report-harness" :data-state="state" :data-ready="ready" :data-error="failed ?? undefined" class="min-h-full bg-background text-foreground">
     <ClientOnly>
       <div data-testid="baseline-report-frame">
-        <ReportScreen :reports="reports" />
+        <ReportScreen :reports="screen" />
       </div>
     </ClientOnly>
   </div>
