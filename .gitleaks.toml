@@ -35,6 +35,22 @@ paths = ['''(?:^|/)tests/capability-off-parity/efforts/bootstrap/golden\.json$''
 regexes = ['''^3890a32f0496b38e4b1e6b65d342487dd172c87fca9aba3b2dd55ec4a2b8cc50$''']
 
 [[allowlists]]
+description = "Deterministic synthetic fixture tokens and digests in captured capability-off parity golden"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = ['''(?:^|/)tests/capability-off-parity/efforts/today-admission-ledger/golden\.json$''']
+regexes = ['''(?m)^[ \t]*"(?:leaseToken|scoringLeaseToken|accessToken|refreshToken|tokenHash|learnV2WatchTokenHash|idempotencyKey)"[ \t]*:[ \t]*"(?:[^"\\\r\n]|\\.)*"[ \t]*,?[ \t\r]*$''']
+
+[[allowlists]]
+description = "Synthetic Better Auth convex_jwt cookie signed with test-only parity key in captured capability-off parity golden"
+targetRules = ["jwt"]
+condition = "AND"
+regexTarget = "line"
+paths = ['''(?:^|/)tests/capability-off-parity/efforts/today-admission-ledger/golden\.json$''']
+regexes = ['''better-auth\.convex_jwt=''']
+
+[[allowlists]]
 description = "Scorer corpus fixtures hold SHA-256 content digests, not credentials"
 targetRules = ["generic-api-key"]
 paths = ['''(?:^|/)tests/fixtures/learn-v2-scorer/(?:corpus|manifest)\.v1\.json$''']

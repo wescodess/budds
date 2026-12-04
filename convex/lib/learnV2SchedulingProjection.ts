@@ -11,17 +11,21 @@ export const schedulingPreferences = z.object({
   blackoutDates: z.array(z.string()), reviewIntervalsDays: z.array(z.number()),
 }) satisfies z.ZodType<Omit<StudyPlanSchedulingInput, 'nowUtcMs' | 'objectives' | 'retainedReviews'>>
 
+const schedulingNowUtcMs = z.number()
+const schedulingObjectives = z.array(z.object({ id: z.string(), order: z.number(), estimatedMinutes: z.number(), prerequisiteIds: z.array(z.string()),
+  priority: z.enum(['prerequisite_remediation', 'new_learning', 'optional_enrichment']) }))
+const schedulingRetainedReviews = z.array(z.object({ objectiveId: z.string(), independentLocalDate: z.string(), durationMinutes: z.number().optional() }))
+
 const completeSchedulingInput = schedulingPreferences.extend({
-  nowUtcMs: z.number(),
-  objectives: z.array(z.object({ id: z.string(), order: z.number(), estimatedMinutes: z.number(), prerequisiteIds: z.array(z.string()),
-    priority: z.enum(['prerequisite_remediation', 'new_learning', 'optional_enrichment']) })),
-  retainedReviews: z.array(z.object({ objectiveId: z.string(), independentLocalDate: z.string(), durationMinutes: z.number().optional() })),
+  nowUtcMs: schedulingNowUtcMs,
+  objectives: schedulingObjectives,
+  retainedReviews: schedulingRetainedReviews,
 }) satisfies z.ZodType<StudyPlanSchedulingInput>
 
-const schedulingInput = completeSchedulingInput.extend({
-  nowUtcMs: completeSchedulingInput.shape.nowUtcMs.optional().catch(undefined),
-  objectives: completeSchedulingInput.shape.objectives.optional().catch(undefined),
-  retainedReviews: completeSchedulingInput.shape.retainedReviews.optional().catch(undefined),
+const schedulingInput = schedulingPreferences.extend({
+  nowUtcMs: schedulingNowUtcMs.optional().catch(undefined),
+  objectives: schedulingObjectives.optional().catch(undefined),
+  retainedReviews: schedulingRetainedReviews.optional().catch(undefined),
 })
 
 export function readReflowSchedulingSnapshot(value: string | undefined) {

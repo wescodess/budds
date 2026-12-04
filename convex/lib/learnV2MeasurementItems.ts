@@ -443,9 +443,9 @@ export async function publishMeasurementFamily(ctx: MutationCtx, job: Doc<'learn
   return { status: 'published' as const, familyId: family._id, catalogRevision: catalog.catalogRevision + 1, evidenceStatus: validation.reasonCode }
 }
 export async function quarantineMeasurementFamily(ctx: MutationCtx, family: Doc<'learnMeasurementFamilies'>, reason: string, retire = false) {
-  await appendTodayDependencyEvent(ctx, family.userId, { learningVoidId: family.learningVoidId, invalidatedFamilyId: family._id }, Date.now())
-  await invalidateTodayAuthority(ctx, family.userId, [family._id])
   await ctx.db.patch(family._id, { status: retire ? 'retired' : 'quarantined', reasonCode: reason, recordRevision: family.recordRevision + 1 })
+  await appendTodayDependencyEvent(ctx, family.userId, { learningVoidId: family.learningVoidId, invalidatedFamilyId: family._id }, Date.now())
+  if (family.hasTodayAuthorities) await invalidateTodayAuthority(ctx, family.userId, [family._id])
   const items = await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', family.userId).eq('familyId', family._id).eq('familyRevision', family.revision)).take(7)
   for (const item of items) await ctx.db.patch(item._id, { status: retire ? 'retired' : 'quarantined' })
 }
