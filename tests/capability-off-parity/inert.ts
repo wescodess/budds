@@ -36,8 +36,19 @@ const extraMeasurementPlaneTables = new Set([
   'learnMeasurementReportAccessAudits',
 ])
 
+// Ordinary state permits granted learn-v2.personal-export.v1 rows in
+// learnAssessmentExposures, so Proofs (b) and (c) must never treat it as empty.
+export const ordinaryAllowedMeasurementTables = new Set([
+  'learnAssessmentExposures',
+])
+
 export function isMeasurementPlaneTable(table: string): boolean {
+  if (ordinaryAllowedMeasurementTables.has(table)) return false
   return isLearnMeasurementCollection(table) || extraMeasurementPlaneTables.has(table)
+}
+
+function isEmptyInOrdinaryStateMeasurementTable(table: string, tables: ReadonlySet<string>): boolean {
+  return tables.has(table) && !ordinaryAllowedMeasurementTables.has(table)
 }
 
 function record(value: JSONValue | undefined): value is Record<string, JSONValue> {
@@ -117,11 +128,13 @@ export type RequiredMeasurementId = { path: string[], table: string, array?: boo
 export function requiredMeasurementIds(validator: JSONValue | undefined, tables: ReadonlySet<string>, at: string[] = []): RequiredMeasurementId[] {
   if (!record(validator)) return []
   if (validator.type === 'id') {
-    return at.length && typeof validator.tableName === 'string' && tables.has(validator.tableName) ? [{ path: at, table: validator.tableName }] : []
+    return at.length && typeof validator.tableName === 'string' && isEmptyInOrdinaryStateMeasurementTable(validator.tableName, tables)
+      ? [{ path: at, table: validator.tableName }]
+      : []
   }
   if (validator.type === 'array') {
     if (!at.length || !record(validator.value) || validator.value.type !== 'id') return []
-    return typeof validator.value.tableName === 'string' && tables.has(validator.value.tableName)
+    return typeof validator.value.tableName === 'string' && isEmptyInOrdinaryStateMeasurementTable(validator.value.tableName, tables)
       ? [{ path: at, table: validator.value.tableName, array: true }]
       : []
   }
@@ -175,7 +188,7 @@ export function invocationArgs(entry: Registration, args: Record<string, JSONVal
 }
 
 function measurementOnlyReason(validator: JSONValue | undefined, tables: ReadonlySet<string>, measurementOnly: (() => string | undefined) | undefined) {
-  const ordinary = idTables(validator).find(table => !tables.has(table))
+  const ordinary = idTables(validator).find(table => !isEmptyInOrdinaryStateMeasurementTable(table, tables))
   if (ordinary) return `argument id of ordinary table ${ordinary}`
   return measurementOnly ? measurementOnly() : 'no call-graph analysis'
 }

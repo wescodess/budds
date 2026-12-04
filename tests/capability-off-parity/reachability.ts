@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import ts from 'typescript'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+import { ordinaryAllowedMeasurementTables } from './inert'
 import type { ExtraRead, RegisteredFunction, Registration } from './model'
 import type { ServerUnimport } from './nitro-config'
 import type { ProvedStatus } from './proved'
@@ -37,11 +38,43 @@ const convexHandlerWrappers = new Set([
   'query', 'mutation', 'action', 'internalQuery', 'internalMutation', 'internalAction', 'httpAction',
   'defineTeachingRead', 'defineTeachingMutation',
 ])
-const pureConstructors = new Set(['Set', 'Map', 'RegExp', 'URL', 'TextEncoder', 'TextDecoder'])
-const pureLockedSpecifiers = new Set(['convex/values', 'convex/server', 'zod'])
+const pureConstructors = new Set(['Set', 'Map', 'WeakMap', 'WeakSet', 'RegExp', 'URL', 'TextEncoder', 'TextDecoder'])
+const pureLockedSpecifiers = new Set(['convex/values', 'convex/server', 'zod', '@internationalized/date'])
 const pureReadMethods = new Set([
   'join', 'trim', 'split', 'slice', 'concat',
   'has', 'includes', 'startsWith', 'endsWith', 'indexOf', 'toLowerCase', 'toUpperCase', 'at',
+  'values', 'keys', 'entries',
+])
+const schemaRootCallees = new Set(['defineSchema', 'defineTable'])
+const schemaTableMethods = new Set(['index', 'searchIndex', 'vectorIndex'])
+const schemaTableOnlyCallees = new Set(['defineTable'])
+const zodRootFactories = new Set([
+  'string', 'number', 'bigint', 'boolean', 'date', 'symbol', 'undefined', 'null',
+  'void', 'any', 'unknown', 'never', 'nan', 'literal', 'enum', 'nativeEnum',
+  'object', 'strictObject', 'looseObject', 'array', 'tuple', 'record', 'map', 'set',
+  'union', 'discriminatedUnion', 'intersection', 'custom', 'instanceof', 'lazy',
+  'promise', 'function', 'preprocess', 'pipe', 'templateLiteral', 'file',
+  'email', 'url', 'uuid', 'guid', 'cuid', 'cuid2', 'ulid', 'ipv4', 'ipv6',
+  'cidrv4', 'cidrv6', 'base64', 'base64url', 'e164', 'jwt', 'int', 'int32',
+  'uint32', 'float32', 'float64', 'int64', 'uint64', 'stringbool', 'json',
+])
+const zodCoerceFactories = new Set([
+  'string', 'number', 'boolean', 'bigint', 'date',
+])
+const zodBuilderMethods = new Set([
+  'optional', 'nullable', 'nullish', 'default', 'prefault', 'nonoptional',
+  'refine', 'superRefine', 'check', 'readonly', 'describe', 'brand',
+  'pick', 'omit', 'extend', 'safeExtend', 'merge', 'partial', 'required',
+  'passthrough', 'strict', 'strip', 'catchall', 'keyof',
+  'array', 'or', 'and', 'pipe', 'transform', 'catch', 'overwrite',
+  'min', 'max', 'length', 'gt', 'gte', 'lt', 'lte', 'positive', 'nonnegative',
+  'negative', 'nonpositive', 'multipleOf', 'step', 'int', 'finite', 'safe',
+  'nonempty', 'regex', 'includes', 'startsWith', 'endsWith', 'trim',
+  'toLowerCase', 'toUpperCase', 'normalize', 'lowercase', 'uppercase',
+  'email', 'url', 'uuid', 'cuid', 'cuid2', 'ulid', 'datetime', 'date', 'time', 'ip',
+])
+const statelessBuiltinErrorClasses = new Set([
+  'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'AggregateError',
 ])
 const nonEscapingQueryMethods = new Set([
   'includes', 'indexOf', 'lastIndexOf', 'join',
@@ -118,6 +151,9 @@ type ModuleLookup = {
   resolveExportedType?: (file: string, exportName: string, seen?: Set<string>) => Set<ReceiverRole>
   resolveExportedReturnRoles?: (file: string, exportName: string, seen?: Set<string>) => Set<ReceiverRole>
   isPureCallee?: (file: string, exportName: string) => boolean
+  isPureValidatorHelper?: (file: string, localName: string, convexOnly?: boolean) => boolean
+  isValidatorHelperExport?: (file: string, exportName: string, convexOnly?: boolean) => boolean
+  isValidatorExport?: (file: string, exportName: string, convexOnly?: boolean) => boolean
   provedModules?: ReadonlyMap<string, ProvedStatus>
 }
 
@@ -371,16 +407,106 @@ function emittedModule(
   pureFactory?: (local: string, binding: { specifier: string, imported: string }) => boolean,
   isConvexExport?: (name: string) => boolean,
   readOnlyCallee?: (callee: ts.Identifier, binding: { specifier: string, imported: string } | undefined) => boolean,
+  localPureValidatorHelper?: (name: string, convexOnly?: boolean) => boolean,
+  isAnchoredImmutableConst?: (name: string) => boolean,
+  isImportedValidator?: (binding: { specifier: string, imported: string }, convexOnly?: boolean) => boolean,
+  isImportedValidatorHelper?: (binding: { specifier: string, imported: string }, convexOnly?: boolean) => boolean,
+  isImportedImmutableClass?: (binding: { specifier: string, imported: string }) => boolean,
 ): EmittedModule | undefined {
   const { emitted, printer, bindings, order, sideEffects } = parsed
   const print = (node: ts.Node) => printer.printNode(ts.EmitHint.Unspecified, node, emitted)
   const module: EmittedModule = { bindings, order, sideEffects, functions: new Map(), state: [], exports: new Map(), wildcard: false }
+  const emittedLocalConsts = new Map<string, ts.VariableDeclaration>()
+  const emittedLocalClasses = new Map<string, ts.ClassDeclaration>()
+  const emittedLocalDeclCounts = new Map<string, number>()
+  for (const stmt of emitted.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      const isConst = (stmt.declarationList.flags & NF.Const) !== 0
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name)) {
+          emittedLocalDeclCounts.set(decl.name.text, (emittedLocalDeclCounts.get(decl.name.text) ?? 0) + 1)
+          if (isConst && decl.initializer) emittedLocalConsts.set(decl.name.text, decl)
+        } else {
+          const boundNames: string[] = []
+          collectBoundNames(decl.name, boundNames)
+          for (const boundName of boundNames) {
+            emittedLocalDeclCounts.set(boundName, (emittedLocalDeclCounts.get(boundName) ?? 0) + 1)
+          }
+        }
+      }
+    } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      emittedLocalDeclCounts.set(stmt.name.text, (emittedLocalDeclCounts.get(stmt.name.text) ?? 0) + 1)
+    } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+      emittedLocalDeclCounts.set(stmt.name.text, (emittedLocalDeclCounts.get(stmt.name.text) ?? 0) + 1)
+      emittedLocalClasses.set(stmt.name.text, stmt)
+    } else if (ts.isEnumDeclaration(stmt)) {
+      emittedLocalDeclCounts.set(stmt.name.text, (emittedLocalDeclCounts.get(stmt.name.text) ?? 0) + 1)
+    }
+  }
+  const resolveEmittedLocalConst = (name: string): { decl: ts.VariableDeclaration, init: ts.Expression } | undefined => {
+    if (emittedLocalDeclCounts.get(name) !== 1) return undefined
+    const decl = emittedLocalConsts.get(name)
+    if (!decl?.initializer || isNameMutatedInSubtree(emitted, name)) return undefined
+    return { decl, init: decl.initializer }
+  }
   const isRegistrationCall = (node: ts.CallExpression, exportedName: string | undefined): boolean => {
     if (!ts.isIdentifier(node.expression) || node.arguments.length < 1) return false
     const name = node.expression.text
     const binding = module.bindings.get(name)
     if (!binding || isNameShadowedAt(node.expression, name, 'import') || !builder(name, binding, exportedName)) return false
     return node.arguments.every(arg => checkCallArg(arg, isPureConstValue))
+  }
+  const isLocalValidatorHelperCall = (node: ts.CallExpression, convexOnly = false): boolean => {
+    if (!ts.isIdentifier(node.expression)) return false
+    const name = node.expression.text
+    const binding = module.bindings.get(name)
+    if (binding) {
+      return binding.imported !== '*'
+        && !isNameShadowedAt(node.expression, name, 'import')
+        && Boolean(isImportedValidatorHelper?.(binding, convexOnly))
+        && node.arguments.every(arg => checkCallArg(arg, isPureConstValue))
+    }
+    if (isNameShadowedAt(node.expression, name, 'top-level-local')) return false
+    return Boolean(localPureValidatorHelper?.(name, convexOnly)) && node.arguments.every(arg => checkCallArg(arg, isPureConstValue))
+  }
+  const isEmittedValidatorRoot = (node: ts.Expression, depth = 0): boolean => {
+    if (depth > 3) return false
+    const expr = unwrapExpression(node)
+    if (ts.isPropertyAccessExpression(expr)) {
+      const inner = unwrapExpression(expr.expression)
+      if (ts.isPropertyAccessExpression(inner) && (inner.name.text === 'shape' || inner.name.text === 'fields')) {
+        return isEmittedValidatorRoot(inner.expression, depth + 1)
+      }
+      return false
+    }
+    if (ts.isElementAccessExpression(expr)) {
+      const inner = unwrapExpression(expr.expression)
+      if (ts.isPropertyAccessExpression(inner) && inner.name.text === 'options'
+        && isPureConstValue(expr.argumentExpression)) {
+        return isEmittedValidatorRoot(inner.expression, depth + 1)
+      }
+      return false
+    }
+    if (ts.isCallExpression(expr)) {
+      if (isLocalValidatorHelperCall(expr)) return true
+      return isPureValidatorChain(expr, isPureConstValue, module.bindings, child => isEmittedValidatorRoot(child, depth + 1))
+    }
+    if (ts.isIdentifier(expr)) {
+      const binding = module.bindings.get(expr.text)
+      if (binding) {
+        return !isNameShadowedAt(expr, expr.text, 'import') && Boolean(isImportedValidator?.(binding, false))
+      }
+      if (isNameShadowedAt(expr, expr.text, 'top-level-local')) return false
+      const local = resolveEmittedLocalConst(expr.text)
+      if (!local || hasPropertyMutationInSubtree(emitted, expr.text)) return false
+      const localInit = unwrapExpression(local.init)
+      if (ts.isCallExpression(localInit)) {
+        return isLocalValidatorHelperCall(localInit)
+          || isPureValidatorChain(localInit, isPureConstValue, module.bindings, child => isEmittedValidatorRoot(child, depth + 1))
+      }
+      return isEmittedValidatorRoot(localInit, depth + 1)
+    }
+    return false
   }
   const isPureFactoryCall = (node: ts.CallExpression): boolean => {
     if (!ts.isIdentifier(node.expression)) return false
@@ -391,9 +517,10 @@ function emittedModule(
         && Boolean(pureFactory?.(name, binding))
         && node.arguments.every(arg => checkCallArg(arg, isPureConstValue))
     }
-    return name === 'Symbol'
-      && !isNameShadowedAt(node.expression, 'Symbol', 'global')
-      && node.arguments.every(arg => checkCallArg(arg, isPureConstValue))
+    if (name === 'Symbol' && !isNameShadowedAt(node.expression, 'Symbol', 'global')) {
+      return node.arguments.every(arg => checkCallArg(arg, isPureConstValue))
+    }
+    return isLocalValidatorHelperCall(node)
   }
   const isPureConstValue = (node: ts.Expression): boolean => {
     const expr = unwrapExpression(node)
@@ -430,8 +557,14 @@ function emittedModule(
     if (ts.isElementAccessExpression(expr)) {
       return isPureConstValue(expr.expression) && isPureConstValue(expr.argumentExpression)
     }
+    if (ts.isNewExpression(expr)) {
+      return ts.isIdentifier(expr.expression) && pureConstructors.has(expr.expression.text)
+        && !isNameShadowedAt(expr.expression, expr.expression.text, 'global')
+        && (expr.arguments ?? []).every(arg => checkCallArg(arg, isPureConstValue))
+    }
     if (ts.isCallExpression(expr)) {
-      if (isPureValidatorChain(expr, isPureConstValue, module.bindings)) return true
+      if (isPureValidatorChain(expr, isPureConstValue, module.bindings, isEmittedValidatorRoot)) return true
+      if (isPureSchemaChain(expr, isPureConstValue, module.bindings)) return true
       if (isRegistrationCall(expr, undefined) || isPureFactoryCall(expr)) return true
       const callee = unwrapExpression(expr.expression)
       if (ts.isPropertyAccessExpression(callee)) {
@@ -452,18 +585,19 @@ function emittedModule(
     if (name === 'Symbol' && !isNameShadowedAt(node.expression, 'Symbol', 'global')) {
       return node.arguments.every(arg => checkCallArg(arg, isPureConstValue))
     }
-    return false
+    return isLocalValidatorHelperCall(node)
   }
   const isDeeplyImmutableExpr = (node: ts.Expression): boolean => {
     const expr = unwrapExpression(node)
     if (isPrimitiveValueExpr(expr) || ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) return true
     if (ts.isCallExpression(expr)) {
-      if (isPureValidatorChain(expr, isPureConstValue, module.bindings)) return true
+      if (isPureValidatorChain(expr, isPureConstValue, module.bindings, isEmittedValidatorRoot)) return true
       if (isRegistrationCall(expr, undefined) || isKnownImmutableFactoryCall(expr)) return true
       const callee = unwrapExpression(expr.expression)
       if (ts.isPropertyAccessExpression(callee)) {
         const root = unwrapExpression(callee.expression)
-        if (ts.isIdentifier(root) && root.text === 'Object' && callee.name.text === 'freeze' && expr.arguments.length === 1) {
+        if (ts.isIdentifier(root) && root.text === 'Object' && callee.name.text === 'freeze'
+          && !isNameShadowedAt(root, 'Object', 'global') && expr.arguments.length === 1) {
           const arg = unwrapExpression(expr.arguments[0]!)
           if (ts.isObjectLiteralExpression(arg)) {
             return arg.properties.every(prop =>
@@ -507,9 +641,77 @@ function emittedModule(
     if (ts.isCallExpression(init) && isRegistrationCall(init, exported ? name : undefined)) return 'immutable'
     if (!isPureConstValue(init)) return 'impure'
     if (isDeeplyImmutableExpr(init)) return 'immutable'
+    if (isAnchoredImmutableConst?.(name)) return 'immutable'
+    if (isStaticConvexValidatorObject(
+      init,
+      isPureConstValue,
+      module.bindings,
+      emitted,
+      resolveEmittedLocalConst,
+      isReadOnlyCallee,
+      0,
+      name => Boolean(localPureValidatorHelper?.(name, true)),
+      binding => Boolean(isImportedValidator?.(binding, true)),
+    ) && !isBindingPotentiallyMutated(emitted, name, declaration, true, module.bindings, isReadOnlyCallee)) {
+      return 'immutable'
+    }
     const contentsDeeplyImmutable = isShallowContainerOfDeeplyImmutable(init)
     if (!exported && !isBindingPotentiallyMutated(emitted, name, declaration, contentsDeeplyImmutable, module.bindings, isReadOnlyCallee)) return 'immutable'
     return 'mutable-pure'
+  }
+  const isImmutableEmittedClass = (stmt: ts.ClassDeclaration, seen = new Set<string>()): boolean => {
+    if (!isPureClassLike(stmt, isPureConstValue) || hasMutableStaticMember(stmt)) return false
+    const name = stmt.name?.text
+    if (name) {
+      if (seen.has(name)) return false
+      seen.add(name)
+      if (isNameMutatedInSubtree(emitted, name) || hasPropertyMutationInSubtree(emitted, name)) {
+        seen.delete(name)
+        return false
+      }
+    }
+    let ok = true
+    for (const baseExpr of extendsExpressions(stmt)) {
+      const base = unwrapExpression(baseExpr)
+      if (ts.isIdentifier(base)) {
+        const binding = module.bindings.get(base.text)
+        if (binding) {
+          if (binding.imported === '*' || isNameShadowedAt(base, base.text, 'import')
+            || !isImportedImmutableClass?.(binding)) {
+            ok = false
+            break
+          }
+          continue
+        }
+        if (emittedLocalClasses.has(base.text) && emittedLocalDeclCounts.get(base.text) === 1
+          && !isNameShadowedAt(base, base.text, 'top-level-local')) {
+          if (!isImmutableEmittedClass(emittedLocalClasses.get(base.text)!, seen)) {
+            ok = false
+            break
+          }
+          continue
+        }
+        if (!emittedLocalDeclCounts.has(base.text)
+          && statelessBuiltinErrorClasses.has(base.text)
+          && !isNameShadowedAt(base, base.text, 'global')) {
+          continue
+        }
+        ok = false
+        break
+      }
+      if (ts.isPropertyAccessExpression(base) && ts.isIdentifier(base.expression)) {
+        const ns = base.expression
+        const binding = module.bindings.get(ns.text)
+        if (binding?.imported === '*' && !isNameShadowedAt(ns, ns.text, 'import')
+          && isImportedImmutableClass?.({ specifier: binding.specifier, imported: base.name.text })) {
+          continue
+        }
+      }
+      ok = false
+      break
+    }
+    if (name) seen.delete(name)
+    return ok
   }
   const addUnit = (name: string, text: string, node: ts.Node, mutable = false) => {
     if (module.functions.has(name)) return false
@@ -529,8 +731,7 @@ function emittedModule(
     }
     if (ts.isClassDeclaration(statement) && statement.name && isPureClassLike(statement, isPureConstValue)) {
       const name = statement.name.text
-      const hasStaticField = statement.members.some(member => ts.isPropertyDeclaration(member) && hasStaticModifier(member))
-      const mutable = hasStaticField || hasPropertyMutationInSubtree(emitted, name)
+      const mutable = !isImmutableEmittedClass(statement)
       if (!addUnit(name, print(statement), statement, mutable)) return
       if (exported) module.exports.set(isDefault ? 'default' : name, name)
       continue
@@ -762,6 +963,22 @@ function hasStaticModifier(node: ts.Node) {
   return ts.canHaveModifiers(node) && Boolean(ts.getModifiers(node)?.some(modifier => modifier.kind === SK.StaticKeyword))
 }
 
+function hasMutableStaticMember(node: ts.ClassLikeDeclaration): boolean {
+  return node.members.some(member =>
+    ts.isClassStaticBlockDeclaration(member)
+    || ((ts.isPropertyDeclaration(member) || ts.isAccessor(member)) && hasStaticModifier(member)))
+}
+
+function extendsExpressions(node: ts.ClassLikeDeclaration): ts.Expression[] {
+  const out: ts.Expression[] = []
+  for (const clause of node.heritageClauses ?? []) {
+    if (clause.token === SK.ExtendsKeyword) {
+      for (const item of clause.types) out.push(item.expression)
+    }
+  }
+  return out
+}
+
 function isSimpleHeritageExpr(expr: ts.Expression): boolean {
   let cur = unwrapExpression(expr)
   while (ts.isPropertyAccessExpression(cur)) cur = unwrapExpression(cur.expression)
@@ -800,7 +1017,7 @@ function isPureBindingName(name: ts.BindingName, checkExpr: (expr: ts.Expression
   })
 }
 
-function isVerifiedValidatorRoot(
+function isVerifiedConvexValuesRoot(
   rootExpr: ts.Expression,
   bindings?: ReadonlyMap<string, { specifier: string, imported: string }>,
 ): boolean {
@@ -808,20 +1025,81 @@ function isVerifiedValidatorRoot(
   if (ts.isIdentifier(rootExpr)) {
     const bound = bindings.get(rootExpr.text)
     if (!bound || isNameShadowedAt(rootExpr, rootExpr.text, 'import')) return false
-    return (bound.specifier === 'convex/values' && bound.imported === 'v')
-      || (bound.specifier === 'zod' && (bound.imported === 'z' || bound.imported === 'default'))
+    return bound.specifier === 'convex/values' && bound.imported === 'v'
   }
   if (ts.isPropertyAccessExpression(rootExpr) && ts.isIdentifier(rootExpr.expression)) {
     const ns = rootExpr.expression
     const bound = bindings.get(ns.text)
     if (!bound || bound.imported !== '*' || isNameShadowedAt(ns, ns.text, 'import')) return false
-    return (bound.specifier === 'convex/values' && rootExpr.name.text === 'v')
-      || (bound.specifier === 'zod' && rootExpr.name.text === 'z')
+    return bound.specifier === 'convex/values' && rootExpr.name.text === 'v'
   }
   return false
 }
 
-function isPureValidatorChain(
+function isVerifiedZodRoot(
+  rootExpr: ts.Expression,
+  bindings?: ReadonlyMap<string, { specifier: string, imported: string }>,
+): boolean {
+  if (!bindings) return false
+  if (ts.isIdentifier(rootExpr)) {
+    const bound = bindings.get(rootExpr.text)
+    if (!bound || isNameShadowedAt(rootExpr, rootExpr.text, 'import')) return false
+    return bound.specifier === 'zod' && (bound.imported === 'z' || bound.imported === 'default')
+  }
+  if (ts.isPropertyAccessExpression(rootExpr) && ts.isIdentifier(rootExpr.expression)) {
+    const ns = rootExpr.expression
+    const bound = bindings.get(ns.text)
+    if (!bound || bound.imported !== '*' || isNameShadowedAt(ns, ns.text, 'import')) return false
+    return bound.specifier === 'zod' && rootExpr.name.text === 'z'
+  }
+  return false
+}
+
+function isVerifiedConvexServerCall(
+  expr: ts.Expression,
+  allowedImports: ReadonlySet<string>,
+  bindings?: ReadonlyMap<string, { specifier: string, imported: string }>,
+): boolean {
+  if (!bindings) return false
+  if (ts.isIdentifier(expr)) {
+    const bound = bindings.get(expr.text)
+    return Boolean(bound && bound.specifier === 'convex/server' && allowedImports.has(bound.imported)
+      && !isNameShadowedAt(expr, expr.text, 'import'))
+  }
+  if (ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.expression)) {
+    const ns = expr.expression
+    const bound = bindings.get(ns.text)
+    return Boolean(bound && bound.specifier === 'convex/server' && bound.imported === '*'
+      && allowedImports.has(expr.name.text) && !isNameShadowedAt(ns, ns.text, 'import'))
+  }
+  return false
+}
+
+function isPureSchemaChain(
+  node: ts.CallExpression,
+  checkExpr: (expr: ts.Expression) => boolean,
+  bindings?: ReadonlyMap<string, { specifier: string, imported: string }>,
+): boolean {
+  let current: ts.Expression = node
+  let chained = false
+  while (ts.isCallExpression(current)) {
+    if (!current.arguments.every(arg => checkCallArg(arg, checkExpr))) return false
+    const callee = unwrapExpression(current.expression)
+    if (ts.isPropertyAccessExpression(callee)) {
+      if (isVerifiedConvexServerCall(callee, chained ? schemaTableOnlyCallees : schemaRootCallees, bindings)) {
+        return true
+      }
+      if (!schemaTableMethods.has(callee.name.text)) return false
+      chained = true
+      current = unwrapExpression(callee.expression)
+      continue
+    }
+    return isVerifiedConvexServerCall(callee, chained ? schemaTableOnlyCallees : schemaRootCallees, bindings)
+  }
+  return false
+}
+
+function isConvexValidatorChain(
   node: ts.CallExpression,
   checkExpr: (expr: ts.Expression) => boolean,
   bindings?: ReadonlyMap<string, { specifier: string, imported: string }>,
@@ -833,7 +1111,119 @@ function isPureValidatorChain(
     if (!ts.isPropertyAccessExpression(callee)) return false
     current = unwrapExpression(callee.expression)
   }
-  return isVerifiedValidatorRoot(current, bindings)
+  return isVerifiedConvexValuesRoot(current, bindings)
+}
+
+function isStaticConvexValidatorObject(
+  node: ts.Expression,
+  checkExpr: (expr: ts.Expression) => boolean,
+  bindings: ReadonlyMap<string, { specifier: string, imported: string }> | undefined,
+  rootNode: ts.Node,
+  resolveLocalConst?: (name: string) => { decl: ts.VariableDeclaration, init: ts.Expression } | undefined,
+  isReadOnlyCallee?: (callee: ts.Identifier) => boolean,
+  depth = 0,
+  isLocalConvexValidatorHelper?: (name: string) => boolean,
+  isImportedConvexValidator?: (binding: { specifier: string, imported: string }) => boolean,
+): boolean {
+  if (depth > 3) return false
+  const expr = unwrapExpression(node)
+  if (!ts.isObjectLiteralExpression(expr) || !expr.properties.length) return false
+  const isLocalConvexCall = (call: ts.CallExpression): boolean =>
+    ts.isIdentifier(call.expression)
+    && !bindings?.has(call.expression.text)
+    && !isNameShadowedAt(call.expression, call.expression.text, 'top-level-local')
+    && Boolean(isLocalConvexValidatorHelper?.(call.expression.text))
+    && call.arguments.every(arg => checkCallArg(arg, checkExpr))
+  const isConvexValidatorExpr = (valExpr: ts.Expression): boolean => {
+    const val = unwrapExpression(valExpr)
+    if (ts.isCallExpression(val)) return isConvexValidatorChain(val, checkExpr, bindings) || isLocalConvexCall(val)
+    if (ts.isIdentifier(val)) {
+      const bound = bindings?.get(val.text)
+      if (bound) {
+        return !isNameShadowedAt(val, val.text, 'import') && Boolean(isImportedConvexValidator?.(bound))
+      }
+      if (resolveLocalConst && depth < 3) {
+        if (isNameShadowedAt(val, val.text, 'top-level-local')) return false
+        const local = resolveLocalConst(val.text)
+        if (!local || hasPropertyMutationInSubtree(rootNode, val.text)) return false
+        const localInit = unwrapExpression(local.init)
+        return ts.isCallExpression(localInit) && (isConvexValidatorChain(localInit, checkExpr, bindings) || isLocalConvexCall(localInit))
+      }
+    }
+    return false
+  }
+  const isValidatorValue = (valExpr: ts.Expression): boolean => {
+    const val = unwrapExpression(valExpr)
+    if (isConvexValidatorExpr(val)) return true
+    if (ts.isPropertyAccessExpression(val)) {
+      const inner = unwrapExpression(val.expression)
+      if (ts.isPropertyAccessExpression(inner) && inner.name.text === 'fields') {
+        return isConvexValidatorExpr(inner.expression)
+      }
+    }
+    return false
+  }
+  return expr.properties.every((prop) => {
+    if (prop.name && ts.isComputedPropertyName(prop.name) && !checkExpr(prop.name.expression)) return false
+    if (ts.isPropertyAssignment(prop)) return isValidatorValue(prop.initializer)
+    if (ts.isShorthandPropertyAssignment(prop)) return isValidatorValue(prop.name)
+    if (ts.isSpreadAssignment(prop) && depth < 3) {
+      const target = unwrapExpression(prop.expression)
+      if (ts.isPropertyAccessExpression(target) && target.name.text === 'fields') {
+        return isConvexValidatorExpr(target.expression)
+      }
+      if (!resolveLocalConst || !ts.isIdentifier(target)) return false
+      if (isNameShadowedAt(target, target.text, 'top-level-local')) return false
+      const local = resolveLocalConst(target.text)
+      if (!local || isBindingPotentiallyMutated(rootNode, target.text, local.decl, true, bindings, isReadOnlyCallee)) return false
+      return isStaticConvexValidatorObject(
+        local.init,
+        checkExpr,
+        bindings,
+        rootNode,
+        resolveLocalConst,
+        isReadOnlyCallee,
+        depth + 1,
+        isLocalConvexValidatorHelper,
+        isImportedConvexValidator,
+      )
+    }
+    return false
+  })
+}
+
+function isPureValidatorChain(
+  node: ts.CallExpression,
+  checkExpr: (expr: ts.Expression) => boolean,
+  bindings?: ReadonlyMap<string, { specifier: string, imported: string }>,
+  isValidatorValueRoot?: (expr: ts.Expression) => boolean,
+): boolean {
+  let current: ts.Expression = node
+  const methods: string[] = []
+  while (ts.isCallExpression(current)) {
+    if (!current.arguments.every(arg => checkCallArg(arg, checkExpr))) return false
+    const callee = unwrapExpression(current.expression)
+    if (!ts.isPropertyAccessExpression(callee)) break
+    methods.push(callee.name.text)
+    current = unwrapExpression(callee.expression)
+  }
+  if (!methods.length) return false
+  if (isVerifiedConvexValuesRoot(current, bindings)) return true
+  if (isVerifiedZodRoot(current, bindings)) {
+    const rootMethod = methods[methods.length - 1]!
+    return zodRootFactories.has(rootMethod)
+      && methods.slice(0, -1).every(method => zodBuilderMethods.has(method))
+  }
+  if (ts.isPropertyAccessExpression(current) && current.name.text === 'coerce'
+    && isVerifiedZodRoot(unwrapExpression(current.expression), bindings)) {
+    const rootMethod = methods[methods.length - 1]!
+    return zodCoerceFactories.has(rootMethod)
+      && methods.slice(0, -1).every(method => zodBuilderMethods.has(method))
+  }
+  if (isValidatorValueRoot && methods.every(method => zodBuilderMethods.has(method))) {
+    return isValidatorValueRoot(current)
+  }
+  return false
 }
 
 function isFreshLocalValueExpr(node: ts.Expression): boolean {
@@ -926,7 +1316,11 @@ function isPureCallback(node: ts.Expression, checkExpr: (expr: ts.Expression) =>
 function isPureExpression(
   node: ts.Expression,
   bindings?: ReadonlyMap<string, { specifier: string, imported: string }>,
-  options?: { allowBareSymbol?: boolean, allowPureCall?: (call: ts.CallExpression) => boolean },
+  options?: {
+    allowBareSymbol?: boolean
+    allowPureCall?: (call: ts.CallExpression) => boolean
+    isValidatorValueRoot?: (expr: ts.Expression) => boolean
+  },
 ): boolean {
   const expr = unwrapExpression(node)
   if (ts.isStringLiteralLike(expr) || ts.isNumericLiteral(expr) || ts.isBigIntLiteral(expr)
@@ -972,7 +1366,8 @@ function isPureExpression(
       && (expr.arguments ?? []).every(arg => checkCallArg(arg, check))
   }
   if (ts.isCallExpression(expr)) {
-    if (isPureValidatorChain(expr, check, bindings)) return true
+    if (isPureValidatorChain(expr, check, bindings, options?.isValidatorValueRoot)) return true
+    if (isPureSchemaChain(expr, check, bindings)) return true
     if (options?.allowPureCall?.(expr)) {
       return expr.arguments.every(arg => checkCallArg(arg, check))
     }
@@ -1189,7 +1584,8 @@ function isBindingPotentiallyMutated(
             return
           }
           if (contentsDeeplyImmutable) {
-            if (isVerifiedValidatorRoot(root, bindings)) return
+            if (isVerifiedConvexValuesRoot(root, bindings)) return
+            if (isVerifiedZodRoot(root, bindings) && zodRootFactories.has(callee.name.text)) return
             if (ts.isIdentifier(root) && root.text === 'Object' && ['values', 'entries'].includes(callee.name.text)
               && !isNameShadowedAt(root, 'Object', 'global')) {
               return
@@ -2311,7 +2707,7 @@ function analyseParsedModule(
       && decl.parent && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & NF.Const) !== 0)
   }
 
-  const verifiedRegistrationFactoryNames = new Set(['defineTeachingRead', 'defineTeachingMutation', 'disclosureLiterals'])
+  const verifiedRegistrationFactoryNames = new Set(['defineTeachingRead', 'defineTeachingMutation', 'disclosureLiterals', 'budgetLearnMutation'])
 
   function isVerifiedPureFactoryCall(call: ts.CallExpression): boolean {
     const target = importedCallTarget(call)
@@ -2322,9 +2718,9 @@ function analyseParsedModule(
       return Boolean(context?.isPureCallee?.(resolved, target.imported))
     }
     const callee = unwrapExpression(call.expression)
-    if (ts.isIdentifier(callee) && callee.text === 'disclosureLiterals'
-      && !imports.has('disclosureLiterals') && !isNameShadowedAt(callee, 'disclosureLiterals', 'top-level-local')) {
-      return Boolean(context?.isPureCallee?.(file.fileName, 'disclosureLiterals'))
+    if (ts.isIdentifier(callee) && !imports.has(callee.text)
+      && !isNameShadowedAt(callee, callee.text, 'top-level-local')) {
+      return Boolean(context?.isPureValidatorHelper?.(file.fileName, callee.text))
     }
     return false
   }
@@ -2339,12 +2735,84 @@ function analyseParsedModule(
     return Boolean(context?.isPureCallee?.(resolved, target.imported))
   }
 
+  function isParsedValidatorValueRoot(node: ts.Expression, depth = 0): boolean {
+    if (depth > 3) return false
+    const expr = unwrapExpression(node)
+    if (ts.isPropertyAccessExpression(expr)) {
+      const inner = unwrapExpression(expr.expression)
+      if (ts.isPropertyAccessExpression(inner) && (inner.name.text === 'shape' || inner.name.text === 'fields')) {
+        return isParsedValidatorValueRoot(inner.expression, depth + 1)
+      }
+      return false
+    }
+    const nestedOpts = {
+      allowBareSymbol: true,
+      allowPureCall: isVerifiedPureFactoryCall,
+      isValidatorValueRoot: (child: ts.Expression) => isParsedValidatorValueRoot(child, depth + 1),
+    }
+    const checkChild = (child: ts.Expression) => isPureExpression(child, imports, nestedOpts)
+    if (ts.isElementAccessExpression(expr)) {
+      const inner = unwrapExpression(expr.expression)
+      if (ts.isPropertyAccessExpression(inner) && inner.name.text === 'options'
+        && checkChild(expr.argumentExpression)) {
+        return isParsedValidatorValueRoot(inner.expression, depth + 1)
+      }
+      return false
+    }
+    if (ts.isCallExpression(expr)) {
+      const callee = unwrapExpression(expr.expression)
+      if (ts.isIdentifier(callee)) {
+        const imp = imports.get(callee.text)
+        if (imp) {
+          if (imp.imported !== '*' && !isNameShadowedAt(callee, callee.text, 'import')) {
+            const resolved = resolveCached(imp.specifier)
+            if (resolved && runtimeSource.test(resolved)
+              && context?.isValidatorHelperExport?.(resolved, imp.imported, false)
+              && expr.arguments.every(arg => checkCallArg(arg, checkChild))) {
+              return true
+            }
+          }
+        } else if (!isNameShadowedAt(callee, callee.text, 'top-level-local')
+          && context?.isPureValidatorHelper?.(file.fileName, callee.text)
+          && expr.arguments.every(arg => checkCallArg(arg, checkChild))) {
+          return true
+        }
+      }
+      return isPureValidatorChain(expr, checkChild, imports, nestedOpts.isValidatorValueRoot)
+    }
+    if (ts.isIdentifier(expr)) {
+      const imp = imports.get(expr.text)
+      if (imp) {
+        if (imp.imported === '*' || isNameShadowedAt(expr, expr.text, 'import')) return false
+        const resolved = resolveCached(imp.specifier)
+        return Boolean(resolved && runtimeSource.test(resolved) && context?.isValidatorExport?.(resolved, imp.imported, false))
+      }
+      if (isNameShadowedAt(expr, expr.text, 'top-level-local')) return false
+      const locals = localDecls.get(expr.text)
+      if (locals?.length === 1) {
+        const decl = locals[0]!
+        if (ts.isVariableDeclaration(decl) && decl.initializer
+          && decl.parent && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & NF.Const) !== 0
+          && !isNameMutatedInSubtree(file, expr.text)
+          && !hasPropertyMutationInSubtree(file, expr.text)) {
+          const localInit = unwrapExpression(decl.initializer)
+          return isParsedValidatorValueRoot(localInit, depth + 1)
+        }
+      }
+    }
+    return false
+  }
+
   function isExcludedRegistrationSideEffect(node: ts.Node): boolean {
     if (!ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name) || !node.initializer) return false
     const isConst = Boolean(node.parent && ts.isVariableDeclarationList(node.parent)
       && (node.parent.flags & NF.Const) !== 0)
     if (!isConst) return false
-    const pureArgOpts = { allowBareSymbol: true, allowPureCall: isVerifiedPureFactoryCall }
+    const pureArgOpts = {
+      allowBareSymbol: true,
+      allowPureCall: isVerifiedPureFactoryCall,
+      isValidatorValueRoot: (child: ts.Expression) => isParsedValidatorValueRoot(child, 0),
+    }
     const init = unwrapExpression(node.initializer)
     if (ts.isCallExpression(init) && (isVerifiedRegistrationOrBuilderCall(init) || isVerifiedPureFactoryCall(init))) {
       return init.arguments.every(arg => checkCallArg(arg, child => isPureExpression(child, imports, pureArgOpts)))
@@ -4233,6 +4701,372 @@ export async function dispositionResolver(
     return files
   }
 
+  function isVerifiedCapabilityManifestConst(
+    mod: { parsed: ParsedModule, resolve: (specifier: string) => string | undefined },
+  ): boolean {
+    if (mod.parsed.file.fileName !== CAPABILITY_MANIFEST_PATH) return false
+    const decls = mod.parsed.localDecls.get('LEARN_MEASUREMENT_CAPABILITIES')
+    if (!decls || decls.length !== 1) return false
+    const decl = decls[0]!
+    if (!ts.isVariableDeclaration(decl) || !decl.initializer || !ts.isIdentifier(decl.name)) return false
+    const isConst = Boolean(decl.parent && ts.isVariableDeclarationList(decl.parent)
+      && (decl.parent.flags & NF.Const) !== 0)
+    if (!isConst) return false
+    let init: ts.Expression = decl.initializer
+    while (ts.isParenthesizedExpression(init)) init = init.expression
+    if (!ts.isAsExpression(init) || !ts.isTypeReferenceNode(init.type)
+      || !ts.isIdentifier(init.type.typeName) || init.type.typeName.text !== 'const') {
+      return false
+    }
+    const inner = unwrapExpression(init.expression)
+    if (!ts.isObjectLiteralExpression(inner) || !inner.properties.length) return false
+    const allBooleanLiterals = inner.properties.every((prop) => {
+      if (!ts.isPropertyAssignment(prop)) return false
+      if (prop.name && ts.isComputedPropertyName(prop.name)) return false
+      const val = unwrapExpression(prop.initializer)
+      return val.kind === SK.TrueKeyword || val.kind === SK.FalseKeyword
+    })
+    if (!allBooleanLiterals) return false
+    return !isBindingPotentiallyMutated(mod.parsed.file, 'LEARN_MEASUREMENT_CAPABILITIES', decl, true, mod.parsed.imports)
+  }
+
+  const pureValidatorHelperCache = new Map<string, boolean>()
+  const pureValidatorHelperInFlight = new Set<string>()
+  const validatorHelperExportCache = new Map<string, boolean>()
+  const validatorHelperExportInFlight = new Set<string>()
+  const validatorExportCache = new Map<string, boolean>()
+
+  function resolveModuleLocalConst(
+    mod: { parsed: ParsedModule, resolve: (specifier: string) => string | undefined },
+    name: string,
+  ): { decl: ts.VariableDeclaration, init: ts.Expression } | undefined {
+    const locals = mod.parsed.localDecls.get(name)
+    if (!locals || locals.length !== 1) return undefined
+    const decl = locals[0]!
+    if (!ts.isVariableDeclaration(decl) || !decl.initializer) return undefined
+    const isConst = Boolean(decl.parent && ts.isVariableDeclarationList(decl.parent)
+      && (decl.parent.flags & NF.Const) !== 0)
+    if (!isConst || isNameMutatedInSubtree(mod.parsed.file, name)) return undefined
+    return { decl, init: decl.initializer }
+  }
+
+  function makeValidatorValueRoot(
+    mod: { parsed: ParsedModule, resolve: (specifier: string) => string | undefined },
+    side: 'head' | 'base',
+    allowContainers: boolean,
+    depth: number,
+  ): (node: ts.Expression) => boolean {
+    const check = (child: ts.Expression) => isPureModuleInitExpr(child, mod, side, allowContainers, depth + 1)
+    const walk = (node: ts.Expression, refDepth: number): boolean => {
+      if (refDepth > 3) return false
+      const expr = unwrapExpression(node)
+      if (ts.isPropertyAccessExpression(expr)) {
+        const inner = unwrapExpression(expr.expression)
+        if (ts.isPropertyAccessExpression(inner) && (inner.name.text === 'shape' || inner.name.text === 'fields')) {
+          return walk(inner.expression, refDepth + 1)
+        }
+        return false
+      }
+      if (ts.isElementAccessExpression(expr)) {
+        const inner = unwrapExpression(expr.expression)
+        if (ts.isPropertyAccessExpression(inner) && inner.name.text === 'options'
+          && check(expr.argumentExpression)) {
+          return walk(inner.expression, refDepth + 1)
+        }
+        return false
+      }
+      if (ts.isCallExpression(expr)) {
+        const callee = unwrapExpression(expr.expression)
+        if (ts.isIdentifier(callee)) {
+          const imp = mod.parsed.imports.get(callee.text)
+          if (imp) {
+            if (imp.imported !== '*' && !isNameShadowedAt(callee, callee.text, 'import')) {
+              const nextFile = mod.resolve(imp.specifier)
+              if (nextFile && runtimeSource.test(nextFile)
+                && isKnownValidatorHelperExport(nextFile, imp.imported, side, false)
+                && expr.arguments.every(arg => checkCallArg(arg, check))) {
+                return true
+              }
+            }
+          } else if (!isNameShadowedAt(callee, callee.text, 'top-level-local')
+            && isPureValidatorHelperForSide(mod.parsed.file.fileName, callee.text, side, false)
+            && expr.arguments.every(arg => checkCallArg(arg, check))) {
+            return true
+          }
+        }
+        return isPureValidatorChain(expr, check, mod.parsed.imports, child => walk(child, refDepth + 1))
+      }
+      if (ts.isIdentifier(expr)) {
+        const imp = mod.parsed.imports.get(expr.text)
+        if (imp) {
+          if (imp.imported === '*' || isNameShadowedAt(expr, expr.text, 'import')) return false
+          const nextFile = mod.resolve(imp.specifier)
+          return Boolean(nextFile && runtimeSource.test(nextFile) && isKnownValidatorExport(nextFile, imp.imported, side, false))
+        }
+        if (isNameShadowedAt(expr, expr.text, 'top-level-local')) return false
+        const local = resolveModuleLocalConst(mod, expr.text)
+        if (!local || hasPropertyMutationInSubtree(mod.parsed.file, expr.text)) return false
+        const localInit = unwrapExpression(local.init)
+        return walk(localInit, refDepth + 1)
+      }
+      return false
+    }
+    return node => walk(node, 0)
+  }
+
+  function isPureValidatorHelperBody(
+    fn: ts.FunctionLikeDeclarationBase,
+    mod: { parsed: ParsedModule, resolve: (specifier: string) => string | undefined },
+    side: 'head' | 'base',
+    convexOnly: boolean,
+  ): boolean {
+    if (!fn.body || !isPureHelperBody(fn, mod, side, false, 0)) return false
+    const check = (expr: ts.Expression): boolean => isPureModuleInitExpr(expr, mod, side, false, 1)
+    const isValidatorReturn = (expr: ts.Expression): boolean => {
+      const unwrapped = unwrapExpression(expr)
+      if (!ts.isCallExpression(unwrapped)) return false
+      return convexOnly
+        ? isConvexValidatorChain(unwrapped, check, mod.parsed.imports)
+        : isPureValidatorChain(unwrapped, check, mod.parsed.imports, makeValidatorValueRoot(mod, side, false, 1))
+    }
+    if (!ts.isBlock(fn.body)) return isValidatorReturn(fn.body)
+    let hasReturn = false
+    for (const stmt of fn.body.statements) {
+      if (ts.isReturnStatement(stmt)) {
+        hasReturn = true
+        if (!stmt.expression || !isValidatorReturn(stmt.expression)) return false
+      }
+    }
+    return hasReturn
+  }
+
+  function isPureValidatorHelperForSide(
+    file: string,
+    localName: string,
+    side: 'head' | 'base',
+    convexOnly = false,
+  ): boolean {
+    const key = `${side}:${convexOnly ? 'v' : 'any'}:${file}::${localName}`
+    if (pureValidatorHelperCache.has(key)) return pureValidatorHelperCache.get(key)!
+    if (pureValidatorHelperInFlight.has(key)) return false
+    pureValidatorHelperInFlight.add(key)
+    let ok = false
+    const mod = readModuleForSide(file, side)
+    if (mod && mod.parsed.headerUnresolved.length === 0) {
+      const locals = mod.parsed.localDecls.get(localName)
+      const impls = locals?.filter(d => !ts.isFunctionDeclaration(d) || Boolean(d.body)) ?? []
+      if (impls.length === 1) {
+        const decl = impls[0]!
+        const fn = ts.isFunctionDeclaration(decl) && decl.body
+          ? (!isNameMutatedInSubtree(mod.parsed.file, localName) ? decl : undefined)
+          : ts.isVariableDeclaration(decl) && decl.initializer && decl.parent
+            && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & NF.Const) !== 0
+            ? (() => {
+                const init = unwrapExpression(decl.initializer)
+                return ts.isArrowFunction(init) || ts.isFunctionExpression(init) ? init : undefined
+              })()
+            : undefined
+        if (fn) ok = isPureValidatorHelperBody(fn, mod, side, convexOnly)
+      }
+    }
+    pureValidatorHelperInFlight.delete(key)
+    pureValidatorHelperCache.set(key, ok)
+    return ok
+  }
+
+  function isKnownValidatorHelperExport(
+    targetFile: string,
+    exportName: string,
+    side: 'head' | 'base',
+    convexOnly = false,
+  ): boolean {
+    if (!runtimeSource.test(targetFile) || exportName === '*') return false
+    const key = `${side}:${convexOnly ? 'v' : 'any'}:${targetFile}::${exportName}`
+    if (validatorHelperExportCache.has(key)) return validatorHelperExportCache.get(key)!
+    if (validatorHelperExportInFlight.has(key)) return false
+    validatorHelperExportInFlight.add(key)
+    const resolvedFn = resolveFunctionDeclForSide(targetFile, exportName, side)
+    const ok = Boolean(resolvedFn && isPureValidatorHelperBody(resolvedFn.fn, resolvedFn.mod, side, convexOnly))
+    validatorHelperExportInFlight.delete(key)
+    validatorHelperExportCache.set(key, ok)
+    return ok
+  }
+
+  function isKnownValidatorExport(
+    targetFile: string,
+    exportName: string,
+    side: 'head' | 'base',
+    convexOnly = false,
+    seen = new Set<string>(),
+  ): boolean {
+    if (!runtimeSource.test(targetFile) || exportName === '*') return false
+    const key = `${side}:${convexOnly ? 'v' : 'any'}:${targetFile}::${exportName}`
+    if (validatorExportCache.has(key)) return validatorExportCache.get(key)!
+    if (seen.has(key)) return false
+    seen.add(key)
+    let ok = false
+    const mod = readModuleForSide(targetFile, side)
+    if (mod && mod.parsed.headerUnresolved.length === 0) {
+      const exp = mod.parsed.exports.get(exportName)
+      if (exp) {
+        if (exp.kind === 'reexport') {
+          const nextFile = mod.resolve(exp.specifier)
+          ok = Boolean(nextFile && isKnownValidatorExport(nextFile, exp.imported, side, convexOnly, seen))
+        } else if (exp.names.length === 1 && !mod.parsed.localDecls.has(exp.names[0]!)) {
+          const imp = mod.parsed.imports.get(exp.names[0]!)
+          const nextFile = imp ? mod.resolve(imp.specifier) : undefined
+          ok = Boolean(nextFile && imp && isKnownValidatorExport(nextFile, imp.imported, side, convexOnly, seen))
+        } else {
+          const decls = exp.names.length ? exp.names.flatMap(name => mod.parsed.localDecls.get(name) ?? []) : [exp.node]
+          if (decls.length === 1) {
+            const decl = decls[0]!
+            if (ts.isVariableDeclaration(decl) && decl.initializer && ts.isIdentifier(decl.name)
+              && decl.parent && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & NF.Const) !== 0
+              && !isNameMutatedInSubtree(mod.parsed.file, decl.name.text)
+              && !hasPropertyMutationInSubtree(mod.parsed.file, decl.name.text)) {
+              const init = unwrapExpression(decl.initializer)
+              const check = (child: ts.Expression) => isPureModuleInitExpr(child, mod, side, false, 1)
+              if (ts.isCallExpression(init)) {
+                const callee = unwrapExpression(init.expression)
+                const localHelperOk = ts.isIdentifier(callee) && !mod.parsed.imports.has(callee.text)
+                  && !isNameShadowedAt(callee, callee.text, 'top-level-local')
+                  && isPureValidatorHelperForSide(targetFile, callee.text, side, convexOnly)
+                  && init.arguments.every(arg => checkCallArg(arg, check))
+                ok = localHelperOk || (convexOnly
+                  ? isConvexValidatorChain(init, check, mod.parsed.imports)
+                  : isPureValidatorChain(init, check, mod.parsed.imports, makeValidatorValueRoot(mod, side, false, 1)))
+              }
+            }
+          }
+        }
+      }
+    }
+    seen.delete(key)
+    if (seen.size === 0) validatorExportCache.set(key, ok)
+    return ok
+  }
+
+  const immutableClassExportCache = new Map<string, boolean>()
+
+  function isImmutableClassDeclInMod(
+    decl: ts.ClassDeclaration,
+    mod: { parsed: ParsedModule, resolve: (specifier: string) => string | undefined },
+    side: 'head' | 'base',
+    seen: Set<string>,
+  ): boolean {
+    const checkPure = (child: ts.Expression) => isPureModuleInitExpr(child, mod, side, false, 1)
+    if (!isPureClassLike(decl, checkPure) || hasMutableStaticMember(decl)) return false
+    const name = decl.name?.text
+    if (name) {
+      const localKey = `${side}:${mod.parsed.file.fileName}::local:${name}`
+      if (seen.has(localKey)) return false
+      seen.add(localKey)
+      if (isNameMutatedInSubtree(mod.parsed.file, name) || hasPropertyMutationInSubtree(mod.parsed.file, name)) {
+        seen.delete(localKey)
+        return false
+      }
+    }
+    let ok = true
+    for (const baseExpr of extendsExpressions(decl)) {
+      const base = unwrapExpression(baseExpr)
+      if (ts.isIdentifier(base)) {
+        const imp = mod.parsed.imports.get(base.text)
+        if (imp) {
+          if (imp.imported === '*' || isNameShadowedAt(base, base.text, 'import')) {
+            ok = false
+            break
+          }
+          const nextFile = mod.resolve(imp.specifier)
+          if (!nextFile || !runtimeSource.test(nextFile) || !isKnownImmutableClassExport(nextFile, imp.imported, side, seen)) {
+            ok = false
+            break
+          }
+          continue
+        }
+        const locals = mod.parsed.localDecls.get(base.text)
+        if (locals?.length) {
+          if (locals.length !== 1 || !ts.isClassDeclaration(locals[0]!)
+            || isNameShadowedAt(base, base.text, 'top-level-local')
+            || !isImmutableClassDeclInMod(locals[0]!, mod, side, seen)) {
+            ok = false
+            break
+          }
+          continue
+        }
+        if (statelessBuiltinErrorClasses.has(base.text) && !isNameShadowedAt(base, base.text, 'global')) {
+          continue
+        }
+        ok = false
+        break
+      }
+      if (ts.isPropertyAccessExpression(base) && ts.isIdentifier(base.expression)) {
+        const ns = base.expression
+        const imp = mod.parsed.imports.get(ns.text)
+        if (imp?.imported === '*' && !isNameShadowedAt(ns, ns.text, 'import')) {
+          const nextFile = mod.resolve(imp.specifier)
+          if (nextFile && runtimeSource.test(nextFile) && isKnownImmutableClassExport(nextFile, base.name.text, side, seen)) {
+            continue
+          }
+        }
+      }
+      ok = false
+      break
+    }
+    if (name) seen.delete(`${side}:${mod.parsed.file.fileName}::local:${name}`)
+    return ok
+  }
+
+  function isKnownImmutableClassExport(
+    targetFile: string,
+    exportName: string,
+    side: 'head' | 'base',
+    seen = new Set<string>(),
+  ): boolean {
+    if (!runtimeSource.test(targetFile) || exportName === '*') return false
+    const key = `${side}:${targetFile}::${exportName}`
+    if (immutableClassExportCache.has(key)) return immutableClassExportCache.get(key)!
+    if (seen.has(key)) return false
+    seen.add(key)
+    let ok = false
+    const mod = readModuleForSide(targetFile, side)
+    if (mod && mod.parsed.headerUnresolved.length === 0) {
+      const exp = mod.parsed.exports.get(exportName)
+      if (exp) {
+        if (exp.kind === 'reexport') {
+          const nextFile = mod.resolve(exp.specifier)
+          ok = Boolean(nextFile && isKnownImmutableClassExport(nextFile, exp.imported, side, seen))
+        } else if (exp.names.length === 1 && !mod.parsed.localDecls.has(exp.names[0]!)) {
+          const imp = mod.parsed.imports.get(exp.names[0]!)
+          const nextFile = imp ? mod.resolve(imp.specifier) : undefined
+          ok = Boolean(nextFile && imp && isKnownImmutableClassExport(nextFile, imp.imported, side, seen))
+        } else {
+          const decls = exp.names.length ? exp.names.flatMap(name => mod.parsed.localDecls.get(name) ?? []) : [exp.node]
+          if (decls.length === 1) {
+            const decl = decls[0]!
+            if (ts.isClassDeclaration(decl)) {
+              ok = isImmutableClassDeclInMod(decl, mod, side, seen)
+            } else if (ts.isExportAssignment(decl)) {
+              const expr = unwrapExpression(decl.expression)
+              if (ts.isIdentifier(expr)) {
+                const locals = mod.parsed.localDecls.get(expr.text)
+                if (locals?.length === 1 && ts.isClassDeclaration(locals[0]!)) {
+                  ok = isImmutableClassDeclInMod(locals[0]!, mod, side, seen)
+                } else {
+                  const imp = mod.parsed.imports.get(expr.text)
+                  const nextFile = imp ? mod.resolve(imp.specifier) : undefined
+                  ok = Boolean(nextFile && imp && isKnownImmutableClassExport(nextFile, imp.imported, side, seen))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    seen.delete(key)
+    if (seen.size === 0) immutableClassExportCache.set(key, ok)
+    return ok
+  }
+
   function isKnownImmutableOrFunctionExport(targetFile: string, exportName: string, seen = new Set<string>()): boolean {
     if (targetFile === 'npm:locked' || /^convex\/_generated\//u.test(targetFile)) return true
     if (exportName === '*') return false
@@ -4243,19 +5077,68 @@ export async function dispositionResolver(
     seen.add(key)
     const mod = readModuleForAnalysis(targetFile)
     if (!mod) return false
+    if (targetFile === CAPABILITY_MANIFEST_PATH && exportName === 'LEARN_MEASUREMENT_CAPABILITIES') {
+      return isVerifiedCapabilityManifestConst(mod)
+    }
     const exp = mod.parsed.exports.get(exportName)
     if (!exp) return false
     if (exp.kind === 'reexport') {
       const nextFile = mod.resolve(exp.specifier)
       return Boolean(nextFile && isKnownImmutableOrFunctionExport(nextFile, exp.imported, seen))
     }
+    const checkPure = (child: ts.Expression) => isPureModuleInitExpr(child, mod, 'head', false, 1)
+    const validatorRoot = makeValidatorValueRoot(mod, 'head', false, 1)
+    const isDeeplyImmutableExportExpr = (node: ts.Expression): boolean => {
+      const expr = unwrapExpression(node)
+      if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr) || primitive(expr)) return true
+      if (ts.isCallExpression(expr)) {
+        if (isPureValidatorChain(expr, checkPure, mod.parsed.imports, validatorRoot)) return true
+        const callee = unwrapExpression(expr.expression)
+        if (ts.isIdentifier(callee)) {
+          const imp = mod.parsed.imports.get(callee.text)
+          if (imp) {
+            return !isNameShadowedAt(callee, callee.text, 'import')
+              && imp.specifier === 'convex/server' && imp.imported === 'makeFunctionReference'
+              && expr.arguments.every(arg => checkCallArg(arg, checkPure))
+          }
+          if (callee.text === 'Symbol' && !isNameShadowedAt(callee, 'Symbol', 'global')) {
+            return expr.arguments.every(arg => checkCallArg(arg, checkPure))
+          }
+          if (!isNameShadowedAt(callee, callee.text, 'top-level-local')
+            && isPureValidatorHelperForSide(targetFile, callee.text, 'head', false)
+            && expr.arguments.every(arg => checkCallArg(arg, checkPure))) {
+            return true
+          }
+        }
+        if (ts.isPropertyAccessExpression(callee)) {
+          const root = unwrapExpression(callee.expression)
+          if (ts.isIdentifier(root) && root.text === 'Object' && callee.name.text === 'freeze'
+            && !isNameShadowedAt(root, 'Object', 'global') && expr.arguments.length === 1) {
+            const arg = unwrapExpression(expr.arguments[0]!)
+            if (ts.isObjectLiteralExpression(arg)) {
+              return arg.properties.every(prop =>
+                (ts.isPropertyAssignment(prop) && isDeeplyImmutableExportExpr(prop.initializer))
+                || ts.isMethodDeclaration(prop))
+            }
+            if (ts.isArrayLiteralExpression(arg)) {
+              return arg.elements.every(el => !ts.isSpreadElement(el) && isDeeplyImmutableExportExpr(el))
+            }
+          }
+        }
+      }
+      return false
+    }
+    const resolveLocalConst = (name: string) => resolveModuleLocalConst(mod, name)
     const isImmutableDecl = (decl: ts.Node): boolean => {
       if (ts.isFunctionDeclaration(decl)) {
         return !decl.name || !isNameMutatedInSubtree(mod.parsed.file, decl.name.text)
       }
+      if (ts.isClassDeclaration(decl)) {
+        return isImmutableClassDeclInMod(decl, mod, 'head', new Set([`head:${targetFile}::${exportName}`]))
+      }
       if (ts.isExportAssignment(decl)) {
         const expr = unwrapExpression(decl.expression)
-        if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr) || primitive(expr)) return true
+        if (isDeeplyImmutableExportExpr(expr)) return true
         if (ts.isIdentifier(expr)) {
           const local = mod.parsed.localDecls.get(expr.text)
           if (local?.length) return local.every(isImmutableDecl)
@@ -4271,8 +5154,26 @@ export async function dispositionResolver(
         const isConst = Boolean(decl.parent && ts.isVariableDeclarationList(decl.parent)
           && (decl.parent.flags & NF.Const) !== 0)
         if (!isConst || !decl.initializer) return false
-        const init = unwrapExpression(decl.initializer)
-        return ts.isArrowFunction(init) || ts.isFunctionExpression(init) || primitive(init)
+        if (isDeeplyImmutableExportExpr(decl.initializer)) return true
+        if (ts.isIdentifier(decl.name)
+          && isStaticConvexValidatorObject(
+            decl.initializer,
+            checkPure,
+            mod.parsed.imports,
+            mod.parsed.file,
+            resolveLocalConst,
+            undefined,
+            0,
+            name => isPureValidatorHelperForSide(targetFile, name, 'head', true),
+            binding => {
+              const nextFile = mod.resolve(binding.specifier)
+              return Boolean(nextFile && runtimeSource.test(nextFile) && isKnownValidatorExport(nextFile, binding.imported, 'head', true))
+            },
+          )
+          && !isBindingPotentiallyMutated(mod.parsed.file, decl.name.text, decl, true, mod.parsed.imports)) {
+          return true
+        }
+        return false
       }
       return false
     }
@@ -4436,7 +5337,8 @@ export async function dispositionResolver(
         && (expr.arguments ?? []).every(arg => checkCallArg(arg, check))
     }
     if (ts.isCallExpression(expr)) {
-      if (isPureValidatorChain(expr, check, mod.parsed.imports)) return true
+      if (isPureValidatorChain(expr, check, mod.parsed.imports, makeValidatorValueRoot(mod, side, allowContainers, depth))) return true
+      if (isPureSchemaChain(expr, check, mod.parsed.imports)) return true
       const callee = unwrapExpression(expr.expression)
       if (ts.isIdentifier(callee)) {
         if (!expr.arguments.every(arg => checkCallArg(arg, check))) return false
@@ -4491,7 +5393,10 @@ export async function dispositionResolver(
     const status = provedModules.get(file)
     if (!status) return false
     const builderNames = Object.keys(status.builders)
-    return builderNames.length > 0 && builderNames.every(name => status.proved.has(name))
+    const routeWrapperNames = status.routeWrappers ?? []
+    if (!builderNames.length && !routeWrapperNames.length) return false
+    return builderNames.every(name => status.proved.has(name))
+      && routeWrapperNames.every(name => status.proved.has(name))
   }
 
   function isModuleLoadPure(
@@ -4642,7 +5547,7 @@ export async function dispositionResolver(
       const resolvedFn = resolveFunctionDeclForSide(resolved, binding.imported, side)
       return Boolean(resolvedFn && isPureHelperBody(resolvedFn.fn, resolvedFn.mod, side, false, 0))
     }
-    const verifiedTeachingFactories = new Set(['defineTeachingRead', 'defineTeachingMutation'])
+    const verifiedRegistrationFactories = new Set(['defineTeachingRead', 'defineTeachingMutation', 'budgetLearnMutation'])
     const makeReadOnlyCallee = (
       pureFactoryCheck: (local: string, binding: { specifier: string, imported: string }) => boolean,
     ) => (callee: ts.Identifier, binding: { specifier: string, imported: string } | undefined): boolean => {
@@ -4655,7 +5560,7 @@ export async function dispositionResolver(
         if (provedBuilderEdge({ file: resolved, symbol: binding.imported })) return true
         if (provedRouteWrapperEdge({ file: resolved, symbol: binding.imported })) return true
         if (resolved === 'npm:locked' && binding.specifier === 'h3' && binding.imported === 'defineEventHandler') return true
-        if (verifiedTeachingFactories.has(binding.imported) && pureFactoryCheck(name, binding)) return true
+        if (verifiedRegistrationFactories.has(binding.imported) && pureFactoryCheck(name, binding)) return true
         return false
       }
       return file.startsWith('server/')
@@ -4665,8 +5570,49 @@ export async function dispositionResolver(
     const isConvexExport = (name: string) => headConvexExports.has(name) || Boolean(baseConvexExports?.has(name))
     const basePureFactory = makePureFactory('base')
     const headPureFactory = makePureFactory('head')
-    const base = emittedModule(baseParsed, makeBuilder('base'), basePureFactory, isConvexExport, makeReadOnlyCallee(basePureFactory))
-    const head = emittedModule(headParsed, makeBuilder('head'), headPureFactory, isConvexExport, makeReadOnlyCallee(headPureFactory))
+    const makeLocalValidatorHelper = (side: 'head' | 'base') => (name: string, convexOnly = false) =>
+      isPureValidatorHelperForSide(file, name, side, convexOnly)
+    const makeAnchoredImmutableConst = (side: 'head' | 'base') => (name: string) => {
+      if (file !== CAPABILITY_MANIFEST_PATH || name !== 'LEARN_MEASUREMENT_CAPABILITIES') return false
+      const mod = readModuleForSide(file, side)
+      return Boolean(mod && isVerifiedCapabilityManifestConst(mod))
+    }
+    const makeImportedValidator = (side: 'head' | 'base') => (binding: { specifier: string, imported: string }, convexOnly = false) => {
+      const resolved = resolveDependency(file, path, binding.specifier)
+      return Boolean(resolved && runtimeSource.test(resolved) && isKnownValidatorExport(resolved, binding.imported, side, convexOnly))
+    }
+    const makeImportedValidatorHelper = (side: 'head' | 'base') => (binding: { specifier: string, imported: string }, convexOnly = false) => {
+      const resolved = resolveDependency(file, path, binding.specifier)
+      return Boolean(resolved && runtimeSource.test(resolved) && isKnownValidatorHelperExport(resolved, binding.imported, side, convexOnly))
+    }
+    const makeImportedImmutableClass = (side: 'head' | 'base') => (binding: { specifier: string, imported: string }) => {
+      const resolved = resolveDependency(file, path, binding.specifier)
+      return Boolean(resolved && runtimeSource.test(resolved) && isKnownImmutableClassExport(resolved, binding.imported, side))
+    }
+    const base = emittedModule(
+      baseParsed,
+      makeBuilder('base'),
+      basePureFactory,
+      isConvexExport,
+      makeReadOnlyCallee(basePureFactory),
+      makeLocalValidatorHelper('base'),
+      makeAnchoredImmutableConst('base'),
+      makeImportedValidator('base'),
+      makeImportedValidatorHelper('base'),
+      makeImportedImmutableClass('base'),
+    )
+    const head = emittedModule(
+      headParsed,
+      makeBuilder('head'),
+      headPureFactory,
+      isConvexExport,
+      makeReadOnlyCallee(headPureFactory),
+      makeLocalValidatorHelper('head'),
+      makeAnchoredImmutableConst('head'),
+      makeImportedValidator('head'),
+      makeImportedValidatorHelper('head'),
+      makeImportedImmutableClass('head'),
+    )
     if (!base || !head) return whole(file)
     if (base.wildcard || head.wildcard) return whole(`${file} (export * re-export)`)
     const evaluation = (module: EmittedModule, side: 'head' | 'base') => {
@@ -5240,6 +6186,9 @@ export async function dispositionResolver(
     resolveExportedType,
     resolveExportedReturnRoles,
     isPureCallee: (file, exportName) => isPureCalleeForSide(file, exportName, 'head'),
+    isPureValidatorHelper: (file, localName, convexOnly) => isPureValidatorHelperForSide(file, localName, 'head', convexOnly),
+    isValidatorHelperExport: (file, exportName, convexOnly) => isKnownValidatorHelperExport(file, exportName, 'head', convexOnly),
+    isValidatorExport: (file, exportName, convexOnly) => isKnownValidatorExport(file, exportName, 'head', convexOnly),
     provedModules,
   }
 
@@ -5648,6 +6597,9 @@ export async function dispositionResolver(
       return { parsed, resolve: specifier => resolveDependency(file, p, specifier) }
     },
     isPureCallee: (file, exportName) => isPureCalleeForSide(file, exportName, 'base'),
+    isPureValidatorHelper: (file, localName, convexOnly) => isPureValidatorHelperForSide(file, localName, 'base', convexOnly),
+    isValidatorHelperExport: (file, exportName, convexOnly) => isKnownValidatorHelperExport(file, exportName, 'base', convexOnly),
+    isValidatorExport: (file, exportName, convexOnly) => isKnownValidatorExport(file, exportName, 'base', convexOnly),
     provedModules,
   }
 
@@ -5729,7 +6681,7 @@ export async function dispositionResolver(
         return `opaque dependency ${file}`
       }
       const edges = dependencies(file, symbol)
-      const ordinary = [...edges.tables].find(table => !tables.has(table))
+      const ordinary = [...edges.tables].find(table => !tables.has(table) || ordinaryAllowedMeasurementTables.has(table))
       const problem = edges.unresolved.size ? [...edges.unresolved][0] : edges.dynamicTables ? 'unresolved table access'
         : edges.components.size ? 'component access' : edges.inserts ? 'row insert' : edges.storage ? 'file storage access'
           : edges.schedulerCancel ? 'scheduler cancel' : edges.dbSystem ? 'system table access'
