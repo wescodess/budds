@@ -1,8 +1,9 @@
-import { createHash } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import type { Id } from '../../../../convex/_generated/dataModel'
+import { interjectionUtteranceVerificationId } from '../../../../shared/audio-overview-grounding'
 import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../../../../shared/audio-overview-profile'
 import type { Backend } from '../../convex-test-adapter'
-import { CLOCK, SITE } from '../../environment'
+import { CLOCK, environment, SITE } from '../../environment'
 import type { Input } from '../../model'
 import { learner, ordinarySpace, signedBetterAuthSession, userId } from './fixtures'
 
@@ -11,6 +12,20 @@ const CAPABILITY_HASH = createHash('sha256').update(CAPABILITY).digest('base64ur
 const HASH = 'a'.repeat(64)
 const STALE_JOB_OFFSET = 2 * 60 * 60_000 + 1_000
 const TERMINAL_JOB_OFFSET = 8 * 24 * 60 * 60_000
+
+function deriveJobCapability(ownerId: string, idempotencyKey: string): string {
+  const secret = environment.AUDIO_OVERVIEW_JOB_SECRET
+  if (!secret) throw new Error('Missing pinned AUDIO_OVERVIEW_JOB_SECRET')
+  return createHmac('sha256', secret)
+    .update(`audio-overview-job:v1\n${ownerId}\n${idempotencyKey}`)
+    .digest('base64url')
+}
+
+function workerOrchestrationToken(): string {
+  const token = environment.AUDIO_OVERVIEW_WORKER_TOKEN
+  if (!token) throw new Error('Missing pinned AUDIO_OVERVIEW_WORKER_TOKEN')
+  return token
+}
 
 async function ordinaryAudioFixture(
   t: Backend,
@@ -23,6 +38,7 @@ async function ordinaryAudioFixture(
     jobUpdatedAt?: number
     interjectionStatus?: 'reserved' | 'scripting' | 'rendering' | 'ready' | 'failed' | 'cancelled'
     interjectionClaimedAt?: number
+    interjectionRenderAttemptedAt?: number
   } = {},
 ) {
   const ownerId = options.ownerId ?? userId
@@ -223,11 +239,12 @@ async function ordinaryAudioFixture(
       hostBVoice: profile.hostB.voiceName,
       status: interjectionStatus,
       ...(interjectionStatus === 'scripting' ? { scriptingClaimedAt: options.interjectionClaimedAt ?? CLOCK - 6 * 60_000 } : {}),
-      utteranceCount: interjectionStatus === 'ready' ? 2 : 0,
+      ...(options.interjectionRenderAttemptedAt !== undefined ? { renderAttemptedAt: options.interjectionRenderAttemptedAt } : {}),
+      utteranceCount: interjectionStatus === 'ready' || interjectionStatus === 'rendering' ? 2 : 0,
       createdAt: CLOCK,
       updatedAt: CLOCK,
     })
-    if (interjectionStatus === 'ready') {
+    if (interjectionStatus === 'ready' || interjectionStatus === 'rendering') {
       for (let order = 0; order < 2; order++) {
         const iUtteranceId = await ctx.db.insert('audioOverviewInterjectionUtterances', {
           userId: ownerId,
@@ -247,6 +264,8 @@ async function ordinaryAudioFixture(
           createdAt: CLOCK,
         })
       }
+    }
+    if (interjectionStatus === 'ready') {
       const interjectionArtifactId = await ctx.db.insert('audioOverviewAudioArtifacts', {
         userId: ownerId,
         jobId,
@@ -496,6 +515,180 @@ export const audioSetup = {
         method: 'DELETE',
         path: `/api/audio-overview/interjections/${interjectionV2Id}`,
         headers: { cookie, origin: SITE },
+      },
+    }
+  },
+  async 'audio-job-admit-teaching-help'(t) {
+    const { jobId } = await ordinaryAudioFixture(t, {
+      jobStatus: 'running',
+      jobStage: 'preparing',
+      taskStatus: 'running',
+    })
+    return {
+      args: {
+        jobId,
+        capability: CAPABILITY,
+      },
+    }
+  },
+  async 'audio-interjection-get-owner-delivery'(t) {
+    const { interjectionV2Id } = await ordinaryAudioFixture(t)
+    return {
+      identity: learner,
+      args: {
+        interjectionId: interjectionV2Id,
+        idempotencyKey: 'parity_audio_interjection_delivery_01',
+      },
+    }
+  },
+  async 'audio-interjection-claim-scripting'(t) {
+    const { interjectionV2Id } = await ordinaryAudioFixture(t, { interjectionStatus: 'reserved' })
+    return {
+      identity: learner,
+      args: {
+        interjectionId: interjectionV2Id,
+        orchestrationToken: workerOrchestrationToken(),
+      },
+    }
+  },
+  async 'audio-interjection-start-rendering'(t) {
+    const { interjectionV2Id } = await ordinaryAudioFixture(t, { interjectionStatus: 'scripting' })
+    const makeUtterance = (order: 0 | 1) => ({
+      speaker: order === 0 ? 'host_a' : 'host_b',
+      text: order === 0 ? 'Gravity pulls masses together.' : 'And that matches the frozen source.',
+      sourceIds: ['source'],
+      claimId: `claim_${order}`,
+      claimText: 'Gravity attracts masses together.',
+      evidenceQuotes: [{ sourceId: 'source', quote: 'Gravity attracts masses together.' }],
+      verification: {
+        version: 'claim-entailment.v1',
+        utteranceId: interjectionUtteranceVerificationId(String(interjectionV2Id), order),
+        model: 'google/gemini-2.5-flash',
+        decision: 'entailed',
+        reason: 'Directly supported by the frozen manifest source.',
+      },
+    })
+    return {
+      identity: learner,
+      args: {
+        interjectionId: interjectionV2Id,
+        orchestrationToken: workerOrchestrationToken(),
+        utterances: [makeUtterance(0), makeUtterance(1)],
+      },
+    }
+  },
+  async 'audio-interjection-claim-rendering'(t) {
+    const { interjectionV2Id } = await ordinaryAudioFixture(t, { interjectionStatus: 'rendering' })
+    return {
+      identity: learner,
+      args: {
+        interjectionId: interjectionV2Id,
+        orchestrationToken: workerOrchestrationToken(),
+      },
+    }
+  },
+  async 'audio-interjection-publish'(t) {
+    const { jobId, interjectionV2Id } = await ordinaryAudioFixture(t, {
+      interjectionStatus: 'rendering',
+      interjectionRenderAttemptedAt: CLOCK,
+    })
+    return {
+      identity: learner,
+      args: {
+        interjectionId: interjectionV2Id,
+        orchestrationToken: workerOrchestrationToken(),
+        artifact: {
+          objectKey: `audio-overviews/jobs/${jobId}/interjections/${interjectionV2Id}.wav`,
+          checksumSha256: HASH,
+          byteLength: 48_044,
+          contentType: 'audio/wav',
+          durationMs: 1_000,
+        },
+      },
+    }
+  },
+  async 'audio-interjection-fail'(t) {
+    const { interjectionV2Id } = await ordinaryAudioFixture(t, { interjectionStatus: 'scripting' })
+    return {
+      identity: learner,
+      args: {
+        interjectionId: interjectionV2Id,
+        orchestrationToken: workerOrchestrationToken(),
+        error: 'Synthetic interjection failure',
+      },
+    }
+  },
+  async 'audio-job-request'(t) {
+    const { folderId, documentId } = await ordinarySpace(t)
+    const roomId = await t.run(async ctx => {
+      await ctx.db.patch(documentId, { contentHash: HASH, sourceRevision: `sha256:${HASH}` })
+      return await ctx.db.insert('audioOverviewRooms', {
+        userId,
+        folderId,
+        title: 'Ordinary Audio Room',
+        createdAt: CLOCK,
+        updatedAt: CLOCK,
+      })
+    })
+    const idempotencyKey = 'parity_audio_job_request_01'
+    return {
+      identity: learner,
+      args: {
+        folderId,
+        roomId,
+        scope: { mode: 'explicit', documentIds: [documentId] },
+        preferences: { lengthMinutes: 5, complexity: 'beginner' },
+        voiceProfile: { hostA: 'asteria', hostB: 'orion' },
+        hostNames: { hostA: 'Alex', hostB: 'Sam' },
+        idempotencyKey,
+        capability: deriveJobCapability(userId, idempotencyKey),
+      },
+    }
+  },
+  async 'audio-job-adopt-legacy'(t) {
+    const { folderId, documentId } = await ordinarySpace(t)
+    const taskId = await t.run(async ctx => {
+      await ctx.db.patch(documentId, { contentHash: HASH, sourceRevision: `sha256:${HASH}` })
+      const roomId = await ctx.db.insert('audioOverviewRooms', {
+        userId,
+        folderId,
+        title: 'Ordinary Audio Room',
+        createdAt: CLOCK,
+        updatedAt: CLOCK,
+      })
+      return await ctx.db.insert('tasks', {
+        userId,
+        folderId,
+        type: 'audio-overview-generation',
+        title: 'Legacy ordinary audio',
+        status: 'pending',
+        createdAt: CLOCK,
+        updatedAt: CLOCK,
+        audioOverviewRequest: {
+          roomId,
+          scope: { mode: 'explicit', documentIds: [documentId] },
+          documents: [{
+            documentId,
+            folderId,
+            filename: 'notes.txt',
+            r2Key: 'fixture/source',
+            contentHash: HASH,
+            sourceRevision: `sha256:${HASH}`,
+          }],
+          preferences: { lengthMinutes: 5, complexity: 'beginner' },
+          voiceProfile: { hostA: 'asteria', hostB: 'orion' },
+          hostNames: { hostA: 'Alex', hostB: 'Sam' },
+          quotaDate: '2026-10-01',
+        },
+      })
+    })
+    const idempotencyKey = 'parity_audio_job_adopt_01'
+    return {
+      identity: learner,
+      args: {
+        taskId,
+        idempotencyKey,
+        capability: deriveJobCapability(userId, idempotencyKey),
       },
     }
   },

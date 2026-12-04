@@ -530,4 +530,123 @@ export const provedModules: ProvedModule[] = [
       { id: 'interjection-registrations', export: 'LEARN_ARTIFACT_INTERJECTION_REGISTRATIONS' },
     ],
   },
+  {
+    module: 'convex/lib/learnV2TeachingReads.ts',
+    cases: [
+      {
+        id: 'define-teaching-read-query',
+        export: 'defineTeachingRead',
+        kind: 'query',
+        setup: seedFolder,
+        args: { folderId: v.id('folders') },
+        handler: async (
+          ctx: QueryCtx,
+          args: { folderId: Id<'folders'> },
+          target: (def: {
+            name: string
+            args: { folderId: ReturnType<typeof v.id<'folders'>> }
+            scope: () => Promise<null>
+            handler: (c: QueryCtx, a: { folderId: Id<'folders'> }) => Promise<string | null>
+          }) => { query: { handler: (c: QueryCtx, a: { folderId: Id<'folders'> }) => Promise<string | null> } },
+        ) => {
+          const read = target({
+            name: 'proved.teachingRead',
+            args: { folderId: v.id('folders') },
+            scope: async () => null,
+            handler: async (innerCtx, innerArgs) => (await innerCtx.db.get(innerArgs.folderId))?.name ?? null,
+          })
+          return await read.query.handler(ctx, args)
+        },
+      },
+      {
+        id: 'define-teaching-read-delivery',
+        export: 'defineTeachingRead',
+        kind: 'mutation',
+        setup: seedFolder,
+        args: { folderId: v.id('folders') },
+        handler: async (
+          ctx: MutationCtx,
+          args: { folderId: Id<'folders'> },
+          target: (def: {
+            name: string
+            args: { folderId: ReturnType<typeof v.id<'folders'>> }
+            metadataPreparation?: boolean
+            scope: () => Promise<null>
+            handler: (c: QueryCtx, a: { folderId: Id<'folders'> }) => Promise<string | null>
+          }) => {
+            delivery: { handler: (c: MutationCtx, a: { folderId: Id<'folders'>, idempotencyKey: string }) => Promise<unknown> }
+            preparation: { handler: (c: MutationCtx, a: { folderId: Id<'folders'>, idempotencyKey: string }) => Promise<unknown> }
+          },
+        ) => {
+          const read = target({
+            name: 'proved.teachingDelivery',
+            args: { folderId: v.id('folders') },
+            metadataPreparation: true,
+            scope: async () => null,
+            handler: async (innerCtx, innerArgs) => (await innerCtx.db.get(innerArgs.folderId))?.name ?? null,
+          })
+          const delivered = await read.delivery.handler(ctx, { ...args, idempotencyKey: 'proved_delivery_01' })
+          const prepared = await read.preparation.handler(ctx, { ...args, idempotencyKey: 'proved_prep_01' })
+          return { delivered, prepared }
+        },
+      },
+      {
+        id: 'define-teaching-mutation',
+        export: 'defineTeachingMutation',
+        kind: 'mutation',
+        setup: seedFolder,
+        args: { folderId: v.id('folders') },
+        handler: async (
+          ctx: MutationCtx,
+          args: { folderId: Id<'folders'> },
+          target: (def: {
+            name: string
+            args: { folderId: ReturnType<typeof v.id<'folders'>> }
+            scope: () => Promise<null>
+            handler: (c: MutationCtx, a: { folderId: Id<'folders'> }) => Promise<string | null>
+          }) => { handler: (c: MutationCtx, a: { folderId: Id<'folders'> }) => Promise<string | null> },
+        ) => {
+          const wrapped = target({
+            name: 'proved.teachingMutation',
+            args: { folderId: v.id('folders') },
+            scope: async () => null,
+            handler: async (innerCtx, innerArgs) => (await innerCtx.db.get(innerArgs.folderId))?.name ?? null,
+          })
+          return await wrapped.handler(ctx, args)
+        },
+      },
+      {
+        id: 'assert-ordinary-teaching-read',
+        export: 'assertOrdinaryTeachingRead',
+        kind: 'query',
+        setup: SIGNED_IN,
+        handler: async (
+          ctx: QueryCtx,
+          _args: unknown,
+          target: (c: QueryCtx, uid: string, scope: () => Promise<null>) => Promise<void>,
+        ) => {
+          await target(ctx, IDENTITY.tokenIdentifier, async () => null)
+          return true
+        },
+      },
+    ],
+  },
+  {
+    module: 'server/utils/pilot-space-route.ts',
+    routeWrappers: ['definePilotRoute'],
+    cases: [
+      {
+        id: 'define-pilot-route-return',
+        export: 'definePilotRoute',
+        handler: async () => ({ ok: true, status: 'ordinary' }),
+      },
+      {
+        id: 'define-pilot-route-error',
+        export: 'definePilotRoute',
+        handler: async () => {
+          throw new Error('probe-route-error')
+        },
+      },
+    ],
+  },
 ]

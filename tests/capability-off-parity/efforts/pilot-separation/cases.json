@@ -1835,6 +1835,431 @@
   {
     "id": "cron-purge-report-access-audits",
     "entry": "cron:purge expired report access audits",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Only measurement-plane report access audits are read and deleted"
+    }
+  },
+  {
+    "id": "due-work-requeue",
+    "entry": "convex:learnV2MeasurementDueWork:requeueDelayedCheckWork",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requeue requires measurement-plane due-work IDs that cannot exist while capabilities are off"
+    }
+  },
+  {
+    "id": "scheduled-due-work-requeue",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:requeueDelayedCheckWork",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requeue requires measurement-plane due-work IDs that cannot exist while capabilities are off"
+    }
+  },
+  {
+    "id": "mastery-accept-submission",
+    "entry": "convex:learnV2Mastery:acceptMasterySubmission",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Every submission union branch requires a measurement-plane target ID that cannot exist while responses are off"
+    }
+  },
+  {
+    "id": "nitro-learn-v2-calendar-connect-refusal",
+    "entry": "nitro:GET /api/learn-v2/calendar/connect",
+    "mode": "refusal"
+  },
+  {
+    "id": "nitro-learn-section-cache-payload",
+    "entry": "nitro:GET /api/learn/section-cache-payload",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "nitro-audio-media-missing",
+    "entry": "nitro:GET /api/audio-overview/media/:artifactId",
+    "mode": "refusal",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "nitro-audio-public-media-missing",
+    "entry": "nitro:GET /api/audio-overview/public/:token/media",
+    "mode": "refusal"
+  },
+  {
+    "id": "nitro-audio-interjection-media-missing",
+    "entry": "nitro:GET /api/audio-overview/interjections/:interjectionId/media",
+    "mode": "refusal",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "nitro-chat-general-refusal",
+    "entry": "nitro:POST /api/chat/general",
+    "mode": "refusal"
+  },
+  {
+    "id": "nitro-rag-search-refusal",
+    "entry": "nitro:POST /api/rag/search",
+    "mode": "refusal"
+  },
+  {
+    "id": "nitro-quiz-topics-refusal",
+    "entry": "nitro:POST /api/quiz/topics",
+    "mode": "refusal"
+  },
+  {
+    "id": "document-actions-cleanup-attempt",
+    "entry": "convex:documentActions:performCleanupAttempt",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "External-only cleanup action has a statically read-only Convex call graph"
+    }
+  },
+  {
+    "id": "scheduled-document-actions-cleanup-attempt",
+    "entry": "scheduled:convex:documentActions:performCleanupAttempt",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "External-only cleanup action has a statically read-only Convex call graph"
+    }
+  },
+  {
+    "id": "export-authorize",
+    "entry": "convex:dataExport:authorizePersonalExport",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_creationKey"
+    },
+    "allowIndexSubstitution": [
+      { "from": "learnAssessmentOpportunities.by_userId", "to": "learnAssessmentOpportunities.by_userId_and_pilotScoped" },
+      { "from": "folders.by_userId", "to": "folders.by_userId_and_pilotSpaceId" },
+      { "from": "learningThreads.by_userId", "to": "learningThreads.by_owner_pilot" },
+      { "from": "learningThreadActivities.by_userId", "to": "learningThreadActivities.by_owner_pilot" },
+      { "from": "learningThreadArtifacts.by_userId", "to": "learningThreadArtifacts.by_owner_pilot" },
+      { "from": "courseSections.by_userId", "to": "courseSections.by_owner_pilot" },
+      { "from": "learnObjectives.by_userId", "to": "learnObjectives.by_owner_pilot" },
+      { "from": "masteryAttempts.by_userId", "to": "masteryAttempts.by_owner_pilot" }
+    ]
+  },
+  {
+    "id": "export-personal-zip-ordinary",
+    "entry": "nitro:GET /api/export/me",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_creationKey",
+        "maxExtra": 4
+      },
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+        "maxExtra": 4
+      }
+    ],
+    "allowIndexSubstitution": [
+      { "from": "learnAssessmentOpportunities.by_userId", "to": "learnAssessmentOpportunities.by_userId_and_pilotScoped" },
+      { "from": "folders.by_userId", "to": "folders.by_userId_and_pilotSpaceId" },
+      { "from": "learningThreads.by_userId", "to": "learningThreads.by_owner_pilot" },
+      { "from": "learningThreadActivities.by_userId", "to": "learningThreadActivities.by_owner_pilot" },
+      { "from": "learningThreadArtifacts.by_userId", "to": "learningThreadArtifacts.by_owner_pilot" },
+      { "from": "courseSections.by_userId", "to": "courseSections.by_owner_pilot" },
+      { "from": "learnObjectives.by_userId", "to": "learnObjectives.by_owner_pilot" },
+      { "from": "masteryAttempts.by_userId", "to": "masteryAttempts.by_owner_pilot" }
+    ]
+  },
+  {
+    "id": "export-personal-zip-25-folders",
+    "entry": "nitro:GET /api/export/me",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_creationKey",
+        "maxExtra": 4
+      },
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+        "maxExtra": 4
+      }
+    ],
+    "allowIndexSubstitution": [
+      { "from": "learnAssessmentOpportunities.by_userId", "to": "learnAssessmentOpportunities.by_userId_and_pilotScoped" },
+      { "from": "folders.by_userId", "to": "folders.by_userId_and_pilotSpaceId" },
+      { "from": "learningThreads.by_userId", "to": "learningThreads.by_owner_pilot" },
+      { "from": "learningThreadActivities.by_userId", "to": "learningThreadActivities.by_owner_pilot" },
+      { "from": "learningThreadArtifacts.by_userId", "to": "learningThreadArtifacts.by_owner_pilot" },
+      { "from": "courseSections.by_userId", "to": "courseSections.by_owner_pilot" },
+      { "from": "learnObjectives.by_userId", "to": "learnObjectives.by_owner_pilot" },
+      { "from": "masteryAttempts.by_userId", "to": "masteryAttempts.by_owner_pilot" }
+    ]
+  },
+  {
+    "id": "export-personal-zip-9-section-course",
+    "entry": "nitro:GET /api/export/me",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_creationKey",
+        "maxExtra": 4
+      },
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+        "maxExtra": 4
+      }
+    ],
+    "allowIndexSubstitution": [
+      { "from": "learnAssessmentOpportunities.by_userId", "to": "learnAssessmentOpportunities.by_userId_and_pilotScoped" },
+      { "from": "folders.by_userId", "to": "folders.by_userId_and_pilotSpaceId" },
+      { "from": "learningThreads.by_userId", "to": "learningThreads.by_owner_pilot" },
+      { "from": "learningThreadActivities.by_userId", "to": "learningThreadActivities.by_owner_pilot" },
+      { "from": "learningThreadArtifacts.by_userId", "to": "learningThreadArtifacts.by_owner_pilot" },
+      { "from": "courseSections.by_userId", "to": "courseSections.by_owner_pilot" },
+      { "from": "learnObjectives.by_userId", "to": "learnObjectives.by_owner_pilot" },
+      { "from": "masteryAttempts.by_userId", "to": "masteryAttempts.by_owner_pilot" }
+    ]
+  },
+  {
+    "id": "export-response-receipt-page",
+    "entry": "convex:dataExport:getResponseReceiptPage",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Personal export response-receipt pagination is a read-only mutation with zero Convex writes"
+    }
+  },
+  {
+    "id": "folders-list-all",
+    "entry": "convex:folders:listAllFolders",
+    "mode": "success",
+    "allowIndexSubstitution": [
+      { "from": "folders.by_userId", "to": "folders.by_userId_and_pilotSpaceId" }
+    ]
+  },
+  {
+    "id": "folders-list-top-level",
+    "entry": "convex:folders:listTopLevelFolders",
+    "mode": "success",
+    "allowIndexSubstitution": [
+      { "from": "folders.by_userId_and_parentId", "to": "folders.by_userId_and_parentId_and_pilotSpaceId" }
+    ]
+  },
+  {
+    "id": "conversations-list-recent",
+    "entry": "convex:conversations:listRecentForUser",
+    "mode": "success",
+    "allowIndexSubstitution": [
+      { "from": "conversations.by_userId", "to": "conversations.by_userId_and_pilotScoped" }
+    ]
+  },
+  {
+    "id": "learn-v2-journey-list-hub",
+    "entry": "convex:learnV2Journey:listHub",
+    "mode": "success",
+    "allowIndexSubstitution": [
+      { "from": "learningVoids.by_userId", "to": "learningVoids.by_owner_pilot" }
+    ]
+  },
+  {
+    "id": "review-items-get-backlog-count",
+    "entry": "convex:reviewItems:getReviewBacklogCount",
+    "mode": "success",
+    "allowIndexSubstitution": [
+      { "from": "reviewItems.by_userId_and_nextReviewDate", "to": "reviewItems.by_userId_and_pilotScoped_and_nextReviewDate" }
+    ]
+  },
+  {
+    "id": "learn-v2-today-get-today",
+    "entry": "convex:learnV2Today:getToday",
+    "mode": "success",
+    "allowIndexSubstitution": [
+      { "from": "studySessions.by_userId_and_status_and_scheduledStartAt", "to": "studySessions.by_owner_status_pilot_scheduledStartAt" }
+    ]
+  },
+  {
+    "id": "nitro-calendar-sync",
+    "entry": "nitro:POST /api/calendar/sync",
+    "mode": "success",
+    "allowIndexSubstitution": [
+      { "from": "reviewItems.by_userId_and_nextReviewDate", "to": "reviewItems.by_userId_and_pilotScoped_and_nextReviewDate" }
+    ]
+  },
+  {
+    "id": "adaptive-access-set-local-e2e",
+    "entry": "convex:learnAdaptiveAccess:setLocalE2eEntitlement",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Local E2E entitlement control throws its disabled error when BUDDS_E2E_MODE is false"
+    }
+  },
+  {
+    "id": "scheduled-adaptive-access-set-cohort",
+    "entry": "scheduled:convex:learnAdaptiveAccess:setCohortEntitlement",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Scheduled cohort entitlement requires user authentication before any read or write"
+    }
+  },
+  {
+    "id": "measurement-items-begin-family",
+    "entry": "convex:learnV2MeasurementItems:beginFamilyGeneration",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Family generation throws measurement_disabled after an empty measurement-plane read while capabilities are off"
+    }
+  },
+  {
+    "id": "scheduled-measurement-items-begin-family",
+    "entry": "scheduled:convex:learnV2MeasurementItems:beginFamilyGeneration",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Family generation throws measurement_disabled after an empty measurement-plane read while capabilities are off"
+    }
+  },
+  {
+    "id": "adaptive-canvas-prepare-session",
+    "entry": "convex:learnAdaptiveCanvas:prepareCanvasSession",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Canvas session preparation returns the disabled not_admitted envelope while capabilities are off"
+    }
+  },
+  {
+    "id": "adaptive-canvas-start-session",
+    "entry": "convex:learnAdaptiveCanvas:startCanvasSession",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Canvas session start returns the disabled not_admitted envelope while capabilities are off"
+    }
+  },
+  {
+    "id": "adaptive-canvas-get-delivery",
+    "entry": "convex:learnAdaptiveCanvas:getCanvasDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Canvas teaching delivery returns the ordinary teaching delivery envelope while responses are off"
+    }
+  },
+  {
+    "id": "audio-job-admit-teaching-help",
+    "entry": "convex:audioOverviewJobs:admitTeachingHelp",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Audio job help admission returns the ordinary help-admission envelope while responses are off"
+    }
+  },
+  {
+    "id": "learn-v2-session-get-content-delivery",
+    "entry": "convex:learnV2SessionContent:getSessionContentDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Session content teaching delivery returns the ordinary teaching delivery envelope while responses are off"
+    }
+  },
+  {
+    "id": "audio-interjection-get-owner-delivery",
+    "entry": "convex:audioOverviewInterjectionsV2:getForOwnerDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Audio interjection teaching delivery returns the ordinary teaching delivery envelope while responses are off"
+    }
+  },
+  {
+    "id": "audio-interjection-claim-scripting",
+    "entry": "convex:audioOverviewInterjectionsV2:claimScripting",
     "mode": "success"
+  },
+  {
+    "id": "audio-interjection-start-rendering",
+    "entry": "convex:audioOverviewInterjectionsV2:startRendering",
+    "mode": "success"
+  },
+  {
+    "id": "audio-interjection-claim-rendering",
+    "entry": "convex:audioOverviewInterjectionsV2:claimRenderingAttempt",
+    "mode": "success"
+  },
+  {
+    "id": "audio-interjection-publish",
+    "entry": "convex:audioOverviewInterjectionsV2:publish",
+    "mode": "success"
+  },
+  {
+    "id": "audio-interjection-fail",
+    "entry": "convex:audioOverviewInterjectionsV2:fail",
+    "mode": "success"
+  },
+  {
+    "id": "audio-job-request",
+    "entry": "convex:audioOverviewJobs:request",
+    "mode": "success",
+    "allowReadSavings": {
+      "reason": "Job reservation reuses documents returned by reserveAudioOverviewTask instead of re-reading the newly inserted task."
+    }
+  },
+  {
+    "id": "audio-job-adopt-legacy",
+    "entry": "convex:audioOverviewJobs:adoptLegacyRequest",
+    "mode": "success"
+  },
+  {
+    "id": "quiz-assessments-record-available",
+    "entry": "convex:quizAnswerAssessments:recordAvailable",
+    "mode": "success"
+  },
+  {
+    "id": "quiz-assessments-record-unavailable",
+    "entry": "convex:quizAnswerAssessments:recordUnavailable",
+    "mode": "success"
+  },
+  {
+    "id": "quiz-assessments-record-shadow-available",
+    "entry": "convex:quizAnswerAssessments:recordShadowAvailable",
+    "mode": "success"
+  },
+  {
+    "id": "quiz-assessments-record-shadow-unavailable",
+    "entry": "convex:quizAnswerAssessments:recordShadowUnavailable",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-submit-response",
+    "entry": "convex:learnAdaptive:submitResponse",
+    "mode": "success"
+  },
+  {
+    "id": "nitro-calendar-callback",
+    "entry": "nitro:GET /api/calendar/callback",
+    "mode": "success"
+  },
+  {
+    "id": "nitro-learn-v2-calendar-callback",
+    "entry": "nitro:GET /api/learn-v2/calendar/callback",
+    "mode": "success"
+  },
+  {
+    "id": "course-sections-get-offline-cache-payload",
+    "entry": "convex:courseSections:getOfflineCachePayload",
+    "mode": "success"
+  },
+  {
+    "id": "course-sections-get-offline-cache-payload-delivery",
+    "entry": "convex:courseSections:getOfflineCachePayloadDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Offline cache payload teaching delivery returns the ordinary teaching delivery envelope while responses are off"
+    }
   }
 ]

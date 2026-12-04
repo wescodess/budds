@@ -2,10 +2,40 @@ import type { Id } from '../../../../convex/_generated/dataModel'
 import type { Backend } from '../../convex-test-adapter'
 import { CLOCK } from '../../environment'
 import type { Input } from '../../model'
-import { missingId, ordinaryUser } from './fixtures'
+import { missingId, ordinaryCanvasGraph, ordinaryUser } from './fixtures'
 
 const learner = { name: 'Ordinary learner', tokenIdentifier: 'https://fixture.invalid|inert-learner' }
 const userId = learner.tokenIdentifier
+
+async function entitledInertCanvas(t: Backend) {
+  await ordinaryUser(t, learner)
+  const graph = await ordinaryCanvasGraph(t, userId)
+  await t.run(async (ctx) => {
+    const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+    if (!user) throw new Error('Ordinary user missing')
+    await ctx.db.patch(user._id, {
+      learnV2Entitlement: { enabled: true, updatedAt: CLOCK },
+      learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: CLOCK },
+    })
+  })
+  return graph
+}
+
+async function beginFamilyInput(): Promise<Input> {
+  return {
+    args: {
+      tokenIdentifier: userId,
+      studySessionId: missingId('studySessions') as Id<'studySessions'>,
+      expectedSessionRevision: 1,
+      familyKey: 'parity.family.v1',
+      revision: 1,
+      coreFormCount: 2,
+      equivalenceVersion: 'parity.eq.v1',
+      equivalenceDescriptorJson: '{}',
+      idempotencyKey: 'parity_begin_family_01',
+    },
+  }
+}
 
 async function reportBatchInput(t: Backend): Promise<Input> {
   await ordinaryUser(t, learner)
@@ -171,6 +201,25 @@ export const inertWritersSetup = {
   'scheduled-due-work-apply': dueWorkInput,
   'due-work-materialize-eligibility': materializeEligibilityInput,
   'scheduled-due-work-materialize-eligibility': materializeEligibilityInput,
+  'due-work-requeue': requeueDueWorkInput,
+  'scheduled-due-work-requeue': requeueDueWorkInput,
+  async 'mastery-accept-submission'(t) {
+    await ordinaryUser(t, learner)
+    return {
+      identity: learner,
+      args: {
+        submission: {
+          version: 'learn-v2.responses.v1',
+          idempotencyKey: 'parity_mastery_accept_01',
+          response: {
+            target: { assessmentOpportunityId: missingId('learnAssessmentOpportunities') as Id<'learnAssessmentOpportunities'> },
+            expectedRevision: 1,
+            payload: { kind: 'text', text: 'Ordinary response' },
+          },
+        },
+      },
+    }
+  },
   async 'assistance-authorize-practice'(t) {
     await ordinaryUser(t, learner)
     return {
@@ -191,42 +240,63 @@ export const inertWritersSetup = {
   async 'cron-purge-response-rejections'() {
     return {}
   },
-  async 'cron-purge-report-access-audits'(t) {
-    await t.run(async (ctx) => {
-      await ctx.db.insert('learnMeasurementReportAccessAudits', {
-        userId,
-        reportRunId: null,
-        action: 'manifest',
-        status: 'disabled',
-        createdAt: CLOCK - 400 * 86_400_000,
-      })
-    })
+  async 'cron-purge-report-access-audits'() {
     return {}
   },
-} satisfies Record<string, (t: Backend) => Promise<Input>>
-
-// Staged pending harness update: every union branch of `acceptMasterySubmission`
-// requires a measurement-plane ID (`learnAssessmentOpportunities` / `learnResponseSlots`),
-// so `requireOwnedResponseTarget` rejects before `disabledResponseReceipt()`, while
-// `requiredMeasurementIds` in `inert.ts` currently inspects only `object` validators.
-export const inertPendingHarnessSetup = {
-  async 'mastery-accept-submission'(t: Backend): Promise<Input> {
-    await ordinaryUser(t, learner)
+  async 'adaptive-access-set-local-e2e'() {
+    return {
+      identity: learner,
+      args: { enabled: true },
+    }
+  },
+  async 'scheduled-adaptive-access-set-cohort'() {
+    return {
+      args: { enabled: false },
+    }
+  },
+  'measurement-items-begin-family': beginFamilyInput,
+  'scheduled-measurement-items-begin-family': beginFamilyInput,
+  async 'adaptive-canvas-prepare-session'(t) {
+    const graph = await entitledInertCanvas(t)
     return {
       identity: learner,
       args: {
-        submission: {
-          version: 'learn-v2.responses.v1',
-          idempotencyKey: 'parity_mastery_accept_01',
-          response: {
-            target: { assessmentOpportunityId: missingId('learnAssessmentOpportunities') as Id<'learnAssessmentOpportunities'> },
-            expectedRevision: 1,
-            payload: { kind: 'text', text: 'Ordinary response' },
-          },
-        },
+        studySessionId: graph.studySessionId,
+        expectedSessionRevision: 1,
+        idempotencyKey: 'parity_canvas_prepare_01',
       },
     }
   },
-  'due-work-requeue': requeueDueWorkInput,
-  'scheduled-due-work-requeue': requeueDueWorkInput,
+  async 'adaptive-canvas-start-session'(t) {
+    const graph = await entitledInertCanvas(t)
+    return {
+      identity: learner,
+      args: {
+        studySessionId: graph.studySessionId,
+        expectedSessionRevision: 1,
+        expectedContentRevision: 1,
+        idempotencyKey: 'parity_canvas_start_01',
+      },
+    }
+  },
+  async 'adaptive-canvas-get-delivery'(t) {
+    await entitledInertCanvas(t)
+    return {
+      identity: learner,
+      args: {
+        threadId: missingId('learningThreads') as Id<'learningThreads'>,
+        idempotencyKey: 'parity_canvas_delivery_01',
+      },
+    }
+  },
+  async 'learn-v2-session-get-content-delivery'(t) {
+    const graph = await entitledInertCanvas(t)
+    return {
+      identity: learner,
+      args: {
+        studySessionId: graph.studySessionId,
+        idempotencyKey: 'parity_session_delivery_01',
+      },
+    }
+  },
 } satisfies Record<string, (t: Backend) => Promise<Input>>

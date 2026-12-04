@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { api } from '../../../../convex/_generated/api'
 import type { Id } from '../../../../convex/_generated/dataModel'
 import type { Backend } from '../../convex-test-adapter'
@@ -219,6 +220,68 @@ export const adaptiveAndRetentionSetup = {
   async 'adaptive-request-thread-deletion'(t) {
     const attached = await attachedAdaptiveCanvas(t)
     return { identity: learner, args: { threadId: attached.threadId } }
+  },
+  async 'adaptive-submit-response'(t) {
+    const started = await startedAdaptiveCanvas(t)
+    const response = 'Earth attracts the apple because gravity pulls masses together.'
+    const idempotencyKey = 'parity_adaptive_submit_response_01'
+    const requestFingerprint = `sha256:${createHash('sha256').update(JSON.stringify({
+      command: 'submitMasteryAttempt',
+      studySessionId: String(started.studySessionId),
+      expectedSessionRevision: 3,
+      expectedContentRevision: 1,
+      expectedPlanRecordRevision: 5,
+      expectedBlueprintRecordRevision: 3,
+      response,
+      confidence: 4,
+    })).digest('hex')}`
+    await t.run(async ctx => {
+      const activity = await ctx.db.query('learningThreadActivities')
+        .withIndex('by_userId_and_activityId', q => q.eq('userId', userId).eq('activityId', started.activityId))
+        .unique()
+      if (!activity) throw new Error('Expected adaptive activity for submitResponse fixture')
+      const jobId = await ctx.db.insert('learnJobs', {
+        userId,
+        learningVoidId: started.learningVoidId,
+        blueprintRevisionId: started.blueprintRevisionId,
+        studyPlanRevisionId: started.studyPlanRevisionId,
+        studySessionId: started.studySessionId,
+        adaptiveThreadId: started.threadId,
+        adaptiveActivityId: activity._id,
+        type: 'mastery_scoring',
+        status: 'running',
+        revision: 1,
+        idempotencyKey,
+        requestFingerprint,
+        leaseToken: 'parity-adaptive-submit-lease',
+        leaseExpiresAt: CLOCK - 60_000,
+        attempts: 1,
+        createdAt: CLOCK - 120_000,
+        updatedAt: CLOCK - 120_000,
+      })
+      await ctx.db.patch(activity._id, {
+        status: 'scoring',
+        scoringJobId: jobId,
+        submittedResponse: response,
+        submittedConfidence: 4,
+        updatedAt: CLOCK - 60_000,
+      })
+    })
+    return {
+      identity: learner,
+      args: {
+        threadId: started.threadId,
+        activityId: started.activityId,
+        studySessionId: started.studySessionId,
+        expectedSessionRevision: 3,
+        expectedContentRevision: 1,
+        expectedPlanRecordRevision: 5,
+        expectedBlueprintRecordRevision: 3,
+        response,
+        confidence: 4,
+        idempotencyKey,
+      },
+    }
   },
   async 'adaptive-canvas-attach-ready-session'(t) {
     const graph = await entitledAdaptiveCanvas(t)

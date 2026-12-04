@@ -6,12 +6,7 @@ import { CLOCK, environment, SITE } from '../../environment'
 import type { Input } from '../../model'
 import { learner, ordinaryCourse, ordinarySpace, ordinaryUser, signedBetterAuthSession, userId } from './fixtures'
 
-// Ready for #683 additive index-equivalence support: these 4 cases capture and
-// replay identical HTTP 200 / ZIP bytes / writes / fields / queue, differing
-// only because inventoryDigest switches by_userId -> by_owner_pilot /
-// by_userId_and_pilotSpaceId / by_userId_and_pilotScoped (+ 1 empty
-// learnPilotFolderTombstones.by_userId_and_provisionedOnly range).
-export const exportPendingIndexEquivalenceSetup = {
+export const exportAndAuthSetup = {
   async 'export-personal-zip-ordinary'(t: Backend): Promise<Input> {
     const { cookie, identity, userId: ownerId } = await signedBetterAuthSession(t)
     const { folderId, documentId } = await ordinarySpace(t, ownerId, identity)
@@ -97,9 +92,15 @@ export const exportPendingIndexEquivalenceSetup = {
     await ordinarySpace(t)
     return { identity: learner, args: {} }
   },
-} satisfies Record<string, (t: Backend) => Promise<Input>>
-
-export const exportAndAuthSetup = {
+  async 'export-response-receipt-page'(t: Backend): Promise<Input> {
+    await ordinarySpace(t)
+    return {
+      identity: learner,
+      args: {
+        paginationOpts: { numItems: 10, cursor: null },
+      },
+    }
+  },
   async 'export-metadata'(t) {
     await ordinaryUser(t)
     return { identity: learner, args: {} }

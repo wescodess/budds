@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
+import type { Id } from '../../../../convex/_generated/dataModel'
+import { api } from '../../../../convex/_generated/api'
 import type { Backend } from '../../convex-test-adapter'
-import { CLOCK } from '../../environment'
+import { CLOCK, environment } from '../../environment'
 import type { Input } from '../../model'
 import { learner, ordinaryCanvasGraph, ordinaryCourse, ordinarySpace, ordinaryUser, userId } from './fixtures'
 
@@ -169,6 +171,37 @@ async function seedPendingQuizAssessment(t: Backend) {
   })
 }
 
+function quizAssessmentWriteSecret(): string {
+  const secret = environment.QUIZ_ASSESSMENT_WRITE_SECRET
+  if (!secret) throw new Error('Missing pinned QUIZ_ASSESSMENT_WRITE_SECRET')
+  return secret
+}
+
+async function seedClaimedQuizAssessment(t: Backend, mode: 'primary' | 'shadow') {
+  const { attemptId, assessmentId } = await seedPendingQuizAssessment(t)
+  const inputDigest = (mode === 'primary' ? 'b' : 'a').repeat(64)
+  const claimId = mode === 'primary' ? 'parity-record-claim-01' : 'parity-record-shadow-claim-01'
+  await t.run(async ctx => {
+    if (mode === 'primary') {
+      await ctx.db.patch(assessmentId, {
+        inputDigest,
+        claimId,
+        claimedAt: CLOCK - 1_000,
+        leaseExpiresAt: CLOCK + 60_000,
+        attemptCount: 1,
+      })
+    } else {
+      await ctx.db.patch(assessmentId, {
+        shadowInputDigest: inputDigest,
+        shadowClaimId: claimId,
+        shadowClaimedAt: CLOCK - 1_000,
+        shadowLeaseExpiresAt: CLOCK + 60_000,
+      })
+    }
+  })
+  return { attemptId, assessmentId, inputDigest, claimId }
+}
+
 async function seedCourseScopedQuiz(t: Backend) {
   const { folderId } = await ordinarySpace(t)
   const { courseId } = await ordinaryCourse(t, folderId)
@@ -191,15 +224,9 @@ async function seedCourseScopedQuiz(t: Backend) {
   } satisfies Input
 }
 
-// Ready for #683 read-only action classification: performCleanupAttempt is a
-// pure external cleanup action that never writes to Convex, yet static
-// reachability classifies it as a writer requiring persisted Convex writes.
-export const documentActionsPendingClassificationSetup = {
+export const workspaceAndCronsSetup = {
   'document-actions-cleanup-attempt': seedDocumentCleanupAttempt,
   'scheduled-document-actions-cleanup-attempt': seedDocumentCleanupAttempt,
-} satisfies Record<string, (t: Backend) => Promise<Input>>
-
-export const workspaceAndCronsSetup = {
   'tasks-create-internal': seedPendingTaskInternal,
   'scheduled-tasks-create-internal': seedPendingTaskInternal,
   async 'lifecycle-list-learning-voids'(t) {
@@ -308,6 +335,76 @@ export const workspaceAndCronsSetup = {
       },
     }
   },
+  async 'quiz-assessments-record-available'(t) {
+    const { attemptId, assessmentId, inputDigest, claimId } = await seedClaimedQuizAssessment(t, 'primary')
+    return {
+      identity: learner,
+      args: {
+        attemptId,
+        evaluatorSecret: quizAssessmentWriteSecret(),
+        provider: 'laya',
+        modelRevision: 'parity-v1',
+        results: [{
+          assessmentId,
+          inputDigest,
+          claimId,
+          label: 'fully_correct',
+          confidence: 0.95,
+          probabilities: { fullyCorrect: 0.95, partiallyCorrect: 0.03, incorrect: 0.01, uncertain: 0.01 },
+        }],
+      },
+    }
+  },
+  async 'quiz-assessments-record-unavailable'(t) {
+    const { attemptId, assessmentId, inputDigest, claimId } = await seedClaimedQuizAssessment(t, 'primary')
+    return {
+      identity: learner,
+      args: {
+        attemptId,
+        evaluatorSecret: quizAssessmentWriteSecret(),
+        assessmentIds: [assessmentId],
+        inputDigest,
+        claimId,
+        reason: 'timeout',
+        retryable: false,
+      },
+    }
+  },
+  async 'quiz-assessments-record-shadow-available'(t) {
+    const { attemptId, assessmentId, inputDigest, claimId } = await seedClaimedQuizAssessment(t, 'shadow')
+    return {
+      identity: learner,
+      args: {
+        attemptId,
+        evaluatorSecret: quizAssessmentWriteSecret(),
+        provider: 'laya',
+        modelRevision: 'parity-shadow-v1',
+        results: [{
+          assessmentId,
+          inputDigest,
+          claimId,
+          label: 'partially_correct',
+          confidence: 0.85,
+          reviewRequired: false,
+          probabilities: { fullyCorrect: 0.1, partiallyCorrect: 0.85, incorrect: 0.03, uncertain: 0.02 },
+        }],
+      },
+    }
+  },
+  async 'quiz-assessments-record-shadow-unavailable'(t) {
+    const { attemptId, assessmentId, inputDigest, claimId } = await seedClaimedQuizAssessment(t, 'shadow')
+    return {
+      identity: learner,
+      args: {
+        attemptId,
+        evaluatorSecret: quizAssessmentWriteSecret(),
+        assessmentIds: [assessmentId],
+        inputDigest,
+        claimId,
+        reason: 'timeout',
+      },
+    }
+  },
   async 'quizzes-create-with-questions'(t) {
     const { folderId, documentId } = await ordinarySpace(t)
     return {
@@ -346,6 +443,22 @@ export const workspaceAndCronsSetup = {
     const { folderId } = await ordinarySpace(t)
     await ordinaryCourse(t, folderId)
     return { args: { userId, cursor: null } }
+  },
+  async 'course-sections-get-offline-cache-payload'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const { sectionId } = await ordinaryCourse(t, folderId)
+    return { identity: learner, args: { sectionId: sectionId as Id<'courseSections'> } }
+  },
+  async 'course-sections-get-offline-cache-payload-delivery'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const { sectionId } = await ordinaryCourse(t, folderId)
+    return {
+      identity: learner,
+      args: {
+        sectionId: sectionId as Id<'courseSections'>,
+        idempotencyKey: 'parity_offline_cache_delivery_01',
+      },
+    }
   },
   async 'documents-counts-by-folder'(t) {
     await ordinarySpace(t)
@@ -567,6 +680,62 @@ export const workspaceAndCronsSetup = {
       })
     })
     return {}
+  },
+  async 'folders-list-all'(t) {
+    await ordinarySpace(t)
+    return { identity: learner, args: {} }
+  },
+  async 'folders-list-top-level'(t) {
+    await ordinarySpace(t)
+    return { identity: learner, args: {} }
+  },
+  async 'conversations-list-recent'(t) {
+    const { folderId } = await ordinarySpace(t)
+    await t.withIdentity(learner).mutation(api.conversations.createConversation, {
+      folderId,
+      title: 'Ordinary conversation',
+    })
+    return { identity: learner, args: {} }
+  },
+  async 'learn-v2-journey-list-hub'(t) {
+    await ordinaryUser(t, learner)
+    await ordinaryCanvasGraph(t, userId)
+    await t.run(async ctx => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+      if (!user) throw new Error('Ordinary user missing')
+      await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: true, updatedAt: CLOCK } })
+    })
+    return { identity: learner, args: {} }
+  },
+  async 'review-items-get-backlog-count'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const { courseId, sectionId } = await ordinaryCourse(t, folderId)
+    await t.run(async ctx => {
+      await ctx.db.insert('reviewItems', {
+        userId,
+        courseId,
+        sectionId,
+        prompt: 'What pulls apples toward Earth?',
+        answer: 'Gravity',
+        easeFactor: 2.5,
+        interval: 1,
+        repetitions: 1,
+        nextReviewDate: '2026-10-01',
+        flagged: false,
+        createdAt: CLOCK - 86_400_000,
+      })
+    })
+    return { identity: learner, args: {} }
+  },
+  async 'learn-v2-today-get-today'(t) {
+    await ordinaryUser(t, learner)
+    await ordinaryCanvasGraph(t, userId)
+    await t.run(async ctx => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+      if (!user) throw new Error('Ordinary user missing')
+      await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: true, updatedAt: CLOCK } })
+    })
+    return { identity: learner, args: {} }
   },
   async 'cron-recover-expired-blueprint-jobs'(t) {
     const graph = await ordinaryCanvasGraph(t, userId)
