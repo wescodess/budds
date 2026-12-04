@@ -56,10 +56,6 @@ const mutatingPropertyMethods = new Set([
   'push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin',
   'set', 'add', 'delete', 'clear',
 ])
-const readOnlyBindingCallees = new Set([
-  'query', 'mutation', 'action', 'internalQuery', 'internalMutation', 'internalAction', 'httpAction',
-  'defineTeachingRead', 'defineTeachingMutation', 'defineEventHandler', 'defineLearnV2Handler',
-])
 const builtin = new Set(builtinModules.flatMap(name => [name, `node:${name}`]))
 const runtimeSource = /\.[cm]?[jt]sx?$/u
 const runtimePath = /^(?:convex|server|shared|app)\/|^docs\/.*\.json$/u
@@ -374,6 +370,7 @@ function emittedModule(
   builder: (local: string, binding: { specifier: string, imported: string }, exportedName?: string) => boolean,
   pureFactory?: (local: string, binding: { specifier: string, imported: string }) => boolean,
   isConvexExport?: (name: string) => boolean,
+  readOnlyCallee?: (callee: ts.Identifier, binding: { specifier: string, imported: string } | undefined) => boolean,
 ): EmittedModule | undefined {
   const { emitted, printer, bindings, order, sideEffects } = parsed
   const print = (node: ts.Node) => printer.printNode(ts.EmitHint.Unspecified, node, emitted)
@@ -493,6 +490,9 @@ function emittedModule(
     }
     return false
   }
+  const isReadOnlyCallee = readOnlyCallee
+    ? (callee: ts.Identifier) => readOnlyCallee(callee, module.bindings.get(callee.text))
+    : undefined
   const classifyConst = (
     declaration: ts.VariableDeclaration,
     exported: boolean,
@@ -508,7 +508,7 @@ function emittedModule(
     if (!isPureConstValue(init)) return 'impure'
     if (isDeeplyImmutableExpr(init)) return 'immutable'
     const contentsDeeplyImmutable = isShallowContainerOfDeeplyImmutable(init)
-    if (!exported && !isBindingPotentiallyMutated(emitted, name, declaration, contentsDeeplyImmutable, module.bindings)) return 'immutable'
+    if (!exported && !isBindingPotentiallyMutated(emitted, name, declaration, contentsDeeplyImmutable, module.bindings, isReadOnlyCallee)) return 'immutable'
     return 'mutable-pure'
   }
   const addUnit = (name: string, text: string, node: ts.Node, mutable = false) => {
@@ -908,26 +908,19 @@ function isPurePropertyMethodCall(
 
 function isPureCallback(node: ts.Expression, checkExpr: (expr: ts.Expression) => boolean): boolean {
   const fn = unwrapExpression(node)
-  if (ts.isArrowFunction(fn)) {
-    if (!ts.isBlock(fn.body)) return checkExpr(fn.body)
-    return fn.body.statements.every((stmt) => {
-      if (ts.isReturnStatement(stmt)) return !stmt.expression || checkExpr(stmt.expression)
-      if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & NF.Const) !== 0) {
-        return stmt.declarationList.declarations.every(d => !d.initializer || checkExpr(d.initializer))
-      }
-      return false
-    })
+  if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return false
+  if (!fn.parameters.every(param => isPureBindingName(param.name, checkExpr) && (!param.initializer || checkExpr(param.initializer)))) {
+    return false
   }
-  if (ts.isFunctionExpression(fn)) {
-    return fn.body.statements.every((stmt) => {
-      if (ts.isReturnStatement(stmt)) return !stmt.expression || checkExpr(stmt.expression)
-      if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & NF.Const) !== 0) {
-        return stmt.declarationList.declarations.every(d => !d.initializer || checkExpr(d.initializer))
-      }
-      return false
-    })
-  }
-  return false
+  if (!ts.isBlock(fn.body)) return checkExpr(fn.body)
+  return fn.body.statements.every((stmt) => {
+    if (ts.isReturnStatement(stmt)) return !stmt.expression || checkExpr(stmt.expression)
+    if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & NF.Const) !== 0) {
+      return stmt.declarationList.declarations.every(d =>
+        isPureBindingName(d.name, checkExpr) && (!d.initializer || checkExpr(d.initializer)))
+    }
+    return false
+  })
 }
 
 function isPureExpression(
@@ -1042,10 +1035,9 @@ function isBindingPotentiallyMutated(
   ownDecl: ts.VariableDeclaration | undefined,
   contentsDeeplyImmutable: boolean,
   bindings?: ReadonlyMap<string, { specifier: string, imported: string }>,
-  options?: { allowReadOnlyCallees?: boolean },
+  isReadOnlyCallee?: (callee: ts.Identifier) => boolean,
 ): boolean {
   let risky = false
-  const allowReadOnlyCallees = options?.allowReadOnlyCallees ?? true
   const isTransparentWrapper = (n: ts.Node) =>
     ts.isParenthesizedExpression(n) || ts.isNonNullExpression(n)
     || ts.isAsExpression(n) || ts.isSatisfiesExpression(n)
@@ -1084,11 +1076,8 @@ function isBindingPotentiallyMutated(
     }
     return false
   }
-  const isAllowedReadOnlyCallee = (callee: ts.Expression): boolean => {
-    if (!allowReadOnlyCallees || !ts.isIdentifier(callee) || !readOnlyBindingCallees.has(callee.text)) return false
-    if (bindings?.has(callee.text)) return !isNameShadowedAt(callee, callee.text, 'import')
-    return callee.text === 'defineEventHandler' && !isNameShadowedAt(callee, callee.text, 'global')
-  }
+  const isAllowedReadOnlyCallee = (callee: ts.Expression): boolean =>
+    Boolean(isReadOnlyCallee && ts.isIdentifier(callee) && isReadOnlyCallee(callee))
   const scan = (node: ts.Node) => {
     if (risky || isTypeSyntaxNode(node)) return
     if (ts.isIdentifier(node) && node.text === name) {
@@ -2133,14 +2122,16 @@ function parseModule(path: string, source: string): ParsedModule {
           addLocal(name, declaration)
           if (exported) exports.set(name, { kind: 'local', names: [name], node: declaration })
         }
-        if (declaration.initializer) pendingVarDecls.push(declaration)
+        if (declaration.initializer || !ts.isIdentifier(declaration.name)) pendingVarDecls.push(declaration)
       }
       continue
     }
     sideEffects.push(statement)
   }
+  const checkTopLevelPure = (expr: ts.Expression) => isPureExpression(expr, imports, { allowBareSymbol: true })
   for (const declaration of pendingVarDecls) {
-    if (declaration.initializer && !isPureExpression(declaration.initializer, imports, { allowBareSymbol: true })) {
+    if (!isPureBindingName(declaration.name, checkTopLevelPure)
+      || (declaration.initializer && !checkTopLevelPure(declaration.initializer))) {
       sideEffects.push(declaration)
     }
   }
@@ -2279,13 +2270,17 @@ function analyseParsedModule(
     const callee = unwrapExpression(expr.expression)
     if (ts.isIdentifier(callee)) {
       const imp = imports.get(callee.text)
-      return imp && imp.imported !== '*' ? { specifier: imp.specifier, imported: imp.imported } : undefined
+      return imp && imp.imported !== '*' && !isNameShadowedAt(callee, callee.text, 'import')
+        ? { specifier: imp.specifier, imported: imp.imported }
+        : undefined
     }
     if (ts.isPropertyAccessExpression(callee)) {
       const obj = unwrapExpression(callee.expression)
       if (ts.isIdentifier(obj)) {
         const imp = imports.get(obj.text)
-        if (imp?.imported === '*') return { specifier: imp.specifier, imported: callee.name.text }
+        if (imp?.imported === '*' && !isNameShadowedAt(obj, obj.text, 'import')) {
+          return { specifier: imp.specifier, imported: callee.name.text }
+        }
       }
     }
     return undefined
@@ -3920,7 +3915,7 @@ function analyseParsedModule(
       if (frozenArg) return { init: frozenArg, scope: bindingScope }
       if (exported) return undefined
       if (TS.isElementAccessExpression(unwrapped)) return { init, scope: bindingScope }
-      if (isBindingPotentiallyMutated(ownerNode, name, decl, true, imports, { allowReadOnlyCallees: false })) {
+      if (isBindingPotentiallyMutated(ownerNode, name, decl, true, imports)) {
         return undefined
       }
       return { init, scope: bindingScope }
@@ -4574,8 +4569,9 @@ export async function dispositionResolver(
           continue
         }
         if (ts.isVariableStatement(stmt)) {
+          const checkInit = (expr: ts.Expression) => isPureModuleInitExpr(expr, mod, side, true)
           if (!stmt.declarationList.declarations.every(decl =>
-            !decl.initializer || isPureModuleInitExpr(decl.initializer, mod, side, true))) {
+            isPureBindingName(decl.name, checkInit) && (!decl.initializer || checkInit(decl.initializer)))) {
             pure = false
             break
           }
@@ -4646,9 +4642,31 @@ export async function dispositionResolver(
       const resolvedFn = resolveFunctionDeclForSide(resolved, binding.imported, side)
       return Boolean(resolvedFn && isPureHelperBody(resolvedFn.fn, resolvedFn.mod, side, false, 0))
     }
+    const verifiedTeachingFactories = new Set(['defineTeachingRead', 'defineTeachingMutation'])
+    const makeReadOnlyCallee = (
+      pureFactoryCheck: (local: string, binding: { specifier: string, imported: string }) => boolean,
+    ) => (callee: ts.Identifier, binding: { specifier: string, imported: string } | undefined): boolean => {
+      const name = callee.text
+      if (binding) {
+        if (isNameShadowedAt(callee, name, 'import')) return false
+        const resolved = resolveDependency(file, path, binding.specifier)
+        if (!resolved) return false
+        if (resolved === generatedServer && (builderKinds.has(binding.imported) || binding.imported === 'httpAction')) return true
+        if (provedBuilderEdge({ file: resolved, symbol: binding.imported })) return true
+        if (provedRouteWrapperEdge({ file: resolved, symbol: binding.imported })) return true
+        if (resolved === 'npm:locked' && binding.specifier === 'h3' && binding.imported === 'defineEventHandler') return true
+        if (verifiedTeachingFactories.has(binding.imported) && pureFactoryCheck(name, binding)) return true
+        return false
+      }
+      return file.startsWith('server/')
+        && name === 'defineEventHandler'
+        && !isNameShadowedAt(callee, 'defineEventHandler', 'global')
+    }
     const isConvexExport = (name: string) => headConvexExports.has(name) || Boolean(baseConvexExports?.has(name))
-    const base = emittedModule(baseParsed, makeBuilder('base'), makePureFactory('base'), isConvexExport)
-    const head = emittedModule(headParsed, makeBuilder('head'), makePureFactory('head'), isConvexExport)
+    const basePureFactory = makePureFactory('base')
+    const headPureFactory = makePureFactory('head')
+    const base = emittedModule(baseParsed, makeBuilder('base'), basePureFactory, isConvexExport, makeReadOnlyCallee(basePureFactory))
+    const head = emittedModule(headParsed, makeBuilder('head'), headPureFactory, isConvexExport, makeReadOnlyCallee(headPureFactory))
     if (!base || !head) return whole(file)
     if (base.wildcard || head.wildcard) return whole(`${file} (export * re-export)`)
     const evaluation = (module: EmittedModule, side: 'head' | 'base') => {
@@ -5864,7 +5882,9 @@ export async function dispositionResolver(
         for (const inner of stmt.statements) {
           if (ts.isThrowStatement(inner)) return true
           if (ts.isVariableStatement(inner) && (inner.declarationList.flags & NF.Const) !== 0
-            && inner.declarationList.declarations.every(d => d.initializer && isPureExpression(d.initializer, emptyBindings))) {
+            && inner.declarationList.declarations.every(d =>
+              isPureBindingName(d.name, e => isPureExpression(e, emptyBindings))
+              && d.initializer && isPureExpression(d.initializer, emptyBindings))) {
             continue
           }
           return false

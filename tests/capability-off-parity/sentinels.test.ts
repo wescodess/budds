@@ -5506,3 +5506,172 @@ test('resolveConstBindingInit rejects container exports, aliases, helper escapes
   ].join('\n')
   expect(await runCase(honestSpread)).toBeUndefined()
 })
+
+test('verified read-only callees in isBindingPotentiallyMutated and destructuring/callback defaults via isPureBindingName fail closed', async () => {
+  const keep = fixtureEntry('r4Scope', 'keep', 'query')
+  const reader = fixtureEntry('r4Scope', 'reader', 'query')
+  const writer = fixtureEntry('r4Scope', 'writer', 'mutation')
+  const entries = new Map([keep, reader, writer].map(e => [e.id, e]))
+
+  // 1. Unverified imports matching Convex/Nitro callee names (`action`, `defineTeachingMutation`, bare `defineEventHandler` in convex/)
+  //    MUST classify `TAGS` as mutable and propagate writer edits to sibling `reader`.
+  for (const [label, extraFiles, importLine, writerBodyBase, writerBodyHead] of [
+    [
+      'mutating imported action(TAGS) helper',
+      { 'convex/lib/actionHelper.ts': `export const action = (items: string[]) => { items.push('x'); return items.length }\n` },
+      `import { action } from './lib/actionHelper'`,
+      `return action(TAGS)`,
+      `return action(TAGS) + 1`,
+    ],
+    [
+      'pure-bodied imported action(TAGS) helper returning live alias',
+      { 'convex/lib/actionHelper.ts': `export const action = (items: string[]) => ({ leaked: items })\n` },
+      `import { action } from './lib/actionHelper'`,
+      `action(TAGS).leaked.push('c'); return TAGS.length`,
+      `action(TAGS).leaked.push('d'); return TAGS.length`,
+    ],
+    [
+      'unproved mutating defineTeachingMutation({ tags: TAGS }) helper',
+      { 'convex/lib/unprovedTeaching.ts': `export const defineTeachingMutation = (cfg: { tags: string[] }) => { cfg.tags.push('x'); return cfg.tags.length }\n` },
+      `import { defineTeachingMutation } from './lib/unprovedTeaching'`,
+      `return defineTeachingMutation({ tags: TAGS })`,
+      `return defineTeachingMutation({ tags: TAGS }) + 1`,
+    ],
+    [
+      'bare defineEventHandler(TAGS) outside server/',
+      {},
+      ``,
+      `return (defineEventHandler as any)(TAGS)`,
+      `return (defineEventHandler as any)(TAGS) + 1`,
+    ],
+  ] as const) {
+    const mkSrc = (writerBody: string) => [
+      `import { mutation, query } from './_generated/server'`,
+      importLine,
+      `const TAGS = ['a', 'b']`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => TAGS[0] })`,
+      `export const writer = mutation({ args: {}, handler: async () => { ${writerBody} } })`,
+    ].filter(Boolean).join('\n')
+    const base: Record<string, string> = {
+      'convex/_generated/server.js': generatedFixture,
+      ...extraFiles,
+      'convex/r4Scope.ts': mkSrc(writerBodyBase),
+    }
+    await withTempWorkspace(base, async (dir) => {
+      writeFileSync(join(dir, 'convex/r4Scope.ts'), mkSrc(writerBodyHead), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/r4Scope.ts'], entries, { baseSource: file => base[file] })
+      expect(res.affected(reader), `expected ${label} to classify TAGS as mutable`).toContain('shares mutable TAGS')
+      expect(res.affected(keep)).toBeUndefined()
+    })
+  }
+
+  // Positive control: verified generated server `query({ args: FIELDS, ... })` keeps `FIELDS` immutable.
+  const honestArgsBase: Record<string, string> = {
+    'node_modules/convex/package.json': `{"name":"convex","exports":{"./values":"./values.js"}}\n`,
+    'node_modules/convex/values.js': `export const v = { string: () => ({}) }\n`,
+    'convex/_generated/server.js': generatedFixture,
+    'convex/r4Scope.ts': [
+      `import { v } from 'convex/values'`,
+      `import { mutation, query } from './_generated/server'`,
+      `const FIELDS = { tag: v.string() }`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: FIELDS, handler: async () => 'r' })`,
+      `export const writer = mutation({ args: FIELDS, handler: async () => 'v1' })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(honestArgsBase, async (dir) => {
+    writeFileSync(join(dir, 'convex/r4Scope.ts'), honestArgsBase['convex/r4Scope.ts']!.replace(`'v1'`, `'v2'`), 'utf8')
+    const res = await dispositionResolver(dir, ['convex/r4Scope.ts'], entries, { baseSource: file => honestArgsBase[file] })
+    expect(res.affected(writer)).toContain('convex/r4Scope.ts#writer')
+    expect(res.affected(reader)).toBeUndefined()
+    expect(res.affected(keep)).toBeUndefined()
+  })
+
+  // 2a. `const { timeout = computeDefaults() } = RAW` is recorded in `sideEffects` (parseModule)
+  //     and fails `isModuleLoadPure` when imported into a changed module.
+  const defaultsBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/defaults.ts': `let count = 0\nexport const computeDefaults = () => { count += 1; return count }\n`,
+    'convex/lib/destructuredImpure.ts': [
+      `import { computeDefaults } from './defaults'`,
+      `const RAW: { timeout?: number } = {}`,
+      `export const { timeout = computeDefaults() } = RAW`,
+    ].join('\n'),
+    'convex/r4Scope.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `import { computeDefaults } from './lib/defaults'`,
+      `const RAW: { timeout?: number } = {}`,
+      `const { timeout = computeDefaults() } = RAW`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => timeout })`,
+      `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(defaultsBase, async (dir) => {
+    // Editing `defaults.ts` while `r4Scope.ts` is unchanged MUST invalidate untouched sibling `keep` via `sideEffects`.
+    writeFileSync(join(dir, 'convex/lib/defaults.ts'), `let count = 0\nexport const computeDefaults = () => { count += 2; return count }\n`, 'utf8')
+    const resSideEffect = await dispositionResolver(dir, ['convex/lib/defaults.ts'], entries, { baseSource: file => defaultsBase[file] })
+    expect(resSideEffect.affected(keep)).toContain('convex/lib/defaults.ts#computeDefaults')
+
+    // Adding an import of `destructuredImpure.ts` MUST fail `isModuleLoadPure` (`module evaluation order changed`).
+    writeFileSync(join(dir, 'convex/lib/defaults.ts'), defaultsBase['convex/lib/defaults.ts']!, 'utf8')
+    writeFileSync(join(dir, 'convex/r4Scope.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `import { computeDefaults } from './lib/defaults'`,
+      `import { timeout as importedTimeout } from './lib/destructuredImpure'`,
+      `const RAW: { timeout?: number } = {}`,
+      `const { timeout = computeDefaults() } = RAW`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => timeout + importedTimeout })`,
+      `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+    ].join('\n'), 'utf8')
+    const resLoadPure = await dispositionResolver(dir, ['convex/r4Scope.ts'], entries, { baseSource: file => defaultsBase[file] })
+    expect(resLoadPure.affected(keep)).toContain('module evaluation order changed')
+  })
+
+  // 2b. `Array.from([undefined], (x = sideEffect()) => x)` and callback block destructuring defaults fail `isPureCallback`.
+  for (const [label, arrExpr] of [
+    ['callback parameter default', `Array.from([undefined], (x = sideEffect()) => x)`],
+    ['callback block destructuring default', `Array.from([{}], (o: { a?: number }) => { const { a = sideEffect() } = o; return a })`],
+  ] as const) {
+    const cbBase: Record<string, string> = {
+      'convex/_generated/server.js': generatedFixture,
+      'convex/lib/side.ts': `let n = 0\nexport const sideEffect = () => { n += 1; return n }\n`,
+      'convex/lib/cbMod.ts': [
+        `import { sideEffect } from './side'`,
+        `export const ITEMS = ${arrExpr}`,
+      ].join('\n'),
+      'convex/r4Scope.ts': [
+        `import { mutation, query } from './_generated/server'`,
+        `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+        `export const reader = query({ args: {}, handler: async () => 1 })`,
+        `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+      ].join('\n'),
+    }
+    await withTempWorkspace(cbBase, async (dir) => {
+      // Importing `cbMod.ts` MUST fail `isModuleLoadPure` (`module evaluation order changed`).
+      writeFileSync(join(dir, 'convex/r4Scope.ts'), [
+        `import { mutation, query } from './_generated/server'`,
+        `import { ITEMS } from './lib/cbMod'`,
+        `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+        `export const reader = query({ args: {}, handler: async () => ITEMS.length })`,
+        `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+      ].join('\n'), 'utf8')
+      const resMod = await dispositionResolver(dir, ['convex/r4Scope.ts'], entries, { baseSource: file => cbBase[file] })
+      expect(resMod.affected(keep), `expected ${label} to fail isModuleLoadPure`).toContain('module evaluation order changed')
+
+      // Adding the impure Array.from directly in `r4Scope.ts` MUST fail `fileChange` (`top-level statement changed`).
+      writeFileSync(join(dir, 'convex/r4Scope.ts'), [
+        `import { mutation, query } from './_generated/server'`,
+        `import { sideEffect } from './lib/side'`,
+        `const ITEMS = ${arrExpr}`,
+        `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+        `export const reader = query({ args: {}, handler: async () => ITEMS.length })`,
+        `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+      ].join('\n'), 'utf8')
+      const resDirect = await dispositionResolver(dir, ['convex/r4Scope.ts'], entries, { baseSource: file => cbBase[file] })
+      expect(resDirect.affected(keep), `expected ${label} to fail emittedModule purity`).toContain('top-level statement changed')
+    })
+  }
+})
