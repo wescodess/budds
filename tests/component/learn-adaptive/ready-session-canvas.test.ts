@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
+import { flushPromises } from '@vue/test-utils'
 import { getFunctionName } from 'convex/server'
 import { prepareAdaptiveCommand } from '~~/shared/adaptive-command-authority'
 import { adaptiveRecoveryCopy } from '~~/shared/learn-adaptive-recovery'
@@ -759,6 +760,7 @@ describe('ready adaptive Canvas', () => {
     ['stale_revision', { kind: 'conflict', code: 'stale_revision', expectedRevision: 2, actualRevision: 3, authority: 'convex' }],
     ['duplicate_key', { kind: 'conflict', code: 'duplicate_key', expectedRevision: 2, actualRevision: 2, authority: 'convex' }],
     ['thread_not_active', { kind: 'blocked', code: 'thread_not_active', message: 'Thread lifecycle does not accept this command', retryable: false }],
+    ['idempotency_conflict', { kind: 'rejected', version: 'learn-v2.responses.v1', reasonCode: 'idempotency_conflict' }],
   ])('keeps the draft and retries with a fresh key after a %s result', async (_code, rejection) => {
     stage.mockResolvedValueOnce(rejection).mockResolvedValueOnce({ kind: 'ok', revision: 4 })
     const Comp = await import('~/components/learn-adaptive/ReadySessionCanvas.vue')
@@ -779,6 +781,177 @@ describe('ready adaptive Canvas', () => {
     expect(stage.mock.calls[1]?.[0]).toMatchObject({ expectedRevision: 3, response: 'My answer.', confidence: 4 })
     await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1))
     expect(wrapper.find('[data-testid="learn-canvas-error"]').exists()).toBe(false)
+  })
+
+  describe('incomplete verification', () => {
+    const retryable = { kind: 'retryable', version: 'learn-v2.responses.v1', reasonCode: 'verification_incomplete' }
+    const started = { ...canvas, status: 'started', activity: { ...canvas.activity, status: 'started' } }
+    const submitButton = (wrapper: Awaited<ReturnType<typeof mountSuspended>>) => wrapper.get('[data-testid="learn-canvas-submit"]')
+    async function answered() {
+      const Comp = await import('~/components/learn-adaptive/ReadySessionCanvas.vue')
+      const wrapper = await mountSuspended(Comp.default, { props: { canvas: started } })
+      await wrapper.get('[data-testid="learn-canvas-continue"]').trigger('click')
+      await wrapper.get('[data-testid="learn-canvas-response"]').setValue('My answer.')
+      await wrapper.get('[data-testid="learn-canvas-confidence-4"]').setValue()
+      return wrapper
+    }
+    async function withFakeTimers(run: () => Promise<void>) {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try { await run() }
+      finally { vi.useRealTimers() }
+    }
+
+    it('keeps the key and retries automatically with the same payload instead of reporting a stale Canvas', async () => {
+      stage.mockResolvedValueOnce(retryable).mockResolvedValueOnce(retryable).mockResolvedValueOnce({ kind: 'ok', revision: 3 })
+      const wrapper = await answered()
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(stage).toHaveBeenCalledTimes(1)
+        expect(submitButton(wrapper).text()).toBe('Submitting…')
+        expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+        await vi.advanceTimersByTimeAsync(500)
+        expect(stage).toHaveBeenCalledTimes(2)
+        await vi.advanceTimersByTimeAsync(1_500)
+        expect(stage).toHaveBeenCalledTimes(3)
+      })
+      expect(stage.mock.calls[1]?.[0]).toEqual(stage.mock.calls[0]?.[0])
+      expect(stage.mock.calls[2]?.[0]).toEqual(stage.mock.calls[0]?.[0])
+      await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1))
+      expect(submit).toHaveBeenCalledWith(expect.objectContaining({ response: 'My answer.', confidence: 4 }))
+      expect(wrapper.text()).not.toContain('changed in another session')
+    })
+
+    it('settles on the draft-kept retry message after bounded attempts and reuses the key manually', async () => {
+      stage.mockResolvedValueOnce(retryable).mockResolvedValueOnce(retryable).mockResolvedValueOnce(retryable).mockResolvedValueOnce(retryable)
+        .mockResolvedValueOnce({ kind: 'ok', revision: 3 })
+      const wrapper = await answered()
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(500 + 1_500 + 4_000)
+        expect(stage).toHaveBeenCalledTimes(4)
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(stage).toHaveBeenCalledTimes(4)
+      })
+      expect(new Set(stage.mock.calls.map(([args]) => JSON.stringify(args))).size).toBe(1)
+      expect(wrapper.get('[role="alert"]').text()).toBe('Submission did not confirm. Your draft remains here. Retry submission to reconcile it.')
+      expect(wrapper.text()).not.toContain('changed in another session')
+      expect((wrapper.get('[data-testid="learn-canvas-response"]').element as HTMLTextAreaElement).value).toBe('My answer.')
+      expect(submit).not.toHaveBeenCalled()
+      await submitButton(wrapper).trigger('click')
+      await vi.waitFor(() => expect(stage).toHaveBeenCalledTimes(5))
+      expect(stage.mock.calls[4]?.[0]).toEqual(stage.mock.calls[0]?.[0])
+      await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1))
+    })
+
+    it('rotates the key when the draft changes after retries run out', async () => {
+      stage.mockResolvedValueOnce(retryable).mockResolvedValueOnce(retryable).mockResolvedValueOnce(retryable).mockResolvedValueOnce(retryable)
+      const wrapper = await answered()
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(6_000)
+      })
+      await vi.waitFor(() => expect(wrapper.find('[role="alert"]').exists()).toBe(true))
+      await wrapper.get('[data-testid="learn-canvas-response"]').setValue('My revised answer.')
+      await submitButton(wrapper).trigger('click')
+      await vi.waitFor(() => expect(stage).toHaveBeenCalledTimes(5))
+      expect(stage.mock.calls[4]?.[0].idempotencyKey).not.toBe(stage.mock.calls[0]?.[0].idempotencyKey)
+      expect(stage.mock.calls[4]?.[0]).toMatchObject({ response: 'My revised answer.', confidence: 4 })
+    })
+
+    it('stops retrying while offline and keeps the key for the next submit', async () => {
+      stage.mockResolvedValueOnce(retryable)
+      const wrapper = await answered()
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        isOnline.value = false
+        await nextTick()
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(stage).toHaveBeenCalledTimes(1)
+        isOnline.value = true
+        await nextTick()
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(stage).toHaveBeenCalledTimes(1)
+      })
+      expect(wrapper.get('[role="alert"]').text()).toContain('Your draft remains here')
+      await submitButton(wrapper).trigger('click')
+      await vi.waitFor(() => expect(stage).toHaveBeenCalledTimes(2))
+      expect(stage.mock.calls[1]?.[0]).toEqual(stage.mock.calls[0]?.[0])
+    })
+
+    it('cancels the backoff when the activity changes', async () => {
+      stage.mockResolvedValue(retryable)
+      const wrapper = await answered()
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        await wrapper.setProps({ canvas: { ...started, activity: { ...started.activity, id: 'ready-session:session_2' } } })
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(stage).toHaveBeenCalledTimes(1)
+      expect(wrapper.text()).not.toContain('Submission did not confirm')
+      wrapper.unmount()
+    })
+
+    it('uses a fresh key for a submit on the new activity after a mid-backoff activity change', async () => {
+      stage.mockResolvedValueOnce(retryable).mockResolvedValue({ kind: 'ok', revision: 3 })
+      const wrapper = await answered()
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        await wrapper.setProps({ canvas: { ...started, activity: { ...started.activity, id: 'ready-session:session_2' } } })
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(stage).toHaveBeenCalledTimes(1)
+      await submitButton(wrapper).trigger('click')
+      await vi.waitFor(() => expect(stage).toHaveBeenCalledTimes(2))
+      expect(stage.mock.calls[1]?.[0]).toMatchObject({ activityId: 'ready-session:session_2', response: 'My answer.', confidence: 4 })
+      expect(stage.mock.calls[1]?.[0].idempotencyKey).not.toBe(stage.mock.calls[0]?.[0].idempotencyKey)
+      wrapper.unmount()
+    })
+
+    it('drops a late transport failure from the previous activity', async () => {
+      let fail!: (cause: Error) => void
+      stage.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject }))
+      const wrapper = await answered()
+      await submitButton(wrapper).trigger('click')
+      await vi.waitFor(() => expect(stage).toHaveBeenCalledTimes(1))
+      await wrapper.setProps({ canvas: { ...started, activity: { ...started.activity, id: 'ready-session:session_2' } } })
+      fail(new Error('timeout before commit'))
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('Submission did not confirm')
+      wrapper.unmount()
+    })
+
+    it('cancels the backoff on unmount without another stage or score', async () => {
+      stage.mockResolvedValue(retryable)
+      const wrapper = await answered()
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(stage).toHaveBeenCalledTimes(1)
+        wrapper.unmount()
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(stage).toHaveBeenCalledTimes(1)
+      expect(submit).not.toHaveBeenCalled()
+    })
+
+    it.each([['incomplete', retryable], ['staged', { kind: 'ok', revision: 3 }]])('fires no command after unmount when an in-flight stage resolves %s', async (_name, outcome) => {
+      let finish!: (value: unknown) => void
+      stage.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve })).mockResolvedValue(retryable)
+      const wrapper = await answered()
+      await withFakeTimers(async () => {
+        await submitButton(wrapper).trigger('click')
+        await vi.advanceTimersByTimeAsync(0)
+        wrapper.unmount()
+        finish(outcome)
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(stage).toHaveBeenCalledTimes(1)
+      expect(submit).not.toHaveBeenCalled()
+    })
   })
 
   it('shows a saved unconfirmed scoring outcome and reconciles with the same key', async () => {

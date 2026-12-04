@@ -245,6 +245,128 @@ describe('LearnV2TodaySession', () => {
     isOnline.value = true; await wrapper.vm.$nextTick(); await wrapper.find('[data-testid="learn-v2-score-retry"]').trigger('click')
     await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(2)); expect(submit.mock.calls[1]![0].idempotencyKey).toBe(first)
   })
+  it('retries an incomplete verification with the same request, then reports a retryable error without feedback', async () => {
+    const incomplete = { status: 'blocked', code: 'verification_incomplete', message: 'The response could not be accepted.', retryable: true }
+    submit.mockReset().mockResolvedValueOnce(incomplete).mockResolvedValueOnce(incomplete).mockResolvedValueOnce(incomplete).mockResolvedValueOnce(incomplete)
+      .mockResolvedValueOnce({ status: 'completed', scorePercent: 80, state: 'independent' })
+    const wrapper = await mount({ assessmentOpportunityId: 'opportunity_1' }); await startSession(wrapper); await reachConfidence(wrapper)
+    await wrapper.find('textarea[aria-label="Teach it back"]').setValue('teach'); await wrapper.find('input[value="4"]').setValue()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await wrapper.find('[data-testid="learn-v2-submit"]').trigger('click')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(submit).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(500 + 1_500 + 4_000)
+      expect(submit).toHaveBeenCalledTimes(4)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(submit).toHaveBeenCalledTimes(4)
+    }
+    finally { vi.useRealTimers() }
+    expect(new Set(submit.mock.calls.map(([args]) => JSON.stringify(args))).size).toBe(1)
+    expect(wrapper.get('[data-testid="learn-v2-error"]').text()).toBe('Could not submit your response. Try again.')
+    expect(wrapper.get('[data-testid="learn-v2-error"]').attributes('role')).toBe('alert')
+    expect(wrapper.find('[data-testid="learn-v2-feedback"]').exists()).toBe(false)
+    expect(wrapper.emitted('completed')).toBeUndefined()
+    expect(wrapper.text()).not.toContain('Score:')
+    await wrapper.find('[data-testid="learn-v2-submit"]').trigger('click')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Score: 80%'))
+    expect(submit.mock.calls[4]![0]).toEqual(submit.mock.calls[0]![0])
+  })
+  async function reachSubmit(wrapper: any, value = '4') {
+    await startSession(wrapper); await reachConfidence(wrapper)
+    await wrapper.find('textarea[aria-label="Teach it back"]').setValue('teach'); await wrapper.find(`input[value="${value}"]`).setValue()
+  }
+  async function exhaustIncomplete(wrapper: any) {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await wrapper.find('[data-testid="learn-v2-submit"]').trigger('click')
+      await vi.advanceTimersByTimeAsync(500 + 1_500 + 4_000)
+    }
+    finally { vi.useRealTimers() }
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-v2-error"]').exists()).toBe(true))
+  }
+  const incompleteResult = { status: 'blocked', code: 'verification_incomplete', message: 'The response could not be accepted.', retryable: true }
+  it.each([
+    ['non-retryable blocked', { status: 'blocked', code: 'adaptive_gate_unavailable', message: 'Adaptive scoring is unavailable.', retryable: false }, true],
+    ['denied', { status: 'denied', code: 'adaptive_activity_authority_unavailable', message: 'Adaptive scoring is unavailable.', retryable: false }, true],
+    ['invalid', { status: 'invalid', code: 'unavailable', message: 'The response could not be accepted.', retryable: false }, true],
+    ['retryable blocked', { status: 'blocked', code: 'adaptive_concurrency_cap', message: 'Adaptive scoring is unavailable.', retryable: true }, false],
+  ] as const)('keeps a result that is %s out of feedback and offers a retry', async (_name, outcome, rotates) => {
+    submit.mockReset().mockResolvedValueOnce(outcome).mockResolvedValueOnce({ status: 'completed', scorePercent: 80, state: 'independent' })
+    const wrapper = await mount({ assessmentOpportunityId: 'opportunity_1' }); await reachSubmit(wrapper)
+    await wrapper.find('[data-testid="learn-v2-submit"]').trigger('click')
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-v2-error"]').exists()).toBe(true))
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="learn-v2-error"]').text()).toBe('Could not submit your response. Try again.')
+    expect(wrapper.get('[data-testid="learn-v2-error"]').attributes('role')).toBe('alert')
+    expect(wrapper.find('[data-testid="learn-v2-feedback"]').exists()).toBe(false)
+    expect(wrapper.emitted('completed')).toBeUndefined()
+    await wrapper.find('[data-testid="learn-v2-submit"]').trigger('click')
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(2))
+    expect(submit.mock.calls[1]![0].idempotencyKey === submit.mock.calls[0]![0].idempotencyKey).toBe(!rotates)
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Score: 80%'))
+    expect(wrapper.emitted('completed')).toHaveLength(1)
+  })
+  it.each([
+    ['scoring_pending', false], ['retryable_failure', true], ['reconciliation_required', false], ['invalid', false], ['disabled', false], ['unavailable', false],
+    ['provider_outcome_requires_reconciliation', false],
+  ] as const)('keeps the key and offers Retry scoring when a saved response returns blocked %s', async (code, retryable) => {
+    submit.mockReset().mockResolvedValueOnce({ status: 'blocked', code, message: 'Scoring is pending.', retryable })
+      .mockResolvedValueOnce({ status: 'completed', scorePercent: 80, state: 'independent' })
+    const wrapper = await mount({ assessmentOpportunityId: 'opportunity_1' }); await reachSubmit(wrapper)
+    await wrapper.find('[data-testid="learn-v2-submit"]').trigger('click')
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-v2-score-pending"]').exists()).toBe(true))
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="learn-v2-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="learn-v2-feedback"]').exists()).toBe(false)
+    expect(wrapper.emitted('completed')).toBeUndefined()
+    await wrapper.find('[data-testid="learn-v2-score-retry"]').trigger('click')
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(2))
+    expect(submit.mock.calls[1]![0]).toEqual(submit.mock.calls[0]![0])
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Score: 80%'))
+    expect(wrapper.emitted('completed')).toHaveLength(1)
+  })
+  it('rotates the request key when confidence changes after incomplete-verification retries run out', async () => {
+    submit.mockReset().mockResolvedValueOnce(incompleteResult).mockResolvedValueOnce(incompleteResult).mockResolvedValueOnce(incompleteResult).mockResolvedValueOnce(incompleteResult)
+      .mockResolvedValueOnce({ status: 'completed', scorePercent: 80, state: 'independent' })
+    const wrapper = await mount({ assessmentOpportunityId: 'opportunity_1' }); await reachSubmit(wrapper)
+    await exhaustIncomplete(wrapper)
+    expect(submit).toHaveBeenCalledTimes(4)
+    await wrapper.find('input[value="2"]').setValue()
+    await wrapper.find('[data-testid="learn-v2-submit"]').trigger('click')
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(5))
+    expect(submit.mock.calls[4]![0]).toMatchObject({ confidence: 2 })
+    expect(submit.mock.calls[4]![0].idempotencyKey).not.toBe(submit.mock.calls[0]![0].idempotencyKey)
+  })
+  it('cancels an incomplete-verification backoff when the session changes', async () => {
+    submit.mockReset().mockResolvedValue(incompleteResult)
+    const wrapper = await mount({ assessmentOpportunityId: 'opportunity_1' }); await reachSubmit(wrapper)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await wrapper.find('[data-testid="learn-v2-submit"]').trigger('click')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(submit).toHaveBeenCalledTimes(1)
+      await wrapper.setProps({ candidate: { ...candidate, assessmentOpportunityId: 'opportunity_1', studySessionId: 'session_2' } })
+      await vi.advanceTimersByTimeAsync(60_000)
+    }
+    finally { vi.useRealTimers() }
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="learn-v2-error"]').exists()).toBe(false)
+  })
+  it('cancels an incomplete-verification backoff on unmount', async () => {
+    submit.mockReset().mockResolvedValue({ status: 'blocked', code: 'verification_incomplete', message: 'The response could not be accepted.', retryable: true })
+    const wrapper = await mount({ assessmentOpportunityId: 'opportunity_1' }); await startSession(wrapper); await reachConfidence(wrapper)
+    await wrapper.find('textarea[aria-label="Teach it back"]').setValue('teach'); await wrapper.find('input[value="4"]').setValue()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await wrapper.find('[data-testid="learn-v2-submit"]').trigger('click')
+      await vi.advanceTimersByTimeAsync(0)
+      wrapper.unmount()
+      await vi.advanceTimersByTimeAsync(60_000)
+    }
+    finally { vi.useRealTimers() }
+    expect(submit).toHaveBeenCalledTimes(1)
+  })
   it('announces and displays server feedback and next review', async () => {
     const wrapper = await mount(); await startSession(wrapper); await reachConfidence(wrapper)
     await wrapper.find('textarea[aria-label="Teach it back"]').setValue('teach'); await wrapper.find('input[value="5"]').setValue(); await wrapper.find('[data-testid="learn-v2-submit"]').trigger('click')
