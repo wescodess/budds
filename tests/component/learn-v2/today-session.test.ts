@@ -93,6 +93,21 @@ describe('LearnV2TodaySession', () => {
     await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
     expect(wrapper.get('[data-testid="learn-v2-assistance-consequence"]').text()).toContain('guided')
   })
+  it('names the Leave button by its visible text and gives each disclosure summary a 24px target', async () => {
+    const wrapper = await mount()
+    const leave = wrapper.get('[data-testid="learn-v2-leave"]')
+    expect(leave.attributes('aria-label')).toBeUndefined()
+    expect(leave.attributes('aria-labelledby')).toBeUndefined()
+    const labels = leave.findAll('span').map((span: any) => ({ text: span.text(), classes: span.classes() }))
+    expect(labels).toEqual([
+      { text: 'Back to workspace', classes: ['hidden', 'sm:inline'] },
+      { text: 'Leave', classes: ['sm:hidden'] },
+    ])
+    expect(leave.get('svg').attributes('aria-hidden')).toBe('true')
+    for (const id of ['learn-v2-evidence-context', 'learn-v2-accessibility-preferences']) {
+      expect(wrapper.get(`[data-testid="${id}"] summary`).classes()).toContain('min-h-6')
+    }
+  })
   it('acknowledges first value only after supported content is rendered', async () => {
     content.value = null
     const wrapper = await mount(); await startSession(wrapper)
