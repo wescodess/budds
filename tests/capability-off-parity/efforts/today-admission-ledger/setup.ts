@@ -1,5 +1,7 @@
 import { api, internal } from '../../../../convex/_generated/api'
+import type { Id } from '../../../../convex/_generated/dataModel'
 import type { Backend } from '../../convex-test-adapter'
+import { CLOCK } from '../../environment'
 import type { Input } from '../../model'
 
 const learner = { name: 'Ordinary learner', tokenIdentifier: 'https://fixture.invalid|today-learner' }
@@ -103,6 +105,79 @@ async function entitledLearner(t: Backend) {
   await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: learner.tokenIdentifier, enabled: true })
 }
 
+const planSchedulingInput = {
+  version: 'learn-v2.schedule-input.v1' as const,
+  timezone: 'UTC',
+  startLocalDate: '2026-10-05',
+  targetLocalDate: '2026-10-09',
+  sessionMinutes: 30,
+  minRestMinutes: 0,
+  availability: [
+    { weekday: 1, start: '09:00', end: '13:00' },
+    { weekday: 2, start: '09:00', end: '13:00' },
+    { weekday: 3, start: '09:00', end: '13:00' },
+    { weekday: 4, start: '09:00', end: '13:00' },
+    { weekday: 5, start: '09:00', end: '13:00' },
+  ],
+  blackoutDates: [] as string[],
+  reviewIntervalsDays: [1],
+}
+
+async function ordinaryPlanBlueprint(t: Backend) {
+  await entitledLearner(t)
+  const owner = t.withIdentity(learner)
+  const folderId = await owner.mutation(api.folders.createFolder, { name: 'Parity plan sources' })
+  const learningVoid = await owner.mutation(api.learnV2Lifecycle.createLearningVoid, {
+    folderId, title: 'Parity plan void', idempotencyKey: 'setup-plan-void',
+  })
+  const blueprint = await owner.mutation(api.learnV2Lifecycle.createBlueprintDraft, {
+    learningVoidId: learningVoid!._id, expectedVoidRevision: 1, idempotencyKey: 'setup-plan-blueprint',
+  })
+  await t.run(async (ctx) => {
+    await ctx.db.patch(learningVoid!._id, { status: 'plan_review', activeBlueprintRevisionId: blueprint!._id, revision: 5 })
+    await ctx.db.patch(blueprint!._id, { status: 'accepted', recordRevision: 4 })
+    for (const order of [0, 1]) {
+      await ctx.db.insert('learnObjectives', {
+        userId: learner.tokenIdentifier, blueprintRevisionId: blueprint!._id, order,
+        title: `Objective ${order + 1}`, estimatedMinutes: 30,
+      })
+    }
+  })
+  return { owner, learningVoidId: learningVoid!._id, blueprintRevisionId: blueprint!._id }
+}
+
+async function ordinaryPlanPreview(t: Backend) {
+  const scope = await ordinaryPlanBlueprint(t)
+  const preview = await scope.owner.mutation(api.learnV2Plans.createPlanPreview, {
+    learningVoidId: scope.learningVoidId,
+    blueprintRevisionId: scope.blueprintRevisionId,
+    expectedVoidRevision: 5,
+    expectedBlueprintRecordRevision: 4,
+    idempotencyKey: 'setup-plan-preview',
+    schedulingInput: planSchedulingInput,
+  })
+  const studyPlanRevisionId = preview._id as Id<'studyPlanRevisions'>
+  return { ...scope, studyPlanRevisionId }
+}
+
+async function ordinaryAcceptedPlan(t: Backend) {
+  const scope = await ordinaryPlanPreview(t)
+  await scope.owner.mutation(api.learnV2Plans.acceptPlanPreview, {
+    studyPlanRevisionId: scope.studyPlanRevisionId,
+    expectedVoidRevision: 5,
+    expectedPlanRecordRevision: 1,
+    idempotencyKey: 'setup-plan-accept',
+  })
+  const firstSession = await t.run(async ctx =>
+    await ctx.db.query('studySessions')
+      .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+        q.eq('userId', learner.tokenIdentifier).eq('studyPlanRevisionId', scope.studyPlanRevisionId))
+      .first(),
+  )
+  if (!firstSession) throw new Error('Expected a scheduled study session')
+  return { ...scope, firstSession }
+}
+
 export const setup = {
   // Cron & Today
   async 'coverage-cron-disabled'(t) {
@@ -160,6 +235,88 @@ export const setup = {
   async 'scheduled-plan-reflow-budget-disabled'(t) {
     await entitledLearner(t)
     return { args: planReflow }
+  },
+  async 'plan-preview-create'(t) {
+    const scope = await ordinaryPlanBlueprint(t)
+    return {
+      identity: learner,
+      args: {
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        expectedVoidRevision: 5,
+        expectedBlueprintRecordRevision: 4,
+        idempotencyKey: 'parity-plan-create',
+        schedulingInput: planSchedulingInput,
+      },
+    }
+  },
+  async 'plan-preview-read'(t) {
+    const scope = await ordinaryPlanPreview(t)
+    return { identity: learner, args: { studyPlanRevisionId: scope.studyPlanRevisionId } }
+  },
+  async 'plan-preview-edit'(t) {
+    const scope = await ordinaryPlanPreview(t)
+    return {
+      identity: learner,
+      args: {
+        studyPlanRevisionId: scope.studyPlanRevisionId,
+        expectedPlanRecordRevision: 1,
+        expectedVoidRevision: 5,
+        expectedBlueprintRecordRevision: 4,
+        changeReason: 'session_length_changed',
+        idempotencyKey: 'parity-plan-edit',
+        schedulingInput: { ...planSchedulingInput, sessionMinutes: 45 },
+      },
+    }
+  },
+  async 'plan-preview-accept'(t) {
+    const scope = await ordinaryPlanPreview(t)
+    return {
+      identity: learner,
+      args: {
+        studyPlanRevisionId: scope.studyPlanRevisionId,
+        expectedVoidRevision: 5,
+        expectedPlanRecordRevision: 1,
+        idempotencyKey: 'parity-plan-accept',
+      },
+    }
+  },
+  async 'plan-expired-bulk'(t) {
+    const scope = await ordinaryAcceptedPlan(t)
+    await t.run(ctx => ctx.db.patch(scope.firstSession._id, {
+      scheduledStartAt: CLOCK - 7_200_000,
+      scheduledEndAt: CLOCK - 3_600_000,
+    }))
+    return {
+      identity: learner,
+      args: { learningVoidId: scope.learningVoidId, idempotencyKey: 'parity-plan-bulk-missed' },
+    }
+  },
+  async 'plan-session-missed'(t) {
+    const scope = await ordinaryAcceptedPlan(t)
+    await t.run(ctx => ctx.db.patch(scope.firstSession._id, {
+      scheduledStartAt: CLOCK - 7_200_000,
+      scheduledEndAt: CLOCK - 3_600_000,
+    }))
+    return {
+      identity: learner,
+      args: {
+        studySessionId: scope.firstSession._id,
+        expectedSessionRevision: scope.firstSession.revision,
+        idempotencyKey: 'parity-plan-single-missed',
+      },
+    }
+  },
+  async 'plan-reflow-future'(t) {
+    const scope = await ordinaryAcceptedPlan(t)
+    return {
+      identity: learner,
+      args: {
+        studyPlanRevisionId: scope.studyPlanRevisionId,
+        expectedPlanRecordRevision: 2,
+        idempotencyKey: 'parity-plan-reflow-future',
+      },
+    }
   },
 
   // DueWork
