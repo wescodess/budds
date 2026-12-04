@@ -5017,5 +5017,215 @@ test('resolveConstantTableStrings rejects shadowed parameters and exported non-f
     ].join('\n'), 'utf8')
     const exportedFrozen = await dispositionResolver(dir, [], entries)
     expect(exportedFrozen.measurementOnly(synPurge, liveMeasurementTables)).toBeUndefined()
+
+    // 4. Spread of exported non-frozen array, spread of mutated array, and `export default TABLES` all fail closed
+    const badTuples = [
+      [
+        `import { mutation } from './_generated/server'`,
+        `export const EXPORTED_TABLES = ['learnPostSealTeachingSources'] as const`,
+        `const ALL = [...EXPORTED_TABLES] as const`,
+        `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(ALL[args.i]!).collect() })`,
+      ].join('\n'),
+      [
+        `import { mutation } from './_generated/server'`,
+        `const MUT_TABLES = ['learnPostSealTeachingSources']`,
+        `const ALL_MUT = [...MUT_TABLES] as const`,
+        `export const mutate = () => { MUT_TABLES.push('users') }`,
+        `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(ALL_MUT[args.i]!).collect() })`,
+      ].join('\n'),
+      [
+        `import { mutation } from './_generated/server'`,
+        `const TABLES = ['learnPostSealTeachingSources'] as const`,
+        `export default TABLES`,
+        `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+      ].join('\n'),
+    ]
+    for (const src of badTuples) {
+      writeFileSync(join(dir, 'convex/shadowTuple.ts'), src, 'utf8')
+      const res = await dispositionResolver(dir, [], entries)
+      expect(res.measurementOnly(synPurge, liveMeasurementTables), `expected Proof (c) to reject:\n${src}`).toContain('unresolved table access')
+    }
+  })
+})
+
+test('unproved call-time side-effecting builders, .some()/destructuring mutations, immutable string methods, and threaded bindings in isPureExpression behave soundly', async () => {
+  const keep = fixtureEntry('r2Scope', 'keep', 'query')
+  const reader = fixtureEntry('r2Scope', 'reader', 'query')
+  const writer = fixtureEntry('r2Scope', 'writer', 'mutation')
+  const entries = new Map([keep, reader, writer].map(e => [e.id, e]))
+
+  // 1a. Load-pure unproved builder with call-time side effect (`count += 1`) MUST NOT bypass head.state
+  const unprovedCallSideEffectBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/callSideBuilder.ts': [
+      `import { query as genQuery } from '../_generated/server'`,
+      `let count = 0`,
+      `export const query = (d: any) => { count += 1; return genQuery(d) }`,
+    ].join('\n'),
+    'convex/lib/helperUsingUnproved.ts': [
+      `import { query } from './callSideBuilder'`,
+      `export const wrapped = query({ args: {}, handler: async () => 1 })`,
+    ].join('\n'),
+    'convex/r2Scope.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => 'r' })`,
+      `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(unprovedCallSideEffectBase, async (dir) => {
+    const unprovedBuilderStatus = provedStatus('convex/lib/callSideBuilder.ts', [], {
+      builders: { query: 'query' },
+      gaps: [['query', 'no suite case for query']],
+    })
+    // Swapping `reader` to the unproved side-effecting builder fails closed on the whole file
+    writeFileSync(join(dir, 'convex/r2Scope.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `import { query as sideQuery } from './lib/callSideBuilder'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = sideQuery({ args: {}, handler: async () => 'r' })`,
+      `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+    ].join('\n'), 'utf8')
+    const callSideRes = await dispositionResolver(dir, ['convex/r2Scope.ts'], entries, {
+      baseSource: file => unprovedCallSideEffectBase[file],
+      proved: unprovedBuilderStatus,
+    })
+    expect(callSideRes.affected(keep)).toContain('top-level statement changed')
+
+    // 1b. Importing a helper module that invokes `query(...)` from the unproved side-effecting builder fails load-purity
+    writeFileSync(join(dir, 'convex/r2Scope.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `import { wrapped } from './lib/helperUsingUnproved'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => Boolean(wrapped) })`,
+      `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+    ].join('\n'), 'utf8')
+    const helperImpRes = await dispositionResolver(dir, ['convex/r2Scope.ts'], entries, {
+      baseSource: file => unprovedCallSideEffectBase[file],
+      proved: unprovedBuilderStatus,
+    })
+    expect(helperImpRes.affected(keep)).toContain('module evaluation order changed')
+  })
+
+  // 2. `.some()`/`.every()` on nested mutable containers & destructuring assignment/loop targets propagate mutable state;
+  //    immutable primitive string methods (`.toLowerCase()`, `.startsWith()`, `.split()`) stay immutable.
+  const mutCases: Array<{ label: string, decl: string, baseWriter: string, headWriter: string, readerExpr: string }> = [
+    {
+      label: '.some() nested element mutation',
+      decl: `const CACHE = { items: [{ id: 'a', seen: false }] }`,
+      baseWriter: `CACHE.items.some(item => { item.seen = true; return true }); return 1`,
+      headWriter: `CACHE.items.some(item => { item.seen = false; return true }); return 1`,
+      readerExpr: `CACHE.items.length`,
+    },
+    {
+      label: '.every() nested element mutation',
+      decl: `const CACHE = { items: [{ id: 'a', seen: false }] }`,
+      baseWriter: `CACHE.items.every(item => { item.seen = true; return true }); return 1`,
+      headWriter: `CACHE.items.every(item => { item.seen = false; return true }); return 1`,
+      readerExpr: `CACHE.items.length`,
+    },
+    {
+      label: 'array destructuring assignment [STATE.count] = [2]',
+      decl: `const STATE = { count: 0 }`,
+      baseWriter: `[STATE.count] = [1]; return STATE.count`,
+      headWriter: `[STATE.count] = [2]; return STATE.count`,
+      readerExpr: `STATE.count`,
+    },
+    {
+      label: 'object destructuring assignment ({ a: STATE.count } = obj)',
+      decl: `const STATE = { count: 0 }`,
+      baseWriter: `({ a: STATE.count } = { a: 1 }); return STATE.count`,
+      headWriter: `({ a: STATE.count } = { a: 2 }); return STATE.count`,
+      readerExpr: `STATE.count`,
+    },
+    {
+      label: 'for..of destructuring loop target for ([STATE.count] of pairs)',
+      decl: `const STATE = { count: 0 }`,
+      baseWriter: `for ([STATE.count] of [[1]]) {} return STATE.count`,
+      headWriter: `for ([STATE.count] of [[2]]) {} return STATE.count`,
+      readerExpr: `STATE.count`,
+    },
+  ]
+  for (const tc of mutCases) {
+    const mkSrc = (writerBody: string) => [
+      `import { mutation, query } from './_generated/server'`,
+      tc.decl,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => ${tc.readerExpr} })`,
+      `export const writer = mutation({ args: {}, handler: async () => { ${writerBody} } })`,
+    ].join('\n')
+    const base: Record<string, string> = {
+      'convex/_generated/server.js': generatedFixture,
+      'convex/r2Scope.ts': mkSrc(tc.baseWriter),
+    }
+    await withTempWorkspace(base, async (dir) => {
+      writeFileSync(join(dir, 'convex/r2Scope.ts'), mkSrc(tc.headWriter), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/r2Scope.ts'], entries, { baseSource: file => base[file] })
+      expect(res.affected(reader), `expected ${tc.label} to propagate to reader`).toContain('shares mutable')
+      expect(res.affected(keep), `expected ${tc.label} to leave keep unaffected`).toBeUndefined()
+    })
+  }
+
+  // Immutable primitive lookup object using `.toLowerCase()` / `.startsWith()` / `.split()` stays `'immutable'`
+  const prefixBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/r2Scope.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `const PREFIXES = { session: 'Learn-Session:' } as const`,
+      `export const keep = query({ args: {}, handler: async () => PREFIXES.session.startsWith('Learn') })`,
+      `export const reader = query({ args: {}, handler: async () => PREFIXES.session.toLowerCase() })`,
+      `export const writer = mutation({ args: {}, handler: async () => PREFIXES.session.split(':').length })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(prefixBase, async (dir) => {
+    writeFileSync(join(dir, 'convex/r2Scope.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `const PREFIXES = { session: 'Learn-Session:' } as const`,
+      `export const keep = query({ args: {}, handler: async () => PREFIXES.session.startsWith('Learn') })`,
+      `export const reader = query({ args: {}, handler: async () => PREFIXES.session.toLowerCase() + '!' })`,
+      `export const writer = mutation({ args: {}, handler: async () => PREFIXES.session.split(':').length })`,
+    ].join('\n'), 'utf8')
+    const res = await dispositionResolver(dir, ['convex/r2Scope.ts'], entries, { baseSource: file => prefixBase[file] })
+    expect(res.affected(reader)).toContain('convex/r2Scope.ts#reader')
+    expect(res.affected(keep)).toBeUndefined()
+    expect(res.affected(writer)).toBeUndefined()
+  })
+
+  // 3. Threaded bindings in `isPureExpression`:
+  //    (a) `import { v } from './lib/fakeV'; const X = v.boot()` in an unchanged module is in `sideEffects`,
+  //        so editing `fakeV.ts` invalidates untouched sibling `keep`.
+  const fakeVBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/fakeV.ts': `export const v = { boot: () => 1 }\n`,
+    'convex/r2Scope.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `import { v } from './lib/fakeV'`,
+      `const X = v.boot()`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => X })`,
+      `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(fakeVBase, async (dir) => {
+    writeFileSync(join(dir, 'convex/lib/fakeV.ts'), `export const v = { boot: () => 2 }\n`, 'utf8')
+    const res = await dispositionResolver(dir, ['convex/lib/fakeV.ts'], entries, { baseSource: file => fakeVBase[file] })
+    expect(res.affected(keep)).toContain('convex/lib/fakeV.ts')
+  })
+
+  //    (b) `v.sideEffect()` before auth in `scheduledRequiresAuth` is rejected
+  const synSchedTarget = { ...fixtureEntry('schedFakeV', 'run', 'mutation'), visibility: 'internal' as const }
+  const synSched: Registration = { id: `scheduled:${synSchedTarget.id}`, kind: 'scheduled', source: synSchedTarget.source, target: synSchedTarget.id }
+  const synSchedEntries = new Map<string, Registration>([[synSchedTarget.id, synSchedTarget], [synSched.id, synSched]])
+  await withTempWorkspace({
+    'convex/_generated/server.js': `${generatedFixture}export const internalMutation = d => d\n`,
+    'convex/lib/fakeV.ts': `export const v = { sideEffect: () => 1 }\n`,
+    'convex/schedFakeV.ts': [
+      `import { internalMutation } from './_generated/server'`,
+      `import { v } from './lib/fakeV'`,
+      `export const run = internalMutation({ args: {}, handler: async (ctx: any) => { const x = v.sideEffect(); const id = await ctx.auth.getUserIdentity(); if (!id) throw new Error('no'); return x } })`,
+    ].join('\n'),
+  }, async (dir) => {
+    const res = await dispositionResolver(dir, [], synSchedEntries)
+    expect(res.scheduledRequiresAuth(synSched)).toBeDefined()
   })
 })
