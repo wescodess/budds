@@ -7,6 +7,7 @@ import { pilotMutation, pilotQuery } from './lib/pilotSpaceFunctions'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
 import { requireAuth } from './lib/auth'
+import { createLiveFolderChecker, filterLiveFolders, getLiveFolder } from './lib/folderAncestry'
 import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { PERSONAL_EXPORT_COLLECTIONS, PILOT_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
 import { personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } from './lib/learnV2PersonalExportPage'
@@ -42,6 +43,14 @@ function exportPublicLocator(value: string | undefined) {
   catch {
     return undefined
   }
+}
+
+async function hasActiveFolderDeletion(ctx: QueryCtx, userId: string): Promise<boolean> {
+  const job = await ctx.db
+    .query('folderDeletionJobs')
+    .withIndex('by_userId', q => q.eq('userId', userId))
+    .first()
+  return job !== null
 }
 
 export const getExportMetadata = pilotQuery({
@@ -103,7 +112,6 @@ export const getUserDataPage = pilotQuery({
     const ordinaryPage = async <Collection extends Parameters<typeof personalOwnerPage>[2]>(collection: Collection) =>
       await exportOwnedPage(ctx, userId, collection, await personalOwnerPage(ctx, userId, collection, paginationOpts, authority.pilotPartition), partitioned, authority)
 
-    if (args.collection === 'documents') return await ordinaryPage('documents')
     if (args.collection === 'masteryAttempts') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportLegacyAttempt(ctx, userId, row), authority.pilotPartition)
     if (args.collection === 'learningThreadActivities') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportActivity(ctx, userId, row), authority.pilotPartition)
     if (args.collection === 'learnResponses') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponse(ctx, userId, row), authority.pilotPartition)
@@ -141,17 +149,37 @@ export const getUserDataPage = pilotQuery({
     if (args.collection in PERSONAL_METADATA) {
       const collection = args.collection as keyof typeof PERSONAL_METADATA
       const result = await ordinaryPage(collection)
-      return { ...result, page: result.page.map(row => ({ ...privateFields(row, PERSONAL_METADATA[collection]),
+      let rows = result.page
+      if (collection === 'learningVoids' && await hasActiveFolderDeletion(ctx, userId)) {
+        const liveFolders = createLiveFolderChecker(ctx, userId)
+        const liveRows = []
+        for (const row of rows) {
+          if ('folderId' in row && row.folderId && await liveFolders.isFolderIdLive(row.folderId)) liveRows.push(row)
+        }
+        rows = liveRows
+      }
+      return { ...result, page: rows.map(row => ({ ...privateFields(row, PERSONAL_METADATA[collection]),
         ...(collection === 'learningThreadArtifacts' && 'status' in row && row.status === 'deleted' ? { title: '[deleted]', summary: '' } : {}) })) }
     }
 
     const result = await (async () => {
     switch (args.collection) {
-      case 'folders':
-        return await ordinaryPage('folders')
+      case 'folders': {
+        const page = await ordinaryPage('folders')
+        return { ...page, page: await filterLiveFolders(ctx, userId, page.page) }
+      }
       case 'documents': {
         const page = await ordinaryPage('documents')
-        return { ...page, page: page.page.map(({ hasTodayAuthorities: _authority, indexingStartedAt: _indexing, ...document }) => document) }
+        const sanitized = page.page.map(({ hasTodayAuthorities: _authority, indexingStartedAt: _indexing, ...document }) => document)
+        if (!(await hasActiveFolderDeletion(ctx, userId))) {
+          return { ...page, page: sanitized }
+        }
+        const liveFolders = createLiveFolderChecker(ctx, userId)
+        const liveDocs = []
+        for (const document of sanitized) {
+          if (await liveFolders.isFolderIdLive(document.folderId)) liveDocs.push(document)
+        }
+        return { ...page, page: liveDocs }
       }
       case 'conversations':
         return await ordinaryPage('conversations')
@@ -234,9 +262,18 @@ export const getUserDataPage = pilotQuery({
         return await ordinaryPage('audioOverviewJobTurns')
       case 'audioOverviews': {
         const result = await ordinaryPage('audioOverviews')
+        const sanitized = result.page.map(({ shareToken: _shareToken, ...overview }) => overview)
+        if (!(await hasActiveFolderDeletion(ctx, userId))) {
+          return { ...result, page: sanitized }
+        }
+        const liveFolders = createLiveFolderChecker(ctx, userId)
+        const liveOverviews = []
+        for (const overview of sanitized) {
+          if (await liveFolders.isFolderIdLive(overview.folderId)) liveOverviews.push(overview)
+        }
         return {
           ...result,
-          page: result.page.map(({ shareToken: _shareToken, ...overview }) => overview),
+          page: liveOverviews,
         }
       }
       case 'audioOverviewInterjections':
@@ -290,7 +327,16 @@ export const getUserDataPage = pilotQuery({
       // provider identifiers, quota details, and job internals out of export.
       case 'learningVoids': {
         const result = await ordinaryPage('learningVoids')
-        return { ...result, page: result.page.map(({ hasWorkPlanPins: _pinned, ...row }) => row) }
+        const sanitized = result.page.map(({ hasWorkPlanPins: _pinned, ...row }) => row)
+        if (!(await hasActiveFolderDeletion(ctx, userId))) {
+          return { ...result, page: sanitized }
+        }
+        const liveFolders = createLiveFolderChecker(ctx, userId)
+        const liveVoids = []
+        for (const row of sanitized) {
+          if (await liveFolders.isFolderIdLive(row.folderId)) liveVoids.push(row)
+        }
+        return { ...result, page: liveVoids }
       }
       case 'learnBlueprints': return await ordinaryPage('learnBlueprints')
       case 'learnBlueprintRevisions': { const result = await ordinaryPage('learnBlueprintRevisions'); return { ...result, page: result.page.map(({ generationInputDigest: _generationInputDigest, generationRequestId: _generationRequestId, ...row }) => row) } }
@@ -456,8 +502,8 @@ export const getDocumentDownloadUrl = pilotQuery({
     if (!doc || doc.userId !== userId) return null
     assertStoredOrdinaryScope(doc)
     await requirePersonalExportAuthorization(ctx, userId, args.authorizationId, { documentId: doc._id })
-    const folder = await ctx.db.get(doc.folderId)
-    if (doc.status !== 'success' || !folder || folder.userId !== userId) return null
+    const folder = await getLiveFolder(ctx, userId, doc.folderId)
+    if (doc.status !== 'success' || !folder) return null
     assertStoredOrdinaryScope(folder)
 
     const url = doc.fileId ? await ctx.storage.getUrl(doc.fileId) : null

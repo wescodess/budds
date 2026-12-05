@@ -1,4 +1,5 @@
 import { makeFunctionReference } from 'convex/server'
+import { getLiveFolder, isFolderAncestryLive } from './lib/folderAncestry'
 import { getLearnSession, legacyLearnSessionReads, patchLearnSession, promoteLearnSession, promoteReadLearnLegacySessions } from './lib/learnV2SessionStates'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
@@ -94,8 +95,9 @@ function assertSchedulingPreferences(input: { availability: unknown[], blackoutD
 async function readOwnedVoidScope(ctx: MutationCtx, userId: string, id: Id<'learningVoids'>) {
   const row = await ctx.db.get(id)
   if (!row || row.userId !== userId) throw new Error('Learning Void not found')
-  const folder = await ctx.db.get(row.folderId)
-  if (folder && folder.userId !== userId) throw new Error('Learning Void folder not found')
+  const rawFolder = await ctx.db.get(row.folderId)
+  if (rawFolder && rawFolder.userId !== userId) throw new Error('Learning Void folder not found')
+  const folder = rawFolder && (await isFolderAncestryLive(ctx, userId, rawFolder)) ? rawFolder : null
   return { row, folder }
 }
 async function requireLiveVoid(ctx: MutationCtx, userId: string, id: Id<'learningVoids'>) {
@@ -683,7 +685,7 @@ export const getPlanPreview = query({
   handler: async (ctx, args) => {
     const userId = await requireLearnV2QueryAccess(ctx); const row = await ctx.db.get(args.studyPlanRevisionId)
     if (!row || row.userId !== userId) return null
-    const voidRow = await ctx.db.get(row.learningVoidId); const folder = voidRow && await ctx.db.get(voidRow.folderId)
-    return voidRow?.userId === userId && folder?.userId === userId ? projectPlan(row) : null
+    const voidRow = await ctx.db.get(row.learningVoidId); const folder = voidRow && await getLiveFolder(ctx, userId, voidRow.folderId)
+    return voidRow?.userId === userId && folder ? projectPlan(row) : null
   },
 })

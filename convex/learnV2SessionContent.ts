@@ -1,4 +1,5 @@
 import { makeFunctionReference } from 'convex/server'
+import { getLiveFolder } from './lib/folderAncestry'
 import { advanceLearnSessionBinding, getLearnSession, patchLearnSession, readPreviouslyLoadedLearnSessionState } from './lib/learnV2SessionStates'
 import { isKnownAiGatewayFailure,
   classifyAiGatewayFailure,
@@ -371,7 +372,7 @@ async function inputs(
   )
     throw new LearnSessionContentInputError("input_revision_conflict");
   const learningVoid = await ctx.db.get(job.learningVoidId);
-  const folder = learningVoid && (await ctx.db.get(learningVoid.folderId));
+  const folder = learningVoid && (await getLiveFolder(ctx, userId, learningVoid.folderId));
   if (
     !learningVoid ||
     learningVoid.userId !== userId ||
@@ -524,7 +525,7 @@ export const getSessionContentGenerationInput = internalQuery({
     if (
       !learningVoid ||
       learningVoid.revision !== job.expectedVoidRevision ||
-      !(await ctx.db.get(learningVoid.folderId))
+      !(await getLiveFolder(ctx, args.tokenIdentifier, learningVoid.folderId))
     )
       throw new LearnSessionContentInputError("input_revision_conflict");
     const objective = await ctx.db.get(input.session.primaryObjectiveId);
@@ -1853,7 +1854,7 @@ const getSessionContentRead = defineTeachingRead({
       blueprint.userId !== userId ||
       blueprint.status !== "accepted" ||
       plan.blueprintRecordRevision !== blueprint.recordRevision ||
-      !(await ctx.db.get(learningVoid.folderId))
+      !(await getLiveFolder(ctx, userId, learningVoid.folderId))
     )
       return null;
     try { await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id); }

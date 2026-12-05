@@ -1489,6 +1489,39 @@ export default defineSchema({
     .index('by_userId', ['userId'])
     .index('by_status_and_updatedAt', ['status', 'updatedAt']),
 
+  folderDeletionJobs: defineTable({
+    userId: v.string(),
+    rootFolderId: v.id('folders'),
+    status: v.literal('active'),
+    generation: v.number(),
+    reportRevokedAt: v.optional(v.union(v.number(), v.null())),
+    anyCleanupEnqueued: v.boolean(),
+    deletedFolders: v.number(),
+    deletedDocuments: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_rootFolderId', ['rootFolderId'])
+    .index('by_status_and_updatedAt', ['status', 'updatedAt']),
+
+  folderDeletionQueue: defineTable({
+    jobId: v.id('folderDeletionJobs'),
+    userId: v.string(),
+    folderId: v.id('folders'),
+    stage: v.union(
+      v.literal('discover'),
+      v.literal('documents'),
+      v.literal('audioRooms'),
+      v.literal('cleanup'),
+    ),
+    skipCleanup: v.optional(v.boolean()),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_jobId_and_stage', ['jobId', 'stage'])
+    .index('by_jobId_and_folderId', ['jobId', 'folderId']),
+
   rateLimitBuckets: defineTable({
     key: v.string(),
     userId: v.string(),

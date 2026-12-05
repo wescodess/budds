@@ -3,7 +3,7 @@ import { learnV2CanvasMeasurementApi } from '../../convex/learnV2ApiAdapters'
 import { assessmentAddress } from './learn-session-requests'
 import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '#shared/learn-v2-assessment-disclosure'
 import { LEARN_V2_ASSESSMENT_PHASES, type LearnAssessmentPhase } from '#shared/learn-v2-delayed-check'
-import { LEARN_CANVAS_ASSESSMENT_PURPOSES, LEARN_CANVAS_CHECK_TIMING_VERSION, LEARN_TODAY_CHECK_TIMINGS, learnCanvasCheckReceiptSchema, type LearnCanvasCheckReceipt } from '#shared/learn-v2-today-check'
+import { LEARN_CANVAS_CHECK_TIMING_VERSION, LEARN_TODAY_CHECK_TIMINGS, isLearnCanvasAssessmentPurpose, learnCanvasCheckReceiptSchema, type LearnCanvasCheckReceipt } from '#shared/learn-v2-today-check'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
 export const LEARN_CANVAS_CHECK_API_VERSION = 'learn-v2.public-api.v1' as const
@@ -68,10 +68,6 @@ export type CanvasCheckWork = {
 
 const TERMINAL_PHASES: readonly string[] = ['cancelled', 'abandoned']
 
-function measurementPurpose(value: unknown) {
-  return typeof value === 'string' && (LEARN_CANVAS_ASSESSMENT_PURPOSES as readonly string[]).includes(value)
-}
-
 function assessmentPhase(value: unknown): LearnAssessmentPhase | null {
   return typeof value === 'string' && (LEARN_V2_ASSESSMENT_PHASES as readonly string[]).includes(value) ? value as LearnAssessmentPhase : null
 }
@@ -100,7 +96,7 @@ export function bindCanvasCheckProjection(canvas: CanvasCheckProjection): Canvas
   const receipt = canvas.checkReceipt === undefined ? null : parseReceipt(canvas.checkReceipt)
   if (canvas.checkReceipt !== undefined && !receipt) return null
   const assessment = canvas.assessment ?? null
-  if (!measurementPurpose(assessment?.assessmentPurpose ?? receipt?.assessmentPurpose)) return null
+  if (!isLearnCanvasAssessmentPurpose(assessment?.assessmentPurpose ?? receipt?.assessmentPurpose)) return null
   const awaitingStart = !receipt && assessment?.reasonCode === 'awaiting_start' && assessment.observations === undefined
   const delivered = Boolean(receipt) || (assessment !== null && !awaitingStart && assessment.reasonCode !== 'not_admitted' && assessment.observations === undefined)
   const terminal = !receipt && !delivered && !awaitingStart && TERMINAL_PHASES.includes(assessment?.phase ?? '')

@@ -3,6 +3,7 @@ import { createArtifactLineageReadContext, pilotLessonEvidenceStatus, pilotCheck
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { hasStoredPilotScope, PILOT_SPACE_TITLE, potentiallyDeliverablePilot, retiringPilotMarkerForObservedScope } from './lib/learnV2PilotBoundary'
 import { makeFunctionReference, type IndexRange, type IndexRangeBuilder } from 'convex/server'
+import { getLiveFolder } from './lib/folderAncestry'
 import { getLearnSession, legacyLearnSessionReads } from './lib/learnV2SessionStates'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import type { Doc, Id } from './_generated/dataModel'
@@ -31,7 +32,7 @@ import { ACTIVE_LEARN_SESSION_STATUSES, LEARN_DELAYED_DELIVERY_VERSION, readLear
   readLearnTodayCarriedSessions, MAX_LEARN_DEDICATED_CHECKS } from './lib/learnV2FixedChecks'
 import { CURRENT_V2_FALLBACK_ROUTE, hasAdaptiveExperienceAccess } from './lib/adaptiveLearnAccess'
 import { prepareCanvasSessionForOwner, projectVerifiedTodayCanvasCheckPointer, readCanvasCheckPointerForOwner } from './learnAdaptiveCanvas'
-import { LEARN_TODAY_CHECK_LIMIT, LEARN_TODAY_CLOSED_CHECK_DAYS, LEARN_TODAY_CHECK_POINTER_VERSION, isFrozenTodayCanvasAssignment, learnTodayCheckRoute, todayCanvasChecksEnabled, type LearnTodayCheckPointer } from '../shared/learn-v2-today-check'
+import { LEARN_CANVAS_ASSESSMENT_PURPOSES, LEARN_TODAY_CHECK_LIMIT, LEARN_TODAY_CLOSED_CHECK_DAYS, LEARN_TODAY_CHECK_POINTER_VERSION, isFrozenTodayCanvasAssignment, isLearnCanvasAssessmentPurpose, learnTodayCheckRoute, todayCanvasChecksEnabled, type LearnTodayCheckPointer } from '../shared/learn-v2-today-check'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
 import { todayCheckPointersValidator } from './lib/learnV2PublicContract'
@@ -51,7 +52,7 @@ const MAX_CLAIMS = 32
 const POINTER_READ_RESERVE = 896
 const POINTER_CANDIDATE_LIMIT = 8
 const POINTER_PHASES = ['ready', 'test_open', 'submitted_sealed', 'scoring_pending', 'retryable_failure', 'reconciliation_required', 'scored_pass', 'scored_fail'] as const
-const POINTER_PURPOSES = ['measurement_cold', 'measurement_delayed', 'retained_transfer'] as const
+const POINTER_PURPOSES = LEARN_CANVAS_ASSESSMENT_PURPOSES
 const POINTER_CURSOR_SCOPE = 'today-checks-v3'
 const PILOT_POINTER_CURSOR_SCOPE = 'today-pilot-checks-v3'
 const LEGACY_POINTER_CURSOR_PREFIX = 'today-checks-v2:'
@@ -660,7 +661,7 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
         const row = await ctx.db.get(response.assessmentOpportunityId)
         if (!row || row.userId !== userId || row.submissionId !== response._id || row.contextPins.kind !== 'session' || !row.contextPins.canvas
           || retiringVoidId && row.learningVoidId === retiringVoidId
-          || !['measurement_cold', 'measurement_delayed', 'retained_transfer'].includes(row.purpose.kind)) continue
+          || !isLearnCanvasAssessmentPurpose(row.purpose.kind)) continue
         if (!savedOnly && row.todayAdmission === undefined && POINTER_PHASES.some(phase => phase === row.phase)) continue
         if (!emitted.has(row.delayedCheckId) && !pageReferences.includes(row.delayedCheckId) && !checks.some(check => check.reference === row.delayedCheckId))
           pageReferences.push(row.delayedCheckId)
@@ -829,7 +830,7 @@ async function selectTodayLesson(ctx: QueryCtx, userId: string, options: {
     const candidates: Candidate[] = []
     let verificationIncomplete = false
     for (const session of sessions) {
-      if (gated && !await hasTodayReadRoom(ctx, 7)) return readLimit
+      if (gated && !await hasTodayReadRoom(ctx, 9)) return readLimit
       if (!LEARN_MEASUREMENT_CAPABILITIES.responses && isStoredDedicatedLearnCheck(session)
         && (session.hasCompactState || session.assessmentPurpose === 'measurement_cold' || session.status === 'in_progress')
         && await resolveStoredMeasurementWork(ctx, { userId, session })) continue
@@ -851,7 +852,7 @@ async function selectTodayLesson(ctx: QueryCtx, userId: string, options: {
       }
       const plan = await ctx.db.get(session.studyPlanRevisionId); const root = plan && await ctx.db.get(plan.studyPlanId)
       const blueprint = plan?.blueprintRevisionId && await ctx.db.get(plan.blueprintRevisionId); const objective = await ctx.db.get(session.primaryObjectiveId)
-      const voidRow = plan && await ctx.db.get(plan.learningVoidId); const folder = voidRow && await ctx.db.get(voidRow.folderId)
+      const voidRow = plan && await ctx.db.get(plan.learningVoidId); const folder = voidRow && await getLiveFolder(ctx, userId, voidRow.folderId)
       const currentPlan = plan && root && await readLearnSessionPlanAuthority(ctx, userId, session, plan, root)
       if (!plan || !root || !blueprint || !objective || !voidRow || !folder || plan.userId !== userId || root.userId !== userId || blueprint.userId !== userId || objective.userId !== userId || voidRow.userId !== userId || folder.userId !== userId || !currentPlan || blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision || objective.blueprintRevisionId !== blueprint._id) continue
       const inPilot = hasStoredPilotScope(voidRow)

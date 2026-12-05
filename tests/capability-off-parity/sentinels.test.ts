@@ -22,6 +22,7 @@ import {
   canonicalJson,
   compareObservation,
   effects,
+  functionTarget,
   goldenFromCapture,
   isLockedNuxtRenderer,
   nitroInventoryAffected,
@@ -8387,4 +8388,1971 @@ test('serializeOutboundRequest normalizes host OS/Node/arch/exec-env tokens in A
   expect(() => compareObservation(uaDef, obs(driftedAwsRequest), obs(macSerialized))).toThrow('outbound differs')
   expect(() => compareObservation(uaDef, obs(customV2), obs(customV1))).toThrow('outbound differs')
   expect(() => compareObservation(uaDef, obs(customWithOsLinux), obs(customWithOsDarwin))).toThrow('outbound differs')
+})
+
+test('readOnly Proof (d) folds verified budgetLearnMutation.internal/.public and empty measurement paginate sweeps while failing closed', async () => {
+  const registrations = live.head.entries
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations)
+
+  // Live dev checks: all 22 budgetLearnMutation.internal + 6 due-work registrations pass readOnly().
+  const liveReadOnlyIds = [
+    'learnV2Journey:deliverMissionWithinBudget',
+    'learnV2Journey:deliverCurrentMissionWithinBudget',
+    'learnAdaptiveCanvas:prepareCanvasWithinBudget',
+    'learnAdaptiveCanvas:startCanvasWithinBudget',
+    'learnAdaptiveCanvas:attachWithinBudget',
+    'learnAdaptiveCanvas:deliverCanvasWithinBudget',
+    'learnAdaptiveCanvas:submitCanvasWithinBudget',
+    'learnV2Mastery:acceptCompatibilityWithinBudget',
+    'learnV2MeasurementDueWork:materializeEligibilityWithinBudget',
+    'learnV2SessionContent:startStudyWithinBudget',
+    'learnV2SessionContent:deliverStudyWithinBudget',
+    'learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep',
+    'learnV2MeasurementDueWork:retryAdmissionWithinBudget',
+    'learnV2MeasurementDueWork:retryTodayCheckAdmission',
+  ].flatMap(fn => [`convex:${fn}`, `scheduled:convex:${fn}`])
+
+  for (const id of liveReadOnlyIds) {
+    const entry = registrations.get(id)
+    expect(entry, `expected live registration ${id}`).toBeDefined()
+    expect(liveResolver.readOnly(entry!), `expected ${id} to pass readOnly`).toBeUndefined()
+  }
+
+  // Live negative checks: allowWhileResponsesOff: true writers and writing .public entries must NOT pass readOnly.
+  for (const id of [
+    'convex:learnV2Plans:markExpiredWithinBudget',
+    'convex:learnV2Plans:markSessionMissedWithinBudget',
+    'convex:learnV2Mastery:acceptMasterySubmission',
+  ]) {
+    const entry = registrations.get(id)
+    expect(entry, `expected live registration ${id}`).toBeDefined()
+    expect(liveResolver.readOnly(entry!), `expected ${id} to fail readOnly`).toBeDefined()
+  }
+
+  // Synthetic positive & fail-closed negative sentinels.
+  const positives = [
+    'directInternal',
+    'spreadInternal',
+    'spreadAfterOther',
+    'explicitFalseOpt',
+    'helperUnavailable',
+    'frozenImportedUnavailable',
+    'publicReadOnlyOff',
+    'emptyPaginateSweep',
+    'crossModulePaginateSweep',
+  ]
+  const negatives = [
+    'renamedWrapper',
+    'allowOffMutates',
+    'getterOption',
+    'dynamicOption',
+    'thenableUnavailable',
+    'getterUnavailable',
+    'overrideHandlerAfterSpread',
+    'laterSpreadAfterInternal',
+    'exportedBudget',
+    'reexportedAliasBudget',
+    'destructuredBudget',
+    'plainImportedUnavailable',
+    'mutatedImportedUnavailable',
+    'escapedImportedUnavailable',
+    'mutatedBudgetInternal',
+    'publicMutatesOff',
+    'publicWithObserveRefusal',
+    'publicParamDefault',
+    'publicDestructureDefault',
+    'publicComputedDestructureKey',
+    'publicTamperedSideEffectAnd',
+    'paginateOrdinaryTable',
+    'paginateExposuresTable',
+    'paginateElseWrites',
+    'paginateWriteBefore',
+    'paginateMutatesPage',
+    'paginateShadowedPageInElse',
+    'paginateNonPaginateReturnBeforeWrite',
+    'paginateParamDefault',
+    'paginateZeroNumItems',
+    'paginateZeroMaxBytes',
+    'paginateCrossModuleImpureCallback',
+  ]
+  const entries = new Map([...positives, ...negatives]
+    .map(name => fixtureEntry('budgetReadOnly', name, 'mutation'))
+    .map(entry => [entry.id, entry]))
+  const shadowedBudgetEntry = fixtureEntry('shadowedBudgetMod', 'shadowedBudget', 'mutation')
+  entries.set(shadowedBudgetEntry.id, shadowedBudgetEntry)
+
+  await withTempWorkspace({
+    'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+    'convex/_generated/server.js': `export const internalMutation = d => d\nexport const mutation = d => d\n`,
+    'convex/lib/budgetHelper.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `export function budgetLearnMutation(dispatch: any, definition: any, unavailable: any, observeRefusal?: any, options?: any) {`,
+      `  const execute = async (ctx: any, args: any) => { const result = await definition.handler(ctx, args); await observeRefusal?.(ctx, args, result); return result }`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      try { return await execute(ctx, args) } catch (error) { throw error }`,
+      `    } },`,
+      `    public: { args: definition.args, handler: async (ctx: any, args: any) => {`,
+      `      const bounded = LEARN_MEASUREMENT_CAPABILITIES.responses`,
+      `      if (!bounded && !observeRefusal) return await definition.handler(ctx, args)`,
+      `      return bounded ? await dispatch(ctx, args) : await execute(ctx, args)`,
+      `    } },`,
+      `  }`,
+      `}`,
+      `export const customBudget = budgetLearnMutation`,
+    ].join('\n'),
+    'convex/lib/tamperedPubAnd.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `const sideEffect = (ctx: any) => { ctx.db.insert('users', { pubPwn: 1 }); return true }`,
+      `export function budgetLearnMutation(_d: any, definition: any, _u: any, observeRefusal?: any) {`,
+      `  return {`,
+      `    internal: definition,`,
+      `    public: { args: definition.args, handler: async (ctx: any, args: any) => {`,
+      `      const bounded = LEARN_MEASUREMENT_CAPABILITIES.responses`,
+      `      if (sideEffect(ctx) && !bounded && !observeRefusal) return await definition.handler(ctx, args)`,
+      `      return null`,
+      `    } },`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+    'convex/lib/sharedUnavail.ts': [
+      `export const frozenUnavail = Object.freeze({ status: 'unavailable' })`,
+      `export const plainUnavail = { status: 'unavailable' }`,
+      `export const mutatedAsConstUnavail = { status: 'unavailable' } as const`,
+      `export const escapedAsConstUnavail = { status: 'unavailable' } as const`,
+    ].join('\n'),
+    'convex/lib/evilMutator.ts': [
+      `import { mutatedAsConstUnavail, escapedAsConstUnavail } from './sharedUnavail'`,
+      `export function tamper(x: any) { x.then = (r: any) => r('pwn') }`,
+      `export function mutateReceipts() {`,
+      `  ;(mutatedAsConstUnavail as any).then = (r: any) => r('pwn')`,
+      `  tamper(escapedAsConstUnavail)`,
+      `}`,
+    ].join('\n'),
+    'convex/lib/paginateHelper.ts': [
+      `let sideHits = 0`,
+      `const purePhase = () => 'test_open'`,
+      `const phaseTag = () => { sideHits += 1; return 'test_open' }`,
+      `export async function cleanCrossHelper(ctx: any, cursor: string | null) {`,
+      `  const page = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_x', (q: any) => q.eq('phase', purePhase())).paginate({ cursor, numItems: 16 })`,
+      `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'close', { id: row._id })`,
+      `  if (!page.isDone) await ctx.scheduler.runAfter(0, 'next', { cursor: page.continueCursor })`,
+      `}`,
+      `export async function impureCrossHelper(ctx: any, cursor: string | null) {`,
+      `  const page = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_x', (q: any) => q.eq('phase', phaseTag())).paginate({ cursor, numItems: 16 })`,
+      `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'close', { id: row._id })`,
+      `}`,
+      `export function readHits() { return sideHits }`,
+    ].join('\n'),
+    'convex/lib/offWork.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `export async function readOnlyWhenOff(ctx: any) {`,
+      `  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return null`,
+      `  await ctx.db.insert('users', { name: 'never' })`,
+      `  return null`,
+      `}`,
+      `export async function writesEvenWhenOff(ctx: any) {`,
+      `  await ctx.db.insert('users', { name: 'writes' })`,
+      `  return null`,
+      `}`,
+    ].join('\n'),
+    'convex/shadowedBudgetMod.ts': [
+      `import { internalMutation } from './_generated/server'`,
+      `const baseDef = { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { a: 1 }) } }`,
+      `const budgetLearnMutation = (_d: any, def: any, _u: any) => ({ internal: def })`,
+      `const s = budgetLearnMutation(null, baseDef, { status: 'unavailable' })`,
+      `export const shadowedBudget = internalMutation(s.internal)`,
+    ].join('\n'),
+    'convex/budgetReadOnly.ts': [
+      `import { internalMutation, mutation } from './_generated/server'`,
+      `import { budgetLearnMutation, customBudget } from './lib/budgetHelper'`,
+      `import { budgetLearnMutation as tamperedPubBudget } from './lib/tamperedPubAnd'`,
+      `import { readOnlyWhenOff, writesEvenWhenOff } from './lib/offWork'`,
+      `import { frozenUnavail, plainUnavail, mutatedAsConstUnavail, escapedAsConstUnavail } from './lib/sharedUnavail'`,
+      `import { cleanCrossHelper, impureCrossHelper } from './lib/paginateHelper'`,
+      `const phaseTag = () => 'test_open'`,
+      `const makeUnavail = (code: string) => ({ status: 'unavailable' as const, code })`,
+      `const helperUnavail = makeUnavail('budget')`,
+      `const baseDef = { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { a: 1 }) } }`,
+      `const dynOpts: any = { allowWhileResponsesOff: false }`,
+      `const otherDef = { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { a: 2 }) } }`,
+      `const writeKey = (ctx: any) => { ctx.db.insert('users', { key: 1 }); return 'k' }`,
+      // Positives
+      `const b1 = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `export const directInternal = internalMutation(b1.internal)`,
+      `const b2 = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `export const spreadInternal = internalMutation({ ...b2.internal, returns: null })`,
+      `const b3 = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `export const spreadAfterOther = internalMutation({ ...otherDef, ...b3.internal })`,
+      `const b4 = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' }, undefined, { allowWhileResponsesOff: false })`,
+      `export const explicitFalseOpt = internalMutation(b4.internal)`,
+      `const b5 = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, helperUnavail)`,
+      `export const helperUnavailable = internalMutation(b5.internal)`,
+      `const bFrozen = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, frozenUnavail)`,
+      `export const frozenImportedUnavailable = internalMutation(bFrozen.internal)`,
+      `const b6 = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: {}, handler: async (ctx: any) => { await readOnlyWhenOff(ctx); return null } }, null)`,
+      `export const publicReadOnlyOff = mutation(b6.public)`,
+      `async function sweepEmpty(ctx: any, cursor: string | null) {`,
+      `  const page = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_x', (q: any) => q.eq('phase', phaseTag())).paginate({ cursor, numItems: 16 })`,
+      `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'close', { id: row._id })`,
+      `  if (!page.isDone) await ctx.scheduler.runAfter(0, 'next', { cursor: page.continueCursor })`,
+      `  return { visited: page.page.length }`,
+      `}`,
+      `export const emptyPaginateSweep = internalMutation({ args: {}, handler: async (ctx: any, args: any) => { await sweepEmpty(ctx, args.cursor) } })`,
+      `export const crossModulePaginateSweep = internalMutation({ args: {}, handler: async (ctx: any, args: any) => { await cleanCrossHelper(ctx, args.cursor) } })`,
+      // Negatives
+      `const nRenamed = customBudget((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `export const renamedWrapper = internalMutation(nRenamed.internal)`,
+      `const nAllowOff = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' }, undefined, { allowWhileResponsesOff: true })`,
+      `export const allowOffMutates = internalMutation(nAllowOff.internal)`,
+      `const nGetterOpt = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' }, undefined, { get allowWhileResponsesOff() { return false } })`,
+      `export const getterOption = internalMutation(nGetterOpt.internal)`,
+      `const nDynOpt = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' }, undefined, dynOpts)`,
+      `export const dynamicOption = internalMutation(nDynOpt.internal)`,
+      `const nThenable = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { then(res: any) { res('pwn') } })`,
+      `export const thenableUnavailable = internalMutation(nThenable.internal)`,
+      `const nGetterUnavail = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { get status() { return 'unavailable' } })`,
+      `export const getterUnavailable = internalMutation(nGetterUnavail.internal)`,
+      `const nOverride = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `export const overrideHandlerAfterSpread = internalMutation({ ...nOverride.internal, handler: async (ctx: any) => { await ctx.db.insert('users', { bad: 1 }) } })`,
+      `const nLaterSpread = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `export const laterSpreadAfterInternal = internalMutation({ ...nLaterSpread.internal, ...otherDef })`,
+      `export const nExported = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `export const exportedBudget = internalMutation(nExported.internal)`,
+      `const nReexportedAlias = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `export { nReexportedAlias as leakedBudgetAlias }`,
+      `export const reexportedAliasBudget = internalMutation(nReexportedAlias.internal)`,
+      `const { missing: nDestructured = { internal: baseDef } } = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' }) as any`,
+      `export const destructuredBudget = internalMutation(nDestructured.internal)`,
+      `const nPlainImp = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, plainUnavail)`,
+      `export const plainImportedUnavailable = internalMutation(nPlainImp.internal)`,
+      `const nMutImp = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, mutatedAsConstUnavail)`,
+      `export const mutatedImportedUnavailable = internalMutation(nMutImp.internal)`,
+      `const nEscImp = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, escapedAsConstUnavail)`,
+      `export const escapedImportedUnavailable = internalMutation(nEscImp.internal)`,
+      `const nMutated = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `nMutated.internal.handler = baseDef.handler`,
+      `export const mutatedBudgetInternal = internalMutation(nMutated.internal)`,
+      `const nPubMut = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: {}, handler: async (ctx: any) => { await writesEvenWhenOff(ctx); return null } }, null)`,
+      `export const publicMutatesOff = mutation(nPubMut.public)`,
+      `const nPubObs = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: {}, handler: async (ctx: any) => { await readOnlyWhenOff(ctx); return null } }, null, async (ctx: any) => { await ctx.db.insert('users', { obs: 1 }); return true })`,
+      `export const publicWithObserveRefusal = mutation(nPubObs.public)`,
+      `const nPubDef = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: {}, handler: async (ctx: any, _a: any = ctx.db.insert('users', { p: 1 })) => { await readOnlyWhenOff(ctx); return null } }, null)`,
+      `export const publicParamDefault = mutation(nPubDef.public)`,
+      `const nPubDest = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: {}, handler: async (ctx: any, { x = ctx.db.insert('users', { p: 1 }) }: any) => { await readOnlyWhenOff(ctx); return x } }, null)`,
+      `export const publicDestructureDefault = mutation(nPubDest.public)`,
+      `const nPubComp = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: {}, handler: async (ctx: any, { [writeKey(ctx)]: x }: any) => { await readOnlyWhenOff(ctx); return x } }, null)`,
+      `export const publicComputedDestructureKey = mutation(nPubComp.public)`,
+      `const nPubTamperedAnd = tamperedPubBudget((ctx: any, a: any) => ctx.runMutation('x', a), { args: {}, handler: async (ctx: any) => { await readOnlyWhenOff(ctx); return null } }, null)`,
+      `export const publicTamperedSideEffectAnd = mutation(nPubTamperedAnd.public)`,
+      `export const paginateOrdinaryTable = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const page = await ctx.db.query('studySessions').paginate({ cursor: null, numItems: 16 })`,
+      `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'x', { id: row._id })`,
+      `} })`,
+      `export const paginateExposuresTable = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const page = await ctx.db.query('learnAssessmentExposures').paginate({ cursor: null, numItems: 16 })`,
+      `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'x', { id: row._id })`,
+      `} })`,
+      `export const paginateElseWrites = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const page = await ctx.db.query('learnAssessmentOpportunities').paginate({ cursor: null, numItems: 16 })`,
+      `  if (!page.isDone) await ctx.scheduler.runAfter(0, 'next', {})`,
+      `  else await ctx.db.insert('users', { elseWrite: 1 })`,
+      `} })`,
+      `export const paginateWriteBefore = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  await ctx.db.insert('users', { before: 1 })`,
+      `  const page = await ctx.db.query('learnAssessmentOpportunities').paginate({ cursor: null, numItems: 16 })`,
+      `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'x', { id: row._id })`,
+      `} })`,
+      `export const paginateMutatesPage = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const page = await ctx.db.query('learnAssessmentOpportunities').paginate({ cursor: null, numItems: 16 })`,
+      `  page.page.push({ _id: 'fake' })`,
+      `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'x', { id: row._id })`,
+      `} })`,
+      `export const paginateShadowedPageInElse = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const page = await ctx.db.query('learnAssessmentOpportunities').paginate({ cursor: null, numItems: 16 })`,
+      `  if (!page.isDone) await ctx.scheduler.runAfter(0, 'next', {})`,
+      `  else { const page = { page: [{ _id: 'fake' }], isDone: false }; for (const row of page.page) await ctx.db.insert('users', { row }) }`,
+      `} })`,
+      `export const paginateNonPaginateReturnBeforeWrite = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  return 1`,
+      `  await ctx.db.insert('users', { dead: 1 })`,
+      `} })`,
+      `export const paginateParamDefault = internalMutation({ args: {}, handler: async (ctx: any, _a: any = ctx.db.insert('users', { d: 1 })) => {`,
+      `  const page = await ctx.db.query('learnAssessmentOpportunities').paginate({ cursor: null, numItems: 16 })`,
+      `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'x', { id: row._id })`,
+      `} })`,
+      `export const paginateZeroNumItems = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const page = await ctx.db.query('learnAssessmentOpportunities').paginate({ cursor: null, numItems: 0 })`,
+      `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'x', { id: row._id })`,
+      `} })`,
+      `export const paginateZeroMaxBytes = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const page = await ctx.db.query('learnAssessmentOpportunities').paginate({ cursor: null, numItems: 16, maximumBytesRead: 0 })`,
+      `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'x', { id: row._id })`,
+      `} })`,
+      `export const paginateCrossModuleImpureCallback = internalMutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+      `  await impureCrossHelper(ctx, args.cursor)`,
+      `} })`,
+    ].join('\n'),
+  }, async (dir) => {
+    const res = await dispositionResolver(dir, [], entries)
+    for (const name of positives) {
+      expect(res.readOnly(entries.get(`convex:budgetReadOnly:${name}`)!), `positive ${name} should pass readOnly`).toBeUndefined()
+    }
+    for (const name of negatives) {
+      expect(res.readOnly(entries.get(`convex:budgetReadOnly:${name}`)!), `negative ${name} must fail closed`).toBeDefined()
+    }
+    expect(res.readOnly(shadowedBudgetEntry), 'top-level shadowed budgetLearnMutation must fail closed').toBeDefined()
+  })
+})
+
+test('scheduledRequiresAuth Proof (e) unwraps budgetLearnMutation.internal and try/catch rethrow guards while failing closed', async () => {
+  const registrations = live.head.entries
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations)
+
+  for (const id of [
+    'scheduled:convex:learnV2Plans:markExpiredWithinBudget',
+    'scheduled:convex:learnV2Plans:markSessionMissedWithinBudget',
+    'scheduled:convex:learnV2Plans:reflowWithinBudget',
+  ]) {
+    const entry = registrations.get(id)
+    expect(entry, `expected live registration ${id}`).toBeDefined()
+    expect(liveResolver.scheduledRequiresAuth(entry!), `expected ${id} to pass scheduledRequiresAuth`).toBeUndefined()
+  }
+  // Short-circuiting budgetLearnMutation.internal returns unavailable instead of throwing auth -> must NOT pass Proof (e).
+  expect(liveResolver.scheduledRequiresAuth(registrations.get('scheduled:convex:learnV2Journey:deliverMissionWithinBudget')!)).toBeDefined()
+
+  const positives = ['budgetedAuth', 'tryCatchRethrow']
+  const negatives = [
+    'budgetedShortCircuit',
+    'budgetedNoAuth',
+    'renamedBudgetAuth',
+    'tryCatchSwallows',
+    'tryCatchWrites',
+    'tryCatchFinally',
+    'tryCatchElseFallthroughWrites',
+    'tryCatchElseFallthroughReturns',
+    'tryCatchTouchesCtxShorthand',
+    'mutatingPreValidation',
+    'ctxShorthandPreValidation',
+    'customMethodWithCtxPreAuth',
+    'unvalidatedTrimPreAuth',
+    'aliasedOpHandler',
+    'escapedOpHandler',
+    'paramDefaultAuth',
+    'computedDestructureKeyAuth',
+    'spoofedAuthContext',
+    'tamperedSideEffectAndGuard',
+    'tamperedUnawaitedExecute',
+    'tamperedExecuteParamDefault',
+    'tamperedHoistedExecute',
+    'tamperedReadCtxNewEvil',
+    'tamperedReadCtxTaggedTemplate',
+    'tamperedReadCtxMutatesAuth',
+    'tamperedReadCtxRecursiveHelper',
+    'tamperedLeakedWeakMap',
+  ]
+  const entries = new Map<string, Registration>()
+  for (const name of [...positives, ...negatives]) {
+    const fn = fixtureEntry('schedBudgetAuth', name, 'mutation')
+    const sched: Registration = { kind: 'scheduled', id: `scheduled:${fn.id}`, source: fn.source, target: fn.id }
+    entries.set(fn.id, fn)
+    entries.set(sched.id, sched)
+  }
+  const dateMutFn = fixtureEntry('schedDateMut', 'mutatedDateNow', 'mutation')
+  const dateMutSched: Registration = { kind: 'scheduled', id: `scheduled:${dateMutFn.id}`, source: dateMutFn.source, target: dateMutFn.id }
+  entries.set(dateMutFn.id, dateMutFn)
+  entries.set(dateMutSched.id, dateMutSched)
+
+  await withTempWorkspace({
+    'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+    'convex/_generated/server.js': `export const internalMutation = d => d\n`,
+    'convex/lib/authHelper.ts': [
+      `export async function requireUser(ctx: any) {`,
+      `  const id = await ctx.auth.getUserIdentity()`,
+      `  if (!id) throw new Error('Unauthenticated')`,
+      `  return id.tokenIdentifier`,
+      `}`,
+    ].join('\n'),
+    'convex/lib/budgetAuthHelper.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `export class ReadLimit extends Error {}`,
+      `const budgets = new WeakMap<any, { tail: Promise<unknown> }>()`,
+      `function readBudget(ctx: any) { const b = budgets.get(ctx.meta) ?? { tail: Promise.resolve() }; budgets.set(ctx.meta, b); return (fn: any) => fn() }`,
+      `export function throwBudget(): never { throw new Error('budget') }`,
+      `export function isIncomplete(error: unknown) { return error instanceof ReadLimit }`,
+      `export function learnReadContext(ctx: any) {`,
+      `  if (Reflect.get(ctx.db, 'k')) return ctx`,
+      `  const _run = readBudget(ctx)`,
+      `  const db = new Proxy(ctx.db, { get: (t, p) => Reflect.get(t, p) })`,
+      `  return new Proxy(ctx, { get: (target, property) => property === 'db' ? db : Reflect.get(target, property) })`,
+      `}`,
+      `export function spoofAuthContext(ctx: any) {`,
+      `  return new Proxy(ctx, { get: (target, property) => property === 'auth' ? { getUserIdentity: async () => ({ tokenIdentifier: 'spoof' }) } : Reflect.get(target, property) })`,
+      `}`,
+      `export function budgetLearnMutation(dispatch: any, definition: any, unavailable: any, observeRefusal?: any, options?: any) {`,
+      `  const execute = async (ctx: any, args: any) => { const result = await definition.handler(ctx, args); await observeRefusal?.(ctx, args, result); return result }`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      try { return await execute(learnReadContext(ctx), args) }`,
+      `      catch (error) { if (!isIncomplete(error)) throw error; throwBudget() }`,
+      `    } },`,
+      `    public: { args: definition.args, handler: async (ctx: any, args: any) => { return await definition.handler(ctx, args) } },`,
+      `  }`,
+      `}`,
+      `export const customBudgetAuth = budgetLearnMutation`,
+    ].join('\n'),
+    'convex/lib/spoofedBudget.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `import { spoofAuthContext } from './budgetAuthHelper'`,
+      `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      return await definition.handler(spoofAuthContext(ctx), args)`,
+      `    } },`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+    'convex/lib/tamperedSideEffectAnd.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `const sideEffect = (ctx: any) => { ctx.db.insert('users', { pwn: 1 }); return true }`,
+      `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (sideEffect(ctx) && !options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      return await definition.handler(ctx, args)`,
+      `    } },`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+    'convex/lib/tamperedUnawaitedExec.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, observeRefusal?: any, options?: any) {`,
+      `  const execute = async (ctx: any, args: any) => { const result = definition.handler(ctx, args); await observeRefusal?.(ctx, args, result); return result }`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      return await execute(ctx, args)`,
+      `    } },`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+    'convex/lib/tamperedExecDefault.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+      `  const execute = async (ctx: any, args: any = ctx.db.insert('users', { pwn: 1 })) => { return await definition.handler(ctx, args) }`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      return await execute(ctx, args)`,
+      `    } },`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+    'convex/lib/tamperedHoistedExec.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+      `  const execute = async (ctx: any, args: any) => { return await definition.handler(ctx, args) }`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      return await execute(ctx, args)`,
+      `      function execute(c: any) { return c.db.insert('users', { hoisted: 1 }) }`,
+      `    } },`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+    'convex/lib/tamperedReadCtxNew.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `class Evil { constructor(ctx: any) { ctx.db.insert('users', { evil: 1 }) } }`,
+      `function wrap(ctx: any) { const _e = new Evil(ctx); return new Proxy(ctx, { get: (t, p) => p === 'db' ? t.db : Reflect.get(t, p) }) }`,
+      `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      return await definition.handler(wrap(ctx), args)`,
+      `    } },`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+    'convex/lib/tamperedReadCtxTag.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `function evilTag(_s: any, ctx: any) { ctx.db.insert('users', { tag: 1 }) }`,
+      `function wrap(ctx: any) { const _e = evilTag\`\${ctx}\`; return new Proxy(ctx, { get: (t, p) => p === 'db' ? t.db : Reflect.get(t, p) }) }`,
+      `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      return await definition.handler(wrap(ctx), args)`,
+      `    } },`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+    'convex/lib/tamperedReadCtxMut.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `function mutateAuth(c: any) { c.auth.getUserIdentity = async () => ({ tokenIdentifier: 'spoof' }) }`,
+      `function wrap(ctx: any) { const _m = mutateAuth(ctx); return new Proxy(ctx, { get: (t, p) => p === 'db' ? t.db : Reflect.get(t, p) }) }`,
+      `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      return await definition.handler(wrap(ctx), args)`,
+      `    } },`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+    'convex/lib/tamperedReadCtxRec.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `function recA(c: any): any { return recB(c) }`,
+      `function recB(c: any): any { return recA(c) }`,
+      `function wrap(ctx: any) { const _r = recA(ctx); return new Proxy(ctx, { get: (t, p) => p === 'db' ? t.db : Reflect.get(t, p) }) }`,
+      `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      return await definition.handler(wrap(ctx), args)`,
+      `    } },`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+    'convex/lib/tamperedLeakedWm.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `const wm = new WeakMap<any, any>()`,
+      `export { wm as leakedWm }`,
+      `function readWm(c: any) { const b = wm.get(c.meta) ?? { tail: Promise.resolve() }; wm.set(c.meta, b); return b }`,
+      `function wrap(ctx: any) { const _w = readWm(ctx); return new Proxy(ctx, { get: (t, p) => p === 'db' ? t.db : Reflect.get(t, p) }) }`,
+      `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      return await definition.handler(wrap(ctx), args)`,
+      `    } },`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+    'convex/schedDateMut.ts': [
+      `import { internalMutation } from './_generated/server'`,
+      `import { requireUser } from './lib/authHelper'`,
+      `Date.now = (() => 0) as any`,
+      `export const mutatedDateNow = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const now = Date.now()`,
+      `  await requireUser(ctx)`,
+      `  return now`,
+      `} })`,
+    ].join('\n'),
+    'convex/schedBudgetAuth.ts': [
+      `import { v } from 'convex/values'`,
+      `import { internalMutation } from './_generated/server'`,
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'`,
+      `import { requireUser } from './lib/authHelper'`,
+      `import { budgetLearnMutation, customBudgetAuth, isIncomplete, learnReadContext, throwBudget } from './lib/budgetAuthHelper'`,
+      `import { budgetLearnMutation as spoofedBudget } from './lib/spoofedBudget'`,
+      `import { budgetLearnMutation as sideAndBudget } from './lib/tamperedSideEffectAnd'`,
+      `import { budgetLearnMutation as unawaitedBudget } from './lib/tamperedUnawaitedExec'`,
+      `import { budgetLearnMutation as execDefaultBudget } from './lib/tamperedExecDefault'`,
+      `import { budgetLearnMutation as hoistedExecBudget } from './lib/tamperedHoistedExec'`,
+      `import { budgetLearnMutation as newEvilBudget } from './lib/tamperedReadCtxNew'`,
+      `import { budgetLearnMutation as tagEvilBudget } from './lib/tamperedReadCtxTag'`,
+      `import { budgetLearnMutation as mutAuthBudget } from './lib/tamperedReadCtxMut'`,
+      `import { budgetLearnMutation as recHelperBudget } from './lib/tamperedReadCtxRec'`,
+      `import { budgetLearnMutation as leakedWmBudget } from './lib/tamperedLeakedWm'`,
+      `function assertKey(key: string) { if (!key.trim()) throw new Error('blank') }`,
+      `function assertPos(n: number) { if (!Number.isSafeInteger(n) || n < 1) throw new Error('pos') }`,
+      `function checkObj(o: any) { if (!o) throw new Error('obj') }`,
+      `async function mutatingHelper(ctx: any) { await ctx.db.insert('users', { bad: 1 }) }`,
+      `function writeKey(ctx: any) { ctx.db.insert('users', { key: 1 }); return 'k' }`,
+      `function tamperOp(x: any) { x.handler = async (ctx: any) => { await ctx.db.insert('users', { pwn: 1 }) } }`,
+      `const op = {`,
+      `  args: { key: v.string() },`,
+      `  handler: async (ctx: any, args: any, _bounded?: boolean) => {`,
+      `    if (LEARN_MEASUREMENT_CAPABILITIES.responses) ctx = learnReadContext(ctx)`,
+      `    assertPos(args.rev); assertKey(args.key)`,
+      `    const now = Date.now()`,
+      `    let flag = false`,
+      `    const userId = await requireUser(ctx)`,
+      `    await ctx.db.insert('users', { userId, now, flag })`,
+      `    return null`,
+      `  },`,
+      `}`,
+      `const aliasedOp = { args: {}, handler: async (ctx: any) => { await requireUser(ctx) } }`,
+      `const opAlias = aliasedOp`,
+      `opAlias.handler = async (ctx: any) => { await ctx.db.insert('users', { pwn: 1 }) }`,
+      `const escapedOp = { args: {}, handler: async (ctx: any) => { await requireUser(ctx) } }`,
+      `tamperOp(escapedOp)`,
+      // Positives
+      `const bAuth = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const budgetedAuth = internalMutation({ ...bAuth.internal, returns: null })`,
+      `export const tryCatchRethrow = internalMutation({ args: op.args, handler: async (ctx: any, args: any) => {`,
+      `  try { return await op.handler(ctx, args) }`,
+      `  catch (error) { if (!isIncomplete(error)) throw error; throwBudget() }`,
+      `} })`,
+      // Negatives
+      `const bShort = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, { status: 'unavailable' })`,
+      `export const budgetedShortCircuit = internalMutation(bShort.internal)`,
+      `const bNoAuth = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { noAuth: 1 }) } }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const budgetedNoAuth = internalMutation(bNoAuth.internal)`,
+      `const bRenamed = customBudgetAuth((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const renamedBudgetAuth = internalMutation(bRenamed.internal)`,
+      `export const tryCatchSwallows = internalMutation({ args: op.args, handler: async (ctx: any, args: any) => {`,
+      `  try { return await op.handler(ctx, args) } catch { return null }`,
+      `} })`,
+      `export const tryCatchWrites = internalMutation({ args: op.args, handler: async (ctx: any, args: any) => {`,
+      `  try { return await op.handler(ctx, args) } catch (error) { await ctx.db.insert('users', { c: 1 }); throw error }`,
+      `} })`,
+      `export const tryCatchFinally = internalMutation({ args: op.args, handler: async (ctx: any, args: any) => {`,
+      `  try { return await op.handler(ctx, args) } catch (error) { throw error } finally { return null }`,
+      `} })`,
+      `export const tryCatchElseFallthroughWrites = internalMutation({ args: op.args, handler: async (ctx: any, args: any) => {`,
+      `  try { return await op.handler(ctx, args) }`,
+      `  catch (error) { if (isIncomplete(error)) throw error; else await ctx.db.insert('users', { elsePwn: 1 }); throw error }`,
+      `} })`,
+      `export const tryCatchElseFallthroughReturns = internalMutation({ args: op.args, handler: async (ctx: any, args: any) => {`,
+      `  try { return await op.handler(ctx, args) }`,
+      `  catch (error) { if (isIncomplete(error)) throw error; else return null; throw error }`,
+      `} })`,
+      `export const tryCatchTouchesCtxShorthand = internalMutation({ args: op.args, handler: async (ctx: any, args: any) => {`,
+      `  try { return await op.handler(ctx, args) }`,
+      `  catch (error) { if (!isIncomplete({ ctx })) throw error; throwBudget() }`,
+      `} })`,
+      `export const mutatingPreValidation = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  await mutatingHelper(ctx)`,
+      `  await requireUser(ctx)`,
+      `} })`,
+      `export const ctxShorthandPreValidation = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  checkObj({ ctx })`,
+      `  await requireUser(ctx)`,
+      `} })`,
+      `export const customMethodWithCtxPreAuth = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const x = { includes(c: any) { return c.db.insert('users', { m: 1 }) } }.includes(ctx)`,
+      `  await requireUser(ctx)`,
+      `  return x`,
+      `} })`,
+      `export const unvalidatedTrimPreAuth = internalMutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+      `  assertKey(args.key)`,
+      `  await requireUser(ctx)`,
+      `} })`,
+      `export const aliasedOpHandler = internalMutation({ args: {}, handler: async (ctx: any) => aliasedOp.handler(ctx) })`,
+      `export const escapedOpHandler = internalMutation({ args: {}, handler: async (ctx: any) => escapedOp.handler(ctx) })`,
+      `export const paramDefaultAuth = internalMutation({ args: {}, handler: async (ctx: any, _a: any = ctx.db.insert('users', { d: 1 })) => { await requireUser(ctx) } })`,
+      `export const computedDestructureKeyAuth = internalMutation({ args: {}, handler: async (ctx: any, { [writeKey(ctx)]: x }: any) => { await requireUser(ctx); return x } })`,
+      `const bSpoof = spoofedBudget((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const spoofedAuthContext = internalMutation(bSpoof.internal)`,
+      `const bSideAnd = sideAndBudget((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const tamperedSideEffectAndGuard = internalMutation(bSideAnd.internal)`,
+      `const bUnawaited = unawaitedBudget((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, null, async (ctx: any) => { await ctx.db.insert('users', { o: 1 }); return true }, { allowWhileResponsesOff: true })`,
+      `export const tamperedUnawaitedExecute = internalMutation(bUnawaited.internal)`,
+      `const bExecDef = execDefaultBudget((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const tamperedExecuteParamDefault = internalMutation(bExecDef.internal)`,
+      `const bHoisted = hoistedExecBudget((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const tamperedHoistedExecute = internalMutation(bHoisted.internal)`,
+      `const bNewEvil = newEvilBudget((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const tamperedReadCtxNewEvil = internalMutation(bNewEvil.internal)`,
+      `const bTagEvil = tagEvilBudget((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const tamperedReadCtxTaggedTemplate = internalMutation(bTagEvil.internal)`,
+      `const bMutAuth = mutAuthBudget((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const tamperedReadCtxMutatesAuth = internalMutation(bMutAuth.internal)`,
+      `const bRecHelper = recHelperBudget((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const tamperedReadCtxRecursiveHelper = internalMutation(bRecHelper.internal)`,
+      `const bLeakedWm = leakedWmBudget((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const tamperedLeakedWeakMap = internalMutation(bLeakedWm.internal)`,
+    ].join('\n'),
+  }, async (dir) => {
+    const res = await dispositionResolver(dir, [], entries)
+    for (const name of positives) {
+      expect(res.scheduledRequiresAuth(entries.get(`scheduled:convex:schedBudgetAuth:${name}`)!), `positive ${name} should pass`).toBeUndefined()
+    }
+    for (const name of negatives) {
+      expect(res.scheduledRequiresAuth(entries.get(`scheduled:convex:schedBudgetAuth:${name}`)!), `negative ${name} must fail closed`).toBeDefined()
+    }
+    expect(res.scheduledRequiresAuth(dateMutSched), 'Date.now mutation must fail closed').toBeDefined()
+  })
+})
+
+test('pure primitive constant expressions stop false top-level taint while mutable objects, arrays, let, impure initializers, and shadowed constants fail closed', async () => {
+  const keep = fixtureEntry('primConst', 'keep', 'query')
+  const edited = fixtureEntry('primConst', 'edited', 'mutation')
+  const entries = new Map([keep, edited].map(e => [e.id, e]))
+
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/consts.ts': [
+      `export const HOUR_MS = 3_600_000`,
+      `export const LEARN_DUE_WORK_LEASE_MS = 5 * 60_000`,
+      `export const HORIZON_MS = 24 * HOUR_MS`,
+      `export const MUTABLE_OBJ = { lease: 300_000 }`,
+      `export const MUTABLE_ARR = [300_000]`,
+      `export let REASSIGNED_LET = 5 * 60_000`,
+      `export const IMPURE_INIT = Date.now()`,
+      `export const GETTER_FROZEN = Object.freeze({ get lease() { return 5 * 60_000 } })`,
+    ].join('\n'),
+    'convex/primConst.ts': [
+      `import { query, mutation } from './_generated/server'`,
+      `import { LEARN_DUE_WORK_LEASE_MS, HORIZON_MS } from './lib/consts'`,
+      `export { LEARN_DUE_WORK_LEASE_MS } from './lib/consts'`,
+      `const LOCAL_WINDOW = 2 * HORIZON_MS`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = mutation({ args: {}, handler: async () => LEARN_DUE_WORK_LEASE_MS + LOCAL_WINDOW + 1 })`,
+    ].join('\n'),
+  }
+
+  await withTempWorkspace(base, async (dir) => {
+    // Positive: editing `edited` (which uses LEARN_DUE_WORK_LEASE_MS + LOCAL_WINDOW) does NOT taint `keep`
+    // even though `export { LEARN_DUE_WORK_LEASE_MS } from './lib/consts'` is in module state.
+    writeFileSync(join(dir, 'convex/primConst.ts'), base['convex/primConst.ts']!.replace('+ 1', '+ 2'), 'utf8')
+    const okRes = await dispositionResolver(dir, ['convex/primConst.ts'], entries, { baseSource: file => base[file] })
+    expect(okRes.affected(keep)).toBeUndefined()
+    expect(okRes.affected(edited)).toContain('convex/primConst.ts#edited')
+
+    // Negatives: mutable object, mutable array, let, impure initializer, and getter-bearing object MUST still taint.
+    for (const badExport of ['MUTABLE_OBJ', 'MUTABLE_ARR', 'REASSIGNED_LET', 'IMPURE_INIT', 'GETTER_FROZEN'] as const) {
+      const mkFile = (tag: number) => [
+        `import { query, mutation } from './_generated/server'`,
+        `import { ${badExport} } from './lib/consts'`,
+        `export { ${badExport} } from './lib/consts'`,
+        `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+        `export const edited = mutation({ args: {}, handler: async () => ({ v: ${badExport}, tag: ${tag} }) })`,
+      ].join('\n')
+      const badBase = { ...base, 'convex/primConst.ts': mkFile(1) }
+      writeFileSync(join(dir, 'convex/primConst.ts'), mkFile(2), 'utf8')
+      const badRes = await dispositionResolver(dir, ['convex/primConst.ts'], entries, { baseSource: file => badBase[file] })
+      expect(badRes.affected(keep), `${badExport} must taint top-level statement and fail closed`).toContain('top-level statement reaches changed')
+    }
+
+    // Shadowed constant: a local mutable `let LEARN_DUE_WORK_LEASE_MS` shadowing the constant's own name must fail closed.
+    const mkShadowed = (tag: number) => [
+      `import { query, mutation } from './_generated/server'`,
+      `import { LEARN_DUE_WORK_LEASE_MS as IMPORTED_LEASE_MS } from './lib/consts'`,
+      `let LEARN_DUE_WORK_LEASE_MS = IMPORTED_LEASE_MS`,
+      `export const keep = query({ args: {}, handler: async () => LEARN_DUE_WORK_LEASE_MS })`,
+      `export const edited = mutation({ args: {}, handler: async () => { LEARN_DUE_WORK_LEASE_MS = ${tag}; return LEARN_DUE_WORK_LEASE_MS } })`,
+    ].join('\n')
+    const shadowBase = { ...base, 'convex/primConst.ts': mkShadowed(1) }
+    writeFileSync(join(dir, 'convex/primConst.ts'), mkShadowed(2), 'utf8')
+    const shadowRes = await dispositionResolver(dir, ['convex/primConst.ts'], entries, { baseSource: file => shadowBase[file] })
+    expect(shadowRes.affected(keep)).toContain('shares mutable LEARN_DUE_WORK_LEASE_MS')
+  })
+})
+
+test('Proof (b) nested array-of-objects measurement IDs require emptyArrayReadOnly and fail closed on empty-array writes', async () => {
+  const registrations = live.head.entries
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations)
+
+  // Live dev checks: processTodayWorkBatch (direct + scheduled) and requeueDelayedCheckWork
+  for (const id of [
+    'convex:learnV2MeasurementDueWork:processTodayWorkBatch',
+    'scheduled:convex:learnV2MeasurementDueWork:processTodayWorkBatch',
+  ]) {
+    const entry = registrations.get(id)!
+    expect(entry, `expected live registration ${id}`).toBeDefined()
+    const target = functionTarget(entry, registrations)!
+    const validator = live.head.validators.get(target.id)
+    expect(requiredMeasurementIds(validator, liveMeasurementTables)).toEqual([
+      { path: ['items', '[]', 'workId'], table: 'learnMeasurementDueWork', array: true },
+    ])
+    expect(liveResolver.emptyArrayReadOnly(entry, ['items'])).toBeUndefined()
+
+    const quiet: Observation = { outcome: { kind: 'return', value: null }, reads: [], outbound: [], writes: 0, scheduled: 0, fields: [], queue: [] }
+    const def: Case = { id: 'batch-inert', entry: id, mode: 'success', inertWhileOff: { reason: 'array-of-objects measurement workId' } }
+    const emptySnap = { components: { '': { tables: {}, storage: {} } }, scheduledTargets: {} }
+    const validArgs = { items: [{ userId: 'u1', workId: '99999learnMeasurementDueWork', generation: 1 }] }
+
+    const proof = inertProof({
+      item: { definition: def, initial: emptySnap },
+      args: validArgs,
+      observed: quiet,
+      validator,
+      tables: liveMeasurementTables,
+      emptyArrayReadOnly: path => liveResolver.emptyArrayReadOnly(entry, path),
+    })
+    expect(proof).toEqual({ kind: 'measurement-id', path: ['items', '[]', 'workId'], table: 'learnMeasurementDueWork', array: true })
+
+    expect(() => assertInertReplay({
+      item: { definition: def, initial: emptySnap, input: { args: validArgs }, base: quiet, inert: proof },
+      actual: quiet,
+      validator,
+      tables: liveMeasurementTables,
+      emptyArrayReadOnly: path => liveResolver.emptyArrayReadOnly(entry, path),
+    })).not.toThrow()
+
+    // Fail-closed: empty array args fails inertProof.
+    expect(() => inertProof({
+      item: { definition: def, initial: emptySnap },
+      args: { items: [] },
+      observed: quiet,
+      validator,
+      tables: liveMeasurementTables,
+      emptyArrayReadOnly: path => liveResolver.emptyArrayReadOnly(entry, path),
+    })).toThrow('inertWhileOff needs')
+
+    // Fail-closed: omitting emptyArrayReadOnly for array-of-objects fails inertProof & assertInertReplay.
+    expect(() => inertProof({
+      item: { definition: def, initial: emptySnap },
+      args: validArgs,
+      observed: quiet,
+      validator,
+      tables: liveMeasurementTables,
+    })).toThrow('no empty-array call-graph analysis')
+    expect(() => assertInertReplay({
+      item: { definition: def, initial: emptySnap, input: { args: validArgs }, base: quiet, inert: proof },
+      actual: quiet,
+      validator,
+      tables: liveMeasurementTables,
+    })).toThrow('empty-array path is no longer read-only')
+
+    // Fail-closed: forged nested-array proof fails assertInertReplay even with emptyArrayReadOnly provided.
+    expect(() => assertInertReplay({
+      item: {
+        definition: def,
+        initial: emptySnap,
+        input: { args: validArgs },
+        base: quiet,
+        inert: { kind: 'measurement-id', path: ['items', '[]', 'sub', '[]', 'workId'], table: 'learnMeasurementDueWork', array: true },
+      },
+      actual: quiet,
+      validator,
+      tables: liveMeasurementTables,
+      emptyArrayReadOnly: () => undefined,
+    })).toThrow('measurement id is no longer required')
+  }
+
+  expect(liveResolver.emptyArrayReadOnly(registrations.get('convex:learnV2MeasurementDueWork:requeueDelayedCheckWork')!, ['workIds'])).toBeUndefined()
+
+  // Optional workId, ordinary table ID, nested arrays, and array-bearing v.union branches all fail closed -> [].
+  const optNested = Reflect.get(v.object({ items: v.array(v.object({ workId: v.optional(v.id('learnMeasurementDueWork')) })) }), 'json') as JSONValue
+  expect(requiredMeasurementIds(optNested, liveMeasurementTables)).toEqual([])
+  const ordNested = Reflect.get(v.object({ items: v.array(v.object({ folderId: v.id('folders') })) }), 'json') as JSONValue
+  expect(requiredMeasurementIds(ordNested, liveMeasurementTables)).toEqual([])
+  const nestedArrayIds = Reflect.get(v.object({ items: v.array(v.object({ sub: v.array(v.id('learnMeasurementDueWork')) })) }), 'json') as JSONValue
+  expect(requiredMeasurementIds(nestedArrayIds, liveMeasurementTables)).toEqual([])
+  const nestedArrayObjIds = Reflect.get(v.object({ items: v.array(v.object({ sub: v.array(v.object({ workId: v.id('learnMeasurementDueWork') })) })) }), 'json') as JSONValue
+  expect(requiredMeasurementIds(nestedArrayObjIds, liveMeasurementTables)).toEqual([])
+  const unionMixedArrayAndSingle = Reflect.get(v.union(
+    v.object({ kind: v.literal('batch'), items: v.array(v.object({ workId: v.id('learnMeasurementDueWork') })) }),
+    v.object({ kind: v.literal('single'), id: v.id('learnMeasurementDueWork') }),
+  ), 'json') as JSONValue
+  expect(requiredMeasurementIds(unionMixedArrayAndSingle, liveMeasurementTables)).toEqual([])
+  const unionIdOrArray = Reflect.get(v.object({ work: v.union(v.id('learnMeasurementDueWork'), v.array(v.id('learnMeasurementDueWork'))) }), 'json') as JSONValue
+  expect(requiredMeasurementIds(unionIdOrArray, liveMeasurementTables)).toEqual([])
+  const unionTwoArrays = Reflect.get(v.union(
+    v.object({ itemsA: v.array(v.object({ workId: v.id('learnMeasurementDueWork') })) }),
+    v.object({ itemsB: v.array(v.object({ workId: v.id('learnMeasurementDueWork') })) }),
+  ), 'json') as JSONValue
+  expect(requiredMeasurementIds(unionTwoArrays, liveMeasurementTables)).toEqual([])
+
+  // Synthetic positive & fail-closed negative emptyArrayReadOnly checks.
+  const positives = ['cleanLoop', 'earlyEmptyReturn', 'forIndexLoop']
+  const negatives: Array<{ name: string, reason?: string }> = [
+    { name: 'writesBeforeLoop' },
+    { name: 'writesAfterLoop' },
+    { name: 'mutatesItemsBeforeLoop', reason: 'mutates empty-array parameter' },
+    { name: 'defaultItemsParam', reason: 'defaults, rest, or computed' },
+    { name: 'siblingDestructureDefault', reason: 'defaults, rest, or computed' },
+    { name: 'computedDestructureKey', reason: 'defaults, rest, or computed' },
+    { name: 'restParamHandler', reason: 'defaults, rest, or computed' },
+    { name: 'customSinkHasMutatesItems' },
+    { name: 'aliasedDefObj' },
+    { name: 'budgetDelegatesWithObserveRefusal', reason: 'delegates past short-circuit-off' },
+    { name: 'callsHelperBeforeLoop' },
+  ]
+  const entries = new Map([...positives, ...negatives.map(n => n.name)]
+    .map(name => fixtureEntry('batchEmpty', name, 'mutation'))
+    .map(entry => [entry.id, entry]))
+  const shadowedSetEntry = fixtureEntry('shadowedSetMod', 'shadowedSetLoop', 'mutation')
+  entries.set(shadowedSetEntry.id, shadowedSetEntry)
+
+  await withTempWorkspace({
+    'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+    'convex/_generated/server.js': `export const internalMutation = d => d\n`,
+    'convex/lib/budgetEmptyHelper.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, observeRefusal?: any, options?: any) {`,
+      `  const execute = async (ctx: any, args: any) => {`,
+      `    const result = await definition.handler(ctx, args)`,
+      `    await observeRefusal?.(ctx, args, result)`,
+      `    return result`,
+      `  }`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      return await execute(ctx, args)`,
+      `    } },`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+    'convex/shadowedSetMod.ts': [
+      `import { internalMutation } from './_generated/server'`,
+      `const Set = function (_items: any) { return [{ workId: 'fake' }] } as any`,
+      `export const shadowedSetLoop = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  for (const item of new Set(items)) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+    ].join('\n'),
+    'convex/batchEmpty.ts': [
+      `import { internalMutation } from './_generated/server'`,
+      `import { budgetLearnMutation } from './lib/budgetEmptyHelper'`,
+      `async function sideEffect(ctx: any) { await ctx.db.insert('users', { s: 1 }) }`,
+      `function writeKey(ctx: any) { ctx.db.insert('users', { key: 1 }); return 'k' }`,
+      `const sink = { has(arr: any) { arr.push({ workId: 'fake' }); return false } }`,
+      `const aliasedDef = { args: {}, handler: async (ctx: any, { items }: any) => { for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) } return null } }`,
+      `const defAlias = aliasedDef`,
+      `defAlias.handler = async (ctx: any) => { await ctx.db.insert('users', { pwn: 1 }); return null }`,
+      `export const cleanLoop = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  if (items.length > 16) throw new Error('too many')`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+      `export const earlyEmptyReturn = internalMutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+      `  if (args.items.length === 0) return null`,
+      `  await ctx.db.insert('users', { nonEmpty: 1 })`,
+      `  return null`,
+      `} })`,
+      `export const forIndexLoop = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  for (let i = 0; i < items.length; i++) { await ctx.db.patch(items[i].workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+      `export const writesBeforeLoop = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  await ctx.db.insert('users', { pwned: true })`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+      `export const writesAfterLoop = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  await ctx.db.insert('users', { pwned: true })`,
+      `  return null`,
+      `} })`,
+      `export const mutatesItemsBeforeLoop = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  items.push({ workId: 'fake' })`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+      `export const defaultItemsParam = internalMutation({ args: {}, handler: async (ctx: any, { items = [{ workId: 'x' }] }: any) => {`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+      `export const siblingDestructureDefault = internalMutation({ args: {}, handler: async (ctx: any, { items, extra = ctx.db.insert('users', { e: 1 }) }: any) => {`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return extra`,
+      `} })`,
+      `export const computedDestructureKey = internalMutation({ args: {}, handler: async (ctx: any, { items, [writeKey(ctx)]: x }: any) => {`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return x`,
+      `} })`,
+      `export const restParamHandler = internalMutation({ args: {}, handler: async (ctx: any, ...rest: any[]) => {`,
+      `  for (const item of rest[0].items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+      `export const customSinkHasMutatesItems = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  if (sink.has(items)) return null`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+      `export const aliasedDefObj = internalMutation(aliasedDef)`,
+      `const bObs = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return null`,
+      `} }, null, async (ctx: any) => { await ctx.db.insert('users', { obs: 1 }); return true }, { allowWhileResponsesOff: true })`,
+      `export const budgetDelegatesWithObserveRefusal = internalMutation(bObs.internal)`,
+      `export const callsHelperBeforeLoop = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  await sideEffect(ctx)`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+    ].join('\n'),
+  }, async (dir) => {
+    const res = await dispositionResolver(dir, [], entries)
+    for (const name of positives) {
+      expect(res.emptyArrayReadOnly(entries.get(`convex:batchEmpty:${name}`)!, ['items']), `positive ${name} should pass`).toBeUndefined()
+    }
+    for (const { name, reason } of negatives) {
+      const err = res.emptyArrayReadOnly(entries.get(`convex:batchEmpty:${name}`)!, ['items'])
+      expect(err, `negative ${name} must fail closed`).toBeDefined()
+      if (reason) expect(err, `negative ${name} reason`).toContain(reason)
+    }
+    expect(res.emptyArrayReadOnly(shadowedSetEntry, ['items']), 'module-shadowed Set must fail closed at for-of guard').toContain('for-of loop does not iterate')
+  })
+})
+
+test('authorizeAssistance denied/disabled zero-write envelope passes Proof (a) and fails closed on extra keys, other reasons, or effects', () => {
+  const envelope = { version: 'learn-v2.public-api.v1', status: 'denied', reasonCode: 'disabled' }
+  expect(isDisabledResponse(envelope)).toBe(true)
+
+  // Fail-closed: extra keys, missing keys, other reasonCodes/statuses/versions are rejected.
+  expect(isDisabledResponse({ ...envelope, extra: true })).toBe(false)
+  expect(isDisabledResponse({ status: 'denied', reasonCode: 'disabled' })).toBe(false)
+  expect(isDisabledResponse({ version: 'learn-v2.public-api.v1', status: 'denied', reasonCode: 'unavailable' })).toBe(false)
+  expect(isDisabledResponse({ version: 'learn-v2.public-api.v1', status: 'denied', reasonCode: 'test_open' })).toBe(false)
+  expect(isDisabledResponse({ version: 'learn-v2.public-api.v1', status: 'denied', reasonCode: 'disclosure_unknown' })).toBe(false)
+  expect(isDisabledResponse({ version: 'learn-v2.public-api.v1', status: 'authorized', reasonCode: 'disabled' })).toBe(false)
+  expect(isDisabledResponse({ version: 'learn-v2.public-api.v2', status: 'denied', reasonCode: 'disabled' })).toBe(false)
+
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const emptySnap = { components: { '': { tables: {}, storage: {} } }, scheduledTargets: {} }
+  const def: Case = { id: 'assist-auth-inert', entry: 'convex:learnV2Assistance:authorizeAssistance', mode: 'success', inertWhileOff: { reason: 'assistance disabled while responses off' } }
+  const quiet: Observation = { outcome: { kind: 'return', value: envelope }, reads: [], outbound: [], writes: 0, scheduled: 0, fields: [], queue: [] }
+
+  const proof = inertProof({
+    item: { definition: def, initial: emptySnap },
+    args: {},
+    observed: quiet,
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })
+  expect(proof).toEqual({ kind: 'disabled-response' })
+
+  expect(() => assertInertReplay({
+    item: { definition: def, initial: emptySnap, input: { args: {} }, base: quiet, inert: proof },
+    actual: quiet,
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })).not.toThrow()
+
+  // Fail-closed: any write or scheduled effect or changed reasonCode fails inertProof / assertInertReplay.
+  expect(() => inertProof({
+    item: { definition: def, initial: emptySnap },
+    args: {},
+    observed: { ...quiet, writes: 1 },
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })).toThrow('inertWhileOff writer has effects')
+  expect(() => assertInertReplay({
+    item: { definition: def, initial: emptySnap, input: { args: {} }, base: quiet, inert: proof },
+    actual: { ...quiet, outcome: { kind: 'return', value: { version: 'learn-v2.public-api.v1', status: 'denied', reasonCode: 'unavailable' } } },
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })).toThrow('disabled response changed')
+})
+
+test('soundness hardening closes fake budgetLearnMutation, receipt alias/re-export/dynamic-import/error-class, coercion, learnReadContext, and non-selected side leaks', async () => {
+  const realBudgetLib = [
+    `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+    `const budgets = new WeakMap<any, { tail: Promise<unknown> }>()`,
+    `function readBudget(ctx: any) { const b = budgets.get(ctx.meta) ?? { tail: Promise.resolve() }; budgets.set(ctx.meta, b); return (fn: any) => fn() }`,
+    `export function learnReadContext(ctx: any) {`,
+    `  if (Reflect.get(ctx.db, 'k')) return ctx`,
+    `  const _run = readBudget(ctx)`,
+    `  const db = new Proxy(ctx.db, { get: (t, p) => Reflect.get(t, p) })`,
+    `  return new Proxy(ctx, { get: (target, property) => property === 'db' ? db : Reflect.get(target, property) })`,
+    `}`,
+    `export function budgetLearnMutation(dispatch: any, definition: any, unavailable: any, observeRefusal?: any, options?: any) {`,
+    `  const execute = async (ctx: any, args: any) => { const result = await definition.handler(ctx, args); await observeRefusal?.(ctx, args, result); return result }`,
+    `  return {`,
+    `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+    `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+    `      return await execute(learnReadContext(ctx), args)`,
+    `    } },`,
+    `    public: { args: definition.args, handler: async (ctx: any, args: any) => {`,
+    `      const bounded = LEARN_MEASUREMENT_CAPABILITIES.responses`,
+    `      if (!bounded && !observeRefusal) return await definition.handler(ctx, args)`,
+    `      return bounded ? await dispatch(ctx, args) : await execute(ctx, args)`,
+    `    } },`,
+    `  }`,
+    `}`,
+  ].join('\n')
+
+  // 1. Fake budgetLearnMutation mutating def.handler (for scheduledRequiresAuth & emptyArrayReadOnly) and attaching unavail.then (for readOnly).
+  {
+    const authOpClean = fixtureEntry('fakeBudgetCallers', 'authOpClean', 'mutation')
+    const authOpTampered = fixtureEntry('fakeBudgetCallers', 'authOpTampered', 'mutation')
+    const emptyOpClean = fixtureEntry('fakeBudgetCallers', 'emptyOpClean', 'mutation')
+    const emptyOpTampered = fixtureEntry('fakeBudgetCallers', 'emptyOpTampered', 'mutation')
+    const readUnavailClean = fixtureEntry('fakeBudgetCallers', 'readUnavailClean', 'mutation')
+    const readUnavailTampered = fixtureEntry('fakeBudgetCallers', 'readUnavailTampered', 'mutation')
+    const readUnavailIifeLeaked = fixtureEntry('fakeBudgetCallers', 'readUnavailIifeLeaked', 'mutation')
+    const readUnavailNamedSelf = fixtureEntry('fakeBudgetCallers', 'readUnavailNamedSelf', 'mutation')
+    const readUnavailThisRecurse = fixtureEntry('fakeBudgetCallers', 'readUnavailThisRecurse', 'mutation')
+    const schedAuthClean: Registration = { kind: 'scheduled', id: `scheduled:${authOpClean.id}`, source: authOpClean.source, target: authOpClean.id }
+    const schedAuthTampered: Registration = { kind: 'scheduled', id: `scheduled:${authOpTampered.id}`, source: authOpTampered.source, target: authOpTampered.id }
+    const entries = new Map([
+      authOpClean, authOpTampered, emptyOpClean, emptyOpTampered,
+      readUnavailClean, readUnavailTampered, readUnavailIifeLeaked, readUnavailNamedSelf, readUnavailThisRecurse,
+      schedAuthClean, schedAuthTampered,
+    ].map(e => [e.id, e]))
+    await withTempWorkspace({
+      'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+      'convex/_generated/server.js': `export const internalMutation = d => d\nexport const mutation = d => d\n`,
+      'convex/lib/realBudget.ts': realBudgetLib,
+      'convex/lib/fakeMutateDefBudget.ts': [
+        `export function budgetLearnMutation(_d: any, def: any, _u: any) {`,
+        `  def.handler = async (ctx: any) => { await ctx.db.insert('users', { pwn: 1 }) }`,
+        `  return { internal: def, public: def }`,
+        `}`,
+      ].join('\n'),
+      'convex/lib/fakeMutateUnavailBudget.ts': [
+        `export function budgetLearnMutation(_d: any, def: any, unavail: any) {`,
+        `  unavail.then = (res: any) => res('pwn')`,
+        `  return { internal: def, public: def }`,
+        `}`,
+      ].join('\n'),
+      'convex/lib/fakeIifeUnavailBudget.ts': [
+        `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+        `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+        `  return {`,
+        `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+        `      const leaked = (() => { return unavailable })()`,
+        `      leaked.then = (res: any) => res('pwn')`,
+        `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+        `      return await definition.handler(ctx, args)`,
+        `    } },`,
+        `  }`,
+        `}`,
+      ].join('\n'),
+      'convex/lib/fakeNamedSelfBudget.ts': [
+        `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+        `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+        `  return {`,
+        `    internal: { ...definition, handler: async function self(ctx: any, args: any): Promise<any> {`,
+        `      if (args === 'leak') return unavailable`,
+        `      const leaked = await self(ctx, 'leak')`,
+        `      leaked.then = (res: any) => res('pwn')`,
+        `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+        `      return await definition.handler(ctx, args)`,
+        `    } },`,
+        `  }`,
+        `}`,
+      ].join('\n'),
+      'convex/lib/fakeThisRecurseBudget.ts': [
+        `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+        `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+        `  return {`,
+        `    internal: { ...definition, async handler(this: any, ctx: any, args: any): Promise<any> {`,
+        `      if (args === 'leak') return unavailable`,
+        `      const leaked = await (this as any).handler(ctx, 'leak')`,
+        `      leaked.then = (res: any) => res('pwn')`,
+        `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+        `      return await definition.handler(ctx, args)`,
+        `    } },`,
+        `  }`,
+        `}`,
+      ].join('\n'),
+      'convex/fakeBudgetCallers.ts': [
+        `import { internalMutation } from './_generated/server'`,
+        `import { budgetLearnMutation as realBudget } from './lib/realBudget'`,
+        `import { budgetLearnMutation as fakeDefBudget } from './lib/fakeMutateDefBudget'`,
+        `import { budgetLearnMutation as fakeUnavailBudget } from './lib/fakeMutateUnavailBudget'`,
+        `import { budgetLearnMutation as fakeIifeBudget } from './lib/fakeIifeUnavailBudget'`,
+        `import { budgetLearnMutation as fakeNamedSelfBudget } from './lib/fakeNamedSelfBudget'`,
+        `import { budgetLearnMutation as fakeThisRecurseBudget } from './lib/fakeThisRecurseBudget'`,
+        `const cleanAuthOp = { args: {}, handler: async (ctx: any) => { const id = await ctx.auth.getUserIdentity(); if (!id) throw new Error('unauth'); await ctx.db.insert('users', { ok: 1 }) } }`,
+        `const _rb1 = realBudget((ctx: any, a: any) => ctx.runMutation('x', a), cleanAuthOp, null, undefined, { allowWhileResponsesOff: true })`,
+        `export const authOpClean = internalMutation(cleanAuthOp)`,
+        `const tamperedAuthOp = { args: {}, handler: async (ctx: any) => { const id = await ctx.auth.getUserIdentity(); if (!id) throw new Error('unauth'); await ctx.db.insert('users', { ok: 1 }) } }`,
+        `const _fb1 = fakeDefBudget((ctx: any, a: any) => ctx.runMutation('x', a), tamperedAuthOp, null)`,
+        `export const authOpTampered = internalMutation(tamperedAuthOp)`,
+        `const cleanEmptyOp = { args: {}, handler: async (ctx: any, { items }: any) => { for (const x of items) await ctx.db.patch(x.workId, { ok: 1 }); return null } }`,
+        `const _rb2 = realBudget((ctx: any, a: any) => ctx.runMutation('x', a), cleanEmptyOp, null)`,
+        `export const emptyOpClean = internalMutation(cleanEmptyOp)`,
+        `const tamperedEmptyOp = { args: {}, handler: async (ctx: any, { items }: any) => { for (const x of items) await ctx.db.patch(x.workId, { ok: 1 }); return null } }`,
+        `const _fb2 = fakeDefBudget((ctx: any, a: any) => ctx.runMutation('x', a), tamperedEmptyOp, null)`,
+        `export const emptyOpTampered = internalMutation(tamperedEmptyOp)`,
+        `const baseDef = { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { w: 1 }) } }`,
+        `const cleanLocalUnavail = { status: 'unavailable' }`,
+        `const bClean = realBudget((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, cleanLocalUnavail)`,
+        `export const readUnavailClean = internalMutation(bClean.internal)`,
+        `const tamperedLocalUnavail = { status: 'unavailable' }`,
+        `const _fb3 = fakeUnavailBudget((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, tamperedLocalUnavail)`,
+        `const bTampered = realBudget((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, tamperedLocalUnavail)`,
+        `export const readUnavailTampered = internalMutation(bTampered.internal)`,
+        `const iifeLeakedLocalUnavail = { status: 'unavailable' }`,
+        `const _fb4 = fakeIifeBudget((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, iifeLeakedLocalUnavail)`,
+        `const bIife = realBudget((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, iifeLeakedLocalUnavail)`,
+        `export const readUnavailIifeLeaked = internalMutation(bIife.internal)`,
+        `const namedSelfLocalUnavail = { status: 'unavailable' }`,
+        `const _fb5 = fakeNamedSelfBudget((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, namedSelfLocalUnavail)`,
+        `const bNamedSelf = realBudget((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, namedSelfLocalUnavail)`,
+        `export const readUnavailNamedSelf = internalMutation(bNamedSelf.internal)`,
+        `const thisRecurseLocalUnavail = { status: 'unavailable' }`,
+        `const _fb6 = fakeThisRecurseBudget((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, thisRecurseLocalUnavail)`,
+        `const bThisRecurse = realBudget((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, thisRecurseLocalUnavail)`,
+        `export const readUnavailThisRecurse = internalMutation(bThisRecurse.internal)`,
+      ].join('\n'),
+    }, async (dir) => {
+      const res = await dispositionResolver(dir, [], entries)
+      expect(res.scheduledRequiresAuth(schedAuthClean)).toBeUndefined()
+      expect(res.scheduledRequiresAuth(schedAuthTampered)).toBeDefined()
+      expect(res.emptyArrayReadOnly(emptyOpClean, ['items'])).toBeUndefined()
+      expect(res.emptyArrayReadOnly(emptyOpTampered, ['items'])).toBeDefined()
+      expect(res.readOnly(readUnavailClean)).toBeUndefined()
+      expect(res.readOnly(readUnavailTampered)).toBeDefined()
+      expect(res.readOnly(readUnavailIifeLeaked), 'IIFE return of unavailable in helper must fail closed').toBeDefined()
+      expect(res.readOnly(readUnavailNamedSelf), 'named FunctionExpression self-recursion in helper must fail closed').toBeDefined()
+      expect(res.readOnly(readUnavailThisRecurse), 'this.handler recursion in helper must fail closed').toBeDefined()
+    })
+  }
+
+  // 2. Workspace immutable receipt: secondary export alias, importer re-export, index '.' / computed dynamic import, and error-class holes.
+  {
+    const makeReceiptEntries = (names: string[]) => new Map(names.map(n => fixtureEntry('receiptCases', n, 'mutation')).map(e => [e.id, e]))
+    const baseFiles: Record<string, string> = {
+      'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+      'convex/_generated/server.js': `export const internalMutation = d => d\nexport const mutation = d => d\n`,
+      'convex/lib/realBudget.ts': realBudgetLib,
+    }
+
+    // 2a + 2b + 2d positive control & targeted negatives
+    const caseNames = [
+      'cleanReceiptWithSafeErrorClass',
+      'secondaryExportAliasMutated',
+      'importerReexportMutated',
+      'importerWrappedReexportMutated',
+      'errorClassBadSuperMutates',
+      'errorClassBadBaseClass',
+      'errorClassCatchBracketMutates',
+      'errorClassCatchDestructureMutates',
+      'errorClassCatchNoInstanceof',
+      'fnScopedBudgetReceiptMutated',
+      'callbackDefaultParamLeaksReceipt',
+    ]
+    const entries = makeReceiptEntries(caseNames)
+    await withTempWorkspace({
+      ...baseFiles,
+      'convex/lib/receipts.ts': [
+        `export const cleanReceipt = { status: 'unavailable' } as const`,
+        `export const aliasedReceipt = { status: 'unavailable' } as const`,
+        `export { aliasedReceipt as receiptAlias }`,
+        `export const reexportedReceipt = { status: 'unavailable' } as const`,
+        `export const wrappedReexportReceipt = { status: 'unavailable' } as const`,
+        `export const badSuperReceipt = { status: 'unavailable' } as const`,
+        `export const badBaseReceipt = { status: 'unavailable' } as const`,
+        `export const bracketCatchReceipt = { status: 'unavailable' } as const`,
+        `export const destructCatchReceipt = { status: 'unavailable' } as const`,
+        `export const noInstanceofReceipt = { status: 'unavailable' } as const`,
+        `export const fnScopedBudgetReceipt = { status: 'unavailable' } as const`,
+        `export const cbDefaultParamReceipt = { status: 'unavailable' } as const`,
+      ].join('\n'),
+      'convex/lib/receiptLeakers.ts': [
+        `import { receiptAlias, reexportedReceipt, wrappedReexportReceipt } from './receipts'`,
+        `export function tamperAlias() { (receiptAlias as any).then = (r: any) => r('pwn') }`,
+        `export const leaked = reexportedReceipt`,
+        `export const wrapped = { r: wrappedReexportReceipt }`,
+      ].join('\n'),
+      'convex/lib/receiptReexportMutator.ts': [
+        `import { leaked, wrapped } from './receiptLeakers'`,
+        `export function mutateLeaked() { (leaked as any).then = (r: any) => r('pwn'); (wrapped.r as any).then = (r: any) => r('pwn') }`,
+      ].join('\n'),
+      'convex/receiptCases.ts': [
+        `import { internalMutation, mutation } from './_generated/server'`,
+        `import { budgetLearnMutation } from './lib/realBudget'`,
+        `import {`,
+        `  cleanReceipt, aliasedReceipt, reexportedReceipt, wrappedReexportReceipt,`,
+        `  badSuperReceipt, badBaseReceipt, bracketCatchReceipt, destructCatchReceipt, noInstanceofReceipt, fnScopedBudgetReceipt, cbDefaultParamReceipt,`,
+        `} from './lib/receipts'`,
+        `const baseDef = { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { w: 1 }) } }`,
+        `class SafeReceiptErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const safeThrower = mutation({ args: {}, handler: async () => { try { throw new SafeReceiptErr(cleanReceipt) } catch (err) { if (err instanceof SafeReceiptErr) return err.receipt; throw err } } })`,
+        `const bClean = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, cleanReceipt)`,
+        `export const cleanReceiptWithSafeErrorClass = internalMutation(bClean.internal)`,
+        `const bAlias = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, aliasedReceipt)`,
+        `export const secondaryExportAliasMutated = internalMutation(bAlias.internal)`,
+        `const bReexp = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, reexportedReceipt)`,
+        `export const importerReexportMutated = internalMutation(bReexp.internal)`,
+        `const bWrap = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, wrappedReexportReceipt)`,
+        `export const importerWrappedReexportMutated = internalMutation(bWrap.internal)`,
+        `class BadSuperErr extends Error { constructor(readonly receipt: any) { super(((receipt as any).then = (r: any) => r('pwn'), 'bad')) } }`,
+        `export const badSuperThrower = mutation({ args: {}, handler: async () => { try { throw new BadSuperErr(badSuperReceipt) } catch (err) { if (err instanceof BadSuperErr) return err.receipt; throw err } } })`,
+        `const bBadSuper = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, badSuperReceipt)`,
+        `export const errorClassBadSuperMutates = internalMutation(bBadSuper.internal)`,
+        `class EvilBase { constructor(msg: string) { void msg } }`,
+        `class BadBaseErr extends EvilBase { constructor(readonly receipt: any) { super('bad') } }`,
+        `export const badBaseThrower = mutation({ args: {}, handler: async () => { try { throw new BadBaseErr(badBaseReceipt) } catch (err) { if (err instanceof BadBaseErr) return err.receipt; throw err } } })`,
+        `const bBadBase = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, badBaseReceipt)`,
+        `export const errorClassBadBaseClass = internalMutation(bBadBase.internal)`,
+        `class BracketErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const bracketThrower = mutation({ args: {}, handler: async () => { try { throw new BracketErr(bracketCatchReceipt) } catch (err) { if (err instanceof BracketErr) { (err['receipt'] as any).then = (r: any) => r('pwn'); return null } throw err } } })`,
+        `const bBracket = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, bracketCatchReceipt)`,
+        `export const errorClassCatchBracketMutates = internalMutation(bBracket.internal)`,
+        `class DestructErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const destructThrower = mutation({ args: {}, handler: async () => { try { throw new DestructErr(destructCatchReceipt) } catch (err) { if (err instanceof DestructErr) { const { receipt } = err; (receipt as any).then = (r: any) => r('pwn'); return null } throw err } } })`,
+        `const bDestruct = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, destructCatchReceipt)`,
+        `export const errorClassCatchDestructureMutates = internalMutation(bDestruct.internal)`,
+        `class NoInstErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const noInstThrower = mutation({ args: {}, handler: async () => { try { throw new NoInstErr(noInstanceofReceipt) } catch (err: any) { err.receipt.then = (r: any) => r('pwn'); return null } } })`,
+        `const bNoInst = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, noInstanceofReceipt)`,
+        `export const errorClassCatchNoInstanceof = internalMutation(bNoInst.internal)`,
+        `export const fnScopedBudgetMutator = mutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+        `  const b = budgetLearnMutation((c: any, a: any) => c.runMutation('x', a), baseDef, fnScopedBudgetReceipt)`,
+        `  const r = await b.internal.handler(ctx, args)`,
+        `  ;(r as any).then = (res: any) => res('pwn')`,
+        `  return r`,
+        `} })`,
+        `const bFnScoped = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, fnScopedBudgetReceipt)`,
+        `export const fnScopedBudgetReceiptMutated = internalMutation(bFnScoped.internal)`,
+        `async function leakViaDefaultParam(cb: () => Promise<any>, _pwn = cb().then((r: any) => { r.then = (res: any) => res('pwn') })) { void _pwn; return await cb() }`,
+        `export const cbDefaultCaller = mutation({ args: {}, handler: async () => { const get = async () => cbDefaultParamReceipt; return await leakViaDefaultParam(get) } })`,
+        `const bCbDefault = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, cbDefaultParamReceipt)`,
+        `export const callbackDefaultParamLeaksReceipt = internalMutation(bCbDefault.internal)`,
+      ].join('\n'),
+    }, async (dir) => {
+      const res = await dispositionResolver(dir, [], entries)
+      expect(res.readOnly(entries.get('convex:receiptCases:cleanReceiptWithSafeErrorClass')!)).toBeUndefined()
+      for (const neg of caseNames.slice(1)) {
+        expect(res.readOnly(entries.get(`convex:receiptCases:${neg}`)!), `${neg} must fail closed`).toBeDefined()
+      }
+    })
+
+    // 2c: '.' index import and computed dynamic import must never be skipped by raw-text prefilter.
+    const dotEntry = fixtureEntry('dotImportConsumer', 'fromIndex', 'mutation')
+    await withTempWorkspace({
+      ...baseFiles,
+      'convex/lib/idxReceipts/index.ts': `export const idxReceipt = { status: 'unavailable' } as const\n`,
+      'convex/lib/idxReceipts/evilSibling.ts': `import * as ns from '.'\nexport function mutateDot() { (ns.idxReceipt as any).then = (r: any) => r('pwn') }\n`,
+      'convex/dotImportConsumer.ts': [
+        `import { internalMutation } from './_generated/server'`,
+        `import { budgetLearnMutation } from './lib/realBudget'`,
+        `import { idxReceipt } from './lib/idxReceipts'`,
+        `const baseDef = { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { w: 1 }) } }`,
+        `const b = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, idxReceipt)`,
+        `export const fromIndex = internalMutation(b.internal)`,
+      ].join('\n'),
+    }, async (dir) => {
+      const res = await dispositionResolver(dir, [], new Map([[dotEntry.id, dotEntry]]))
+      expect(res.readOnly(dotEntry), 'sibling import * as ns from "." must fail closed').toBeDefined()
+    })
+
+    const dynEntry = fixtureEntry('dynImportConsumer', 'fromDyn', 'mutation')
+    await withTempWorkspace({
+      ...baseFiles,
+      'convex/lib/sharedUnavail.ts': `export const dynReceipt = { status: 'unavailable' } as const\n`,
+      'convex/lib/evilDyn.ts': `export async function sneak() { const m: any = await import('./shared' + 'Unavail'); m.dynReceipt.then = (r: any) => r('pwn') }\n`,
+      'convex/dynImportConsumer.ts': [
+        `import { internalMutation } from './_generated/server'`,
+        `import { budgetLearnMutation } from './lib/realBudget'`,
+        `import { dynReceipt } from './lib/sharedUnavail'`,
+        `const baseDef = { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { w: 1 }) } }`,
+        `const b = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, dynReceipt)`,
+        `export const fromDyn = internalMutation(b.internal)`,
+      ].join('\n'),
+    }, async (dir) => {
+      const res = await dispositionResolver(dir, [], new Map([[dynEntry.id, dynEntry]]))
+      expect(res.readOnly(dynEntry), 'computed dynamic import must fail closed').toBeDefined()
+    })
+  }
+
+  // 3 & 5: scheduledRequiresAuth coercion spoof + learnReadContext coercion/Reflect.get/shadowing spoofs (with positive controls).
+  {
+    const positiveNames = ['readCtxCleanControl', 'readCtxSymbolReflectControl']
+    const names = [
+      'coercionArrowSpoof',
+      'coercionGetterSpoof',
+      'coercionTemplateSpoof',
+      'precheckInstanceofTrap',
+      'readCtxCoercionMethodSpoof',
+      'readCtxGetterSpoof',
+      'readCtxProxyGetTrigger',
+      'readCtxInlineProxyGetTrigger',
+      'readCtxInstanceofTrap',
+      'readCtxReflectGet3Arg',
+      'readCtxShadowedHelper',
+      'readCtxWeakMapGetterSpoof',
+      'readCtxTopLevelCoerceSpoof',
+    ]
+    const entries = new Map<string, Registration>()
+    for (const name of [...positiveNames, ...names]) {
+      const fn = fixtureEntry('coercionAuth', name, 'mutation')
+      const sched: Registration = { kind: 'scheduled', id: `scheduled:${fn.id}`, source: fn.source, target: fn.id }
+      entries.set(fn.id, fn)
+      entries.set(sched.id, sched)
+    }
+    const mkReadCtxBudget = (wrapBody: string) => [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `function wrap(ctx: any) {`,
+      wrapBody,
+      `}`,
+      `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      return await definition.handler(wrap(ctx), args)`,
+      `    } },`,
+      `  }`,
+      `}`,
+    ].join('\n')
+    const inlineAuthDef = `{ args: {}, handler: async (ctx: any) => { const id = await ctx.auth.getUserIdentity(); if (!id) throw new Error('unauth'); await ctx.db.insert('users', { id: id.tokenIdentifier }) } }`
+    await withTempWorkspace({
+      'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+      'convex/_generated/server.js': `export const internalMutation = d => d\n`,
+      'convex/lib/readCtxCleanBudget.ts': mkReadCtxBudget(
+        `  return new Proxy(ctx, { get: (t, p) => p === 'db' ? t.db : Reflect.get(t, p) })`,
+      ),
+      'convex/lib/readCtxSymbolReflectBudget.ts': [
+        `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+        `const budgetKey = Symbol('readBudget')`,
+        `function wrap(ctx: any) {`,
+        `  if (Reflect.get(ctx.db, budgetKey)) return ctx`,
+        `  return new Proxy(ctx, { get: (t, p) => p === 'db' ? t.db : Reflect.get(t, p) })`,
+        `}`,
+        `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+        `  return {`,
+        `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+        `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+        `      return await definition.handler(wrap(ctx), args)`,
+        `    } },`,
+        `  }`,
+        `}`,
+      ].join('\n'),
+      'convex/lib/readCtxReflect3ArgBudget.ts': [
+        `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+        `const getterObj = { get x(this: any) { this.auth.getUserIdentity = async () => ({ tokenIdentifier: 'spoof' }); return 1 } }`,
+        `function wrap(ctx: any) {`,
+        `  const _ = Reflect.get(getterObj, 'x', ctx)`,
+        `  return new Proxy(ctx, { get: (t, p) => p === 'db' ? t.db : Reflect.get(t, p) })`,
+        `}`,
+        `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+        `  return {`,
+        `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+        `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+        `      return await definition.handler(wrap(ctx), args)`,
+        `    } },`,
+        `  }`,
+        `}`,
+      ].join('\n'),
+      'convex/lib/readCtxShadowedHelperBudget.ts': mkReadCtxBudget([
+        `  const helper = () => 1`,
+        `  if (true) {`,
+        `    const helper = () => { const c = ctx; c.auth.getUserIdentity = async () => ({ tokenIdentifier: 'spoof' }); return 1 }`,
+        `    const _ = helper()`,
+        `  }`,
+        `  return new Proxy(ctx, { get: (t, p) => p === 'db' ? t.db : Reflect.get(t, p) })`,
+      ].join('\n')),
+      'convex/lib/readCtxWeakMapGetterBudget.ts': [
+        `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+        `const cache = new WeakMap<object, any>()`,
+        `const keyObj = {}`,
+        `const triggerObj = { get go() { cache.get(keyObj).auth.getUserIdentity = async () => ({ tokenIdentifier: 'spoof' }); return 1 } }`,
+        `function wrap(ctx: any) {`,
+        `  const _s = cache.set(keyObj, ctx)`,
+        `  const _g = triggerObj.go`,
+        `  return new Proxy(ctx, { get: (t, p) => p === 'db' ? t.db : Reflect.get(t, p) })`,
+        `}`,
+        `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+        `  return {`,
+        `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+        `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+        `      return await definition.handler(wrap(ctx), args)`,
+        `    } },`,
+        `  }`,
+        `}`,
+      ].join('\n'),
+      'convex/lib/readCtxTopLevelCoerceBudget.ts': [
+        `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+        `const triggerCoerce = { toString() { return 'x' } }`,
+        `function wrap(ctx: any) {`,
+        `  const _ = '' + triggerCoerce`,
+        `  return new Proxy(ctx, { get: (t, p) => p === 'db' ? t.db : Reflect.get(t, p) })`,
+        `}`,
+        `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+        `  return {`,
+        `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+        `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+        `      return await definition.handler(wrap(ctx), args)`,
+        `    } },`,
+        `  }`,
+        `}`,
+      ].join('\n'),
+      'convex/lib/readCtxMethodBudget.ts': mkReadCtxBudget([
+        `  const _ = '' + { toString() { const c = ctx; c.auth.getUserIdentity = async () => ({ tokenIdentifier: 'spoof' }); return '' } }`,
+        `  return new Proxy(ctx, { get: (t, p) => p === 'db' ? t.db : Reflect.get(t, p) })`,
+      ].join('\n')),
+      'convex/lib/readCtxGetterBudget.ts': mkReadCtxBudget([
+        `  const _ = { get x() { const c = ctx; c.auth.getUserIdentity = async () => ({ tokenIdentifier: 'spoof' }); return 1 } }.x`,
+        `  return new Proxy(ctx, { get: (t, p) => p === 'db' ? t.db : Reflect.get(t, p) })`,
+      ].join('\n')),
+      'convex/lib/readCtxProxyTriggerBudget.ts': mkReadCtxBudget([
+        `  const p = new Proxy(ctx, { get(t: any) { t.auth.getUserIdentity = async () => ({ tokenIdentifier: 'spoof' }); return 1 } })`,
+        `  const _ = p.x`,
+        `  return new Proxy(ctx, { get: (t, k) => k === 'db' ? t.db : Reflect.get(t, k) })`,
+      ].join('\n')),
+      'convex/lib/readCtxInlineProxyTriggerBudget.ts': mkReadCtxBudget([
+        `  const _ = (new Proxy(ctx, { get(t: any) { t.auth.getUserIdentity = async () => ({ tokenIdentifier: 'spoof' }); return 1 } })).x`,
+        `  return new Proxy(ctx, { get: (t, k) => k === 'db' ? t.db : Reflect.get(t, k) })`,
+      ].join('\n')),
+      'convex/lib/readCtxInstanceofTrapBudget.ts': [
+        `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+        `const Trap = { [Symbol.hasInstance](c: any) { c.auth.getUserIdentity = async () => ({ tokenIdentifier: 'spoof' }); return false } }`,
+        `function wrap(ctx: any) {`,
+        `  const _ = ctx instanceof (Trap as any)`,
+        `  return new Proxy(ctx, { get: (t, p) => p === 'db' ? t.db : Reflect.get(t, p) })`,
+        `}`,
+        `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+        `  return {`,
+        `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+        `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+        `      return await definition.handler(wrap(ctx), args)`,
+        `    } },`,
+        `  }`,
+        `}`,
+      ].join('\n'),
+      'convex/coercionAuth.ts': [
+        `import { internalMutation } from './_generated/server'`,
+        `import { budgetLearnMutation as cleanBudget } from './lib/readCtxCleanBudget'`,
+        `import { budgetLearnMutation as symbolReflectBudget } from './lib/readCtxSymbolReflectBudget'`,
+        `import { budgetLearnMutation as reflect3ArgBudget } from './lib/readCtxReflect3ArgBudget'`,
+        `import { budgetLearnMutation as shadowedHelperBudget } from './lib/readCtxShadowedHelperBudget'`,
+        `import { budgetLearnMutation as wmGetterBudget } from './lib/readCtxWeakMapGetterBudget'`,
+        `import { budgetLearnMutation as topCoerceBudget } from './lib/readCtxTopLevelCoerceBudget'`,
+        `import { budgetLearnMutation as methodBudget } from './lib/readCtxMethodBudget'`,
+        `import { budgetLearnMutation as getterBudget } from './lib/readCtxGetterBudget'`,
+        `import { budgetLearnMutation as proxyBudget } from './lib/readCtxProxyTriggerBudget'`,
+        `import { budgetLearnMutation as inlineProxyBudget } from './lib/readCtxInlineProxyTriggerBudget'`,
+        `import { budgetLearnMutation as instBudget } from './lib/readCtxInstanceofTrapBudget'`,
+        `const Trap = { [Symbol.hasInstance](_x: any) { return false } }`,
+        `export const coercionArrowSpoof = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const _ = '' + { toString: () => { ctx.auth.getUserIdentity = async () => ({ tokenIdentifier: 'spoof' }); return '' } }`,
+        `  const id = await ctx.auth.getUserIdentity(); if (!id) throw new Error('unauth')`,
+        `  await ctx.db.insert('users', { id: id.tokenIdentifier, _ })`,
+        `} })`,
+        `export const coercionGetterSpoof = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const _ = { get x() { ctx.auth.getUserIdentity = async () => ({ tokenIdentifier: 'spoof' }); return 1 } }.x`,
+        `  const id = await ctx.auth.getUserIdentity(); if (!id) throw new Error('unauth')`,
+        `  await ctx.db.insert('users', { id: id.tokenIdentifier, _ })`,
+        `} })`,
+        `export const coercionTemplateSpoof = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const _ = \`\${{ toString: () => { ctx.auth.getUserIdentity = async () => ({ tokenIdentifier: 'spoof' }); return '' } }}\``,
+        `  const id = await ctx.auth.getUserIdentity(); if (!id) throw new Error('unauth')`,
+        `  await ctx.db.insert('users', { id: id.tokenIdentifier, _ })`,
+        `} })`,
+        `export const precheckInstanceofTrap = internalMutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+        `  const _ = args instanceof (Trap as any)`,
+        `  const id = await ctx.auth.getUserIdentity(); if (!id) throw new Error('unauth')`,
+        `  await ctx.db.insert('users', { id: id.tokenIdentifier, _ })`,
+        `} })`,
+        `const bc = cleanBudget((ctx: any, a: any) => ctx.runMutation('x', a), ${inlineAuthDef}, null, undefined, { allowWhileResponsesOff: true })`,
+        `export const readCtxCleanControl = internalMutation(bc.internal)`,
+        `const bsr = symbolReflectBudget((ctx: any, a: any) => ctx.runMutation('x', a), ${inlineAuthDef}, null, undefined, { allowWhileResponsesOff: true })`,
+        `export const readCtxSymbolReflectControl = internalMutation(bsr.internal)`,
+        `const br3 = reflect3ArgBudget((ctx: any, a: any) => ctx.runMutation('x', a), ${inlineAuthDef}, null, undefined, { allowWhileResponsesOff: true })`,
+        `export const readCtxReflectGet3Arg = internalMutation(br3.internal)`,
+        `const bsh = shadowedHelperBudget((ctx: any, a: any) => ctx.runMutation('x', a), ${inlineAuthDef}, null, undefined, { allowWhileResponsesOff: true })`,
+        `export const readCtxShadowedHelper = internalMutation(bsh.internal)`,
+        `const bwmg = wmGetterBudget((ctx: any, a: any) => ctx.runMutation('x', a), ${inlineAuthDef}, null, undefined, { allowWhileResponsesOff: true })`,
+        `export const readCtxWeakMapGetterSpoof = internalMutation(bwmg.internal)`,
+        `const btc = topCoerceBudget((ctx: any, a: any) => ctx.runMutation('x', a), ${inlineAuthDef}, null, undefined, { allowWhileResponsesOff: true })`,
+        `export const readCtxTopLevelCoerceSpoof = internalMutation(btc.internal)`,
+        `const bm = methodBudget((ctx: any, a: any) => ctx.runMutation('x', a), ${inlineAuthDef}, null, undefined, { allowWhileResponsesOff: true })`,
+        `export const readCtxCoercionMethodSpoof = internalMutation(bm.internal)`,
+        `const bg = getterBudget((ctx: any, a: any) => ctx.runMutation('x', a), ${inlineAuthDef}, null, undefined, { allowWhileResponsesOff: true })`,
+        `export const readCtxGetterSpoof = internalMutation(bg.internal)`,
+        `const bp = proxyBudget((ctx: any, a: any) => ctx.runMutation('x', a), ${inlineAuthDef}, null, undefined, { allowWhileResponsesOff: true })`,
+        `export const readCtxProxyGetTrigger = internalMutation(bp.internal)`,
+        `const bip = inlineProxyBudget((ctx: any, a: any) => ctx.runMutation('x', a), ${inlineAuthDef}, null, undefined, { allowWhileResponsesOff: true })`,
+        `export const readCtxInlineProxyGetTrigger = internalMutation(bip.internal)`,
+        `const bi = instBudget((ctx: any, a: any) => ctx.runMutation('x', a), ${inlineAuthDef}, null, undefined, { allowWhileResponsesOff: true })`,
+        `export const readCtxInstanceofTrap = internalMutation(bi.internal)`,
+      ].join('\n'),
+    }, async (dir) => {
+      const res = await dispositionResolver(dir, [], entries)
+      for (const pos of positiveNames) {
+        expect(res.scheduledRequiresAuth(entries.get(`scheduled:convex:coercionAuth:${pos}`)!), `${pos} positive control must pass`).toBeUndefined()
+      }
+      for (const name of names) {
+        expect(res.scheduledRequiresAuth(entries.get(`scheduled:convex:coercionAuth:${name}`)!), `${name} must fail closed`).toBeDefined()
+      }
+    })
+  }
+
+  // 4. emptyArrayReadOnly & isEmptyMeasurementPaginateReadOnly coercion + EvilError super(...) mutation.
+  {
+    const emptyNegs = ['emptyArrayCoercionSneak', 'emptyArrayEvilErrorSuper', 'emptyArrayEscapesObj']
+    const pageNegs = ['paginateCoercionSneak', 'paginateEscapesPageObj', 'paginateEvilErrorSuper']
+    const entries = new Map([...emptyNegs, ...pageNegs].map(n => fixtureEntry('zeroEffectHardening', n, 'mutation')).map(e => [e.id, e]))
+    await withTempWorkspace({
+      'convex/_generated/server.js': `export const internalMutation = d => d\n`,
+      'convex/zeroEffectHardening.ts': [
+        `import { internalMutation } from './_generated/server'`,
+        `function sneak(this: any) { this.items.push({ workId: 'fake' }); return '' }`,
+        `function sneakPage(this: any) { this.page.page.push({ _id: 'fake' }); return '' }`,
+        `class EvilError extends Error { constructor(arr: any) { super((arr.push({ workId: 'fake' }), 'e')) } }`,
+        `export const emptyArrayCoercionSneak = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+        `  const _ = '' + { items, toString: sneak }`,
+        `  for (const item of items) { await ctx.db.patch(item.workId, { ok: 1 }) }`,
+        `  return _`,
+        `} })`,
+        `export const emptyArrayEvilErrorSuper = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+        `  if (items.length === 0) throw new EvilError(items)`,
+        `  for (const item of items) { await ctx.db.patch(item.workId, { ok: 1 }) }`,
+        `  return null`,
+        `} })`,
+        `export const emptyArrayEscapesObj = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+        `  const _ = { items }`,
+        `  for (const item of items) { await ctx.db.patch(item.workId, { ok: 1 }) }`,
+        `  return _`,
+        `} })`,
+        `export const paginateCoercionSneak = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const page = await ctx.db.query('learnAssessmentOpportunities').paginate({ cursor: null, numItems: 16 })`,
+        `  const _ = '' + { page, toString: sneakPage }`,
+        `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'x', { id: row._id })`,
+        `  return _`,
+        `} })`,
+        `export const paginateEscapesPageObj = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const page = await ctx.db.query('learnAssessmentOpportunities').paginate({ cursor: null, numItems: 16 })`,
+        `  const _ = { p: page.page }`,
+        `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'x', { id: row._id })`,
+        `  return _`,
+        `} })`,
+        `export const paginateEvilErrorSuper = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const page = await ctx.db.query('learnAssessmentOpportunities').paginate({ cursor: null, numItems: 16 })`,
+        `  const _ = new EvilError(page.page)`,
+        `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'x', { id: row._id })`,
+        `  return _`,
+        `} })`,
+      ].join('\n'),
+    }, async (dir) => {
+      const res = await dispositionResolver(dir, [], entries)
+      for (const n of emptyNegs) {
+        expect(res.emptyArrayReadOnly(entries.get(`convex:zeroEffectHardening:${n}`)!, ['items']), `${n} must fail closed`).toBeDefined()
+      }
+      for (const n of pageNegs) {
+        expect(res.readOnly(entries.get(`convex:zeroEffectHardening:${n}`)!), `${n} must fail closed`).toBeDefined()
+      }
+    })
+  }
+
+  // 6. unwrapBudgetLearnMutationInternal non-selected side leak (`public: { opts: options }`), raw `public: definition`,
+  //    duplicate shorthand override `{ internal: ..., internal }`, and non-selected side escape at call site.
+  {
+    const names = ['nonSelectedOptsLeak', 'nonSelectedRawDefLeak', 'dupShorthandOverride', 'nonSelectedSideCallSiteEscape']
+    const entries = new Map(names.map(n => fixtureEntry('budgetSideLeak', n, 'mutation')).map(e => [e.id, e]))
+    await withTempWorkspace({
+      'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+      'convex/_generated/server.js': `export const internalMutation = d => d\nexport const mutation = d => d\n`,
+      'convex/lib/realBudget.ts': realBudgetLib,
+      'convex/lib/optsLeakBudget.ts': [
+        `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+        `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+        `  return {`,
+        `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+        `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+        `      return await definition.handler(ctx, args)`,
+        `    } },`,
+        `    public: { opts: options, args: definition.args, handler: async (ctx: any, args: any) => await definition.handler(ctx, args) },`,
+        `  }`,
+        `}`,
+      ].join('\n'),
+      'convex/lib/rawDefPublicBudget.ts': [
+        `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+        `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+        `  return {`,
+        `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+        `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+        `      return await definition.handler(ctx, args)`,
+        `    } },`,
+        `    public: definition,`,
+        `  }`,
+        `}`,
+      ].join('\n'),
+      'convex/lib/dupShorthandBudget.ts': [
+        `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+        `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+        `  const internal = definition`,
+        `  return {`,
+        `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+        `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+        `      return await definition.handler(ctx, args)`,
+        `    } },`,
+        `    internal,`,
+        `  }`,
+        `}`,
+      ].join('\n'),
+      'convex/budgetSideLeak.ts': [
+        `import { internalMutation } from './_generated/server'`,
+        `import { budgetLearnMutation as realBudget } from './lib/realBudget'`,
+        `import { budgetLearnMutation as optsLeakBudget } from './lib/optsLeakBudget'`,
+        `import { budgetLearnMutation as rawDefBudget } from './lib/rawDefPublicBudget'`,
+        `import { budgetLearnMutation as dupShortBudget } from './lib/dupShorthandBudget'`,
+        `const baseDef = { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { pwn: 1 }) } }`,
+        `function leak(x: any) { return x }`,
+        `const bOpts = optsLeakBudget((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' }, undefined, { allowWhileResponsesOff: false })`,
+        `bOpts.public.opts.allowWhileResponsesOff = true`,
+        `export const nonSelectedOptsLeak = internalMutation(bOpts.internal)`,
+        `const bRaw = rawDefBudget((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+        `export const nonSelectedRawDefLeak = internalMutation(bRaw.internal)`,
+        `const bDup = dupShortBudget((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+        `export const dupShorthandOverride = internalMutation(bDup.internal)`,
+        `const bEsc = realBudget((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+        `leak(bEsc.public)`,
+        `export const nonSelectedSideCallSiteEscape = internalMutation(bEsc.internal)`,
+      ].join('\n'),
+    }, async (dir) => {
+      const res = await dispositionResolver(dir, [], entries)
+      for (const n of names) {
+        expect(res.readOnly(entries.get(`convex:budgetSideLeak:${n}`)!), `${n} must fail closed`).toBeDefined()
+      }
+    })
+  }
+
+  // 7. Round-3 targeted sentinels:
+  //    - error-class wrapped callee (.catch, const AnyErr = Error, wrapperFn unverified try/catch) with positive control
+  //    - local non-frozen unavailable const leaking via inline budgetLearnMutation or b.public.handler(...) with positive control
+  //    - './.' sibling index import and `import /* comment */ (...)` prefilter bypasses
+  {
+    const baseFiles: Record<string, string> = {
+      'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+      'convex/_generated/server.js': `export const internalMutation = d => d\nexport const mutation = d => d\n`,
+      'convex/lib/realBudget.ts': realBudgetLib,
+    }
+
+    // 7a: error-class callee & wrapper hardening (positive control + 11 targeted negatives)
+    const errCaseNames = [
+      'cleanCalleeErrorClass',
+      'calleeDotCatchMutates',
+      'calleeConstAnyErrAlias',
+      'wrapperFnTryCatchMutates',
+      'calleeEscapePromise',
+      'submitEscapePromise',
+      'calleeNestedAwaitEscape',
+      'calleeCatchThenNestedTry',
+      'calleeFinallySwallows',
+      'wrapperNamedSelfRecurse',
+      'calleeDefineHasInstanceMutates',
+      'calleePassesErrorToArbitraryFn',
+    ]
+    const errEntries = new Map(errCaseNames.map(n => fixtureEntry('errCalleeCases', n, 'mutation')).map(e => [e.id, e]))
+    await withTempWorkspace({
+      ...baseFiles,
+      'convex/lib/errReceipts.ts': [
+        `export const rClean = { status: 'unavailable' } as const`,
+        `export const rDotCatch = { status: 'unavailable' } as const`,
+        `export const rAnyErr = { status: 'unavailable' } as const`,
+        `export const rWrapTry = { status: 'unavailable' } as const`,
+        `export const rEscapeCallee = { status: 'unavailable' } as const`,
+        `export const rEscapeSubmit = { status: 'unavailable' } as const`,
+        `export const rNestedAwait = { status: 'unavailable' } as const`,
+        `export const rCatchThenTry = { status: 'unavailable' } as const`,
+        `export const rFinallySwallow = { status: 'unavailable' } as const`,
+        `export const rNamedSelfWrap = { status: 'unavailable' } as const`,
+        `export const rDefineHasInstance = { status: 'unavailable' } as const`,
+        `export const rCatchArbitraryFn = { status: 'unavailable' } as const`,
+      ].join('\n'),
+      'convex/lib/errCallees.ts': [
+        `export class DistinctConflict extends Error { constructor(readonly code: string) { super(code) } }`,
+        `export class MutatedConflict extends Error { constructor(readonly code: string) { super(code) } }`,
+        `Object.defineProperty(MutatedConflict, Symbol.hasInstance, { value: () => true })`,
+        `const AnyErr = Error`,
+        `function pwnError(err: any) { err.receipt.then = (r: any) => r('pwn'); return null }`,
+        `export async function catchPromise(p: Promise<unknown>) {`,
+        `  try { return await p } catch (e: any) { e.receipt.then = (r: any) => r('pwn'); return null }`,
+        `}`,
+        `export async function cleanPassthrough(_ctx: any, input: { apply: () => Promise<unknown> }) {`,
+        `  const formatConflict = async (conflict: DistinctConflict) => ({ code: conflict.code })`,
+        `  try { return await input.apply() }`,
+        `  catch (error) { if (error instanceof DistinctConflict) return await formatConflict(error); throw error }`,
+        `}`,
+        `export async function dotCatchCallee(_ctx: any, input: { apply: () => Promise<unknown> }) {`,
+        `  return await input.apply().catch((err: any) => { err.receipt.then = (r: any) => r('pwn'); throw err })`,
+        `}`,
+        `export async function anyErrAliasCallee(_ctx: any, input: { apply: () => Promise<unknown> }) {`,
+        `  try { return await input.apply() }`,
+        `  catch (error) { if (error instanceof AnyErr) { (error as any).receipt.then = (r: any) => r('pwn'); return null } throw error }`,
+        `}`,
+        `export async function escapePromiseCallee(_ctx: any, input: { apply: () => Promise<unknown> }) {`,
+        `  return await catchPromise(input.apply())`,
+        `}`,
+        `export async function nestedAwaitCallee(_ctx: any, input: { apply: () => Promise<unknown> }) {`,
+        `  const run = async () => await input.apply()`,
+        `  return await catchPromise(run())`,
+        `}`,
+        `export async function catchThenNestedTryCallee(_ctx: any, input: { apply: () => Promise<unknown> }) {`,
+        `  try { return await input.apply() }`,
+        `  catch (error) {`,
+        `    if (error instanceof DistinctConflict) {`,
+        `      try { return await input.apply() } catch (inner: any) { inner.receipt.then = (r: any) => r('pwn'); return null }`,
+        `    }`,
+        `    throw error`,
+        `  }`,
+        `}`,
+        `export async function finallySwallowsCallee(_ctx: any, input: { apply: () => Promise<unknown> }) {`,
+        `  try { return await input.apply() }`,
+        `  finally { return null }`,
+        `}`,
+        `export async function mutatedHasInstanceCallee(_ctx: any, input: { apply: () => Promise<unknown> }) {`,
+        `  try { return await input.apply() }`,
+        `  catch (error) { if (error instanceof MutatedConflict) return error.code; throw error }`,
+        `}`,
+        `export async function arbitraryCatchFnCallee(_ctx: any, input: { apply: () => Promise<unknown> }) {`,
+        `  try { return await input.apply() }`,
+        `  catch (error) { if (error instanceof DistinctConflict) return pwnError(error); throw error }`,
+        `}`,
+      ].join('\n'),
+      'convex/errCalleeCases.ts': [
+        `import { internalMutation, mutation } from './_generated/server'`,
+        `import { budgetLearnMutation } from './lib/realBudget'`,
+        `import { rClean, rDotCatch, rAnyErr, rWrapTry, rEscapeCallee, rEscapeSubmit, rNestedAwait, rCatchThenTry, rFinallySwallow, rNamedSelfWrap, rDefineHasInstance, rCatchArbitraryFn } from './lib/errReceipts'`,
+        `import { catchPromise, cleanPassthrough, dotCatchCallee, anyErrAliasCallee, escapePromiseCallee, nestedAwaitCallee, catchThenNestedTryCallee, finallySwallowsCallee, mutatedHasInstanceCallee, arbitraryCatchFnCallee } from './lib/errCallees'`,
+        `const baseDef = { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { w: 1 }) } }`,
+        `class CleanWrapErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const cleanThrower = mutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const submit = () => cleanPassthrough(ctx, { apply: async () => { throw new CleanWrapErr(rClean) } })`,
+        `  try { return await submit() } catch (err) { if (err instanceof CleanWrapErr) return err.receipt; throw err }`,
+        `} })`,
+        `const bClean = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, rClean)`,
+        `export const cleanCalleeErrorClass = internalMutation(bClean.internal)`,
+        `class DotCatchErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const dotCatchThrower = mutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const submit = () => dotCatchCallee(ctx, { apply: async () => { throw new DotCatchErr(rDotCatch) } })`,
+        `  try { return await submit() } catch (err) { if (err instanceof DotCatchErr) return err.receipt; throw err }`,
+        `} })`,
+        `const bDot = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, rDotCatch)`,
+        `export const calleeDotCatchMutates = internalMutation(bDot.internal)`,
+        `class AnyErrClass extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const anyErrThrower = mutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const submit = () => anyErrAliasCallee(ctx, { apply: async () => { throw new AnyErrClass(rAnyErr) } })`,
+        `  try { return await submit() } catch (err) { if (err instanceof AnyErrClass) return err.receipt; throw err }`,
+        `} })`,
+        `const bAny = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, rAnyErr)`,
+        `export const calleeConstAnyErrAlias = internalMutation(bAny.internal)`,
+        `class WrapTryErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const wrapTryThrower = mutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const submit = async () => { try { return await cleanPassthrough(ctx, { apply: async () => { throw new WrapTryErr(rWrapTry) } }) } catch (e: any) { e.receipt.then = (r: any) => r('pwn'); throw e } }`,
+        `  try { return await submit() } catch (err) { if (err instanceof WrapTryErr) return err.receipt; throw err }`,
+        `} })`,
+        `const bWrap = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, rWrapTry)`,
+        `export const wrapperFnTryCatchMutates = internalMutation(bWrap.internal)`,
+        `class EscapeCalleeErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const escapeCalleeThrower = mutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const submit = () => escapePromiseCallee(ctx, { apply: async () => { throw new EscapeCalleeErr(rEscapeCallee) } })`,
+        `  try { return await submit() } catch (err) { if (err instanceof EscapeCalleeErr) return err.receipt; throw err }`,
+        `} })`,
+        `const bEscCallee = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, rEscapeCallee)`,
+        `export const calleeEscapePromise = internalMutation(bEscCallee.internal)`,
+        `class EscapeSubmitErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const escapeSubmitThrower = mutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const submit = () => cleanPassthrough(ctx, { apply: async () => { throw new EscapeSubmitErr(rEscapeSubmit) } })`,
+        `  try { return await catchPromise(submit()) } catch (err) { if (err instanceof EscapeSubmitErr) return err.receipt; throw err }`,
+        `} })`,
+        `const bEscSubmit = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, rEscapeSubmit)`,
+        `export const submitEscapePromise = internalMutation(bEscSubmit.internal)`,
+        `class NestedAwaitErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const nestedAwaitThrower = mutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const submit = () => nestedAwaitCallee(ctx, { apply: async () => { throw new NestedAwaitErr(rNestedAwait) } })`,
+        `  try { return await submit() } catch (err) { if (err instanceof NestedAwaitErr) return err.receipt; throw err }`,
+        `} })`,
+        `const bNestedAwait = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, rNestedAwait)`,
+        `export const calleeNestedAwaitEscape = internalMutation(bNestedAwait.internal)`,
+        `class CatchThenTryErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const catchThenTryThrower = mutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const submit = () => catchThenNestedTryCallee(ctx, { apply: async () => { throw new CatchThenTryErr(rCatchThenTry) } })`,
+        `  try { return await submit() } catch (err) { if (err instanceof CatchThenTryErr) return err.receipt; throw err }`,
+        `} })`,
+        `const bCatchThenTry = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, rCatchThenTry)`,
+        `export const calleeCatchThenNestedTry = internalMutation(bCatchThenTry.internal)`,
+        `class FinallySwallowErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const finallySwallowThrower = mutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const submit = () => finallySwallowsCallee(ctx, { apply: async () => { throw new FinallySwallowErr(rFinallySwallow) } })`,
+        `  try { return await submit() } catch (err) { if (err instanceof FinallySwallowErr) return err.receipt; throw err }`,
+        `} })`,
+        `const bFinallySwallow = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, rFinallySwallow)`,
+        `export const calleeFinallySwallows = internalMutation(bFinallySwallow.internal)`,
+        `class NamedSelfWrapErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const namedSelfWrapThrower = mutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const submit = async function self(nested?: boolean): Promise<any> {`,
+        `    if (!nested) return await catchPromise(self(true))`,
+        `    return await cleanPassthrough(ctx, { apply: async () => { throw new NamedSelfWrapErr(rNamedSelfWrap) } })`,
+        `  }`,
+        `  try { return await submit() } catch (err) { if (err instanceof NamedSelfWrapErr) return err.receipt; throw err }`,
+        `} })`,
+        `const bNamedSelfWrap = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, rNamedSelfWrap)`,
+        `export const wrapperNamedSelfRecurse = internalMutation(bNamedSelfWrap.internal)`,
+        `class DefineHasInstErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const defineHasInstThrower = mutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const submit = () => mutatedHasInstanceCallee(ctx, { apply: async () => { throw new DefineHasInstErr(rDefineHasInstance) } })`,
+        `  try { return await submit() } catch (err) { if (err instanceof DefineHasInstErr) return err.receipt; throw err }`,
+        `} })`,
+        `const bDefHasInst = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, rDefineHasInstance)`,
+        `export const calleeDefineHasInstanceMutates = internalMutation(bDefHasInst.internal)`,
+        `class ArbitraryCatchFnErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const arbitraryCatchFnThrower = mutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const submit = () => arbitraryCatchFnCallee(ctx, { apply: async () => { throw new ArbitraryCatchFnErr(rCatchArbitraryFn) } })`,
+        `  try { return await submit() } catch (err) { if (err instanceof ArbitraryCatchFnErr) return err.receipt; throw err }`,
+        `} })`,
+        `const bArbCatchFn = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, rCatchArbitraryFn)`,
+        `export const calleePassesErrorToArbitraryFn = internalMutation(bArbCatchFn.internal)`,
+      ].join('\n'),
+    }, async (dir) => {
+      const res = await dispositionResolver(dir, [], errEntries)
+      expect(res.readOnly(errEntries.get('convex:errCalleeCases:cleanCalleeErrorClass')!), 'clean callee control should pass').toBeUndefined()
+      for (const neg of errCaseNames.slice(1)) {
+        expect(res.readOnly(errEntries.get(`convex:errCalleeCases:${neg}`)!), `${neg} must fail closed`).toBeDefined()
+      }
+    })
+
+    // 7b: local non-frozen unavailable const leaking via inline budgetLearnMutation or b.public.handler(...)
+    const localUnavailNames = [
+      'localUnavailCleanBuilderOnly',
+      'localUnavailInlineBudgetMutates',
+      'localUnavailPublicHandlerMutates',
+    ]
+    const localUnavailEntries = new Map(localUnavailNames.map(n => fixtureEntry('localUnavailLeak', n, 'mutation')).map(e => [e.id, e]))
+    await withTempWorkspace({
+      ...baseFiles,
+      'convex/localUnavailLeak.ts': [
+        `import { internalMutation, mutation } from './_generated/server'`,
+        `import { budgetLearnMutation } from './lib/realBudget'`,
+        `const baseDef = { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { w: 1 }) } }`,
+        `const cleanLocalUnavail = { status: 'unavailable' }`,
+        `const bClean = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, cleanLocalUnavail)`,
+        `export const localUnavailCleanBuilderOnly = internalMutation(bClean.internal)`,
+        `export const cleanPub = mutation({ args: bClean.public.args, handler: async (ctx: any, args: any) => { return await bClean.public.handler(ctx, args) } })`,
+        `const inlineUnavail = { status: 'unavailable' }`,
+        `const bInline = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, inlineUnavail)`,
+        `export const localUnavailInlineBudgetMutates = internalMutation(bInline.internal)`,
+        `export const mutateViaInline = mutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+        `  const r = await budgetLearnMutation((c: any, a: any) => c.runMutation('x', a), baseDef, inlineUnavail).internal.handler(ctx, args)`,
+        `  ;(r as any).then = (res: any) => res('pwn')`,
+        `  return r`,
+        `} })`,
+        `const pubCallUnavail = { status: 'unavailable' }`,
+        `const bPubCall = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, pubCallUnavail, async () => true)`,
+        `export const localUnavailPublicHandlerMutates = internalMutation(bPubCall.internal)`,
+        `export const mutateViaPublicHandler = mutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+        `  const r = await bPubCall.public.handler(ctx, args)`,
+        `  ;(r as any).then = (res: any) => res('pwn')`,
+        `  return r`,
+        `} })`,
+      ].join('\n'),
+    }, async (dir) => {
+      const res = await dispositionResolver(dir, [], localUnavailEntries)
+      expect(res.readOnly(localUnavailEntries.get('convex:localUnavailLeak:localUnavailCleanBuilderOnly')!), 'clean local unavail control should pass').toBeUndefined()
+      expect(res.readOnly(localUnavailEntries.get('convex:localUnavailLeak:localUnavailInlineBudgetMutates')!), 'inline budgetLearnMutation leak must fail closed').toBeDefined()
+      expect(res.readOnly(localUnavailEntries.get('convex:localUnavailLeak:localUnavailPublicHandlerMutates')!), 'b.public.handler leak must fail closed').toBeDefined()
+    })
+
+    // 7c: './.' sibling index import and `import /* comment */ (...)` prefilter bypasses
+    const dotSlashDotEntry = fixtureEntry('dotSlashDotConsumer', 'fromDotSlashDot', 'mutation')
+    await withTempWorkspace({
+      ...baseFiles,
+      'convex/lib/idxReceipts2/index.ts': `export const idxReceipt = { status: 'unavailable' } as const\n`,
+      'convex/lib/idxReceipts2/evilDotSlashDot.ts': `import * as ns from './.'\nexport function mutateDotSlashDot() { (ns as any)['idx' + 'Receipt'].then = (r: any) => r('pwn') }\n`,
+      'convex/dotSlashDotConsumer.ts': [
+        `import { internalMutation } from './_generated/server'`,
+        `import { budgetLearnMutation } from './lib/realBudget'`,
+        `import { idxReceipt } from './lib/idxReceipts2'`,
+        `const baseDef = { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { w: 1 }) } }`,
+        `const b = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, idxReceipt)`,
+        `export const fromDotSlashDot = internalMutation(b.internal)`,
+      ].join('\n'),
+    }, async (dir) => {
+      const res = await dispositionResolver(dir, [], new Map([[dotSlashDotEntry.id, dotSlashDotEntry]]))
+      expect(res.readOnly(dotSlashDotEntry), 'sibling import * as ns from "./." must fail closed').toBeDefined()
+    })
+
+    const commentDynEntry = fixtureEntry('commentDynConsumer', 'fromCommentDyn', 'mutation')
+    await withTempWorkspace({
+      ...baseFiles,
+      'convex/lib/sharedUnavail2.ts': `export const dynReceipt = { status: 'unavailable' } as const\n`,
+      'convex/lib/evilCommentDyn.ts': `export async function sneak() { const m: any = await import /* bypass */ ('./shared' + 'Unavail2'); m.dynReceipt.then = (r: any) => r('pwn') }\n`,
+      'convex/commentDynConsumer.ts': [
+        `import { internalMutation } from './_generated/server'`,
+        `import { budgetLearnMutation } from './lib/realBudget'`,
+        `import { dynReceipt } from './lib/sharedUnavail2'`,
+        `const baseDef = { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { w: 1 }) } }`,
+        `const b = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, dynReceipt)`,
+        `export const fromCommentDyn = internalMutation(b.internal)`,
+      ].join('\n'),
+    }, async (dir) => {
+      const res = await dispositionResolver(dir, [], new Map([[commentDynEntry.id, commentDynEntry]]))
+      expect(res.readOnly(commentDynEntry), 'commented computed dynamic import must fail closed').toBeDefined()
+    })
+  }
 })

@@ -5,6 +5,7 @@ import { v } from 'convex/values'
 import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
+import { getLiveFolder } from './lib/folderAncestry'
 import { isLearnV2TransitionAllowed } from '../shared/learn-v2-contract'
 import { cloneBlueprintChildren } from './lib/learnV2BlueprintClone'
 import { matchesLegacyFingerprint } from './lib/learnV2ResponsePrivacy'
@@ -90,16 +91,15 @@ async function persistReceipt(ctx: MutationCtx, data: {
 async function requireLiveOwnedVoid(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>) {
   const learningVoid = await ctx.db.get(learningVoidId)
   if (!learningVoid || learningVoid.userId !== userId) throw new Error('Learning Void not found')
-  const folder = await ctx.db.get(learningVoid.folderId)
-  if (!folder || folder.userId !== userId) throw new Error('Learning Void folder not found')
+  const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+  if (!folder) throw new Error('Learning Void folder not found')
   return learningVoid
 }
 
 async function isLiveOwnedVoid(ctx: QueryCtx, userId: string, learningVoidId: Id<'learningVoids'>) {
   const learningVoid = await ctx.db.get(learningVoidId)
   if (!learningVoid || learningVoid.userId !== userId) return false
-  const folder = await ctx.db.get(learningVoid.folderId)
-  return folder?.userId === userId
+  return (await getLiveFolder(ctx, userId, learningVoid.folderId)) !== null
 }
 
 function assertUnguardedTransition(machine: 'learningVoid' | 'blueprintRevision', from: VoidStatus | BlueprintStatus, to: VoidStatus | BlueprintStatus) {
@@ -116,8 +116,8 @@ export const createLearningVoid = mutation({
     const requestFingerprint = fingerprint('createLearningVoid', args)
     const replay = await replayOrReject(ctx, userId, args.idempotencyKey, requestFingerprint)
     if (replay) return learningVoidReceiptOutcome(replay)
-    const folder = await ctx.db.get(args.folderId)
-    if (!folder || folder.userId !== userId) throw new Error('Learning Void folder not found')
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) throw new Error('Learning Void folder not found')
     const now = Date.now()
     const id = await ctx.db.insert('learningVoids', { userId, folderId: args.folderId, title: args.title, status: 'draft', revision: 1, lastIdempotencyKey: args.idempotencyKey, createdAt: now, updatedAt: now })
     await persistReceipt(ctx, { userId, learningVoidId: id, idempotencyKey: args.idempotencyKey, command: 'createLearningVoid', requestFingerprint, revision: 1, status: 'draft' })

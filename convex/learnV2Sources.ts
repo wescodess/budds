@@ -1,4 +1,5 @@
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
+import { getLiveFolder } from './lib/folderAncestry'
 import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
@@ -253,8 +254,8 @@ async function requireLiveVoid(ctx: MutationCtx | QueryCtx, userId: string, lear
   if (!learningVoid || learningVoid.userId !== userId || learningVoid.status === 'archived') {
     throw new Error('Learning Void not found')
   }
-  const folder = await ctx.db.get(learningVoid.folderId)
-  if (!folder || folder.userId !== userId) throw new Error('Learning Void not found')
+  const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+  if (!folder) throw new Error('Learning Void not found')
   return learningVoid
 }
 
@@ -1153,7 +1154,11 @@ async function terminalCommand(ctx: MutationCtx, args: {
         tombstonedAt: identity.tombstonedAt ?? now,
       })
     }
-    const reportRevokedAt = await revokeMeasurementReports(ctx, args.userId, [source._id, source.sourceIdentityId])
+    const reportRevokedAt = await revokeMeasurementReports(ctx, args.userId, [source._id, source.sourceIdentityId], {
+      kind: 'sourceIdentity',
+      sourceIdentityId: source.sourceIdentityId,
+      sourceSnapshotId: source._id,
+    })
     await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, {
       userId: args.userId,
       sourceIdentityId: source.sourceIdentityId,

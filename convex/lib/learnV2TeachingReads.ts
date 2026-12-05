@@ -102,7 +102,15 @@ export function defineTeachingRead<Args extends PropertyValidators, Result>(defi
         ? await inspectLearnHelpForOwner(ctx, authorization.userId, authorization.input, authorization.baselineSessionContent)
         : { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }
       if (admission.status === 'denied') return await metadata(ctx, args) ?? reject(admission)
-      const value = await definition.handler(ctx, args)
+      let value: Result
+      try { value = await definition.handler(ctx, args) }
+      catch (error) {
+        if (error instanceof LearnTeachingScopeError) {
+          return await metadata(ctx, args)
+            ?? reject({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' })
+        }
+        throw error
+      }
       if (content(value) && !contextual) authorization = await request(ctx, args, 'query_read_admission')
       if (content(value) && !isCurrentTeachingReadScope(authorization.scope)) return await metadata(ctx, args)
         ?? reject({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' })
@@ -130,7 +138,14 @@ export function defineTeachingRead<Args extends PropertyValidators, Result>(defi
       return { admission: value === null ? admission : ordinary, value }
     }
     if (admission.status === 'denied') return await withhold(admission)
-    const result = await definition.handler(readCtx, args)
+    let result: Result
+    try { result = await definition.handler(readCtx, args) }
+    catch (error) {
+      if (error instanceof LearnTeachingScopeError) {
+        return await withhold({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' })
+      }
+      throw error
+    }
     if (content(result) && !contextual) authorization = await request(ctx, args, key)
     const { userId, input } = authorization
     if (content(result) && !isCurrentTeachingReadScope(authorization.scope)) return await withhold({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' })

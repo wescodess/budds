@@ -4,6 +4,7 @@ import { closePilotCheckForSeparation, finalizeExpiredTodayAdmission, settlePilo
 import { patchOrdinaryLearnCheckClosure } from './learnV2PilotCheckDisposition'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './learnV2PlanPins'
+import { getLiveFolder } from './folderAncestry'
 import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
 import { isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
@@ -125,8 +126,8 @@ async function currentScope(ctx: ReadCtx, userId: string, row: Target) {
   const [learningVoid, blueprint, objective] = await Promise.all([
     ctx.db.get(pins.learningVoidId), ctx.db.get(pins.blueprintRevisionId), ctx.db.get(pins.objectiveId),
   ])
-  const folder = learningVoid && await ctx.db.get(learningVoid.folderId)
-  if (!learningVoid || !folder || folder.userId !== userId || !blueprint || !objective) reject('unavailable')
+  const folder = learningVoid && await getLiveFolder(ctx, userId, learningVoid.folderId)
+  if (!learningVoid || !folder || !blueprint || !objective) reject('unavailable')
   if (learningVoid.activeBlueprintRevisionId !== blueprint._id || blueprint.status !== 'accepted'
     || blueprint.recordRevision !== pins.blueprintRecordRevision || objective.depth !== pins.depth
     || typeof objective.assessmentContract !== 'object' || objective.assessmentContract.version !== pins.assessmentContractVersion
@@ -177,8 +178,8 @@ async function snapshotDependency(ctx: ReadCtx, userId: string, learningVoidId: 
   if (!identity || identity.userId !== userId || identity.learningVoidId !== learningVoidId || identity.tombstonedAt !== undefined) reject('evidence_unavailable')
   if (identity.folderDocumentId) {
     const document = await ctx.db.get(identity.folderDocumentId)
-    const folder = document && await ctx.db.get(document.folderId)
-    if (!document || document.userId !== userId || document.status !== 'success' || !folder || folder.userId !== userId
+    const folder = document && await getLiveFolder(ctx, userId, document.folderId)
+    if (!document || document.userId !== userId || document.status !== 'success' || !folder
       || !documentMatchesSnapshot(document, source)) reject('evidence_unavailable')
   }
   return parseLearnContract(learnResponseDependencySchema, { kind: 'snapshot', sourceSnapshotId: source._id,
@@ -190,8 +191,8 @@ async function threadDependencies(ctx: ReadCtx, userId: string, thread: Doc<'lea
   if (thread.sourceScope.kind === 'document') {
     const id = ctx.db.normalizeId('documents', thread.sourceScope.sourceId)
     const document = id && await ctx.db.get(id)
-    const folder = document && await ctx.db.get(document.folderId)
-    if (!document || document.userId !== userId || document.status !== 'success' || !folder || folder.userId !== userId
+    const folder = document && await getLiveFolder(ctx, userId, document.folderId)
+    if (!document || document.userId !== userId || document.status !== 'success' || !folder
       || !document.sourceRevision || !documentHasCurrentRevision(document)) reject('evidence_unavailable')
     return [parseLearnContract(learnResponseDependencySchema, { kind: 'document', documentId: document._id, sourceRevision: document.sourceRevision.trim() })]
   }
@@ -715,12 +716,12 @@ async function retainedBody(ctx: ReadCtx, userId: string, response: Doc<'learnRe
         }
       } else if (dependency.kind === 'document') {
         const document = await ctx.db.get(dependency.documentId)
-        const folder = document && await ctx.db.get(document.folderId)
-        if (!document || document.userId !== userId || document.status !== 'success' || !folder || folder.userId !== userId
+        const folder = document && await getLiveFolder(ctx, userId, document.folderId)
+        if (!document || document.userId !== userId || document.status !== 'success' || !folder
           || !documentHasCurrentRevision(document, dependency.sourceRevision)) return unavailable
       } else {
-        const folder = await ctx.db.get(dependency.folderId)
-        if (!folder || folder.userId !== userId) return unavailable
+        const folder = await getLiveFolder(ctx, userId, dependency.folderId)
+        if (!folder) return unavailable
       }
     }
     const body = await ctx.db.query('learnResponseBodies')

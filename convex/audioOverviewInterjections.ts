@@ -9,6 +9,7 @@ import { internalMutation, mutation, query } from './lib/pilotSpaceFunctions'
 import type { Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { getLiveFolder } from './lib/folderAncestry'
 import {
   consumeVerifiedUploadClaims,
   releaseUploadOwnership,
@@ -40,6 +41,7 @@ async function requireOwnedOverview(
 ) {
   const overview = await ctx.db.get(overviewId)
   if (!overview || overview.userId !== userId) throw new Error('Audio overview not found')
+  if (!(await getLiveFolder(ctx, userId, overview.folderId))) throw new Error('Audio overview not found')
   return overview
 }
 
@@ -144,6 +146,7 @@ const listByOverviewRead = defineTeachingRead({
     if (!userId) return []
     const overview = await ctx.db.get(args.audioOverviewId)
     if (!overview || overview.userId !== userId) return []
+    if (!(await getLiveFolder(ctx, userId, overview.folderId))) return []
 
     const history = ctx.db
       .query('audioOverviewInterjections')
@@ -174,6 +177,8 @@ const getTurnUrlsRead = defineTeachingRead({
     if (!userId) return null
     const row = await ctx.db.get(args.id)
     if (!row || row.userId !== userId) return null
+    const overview = await ctx.db.get(row.audioOverviewId)
+    if (!overview || overview.userId !== userId || !(await getLiveFolder(ctx, userId, overview.folderId))) return null
     await assertInterjectionTeaching(ctx, userId, row)
     const urls: (string | null)[] = []
     for (const turn of row.answerTurns) {

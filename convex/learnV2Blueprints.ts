@@ -1,4 +1,5 @@
 import { v } from 'convex/values'
+import { getLiveFolder } from './lib/folderAncestry'
 import { blueprintSummary, mapSummary, milestoneSummary, projectFields, projectObjective, sourceLinkSummary } from './lib/learnV2AssessmentDisclosure'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
@@ -216,8 +217,8 @@ async function requireLiveVoid(
 ) {
   const learningVoid = await ctx.db.get(learningVoidId)
   if (!learningVoid || learningVoid.userId !== userId || learningVoid.status === 'archived') throw new Error('Learning Void not found')
-  const folder = await ctx.db.get(learningVoid.folderId)
-  if (!folder || folder.userId !== userId) throw new Error('Learning Void not found')
+  const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+  if (!folder) throw new Error('Learning Void not found')
   return learningVoid
 }
 

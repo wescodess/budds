@@ -1,4 +1,5 @@
 import type { Doc, Id } from '../_generated/dataModel'
+import { getLiveFolder } from './folderAncestry'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { getDocumentSize } from 'convex/values'
 import { replayAdaptiveActivityPlan } from '../../shared/learn-adaptive-activity-plan'
@@ -202,7 +203,7 @@ export async function readLearnActiveWorkPlan(ctx: ReadCtx, userId: string, sour
   const [root, learningVoid, blueprint] = await Promise.all([ctx.db.get(source.studyPlanId), ctx.db.get(source.learningVoidId),
     source.blueprintRevisionId ? ctx.db.get(source.blueprintRevisionId) : null])
   const active = root?.activeRevisionId ? await ctx.db.get(root.activeRevisionId) : null
-  const folder = learningVoid && await ctx.db.get(learningVoid.folderId)
+  const folder = learningVoid && await getLiveFolder(ctx, userId, learningVoid.folderId)
   if (!root || root.userId !== userId || !learningVoid || learningVoid.userId !== userId || learningVoid.status === 'archived'
     || !folder || folder.userId !== userId || !blueprint || blueprint.userId !== userId || blueprint.status !== 'accepted'
     || blueprint.learningVoidId !== learningVoid._id || learningVoid.activeBlueprintRevisionId !== blueprint._id

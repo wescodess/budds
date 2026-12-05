@@ -1,5 +1,6 @@
 import { hasStoredPilotScope, isRetiringPilot } from './learnV2PilotBoundary'
 import { learnResponsePayloadSchema } from '../../shared/learn-v2-responses'
+import { getLiveFolder } from './folderAncestry'
 import { projectSchedulingSnapshot } from './learnV2SchedulingProjection'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -48,8 +49,8 @@ export async function liveResponseAggregate(ctx: QueryCtx | MutationCtx, userId:
         && await threadSourceAvailable(ctx, userId, thread)
     }
     const aggregate = await ctx.db.get(row.learningVoidId)
-    const folder = aggregate && await ctx.db.get(aggregate.folderId)
-    return !!aggregate && aggregate.userId === userId && (retainedExport || aggregate.status !== 'archived') && !!folder && folder.userId === userId
+    const folder = aggregate && await getLiveFolder(ctx, userId, aggregate.folderId)
+    return !!aggregate && aggregate.userId === userId && (retainedExport || aggregate.status !== 'archived') && !!folder
       && (!hasStoredPilotScope(aggregate) || !await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, userId))
   })
 }
@@ -59,14 +60,14 @@ export async function threadSourceAvailable(ctx: QueryCtx | MutationCtx, userId:
     if (thread.userId !== userId) return false
     if (thread.sourceScope.kind === 'folder') {
       const id = ctx.db.normalizeId('folders', thread.sourceScope.sourceId)
-      const folder = id && await ctx.db.get(id)
-      return !!folder && folder.userId === userId && (!hasStoredPilotScope(folder) || !await isRetiringPilot(ctx, { folderId: folder._id }, userId))
+      const folder = id && await getLiveFolder(ctx, userId, id)
+      return !!folder && (!hasStoredPilotScope(folder) || !await isRetiringPilot(ctx, { folderId: folder._id }, userId))
     }
     if (thread.sourceScope.kind === 'document') {
       const id = ctx.db.normalizeId('documents', thread.sourceScope.sourceId)
       const document = id && await ctx.db.get(id)
-      const folder = document && await ctx.db.get(document.folderId)
-      return !!document && document.userId === userId && document.status === 'success' && !!folder && folder.userId === userId
+      const folder = document && await getLiveFolder(ctx, userId, document.folderId)
+      return !!document && document.userId === userId && document.status === 'success' && !!folder
         && (!hasStoredPilotScope(folder) || !await isRetiringPilot(ctx, { folderId: folder._id }, userId)) && documentHasCurrentRevision(document)
     }
     // URL and pasted scopes retain only a digest; snapshot dependencies, when
@@ -95,9 +96,9 @@ async function sourceBodyAuthority(ctx: QueryCtx | MutationCtx, userId: string, 
     if (identity.origin === 'folder_document' && !identity.folderDocumentId) return null
     if (identity.folderDocumentId) {
       const document = await ctx.db.get(identity.folderDocumentId)
-      const documentFolder = document && await ctx.db.get(document.folderId)
+      const documentFolder = document && await getLiveFolder(ctx, userId, document.folderId)
       if (!document || document.userId !== userId || document.status !== 'success'
-        || !documentMatchesSnapshot(document, source) || !documentFolder || documentFolder.userId !== userId) return null
+        || !documentMatchesSnapshot(document, source) || !documentFolder) return null
     }
     const excerpt = await ctx.db.query('learnSourceExcerpts').withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('sourceSnapshotId', id)).unique()
     if (excerpt?.evidencePurgedAt !== undefined) return null
@@ -176,13 +177,13 @@ async function retainedResponseBody(ctx: QueryCtx | MutationCtx, userId: string,
       }
       else if (dependency.kind === 'document') {
         const document = await ctx.db.get(dependency.documentId)
-        const folder = document && await ctx.db.get(document.folderId)
+        const folder = document && await getLiveFolder(ctx, userId, document.folderId)
         if (!document || document.userId !== userId || document.status !== 'success'
-          || !documentHasCurrentRevision(document, dependency.sourceRevision) || !folder || folder.userId !== userId) return null
+          || !documentHasCurrentRevision(document, dependency.sourceRevision) || !folder) return null
       }
       else {
-        const folder = await ctx.db.get(dependency.folderId)
-        if (!folder || folder.userId !== userId) return null
+        const folder = await getLiveFolder(ctx, userId, dependency.folderId)
+        if (!folder) return null
       }
     }
     const bodies = await ctx.db.query('learnResponseBodies').withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', response._id)).take(2)

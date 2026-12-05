@@ -1,4 +1,5 @@
 import { hasLearnCarriedSessionAuthority } from './learnV2FixedChecks'
+import { MAX_FOLDER_ANCESTRY_DEPTH } from './folderAncestry'
 import { acceptedPlanRecordRevision, readLearnSessionPlanPin } from './learnV2PlanPins'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { PrivacyReadBudgetExceeded, propagatesResponseReadBudget } from './learnV2PrivacyReadContext'
@@ -353,9 +354,18 @@ export async function artifactPayloadDigest(payload: unknown) { return canonical
 
 async function liveFolder(scope: Invocation, userId: string, id: Id<'folders'>) {
   return validated(scope, ['folder', userId, id], async () => {
-    const row = await scope.get(id)
-    if (row?.userId !== userId) unavailable()
-    return row
+    let first: Doc<'folders'> | undefined
+    let current: Id<'folders'> | undefined = id
+    const seen = new Set<string>()
+    while (current) {
+      if (seen.has(current) || seen.size >= MAX_FOLDER_ANCESTRY_DEPTH) unavailable()
+      seen.add(current)
+      const folder: Doc<'folders'> | null = await scope.get(current)
+      if (!folder || folder.userId !== userId) unavailable()
+      first ??= folder
+      current = folder.parentId
+    }
+    return first!
   })
 }
 
@@ -819,8 +829,8 @@ async function sourceAvailable(scope: Invocation, userId: string, source: Depend
       return folder.pilotSpaceId === pilotSpaceId && document.sourceRevision === source.sourceRevision
     }
     if (source.kind === 'folder') {
-      const folder = await scope.get(source.folderId)
-      return folder?.userId === userId && folder.pilotSpaceId === pilotSpaceId
+      const folder = await liveFolder(scope, userId, source.folderId)
+      return folder.pilotSpaceId === pilotSpaceId
     }
     const snapshot = await scope.get(source.sourceSnapshotId)
     if (!snapshot || snapshot.userId !== userId || snapshot.status !== 'user_accepted' || (snapshot.effectiveStatus ?? snapshot.status) !== 'user_accepted'

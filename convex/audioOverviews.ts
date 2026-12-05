@@ -10,6 +10,7 @@ import { internalMutation, mutation, pilotInternalMutation as cleanupMutation, q
 import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { getLiveFolder } from './lib/folderAncestry'
 import { releaseUploadOwnership } from './audioOverviewUploads'
 import { stageV2OverviewDeletion } from './audioOverviewV2'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
@@ -87,6 +88,7 @@ const getCourseScopedOverviewRead = defineTeachingRead({
     if (!userId) return null
     const overview = await ctx.db.get(args.id)
     if (!overview || overview.userId !== userId) return null
+    if (!(await getLiveFolder(ctx, userId, overview.folderId))) return null
 
     await assertAudioTeaching(ctx, overview, true)
     const turnUrls: (string | null)[] = []
@@ -124,8 +126,8 @@ export const listByFolder = query({
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return []
 
-    const folder = await ctx.db.get(args.folderId)
-    if (!folder || folder.userId !== userId) return []
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) return []
 
     const collection = ctx.db
       .query('audioOverviews')
@@ -164,6 +166,7 @@ export const listByRoom = query({
     if (!userId) return []
     const room = await ctx.db.get(args.roomId)
     if (!room || room.userId !== userId) return []
+    if (!(await getLiveFolder(ctx, userId, room.folderId))) return []
 
     const rows = await ctx.db
       .query('audioOverviews')
@@ -201,6 +204,7 @@ const getWithTurnsRead = defineTeachingRead({
     if (!userId) return null
     const overview = await ctx.db.get(args.id)
     if (!overview || overview.userId !== userId) return null
+    if (!(await getLiveFolder(ctx, userId, overview.folderId))) return null
 
     await assertAudioTeaching(ctx, overview, true)
     return overview
@@ -215,6 +219,7 @@ export const getInterjectionMetadata = query({
     const userId = await getOptionalAuthUserId(ctx)
     const row = await ctx.db.get(args.id)
     if (!userId || !row || row.userId !== userId) return null
+    if (!(await getLiveFolder(ctx, userId, row.folderId))) return null
     return { _id: row._id, title: row.title, status: row.status, folderId: row.folderId,
       episodeId: row.episodeId, scopeDocIds: row.scopeDocIds, hostNames: row.hostNames, voiceProfile: row.voiceProfile }
   },
@@ -229,6 +234,7 @@ const getTurnUrlsRead = defineTeachingRead({
     if (!userId) return null
     const overview = await ctx.db.get(args.id)
     if (!overview || overview.userId !== userId) return null
+    if (!(await getLiveFolder(ctx, userId, overview.folderId))) return null
 
     await assertAudioTeaching(ctx, overview, true)
     const urls: (string | null)[] = []
@@ -401,6 +407,7 @@ export const publishOverview = mutation({
     const userId = await requireAuth(ctx)
     const overview = await ctx.db.get(args.id)
     if (!overview || overview.userId !== userId) throw new Error('Audio overview not found')
+    if (!(await getLiveFolder(ctx, userId, overview.folderId))) throw new Error('Audio overview not found')
     if (overview.status !== 'ready') throw new Error('Audio overview is not ready to share')
 
     await assertAudioTeaching(ctx, overview, true)
@@ -451,8 +458,8 @@ const getByShareTokenRead = defineTeachingRead({
     if (!overview || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
     assertStoredOrdinaryScope(overview)
-    const folder = await ctx.db.get(overview.folderId)
-    if (!folder || folder.userId !== overview.userId) return null
+    const folder = await getLiveFolder(ctx, overview.userId, overview.folderId)
+    if (!folder) return null
     assertStoredOrdinaryScope(folder)
     if (folder.parentId) await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }], overview.userId)
 
@@ -500,8 +507,8 @@ const getTurnUrlsByShareTokenRead = defineTeachingRead({
     if (!overview || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
     assertStoredOrdinaryScope(overview)
-    const folder = await ctx.db.get(overview.folderId)
-    if (!folder || folder.userId !== overview.userId) return null
+    const folder = await getLiveFolder(ctx, overview.userId, overview.folderId)
+    if (!folder) return null
     assertStoredOrdinaryScope(folder)
     if (folder.parentId) await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }], overview.userId)
 

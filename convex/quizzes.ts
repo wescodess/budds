@@ -9,6 +9,7 @@ import { internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { getLiveFolder } from './lib/folderAncestry'
 import { QUIZ_RUBRIC_GRADE_VERSION, quizGradingCriterionValidator } from '../shared/quiz-grading'
 import { validatedQuestionGradingCriteria } from './lib/quizQuestionGrading'
 import { createPendingAnswerAssessment, isQuizGradingEnabled, isRubricAssessment, projectLearnerQuizQuestion, projectQuizGrade } from './lib/quizAnswerAssessment'
@@ -205,8 +206,8 @@ export const createWithQuestions = mutation({
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
 
-    const folder = await ctx.db.get(args.folderId)
-    if (!folder || folder.userId !== userId) throw new Error('Folder not found')
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) throw new Error('Folder not found')
     if (args.questions.length > MAX_QUIZ_QUESTIONS) throw new Error(`Quiz cannot exceed ${MAX_QUIZ_QUESTIONS} questions`)
 
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && args.requestedQuestionCount !== undefined && (!Number.isInteger(args.requestedQuestionCount) || args.requestedQuestionCount < 1 || args.requestedQuestionCount > 50 || args.questions.length > args.requestedQuestionCount)) throw new Error('Quiz exceeds the requested publication size')
@@ -338,8 +339,8 @@ export const listByFolder = query({
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return []
 
-    const folder = await ctx.db.get(args.folderId)
-    if (!folder || folder.userId !== userId) return []
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) return []
 
     const [legacyRows, explicitRows] = await Promise.all([
       ctx.db.query('quizzes')

@@ -1,4 +1,5 @@
 import { getLearnSession } from './learnV2SessionStates'
+import { getLiveFolder } from './folderAncestry'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import type { LearnMeasurementItemPins } from '../../shared/learn-v2-measurement'
@@ -20,11 +21,11 @@ import type { MeasurementScope } from './learnV2Measurement'
 type ReadCtx = QueryCtx | MutationCtx
 
 export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope: MeasurementScope, dependencies?: Set<string>, storedTodayAdmission = false) {
-  if (dependencies && !await hasTodayReadRoom(ctx, 6)) throwLearnReadBudgetExceeded()
+  if (dependencies && !await hasTodayReadRoom(ctx, 8)) throwLearnReadBudgetExceeded()
   const [learningVoid, blueprint, objective] = await Promise.all([
     ctx.db.get(scope.learningVoidId), ctx.db.get(scope.blueprintRevisionId), ctx.db.get(scope.objectiveId),
   ])
-  const folder = learningVoid && await ctx.db.get(learningVoid.folderId)
+  const folder = learningVoid && await getLiveFolder(ctx, userId, learningVoid.folderId)
   if (!learningVoid || !blueprint || !objective || !folder
     || [learningVoid, blueprint, objective, folder].some(row => row.userId !== userId)
     || learningVoid.status === 'archived'

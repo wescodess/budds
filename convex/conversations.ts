@@ -3,6 +3,7 @@ import { v } from 'convex/values'
 import { internal } from './_generated/api'
 import { mutation, query } from './lib/pilotSpaceFunctions'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { createLiveFolderChecker, getLiveFolder } from './lib/folderAncestry'
 import { scheduleAudioOverviewDeletion } from './audioOverviews'
 
 export const listRecentForUser = query({
@@ -16,16 +17,17 @@ export const listRecentForUser = query({
       .withIndex('by_userId_and_pilotScoped', q => q.eq('userId', userId).eq('pilotScoped', undefined))
       .order('desc').take(20)
 
-    return (await Promise.all(
-      conversations.map(async (convo) => {
-        const folder = await ctx.db.get(convo.folderId)
-        if (hasStoredPilotScope(folder)) return null
-        return {
-          ...convo,
-          folderName: folder?.name ?? 'Unknown folder',
-        }
-      }),
-    )).filter(row => row !== null)
+    const liveFolders = createLiveFolderChecker(ctx, userId)
+    const results = []
+    for (const convo of conversations) {
+      const folder = await liveFolders.getLiveFolder(convo.folderId)
+      if (!folder || hasStoredPilotScope(folder)) continue
+      results.push({
+        ...convo,
+        folderName: folder.name,
+      })
+    }
+    return results
   },
 })
 
@@ -34,6 +36,7 @@ export const getMostRecentForFolder = query({
   handler: async (ctx, args) => {
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return null
+    if (!(await getLiveFolder(ctx, userId, args.folderId))) return null
 
     return await ctx.db
       .query('conversations')
@@ -53,6 +56,7 @@ export const getConversation = query({
 
     const convo = await ctx.db.get(args.id)
     if (!convo || convo.userId !== userId) return null
+    if (!(await getLiveFolder(ctx, userId, convo.folderId))) return null
 
     return convo
   },
@@ -66,8 +70,8 @@ export const createConversation = mutation({
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
 
-    const folder = await ctx.db.get(args.folderId)
-    if (!folder || folder.userId !== userId) {
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) {
       throw new Error('Folder not found')
     }
 

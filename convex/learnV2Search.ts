@@ -1,4 +1,5 @@
 import { v } from 'convex/values'
+import { getLiveFolder } from './lib/folderAncestry'
 import type { Doc, Id } from './_generated/dataModel'
 import {
   internalMutation,
@@ -138,8 +139,8 @@ async function requireCurrentBlueprint(
   if (!learningVoid || learningVoid.userId !== userId || learningVoid.status === 'archived') {
     throw new Error('Learning Void not found')
   }
-  const folder = await ctx.db.get(learningVoid.folderId)
-  if (!folder || folder.userId !== userId) throw new Error('Learning Void not found')
+  const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+  if (!folder) throw new Error('Learning Void not found')
   if (learningVoid.revision !== expectedVoidRevision) throw new Error('Learning Void revision conflict')
 
   const revision = await ctx.db.get(blueprintRevisionId)

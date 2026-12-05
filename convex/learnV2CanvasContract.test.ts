@@ -865,7 +865,7 @@ test('legacy factual attachment is not a non-factual diagnostic or prospective m
   expect(await s.t.run(ctx => ctx.db.query('learnAssessmentExposures').take(8))).toEqual([])
 })
 
-async function purposeFixture(kind: 'measurement_cold' | 'measurement_delayed' | 'retained_transfer' | 'independent_application') {
+async function purposeFixture(kind: 'measurement_cold' | 'measurement_delayed' | 'retained_transfer' | 'independent_application' | 'calibration') {
   const s = await fixture({ attach: false })
   let selectedPrompt = s.prompt
   await s.t.run(async ctx => {
@@ -884,7 +884,7 @@ async function purposeFixture(kind: 'measurement_cold' | 'measurement_delayed' |
       const rubric = objective.assessmentContract
       await ctx.db.patch(s.prepared.sessionContentId, { assessmentRubricSnapshot: JSON.stringify(rubric) })
       await ctx.db.insert('sessionContentBlocks', { userId: OWNER.tokenIdentifier, sessionContentId: s.prepared.sessionContentId, order: 1,
-        kind: kind === 'independent_application' ? 'independent_application' : 'transfer_challenge', content: selectedPrompt })
+        kind: kind === 'independent_application' || kind === 'calibration' ? 'independent_application' : 'transfer_challenge', content: selectedPrompt })
       const claimId = await ctx.db.insert('sessionContentClaims', { userId: OWNER.tokenIdentifier, sessionContentId: s.prepared.sessionContentId,
         order: 0, claim: 'PRIVATE TEACHING CLAIM', verifierVersion: 'fixture.verifier.v1', confidence: 1 })
       await ctx.db.insert('learnClaimSupports', { userId: OWNER.tokenIdentifier, sessionContentClaimId: claimId, sourceExcerptId: s.family.graph.sourceExcerptId,
@@ -895,13 +895,15 @@ async function purposeFixture(kind: 'measurement_cold' | 'measurement_delayed' |
       if (kind === 'retained_transfer') await ctx.db.insert('masteryRecords', { userId: OWNER.tokenIdentifier, objectiveId: s.family.graph.objectiveId,
         blueprintRevisionId: s.family.graph.blueprintRevisionId, scopeKey: await masteryScopeKey(OWNER.tokenIdentifier, s.family.graph.blueprintRevisionId, s.family.graph.objectiveId), recordRevision: 1, state: 'independent', firstIndependentPassAt: NOW - 7 * 86_400_000,
         firstIndependentLocalDate: localDateAt(NOW - 7 * 86_400_000, 'UTC'), firstIndependentTimezone: 'UTC' })
-      await ctx.db.patch(opportunity._id, { assignmentId: undefined, purpose: kind === 'retained_transfer' ? { kind, basisAttemptId, clock } : { kind },
+      const attachKind = kind === 'calibration' ? 'independent_application' : kind
+      await ctx.db.patch(opportunity._id, { assignmentId: undefined, purpose: attachKind === 'retained_transfer' ? { kind: attachKind, basisAttemptId, clock } : { kind: attachKind },
         assessmentPins: { kind: 'session_application', caseId: opportunity.assessmentPins.itemPins.caseId, promptDigest: await privacyDigest(selectedPrompt),
           rubricVersion: 'learn-v2.assessment.v1', rubricDigest: await privacyDigest(rubric), supportManifestDigest: HASH },
-        ...(kind === 'retained_transfer' ? { openAt: clock.openAt, closeAt: clock.closeAt } : {}) })
+        ...(attachKind === 'retained_transfer' ? { openAt: clock.openAt, closeAt: clock.closeAt } : {}) })
     }
-    await patchLearnSession(ctx, s.f.studySessionId, { assessmentPurpose: kind, placementKind: kind === 'retained_transfer' ? 'retained_review' : 'learning' })
-    await ctx.db.patch(s.prepared.sessionContentId, { assessmentPurpose: kind })
+    const initialPurpose = kind === 'calibration' ? 'independent_application' : kind
+    await patchLearnSession(ctx, s.f.studySessionId, { assessmentPurpose: initialPurpose, placementKind: kind === 'retained_transfer' ? 'retained_review' : 'learning' })
+    await ctx.db.patch(s.prepared.sessionContentId, { assessmentPurpose: initialPurpose })
   })
   if (kind === 'measurement_delayed') await s.t.run(async ctx => {
     const activity = (await ctx.db.query('learningThreadActivities').withIndex('by_userId_and_sessionContentId_and_updatedAt', q => q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', s.prepared.sessionContentId)).first())!
@@ -916,7 +918,7 @@ async function purposeFixture(kind: 'measurement_cold' | 'measurement_delayed' |
         claims: claims.map(claim => ({ claimId: claim._id, revision: claim.revision, claimDigest: claim.claimDigest })) } })
     await ctx.db.patch(activity._id, { canonicalInputSnapshot: plan.canonicalInputSnapshot, inputDigest: plan.inputDigest })
   })
-  if (kind === 'retained_transfer' || kind === 'independent_application') {
+  if (kind === 'retained_transfer' || kind === 'independent_application' || kind === 'calibration') {
     const definition = { configurationId: 'canvas.application.synthetic', configurationVersion: 'canvas.application.synthetic.v1', kind: 'legacy_baseline' as const,
       requestedModel: 'synthetic/model', endpoint: null, identity: { mappingVersion: 'synthetic.identity.v1', canonicalModel: 'synthetic/model',
         family: 'synthetic', snapshotAssurance: 'unknown' as const, verifiedReturnedModels: [] } }
@@ -928,19 +930,33 @@ async function purposeFixture(kind: 'measurement_cold' | 'measurement_delayed' |
   }
   const attached = await s.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { ...s.attach, studySessionId: s.f.studySessionId })
   if (attached.kind !== 'attached') throw new Error(JSON.stringify(attached))
+  if (kind === 'calibration') await s.t.run(async ctx => {
+    const opportunity = (await ctx.db.get(s.prepared.opportunityId))!
+    const objective = (await ctx.db.get(s.family.graph.objectiveId))!
+    const contract = objective.assessmentContract
+    if (!contract || typeof contract === 'string' || opportunity.assessmentPins.kind !== 'session_application') throw new Error('Expected calibration fixture')
+    const contractDigest = await privacyDigest(contract)
+    await ctx.db.patch(opportunity._id, { purpose: { kind: 'calibration' }, assessmentContractDigest: contractDigest,
+      assessmentPins: { kind: 'calibration', caseId: opportunity.assessmentPins.caseId, promptDigest: await privacyDigest(contract.instructions),
+        assessmentContractVersion: 'learn-v2.assessment.v1', assessmentContractDigest: contractDigest, supportManifestDigest: HASH } })
+    await patchLearnSession(ctx, s.f.studySessionId, { assessmentPurpose: 'calibration' })
+    await ctx.db.patch(s.prepared.sessionContentId, { assessmentPurpose: 'calibration' })
+  })
   return { ...s, prompt: selectedPrompt, attached, stage: { threadId: attached.threadId, activityId: attached.activityId, studySessionId: s.f.studySessionId,
     expectedSessionRevision: 3, expectedRevision: 1, response: answer, confidence: 3, idempotencyKey: `adaptive-canvas-submit-${crypto.randomUUID()}` } }
 }
 
 test.each([
-  ['independent_application', null], ['measurement_cold', 'this_session'],
+  ['calibration', null], ['independent_application', null], ['measurement_cold', 'this_session'],
   ['measurement_delayed', 'earlier'], ['retained_transfer', 'retained'],
 ] as const)('Canvas purpose and timing are limited to measurement purposes: %s', async (kind, timing) => {
   const s = await purposeFixture(kind)
   policy.todayCanvasChecks = true
   const args = { threadId: s.stage.threadId }
   const canvas = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
-  expect(canvas).toMatchObject({ status: 'started', responsePrompt: s.prompt, assessment: { phase: 'test_open' } })
+  expect(canvas).toMatchObject(kind === 'calibration'
+    ? { status: 'blocked', responsePrompt: null, assessment: { phase: 'test_open' } }
+    : { status: 'started', responsePrompt: s.prompt, assessment: { phase: 'test_open' } })
   if (timing === null) expect(canvas?.assessment).not.toHaveProperty('checkTiming')
   else expect(canvas?.assessment?.checkTiming).toEqual({ version: LEARN_CANVAS_CHECK_TIMING_VERSION, timing })
   if (timing === null) expect(canvas?.assessment).not.toHaveProperty('assessmentPurpose')
@@ -949,6 +965,7 @@ test.each([
   expect(delivered.value?.assessment).toEqual(canvas?.assessment)
   policy.todayCanvasChecks = false
   const off = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
+  expect(off?.assessment).toMatchObject({ phase: 'test_open' })
   expect(off?.assessment).not.toHaveProperty('checkTiming')
   if (timing === null) expect(off?.assessment).not.toHaveProperty('assessmentPurpose')
   else expect(off?.assessment?.assessmentPurpose).toBe(kind)
@@ -958,6 +975,7 @@ test.each([
   for (const todayCanvasChecks of [false, true]) {
     policy.todayCanvasChecks = todayCanvasChecks
     const disabled = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
+    expect(disabled?.assessment).toMatchObject({ phase: 'test_open' })
     expect(disabled?.assessment).not.toHaveProperty('assessmentPurpose')
     expect(disabled?.checkReceipt).toBeUndefined()
     const disabledDelivery = await s.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...args, idempotencyKey: `canvas_purpose_disabled_${todayCanvasChecks}_1234567890` })
@@ -980,6 +998,15 @@ test.each((['measurement_cold', 'measurement_delayed', 'retained_transfer', 'ind
   expect(await s.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, s.stage)).toEqual(accepted)
   const replay = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: s.stage.threadId })
   expect(replay).toMatchObject({ status: 'feedback', savedResponse: { response: answer, confidence: 3 } })
+  if (kind === 'measurement_cold' || kind === 'measurement_delayed') {
+    expect(replay?.checkReceipt).toMatchObject({ state: 'result_ready', assessmentPurpose: kind })
+    expect(replay?.assessment?.assessmentPurpose).toBe(kind)
+  } else if (kind === 'retained_transfer') {
+    expect(replay?.assessment?.assessmentPurpose).toBe(kind)
+  } else {
+    expect(replay?.checkReceipt).toBeUndefined()
+    expect(replay?.assessment).not.toHaveProperty('assessmentPurpose')
+  }
   expectSafeCanvas(replay, s)
   await s.t.run(async ctx => {
     const attempts = (await ctx.db.query('masteryAttempts').take(8)).filter(row => row.submissionId === accepted.submissionId)

@@ -1,7 +1,7 @@
 import { hasStoredPilotScope, isRetiringPilot, isRetiringPilotTarget, pilotMarker, pilotMarkerForOwner, revokePilotEvidence, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
 import { startPilotRetirement } from './lib/learnV2PilotRetirementStart'
 import { deleteLearnSession, getLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
-import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, readMeasurementVoidDescendants, revokeMeasurementReports, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
+import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, readMeasurementVoidDescendants, revokeMeasurementReports, type MeasurementReportRevocationScope, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { pilotInternalMutation as internalMutation, type MutationCtx } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
@@ -30,8 +30,14 @@ const REJECTION_RECEIPT_BATCH_BYTES = 4 * 1024 * 1024
 // Older jobs omit this field. Null means the caller handled revocation and cache scheduling.
 const reportRevokedAtArg = { reportRevokedAt: v.optional(v.union(v.number(), v.null())) }
 
-async function scheduleReportCacheInvalidation(ctx: MutationCtx, userId: string, reportRevokedAt: number | null | undefined, dependencies?: readonly string[]) {
-  const revokedAt = reportRevokedAt === undefined ? await revokeMeasurementReports(ctx, userId, dependencies) : reportRevokedAt
+async function scheduleReportCacheInvalidation(
+  ctx: MutationCtx,
+  userId: string,
+  reportRevokedAt: number | null | undefined,
+  dependencies?: readonly string[],
+  scope: MeasurementReportRevocationScope = { kind: 'unbounded' },
+) {
+  const revokedAt = reportRevokedAt === undefined ? await revokeMeasurementReports(ctx, userId, dependencies, scope) : reportRevokedAt
   if (revokedAt !== null) await ctx.scheduler.runAfter(0, internal.learnV2Retention.invalidateReportRows, { userId, revokedAt })
 }
 export const invalidateReportRows = internalMutation({
@@ -629,7 +635,10 @@ export const deleteFolderFoundation = internalMutation({
       if (marker.userId === input.userId) await startPilotRetirement(ctx, marker, input.userId, input.reportRevokedAt ?? undefined)
       return { deleted: 0, hasMore: !!marker.retirement }
     }
-    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt)
+    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt, undefined, {
+      kind: 'folders',
+      folderIds: [input.folderId],
+    })
     const args = { ...input, reportRevokedAt: null }
     const voids = await ctx.db.query('learningVoids')
       .withIndex('by_userId_and_folderId', q => q.eq('userId', args.userId).eq('folderId', args.folderId)).take(BATCH_SIZE)
@@ -726,7 +735,10 @@ export const purgeSourceEvidence = internalMutation({
     const hasOwnedEvidence = entries.length || snapshots.length || (identity?.userId === input.userId && identity.tombstonedAt === undefined)
     if (marker && hasOwnedEvidence) await revokePilotEvidence(ctx, marker)
     if (hasOwnedEvidence || input.reportRevokedAt !== undefined) {
-      await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt, [input.sourceIdentityId])
+      await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt, [input.sourceIdentityId], {
+        kind: 'sourceIdentity',
+        sourceIdentityId: input.sourceIdentityId,
+      })
     }
     const args = { ...input, reportRevokedAt: null }
     // Snapshot ownership is the cleanup authority. A denormalized identity can
@@ -847,7 +859,10 @@ export const purgeSourceEvidence = internalMutation({
 export const purgeFolderDocumentSources = internalMutation({
   args: { userId: v.string(), documentId: v.id('documents'), ...reportRevokedAtArg },
   handler: async (ctx, input) => {
-    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt, [input.documentId])
+    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt, [input.documentId], {
+      kind: 'document',
+      documentId: input.documentId,
+    })
     const args = { ...input, reportRevokedAt: null }
     if (await purgeResponseSourceBatch(ctx, args.userId, { kind: 'document', id: args.documentId })) {
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderDocumentSources, args)
@@ -933,7 +948,10 @@ export const purgeFolderDocumentManifestHeaders = internalMutation({
 export const purgeFolderManifestFolder = internalMutation({
   args: { userId: v.string(), folderId: v.id('folders'), ...reportRevokedAtArg },
   handler: async (ctx, input) => {
-    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt, [input.folderId])
+    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt, [input.folderId], {
+      kind: 'folders',
+      folderIds: [input.folderId],
+    })
     const args = { ...input, reportRevokedAt: null }
     if (await purgeResponseSourceBatch(ctx, args.userId, { kind: 'folder', id: args.folderId })) {
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderManifestFolder, args)

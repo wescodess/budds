@@ -2,6 +2,7 @@ import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForMember, withStoredP
 import { patchLearnCheckProgress } from './lib/learnV2PilotCheckDisposition'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { makeFunctionReference } from 'convex/server'
+import { getLiveFolder } from './lib/folderAncestry'
 import { advanceLearnSessionBinding, getLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
 import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
@@ -272,7 +273,7 @@ async function sessionScope(ctx: MutationCtx | QueryCtx, userId: string, target:
   const blueprint = plan?.blueprintRevisionId && await ctx.db.get(plan.blueprintRevisionId)
   const objective = await ctx.db.get(session.primaryObjectiveId)
   const voidRow = plan && await ctx.db.get(plan.learningVoidId)
-  const folder = voidRow && await ctx.db.get(voidRow.folderId)
+  const folder = voidRow && await getLiveFolder(ctx, userId, voidRow.folderId)
   if (!plan || !root || !content || !blueprint || !objective || !voidRow || !folder || plan.userId !== userId || root.userId !== userId || content.userId !== userId || blueprint.userId !== userId || objective.userId !== userId || voidRow.userId !== userId || folder.userId !== userId) throw new Error('Started session pin is unavailable')
   await requireActiveBlueprint(ctx, userId, voidRow, blueprint._id)
   const authority = await readLearnSessionPlanAuthority(ctx, userId, session, plan, root)

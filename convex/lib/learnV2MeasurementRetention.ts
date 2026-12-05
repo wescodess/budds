@@ -49,12 +49,176 @@ export async function readMeasurementSourceDescendants(ctx: QueryCtx | MutationC
   return (await readPostSealSourceLinks(ctx, userId, source)).map(row => ({ collection: 'learnPostSealSourceLinks', id: row._id }))
 }
 
-export async function revokeMeasurementReports(ctx: MutationCtx, userId: string, changedTodayDependencies?: readonly string[]) {
+export const MEASUREMENT_REPORT_REVOCATION_PROBE_LIMITS = {
+  maxFolders: 16,
+  maxDocuments: 16,
+  maxIdentitiesPerDocument: 8,
+  maxSnapshotsPerIdentity: 8,
+  maxExcerptsPerSnapshot: 8,
+  maxArtifactLinksPerSource: 8,
+  maxTotalSnapshots: 16,
+  maxTotalExcerpts: 16,
+} as const
+
+export type MeasurementReportRevocationScope =
+  | { kind: 'unbounded' }
+  | { kind: 'document', documentId: Id<'documents'> }
+  | { kind: 'folders', folderIds: readonly Id<'folders'>[], documentIds?: readonly Id<'documents'>[] }
+  | { kind: 'sourceIdentity', sourceIdentityId: Id<'learnSourceIdentities'>, sourceSnapshotId?: Id<'learnSourceSnapshots'> }
+
+type ProbeBudget = {
+  snapshotsChecked: number
+  excerptsChecked: number
+  seenSnapshots: Set<string>
+  seenExcerpts: Set<string>
+}
+
+async function hasMeasurementArtifactLink(ctx: QueryCtx | MutationCtx, userId: string, source: Source) {
+  const limit = MEASUREMENT_REPORT_REVOCATION_PROBE_LIMITS.maxArtifactLinksPerSource
+  const links = source.kind === 'snapshot'
+    ? await ctx.db.query('learnArtifactSourceLinks').withIndex('by_userId_and_dependency_sourceSnapshotId_and_invalidatedAt', q => q.eq('userId', userId).eq('dependency.sourceSnapshotId', source.id).eq('invalidatedAt', undefined)).take(limit + 1)
+    : source.kind === 'excerpt'
+      ? await ctx.db.query('learnArtifactSourceLinks').withIndex('by_userId_and_dependency_sourceExcerptId_and_invalidatedAt', q => q.eq('userId', userId).eq('dependency.sourceExcerptId', source.id).eq('invalidatedAt', undefined)).take(limit + 1)
+      : source.kind === 'document'
+        ? await ctx.db.query('learnArtifactSourceLinks').withIndex('by_userId_and_dependency_documentId_and_invalidatedAt', q => q.eq('userId', userId).eq('dependency.documentId', source.id).eq('invalidatedAt', undefined)).take(limit + 1)
+        : await ctx.db.query('learnArtifactSourceLinks').withIndex('by_userId_and_dependency_folderId_and_invalidatedAt', q => q.eq('userId', userId).eq('dependency.folderId', source.id).eq('invalidatedAt', undefined)).take(limit + 1)
+  if (links.length > limit) return true
+  for (const link of links) {
+    const lineage = await ctx.db.get(link.lineageId)
+    if (!lineage || lineage.userId !== userId) return true
+    if (lineage.classification !== 'teaching' && lineage.classification !== 'genuine_personal_work') return true
+    if (lineage.artifact.kind === 'measurement_item' || lineage.artifact.kind === 'scoring_spec') return true
+  }
+  return false
+}
+
+async function hasDirectMeasurementSourceDescendants(ctx: QueryCtx | MutationCtx, userId: string, source: Source) {
+  const responseLink = source.kind === 'snapshot'
+    ? await ctx.db.query('learnResponseEvidenceLinks').withIndex('by_userId_and_dependency_sourceSnapshotId_and_invalidatedAt', q => q.eq('userId', userId).eq('dependency.sourceSnapshotId', source.id).eq('invalidatedAt', undefined)).first()
+    : source.kind === 'document'
+      ? await ctx.db.query('learnResponseEvidenceLinks').withIndex('by_userId_and_dependency_documentId_and_invalidatedAt', q => q.eq('userId', userId).eq('dependency.documentId', source.id).eq('invalidatedAt', undefined)).first()
+      : source.kind === 'folder'
+        ? await ctx.db.query('learnResponseEvidenceLinks').withIndex('by_userId_and_dependency_folderId_and_invalidatedAt', q => q.eq('userId', userId).eq('dependency.folderId', source.id).eq('invalidatedAt', undefined)).first()
+        : null
+  if (responseLink) return true
+
+  const support = source.kind === 'snapshot'
+    ? await ctx.db.query('learnMeasurementSupports').withIndex('by_userId_and_sourceSnapshotId_and_invalidatedAt', q => q.eq('userId', userId).eq('sourceSnapshotId', source.id).eq('invalidatedAt', undefined)).first()
+    : source.kind === 'excerpt'
+      ? await ctx.db.query('learnMeasurementSupports').withIndex('by_userId_and_sourceExcerptId_and_invalidatedAt', q => q.eq('userId', userId).eq('sourceExcerptId', source.id).eq('invalidatedAt', undefined)).first()
+      : null
+  if (support) return true
+
+  const postSeal = source.kind === 'snapshot'
+    ? await ctx.db.query('learnPostSealSourceLinks').withIndex('by_userId_and_dependency_sourceSnapshotId_and_invalidatedAt', q => q.eq('userId', userId).eq('dependency.sourceSnapshotId', source.id).eq('invalidatedAt', undefined)).first()
+    : source.kind === 'excerpt'
+      ? await ctx.db.query('learnPostSealSourceLinks').withIndex('by_userId_and_dependency_sourceExcerptId_and_invalidatedAt', q => q.eq('userId', userId).eq('dependency.sourceExcerptId', source.id).eq('invalidatedAt', undefined)).first()
+      : source.kind === 'document'
+        ? await ctx.db.query('learnPostSealSourceLinks').withIndex('by_userId_and_dependency_documentId_and_invalidatedAt', q => q.eq('userId', userId).eq('dependency.documentId', source.id).eq('invalidatedAt', undefined)).first()
+        : await ctx.db.query('learnPostSealSourceLinks').withIndex('by_userId_and_dependency_folderId_and_invalidatedAt', q => q.eq('userId', userId).eq('dependency.folderId', source.id).eq('invalidatedAt', undefined)).first()
+  if (postSeal) return true
+
+  return await hasMeasurementArtifactLink(ctx, userId, source)
+}
+
+async function snapshotHasMeasurementDescendants(ctx: QueryCtx | MutationCtx, userId: string, sourceSnapshotId: Id<'learnSourceSnapshots'>, budget: ProbeBudget) {
+  const key = String(sourceSnapshotId)
+  if (budget.seenSnapshots.has(key)) return false
+  if (++budget.snapshotsChecked > MEASUREMENT_REPORT_REVOCATION_PROBE_LIMITS.maxTotalSnapshots) return true
+  budget.seenSnapshots.add(key)
+
+  if (await hasDirectMeasurementSourceDescendants(ctx, userId, { kind: 'snapshot', id: sourceSnapshotId })) return true
+
+  const maxExcerpts = MEASUREMENT_REPORT_REVOCATION_PROBE_LIMITS.maxExcerptsPerSnapshot
+  const excerpts = await ctx.db.query('learnSourceExcerpts')
+    .withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('sourceSnapshotId', sourceSnapshotId))
+    .take(maxExcerpts + 1)
+  if (excerpts.length > maxExcerpts) return true
+  for (const excerpt of excerpts) {
+    const excerptKey = String(excerpt._id)
+    if (budget.seenExcerpts.has(excerptKey)) continue
+    if (++budget.excerptsChecked > MEASUREMENT_REPORT_REVOCATION_PROBE_LIMITS.maxTotalExcerpts) return true
+    budget.seenExcerpts.add(excerptKey)
+    if (await hasDirectMeasurementSourceDescendants(ctx, userId, { kind: 'excerpt', id: excerpt._id })) return true
+  }
+  return false
+}
+
+async function sourceIdentityHasMeasurementDescendants(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  sourceIdentityId: Id<'learnSourceIdentities'>,
+  budget: ProbeBudget,
+  sourceSnapshotId?: Id<'learnSourceSnapshots'>,
+) {
+  if (sourceSnapshotId && await snapshotHasMeasurementDescendants(ctx, userId, sourceSnapshotId, budget)) return true
+  const maxSnapshots = MEASUREMENT_REPORT_REVOCATION_PROBE_LIMITS.maxSnapshotsPerIdentity
+  const snapshots = await ctx.db.query('learnSourceSnapshots')
+    .withIndex('by_userId_and_sourceIdentityId_and_revision', q => q.eq('userId', userId).eq('sourceIdentityId', sourceIdentityId))
+    .take(maxSnapshots + 1)
+  if (snapshots.length > maxSnapshots) return true
+  for (const snapshot of snapshots) {
+    if (await snapshotHasMeasurementDescendants(ctx, userId, snapshot._id, budget)) return true
+  }
+  return false
+}
+
+async function documentHasMeasurementDescendants(ctx: QueryCtx | MutationCtx, userId: string, documentId: Id<'documents'>, budget: ProbeBudget) {
+  if (await hasDirectMeasurementSourceDescendants(ctx, userId, { kind: 'document', id: documentId })) return true
+  const maxIdentities = MEASUREMENT_REPORT_REVOCATION_PROBE_LIMITS.maxIdentitiesPerDocument
+  const identities = await ctx.db.query('learnSourceIdentities')
+    .withIndex('by_userId_and_folderDocumentId', q => q.eq('userId', userId).eq('folderDocumentId', documentId))
+    .take(maxIdentities + 1)
+  if (identities.length > maxIdentities) return true
+  for (const identity of identities) {
+    if (await sourceIdentityHasMeasurementDescendants(ctx, userId, identity._id, budget)) return true
+  }
+  return false
+}
+
+async function hasMeasurementReportDescendants(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  scope: MeasurementReportRevocationScope,
+): Promise<boolean> {
+  if (scope.kind === 'unbounded') return true
+  const budget: ProbeBudget = { snapshotsChecked: 0, excerptsChecked: 0, seenSnapshots: new Set(), seenExcerpts: new Set() }
+  if (scope.kind === 'document') {
+    return await documentHasMeasurementDescendants(ctx, userId, scope.documentId, budget)
+  }
+  if (scope.kind === 'sourceIdentity') {
+    return await sourceIdentityHasMeasurementDescendants(ctx, userId, scope.sourceIdentityId, budget, scope.sourceSnapshotId)
+  }
+  const uniqueFolders = [...new Set(scope.folderIds)]
+  const uniqueDocuments = [...new Set(scope.documentIds ?? [])]
+  if (uniqueFolders.length > MEASUREMENT_REPORT_REVOCATION_PROBE_LIMITS.maxFolders
+    || uniqueDocuments.length > MEASUREMENT_REPORT_REVOCATION_PROBE_LIMITS.maxDocuments) return true
+  for (const folderId of uniqueFolders) {
+    // Deleting any folder that owns a Learning Void is Void deletion: keep full revocation.
+    const learningVoid = await ctx.db.query('learningVoids')
+      .withIndex('by_userId_and_folderId', q => q.eq('userId', userId).eq('folderId', folderId))
+      .first()
+    if (learningVoid) return true
+    if (await hasDirectMeasurementSourceDescendants(ctx, userId, { kind: 'folder', id: folderId })) return true
+  }
+  for (const documentId of uniqueDocuments) {
+    if (await documentHasMeasurementDescendants(ctx, userId, documentId, budget)) return true
+  }
+  return false
+}
+
+export async function revokeMeasurementReports(
+  ctx: MutationCtx,
+  userId: string,
+  changedTodayDependencies?: readonly string[],
+  scope: MeasurementReportRevocationScope = { kind: 'unbounded' },
+) {
   const revokedAt = Date.now()
   const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).first()
   if (watermark?.todayLedgerId && changedTodayDependencies?.length)
     await invalidateOpenTodayAdmissions(ctx, userId, changedTodayDependencies, revokedAt, watermark.todayLedgerId)
   if (!watermark || (watermark.reportRevokedAt !== undefined && watermark.reportRevokedAt >= revokedAt)) return null
+  if (!await hasMeasurementReportDescendants(ctx, userId, scope)) return null
   await ctx.db.patch(watermark._id, { reportRevokedAt: revokedAt })
   return revokedAt
 }

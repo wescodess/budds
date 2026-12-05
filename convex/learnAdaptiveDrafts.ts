@@ -3,6 +3,7 @@ import { v } from 'convex/values'
 import { mutation, query, type MutationCtx } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireAdaptiveMutationAccess, requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
+import { getLiveFolder } from './lib/folderAncestry'
 import { boundedAdaptiveCommandReference, prepareAdaptiveCommand } from '../shared/adaptive-command-authority'
 import { canonicalNeedFirstUrl, NEED_FIRST_DRAFT_VERSION, needFirstDraftArgsValidator, validateNeedFirstDraftInput, type NeedFirstDraftInput } from '../shared/learn-adaptive-draft'
 import { writeLearnActivityEvent } from './lib/learnAdaptiveEvents'
@@ -35,15 +36,15 @@ function projectThread(thread: Doc<'learningThreads'>) {
 async function storedSourceScope(ctx: MutationCtx, userId: string, sourceScope: NeedFirstDraftInput['sourceScope']): Promise<Doc<'learningThreads'>['sourceScope']> {
   if (sourceScope.kind === 'none') return sourceScope
   if (sourceScope.kind === 'folder') {
-    const folder = await ctx.db.get(sourceScope.folderId as Id<'folders'>)
-    if (!folder || folder.userId !== userId) throw new Error('Selected source is unavailable')
+    const folder = await getLiveFolder(ctx, userId, sourceScope.folderId as Id<'folders'>)
+    if (!folder) throw new Error('Selected source is unavailable')
     return { kind: 'folder', sourceId: String(folder._id) }
   }
   if (sourceScope.kind === 'document') {
     const document = await ctx.db.get(sourceScope.documentId as Id<'documents'>)
     if (!document || document.userId !== userId) throw new Error('Selected source is unavailable')
-    const folder = await ctx.db.get(document.folderId)
-    if (!folder || folder.userId !== userId) throw new Error('Selected source is unavailable')
+    const folder = await getLiveFolder(ctx, userId, document.folderId)
+    if (!folder) throw new Error('Selected source is unavailable')
     return { kind: 'document', sourceId: String(document._id) }
   }
   if (sourceScope.kind === 'url') return { kind: 'url', urlHash: await sha256(canonicalNeedFirstUrl(sourceScope.url)) }

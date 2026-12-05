@@ -1,6 +1,7 @@
 import { makeFunctionReference } from 'convex/server'
+import { inspectFolderAncestry } from './lib/folderAncestry'
 import { getLearnSession, legacyLearnSessionReads } from './lib/learnV2SessionStates'
-import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
+import { LearnBlueprintAuthorityError, LearnTeachingScopeError } from '../shared/learn-v2-errors'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
@@ -37,11 +38,22 @@ const MAX_REVISIONS = 32
 type VoidRow = Doc<'learningVoids'>
 type BlueprintRow = Doc<'learnBlueprintRevisions'>
 
-async function ownedVoid(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, id: Id<'learningVoids'>) {
+async function ownedVoid(
+  ctx: Parameters<typeof requireLearnV2QueryAccess>[0],
+  userId: string,
+  id: Id<'learningVoids'>,
+  rejectInvalidAncestry = false,
+) {
   const row = await ctx.db.get(id)
   if (!row || row.userId !== userId) return null
   const folder = await ctx.db.get(row.folderId)
-  return folder?.userId === userId ? { row, folder } : null
+  if (!folder || folder.userId !== userId) return null
+  const state = await inspectFolderAncestry(ctx, userId, folder)
+  if (state === 'live') return { row, folder }
+  if (rejectInvalidAncestry && (state === 'foreign' || state === 'cycle')) {
+    throw new LearnTeachingScopeError('Teaching scope is unavailable')
+  }
+  return null
 }
 
 async function currentBlueprint(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, voidRow: VoidRow) {
@@ -321,7 +333,7 @@ async function mission(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], id?
   ctx = responsePrivacyReadContext(ctx, userId)
   const target = id === undefined ? await currentMissionId(ctx, userId) : id
   if (!target) return null
-  const owned = await ownedVoid(ctx, userId, target)
+  const owned = await ownedVoid(ctx, userId, target, LEARN_MEASUREMENT_CAPABILITIES.responses && !requireBrokenCarry)
   return owned ? await journey(ctx, userId, owned.row, owned.folder, requireBrokenCarry) : null
 }
 
