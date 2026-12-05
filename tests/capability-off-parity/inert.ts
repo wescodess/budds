@@ -198,14 +198,15 @@ export function requiredMeasurementIds(validator: JSONValue | undefined, tables:
       : []
   }
   if (validator.type === 'array') {
-    if (!at.length || !record(validator.value)) return []
+    if (!at.length || at.includes(ARRAY_ELEMENT_SEGMENT) || !record(validator.value)) return []
     if (validator.value.type === 'id') {
       return typeof validator.value.tableName === 'string' && isEmptyInOrdinaryStateMeasurementTable(validator.value.tableName, tables)
         ? [{ path: at, table: validator.value.tableName, array: true }]
         : []
     }
-    if (validator.value.type === 'object' || validator.value.type === 'union') {
+    if (validator.value.type === 'object') {
       return requiredMeasurementIds(validator.value, tables, [...at, ARRAY_ELEMENT_SEGMENT])
+        .filter(entry => !entry.array)
         .map(entry => ({ ...entry, array: true }))
     }
     return []
@@ -213,7 +214,7 @@ export function requiredMeasurementIds(validator: JSONValue | undefined, tables:
   if (validator.type === 'union') {
     if (!Array.isArray(validator.value) || !validator.value.length) return []
     const branches = validator.value.map(branch => requiredMeasurementIds(branch, tables, at))
-    if (branches.some(entries => entries.length === 0)) return []
+    if (branches.some(entries => entries.length === 0 || entries.some(entry => entry.array))) return []
     const seen = new Set<string>()
     const combined: RequiredMeasurementId[] = []
     for (const entries of branches) {
@@ -290,8 +291,8 @@ function matchesAbsentMeasurementPath(
   const seg = path[index]!
   if (seg === ARRAY_ELEMENT_SEGMENT) {
     if (!array || !Array.isArray(value) || value.length < 1) return false
-    const hasMoreArray = path.slice(index + 1).includes(ARRAY_ELEMENT_SEGMENT)
-    return value.every(item => matchesAbsentMeasurementPath(item, path, index + 1, table, hasMoreArray, initial))
+    if (path.slice(index + 1).includes(ARRAY_ELEMENT_SEGMENT)) return false
+    return value.every(item => matchesAbsentMeasurementPath(item, path, index + 1, table, false, initial))
   }
   if (!record(value)) return false
   return matchesAbsentMeasurementPath(value[seg], path, index + 1, table, array, initial)
@@ -313,10 +314,12 @@ function checkEmptyArrayReadOnly(
   emptyArrayReadOnly: ((arrayPath: readonly string[]) => string | undefined) | undefined,
 ): string | undefined {
   if (!entry.array) return undefined
+  const arraySegmentCount = entry.path.filter(seg => seg === ARRAY_ELEMENT_SEGMENT).length
+  if (arraySegmentCount > 1) return 'nested array measurement-id paths are not supported'
   const prefix = arrayPrefixPath(entry)
   if (!prefix?.length) return 'invalid array measurement-id path'
   // Nested array-of-object measurement IDs always require proving that an empty array `[]` cannot write.
-  if (entry.path.includes(ARRAY_ELEMENT_SEGMENT)) {
+  if (arraySegmentCount === 1) {
     return emptyArrayReadOnly ? emptyArrayReadOnly(prefix) : 'no empty-array call-graph analysis'
   }
   return emptyArrayReadOnly ? emptyArrayReadOnly(prefix) : undefined
