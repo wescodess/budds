@@ -1,3 +1,5 @@
+import { assertPilotGenerationAllowed, hasStoredPilotScope, isRetiringPilot, pilotMarkerForMember, withStoredPilotMembership, type PilotTarget } from './lib/learnV2PilotBoundary'
+import { recordPilotCanvasSurfaceLoss } from './lib/learnV2PilotSurfaceFacts'
 import { releaseLearnPlanPin } from './lib/learnV2PlanPins'
 import { preservesLearnCanvasLifecycleBinding } from './lib/learnV2CanvasBinding'
 import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
@@ -5,7 +7,7 @@ import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetent
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
-import { internalMutation, type MutationCtx } from './_generated/server'
+import { internalMutation, pilotInternalMutation as retentionMutation, type MutationCtx } from './lib/pilotSpaceFunctions'
 import { boundedAdaptiveCommandReference, prepareAdaptiveCommand } from '../shared/adaptive-command-authority'
 import { requireAdaptiveMutationAccess } from './lib/adaptiveLearnAccess'
 import { queueAdaptiveArtifactDeletion } from './lib/learnAdaptiveArtifacts'
@@ -15,12 +17,13 @@ const THREAD_DELETION_BATCH_SIZE = 8
 const THREAD_DELETION_MAX_ATTEMPTS = 3
 const THREAD_DELETION_RETRY_DELAYS_MS = [1_000, 5_000] as const
 
-export const detachV2CanvasHistory = internalMutation({
+export const detachV2CanvasHistory = retentionMutation({
   args: { userId: v.string(), threadId: v.id('learningThreads'), table: v.union(v.literal('learnResponses'), v.literal('learnResponseSlots'), v.literal('learnAssessmentOpportunities')), cursor: v.optional(v.string()) },
   returns: v.boolean(),
   handler: async (ctx, args): Promise<boolean> => {
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== args.userId || !thread.learningVoidId || thread.deletionStartedAt === undefined) return false
+    if (!thread || thread.userId !== args.userId || !thread.learningVoidId || thread.deletionStartedAt === undefined
+      || hasStoredPilotScope(thread) && await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }, args.userId)) return false
     const page = await ctx.db.query(args.table).withIndex('by_userId_and_learningVoidId', q => q.eq('userId', args.userId).eq('learningVoidId', thread.learningVoidId)).paginate({ cursor: args.cursor ?? null, numItems: THREAD_DELETION_BATCH_SIZE })
     for (const row of page.page) {
       // Unfinished work retains its Canvas admission pins. Wrapper deletion
@@ -73,6 +76,7 @@ type CommandInput<T> = {
   idempotencyKey: string
   commandName: string
   payload: Record<string, unknown>
+  ordinaryTargets?: PilotTarget[]
   allowNoop?: boolean
   returnBlockedWhenDeleting?: boolean
   replayExpiredResult?: (ctx: MutationCtx, receipt: Doc<'learnActivityCommandReceipts'>, userId: string) => Promise<AdaptiveResult<T> | null>
@@ -94,6 +98,7 @@ export class AdaptiveCommandRejection extends Error {
 export async function executeAdaptiveThreadCommand<T, Early = never>(ctx: MutationCtx, input: CommandInput<T>,
   beforeCommand?: (userId: string) => Promise<Early | null>): Promise<AdaptiveResult<T> | Early> {
   const userId = await requireAdaptiveMutationAccess(ctx)
+  if (input.ordinaryTargets) await assertPilotGenerationAllowed(ctx, input.ordinaryTargets, userId)
   const early = await beforeCommand?.(userId)
   if (early !== null && early !== undefined) return early
   const prepared = await prepareAdaptiveCommand({
@@ -161,6 +166,8 @@ export async function executeAdaptiveThreadCommand<T, Early = never>(ctx: Mutati
   if (!authoritativeThread || authoritativeThread.userId !== userId || committed.revision < input.expectedRevision || (!input.allowNoop && committed.revision === input.expectedRevision) || authoritativeThread.revision !== committed.revision) {
     throw new Error('Adaptive command reported a non-authoritative revision')
   }
+  if (hasStoredPilotScope(thread) && thread.currentActivityId && authoritativeThread.revision !== thread.revision)
+    await recordPilotCanvasSurfaceLoss(ctx, userId, thread.currentActivityId, now)
   if (ownsTodayCanvasActivity(thread) && thread.revision !== committed.revision
     && !preservesLearnCanvasLifecycleBinding(thread, authoritativeThread)) await invalidateTodayAuthority(ctx, userId, [thread._id])
   const receiptId = await ctx.db.insert('learnActivityCommandReceipts', {
@@ -194,6 +201,8 @@ function ownsTodayCanvasActivity(thread: Doc<'learningThreads'>) {
 }
 
 async function markAdaptiveThreadDeleting(ctx: MutationCtx, thread: Doc<'learningThreads'>, now: number) {
+  if (hasStoredPilotScope(thread) && thread.currentActivityId)
+    await recordPilotCanvasSurfaceLoss(ctx, thread.userId, thread.currentActivityId, now)
   if (ownsTodayCanvasActivity(thread))
     await invalidateTodayAuthority(ctx, thread.userId, [thread._id], now)
   await ctx.db.patch(thread._id, { deletionStartedAt: now })
@@ -309,6 +318,7 @@ export async function initiateAdaptiveThreadDeletion(ctx: MutationCtx, userId: s
     .unique()
   const thread = await ctx.db.get(threadId)
   if (!thread || thread.userId !== userId) throw new Error('Thread not found')
+  if (thread.learningVoidId && hasStoredPilotScope(thread) && await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }, userId)) throw new Error('Thread not found')
   if (existing) {
     if (existing.status === 'failed') {
       await ctx.db.patch(existing._id, { status: 'queued', attempts: 0, terminalReason: undefined, updatedAt: Date.now() })
@@ -318,6 +328,7 @@ export async function initiateAdaptiveThreadDeletion(ctx: MutationCtx, userId: s
     return { jobId: existing._id, status: existing.status }
   }
   const now = Date.now()
+  ctx = await withStoredPilotMembership(ctx, thread)
   const jobId = await ctx.db.insert('learnAdaptiveThreadDeletionJobs', {
     userId, threadId: thread._id, phase: 'children', status: 'queued', attempts: 0, createdAt: now, updatedAt: now,
   })
@@ -327,11 +338,15 @@ export async function initiateAdaptiveThreadDeletion(ctx: MutationCtx, userId: s
   return { jobId, status: 'queued' as const }
 }
 
-export const runThreadDeletionJob = internalMutation({
+export const runThreadDeletionJob = retentionMutation({
   args: { jobId: v.id('learnAdaptiveThreadDeletionJobs') },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
     if (!job) return { state: 'complete' as const }
+    if (hasStoredPilotScope(job)) {
+      const marker = await pilotMarkerForMember(ctx, job.userId, { table: 'learnAdaptiveThreadDeletionJobs', id: job._id })
+      if (!marker || marker.retirement) return { state: 'queued' as const, phase: job.phase }
+    }
     if (job.status === 'failed') return { state: 'failed' as const, attempts: job.attempts }
 
     try {

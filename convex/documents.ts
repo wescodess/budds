@@ -1,5 +1,6 @@
-import { invalidateTodayAuthority } from "./lib/learnV2TodayAdmission";
-import { appendTodayDependencyEvent } from "./lib/learnV2TodayWindow";
+import { assertStoredOrdinaryScope, hasStoredPilotScope, outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
+import { appendTodayDependencyEvent } from './lib/learnV2TodayWindow'
 import { assertTeachingInputs, publishTeaching, teachingPublication, teachingUnavailable } from './lib/learnV2AssessmentLineage'
 import { classifyPersonalWorkDocumentForRecord } from './lib/learnV2ArtifactLineage'
 import { revokeMeasurementReports } from './lib/learnV2MeasurementRetention'
@@ -10,12 +11,14 @@ import {
   query,
   internalMutation,
   internalQuery,
-} from "./_generated/server";
+} from "./lib/pilotSpaceFunctions";
 import { internal } from "./_generated/api";
-import type { Doc } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
+import type { QueryCtx } from "./_generated/server";
 import { enqueueDocumentCleanup } from "./accountDeletion";
 import { requireAudioOverviewOrchestrationCredential } from "./lib/audioOverviewOrchestrationAuth";
 import { getOptionalAuthUserId, requireAuth } from "./lib/auth";
+import { teachingSource } from './lib/learnV2HelpContract'
 import { createLiveFolderChecker, getLiveFolder, isFolderAncestryLive } from "./lib/folderAncestry";
 
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
@@ -346,8 +349,10 @@ export const countsByFolder = query({
 
     const liveFolders = createLiveFolderChecker(ctx, userId);
     const counts = new Map<string, number>();
-    for (const d of docs) {
-      if (!(await liveFolders.isFolderIdLive(d.folderId))) continue;
+    const visible = await outsidePilotSpace(ctx, 'documents', docs);
+    for (const d of visible) {
+      const folder = await liveFolders.getLiveFolder(d.folderId);
+      if (!folder || hasStoredPilotScope(folder)) continue;
       const key = d.folderId as unknown as string;
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
@@ -570,6 +575,7 @@ export const deleteDocument = mutation({
       throw new Error("Document not found");
     }
 
+    const folder = await ctx.db.get(doc.folderId);
     const { r2Enqueued, aiSearchEnqueued } = await enqueueDocumentCleanup(ctx, {
       userId,
       documentId: String(doc._id),
@@ -577,7 +583,6 @@ export const deleteDocument = mutation({
       r2Key: doc.r2Key,
     });
 
-    const folder = await ctx.db.get(doc.folderId);
     if (folder) {
       await ctx.db.patch(doc.folderId, {
         documentCount: Math.max(0, folder.documentCount - 1),
@@ -696,40 +701,47 @@ export const moveDocument = mutation({
   },
 });
 
-export const getTeachingScope = query({
-  args: { folderId: v.optional(v.id('folders')), courseId: v.optional(v.id('courses')), documentIds: v.optional(v.array(v.id('documents'))) },
-  returns: v.array(v.object({ documentId: v.id('documents'), folderId: v.id('folders'), filename: v.string(), contentHash: v.optional(v.string()), sourceRevision: v.optional(v.string()), r2Key: v.optional(v.string()) })),
-  handler: async (ctx, args) => {
-    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return []
-    const userId = await requireAuth(ctx)
-    let ids = args.documentIds
-    if (ids && ids.length > 64) teachingUnavailable()
-    if (args.courseId) {
-      const course = await ctx.db.get(args.courseId)
-      if (!course || course.userId !== userId) teachingUnavailable()
-      const links = await ctx.db.query('courseSourceDocs').withIndex('by_courseId', q => q.eq('courseId', course._id)).take(65)
-      if (links.length > 64 || links.some(link => link.userId !== userId)) teachingUnavailable()
-      ids = links.flatMap(link => link.documentId ? [link.documentId] : [])
-    } else if (args.folderId) {
-      const folder = await getLiveFolder(ctx, userId, args.folderId)
-      if (!folder) teachingUnavailable()
-      if (!ids) {
-        const documents = await ctx.db.query('documents').withIndex('by_folderId', q => q.eq('folderId', folder._id)).take(65)
-        if (documents.length > 64) teachingUnavailable()
-        ids = documents.map(document => document._id)
-      }
-    } else if (!ids) {
-      const documents = await ctx.db.query('documents').withIndex('by_userId', q => q.eq('userId', userId)).take(65)
+export async function readTeachingScopeForOwner(ctx: QueryCtx, userId: string, args: {
+  folderId?: Id<'folders'>, courseId?: Id<'courses'>, documentIds?: Id<'documents'>[],
+}, loaded?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>) {
+  let ids = args.documentIds
+  if (ids && ids.length > 64) teachingUnavailable()
+  if (args.courseId) {
+    const course = await ctx.db.get(args.courseId)
+    if (!course || course.userId !== userId) teachingUnavailable()
+    const links = await ctx.db.query('courseSourceDocs').withIndex('by_courseId', q => q.eq('courseId', course._id)).take(65)
+    if (links.length > 64 || links.some(link => link.userId !== userId)) teachingUnavailable()
+    ids = links.flatMap(link => link.documentId ? [link.documentId] : [])
+  } else if (args.folderId) {
+    const folder = await getLiveFolder(ctx, userId, args.folderId)
+    if (!folder) teachingUnavailable()
+    assertStoredOrdinaryScope(folder)
+    if (!ids) {
+      const documents = await ctx.db.query('documents').withIndex('by_folderId', q => q.eq('folderId', folder._id)).take(65)
       if (documents.length > 64) teachingUnavailable()
       ids = documents.map(document => document._id)
     }
-    const documents: Doc<'documents'>[] = []
-    for (const id of new Set(ids)) {
-      const document = await ctx.db.get(id)
-      if (!document || document.userId !== userId || args.folderId && document.folderId !== args.folderId) teachingUnavailable()
-      documents.push(document)
-    }
-    await assertTeachingInputs(ctx, userId, documents.map(document => ({ kind: 'document', id: document._id })))
-    return documents.map(document => ({ documentId: document._id, folderId: document.folderId, filename: document.filename, contentHash: document.contentHash, sourceRevision: document.sourceRevision, r2Key: document.r2Key }))
+  } else if (!ids) {
+    const documents = await ctx.db.query('documents').withIndex('by_userId', q => q.eq('userId', userId)).take(65)
+    if (documents.length > 64) teachingUnavailable()
+    ids = documents.map(document => document._id)
+  }
+  const documents: Doc<'documents'>[] = []
+  for (const id of new Set(ids)) {
+    const document = loaded?.get(id) ?? await ctx.db.get(id)
+    if (!document || document.userId !== userId || args.folderId && document.folderId !== args.folderId) teachingUnavailable()
+    documents.push(document)
+  }
+  await assertTeachingInputs(ctx, userId, documents.map(document => ({ kind: 'document', id: document._id })), undefined, false)
+  return documents.map(document => ({ documentId: document._id, folderId: document.folderId, filename: document.filename, contentHash: document.contentHash, sourceRevision: document.sourceRevision, r2Key: document.r2Key }))
+}
+
+export const getTeachingScope = query({
+  args: { folderId: v.optional(v.id('folders')), courseId: v.optional(v.id('courses')), documentIds: v.optional(v.array(v.id('documents'))) },
+  returns: v.array(teachingSource),
+  handler: async (ctx, args) => {
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return []
+    const userId = await requireAuth(ctx)
+    return await readTeachingScopeForOwner(ctx, userId, args)
   },
 })

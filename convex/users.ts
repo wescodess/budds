@@ -1,4 +1,4 @@
-import { mutation, query } from './_generated/server'
+import { mutation, query } from './lib/pilotSpaceFunctions'
 import { AUDIO_OVERVIEW_DAILY_CAP, todayUtcYmd } from './lib/audioOverviewPolicy'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
 import { canBootstrapLearnV2E2e, type LearnV2E2eEnvironment } from './lib/learnV2E2e'

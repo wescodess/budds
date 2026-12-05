@@ -454,6 +454,14 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnV2PilotSpaces.assertRouteTarget",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnV2PilotSpaces.get",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnV2Plans.getPlanPreview",
     "handling": "summary_or_own_work"
   },

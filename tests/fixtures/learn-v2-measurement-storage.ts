@@ -134,9 +134,24 @@ export async function seedMeasurementStorage(ctx: Pick<MutationCtx, 'db'>, userI
     learnResponseEvidenceLinks: linkId, learnResponseIntegrityEvents: integrityId, learnResponseCommandReceipts: receiptId,
     learnScoringExecutions: executionId, learnMeasurementReportFacts: factId, learnMeasurementSourceWatermarks: watermarkId,
     learnMeasurementReportRuns: runId, learnMeasurementReportRows: rowId, learnMeasurementReportCells: cellId, learnMeasurementReportViewerGrants: viewerGrantId,
-  } satisfies { [Table in Exclude<LearnMeasurementCollection, `learnPostSeal${string}` | `learnMeasurementToday${string}` | 'learnMeasurementDueWork'>]: Id<Table> }
+  } satisfies { [Table in Exclude<LearnMeasurementCollection, `learnPostSeal${string}` | `learnMeasurementToday${string}` | 'learnMeasurementDueWork' | 'learnSeparationProofs' | 'learnPilotStimulusExposures'>]: Id<Table> }
   return { rows, folderId, documentId, learningVoidId, sourceIdentityId, sourceSnapshotId, sourceExcerptId, threadId, activityId,
     studySessionId, studyPlanId, studyPlanRevisionId, scope, itemPins, scoringBinding, assistanceSnapshot, validitySnapshot, base, reportKeys }
+}
+
+export async function seedSeparationProof(ctx: Pick<MutationCtx, 'db'>, f: Awaited<ReturnType<typeof seedMeasurementStorage>>) {
+  const { learnArtifactLineages: lineageId, learnAssessmentCases: caseId, learnMeasurementFamilies: familyId,
+    learnMeasurementItems: itemId, learnMeasurementScoringSpecs: scoringSpecId } = f.rows
+  return await ctx.db.insert('learnSeparationProofs', { ...f.base, pilotSpaceId: f.learningVoidId, decision: 'pass', coverage: 'complete',
+    policy: { policyVersion: 'policy.v1', extractorVersion: 'extractor.v1', thresholdVersion: 'threshold.v1',
+      packVersion: 'pack.v1', teachingRendererVersion: 'renderer.v1' },
+    teaching: { lineageId, artifactId: 'private-proof-artifact', artifactRevision: '1', payloadDigest: 'private-payload-pin',
+      lineageManifestDigest: 'private-lineage-pin', teachingInventoryDigest: 'private-inventory-pin', sourceManifestDigest: 'private-source-pin' },
+    check: { caseId, familyId, familyRevision: 1, itemId, itemRevision: 1, scoringSpecId, scoringSpecRevision: 1,
+      promptDigest: 'private-prompt-pin', scoringDigest: 'private-scoring-pin', supportManifestDigest: 'private-support-pin',
+      sourceDigest: 'private-source-pin', rendererVersion: 'renderer.v1' },
+    inventory: { digest: 'private-inventory-pin', lineages: [lineageId], items: [itemId] },
+    catalogRevision: 1, instrumentationEpoch: 'fixture-epoch', historyBasisVersion: 'history.v1', coverageWatermark: 'coverage' })
 }
 
 export async function seedCompleteMeasurementStorage(ctx: Pick<MutationCtx, 'db'>, userId: string) {
@@ -147,6 +162,9 @@ export async function seedCompleteMeasurementStorage(ctx: Pick<MutationCtx, 'db'
   const dueWorkId = await ctx.db.insert('learnMeasurementDueWork', { ...f.base, learningVoidId: f.learningVoidId,
     assignmentId: f.rows.learnMeasurementAssignments, key: 'fixture', kind: 'assignment', state: 'pending',
     dueAt: f.base.createdAt, nextAttemptAt: f.base.createdAt, attempts: 0, generation: 0, updatedAt: f.base.createdAt })
+  const proofId = await seedSeparationProof(ctx, f)
+  const stimulusHash = await privacyDigest(['synthetic-pilot', userId])
+  const stimulusId = await ctx.db.insert('learnPilotStimulusExposures', { userId, stimulusHash })
   const todayAuthorityId = await ctx.db.insert('learnMeasurementTodayAuthorities', { ...f.base, learningVoidId: f.learningVoidId,
     opportunityId: f.rows.learnAssessmentOpportunities, revision: 1, dependencyKeys: [f.sourceSnapshotId],
     studyPlanId: f.studyPlanId, activePlanRevisionId: f.studyPlanRevisionId, planDistance: 0 })
@@ -155,7 +173,7 @@ export async function seedCompleteMeasurementStorage(ctx: Pick<MutationCtx, 'db'
     opportunityId: f.rows.learnAssessmentOpportunities, kind: 'interrupted', cause: 'authority', effectiveAt: f.base.createdAt })
   await ctx.db.patch(f.rows.learnMeasurementSourceWatermarks, { todayLedgerId })
   await ctx.db.patch(f.learningVoidId, { hasTodayAuthorities: true })
-  const rows = { ...f.rows, learnMeasurementDueWork: dueWorkId, learnPostSealTeachingSources: postSeal.teachingSourceId, learnPostSealPracticeBindings: postSeal.practiceBindingId,
+  const rows = { ...f.rows, learnSeparationProofs: proofId, learnPilotStimulusExposures: stimulusId, learnMeasurementDueWork: dueWorkId, learnPostSealTeachingSources: postSeal.teachingSourceId, learnPostSealPracticeBindings: postSeal.practiceBindingId,
     learnMeasurementTodayAuthorities: todayAuthorityId, learnMeasurementTodayLedgers: todayLedgerId, learnMeasurementTodayWindowEvents: todayWindowEventId,
     learnPostSealHelpReceipts: postSeal.helpReceiptId, learnPostSealSourceLinks: postSeal.sourceLinkIds[0]!,
   } satisfies { [Table in LearnMeasurementCollection]: Id<Table> }

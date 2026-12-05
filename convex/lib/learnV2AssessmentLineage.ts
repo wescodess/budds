@@ -1,3 +1,4 @@
+import { assertPilotGenerationAllowed, ownerHasPilotSpace } from './learnV2PilotBoundary'
 import { LearnTeachingUnavailableError, LearnAccessError, LearnBlueprintAuthorityError } from '../../shared/learn-v2-errors'
 import { ConvexError, v } from 'convex/values'
 import { inspectLearnHelpForAudioJob } from './learnV2HelpAdmission'
@@ -27,7 +28,7 @@ export function teachingPublication<T extends ReadCtx>(ctx: T) {
 function isMutationContext(ctx: ReadCtx): ctx is MutationCtx { return 'insert' in ctx.db }
 export function teachingUnavailable(): never { throw new LearnTeachingUnavailableError('Teaching input is unavailable') }
 
-export async function assertTeachingInputs(ctx: ReadCtx, userId: string, artifacts: Artifact[], record?: LearnArtifactOwnerRecord) {
+export async function assertTeachingInputs(ctx: ReadCtx, userId: string, artifacts: Artifact[], record?: LearnArtifactOwnerRecord, allowRepin = true) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
   const unique = [...new Map(artifacts.map(artifact => [`${artifact.kind}:${artifact.id}`, artifact])).values()]
   const publication = teachingPublication(ctx)
@@ -36,7 +37,7 @@ export async function assertTeachingInputs(ctx: ReadCtx, userId: string, artifac
     let result = record
       ? await admitArtifactInputsByIdentityForRecord(publication.admission.ctx, record, input)
       : await admitArtifactInputsByIdentityForOwner(publication.admission.ctx, userId, input)
-    if (result.status === 'rejected' && result.reasonCode === 'lineage_unavailable' && isMutationContext(ctx)) {
+    if (result.status === 'rejected' && result.reasonCode === 'lineage_unavailable' && allowRepin && isMutationContext(ctx)) {
       const required = record
         ? await isArtifactRegistrationRequiredForRecord(publication.admission.ctx, record)
         : await isArtifactRegistrationRequiredForOwner(publication.admission.ctx, userId)
@@ -61,6 +62,7 @@ export async function assertTeachingInputs(ctx: ReadCtx, userId: string, artifac
 }
 
 export async function teachingDocuments(ctx: ReadCtx, userId: string, ids: readonly string[], record?: LearnArtifactOwnerRecord) {
+  await assertPilotGenerationAllowed(ctx, [...new Set(ids)].map(id => ({ table: 'documents', id })), userId)
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return []
   const documents: Doc<'documents'>[] = []
   const scope = teachingPublication(ctx).admission.ctx
@@ -103,6 +105,7 @@ export async function assertQuizTeaching(ctx: ReadCtx, userId: string, quizId: I
   return questions
 }
 export async function assertSectionTeaching(ctx: ReadCtx, section: Doc<'courseSections'>) {
+  await assertPilotBlockInputs(ctx, section.userId, section.contentBlocks)
   if (section.contentBlocks.length) await assertTeachingInputs(ctx, section.userId, [{ kind: 'section_block', id: section._id }])
 }
 export async function assertRoomTeaching(ctx: ReadCtx, userId: string, roomId: Id<'flashcardRooms'>) {
@@ -168,11 +171,19 @@ export async function assertAudioTeaching(ctx: ReadCtx, overview: Doc<'audioOver
   await assertTeachingInputs(ctx, overview.userId, [{ kind: 'audio_overview', id: overview._id }], record)
 }
 
-export async function assertAudioJobSources(ctx: ReadCtx, job: Doc<'audioOverviewJobs'>, session = false) {
+export async function assertAudioJobSources(ctx: ReadCtx, job: Doc<'audioOverviewJobs'>,
+  { session = false, task: loadedTask, helpAdmitted = false }: { session?: boolean, task?: Doc<'tasks'> | null, helpAdmitted?: boolean } = {}) {
+  const hasPilot = await ownerHasPilotSpace(ctx, job.userId)
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !hasPilot) return
+  const task = loadedTask === undefined ? await ctx.db.get(job.taskId) : loadedTask
+  if (hasPilot && task?.userId === job.userId && task.audioOverviewRequest) {
+    await assertPilotGenerationAllowed(ctx, task.audioOverviewRequest.documents.map(({ documentId }) => ({ table: 'documents', id: documentId })), job.userId)
+  }
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
-  const admission = await inspectLearnHelpForAudioJob(ctx, job)
-  if (admission.status !== 'ordinary') throw new ConvexError({ admission })
-  const task = await ctx.db.get(job.taskId)
+  if (!helpAdmitted) {
+    const admission = await inspectLearnHelpForAudioJob(ctx, job)
+    if (admission.status !== 'ordinary') throw new ConvexError({ admission })
+  }
   if (!task || task.userId !== job.userId || !task.audioOverviewRequest) teachingUnavailable()
   const documents = await teachingDocuments(ctx, job.userId, task.audioOverviewRequest.documents.map(document => String(document.documentId)), session ? undefined : { kind: 'audio_job', id: job._id })
   for (const frozen of task.audioOverviewRequest.documents) {
@@ -187,7 +198,15 @@ export async function assertAudioJobSources(ctx: ReadCtx, job: Doc<'audioOvervie
   }
 }
 
+const blockEntityTables = { quiz: 'quizzes', flashcard: 'flashcardRooms', audio: 'audioOverviews' } as const
+
+async function assertPilotBlockInputs(ctx: ReadCtx, userId: string, blocks: Doc<'courseSections'>['contentBlocks']) {
+  await assertPilotGenerationAllowed(ctx, blocks.flatMap(block =>
+    block.type !== 'text' && block.entityId ? [{ table: blockEntityTables[block.type], id: block.entityId }] : []), userId)
+}
+
 export async function assertBlockInputs(ctx: ReadCtx, userId: string, blocks: Doc<'courseSections'>['contentBlocks']) {
+  await assertPilotBlockInputs(ctx, userId, blocks)
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
   for (const block of blocks) {
     if (!block.entityId || block.type === 'text') continue
@@ -249,11 +268,14 @@ export async function admitTeachingSourcePins(ctx: ReadCtx, userId: string, pins
 }
 
 
-export async function assertInterjectionTeaching(ctx: ReadCtx, userId: string, interjection: Doc<'audioOverviewInterjections'> | Doc<'audioOverviewInterjectionsV2'>) {
+export async function assertInterjectionTeaching(ctx: ReadCtx, userId: string, interjection: Doc<'audioOverviewInterjections'> | Doc<'audioOverviewInterjectionsV2'>,
+  verifiedOverview?: Doc<'audioOverviews'>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
-  const overview = await ctx.db.get(interjection.audioOverviewId)
-  if (!overview || overview.userId !== userId) teachingUnavailable()
-  await assertAudioTeaching(ctx, overview)
+  if (!verifiedOverview || verifiedOverview._id !== interjection.audioOverviewId || verifiedOverview.userId !== userId) {
+    const overview = await ctx.db.get(interjection.audioOverviewId)
+    if (!overview || overview.userId !== userId) teachingUnavailable()
+    await assertAudioTeaching(ctx, overview)
+  }
   await assertTeachingInputs(ctx, userId, ['answerTurns' in interjection ? { kind: 'audio_interjection', id: interjection._id } : { kind: 'audio_interjection_v2', id: interjection._id }])
 }
 export async function interjectionAnswerAvailable(ctx: ReadCtx, userId: string, interjection: Doc<'audioOverviewInterjections'> | Doc<'audioOverviewInterjectionsV2'>) {

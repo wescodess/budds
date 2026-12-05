@@ -1,5 +1,5 @@
 import { v } from 'convex/values'
-import { internalMutation, mutation, query } from './_generated/server'
+import { pilotInternalMutation as internalMutation, pilotMutation as mutation, pilotQuery as query } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { postSealCitationArgs, postSealCitationValidator, unavailablePostSealCitation } from './lib/learnV2PostSealCitationContract'

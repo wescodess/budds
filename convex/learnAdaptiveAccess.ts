@@ -1,10 +1,11 @@
 import { invalidateTodayAuthority, todayAdmissionEnabled } from './lib/learnV2TodayAdmission'
 import { v } from 'convex/values'
-import { internalMutation, mutation, query } from './_generated/server'
+import { internalMutation, mutation, query } from './lib/pilotSpaceFunctions'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { getAdaptiveLearnPublicStatus } from './lib/adaptiveLearnAccess'
 import { canBootstrapLearnV2E2e, type LearnV2E2eEnvironment } from './lib/learnV2E2e'
 import { requireAdaptiveActivationApproval } from './lib/adaptiveActivationApproval'
+import { recordPilotEntitlementChange } from './lib/learnV2PilotAccess'
 
 export const adaptiveStatus = query({ args: {}, handler: async ctx => await getAdaptiveLearnPublicStatus(ctx) })
 
@@ -26,6 +27,7 @@ export const setLocalE2eEntitlement = mutation({
     if (args.enabled) requireAdaptiveActivationApproval(localEnvironment)
     const entitlement = { enabled: args.enabled, updatedAt: Date.now() }
     await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: entitlement })
+    await recordPilotEntitlementChange(ctx, user, 'canvas', entitlement)
     if (!args.enabled && (user.hasTodayAdmissions || todayAdmissionEnabled()))
       await invalidateTodayAuthority(ctx, user.tokenIdentifier, ['canvas-entitlement'], entitlement.updatedAt)
     return entitlement
@@ -42,6 +44,7 @@ export const setCohortEntitlement = internalMutation({
     if (args.enabled) requireAdaptiveActivationApproval()
     const entitlement = { enabled: args.enabled, updatedAt: Date.now() }
     await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: entitlement })
+    await recordPilotEntitlementChange(ctx, user, 'canvas', entitlement)
     if (!args.enabled && (user.hasTodayAdmissions || todayAdmissionEnabled()))
       await invalidateTodayAuthority(ctx, user.tokenIdentifier, ['canvas-entitlement'], entitlement.updatedAt)
     return entitlement

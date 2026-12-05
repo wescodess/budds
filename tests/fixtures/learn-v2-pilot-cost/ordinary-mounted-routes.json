@@ -1,0 +1,46 @@
+{
+  "nitro": {
+    "ANY /api/auth/**": [
+      "auth.delete-user",
+      "auth.session"
+    ],
+    "GET /api/calendar/callback": [
+      "calendar.callback"
+    ],
+    "GET /api/calendar/connect": [
+      "calendar.connect"
+    ],
+    "GET /api/learn-v2/calendar/callback": [
+      "calendar.callbackV2"
+    ],
+    "GET /api/learn-v2/calendar/connect": [
+      "calendar.connectV2"
+    ],
+    "POST /api/calendar/disconnect": [
+      "calendar.disconnect"
+    ],
+    "POST /api/calendar/sync": [
+      "calendar.sync"
+    ],
+    "POST /api/learn-v2/calendar/disconnect": [
+      "calendar.disconnectV2"
+    ],
+    "POST /api/e2e/session": [
+      "auth.test-bootstrap"
+    ]
+  },
+  "convex": {
+    "GET /.well-known/openid-configuration": [
+      "auth.discovery"
+    ],
+    "GET /api/auth/*": [
+      "auth.session"
+    ],
+    "POST /api/auth/*": [
+      "auth.delete-user"
+    ],
+    "POST /learn-v2/calendar/webhook": [
+      "calendar.webhook"
+    ]
+  }
+}

@@ -1,3 +1,4 @@
+import { createPilotInputGuard } from './pilot-space-route'
 import type { ConvexHttpClient } from 'convex/browser'
 import type { FunctionArgs, FunctionReturnType } from 'convex/server'
 import type { H3Event } from 'h3'
@@ -19,15 +20,23 @@ export async function loadTeachingScope(client: ConvexHttpClient | null, scope: 
   return documents
 }
 export function createTeachingHelpGuard(event: H3Event, client: ConvexHttpClient,
-  scope: FunctionArgs<typeof api.documents.getTeachingScope>, kind: 'chat' | 'audio' = 'chat') {
+  scope: FunctionArgs<typeof api.documents.getTeachingScope>, kind: 'chat' | 'audio' = 'chat',
+  extra: Omit<Parameters<typeof createPilotInputGuard>[1], 'courses' | 'folders' | 'documents'> = {}) {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return createPilotInputGuard(client, {
+    courses: scope.courseId, folders: scope.folderId, documents: scope.documentIds, ...extra,
+  })
   const references: LearnHelpReference[] = scope.courseId ? [{ kind: 'course', id: scope.courseId }]
     : scope.folderId ? [{ kind: 'folder', id: scope.folderId }]
       : (scope.documentIds ?? []).map(id => ({ kind: 'document', id }))
   const authorize = createHelpAdmissionGuard(event, { kind, ordinaryOnly: true, scope: references.length ? { references } : null }, client)
+  const checkPilotInputs = createPilotInputGuard(client, {
+    ...(scope.courseId || scope.folderId ? { documents: scope.documentIds } : {}),
+    ...extra,
+  })
   let frozen: TeachingSource[] | undefined
   return async () => {
-    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return undefined
     await authorize()
+    await checkPilotInputs()
     const current = await loadTeachingScope(client, scope)
     if (frozen) for (const source of frozen) assertTeachingSourcePins(current, source)
     frozen ??= current

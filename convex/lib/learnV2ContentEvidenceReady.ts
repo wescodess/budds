@@ -1,3 +1,4 @@
+import { hasStoredPilotScope, isRetiringPilot } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
@@ -16,7 +17,8 @@ export async function readLearnV2ContentEvidenceSources(
   supportManifestDigest?: string,
   bound = supportManifestDigest !== undefined,
 ): Promise<Set<Id<'learnSourceSnapshots'>> | null> {
-  if (content.userId !== userId || content.status !== 'published') return null
+  if (content.userId !== userId || content.status !== 'published'
+    || hasStoredPilotScope(content) && await isRetiringPilot(ctx, { learningVoidId }, userId)) return null
   const claimsRange = ctx.db.query('sessionContentClaims')
     .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id))
   const claims = bound ? await readLearnAuthorityRows(ctx, claimsRange, 32, CARRY_EVIDENCE_BYTES) : await claimsRange.take(33)

@@ -1,4 +1,4 @@
-import { matchesEndedSealedCanvasThread, patchLearnAssessment } from './learnV2PlanPins'
+import { matchesEndedSealedCanvasThread } from './learnV2PlanPins'
 import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import { requireLearnActiveWorkPlan } from './learnV2FixedChecks'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -22,6 +22,9 @@ import { LEARN_V2_PUBLIC_API_VERSION, type LearnV2SubmissionScore } from './lear
 import type { requireOwnedSubmission } from './learnV2PublicAccess'
 import { resolveStoredMeasurementWork } from './learnV2StoredWork'
 import { learnSafeAssessmentResultSchema } from '../../shared/learn-v2-assessment-disclosure'
+import { assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, withStoredPilotMembership } from './learnV2PilotBoundary'
+import { settlePilotCheck } from './learnV2MeasurementDueWork'
+import { patchLearnCheckProgress, patchOrdinaryLearnCheckClosure } from './learnV2PilotCheckDisposition'
 
 type ReadCtx = QueryCtx | MutationCtx
 type OwnedSubmission = Awaited<ReturnType<typeof requireOwnedSubmission>>
@@ -32,6 +35,9 @@ export async function requireSavedLearnScoringInput(ctx: ReadCtx, userId: string
   if (!owned && (await requireAuth(ctx) !== userId || !await hasLearnV2Access(ctx, userId))) throw new LearnScoringInputError('Learn scoring access denied')
   const response = owned?.submission ?? await ctx.db.get(submissionId)
   if (!response || response._id !== submissionId || response.userId !== userId || response.scopeKind !== 'v2' || !('assessmentOpportunityId' in response)) throw new LearnScoringInputError('Learn scoring submission unavailable')
+  if (hasStoredPilotScope(response) && await isRetiringPilot(ctx, { learningVoidId: response.learningVoidId }, userId)) throw new LearnScoringInputError('Learn scoring evidence unavailable')
+  if (response.scoringBinding.kind === 'model' && process.env.NODE_ENV !== 'test')
+    assertStoredOrdinaryScope(response)
   if (!response.masteryAtAcceptance) throw new LearnScoringInputError('Learn acceptance-time mastery snapshot unavailable')
   const opportunity = owned?.opportunity ?? await ctx.db.get(response.assessmentOpportunityId)
   const work = await resolveStoredMeasurementWork(ctx, { userId, assessment: opportunity, response })
@@ -140,13 +146,16 @@ export async function reserveSavedLearnScoring(ctx: MutationCtx, userId: string,
   if (job.status === 'running') {
     if ((job.leaseExpiresAt ?? 0) > Date.now()) return { kind: 'pending' as const }
     await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'provider_outcome_requires_reconciliation', revision: job.revision + 1, updatedAt: Date.now() })
-    await ctx.db.patch(opportunity._id, { phase: 'reconciliation_required', reasonCode: 'provider_outcome_requires_reconciliation', revision: opportunity.revision + 1 })
+    await patchLearnCheckProgress(ctx, opportunity, { phase: 'reconciliation_required', reasonCode: 'provider_outcome_requires_reconciliation', revision: opportunity.revision + 1 })
     return { kind: 'blocked' as const }
   }
   if (job.status === 'leased' && (job.leaseExpiresAt ?? 0) > Date.now()) return { kind: 'pending' as const }
   if ((job.attempts ?? 0) >= limits.maxDispatchAttemptsPerJob) {
     await ctx.db.patch(job._id, { status: 'failed', terminalReason: 'scoring_attempt_limit', revision: job.revision + 1, updatedAt: Date.now() })
-    await patchLearnAssessment(ctx, opportunity, { phase: 'invalid', reasonCode: 'scoring_attempt_limit', revision: opportunity.revision + 1 })
+    if (hasStoredPilotScope(opportunity)) {
+      const assignment = opportunity.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
+      await settlePilotCheck(ctx, assignment?.status === 'admitted' ? assignment : null, opportunity, { kind: 'scoring_exhausted' })
+    } else await patchOrdinaryLearnCheckClosure(ctx, opportunity, { phase: 'invalid', reasonCode: 'scoring_attempt_limit', revision: opportunity.revision + 1 })
     return { kind: 'blocked' as const }
   }
   const leaseToken = crypto.randomUUID()
@@ -174,6 +183,7 @@ export async function saveLearnScoringExecution(ctx: MutationCtx, userId: string
     if (scorerCanonicalJson(prepared.receipt) !== scorerCanonicalJson(receipt)) throw new LearnScoringInputError('Learn scoring request conflicts')
   } else if (scorerCanonicalJson(await deterministicLearnScoringReceipt(input, receipt)) !== scorerCanonicalJson(receipt)) throw new LearnScoringInputError('Learn deterministic result conflicts')
   const { scopeKind: _kind, contextPins: _pins, ...capability } = response
+  ctx = await withStoredPilotMembership(ctx, response)
   const executionId = await ctx.db.insert('learnScoringExecutions', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: Date.now(),
     evidenceStatus: 'available', learningVoidId: capability.learningVoidId, blueprintRevisionId: capability.blueprintRevisionId,
     objectiveId: capability.objectiveId, blueprintRecordRevision: capability.blueprintRecordRevision,
@@ -203,14 +213,14 @@ export async function saveLearnModelScoringResult(ctx: MutationCtx, userId: stri
     const retryable = receipt.outcome === 'error' && ['not_dispatched', 'definitive_failure'].includes(result.terminal.failure ?? '')
     await ctx.db.patch(job._id, { status: retryable ? 'queued' : 'blocked', leaseToken: undefined, leaseExpiresAt: undefined,
       terminalReason: retryable ? 'provider_definitive_failure' : 'provider_outcome_requires_reconciliation', revision: job.revision + 1, updatedAt: Date.now() })
-    await ctx.db.patch(opportunity._id, { phase: retryable ? 'retryable_failure' : 'reconciliation_required', reasonCode: receipt.integrityResult, revision: opportunity.revision + 1 })
+    await patchLearnCheckProgress(ctx, opportunity, { phase: retryable ? 'retryable_failure' : 'reconciliation_required', reasonCode: receipt.integrityResult, revision: opportunity.revision + 1 })
   }
   return receipt.outcome === 'validated'
 }
 
 export function receiptFields(row: Doc<'learnScoringExecutions'>) {
   const { _id: _id, _creationTime: _time, userId: _user, storageVersion: _version, createdAt: _created,
-    evidenceStatus: _evidence, invalidatedAt: _invalidated,
+    evidenceStatus: _evidence, invalidatedAt: _invalidated, pilotScoped: _pilotScoped,
     learningVoidId: _void, blueprintRevisionId: _blueprint, objectiveId: _objective, blueprintRecordRevision: _revision,
     assessmentContractVersion: _contract, assessmentContractDigest: _digest, depth: _depth, ...receipt } = row
   return learnScoringExecutionReceiptSchema.parse(receipt)

@@ -1,0 +1,106 @@
+{
+  "auth.delete-user": {
+    "ranges": 1,
+    "rows": 0,
+    "writes": 2,
+    "result": {
+      "status": 200,
+      "body": {
+        "success": true,
+        "message": "User deleted"
+      }
+    }
+  },
+  "auth.discovery": {
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0,
+    "result": {
+      "status": 302,
+      "location": "http://localhost:3211/api/auth/convex/.well-known/openid-configuration",
+      "body": ""
+    }
+  },
+  "auth.session": {
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0,
+    "result": {
+      "status": 200,
+      "email": "ordinary@local.invalid",
+      "expiresAt": 1802592000001
+    }
+  },
+  "auth.test-bootstrap": {
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0,
+    "result": {
+      "authenticated": true
+    }
+  },
+  "calendar.callback": {
+    "ranges": 2,
+    "rows": 0,
+    "writes": 1,
+    "result": "http://localhost:3002/app/learn?calendar_connected=true"
+  },
+  "calendar.callbackV2": {
+    "ranges": 4,
+    "rows": 1,
+    "writes": 1,
+    "result": "http://localhost:3002/app/learn/today?calendar_connected=true"
+  },
+  "calendar.connect": {
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0,
+    "result": "https://accounts.google.com/o/oauth2/v2/auth?client_id=parity-calendar-client&redirect_uri=http%3A%2F%2Flocalhost%3A3002%2Fapi%2Fcalendar%2Fcallback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events+openid&access_type=offline&prompt=consent&state=present"
+  },
+  "calendar.connectV2": {
+    "ranges": 2,
+    "rows": 1,
+    "writes": 0,
+    "result": "https://accounts.google.com/o/oauth2/v2/auth?client_id=parity-calendar-client&redirect_uri=http%3A%2F%2Flocalhost%3A3002%2Fapi%2Flearn-v2%2Fcalendar%2Fcallback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events.owned+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events.freebusy+openid&access_type=offline&prompt=consent&state=present"
+  },
+  "calendar.disconnect": {
+    "ranges": 32,
+    "rows": 12,
+    "writes": 4,
+    "result": {
+      "disconnected": true,
+      "googleEventsDeleted": 0,
+      "googleEventsFailed": 0
+    }
+  },
+  "calendar.disconnectV2": {
+    "ranges": 34,
+    "rows": 13,
+    "writes": 4,
+    "result": {
+      "disconnected": true,
+      "googleEventsDeleted": 0,
+      "googleEventsFailed": 0
+    }
+  },
+  "calendar.sync": {
+    "ranges": 6,
+    "rows": 3,
+    "writes": 1,
+    "result": {
+      "created": 0,
+      "events": [],
+      "failures": 0,
+      "message": "No active courses to schedule"
+    }
+  },
+  "calendar.webhook": {
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0,
+    "result": {
+      "status": 204,
+      "body": ""
+    }
+  }
+}

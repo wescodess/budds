@@ -1436,6 +1436,73 @@ describe('folders.deleteFolder bounded cascade (#634 & #639)', () => {
     }
   }, 30_000)
 
+  it('[P1] listLearningVoids immediately hides a Learning Void inside a deleting parent folder mid-cascade', async () => {
+    vi.useFakeTimers()
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    try {
+      const t = convexTest(schema, modules)
+      const asUser = t.withIdentity(TEST_IDENTITY)
+      await t.run(async ctx => {
+        await ctx.db.insert('users', {
+          tokenIdentifier: TEST_IDENTITY.tokenIdentifier,
+          name: TEST_IDENTITY.name,
+          email: TEST_IDENTITY.email,
+          learnV2Entitlement: { enabled: true, updatedAt: Date.now() },
+        })
+      })
+      const root = await asUser.mutation(api.folders.createFolder, { name: 'Deleting Parent' })
+      const child = await asUser.mutation(api.folders.createSubfolder, { parentId: root, name: 'Child Subfolder' })
+      const survivor = await asUser.mutation(api.folders.createFolder, { name: 'Live Survivor' })
+      const { childVoidId, liveVoidId } = await t.run(async ctx => {
+        const now = Date.now()
+        for (let i = 0; i < 32; i++) {
+          await ctx.db.insert('folders', {
+            userId: TEST_IDENTITY.tokenIdentifier,
+            parentId: root,
+            name: `Extra ${i}`,
+            documentCount: 0,
+          })
+        }
+        const childVoidId = await ctx.db.insert('learningVoids', {
+          userId: TEST_IDENTITY.tokenIdentifier,
+          folderId: child,
+          title: 'Child Void',
+          status: 'active',
+          revision: 1,
+          createdAt: now,
+          updatedAt: now,
+        })
+        const liveVoidId = await ctx.db.insert('learningVoids', {
+          userId: TEST_IDENTITY.tokenIdentifier,
+          folderId: survivor,
+          title: 'Live Void',
+          status: 'active',
+          revision: 1,
+          createdAt: now,
+          updatedAt: now,
+        })
+        return { childVoidId, liveVoidId }
+      })
+
+      const before = await asUser.query(api.learnV2Lifecycle.listLearningVoids, {
+        paginationOpts: { cursor: null, numItems: 8 },
+      })
+      expect(before.page.map(v => v._id).sort()).toEqual([childVoidId, liveVoidId].sort())
+
+      const deleted = await asUser.mutation(api.folders.deleteFolder, { id: root })
+      expect(deleted).toEqual({ deletedFolders: 1, deletedDocuments: 0, pending: true })
+      expect(await t.run(ctx => ctx.db.get(child))).not.toBeNull()
+
+      const after = await asUser.query(api.learnV2Lifecycle.listLearningVoids, {
+        paginationOpts: { cursor: null, numItems: 8 },
+      })
+      expect(after.page.map(v => v._id)).toEqual([liveVoidId])
+    } finally {
+      vi.unstubAllEnvs()
+      vi.useRealTimers()
+    }
+  })
+
   it('[P2] listAllFolders does not starve newer live folders when >500 older dead folder rows are mid-cascade', async () => {
     vi.useFakeTimers()
     try {

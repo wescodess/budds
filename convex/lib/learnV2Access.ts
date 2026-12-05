@@ -3,6 +3,7 @@ import type { Doc, Id } from '../_generated/dataModel'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { hasMeasurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyRead } from './learnV2PrivacyReadContext'
+import { observePilotAuthority } from './learnV2PilotBoundary'
 
 export type LearnV2PublicStatus =
   | {
@@ -72,6 +73,7 @@ async function currentLearnV2Access(ctx: QueryCtx | MutationCtx, tokenIdentifier
     .query('users')
     .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', tokenIdentifier))
     .unique()
+  if (user) observePilotAuthority(ctx, user)
   const observations = observedOwners.get(ctx.meta) ?? new Map<string, Doc<'users'> | null>()
   observations.set(tokenIdentifier, user)
   observedOwners.set(ctx.meta, observations)

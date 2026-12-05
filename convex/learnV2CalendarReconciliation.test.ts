@@ -12,8 +12,8 @@ function testCipherMaterial() {
   return btoa(Array.from({ length: 32 }, (_, index) => String(index % 10)).join(''))
 }
 
-async function connection() {
-  const t = convexTest(schema, modules)
+async function connection(transactionLimits = false) {
+  const t = convexTest({ schema, modules, transactionLimits })
   const owner = t.withIdentity(OWNER)
   await owner.mutation(api.users.upsertUser, {})
   await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: OWNER.tokenIdentifier, enabled: true })
@@ -21,8 +21,8 @@ async function connection() {
   return { t, owner, id }
 }
 
-async function connectionWithProjection() {
-  const setup = await connection()
+async function connectionWithProjection(transactionLimits = false) {
+  const setup = await connection(transactionLimits)
   const folderId = await setup.owner.mutation(api.folders.createFolder, { name: 'Calendar reconciliation sentinels' })
   const ids = await setup.t.run(async ctx => {
     const now = Date.now()
@@ -42,6 +42,38 @@ async function connectionWithProjection() {
 describe('Learn V2 calendar reconciliation webhook receipts', () => {
   beforeEach(() => { process.env.LEARN_V2_ENABLED = 'true'; process.env.LEARN_V2_CALENDAR_ENABLED = 'true'; process.env.CALENDAR_TOKEN_ENCRYPTION_KEY = testCipherMaterial() })
   afterEach(() => { delete process.env.LEARN_V2_ENABLED; delete process.env.LEARN_V2_CALENDAR_ENABLED; delete process.env.CALENDAR_TOKEN_ENCRYPTION_KEY; vi.unstubAllGlobals() })
+
+  test('expires ordinary proposals in the same bounded order as the base sweep', async () => {
+    const setup = await connectionWithProjection(true)
+    const now = Date.now()
+    const [first, last] = await setup.t.run(async ctx => {
+      const ids = []
+      for (let i = 0; i < 101; i++) ids.push(await ctx.db.insert('calendarReconciliationProposals', {
+        userId: OWNER.tokenIdentifier, calendarConnectionId: setup.id, projectionId: setup.projectionId,
+        kind: 'deleted', status: 'open', expectedPlanRecordRevision: 9, expectedSessionRevision: 7,
+        providerUpdatedAt: now, expiresAt: now - 101 + i, createdAt: now, updatedAt: now,
+      }))
+      return [ids[0]!, ids[100]!]
+    })
+    const expire = () => setup.t.mutation(internal.learnV2CalendarReconciliation.expireProposals, {})
+    expect(await expire()).toBe(100)
+    expect(await setup.t.run(ctx => ctx.db.get(first))).toMatchObject({ status: 'expired', resolvedAt: expect.any(Number) })
+    expect(await setup.t.run(ctx => ctx.db.get(last))).toMatchObject({ status: 'open' })
+    expect(await expire()).toBe(1)
+  })
+
+  test('a legacy calendar projection cannot write a proposal for a pilot session', async () => {
+    const setup = await connectionWithProjection(true)
+    const projection = (await setup.t.run(ctx => ctx.db.get(setup.projectionId)))!
+    await setup.t.run(ctx => ctx.db.patch(setup.sessionId, { pilotScoped: true }))
+    expect(await setup.t.mutation(internal.learnV2CalendarReconciliation.recordExternalChange, {
+      calendarConnectionId: setup.id, externalEventId: projection.externalEventId!, kind: 'deleted',
+      providerUpdatedAt: projection.lastProviderUpdatedAt! + 1,
+    })).toBeNull()
+    expect(await setup.t.run(ctx => ctx.db.get(setup.projectionId))).toEqual(projection)
+    expect(await setup.t.run(ctx => ctx.db.query('calendarReconciliationProposals').withIndex('by_projectionId_and_status', q =>
+      q.eq('projectionId', setup.projectionId)).first())).toBeNull()
+  })
 
   test('accepts only the current channel/resource/token once', async () => {
     const setup = await connection()

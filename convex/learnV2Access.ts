@@ -1,9 +1,10 @@
 import { v } from 'convex/values'
-import { internalMutation, query } from './_generated/server'
+import { internalMutation, query } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { getLearnV2PublicStatus } from './lib/learnV2Access'
+import { recordPilotEntitlementChange } from './lib/learnV2PilotAccess'
 import { invalidateTodayAuthority, recordTodayAvailabilityCoverage, setTodayAvailability, todayAdmissionEnabled } from './lib/learnV2TodayAdmission'
 
 export const status = query({
@@ -47,6 +48,7 @@ export const setCohortEntitlement = internalMutation({
       updatedAt: Date.now(),
     }
     await ctx.db.patch(user._id, { learnV2Entitlement })
+    await recordPilotEntitlementChange(ctx, user, 'learn_v2', learnV2Entitlement)
     if (!args.enabled) {
       const queued = (user.hasTodayAdmissions || todayAdmissionEnabled())
         && await invalidateTodayAuthority(ctx, args.tokenIdentifier, ['learn-entitlement'], learnV2Entitlement.updatedAt)

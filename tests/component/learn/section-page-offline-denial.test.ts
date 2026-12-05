@@ -150,14 +150,14 @@ describe('section page offline copy after a denial, responses on', () => {
     load.resolve(cached)
     await flushPromises()
     expect(wrapper.text()).not.toContain('Cached explanation of inertia')
-    expect(getCachedSection).toHaveBeenLastCalledWith('section_2')
+    expect(getCachedSection).toHaveBeenLastCalledWith('section_2', { folderId: 'folder_1', courseId: 'course_1' })
   })
 
   it.each(['revocation', 'route', 'dispose'] as const)('does not write a cache payload that finishes after %s', async (change) => {
     isOnline.value = true
     course.data.value = { _id: 'course_1', title: 'Physics', totalSectionCount: 1 }
     section.data.value = { _id: 'section_1', courseId: 'course_1', title: 'Live forces', order: 0, status: 'ready', masteryLevel: 'new', contentBlocks: [] }
-    const payload = Promise.withResolvers<typeof cached>()
+    const payload = Promise.withResolvers<typeof cached & { scope: { kind: 'ordinary', folderId: string } }>()
     fetchPayload.mockReturnValue(payload.promise)
     const wrapper = await mountPage()
     await wrapper.get('[data-testid="complete-section-button"]').trigger('click')
@@ -170,7 +170,7 @@ describe('section page offline copy after a denial, responses on', () => {
     } else if (change === 'route') params.sectionId = 'section_2'
     else wrapper.unmount()
     await nextTick()
-    payload.resolve(cached)
+    payload.resolve({ ...cached, scope: { kind: 'ordinary', folderId: 'folder_1' } })
     await flushPromises()
     expect(cacheSectionContent).not.toHaveBeenCalled()
     expect(setOffline).not.toHaveBeenCalled()
@@ -205,7 +205,7 @@ describe('section page offline copy after a denial, responses on', () => {
     course.data.value = { _id: 'course_1', title: 'Physics', totalSectionCount: 1 }
     section.data.value = { _id: 'section_1', courseId: 'course_1', title: 'Live forces', order: 0, status: 'ready', masteryLevel: 'new', contentBlocks: [] }
     const write = Promise.withResolvers<undefined>()
-    fetchPayload.mockResolvedValue(cached)
+    fetchPayload.mockResolvedValue({ ...cached, scope: { kind: 'ordinary', folderId: 'folder_1' } })
     cacheSectionContent.mockReturnValue(write.promise)
     const wrapper = await mountPage()
     await wrapper.get('[data-testid="complete-section-button"]').trigger('click')

@@ -4,14 +4,14 @@ import { blueprintSummary, mapSummary, milestoneSummary, projectFields, projectO
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
 import {
-  internalAction,
   internalMutation,
   internalQuery,
   mutation,
   query,
   type MutationCtx,
   type QueryCtx,
-} from './_generated/server'
+} from './lib/pilotSpaceFunctions'
+import { internalAction } from './_generated/server'
 import { hasLearnV2Access, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import {
   LEARN_V2_BLUEPRINT_LIMITS,

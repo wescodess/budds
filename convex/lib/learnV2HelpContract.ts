@@ -2,6 +2,7 @@ import { v, type Infer } from 'convex/values'
 import { z } from 'zod'
 import { learnIdSchema, learnResponseIdempotencyKeySchema } from '../../shared/learn-v2-responses'
 import { MESSAGE_PROVENANCE_VERSION, LEGACY_MESSAGE_PROVENANCE_VERSION } from '../../shared/learn-v2-message-provenance'
+import { PILOT_GENERATION_OFF } from '../../shared/learn-v2-pilot-space'
 
 export const messageScopeReference = v.union(
   v.object({ kind: v.literal('document'), id: v.id('documents') }),
@@ -15,6 +16,8 @@ export const messageHelpScope = { version: v.union(v.literal('learn-v2.message-p
 export const LEARN_HELP_ADMISSION_VERSION = 'learn-v2.help-admission.v1' as const
 export const LEARN_HELP_LIMITS = { openOpportunities: 8, references: 64, sources: 64, folderDepth: 8 } as const
 export const LEARN_HELP_OPEN_PHASES = ['preparing', 'ready', 'test_open'] as const
+export const teachingSource = v.object({ documentId: v.id('documents'), folderId: v.id('folders'), filename: v.string(),
+  contentHash: v.optional(v.string()), sourceRevision: v.optional(v.string()), r2Key: v.optional(v.string()) })
 const kind = v.union(v.literal('chat'), v.literal('search'), v.literal('source'), v.literal('audio'), v.literal('replay'))
 export const helpReference = v.union(
   v.object({ kind: v.literal('conversation'), id: v.id('conversations') }),
@@ -57,7 +60,11 @@ export const helpAdmissionValidator = v.union(
   v.object({ version: v.literal(LEARN_HELP_ADMISSION_VERSION), status: v.literal('denied'),
     reasonCode: v.union(v.literal('test_open'), v.literal('disclosure_unknown'), v.literal('unavailable')) }),
 )
+export const scopedHelpAdmissionValidator = v.union(...helpAdmissionValidator.members, v.object({
+  version: v.literal(LEARN_HELP_ADMISSION_VERSION), status: v.literal('denied'), reasonCode: v.literal(PILOT_GENERATION_OFF),
+}))
 export type LearnHelpAdmission = Infer<typeof helpAdmissionValidator>
+export type ScopedHelpAdmission = Infer<typeof scopedHelpAdmissionValidator>
 export type LearnHelpRequest = z.infer<typeof admitHelpSchema>
 export type LearnHelpReference = Infer<typeof helpReference>
 

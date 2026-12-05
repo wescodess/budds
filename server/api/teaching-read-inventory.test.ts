@@ -15,8 +15,9 @@ test('each public Convex query has an explicit C4 read audit entry', () => {
         const initializer = declaration.initializer
         if (!initializer || !ts.isCallExpression(initializer)) continue
         const path = `${file.slice(0, -3)}.${declaration.name.getText(source)}`
-        if (initializer.expression.getText(source) === 'query'
-          || initializer.expression.getText(source) === 'mutation' && inventory.some(entry => entry.path === path && entry.functionType === 'mutation')) queries.push(path)
+        const builder = initializer.expression.getText(source)
+        if (['query', 'pilotQuery'].includes(builder)
+          || ['mutation', 'pilotMutation'].includes(builder) && inventory.some(entry => entry.path === path && entry.functionType === 'mutation')) queries.push(path)
       }
     }
   }

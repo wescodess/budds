@@ -1,3 +1,4 @@
+import { assertNoPilotMembership, assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
@@ -5,7 +6,7 @@ import { assertAudioJobSources, assertAudioTeaching, publishTeaching } from './l
 import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, mutation, query } from './_generated/server'
+import { internalMutation, mutation, pilotMutation, query } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { mainUtteranceVerificationId } from '../shared/audio-overview-grounding'
@@ -158,6 +159,7 @@ async function requireCapability(
     throw new Error('Audio overview job not found')
   }
   await rejectAccountDeletion(ctx, job.userId)
+  await assertPilotGenerationAllowed(ctx, [{ table: 'folders', id: job.folderId }], job.userId)
   return job
 }
 
@@ -624,70 +626,74 @@ export const createPlan = mutation({
   },
 })
 
+export async function readAudioOverviewWorkflow(ctx: QueryCtx, jobId: Id<'audioOverviewJobs'>) {
+  const manifest = await ctx.db
+    .query('audioOverviewSourceManifests')
+    .withIndex('by_jobId', q => q.eq('jobId', jobId))
+    .unique()
+  const episode = await ctx.db
+    .query('audioOverviewEpisodes')
+    .withIndex('by_jobId', q => q.eq('jobId', jobId))
+    .unique()
+  if (!manifest || !episode) return null
+
+  const [
+    entries,
+    outlines,
+    learningObjectives,
+    outlineSources,
+    claimLedgers,
+    claims,
+    claimSources,
+    scenes,
+    utterances,
+    utteranceSources,
+    utteranceClaims,
+    artifacts,
+    qualityGates,
+    alignments,
+  ] = await Promise.all([
+    takeBounded(ctx.db.query('audioOverviewSourceManifestEntries').withIndex('by_jobId', q => q.eq('jobId', jobId)).take(MAX_MANIFEST_ENTRIES + 1), MAX_MANIFEST_ENTRIES, 'Source manifest'),
+    takeBounded(ctx.db.query('audioOverviewOutlines').withIndex('by_jobId', q => q.eq('jobId', jobId)).take(2), 1, 'Outline list'),
+    takeBounded(ctx.db.query('audioOverviewLearningObjectives').withIndex('by_jobId', q => q.eq('jobId', jobId)).take(MAX_LEARNING_OBJECTIVES + 1), MAX_LEARNING_OBJECTIVES, 'Learning objective list'),
+    takeBounded(ctx.db.query('audioOverviewOutlineSources').withIndex('by_jobId', q => q.eq('jobId', jobId)).take(MAX_MANIFEST_ENTRIES + 1), MAX_MANIFEST_ENTRIES, 'Outline source list'),
+    takeBounded(ctx.db.query('audioOverviewClaimLedgers').withIndex('by_jobId', q => q.eq('jobId', jobId)).take(2), 1, 'Claim ledger list'),
+    takeBounded(ctx.db.query('audioOverviewClaims').withIndex('by_jobId', q => q.eq('jobId', jobId)).take(MAX_CLAIMS + 1), MAX_CLAIMS, 'Claim list'),
+    takeBounded(ctx.db.query('audioOverviewClaimSources').withIndex('by_jobId', q => q.eq('jobId', jobId)).take(MAX_CLAIMS * MAX_SOURCES_PER_UTTERANCE + 1), MAX_CLAIMS * MAX_SOURCES_PER_UTTERANCE, 'Claim source list'),
+    takeBounded(ctx.db.query('audioOverviewScenes').withIndex('by_jobId_and_order', q => q.eq('jobId', jobId)).take(MAX_SCENES + 1), MAX_SCENES, 'Scene list'),
+    takeBounded(ctx.db.query('audioOverviewUtterances').withIndex('by_jobId', q => q.eq('jobId', jobId)).take(MAX_UTTERANCES + 1), MAX_UTTERANCES, 'Utterance list'),
+    takeBounded(ctx.db.query('audioOverviewUtteranceSources').withIndex('by_jobId', q => q.eq('jobId', jobId)).take(MAX_UTTERANCES * MAX_SOURCES_PER_UTTERANCE + 1), MAX_UTTERANCES * MAX_SOURCES_PER_UTTERANCE, 'Utterance source list'),
+    takeBounded(ctx.db.query('audioOverviewUtteranceClaims').withIndex('by_jobId', q => q.eq('jobId', jobId)).take(MAX_UTTERANCES * MAX_CLAIMS_PER_UTTERANCE + 1), MAX_UTTERANCES * MAX_CLAIMS_PER_UTTERANCE, 'Utterance claim list'),
+    takeBounded(ctx.db.query('audioOverviewAudioArtifacts').withIndex('by_jobId_and_objectKey', q => q.eq('jobId', jobId)).take(MAX_ARTIFACTS + 1), MAX_ARTIFACTS, 'Artifact list'),
+    takeBounded(ctx.db.query('audioOverviewSceneQualityGates').withIndex('by_jobId', q => q.eq('jobId', jobId)).take(MAX_SCENES * MAX_SCENE_ATTEMPTS + 1), MAX_SCENES * MAX_SCENE_ATTEMPTS, 'Quality gate list'),
+    takeBounded(ctx.db.query('audioOverviewAlignments').withIndex('by_jobId', q => q.eq('jobId', jobId)).take(2), 1, 'Alignment list'),
+  ])
+  return {
+    episode,
+    manifest,
+    entries,
+    outline: outlines[0] ?? null,
+    learningObjectives,
+    outlineSources,
+    claimLedger: claimLedgers[0] ?? null,
+    claims,
+    claimSources,
+    scenes,
+    utterances,
+    utteranceSources,
+    utteranceClaims,
+    artifacts,
+    qualityGates,
+    alignment: alignments[0] ?? null,
+  }
+}
+
 export const getForWorkflow = query({
   args: { jobId: v.id('audioOverviewJobs'), capability: v.string() },
   handler: async (ctx, args) => {
     const job = await requireCapability(ctx, args.jobId, args.capability)
     await assertAudioJobSources(ctx, job)
-    const manifest = await ctx.db
-      .query('audioOverviewSourceManifests')
-      .withIndex('by_jobId', q => q.eq('jobId', args.jobId))
-      .unique()
-    const episode = await ctx.db
-      .query('audioOverviewEpisodes')
-      .withIndex('by_jobId', q => q.eq('jobId', args.jobId))
-      .unique()
-    if (!manifest || !episode) return null
-
-    const [
-      entries,
-      outlines,
-      learningObjectives,
-      outlineSources,
-      claimLedgers,
-      claims,
-      claimSources,
-      scenes,
-      utterances,
-      utteranceSources,
-      utteranceClaims,
-      artifacts,
-      qualityGates,
-      alignments,
-    ] = await Promise.all([
-      takeBounded(ctx.db.query('audioOverviewSourceManifestEntries').withIndex('by_jobId', q => q.eq('jobId', args.jobId)).take(MAX_MANIFEST_ENTRIES + 1), MAX_MANIFEST_ENTRIES, 'Source manifest'),
-      takeBounded(ctx.db.query('audioOverviewOutlines').withIndex('by_jobId', q => q.eq('jobId', args.jobId)).take(2), 1, 'Outline list'),
-      takeBounded(ctx.db.query('audioOverviewLearningObjectives').withIndex('by_jobId', q => q.eq('jobId', args.jobId)).take(MAX_LEARNING_OBJECTIVES + 1), MAX_LEARNING_OBJECTIVES, 'Learning objective list'),
-      takeBounded(ctx.db.query('audioOverviewOutlineSources').withIndex('by_jobId', q => q.eq('jobId', args.jobId)).take(MAX_MANIFEST_ENTRIES + 1), MAX_MANIFEST_ENTRIES, 'Outline source list'),
-      takeBounded(ctx.db.query('audioOverviewClaimLedgers').withIndex('by_jobId', q => q.eq('jobId', args.jobId)).take(2), 1, 'Claim ledger list'),
-      takeBounded(ctx.db.query('audioOverviewClaims').withIndex('by_jobId', q => q.eq('jobId', args.jobId)).take(MAX_CLAIMS + 1), MAX_CLAIMS, 'Claim list'),
-      takeBounded(ctx.db.query('audioOverviewClaimSources').withIndex('by_jobId', q => q.eq('jobId', args.jobId)).take(MAX_CLAIMS * MAX_SOURCES_PER_UTTERANCE + 1), MAX_CLAIMS * MAX_SOURCES_PER_UTTERANCE, 'Claim source list'),
-      takeBounded(ctx.db.query('audioOverviewScenes').withIndex('by_jobId_and_order', q => q.eq('jobId', args.jobId)).take(MAX_SCENES + 1), MAX_SCENES, 'Scene list'),
-      takeBounded(ctx.db.query('audioOverviewUtterances').withIndex('by_jobId', q => q.eq('jobId', args.jobId)).take(MAX_UTTERANCES + 1), MAX_UTTERANCES, 'Utterance list'),
-      takeBounded(ctx.db.query('audioOverviewUtteranceSources').withIndex('by_jobId', q => q.eq('jobId', args.jobId)).take(MAX_UTTERANCES * MAX_SOURCES_PER_UTTERANCE + 1), MAX_UTTERANCES * MAX_SOURCES_PER_UTTERANCE, 'Utterance source list'),
-      takeBounded(ctx.db.query('audioOverviewUtteranceClaims').withIndex('by_jobId', q => q.eq('jobId', args.jobId)).take(MAX_UTTERANCES * MAX_CLAIMS_PER_UTTERANCE + 1), MAX_UTTERANCES * MAX_CLAIMS_PER_UTTERANCE, 'Utterance claim list'),
-      takeBounded(ctx.db.query('audioOverviewAudioArtifacts').withIndex('by_jobId_and_objectKey', q => q.eq('jobId', args.jobId)).take(MAX_ARTIFACTS + 1), MAX_ARTIFACTS, 'Artifact list'),
-      takeBounded(ctx.db.query('audioOverviewSceneQualityGates').withIndex('by_jobId', q => q.eq('jobId', args.jobId)).take(MAX_SCENES * MAX_SCENE_ATTEMPTS + 1), MAX_SCENES * MAX_SCENE_ATTEMPTS, 'Quality gate list'),
-      takeBounded(ctx.db.query('audioOverviewAlignments').withIndex('by_jobId', q => q.eq('jobId', args.jobId)).take(2), 1, 'Alignment list'),
-    ])
-    return {
-      episode,
-      manifest,
-      entries,
-      outline: outlines[0] ?? null,
-      learningObjectives,
-      outlineSources,
-      claimLedger: claimLedgers[0] ?? null,
-      claims,
-      claimSources,
-      scenes,
-      utterances,
-      utteranceSources,
-      utteranceClaims,
-      artifacts,
-      qualityGates,
-      alignment: alignments[0] ?? null,
-    }
+    return await readAudioOverviewWorkflow(ctx, job._id)
   },
 })
 
@@ -906,6 +912,7 @@ const getPlaybackByShareTokenRead = defineTeachingRead({
       .unique()
     if (!overview || !overview.publishedAt || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
+    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }], overview.userId)
     const folder = await getLiveFolder(ctx, overview.userId, overview.folderId)
     if (!folder) return null
     await assertAudioTeaching(ctx, overview, false)
@@ -1009,6 +1016,7 @@ const resolveMediaByShareTokenRead = defineTeachingRead({
       || !overview.episodeId
       || !overview.finalArtifactId) return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
+    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }], overview.userId)
     if (!(await getLiveFolder(ctx, overview.userId, overview.folderId))) return null
     await assertAudioTeaching(ctx, overview, false)
     const artifact = await ctx.db.get(overview.finalArtifactId)
@@ -1387,7 +1395,7 @@ export const publishFinalArtifact = mutation({
   },
 })
 
-export const appendAlignmentSegments = mutation({
+export const appendAlignmentSegments = pilotMutation({
   args: {
     jobId: v.id('audioOverviewJobs'),
     capability: v.string(),
@@ -1405,6 +1413,8 @@ export const appendAlignmentSegments = mutation({
     if (args.segments.length < 1 || args.segments.length > MAX_ALIGNMENT_SEGMENTS_PER_BATCH) {
       throw new Error('Invalid alignment segment batch size')
     }
+    await assertNoPilotMembership(ctx, job.userId, [{ table: 'audioOverviewJobs', id: job._id }, { table: 'audioOverviewAlignments', id: alignment._id },
+      ...args.segments.map(({ utteranceId }) => ({ table: 'audioOverviewUtterances', id: utteranceId }))])
     const artifact = await ctx.db.get(alignment.artifactId)
     if (!artifact) throw new Error('Alignment artifact is unavailable')
 

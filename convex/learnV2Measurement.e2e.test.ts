@@ -466,6 +466,8 @@ test('all measurement tables remain enumerated for export and bounded account de
   const modules = import.meta.glob('./**/*.ts')
   const t = convexTest({ schema, modules, transactionLimits: true })
   const userId = 'https://fixture.invalid|c64-delete'
+  const owner = t.withIdentity({ tokenIdentifier: userId })
+  await owner.mutation(api.users.upsertUser, {})
   const seeded = await t.run(ctx => seedCompleteMeasurementStorage(ctx, userId))
   await t.run(async ctx => {
     const fields = { userId, learningVoidId: seeded.learningVoidId, studyPlanId: seeded.studyPlanId,
@@ -487,7 +489,7 @@ test('all measurement tables remain enumerated for export and bounded account de
     q.eq('userId', userId).eq('indexingDocumentId', seeded.documentId)).first())).toMatchObject({ kind: 'today_dependency', state: 'observed' })
   await t.run(ctx => ctx.db.patch(seeded.documentId, { status: 'processing' }))
   expect(Object.keys(seeded.rows).sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS].sort())
-  const measurementTables = Object.keys(schema.tables).filter(table => /^learn(?:Measurement|Assessment|Response|Scoring|PostSeal|Artifact)/u.test(table))
+  const measurementTables = Object.keys(schema.tables).filter(table => /^learn(?:Measurement|Assessment|Response|Scoring|PostSeal|Artifact|Separation|PilotStimulus)/u.test(table))
   const globalMeasurementTables = ['learnMeasurementDueWorkCursors', 'learnMeasurementReportAccessAudits', 'learnMeasurementTodayAvailability',
     'learnMeasurementTodayAvailabilityEnds', 'learnMeasurementTodayCoverage', 'learnMeasurementTodayCoverageState']
   expect(measurementTables.sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS, ...globalMeasurementTables].sort())
@@ -495,6 +497,13 @@ test('all measurement tables remain enumerated for export and bounded account de
     expect(PERSONAL_EXPORT_COLLECTIONS).toContain(entry.table)
     expect(['metadata_only', 'owner_response', 'withheld']).toContain(entry.export)
   }
+  const authorizationId = await authorizeExport(owner)
+  const proofExport = await owner.query(api.dataExport.getUserDataPage, {
+    authorizationId, collection: 'learnSeparationProofs', paginationOpts: { cursor: null, numItems: 8 },
+  })
+  expect(proofExport.page).toEqual([{ _id: seeded.rows.learnSeparationProofs, _creationTime: expect.any(Number),
+    createdAt: seeded.base.createdAt, decision: 'pass', coverage: 'complete' }])
+  await t.run(ctx => ctx.db.patch(seeded.documentId, { status: 'processing' }))
   await t.run(ctx => ctx.db.insert('accountDeletionJobs', { userId, status: 'active', phase: 'documents', startedAt: Date.now(), updatedAt: Date.now() }))
   for (let batch = 0; batch < 180; batch++) {
     await t.mutation(internal.accountDeletion.runDeletionBatch, { userId })

@@ -1,3 +1,6 @@
+import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForMember, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
+import { patchLearnCheckProgress } from './lib/learnV2PilotCheckDisposition'
+import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { makeFunctionReference } from 'convex/server'
 import { getLiveFolder } from './lib/folderAncestry'
 import { advanceLearnSessionBinding, getLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
@@ -10,10 +13,11 @@ import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext } from './
 import { defineTeachingMutation } from './lib/learnV2TeachingReads'
 import { queueTodayDeliveryInterruption, readTodayGateInterruptions, recordTodayDeliveryInterruption, recordTodayResponseRefusal, todayDeliveryAccessDenied } from './lib/learnV2TodayAdmission'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
-import { v, type Infer } from 'convex/values'
+import { ConvexError, v, type Infer } from 'convex/values'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
-import { action, internalMutation, internalQuery, mutation, type ActionCtx, type MutationCtx, type QueryCtx } from './_generated/server'
+import { action, internalMutation, internalQuery, pilotInternalMutation, pilotInternalQuery, pilotMutation, type ActionCtx, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
+import { action as pilotAction } from './_generated/server'
 import { requireAuth } from './lib/auth'
 import { requireOwnedSubmission } from './lib/learnV2PublicAccess'
 import {
@@ -622,7 +626,7 @@ async function rollbackAssistanceUnavailable(ctx: MutationCtx, work: StoredMeasu
   }
 }
 
-const recordAssistanceUseTeaching = defineTeachingMutation({name:'learnV2Mastery.recordAssistanceUse',scope:async(ctx,userId,args)=>await teachingReadScope(ctx,userId,[{kind:'session',id:args.studySessionId}]),
+const recordAssistanceUseTeaching = defineTeachingMutation({name:'learnV2Mastery.recordAssistanceUse',scope:async(ctx,userId,args)=>await teachingReadScope(ctx,userId,[{kind:'session',id:args.studySessionId}],true),
   args: { studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), kind: v.union(v.literal('substantive_hint'), v.literal('answer_reveal')) },
   handler: async (ctx, args) => {
     const userId = await requireLearnV2MutationAccess(ctx)
@@ -674,7 +678,7 @@ const recordAssistanceUseTeaching = defineTeachingMutation({name:'learnV2Mastery
     return { status: 'recorded' as const, revision, replayed: false, assistance }
   },
 })
-export const recordAssistanceUse = mutation({
+export const recordAssistanceUse = pilotMutation({
   args: { ...recordAssistanceUseTeaching.args, assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')) },
   handler: async (ctx, { assessmentOpportunityId, ...args }) => {
     const target = { sessionId: args.studySessionId, sessionRevision: args.expectedSessionRevision, opportunityId: assessmentOpportunityId }
@@ -899,6 +903,7 @@ export const recoverExpiredMasteryScoringJobs = internalMutation({
         .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', SCORING_JOB_TYPE).eq('status', status).lte('leaseExpiresAt', now))
         .take(SCORING_RECOVERY_BATCH - recovered - blocked)
       for (const job of jobs) {
+        if (hasStoredPilotScope(job) && await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue
         if (status === 'running') {
           blocked += 1
           await blockAmbiguousMasteryJob(ctx, job, now)
@@ -1205,18 +1210,18 @@ const masterySubmission = budgetLearnMutation((ctx, args) => ctx.runMutation(mak
   args: { tokenIdentifier: v.string(), ...acceptMasterySubmissionArgs.fields },
   handler: (ctx, { tokenIdentifier, submission }) => acceptMasteryResponse(ctx, tokenIdentifier, { submission }),
 }, retryableResponseReceipt)
-export const acceptMasteryWithinBudget = internalMutation({ ...masterySubmission.internal, returns: responseReceiptValidator })
+export const acceptMasteryWithinBudget = pilotInternalMutation({ ...masterySubmission.internal, returns: responseReceiptValidator })
 
 export async function acceptMasterySubmissionForOwner(ctx: MutationCtx, tokenIdentifier: string, input: LearnV2AcceptMasterySubmission): Promise<LearnResponseReceipt> {
   return await masterySubmission.public.handler(ctx, { tokenIdentifier, ...input })
 }
 
-export const acceptMasterySubmission = mutation({
+export const acceptMasterySubmission = pilotMutation({
   args: acceptMasterySubmissionArgs, returns: responseReceiptValidator,
   handler: async (ctx, args) => await acceptMasterySubmissionForOwner(ctx, await requireAuth(ctx), args),
 })
 
-export const getMasterySubmissionScoringState = internalQuery({
+export const getMasterySubmissionScoringState = pilotInternalQuery({
   args: scoreMasterySubmissionArgs, returns: scoreMasterySubmissionValidator,
   handler: async (ctx, args): Promise<LearnV2SubmissionScore> => {
     const request = parsePublicLearnRequest(scoreMasterySubmissionSchema, args)
@@ -1231,43 +1236,50 @@ export async function scoreMasterySubmissionForOwner(
 ): Promise<LearnV2SubmissionScore> {
   if (await requireAuth(ctx) !== tokenIdentifier) throw new Error('Learn access denied')
   const request = parsePublicLearnRequest(scoreMasterySubmissionSchema, args)
-  const reservation = await ctx.runMutation(internal.learnV2Mastery.beginSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId })
-  if (reservation.kind === 'receipt') {
-    await ctx.runMutation(internal.learnV2Mastery.commitSealedMasteryAttempt, { tokenIdentifier, submissionId: request.submissionId, executionId: reservation.executionId })
-  } else if (reservation.kind === 'acquired') {
-    try {
-      const input = await ctx.runQuery(internal.learnV2Mastery.getSealedMasteryScoringInput, { tokenIdentifier, submissionId: request.submissionId })
-      const context = { dispatchedAt: Date.now(), dispatchOrdinal: (input.job.attempts ?? 0) + 1, leaseIdentityHash: await privacyDigest(reservation.leaseToken) }
-      if (input.response.scoringBinding.kind === 'deterministic') {
-        const receipt = await deterministicLearnScoringReceipt(input, context)
-        const executionId = await ctx.runMutation(internal.learnV2Mastery.registerSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId, receiptJson: JSON.stringify(receipt) })
-        await ctx.runMutation(internal.learnV2Mastery.commitSealedMasteryAttempt, { tokenIdentifier, submissionId: request.submissionId, executionId })
-      } else {
-        const { service, prepared } = await prepareSavedLearnModelScoring(input, context)
-        const executionId = await ctx.runMutation(internal.learnV2Mastery.registerSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId, receiptJson: JSON.stringify(prepared.receipt) })
-        const result = await service.dispatch(prepared)
-        const verified = await ctx.runMutation(internal.learnV2Mastery.recordMasteryScoringReceipt, { tokenIdentifier, executionId, resultJson: JSON.stringify(result) })
-        if (verified) await ctx.runMutation(internal.learnV2Mastery.commitSealedMasteryAttempt, { tokenIdentifier, submissionId: request.submissionId, executionId })
+  try {
+    const reservation = await ctx.runMutation(internal.learnV2Mastery.beginSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId })
+    if (reservation.kind === 'receipt') {
+      await ctx.runMutation(internal.learnV2Mastery.commitSealedMasteryAttempt, { tokenIdentifier, submissionId: request.submissionId, executionId: reservation.executionId })
+    } else if (reservation.kind === 'acquired') {
+      try {
+        const input = await ctx.runQuery(internal.learnV2Mastery.getSealedMasteryScoringInput, { tokenIdentifier, submissionId: request.submissionId })
+        const context = { dispatchedAt: Date.now(), dispatchOrdinal: (input.job.attempts ?? 0) + 1, leaseIdentityHash: await privacyDigest(reservation.leaseToken) }
+        if (input.response.scoringBinding.kind === 'deterministic') {
+          const receipt = await deterministicLearnScoringReceipt(input, context)
+          const executionId = await ctx.runMutation(internal.learnV2Mastery.registerSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId, receiptJson: JSON.stringify(receipt) })
+          await ctx.runMutation(internal.learnV2Mastery.commitSealedMasteryAttempt, { tokenIdentifier, submissionId: request.submissionId, executionId })
+        } else {
+          const { service, prepared } = await prepareSavedLearnModelScoring(input, context)
+          const executionId = await ctx.runMutation(internal.learnV2Mastery.registerSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId, receiptJson: JSON.stringify(prepared.receipt) })
+          const result = await service.dispatch(prepared)
+          const verified = await ctx.runMutation(internal.learnV2Mastery.recordMasteryScoringReceipt, { tokenIdentifier, executionId, resultJson: JSON.stringify(result) })
+          if (verified) await ctx.runMutation(internal.learnV2Mastery.commitSealedMasteryAttempt, { tokenIdentifier, submissionId: request.submissionId, executionId })
+        }
+      } catch (error) {
+        if (error instanceof ConvexError && error.data === SEPARATION_VERIFICATION_INCOMPLETE) throw error
+        if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnScoringInputError || error instanceof LearnScoringProtocolError || error instanceof LearnInputValidationError || isKnownAiGatewayFailure(error) || error instanceof MeasurementItemBoundsError)) throw error
+        await ctx.runMutation(internal.learnV2Mastery.failSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId, leaseToken: reservation.leaseToken })
       }
-    } catch (error) {
-      if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnScoringInputError || error instanceof LearnScoringProtocolError || error instanceof LearnInputValidationError || isKnownAiGatewayFailure(error) || error instanceof MeasurementItemBoundsError)) throw error
-      await ctx.runMutation(internal.learnV2Mastery.failSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId, leaseToken: reservation.leaseToken })
     }
+    const result = await ctx.runQuery(internal.learnV2Mastery.getMasterySubmissionScoringState, request)
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && result.status === 'scored') {
+      await ctx.runMutation(internal.learnV2PostSealTeaching.publishTeaching, { submissionId: request.submissionId })
+    }
+    return result
+  } catch (error) {
+    if (error instanceof ConvexError && error.data === SEPARATION_VERIFICATION_INCOMPLETE) return { version: LEARN_V2_PUBLIC_API_VERSION,
+      status: 'retryable_failure', submissionId: request.submissionId, reasonCodes: [SEPARATION_VERIFICATION_INCOMPLETE] }
+    throw error
   }
-  const result = await ctx.runQuery(internal.learnV2Mastery.getMasterySubmissionScoringState, request)
-  if (LEARN_MEASUREMENT_CAPABILITIES.responses && result.status === 'scored') {
-    await ctx.runMutation(internal.learnV2PostSealTeaching.publishTeaching, { submissionId: request.submissionId })
-  }
-  return result
 }
 
-export const scoreMasterySubmission = action({
+export const scoreMasterySubmission = pilotAction({
   args: scoreMasterySubmissionArgs, returns: scoreMasterySubmissionValidator,
   handler: async (ctx, args): Promise<LearnV2SubmissionScore> => await scoreMasterySubmissionForOwner(ctx, await requireAuth(ctx), args),
 })
 
 const sealedScoringArgs = { tokenIdentifier: v.string(), submissionId: v.id('learnResponses') }
-export const beginSealedMasteryScoring = internalMutation({
+export const beginSealedMasteryScoring = pilotInternalMutation({
   args: sealedScoringArgs,
   handler: async (ctx, args) => {
     const result = await reserveSavedLearnScoring(ctx, args.tokenIdentifier, args.submissionId)
@@ -1280,14 +1292,14 @@ export const beginSealedMasteryScoring = internalMutation({
     return result
   },
 })
-export const getSealedMasteryScoringInput = internalQuery({
+export const getSealedMasteryScoringInput = pilotInternalQuery({
   args: sealedScoringArgs,
   handler: async (ctx, args) => {
     if (!LEARN_MEASUREMENT_CAPABILITIES.scoring) throw new Error('Learn scoring disabled')
     return await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId)
   },
 })
-export const registerSealedMasteryScoring = internalMutation({
+export const registerSealedMasteryScoring = pilotInternalMutation({
   args: { ...sealedScoringArgs, receiptJson: v.string() },
   handler: async (ctx, args) => {
     if (!LEARN_MEASUREMENT_CAPABILITIES.scoring || args.receiptJson.length > 128_000) throw new Error('Learn scoring unavailable')
@@ -1313,7 +1325,7 @@ export const registerSealedMasteryScoring = internalMutation({
     return await saveLearnScoringExecution(ctx, args.tokenIdentifier, input, JSON.parse(args.receiptJson))
   },
 })
-export const recordMasteryScoringReceipt = internalMutation({
+export const recordMasteryScoringReceipt = pilotInternalMutation({
   args: { tokenIdentifier: v.string(), executionId: v.id('learnScoringExecutions'), resultJson: v.string() },
   handler: async (ctx, args) => {
     if (!LEARN_MEASUREMENT_CAPABILITIES.scoring || args.resultJson.length > 128_000) throw new Error('Learn scoring unavailable')
@@ -1326,7 +1338,7 @@ export const recordMasteryScoringReceipt = internalMutation({
     return verified
   },
 })
-export const failSealedMasteryScoring = internalMutation({
+export const failSealedMasteryScoring = pilotInternalMutation({
   args: { ...sealedScoringArgs, leaseToken: v.string() },
   handler: async (ctx, args) => {
     const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId)
@@ -1336,16 +1348,20 @@ export const failSealedMasteryScoring = internalMutation({
     await settleAdaptiveProductReservation(ctx, job, dispatched, Date.now())
     await ctx.db.patch(job._id, { status: dispatched ? 'blocked' : 'queued', leaseToken: undefined, leaseExpiresAt: undefined,
       terminalReason: dispatched ? 'provider_outcome_requires_reconciliation' : 'scorer_unavailable', revision: job.revision + 1, updatedAt: Date.now() })
-    await ctx.db.patch(opportunity._id, { phase: dispatched ? 'reconciliation_required' : 'retryable_failure',
+    await patchLearnCheckProgress(ctx, opportunity, { phase: dispatched ? 'reconciliation_required' : 'retryable_failure',
       reasonCode: dispatched ? 'provider_outcome_requires_reconciliation' : 'scorer_unavailable', revision: opportunity.revision + 1 })
   },
 })
-export const getSealedMasteryAttemptOutcome = internalQuery({
+export const getSealedMasteryAttemptOutcome = pilotInternalQuery({
   args: { tokenIdentifier: v.string(), attemptId: v.id('masteryAttempts') },
   handler: async (ctx, args) => {
     if (await requireAuth(ctx) !== args.tokenIdentifier || !await hasLearnV2Access(ctx, args.tokenIdentifier)) throw new Error('Learn access denied')
     const attempt = await ctx.db.get(args.attemptId)
     if (!attempt || attempt.userId !== args.tokenIdentifier) throw new Error('Learn attempt unavailable')
+    if (hasStoredPilotScope(attempt)) {
+      const marker = await pilotMarkerForMember(ctx, attempt.userId, { table: 'masteryAttempts', id: attempt._id })
+      if (!marker || marker.retirement) throw new Error('Learn attempt unavailable')
+    }
     return { attemptId: attempt._id, state: attempt.masteryStateAfter, nextReviewAt: null }
   },
 })
@@ -1400,7 +1416,7 @@ const compatibilityMasterySubmission = budgetLearnMutation((ctx, args) => ctx.ru
     return await acceptCompatibilityAuthorized(ctx, args)
   },
 }, retryableResponseReceipt)
-export const acceptCompatibilityWithinBudget = internalMutation(compatibilityMasterySubmission.internal)
+export const acceptCompatibilityWithinBudget = pilotInternalMutation(compatibilityMasterySubmission.internal)
 export const acceptCompatibilityMasterySubmission = internalMutation({
   args: compatibilityMasteryArgs,
   handler: async (ctx, args) => {
@@ -1421,7 +1437,7 @@ const storedTodayMasterySubmission = budgetLearnMutation((ctx, args) => ctx.runM
     return await acceptCompatibilityResponse(ctx, args, opportunity)
   },
 }, retryableResponseReceipt, async (_ctx, _args, _result, error) => isLearnReadIncomplete(error))
-export const acceptStoredTodayWithinBudget = internalMutation(storedTodayMasterySubmission.internal)
+export const acceptStoredTodayWithinBudget = pilotInternalMutation(storedTodayMasterySubmission.internal)
 export const acceptStoredTodayMasterySubmission = internalMutation(storedTodayMasterySubmission.public)
 
 async function reserveStoredTodayMastery(ctx: MutationCtx, args: MasteryAttemptRequest & { tokenIdentifier: string, adaptiveAdmission?: AdaptiveAdmissionContext },
@@ -1437,7 +1453,7 @@ async function reserveStoredTodayMastery(ctx: MutationCtx, args: MasteryAttemptR
   }
 }
 
-export const commitSealedMasteryAttempt = internalMutation({
+export const commitSealedMasteryAttempt = pilotInternalMutation({
   args: { ...sealedScoringArgs, executionId: v.id('learnScoringExecutions') },
   handler: async (ctx, args) => {
     if (!LEARN_MEASUREMENT_CAPABILITIES.scoring) throw new Error('Learn scoring disabled')
@@ -1510,6 +1526,7 @@ export const commitSealedMasteryAttempt = internalMutation({
       masteryRecordRevision, result: outcome?.state ?? previousState,
       ...(pins.kind === 'session' ? { studySessionId: pins.studySessionId, sessionContentId: pins.sessionContentId, studyPlanRevisionId: pins.studyPlanRevisionId } : {}),
     }
+    ctx = await withStoredPilotMembership(ctx, response)
     let attemptId: Id<'masteryAttempts'>
     if (measured && response.assessmentPins.kind === 'measurement') {
       attemptId = await ctx.db.insert('masteryAttempts', { ...common, ...(kind === 'measurement_delayed' ? { kind, horizonDays: opportunity.horizonDays! } : { kind }),

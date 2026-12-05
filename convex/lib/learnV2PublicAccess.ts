@@ -1,3 +1,4 @@
+import { hasStoredPilotScope, isRetiringPilot } from './learnV2PilotBoundary'
 import { getLearnSession } from './learnV2SessionStates'
 import { LearnAccessError } from '../../shared/learn-v2-errors'
 import type { Doc, Id } from '../_generated/dataModel'
@@ -16,6 +17,7 @@ async function requireResponseScope(ctx: ReadContext, userId: string, row: Respo
   if (row.scopeKind === 'standalone') {
     const [thread, activity] = await Promise.all([ctx.db.get(row.threadId), ctx.db.get(row.activityId)])
     if (!thread || thread.userId !== userId || thread.authorityKind !== 'standalone'
+      || hasStoredPilotScope(thread) || hasStoredPilotScope(activity)
       || !activity || activity.userId !== userId || activity.threadId !== thread._id
       || !(await hasAdaptiveExperienceAccess(ctx, userId))) deny()
     return
@@ -24,6 +26,7 @@ async function requireResponseScope(ctx: ReadContext, userId: string, row: Respo
     ctx.db.get(row.learningVoidId), ctx.db.get(row.blueprintRevisionId), ctx.db.get(row.objectiveId),
   ])
   if (!learningVoid || learningVoid.userId !== userId || !blueprint || blueprint.userId !== userId
+    || hasStoredPilotScope(learningVoid) && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, userId)
     || blueprint.learningVoidId !== learningVoid._id || !objective || objective.userId !== userId
     || objective.blueprintRevisionId !== blueprint._id || !(await hasLearnV2Access(ctx, userId))) deny()
   if (row.contextPins.kind !== 'calibration') {
@@ -49,6 +52,11 @@ async function requireResponseScope(ctx: ReadContext, userId: string, row: Respo
 export async function requireOwnedResponseTarget(ctx: ReadContext, userId: string, target: LearnResponseTarget,
   onOwnedTarget?: (row: Doc<'learnAssessmentOpportunities'> | Doc<'learnResponseSlots'>) => void) {
   if (await requireAuth(ctx) !== userId) deny()
+  return await requireResponseTargetForOwner(ctx, userId, target, onOwnedTarget)
+}
+
+export async function requireResponseTargetForOwner(ctx: ReadContext, userId: string, target: LearnResponseTarget,
+  onOwnedTarget?: (row: Doc<'learnAssessmentOpportunities'> | Doc<'learnResponseSlots'>) => void) {
   const row = 'assessmentOpportunityId' in target
     ? await ctx.db.get(target.assessmentOpportunityId) : await ctx.db.get(target.responseSlotId)
   if (!row || row.userId !== userId) deny()

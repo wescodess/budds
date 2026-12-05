@@ -1,9 +1,10 @@
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead, defineTeachingMutation } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope } from './lib/learnV2PilotBoundary'
 import { teachingSourcePinsValidator, admitTeachingSourcePins, assertTeachingInputs, assertQuizTeaching, teachingDocuments, publishTeaching, publishContainingSections } from './lib/learnV2AssessmentLineage'
 import { v } from 'convex/values'
-import { mutation, query, internalMutation } from './_generated/server'
+import { mutation, query, internalMutation, pilotInternalMutation } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
@@ -210,7 +211,22 @@ export const createWithQuestions = mutation({
     if (args.questions.length > MAX_QUIZ_QUESTIONS) throw new Error(`Quiz cannot exceed ${MAX_QUIZ_QUESTIONS} questions`)
 
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && args.requestedQuestionCount !== undefined && (!Number.isInteger(args.requestedQuestionCount) || args.requestedQuestionCount < 1 || args.requestedQuestionCount > 50 || args.questions.length > args.requestedQuestionCount)) throw new Error('Quiz exceeds the requested publication size')
-    await teachingDocuments(ctx, userId, args.questions.flatMap(q => q.sourceDocumentId ? [q.sourceDocumentId] : []))
+    const sourceIds = args.questions.flatMap(question => question.sourceDocumentId ? [question.sourceDocumentId] : [])
+    const questionDocumentIds = new Set<Id<'documents'>>()
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      for (const doc of await teachingDocuments(ctx, userId, sourceIds)) questionDocumentIds.add(doc._id)
+    } else {
+      const otherFolders = new Set<Id<'folders'>>()
+      for (const rawId of new Set(sourceIds)) {
+        const id = ctx.db.normalizeId('documents', rawId)
+        const doc = id && await ctx.db.get(id)
+        if (!doc || doc.userId !== userId) continue
+        assertStoredOrdinaryScope(doc)
+        if (doc.folderId !== folder._id) otherFolders.add(doc.folderId)
+        questionDocumentIds.add(doc._id)
+      }
+      await assertPilotGenerationAllowed(ctx, [...otherFolders].map(id => ({ table: 'folders', id })), userId)
+    }
     const sources = await admitTeachingSourcePins(ctx, userId, args.sourcePins ?? [])
     const trimmedTitle = args.title.trim().slice(0, 120) || 'Quiz'
 
@@ -229,14 +245,7 @@ export const createWithQuestions = mutation({
     })
 
     for (const q of args.questions) {
-      let resolvedDocId: Id<'documents'> | undefined
-      if (q.sourceDocumentId) {
-        const normalized = ctx.db.normalizeId('documents', q.sourceDocumentId)
-        if (normalized) {
-          const doc = await ctx.db.get(normalized)
-          if (doc && doc.userId === userId) resolvedDocId = normalized
-        }
-      }
+      const documentId = q.sourceDocumentId ? ctx.db.normalizeId('documents', q.sourceDocumentId) : null
 
       await ctx.db.insert('quizQuestions', {
         quizId,
@@ -248,7 +257,7 @@ export const createWithQuestions = mutation({
         correctAnswer: q.correctAnswer,
         gradingCriteria: validatedQuestionGradingCriteria(q.type, q.gradingCriteria),
         explanation: q.explanation,
-        sourceDocumentId: resolvedDocId,
+        sourceDocumentId: documentId && questionDocumentIds.has(documentId) ? documentId : undefined,
         sourceChunkContent: q.sourceChunkContent,
         sourceFilename: q.sourceFilename,
       })
@@ -262,7 +271,7 @@ export const createWithQuestions = mutation({
   },
 })
 
-export const createCourseScopedQuiz = internalMutation({
+export const createCourseScopedQuiz = pilotInternalMutation({
   args: {
     courseId: v.id('courses'),
     userId: v.string(),
@@ -278,6 +287,7 @@ export const createCourseScopedQuiz = internalMutation({
     if (!course || course.userId !== args.userId || course.folderId !== args.folderId || course.status === 'deleting') throw new Error('Course not found')
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && await requireAuth(ctx) !== course.userId) throw new Error('Learn access denied')
     const userId = course.userId
+    assertStoredOrdinaryScope(course)
     await teachingDocuments(ctx, userId, args.questions.flatMap(q => q.sourceDocumentId ? [q.sourceDocumentId] : []))
     const quizId = await ctx.db.insert('quizzes', {
       userId: course.userId,

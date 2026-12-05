@@ -1,5 +1,5 @@
 import { makeFunctionReference, type DefaultFunctionArgs } from 'convex/server'
-import { internalMutation, query, mutation, type MutationCtx, type QueryCtx } from './_generated/server'
+import { pilotInternalMutation as internalMutation, pilotQuery as query, pilotMutation as mutation, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import { v } from 'convex/values'
 import type { Id } from './_generated/dataModel'
 import { requireAuth } from './lib/auth'

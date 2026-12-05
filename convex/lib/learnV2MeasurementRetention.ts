@@ -223,6 +223,13 @@ export async function revokeMeasurementReports(
   return revokedAt
 }
 
+export async function invalidateMeasurementReportRun(ctx: MutationCtx, runId: Id<'learnMeasurementReportRuns'>) {
+  const run = await ctx.db.get(runId)
+  if (run?.status === 'building' || run?.status === 'sealed') {
+    await ctx.db.patch(run._id, { status: 'stale', reasonCode: 'source_invalidated' })
+  }
+}
+
 export async function invalidateMeasurementReportRowsBatch(ctx: MutationCtx, userId: string, revokedAt?: number) {
   const rows = await ctx.db.query('learnMeasurementReportRows')
     .withIndex('by_userId_and_invalidatedAt_and_createdAt', q => {
@@ -230,10 +237,7 @@ export async function invalidateMeasurementReportRowsBatch(ctx: MutationCtx, use
       return revokedAt === undefined ? active : active.lte('createdAt', revokedAt)
     }).take(BATCH_SIZE)
   for (const row of rows) {
-    const run = await ctx.db.get(row.reportRunId)
-    if (run?.status === 'building' || run?.status === 'sealed') {
-      await ctx.db.patch(run._id, { status: 'stale', reasonCode: 'source_invalidated' })
-    }
+    await invalidateMeasurementReportRun(ctx, row.reportRunId)
     await ctx.db.patch(row._id, { invalidatedAt: revokedAt ?? Date.now() })
   }
   return rows.length > 0

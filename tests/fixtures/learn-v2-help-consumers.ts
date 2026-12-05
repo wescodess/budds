@@ -10,8 +10,8 @@ const FOREIGN = { tokenIdentifier: 'https://foreign.example|help-owner', subject
 const command = { version: LEARN_HELP_ADMISSION_VERSION, kind: 'chat' as const, idempotencyKey: 'help_command_1234567890' }
 const HASH = `sha256:${'a'.repeat(64)}`
 
-export async function helpConsumerFixture(modules: Record<string, () => Promise<unknown>>, testOnly = true) {
-  const t = convexTest(schema, modules)
+export async function helpConsumerFixture(modules: Record<string, () => Promise<unknown>>, testOnly = true, transactionLimits = false) {
+  const t = convexTest({ schema, modules, transactionLimits })
   for (const identity of [OWNER, FOREIGN]) {
     await t.withIdentity(identity).mutation(api.users.upsertUser, {})
     await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: identity.tokenIdentifier, enabled: true })

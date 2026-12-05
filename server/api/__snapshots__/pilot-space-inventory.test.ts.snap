@@ -1,0 +1,1774 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`all registered Convex generators and reads use the shared boundary or a reviewed authority path 1`] = `
+"accountDeletion
+  beginAccountDeletionForAuthUser [shared guard]: userId -> identifier or key
+  cancelActiveAudioJobs [shared guard]: userId -> identifier or key
+  deleteAccountCascade [shared guard]: userId -> identifier or key
+  deleteCurrentUser [shared guard]
+  drainPendingCleanup [shared guard]: userId -> identifier or key
+  getDeletionTombstone [shared guard]: userId -> identifier or key
+  getPendingCleanup [shared guard]: id -> pendingCleanup
+  listPendingCleanupForUser [shared guard]: userId -> identifier or key
+  listPendingCleanupSweep [shared guard]
+  performConvexStorageCleanup [shared guard]: id -> pendingCleanup
+  recordCleanupProgress [shared guard]: id -> pendingCleanup
+  recordRetry [shared guard]: id -> pendingCleanup
+  removePendingCleanup [shared guard]: id -> pendingCleanup
+  resumeStaleDeletionJobs [shared guard]
+  retryPendingCleanupRow [specific authority]: id -> pendingCleanup
+  runDeletionBatch [shared guard]: userId -> identifier or key
+  stageUserEpisodesForDeletion [shared guard]: userId -> identifier or key
+  sweepPendingCleanup [shared guard]
+
+archiveMultiChat
+  archiveStaleConversations [shared guard]
+
+audioOverviewInterjections
+  create [shared guard]: answerTurns.uploadClaimId -> audioOverviewUploadClaims, audioOverviewId -> audioOverviews, taskId -> tasks
+  deleteInterjection [shared guard]: id -> audioOverviewInterjections
+  deleteInterjectionBatch [shared guard]: id -> audioOverviewInterjections, userId -> identifier or key
+  getTurnUrls [shared guard]: id -> audioOverviewInterjections
+  getTurnUrlsDelivery [shared guard]: id -> audioOverviewInterjections, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  listByOverview [shared guard]: audioOverviewId -> audioOverviews
+  listByOverviewDelivery [shared guard]: audioOverviewId -> audioOverviews, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+
+audioOverviewInterjectionsV2
+  cancelOrDelete [shared guard]: interjectionId -> audioOverviewInterjectionsV2
+  claimRenderingAttempt [specific authority]: interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
+  claimScripting [specific authority]: interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
+  deleteInterjectionBatch [shared guard]: interjectionId -> audioOverviewInterjectionsV2, userId -> identifier or key
+  expireStaleAttempt [specific authority]: interjectionId -> audioOverviewInterjectionsV2
+  fail [specific authority]: interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
+  getForOwner [specific authority]: interjectionId -> audioOverviewInterjectionsV2
+  getForOwnerDelivery [specific authority]: idempotencyKey -> identifier or key, interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
+  getStatusForOwner [specific authority]: interjectionId -> audioOverviewInterjectionsV2
+  publish [specific authority]: artifact.objectKey -> identifier or key, interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
+  reserve [shared guard]: audioOverviewId -> audioOverviews, idempotencyKey -> identifier or key
+  resolveMediaForOwner [shared guard]: interjectionId -> audioOverviewInterjectionsV2
+  resolveMediaForOwnerDelivery [shared guard]: idempotencyKey -> identifier or key, interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
+  resolveMediaForOwnerPreparation [shared guard]: idempotencyKey -> identifier or key, interjectionId -> audioOverviewInterjectionsV2
+  startRendering [specific authority]: interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key, utterances.claimId -> identifier or key, utterances.evidenceQuotes.sourceId -> documents, utterances.evidenceQuotes.sourceId -> folders, utterances.evidenceQuotes.sourceId -> learnSourceSnapshots, utterances.sourceIds -> identifier or key, utterances.verification.utteranceId -> identifier or key
+
+audioOverviewJobUploadActions
+  abortVerified [shared guard]: claimId -> audioOverviewUploadClaims, jobId -> audioOverviewJobs
+  completeVerified [shared guard]: claimId -> audioOverviewUploadClaims, jobId -> audioOverviewJobs
+
+audioOverviewJobs
+  admitTeachingHelp [shared guard]: jobId -> audioOverviewJobs
+  adoptLegacyRequest [shared guard]: idempotencyKey -> identifier or key, taskId -> tasks (existing job and task via assertExistingReservationScope; stored task.audioOverviewRequest.documents[].documentId via teachingDocuments)
+  beginScriptGeneration [shared guard]: jobId -> audioOverviewJobs
+  beginTurnSynthesis [shared guard]: jobId -> audioOverviewJobs
+  beginTurnUpload [shared guard]: claimId -> audioOverviewUploadClaims, jobId -> audioOverviewJobs
+  cancelForTask [shared guard]: taskId -> tasks
+  claimProviderBudget [shared guard]: jobId -> audioOverviewJobs
+  cleanupStagedMedia [shared guard]: jobId -> audioOverviewJobs
+  cleanupTerminalJobs [shared guard]
+  commitAlignment [shared guard]: jobId -> audioOverviewJobs
+  commitScript [shared guard]: jobId -> audioOverviewJobs, sourceDocumentIds -> documents
+  completeVerifiedTurn [shared guard]: claimId -> audioOverviewUploadClaims, jobId -> audioOverviewJobs
+  discardVerifiedTurnUpload [shared guard]: claimId -> audioOverviewUploadClaims, jobId -> audioOverviewJobs
+  fail [shared guard]: jobId -> audioOverviewJobs
+  finalize [shared guard]: jobId -> audioOverviewJobs
+  getAlignmentContext [shared guard]: jobId -> audioOverviewJobs
+  getStepContext [specific authority]: jobId -> audioOverviewJobs, sceneId -> audioOverviewScenes
+  getTurnUploadContext [shared guard]: claimId -> audioOverviewUploadClaims, jobId -> audioOverviewJobs
+  prepareTurnUpload [shared guard]: jobId -> audioOverviewJobs
+  reconcileStale [shared guard]
+  releaseScriptGeneration [shared guard]: attemptId -> masteryAttempts, attemptId -> quizAttempts, jobId -> audioOverviewJobs
+  releaseTurnSynthesis [shared guard]: attemptId -> masteryAttempts, attemptId -> quizAttempts, jobId -> audioOverviewJobs
+  request [specific authority]: folderId -> folders, idempotencyKey -> identifier or key, roomId -> audioOverviewRooms, scope.documentIds -> documents, taskId -> tasks
+  setProgress [shared guard]: jobId -> audioOverviewJobs
+
+audioOverviewRooms
+  create [shared guard]: conversationId -> conversations, folderId -> folders
+  ensureLegacyImport [shared guard]: folderId -> folders
+  getForConversation [shared guard]: conversationId -> conversations
+  listByFolder [shared guard]: folderId -> folders
+  remove [shared guard]: roomId -> audioOverviewRooms
+
+audioOverviewUploadActions
+  abortVerified [shared guard]: claimId -> audioOverviewUploadClaims
+  completeVerified [shared guard]: claimId -> audioOverviewUploadClaims
+
+audioOverviewUploads
+  begin [shared guard]: claimId -> audioOverviewUploadClaims
+  cleanupExpired [shared guard]
+  cleanupUserClaims [shared guard]: userId -> identifier or key
+  discard [shared guard]: claimIds -> audioOverviewUploadClaims
+  finalize [shared guard]: claimId -> audioOverviewUploadClaims, userId -> identifier or key
+  finishVerifiedAbort [shared guard]: claimId -> audioOverviewUploadClaims, userId -> identifier or key
+  getAbortContext [shared guard]: claimId -> audioOverviewUploadClaims, userId -> identifier or key
+  getCompletionContext [shared guard]: claimId -> audioOverviewUploadClaims, userId -> identifier or key
+  prepare [shared guard]: taskId -> tasks
+  reserveVerifiedAbort [shared guard]: claimId -> audioOverviewUploadClaims, userId -> identifier or key
+
+audioOverviewV2
+  appendAlignmentSegments [specific authority]: alignmentId -> audioOverviewAlignments, jobId -> audioOverviewJobs, segments.utteranceId -> audioOverviewUtterances
+  completeAlignment [shared guard]: alignmentId -> audioOverviewAlignments, jobId -> audioOverviewJobs
+  createPlan [shared guard]: claims.claimId -> identifier or key, jobId -> audioOverviewJobs, manifest.entries.displayReference -> identifier or key, manifest.entries.documentId -> documents, manifest.entries.objectKey -> identifier or key, manifest.entries.sourceId -> documents, manifest.entries.sourceId -> folders, manifest.entries.sourceId -> learnSourceSnapshots, outline.plannedSourceIds -> identifier or key, scenes.sceneId -> audioOverviewScenes, scenes.utterances.claimIds -> identifier or key, scenes.utterances.verification.utteranceId -> identifier or key
+  deleteEpisodeBatch [shared guard]: overviewId -> audioOverviews, userId -> identifier or key
+  failAlignment [shared guard]: alignmentId -> audioOverviewAlignments, jobId -> audioOverviewJobs
+  getForWorkflow [shared guard]: jobId -> audioOverviewJobs
+  getPlaybackByShareToken [shared guard]
+  getPlaybackByShareTokenDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  getPlaybackForOwner [shared guard]: overviewId -> audioOverviews
+  getPlaybackForOwnerDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, overviewId -> audioOverviews
+  listAlignmentSegments [shared guard]: alignmentId -> audioOverviewAlignments, jobId -> audioOverviewJobs
+  publishFinalArtifact [shared guard]: artifact.objectKey -> identifier or key, jobId -> audioOverviewJobs
+  recordSceneEvaluation [shared guard]: artifact.objectKey -> identifier or key, artifact.rendererRequestId -> identifier or key, jobId -> audioOverviewJobs, sceneId -> audioOverviewScenes
+  resolveMediaByShareToken [shared guard]
+  resolveMediaByShareTokenDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  resolveMediaByShareTokenPreparation [shared guard]: idempotencyKey -> identifier or key
+  resolveMediaForOwner [shared guard]: artifactId -> audioOverviewAudioArtifacts
+  resolveMediaForOwnerDelivery [shared guard]: artifactId -> audioOverviewAudioArtifacts, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  resolveMediaForOwnerPreparation [shared guard]: artifactId -> audioOverviewAudioArtifacts, idempotencyKey -> identifier or key
+
+audioOverviews
+  createCourseScopedOverview [shared guard]: folderId -> folders, sourceDocumentIds -> documents, taskId -> tasks, turns.uploadClaimId -> audioOverviewUploadClaims
+  createWithTurns [shared guard]: folderId -> folders, sourceDocumentIds -> documents, taskId -> tasks, turns.uploadClaimId -> audioOverviewUploadClaims
+  deleteFolderOverviews [specific authority]: folderId -> folders, userId -> identifier or key
+  deleteOverview [shared guard]: id -> audioOverviews
+  deleteOverviewBatch [shared guard]: overviewId -> audioOverviews, userId -> identifier or key
+  deleteUserOverviews [shared guard]: userId -> identifier or key
+  getByShareToken [shared guard]
+  getByShareTokenDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  getCourseScopedOverview [shared guard]: id -> audioOverviews
+  getCourseScopedOverviewDelivery [shared guard]: id -> audioOverviews, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  getInterjectionMetadata [shared guard]: id -> audioOverviews
+  getTurnUrls [shared guard]: id -> audioOverviews
+  getTurnUrlsByShareToken [shared guard]
+  getTurnUrlsByShareTokenDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  getTurnUrlsDelivery [shared guard]: id -> audioOverviews, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  getWithTurns [shared guard]: id -> audioOverviews
+  getWithTurnsDelivery [shared guard]: id -> audioOverviews, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  listByFolder [shared guard]: folderId -> folders
+  listByRoom [shared guard]: roomId -> audioOverviewRooms
+  publishOverview [shared guard]: id -> audioOverviews
+  unpublishOverview [shared guard]: id -> audioOverviews
+
+calendarConnections
+  beginDisconnectForUser [shared guard]: leaseToken -> identifier or key, userId -> identifier or key
+  beginOAuthRevoke [shared guard]: leaseToken -> identifier or key
+  disconnect [shared guard]
+  expireAccessTokenForCleanup [shared guard]: userId -> identifier or key
+  finalizeOAuthRevocation [shared guard]: leaseToken -> identifier or key
+  getByUser [shared guard]
+  getConnectedUserPage [shared guard]
+  getConnectionByIdForCleanup [shared guard]
+  getConnectionByUser [shared guard]: userId -> identifier or key
+  getConnectionForDisconnectByUser [shared guard]: userId -> identifier or key
+  getTokens [shared guard]: userId -> identifier or key
+  hasConnectionForUser [shared guard]: userId -> identifier or key
+  recordDisconnectBatch [shared guard]: deletedEventIds -> calendarEvents, deletedProjectionIds -> calendarProjections, leaseToken -> identifier or key
+  updatePreferences [shared guard]
+  updateTokens [shared guard]: accessToken -> identifier or key, refreshToken -> identifier or key, userId -> identifier or key
+  upsertConnection [shared guard]: accessToken -> identifier or key, refreshToken -> identifier or key
+
+calendarEventCleanup
+  claim [shared guard]: cleanupJobId -> calendarEventCleanupJobs
+  expedite [shared guard]: cleanupJobId -> calendarEventCleanupJobs
+  getStatus [shared guard]: cleanupJobId -> calendarEventCleanupJobs
+  isOperationAvailable [shared guard]: courseId -> courses, operationKey -> identifier or key, userId -> identifier or key
+  processOne [specific authority]: cleanupJobId -> calendarEventCleanupJobs
+  purgeTerminal [shared guard]
+  recordFailure [shared guard]: cleanupJobId -> calendarEventCleanupJobs
+  recordSuccess [shared guard]: cleanupJobId -> calendarEventCleanupJobs
+  reserve [shared guard]: calendarEventId -> identifier or key, courseId -> courses, operationKey -> identifier or key, userId -> identifier or key
+  retryDeadLetter [shared guard]: cleanupJobId -> calendarEventCleanupJobs
+  sweepDue [shared guard]
+
+calendarEvents
+  checkMissedSessions [shared guard]
+  checkMissedSessionsForUser [shared guard]: userId -> identifier or key
+  commitCreateWithCompensation [shared guard]: calendarEventId -> identifier or key, cleanupJobId -> calendarEventCleanupJobs, courseId -> courses, userId -> identifier or key
+  commitReschedule [shared guard]: calendarEventId -> identifier or key, courseId -> courses, missedEventId -> calendarEvents, userId -> identifier or key
+  commitRescheduleWithCompensation [shared guard]: calendarEventId -> identifier or key, cleanupJobId -> calendarEventCleanupJobs, courseId -> courses, missedEventId -> calendarEvents, userId -> identifier or key
+  continueDisconnect [shared guard]
+  continueSyncCalendar [shared guard]: userId -> identifier or key
+  create [shared guard]: calendarEventId -> identifier or key, courseId -> courses, userId -> identifier or key
+  createRescheduled [shared guard]: calendarEventId -> identifier or key, courseId -> courses, userId -> identifier or key
+  deleteByCourse [shared guard]: courseId -> courses
+  deleteByUser [shared guard]: userId -> identifier or key
+  disconnectCalendar [shared guard]
+  getAllByUserPage [shared guard]: userId -> identifier or key
+  getDisconnectBatch [shared guard]: leaseToken -> identifier or key
+  getMissedCandidatesPage [shared guard]: userId -> identifier or key
+  getProjectionDisconnectBatch [shared guard]: leaseToken -> identifier or key
+  listByCourse [shared guard]: courseId -> courses
+  listByUser [shared guard]
+  listScheduled [shared guard]
+  reserveOperationAndCalendarSlot [shared guard]: calendarEventId -> identifier or key, courseId -> courses, operationKey -> identifier or key, userId -> identifier or key
+  startDisconnectForUser [shared guard]: userId -> identifier or key
+  syncCalendar [shared guard]
+  updateStatus [shared guard]: eventId -> calendarEvents
+
+contentFlags
+  flagFlashcard [shared guard]: cardId -> flashcardRoomCards
+  flagQuizQuestion [shared guard]: questionId -> quizQuestions
+  getFlagRateForCourse [shared guard]: courseId -> courses
+  unflagFlashcard [shared guard]: cardId -> flashcardRoomCards
+  unflagQuizQuestion [shared guard]: questionId -> quizQuestions
+
+conversations
+  createConversation [shared guard]: folderId -> folders
+  deleteConversation [shared guard]: id -> conversations
+  getConversation [shared guard]: id -> conversations
+  getMostRecentForFolder [shared guard]: folderId -> folders
+  listRecentForUser [shared guard]
+
+courseDeletion
+  claimProviderBatch [shared guard]: jobId -> courseDeletionJobs, leaseToken -> identifier or key
+  get [shared guard]: jobId -> courseDeletionJobs
+  process [specific authority]: jobId -> courseDeletionJobs
+  recordProviderBatch [shared guard]: deletedEventIds -> calendarEvents, jobId -> courseDeletionJobs, leaseToken -> identifier or key
+  resumeStale [shared guard]
+  runLocalBatch [shared guard]: jobId -> courseDeletionJobs
+  start [shared guard]: courseId -> courses, userId -> identifier or key
+
+courseSections
+  checkPreFetchStatus [shared guard]: courseId -> courses
+  completeSection [shared guard]: sectionId -> courseSections (stored section.contentBlocks[].entityId via assertSectionTeaching)
+  create [shared guard]: courseId -> courses
+  finalizeSectionGeneration [shared guard]: audioEntityId -> audioOverviews, quizData.questions.sourceDocumentId -> documents, sectionId -> courseSections, sourcePins.documentId -> documents, taskId -> tasks (stored section.contentBlocks[].entityId via assertSectionTeaching; audioEntityId via assertBlockInputs; quizData.questions[].sourceDocumentId via teachingDocuments)
+  get [shared guard]: id -> courseSections (stored section.contentBlocks[].entityId via assertSectionTeaching)
+  getDelivery [shared guard]: id -> courseSections, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key (stored section.contentBlocks[].entityId via assertSectionTeaching)
+  getForGeneration [shared guard]: sectionId -> courseSections (stored section.contentBlocks[].entityId via assertSectionTeaching; stored courseSourceDocs.documentId via teachingDocuments)
+  getNextSection [shared guard]: courseId -> courses (stored section.contentBlocks[].entityId via assertSectionTeaching)
+  getNextSectionDelivery [shared guard]: courseId -> courses, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key (stored section.contentBlocks[].entityId via assertSectionTeaching)
+  getOfflineCachePayload [shared guard]: courseId -> courses, folderId -> folders, sectionId -> courseSections (stored section.contentBlocks[].entityId via assertSectionTeaching)
+  getOfflineCachePayloadDelivery [shared guard]: courseId -> courses, folderId -> folders, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, sectionId -> courseSections (stored section.contentBlocks[].entityId via assertSectionTeaching)
+  listByCourse [shared guard]: courseId -> courses (stored section.contentBlocks[].entityId via assertSectionTeaching)
+  listByCourseDelivery [shared guard]: courseId -> courses, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key (stored section.contentBlocks[].entityId via assertSectionTeaching)
+  markReady [shared guard]: contentBlocks.entityId -> audioOverviews, contentBlocks.entityId -> flashcardRooms, contentBlocks.entityId -> quizzes, sectionId -> courseSections (stored section.contentBlocks[].entityId via assertSectionTeaching; contentBlocks[].entityId via assertBlockInputs)
+  markSectionFailed [shared guard]: sectionId -> courseSections
+  remove [shared guard]: sectionId -> courseSections (stored section.contentBlocks[].entityId via assertSectionTeaching)
+  reviewSection [shared guard]: sectionId -> courseSections (stored section.contentBlocks[].entityId via assertSectionTeaching)
+  setOfflineAvailable [shared guard]: sectionId -> courseSections (stored section.contentBlocks[].entityId via assertSectionTeaching)
+  triggerPreFetch [shared guard]: courseId -> courses
+  updateKnowledgeType [shared guard]: sectionId -> courseSections (stored section.contentBlocks[].entityId via assertSectionTeaching)
+  updateOrder [shared guard]: courseId -> courses, sectionIds -> courseSections (stored section.contentBlocks[].entityId via assertSectionTeaching)
+  updateTitle [shared guard]: sectionId -> courseSections (stored section.contentBlocks[].entityId via assertSectionTeaching)
+
+courseSourceDocs
+  listByCourse [shared guard]: courseId -> courses
+
+courses
+  create [shared guard]: documentIds -> documents, folderId -> folders
+  deleteCourse [specific authority]: id -> courses
+  finalizeOutline [shared guard]: courseId -> courses
+  get [shared guard]: id -> courses
+  getById [shared guard]: courseId -> courses
+  getCalendarLinkTarget [shared guard]: courseId -> courses, userId -> identifier or key
+  getCalendarSyncPage [shared guard]: userId -> identifier or key
+  getDelivery [shared guard]: id -> courses, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  listByFolder [shared guard]: folderId -> folders
+  listByFolderDelivery [shared guard]: folderId -> folders, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  listByUser [shared guard]
+  listByUserDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  markFailed [shared guard]: courseId -> courses
+  startCourse [shared guard]: courseId -> courses
+  updateOutline [shared guard]: courseId -> courses
+  updatePace [shared guard]: courseId -> courses
+
+dataExport
+  authorizePersonalExport [specific authority]: authorizationId -> learnAssessmentExposures, documentId -> documents
+  getAttemptAnswersPage [specific authority]: attemptId -> quizAttempts, authorizationId -> learnAssessmentExposures
+  getCourseSourceDocsPage [specific authority]: authorizationId -> learnAssessmentExposures, courseId -> courses
+  getDocumentDownloadUrl [specific authority]: authorizationId -> learnAssessmentExposures, documentId -> documents
+  getExportMetadata [specific authority]
+  getResponseReceiptPage [specific authority]: authorizationId -> learnAssessmentExposures
+  getUserDataPage [specific authority]: authorizationId -> learnAssessmentExposures
+
+documentActions
+  ingestDocument [shared guard]: documentId -> documents, folderId -> folders, taskId -> tasks, userId -> identifier or key
+  ingestText [shared guard]: documentId -> documents, folderId -> folders, taskId -> tasks, userId -> identifier or key
+  performCleanupAttempt [specific authority]: documentId -> documents, r2Key -> identifier or key, userId -> identifier or key
+  performPilotCleanupAttempt [specific authority]: id -> pendingCleanup
+  pollIndexingStatus [shared guard]: documentId -> documents, jobId -> audioOverviewJobs, jobId -> learnJobs
+  startDocumentIndexing [shared guard]: documentId -> documents
+  updateDocumentAiSearchMetadata [shared guard]: documentId -> documents, expectedJobId -> identifier or key, folderId -> folders, r2Key -> identifier or key, userId -> identifier or key
+
+documentImports
+  importDocumentFromUrl [shared guard]: folderId -> folders
+
+documents
+  assignDocumentIndexJob [shared guard]: expectedFolderId -> folders, expectedIndexJobId -> identifier or key, expectedR2Key -> identifier or key, id -> documents, indexJobId -> identifier or key
+  commitIngestionFailure [shared guard]: id -> documents, r2Key -> identifier or key, taskId -> tasks
+  countsByFolder [shared guard]
+  createDocument [shared guard]: folderId -> folders
+  createDocumentFromSource [shared guard]: folderId -> folders
+  createDocumentFromText [shared guard]: folderId -> folders
+  deleteDocument [shared guard]: id -> documents
+  enqueueFailedDocumentCleanup [shared guard]: documentId -> documents, r2Key -> identifier or key, userId -> identifier or key
+  finalizeDocumentIndexing [shared guard]: expectedFolderId -> folders, expectedIndexJobId -> identifier or key, expectedR2Key -> identifier or key, id -> documents
+  generateUploadUrl [shared guard]
+  getDocument [shared guard]: id -> documents
+  getTeachingScope [shared guard]: courseId -> courses, documentIds -> documents, folderId -> folders
+  listDocumentsByFolder [shared guard]: folderId -> folders
+  moveDocument [shared guard]: destinationFolderId -> folders, id -> documents
+  prepareAudioOverviewSourceRepair [shared guard]: documentId -> documents, expectedR2Key -> identifier or key, orchestrationToken -> identifier or key
+  removeFailedDocument [shared guard]: id -> documents
+  updateDocumentFilename [shared guard]: id -> documents
+  updateDocumentStatus [shared guard]: id -> documents, indexJobId -> identifier or key, r2Key -> identifier or key
+
+flashcardRooms
+  createCard [shared guard]: metadata.source.documentId -> documents, roomId -> flashcardRooms
+  createCourseScopedRoom [specific authority]: folderId -> folders, userId -> identifier or key
+  createRoom [shared guard]: folderId -> folders
+  deleteCard [shared guard]: cardId -> flashcardRoomCards
+  deleteRoom [shared guard]: roomId -> flashcardRooms
+  generateRoomCards [shared guard]: cards.metadata.source.documentId -> documents, roomId -> flashcardRooms, sourcePins.documentId -> documents
+  getRoom [shared guard]: roomId -> flashcardRooms
+  getRoomDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, roomId -> flashcardRooms
+  getRoomVersion [shared guard]: versionId -> flashcardRoomVersions
+  getRoomVersionDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, versionId -> flashcardRoomVersions
+  listRoomsByFolder [shared guard]: folderId -> folders
+  listRoomVersions [shared guard]: roomId -> flashcardRooms
+  listRoomVersionsDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, roomId -> flashcardRooms
+  renameRoom [shared guard]: roomId -> flashcardRooms
+  reorderCards [shared guard]: order.cardId -> flashcardRoomCards, roomId -> flashcardRooms
+  restoreRoomVersion [shared guard]: roomId -> flashcardRooms, versionId -> flashcardRoomVersions
+  updateCard [shared guard]: cardId -> flashcardRoomCards, metadata.source.documentId -> documents
+
+folders
+  backfillFolderDefaults [shared guard]
+  createFolder [shared guard]
+  createSubfolder [shared guard]: parentId -> folders
+  deleteFolder [specific authority]: id -> folders
+  getFolder [shared guard]: id -> folders
+  getFolderDescendantCounts [shared guard]: id -> folders
+  listAllFolders [shared guard]
+  listChildFolders [shared guard]: parentId -> folders
+  listSubtree [shared guard]: folderId -> folders
+  listTopLevelFolders [shared guard]
+  renameFolder [shared guard]: id -> folders
+  resolveScope [specific authority]: fileIds -> documents, folderIds -> folders, rootFolderId -> folders
+  resumeStaleFolderDeletionJobs [shared guard]
+  runFolderDeletionBatch [shared guard]: jobId -> folderDeletionJobs
+  searchScopeItems [shared guard]: rootFolderId -> folders
+  setPreferredMainPane [shared guard]: folderId -> folders
+  setReferenceScope [specific authority]: folderId -> folders, scope.fileIds -> documents, scope.folderIds -> folders
+  updateFolder [shared guard]: id -> folders
+
+learnActivityEventRetention
+  purgeExpiredLearnActivityEvents [ordinary sweep]: userId -> identifier or key
+
+learnAdaptive
+  applyOverride [shared guard]: activityId -> learningThreadActivities, idempotencyKey -> identifier or key, threadId -> learningThreads
+  convertContributionToActivity [shared guard]: contributionId -> learningThreadContributions, idempotencyKey -> identifier or key, threadId -> learningThreads
+  decideReflectionNextMove [shared guard]: activityId -> learningThreadActivities, idempotencyKey -> identifier or key, threadId -> learningThreads
+  deleteArtifact [shared guard]: artifactId -> learningThreadArtifacts, idempotencyKey -> identifier or key, threadId -> learningThreads
+  endThread [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
+  getArtifactCanvas [shared guard]: threadId -> learningThreads
+  getArtifactCanvasDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, threadId -> learningThreads
+  getMemory [shared guard]: threadId -> learningThreads
+  getReflectionCanvas [shared guard]: threadId -> learningThreads
+  getReflectionCanvasDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, threadId -> learningThreads
+  getThread [shared guard]: threadId -> learningThreads
+  inspectContributionSource [shared guard]: source.id -> audioOverviews, source.id -> documents, source.id -> flashcardRoomVersions, source.id -> messages, source.id -> quizzes
+  leaveThread [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
+  listPromotionProposals [shared guard]: threadId -> learningThreads
+  listResumeCandidates [shared guard]
+  listThreadArtifacts [shared guard]: threadId -> learningThreads
+  listThreadContributions [shared guard]: threadId -> learningThreads
+  listThreadHistory [shared guard]
+  recordContribution [shared guard]: evidenceSnapshotId -> learnSourceSnapshots, idempotencyKey -> identifier or key, threadId -> learningThreads (normalized source.feature and source.id before loadContributionSource)
+  requestPromotion [shared guard]: activityId -> learningThreadActivities, artifactId -> learningThreadArtifacts, idempotencyKey -> identifier or key, threadId -> learningThreads
+  requestThreadDeletion [specific authority]: threadId -> learningThreads
+  resumeThread [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
+  saveArtifact [shared guard]: activityId -> learningThreadActivities, artifactId -> learningThreadArtifacts, idempotencyKey -> identifier or key, threadId -> learningThreads
+  setIntent [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
+  setMemoryPreference [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
+  submitResponse [specific authority]: activityId -> learningThreadActivities, assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses, threadId -> learningThreads
+
+learnAdaptiveAccess
+  adaptiveStatus [shared guard]
+  setCohortEntitlement [shared guard]
+  setLocalE2eEntitlement [shared guard]
+
+learnAdaptiveActivities
+  commitActivityPlan [shared guard]: accessibilityMetadata.focusTargetTestId -> identifier or key, activityId -> learningThreadActivities, blueprintRevisionId -> learnBlueprintRevisions, decisionInputs.priorActivityId -> learningThreadActivities, decisionInputs.priorAttemptId -> masteryAttempts, decisionInputs.priorAttemptId -> quizAttempts, evidenceReferences.claimId -> sessionContentClaims, evidenceReferences.sourceSnapshotId -> learnSourceSnapshots, evidenceReferences.supportId -> learnClaimSupports, idempotencyKey -> identifier or key, learningVoidId -> learningVoids, objectiveId -> learnObjectives, replacesActivityId -> learningThreadActivities, sessionContentId -> sessionContent, threadId -> learningThreads
+  replayActivityPlan [shared guard]: activityId -> learningThreadActivities
+
+learnAdaptiveCanvas
+  attachReadySession [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  attachWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  deliverCanvasWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, checkReference -> identifier or key, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, threadId -> learningThreads
+  getCanvas [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, checkReference -> identifier or key, threadId -> learningThreads
+  getCanvasDelivery [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, checkReference -> identifier or key, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, threadId -> learningThreads
+  getCanvasSubmissionAuthority [specific authority]: activityId -> learningThreadActivities, submissionId -> learnResponses, threadId -> learningThreads
+  listDueChecks [shared guard]
+  prepareCanvasSession [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  prepareCanvasWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  recordCanvasSubmissionOutcome [specific authority]: activityId -> learningThreadActivities, submissionId -> learnResponses, threadId -> learningThreads
+  reportRenderFailure [shared guard]: activityId -> learningThreadActivities, threadId -> learningThreads
+  startCanvasSession [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  startCanvasWithinBudget [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  submitCanvasResponse [specific authority]: activityId -> learningThreadActivities, assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions, threadId -> learningThreads
+  submitCanvasWithinBudget [specific authority]: activityId -> learningThreadActivities, assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions, threadId -> learningThreads
+
+learnAdaptiveClarifications
+  getInitialDecision [shared guard]: threadId -> learningThreads
+  prepareInitialDecision [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
+  resolveClarification [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
+
+learnAdaptiveCommands
+  detachV2CanvasHistory [specific authority]: threadId -> learningThreads, userId -> identifier or key
+  redactExpiredReceiptResults [shared guard]
+  runThreadDeletionJob [specific authority]: jobId -> learnAdaptiveThreadDeletionJobs
+
+learnAdaptiveContributionRetention
+  purgeUnavailableContributions [ordinary sweep]: userId -> identifier or key
+
+learnAdaptiveDrafts
+  createThreadDraft [shared guard]: idempotencyKey -> identifier or key, sourceScope.documentId -> documents, sourceScope.folderId -> folders
+  getThreadDraft [shared guard]: threadId -> learningThreads
+
+learnAdaptiveEvidence
+  getActivityEvidence [shared guard]: activityId -> learningThreadActivities
+  getThreadActivityEvidence [shared guard]: activityId -> learningThreadActivities, threadId -> learningThreads
+  getThreadActivityEvidenceDelivery [shared guard]: activityId -> learningThreadActivities, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, threadId -> learningThreads
+
+learnAdaptiveExperiment
+  assignForThread [shared guard]: threadId -> learningThreads
+  evaluateGuardrails [shared guard]: snapshotKey -> identifier or key
+  freezeAnalysisPlan [shared guard]
+  getGuardrailStatus [shared guard]: threadId -> learningThreads
+  getMyStatus [shared guard]: threadId -> learningThreads
+  getRollbackSignal [shared guard]
+  recordApproval [shared guard]: engineeringReference -> identifier or key, productAnalyticsReference -> identifier or key, productReference -> identifier or key, qaReference -> identifier or key
+
+learnAdaptiveRecovery
+  continueDraft [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
+  getDiagnosticCanvas [shared guard]: threadId -> learningThreads
+  recordDiagnosticRendered [shared guard]: activityId -> learningThreadActivities, threadId -> learningThreads
+  submitDiagnosticResponse [shared guard]: activityId -> learningThreadActivities, idempotencyKey -> identifier or key, threadId -> learningThreads
+
+learnAdaptiveRouting
+  decideNextActivity [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
+  replayDecision [shared guard]: decisionId -> learnActivityDecisions
+
+learnProfile
+  getProfile [shared guard]
+  setTimezone [shared guard]
+  updateDailyReviewCap [shared guard]
+
+learnV2Access
+  recordTodayDeliveryCoverage [shared guard]
+  setCohortEntitlement [shared guard]
+  setTodayDeliveryAvailability [shared guard]
+  status [shared guard]
+
+learnV2ArtifactLineage
+  resolve [shared guard]: reference.artifact.id -> audioOverviewInterjections, reference.artifact.id -> audioOverviewInterjectionsV2, reference.artifact.id -> audioOverviews, reference.artifact.id -> courseSections, reference.artifact.id -> documents, reference.artifact.id -> flashcardRoomVersions, reference.artifact.id -> learnMeasurementItems, reference.artifact.id -> learnMeasurementScoringSpecs, reference.artifact.id -> learningThreadArtifacts, reference.artifact.id -> quizQuestions, reference.artifact.id -> sessionContentBlocks
+  resolveForRecord [shared guard]: ownerRecord.id -> audioOverviewJobs, ownerRecord.id -> documents, reference.artifact.id -> audioOverviewInterjections, reference.artifact.id -> audioOverviewInterjectionsV2, reference.artifact.id -> audioOverviews, reference.artifact.id -> courseSections, reference.artifact.id -> documents, reference.artifact.id -> flashcardRoomVersions, reference.artifact.id -> learnMeasurementItems, reference.artifact.id -> learnMeasurementScoringSpecs, reference.artifact.id -> learningThreadArtifacts, reference.artifact.id -> quizQuestions, reference.artifact.id -> sessionContentBlocks
+
+learnV2Assessments
+  deliverAssessmentStateWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
+  deliverAssessmentWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
+  getAssessment [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities
+  getAssessmentDelivery [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
+  getAssessmentState [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities
+  getAssessmentStateDelivery [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
+  getFeatureReadiness [specific authority]
+  getPostSealTeaching [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities
+  grantAssessmentDelivery [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
+  grantWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
+
+learnV2Assistance
+  admitHelp [specific authority]: audioSources.documentIds -> documents, idempotencyKey -> identifier or key, pilotReferences.id -> audioOverviewJobs, pilotReferences.id -> audioOverviews, pilotReferences.id -> conversations, pilotReferences.id -> courses, pilotReferences.id -> documents, pilotReferences.id -> folders, pilotReferences.id -> learnSourceSnapshots, pilotReferences.id -> learningThreads, pilotReferences.id -> learningVoids, pilotTarget.id -> audioOverviewJobs, pilotTarget.id -> audioOverviews, pilotTarget.id -> conversations, pilotTarget.id -> courses, pilotTarget.id -> documents, pilotTarget.id -> folders, pilotTarget.id -> learnSourceSnapshots, pilotTarget.id -> learningThreads, pilotTarget.id -> learningVoids, scope.references.id -> audioOverviewJobs, scope.references.id -> audioOverviews, scope.references.id -> conversations, scope.references.id -> courses, scope.references.id -> documents, scope.references.id -> folders, scope.references.id -> learnSourceSnapshots, scope.references.id -> learningThreads, scope.references.id -> learningVoids
+  authorizeAssistance [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
+  authorizeFileChat [specific authority]: fileIds -> documents, folderId -> folders, frozen.documentId -> documents, frozen.folderId -> folders, frozen.r2Key -> identifier or key, idempotencyKey -> identifier or key
+  authorizePracticeAssistance [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, target.responseSlotId -> learnResponseSlots
+  deliverHelp [specific authority]: idempotencyKey -> identifier or key, pilotReferences.id -> audioOverviewJobs, pilotReferences.id -> audioOverviews, pilotReferences.id -> conversations, pilotReferences.id -> courses, pilotReferences.id -> documents, pilotReferences.id -> folders, pilotReferences.id -> learnSourceSnapshots, pilotReferences.id -> learningThreads, pilotReferences.id -> learningVoids, pilotTarget.id -> audioOverviewJobs, pilotTarget.id -> audioOverviews, pilotTarget.id -> conversations, pilotTarget.id -> courses, pilotTarget.id -> documents, pilotTarget.id -> folders, pilotTarget.id -> learnSourceSnapshots, pilotTarget.id -> learningThreads, pilotTarget.id -> learningVoids, scope.references.id -> audioOverviewJobs, scope.references.id -> audioOverviews, scope.references.id -> conversations, scope.references.id -> courses, scope.references.id -> documents, scope.references.id -> folders, scope.references.id -> learnSourceSnapshots, scope.references.id -> learningThreads, scope.references.id -> learningVoids
+
+learnV2Blueprints
+  beginBlueprintGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+  blockBlueprintGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+  commitBlueprintCandidate [shared guard]: candidate.objectives.gapSourceSnapshotIds -> learnSourceSnapshots, candidate.objectives.milestoneKey -> identifier or key, candidate.objectives.prerequisiteObjectiveKeys -> identifier or key, candidate.objectives.sourceSnapshotIds -> learnSourceSnapshots, jobId -> learnJobs, leaseToken -> identifier or key, providerResponseId -> identifier or key
+  configureBlueprintIntent [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
+  executeBlueprintGeneration [specific authority]: jobId -> learnJobs
+  failBlueprintGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+  getBlueprintGenerationInput [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+  getBlueprintGenerationJob [shared guard]: jobId -> learnJobs
+  getBlueprintMap [shared guard]: blueprintRevisionId -> learnBlueprintRevisions
+  leaseBlueprintGeneration [shared guard]: jobId -> learnJobs
+  markBlueprintProviderDispatchStarted [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key, supportingSourceSnapshotIds -> learnSourceSnapshots
+  recoverExpiredBlueprintJobs [shared guard]
+  resolveProviderOutcomeUnknown [shared guard]: jobId -> learnJobs
+  startBlueprintGeneration [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+  terminalizeBlueprintGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+
+learnV2Calendar
+  claimProviderCreate [shared guard]: leaseToken -> identifier or key, projectionId -> calendarProjections, userId -> identifier or key
+  commitProjection [shared guard]: leaseToken -> identifier or key, projectionId -> calendarProjections, userId -> identifier or key
+  getProjectionInput [shared guard]: studySessionId -> studySessions, userId -> identifier or key
+  getStatus [shared guard]
+  listProjections [shared guard]
+  markProjectionFailed [shared guard]: leaseToken -> identifier or key, projectionId -> calendarProjections, userId -> identifier or key
+  markProjectionReconciliationNeeded [shared guard]: projectionId -> calendarProjections, userId -> identifier or key
+  markProviderCreateAmbiguous [shared guard]: leaseToken -> identifier or key, projectionId -> calendarProjections, userId -> identifier or key
+  projectSession [specific authority]: studySessionId -> studySessions
+  reserveProjection [shared guard]: externalEventId -> identifier or key, studySessionId -> studySessions, userId -> identifier or key
+
+learnV2CalendarReconciliation
+  acceptWebhookHint [shared guard]: channelId -> identifier or key, resourceId -> documents
+  checkpointSyncPage [shared guard]: leaseToken -> identifier or key, pageToken -> identifier or key
+  clearStoppedWatch [shared guard]
+  commitSyncToken [shared guard]: leaseToken -> identifier or key, nextSyncToken -> identifier or key
+  commitWatch [shared guard]: channelId -> identifier or key, leaseToken -> identifier or key, resourceId -> documents
+  expireProposals [shared guard]
+  getConnectionForSync [shared guard]: userId -> identifier or key
+  getMaintenanceCandidates [shared guard]
+  getWatchStopBatch [shared guard]
+  listProposals [shared guard]
+  maintainConnections [shared guard]
+  markAttention [shared guard]
+  markWatchStopped [shared guard]: channelId -> identifier or key
+  purgeStoppedWatches [shared guard]
+  purgeWebhookReceipts [shared guard]
+  recordExternalChange [shared guard]: externalEventId -> identifier or key
+  rejectProposal [shared guard]: proposalId -> calendarReconciliationProposals
+  releaseSync [shared guard]: leaseToken -> identifier or key
+  renewWatch [shared guard]: userId -> identifier or key
+  reserveSync [shared guard]: leaseToken -> identifier or key
+  stopPendingWatches [shared guard]: userId -> identifier or key
+  syncConnection [shared guard]: pageToken -> identifier or key, userId -> identifier or key
+
+learnV2FolderManifests
+  continueCapture [shared guard]: manifestId -> learnFolderSourceManifests
+  freezeManifest [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, documentIds -> documents, folderIds -> folders, idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+  getLatestManifestForBlueprint [shared guard]: blueprintRevisionId -> learnBlueprintRevisions
+  getManifest [shared guard]: manifestId -> learnFolderSourceManifests
+  listManifestEntries [shared guard]: manifestId -> learnFolderSourceManifests
+  listManifestFolders [shared guard]: manifestId -> learnFolderSourceManifests
+
+learnV2Journey
+  deliverCurrentMissionWithinBudget [specific authority]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  deliverMissionWithinBudget [specific authority]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids, orchestrationToken -> identifier or key
+  getCurrentMission [shared guard]
+  getCurrentMissionDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  getMission [shared guard]: learningVoidId -> learningVoids
+  getMissionDelivery [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids, orchestrationToken -> identifier or key
+  getSessionCandidate [shared guard]: learningVoidId -> learningVoids, studySessionId -> studySessions
+  listHub [shared guard]
+
+learnV2Lifecycle
+  createBlueprintDraft [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+  createLearningVoid [shared guard]: folderId -> folders, idempotencyKey -> identifier or key
+  forkBlueprintDraft [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
+  getBlueprintRevision [shared guard]: blueprintRevisionId -> learnBlueprintRevisions
+  getLearningVoid [shared guard]: learningVoidId -> learningVoids
+  listLearningVoids [shared guard]
+  transitionBlueprintRevision [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
+  transitionLearningVoid [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+  updateLearningVoidDraft [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+
+learnV2MapCalibration
+  acceptBlueprintMap [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
+  acceptCalibrationSubmission [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, objectiveId -> learnObjectives
+  completeCalibration [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
+  finishCalibrationScoringFailure [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+  getCalibrationScoringInput [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, jobId -> learnJobs, leaseToken -> identifier or key, objectiveId -> learnObjectives
+  markCalibrationScoringDispatched [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+  recordCalibrationAttempt [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, objectiveId -> learnObjectives, providerResponseId -> identifier or key, scoredContentRevisionPins.sourceExcerptId -> identifier or key, scoredContentRevisionPins.sourceSnapshotId -> learnSourceSnapshots, scoredSourceSnapshotIds -> learnSourceSnapshots, scoringJobId -> learnJobs, scoringLeaseToken -> identifier or key
+  replaceDraftMap [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, candidate.objectives.gapSourceSnapshotIds -> learnSourceSnapshots, candidate.objectives.milestoneKey -> identifier or key, candidate.objectives.prerequisiteObjectiveKeys -> identifier or key, candidate.objectives.sourceSnapshotIds -> learnSourceSnapshots, candidate.objectives.splitFromObjectiveKey -> identifier or key, idempotencyKey -> identifier or key
+  reserveCalibrationScoring [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, objectiveId -> learnObjectives
+  submitCalibrationAttempt [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, objectiveId -> learnObjectives
+
+learnV2Mastery
+  acceptCompatibilityMasterySubmission [shared guard]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  acceptCompatibilityWithinBudget [specific authority]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  acceptMasterySubmission [specific authority]: submission.application.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.application.target.responseSlotId -> learnResponseSlots, submission.idempotencyKey -> identifier or key, submission.response.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.response.target.responseSlotId -> learnResponseSlots, submission.teachBack.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.teachBack.target.responseSlotId -> learnResponseSlots
+  acceptMasteryWithinBudget [specific authority]: submission.application.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.application.target.responseSlotId -> learnResponseSlots, submission.idempotencyKey -> identifier or key, submission.response.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.response.target.responseSlotId -> learnResponseSlots, submission.teachBack.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.teachBack.target.responseSlotId -> learnResponseSlots
+  acceptStoredTodayMasterySubmission [shared guard]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  acceptStoredTodayWithinBudget [specific authority]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  authorizeMasteryScoringIo [shared guard]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, jobId -> learnJobs, leaseToken -> identifier or key
+  beginMasteryScoring [shared guard]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  beginSealedMasteryScoring [specific authority]: submissionId -> learnResponses
+  cleanupExpiredMasteryScoringRateEvents [shared guard]
+  commitSealedMasteryAttempt [specific authority]: executionId -> learnScoringExecutions, submissionId -> learnResponses
+  failSealedMasteryScoring [specific authority]: leaseToken -> identifier or key, submissionId -> learnResponses
+  finishMasteryScoringFailure [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+  getMasteryScoringInput [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  getMasterySubmissionScoringState [specific authority]: idempotencyKey -> identifier or key, submissionId -> learnResponses
+  getSealedMasteryAttemptOutcome [specific authority]: attemptId -> masteryAttempts
+  getSealedMasteryScoringInput [specific authority]: submissionId -> learnResponses
+  markMasteryScoringDispatched [shared guard]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, jobId -> learnJobs, leaseToken -> identifier or key
+  recordAssistanceUse [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, studySessionId -> studySessions
+  recordMasteryAttempt [shared guard]: idempotencyKey -> identifier or key, providerResponseId -> identifier or key, scoredContentRevisionPins.claimId -> identifier or key, scoredContentRevisionPins.excerptLocator -> identifier or key, scoredContentRevisionPins.sourceExcerptId -> identifier or key, scoredContentRevisionPins.sourceSnapshotId -> learnSourceSnapshots, scoredContentRevisionPins.supportId -> identifier or key, scoredSourceSnapshotIds -> learnSourceSnapshots, scoringJobId -> learnJobs, scoringLeaseToken -> identifier or key, studySessionId -> studySessions
+  recordMasteryScoringPayload [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+  recordMasteryScoringReceipt [specific authority]: executionId -> learnScoringExecutions
+  recoverExpiredMasteryScoringJobs [shared guard]
+  registerSealedMasteryScoring [specific authority]: submissionId -> learnResponses
+  scoreMasterySubmission [specific authority]: idempotencyKey -> identifier or key, submissionId -> learnResponses
+  submitMasteryAttempt [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
+
+learnV2Measurement
+  enrollProspect [specific authority]: canvasActivityId -> learningThreadActivities, familyId -> learnMeasurementFamilies, studySessionId -> studySessions
+
+learnV2MeasurementDueWork
+  applyDelayedCheckWork [specific authority]: userId -> identifier or key, workId -> learnMeasurementDueWork
+  applyTodayAuthorityChange [specific authority]: workId -> learnMeasurementDueWork
+  closeInvalidatedTodayAdmission [specific authority]: authorityId -> learnMeasurementTodayAuthorities, opportunityId -> learnAssessmentOpportunities, userId -> identifier or key
+  closeLegacyDelayedCheck [specific authority]: opportunityId -> learnAssessmentOpportunities
+  continueDelayedCheckSweep [specific authority]: leaseId -> identifier or key
+  continueLegacyDelayedCloseSweep [specific authority]
+  listDelayedCheckFaults [specific authority]
+  materializeDelayedCheckEligibility [specific authority]: userId -> identifier or key
+  materializeEligibilityWithinBudget [specific authority]: userId -> identifier or key
+  processDelayedCheckWork [specific authority]: userId -> identifier or key, workId -> learnMeasurementDueWork
+  processTodayWorkBatch [specific authority]: items.userId -> identifier or key, items.workId -> learnMeasurementDueWork
+  requeueDelayedCheckWork [specific authority]: workIds -> learnMeasurementDueWork
+  retireVoidCheckWork [specific authority]: learningVoidId -> learningVoids, userId -> identifier or key, workId -> learnMeasurementDueWork
+  retryAdmissionWithinBudget [specific authority]: userId -> identifier or key
+  retryTodayCheckAdmission [specific authority]: userId -> identifier or key
+  sweepDelayedCheckEligibility [specific authority]
+
+learnV2MeasurementItems
+  beginFamilyGeneration [specific authority]: familyKey -> identifier or key, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  generateFamilyCandidates [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key
+  getUnusedReserve [specific authority]: excludedCaseIds -> learnAssessmentCases, familyId -> learnMeasurementFamilies
+  getValidatedFamily [specific authority]: familyId -> learnMeasurementFamilies
+  invalidateFamily [specific authority]: familyId -> learnMeasurementFamilies
+  publishFamily [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key
+  validateFamily [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key
+
+learnV2MeasurementReports
+  beginReportSnapshot [specific authority]: idempotencyKey -> identifier or key
+  buildReportBatch [specific authority]
+  commitBuildBatch [specific authority]: rows.snapshot.acceptance.submissionId -> learnResponses, rows.snapshot.assignment.familyId -> learnMeasurementFamilies, rows.snapshot.assignmentId -> learnMeasurementAssignments, rows.snapshot.blueprintRevisionId -> learnBlueprintRevisions, rows.snapshot.capabilityKey -> identifier or key, rows.snapshot.claim.basisAttemptId -> masteryAttempts, rows.snapshot.claim.claimKey -> identifier or key, rows.snapshot.clock.anchorEventId -> identifier or key, rows.snapshot.cold.attemptId -> masteryAttempts, rows.snapshot.cold.caseId -> learnAssessmentCases, rows.snapshot.cold.executionId -> learnScoringExecutions, rows.snapshot.cold.itemId -> learnMeasurementItems, rows.snapshot.cold.submissionId -> learnResponses, rows.snapshot.coldAcceptance.submissionId -> learnResponses, rows.snapshot.coldOpportunityId -> learnAssessmentOpportunities, rows.snapshot.coldReplacement.acceptance.submissionId -> learnResponses, rows.snapshot.coldReplacement.assessmentOpportunityId -> learnAssessmentOpportunities, rows.snapshot.coldReplacement.replacesOpportunityId -> learnAssessmentOpportunities, rows.snapshot.coldReplacement.result.attemptId -> masteryAttempts, rows.snapshot.coldReplacement.result.caseId -> learnAssessmentCases, rows.snapshot.coldReplacement.result.executionId -> learnScoringExecutions, rows.snapshot.coldReplacement.result.itemId -> learnMeasurementItems, rows.snapshot.coldReplacement.result.submissionId -> learnResponses, rows.snapshot.delayed.attemptId -> masteryAttempts, rows.snapshot.delayed.caseId -> learnAssessmentCases, rows.snapshot.delayed.executionId -> learnScoringExecutions, rows.snapshot.delayed.itemId -> learnMeasurementItems, rows.snapshot.delayed.submissionId -> learnResponses, rows.snapshot.delayedAcceptance.submissionId -> learnResponses, rows.snapshot.firstCheckOpportunityId -> learnAssessmentOpportunities, rows.snapshot.firstSlot.acceptance.submissionId -> learnResponses, rows.snapshot.firstSlot.clock.anchorEventId -> identifier or key, rows.snapshot.firstSlot.firstCheckOpportunityId -> learnAssessmentOpportunities, rows.snapshot.firstSlot.result.attemptId -> masteryAttempts, rows.snapshot.firstSlot.result.caseId -> learnAssessmentCases, rows.snapshot.firstSlot.result.executionId -> learnScoringExecutions, rows.snapshot.firstSlot.result.itemId -> learnMeasurementItems, rows.snapshot.firstSlot.result.submissionId -> learnResponses, rows.snapshot.firstSlot.stratum.familyId -> learnMeasurementFamilies, rows.snapshot.learnerKey -> identifier or key, rows.snapshot.learningVoidId -> learningVoids, rows.snapshot.objectiveId -> learnObjectives, rows.snapshot.originalOpportunityId -> learnAssessmentOpportunities, rows.snapshot.replacement.attemptId -> masteryAttempts, rows.snapshot.replacement.caseId -> learnAssessmentCases, rows.snapshot.replacement.executionId -> learnScoringExecutions, rows.snapshot.replacement.itemId -> learnMeasurementItems, rows.snapshot.replacement.submissionId -> learnResponses, rows.snapshot.replacementAcceptance.submissionId -> learnResponses, rows.snapshot.replacementClock.anchorEventId -> identifier or key, rows.snapshot.replacementOpportunityId -> learnAssessmentOpportunities, rows.snapshot.result.attemptId -> masteryAttempts, rows.snapshot.result.caseId -> learnAssessmentCases, rows.snapshot.result.executionId -> learnScoringExecutions, rows.snapshot.result.itemId -> learnMeasurementItems, rows.snapshot.result.submissionId -> learnResponses, rows.snapshot.stratum.familyId -> learnMeasurementFamilies, rows.userId -> identifier or key
+  dailyRefresh [specific authority]: idempotencyKey -> identifier or key
+  discoverReports [specific authority]
+  downloadReportPage [specific authority]
+  exportAggregateReport [specific authority]
+  exportReportPage [specific authority]
+  failReport [specific authority]
+  finalizeReport [specific authority]
+  getReport [specific authority]
+  getReportCells [specific authority]
+  pinReportOwners [specific authority]
+  prepareComputedReport [specific authority]
+  purgeExpiredAccessAudits [specific authority]
+  readBuildState [specific authority]
+  readEvidenceLinkPage [specific authority]: submissionId -> learnResponses
+  readInventoryPage [specific authority]
+  readInventoryRecord [specific authority]: factId -> learnMeasurementReportFacts
+  readReportCells [specific authority]
+  readReportManifest [specific authority]
+  readReportView [specific authority]
+  readSourcePage [specific authority]
+  requestReport [specific authority]: idempotencyKey -> identifier or key
+  saveCellPage [specific authority]
+  saveSourcePage [specific authority]: rows.snapshot.acceptance.submissionId -> learnResponses, rows.snapshot.assignment.familyId -> learnMeasurementFamilies, rows.snapshot.assignmentId -> learnMeasurementAssignments, rows.snapshot.blueprintRevisionId -> learnBlueprintRevisions, rows.snapshot.capabilityKey -> identifier or key, rows.snapshot.claim.basisAttemptId -> masteryAttempts, rows.snapshot.claim.claimKey -> identifier or key, rows.snapshot.clock.anchorEventId -> identifier or key, rows.snapshot.cold.attemptId -> masteryAttempts, rows.snapshot.cold.caseId -> learnAssessmentCases, rows.snapshot.cold.executionId -> learnScoringExecutions, rows.snapshot.cold.itemId -> learnMeasurementItems, rows.snapshot.cold.submissionId -> learnResponses, rows.snapshot.coldAcceptance.submissionId -> learnResponses, rows.snapshot.coldOpportunityId -> learnAssessmentOpportunities, rows.snapshot.coldReplacement.acceptance.submissionId -> learnResponses, rows.snapshot.coldReplacement.assessmentOpportunityId -> learnAssessmentOpportunities, rows.snapshot.coldReplacement.replacesOpportunityId -> learnAssessmentOpportunities, rows.snapshot.coldReplacement.result.attemptId -> masteryAttempts, rows.snapshot.coldReplacement.result.caseId -> learnAssessmentCases, rows.snapshot.coldReplacement.result.executionId -> learnScoringExecutions, rows.snapshot.coldReplacement.result.itemId -> learnMeasurementItems, rows.snapshot.coldReplacement.result.submissionId -> learnResponses, rows.snapshot.delayed.attemptId -> masteryAttempts, rows.snapshot.delayed.caseId -> learnAssessmentCases, rows.snapshot.delayed.executionId -> learnScoringExecutions, rows.snapshot.delayed.itemId -> learnMeasurementItems, rows.snapshot.delayed.submissionId -> learnResponses, rows.snapshot.delayedAcceptance.submissionId -> learnResponses, rows.snapshot.firstCheckOpportunityId -> learnAssessmentOpportunities, rows.snapshot.firstSlot.acceptance.submissionId -> learnResponses, rows.snapshot.firstSlot.clock.anchorEventId -> identifier or key, rows.snapshot.firstSlot.firstCheckOpportunityId -> learnAssessmentOpportunities, rows.snapshot.firstSlot.result.attemptId -> masteryAttempts, rows.snapshot.firstSlot.result.caseId -> learnAssessmentCases, rows.snapshot.firstSlot.result.executionId -> learnScoringExecutions, rows.snapshot.firstSlot.result.itemId -> learnMeasurementItems, rows.snapshot.firstSlot.result.submissionId -> learnResponses, rows.snapshot.firstSlot.stratum.familyId -> learnMeasurementFamilies, rows.snapshot.learnerKey -> identifier or key, rows.snapshot.learningVoidId -> learningVoids, rows.snapshot.objectiveId -> learnObjectives, rows.snapshot.originalOpportunityId -> learnAssessmentOpportunities, rows.snapshot.replacement.attemptId -> masteryAttempts, rows.snapshot.replacement.caseId -> learnAssessmentCases, rows.snapshot.replacement.executionId -> learnScoringExecutions, rows.snapshot.replacement.itemId -> learnMeasurementItems, rows.snapshot.replacement.submissionId -> learnResponses, rows.snapshot.replacementAcceptance.submissionId -> learnResponses, rows.snapshot.replacementClock.anchorEventId -> identifier or key, rows.snapshot.replacementOpportunityId -> learnAssessmentOpportunities, rows.snapshot.result.attemptId -> masteryAttempts, rows.snapshot.result.caseId -> learnAssessmentCases, rows.snapshot.result.executionId -> learnScoringExecutions, rows.snapshot.result.itemId -> learnMeasurementItems, rows.snapshot.result.submissionId -> learnResponses, rows.snapshot.stratum.familyId -> learnMeasurementFamilies, rows.userId -> identifier or key
+  sealReport [specific authority]
+  validateEvidenceBatch [specific authority]: linkIds -> learnResponseEvidenceLinks, submissionId -> learnResponses
+
+learnV2PilotRetirement
+  clearInventoryFrontier [specific authority]: markerId -> learnPilotFolderTombstones, walkId -> identifier or key
+  deleteVoid [specific authority]: learningVoidId -> learningVoids
+  readActivationInventoryPage [specific authority]: cursor.markerId -> learnPilotFolderTombstones, cursor.rowId -> identifier or key, cursor.traversal.path.id -> table-discriminated scope, cursor.traversal.path.ownerId -> identifier or key, cursor.traversal.spill.topId -> learnPilotInventoryFrontiers, cursor.traversal.spill.walkId -> identifier or key, markerId -> learnPilotFolderTombstones
+  resumeStale [specific authority]
+  runBatch [specific authority]: markerId -> learnPilotFolderTombstones, userId -> identifier or key
+
+learnV2PilotSpaces
+  assertActionTarget [specific authority]: ownerId -> identifier or key, targets.id -> table-discriminated scope
+  assertRouteTarget [specific authority]: references.id -> audioOverviewJobs, references.id -> audioOverviews, references.id -> conversations, references.id -> courses, references.id -> documents, references.id -> folders, references.id -> learnSourceSnapshots, references.id -> learningThreads, references.id -> learningVoids, targets.id -> table-discriminated scope
+  closeWithdrawnChecks [specific authority]: markerId -> learnPilotFolderTombstones, proofId -> learnSeparationProofs
+  create [specific authority]: idempotencyKey -> identifier or key
+  get [specific authority]: learningVoidId -> learningVoids
+  publishCanvasManifest [specific authority]: learningVoidId -> learningVoids
+  resumeStaleWithdrawals [specific authority]
+  withdrawProof [specific authority]: proofId -> learnSeparationProofs
+
+learnV2Plans
+  acceptPlanPreview [shared guard]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
+  createPlanPreview [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+  editPlanPreview [shared guard]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
+  getPlanPreview [shared guard]: studyPlanRevisionId -> studyPlanRevisions
+  markExpiredSessionsMissed [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+  markExpiredWithinBudget [specific authority]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+  markSessionMissedWithinBudget [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  markStudySessionMissed [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  reflowFutureIncomplete [specific authority]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
+  reflowWithinBudget [specific authority]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
+
+learnV2PostSealTeaching
+  getPostSealCitationSource [specific authority]: postSealReference.assessmentOpportunityId -> learnAssessmentOpportunities
+  openPractice [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities
+  publishFeedback [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities
+  publishTeaching [specific authority]: submissionId -> learnResponses
+  purgeAccess [specific authority]: userId -> identifier or key
+
+learnV2Responses
+  acceptResponse [specific authority]: idempotencyKey -> identifier or key, response.target.assessmentOpportunityId -> learnAssessmentOpportunities, response.target.responseSlotId -> learnResponseSlots
+  acceptResponseWithinBudget [specific authority]: idempotencyKey -> identifier or key, response.target.assessmentOpportunityId -> learnAssessmentOpportunities, response.target.responseSlotId -> learnResponseSlots
+  getResponseState [specific authority]: target.assessmentOpportunityId -> learnAssessmentOpportunities, target.responseSlotId -> learnResponseSlots
+  terminalizeResponse [specific authority]: idempotencyKey -> identifier or key, target.assessmentOpportunityId -> learnAssessmentOpportunities, target.responseSlotId -> learnResponseSlots
+  terminalizeResponseWithinBudget [specific authority]: idempotencyKey -> identifier or key, target.assessmentOpportunityId -> learnAssessmentOpportunities, target.responseSlotId -> learnResponseSlots
+
+learnV2Retention
+  deleteFolderFoundation [specific authority]: folderId -> folders, userId -> identifier or key
+  deleteVoidReportRows [specific authority]: learningVoidId -> learningVoids, userId -> identifier or key
+  invalidateReportRows [specific authority]: userId -> identifier or key
+  purgeAdaptiveCopies [specific authority]: activityId -> learningThreadActivities, threadId -> learningThreads, userId -> identifier or key
+  purgeContentCopies [specific authority]: sessionContentId -> sessionContent, userId -> identifier or key
+  purgeExpiredResponseRejections [specific authority]
+  purgeFolderDocumentManifestHeaders [specific authority]: documentId -> documents, userId -> identifier or key
+  purgeFolderDocumentSources [specific authority]: documentId -> documents, userId -> identifier or key
+  purgeFolderManifestFolder [specific authority]: folderId -> folders, userId -> identifier or key
+  purgeLegacyObjectiveCopies [specific authority]: objectiveId -> learnObjectives, sourceSnapshotId -> learnSourceSnapshots, userId -> identifier or key
+  purgeLegacySourceCopies [specific authority]: sourceSnapshotId -> learnSourceSnapshots, userId -> identifier or key
+  purgeResponseCopies [specific authority]: submissionId -> learnResponses, userId -> identifier or key
+  purgeScopedActivityCopies [specific authority]: source.id -> documents, source.id -> folders, threadId -> learningThreads, userId -> identifier or key
+  purgeSourceEvidence [specific authority]: sourceIdentityId -> learnSourceIdentities, userId -> identifier or key
+
+learnV2Search
+  acquireDispatchLease [shared guard]: executionToken -> identifier or key, reservationId -> searchReservations
+  authorizeDispatch [shared guard]: executionToken -> identifier or key, reservationId -> searchReservations
+  cleanupExpiredUndispatched [shared guard]
+  consume [shared guard]: executionToken -> identifier or key, providerRequestId -> identifier or key, reservationId -> searchReservations
+  markAmbiguous [shared guard]: executionToken -> identifier or key, reservationId -> searchReservations
+  quotaStatus [shared guard]: learningVoidId -> learningVoids
+  reconcileFromUsageEvidence [shared guard]: idempotencyKey -> identifier or key, reservationId -> searchReservations
+  reconcileUsageUnavailable [shared guard]: idempotencyKey -> identifier or key, reservationId -> searchReservations
+  releasePreDispatch [shared guard]: executionToken -> identifier or key, reservationId -> searchReservations
+  replayOrReserve [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
+
+learnV2SearchActions
+  reconcileSearchReservation [specific authority]: idempotencyKey -> identifier or key, reservationId -> searchReservations
+  searchPublicWeb [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+
+learnV2SessionContent
+  beginSessionContentGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+  commitSessionContentCandidate [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key
+  deliverStudyWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, studySessionId -> studySessions
+  executeSessionContentGeneration [specific authority]: jobId -> learnJobs
+  getSessionContent [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, studySessionId -> studySessions
+  getSessionContentDelivery [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, studySessionId -> studySessions
+  getSessionContentGenerationInput [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+  leaseSessionContentGeneration [shared guard]: jobId -> learnJobs
+  markSessionContentDispatchStarted [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+  markSessionContentVerifierDispatchStarted [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+  publishPilotLesson [specific authority]: studySessionId -> studySessions
+  recordMeaningfulActivityStarted [specific authority]: studySessionId -> studySessions
+  recordSessionContentProviderResponse [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key, providerResponseId -> identifier or key
+  recoverExpiredSessionContentJobs [shared guard]
+  retrySessionContentGeneration [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  startStudySession [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  startStudyWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  terminalizeSessionContentGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+
+learnV2SourceActions
+  fetchAndPrepareSourceForReview [specific authority]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
+  fetchSource [specific authority]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
+
+learnV2Sources
+  acceptSource [shared guard]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
+  commitFetchResult [shared guard]: idempotencyKey -> identifier or key, leaseId -> learnSourceFetchLeases, leaseToken -> identifier or key, result.publicLocator -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
+  getSource [shared guard]: sourceSnapshotId -> learnSourceSnapshots
+  listSourceReview [shared guard]: blueprintRevisionId -> learnBlueprintRevisions
+  listSourceReviewDelivery [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  listSources [shared guard]: learningVoidId -> learningVoids
+  markUnavailable [shared guard]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
+  prepareFetchedSourceForReview [shared guard]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
+  prepareFolderSource [shared guard]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
+  prepareFolderSourceForReview [shared guard]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
+  recordEvaluation [shared guard]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
+  registerCandidate [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+  rejectSource [shared guard]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
+  releaseFetchLease [shared guard]: leaseId -> learnSourceFetchLeases, leaseToken -> identifier or key
+  replayOrAcquireFetch [shared guard]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
+
+learnV2Today
+  getCheckPointers [shared guard]
+  getToday [shared guard]
+  recordCheckPresentation [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities
+  recordPresentationWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities
+
+learnV2Upgrade
+  upgradeLegacyCourse [shared guard]: idempotencyKey -> identifier or key, legacyCourseId -> courses
+
+lib/adaptiveLearnAccess
+  checkAdaptiveJobAdmission [shared guard]
+
+messages
+  appendMessage [shared guard]: conversationId -> conversations, interjectionContext.interjectionId -> audioOverviewInterjections, interjectionContext.overviewId -> audioOverviews, provenance.references.id -> documents, provenance.references.id -> folders
+  listByConversation [shared guard]: conversationId -> conversations
+  replayByConversation [shared guard]: conversationId -> conversations, idempotencyKey -> identifier or key
+
+migrations
+  migrateLegacyFlashcards [shared guard]
+
+quizAnswerAssessments
+  claimBatch [specific authority]: assessmentIds -> quizAnswerAssessments, attemptId -> quizAttempts, claimId -> identifier or key
+  claimShadowBatch [specific authority]: assessmentIds -> quizAnswerAssessments, attemptId -> quizAttempts, claimId -> identifier or key
+  listPendingForAttempt [specific authority]: attemptId -> quizAttempts
+  listPendingForShadowAttempt [specific authority]: attemptId -> quizAttempts
+  recordAvailable [specific authority]: attemptId -> quizAttempts, results.assessmentId -> quizAnswerAssessments, results.claimId -> identifier or key
+  recordShadowAvailable [specific authority]: attemptId -> quizAttempts, results.assessmentId -> quizAnswerAssessments, results.claimId -> identifier or key
+  recordShadowUnavailable [specific authority]: assessmentIds -> quizAnswerAssessments, attemptId -> quizAttempts, claimId -> identifier or key
+  recordUnavailable [specific authority]: assessmentIds -> quizAnswerAssessments, attemptId -> quizAttempts, claimId -> identifier or key
+
+quizGrading
+  claimBatch [shared guard]: attemptId -> quizAttempts
+  commitBatch [shared guard]: attemptId -> quizAttempts, claimId -> identifier or key, results.assessmentId -> quizAnswerAssessments
+  dispatchBatch [specific authority]: attemptId -> quizAttempts, claimId -> identifier or key, items.assessmentId -> quizAnswerAssessments
+  failBatch [shared guard]: attemptId -> quizAttempts, claimId -> identifier or key, items.assessmentId -> quizAnswerAssessments
+  gradeAttempt [shared guard]: attemptId -> quizAttempts
+  markDispatched [shared guard]: attemptId -> quizAttempts, claimId -> identifier or key, items.assessmentId -> quizAnswerAssessments
+  recoverBatch [shared guard]: assessmentIds -> quizAnswerAssessments, attemptId -> quizAttempts, claimId -> identifier or key
+  requestGradingRetry [shared guard]: attemptId -> quizAttempts
+  selfAssess [shared guard]: attemptAnswerId -> attemptAnswers
+
+quizzes
+  abandonAttempt [shared guard]: attemptId -> quizAttempts
+  addQuestion [shared guard]: quizId -> quizzes
+  completeAttempt [shared guard]: attemptId -> quizAttempts
+  createCourseScopedQuiz [specific authority]: courseId -> courses, folderId -> folders, questions.sourceDocumentId -> documents, userId -> identifier or key
+  createWithQuestions [shared guard]: folderId -> folders, questions.sourceDocumentId -> documents, sourcePins.documentId -> documents (questions[].sourceDocumentId via owned source documents and folder scope)
+  deleteQuestion [shared guard]: questionId -> quizQuestions
+  deleteQuiz [shared guard]: quizId -> quizzes
+  drainQuizDeletion [shared guard]: quizId -> quizzes
+  getAttemptResults [shared guard]: attemptId -> quizAttempts
+  getAttemptResultsDelivery [shared guard]: attemptId -> quizAttempts, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  getQuizHistory [shared guard]: quizId -> quizzes
+  getWithQuestions [shared guard]: id -> quizzes
+  getWithQuestionsDelivery [shared guard]: id -> quizzes, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  listAttempts [shared guard]: quizId -> quizzes
+  listByFolder [shared guard]: folderId -> folders
+  startAttempt [shared guard]: quizId -> quizzes
+  submitAllAnswers [shared guard]: answers.questionId -> quizQuestions, attemptId -> quizAttempts
+  submitAnswer [shared guard]: attemptId -> quizAttempts, questionId -> quizQuestions
+  submitAttempt [shared guard]: answers.questionId -> quizQuestions, quizId -> quizzes
+  updateQuestion [shared guard]: questionId -> quizQuestions
+  updateQuiz [shared guard]: quizId -> quizzes
+
+rateLimits
+  cleanupExpired [shared guard]
+  consume [shared guard]
+
+reviewItems
+  completeReviewSession [shared guard]: idempotencyKey -> identifier or key
+  extractFromSection [shared guard]: courseId -> courses, sectionId -> courseSections, userId -> identifier or key
+  getReviewBacklogCount [shared guard]
+  listBySection [shared guard]: sectionId -> courseSections
+  listBySectionDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, sectionId -> courseSections
+  listDueForUser [shared guard]
+  listDueForUserDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  listDueWithContext [shared guard]
+  listDueWithContextDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  submitReview [shared guard]: idempotencyKey -> identifier or key, reviewItemId -> reviewItems
+
+tasks
+  cancel [shared guard]: taskId -> tasks
+  claimAudioOverviewGeneration [shared guard]: taskId -> tasks
+  cleanupTerminalTasks [shared guard]
+  complete [shared guard]: result -> opaque input, taskId -> tasks
+  create [shared guard]: folderId -> folders, metadata -> opaque input
+  createInternal [shared guard]: folderId -> folders, metadata -> opaque input, userId -> identifier or key
+  dismiss [shared guard]: taskId -> tasks
+  fail [shared guard]: taskId -> tasks
+  failAudioOverviewGeneration [shared guard]: taskId -> tasks
+  get [shared guard]: taskId -> tasks
+  listByFolder [shared guard]: folderId -> folders
+  markComplete [shared guard]: result -> opaque input, taskId -> tasks
+  markFailed [shared guard]: taskId -> tasks
+  requestAudioOverview [shared guard]: folderId -> folders, scope.documentIds -> documents
+  retry [shared guard]: taskId -> tasks
+  setProgress [shared guard]: taskId -> tasks
+  updateProgress [shared guard]: taskId -> tasks
+
+users
+  getDailyQuota [shared guard]
+  getUser [shared guard]
+  incrementDailyQuota [shared guard]
+  upsertUser [shared guard]"
+`;
+
+exports[`schema scope references have a pilot retirement policy 1`] = `
+"attemptAnswers [attempt]
+  attemptId -> quizAttempts
+  questionId -> quizQuestions
+audioOverviewAlignmentSegments [owner]
+  alignmentId -> audioOverviewAlignments
+  episodeId -> audioOverviewEpisodes
+  jobId -> audioOverviewJobs
+  sceneId -> audioOverviewScenes
+  utteranceId -> audioOverviewUtterances
+audioOverviewAlignments [owner]
+  artifactId -> audioOverviewAudioArtifacts
+  episodeId -> audioOverviewEpisodes
+  jobId -> audioOverviewJobs
+audioOverviewAudioArtifacts [owner]
+  episodeId -> audioOverviewEpisodes
+  interjectionId -> audioOverviewInterjectionsV2
+  jobId -> audioOverviewJobs
+  sceneId -> audioOverviewScenes
+audioOverviewClaimLedgers [owner]
+  jobId -> audioOverviewJobs
+  taskId -> tasks
+audioOverviewClaimSources [owner]
+  claimRecordId -> audioOverviewClaims
+  jobId -> audioOverviewJobs
+  ledgerId -> audioOverviewClaimLedgers
+  manifestEntryId -> audioOverviewSourceManifestEntries
+audioOverviewClaims [owner]
+  jobId -> audioOverviewJobs
+  ledgerId -> audioOverviewClaimLedgers
+audioOverviewEpisodes [owner]
+  alignmentId -> audioOverviewAlignments
+  claimLedgerId -> audioOverviewClaimLedgers
+  compatibilityOverviewId -> audioOverviews
+  finalArtifactId -> audioOverviewAudioArtifacts
+  folderId -> folders
+  jobId -> audioOverviewJobs
+  outlineId -> audioOverviewOutlines
+  roomId -> audioOverviewRooms
+  sourceManifestId -> audioOverviewSourceManifests
+  taskId -> tasks
+audioOverviewInterjectionSources [owner]
+  episodeId -> audioOverviewEpisodes
+  interjectionId -> audioOverviewInterjectionsV2
+  manifestEntryId -> audioOverviewSourceManifestEntries
+  utteranceId -> audioOverviewInterjectionUtterances
+audioOverviewInterjectionUtterances [owner]
+  episodeId -> audioOverviewEpisodes
+  evidenceQuotes.sourceId -> documents
+  evidenceQuotes.sourceId -> folders
+  evidenceQuotes.sourceId -> learnSourceSnapshots
+  interjectionId -> audioOverviewInterjectionsV2
+audioOverviewInterjections [owner]
+  audioOverviewId -> audioOverviews
+  chatMessageId -> messages
+  taskId -> tasks
+audioOverviewInterjectionsV2 [owner]
+  artifactId -> audioOverviewAudioArtifacts
+  audioOverviewId -> audioOverviews
+  episodeId -> audioOverviewEpisodes
+  jobId -> audioOverviewJobs
+  sourceManifestId -> audioOverviewSourceManifests
+audioOverviewJobTurns [owner]
+  jobId -> audioOverviewJobs
+  taskId -> tasks
+  uploadClaimId -> audioOverviewUploadClaims
+audioOverviewJobs [owner]
+  folderId -> folders
+  roomId -> audioOverviewRooms
+  sourceDocumentIds -> documents
+  taskId -> tasks
+audioOverviewLearningObjectives [owner]
+  jobId -> audioOverviewJobs
+  outlineId -> audioOverviewOutlines
+audioOverviewOutlineSources [owner]
+  jobId -> audioOverviewJobs
+  manifestEntryId -> audioOverviewSourceManifestEntries
+  outlineId -> audioOverviewOutlines
+audioOverviewOutlines [owner]
+  jobId -> audioOverviewJobs
+  taskId -> tasks
+audioOverviewRooms [owner]
+  conversationId -> conversations
+  folderId -> folders
+audioOverviewSceneQualityGates [owner]
+  artifactId -> audioOverviewAudioArtifacts
+  episodeId -> audioOverviewEpisodes
+  jobId -> audioOverviewJobs
+  sceneId -> audioOverviewScenes
+audioOverviewScenes [owner]
+  audioArtifactId -> audioOverviewAudioArtifacts
+  episodeId -> audioOverviewEpisodes
+  jobId -> audioOverviewJobs
+audioOverviewSourceManifestEntries [owner]
+  documentId -> documents
+  jobId -> audioOverviewJobs
+  manifestId -> audioOverviewSourceManifests
+  sourceId -> documents
+  sourceId -> folders
+  sourceId -> learnSourceSnapshots
+audioOverviewSourceManifests [owner]
+  folderId -> folders
+  jobId -> audioOverviewJobs
+  taskId -> tasks
+audioOverviewUploadClaims [owner]
+  jobTurnId -> audioOverviewJobTurns
+  taskId -> tasks
+audioOverviewUtteranceClaims [owner]
+  claimRecordId -> audioOverviewClaims
+  episodeId -> audioOverviewEpisodes
+  jobId -> audioOverviewJobs
+  utteranceId -> audioOverviewUtterances
+audioOverviewUtteranceSources [owner]
+  episodeId -> audioOverviewEpisodes
+  jobId -> audioOverviewJobs
+  manifestEntryId -> audioOverviewSourceManifestEntries
+  utteranceId -> audioOverviewUtterances
+audioOverviewUtterances [owner]
+  episodeId -> audioOverviewEpisodes
+  jobId -> audioOverviewJobs
+  sceneId -> audioOverviewScenes
+audioOverviews [owner]
+  episodeId -> audioOverviewEpisodes
+  finalArtifactId -> audioOverviewAudioArtifacts
+  folderId -> folders
+  roomId -> audioOverviewRooms
+  scopeDocIds -> documents
+  sourceDocumentIds -> documents
+  taskId -> tasks
+calendarEventCleanupJobs [owner]
+  courseId -> courses
+calendarEvents [owner]
+  courseId -> courses
+calendarProjections [owner]
+  studyPlanRevisionId -> studyPlanRevisions
+  studySessionId -> studySessions
+calendarReconciliationProposals [owner]
+  projectionId -> calendarProjections
+calendarWatchChannels [owner]
+  resourceId -> documents
+conversations [owner]
+  folderId -> folders
+courseDeletionJobs [owner]
+  courseId -> courses
+courseSections [owner]
+  contentBlocks.entityId -> audioOverviews
+  contentBlocks.entityId -> flashcardRooms
+  contentBlocks.entityId -> quizzes
+  courseId -> courses
+  taskId -> tasks
+courseSourceDocs [owner]
+  courseId -> courses
+  documentId -> documents
+  folderId -> folders
+courses [owner]
+  folderId -> folders
+  taskId -> tasks
+documents [owner]
+  folderId -> folders
+  taskId -> tasks
+flashcardRoomCards [owner]
+  metadata.source.documentId -> documents
+  roomId -> flashcardRooms
+  sourceDocumentId -> documents
+flashcardRoomVersions [owner]
+  roomId -> flashcardRooms
+flashcardRooms [owner]
+  activeVersionId -> flashcardRoomVersions
+  folderId -> folders
+  legacySetId -> flashcardSets
+  migratedFromSetId -> flashcardSets
+flashcardSets [owner]
+  folderId -> folders
+flashcardVersionCards [owner]
+  metadata.source.documentId -> documents
+  roomId -> flashcardRooms
+  sourceDocumentId -> documents
+  versionId -> flashcardRoomVersions
+flashcards [owner]
+  setId -> flashcardSets
+  sourceDocumentId -> documents
+folderDeletionJobs [owner]
+  rootFolderId -> folders
+folderDeletionQueue [owner]
+  folderId -> folders
+  jobId -> folderDeletionJobs
+folders [owner]
+  parentId -> folders
+  pilotSpaceId -> learningVoids
+  referenceScope.fileIds -> documents
+  referenceScope.folderIds -> folders
+learnActivityCommandReceipts [owner]
+  threadId -> learningThreads
+learnActivityDecisions [owner]
+  activityId -> learningThreadActivities
+  overrideApplication.overrideId -> learnActivityOverrides
+  overrideApplication.sourceActivityId -> learningThreadActivities
+  threadId -> learningThreads
+learnActivityEvents [owner]
+  activityId -> learningThreadActivities
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  attemptId -> masteryAttempts
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  submissionId -> learnResponses
+  threadId -> learningThreads
+learnActivityEvidenceLinks [owner]
+  activityId -> learningThreadActivities
+  sourceSnapshotId -> learnSourceSnapshots
+  threadId -> learningThreads
+learnActivityOverrides [owner]
+  activityId -> learningThreadActivities
+  consumedDecisionId -> learnActivityDecisions
+  threadId -> learningThreads
+learnAdaptiveThreadDeletionJobs [owner]
+  threadId -> learningThreads
+learnArtifactCaseBindings [owner]
+  caseId -> learnAssessmentCases
+  lineageId -> learnArtifactLineages
+learnArtifactLineageOrigins [owner]
+  lineageId -> learnArtifactLineages
+  originLineageId -> learnArtifactLineages
+learnArtifactLineages [owner]
+  artifact.id -> audioOverviewInterjections
+  artifact.id -> audioOverviewInterjectionsV2
+  artifact.id -> audioOverviews
+  artifact.id -> courseSections
+  artifact.id -> documents
+  artifact.id -> flashcardRoomVersions
+  artifact.id -> learnMeasurementItems
+  artifact.id -> learnMeasurementScoringSpecs
+  artifact.id -> learningThreadArtifacts
+  artifact.id -> quizQuestions
+  artifact.id -> sessionContentBlocks
+  nextId -> learnArtifactLineages
+  pilotSpaceId -> learningVoids
+  publication.validationId -> learnArtifactValidations
+  validationId -> learnArtifactValidations
+learnArtifactSourceLinks [owner]
+  dependency.documentId -> documents
+  dependency.folderId -> folders
+  dependency.sourceExcerptId -> learnSourceExcerpts
+  dependency.sourceSnapshotId -> learnSourceSnapshots
+  lineageId -> learnArtifactLineages
+learnArtifactValidations [owner]
+  lineageId -> learnArtifactLineages
+learnAssessmentCases [owner]
+  artifactIdentityValidationId -> learnArtifactValidations
+  identityValidationId -> learnMeasurementValidations
+  pilotSpaceId -> learningVoids
+learnAssessmentExposures [owner]
+  activityId -> learningThreadActivities
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  assignmentId -> learnMeasurementAssignments
+  blueprintRevisionId -> learnBlueprintRevisions
+  caseId -> learnAssessmentCases
+  familyId -> learnMeasurementFamilies
+  itemId -> learnMeasurementItems
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  practiceHelp.practiceBindingId -> learnPostSealPracticeBindings
+  practiceHelp.responseSlotId -> learnResponseSlots
+  studySessionId -> studySessions
+  threadId -> learningThreads
+learnAssessmentOpportunities [owner]
+  assessmentPins.caseId -> learnAssessmentCases
+  assessmentPins.itemPins.caseId -> learnAssessmentCases
+  assessmentPins.itemPins.familyId -> learnMeasurementFamilies
+  assessmentPins.itemPins.itemId -> learnMeasurementItems
+  assessmentPins.itemPins.publicationValidationId -> learnMeasurementValidations
+  assessmentPins.itemPins.scoringSpecId -> learnMeasurementScoringSpecs
+  assignmentId -> learnMeasurementAssignments
+  authoritativeAttemptId -> masteryAttempts
+  blueprintRevisionId -> learnBlueprintRevisions
+  contextPins.canvas.activityId -> learningThreadActivities
+  contextPins.canvas.threadId -> learningThreads
+  contextPins.sessionContentId -> sessionContent
+  contextPins.studyPlanId -> studyPlans
+  contextPins.studyPlanRevisionId -> studyPlanRevisions
+  contextPins.studySessionId -> studySessions
+  deliveryGrantId -> learnAssessmentExposures
+  firstCheckClaim.basisAttemptId -> masteryAttempts
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  pilotDeliverySessionId -> studySessions
+  purpose.assignmentId -> learnMeasurementAssignments
+  purpose.basisAttemptId -> masteryAttempts
+  purpose.clock.anchorEventId -> learnResponses
+  replacementBinding.assessmentOpportunityId -> learnAssessmentOpportunities
+  replacesOpportunityId -> learnAssessmentOpportunities
+  scoringJobId -> learnJobs
+  submissionId -> learnResponses
+  workPlanPinId -> learnPlanWorkPins
+learnBlueprintRevisions [owner]
+  blueprintId -> learnBlueprints
+  generationSupportingSourceSnapshotIds -> learnSourceSnapshots
+  learningVoidId -> learningVoids
+learnBlueprints [owner]
+  learningVoidId -> learningVoids
+learnClaimSupports [owner]
+  sessionContentClaimId -> sessionContentClaims
+  sourceExcerptId -> learnSourceExcerpts
+  sourceSnapshotId -> learnSourceSnapshots
+learnFolderSourceManifestEntries [owner]
+  documentId -> documents
+  folderId -> folders
+  manifestId -> learnFolderSourceManifests
+  sourceIdentityId -> learnSourceIdentities
+  sourceSnapshotId -> learnSourceSnapshots
+learnFolderSourceManifestFolders [owner]
+  folderId -> folders
+  manifestId -> learnFolderSourceManifests
+  parentFolderId -> folders
+learnFolderSourceManifests [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  explicitDocumentIds -> documents
+  learningVoidId -> learningVoids
+  rootFolderId -> folders
+learnJobs [owner]
+  adaptiveActivityId -> learningThreadActivities
+  adaptiveThreadId -> learningThreads
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  blueprintRevisionId -> learnBlueprintRevisions
+  dispatchSupportingSourceSnapshotIds -> learnSourceSnapshots
+  familyId -> learnMeasurementFamilies
+  itemId -> learnMeasurementItems
+  learningVoidId -> learningVoids
+  publicationValidationId -> learnMeasurementValidations
+  studyPlanRevisionId -> studyPlanRevisions
+  studySessionId -> studySessions
+  submissionId -> learnResponses
+learnLifecycleReceipts [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
+learnMasteryScoringRateEvents [owner]
+  jobId -> learnJobs
+learnMeasurementAssignments [owner]
+  allocation.cold.caseId -> learnAssessmentCases
+  allocation.cold.familyId -> learnMeasurementFamilies
+  allocation.cold.itemId -> learnMeasurementItems
+  allocation.cold.publicationValidationId -> learnMeasurementValidations
+  allocation.cold.scoringSpecId -> learnMeasurementScoringSpecs
+  allocation.day30.caseId -> learnAssessmentCases
+  allocation.day30.familyId -> learnMeasurementFamilies
+  allocation.day30.itemId -> learnMeasurementItems
+  allocation.day30.publicationValidationId -> learnMeasurementValidations
+  allocation.day30.scoringSpecId -> learnMeasurementScoringSpecs
+  allocation.day7.caseId -> learnAssessmentCases
+  allocation.day7.familyId -> learnMeasurementFamilies
+  allocation.day7.itemId -> learnMeasurementItems
+  allocation.day7.publicationValidationId -> learnMeasurementValidations
+  allocation.day7.scoringSpecId -> learnMeasurementScoringSpecs
+  allocation.delayed.caseId -> learnAssessmentCases
+  allocation.delayed.familyId -> learnMeasurementFamilies
+  allocation.delayed.itemId -> learnMeasurementItems
+  allocation.delayed.publicationValidationId -> learnMeasurementValidations
+  allocation.delayed.scoringSpecId -> learnMeasurementScoringSpecs
+  anchorEventId -> learnResponses
+  blueprintRevisionId -> learnBlueprintRevisions
+  familyId -> learnMeasurementFamilies
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  pilotSpaceId -> learningVoids
+learnMeasurementClaims [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  itemId -> learnMeasurementItems
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  scoringSpecId -> learnMeasurementScoringSpecs
+learnMeasurementDueWork [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  assignmentId -> learnMeasurementAssignments
+  indexingDocumentId -> documents
+  invalidatedFamilyId -> learnMeasurementFamilies
+  learningVoidId -> learningVoids
+  todayAuthorityChange.except -> learnAssessmentOpportunities
+  todayAuthorityId -> learnMeasurementTodayAuthorities
+  workPlanPinId -> learnPlanWorkPins
+learnMeasurementFamilies [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  pilotSpaceId -> learningVoids
+  validationId -> learnMeasurementValidations
+learnMeasurementItems [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  caseId -> learnAssessmentCases
+  familyId -> learnMeasurementFamilies
+  generationJobId -> learnJobs
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  publicationValidationId -> learnMeasurementValidations
+  scoringSpecId -> learnMeasurementScoringSpecs
+learnMeasurementReportFacts [owner]
+  fact.assessmentOpportunityId -> learnAssessmentOpportunities
+  fact.assignmentId -> learnMeasurementAssignments
+  fact.attemptId -> masteryAttempts
+  fact.basisAttemptId -> masteryAttempts
+  fact.blueprintRevisionId -> learnBlueprintRevisions
+  fact.clock.anchorEventId -> learnResponses
+  fact.executionId -> learnScoringExecutions
+  fact.firstCheckOpportunityId -> learnAssessmentOpportunities
+  fact.firstSlot.clock.anchorEventId -> learnResponses
+  fact.firstSlot.firstCheckOpportunityId -> learnAssessmentOpportunities
+  fact.firstSlot.stratum.familyId -> learnMeasurementFamilies
+  fact.integrityEventId -> learnResponseIntegrityEvents
+  fact.objectiveId -> learnObjectives
+  fact.slot.clock.anchorEventId -> learnResponses
+  fact.slot.firstCheckOpportunityId -> learnAssessmentOpportunities
+  fact.slot.stratum.familyId -> learnMeasurementFamilies
+  fact.snapshot.attemptId -> masteryAttempts
+  fact.snapshot.caseId -> learnAssessmentCases
+  fact.snapshot.executionId -> learnScoringExecutions
+  fact.snapshot.familyId -> learnMeasurementFamilies
+  fact.snapshot.itemId -> learnMeasurementItems
+  fact.snapshot.submissionId -> learnResponses
+  fact.stratum.familyId -> learnMeasurementFamilies
+  fact.submissionId -> learnResponses
+  learningVoidId -> learningVoids
+learnMeasurementReportRows [owner]
+  assignmentId -> learnMeasurementAssignments
+  learningVoidId -> learningVoids
+  snapshot.acceptance.submissionId -> learnResponses
+  snapshot.assignment.familyId -> learnMeasurementFamilies
+  snapshot.assignmentId -> learnMeasurementAssignments
+  snapshot.blueprintRevisionId -> learnBlueprintRevisions
+  snapshot.claim.basisAttemptId -> masteryAttempts
+  snapshot.clock.anchorEventId -> learnResponses
+  snapshot.cold.attemptId -> masteryAttempts
+  snapshot.cold.caseId -> learnAssessmentCases
+  snapshot.cold.executionId -> learnScoringExecutions
+  snapshot.cold.itemId -> learnMeasurementItems
+  snapshot.cold.submissionId -> learnResponses
+  snapshot.coldAcceptance.submissionId -> learnResponses
+  snapshot.coldOpportunityId -> learnAssessmentOpportunities
+  snapshot.coldReplacement.acceptance.submissionId -> learnResponses
+  snapshot.coldReplacement.assessmentOpportunityId -> learnAssessmentOpportunities
+  snapshot.coldReplacement.replacesOpportunityId -> learnAssessmentOpportunities
+  snapshot.coldReplacement.result.attemptId -> masteryAttempts
+  snapshot.coldReplacement.result.caseId -> learnAssessmentCases
+  snapshot.coldReplacement.result.executionId -> learnScoringExecutions
+  snapshot.coldReplacement.result.itemId -> learnMeasurementItems
+  snapshot.coldReplacement.result.submissionId -> learnResponses
+  snapshot.delayed.attemptId -> masteryAttempts
+  snapshot.delayed.caseId -> learnAssessmentCases
+  snapshot.delayed.executionId -> learnScoringExecutions
+  snapshot.delayed.itemId -> learnMeasurementItems
+  snapshot.delayed.submissionId -> learnResponses
+  snapshot.delayedAcceptance.submissionId -> learnResponses
+  snapshot.firstCheckOpportunityId -> learnAssessmentOpportunities
+  snapshot.firstSlot.acceptance.submissionId -> learnResponses
+  snapshot.firstSlot.clock.anchorEventId -> learnResponses
+  snapshot.firstSlot.firstCheckOpportunityId -> learnAssessmentOpportunities
+  snapshot.firstSlot.result.attemptId -> masteryAttempts
+  snapshot.firstSlot.result.caseId -> learnAssessmentCases
+  snapshot.firstSlot.result.executionId -> learnScoringExecutions
+  snapshot.firstSlot.result.itemId -> learnMeasurementItems
+  snapshot.firstSlot.result.submissionId -> learnResponses
+  snapshot.firstSlot.stratum.familyId -> learnMeasurementFamilies
+  snapshot.learningVoidId -> learningVoids
+  snapshot.objectiveId -> learnObjectives
+  snapshot.originalOpportunityId -> learnAssessmentOpportunities
+  snapshot.replacement.attemptId -> masteryAttempts
+  snapshot.replacement.caseId -> learnAssessmentCases
+  snapshot.replacement.executionId -> learnScoringExecutions
+  snapshot.replacement.itemId -> learnMeasurementItems
+  snapshot.replacement.submissionId -> learnResponses
+  snapshot.replacementAcceptance.submissionId -> learnResponses
+  snapshot.replacementClock.anchorEventId -> learnResponses
+  snapshot.replacementOpportunityId -> learnAssessmentOpportunities
+  snapshot.result.attemptId -> masteryAttempts
+  snapshot.result.caseId -> learnAssessmentCases
+  snapshot.result.executionId -> learnScoringExecutions
+  snapshot.result.itemId -> learnMeasurementItems
+  snapshot.result.submissionId -> learnResponses
+  snapshot.stratum.familyId -> learnMeasurementFamilies
+learnMeasurementScoringSpecs [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  itemId -> learnMeasurementItems
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+learnMeasurementSupports [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  claimId -> learnMeasurementClaims
+  itemId -> learnMeasurementItems
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  scoringSpecId -> learnMeasurementScoringSpecs
+  sourceExcerptId -> learnSourceExcerpts
+  sourceSnapshotId -> learnSourceSnapshots
+learnMeasurementTodayAuthorities [owner]
+  activePlanRevisionId -> studyPlanRevisions
+  learningVoidId -> learningVoids
+  opportunityId -> learnAssessmentOpportunities
+  originPlanRevisionId -> studyPlanRevisions
+  studyPlanId -> studyPlans
+learnMeasurementTodayLedgers [owner]
+  entries.assignmentId -> learnMeasurementAssignments
+  entries.authorityId -> learnMeasurementTodayAuthorities
+  entries.canvasThreadId -> learningThreads
+  entries.grantId -> learnAssessmentExposures
+  entries.learningVoidId -> learningVoids
+  entries.objectiveId -> learnObjectives
+  entries.opportunityId -> learnAssessmentOpportunities
+  entries.sessionContentId -> sessionContent
+  entries.studySessionId -> studySessions
+learnMeasurementTodayWindowEvents [owner]
+  indexingDocumentIds -> documents
+  learningVoidId -> learningVoids
+  opportunityId -> learnAssessmentOpportunities
+learnMeasurementValidations [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  subject.caseId -> learnAssessmentCases
+  subject.familyId -> learnMeasurementFamilies
+  subject.itemId -> learnMeasurementItems
+  subject.scoringSpecId -> learnMeasurementScoringSpecs
+learnMilestones [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+learnObjectivePrerequisites [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  objectiveId -> learnObjectives
+  prerequisiteObjectiveId -> learnObjectives
+learnObjectiveSources [owner]
+  objectiveId -> learnObjectives
+  sourceSnapshotId -> learnSourceSnapshots
+learnObjectives [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  milestoneId -> learnMilestones
+learnPilotAccessLosses [owner]
+  learningVoidId -> learningVoids
+learnPilotCanvasManifestEvents [owner]
+  learningVoidId -> learningVoids
+learnPilotFolderTombstones [authority]
+  folderId -> folders
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+learnPilotInventoryFrontiers [authority]
+  markerId -> learnPilotFolderTombstones
+  previousId -> learnPilotInventoryFrontiers
+learnPilotInventoryWalkOwners [authority]
+  markerId -> learnPilotFolderTombstones
+learnPilotRetirementRows [authority]
+  markerId -> learnPilotFolderTombstones
+learnPlanAuditEvents [owner]
+  learningVoidId -> learningVoids
+  studyPlanRevisionId -> studyPlanRevisions
+  studySessionId -> studySessions
+learnPlanCommandReceipts [owner]
+  learningVoidId -> learningVoids
+learnPlanWorkPins [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  learningVoidId -> learningVoids
+  legacyCarry.coldPlan.id -> studyPlanRevisions
+  sourceSnapshotIds -> learnSourceSnapshots
+  studyPlanId -> studyPlans
+  studyPlanRevisionId -> studyPlanRevisions
+  studySessionId -> studySessions
+  threadId -> learningThreads
+learnPostSealHelpReceipts [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  authorizationId -> learnAssessmentExposures
+  learningVoidId -> learningVoids
+  practiceBindingId -> learnPostSealPracticeBindings
+  responseSlotId -> learnResponseSlots
+  submissionId -> learnResponses
+learnPostSealPracticeBindings [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  checkCaseId -> learnAssessmentCases
+  learningVoidId -> learningVoids
+  practiceCaseId -> learnAssessmentCases
+  responseSlotId -> learnResponseSlots
+  submissionId -> learnResponses
+learnPostSealSourceLinks [owner]
+  dependency.documentId -> documents
+  dependency.folderId -> folders
+  dependency.sourceExcerptId -> learnSourceExcerpts
+  dependency.sourceSnapshotId -> learnSourceSnapshots
+  learningVoidId -> learningVoids
+  target.helpReceiptId -> learnPostSealHelpReceipts
+  target.practiceBindingId -> learnPostSealPracticeBindings
+  target.teachingSourceId -> learnPostSealTeachingSources
+learnPostSealTeachingSources [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  attemptId -> masteryAttempts
+  learningVoidId -> learningVoids
+  submissionId -> learnResponses
+learnResponseBodies [owner]
+  learningVoidId -> learningVoids
+  submissionId -> learnResponses
+  threadId -> learningThreads
+learnResponseCommandReceipts [owner]
+  learningVoidId -> learningVoids
+  result.submissionId -> learnResponses
+  result.target.assessmentOpportunityId -> learnAssessmentOpportunities
+  result.target.responseSlotId -> learnResponseSlots
+  target.assessmentOpportunityId -> learnAssessmentOpportunities
+  target.responseSlotId -> learnResponseSlots
+  threadId -> learningThreads
+learnResponseEvidenceLinks [owner]
+  aggregate.learningVoidId -> learningVoids
+  aggregate.threadId -> learningThreads
+  dependency.documentId -> documents
+  dependency.folderId -> folders
+  dependency.sourceSnapshotId -> learnSourceSnapshots
+  learningVoidId -> learningVoids
+  submissionId -> learnResponses
+  threadId -> learningThreads
+learnResponseIntegrityEvents [owner]
+  learningVoidId -> learningVoids
+  submissionId -> learnResponses
+  threadId -> learningThreads
+learnResponseSlots [owner]
+  activityId -> learningThreadActivities
+  blockId -> sessionContentBlocks
+  blueprintRevisionId -> learnBlueprintRevisions
+  contextPins.canvas.activityId -> learningThreadActivities
+  contextPins.canvas.threadId -> learningThreads
+  contextPins.sessionContentId -> sessionContent
+  contextPins.studyPlanId -> studyPlans
+  contextPins.studyPlanRevisionId -> studyPlanRevisions
+  contextPins.studySessionId -> studySessions
+  deliveryExposureId -> learnAssessmentExposures
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  practiceAssistance.lastAuthorizationId -> learnAssessmentExposures
+  submissionId -> learnResponses
+  threadId -> learningThreads
+learnResponses [owner]
+  activityId -> learningThreadActivities
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  assessmentPins.caseId -> learnAssessmentCases
+  assessmentPins.itemPins.caseId -> learnAssessmentCases
+  assessmentPins.itemPins.familyId -> learnMeasurementFamilies
+  assessmentPins.itemPins.itemId -> learnMeasurementItems
+  assessmentPins.itemPins.publicationValidationId -> learnMeasurementValidations
+  assessmentPins.itemPins.scoringSpecId -> learnMeasurementScoringSpecs
+  blueprintRevisionId -> learnBlueprintRevisions
+  contextPins.canvas.activityId -> learningThreadActivities
+  contextPins.canvas.threadId -> learningThreads
+  contextPins.sessionContentId -> sessionContent
+  contextPins.studyPlanId -> studyPlans
+  contextPins.studyPlanRevisionId -> studyPlanRevisions
+  contextPins.studySessionId -> studySessions
+  deliveryGrantId -> learnAssessmentExposures
+  learningVoidId -> learningVoids
+  measurementContext.assignmentId -> learnMeasurementAssignments
+  objectiveId -> learnObjectives
+  receiptId -> learnResponseCommandReceipts
+  responseSlotId -> learnResponseSlots
+  threadId -> learningThreads
+learnScoringExecutions [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  assessmentPins.caseId -> learnAssessmentCases
+  assessmentPins.itemPins.caseId -> learnAssessmentCases
+  assessmentPins.itemPins.familyId -> learnMeasurementFamilies
+  assessmentPins.itemPins.itemId -> learnMeasurementItems
+  assessmentPins.itemPins.publicationValidationId -> learnMeasurementValidations
+  assessmentPins.itemPins.scoringSpecId -> learnMeasurementScoringSpecs
+  authoritativeAttemptId -> masteryAttempts
+  blueprintRevisionId -> learnBlueprintRevisions
+  jobId -> learnJobs
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  submissionId -> learnResponses
+learnSeparationProofs [owner]
+  check.caseId -> learnAssessmentCases
+  check.familyId -> learnMeasurementFamilies
+  check.itemId -> learnMeasurementItems
+  check.publicationValidationId -> learnMeasurementValidations
+  check.scoringSpecId -> learnMeasurementScoringSpecs
+  inventory.items -> learnMeasurementItems
+  inventory.lineages -> learnArtifactLineages
+  pilotSpaceId -> learningVoids
+  teaching.artifactId -> audioOverviewAudioArtifacts
+  teaching.artifactId -> learningThreadArtifacts
+  teaching.artifactId -> sessionContentBlocks
+  teaching.lineageId -> learnArtifactLineages
+learnSessionStates [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  canvasColdCheckId -> learnAssessmentOpportunities
+  carriedPlanRevisionId -> studyPlanRevisions
+  primaryObjectiveId -> learnObjectives
+  sessionId -> studySessions
+  startedSessionContentId -> sessionContent
+  studyPlanRevisionId -> studyPlanRevisions
+  workPlanPinId -> learnPlanWorkPins
+learnSourceCommandReceipts [owner]
+  learningVoidId -> learningVoids
+  sourceSnapshotId -> learnSourceSnapshots
+learnSourceExcerpts [owner]
+  sourceSnapshotId -> learnSourceSnapshots
+learnSourceFetchLeases [owner]
+  learningVoidId -> learningVoids
+  sourceSnapshotId -> learnSourceSnapshots
+learnSourceFetchRateEvents [owner]
+  learningVoidId -> learningVoids
+  sourceSnapshotId -> learnSourceSnapshots
+learnSourceIdentities [owner]
+  folderDocumentId -> documents
+  learningVoidId -> learningVoids
+learnSourceSnapshots [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  folderId -> folders
+  folderManifestId -> learnFolderSourceManifests
+  learningVoidId -> learningVoids
+  sourceIdentityId -> learnSourceIdentities
+learningThreadActivities [owner]
+  activityId -> learningThreadActivities
+  blueprintRevisionId -> learnBlueprintRevisions
+  decisionInputs.priorActivityId -> learningThreadActivities
+  decisionInputs.priorAttemptId -> masteryAttempts
+  decisionInputs.priorAttemptId -> quizAttempts
+  decisionInputs.sourceInputs.sourceSnapshotId -> learnSourceSnapshots
+  evidenceReferences.claimId -> sessionContentClaims
+  evidenceReferences.sourceSnapshotId -> learnSourceSnapshots
+  evidenceReferences.supportId -> learnClaimSupports
+  learningVoidId -> learningVoids
+  masteryAttemptId -> masteryAttempts
+  objectiveId -> learnObjectives
+  replacesActivityId -> learningThreadActivities
+  scoringJobId -> learnJobs
+  sessionContentId -> sessionContent
+  threadId -> learningThreads
+learningThreadArtifacts [owner]
+  activityId -> learningThreadActivities
+  threadId -> learningThreads
+learningThreadContributions [owner]
+  evidenceSnapshotId -> learnSourceSnapshots
+  threadId -> learningThreads
+learningThreadPreferences [owner]
+  threadId -> learningThreads
+learningThreadPromotionProposals [owner]
+  activityId -> learningThreadActivities
+  artifactId -> learningThreadArtifacts
+  attemptId -> masteryAttempts
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  sessionContentId -> sessionContent
+  threadId -> learningThreads
+learningThreads [owner]
+  canvasLifecycleBinding.activityId -> learningThreadActivities
+  currentActivityId -> learningThreadActivities
+  learningVoidId -> learningVoids
+  nextAction.activityId -> learningThreadActivities
+  sourceScope.sourceId -> documents
+  sourceScope.sourceId -> folders
+  sourceScope.sourceId -> learnSourceSnapshots
+  workPlanPinId -> learnPlanWorkPins
+learningVoids [owner]
+  activeBlueprintRevisionId -> learnBlueprintRevisions
+  folderId -> folders
+  legacyCourseId -> courses
+  pilotObjectiveId -> learnObjectives
+masteryAttempts [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  assessmentPins.caseId -> learnAssessmentCases
+  assessmentPins.itemPins.caseId -> learnAssessmentCases
+  assessmentPins.itemPins.familyId -> learnMeasurementFamilies
+  assessmentPins.itemPins.itemId -> learnMeasurementItems
+  assessmentPins.itemPins.publicationValidationId -> learnMeasurementValidations
+  assessmentPins.itemPins.scoringSpecId -> learnMeasurementScoringSpecs
+  blueprintRevisionId -> learnBlueprintRevisions
+  firstCheckClaim.basisAttemptId -> masteryAttempts
+  firstCheckOpportunityId -> learnAssessmentOpportunities
+  measurementStorage.assessmentOpportunityId -> learnAssessmentOpportunities
+  measurementStorage.executionId -> learnScoringExecutions
+  measurementStorage.firstCheckClaim.basisAttemptId -> masteryAttempts
+  measurementStorage.itemPins.caseId -> learnAssessmentCases
+  measurementStorage.itemPins.familyId -> learnMeasurementFamilies
+  measurementStorage.itemPins.itemId -> learnMeasurementItems
+  measurementStorage.itemPins.publicationValidationId -> learnMeasurementValidations
+  measurementStorage.itemPins.scoringSpecId -> learnMeasurementScoringSpecs
+  measurementStorage.scope.blueprintRevisionId -> learnBlueprintRevisions
+  measurementStorage.scope.contextPins.canvas.activityId -> learningThreadActivities
+  measurementStorage.scope.contextPins.canvas.threadId -> learningThreads
+  measurementStorage.scope.contextPins.sessionContentId -> sessionContent
+  measurementStorage.scope.contextPins.studyPlanId -> studyPlans
+  measurementStorage.scope.contextPins.studyPlanRevisionId -> studyPlanRevisions
+  measurementStorage.scope.contextPins.studySessionId -> studySessions
+  measurementStorage.scope.learningVoidId -> learningVoids
+  measurementStorage.scope.objectiveId -> learnObjectives
+  measurementStorage.submissionId -> learnResponses
+  objectiveId -> learnObjectives
+  scoringExecutionId -> learnScoringExecutions
+  sessionContentId -> sessionContent
+  studyPlanRevisionId -> studyPlanRevisions
+  studySessionId -> studySessions
+  submissionId -> learnResponses
+masteryRecords [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  lastAttemptId -> masteryAttempts
+  objectiveId -> learnObjectives
+  remediationAttemptId -> masteryAttempts
+messages [owner]
+  conversationId -> conversations
+  helpScope.references.id -> documents
+  helpScope.references.id -> folders
+  interjectionContext.interjectionId -> audioOverviewInterjections
+  interjectionContext.overviewId -> audioOverviews
+pendingCleanup [owner]
+  audioArtifactId -> audioOverviewAudioArtifacts
+  documentId -> documents
+  learningThreadArtifactId -> learningThreadArtifacts
+  pilotRetirementId -> learnPilotFolderTombstones
+quizAnswerAssessments [owner]
+  attemptAnswerId -> attemptAnswers
+  attemptId -> quizAttempts
+  questionId -> quizQuestions
+  questionSnapshot.sourceDocumentId -> documents
+quizAttempts [owner]
+  answers.questionId -> quizQuestions
+  gradingQuestionIds -> quizQuestions
+  questionOrder -> quizQuestions
+  quizId -> quizzes
+quizQuestions [owner]
+  quizId -> quizzes
+  sourceDocumentId -> documents
+quizzes [owner]
+  courseId -> courses
+  folderId -> folders
+reminderPolicies [owner]
+  learningVoidId -> learningVoids
+reviewItems [owner]
+  courseId -> courses
+  flashcardRoomCardId -> flashcardRoomCards
+  sectionId -> courseSections
+  sourceVersionId -> flashcardRoomVersions
+searchQuotaBuckets [owner]
+  activeDispatchReservationId -> searchReservations
+  circuitReservationId -> searchReservations
+  learningVoidId -> learningVoids
+searchReservations [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidBucketId -> searchQuotaBuckets
+  learningVoidId -> learningVoids
+  productDayBucketId -> searchQuotaBuckets
+  productMonthBucketId -> searchQuotaBuckets
+  userDayBucketId -> searchQuotaBuckets
+sessionContent [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  blueprintRevisionId -> learnBlueprintRevisions
+  objectiveId -> learnObjectives
+  pilotSpaceId -> learningVoids
+  studyPlanRevisionId -> studyPlanRevisions
+  studySessionId -> studySessions
+sessionContentBlocks [owner]
+  sessionContentId -> sessionContent
+sessionContentClaims [owner]
+  sessionContentId -> sessionContent
+studyPlanRevisions [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
+  parentRevisionId -> studyPlanRevisions
+  studyPlanId -> studyPlans
+studyPlans [owner]
+  activeRevisionId -> studyPlanRevisions
+  learningVoidId -> learningVoids
+  legacyCarryConversion.headRevisionId -> studyPlanRevisions
+  legacyCarryConversion.pending -> learnAssessmentOpportunities
+  reflowAuthority.ancestors.id -> studyPlanRevisions
+  reflowAuthority.blueprintRevisionId -> learnBlueprintRevisions
+  reflowAuthority.headRevisionId -> studyPlanRevisions
+  reflowAuthority.legacyParentRevisionId -> studyPlanRevisions
+studySessionRetrievalObjectives [owner]
+  objectiveId -> learnObjectives
+  studySessionId -> studySessions
+studySessions [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  canvasColdCheckId -> learnAssessmentOpportunities
+  carriedPlanRevisionId -> studyPlanRevisions
+  primaryObjectiveId -> learnObjectives
+  startedSessionContentId -> sessionContent
+  studyPlanRevisionId -> studyPlanRevisions
+  workPlanPinId -> learnPlanWorkPins
+tasks [owner]
+  audioOverviewRequest.documents.documentId -> documents
+  audioOverviewRequest.documents.folderId -> folders
+  audioOverviewRequest.roomId -> audioOverviewRooms
+  audioOverviewRequest.scope.documentIds -> documents
+  folderId -> folders"
+`;

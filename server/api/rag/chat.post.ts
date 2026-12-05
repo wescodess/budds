@@ -1,9 +1,10 @@
+import { definePilotRoute } from '../../utils/pilot-space-route'
 import { api } from '../../../convex/_generated/api'
 import type { Id } from '../../../convex/_generated/dataModel'
 import type { ChatMessage } from '../../utils/ai-gateway'
 import type { AISearchChunk } from '../../utils/ai-search'
 import { requireRateLimit } from '../../utils/rate-limit'
-import { createHelpAdmissionGuard } from '../../utils/learn-v2-help-admission'
+import { createFileChatHelpGuard, createHelpAdmissionGuard } from '../../utils/learn-v2-help-admission'
 import { makeConvexClient } from '../../utils/convex-client'
 import { loadTeachingScope, assertTeachingSourcePins, TeachingSourceError } from '../../utils/teaching-source-scope'
 import { messageProvenance, StreamMessageContent } from '../../utils/message-provenance'
@@ -67,7 +68,7 @@ function chunkToSource(chunk: AISearchChunk) {
   }
 }
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   await requireRateLimit(event, 20, 'rag.chat')
   const userId = getConvexTokenIdentifier(event)
 
@@ -116,8 +117,12 @@ export default defineEventHandler(async (event) => {
   // Unbound client history may originate outside the selected scope.
   const client = makeConvexClient(event)
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && !client) throw createError({ statusCode: 503, message: 'Convex client unavailable' })
-  const authorizeHelp = createHelpAdmissionGuard(event, { kind: 'chat', scope: body.history?.length ? null : { references } }, client ?? undefined)
-  await authorizeHelp()
+  const authorizeFiles = LEARN_MEASUREMENT_CAPABILITIES.responses && client && body.scope?.fileIds?.length && !body.scope.folderIds?.length
+    ? createFileChatHelpGuard(event, client, { fileIds: body.scope.fileIds as Id<'documents'>[], unboundHistory: Boolean(body.history?.length) }) : null
+  const authorizeHelp = authorizeFiles || hasScope && !LEARN_MEASUREMENT_CAPABILITIES.responses ? null
+    : createHelpAdmissionGuard(event, { kind: 'chat', scope: body.history?.length ? null : { references }, pilotReferences: references,
+    ...(hasScope || body.history?.length ? { pilotTarget: { kind: 'folder', id: body.folderId as Id<'folders'> } as const } : {}) }, client ?? undefined)
+  await authorizeHelp?.()
   let scopedDocumentIds: Set<string> | null = hasScope ? new Set() : null
   let scopedDocuments: Array<{
     documentId: string
@@ -125,11 +130,19 @@ export default defineEventHandler(async (event) => {
     filename?: string
     r2Key?: string
   }> = []
-  if (hasScope) {
+  const files = await authorizeFiles?.({ folderId: body.folderId as Id<'folders'>, delivery: false })
+  if (files) {
+    scopedDocumentIds = new Set(files.map(doc => doc.documentId))
+    scopedDocuments = files
+  } else if (hasScope) {
     if (!client) throw createError({ statusCode: 500, message: 'Convex client not configured' })
     const resolved = await client.query(api.folders.resolveScope, {
       folderIds: body.scope?.folderIds as Id<'folders'>[] | undefined,
       fileIds: body.scope?.fileIds as Id<'documents'>[] | undefined,
+      ...(!authorizeHelp ? { rootFolderId: body.folderId as Id<'folders'> } : {}),
+    })
+    if (resolved.uncheckedFolderIds?.length) await client.query(api.learnV2PilotSpaces.assertRouteTarget, {
+      references: resolved.uncheckedFolderIds.map(id => ({ kind: 'folder' as const, id })),
     })
 
     scopedDocumentIds = new Set((resolved.documentIds ?? []) as string[])
@@ -141,15 +154,20 @@ export default defineEventHandler(async (event) => {
     }))
   }
 
-  const teachingScope = await loadTeachingScope(client, hasScope
+  const teachingScope = files ?? await loadTeachingScope(client, hasScope
     ? { documentIds: [...(scopedDocumentIds ?? [])] as Id<'documents'>[] }
     : { folderId: body.folderId as Id<'folders'> })
   let usedChunks: AISearchChunk[] = []
   const authorizeContent = async (delivery = false) => {
+    if (authorizeFiles && files) {
+      for (const chunk of usedChunks) assertTeachingSourcePins(files, chunk.attributes)
+      await authorizeFiles({ frozen: files, delivery })
+      return
+    }
     const current = await loadTeachingScope(client, { documentIds: teachingScope?.map(source => source.documentId) })
     for (const source of teachingScope ?? []) assertTeachingSourcePins(current, source)
     for (const chunk of usedChunks) assertTeachingSourcePins(current, chunk.attributes)
-    await authorizeHelp(delivery)
+    await authorizeHelp?.(delivery)
   }
 
   await authorizeContent()

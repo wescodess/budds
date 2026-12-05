@@ -1,0 +1,12 @@
+{
+  "convex": {},
+  "convexHttp": {},
+  "http": {
+    "Nuxt and MDC mount framework error, rendering and highlighting endpoints. These routes do not access Convex learner records.": [
+      "ANY /**",
+      "ANY /__nuxt_error",
+      "ANY /__nuxt_island/**",
+      "ANY /api/_mdc/highlight"
+    ]
+  }
+}

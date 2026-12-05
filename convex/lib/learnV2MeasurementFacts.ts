@@ -1,5 +1,6 @@
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
+import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
 import {
   LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, learnReportAssignmentSnapshotSchema,
   learnReportFactSchema, learnReportSourceWatermarkSchema, learnReportWatermarkSnapshotSchema,
@@ -34,6 +35,23 @@ export async function nextLearnMeasurementSourceSequence(ctx: QueryCtx | Mutatio
   return { watermark, sequence }
 }
 
+export async function retireLearnReportFact(ctx: MutationCtx, row: Doc<'learnMeasurementReportFacts'>) {
+  if (row.fact.kind === 'scope_retired' && row.learningVoidId === undefined) return
+  const left = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_kind_and_sequence', q =>
+    q.eq('userId', row.userId).eq('fact.kind', 'scope_retired').lt('sequence', row.sequence)).order('desc').first()
+  const right = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_kind_and_sequence', q =>
+    q.eq('userId', row.userId).eq('fact.kind', 'scope_retired').eq('sequence', row.sequence + 1)).unique()
+  const adjacent = right?.learningVoidId === undefined ? right : null
+  const retiredThrough = adjacent?.retiredThrough ?? adjacent?.sequence ?? row.sequence
+  if (left && left.learningVoidId === undefined && (left.retiredThrough ?? left.sequence) === row.sequence - 1) {
+    await ctx.db.patch(left._id, { retiredThrough })
+    await ctx.db.delete(row._id)
+  } else {
+    await ctx.db.patch(row._id, { learningVoidId: undefined, fact: { kind: 'scope_retired' }, retiredThrough })
+  }
+  if (adjacent) await ctx.db.delete(adjacent._id)
+}
+
 // Source writers call this in their mutation, after their own semantic replay.
 export async function appendLearnMeasurementFact(ctx: MutationCtx, userId: string, input: FactInput,
   sourceSequence?: Awaited<ReturnType<typeof nextLearnMeasurementSourceSequence>>) {
@@ -46,6 +64,7 @@ export async function appendLearnMeasurementFact(ctx: MutationCtx, userId: strin
   })
   const fact = value.fact
   if (fact.kind === 'independent_claim') throw new Error('Learn legacy Independent claims are read-only')
+  if (fact.kind === 'scope_retired') throw new Error('Learn retirement requires cleanup authority')
   if (fact.kind === 'independent_claim_v2' || fact.kind === 'first_slot_link') await assertNoLegacyFirstClaims(ctx, userId)
   const source = fact.kind === 'enrollment' ? await ctx.db.get(fact.assignmentId)
     : fact.kind === 'opportunity' ? await ctx.db.get(fact.assessmentOpportunityId)
@@ -58,7 +77,8 @@ export async function appendLearnMeasurementFact(ctx: MutationCtx, userId: strin
     await validateFirstIndependentFact(ctx, userId, value, input.learningVoidId)
   }
   const now = Date.now()
-  await ctx.db.insert('learnMeasurementReportFacts', {
+  const writer = input.learningVoidId && hasStoredPilotScope(source) ? await withPilotMembership(ctx, userId, input.learningVoidId) : ctx
+  await writer.db.insert('learnMeasurementReportFacts', {
     ...value, userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
     ...(input.learningVoidId ? { learningVoidId: input.learningVoidId } : {}),
   })
@@ -71,7 +91,8 @@ export async function appendLearnMeasurementFact(ctx: MutationCtx, userId: strin
     await ctx.db.insert('learnMeasurementSourceWatermarks', {
       ...state, userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
     })
-    await enqueueLearnDueWork(ctx, { userId, key: 'owner', kind: 'owner', dueAt: now })
+    await enqueueLearnDueWork(ctx, { userId, key: 'owner', kind: 'owner', dueAt: now,
+      pilotScoped: hasStoredPilotScope(source) ? true : undefined })
   }
   return sequence
 }
@@ -293,8 +314,10 @@ export async function writeLearnMeasurementEnrollmentFact(ctx: MutationCtx, user
     ? parseLearnContract(learnReportAssignmentSnapshotSchema, previous.fact.snapshot) : null
   if (previous?.fact.kind === 'enrollment' && previous.fact.status === assignment.status
     && JSON.stringify(previousSnapshot) === JSON.stringify(snapshot)) return previous.sequence
-  await enqueueLearnDueWork(ctx, { userId, key: 'owner', kind: 'owner', dueAt: Date.now() })
+  await enqueueLearnDueWork(ctx, { userId, key: 'owner', kind: 'owner', dueAt: Date.now(),
+    pilotScoped: hasStoredPilotScope(assignment) ? true : undefined })
   await enqueueLearnDueWork(ctx, { userId, learningVoidId: assignment.learningVoidId,
+    pilotScoped: hasStoredPilotScope(assignment) ? true : undefined,
     assignmentId: assignment._id, key: `assignment:${assignment._id}`, kind: 'assignment', dueAt: Date.now() })
   const recordRevision = previous?.fact.kind === 'enrollment' ? previous.fact.recordRevision + 1 : 1
   return await appendLearnMeasurementFact(ctx, userId, {
@@ -360,7 +383,7 @@ export async function readLearnMeasurementWatermarkSnapshot(ctx: QueryCtx | Muta
   const { watermark } = await nextLearnMeasurementSourceSequence(ctx, userId)
   const unresolved = await hasUnresolvedLearnDueWork(ctx, userId, Date.now())
   return parseLearnContract(learnReportWatermarkSnapshotSchema, {
-    kind: 'owner_watermark', learnerKey: await deriveLearnReportLearnerKey(reportRunId, userId),
+    kind: 'owner_watermark', ...(watermark?.pilotEvidenceRevision === undefined ? {} : { pilotEvidenceRevision: watermark.pilotEvidenceRevision }), learnerKey: await deriveLearnReportLearnerKey(reportRunId, userId),
     sequence: watermark?.sequence ?? 0, dueWorkThrough: unresolved ? null : watermark?.dueWorkThrough ?? null,
     historyCoverage: watermark?.historyCoverage ?? 'unknown', legacyIndependentAudit: { sourceCoverage: 'unknown', unknownCount: null },
   })

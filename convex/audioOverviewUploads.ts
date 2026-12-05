@@ -1,10 +1,11 @@
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, internalQuery, mutation } from './_generated/server'
+import { internalMutation, internalQuery, mutation } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx } from './_generated/server'
 import { requireAuth } from './lib/auth'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
+import { isRetiringPilotTarget } from './lib/learnV2PilotBoundary'
 
 const ABORT_RECONCILIATION_MS = 24 * 60 * 60 * 1000
 const SHA256_PATTERN = /^[0-9a-f]{64}$/i
@@ -288,10 +289,15 @@ export const cleanupExpired = internalMutation({
       .withIndex('by_expiresAt', q => q.lt('expiresAt', Date.now()))
       .take(25)
 
+    let processed = expired.length
     for (const claim of expired) {
       const storageId = claim.storageId ?? claim.abortingStorageId
       if (!storageId) {
         if (claim.begunAt && claim.begunAt + ABORT_RECONCILIATION_MS > Date.now()) {
+          if (await isRetiringPilotTarget(ctx, claim.userId, { table: 'audioOverviewUploadClaims', id: claim._id })) {
+            processed--
+            continue
+          }
           await ctx.db.patch(claim._id, {
             expiresAt: claim.begunAt + ABORT_RECONCILIATION_MS,
           })
@@ -305,14 +311,18 @@ export const cleanupExpired = internalMutation({
         await ctx.db.delete(claim._id)
       }
       catch {
+        if (await isRetiringPilotTarget(ctx, claim.userId, { table: 'audioOverviewUploadClaims', id: claim._id })) {
+          processed--
+          continue
+        }
         await ctx.db.patch(claim._id, { expiresAt: Date.now() + 60 * 60 * 1000 })
       }
     }
 
-    if (expired.length === 25) {
+    if (processed > 0 && expired.length === 25) {
       await ctx.scheduler.runAfter(0, internal.audioOverviewUploads.cleanupExpired, {})
     }
-    return { processed: expired.length }
+    return { processed }
   },
 })
 

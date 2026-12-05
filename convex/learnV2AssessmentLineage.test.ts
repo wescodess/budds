@@ -462,25 +462,31 @@ test('metadata excludes scoring input and legacy review copies require current a
   await restrict(f, 'document')
   await restrict(f, 'audio_overview')
   await f.owner.run(async ctx => {
-    const trace = tracePrivacyReads(ctx)
+    const allowed = ['accountDeletionJobs', 'courses', 'courseSections', 'folders', 'documents', 'courseSourceDocs', 'reviewItems', 'learnProfile', 'audioOverviewRooms', 'conversations', 'learnSourceIdentities', 'learnSourceSnapshots', 'learnArtifactLineages', 'learnArtifactValidations', 'learnArtifactSourceLinks', 'learnArtifactLineageOrigins', 'learnArtifactCaseBindings', 'learnAssessmentCatalogs', 'learnAssessmentCases', 'learnAssessmentOpportunities']
+    const read = async <T>(invoke: (readCtx: typeof ctx) => Promise<T>, markerBudget = 0) => {
+      const trace = tracePrivacyReads(ctx)
+      const output = await invoke(trace.ctx)
+      const { 'query:learnPilotFolderTombstones': markerReads = 0, ...reads } = trace.stats.byTable
+      expect(markerReads).toBeLessThanOrEqual(markerBudget)
+      for (const key of Object.keys(reads)) expect(allowed).toContain(key.split(':')[1])
+      return output
+    }
     const outputs = [
-      await invokePrivacyQuery(courses.get, trace.ctx, { id: f.courseId }),
-      await invokePrivacyQuery(courses.listByUser, trace.ctx, {}),
-      await invokePrivacyQuery(courses.listByFolder, trace.ctx, { folderId: f.folderId }),
-      await invokePrivacyQuery(courseSections.checkPreFetchStatus, trace.ctx, { courseId: f.courseId, currentOrder: -1 }),
-      await invokePrivacyQuery(documents.listDocumentsByFolder, trace.ctx, { folderId: f.folderId }),
-      await invokePrivacyQuery(folders.resolveScope, trace.ctx, { folderIds: [f.folderId], fileIds: [f.documentId] }),
-      await invokePrivacyQuery(folders.searchScopeItems, trace.ctx, { rootFolderId: f.folderId, search: '' }),
-      await invokePrivacyQuery(courseSourceDocs.listByCourse, trace.ctx, { courseId: f.courseId }),
-      await invokePrivacyQuery(reviewItems.listDueForUser, trace.ctx, {}).catch(() => null),
-      await invokePrivacyQuery(reviewItems.listDueWithContext, trace.ctx, {}).catch(() => null),
-      await invokePrivacyQuery(reviewItems.listBySection, trace.ctx, { sectionId: f.sectionId }).catch(() => null),
-      await invokePrivacyQuery(audioOverviewRooms.listByFolder, trace.ctx, { folderId: f.folderId }),
-      await invokePrivacyQuery(audioOverviewRooms.getForConversation, trace.ctx, { conversationId }),
+      await read(ctx => invokePrivacyQuery(courses.get, ctx, { id: f.courseId }), 1),
+      await read(ctx => invokePrivacyQuery(courses.listByUser, ctx, {})),
+      await read(ctx => invokePrivacyQuery(courses.listByFolder, ctx, { folderId: f.folderId }), 1),
+      await read(ctx => invokePrivacyQuery(courseSections.checkPreFetchStatus, ctx, { courseId: f.courseId, currentOrder: -1 }), 1),
+      await read(ctx => invokePrivacyQuery(documents.listDocumentsByFolder, ctx, { folderId: f.folderId }), 1),
+      await read(ctx => invokePrivacyQuery(folders.resolveScope, ctx, { folderIds: [f.folderId], fileIds: [f.documentId] })),
+      await read(ctx => invokePrivacyQuery(folders.searchScopeItems, ctx, { rootFolderId: f.folderId, search: '' })),
+      await read(ctx => invokePrivacyQuery(courseSourceDocs.listByCourse, ctx, { courseId: f.courseId }), 1),
+      await read(ctx => invokePrivacyQuery(reviewItems.listDueForUser, ctx, {}).catch(() => null)),
+      await read(ctx => invokePrivacyQuery(reviewItems.listDueWithContext, ctx, {}).catch(() => null)),
+      await read(ctx => invokePrivacyQuery(reviewItems.listBySection, ctx, { sectionId: f.sectionId }).catch(() => null), 1),
+      await read(ctx => invokePrivacyQuery(audioOverviewRooms.listByFolder, ctx, { folderId: f.folderId })),
+      await read(ctx => invokePrivacyQuery(audioOverviewRooms.getForConversation, ctx, { conversationId })),
     ]
     expect(outputs.slice(8, 11)).toEqual([null, null, null])
     expect(JSON.stringify(outputs)).not.toContain(canary)
-    const allowed = ['accountDeletionJobs', 'courses', 'courseSections', 'folders', 'documents', 'courseSourceDocs', 'reviewItems', 'learnProfile', 'audioOverviewRooms', 'conversations', 'learnSourceIdentities', 'learnSourceSnapshots', 'learnArtifactLineages', 'learnArtifactValidations', 'learnArtifactSourceLinks', 'learnArtifactLineageOrigins', 'learnArtifactCaseBindings', 'learnAssessmentCatalogs', 'learnAssessmentCases']
-    for (const key of Object.keys(trace.stats.byTable)) expect([...allowed, 'learnAssessmentOpportunities']).toContain(key.split(':')[1])
   })
 })

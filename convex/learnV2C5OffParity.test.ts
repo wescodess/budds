@@ -173,7 +173,7 @@ test.each(['admitHelp', 'deliverHelp'] as const)('two responses-off scoped %s ca
     }))
     expect(value).toEqual({ version: 'learn-v2.help-admission.v1', status: 'ordinary' })
     expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used,
-      metrics.documentsWritten.used, metrics.functionsScheduled.used]).toEqual([0, 0, 2, 0, 0])
+      metrics.documentsWritten.used, metrics.functionsScheduled.used]).toEqual([0, 0, 3, 0, 0])
   }
 })
 
@@ -266,7 +266,7 @@ test.each(['preparation', 'acceptance', 'terminalization', 'grant', 'document mo
       'Void archival': { _id: f.ids.learningVoidId, activeBlueprintRevisionId: f.ids.blueprintRevisionId, revision: 2, status: 'archived' },
     }
     const devReads = { preparation: [486, 2, 3, 0], acceptance: [11_097, 14, 15, 2], terminalization: [4_977, 9, 12, 0],
-      grant: [4_977, 9, 12, 0], 'document move': [992, 6, 4, 1], 'document indexing': [207, 1, 0, 0], 'Void archival': [917, 4, 5, 0] }
+      grant: [4_977, 9, 12, 0], 'document move': [992, 6, 4, 1], 'document indexing': [207, 1, 1, 0], 'Void archival': [917, 4, 5, 0] }
     expect(value).toEqual(expected[route])
     if (route === 'document indexing') expect(metrics.documentsWritten.used).toBe(1)
     if (import.meta.env.C5_R18_DEV_CAPTURE === '24532072') console.info('C5_R18_DEV', route, JSON.stringify({ value, reads }))
@@ -310,7 +310,7 @@ test.each([false, true])('ordinary deletion reads and scheduling match dev with 
   rollout.responses = enabled
   const dev = {
     document: { documents: 4, ranges: 4, scheduled: 2 }, folder: { documents: 4, ranges: 8, scheduled: 6 },
-    void: { documents: 41, ranges: 376, scheduled: 10 }, account: { documents: 42, ranges: 781, scheduled: 16 },
+    void: { documents: 41, ranges: 386, scheduled: 10 }, account: { documents: 42, ranges: 802, scheduled: 16 },
   }
   for (const scope of ['document', 'folder', 'void', 'account'] as const) {
     const deletionFixture = async () => {
@@ -482,7 +482,7 @@ test('responses-off ordinary Void cleanup with two sessions matches the first de
     result: await ctx.runMutation(internal.learnV2Retention.deleteFolderFoundation, { userId, folderId }), metrics: await ctx.meta.getTransactionMetrics(),
   }))
   expect(result).toEqual({ deleted: 1, hasMore: true })
-  expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]).toEqual([3_531, 12, 43, 1])
+  expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]).toEqual([3_531, 12, 44, 1])
 })
 
 test.each([false, true])('off-state retained content matches pinned dev when started=%s', async started => {
@@ -741,7 +741,7 @@ test.each(['attach', 'attached', 'started', 'submitted', 'ended', 'lifecycle', '
     const devReads = {
       'learn-revoked': [[243, 1, 2, 0, 0], [486, 2, 4, 0, 0]],
       'canvas-revoked': [[486, 2, 3, 0, 0], [729, 3, 5, 0, 0]],
-      'runtime-off': [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]],
+      'runtime-off': [[0, 0, 1, 0, 0], [0, 0, 0, 0, 0]],
     }
     for (let call = 0; call < 2; call++) {
       reads.length = 0
@@ -868,8 +868,16 @@ test.each(['capability off', 'Learn shutdown', 'historical marker', 'released pi
       const baseline = storedWorkDev[condition === 'Learn shutdown' ? 'shutdown' : condition === 'released pin' ? 'released' : 'off'][name as keyof typeof storedWorkDev.off][attempt]!
       const [, docs, ranges, writes, jobs] = baseline.usage
       const savedHistoryRange = condition === 'historical marker' && name.startsWith('learnV2Today:') ? 1 : 0
+      const pilotBoundaryRange = condition === 'Learn shutdown' && [
+        'learnV2Journey:getMission',
+        'learnV2Journey:getSessionCandidate',
+        'learnAdaptiveCanvas:startCanvasSession',
+        'learnAdaptiveCanvas:reportRenderFailure',
+        'learnV2SessionContent:retrySessionContentGeneration',
+        'learnV2Journey:getMissionDelivery',
+      ].includes(name) ? 1 : 0
       expect.soft(digest, name).toEqual(baseline.digest)
-      expect.soft(usage.slice(1), name).toEqual([docs, ranges! + savedHistoryRange, writes, jobs])
+      expect.soft(usage.slice(1), name).toEqual([docs, ranges! + savedHistoryRange + pilotBoundaryRange, writes, jobs])
     }
   }
   for (const [name, run] of Object.entries(queries)) await check(name, () => f.owner.query(ctx => measureDeniedMutation(ctx, run)))
@@ -1018,11 +1026,11 @@ test.each(['ordinary', 'historical Today marker', 'released pin'] as const)('off
         .toEqual({ outcome: { error }, usage: twice })
       scoringReads.length = 0
       await expect(f.owner.action(api.learnV2Mastery.submitMasteryAttempt, scoring), gate).rejects.toThrow('Learn V2 access denied')
-      expect(scoringReads, gate).toEqual([single])
+      expect(scoringReads, gate).toEqual([gate === 'runtime off' ? [0, 0, 1, 0, 0] : single])
       scoringReads.length = 0
       expect(await f.owner.action(api.learnAdaptive.submitResponse, { ...scoring, threadId, activityId: canvas.activityId }), gate)
         .toMatchObject({ kind: 'denied', code: 'adaptive_gate_unavailable' })
-      expect(scoringReads, gate).toEqual([single, twice])
+      expect(scoringReads, gate).toEqual(gate === 'runtime off' ? [[0, 0, 1, 0, 0], [0, 0, 0, 0, 0]] : [single, twice])
     }
   }
   expect(await f.t.run(ctx => ctx.db.get(studySessionId))).toEqual(session)

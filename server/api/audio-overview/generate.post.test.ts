@@ -2,7 +2,9 @@
 import { getFunctionName, type FunctionReference } from 'convex/server'
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ConvexError } from "convex/values";
-vi.mock('../../utils/learn-v2-help-admission', () => ({ createHelpAdmissionGuard: () => async () => {}, assertHelpAdmission: () => {} }))
+const mockAudioAdmission = vi.hoisted(() => vi.fn(async () => {}))
+vi.mock('../../utils/learn-v2-help-admission', () => ({ createHelpAdmissionGuard: (_event: unknown, input: { audioSources?: object }) =>
+  input.audioSources ? mockAudioAdmission : async () => {}, assertHelpAdmission: () => {} }))
 
 const mockTeachingScope = vi.hoisted(() => vi.fn(async () => []))
 const mockMutation = vi.fn();
@@ -27,7 +29,11 @@ vi.stubGlobal(
 );
 
 vi.mock("../../utils/convex-client", () => ({
-  makeConvexClient: vi.fn(() => ({ mutation: mockMutation, query: (reference: FunctionReference<'query'>, args: unknown) => getFunctionName(reference) === 'documents:getTeachingScope' ? mockTeachingScope() : mockQuery(reference, args) })),
+  makeConvexClient: vi.fn(() => ({ mutation: mockMutation, query: (reference: FunctionReference<'query'>, args: unknown) => {
+    const name = getFunctionName(reference)
+    if (name === 'learnV2PilotSpaces:assertRouteTarget') return Promise.resolve(null)
+    return name === 'documents:getTeachingScope' ? mockTeachingScope() : mockQuery(reference, args)
+  } })),
 }));
 vi.mock("../../utils/convex-identity", () => ({
   getConvexTokenIdentifier: vi.fn(() => "user-id"),
@@ -73,6 +79,7 @@ afterEach(() => {
 
 describe("POST /api/audio-overview/generate", () => {
   beforeEach(() => {
+    mockAudioAdmission.mockReset().mockResolvedValue(undefined)
     mockTeachingScope.mockReset().mockResolvedValue([])
     mockMutation.mockReset().mockResolvedValue({
       jobId: "job_1",
@@ -95,7 +102,7 @@ describe("POST /api/audio-overview/generate", () => {
 
   test.each(['measurement', 'private_scoring', 'unknown'])('rejects %s input before retrieval or generation', async () => {
     vi.mocked(globalThis.readBody).mockResolvedValue(validBody)
-    mockTeachingScope.mockRejectedValueOnce(new Error('Teaching input is unavailable'))
+    mockAudioAdmission.mockRejectedValueOnce(new Error('Teaching input is unavailable'))
     await expect(handler(makeEvent())).rejects.toThrow('Teaching input is unavailable')
     expect(mockBindingFetch).not.toHaveBeenCalled()
     expect(mockGetScopedR2ObjectIdentity).not.toHaveBeenCalled()

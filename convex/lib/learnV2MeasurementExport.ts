@@ -1,18 +1,21 @@
+import { personalArchiveRows } from './learnV2PilotBoundary'
+import { personalOwnerPage } from './learnV2PersonalExportPage'
 import type { Doc, Id } from '../_generated/dataModel'
 import { getLiveFolder } from './folderAncestry'
 import type { QueryCtx } from '../_generated/server'
-import { LEARN_MEASUREMENT_STORAGE_LIMITS, type LEARN_MEASUREMENT_STORAGE_MANIFEST, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_STORAGE_LIMITS, LEARN_MEASUREMENT_STORAGE_MANIFEST, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
 import { isExpiredLearnRejectionReceipt } from '../../shared/learn-v2-responses'
 
 type ExportRow = Record<string, unknown> & { _id: Id<LearnMeasurementCollection> }
 type MeasurementQueryCollection = Exclude<LearnMeasurementCollection, 'learnResponseCommandReceipts'>
-type ReportSnapshotCollection = Extract<typeof LEARN_MEASUREMENT_STORAGE_MANIFEST[number], { retention: 'report_snapshot' }>['table']
+type WithheldCollection = Extract<typeof LEARN_MEASUREMENT_STORAGE_MANIFEST[number], { export: 'withheld' }>['table']
+const withheldCollections = new Set<string>(LEARN_MEASUREMENT_STORAGE_MANIFEST.filter(entry => entry.export === 'withheld').map(entry => entry.table))
+
+export function withholdsMeasurementExport(collection: string): collection is WithheldCollection {
+  return withheldCollections.has(collection)
+}
 
 const metadataFields = {
-  learnMeasurementDueWork: [],
-  learnMeasurementTodayLedgers: [],
-  learnMeasurementTodayAuthorities: [],
-  learnMeasurementTodayWindowEvents: [],
   learnPostSealTeachingSources: ['assessmentOpportunityId', 'submissionId', 'attemptId', 'evidenceStatus', 'invalidatedAt'],
   learnPostSealPracticeBindings: ['assessmentOpportunityId', 'submissionId', 'responseSlotId', 'evidenceStatus', 'invalidatedAt'],
   learnPostSealHelpReceipts: ['submissionId', 'responseSlotId', 'expectedRevision', 'kind', 'authorizationId', 'deliveredAt', 'assistanceSequence', 'evidenceStatus', 'invalidatedAt'],
@@ -22,6 +25,7 @@ const metadataFields = {
   learnArtifactLineageOrigins: ['transformation'],
   learnArtifactCaseBindings: [],
   learnArtifactValidations: ['decision', 'coverage', 'evidenceStatus', 'invalidatedAt'],
+  learnSeparationProofs: ['decision', 'coverage'],
   learnArtifactSourceLinks: ['evidenceStatus', 'invalidatedAt'],
   learnAssessmentCatalogs: ['catalogRevision', 'instrumentationEpoch', 'historyCompleteness'],
   learnAssessmentCases: ['usageClass', 'reservedAt'],
@@ -42,8 +46,7 @@ const metadataFields = {
   learnScoringExecutions: ['submissionId', 'assessmentOpportunityId', 'outcome', 'committedAt', 'authoritativeAttemptId', 'evidenceStatus'],
   learnMeasurementReportFacts: ['learningVoidId', 'sequence', 'epoch', 'factVersion', 'occurredAt'],
   learnMeasurementSourceWatermarks: ['sequence', 'sourceVersion', 'historyCoverage'],
-  learnMeasurementReportViewerGrants: [],
-} as const satisfies Record<Exclude<MeasurementQueryCollection, ReportSnapshotCollection>, readonly string[]>
+} as const satisfies Record<Exclude<MeasurementQueryCollection, WithheldCollection | 'learnPilotStimulusExposures'>, readonly string[]>
 
 function projectResponseMetadata(row: Doc<'learnResponses'>) {
   const assistance = row.assistanceSnapshot
@@ -116,19 +119,29 @@ function projectBody(payload: Doc<'learnResponseBodies'>['payload']) {
 export async function exportMeasurementPage(
   ctx: QueryCtx, userId: string, collection: MeasurementQueryCollection,
   paginationOpts: { cursor: string | null, numItems: number },
+  pilotPartition = false,
 ) {
+  if (collection === 'learnPilotStimulusExposures') {
+    const result = await ctx.db.query(collection).withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+    const rows = await personalArchiveRows(ctx, userId, collection, result.page)
+    return { ...result, page: rows.map(({ _id, _creationTime, stimulusHash }) => ({ _id, _creationTime, stimulusHash })) as ExportRow[] }
+  }
   if (collection === 'learnMeasurementReportCells' || collection === 'learnMeasurementReportRows'
     || collection === 'learnMeasurementReportRuns' || collection === 'learnMeasurementTodayWindowEvents') {
     return { page: [], isDone: true, continueCursor: '' }
   }
+  if (collection === 'learnMeasurementDueWork') {
+    const result = await personalOwnerPage(ctx, userId, collection, paginationOpts, pilotPartition)
+    return { ...result, page: [] }
+  }
   const result = await ctx.db.query(collection)
     .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+  if (withholdsMeasurementExport(collection)) return { ...result, page: [] }
   const fields = metadataFields[collection]
   const page: ExportRow[] = []
-  for (const row of result.page) {
-    // Grant provisioning is operational access data, not a personal report.
-    if (collection === 'learnMeasurementReportViewerGrants' || collection === 'learnMeasurementDueWork'
-      || collection === 'learnMeasurementTodayAuthorities' || collection === 'learnMeasurementTodayLedgers') continue
+  const rows = await personalArchiveRows(ctx, userId, collection, result.page)
+  for (const row of rows) {
+    if ('fact' in row && row.fact.kind === 'scope_retired') continue
     const projected: ExportRow = collection === 'learnMeasurementSourceWatermarks'
       ? { _id: row._id } : { _id: row._id, _creationTime: row._creationTime, createdAt: row.createdAt }
     const record = row as unknown as Record<string, unknown>
@@ -157,7 +170,8 @@ export async function exportResponseReceiptPage(
   const result = await ctx.db.query('learnResponseCommandReceipts')
     .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
   const page: ExportRow[] = []
-  for (const receipt of result.page) {
+  const rows = await personalArchiveRows(ctx, userId, 'learnResponseCommandReceipts', result.page)
+  for (const receipt of rows) {
     if (receipt.result.kind === 'rejected'
       && (rejectionCutoff === undefined || isExpiredLearnRejectionReceipt(receipt, rejectionCutoff))) continue
     const projected: ExportRow = { _id: receipt._id, _creationTime: receipt._creationTime,

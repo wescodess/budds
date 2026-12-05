@@ -1,3 +1,4 @@
+import { createPilotInputGuard, definePilotRoute } from '../../utils/pilot-space-route'
 import type { H3Event } from 'h3'
 import { api } from '../../../convex/_generated/api'
 import type { Id } from '../../../convex/_generated/dataModel'
@@ -36,7 +37,7 @@ type PendingAssessment = {
 const MAX_EVALUATOR_REQUEST_BYTES = 30_000
 const MAX_ASSESSMENT_DRAIN_PASSES = 26
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   await requireRateLimit(event, 5, 'quiz.assess-attempt')
   const runtimeConfig = useRuntimeConfig(event)
   const mode = readConfiguredRuntimeValue(runtimeConfig.learningDecisionMode, 'NUXT_LEARNING_DECISION_MODE')
@@ -61,6 +62,7 @@ export default defineEventHandler(async (event) => {
   const attemptId = body.attemptId as Id<'quizAttempts'>
   const evaluatorSecret = runtimeConfig.quizAssessmentWriteSecret
   if (typeof evaluatorSecret !== 'string' || evaluatorSecret.length < 32) throw createError({ statusCode: 503, message: 'Semantic assessment is not configured' })
+  await createPilotInputGuard(client, { quizAttempts: attemptId })()
   if (mode === 'shadow') {
     await processShadowAssessments(event, client, attemptId, evaluatorSecret)
     return { status: 'completed' as const }

@@ -4,6 +4,7 @@ import { anyApi, type ApiFromModules } from 'convex/server'
 import { api } from './_generated/api'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { assessmentDeliveryFixture, deliveryIdentity, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
+import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 
 const policy = vi.hoisted(() => ({ responses: true, delivery: false, protocol: null as unknown }))
 const measurement = (anyApi as unknown as ApiFromModules<{ learnV2Measurement: typeof import('./learnV2Measurement') }>).learnV2Measurement
@@ -41,7 +42,14 @@ test('readiness is metadata-only; a lost grant and another tab recover exactly o
   const f = await fixture()
   expect(await f.owner.query(api.learnV2Assessments.getAssessment, f.reference)).toEqual({ status: 'unavailable', version: 'learn-v2.assessment-disclosure.v1', reasonCode: 'not_delivered' })
   expect(await f.owner.query(api.learnV2Assessments.getAssessmentState, f.reference)).toMatchObject({ status: 'available', phase: 'ready', capabilities: { canDeliver: true } })
-  const first = await f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, f.request)
+  const exportBefore = await f.owner.query(api.dataExport.getExportMetadata, {})
+  const first = await f.owner.mutation(async ctx => {
+    const result = await ctx.runMutation(api.learnV2Assessments.grantAssessmentDelivery, f.request)
+    const metrics = await ctx.meta.getTransactionMetrics()
+    expect({ ranges: metrics.databaseQueries.used, rows: metrics.documentsRead.used, writes: metrics.documentsWritten.used })
+      .toEqual({ ranges: 54, rows: 61, writes: 5 })
+    return result
+  })
   expect(first).toMatchObject({ status: 'granted', revision: 2 })
   expect(await f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, f.request)).toEqual(first)
   expect(await f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, { ...f.request, idempotencyKey: 'assessment_another_tab' })).toEqual(first)
@@ -52,6 +60,14 @@ test('readiness is metadata-only; a lost grant and another tab recover exactly o
   const grants = await f.t.run(ctx => ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_assessmentOpportunityId', q => q.eq('userId', deliveryIdentity.tokenIdentifier).eq('assessmentOpportunityId', f.opportunity._id)).take(8))
   expect(grants).toHaveLength(1)
   expect(grants[0]).toMatchObject({ provenanceVersion: 'learn-v2.assessment-delivery.today.v1', status: 'granted' })
+  expect(await f.owner.query(api.dataExport.getExportMetadata, {})).toEqual(exportBefore)
+  const authorizationId = await authorizeExport(f.owner)
+  const exported = await f.owner.query(api.dataExport.getUserDataPage, { collection: 'learnAssessmentExposures', authorizationId,
+    paginationOpts: { cursor: null, numItems: 8 } })
+  expect(exported.page.find(row => row._id === grants[0]!._id)).toEqual({
+    _id: grants[0]!._id, _creationTime: grants[0]!._creationTime, createdAt: grants[0]!.createdAt, purpose: 'cold_measurement', status: 'granted',
+    serverTime: grants[0]!.serverTime, assessmentOpportunityId: f.opportunity._id, policyVersion: 'learn-v2.assessment-disclosure.v1',
+  })
 })
 
 test.each([false, true])('granting a pre-pin cold check uses delivery pin authority enabled=%s', async enabled => {

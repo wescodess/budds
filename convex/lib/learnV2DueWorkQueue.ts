@@ -2,6 +2,7 @@ import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { getFrozenLearnMeasurementProtocol } from './learnV2MeasurementAssignment'
+import { hasStoredPilotScope, isRetiringPilot, isRetiringPilotTarget, withStoredPilotMembership } from './learnV2PilotBoundary'
 
 export const LEARN_DUE_WORK_MAX_ATTEMPTS = 8
 export const LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS = 3
@@ -34,7 +35,14 @@ export function learnOpeningWorkFaultedInWindow(work: Doc<'learnMeasurementDueWo
 }
 
 type WorkInput = Pick<Doc<'learnMeasurementDueWork'>, 'userId' | 'key' | 'kind' | 'dueAt'>
-  & Partial<Pick<Doc<'learnMeasurementDueWork'>, 'assignmentId' | 'assessmentOpportunityId' | 'learningVoidId' | 'todayAuthorityId' | 'todayDeliveryInterrupted'>>
+  & Partial<Pick<Doc<'learnMeasurementDueWork'>, 'assignmentId' | 'assessmentOpportunityId' | 'learningVoidId' | 'pilotScoped' | 'todayAuthorityId' | 'todayDeliveryInterrupted'>>
+
+export async function isRetiringLearnDueWork(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>) {
+  if (work.kind === 'owner' || work.pilotScoped !== true) return false
+  return work.learningVoidId
+    ? await isRetiringPilot(ctx, { learningVoidId: work.learningVoidId }, work.userId)
+    : await isRetiringPilotTarget(ctx, work.userId, { table: 'learnMeasurementDueWork', id: work._id })
+}
 
 export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput, onQueued?: () => Promise<void>) {
   const closesDuringRollback = input.kind === 'today_authority' || input.kind === 'today_close'
@@ -43,6 +51,7 @@ export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput, on
   const previous = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
     q.eq('userId', input.userId).eq('key', input.key)).unique()
   if (previous) {
+    if (input.kind === 'owner' && previous.pilotScoped && !input.pilotScoped) await ctx.db.patch(previous._id, { pilotScoped: undefined })
     if (input.kind === 'today_close') {
       if (!['close', 'today_close'].includes(previous.kind) || previous.assessmentOpportunityId !== input.assessmentOpportunityId
         || previous.assignmentId !== input.assignmentId || previous.dueAt !== input.dueAt) throw new Error('Learn Today close work conflicts')
@@ -54,12 +63,14 @@ export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput, on
   }
   await onQueued?.()
   const now = Date.now()
+  ctx = await withStoredPilotMembership(ctx, input)
   await ctx.db.insert('learnMeasurementDueWork', { ...input, duringRollback, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: now, updatedAt: now, state: input.dueAt <= now ? 'pending' : 'scheduled', nextAttemptAt: input.dueAt, attempts: 0, generation: 0 })
 }
 
 export async function retainTodayCloseWork(ctx: MutationCtx, row: Doc<'learnAssessmentOpportunities'>, assignmentId: Doc<'learnMeasurementAssignments'>['_id']) {
   await enqueueLearnDueWork(ctx, { userId: row.userId, learningVoidId: row.learningVoidId, assignmentId,
+    pilotScoped: hasStoredPilotScope(row) ? true : undefined,
     assessmentOpportunityId: row._id, key: `${row._id}:close`, kind: 'today_close', dueAt: row.closeAt })
 }
 
@@ -69,6 +80,7 @@ export async function enqueueLearnOpportunityEdges(ctx: MutationCtx, row: Doc<'l
   if (learnDueWorkEnabled()) {
     for (const kind of (today ? ['open'] as const : ['open', 'close'] as const)) await enqueueLearnDueWork(ctx, {
       userId: row.userId, learningVoidId: row.learningVoidId, assignmentId: row.assignmentId,
+      pilotScoped: hasStoredPilotScope(row) ? true : undefined,
       assessmentOpportunityId: row._id, key: `${row._id}:${kind}`, kind, dueAt: kind === 'open' ? row.openAt : row.closeAt,
     })
   }

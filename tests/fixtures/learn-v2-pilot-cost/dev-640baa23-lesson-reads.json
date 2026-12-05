@@ -1,0 +1,16 @@
+{
+  "learnV2SessionContent:getSessionContent": {
+    "status": "ok",
+    "sha256": "be3fb19ee0122b7b6a57c2634766f8730c9d69fa5563ec46dc468138887aa5da",
+    "ranges": 14,
+    "rows": 17,
+    "writes": 0
+  },
+  "learnV2SessionContent:getSessionContentDelivery": {
+    "status": "ok",
+    "sha256": "366b5487cbe822d1393e4c8aa0466a9f64c94c8bc4ec6737b636d81bfc397017",
+    "ranges": 14,
+    "rows": 17,
+    "writes": 0
+  }
+}

@@ -67,6 +67,8 @@ import type * as learnV2Journey from "../learnV2Journey.js";
 import type * as learnV2Lifecycle from "../learnV2Lifecycle.js";
 import type * as learnV2MapCalibration from "../learnV2MapCalibration.js";
 import type * as learnV2Mastery from "../learnV2Mastery.js";
+import type * as learnV2PilotRetirement from "../learnV2PilotRetirement.js";
+import type * as learnV2PilotSpaces from "../learnV2PilotSpaces.js";
 import type * as learnV2Plans from "../learnV2Plans.js";
 import type * as learnV2PostSealTeaching from "../learnV2PostSealTeaching.js";
 import type * as learnV2Retention from "../learnV2Retention.js";
@@ -176,6 +178,8 @@ declare const fullApi: ApiFromModules<{
   learnV2Lifecycle: typeof learnV2Lifecycle;
   learnV2MapCalibration: typeof learnV2MapCalibration;
   learnV2Mastery: typeof learnV2Mastery;
+  learnV2PilotRetirement: typeof learnV2PilotRetirement;
+  learnV2PilotSpaces: typeof learnV2PilotSpaces;
   learnV2Plans: typeof learnV2Plans;
   learnV2PostSealTeaching: typeof learnV2PostSealTeaching;
   learnV2Retention: typeof learnV2Retention;

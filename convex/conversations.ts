@@ -1,6 +1,7 @@
+import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { mutation, query } from './_generated/server'
+import { mutation, query } from './lib/pilotSpaceFunctions'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
 import { createLiveFolderChecker, getLiveFolder } from './lib/folderAncestry'
 import { scheduleAudioOverviewDeletion } from './audioOverviews'
@@ -13,15 +14,14 @@ export const listRecentForUser = query({
 
     const conversations = await ctx.db
       .query('conversations')
-      .withIndex('by_userId', (q) => q.eq('userId', userId))
-      .order('desc')
-      .take(20)
+      .withIndex('by_userId_and_pilotScoped', q => q.eq('userId', userId).eq('pilotScoped', undefined))
+      .order('desc').take(20)
 
     const liveFolders = createLiveFolderChecker(ctx, userId)
     const results = []
     for (const convo of conversations) {
       const folder = await liveFolders.getLiveFolder(convo.folderId)
-      if (!folder) continue
+      if (!folder || hasStoredPilotScope(folder)) continue
       results.push({
         ...convo,
         folderName: folder.name,

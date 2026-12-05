@@ -1,13 +1,21 @@
+import { HELP_OWNER, helpConsumerFixture } from '../../../tests/fixtures/learn-v2-help-consumers'
+import { seedTeachingReads } from '../../../tests/fixtures/learn-v2-teaching-reads'
+import { api } from '../../../convex/_generated/api'
+import { getFunctionName, type FunctionReference } from 'convex/server'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
 const query = vi.hoisted(() => vi.fn())
+const pilotQuery = vi.hoisted(() => vi.fn())
 const mutation = vi.hoisted(() => vi.fn())
 const evaluateTypedDecision = vi.hoisted(() => vi.fn())
 const requireRateLimit = vi.hoisted(() => vi.fn(async () => undefined))
 const activationDecision = vi.hoisted(() => vi.fn(() => ({ enabled: true, code: 'enabled' })))
 const shadowEnabled = vi.hoisted(() => vi.fn((_mode: unknown, deployment: { applicationEnvironment?: string }) => deployment.applicationEnvironment === 'development'))
 
-vi.mock('../../utils/convex-client', () => ({ makeConvexClient: vi.fn(() => ({ query, mutation })) }))
+vi.mock('../../utils/convex-client', () => ({ makeConvexClient: vi.fn(() => ({
+  query: (reference: FunctionReference<'query'>, args: unknown) => getFunctionName(reference) === 'learnV2PilotSpaces:assertRouteTarget'
+    ? pilotQuery(reference, args) : query(reference, args), mutation,
+})) }))
 vi.mock('../../utils/rate-limit', () => ({ requireRateLimit }))
 vi.mock('../../utils/learning-decisions/activation', () => ({ bundledQuizSemanticActivationDecision: activationDecision, isQuizSemanticShadowEnabled: shadowEnabled }))
 vi.mock('../../utils/learning-decisions', async importOriginal => ({
@@ -48,6 +56,7 @@ function event() {
 describe('POST /api/quiz/assess-attempt', () => {
   beforeEach(() => {
     query.mockReset().mockResolvedValue(pending)
+    pilotQuery.mockReset().mockResolvedValue(null)
     mutation.mockReset().mockImplementation(async (_ref, args: { assessmentIds?: string[] }) => args.assessmentIds ?? null)
     evaluateTypedDecision.mockReset()
     activationDecision.mockReset().mockReturnValue({ enabled: true, code: 'enabled' })
@@ -79,6 +88,29 @@ describe('POST /api/quiz/assess-attempt', () => {
     } as ReturnType<typeof useRuntimeConfig>)
     query.mockRejectedValue(new Error('Teaching input is unavailable'))
     await expect(handler(event())).rejects.toThrow('Teaching input is unavailable')
+    expect(mutation).not.toHaveBeenCalled()
+    expect(evaluateTypedDecision).not.toHaveBeenCalled()
+  })
+
+  test.each(['advisory', 'shadow'])('%s refuses a pilot attempt through the registered scope check', async mode => {
+    const s = await helpConsumerFixture(import.meta.glob('../../../convex/**/*.ts'))
+    const { attemptId } = await s.t.run(async ctx => {
+      await ctx.db.patch(s.f.documentId, { contentHash: 'a'.repeat(64), sourceRevision: 'source.r1' })
+      const seeded = await seedTeachingReads(ctx, HELP_OWNER.tokenIdentifier, s.f.folderId, s.f.documentId, await ctx.storage.store(new Blob(['audio'])))
+      await ctx.db.insert('learnPilotFolderTombstones', { userId: HELP_OWNER.tokenIdentifier, folderId: s.f.folderId, learningVoidId: s.f.learningVoidId })
+      return seeded
+    })
+    vi.mocked(useRuntimeConfig).mockReturnValue({
+      learningDecisionMode: mode,
+      quizSemanticApplicationEnvironment: 'development',
+      quizAssessmentWriteSecret: 'test-assessment-write-secret-long-enough',
+      public: { convex: { url: 'https://convex.test' } },
+    } as ReturnType<typeof useRuntimeConfig>)
+    vi.mocked(readBody).mockResolvedValue({ attemptId })
+    pilotQuery.mockImplementation((reference, args) => s.owner.query(reference, args))
+    await expect(handler(event())).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
+    expect(pilotQuery).toHaveBeenCalledExactlyOnceWith(api.learnV2PilotSpaces.assertRouteTarget, { references: [], targets: [{ table: 'quizAttempts', id: attemptId }] })
+    expect(query).not.toHaveBeenCalled()
     expect(mutation).not.toHaveBeenCalled()
     expect(evaluateTypedDecision).not.toHaveBeenCalled()
   })

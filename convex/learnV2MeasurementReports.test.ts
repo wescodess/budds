@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import { createHash } from 'node:crypto'
 import { convexTest } from 'convex-test'
 import { getDocumentSize, v } from 'convex/values'
 import { makeFunctionReference, type FunctionArgs } from 'convex/server'
@@ -21,15 +22,17 @@ import {
 import { REPORT_NOW, REPORT_START, REPORT_END, seedReportSource, seedOrdinaryReportClaim, seedReportClaimLink } from '../tests/fixtures/learn-v2-measurement-report-source'
 import { sealedMeasurementReportInput } from '../tests/fixtures/learn-v2-measurement-report-run'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import { tracePrivacyReads } from '../tests/fixtures/learn-v2-privacy-reads'
+import { reportPages as devReportPages } from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
 import { syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
-import { STORAGE_CANARIES } from '../tests/fixtures/learn-v2-measurement-storage'
+import { seedSeparationProof, STORAGE_CANARIES } from '../tests/fixtures/learn-v2-measurement-storage'
 import { LEARN_V2_PUBLIC_API_VERSION, reportPopulationAdmissionValidator, type LearnV2ReportCells } from './lib/learnV2PublicContract'
 import type { Id } from './_generated/dataModel'
 
-const capabilities = vi.hoisted(() => ({ reports: true, responses: false, maxInputBytes: 64 * 1024 * 1024, maxEpisodes: 10_000 }))
+const capabilities = vi.hoisted(() => ({ reports: true, responses: false, enrollment: false, maxInputBytes: 64 * 1024 * 1024, maxEpisodes: 10_000 }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...original, LEARN_MEASUREMENT_STORAGE_LIMITS: { ...original.LEARN_MEASUREMENT_STORAGE_LIMITS, get maxReportInputBytes() { return capabilities.maxInputBytes }, get maxReportEpisodes() { return capabilities.maxEpisodes } }, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, get reports() { return capabilities.reports }, get responses() { return capabilities.responses } } }
+  return { ...original, LEARN_MEASUREMENT_STORAGE_LIMITS: { ...original.LEARN_MEASUREMENT_STORAGE_LIMITS, get maxReportInputBytes() { return capabilities.maxInputBytes }, get maxReportEpisodes() { return capabilities.maxEpisodes } }, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, get reports() { return capabilities.reports }, get responses() { return capabilities.responses }, get enrollment() { return capabilities.enrollment } } }
 })
 const VIEWER = { tokenIdentifier: 'https://report.example|project-owner', subject: 'project-owner' }
 const FOREIGN = { tokenIdentifier: 'https://elsewhere.example|project-owner', subject: 'project-owner' }
@@ -37,7 +40,7 @@ const OWNER = 'https://learner.example|learner-1'
 const failedReceipt = { reasonCodes: ['report_unavailable'], status: 'failed', version }
 const modules = import.meta.glob('./**/*.ts')
 const originalSealReport = makeFunctionReference<'mutation', FunctionArgs<typeof internal.learnV2MeasurementReports.sealReport>, null>('measurementReportRecoveryOriginals:sealReport')
-beforeEach(() => { capabilities.reports = true; capabilities.responses = false; capabilities.maxInputBytes = 64 * 1024 * 1024; capabilities.maxEpisodes = 10_000; LEARN_REPORT_APPROVALS.splice(0); vi.useFakeTimers(); vi.setSystemTime(REPORT_NOW) })
+beforeEach(() => { capabilities.reports = true; capabilities.responses = false; capabilities.enrollment = false; capabilities.maxInputBytes = 64 * 1024 * 1024; capabilities.maxEpisodes = 10_000; LEARN_REPORT_APPROVALS.splice(0); vi.useFakeTimers(); vi.setSystemTime(REPORT_NOW) })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers(); LEARN_REPORT_APPROVALS.splice(0) })
 async function drainScheduled(t: Awaited<ReturnType<typeof fixture>>['t']) {
   for (let round = 0; round < 1000; round++) {
@@ -861,6 +864,134 @@ describe('viewer grants and current revocation', () => {
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: runId, cursor: null })).toEqual(failedReceipt)
   }, 30_000)
 
+  test('pilot retirement revokes the owner watermark before invalidating and draining report rows', async () => {
+    const f = await fixture(5, 'scored', {}, true)
+    const reportRunId = await f.begin()
+    expect(await f.complete(reportRunId)).toMatchObject({ status: 'sealed' })
+    const owner = f.sources[0]!
+    const { learningVoidId, markerId } = await f.t.run(async ctx => {
+      const folderId = await ctx.db.insert('folders', { userId: OWNER, name: 'Pilot', documentCount: 0 })
+      const learningVoidId = await ctx.db.insert('learningVoids', { userId: OWNER, folderId, title: 'Pilot',
+        status: 'draft', revision: 1, createdAt: REPORT_NOW, updatedAt: REPORT_NOW })
+      const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId: OWNER, folderId, learningVoidId })
+      return { learningVoidId, markerId }
+    })
+
+    vi.setSystemTime(REPORT_NOW + 1)
+    const learner = f.t.withIdentity({ tokenIdentifier: OWNER })
+    await learner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })
+    expect(await f.t.run(ctx => ctx.db.get(owner.watermarkId))).toMatchObject({ reportRevokedAt: REPORT_NOW + 1, pilotEvidenceRevision: 1, hasRetiringPilot: true })
+    expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ status: 'sealed' })
+    for (const after of [0, f.sources.length])
+      await expect(f.t.query(internal.learnV2MeasurementReports.readSourcePage, { reportRunId, after, count: 1 })).rejects.toThrow('source_invalidated')
+    expect((await reportFailureReceipts(f, reportRunId)).map(receipt => JSON.parse(receipt))).toEqual(Array(4).fill(failedReceipt))
+
+    await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+    expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ status: 'stale', reasonCode: 'source_invalidated' })
+    expect(await f.t.run(ctx => ctx.db.query('learnMeasurementReportRows').withIndex('by_userId_and_reportRunId_and_sequence', q =>
+      q.eq('userId', OWNER).eq('reportRunId', reportRunId)).first())).toMatchObject({ invalidatedAt: REPORT_NOW + 1 })
+    expect(await f.t.run(ctx => ctx.db.get(markerId))).toBeNull()
+    const historical = await f.t.run(ctx => ctx.db.get(owner.watermarkId))
+    expect(historical).toMatchObject({ pilotEvidenceRevision: 1 })
+    expect(historical).not.toHaveProperty('hasRetiringPilot')
+    expect(await f.t.run(ctx => ctx.db.get(owner.learningVoidId))).not.toBeNull()
+  })
+
+  test.each(['legacy', 'v2', 'family', 'purge'] as const)('rebuild excludes revoked pilot scores from %s first checks and gain before check closure', async kind => {
+    const f = await fixture(6, 'scored', {}, true)
+    const pilot = f.sources[0]!
+    const { proofId, markerId } = await f.t.run(async ctx => {
+      await ctx.db.insert('users', { tokenIdentifier: OWNER, name: 'Pilot learner', hasPilotAuthority: true })
+      const { claim, slot } = await seedOrdinaryReportClaim(ctx, pilot)
+      const claimFact = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_claimKey_and_fact_claimSequence', q =>
+        q.eq('userId', OWNER).eq('fact.claimKey', claim.claimKey).eq('fact.claimSequence', 1)).unique()
+      if (claimFact?.fact.kind !== 'independent_claim_v2') throw new Error('Expected first-check claim')
+      await ctx.db.patch(claimFact._id, { fact: kind !== 'legacy' ? { ...claimFact.fact, firstSlot: { ...slot,
+        clock: pilot.clock, firstCheckOpportunityId: pilot.delayedId } } : { kind: 'independent_claim', ...claim,
+        firstCheckOpportunityId: pilot.delayedId, stratum: slot.stratum, checkSequence: 1 } })
+      const score = (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_submissionId', q =>
+        q.eq('userId', OWNER).eq('fact.submissionId', pilot.outcomes[1]!.submissionId)).take(8)).find(row => row.fact.kind === 'score')
+      if (score?.fact.kind !== 'score') throw new Error('Expected a scored delayed check')
+      await ctx.db.patch(score._id, { fact: { ...score.fact, snapshot: { ...score.fact.snapshot, masteryEligible: true } } })
+      await ctx.db.patch(pilot.delayedId, { phase: 'scored_fail', firstCheckClaim: claim, checkSequence: 1, pilotScoped: true })
+      const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId: OWNER, folderId: pilot.folderId,
+        learningVoidId: pilot.learningVoidId, objectiveId: pilot.scope.objectiveId, creationKey: 'report-withdrawal' })
+      await ctx.db.patch(pilot.learningVoidId, { pilotScoped: true })
+      await ctx.db.patch(pilot.sourceIdentityId, { pilotScoped: true })
+      if (kind === 'family') await ctx.db.patch(pilot.rows.learnMeasurementFamilies, {
+        pilotSpaceId: pilot.learningVoidId, status: 'provisional_equivalent',
+      })
+      return { markerId, proofId: await seedSeparationProof(ctx, pilot) }
+    })
+    const metrics = async (reportRunId: Id<'learnMeasurementReportRuns'>) => {
+      const input = await sealedMeasurementReportInput(f.t, reportRunId)
+      const cells = (await buildLearningMeasurementReport(input)).pages.flatMap(page => page.cells)
+      const claim = input.rows.find(row => row.kind === 'first_check_claim' || row.kind === 'first_check_claim_v2')
+      const episode = input.rows.find(row => row.kind === 'episode' && row.learningVoidId === pilot.learningVoidId)
+      return { firstSlot: claim?.kind === 'first_check_claim_v2' ? claim.firstSlot : claim, episode,
+        falseMastery: cells.find(cell => cell.metric === 'false_mastery_next_delayed.v1' && cell.stratum.startingBand === 'all' && cell.weighting === 'capability_episode'),
+        gain: cells.find(cell => cell.metric === 'verified_learning_gain.v1' && cell.horizonDays === 7 && cell.stratum.startingBand === 'all' && cell.weighting === 'capability_episode') }
+    }
+    const original = await f.begin()
+    expect(await f.complete(original)).toMatchObject({ status: 'sealed' })
+    expect(await metrics(original)).toMatchObject({ firstSlot: { unresolvedReason: null, result: { evidenceAvailable: true } },
+      falseMastery: { counts: { checkedClaims: 1, failedClaims: 1 } }, gain: { counts: { comparablePairs: 6 } } })
+
+    capabilities.responses = true
+    vi.setSystemTime(REPORT_NOW + 1)
+    if (kind === 'family') {
+      const familyId = pilot.rows.learnMeasurementFamilies
+      const family = (await f.t.run(ctx => ctx.db.get(familyId)))!
+      const invalidateFamily = makeFunctionReference<'mutation'>('learnV2MeasurementItems:invalidateFamily')
+      await expect(f.t.mutation(invalidateFamily, { tokenIdentifier: OWNER, familyId,
+        expectedRecordRevision: family.recordRevision, reasonCode: 'wrong_key' })).resolves.toMatchObject({ status: 'quarantined' })
+      expect(await f.t.run(ctx => ctx.db.get(markerId))).toMatchObject({ evidenceWithdrawnAt: REPORT_NOW + 1, evidenceWithdrawal: { cursor: null } })
+    } else if (kind === 'purge') {
+      for (let batch = 0; ; batch++) {
+        expect(batch).toBeLessThan(8)
+        const { pending } = await f.t.mutation(internal.learnV2Retention.purgeSourceEvidence, { userId: OWNER, sourceIdentityId: pilot.sourceIdentityId })
+        if (!pending) break
+      }
+      expect(await f.t.run(ctx => ctx.db.get(markerId))).toMatchObject({ evidenceWithdrawnAt: REPORT_NOW + 1, evidenceWithdrawal: { cursor: null } })
+      vi.setSystemTime(REPORT_NOW + 2)
+    } else {
+      await f.t.mutation(internal.learnV2PilotSpaces.withdrawProof, { proofId })
+      expect(await f.t.run(ctx => ctx.db.get(proofId))).toMatchObject({ withdrawnAt: REPORT_NOW + 1, withdrawal: { cursor: null } })
+    }
+    expect(await f.t.run(ctx => ctx.db.get(pilot.watermarkId))).toMatchObject({ pilotEvidenceRevision: 1 })
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: original })).toEqual(failedReceipt)
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: original, cursor: null })).toEqual(failedReceipt)
+    const rebuilt = await f.begin({ idempotencyKey: 'report-after-evidence-revocation', cutoff: Date.now() })
+    expect(await f.complete(rebuilt)).toMatchObject({ status: 'sealed' })
+    const rebuiltMetrics = await metrics(rebuilt)
+    expect(rebuiltMetrics).toMatchObject({
+      firstSlot: { evidenceExcludedByWithdrawal: true, unresolvedReason: null, result: { evidenceAvailable: true } },
+      episode: { evidenceExcludedByWithdrawal: true, disposition: 'valid_scored', cold: { evidenceAvailable: true }, delayed: { evidenceAvailable: true } },
+      falseMastery: { observedValue: null, counts: { checkedClaims: 0, failedClaims: 0, scoredEvidenceExcluded: 1, dispositions: { valid_scored: 1, evidence_unavailable: 0 } },
+        attritionByStartingBand: { from40To80: { population: 1, accepted: 1, validScored: 1, paired: 0 } } },
+      gain: { observedValue: -20, counts: { validColdScores: 6, validDelayedScores: 6, comparablePairs: 5, scoredEvidenceExcluded: 1,
+        distinctLearners: { validColdScores: 6, validDelayedScores: 6, comparablePairs: 5 }, dispositions: { valid_scored: 6, evidence_unavailable: 0 } },
+        attritionByStartingBand: { from40To80: { population: 6, accepted: 6, validScored: 6, paired: 5 } } },
+    })
+    expect(rebuiltMetrics.firstSlot).not.toHaveProperty('closureDisposition')
+    expect(rebuiltMetrics.episode).not.toHaveProperty('closureDisposition')
+    expect(await f.t.run(ctx => ctx.db.get(pilot.delayedId))).toMatchObject({ phase: 'scored_fail' })
+    if (kind === 'legacy' || kind === 'v2') expect(await f.t.run(ctx => ctx.db.get(proofId))).toMatchObject({ withdrawal: { cursor: null } })
+    await f.t.run(async ctx => {
+      const rows = await ctx.db.query('learnMeasurementReportRows').withIndex('by_userId_and_reportRunId_and_sequence', q =>
+        q.eq('userId', OWNER).eq('reportRunId', rebuilt)).take(8)
+      const scoped = rows.filter(row => row.learningVoidId === pilot.learningVoidId)
+      expect(scoped).toHaveLength(2)
+      for (const row of scoped) expect(await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
+        q.eq('markerId', markerId).eq('rowId', row._id)).unique()).toMatchObject({ table: 'learnMeasurementReportRows', deleted: false })
+    })
+    if (kind === 'family') {
+      await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+      expect(await f.t.run(ctx => ctx.db.get(pilot.delayedId))).toMatchObject({ phase: 'scored_fail' })
+      expect(await f.t.run(ctx => ctx.db.get(markerId))).not.toHaveProperty('evidenceWithdrawal')
+    }
+  })
+
   test.each([false, true])('deletes a 332-subfolder tree in bounded batches with reports enabled=%s', async reports => {
     capabilities.reports = reports
     const f = await fixture(reports ? 5 : 0, 'scored', {}, true)
@@ -1010,16 +1141,22 @@ describe('viewer grants and current revocation', () => {
     }
   }, 30_000)
 
-  test('a later integrity fact revokes the old snapshot and a new run rebuilds permitted scalar evidence', async () => {
+  test.each([-1, 0, 1])('a pilot integrity fact at close plus %s ms revokes the old snapshot and preserves window accounting', async offset => {
     const f = await fixture()
+    const owner = f.sources[0]!
+    await f.t.run(async ctx => {
+      await ctx.db.insert('users', { tokenIdentifier: OWNER, name: 'Pilot learner', hasPilotAuthority: true })
+      await ctx.db.insert('learnPilotFolderTombstones', { userId: OWNER, folderId: owner.folderId, learningVoidId: owner.learningVoidId })
+      await ctx.db.patch(owner.learningVoidId, { pilotScoped: true })
+    })
     const runId = await f.begin()
     await f.complete(runId)
     const inputDigest = (await f.t.run(ctx => ctx.db.get(runId)))!.inputDigest
-    const owner = f.sources[0]!
     await f.t.run(async ctx => {
+      const opportunity = (await ctx.db.get(owner.delayedId))!
       const eventId = await ctx.db.insert('learnResponseIntegrityEvents', { ...owner.base, learningVoidId: owner.learningVoidId,
         submissionId: owner.outcomes[1]!.submissionId, sequence: 1, sourceFactSequence: 8, kind: 'evidence_unavailable',
-        reasonCode: 'source_invalidated', policyVersion: 'integrity.v1', effectiveAt: REPORT_NOW })
+        reasonCode: 'source_invalidated', policyVersion: 'integrity.v1', effectiveAt: opportunity.closeAt + offset })
       await ctx.db.patch(owner.outcomes[1]!.submissionId, { currentEligibility: 'excluded', evidenceStatus: 'evidence_unavailable' })
       await appendLearnMeasurementFact(ctx, OWNER, { epoch: 'fixture-epoch', learningVoidId: owner.learningVoidId, occurredAt: REPORT_NOW,
         fact: { kind: 'integrity', submissionId: owner.outcomes[1]!.submissionId, integrityEventId: eventId,
@@ -1035,7 +1172,11 @@ describe('viewer grants and current revocation', () => {
     expect((await f.t.run(ctx => ctx.db.get(next.reportRunId)))!.inputDigest).not.toBe(inputDigest)
     const cell = (await computedCells(f, next.reportRunId)).find(value => value.horizonDays === 7 && value.stratum.startingBand === 'all' && value.weighting === 'capability_episode')!
     // Four pairs go 60 -> 40; the excluded delayed score leaves cold 60, so bounds are (4*-20 - 60)/5 and (4*-20 + 40)/5.
-    expect(cell).toMatchObject({ observedValue: -20, allEligibleValue: null, missingOutcomeBounds: { lower: -28, upper: -8 }, counts: { comparablePairs: 4 } })
+    expect(cell).toMatchObject({ observedValue: -20, allEligibleValue: null, missingOutcomeBounds: { lower: -28, upper: -8 }, counts: {
+      comparablePairs: 4, validColdScores: 5, validDelayedScores: offset < 0 ? 4 : 5,
+      dispositions: { valid_scored: offset < 0 ? 4 : 5, evidence_unavailable: offset < 0 ? 1 : 0 },
+    } })
+    expect(cell.counts.scoredEvidenceExcluded ?? 0).toBe(offset < 0 ? 0 : 1)
   }, 30_000)
 
   test('refresh creates a new run and exposes the dated last-completed manifest while building', async () => {
@@ -1301,6 +1442,30 @@ describe('snapshot failure controls', () => {
     expect(await f.begin()).toBe(retry)
   })
 
+  test('registered inventory preserves a cold separation closure as unavailable evidence', async () => {
+    const f = await fixture(1, 'missing')
+    const sample = f.sources[0]!
+    const factId = await f.t.run(async ctx => {
+      await ctx.db.insert('users', { tokenIdentifier: OWNER, name: 'Pilot learner', hasPilotAuthority: true })
+      const { folderId } = (await ctx.db.get(sample.learningVoidId))!
+      await ctx.db.insert('learnPilotFolderTombstones', { userId: OWNER, folderId, learningVoidId: sample.learningVoidId })
+      await ctx.db.patch(sample.learningVoidId, { pilotScoped: true })
+      const id = sample.rows.learnAssessmentOpportunities
+      const cold = (await ctx.db.get(id))!
+      await ctx.db.patch(id, { phase: 'cancelled', reasonCode: 'evidence_unavailable', operationalEligibility: 'blocked', revision: cold.revision + 1 })
+      await appendLearnMeasurementFact(ctx, OWNER, { epoch: 'fixture-epoch', learningVoidId: sample.learningVoidId, occurredAt: REPORT_NOW,
+        fact: { kind: 'opportunity', assessmentOpportunityId: id, recordRevision: cold.revision + 1, status: 'cancelled',
+          dueAt: null, closeAt: cold.closeAt, clock: null, originalSlot: true, reasonCode: 'evidence_unavailable' } })
+      return (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assignmentId', q =>
+        q.eq('userId', OWNER).eq('fact.assignmentId', sample.rows.learnMeasurementAssignments)).first())!._id
+    })
+    const reportRunId = await f.begin()
+    await f.t.mutation(internal.learnV2MeasurementReports.pinReportOwners, { reportRunId })
+    const { rows } = await f.t.query(internal.learnV2MeasurementReports.readInventoryRecord, { reportRunId, ownerIndex: 0, factId })
+    expect(rows).toMatchObject([{ snapshot: { kind: 'episode', coldClosureReason: 'evidence_unavailable',
+        reasonCodes: ['evidence_unavailable'], disposition: 'evidence_unavailable', cold: null } }])
+  })
+
   test('rejects nine-record pages and conflicting duplicate pages', async () => {
     const f = await fixture(1)
     const runId = await f.begin()
@@ -1312,6 +1477,60 @@ describe('snapshot failure controls', () => {
     if (row.snapshot.kind !== 'episode') throw new Error('Expected episode')
     await expect(f.t.mutation(internal.learnV2MeasurementReports.saveSourcePage, { reportRunId: runId, sequence: 2,
       rows: [{ ...row, snapshot: { ...row.snapshot, operationalEligibility: 'blocked' } }] })).rejects.toThrow('conflicting_source_page')
+  })
+
+  test('saving an ordinary report page reads the scope marker once for all rows in that scope', async () => {
+    const f = await fixture(1, 'scored', {}, true)
+    const sample = f.sources[0]!
+    const { claim } = await f.t.run(ctx => seedOrdinaryReportClaim(ctx, sample))
+    const facts = await f.t.run(async ctx => [
+      (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assignmentId', q =>
+        q.eq('userId', OWNER).eq('fact.assignmentId', sample.rows.learnMeasurementAssignments)).first())!._id,
+      (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_sequence', q =>
+        q.eq('userId', OWNER).eq('sequence', claim.claimFactSequence)).unique())!._id,
+    ])
+    const reportRunId = await f.begin()
+    await f.t.mutation(internal.learnV2MeasurementReports.pinReportOwners, { reportRunId })
+    const pages = await Promise.all(facts.map(factId => f.t.query(internal.learnV2MeasurementReports.readInventoryRecord, { reportRunId, ownerIndex: 0, factId })))
+    const rows = pages.flatMap(page => page.rows)
+    expect(rows.map(row => row.snapshot.kind)).toEqual(expect.arrayContaining(['episode', 'first_check_claim_v2']))
+    await f.t.run(async ctx => {
+      const { ctx: traced, stats } = tracePrivacyReads(ctx)
+      const handler = Reflect.get(reportFunctions.saveSourcePage, '_handler')
+      expect(await handler(traced, { reportRunId, sequence: 2, rows })).toBeNull()
+      expect(stats.byTable['query:learnPilotFolderTombstones']).toBe(1)
+    })
+    expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ rowCount: rows.length + 1 })
+  })
+
+  test('saving an ordinary episode does not read an unrelated pilot marker', async () => {
+    const f = await fixture(1, 'scored', {}, true)
+    const sample = f.sources[0]!
+    capabilities.responses = true
+    capabilities.enrollment = true
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    await f.t.withIdentity({ tokenIdentifier: OWNER }).mutation(api.users.upsertUser, {})
+    await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: OWNER, enabled: true })
+    await f.t.run(ctx => ctx.db.patch(sample.rows.learnAssessmentCatalogs, { measurementCapability: { enabled: true } }))
+    const factId = (await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assignmentId', q =>
+      q.eq('userId', OWNER).eq('fact.assignmentId', sample.rows.learnMeasurementAssignments)).first()))!._id
+    const save = async (idempotencyKey: string) => {
+      const reportRunId = await f.begin({ idempotencyKey, cutoff: Date.now() })
+      await f.t.mutation(internal.learnV2MeasurementReports.pinReportOwners, { reportRunId })
+      const { rows } = await f.t.query(internal.learnV2MeasurementReports.readInventoryRecord, { reportRunId, ownerIndex: 0, factId })
+      expect(rows).toMatchObject([{ snapshot: { kind: 'episode', learningVoidId: sample.learningVoidId } }])
+      return await f.t.mutation(async ctx => {
+        await ctx.runMutation(internal.learnV2MeasurementReports.saveSourcePage, { reportRunId, sequence: 2, rows })
+        const cost = await ctx.meta.getTransactionMetrics()
+        return { ranges: cost.databaseQueries.used, documents: cost.documentsRead.used, writes: cost.documentsWritten.used }
+      })
+    }
+    const before = await save('report-page-before-pilot-0001')
+    expect(before.writes).toBe(2)
+    await expect(f.t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: OWNER, idempotencyKey: 'report-page-pilot' })).resolves.not.toBeNull()
+    vi.setSystemTime(REPORT_NOW + 1)
+    await f.t.run(ctx => ctx.db.patch(sample.watermarkId, { dueWorkThrough: Date.now() }))
+    expect(await save('report-page-after-pilot-0001')).toEqual(before)
   })
 
   test('a real table-backed history overflow fails incomplete', async () => {
@@ -1435,11 +1654,115 @@ test('a lost live watermark invalidates cached output and internal reads enforce
   expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: runId, cursor: null })).toEqual(failedReceipt)
 })
 
-test('a source purge rebuilds excluded outcomes while the older report cache is still draining', async () => {
-  const f = await fixture()
+test('report extraction skips retired facts and verifies the gaps in source sequence', async () => {
+  const f = await fixture(1, 'scored', {}, true)
+  const ordinary = f.sources[0]!
+  const userId = ordinary.base.userId
+  const owner = f.t.withIdentity({ tokenIdentifier: userId })
+  capabilities.responses = true
+  capabilities.enrollment = true
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  await owner.mutation(api.users.upsertUser, {})
+  await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+  await f.t.run(ctx => ctx.db.patch(ordinary.rows.learnAssessmentCatalogs, { measurementCapability: { enabled: true } }))
+  const learningVoidId = await f.t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'report-retired-sequence-span' })
+  if (!learningVoidId) throw new Error('Expected a provisioned pilot')
+  const { start, ordinaryId } = await f.t.run(async ctx => {
+    const watermark = (await ctx.db.get(ordinary.watermarkId))!
+    const devPage = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_sequence', q =>
+      q.eq('userId', userId).gt('sequence', Math.max(0, watermark.sequence - 4)).lte('sequence', watermark.sequence)).take(4)
+    const { _id: _id, _creationTime, ...opportunity } = (await ctx.db.get(ordinary.rows.learnAssessmentOpportunities))!
+    const pilotId = await ctx.db.insert('learnAssessmentOpportunities', { ...opportunity, learningVoidId, pilotScoped: true })
+    const fact = { kind: 'opportunity' as const, assessmentOpportunityId: pilotId,
+      recordRevision: 100, status: 'eligible' as const, dueAt: null, closeAt: REPORT_END, clock: null, originalSlot: true }
+    const appendPilot = (count: number) => appendLearnMeasurementFact(ctx, userId, {
+      epoch: 'fixture-epoch', learningVoidId, occurredAt: REPORT_NOW, fact: { ...fact, recordRevision: 100 + count },
+    })
+    for (let count = 0; count < 12; count++) await appendPilot(count)
+    await appendLearnMeasurementFact(ctx, userId, { epoch: 'another-epoch', learningVoidId: opportunity.learningVoidId, occurredAt: REPORT_NOW,
+      fact: { ...fact, assessmentOpportunityId: ordinary.rows.learnAssessmentOpportunities } })
+    const ordinaryFact = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_sequence', q =>
+      q.eq('userId', userId).eq('sequence', watermark.sequence + 13)).unique()
+    for (let count = 12; count < 22; count++) await appendPilot(count)
+    return { start: devPage.at(-1)!.sequence, ordinaryId: ordinaryFact!._id }
+  })
+  await owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1000)
+  expect(await f.t.run(ctx => ctx.db.get(learningVoidId))).toBeNull()
+  capabilities.responses = false
+  capabilities.enrollment = false
+  vi.setSystemTime(Date.now() + 1)
+  const runId = await f.begin({ cutoff: Date.now(), idempotencyKey: 'report-after-retired-sequence-span' })
+  expect(await f.t.mutation(internal.learnV2MeasurementReports.pinReportOwners, { reportRunId: runId })).toBeNull()
+  const read = () => f.t.query(internal.learnV2MeasurementReports.readInventoryPage, { reportRunId: runId, ownerIndex: 0, after: start })
+  expect(await read()).toMatchObject({ records: [{ sequence: start + 13, inScope: false }], isDone: true })
+  await f.t.run(ctx => ctx.db.delete(ordinaryId))
+  await expect(read()).rejects.toThrow('missing_source_fact')
+})
+
+test('registered multi-owner report pages stay within the pinned ordinary read budget after pilot retirement', async () => {
+  const f = await fixture(5, 'scored', {}, true)
+  const first = await f.begin()
+  await f.extract(first)
+  const read = (reportRunId: Id<'learnMeasurementReportRuns'>, after: number, count: number) => f.t.query(async ctx => {
+    const rows = await ctx.runQuery(internal.learnV2MeasurementReports.readSourcePage, { reportRunId, after, count })
+    const metrics = await ctx.meta.getTransactionMetrics()
+    return { rows, ranges: metrics.databaseQueries.used, documents: metrics.documentsRead.used }
+  })
+  const pages = [['watermarks', 0, 5, 'owner_watermark'], ['content', 5, 8, 'episode']] as const
+  for (const [name, after, count, kind] of pages) {
+    const { rows, ...cost } = await read(first, after, count)
+    expect(rows.map(row => row.snapshot.kind)).toEqual(Array(5).fill(kind))
+    expect({ ...cost, sha256: createHash('sha256').update(JSON.stringify(rows)).digest('hex') }).toEqual(devReportPages[name])
+  }
+  const ordinaryContent = (await read(first, 5, 8)).rows
+  capabilities.responses = true
+  capabilities.enrollment = true
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  vi.setSystemTime(REPORT_NOW + 1)
+  const pilots: Id<'learningVoids'>[] = []
+  for (const source of f.sources) {
+    const userId = source.base.userId
+    await f.t.withIdentity({ tokenIdentifier: userId }).mutation(api.users.upsertUser, {})
+    await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+    await f.t.run(ctx => ctx.db.patch(source.rows.learnAssessmentCatalogs, { measurementCapability: { enabled: true } }))
+    const learningVoidId = await f.t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'report-parity-pilot' })
+    if (!learningVoidId) throw new Error('Expected a provisioned pilot')
+    pilots.push(learningVoidId)
+    await f.t.withIdentity({ tokenIdentifier: userId }).mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })
+  }
+  await expect(read(first, 0, 5)).rejects.toThrow('source_invalidated')
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+  expect(await f.t.run(ctx => Promise.all(pilots.map(id => ctx.db.get(id))))).toEqual(Array(5).fill(null))
+  const cutoff = Date.now() + 1
+  vi.setSystemTime(cutoff)
+  capabilities.responses = false
+  capabilities.enrollment = false
+  await f.t.run(async ctx => { for (const source of f.sources) await ctx.db.patch(source.watermarkId, { dueWorkThrough: cutoff }) })
+  const rebuilt = await f.begin({ cutoff, idempotencyKey: 'report-parity-after-five-retirements' })
+  await f.extract(rebuilt)
+  for (const [name, after, count, kind] of pages) {
+    const { rows, ...cost } = await read(rebuilt, after, count)
+    expect(rows.map(row => row.snapshot.kind)).toEqual(Array(5).fill(kind))
+    expect(cost).toEqual({ ranges: devReportPages[name].ranges, documents: devReportPages[name].documents })
+    if (kind === 'owner_watermark') expect(rows.map(row => row.snapshot)).toMatchObject(Array(5).fill({ pilotEvidenceRevision: 1 }))
+    else {
+      const compare = (row: typeof rows[number]) => {
+        if (row.snapshot.kind !== 'episode') throw new Error('Expected an ordinary episode')
+        const { learnerKey: _learner, capabilityKey: _capability, ...snapshot } = row.snapshot
+        return { ...row, snapshot }
+      }
+      expect(rows.map(compare)).toEqual(ordinaryContent.map(compare))
+    }
+  }
+})
+
+test('an ordinary source purge after close matches dev while the older report cache is still draining', async () => {
+  const f = await fixture(5, 'scored', {}, true)
   const first = await f.begin()
   await f.complete(first)
   const owner = f.sources[0]!
+  expect((await f.t.run(ctx => ctx.db.get(owner.delayedId)))!.closeAt).toBeLessThan(Date.now())
   for (let batch = 0; batch < 20; batch++) {
     const { pending } = await f.t.mutation(internal.learnV2Retention.purgeSourceEvidence, { userId: OWNER, sourceIdentityId: owner.sourceIdentityId })
     if (!pending) break
@@ -1450,11 +1773,26 @@ test('a source purge rebuilds excluded outcomes while the older report cache is 
   await f.t.run(async ctx => { for (const source of f.sources) await ctx.db.patch(source.watermarkId, { dueWorkThrough: REPORT_NOW + 1000 }) })
   const next = await f.viewer.mutation(api.learnV2MeasurementReports.requestReport, { ...f.request, cutoff: REPORT_NOW + 1000 })
   if (next.status !== 'requested') throw new Error('Expected refresh')
+  await f.t.mutation(internal.learnV2MeasurementReports.pinReportOwners, { reportRunId: next.reportRunId })
+  const factId = (await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assignmentId', q =>
+    q.eq('userId', OWNER).eq('fact.assignmentId', owner.rows.learnMeasurementAssignments)).unique()))!._id
+  const inventoryRead = await f.t.query(async ctx => {
+    const { rows } = await ctx.runQuery(internal.learnV2MeasurementReports.readInventoryRecord, { reportRunId: next.reportRunId, ownerIndex: 0, factId })
+    const metrics = await ctx.meta.getTransactionMetrics()
+    return { ranges: metrics.databaseQueries.used, documents: metrics.documentsRead.used,
+      evidence: rows.map(({ snapshot }) => snapshot.kind === 'episode' ? [snapshot.cold?.evidenceAvailable ?? null, snapshot.delayed?.evidenceAvailable ?? null] : null) }
+  })
+  expect(inventoryRead).toEqual(devReportPages.purgeAfterClose)
   expect(await f.complete(next.reportRunId)).toMatchObject({ status: 'sealed' })
   await drainScheduled(f.t)
   expect(await f.t.run(ctx => ctx.db.get(first))).toMatchObject({ status: 'stale' })
   const cell = (await computedCells(f, next.reportRunId)).find(value => value.horizonDays === 7 && value.stratum.startingBand === 'all' && value.weighting === 'capability_episode')!
-  expect(cell).toMatchObject({ observedValue: -20, allEligibleValue: null, sourceCoverage: 'complete', counts: { considered: 5, validColdScores: 4, validDelayedScores: 4, acceptedSubmissions: 5 } })
+  expect(cell).toMatchObject({ observedValue: -20, allEligibleValue: null, sourceCoverage: 'complete', counts: { considered: 5,
+    validColdScores: 4, validDelayedScores: 4, acceptedSubmissions: 5, dispositions: { valid_scored: 4, evidence_unavailable: 1 } } })
+  expect(cell.counts).not.toHaveProperty('scoredEvidenceExcluded')
+  const input = await sealedMeasurementReportInput(f.t, next.reportRunId)
+  expect(input.rows.find(row => row.kind === 'episode' && row.learningVoidId === owner.learningVoidId))
+    .toMatchObject({ cold: { evidenceAvailable: false }, delayed: { evidenceAvailable: false } })
   expect(await f.t.run(ctx => ctx.db.get(owner.outcomes[0]!.executionId!))).toMatchObject({ evidenceStatus: 'evidence_unavailable' })
 })
 

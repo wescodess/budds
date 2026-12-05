@@ -22,7 +22,7 @@ import {
   query,
   type MutationCtx,
   type QueryCtx,
-} from './_generated/server'
+} from './lib/pilotSpaceFunctions'
 import {
   hasLearnV2Access,
   requireLearnV2MutationAccess,

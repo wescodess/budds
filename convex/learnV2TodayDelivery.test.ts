@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
 import type { Doc, Id } from './_generated/dataModel'
-import type { MutationCtx } from './_generated/server'
+import type { MutationCtx, QueryCtx } from './_generated/server'
 import { deterministicLearnScoringReceipt } from './lib/learnV2MeasurementScoring'
 import { replaceLearnMeasurementOpportunityForOwner } from './lib/learnV2MeasurementDueWork'
 import { normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
@@ -23,6 +23,8 @@ import { requireLearnActiveWorkPlan } from './lib/learnV2FixedChecks'
 import { learnDueCron, runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
 import { LEARN_DUE_WORK_LEASE_MS } from './learnV2MeasurementDueWork'
 import { enqueueLearnDueWork } from './lib/learnV2DueWorkQueue'
+import * as pilotBoundary from './lib/learnV2PilotBoundary'
+import { tracePrivacyReads } from '../tests/fixtures/learn-v2-privacy-reads'
 import { releaseLearnPlanPin } from './lib/learnV2PlanPins'
 
 const measurementItems = (anyApi as unknown as ApiFromModules<{ learnV2MeasurementItems: typeof import('./learnV2MeasurementItems') }>).learnV2MeasurementItems
@@ -112,6 +114,32 @@ async function fixture(options: { reserve?: boolean, reserveCount?: number, inve
   }
   return { ...f, contentId, request, reads, opportunities, exposures, cold, open, seal, pending }
 }
+
+test('ordinary scoring registration and commit reuse the loaded scope', async () => {
+  const f = await fixture({ transactionLimits: true })
+  const { accepted, opportunity } = await f.seal()
+  const command = { tokenIdentifier: userId, submissionId: accepted.submissionId }
+  const reserved = await f.owner.mutation(mastery.beginSealedMasteryScoring, command)
+  if (reserved.kind !== 'acquired') throw new Error('Expected scoring lease')
+  const input = await f.owner.query(mastery.getSealedMasteryScoringInput, command)
+  const receipt = await deterministicLearnScoringReceipt(input, { dispatchedAt: Date.now(), dispatchOrdinal: 1, leaseIdentityHash: await privacyDigest(reserved.leaseToken) })
+  const wrap = pilotBoundary.pilotMarkerReadContext
+  let stats: ReturnType<typeof tracePrivacyReads>['stats'] | undefined
+  const markerReads = () => stats && (stats.byTable['query:learnPilotFolderTombstones'] ?? 0)
+  vi.spyOn(pilotBoundary, 'pilotMarkerReadContext').mockImplementation(<T extends Pick<QueryCtx, 'db'>>(ctx: T) => {
+    if (stats) return wrap(ctx)
+    const traced = tracePrivacyReads(ctx as T & QueryCtx)
+    stats = traced.stats
+    return wrap(traced.ctx)
+  })
+  const executionId = await f.owner.mutation(mastery.registerSealedMasteryScoring, { ...command, receiptJson: JSON.stringify(receipt) })
+  expect(markerReads()).toBe(0)
+  expect(await f.t.run(ctx => ctx.db.get(executionId))).toMatchObject({ submissionId: accepted.submissionId })
+  stats = undefined
+  const attemptId = await f.owner.mutation(mastery.commitSealedMasteryAttempt, { ...command, executionId })
+  expect(markerReads()).toBe(0)
+  expect(await f.t.run(ctx => ctx.db.get(attemptId))).toMatchObject({ assessmentOpportunityId: opportunity._id })
+})
 
 function forms(value: unknown) {
   return new Set([...JSON.stringify(value).matchAll(/Hypothetical ([A-F]):/gu)].map(match => match[1]))

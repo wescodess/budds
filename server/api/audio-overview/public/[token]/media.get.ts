@@ -1,3 +1,4 @@
+import { definePilotRoute } from '../../../../utils/pilot-space-route'
 import { getAudioOverviewWorkerToken } from '../../../../utils/audio-overview-interjection-worker'
 import { teachingDeliveryValue, needsTeachingDelivery } from '../../../../utils/teaching-delivery'
 import { ConvexHttpClient } from 'convex/browser'
@@ -6,7 +7,7 @@ import { api } from '../../../../../convex/_generated/api'
 import { privateAudioResponse } from '../../../../utils/audio-overview-media'
 import { readConfiguredRuntimeValue } from '../../../../utils/runtime-config'
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   const token = getRouterParam(event, 'token')?.trim()
   if (!token) throw createError({ statusCode: 404, message: 'Audio media not found' })
   const config = useRuntimeConfig(event)

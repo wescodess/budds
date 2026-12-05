@@ -1,10 +1,11 @@
+import { hasObservedPilotAuthority, hasStoredPilotScope, pilotPartitionPage } from './lib/learnV2PilotBoundary'
 import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
-import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server'
+import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
-import { getLiveFolder } from './lib/folderAncestry'
+import { createLiveFolderChecker, getLiveFolder } from './lib/folderAncestry'
 import { isLearnV2TransitionAllowed } from '../shared/learn-v2-contract'
 import { cloneBlueprintChildren } from './lib/learnV2BlueprintClone'
 import { matchesLegacyFingerprint } from './lib/learnV2ResponsePrivacy'
@@ -306,10 +307,20 @@ export const listLearningVoids = query({
   returns: v.object({ page: v.array(voidSummary), ...pageFields }),
   handler: async (ctx, args) => {
     const userId = await requireLearnV2QueryAccess(ctx)
-    const page = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).paginate({ cursor: args.paginationOpts.cursor, numItems: Math.min(MAX_LIST_PAGE_SIZE, Math.max(1, Math.floor(args.paginationOpts.numItems))) })
+    const paging = pilotPartitionPage(args.paginationOpts.cursor, hasObservedPilotAuthority(ctx, userId))
+    const voids = ctx.db.query('learningVoids')
+    const page = await (paging.partitioned ? voids.withIndex('by_owner_pilot', q => q.eq('userId', userId).eq('pilotScoped', undefined))
+      : voids.withIndex('by_userId', q => q.eq('userId', userId)))
+      .paginate({ cursor: paging.cursor, numItems: Math.min(MAX_LIST_PAGE_SIZE, Math.max(1, Math.floor(args.paginationOpts.numItems))) })
+    const liveFolders = createLiveFolderChecker(ctx, userId)
     const live = []
-    for (const row of page.page) if (await isLiveOwnedVoid(ctx, userId, row._id)) live.push(projectFields(voidSummary.fields, row))
-    return { page: live, isDone: page.isDone, continueCursor: page.continueCursor, splitCursor: page.splitCursor, pageStatus: page.pageStatus }
+    for (const row of page.page) {
+      if (row.pilotScoped) continue
+      const folder = await liveFolders.getLiveFolder(row.folderId)
+      if (folder && !hasStoredPilotScope(folder)) live.push(projectFields(voidSummary.fields, row))
+    }
+    return { page: live, isDone: page.isDone, continueCursor: paging.continuation(page.continueCursor),
+      splitCursor: page.splitCursor ? paging.continuation(page.splitCursor) : page.splitCursor, pageStatus: page.pageStatus }
   },
 })
 

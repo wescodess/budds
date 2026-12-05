@@ -1,7 +1,8 @@
+import { definePilotRoute } from '../../utils/pilot-space-route'
 import { ConvexHttpClient } from 'convex/browser'
 import { ConvexError } from 'convex/values'
 import { Zip, ZipDeflate, ZipPassThrough } from 'fflate'
-import { PERSONAL_EXPORT_COLLECTIONS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PILOT_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { api } from '../../../convex/_generated/api'
 import type { Id } from '../../../convex/_generated/dataModel'
@@ -51,7 +52,7 @@ function encodeJson(value: unknown) {
   ))
 }
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   const token = event.context.convexToken as string | undefined
   if (!token) {
     throw createError({ statusCode: 401, statusMessage: 'Unauthorized' })
@@ -68,12 +69,21 @@ export default defineEventHandler(async (event) => {
 
   const authorize = async () => {
     let authorization = await client.mutation(api.dataExport.authorizePersonalExport, {})
+    let restarts = 0
     while (!authorization.done) {
-      const next = await client.mutation(api.dataExport.authorizePersonalExport, {
-        authorizationId: authorization.authorizationId, cursor: authorization.cursor ?? undefined,
-      })
-      if (!next.done && next.cursor === authorization.cursor) throw new Error('Export authorization did not advance')
-      authorization = next
+      try {
+        const next = await client.mutation(api.dataExport.authorizePersonalExport, {
+          authorizationId: authorization.authorizationId, cursor: authorization.cursor ?? undefined,
+        })
+        if (!next.done && next.cursor === authorization.cursor) throw new Error('Export authorization did not advance')
+        authorization = next
+      }
+      catch (error) {
+        if (!(error instanceof ConvexError) || typeof error.data !== 'object' || error.data === null
+          || !('code' in error.data) || error.data.code !== 'personal_export_cursor_restart' || restarts >= 3) throw error
+        restarts++
+        authorization = await client.mutation(api.dataExport.authorizePersonalExport, {})
+      }
     }
     return authorization.authorizationId
   }
@@ -194,22 +204,29 @@ export default defineEventHandler(async (event) => {
     }
   }
 
-  const addJsonStream = async (name: string, rows: AsyncIterable<unknown>) => {
-    const entry = new ZipDeflate(name, { level: 6 })
-    zip.add(entry)
-    entry.push(new TextEncoder().encode('[\n'), false)
-    await flushZipOutput()
+  const addJsonStream = async (name: string, rows: AsyncIterable<unknown>, omitEmpty = false) => {
+    const open = async () => {
+      const entry = new ZipDeflate(name, { level: 6 })
+      zip.add(entry)
+      entry.push(new TextEncoder().encode('[\n'), false)
+      await flushZipOutput()
+      return entry
+    }
 
+    let entry = omitEmpty ? undefined : await open()
     let count = 0
     for await (const row of rows) {
+      entry ??= await open()
       if (count > 0) entry.push(new TextEncoder().encode(',\n'), false)
       entry.push(encodeJson(row), false)
       await flushZipOutput()
       count++
     }
 
-    entry.push(new TextEncoder().encode('\n]\n'), true)
-    await flushZipOutput()
+    if (entry) {
+      entry.push(new TextEncoder().encode('\n]\n'), true)
+      await flushZipOutput()
+    }
     return count
   }
 
@@ -271,7 +288,11 @@ export default defineEventHandler(async (event) => {
   ;(async () => {
     try {
       for (const collection of EXPORT_COLLECTIONS.filter(includeCollection)) {
-        counts[collection] = await addJsonStream(`${collection}.json`, readCollection(collection))
+        const pilotCollection = Object.hasOwn(PILOT_EXPORT_FLAGS, collection)
+        if (collection === 'learnSeparationProofs' && !LEARN_MEASUREMENT_CAPABILITIES.responses) continue
+        if (pilotCollection && !metadata.pilotCollections?.some(table => table === collection)) continue
+        const count = await addJsonStream(`${collection}.json`, readCollection(collection), pilotCollection)
+        if (!pilotCollection || count > 0) counts[collection] = count
       }
 
       counts.attemptAnswers = await addJsonStream('attemptAnswers.json', readAttemptAnswers())
@@ -289,7 +310,8 @@ export default defineEventHandler(async (event) => {
         },
         measurementStorage: {
           version: LEARN_MEASUREMENT_STORAGE_VERSION,
-          policies: LEARN_MEASUREMENT_STORAGE_MANIFEST.filter(entry => includeCollection(entry.table))
+          policies: LEARN_MEASUREMENT_STORAGE_MANIFEST.filter(entry =>
+            includeCollection(entry.table) && (!Object.hasOwn(PILOT_EXPORT_FLAGS, entry.table) || Object.hasOwn(counts, entry.table)))
             .map(entry => ({ collection: entry.table, projection: entry.export })),
           omitted: ['unseen_prompts', 'keys', 'private_rubrics', 'solutions', 'private_evidence', 'scorer_payloads', 'assignment_seeds', 'viewer_grants'],
         },

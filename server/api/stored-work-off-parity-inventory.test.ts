@@ -9,7 +9,7 @@ import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../../shared/learn-v2-measu
 import schema from '../../convex/schema'
 import {
   assertExactParity, invokeRegistration, measuredModules, observeParityCase, requireRegistrationEvidence,
-  type Owner,
+  type Owner, type ParityAllowance,
 } from '../../tests/fixtures/c4-off-parity/registration-parity'
 import {
   affectedRegistrations, convexModules, getRegistrations, publicFunctions, type ScopeGolden,
@@ -36,7 +36,66 @@ const allowedCompactRange: Readonly<Record<string, string>> = {
   'learnV2Plans:reflowFutureIncomplete': 'learnAssessmentOpportunities.userIdLearningVoidIdStudyPlanIdWorkPlanPinIdContextKindPhase',
 }
 
-type FolderLivenessReadDelta = Readonly<{ bytes: number, documents: number, ranges: number }>
+const pilotCompactIndexes: ReadonlySet<string> = new Set([
+  'learnPilotFolderTombstones.by_userId_and_provisionedOnly',
+  'learnPilotFolderTombstones.by_userId_and_creationKey',
+  'learnPilotFolderTombstones.by_folderId',
+  'learnPilotFolderTombstones.by_learningVoidId',
+])
+
+const accountDeletionCompactIndexes: ReadonlySet<string> = new Set([
+  ...pilotCompactIndexes,
+  'learnPilotStimulusExposures.by_userId',
+  'learnSeparationProofs.by_userId',
+])
+
+const exportIndexSubstitutions = [
+  ['folders.by_userId', 'folders.by_userId_and_pilotSpaceId'],
+  ['learnAssessmentOpportunities.by_userId', 'learnAssessmentOpportunities.by_userId_and_pilotScoped'],
+  ['learningThreads.by_userId', 'learningThreads.by_owner_pilot'],
+  ['learningThreadActivities.by_userId', 'learningThreadActivities.by_owner_pilot'],
+  ['learningThreadArtifacts.by_userId', 'learningThreadArtifacts.by_owner_pilot'],
+  ['courseSections.by_userId', 'courseSections.by_owner_pilot'],
+  ['learnObjectives.by_userId', 'learnObjectives.by_owner_pilot'],
+  ['masteryAttempts.by_userId', 'masteryAttempts.by_owner_pilot'],
+] as const
+
+const pilotSavings: Readonly<Record<string, ParityAllowance['savings']>> = {
+  'audioOverviews:deleteOverview': { bytes: -618, documents: -1, ranges: -1 },
+  'learnV2Lifecycle:listLearningVoids': { bytes: -313, documents: -1, ranges: -1 },
+}
+
+const untouchedDevDisabledCases: Readonly<Record<string, Sample>> = Object.fromEntries(
+  ['audioOverviewJobUploadActions:abortVerified', 'audioOverviewJobUploadActions:completeVerified'].map(name => [name, {
+    outcome: { status: 'error', value: 'Legacy Audio Overview generation is disabled; use Audio Overview v2' },
+    cost: { bytes: 0, documents: 0, ranges: 1, indexes: { 'learnPilotFolderTombstones.by_userId_and_provisionedOnly': 1 }, writes: 0, scheduled: 0 },
+    documents: [],
+    jobs: [],
+  }]),
+)
+
+const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
+  'learnV2Assistance:authorizeFileChat': { status: 'error', value: 'Teaching input is unavailable' },
+  'learnV2PilotRetirement:deleteVoid': { status: 'error', value: 'Learning Void is unavailable' },
+  'learnV2PilotSpaces:assertRouteTarget': { status: 'ok', value: null },
+  'learnV2PilotSpaces:get': { status: 'ok', value: null },
+}
+
+const helpAdmissionIndexSubstitutions = [
+  ['accountDeletionJobs.by_userId', 'users.by_tokenIdentifier_and_hasTodayAdmissions'],
+] as const
+
+function parityAllowance(name: string): ParityAllowance {
+  const compactIndexes = name === 'Convex POST /api/auth/*' ? accountDeletionCompactIndexes
+    : allowedCompactRange[name] ? new Set([...pilotCompactIndexes, allowedCompactRange[name]]) : pilotCompactIndexes
+  const indexSubstitutions = name === 'dataExport:authorizePersonalExport' || name === 'GET /api/export/me'
+    ? exportIndexSubstitutions
+    : name === 'learnV2Assistance:admitHelp' || name === 'learnV2Assistance:deliverHelp'
+      ? helpAdmissionIndexSubstitutions : undefined
+  return { compactIndexes, indexSubstitutions, savings: pilotSavings[name] }
+}
+
+type FolderLivenessReadDelta = Readonly<{ bytes: number, documents: number, ranges: number, indexes?: Readonly<Record<string, number>> }>
 
 const SINGLE_ROOT_FOLDER_READ: FolderLivenessReadDelta = { bytes: 160, documents: 1, ranges: 1 }
 
@@ -47,7 +106,7 @@ const SINGLE_ROOT_FOLDER_READ: FolderLivenessReadDelta = { bytes: 160, documents
 const folderLivenessReadDeltas: Readonly<Record<string, FolderLivenessReadDelta>> = {
   'GET /api/audio-overview/media/:artifactId': SINGLE_ROOT_FOLDER_READ,
   'GET /api/audio-overview/public/:token/media': SINGLE_ROOT_FOLDER_READ,
-  'GET /api/export/me': { bytes: 0, documents: 0, ranges: 4 },
+  'GET /api/export/me': { bytes: 0, documents: 0, ranges: 4, indexes: { 'folderDeletionJobs.by_userId': 4 } },
   'POST /api/audio-overview/generate': SINGLE_ROOT_FOLDER_READ,
   'POST /api/audio-overview/interject': SINGLE_ROOT_FOLDER_READ,
   'audioOverviewInterjections:create': SINGLE_ROOT_FOLDER_READ,
@@ -82,6 +141,10 @@ const folderLivenessReadDeltas: Readonly<Record<string, FolderLivenessReadDelta>
 function withFolderLivenessDelta(name: string, expected: Sample): Sample {
   const delta = folderLivenessReadDeltas[name]
   if (!delta) return expected
+  const indexes = delta.indexes ? { ...expected.cost.indexes } : expected.cost.indexes
+  if (delta.indexes) {
+    for (const [key, count] of Object.entries(delta.indexes)) indexes[key] = (indexes[key] ?? 0) + count
+  }
   return {
     ...expected,
     cost: {
@@ -89,6 +152,7 @@ function withFolderLivenessDelta(name: string, expected: Sample): Sample {
       bytes: expected.cost.bytes + delta.bytes,
       documents: expected.cost.documents + delta.documents,
       ranges: expected.cost.ranges + delta.ranges,
+      indexes,
     },
   }
 }
@@ -147,24 +211,37 @@ test('every affected registration replays pinned capability-off evidence', { tim
   expect([...affected].filter(([, reaches]) => reaches).map(([name]) => name)).toEqual(expect.arrayContaining([
     'GET /api/export/me', 'learnV2Calendar:projectSession', 'Convex POST /api/auth/*', 'POST /api/e2e/session',
   ]))
+  const expectedDisabled = new Set([...Object.keys(disabled), ...Object.keys(pilotOnlyDisabledOutcomes)])
   for (const registration of registrations) {
     const { name } = registration
     const hasDevPeer = dev.has(name)
     if (!affected.get(name) && hasDevPeer) continue
-    const expected = hasDevPeer ? cases[name] : disabled[name]
-    if (!expected) continue
+    const expected = hasDevPeer ? cases[name] ?? untouchedDevDisabledCases[name] : disabled[name]
+    const pilotOnlyOutcome = !hasDevPeer && !expected ? pilotOnlyDisabledOutcomes[name] : undefined
+    if (!expected && !pilotOnlyOutcome) continue
     const sample = await runRegistrationCase(registration, owner => { mock.owner = owner })
     assertExpectedPath(name, sample)
-    if (!hasDevPeer) assertDisabled(name, sample)
-    assertExactParity(name, sample, hasDevPeer ? withFolderLivenessDelta(name, expected) : expected, hasDevPeer ? allowedCompactRange[name] : undefined)
+    if (pilotOnlyOutcome) {
+      expect(sample.outcome, name).toStrictEqual(pilotOnlyOutcome)
+      expect(sample.documents, name).toEqual([])
+      expect(sample.jobs, name).toEqual([])
+      expect(sample.cost.writes, name).toBe(0)
+      expect(sample.cost.scheduled, name).toBe(0)
+      expect(sample.cost.documents, name).toBeLessThanOrEqual(2)
+      expect(sample.cost.ranges, name).toBeLessThanOrEqual(8)
+      expect(sample.cost.bytes, name).toBeLessThanOrEqual(4096)
+    } else {
+      if (!hasDevPeer) assertDisabled(name, sample)
+      assertExactParity(name, sample, hasDevPeer ? withFolderLivenessDelta(name, expected!) : expected!, hasDevPeer ? parityAllowance(name) : undefined)
+    }
     executed.add(name)
   }
   for (const name of Object.keys(folderLivenessReadDeltas)) {
     expect(executed.has(name), `Unused folder-liveness read delta: ${name}`).toBe(true)
   }
-  requireRegistrationEvidence(affected, executed, new Set(), dev, new Set(Object.keys(disabled)))
-  expect([...executed].filter(name => dev.has(name)).sort()).toEqual(Object.keys(cases).sort())
-  expect([...executed].filter(name => !dev.has(name)).sort()).toEqual(Object.keys(disabled).sort())
+  requireRegistrationEvidence(affected, executed, new Set(), dev, expectedDisabled)
+  expect([...executed].filter(name => dev.has(name)).sort()).toEqual([...Object.keys(cases), ...Object.keys(untouchedDevDisabledCases)].sort())
+  expect([...executed].filter(name => !dev.has(name)).sort()).toEqual([...expectedDisabled].sort())
 })
 
 test('a disposition on a registration that reaches an affected table fails', async () => {

@@ -13,6 +13,10 @@ import { deleteMeasurementVoidBatch } from './lib/learnV2MeasurementRetention'
 import { enqueueLearnDueWork, hasUnresolvedLearnDueWork, learnDueWorkRecoveryBackoff, LEARN_DUE_WORK_MAX_ATTEMPTS, LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS } from './lib/learnV2DueWorkQueue'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { learnDueCron, runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
+import { ordinaryDueWorkSweep as devSweep } from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
+import { ORDINARY_PARITY_TEST } from '../tests/support/ordinary-parity-contract'
+import { expectWorkerParity } from '../tests/support/ordinary-parity-case'
+import { captureOrdinaryState, expectOrdinaryEffects } from '../tests/support/ordinary-parity-effects'
 import { readLearnMeasurementWatermarkSnapshot } from './lib/learnV2MeasurementFacts'
 import { LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION, LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../shared/learn-v2-measurement-report'
 
@@ -48,6 +52,54 @@ const tick = async (f: Awaited<ReturnType<typeof fixture>>) => {
   const cron = learnDueCron()
   return f.t.mutation(cron.reference, cron.args)
 }
+
+test('ordinary scheduling reuses owner work first created by the pilot', async () => {
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  const input = { userId, key: 'owner', kind: 'owner' as const, dueAt: START }
+  const work = () => t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
+    q.eq('userId', userId).eq('key', input.key)).unique())
+  await t.run(ctx => enqueueLearnDueWork(ctx, { ...input, pilotScoped: true }))
+  const first = await work()
+  expect(first).toMatchObject({ pilotScoped: true, dueAt: START })
+  await t.run(ctx => enqueueLearnDueWork(ctx, { ...input, dueAt: START + 1 }))
+  const reused = await work()
+  expect(reused).toMatchObject({ _id: first!._id, dueAt: START })
+  expect(reused?.pilotScoped).toBeUndefined()
+})
+
+test(`${ORDINARY_PARITY_TEST} due-work dispatch for five ordinary owners matches dev`, async () => {
+  vi.spyOn(Math, 'random').mockReturnValue(0.25)
+  vi.spyOn(crypto, 'randomUUID').mockReturnValueOnce('00000000-0000-4000-8000-000000000001')
+    .mockReturnValue('00000000-0000-4000-8000-000000000002')
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  for (let index = 0; index < 5; index++) {
+    const subject = `due-parity-${index}`
+    const f = await fixture({ test: t, identity: { subject, tokenIdentifier: `https://auth.example|${subject}` } })
+    expect(await f.enroll()).toMatchObject({ status: 'admitted' })
+  }
+  const workIds = await t.run(async ctx => {
+    const due = await ctx.db.query('learnMeasurementDueWork').withIndex('by_nextAttemptAt', q => q.lte('nextAttemptAt', START)).take(32)
+    for (const row of due) {
+      if (row.kind !== 'assignment') await ctx.db.patch(row._id, { nextAttemptAt: START + 1 })
+    }
+    return due.filter(row => row.kind === 'assignment').map(row => row._id)
+  })
+  expect(workIds).toHaveLength(5)
+
+  const cron = learnDueCron()
+  const before = await captureOrdinaryState(t)
+  const measured = await t.mutation(async ctx => {
+    const result = await ctx.runMutation(cron.reference, cron.args)
+    const metrics = await ctx.meta.getTransactionMetrics()
+    return { result, ranges: metrics.databaseQueries.used, rows: metrics.documentsRead.used, writes: metrics.documentsWritten.used }
+  })
+  expectWorkerParity('ordinaryDueWorkSweep', measured, devSweep)
+  expectOrdinaryEffects('worker:ordinaryDueWorkSweep', before, await captureOrdinaryState(t))
+  for (const workId of workIds) {
+    expect(await t.run(ctx => ctx.db.get(workId))).toMatchObject({ generation: 1, inFlight: true })
+  }
+})
 
 async function materialized(options: Parameters<typeof fixture>[0] = {}) {
   const f = await fixture(options)

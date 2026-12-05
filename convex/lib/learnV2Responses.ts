@@ -1,4 +1,9 @@
-import { patchLearnAssessment, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './learnV2PlanPins'
+import { hasStoredPilotScope, withPilotMembership, withStoredPilotMembership } from './learnV2PilotBoundary'
+import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
+import { closePilotCheckForSeparation, finalizeExpiredTodayAdmission, settlePilotCheck } from './learnV2MeasurementDueWork'
+import { patchOrdinaryLearnCheckClosure } from './learnV2PilotCheckDisposition'
+import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
+import { readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './learnV2PlanPins'
 import { getLiveFolder } from './folderAncestry'
 import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
@@ -45,7 +50,6 @@ import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } fro
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
 import { hasTodayReadRoom, queueTodayDeliveryInterruption, readTodayAdmission, readTodayGateInterruptions, readTodayPreparationRows,
   recordTodayGateInterruptions, recordTodayResponseRefusal, todayDeliveryAccessDenied, usesTodayAdmission, wakeTodayAdmission } from './learnV2TodayAdmission'
-import { finalizeExpiredTodayAdmission } from './learnV2MeasurementDueWork'
 import { todayMeasurementCaseExposed } from './learnV2Measurement'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority, hasLearnSessionReflowAuthority } from './learnV2FixedChecks'
@@ -445,10 +449,21 @@ async function responseExposureHistory(ctx: ReadCtx, userId: string, scope: { op
   return [...before, ...after]
 }
 
-async function prepareResponse(ctx: ReadCtx, userId: string, entry: Entry, row: Target, now: number) {
+async function prepareResponse(ctx: MutationCtx, userId: string, entry: Entry, row: Target, now: number) {
   if (row.submissionId) reject('already_accepted')
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses && 'assessmentPins' in row) {
+    const separation = await pilotCheckSeparationStatus(ctx, userId, row)
+    if (separation === 'incomplete') reject(SEPARATION_VERIFICATION_INCOMPLETE)
+    if (separation === 'unavailable') {
+      const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
+      if (assignment?.userId === userId && assignment.status === 'admitted' && assignment.learningVoidId === row.learningVoidId) {
+        await closePilotCheckForSeparation(ctx, assignment, row)
+      }
+      reject('evidence_unavailable')
+    }
+  }
   if (entry.expectedRevision !== row.revision) reject('stale_revision')
-  if ('stage' in row ? row.status !== 'open' : row.phase !== 'test_open') reject('unavailable')
+  if ('stage' in row ? row.status !== 'open' : row.phase !== 'test_open' || row.pilotLearnerCancelledAt !== undefined) reject('unavailable')
   if ('assessmentPins' in row && await usesTodayAdmission(ctx, row)) {
     const admission = await readTodayAdmission(ctx, userId, row)
     if (!admission.entry) reject(admission.reason === 'pins_mismatch' ? 'pins_mismatch' : 'unavailable')
@@ -536,10 +551,13 @@ async function saveRejection(ctx: MutationCtx, userId: string, row: Target, key:
   if ('assessmentPins' in row) await recordTodayResponseRefusal(ctx, userId, row, expectedRevision, reason)
   const { idempotencyKeyHash, receipt } = await findLiveCommandReceipt(ctx, userId, key)
   if (!receipt) {
+    const learningVoidId = row.scopeKind === 'v2' ? row.learningVoidId : undefined
+    const pilotScoped = learningVoidId && hasStoredPilotScope(await ctx.db.get(learningVoidId)) ? true : undefined
     const now = Date.now()
     const recent = await ctx.db.query('learnResponseCommandReceipts')
-      .withIndex('by_userId', q => q.eq('userId', userId).gte('_creationTime', now - 60_000)).take(8)
+      .withIndex('by_userId_and_pilotScoped', q => q.eq('userId', userId).eq('pilotScoped', pilotScoped).gte('_creationTime', now - 60_000)).take(8)
     if (recent.length < 8) {
+      if (learningVoidId && pilotScoped) ctx = await withPilotMembership(ctx, userId, learningVoidId)
       await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
         ...anchors(row), idempotencyKeyHash, requestDigest, commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION, target: targetReference(row),
         result: { kind: 'rejected', reasonCode: reason }, expiresAt: now + REJECTION_RETENTION_MS })
@@ -616,9 +634,11 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
     for (let index = 0; index < entries.length; index++) prepared.push(await prepareResponse(ctx, userId, entries[index]!, rows[index]!, now))
   } catch (error) {
     const payloadError = error instanceof LearnInputValidationError
+    if (error instanceof ResponseRejection && error.code === SEPARATION_VERIFICATION_INCOMPLETE) return rejected(error.code)
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof ResponseRejection) && !(error instanceof z.ZodError) && !payloadError) throw error
     return await saveRejection(ctx, userId, main, request.idempotencyKey, requestDigest, expectedRevision, error instanceof ResponseRejection ? error.code : 'invalid_payload')
   }
+  ctx = await withStoredPilotMembership(ctx, main)
   const receiptId = await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: now, ...anchors(main), idempotencyKeyHash, requestDigest, commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
     target: targetReference(main), result: { kind: 'rejected', reasonCode: 'unavailable' }, expiresAt: now + REJECTION_RETENTION_MS })
@@ -728,7 +748,8 @@ export async function getLearnResponseStateForOwner(ctx: ReadCtx, userId: string
       body: await retainedBody(ctx, userId, response), result: null })
   }
   return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'available', target, revision: row.revision,
-    state: row.submissionId ? 'accepted' : 'stage' in row ? row.status : ['invalid', 'cancelled', 'abandoned'].includes(row.phase) ? 'terminal' : 'open', work }
+    state: row.submissionId ? 'accepted' : 'stage' in row ? row.status
+      : row.pilotLearnerCancelledAt !== undefined || ['invalid', 'cancelled', 'abandoned'].includes(row.phase) ? 'terminal' : 'open', work }
 }
 
 export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId: string, input: z.infer<typeof terminalizeResponseSchema>): Promise<LearnV2Terminalization> {
@@ -752,6 +773,15 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return disabledLearnV2Result()
   const unavailable = (reason: string): LearnV2Terminalization => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable', reasonCodes: [reason] })
   if (!await liveResponseAggregate(ctx, userId, row)) return unavailable('unavailable')
+  if ('assessmentPins' in row && Date.now() < row.closeAt) {
+    const separation = await pilotCheckSeparationStatus(ctx, userId, row)
+    if (separation === 'incomplete') return unavailable(SEPARATION_VERIFICATION_INCOMPLETE)
+    if (separation === 'unavailable') {
+      const assignment = await matchingAssignment(ctx, userId, row)
+      if (assignment?.status === 'admitted') await closePilotCheckForSeparation(ctx, assignment, row)
+      return unavailable('evidence_unavailable')
+    }
+  }
   const { receipt, idempotencyKeyHash } = await findLiveCommandReceipt(ctx, userId, request.idempotencyKey)
   if (receipt) {
     if (receipt.commandVersion !== LEARN_V2_RESPONSE_TERMINALIZATION_VERSION || receipt.result.kind !== 'terminalized'
@@ -760,7 +790,8 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
     return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'terminal', target: result.target, revision: result.revision, reason: result.reasonCode, terminalizedAt: result.terminalizedAt }
   }
   if (row.submissionId) return unavailable('already_accepted')
-  const afterTodayDeadline = !('stage' in row) && row.todayAdmission !== undefined && Date.now() >= row.closeAt
+  const pilot = 'assessmentPins' in row && hasStoredPilotScope(row)
+  const afterTodayDeadline = !pilot && !('stage' in row) && row.todayAdmission !== undefined && Date.now() >= row.closeAt
   let result: z.infer<typeof learnResponseTerminalizedResultSchema>
   if (afterTodayDeadline) {
     if (request.expectedRevision !== row.revision
@@ -772,8 +803,27 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
   } else {
     if (request.expectedRevision !== row.revision) return unavailable('stale_revision')
     if ('stage' in row ? row.status !== 'open' : !['preparing', 'ready', 'test_open'].includes(row.phase)) return unavailable('unavailable')
+    let reason = request.reason
+    let revision = row.revision + 1
+    if (pilot) {
+      const assignment = await matchingAssignment(ctx, userId, row)
+      if (assignment?.status !== 'admitted') return unavailable('unavailable')
+      const now = Date.now()
+      if (now < row.closeAt) {
+        if (now < row.openAt || row.pilotLearnerCancelledAt !== undefined) return unavailable('unavailable')
+        await ctx.db.patch(row._id, { pilotLearnerCancelledAt: now, revision })
+        reason = 'cancelled'
+      } else {
+        const settled = await settlePilotCheck(ctx, assignment, row, { kind: 'terminalization_request' })
+        if (settled?.kind === 'retry') return unavailable(settled.reasonCode)
+        if (!settled) return unavailable('unavailable')
+        reason = settled.phase === 'abandoned' ? 'abandoned' : 'cancelled'
+        revision = settled.row.revision
+      }
+    }
     result = parseLearnContract(learnResponseTerminalizedResultSchema, { kind: 'terminalized', target: request.target,
-      revision: row.revision + 1, reasonCode: request.reason, terminalizedAt: Date.now() })
+      revision, reasonCode: reason, terminalizedAt: Date.now() })
+    ctx = await withStoredPilotMembership(ctx, row)
   }
   await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: result.terminalizedAt, ...anchors(row), idempotencyKeyHash, requestDigest: await digest(request),
@@ -782,8 +832,8 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
     revision: result.revision, reason: result.reasonCode, terminalizedAt: result.terminalizedAt }
   if (afterTodayDeadline) return terminal
   if ('stage' in row) await ctx.db.patch(row._id, { status: 'terminal', terminalReason: result.reasonCode, revision: result.revision })
-  else {
-    await patchLearnAssessment(ctx, row, { phase: result.reasonCode, reasonCode: result.reasonCode, revision: result.revision })
+  else if (!pilot) {
+    await patchOrdinaryLearnCheckClosure(ctx, row, { phase: result.reasonCode, reasonCode: result.reasonCode, revision: result.revision })
     await finalizeLearnDelayedCheckSession(ctx, userId, { ...row, phase: result.reasonCode, reasonCode: result.reasonCode, revision: result.revision })
     const assignment = await matchingAssignment(ctx, userId, row)
     const firstCheck = await readLearnFirstCheckFact(ctx, userId, row)
@@ -809,6 +859,7 @@ export async function prepareLearnResponseAssistanceForOwner(ctx: MutationCtx, u
   }) : null
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return deny('disabled')
   if (!row || 'stage' in row) return deny('disclosure_unknown')
+  if (row.pilotLearnerCancelledAt !== undefined) return deny('unavailable')
   try {
     requireAvailable(row)
     if (!row.submissionId) {
@@ -830,6 +881,7 @@ export async function prepareLearnResponseAssistanceForOwner(ctx: MutationCtx, u
       .withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', receiptHash)).unique()
     if (existing) return denied ? deny('test_open') : { version: LEARN_V2_PUBLIC_API_VERSION, status: 'authorized', authorizationId: existing._id, assessmentOpportunityId: row._id }
     const now = Date.now()
+    ctx = await withStoredPilotMembership(ctx, row)
     const id = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       ...anchors(row), blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId, assessmentOpportunityId: row._id,
       ...(row.contextPins.kind === 'session' ? { studySessionId: row.contextPins.studySessionId } : {}),
@@ -908,6 +960,7 @@ export async function recordLearnResponseIntegrityForOwner(ctx: MutationCtx, use
   const sequence = (previous?.sequence ?? 0) + 1
   if (!Number.isSafeInteger(sequence) || value.effectiveAt > Date.now()
     || (value.kind === 'pre_seal_contamination' && value.effectiveAt > response.acceptedAt)) throw new Error('Invalid Learn integrity fact')
+  ctx = await withStoredPilotMembership(ctx, response)
   const id = await ctx.db.insert('learnResponseIntegrityEvents', { ...value, userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: Date.now(), ...anchors(response), sequence, sourceFactSequence })
   const patch = { currentEligibility: 'excluded' as const,

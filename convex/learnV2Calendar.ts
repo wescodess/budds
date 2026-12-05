@@ -1,6 +1,8 @@
+import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { getLearnSession } from './lib/learnV2SessionStates'
 import { v } from 'convex/values'
-import { action, internalMutation, internalQuery, query } from './_generated/server'
+import { internalMutation, internalQuery, query } from './lib/pilotSpaceFunctions'
+import { action } from './_generated/server'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireAuth } from './lib/auth'
@@ -60,7 +62,8 @@ export const listProjections = query({
     const userId = await requireLearnV2QueryAccess(ctx)
     if (!v2CalendarEnabled()) return []
     const rows = await ctx.db.query('calendarProjections').withIndex('by_userId', q => q.eq('userId', userId)).take(MAX_PROJECTIONS)
-    return rows.map(row => ({
+    const visible = await outsidePilotSpace(ctx, 'calendarProjections', rows)
+    return visible.map(row => ({
       _id: row._id,
       studySessionId: row.studySessionId,
       status: row.status,

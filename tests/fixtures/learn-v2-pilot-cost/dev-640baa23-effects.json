@@ -1,0 +1,1160 @@
+{
+  "acceptPlanPreview": {
+    "documents": "ecce43c87cc94b1c087b054541d30fc29617a85bfea59140623eb0ae45bef433",
+    "scheduled": "e6498dbd777ef37e7ebaa65f6b70ebe41b95b4a811e996b75b5412e17a5fe08b"
+  },
+  "convex-extra:accountDeletion:beginAccountDeletionForAuthUser": {
+    "documents": "721ff3d08fb690312cabd33f6fe9d98888113f0b44fcc05ab2582a83d700a0b9",
+    "scheduled": "696ffb777cf3065c204e28192ecfe303c66021208f4b7bfe22b53f5b855cb670"
+  },
+  "convex-extra:accountDeletion:cancelActiveAudioJobs": null,
+  "convex-extra:accountDeletion:deleteAccountCascade": {
+    "documents": "721ff3d08fb690312cabd33f6fe9d98888113f0b44fcc05ab2582a83d700a0b9",
+    "scheduled": "696ffb777cf3065c204e28192ecfe303c66021208f4b7bfe22b53f5b855cb670"
+  },
+  "convex-extra:accountDeletion:deleteCurrentUser": {
+    "documents": "721ff3d08fb690312cabd33f6fe9d98888113f0b44fcc05ab2582a83d700a0b9",
+    "scheduled": "696ffb777cf3065c204e28192ecfe303c66021208f4b7bfe22b53f5b855cb670"
+  },
+  "convex-extra:accountDeletion:drainPendingCleanup": null,
+  "convex-extra:accountDeletion:performConvexStorageCleanup": null,
+  "convex-extra:accountDeletion:recordCleanupProgress": null,
+  "convex-extra:accountDeletion:recordRetry": null,
+  "convex-extra:accountDeletion:removePendingCleanup": null,
+  "convex-extra:accountDeletion:resumeStaleDeletionJobs": null,
+  "convex-extra:accountDeletion:retryPendingCleanupRow": null,
+  "convex-extra:accountDeletion:runDeletionBatch": null,
+  "convex-extra:accountDeletion:stageUserEpisodesForDeletion": null,
+  "convex-extra:accountDeletion:sweepPendingCleanup": null,
+  "convex-extra:archiveMultiChat:archiveStaleConversations": null,
+  "convex-extra:audioOverviewInterjections:deleteInterjectionBatch": {
+    "documents": "9046a1a88a665ef2854c079320e44e5f0e70093b052329c4c4c048930369c003",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:audioOverviewInterjectionsV2:deleteInterjectionBatch": null,
+  "convex-extra:audioOverviewInterjectionsV2:expireStaleAttempt": null,
+  "convex-extra:audioOverviewJobs:cancelForTask": null,
+  "convex-extra:audioOverviewJobs:cleanupStagedMedia": null,
+  "convex-extra:audioOverviewJobs:cleanupTerminalJobs": null,
+  "convex-extra:audioOverviewJobs:completeVerifiedTurn": null,
+  "convex-extra:audioOverviewJobs:discardVerifiedTurnUpload": null,
+  "convex-extra:audioOverviewUploads:cleanupExpired": null,
+  "convex-extra:audioOverviewUploads:cleanupUserClaims": null,
+  "convex-extra:audioOverviewUploads:finalize": null,
+  "convex-extra:audioOverviewUploads:finishVerifiedAbort": null,
+  "convex-extra:audioOverviewUploads:reserveVerifiedAbort": null,
+  "convex-extra:audioOverviewV2:deleteEpisodeBatch": null,
+  "convex-extra:audioOverviews:deleteFolderOverviews": null,
+  "convex-extra:audioOverviews:deleteOverviewBatch": null,
+  "convex-extra:audioOverviews:deleteUserOverviews": null,
+  "convex-extra:calendarConnections:beginDisconnectForUser": null,
+  "convex-extra:calendarConnections:beginOAuthRevoke": null,
+  "convex-extra:calendarConnections:disconnect": null,
+  "convex-extra:calendarConnections:expireAccessTokenForCleanup": null,
+  "convex-extra:calendarConnections:finalizeOAuthRevocation": null,
+  "convex-extra:calendarConnections:recordDisconnectBatch": null,
+  "convex-extra:calendarConnections:updateTokens": null,
+  "convex-extra:calendarEventCleanup:claim": null,
+  "convex-extra:calendarEventCleanup:expedite": null,
+  "convex-extra:calendarEventCleanup:processOne": null,
+  "convex-extra:calendarEventCleanup:purgeTerminal": null,
+  "convex-extra:calendarEventCleanup:recordFailure": null,
+  "convex-extra:calendarEventCleanup:recordSuccess": null,
+  "convex-extra:calendarEventCleanup:reserve": null,
+  "convex-extra:calendarEventCleanup:retryDeadLetter": null,
+  "convex-extra:calendarEventCleanup:sweepDue": null,
+  "convex-extra:calendarEvents:checkMissedSessions": null,
+  "convex-extra:calendarEvents:checkMissedSessionsForUser": null,
+  "convex-extra:calendarEvents:commitCreateWithCompensation": null,
+  "convex-extra:calendarEvents:commitReschedule": null,
+  "convex-extra:calendarEvents:commitRescheduleWithCompensation": null,
+  "convex-extra:calendarEvents:continueDisconnect": null,
+  "convex-extra:calendarEvents:continueSyncCalendar": null,
+  "convex-extra:calendarEvents:create": {
+    "documents": "8db9709f2e23024d2f7dd798d710d217873dc3ceea860a096a9fa2d6420262d3",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:calendarEvents:createRescheduled": {
+    "documents": "49b183a0a73f7ce27be29d78d9d85a5537fdfad437840fdffff13e52e48bb79f",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:calendarEvents:deleteByCourse": null,
+  "convex-extra:calendarEvents:deleteByUser": null,
+  "convex-extra:calendarEvents:reserveOperationAndCalendarSlot": null,
+  "convex-extra:calendarEvents:startDisconnectForUser": null,
+  "convex-extra:courseDeletion:claimProviderBatch": null,
+  "convex-extra:courseDeletion:process": null,
+  "convex-extra:courseDeletion:recordProviderBatch": null,
+  "convex-extra:courseDeletion:resumeStale": null,
+  "convex-extra:courseDeletion:runLocalBatch": null,
+  "convex-extra:courseDeletion:start": {
+    "documents": "0d7f16d2cbc762d8256e86364edd1cda6ef8110c5b39480242754eb52530800c",
+    "scheduled": "02aecfb219b321bede5cf13291177f30f373b74756d057c3fdf144cad494adcc"
+  },
+  "convex-extra:courseSections:markReady": {
+    "documents": "6347b0780b1ba0f412cb11bdd598445a841e5504d5947b0c216628b66e83b9c9",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:courseSections:markSectionFailed": {
+    "documents": "776f58f3c78c9c2c499092fd83f026ebcb23900c061b37b98cfa475ec20c7de9",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:documentActions:ingestDocument": null,
+  "convex-extra:documentActions:ingestText": null,
+  "convex-extra:documentActions:performCleanupAttempt": null,
+  "convex-extra:documentActions:pollIndexingStatus": null,
+  "convex-extra:documentActions:startDocumentIndexing": null,
+  "convex-extra:documentActions:updateDocumentAiSearchMetadata": null,
+  "convex-extra:documents:assignDocumentIndexJob": null,
+  "convex-extra:documents:commitIngestionFailure": null,
+  "convex-extra:documents:enqueueFailedDocumentCleanup": null,
+  "convex-extra:documents:finalizeDocumentIndexing": null,
+  "convex-extra:documents:removeFailedDocument": null,
+  "convex-extra:documents:updateDocumentFilename": null,
+  "convex-extra:documents:updateDocumentStatus": {
+    "documents": "8a48ea928c2945b95d96d68e530fb9287623170f5b8067bde4a7c1a46baa0737",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:flashcardRooms:createCourseScopedRoom": {
+    "documents": "dc49d12a4cccdfde99b6d0b722105681f1aea2505c73b5df97044af9874a5dff",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:folders:backfillFolderDefaults": {
+    "documents": "c9ae9cba2de3452e39f709cc0656df0a2a47d885a9932ed2ee9fd430ed6e07ee",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:folders:resumeStaleFolderDeletionJobs": null,
+  "convex-extra:folders:runFolderDeletionBatch": null,
+  "convex-extra:learnActivityEventRetention:purgeExpiredLearnActivityEvents": null,
+  "convex-extra:learnAdaptiveAccess:setCohortEntitlement": {
+    "documents": "09c78bb7aa89bf6f75769ab518326b2f8fbf0a86abba4b4f4e32d606127b4e95",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:learnAdaptiveActivities:commitActivityPlan": null,
+  "convex-extra:learnAdaptiveCanvas:attachWithinBudget": null,
+  "convex-extra:learnAdaptiveCanvas:deliverCanvasWithinBudget": null,
+  "convex-extra:learnAdaptiveCanvas:prepareCanvasWithinBudget": null,
+  "convex-extra:learnAdaptiveCanvas:recordCanvasSubmissionOutcome": null,
+  "convex-extra:learnAdaptiveCanvas:startCanvasWithinBudget": null,
+  "convex-extra:learnAdaptiveCanvas:submitCanvasWithinBudget": null,
+  "convex-extra:learnAdaptiveCommands:detachV2CanvasHistory": null,
+  "convex-extra:learnAdaptiveCommands:redactExpiredReceiptResults": null,
+  "convex-extra:learnAdaptiveCommands:runThreadDeletionJob": null,
+  "convex-extra:learnAdaptiveContributionRetention:purgeUnavailableContributions": null,
+  "convex-extra:learnAdaptiveExperiment:evaluateGuardrails": null,
+  "convex-extra:learnAdaptiveExperiment:freezeAnalysisPlan": null,
+  "convex-extra:learnAdaptiveExperiment:recordApproval": null,
+  "convex-extra:learnV2Access:recordTodayDeliveryCoverage": null,
+  "convex-extra:learnV2Access:setCohortEntitlement": {
+    "documents": "987d036a08f68b593789e9dbbc9c6037ca245c28d064c9b8c01bba47b1b9e5fe",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:learnV2Access:setTodayDeliveryAvailability": null,
+  "convex-extra:learnV2Assessments:deliverAssessmentStateWithinBudget": null,
+  "convex-extra:learnV2Assessments:deliverAssessmentWithinBudget": null,
+  "convex-extra:learnV2Assessments:grantWithinBudget": null,
+  "convex-extra:learnV2Blueprints:beginBlueprintGeneration": null,
+  "convex-extra:learnV2Blueprints:blockBlueprintGeneration": null,
+  "convex-extra:learnV2Blueprints:commitBlueprintCandidate": null,
+  "convex-extra:learnV2Blueprints:executeBlueprintGeneration": null,
+  "convex-extra:learnV2Blueprints:failBlueprintGeneration": null,
+  "convex-extra:learnV2Blueprints:leaseBlueprintGeneration": null,
+  "convex-extra:learnV2Blueprints:markBlueprintProviderDispatchStarted": null,
+  "convex-extra:learnV2Blueprints:recoverExpiredBlueprintJobs": null,
+  "convex-extra:learnV2Blueprints:resolveProviderOutcomeUnknown": null,
+  "convex-extra:learnV2Blueprints:terminalizeBlueprintGeneration": null,
+  "convex-extra:learnV2Calendar:claimProviderCreate": null,
+  "convex-extra:learnV2Calendar:commitProjection": null,
+  "convex-extra:learnV2Calendar:markProjectionFailed": null,
+  "convex-extra:learnV2Calendar:markProjectionReconciliationNeeded": null,
+  "convex-extra:learnV2Calendar:markProviderCreateAmbiguous": null,
+  "convex-extra:learnV2Calendar:reserveProjection": null,
+  "convex-extra:learnV2CalendarReconciliation:acceptWebhookHint": null,
+  "convex-extra:learnV2CalendarReconciliation:checkpointSyncPage": null,
+  "convex-extra:learnV2CalendarReconciliation:clearStoppedWatch": null,
+  "convex-extra:learnV2CalendarReconciliation:commitSyncToken": null,
+  "convex-extra:learnV2CalendarReconciliation:commitWatch": null,
+  "convex-extra:learnV2CalendarReconciliation:expireProposals": null,
+  "convex-extra:learnV2CalendarReconciliation:maintainConnections": null,
+  "convex-extra:learnV2CalendarReconciliation:markAttention": null,
+  "convex-extra:learnV2CalendarReconciliation:markWatchStopped": null,
+  "convex-extra:learnV2CalendarReconciliation:purgeStoppedWatches": null,
+  "convex-extra:learnV2CalendarReconciliation:purgeWebhookReceipts": null,
+  "convex-extra:learnV2CalendarReconciliation:recordExternalChange": null,
+  "convex-extra:learnV2CalendarReconciliation:releaseSync": null,
+  "convex-extra:learnV2CalendarReconciliation:renewWatch": null,
+  "convex-extra:learnV2CalendarReconciliation:reserveSync": null,
+  "convex-extra:learnV2CalendarReconciliation:stopPendingWatches": null,
+  "convex-extra:learnV2CalendarReconciliation:syncConnection": null,
+  "convex-extra:learnV2FolderManifests:continueCapture": null,
+  "convex-extra:learnV2Journey:deliverCurrentMissionWithinBudget": null,
+  "convex-extra:learnV2Journey:deliverMissionWithinBudget": null,
+  "convex-extra:learnV2MapCalibration:acceptCalibrationSubmission": null,
+  "convex-extra:learnV2MapCalibration:finishCalibrationScoringFailure": null,
+  "convex-extra:learnV2MapCalibration:markCalibrationScoringDispatched": null,
+  "convex-extra:learnV2MapCalibration:recordCalibrationAttempt": null,
+  "convex-extra:learnV2MapCalibration:reserveCalibrationScoring": null,
+  "convex-extra:learnV2Mastery:acceptCompatibilityMasterySubmission": null,
+  "convex-extra:learnV2Mastery:acceptCompatibilityWithinBudget": null,
+  "convex-extra:learnV2Mastery:acceptMasteryWithinBudget": null,
+  "convex-extra:learnV2Mastery:acceptStoredTodayMasterySubmission": null,
+  "convex-extra:learnV2Mastery:acceptStoredTodayWithinBudget": null,
+  "convex-extra:learnV2Mastery:authorizeMasteryScoringIo": null,
+  "convex-extra:learnV2Mastery:beginMasteryScoring": null,
+  "convex-extra:learnV2Mastery:beginSealedMasteryScoring": null,
+  "convex-extra:learnV2Mastery:cleanupExpiredMasteryScoringRateEvents": null,
+  "convex-extra:learnV2Mastery:commitSealedMasteryAttempt": null,
+  "convex-extra:learnV2Mastery:failSealedMasteryScoring": null,
+  "convex-extra:learnV2Mastery:finishMasteryScoringFailure": null,
+  "convex-extra:learnV2Mastery:markMasteryScoringDispatched": null,
+  "convex-extra:learnV2Mastery:recordMasteryAttempt": null,
+  "convex-extra:learnV2Mastery:recordMasteryScoringPayload": null,
+  "convex-extra:learnV2Mastery:recordMasteryScoringReceipt": null,
+  "convex-extra:learnV2Mastery:recoverExpiredMasteryScoringJobs": null,
+  "convex-extra:learnV2Mastery:registerSealedMasteryScoring": null,
+  "convex-extra:learnV2MeasurementDueWork:applyTodayAuthorityChange": null,
+  "convex-extra:learnV2MeasurementDueWork:closeInvalidatedTodayAdmission": null,
+  "convex-extra:learnV2MeasurementDueWork:closeLegacyDelayedCheck": null,
+  "convex-extra:learnV2MeasurementDueWork:continueDelayedCheckSweep": null,
+  "convex-extra:learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep": null,
+  "convex-extra:learnV2MeasurementDueWork:materializeDelayedCheckEligibility": null,
+  "convex-extra:learnV2MeasurementDueWork:materializeEligibilityWithinBudget": null,
+  "convex-extra:learnV2MeasurementDueWork:processDelayedCheckWork": null,
+  "convex-extra:learnV2MeasurementDueWork:processTodayWorkBatch": null,
+  "convex-extra:learnV2MeasurementDueWork:requeueDelayedCheckWork": null,
+  "convex-extra:learnV2MeasurementDueWork:retireVoidCheckWork": null,
+  "convex-extra:learnV2MeasurementDueWork:retryAdmissionWithinBudget": null,
+  "convex-extra:learnV2MeasurementDueWork:retryTodayCheckAdmission": null,
+  "convex-extra:learnV2MeasurementItems:beginFamilyGeneration": null,
+  "convex-extra:learnV2MeasurementItems:generateFamilyCandidates": null,
+  "convex-extra:learnV2MeasurementItems:invalidateFamily": {
+    "documents": "cfbd6ba0e475026ba350c67305f98db2a8cd2dbf230addb4ce197e7bdba0393f",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:learnV2MeasurementItems:publishFamily": null,
+  "convex-extra:learnV2MeasurementItems:validateFamily": null,
+  "convex-extra:learnV2MeasurementReports:beginReportSnapshot": null,
+  "convex-extra:learnV2MeasurementReports:buildReportBatch": null,
+  "convex-extra:learnV2MeasurementReports:commitBuildBatch": null,
+  "convex-extra:learnV2MeasurementReports:dailyRefresh": null,
+  "convex-extra:learnV2MeasurementReports:failReport": null,
+  "convex-extra:learnV2MeasurementReports:finalizeReport": null,
+  "convex-extra:learnV2MeasurementReports:pinReportOwners": null,
+  "convex-extra:learnV2MeasurementReports:prepareComputedReport": null,
+  "convex-extra:learnV2MeasurementReports:purgeExpiredAccessAudits": null,
+  "convex-extra:learnV2MeasurementReports:saveCellPage": null,
+  "convex-extra:learnV2MeasurementReports:saveSourcePage": null,
+  "convex-extra:learnV2MeasurementReports:sealReport": null,
+  "convex-extra:learnV2Plans:markExpiredWithinBudget": {
+    "documents": "b903208cd2a335783f32889bad3874dba3c6c2b2bfc9d57720caee0b19ae7285",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:learnV2Plans:markSessionMissedWithinBudget": {
+    "documents": "baa9e332792ac5328eae292948d4162e25d42980f2d915f33da0c67867be58d0",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:learnV2Plans:reflowWithinBudget": null,
+  "convex-extra:learnV2PostSealTeaching:publishTeaching": null,
+  "convex-extra:learnV2PostSealTeaching:purgeAccess": null,
+  "convex-extra:learnV2Responses:acceptResponseWithinBudget": null,
+  "convex-extra:learnV2Responses:terminalizeResponseWithinBudget": null,
+  "convex-extra:learnV2Retention:deleteFolderFoundation": {
+    "documents": "200482c1cc4d4404935737642eb2efd8330148918e24cb49446485021d9290df",
+    "scheduled": "817bc6aa54ab2b672acc5866a17d250bb1885609f48079fa2b50b57a0f5cb5ba"
+  },
+  "convex-extra:learnV2Retention:deleteVoidReportRows": {
+    "documents": "c537f9f4b6d9e71316b97432d0a2d37440630682eff23aa83d1a5f7aece6e3cf",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:learnV2Retention:invalidateReportRows": null,
+  "convex-extra:learnV2Retention:purgeAdaptiveCopies": {
+    "documents": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "scheduled": "1a745dacb3ad35dfaa3179fcaf5751af536a56c558ebb4802adad127fc1490ee"
+  },
+  "convex-extra:learnV2Retention:purgeContentCopies": {
+    "documents": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "scheduled": "947a4448cd374d5151db036447f2268c108551d637d4c477e0d0b5da3aee5d44"
+  },
+  "convex-extra:learnV2Retention:purgeExpiredResponseRejections": null,
+  "convex-extra:learnV2Retention:purgeFolderDocumentManifestHeaders": null,
+  "convex-extra:learnV2Retention:purgeFolderDocumentSources": {
+    "documents": "b6233dab29810472c0e1c2b0566ab5beafccbc107a066f9e0576cbd2e9801ca4",
+    "scheduled": "4cb6fbd8deb364019a2e7c98ad2bd6adfa12bb005bef8c9e0b9ae3fc74b1a427"
+  },
+  "convex-extra:learnV2Retention:purgeFolderManifestFolder": {
+    "documents": "b08ac45c1ad0dc1c5b17fb58bce37066220740763bf9859a2cb1ae7c8f3503ab",
+    "scheduled": "d4b4d5b67bf46acee524cc9bcf831b1a936ce9ec8dfe82cc665367b728b5fc04"
+  },
+  "convex-extra:learnV2Retention:purgeLegacyObjectiveCopies": null,
+  "convex-extra:learnV2Retention:purgeLegacySourceCopies": {
+    "documents": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "scheduled": "eabe78fa129b0438c32e26669216df9d4a9bde258d30f73c82a4351a06598cf2"
+  },
+  "convex-extra:learnV2Retention:purgeScopedActivityCopies": null,
+  "convex-extra:learnV2Search:acquireDispatchLease": null,
+  "convex-extra:learnV2Search:authorizeDispatch": null,
+  "convex-extra:learnV2Search:cleanupExpiredUndispatched": null,
+  "convex-extra:learnV2Search:consume": null,
+  "convex-extra:learnV2Search:markAmbiguous": null,
+  "convex-extra:learnV2Search:reconcileFromUsageEvidence": null,
+  "convex-extra:learnV2Search:reconcileUsageUnavailable": null,
+  "convex-extra:learnV2Search:releasePreDispatch": null,
+  "convex-extra:learnV2Search:replayOrReserve": null,
+  "convex-extra:learnV2SearchActions:reconcileSearchReservation": null,
+  "convex-extra:learnV2SessionContent:beginSessionContentGeneration": null,
+  "convex-extra:learnV2SessionContent:commitSessionContentCandidate": null,
+  "convex-extra:learnV2SessionContent:deliverStudyWithinBudget": null,
+  "convex-extra:learnV2SessionContent:markSessionContentDispatchStarted": null,
+  "convex-extra:learnV2SessionContent:markSessionContentVerifierDispatchStarted": null,
+  "convex-extra:learnV2SessionContent:recordSessionContentProviderResponse": null,
+  "convex-extra:learnV2SessionContent:startStudyWithinBudget": null,
+  "convex-extra:learnV2SessionContent:terminalizeSessionContentGeneration": null,
+  "convex-extra:learnV2Sources:commitFetchResult": null,
+  "convex-extra:learnV2Sources:prepareFolderSource": null,
+  "convex-extra:learnV2Sources:recordEvaluation": null,
+  "convex-extra:learnV2Sources:releaseFetchLease": null,
+  "convex-extra:learnV2Sources:replayOrAcquireFetch": null,
+  "convex-extra:learnV2Today:recordPresentationWithinBudget": null,
+  "convex-extra:migrations:migrateLegacyFlashcards": null,
+  "convex-extra:quizGrading:claimBatch": null,
+  "convex-extra:quizGrading:commitBatch": null,
+  "convex-extra:quizGrading:dispatchBatch": null,
+  "convex-extra:quizGrading:failBatch": null,
+  "convex-extra:quizGrading:gradeAttempt": null,
+  "convex-extra:quizGrading:markDispatched": null,
+  "convex-extra:quizGrading:recoverBatch": null,
+  "convex-extra:quizzes:createCourseScopedQuiz": {
+    "documents": "cfc483e4e002a1a8b9917b538afd26ad3dec42878317e87288b630ad7f370b02",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:quizzes:drainQuizDeletion": null,
+  "convex-extra:rateLimits:cleanupExpired": null,
+  "convex-extra:reviewItems:extractFromSection": null,
+  "convex-extra:tasks:cleanupTerminalTasks": null,
+  "convex-extra:tasks:complete": null,
+  "convex-extra:tasks:createInternal": {
+    "documents": "1b4551c14d69951c7413a75f5ebda33fd5dac3c8ef78267ad4bc39815f39841e",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:tasks:fail": null,
+  "convex-extra:tasks:updateProgress": null,
+  "convex:audioOverviewInterjections:create": null,
+  "convex:audioOverviewInterjections:deleteInterjection": {
+    "documents": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "scheduled": "d3096b5149c11ce3fa9784e47909c06b818922ccdf435ec33b2976b0eafeaf19"
+  },
+  "convex:audioOverviewInterjections:getTurnUrlsDelivery": null,
+  "convex:audioOverviewInterjections:listByOverviewDelivery": null,
+  "convex:audioOverviewInterjectionsV2:cancelOrDelete": {
+    "documents": "66d950cc8cd469688bf77a89b6bd9ded314fd5673beb61337477fe975dd54a79",
+    "scheduled": "1c89b765869297637710a64cba55b99c74cd94798ef2d82cfa50392c37a3bd96"
+  },
+  "convex:audioOverviewInterjectionsV2:claimRenderingAttempt": {
+    "documents": "78d04188b9488ddbc7c84ca5ff26d52c9276a9ab6dd53ba1fd463ece32d84c00",
+    "scheduled": "bddcb9e44668ad1e6df7c03f269242ebaa47bb4b4f669c3f3780af534c49e59f"
+  },
+  "convex:audioOverviewInterjectionsV2:claimScripting": {
+    "documents": "0c70d041326f49195c391d04379987e9440b5b9fc99ef0aa9aef8ab8d3aef42a",
+    "scheduled": "8620763746efbf536f9a3a071113ca64b022dbbad05cb061028870d42eac9758"
+  },
+  "convex:audioOverviewInterjectionsV2:fail": {
+    "documents": "767626a54e20c6153e51ca283f59535070e1220ec71370e890f5ac86b02d1183",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:audioOverviewInterjectionsV2:getForOwnerDelivery": null,
+  "convex:audioOverviewInterjectionsV2:publish": {
+    "documents": "aac2f72a11728be6ae602d19fea126108949d19edacef3c675216bf8d8a99627",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:audioOverviewInterjectionsV2:reserve": {
+    "documents": "b4f72e088c80d953c982472b8611af1cca11155c01fd915da70e38e69bff1bfc",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:audioOverviewInterjectionsV2:resolveMediaForOwnerDelivery": null,
+  "convex:audioOverviewInterjectionsV2:resolveMediaForOwnerPreparation": null,
+  "convex:audioOverviewInterjectionsV2:startRendering": {
+    "documents": "47a388500a85fd20c2f3a88c971ddd5f2aa876e98cc979a15d8c37899368e0fc",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:audioOverviewJobUploadActions:abortVerified": null,
+  "convex:audioOverviewJobUploadActions:completeVerified": null,
+  "convex:audioOverviewJobs:admitTeachingHelp": null,
+  "convex:audioOverviewJobs:adoptLegacyRequest": null,
+  "convex:audioOverviewJobs:beginScriptGeneration": {
+    "documents": "5c18c94e8ca0b6c1f858630d5cbcdaa90994d8caa0efa155aab4580a4ecf7242",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:audioOverviewJobs:beginTurnSynthesis": null,
+  "convex:audioOverviewJobs:beginTurnUpload": null,
+  "convex:audioOverviewJobs:claimProviderBudget": {
+    "documents": "12e5db65e5cef56741805b48c045efdd418977b8e23e0a0b3e6657215eac8061",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:audioOverviewJobs:commitAlignment": null,
+  "convex:audioOverviewJobs:commitScript": null,
+  "convex:audioOverviewJobs:fail": {
+    "documents": "7227b7b610bca808775b7d7d75e1c3d40e04da4c6da450a1bcbf8ea20f0ffb37",
+    "scheduled": "ae917bb2799a2ec1f5797bf781d90240dfb27850ce61476d803af260e159428f"
+  },
+  "convex:audioOverviewJobs:finalize": null,
+  "convex:audioOverviewJobs:prepareTurnUpload": null,
+  "convex:audioOverviewJobs:releaseScriptGeneration": {
+    "documents": "71c415b667120cbbdfdf0e7fb7e36d6d43fbc4bdff8b1e814c5a3fdf7425e03b",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:audioOverviewJobs:releaseTurnSynthesis": null,
+  "convex:audioOverviewJobs:request": null,
+  "convex:audioOverviewJobs:setProgress": {
+    "documents": "293f8573ea5fd065a4ccf80559f91a429b8ee123f82920bd6037b97ccdd74610",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:audioOverviewRooms:create": {
+    "documents": "5ac1bee88ae444cf5f9dccbbc078957ee6fe93a187f3beb816a168f0debedf44",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:audioOverviewRooms:ensureLegacyImport": {
+    "documents": "24c4e771467df44094c5780200c1e142d66be192a5ee517ce8a191d0990c769b",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:audioOverviewRooms:remove": null,
+  "convex:audioOverviewUploadActions:abortVerified": null,
+  "convex:audioOverviewUploadActions:completeVerified": null,
+  "convex:audioOverviewUploads:begin": null,
+  "convex:audioOverviewUploads:discard": null,
+  "convex:audioOverviewUploads:prepare": null,
+  "convex:audioOverviewV2:appendAlignmentSegments": {
+    "documents": "bcab10319204053d01e4ec0436136f525833a7e4677268c350894a03b3a75835",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:audioOverviewV2:completeAlignment": {
+    "documents": "758465c3408401105317a8c94dfc7c087d1d3300527e367bd6dcad75f3eb1b30",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:audioOverviewV2:createPlan": null,
+  "convex:audioOverviewV2:failAlignment": {
+    "documents": "816479a0512da0ca9f6cc42dafe2c007605273e5ca4080e38d7d1d3894e75106",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:audioOverviewV2:getPlaybackByShareTokenDelivery": null,
+  "convex:audioOverviewV2:getPlaybackForOwnerDelivery": null,
+  "convex:audioOverviewV2:publishFinalArtifact": {
+    "documents": "1f931dcff2e5d37e6a840fa7d39ca9a8ef3bbab4f8afc0f9bedc66e9c95c9bd5",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:audioOverviewV2:recordSceneEvaluation": {
+    "documents": "668be935cac59dfd1dd89c9ea0b143a4f206764b1b8b6feb2fd7fcbf51cd2788",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:audioOverviewV2:resolveMediaByShareTokenDelivery": null,
+  "convex:audioOverviewV2:resolveMediaByShareTokenPreparation": null,
+  "convex:audioOverviewV2:resolveMediaForOwnerDelivery": null,
+  "convex:audioOverviewV2:resolveMediaForOwnerPreparation": null,
+  "convex:audioOverviews:createCourseScopedOverview": null,
+  "convex:audioOverviews:createWithTurns": null,
+  "convex:audioOverviews:deleteOverview": {
+    "documents": "1ee6746177e0b77709f80d660bcbd3158f6705a18029372bb400d370fc9f9d5a",
+    "scheduled": "e098cd38ffb2fc90b03ee05a2cf994f6beb9744b339313bb09dd4fd0cc2d4407"
+  },
+  "convex:audioOverviews:getByShareTokenDelivery": null,
+  "convex:audioOverviews:getCourseScopedOverviewDelivery": null,
+  "convex:audioOverviews:getTurnUrlsByShareTokenDelivery": null,
+  "convex:audioOverviews:getTurnUrlsDelivery": null,
+  "convex:audioOverviews:getWithTurnsDelivery": null,
+  "convex:audioOverviews:publishOverview": null,
+  "convex:audioOverviews:unpublishOverview": {
+    "documents": "b4de70c3bea304666ff145643f54a99ff174ea88005970a1add42aff34a182ea",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:calendarConnections:updatePreferences": null,
+  "convex:calendarConnections:upsertConnection": null,
+  "convex:calendarEvents:disconnectCalendar": null,
+  "convex:calendarEvents:syncCalendar": null,
+  "convex:calendarEvents:updateStatus": null,
+  "convex:contentFlags:flagFlashcard": {
+    "documents": "cf6313ad57343e9eb419d549649e548faf6b257fc8af3750146c9adc431ed420",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:contentFlags:flagQuizQuestion": {
+    "documents": "18a5047f373028e3c83c7012a88237fd69098dab711625ee369e12796d094f0a",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:contentFlags:unflagFlashcard": null,
+  "convex:contentFlags:unflagQuizQuestion": null,
+  "convex:conversations:createConversation": {
+    "documents": "4b454112c2c52897fdcc03d371566076daadc1d75cb512d1d9bbcb8ca0e5b4b4",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:conversations:deleteConversation": {
+    "documents": "816644ad505e1bc923a27a781ce8cc9faff7e5807259220db373d18ae5bf8127",
+    "scheduled": "580a9c5ab601587277a6e5e8e86a3cd4e80592045641f85872ce278353e727b7"
+  },
+  "convex:courseSections:completeSection": null,
+  "convex:courseSections:create": {
+    "documents": "6c8b7fd789b85578f7a15bfca40f751b632929ec8a28f11327d36e4d7982d598",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:courseSections:finalizeSectionGeneration": {
+    "documents": "57d4c05e22eb43a5a775cd97c5b185c038cdddb8d82f42301b95e3614303f7ff",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:courseSections:getDelivery": null,
+  "convex:courseSections:getNextSectionDelivery": null,
+  "convex:courseSections:getOfflineCachePayloadDelivery": null,
+  "convex:courseSections:listByCourseDelivery": null,
+  "convex:courseSections:remove": {
+    "documents": "c229dc6dd6cda48e2db3ae8a86c007cbad5539d7bd8e0f74f8a56466ac9f8479",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:courseSections:reviewSection": {
+    "documents": "e1bf1cc53fda831b1e351985e65f6c8bc428d625cddc1a1727f38a68af3be6d7",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:courseSections:setOfflineAvailable": {
+    "documents": "07c5dddbaff1a1f1b6fd6ee410569681b53d422e42114e284256a08cdb61ea01",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:courseSections:triggerPreFetch": null,
+  "convex:courseSections:updateKnowledgeType": {
+    "documents": "7be67bba16af4b9c2d252d5448ee05580ab1b6481041ca05ee9141f2a6dceaca",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:courseSections:updateOrder": null,
+  "convex:courseSections:updateTitle": {
+    "documents": "30910191d642ab09e1c6717ca8dfe33cb0c9bd51cf24f22cf8c04a0715446947",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:courses:create": {
+    "documents": "3ffa3fd68c4e99177d0b574a2c85e403c51684da404d5be7bddb7ae4883ea04c",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:courses:deleteCourse": {
+    "documents": "4e7a318cdeac831f437e6cdc39ae301cc920ef2fd59b3879f055e101f037600f",
+    "scheduled": "cc84f01f3c5dbfda9a7610f5a428d3d874bdc141b11e63f8e8df635d8d2c4192"
+  },
+  "convex:courses:finalizeOutline": null,
+  "convex:courses:getDelivery": null,
+  "convex:courses:listByFolderDelivery": null,
+  "convex:courses:listByUserDelivery": null,
+  "convex:courses:markFailed": {
+    "documents": "aa766c08fcaf416e59a4cfac033b672ba25fa60520d347cfa463c3859bd60009",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:courses:startCourse": null,
+  "convex:courses:updateOutline": {
+    "documents": "512e2f5727f34fa97e7cb3637193baec695177cb32f996e13324680b9266db74",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:courses:updatePace": {
+    "documents": "2ad4731977a5a4a114a9be7a5eb577cce1fc4046e20f10771afc4463570c0fb8",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:dataExport:authorizePersonalExport": {
+    "documents": "e656a0fa11e30309a90118fb43a54f27d9ae1ef09aed0c3e329c895b01a315d9",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:dataExport:getResponseReceiptPage": null,
+  "convex:documentImports:importDocumentFromUrl": null,
+  "convex:documents:createDocument": null,
+  "convex:documents:createDocumentFromSource": {
+    "documents": "63a6a926be780ca44b0e6afb456b47b694aeb6de85cec9c2ad0e78a04e706a04",
+    "scheduled": "edf89e7dc94fa323d5e74fcbe4c23b9b1b8f3067a6a38c8b94774ac4dcec1720"
+  },
+  "convex:documents:createDocumentFromText": {
+    "documents": "c1e1777bf509a843290fc61fbbfa84804091b611f0e3648dabfbab4b379a7b86",
+    "scheduled": "1536cf283daf117467c3a84ac2786ad4ba449e683880839bd2a502c7f0eafcef"
+  },
+  "convex:documents:deleteDocument": {
+    "documents": "40beb5a987d1b0f6d5830fb9cabc773333943e7ffd2b40ebd6ce82ad28d51a2c",
+    "scheduled": "172713d5acf904ccc07b7c3d0badc8170af3289a29a22a3e55b8fddf29d61814"
+  },
+  "convex:documents:generateUploadUrl": null,
+  "convex:documents:moveDocument": null,
+  "convex:documents:prepareAudioOverviewSourceRepair": null,
+  "convex:flashcardRooms:createCard": {
+    "documents": "3905b244acbdb2da33e5096a23dd39015f22f48025dd9204d642235f7e6b75a6",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:flashcardRooms:createRoom": {
+    "documents": "5a8d371ec42af1fb3f5b94e41879f622b879951c6b79aed16bb4fd26673f121c",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:flashcardRooms:deleteCard": {
+    "documents": "a11aa0929a50fa2cf38fea27ad20356b891f2a5f4b5b90d2ef9fc8193ae237ff",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:flashcardRooms:deleteRoom": {
+    "documents": "43848eeb47756ad63066abee56225de293f83aa73466b90f38ef34f1c8aca14e",
+    "scheduled": "580a9c5ab601587277a6e5e8e86a3cd4e80592045641f85872ce278353e727b7"
+  },
+  "convex:flashcardRooms:generateRoomCards": {
+    "documents": "cd8e8a42bfd54a110d5ac6fae4fa536a7debaa6b4c48cf440bac4a217d03a9aa",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:flashcardRooms:getRoomDelivery": null,
+  "convex:flashcardRooms:getRoomVersionDelivery": null,
+  "convex:flashcardRooms:listRoomVersionsDelivery": null,
+  "convex:flashcardRooms:renameRoom": {
+    "documents": "a7844b4dad05af94401464b8078e8ffb0acb62ed3bd970056650ea7fa8a9c61d",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:flashcardRooms:reorderCards": null,
+  "convex:flashcardRooms:restoreRoomVersion": null,
+  "convex:flashcardRooms:updateCard": {
+    "documents": "493a00d95eae38e62fa247022758b588b7c07f38029cfa795b9d196e70969c56",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:folders:createFolder": {
+    "documents": "d5b0b3d91a565fedafbab5f1208ec95b5b39ac94218578d48a01402df7f9d5d8",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:folders:createSubfolder": {
+    "documents": "f927689b67619af6063fbb4b4364fa92fca347c810c0372fee3996b90dbce4b6",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:folders:deleteFolder": {
+    "documents": "3b010779275f7c6299c92ae34605eb7b535e3ba24ae28ad8217813d8b37165f6",
+    "scheduled": "740413a76012216967a84e9d290e8994f95309cbb521996c2adbf754f7515386"
+  },
+  "convex:folders:renameFolder": {
+    "documents": "95a327f8eb901c7e429622434c2bb810941fbe97cb010f90a3ec974e17b4dce6",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:folders:setPreferredMainPane": {
+    "documents": "e43a9a5fddfbc23659f375b656a054336d9178e350a9febb404540209e5e2691",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:folders:setReferenceScope": {
+    "documents": "7618f369028f24f50d8848317fa80f116c43fd0c8f7a6de2690ba5cdb378d160",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:folders:updateFolder": {
+    "documents": "7618f369028f24f50d8848317fa80f116c43fd0c8f7a6de2690ba5cdb378d160",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:learnAdaptive:applyOverride": null,
+  "convex:learnAdaptive:convertContributionToActivity": null,
+  "convex:learnAdaptive:decideReflectionNextMove": null,
+  "convex:learnAdaptive:deleteArtifact": null,
+  "convex:learnAdaptive:endThread": null,
+  "convex:learnAdaptive:getArtifactCanvasDelivery": null,
+  "convex:learnAdaptive:getReflectionCanvasDelivery": null,
+  "convex:learnAdaptive:leaveThread": null,
+  "convex:learnAdaptive:recordContribution": {
+    "documents": "961b040ccdb54f279ef9147e22047b2e563deeb669bc28ad0f318378c06b43d7",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:learnAdaptive:requestPromotion": null,
+  "convex:learnAdaptive:requestThreadDeletion": null,
+  "convex:learnAdaptive:resumeThread": null,
+  "convex:learnAdaptive:saveArtifact": null,
+  "convex:learnAdaptive:setIntent": null,
+  "convex:learnAdaptive:setMemoryPreference": null,
+  "convex:learnAdaptive:submitResponse": null,
+  "convex:learnAdaptiveAccess:setLocalE2eEntitlement": null,
+  "convex:learnAdaptiveCanvas:attachReadySession": {
+    "documents": "8d61ce5ff75850a767a0ac4eee3323dc8237acdaced5a8df72aa46bbda62a9d7",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:learnAdaptiveCanvas:getCanvasDelivery": null,
+  "convex:learnAdaptiveCanvas:prepareCanvasSession": null,
+  "convex:learnAdaptiveCanvas:reportRenderFailure": null,
+  "convex:learnAdaptiveCanvas:startCanvasSession": null,
+  "convex:learnAdaptiveCanvas:submitCanvasResponse": {
+    "documents": "dafa3ddc23885356031a9bd16877ce9ecd0fc3a7519383d4a6818279c6210fa9",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:learnAdaptiveClarifications:prepareInitialDecision": null,
+  "convex:learnAdaptiveClarifications:resolveClarification": null,
+  "convex:learnAdaptiveDrafts:createThreadDraft": null,
+  "convex:learnAdaptiveEvidence:getThreadActivityEvidenceDelivery": null,
+  "convex:learnAdaptiveExperiment:assignForThread": null,
+  "convex:learnAdaptiveRecovery:continueDraft": null,
+  "convex:learnAdaptiveRecovery:recordDiagnosticRendered": null,
+  "convex:learnAdaptiveRecovery:submitDiagnosticResponse": null,
+  "convex:learnAdaptiveRouting:decideNextActivity": null,
+  "convex:learnProfile:setTimezone": {
+    "documents": "e1e5c78e72bfdb5b932dea6555ff4831eb64eff55602b92aa3cd2e25f19b69c3",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:learnProfile:updateDailyReviewCap": null,
+  "convex:learnV2Assessments:getAssessmentDelivery": null,
+  "convex:learnV2Assessments:getAssessmentStateDelivery": null,
+  "convex:learnV2Assessments:grantAssessmentDelivery": null,
+  "convex:learnV2Assistance:admitHelp": null,
+  "convex:learnV2Assistance:authorizeAssistance": null,
+  "convex:learnV2Assistance:authorizePracticeAssistance": null,
+  "convex:learnV2Assistance:deliverHelp": null,
+  "convex:learnV2Blueprints:configureBlueprintIntent": null,
+  "convex:learnV2Blueprints:startBlueprintGeneration": null,
+  "convex:learnV2Calendar:projectSession": null,
+  "convex:learnV2CalendarReconciliation:rejectProposal": null,
+  "convex:learnV2FolderManifests:freezeManifest": null,
+  "convex:learnV2Journey:getCurrentMissionDelivery": null,
+  "convex:learnV2Journey:getMissionDelivery": null,
+  "convex:learnV2Lifecycle:createBlueprintDraft": null,
+  "convex:learnV2Lifecycle:createLearningVoid": {
+    "documents": "b8ac666c31f0d6ae274acfc2985f9bcf0bb6a6b5136230ee352f17c80481478e",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:learnV2Lifecycle:forkBlueprintDraft": null,
+  "convex:learnV2Lifecycle:transitionBlueprintRevision": null,
+  "convex:learnV2Lifecycle:transitionLearningVoid": null,
+  "convex:learnV2Lifecycle:updateLearningVoidDraft": null,
+  "convex:learnV2MapCalibration:acceptBlueprintMap": null,
+  "convex:learnV2MapCalibration:completeCalibration": null,
+  "convex:learnV2MapCalibration:replaceDraftMap": null,
+  "convex:learnV2MapCalibration:submitCalibrationAttempt": null,
+  "convex:learnV2Mastery:acceptMasterySubmission": null,
+  "convex:learnV2Mastery:recordAssistanceUse": null,
+  "convex:learnV2Mastery:scoreMasterySubmission": null,
+  "convex:learnV2Mastery:submitMasteryAttempt": null,
+  "convex:learnV2Measurement:enrollProspect": null,
+  "convex:learnV2MeasurementReports:discoverReports": null,
+  "convex:learnV2MeasurementReports:downloadReportPage": null,
+  "convex:learnV2MeasurementReports:exportReportPage": null,
+  "convex:learnV2MeasurementReports:readReportCells": null,
+  "convex:learnV2MeasurementReports:readReportManifest": null,
+  "convex:learnV2MeasurementReports:readReportView": null,
+  "convex:learnV2MeasurementReports:requestReport": null,
+  "convex:learnV2Plans:acceptPlanPreview": null,
+  "convex:learnV2Plans:createPlanPreview": null,
+  "convex:learnV2Plans:editPlanPreview": null,
+  "convex:learnV2Plans:markExpiredSessionsMissed": {
+    "documents": "b903208cd2a335783f32889bad3874dba3c6c2b2bfc9d57720caee0b19ae7285",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:learnV2Plans:markStudySessionMissed": {
+    "documents": "baa9e332792ac5328eae292948d4162e25d42980f2d915f33da0c67867be58d0",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:learnV2Plans:reflowFutureIncomplete": null,
+  "convex:learnV2PostSealTeaching:openPractice": null,
+  "convex:learnV2PostSealTeaching:publishFeedback": null,
+  "convex:learnV2Responses:acceptResponse": null,
+  "convex:learnV2Responses:terminalizeResponse": null,
+  "convex:learnV2SearchActions:searchPublicWeb": null,
+  "convex:learnV2SessionContent:getSessionContentDelivery": null,
+  "convex:learnV2SessionContent:recordMeaningfulActivityStarted": null,
+  "convex:learnV2SessionContent:retrySessionContentGeneration": null,
+  "convex:learnV2SessionContent:startStudySession": {
+    "documents": "6e4a4b73cd2bfa2e3fd8716b23c7eb7697d56bc6ea5129d0d21d0d09e5ea2b20",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:learnV2SourceActions:fetchAndPrepareSourceForReview": null,
+  "convex:learnV2SourceActions:fetchSource": null,
+  "convex:learnV2Sources:acceptSource": null,
+  "convex:learnV2Sources:listSourceReviewDelivery": null,
+  "convex:learnV2Sources:markUnavailable": null,
+  "convex:learnV2Sources:prepareFetchedSourceForReview": null,
+  "convex:learnV2Sources:prepareFolderSourceForReview": null,
+  "convex:learnV2Sources:registerCandidate": null,
+  "convex:learnV2Sources:rejectSource": null,
+  "convex:learnV2Today:recordCheckPresentation": null,
+  "convex:learnV2Upgrade:upgradeLegacyCourse": {
+    "documents": "9b5cf5c16d37c44bbbaa43c7c704e4cea1c90cb02c20f54b2634d548a97106d4",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:messages:appendMessage": {
+    "documents": "af7b9766009be473f415a3a8b2bd0a9772bf9c1b3ae391b5214954389d0cac68",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:messages:replayByConversation": null,
+  "convex:quizAnswerAssessments:claimBatch": {
+    "documents": "1bb8bbe57dcf55ef77c8ea88f0a092c9d77931967b0d898d3f446084ab241edf",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:quizAnswerAssessments:claimShadowBatch": {
+    "documents": "d51ddb14e70c519f8b97c844add2944c58acef52670c039dc589f9500b026743",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:quizAnswerAssessments:recordAvailable": {
+    "documents": "78b910777661b34fe15ae880f9fbdd8263f10974644dc5f6401182a1975d0c4c",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:quizAnswerAssessments:recordShadowAvailable": {
+    "documents": "a0256c60170840c8581b7dd60246135a1dc1abfbbb33b58abaaf381c324f31b3",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:quizAnswerAssessments:recordShadowUnavailable": {
+    "documents": "cff37af2738bd9f2e53420bd5ed60c61d595e1e4e169f3f15ecc19228cd1e269",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:quizAnswerAssessments:recordUnavailable": {
+    "documents": "585a5029d8de039c0efcde52e94a34ae24e06348ffd7a0cecef75689564fd5c1",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:quizGrading:requestGradingRetry": null,
+  "convex:quizGrading:selfAssess": null,
+  "convex:quizzes:abandonAttempt": {
+    "documents": "f5bc037530cd35c911a8e71da07117932c49ed77f18b5a422e5709b324dae1d9",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:quizzes:addQuestion": null,
+  "convex:quizzes:completeAttempt": null,
+  "convex:quizzes:createWithQuestions": {
+    "documents": "9ae445a1fd337cb87075c4088931701d8c5ef88cf9ffcd11c2489a04b2a4cba0",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:quizzes:deleteQuestion": {
+    "documents": "96ce76b3970f8a978116778f74c66a2f11748a4aac496e3bf5153e62702009b7",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:quizzes:deleteQuiz": {
+    "documents": "6a944e5022851db7319bbf6643bcd0209ce84dd56a7846e472029d3de2b1e116",
+    "scheduled": "4abc066f5e8c24ace8e3bbf5595f861c34b882ae1295eb242cc2a09029f60a03"
+  },
+  "convex:quizzes:getAttemptResultsDelivery": null,
+  "convex:quizzes:getWithQuestionsDelivery": null,
+  "convex:quizzes:startAttempt": {
+    "documents": "68a7cf6d9d97ea4f32567bfa2410f9948f0bdd543be0f6c1b2365bce8030dd7e",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:quizzes:submitAllAnswers": null,
+  "convex:quizzes:submitAnswer": null,
+  "convex:quizzes:submitAttempt": {
+    "documents": "302ffcf513e40380486b73a74818dcd01e1f15025b4152c8f8c0b12b8be457dc",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:quizzes:updateQuestion": null,
+  "convex:quizzes:updateQuiz": null,
+  "convex:rateLimits:consume": {
+    "documents": "ab07de6a86d412fa038b58d880a64acfcd88e3892b4e5b924a2b14b4696d1dcf",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:reviewItems:completeReviewSession": {
+    "documents": "81a40ebfbb3b35f2365e909f1df9a2c3d8387e4acb86061909764b85167abe35",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:reviewItems:listBySectionDelivery": null,
+  "convex:reviewItems:listDueForUserDelivery": null,
+  "convex:reviewItems:listDueWithContextDelivery": null,
+  "convex:reviewItems:submitReview": null,
+  "convex:tasks:cancel": null,
+  "convex:tasks:claimAudioOverviewGeneration": null,
+  "convex:tasks:create": {
+    "documents": "5c0d6b68aad4945a075056c34fcfed4f8f0ba399bcf266024ee23e32f2ddd404",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:tasks:dismiss": {
+    "documents": "c10c9e30df70dd3793e97e4066f9129b8ed0a34b3080a1cb10299abd054b0841",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:tasks:failAudioOverviewGeneration": null,
+  "convex:tasks:markComplete": null,
+  "convex:tasks:markFailed": null,
+  "convex:tasks:requestAudioOverview": null,
+  "convex:tasks:retry": null,
+  "convex:tasks:setProgress": null,
+  "convex:users:incrementDailyQuota": {
+    "documents": "ff1dc891fd1600d86c52afb729434305cd9661fd9399ac47aadcb25f8ec7e5d9",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:users:upsertUser": null,
+  "http-idle:audio.generate.explicit": {
+    "documents": "0a0e97757bffe1390299e94dfb04d1797fdcf45c65b7546801942768660bfd74",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:audio.generate.explicit.responsesOn": {
+    "documents": "5d267b9cbf1feecf2b603d7fb440aad1866cfb34e3cba5d89ba7b8d870c9dd29",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:audio.generate.folder": {
+    "documents": "77e821299661f56f87f4d3433cf283928de0fea31f23a7ce3dd40f2b6f6a5ce9",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:audio.generate.folder.responsesOn": {
+    "documents": "cceb83ed712be7c24743901107431b0b4b41c4540a0539cd7c6c42506f1f8d5b",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:audio.generate.legacy": null,
+  "http-idle:audio.generate.legacy.responsesOn": null,
+  "http-idle:audio.interject.ready": null,
+  "http-idle:audio.interject.ready.responsesOn": null,
+  "http-idle:audio.step.align": null,
+  "http-idle:audio.step.align.responsesOn": null,
+  "http-idle:audio.step.claim-render": null,
+  "http-idle:audio.step.claim-render.responsesOn": null,
+  "http-idle:audio.step.commit-scene": null,
+  "http-idle:audio.step.commit-scene.responsesOn": null,
+  "http-idle:audio.step.existing": null,
+  "http-idle:audio.step.existing.responsesOn": null,
+  "http-idle:audio.step.fail": null,
+  "http-idle:audio.step.fail.responsesOn": null,
+  "http-idle:audio.step.publish": {
+    "documents": "aa3c47bf9c2b1ad8e136bf74302da139aadcbe1b0d02f31e837bc72c985ea603",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:audio.step.publish.responsesOn": {
+    "documents": "aa3c47bf9c2b1ad8e136bf74302da139aadcbe1b0d02f31e837bc72c985ea603",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:audio.step.scene-context": null,
+  "http-idle:audio.step.scene-context.responsesOn": null,
+  "http-idle:audioInterjection": {
+    "documents": "b9e9a2289693b24f6e20308d144972d22b0b34e98fd15b934f11b6917da642bf",
+    "scheduled": "d0714f591ed18f75911668b472f7d1560e6b9c414cebd10e9d0d6a470be0facc"
+  },
+  "http-idle:audioInterjection.responsesOn": {
+    "documents": "7c8a3d57d73cf9790e41f0c0738b9b4dd317f5980e25515c7a01b14fa27dd9d2",
+    "scheduled": "d0714f591ed18f75911668b472f7d1560e6b9c414cebd10e9d0d6a470be0facc"
+  },
+  "http-idle:flashcards.room.taskfalse": null,
+  "http-idle:flashcards.room.tasktrue": {
+    "documents": "535b88de6143e879a2f4d52bd9a0194b07df216ea6a82a5883a83a3886a5e40d",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:flashcards.success": null,
+  "http-idle:general.success": null,
+  "http-idle:interjectionDelete": {
+    "documents": "6ad2e0ddcaabac7c5fcc3fd434130b114f176834b48bc1c43ff11f5bc97f4c9b",
+    "scheduled": "be308ca8267cf460b51dc313f0756953977f25a0971d1228c03703bec9eb0a16"
+  },
+  "http-idle:media.interjection": null,
+  "http-idle:media.owner": null,
+  "http-idle:media.shared": null,
+  "http-idle:outline.65sources": {
+    "documents": "f2fd52419a44fa583bfe166b13603ea758f2a62d7a8e39b540fd7c4faf41f592",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:outline.success": {
+    "documents": "da58ccb1af080ae8c33569d0aad30f513fc847b3b281070441a9a41496ac8798",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:personalZip": {
+    "documents": "92e3d2797ae0b24a487bd5d4fd71c2d76affb9815752a98e7ebbd62898290d0b",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:personalZip.25Folders": {
+    "documents": "841284cd0b68a59f350e6659a2e3735fb03ff22274b202d14c65e276d2c31f98",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:personalZip.pagedCourse": {
+    "documents": "47bf790dec48851c85450bd447cd9859d0d8372e216029af4f96595a81625de3",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:quiz.success": {
+    "documents": "5fa73eebeda377a383d673f17ee67d97ff14abde962b99f5240051402c77e38d",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:quizAssessment": {
+    "documents": "e94a069ad83f1af324b4698c5c0b3fc2308ba921ada19f154adfa78e75139439",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:quizWizard": {
+    "documents": "f801c0548d83ab667cbc715e9544418cfdd5511eef7bd0cd94725199e5b8bf5f",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:rag.files.answer.responsesOn": null,
+  "http-idle:rag.files.stream.responsesOn": null,
+  "http-idle:rag.folder.answer.responsesOff": null,
+  "http-idle:rag.folder.answer.responsesOn": null,
+  "http-idle:rag.folder.stream.responsesOff": null,
+  "http-idle:rag.folder.stream.responsesOn": null,
+  "http-idle:rag.scoped.answer.responsesOff": null,
+  "http-idle:rag.scoped.answer.responsesOn": null,
+  "http-idle:rag.scoped.files": null,
+  "http-idle:rag.scoped.folders": null,
+  "http-idle:rag.scoped.stream.responsesOff": null,
+  "http-idle:rag.scoped.stream.responsesOn": null,
+  "http-idle:rag.success": null,
+  "http-idle:search.success": null,
+  "http-idle:section.65sources": {
+    "documents": "2dde51937819141f26a452ae54d2cc2091781f3f75f15a85dfdad4e8f56bbf91",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:section.success": {
+    "documents": "c866b4bf79066813eca4d41149654550586b99e49a031057c5bf129f7f28f805",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:section.task": {
+    "documents": "d57d39ff89f8ee1485f6a42050afa0b70876b98e137b734b9e1076a6a18ffdef",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http-idle:sectionCache": null,
+  "http-idle:sectionCache.responsesOn.idle": null,
+  "http-idle:sectionCache.responsesOn.unrelatedCheck": null,
+  "http-idle:topics.success": null,
+  "http:audio.generate.explicit": {
+    "documents": "90871c595329b0301799bf3882a7d2375d7280700cd3e684aa3e077ba156ef7b",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:audio.generate.explicit.responsesOn": {
+    "documents": "ca3e1f475264eb51872b574592789a8afbd030977e5b3e8b967c6288e7f37820",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:audio.generate.folder": {
+    "documents": "5622a5bd26108773ffd429a4fb4b4c236dcf41780c5378153aff959835355751",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:audio.generate.folder.responsesOn": {
+    "documents": "89950f234c07ee4f8fa34f07c2900dbcb7012b873690d06ccfcb429f5e2a738e",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:audio.generate.legacy": null,
+  "http:audio.generate.legacy.responsesOn": null,
+  "http:audio.interject.ready": null,
+  "http:audio.interject.ready.responsesOn": null,
+  "http:audio.step.align": null,
+  "http:audio.step.align.responsesOn": null,
+  "http:audio.step.claim-render": null,
+  "http:audio.step.claim-render.responsesOn": null,
+  "http:audio.step.commit-scene": null,
+  "http:audio.step.commit-scene.responsesOn": null,
+  "http:audio.step.existing": null,
+  "http:audio.step.existing.responsesOn": null,
+  "http:audio.step.fail": null,
+  "http:audio.step.fail.responsesOn": null,
+  "http:audio.step.publish": {
+    "documents": "aa3c47bf9c2b1ad8e136bf74302da139aadcbe1b0d02f31e837bc72c985ea603",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:audio.step.publish.responsesOn": {
+    "documents": "aa3c47bf9c2b1ad8e136bf74302da139aadcbe1b0d02f31e837bc72c985ea603",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:audio.step.scene-context": null,
+  "http:audio.step.scene-context.responsesOn": null,
+  "http:audioInterjection": {
+    "documents": "c00b3657bde1086e4a9b4610f01bc44d316197300a50f61435574a7c181dbf9a",
+    "scheduled": "9d2fcd7aa9d4902fe5aa6515584bb92933f31b45725484f6b6068ad87810bcb0"
+  },
+  "http:audioInterjection.responsesOn": {
+    "documents": "5bd9c37b99d9c3bfafbf29bb808e332ad5cf73332c38e60ae6ee69dbe4c84128",
+    "scheduled": "9d2fcd7aa9d4902fe5aa6515584bb92933f31b45725484f6b6068ad87810bcb0"
+  },
+  "http:flashcards.room.taskfalse": null,
+  "http:flashcards.room.tasktrue": {
+    "documents": "70d5325f17951849d4a8dcd19d2678aa7b5be67bdbc77b00101ed7f58eead746",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:flashcards.success": null,
+  "http:general.success": null,
+  "http:interjectionDelete": {
+    "documents": "6723e25ce1389ef1703fecd5870cb9a797eec480216516ce125486f66b0435aa",
+    "scheduled": "cdd7c7e52bab9e2e05c002bd662f77057e06abbf8a9abc105072f1c03fabb227"
+  },
+  "http:media.interjection": null,
+  "http:media.owner": null,
+  "http:media.shared": null,
+  "http:outline.65sources": {
+    "documents": "2da6a47e694d0b105d1d850d3e027b8d09590652f8c89c29949bf9143057a88a",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:outline.success": {
+    "documents": "cba6603e6af939373b85607d9d7fd6a5413fb24ff3552d7a135d41270d6b3dd3",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:personalZip": {
+    "documents": "b6105c4b1714f06390df53af1534f190e2463016402a2d1064e8fb7e590beae5",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:personalZip.25Folders": {
+    "documents": "b7f9c046443c38beaf62fabae21bc6e7100c7da1058abd33745ef995f73d1097",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:personalZip.pagedCourse": {
+    "documents": "9cd8f98509111863fce124bf84aeabe27e9ca9cb42c2148548449e1e96579ca3",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:quiz.success": {
+    "documents": "1565399457ba818c4e293518b9c3342460bfb21d367c7c7e4dab4a79bca57198",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:quizAssessment": {
+    "documents": "e94a069ad83f1af324b4698c5c0b3fc2308ba921ada19f154adfa78e75139439",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:quizWizard": {
+    "documents": "f93f5ac84d7e516600b75b6ee950656bb7bac78b11bf175d424f53d790563dca",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:rag.files.answer.responsesOn": null,
+  "http:rag.files.stream.responsesOn": null,
+  "http:rag.folder.answer.responsesOff": null,
+  "http:rag.folder.answer.responsesOn": null,
+  "http:rag.folder.stream.responsesOff": null,
+  "http:rag.folder.stream.responsesOn": null,
+  "http:rag.scoped.answer.responsesOff": null,
+  "http:rag.scoped.answer.responsesOn": null,
+  "http:rag.scoped.files": null,
+  "http:rag.scoped.folders": null,
+  "http:rag.scoped.stream.responsesOff": null,
+  "http:rag.scoped.stream.responsesOn": null,
+  "http:rag.success": null,
+  "http:search.success": null,
+  "http:section.65sources": {
+    "documents": "c593031218afa8740c43381176cb1cd89260e96009647f0cdd35c09ee47e82ee",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:section.success": {
+    "documents": "e6ae45fcd1485723e22d9399bbbfad8eb677462a6de354665f0ce105e5c62a31",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:section.task": {
+    "documents": "3d900292324bdfe814720bbf4c40a46a3502baf80ed167a9ac4a3cb724be4dbd",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "http:sectionCache": null,
+  "http:sectionCache.responsesOn.idle": null,
+  "http:sectionCache.responsesOn.unrelatedCheck": null,
+  "http:topics.success": null,
+  "initialSessionGenerationWorkflow": {
+    "documents": "9c4d68b505494d933ed383d9c4e1b364a344a3260abacd89d7861fbae3d4fdd4",
+    "scheduled": "e6498dbd777ef37e7ebaa65f6b70ebe41b95b4a811e996b75b5412e17a5fe08b"
+  },
+  "mounted:auth.delete-user": {
+    "documents": "18b29089f4be6cab276ffe40e7a72442404c856a0ed8d1e8f47825e7e71bb034",
+    "scheduled": "08df427a1673c28f0b438577589147cdb59e6fd0e58691544cde900dc4e5acab"
+  },
+  "mounted:auth.discovery": null,
+  "mounted:auth.session": null,
+  "mounted:auth.test-bootstrap": null,
+  "mounted:calendar.callback": {
+    "documents": "839ea875f944e90397517ec0299912cc5becea4709996e369a63b189555686d6",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "mounted:calendar.callbackV2": {
+    "documents": "01d3a921b024ed6b49195e06bccb1a8a28a13fdbdd9ab7323b58ca4a49717824",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "mounted:calendar.connect": null,
+  "mounted:calendar.connectV2": null,
+  "mounted:calendar.disconnect": {
+    "documents": "b7d291d3de09303986182dcafd91341ceffac30daca76db679037cc59414494e",
+    "scheduled": "b2f4610ccd3ebb03baabcc1c09d832df9312d25b4e220e257f158e9e8e8190ad"
+  },
+  "mounted:calendar.disconnectV2": {
+    "documents": "b7d291d3de09303986182dcafd91341ceffac30daca76db679037cc59414494e",
+    "scheduled": "b2f4610ccd3ebb03baabcc1c09d832df9312d25b4e220e257f158e9e8e8190ad"
+  },
+  "mounted:calendar.sync": null,
+  "mounted:calendar.webhook": null,
+  "worker:ordinaryAssignmentWork": {
+    "documents": "bf3dc7e97088864a7257fbbdb980c8b89d96b6c64860248f575f653019e1a5bf",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "worker:ordinaryDueWorkSweep": {
+    "documents": "0c422f07ce935e3ece1322c193435374e0568649ff565d31e0321f5f0b3de7a4",
+    "scheduled": "267958dc10213e2c2fbbfc3ca419641f16b1408f59c6571c7ddb75a3d00af2ce"
+  },
+  "worker:ordinaryPurgesOff": {
+    "documents": "c7f047af16ca83297d3f62e34f2c756bf0bcb0e98ba295768138df8b8fbb9e07",
+    "scheduled": "d7f886e5ddd61527703f1f385bfb18561dc81643f7d7754bb62c831f462149c1"
+  },
+  "worker:ordinaryPurgesOn": {
+    "documents": "c7f047af16ca83297d3f62e34f2c756bf0bcb0e98ba295768138df8b8fbb9e07",
+    "scheduled": "d7f886e5ddd61527703f1f385bfb18561dc81643f7d7754bb62c831f462149c1"
+  },
+  "worker:ordinaryStaleAudioBatch": {
+    "documents": "468517d2b1cbafd6b45194ff3bdecbd3041a0ff61a90899db263091bd0955f6b",
+    "scheduled": "aaba4a24a07f90dceb1841aa2b0d5ad0dae590cbaceaaf66c191f497a335d5c7"
+  },
+  "worker:ordinaryStaleAudioReconciliation": {
+    "documents": "7803bbc115e7f51a6c8ac1de60c5d432593b1ab1d8ecec6f6ab1ca6f4e3edda9",
+    "scheduled": "98f109b8eb983eb44a74ea9449547547d3699261a07abe16e2a1b015122126e9"
+  },
+  "worker:sessionContentRecovery": {
+    "documents": "548e93e6338c482bf066056fcdb79588f7bab36e15b70c795e19bd9ecc81c1f1",
+    "scheduled": "08dfa18b413402379ccbc4f89620cbb2dab488747d1b31ca9c8de1e1c9a21d05"
+  }
+}

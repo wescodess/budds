@@ -141,14 +141,53 @@ export async function invokeRegistration(owner: Owner, kind: FunctionKind, name:
   return result
 }
 
-export function assertExactParity(name: string, actual: Sample, expected: Sample, compactRange?: string) {
+export type ParityAllowance = {
+  compactIndexes?: ReadonlySet<string>
+  indexSubstitutions?: readonly (readonly [from: string, to: string])[]
+  savings?: { bytes?: number, documents?: number, ranges?: number }
+}
+
+export function assertExactParity(name: string, actual: Sample, expected: Sample, compactRange?: string | ParityAllowance) {
   const { indexes: actualIndexes, ...cost } = actual.cost
   const { indexes: expectedIndexes, ...expectedCost } = expected.cost
   if (!expectedIndexes || Array.isArray(expectedIndexes)) throw new Error(`${name} is missing its pinned index trace`)
-  if (compactRange && cost.ranges === expectedCost.ranges + 1) {
-    const allowed = { ...expectedIndexes, [compactRange]: (expectedIndexes[compactRange] ?? 0) + 1 }
-    if (!isDeepStrictEqual(actualIndexes, allowed)) throw new Error(`${name} did not use its allowed compact index`)
-    cost.ranges--
+  if (typeof compactRange === 'string') {
+    if (cost.ranges === expectedCost.ranges + 1) {
+      const allowed = { ...expectedIndexes, [compactRange]: (expectedIndexes[compactRange] ?? 0) + 1 }
+      if (!isDeepStrictEqual(actualIndexes, allowed)) throw new Error(`${name} did not use its allowed compact index`)
+      cost.ranges--
+    }
+  } else if (compactRange) {
+    if (compactRange.savings) {
+      expectedCost.bytes += compactRange.savings.bytes ?? 0
+      expectedCost.documents += compactRange.savings.documents ?? 0
+      expectedCost.ranges += compactRange.savings.ranges ?? 0
+    }
+    if (cost.ranges > expectedCost.ranges) {
+      const normalized: Record<string, number> = { ...actualIndexes }
+      for (const [from, to] of compactRange.indexSubstitutions ?? []) {
+        const missing = (expectedIndexes[from] ?? 0) - (normalized[from] ?? 0)
+        const added = (normalized[to] ?? 0) - (expectedIndexes[to] ?? 0)
+        if (missing > 0 && added === missing) {
+          normalized[from] = (normalized[from] ?? 0) + missing
+          if ((normalized[to] ?? 0) === missing) Reflect.deleteProperty(normalized, to)
+          else normalized[to] = (normalized[to] ?? 0) - missing
+        }
+      }
+      let extraCompact = 0
+      for (const key of compactRange.compactIndexes ?? []) {
+        const delta = (normalized[key] ?? 0) - (expectedIndexes[key] ?? 0)
+        if (delta > 0) {
+          extraCompact += delta
+          if ((normalized[key] ?? 0) === delta) Reflect.deleteProperty(normalized, key)
+          else normalized[key] = (normalized[key] ?? 0) - delta
+        }
+      }
+      if (extraCompact > 0) {
+        if (!isDeepStrictEqual(normalized, expectedIndexes)) throw new Error(`${name} did not match allowed compact indexes`)
+        cost.ranges -= extraCompact
+      }
+    }
   }
   const compared = { ...actual, cost }
   const pinned = { ...expected, cost: expectedCost }

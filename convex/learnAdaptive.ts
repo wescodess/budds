@@ -1,3 +1,5 @@
+import { assertPilotGenerationAllowed, hasObservedPilotAuthority, observedPilotVoidId, pilotPartitionPage, takeWithoutLegacyPilotRows } from './lib/learnV2PilotBoundary'
+import { contributionSourceTables } from './lib/learnV2PilotReferences'
 import { readLearnSessionAssessment, releaseLearnPlanPin } from './lib/learnV2PlanPins'
 import { getLiveFolder } from './lib/folderAncestry'
 import { resolveStoredMeasurementWork } from './lib/learnV2StoredWork'
@@ -13,7 +15,8 @@ import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v, type Infer } from 'convex/values'
 import { paginationOptsValidator } from 'convex/server'
 import { api, internal } from './_generated/api'
-import { action, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server'
+import { mutation, pilotMutation as retentionMutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
+import { action as pilotAction } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
 import { AdaptiveCommandRejection, executeAdaptiveThreadCommand, initiateAdaptiveThreadDeletion } from './learnAdaptiveCommands'
 import { requireAdaptiveMutationAccess, requireAdaptiveQueryAccess, CURRENT_V2_FALLBACK_ROUTE, CLASSIC_LEARN_FALLBACK_ROUTE, type AdaptiveLearnFallbackRoute, type AdaptiveLearnPublicStatus } from './lib/adaptiveLearnAccess'
@@ -77,13 +80,13 @@ async function canReadActivitySummary(ctx: QueryCtx | MutationCtx, thread: Doc<'
   return !LEARN_MEASUREMENT_CAPABILITIES.responses || (await replayAdaptiveActivityPlan(storedPlan(activity))).ok
 }
 
-function normalizeContributionSource(ctx: QueryCtx | MutationCtx, feature: Doc<'learningThreadContributions'>['sourceFeature'], sourceId: string): ContributionSource | null {
+function normalizeContributionSource(ctx: QueryCtx | MutationCtx, feature: string, sourceId: string): ContributionSource | null {
   if (feature === 'chat') { const id = ctx.db.normalizeId('messages', sourceId); return id ? { feature, id } : null }
   if (feature === 'quiz') { const id = ctx.db.normalizeId('quizzes', sourceId); return id ? { feature, id } : null }
   if (feature === 'flashcards') { const id = ctx.db.normalizeId('flashcardRoomVersions', sourceId); return id ? { feature, id } : null }
   if (feature === 'podcast') { const id = ctx.db.normalizeId('audioOverviews', sourceId); return id ? { feature, id } : null }
-  const id = ctx.db.normalizeId('documents', sourceId)
-  return id ? { feature: 'documents', id } : null
+  if (feature === 'documents') { const id = ctx.db.normalizeId('documents', sourceId); return id ? { feature, id } : null }
+  return null
 }
 
 async function contributionDigest(value: string) {
@@ -216,13 +219,9 @@ export const recordContribution = mutation({
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(args.idempotencyKey)) return await reject('invalid_key')
     if (!['accepted_evidence', 'synthesis', 'inference', 'unknown', 'non_factual'].includes(args.classification)
       || (args.metadata.role !== undefined && !['background', 'practice', 'review'].includes(args.metadata.role))) return await reject('invalid_provenance')
-    const source = args.source.feature === 'chat' ? (() => { const id = ctx.db.normalizeId('messages', args.source.id); return id ? { feature: 'chat' as const, id } : null })()
-      : args.source.feature === 'quiz' ? (() => { const id = ctx.db.normalizeId('quizzes', args.source.id); return id ? { feature: 'quiz' as const, id } : null })()
-        : args.source.feature === 'flashcards' ? (() => { const id = ctx.db.normalizeId('flashcardRoomVersions', args.source.id); return id ? { feature: 'flashcards' as const, id } : null })()
-          : args.source.feature === 'podcast' ? (() => { const id = ctx.db.normalizeId('audioOverviews', args.source.id); return id ? { feature: 'podcast' as const, id } : null })()
-            : args.source.feature === 'documents' ? (() => { const id = ctx.db.normalizeId('documents', args.source.id); return id ? { feature: 'documents' as const, id } : null })()
-              : null
+    const source = normalizeContributionSource(ctx, args.source.feature, args.source.id)
     if (!source) return await reject('unsupported_source')
+    await assertPilotGenerationAllowed(ctx, [{ table: contributionSourceTables[source.feature], id: source.id }], userId)
     if (!/^sha256:[a-f0-9]{64}$/.test(args.source.revision)) return await reject('source_revision_changed')
     if (args.classification === 'accepted_evidence' !== Boolean(args.evidenceSnapshotId)) return await reject('invalid_provenance')
     const allowedKinds = source.feature === 'chat' || source.feature === 'quiz' || source.feature === 'flashcards'
@@ -1390,32 +1389,38 @@ export const listResumeCandidates = query({
     ctx = createResponsePrivacyReadContext(ctx, userId).ctx
     const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
     if (!owner) return []
-    const recentThreads = await ctx.db.query('learningThreads')
-      .withIndex('by_userId_and_updatedAt', q => q.eq('userId', userId))
-      .order('desc').take(RESUME_CANDIDATE_LIMIT)
+    const pilotVoid = owner.pilotLearningVoidId
+    const recent = ctx.db.query('learningThreads')
+    const recentThreads = pilotVoid ? await takeWithoutLegacyPilotRows(recent.withIndex('by_owner_pilot_updatedAt', q =>
+      q.eq('userId', userId).eq('pilotScoped', undefined)).order('desc'), RESUME_CANDIDATE_LIMIT, row => row.learningVoidId === pilotVoid)
+      : await recent.withIndex('by_userId_and_updatedAt', q => q.eq('userId', userId)).order('desc').take(RESUME_CANDIDATE_LIMIT)
     const threads = new Map(recentThreads.map(thread => [String(thread._id), thread]))
     for (const status of ['eligible', 'started', 'feedback'] as const) {
-      const activities = await ctx.db.query('learningThreadActivities')
-        .withIndex('by_userId_and_status_and_updatedAt', q => q.eq('userId', userId).eq('status', status))
-        .order('desc').take(RESUME_SIGNAL_LIMIT)
+      const activityQuery = ctx.db.query('learningThreadActivities')
+      const activities = pilotVoid ? await takeWithoutLegacyPilotRows(activityQuery.withIndex('by_owner_pilot_status_updatedAt', q =>
+        q.eq('userId', userId).eq('pilotScoped', undefined).eq('status', status)).order('desc'), RESUME_SIGNAL_LIMIT, row => row.learningVoidId === pilotVoid)
+        : await activityQuery.withIndex('by_userId_and_status_and_updatedAt', q => q.eq('userId', userId).eq('status', status)).order('desc').take(RESUME_SIGNAL_LIMIT)
       for (const activity of activities) {
         const thread = await ctx.db.get(activity.threadId)
         if (thread?.userId === userId && thread.currentActivityId === activity._id) threads.set(String(thread._id), thread)
       }
     }
     for (const evidenceState of ['stale', 'invalidated', 'unavailable'] as const) {
-      const changedThreads = await ctx.db.query('learningThreads')
-        .withIndex('by_userId_and_evidenceState_and_updatedAt', q => q.eq('userId', userId).eq('evidenceState', evidenceState))
-        .order('desc').take(RESUME_SIGNAL_LIMIT)
+      const changed = ctx.db.query('learningThreads')
+      const changedThreads = pilotVoid ? await takeWithoutLegacyPilotRows(changed.withIndex('by_owner_pilot_evidenceState_updatedAt', q =>
+        q.eq('userId', userId).eq('pilotScoped', undefined).eq('evidenceState', evidenceState)).order('desc'), RESUME_SIGNAL_LIMIT, row => row.learningVoidId === pilotVoid)
+        : await changed.withIndex('by_userId_and_evidenceState_and_updatedAt', q => q.eq('userId', userId).eq('evidenceState', evidenceState)).order('desc').take(RESUME_SIGNAL_LIMIT)
       for (const thread of changedThreads) threads.set(String(thread._id), thread)
     }
-    const vulnerableRecords = await ctx.db.query('masteryRecords')
-      .withIndex('by_userId_and_state_and_updatedAt', q => q.eq('userId', userId).eq('state', 'needs_review'))
-      .order('desc').take(RESUME_SIGNAL_LIMIT)
+    const vulnerable = ctx.db.query('masteryRecords')
+    const vulnerableRecords = owner.hasPilotAuthority ? await vulnerable.withIndex('by_owner_pilot_state_updatedAt', q =>
+      q.eq('userId', userId).eq('pilotScoped', undefined).eq('state', 'needs_review')).order('desc').take(RESUME_SIGNAL_LIMIT)
+      : await vulnerable.withIndex('by_userId_and_state_and_updatedAt', q => q.eq('userId', userId).eq('state', 'needs_review')).order('desc').take(RESUME_SIGNAL_LIMIT)
     for (const record of vulnerableRecords) {
-      const activities = await ctx.db.query('learningThreadActivities')
-        .withIndex('by_userId_and_objectiveId_and_updatedAt', q => q.eq('userId', userId).eq('objectiveId', record.objectiveId))
-        .order('desc').take(RESUME_SIGNAL_LIMIT)
+      const activityQuery = ctx.db.query('learningThreadActivities')
+      const activities = pilotVoid ? await takeWithoutLegacyPilotRows(activityQuery.withIndex('by_owner_pilot_objective_updatedAt', q =>
+        q.eq('userId', userId).eq('pilotScoped', undefined).eq('objectiveId', record.objectiveId)).order('desc'), RESUME_SIGNAL_LIMIT, row => row.learningVoidId === pilotVoid)
+        : await activityQuery.withIndex('by_userId_and_objectiveId_and_updatedAt', q => q.eq('userId', userId).eq('objectiveId', record.objectiveId)).order('desc').take(RESUME_SIGNAL_LIMIT)
       for (const activity of activities) {
         if (activity.blueprintRevisionId !== record.blueprintRevisionId) continue
         const thread = await ctx.db.get(activity.threadId)
@@ -1424,6 +1429,7 @@ export const listResumeCandidates = query({
     }
     const candidates = []
     for (const thread of threads.values()) {
+      if (thread.pilotScoped || pilotVoid && thread.learningVoidId === pilotVoid) continue
       if (thread.deletionStartedAt !== undefined || ['ended', 'rollback'].includes(thread.lifecycle)) continue
       const projectionFallback = unavailableThreadProjection(thread, owner._id)
       const fallback = { ownerId: owner._id, threadId: thread._id, outcome: projectionFallback.thread.outcome, intent: thread.intent,
@@ -1473,17 +1479,21 @@ export const listThreadHistory = query({
   returns: v.object({ page: v.array(v.object({ threadId: v.id('learningThreads'), outcome: v.string(), lifecycle: adaptiveLifecycle, updatedAt: v.number() })), ...pageFields }),
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
-    const result = await ctx.db.query('learningThreads')
-      .withIndex('by_userId_and_updatedAt', q => q.eq('userId', userId))
-      .order('desc').paginate({ cursor: args.cursor, numItems: THREAD_HISTORY_PAGE_SIZE })
+    const paging = pilotPartitionPage(args.cursor, hasObservedPilotAuthority(ctx, userId))
+    const pilotVoid = observedPilotVoidId(ctx, userId)
+    const history = ctx.db.query('learningThreads')
+    const result = await (paging.partitioned ? history.withIndex('by_owner_pilot_updatedAt', q => q.eq('userId', userId).eq('pilotScoped', undefined))
+      : history.withIndex('by_userId_and_updatedAt', q => q.eq('userId', userId))).order('desc')
+      .paginate({ cursor: paging.cursor, numItems: THREAD_HISTORY_PAGE_SIZE })
     return {
-      page: result.page.filter(thread => thread.deletionStartedAt === undefined).map(thread => ({
+      page: result.page.filter(thread =>
+        thread.deletionStartedAt === undefined && !thread.pilotScoped && (!pilotVoid || thread.learningVoidId !== pilotVoid)).map(thread => ({
         threadId: thread._id,
         outcome: thread.outcome ?? thread.originalNeed,
         lifecycle: thread.lifecycle,
         updatedAt: thread.updatedAt,
       })),
-      continueCursor: result.continueCursor,
+      continueCursor: paging.continuation(result.continueCursor),
       isDone: result.isDone,
     }
   },
@@ -1494,7 +1504,7 @@ export const listThreadHistory = query({
 // It is not an adaptive domain command: expectedRevision, idempotencyKey, and
 // AdaptiveResult do not apply. The durable owner+thread job is the idempotency
 // authority for initiation; its internal worker owns bounded continuation.
-export const requestThreadDeletion = mutation({
+export const requestThreadDeletion = retentionMutation({
   args: { threadId: v.id('learningThreads') },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
@@ -1518,7 +1528,7 @@ export function toAdaptiveSubmissionAdmission(result: MasteryAttemptActionResult
 // the exact V2 submitMasteryAttempt orchestration helper. Story 1.7 owns the
 // adaptive command receipt/revision and feedback projection; Slice 1.6 returns
 // only bounded admission status and an opaque completed-attempt reference.
-export const submitResponse = action({
+export const submitResponse = pilotAction({
   args: {
     threadId: v.id('learningThreads'), activityId: v.string(), submissionId: v.optional(v.id('learnResponses')),
     assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),

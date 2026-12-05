@@ -1,11 +1,19 @@
 /// <reference types="vite/client" />
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import { defineSchema } from 'convex/server'
+import type { GenericValidator } from 'convex/values'
 import { convexTest } from 'convex-test'
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import { api } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
 import { composeAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
+import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
+import { PERSONAL_EXPORT_COLLECTIONS } from './lib/learnV2PersonalExportCollections'
+import { withholdsMeasurementExport } from './lib/learnV2MeasurementExport'
+import { PERSONAL_RESPONSE_COLLECTIONS, personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } from './lib/learnV2PersonalExportPage'
+import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
+import * as pilotBoundary from './lib/learnV2PilotBoundary'
 
 const modules = import.meta.glob('./**/*.ts')
 
@@ -20,6 +28,117 @@ const USER_B = {
   name: 'Bob',
   email: 'bob@example.com',
 }
+
+function archiveProbeFields(validator: GenericValidator): string[] {
+  if (validator.kind === 'union') return validator.members.flatMap(archiveProbeFields)
+  return validator.kind === 'object' ? Object.keys(validator.fields) : []
+}
+
+test('every projected archive page applies scope to its stored rows', async () => {
+  const t = convexTest({ schema: defineSchema(schema.tables, { schemaValidation: false }), modules, transactionLimits: true })
+  const owner = t.withIdentity(USER_A)
+  const userId = USER_A.tokenIdentifier
+  const raw = await t.run(async ctx => {
+    const result: Record<string, { _id: string }> = {}
+    for (const collection of PERSONAL_EXPORT_COLLECTIONS) {
+      if (collection === 'documents' || withholdsMeasurementExport(collection)) continue
+      const fields = Object.fromEntries(archiveProbeFields(schema.tables[collection].validator)
+        .filter(key => key !== 'pilotScoped' && key !== 'pilotSpaceId').map(key => [key, null]))
+      const id = await ctx.db.insert(collection, { ...fields, userId, phase: 'cancelled',
+        ...(collection === 'learnResponseBodies' ? { submissionId: await ctx.db.insert('learnResponses', { userId } as never) } : {}) } as never)
+      result[collection] = (await ctx.db.get(collection, id))!
+    }
+    return result
+  })
+  const authorizationId = await authorizeExport(owner)
+  const selected = new Set<string>()
+  const scope = vi.spyOn(pilotBoundary, 'personalArchiveRows').mockImplementation(async (_ctx, ownerId, collection, rows) => {
+    expect(ownerId).toBe(userId)
+    const stored = raw[collection]!
+    expect(rows.find(row => row._id === stored._id), collection).toEqual(stored)
+    selected.add(collection)
+    return []
+  })
+  try {
+    for (const collection of PERSONAL_EXPORT_COLLECTIONS) {
+      if (!raw[collection]) continue
+      const args = { authorizationId, paginationOpts: { cursor: null, numItems: 8 } }
+      const result = collection === 'learnResponseCommandReceipts'
+        ? await owner.mutation(api.dataExport.getResponseReceiptPage, args)
+        : await owner.query(api.dataExport.getUserDataPage, { ...args, collection })
+      expect(result.page, collection).toEqual([])
+    }
+    expect(selected).toEqual(new Set(Object.keys(raw)))
+  }
+  finally {
+    scope.mockRestore()
+  }
+})
+
+test('a partitioned archive split resumes on its issuing index', async () => {
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const owner = t.withIdentity(USER_A)
+  const userId = USER_A.tokenIdentifier
+  const ordinaryFolderIds = await t.run(async ctx => {
+    const pilotFolderId = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
+    const pilotSpaceId = await ctx.db.insert('learningVoids', { userId, folderId: pilotFolderId, pilotScoped: true,
+      title: 'Pilot', status: 'draft', revision: 1, createdAt: 0, updatedAt: 0 })
+    await ctx.db.patch(pilotFolderId, { pilotSpaceId })
+    const folders: Id<'folders'>[] = []
+    for (let index = 0; index < 6; index++) {
+      folders.push(await ctx.db.insert('folders', { userId, name: `Ordinary ${index}`, documentCount: 0 }))
+    }
+    return folders
+  })
+  const options = { cursor: null, numItems: 8, maximumRowsRead: 4 }
+  const first = await t.query(ctx => personalOwnerPage(ctx, userId, 'folders', options, true))
+  expect(first).toMatchObject({ pageStatus: 'SplitRequired', isDone: false })
+  expect(first.page.map(row => row._id)).toEqual(ordinaryFolderIds.slice(0, 4))
+  expect(pilotBoundary.pilotPartitionPage(first.splitCursor ?? null, false).partitioned).toBe(true)
+  const resumed = await owner.query(api.dataExport.getUserDataPage, { collection: 'folders', authorizationId: await authorizeExport(owner),
+    paginationOpts: { cursor: first.splitCursor!, numItems: 8 } })
+  expect(resumed.page.map(row => row._id)).toEqual(ordinaryFolderIds.slice(2))
+  expect(resumed.isDone).toBe(true)
+})
+
+test.each(PERSONAL_RESPONSE_COLLECTIONS)('%s projection preserves a split across a budget continuation', async collection => {
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const owner = t.withIdentity(USER_A)
+  const userId = USER_A.tokenIdentifier
+  const ids = await t.run(async ctx => {
+    const f = await seedMeasurementStorage(ctx, userId)
+    const attemptId = await ctx.db.insert('masteryAttempts', { userId, objectiveId: f.scope.objectiveId, attemptedAt: 0, idempotencyKey: 'split-attempt' })
+    const templateId = { masteryAttempts: attemptId, learningThreadActivities: f.activityId,
+      learnResponses: f.rows.learnResponses, learnResponseBodies: f.rows.learnResponseBodies }[collection]
+    const { _id, _creationTime, ...fields } = (await ctx.db.get(collection, templateId))!
+    const ids = [templateId]
+    for (let index = 0; index < 5; index++) ids.push(await ctx.db.insert(collection, fields))
+    return ids
+  })
+  const authorizationId = await authorizeExport(owner)
+  const options = { cursor: null, numItems: 8, maximumRowsRead: 4 }
+  const native = await t.query(ctx => personalOwnerPage(ctx, userId, collection, options))
+  expect(native).toMatchObject({ pageStatus: 'SplitRequired', isDone: false, splitCursor: expect.any(String) })
+  const split = { pageStatus: native.pageStatus, splitCursor: native.splitCursor }
+  const projected = await t.query(ctx => personalResponsePage(ctx, userId, collection, options, async row => row._id))
+  expect(projected).toEqual({ ...split, page: ids.slice(0, 4), isDone: false, continueCursor: native.continueCursor })
+
+  const limited = await t.query(ctx => {
+    const limit = usesOrdinaryExportPartition(collection, null) ? 2 : 3
+    const readCtx = createResponsePrivacyReadContext(ctx, userId, limit).ctx
+    return personalResponsePage(readCtx, userId, collection, options, async row => {
+      await readCtx.db.get(row._id)
+      return row._id
+    })
+  })
+  expect(limited).toMatchObject({ ...split, page: ids.slice(0, 1), isDone: false })
+  const resume = (cursor: string) => owner.query(api.dataExport.getUserDataPage, { collection, authorizationId, paginationOpts: { cursor, numItems: 8 } })
+  const pending = await resume(limited.continueCursor)
+  expect(pending).toMatchObject({ ...split, isDone: false, continueCursor: native.continueCursor })
+  expect(pending.page.map(row => row._id)).toEqual(ids.slice(1, 4))
+  expect((await resume(pending.continueCursor)).page.map(row => row._id)).toEqual(ids.slice(4))
+  expect((await resume(pending.splitCursor!)).page.map(row => row._id)).toEqual(ids.slice(2))
+})
 
 async function seedUser(
   t: ReturnType<typeof convexTest>,

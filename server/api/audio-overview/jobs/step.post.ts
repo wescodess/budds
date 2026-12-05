@@ -1,5 +1,7 @@
+import { definePilotRoute } from '../../../utils/pilot-space-route'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../../../shared/learn-v2-measurement-storage-manifest'
 import { assertTeachingCommand } from '../../../utils/teaching-source-scope'
+import { isPilotGenerationError, PILOT_GENERATION_OFF } from '../../../../shared/learn-v2-pilot-space'
 import { assertHelpAdmission } from '../../../utils/learn-v2-help-admission'
 import { getErrorMessage } from '../../../../shared/errors'
 import { ConvexHttpClient } from 'convex/browser'
@@ -137,8 +139,8 @@ function requireCompleteJsonContent(
   return content
 }
 
-async function activeContext(client: ConvexHttpClient, jobId: Id<'audioOverviewJobs'>, capability: string) {
-  const context = await client.query(api.audioOverviewJobs.getStepContext, { jobId, capability })
+async function activeContext(client: ConvexHttpClient, jobId: Id<'audioOverviewJobs'>, capability: string, options?: { includeWorkflow?: true, sceneId?: string }) {
+  const context = await client.query(api.audioOverviewJobs.getStepContext, { jobId, capability, ...options })
   const terminal = ['completed', 'failed', 'cancelled'].includes(context.job.status)
   return { active: !context.cancelled && !terminal, context }
 }
@@ -712,9 +714,9 @@ async function prepare(client: ConvexHttpClient, jobId: Id<'audioOverviewJobs'>,
 }
 
 async function sceneContext(client: ConvexHttpClient, jobId: Id<'audioOverviewJobs'>, capability: string, sceneOrder: number) {
-  const checked = await activeContext(client, jobId, capability)
+  const checked = await activeContext(client, jobId, capability, { includeWorkflow: true })
   if (!checked.active) return { cancelled: true }
-  const context = await client.query(api.audioOverviewV2.getForWorkflow, { jobId, capability })
+  const context = checked.context.workflow
   const scene = context?.scenes.find(row => row.order === sceneOrder)
   if (!context || !scene) throw createError({ statusCode: 404, message: 'Audio overview Scene not found' })
   const utterances = context.utterances
@@ -758,9 +760,11 @@ function accepted(gate: QualityGate, code: string): boolean {
 }
 
 async function commitScene(client: ConvexHttpClient, jobId: Id<'audioOverviewJobs'>, capability: string, sceneOrder: number, artifact: SceneArtifact, gate: QualityGate) {
-  const checked = await activeContext(client, jobId, capability)
+  const checked = await activeContext(client, jobId, capability, { includeWorkflow: true,
+    sceneId: typeof artifact.sceneId === 'string' ? artifact.sceneId : undefined })
+  await authorizeJobHelp(client, jobId, capability)
   if (!checked.active) return { cancelled: true }
-  const context = await client.query(api.audioOverviewV2.getForWorkflow, { jobId, capability })
+  const context = checked.context.workflow
   const scene = context?.scenes.find(row => row.order === sceneOrder)
   if (!context || !scene || artifact.sceneId !== String(scene._id) || artifact.sceneOrder !== sceneOrder) {
     throw createError({ statusCode: 400, message: 'Scene artifact does not match the frozen Dialogue Script' })
@@ -932,7 +936,7 @@ async function align(client: ConvexHttpClient, jobId: Id<'audioOverviewJobs'>, c
   }
 }
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   const capability = getRequestHeader(event, 'x-budds-job-capability')?.trim()
   const body = await readBody<StepBody>(event)
   if (!capability || !body?.jobId || !body.stage) throw createError({ statusCode: 400, message: 'Job capability, ID, and stage are required' })
@@ -943,6 +947,17 @@ export default defineEventHandler(async (event) => {
   const client = makeJobClient(event)
   const jobId = body.jobId as Id<'audioOverviewJobs'>
   try {
+    if (body.stage === 'commit-scene') {
+      const { sceneOrder, artifact, qualityGate } = body
+      if (Number.isInteger(sceneOrder) && sceneOrder! >= 0 && artifact && 'sceneId' in artifact && qualityGate) {
+        return { ok: true, ...await commitScene(client, jobId, capability, sceneOrder!, artifact, qualityGate) }
+      }
+      if (artifact && 'sceneId' in artifact && typeof artifact.sceneId === 'string') {
+        await activeContext(client, jobId, capability, { sceneId: artifact.sceneId })
+      }
+      await authorizeJobHelp(client, jobId, capability)
+      throw createError({ statusCode: 400, message: 'Scene artifact and Quality Gate are required' })
+    }
     if (body.stage !== 'fail') await authorizeJobHelp(client, jobId, capability)
     if (body.stage === 'prepare') return { ok: true, ...await prepare(client, jobId, capability) }
     if (body.stage === 'scene-context') {
@@ -959,12 +974,6 @@ export default defineEventHandler(async (event) => {
         ...await claimRenderBudget(client, jobId, capability, body.sceneOrder!, body.attempt!),
       }
     }
-    if (body.stage === 'commit-scene') {
-      if (!Number.isInteger(body.sceneOrder) || body.sceneOrder! < 0 || !body.artifact || !body.qualityGate || !('sceneId' in body.artifact)) {
-        throw createError({ statusCode: 400, message: 'Scene artifact and Quality Gate are required' })
-      }
-      return { ok: true, ...await commitScene(client, jobId, capability, body.sceneOrder!, body.artifact, body.qualityGate) }
-    }
     if (body.stage === 'publish') {
       if (!body.artifact || !('sceneCount' in body.artifact)) throw createError({ statusCode: 400, message: 'Final Audio Artifact is required' })
       return { ok: true, ...await publish(client, jobId, capability, body.artifact) }
@@ -974,6 +983,7 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 400, message: 'Invalid audio overview job stage' })
   }
   catch (error: unknown) {
+    if (isPilotGenerationError(error)) return { ok: false, retryable: false, status: 'denied', reasonCode: PILOT_GENERATION_OFF }
     const denial = (error as { data?: { status?: string, reasonCode?: string } }).data
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && denial?.status === 'denied') return { ok: false, retryable: false, ...denial }
     console.error('[audio-overview/jobs/step] failed', body.stage, error)

@@ -1,11 +1,12 @@
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
+import { responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { teachingSourcePinsValidator, admitTeachingSourcePins, assertSectionTeaching, assertBlockInputs, teachingDocuments, publishSections, publishCourseSections } from './lib/learnV2AssessmentLineage'
 import { v } from 'convex/values'
 import { quizGradingCriterionValidator } from '../shared/quiz-grading'
 import { validatedQuestionGradingCriteria } from './lib/quizQuestionGrading'
-import { mutation, query, internalMutation, internalQuery } from './_generated/server'
+import { mutation, query, internalMutation, internalQuery } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { internal } from './_generated/api'
 import { requireAuth } from './lib/auth'
@@ -780,12 +781,19 @@ const getOfflineCachePayloadRead = defineTeachingRead({
   name: 'courseSections.getOfflineCachePayload',
   scope: async (ctx, userId, args) => await teachingReadScope(ctx, userId, [{ kind: 'section', id: args.sectionId }]),
 
-  args: { sectionId: v.id('courseSections') },
+  args: { sectionId: v.id('courseSections'), courseId: v.optional(v.id('courses')), folderId: v.optional(v.id('folders')) },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) ctx = responsePrivacyReadContext(ctx, userId)
     const section = await ctx.db.get(args.sectionId)
     if (!section || section.userId !== userId) return null
     if (section.status !== 'completed') return null
+    if ((args.folderId !== undefined || args.courseId !== undefined) && (!args.folderId || args.courseId !== section.courseId)) return null
+    const scopedFolderId = LEARN_MEASUREMENT_CAPABILITIES.responses ? args.folderId : undefined
+    if (scopedFolderId) {
+      const [course, folder] = await Promise.all([ctx.db.get(section.courseId), ctx.db.get(scopedFolderId)])
+      if (course?.userId !== userId || course.folderId !== folder?._id || folder?.userId !== userId) return null
+    }
     await assertSectionTeaching(ctx, section)
 
     const blocks: Array<{
@@ -878,6 +886,7 @@ const getOfflineCachePayloadRead = defineTeachingRead({
     return {
       sectionId: args.sectionId,
       courseId: section.courseId,
+      ...(scopedFolderId ? { scope: { folderId: scopedFolderId, kind: 'ordinary' as const } } : {}),
       title: section.title,
       contentBlocks: blocks,
     }

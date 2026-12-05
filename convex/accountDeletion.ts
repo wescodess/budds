@@ -1,3 +1,4 @@
+import { drainPilotInventoryWalk, startNextAccountPilotRetirement } from './lib/learnV2PilotRetirementStart'
 import { v } from 'convex/values'
 import {
   internalAction,
@@ -6,7 +7,8 @@ import {
   type ActionCtx,
   type MutationCtx,
   type QueryCtx,
-} from './_generated/server'
+} from './lib/pilotSpaceFunctions'
+import { internalAction as nativeInternalAction } from './_generated/server'
 import { internal } from './_generated/api'
 import type { Doc, Id, TableNames } from './_generated/dataModel'
 import { scheduleAudioOverviewDeletion } from './audioOverviews'
@@ -20,6 +22,7 @@ import { deleteLearnSession } from './lib/learnV2SessionStates'
 import { deleteMeasurementReportRunsBatch, invalidateMeasurementReportRowsBatch } from './lib/learnV2MeasurementRetention'
 import { ADAPTIVE_LEARN_ACCOUNT_DELETE_ORDER } from '../shared/adaptive-learn-storage-manifest'
 import { privateAdaptiveArtifactR2Key, queueAdaptiveArtifactDeletion } from './lib/learnAdaptiveArtifacts'
+import { assertPilotCleanupAuthority } from './lib/learnV2PilotBoundary'
 
 export { isAccountDeletionActive } from './lib/accountDeletionTombstone'
 
@@ -208,10 +211,12 @@ async function beginAccountDeletion(ctx: MutationCtx, userId: string) {
   }
 
   const now = Date.now()
+  const pilotRetirementPending = await startNextAccountPilotRetirement(ctx, userId)
   await ctx.db.insert('accountDeletionJobs', {
     userId,
     status: 'active',
     phase: 'documents',
+    ...(pilotRetirementPending ? { pilotRetirementPending } : {}),
     startedAt: now,
     updatedAt: now,
   })
@@ -222,9 +227,12 @@ async function beginAccountDeletion(ctx: MutationCtx, userId: string) {
     attempts: 0,
   })
 
-  // The tombstone is committed in the same transaction as these schedules.
-  // Public/read and worker paths must reject the tombstone immediately; the
-  // durable deletion jobs can then safely outlive the Better Auth session.
+  if (pilotRetirementPending) await ctx.scheduler.runAfter(0, internal.accountDeletion.runDeletionBatch, { userId })
+  else await scheduleAccountCleanup(ctx, userId, true)
+  return { scheduled: true, existing: false }
+}
+
+async function scheduleAccountCleanup(ctx: MutationCtx, userId: string, includeDeletionBatch = false) {
   await ctx.scheduler.runAfter(0, internal.accountDeletion.stageUserEpisodesForDeletion, {
     userId,
     cursor: null,
@@ -234,10 +242,9 @@ async function beginAccountDeletion(ctx: MutationCtx, userId: string) {
     cursor: null,
   })
   await ctx.scheduler.runAfter(0, internal.audioOverviewUploads.cleanupUserClaims, { userId })
-  await ctx.scheduler.runAfter(0, internal.accountDeletion.runDeletionBatch, { userId })
+  if (includeDeletionBatch) await ctx.scheduler.runAfter(0, internal.accountDeletion.runDeletionBatch, { userId })
   await ctx.scheduler.runAfter(0, internal.accountDeletion.cancelActiveAudioJobs, { userId })
   await ctx.scheduler.runAfter(0, internal.accountDeletion.drainPendingCleanup, { userId })
-  return { scheduled: true, existing: false }
 }
 
 export const deleteCurrentUser = internalMutation({
@@ -691,11 +698,25 @@ async function deleteUserRow(ctx: MutationCtx, job: AccountDeletionJob) {
     .query('users')
     .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', job.userId))
     .unique()
+  if (userRow?.hasPilotContentIds) {
+    const rows = await ctx.db.query('learnPilotContentIds').withIndex('by_userId', q => q.eq('userId', job.userId)).take(DELETE_BATCH_SIZE)
+    await deleteRows(ctx, rows)
+    if (rows.length === DELETE_BATCH_SIZE) {
+      await continuePhase(ctx, job)
+      return
+    }
+  }
   if (userRow) await ctx.db.delete(userRow._id)
   await updatePhase(ctx, job, 'waitingExternal')
 }
 
 async function waitForExternalCleanup(ctx: MutationCtx, job: AccountDeletionJob) {
+  const inventory = await ctx.db.query('learnPilotInventoryWalkOwners').withIndex('by_userId', q => q.eq('userId', job.userId)).first()
+  if (inventory) {
+    await drainPilotInventoryWalk(ctx, inventory.markerId, inventory.walkId)
+    await continuePhase(ctx, job)
+    return
+  }
   const [pending, overview, episode, uploadClaim] = await Promise.all([
     ctx.db.query('pendingCleanup').withIndex('by_userId', q => q.eq('userId', job.userId)).first(),
     ctx.db.query('audioOverviews').withIndex('by_userId', q => q.eq('userId', job.userId)).first(),
@@ -741,6 +762,11 @@ export const runDeletionBatch = internalMutation({
   handler: async (ctx, args) => {
     const job = await findDeletionJob(ctx, args.userId)
     if (!job || job.status !== 'active') return { state: 'inactive' as const }
+    if (job.pilotRetirementPending) {
+      if (await startNextAccountPilotRetirement(ctx, job.userId)) return { state: 'running' as const, phase: job.phase }
+      await ctx.db.patch(job._id, { pilotRetirementPending: undefined })
+      await scheduleAccountCleanup(ctx, job.userId)
+    }
 
     if (job.phase === 'documents') {
       await deleteDocumentBatch(ctx, job)
@@ -918,9 +944,17 @@ export const listPendingCleanupSweep = internalQuery({
   },
 })
 
+async function requirePendingCleanupAuthority(ctx: QueryCtx | MutationCtx, row: PendingCleanupRow) {
+  if (row.pilotRetirementId) await assertPilotCleanupAuthority(ctx, { markerId: row.pilotRetirementId, userId: row.userId })
+}
+
 export const getPendingCleanup = internalQuery({
   args: { id: v.id('pendingCleanup') },
-  handler: async (ctx, args) => await ctx.db.get(args.id),
+  handler: async (ctx, args) => {
+    const row = await ctx.db.get(args.id)
+    if (row) await requirePendingCleanupAuthority(ctx, row)
+    return row
+  },
 })
 
 async function removePendingCleanupImpl(ctx: MutationCtx, row: PendingCleanupRow) {
@@ -1007,6 +1041,7 @@ export const performConvexStorageCleanup = internalMutation({
   handler: async (ctx, args): Promise<CleanupAttemptResult> => {
     const row = await ctx.db.get(args.id)
     if (!row) return { ok: true }
+    await requirePendingCleanupAuthority(ctx, row)
     if (row.kind !== 'convex-storage' || !row.fileId) {
       await recordRetryImpl(ctx, row, 'Convex storage cleanup metadata is invalid')
       return { ok: false, error: 'Convex storage cleanup metadata is invalid' }
@@ -1030,13 +1065,10 @@ async function performCleanupRow(ctx: ActionCtx, row: PendingCleanupRow): Promis
     outcome = await ctx.runMutation(internal.accountDeletion.performConvexStorageCleanup, { id: row._id })
   }
   else {
-    outcome = await ctx.runAction(internal.documentActions.performCleanupAttempt, {
-      kind: row.kind,
-      userId: row.userId,
-      documentId: row.documentId,
-      r2Key: row.r2Key,
-      scanPage: row.scanPage,
-    })
+    outcome = row.pilotRetirementId ? await ctx.runAction(internal.documentActions.performPilotCleanupAttempt, { id: row._id })
+      : await ctx.runAction(internal.documentActions.performCleanupAttempt, {
+        kind: row.kind, userId: row.userId, documentId: row.documentId, r2Key: row.r2Key, scanPage: row.scanPage,
+      })
     if (outcome.ok) {
       if ('done' in outcome && outcome.done === false) {
         await ctx.runMutation(internal.accountDeletion.recordCleanupProgress, {
@@ -1058,7 +1090,7 @@ async function performCleanupRow(ctx: ActionCtx, row: PendingCleanupRow): Promis
   return outcome
 }
 
-export const retryPendingCleanupRow = internalAction({
+export const retryPendingCleanupRow = nativeInternalAction({
   args: { id: v.id('pendingCleanup') },
   handler: async (ctx, args) => {
     const row = await ctx.runQuery(internal.accountDeletion.getPendingCleanup, args) as PendingCleanupRow | null
