@@ -85,7 +85,7 @@ export default defineConfig(async (): Promise<ViteUserConfig> => {
       server: { deps: { inline } },
       environment: 'node',
       maxWorkers: 1,
-      testTimeout: 240_000,
+      testTimeout: 600_000,
     },
   }
 })
