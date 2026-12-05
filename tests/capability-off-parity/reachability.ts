@@ -8701,6 +8701,10 @@ export async function dispositionResolver(
         if (paramNames.has(d.name.text) || localHelperFns.has(d.name.text)) return fail()
         const init = unwrapExpression(d.initializer)
         if (!ts.isArrowFunction(init) && !ts.isFunctionExpression(init)) return fail()
+        if ((ts.isFunctionExpression(init) && Boolean(init.name))
+          || (init.body && containsThisKeyword(init.body))) {
+          return fail()
+        }
         localHelperFns.set(d.name.text, init)
       }
     }
@@ -8760,6 +8764,8 @@ export async function dispositionResolver(
             if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) candidate = init
           }
           if (!candidate || !candidate.body || !ts.isBlock(candidate.body) || candidate.asteriskToken
+            || (ts.isFunctionExpression(candidate) && Boolean(candidate.name))
+            || containsThisKeyword(candidate.body)
             || candidate.parameters.length < 2
             || candidate.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken)) {
             return undefined
@@ -10015,7 +10021,10 @@ export async function dispositionResolver(
       wrappedProp: string | undefined,
     ): boolean => {
       const p = calleeFn.parameters[paramIdx]
-      if (!p || !ts.isIdentifier(p.name) || !calleeFn.body) return false
+      if (!p || !ts.isIdentifier(p.name) || !calleeFn.body
+        || Boolean(calleeFn.asteriskToken) || hasUnsafeParameters(calleeFn)) {
+        return false
+      }
       const cbName = p.name.text
       if (isNameMutatedInSubtree(calleeFn, cbName) || hasPropertyMutationInSubtree(calleeFn, cbName)
         || hasLocalBindingDeclaration(calleeFn.body, cbName)) {
@@ -10364,12 +10373,46 @@ export async function dispositionResolver(
           if (!verifySafeErrorCatchClause(c)) return finish(false)
         }
 
+        const isDistinctErrorClassUnmutatedInMod = (
+          m: AnalysisMod,
+          localName: string,
+          declNameNode?: ts.Node,
+          shadowKind: 'top-level-local' | 'import' = 'top-level-local',
+        ): boolean => {
+          if (isNameMutatedInSubtree(m.parsed.file, localName)
+            || hasPropertyMutationInSubtree(m.parsed.file, localName)) {
+            return false
+          }
+          let ok = true
+          const scanRefs = (n: ts.Node) => {
+            if (!ok || isTypeSyntaxNode(n)) return
+            if (ts.isIdentifier(n) && n.text === localName && n !== declNameNode
+              && isIdentifierReference(n) && !isNameShadowedAt(n, localName, shadowKind)) {
+              if (n.parent && ts.isExportSpecifier(n.parent)) return
+              const cur = unwrapParentWrappers(n)
+              const p = cur.parent
+              if (p && ts.isNewExpression(p) && p.expression === cur) return
+              if (p && ts.isBinaryExpression(p) && p.operatorToken.kind === SK.InstanceOfKeyword && p.right === cur) return
+              ok = false
+              return
+            }
+            forEachChild(n, scanRefs)
+          }
+          scanRefs(m.parsed.file)
+          return ok
+        }
+
         const isVerifiedDistinctErrorClassIn = (ident: ts.Identifier, cFile: string, cMod: AnalysisMod): boolean => {
           const name = ident.text
           if (name === 'Error' || name === 'Object') return false
+          let defFile: string
+          let defMod: AnalysisMod
+          let defLocalName: string
+          let defCls: ts.ClassDeclaration
           const imp = cMod.parsed.imports.get(name)
           if (imp) {
             if (imp.imported === '*' || isNameShadowedAt(ident, name, 'import')) return false
+            if (!isDistinctErrorClassUnmutatedInMod(cMod, name, undefined, 'import')) return false
             const nextFile = cMod.resolve(imp.specifier)
             if (!nextFile || !runtimeSource.test(nextFile)) return false
             const nextMod = readModuleForAnalysis(nextFile)
@@ -10380,13 +10423,45 @@ export async function dispositionResolver(
             if (nextFile === item.file && nextLocalName === item.className) return false
             const nextDecls = nextMod.parsed.localDecls.get(nextLocalName)
             if (!nextDecls || nextDecls.length !== 1 || !ts.isClassDeclaration(nextDecls[0]!)) return false
-            return isPureErrorClassDecl(nextDecls[0]!, nextMod)
+            defFile = nextFile
+            defMod = nextMod
+            defLocalName = nextLocalName
+            defCls = nextDecls[0]!
+          } else {
+            if (isNameShadowedAt(ident, name, 'top-level-local')) return false
+            if (cFile === item.file && name === item.className) return false
+            const localDecls = cMod.parsed.localDecls.get(name)
+            if (!localDecls || localDecls.length !== 1 || !ts.isClassDeclaration(localDecls[0]!)) return false
+            defFile = cFile
+            defMod = cMod
+            defLocalName = name
+            defCls = localDecls[0]!
           }
-          if (isNameShadowedAt(ident, name, 'top-level-local')) return false
-          if (cFile === item.file && name === item.className) return false
-          const localDecls = cMod.parsed.localDecls.get(name)
-          if (!localDecls || localDecls.length !== 1 || !ts.isClassDeclaration(localDecls[0]!)) return false
-          return isPureErrorClassDecl(localDecls[0]!, cMod)
+          if (!isPureErrorClassDecl(defCls, defMod)) return false
+          if (!isDistinctErrorClassUnmutatedInMod(defMod, defLocalName, defCls.name, 'top-level-local')) return false
+          if (isLocallyExportedName(defMod, defLocalName)) {
+            const exportedNames = new Set<string>()
+            for (const [expName, exp] of defMod.parsed.exports) {
+              if (exp.kind === 'local' && exp.names.includes(defLocalName)) exportedNames.add(expName)
+            }
+            for (const stmt of defMod.parsed.file.statements) {
+              if (ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+                for (const el of stmt.exportClause.elements) {
+                  if (!el.isTypeOnly && (el.propertyName ?? el.name).text === defLocalName) exportedNames.add(el.name.text)
+                }
+              }
+            }
+            if (!exportedNames.size) return false
+            for (const expName of exportedNames) {
+              const imps = findImportersOf(defFile, expName)
+              if (!imps.ok) return false
+              for (const importer of imps.importers) {
+                if (isLocallyExportedName(importer.mod, importer.localName)) return false
+                if (!isDistinctErrorClassUnmutatedInMod(importer.mod, importer.localName, undefined, 'import')) return false
+              }
+            }
+          }
+          return true
         }
 
         const isDirectlyAwaitedOrReturned = (
@@ -10527,6 +10602,86 @@ export async function dispositionResolver(
                 const cr = unwrapExpression(cond.right)
                 if (!ts.isIdentifier(cl) || cl.text !== eName || !ts.isIdentifier(cr)) { safe = false; return }
                 if (!isVerifiedDistinctErrorClassIn(cr, calleeFile, calleeMod)) { safe = false; return }
+                if (hasLocalBindingDeclaration(s.thenStatement, eName)) { safe = false; return }
+                const isSafeErrorReadOnlyHelperArg = (call: ts.CallExpression, argIdx: number): boolean => {
+                  const helperCallee = unwrapExpression(call.expression)
+                  if (!ts.isIdentifier(helperCallee) || !calleeFn.body || !ts.isBlock(calleeFn.body)) return false
+                  const hName = helperCallee.text
+                  if (countBindingsInFunctionScope(calleeFn, hName) !== 1
+                    || isNameMutatedInSubtree(calleeFn, hName)) {
+                    return false
+                  }
+                  let helperFn: ts.FunctionLikeDeclarationBase | undefined
+                  for (const stmt of calleeFn.body.statements) {
+                    if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & NF.Const) !== 0) {
+                      for (const d of stmt.declarationList.declarations) {
+                        if (ts.isIdentifier(d.name) && d.name.text === hName && d.initializer) {
+                          const init = unwrapExpression(d.initializer)
+                          if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) helperFn = init
+                        }
+                      }
+                    }
+                  }
+                  if (!helperFn?.body || helperFn.asteriskToken || hasUnsafeParameters(helperFn)) return false
+                  const hParam = helperFn.parameters[argIdx]
+                  if (!hParam || !ts.isIdentifier(hParam.name)) return false
+                  const hpName = hParam.name.text
+                  if (countBindingsInFunctionScope(helperFn, hpName) !== 1
+                    || isNameMutatedInSubtree(helperFn, hpName)
+                    || hasPropertyMutationInSubtree(helperFn, hpName)) {
+                    return false
+                  }
+                  let hpSafe = true
+                  const scanHp = (hn: ts.Node) => {
+                    if (!hpSafe || isTypeSyntaxNode(hn)) return
+                    if (ts.isIdentifier(hn) && hn.text === hpName && hn !== hParam.name && isIdentifierReference(hn)) {
+                      const hCur = unwrapParentWrappers(hn)
+                      const hp = hCur.parent
+                      if (hp && ts.isPropertyAccessExpression(hp) && hp.expression === hCur
+                        && !hp.questionDotToken && hp.name.text !== item.propName) {
+                        const acc = unwrapParentWrappers(hp)
+                        const ap = acc.parent
+                        if (!(ap && ts.isBinaryExpression(ap) && isAssignmentOperator(ap.operatorToken.kind) && ap.left === acc)
+                          && !(ap && ts.isDeleteExpression(ap))
+                          && !(ap && ts.isCallExpression(ap) && ap.expression === acc)) {
+                          return
+                        }
+                      }
+                      hpSafe = false
+                      return
+                    }
+                    forEachChild(hn, scanHp)
+                  }
+                  scanHp(helperFn.body)
+                  return hpSafe
+                }
+                const scanErrUses = (en: ts.Node) => {
+                  if (!safe || isTypeSyntaxNode(en)) return
+                  if (ts.isIdentifier(en) && en.text === eName && isIdentifierReference(en)) {
+                    const eCur = unwrapParentWrappers(en)
+                    const ep = eCur.parent
+                    if (ep && ts.isThrowStatement(ep) && ep.expression === eCur) return
+                    if (ep && ts.isPropertyAccessExpression(ep) && ep.expression === eCur
+                      && !ep.questionDotToken && ep.name.text !== item.propName) {
+                      const acc = unwrapParentWrappers(ep)
+                      const ap = acc.parent
+                      if (!(ap && ts.isBinaryExpression(ap) && isAssignmentOperator(ap.operatorToken.kind) && ap.left === acc)
+                        && !(ap && ts.isDeleteExpression(ap))
+                        && !(ap && ts.isCallExpression(ap) && ap.expression === acc)) {
+                        return
+                      }
+                    }
+                    if (ep && ts.isCallExpression(ep)) {
+                      const argIdx = ep.arguments.indexOf(eCur as ts.Expression)
+                      if (argIdx >= 0 && isSafeErrorReadOnlyHelperArg(ep, argIdx)) return
+                    }
+                    safe = false
+                    return
+                  }
+                  forEachChild(en, scanErrUses)
+                }
+                scanErrUses(s.thenStatement)
+                if (!safe) return
                 scanCallee(s.thenStatement)
                 if (!safe) return
               }
@@ -10613,6 +10768,12 @@ export async function dispositionResolver(
           // Check `const submit = () => executeAdaptiveThreadCommand(...)` called only via direct `await` inside verified try/catch in `outerFn`.
           const wrapperFn = findEnclosingFunction(callExpr)
           if (!wrapperFn || wrapperFn === outerFn || findEnclosingFunction(wrapperFn) !== outerFn) return finish(false)
+          if ((ts.isFunctionExpression(wrapperFn) && Boolean(wrapperFn.name))
+            || Boolean(wrapperFn.asteriskToken)
+            || hasUnsafeParameters(wrapperFn)
+            || (wrapperFn.body && containsThisKeyword(wrapperFn.body))) {
+            return finish(false)
+          }
           if (hasUnverifiedCatchOrRejectionHandler(callExpr, wrapperFn)
             || !isDirectlyAwaitedOrReturned(callExpr, wrapperFn, true)) {
             return finish(false)
@@ -10899,6 +11060,16 @@ export async function dispositionResolver(
       }
       return ts.isIdentifier(cur) && cur.text === ctxParam && !proxyBindings.has(cur.text)
     }
+    const isSafeParamRootedPropChain = (expr: ts.Expression, currentFn: ts.FunctionLikeDeclarationBase): boolean => {
+      let cur = unwrapExpression(expr)
+      while (ts.isPropertyAccessExpression(cur) && !cur.questionDotToken) {
+        cur = unwrapExpression(cur.expression)
+      }
+      if (!ts.isIdentifier(cur) || proxyBindings.has(cur.text)) return false
+      if (currentFn === fn) return cur.text === ctxParam
+      return currentFn.parameters.some(p => ts.isIdentifier(p.name) && p.name.text === cur.text)
+        && countBindingsInFunctionScope(currentFn, cur.text) === 1
+    }
     const isPureReflectKey = (expr: ts.Expression, currentFn: ts.FunctionLikeDeclarationBase): boolean => {
       const inner = unwrapExpression(expr)
       if (isPurePrimitiveConstExpr(inner)) return true
@@ -10949,25 +11120,32 @@ export async function dispositionResolver(
       if (ts.isBinaryExpression(node)) {
         const op = node.operatorToken.kind
         if (isAssignmentOperator(op) || op === SK.CommaToken || op === SK.InstanceOfKeyword || op === SK.InKeyword) return true
-        if (coercingBinaryOps.has(op)
-          && (containsObjectOrArrayLiteral(node.left) || containsObjectOrArrayLiteral(node.right))) {
+        if ((coercingBinaryOps.has(op) || op === SK.EqualsEqualsToken || op === SK.ExclamationEqualsToken)
+          && (!isPurePrimitiveConstExpr(unwrapExpression(node.left))
+            || !isPurePrimitiveConstExpr(unwrapExpression(node.right)))) {
           return true
         }
       }
       if (ts.isPrefixUnaryExpression(node)) {
         if (node.operator === SK.PlusPlusToken || node.operator === SK.MinusMinusToken) return true
-        if (coercingPrefixOps.has(node.operator) && containsObjectOrArrayLiteral(node.operand)) return true
+        if (coercingPrefixOps.has(node.operator)
+          && !isPurePrimitiveConstExpr(unwrapExpression(node.operand))) {
+          return true
+        }
       }
       if (ts.isPostfixUnaryExpression(node)
         && (node.operator === SK.PlusPlusToken || node.operator === SK.MinusMinusToken)) {
         return true
       }
       if (ts.isTemplateExpression(node)
-        && node.templateSpans.some(span => containsObjectOrArrayLiteral(span.expression))) {
+        && node.templateSpans.some(span => !isPurePrimitiveConstExpr(unwrapExpression(span.expression)))) {
         return true
       }
-      if (ts.isElementAccessExpression(node) && containsObjectOrArrayLiteral(node.argumentExpression)) {
+      if (ts.isElementAccessExpression(node)) {
         return true
+      }
+      if (ts.isPropertyAccessExpression(node)) {
+        return !isSafeParamRootedPropChain(node, currentFn)
       }
       if (ts.isObjectLiteralExpression(node)) {
         for (const prop of node.properties) {
@@ -11023,6 +11201,16 @@ export async function dispositionResolver(
           const prop = inner.name.text
           const recv = unwrapExpression(inner.expression)
           if (ts.isIdentifier(recv) && isModulePrivateWeakMap(recv) && (prop === 'get' || prop === 'set')) {
+            if (node.arguments.some(arg => ts.isSpreadElement(arg))) return true
+            if (prop === 'get' && node.arguments.length !== 1) return true
+            if (prop === 'set') {
+              if (node.arguments.length !== 2) return true
+              const valArg = unwrapExpression(node.arguments[1]!)
+              if (ts.isIdentifier(valArg) && (valArg.text === ctxParam
+                || currentFn.parameters.some(p => ts.isIdentifier(p.name) && p.name.text === valArg.text))) {
+                return true
+              }
+            }
             return node.arguments.some(arg => hasSyscallInSyncExpr(arg, visitedFns, false, undefined, currentFn))
           }
           if (ts.isIdentifier(recv) && recv.text === 'Promise' && prop === 'resolve'
