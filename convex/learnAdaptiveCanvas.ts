@@ -29,7 +29,8 @@ import { storedPlan, readVerifiedCanvasAssessmentReference } from './lib/learnAd
 import { projectAdaptiveControls, reasonTextForActivity } from '../shared/learn-adaptive-controls'
 import { ADAPTIVE_ACTIVITY_VALIDATION_ANALYTICS_VERSION, validateAdaptiveActivityPrimitive } from '../shared/learn-adaptive-activity-registry'
 import { decodeSourceComparisonResponse, encodeSourceComparisonResponse } from '../shared/learn-adaptive-source-comparison-response'
-import { activityResponseAvailable, privacyDigest, retainedSourceExcerpt } from './lib/learnV2ResponsePrivacy'
+import { activityResponseAvailable, canonicalPrivacyJson, privacyDigest, retainedSourceExcerpt } from './lib/learnV2ResponsePrivacy'
+import { messageSigningSecret } from './lib/learnV2MessageProvenance'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { hasLearnReflowPlanAuthority, hasLearnSessionReflowAuthority, readLearnSessionPlanAuthority, hasLearnDedicatedCheckCapacity, LEARN_DELAYED_DELIVERY_VERSION, requireLearnActiveWorkPlan, readLearnOrdinaryPlanSessions } from './lib/learnV2FixedChecks'
 import { matchesEndedSealedCanvasThread, readLearnSessionAssessment } from './lib/learnV2PlanPins'
@@ -356,22 +357,134 @@ export const startCanvasWithinBudget = internalMutation({ ...startCanvas.interna
 export const startCanvasSession = mutation({ ...startCanvas.public, returns: startCanvasResult })
 
 const canvasDuePhases = ['ready', 'test_open'] as const
-type CanvasDueCursor = { phase: typeof canvasDuePhases[number], openAt?: number, reference?: string }
+const CANVAS_DUE_CURSOR_VERSION = 'learn-v2.canvas-due-cursor.v1' as const
+const CANVAS_DUE_CURSOR_TTL_MS = 3_600_000
+const CANVAS_DUE_PAGE_LIMIT = 32
+type CanvasDuePosition = { openAt: number, reference: string }
+type CanvasDueProgress = { startedAt: number, position: CanvasDuePosition | null }
 
-function readCanvasDueCursor(cursor: string | undefined): CanvasDueCursor {
-  if (cursor === undefined) return { phase: 'ready' }
-  if (cursor.length > 2048) throw new Error('Invalid Canvas due continuation')
-  try {
-    const value = JSON.parse(cursor) as Partial<CanvasDueCursor> | null
-    if (!value || !value.phase || !canvasDuePhases.includes(value.phase)
-      || (value.openAt === undefined) !== (value.reference === undefined)
-      || value.openAt !== undefined && !Number.isFinite(value.openAt)
-      || value.reference !== undefined && (typeof value.reference !== 'string' || !value.reference || value.reference.length > 256))
-      throw new Error('Invalid Canvas due continuation')
-    return { phase: value.phase, openAt: value.openAt, reference: value.reference }
-  } catch (error) {
+function timingSafeEqualString(left: string, right: string) {
+  if (left.length !== right.length) return false
+  let diff = 0
+  for (let index = 0; index < left.length; index++) diff |= left.charCodeAt(index) ^ right.charCodeAt(index)
+  return diff === 0
+}
+
+function compareCanvasDuePosition(left: CanvasDuePosition, right: CanvasDuePosition) {
+  if (left.openAt !== right.openAt) return left.openAt < right.openAt ? -1 : 1
+  return left.reference === right.reference ? 0 : left.reference < right.reference ? -1 : 1
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function hasExactRecordKeys(record: Record<string, unknown>, keys: readonly string[]) {
+  const actual = Object.keys(record)
+  return actual.length === keys.length && keys.every(key => Object.prototype.hasOwnProperty.call(record, key))
+}
+
+async function canvasDueCursorOwner(userId: string) {
+  return await privacyDigest(['learn-v2.canvas-due-cursor-owner.v1', userId])
+}
+
+async function canvasDueCursorTag(secret: string, userId: string, progress: CanvasDueProgress) {
+  const payload = [CANVAS_DUE_CURSOR_VERSION, userId, progress.startedAt, progress.position]
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(canonicalPrivacyJson(payload)))
+  return `hmac-sha256:${Array.from(new Uint8Array(signature), byte => byte.toString(16).padStart(2, '0')).join('')}`
+}
+
+async function writeCanvasDueCursor(userId: string, progress: CanvasDueProgress) {
+  const secret = messageSigningSecret()
+  if (!secret) return undefined
+  return JSON.stringify({
+    version: CANVAS_DUE_CURSOR_VERSION,
+    owner: await canvasDueCursorOwner(userId),
+    startedAt: progress.startedAt,
+    position: progress.position,
+    tag: await canvasDueCursorTag(secret, userId, progress),
+  })
+}
+
+async function readCanvasDueCursor(userId: string, cursor: string | undefined, now: number): Promise<CanvasDueProgress> {
+  if (cursor === undefined) return { startedAt: now, position: null }
+  const secret = messageSigningSecret()
+  if (!secret || cursor.length > 2048) throw new Error('Invalid Canvas due continuation')
+  let parsed: unknown
+  try { parsed = JSON.parse(cursor) }
+  catch (error) {
     if (!(error instanceof SyntaxError)) throw error
     throw new Error('Invalid Canvas due continuation', { cause: error })
+  }
+  if (!isPlainRecord(parsed) || !hasExactRecordKeys(parsed, ['version', 'owner', 'startedAt', 'position', 'tag'])
+    || parsed.version !== CANVAS_DUE_CURSOR_VERSION
+    || typeof parsed.owner !== 'string'
+    || typeof parsed.startedAt !== 'number' || !Number.isSafeInteger(parsed.startedAt)
+    || parsed.startedAt < 0 || parsed.startedAt > now || now - parsed.startedAt > CANVAS_DUE_CURSOR_TTL_MS
+    || typeof parsed.tag !== 'string') throw new Error('Invalid Canvas due continuation')
+  let position: CanvasDuePosition | null = null
+  if (parsed.position !== null) {
+    if (!isPlainRecord(parsed.position) || !hasExactRecordKeys(parsed.position, ['openAt', 'reference'])
+      || typeof parsed.position.openAt !== 'number' || !Number.isFinite(parsed.position.openAt) || parsed.position.openAt < 0
+      || typeof parsed.position.reference !== 'string' || !parsed.position.reference.length || parsed.position.reference.length > 256)
+      throw new Error('Invalid Canvas due continuation')
+    position = { openAt: parsed.position.openAt, reference: parsed.position.reference }
+  }
+  const expectedOwner = await canvasDueCursorOwner(userId)
+  const expectedTag = await canvasDueCursorTag(secret, userId, { startedAt: parsed.startedAt, position })
+  if (!timingSafeEqualString(parsed.owner, expectedOwner) || !timingSafeEqualString(parsed.tag, expectedTag))
+    throw new Error('Invalid Canvas due continuation')
+  return { startedAt: parsed.startedAt, position }
+}
+
+function openCanvasDueStream(
+  ctx: QueryCtx, userId: string, phase: typeof canvasDuePhases[number], position: CanvasDuePosition | null, now: number,
+) {
+  const queries: Array<() => AsyncIterable<Doc<'learnAssessmentOpportunities'>>> = []
+  if (position === null) {
+    queries.push(() => ctx.db.query('learnAssessmentOpportunities')
+      .withIndex('by_userId_and_phase_and_openAt_and_delayedCheckId', q => q.eq('userId', userId).eq('phase', phase).lte('openAt', now)))
+  } else {
+    if (position.openAt <= now) {
+      queries.push(() => ctx.db.query('learnAssessmentOpportunities')
+        .withIndex('by_userId_and_phase_and_openAt_and_delayedCheckId', q =>
+          q.eq('userId', userId).eq('phase', phase).eq('openAt', position.openAt).gt('delayedCheckId', position.reference)))
+    }
+    if (position.openAt < now) {
+      queries.push(() => ctx.db.query('learnAssessmentOpportunities')
+        .withIndex('by_userId_and_phase_and_openAt_and_delayedCheckId', q =>
+          q.eq('userId', userId).eq('phase', phase).gt('openAt', position.openAt).lte('openAt', now)))
+    }
+  }
+  let queryIndex = 0
+  let iterator: AsyncIterator<Doc<'learnAssessmentOpportunities'>> | null = null
+  let current: Doc<'learnAssessmentOpportunities'> | null | undefined
+  return {
+    async peek() {
+      if (current !== undefined) return current
+      while (queryIndex < queries.length) {
+        if (!iterator) iterator = queries[queryIndex]!()[Symbol.asyncIterator]()
+        if (!await hasTodayReadRoom(ctx, 1)) throwLearnReadBudgetExceeded()
+        const next = await iterator.next()
+        if (!next.done) {
+          current = next.value
+          return current
+        }
+        await iterator.return?.()
+        iterator = null
+        queryIndex++
+      }
+      current = null
+      return null
+    },
+    consume() {
+      current = undefined
+    },
+    async close() {
+      await iterator?.return?.()
+      iterator = null
+    },
   }
 }
 
@@ -385,15 +498,19 @@ export const listDueChecks = query({
   handler: async (ctx, args): Promise<Infer<typeof canvasDueChecksResult>> => await withLearnReadBudget(ctx, async ctx => {
     const userId = await requireAdaptiveQueryAccess(ctx)
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery) return { status: 'disabled' as const, reasonCode: 'disabled', checks: [] }
+    const now = Date.now()
     const checks: Array<{ assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, studySessionId: Id<'studySessions'>,
       sessionRevision: number, contentRevision: number, horizonDays: 7 | 30, dueAt: number, closeAt: number }> = []
     const order = () => checks.sort((a, b) => a.dueAt - b.dueAt || String(a.assessmentOpportunityId).localeCompare(String(b.assessmentOpportunityId)))
-    let progress = readCanvasDueCursor(args.cursor)
-    const unavailable = (reasonCode: string, partial = false) => ({ status: 'unavailable' as const, reasonCode, checks: order(),
-      ...(partial ? { continueCursor: JSON.stringify(progress) } : {}) })
+    let progress = await readCanvasDueCursor(userId, args.cursor, now)
+    const unavailable = async (reasonCode: string, partial = false) => {
+      const continueCursor = partial ? await writeCanvasDueCursor(userId, progress) : undefined
+      return { status: 'unavailable' as const, reasonCode, checks: order(),
+        ...(continueCursor !== undefined ? { continueCursor } : {}) }
+    }
     let blocker: string | undefined
     const project = async (row: Doc<'learnAssessmentOpportunities'>) => {
-      if (row.purpose.kind !== 'measurement_delayed' || row.submissionId || Date.now() < row.openAt || Date.now() >= row.closeAt
+      if (row.purpose.kind !== 'measurement_delayed' || row.submissionId || !Number.isFinite(row.openAt) || now < row.openAt || now >= row.closeAt
         || row.contextPins.kind !== 'session' || !row.contextPins.canvas) return
       const scope = await canvasAssessmentScope(ctx, userId, row.contextPins.canvas.threadId)
       if (!scope || scope.opportunity._id !== row._id || row.dueAt === undefined || !Number.isFinite(row.dueAt)) return 'pins_mismatch'
@@ -405,40 +522,38 @@ export const listDueChecks = query({
       checks.push({ assessmentOpportunityId: row._id, studySessionId: scope.session._id, sessionRevision: scope.session.revision,
         contentRevision: scope.content.revision, horizonDays: row.purpose.horizonDays, dueAt: row.dueAt, closeAt: row.closeAt })
     }
+    const streams = canvasDuePhases.map(phase => openCanvasDueStream(ctx, userId, phase, progress.position, now))
     try {
-      for (const phase of canvasDuePhases.slice(canvasDuePhases.indexOf(progress.phase))) {
-        if (phase !== progress.phase) progress = { phase }
-        const { openAt, reference } = progress
-        const query = (sameTime: boolean) => ctx.db.query('learnAssessmentOpportunities')
-          .withIndex('by_userId_and_phase_and_openAt_and_delayedCheckId', q => {
-            const range = q.eq('userId', userId).eq('phase', phase)
-            if (openAt === undefined) return range
-            return sameTime ? range.eq('openAt', openAt).gt('delayedCheckId', reference!) : range.gt('openAt', openAt)
-          })
-        let visited = 0
-        for (const sameTime of openAt === undefined ? [false] : [true, false]) {
-          const rows = query(sameTime)[Symbol.asyncIterator]()
-          try {
-            for (;;) {
-              if (!await hasTodayReadRoom(ctx, 1)) return unavailable(TODAY_PLAYABILITY_READ_LIMIT, true)
-              const next = await rows.next()
-              if (next.done) break
-              if (visited === 32 || checks.length === 32) return unavailable('discovery_limit', true)
-              const row = next.value
-              const reason = await project(row)
-              if (reason === TODAY_PLAYABILITY_READ_LIMIT) return unavailable(reason, true)
-              blocker ??= reason
-              progress = { phase, openAt: row.openAt, reference: row.delayedCheckId }
-              visited++
-            }
-          } finally { await rows.return?.() }
+      let visited = 0
+      for (;;) {
+        const readyHead = await streams[0]!.peek()
+        if (readyHead && (visited === CANVAS_DUE_PAGE_LIMIT || checks.length === CANVAS_DUE_PAGE_LIMIT))
+          return await unavailable('discovery_limit', true)
+        const openHead = await streams[1]!.peek()
+        if (openHead && (visited === CANVAS_DUE_PAGE_LIMIT || checks.length === CANVAS_DUE_PAGE_LIMIT))
+          return await unavailable('discovery_limit', true)
+        const pick = !readyHead ? (openHead ? 1 : -1)
+          : !openHead ? 0
+            : compareCanvasDuePosition({ openAt: readyHead.openAt, reference: readyHead.delayedCheckId },
+              { openAt: openHead.openAt, reference: openHead.delayedCheckId }) <= 0 ? 0 : 1
+        if (pick === -1) break
+        const row = pick === 0 ? readyHead! : openHead!
+        streams[pick]!.consume()
+        const reason = await project(row)
+        if (reason === TODAY_PLAYABILITY_READ_LIMIT) return await unavailable(reason, true)
+        blocker ??= reason
+        if (Number.isFinite(row.openAt) && row.openAt >= 0 && row.delayedCheckId.length > 0 && row.delayedCheckId.length <= 256) {
+          progress = { ...progress, position: { openAt: row.openAt, reference: row.delayedCheckId } }
         }
+        visited++
       }
     } catch (error) {
       if (!isLearnReadIncomplete(error)) throw error
-      return unavailable(TODAY_PLAYABILITY_READ_LIMIT, true)
+      return await unavailable(TODAY_PLAYABILITY_READ_LIMIT, true)
+    } finally {
+      await Promise.all(streams.map(stream => stream.close()))
     }
-    return !checks.length && blocker ? unavailable(blocker) : { status: 'available' as const, reasonCode: null, checks: order() }
+    return !checks.length && blocker ? await unavailable(blocker) : { status: 'available' as const, reasonCode: null, checks: order() }
   }, { status: 'unavailable' as const, reasonCode: TODAY_PLAYABILITY_READ_LIMIT, checks: [] }),
 })
 
