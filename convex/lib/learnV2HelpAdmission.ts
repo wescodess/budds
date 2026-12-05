@@ -35,18 +35,24 @@ function relevant(left: Scope, right: Scope) {
 // returned, logged, or used as an authority supplied by a client.
 function scopeResolver(ctx: ReadCtx, userId: string, options: {
   pilot?: Doc<'learnPilotFolderTombstones'> | null
+  enforceOrdinary?: boolean
   documents?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>
   bounded?: boolean
 } = {}) {
   ctx = learnReadContext(ctx)
-  const { pilot, documents, bounded = false } = options
+  const { pilot, enforceOrdinary = false, documents, bounded = false } = options
   const voidSources = new Map<string, Promise<Doc<'learnSourceSnapshots'>[]>>()
-  async function get<T extends TableNames>(id: Id<T>) {
-    const row = await ctx.db.get(id)
-    if (pilot && row && 'userId' in row && row.userId === userId && (hasStoredPilotScope(row)
+  const assertOrdinaryRow = <T extends TableNames>(row: Doc<T> | null) => {
+    if (!row || !('userId' in row) || row.userId !== userId) return
+    if (enforceOrdinary && hasStoredPilotScope(row)) throw new PilotHelpScope()
+    if (pilot && (hasStoredPilotScope(row)
       || row._id === pilot.folderId || row._id === pilot.learningVoidId
       || 'folderId' in row && row.folderId === pilot.folderId
       || pilot.learningVoidId && 'learningVoidId' in row && row.learningVoidId === pilot.learningVoidId)) throw new PilotHelpScope()
+  }
+  async function get<T extends TableNames>(id: Id<T>) {
+    const row = await ctx.db.get(id)
+    assertOrdinaryRow(row)
     return row
   }
   async function folder(scope: Scope, id: Id<'folders'>) {
@@ -66,6 +72,7 @@ function scopeResolver(ctx: ReadCtx, userId: string, options: {
   }
   async function document(scope: Scope, id: Id<'documents'>) {
     const row = documents?.get(id) ?? await get(id)
+    if (documents?.has(id)) assertOrdinaryRow(row)
     if (!row || row.userId !== userId) throw new ScopeUnavailable()
     scope.sources.add(`document:${id}`)
     await folder(scope, row.folderId)
@@ -274,7 +281,16 @@ async function admitOwnedLearnHelp(ctx: MutationCtx, userId: string, input: Lear
       const candidates = hasTodayAdmissions ? await readTodayGateInterruptions(ctx, userId) : []
       if (candidates.length) {
         const request = parsePublicLearnRequest(admitHelpSchema, input)
-        const resolver = scopeResolver(ctx, userId, { bounded: true, documents })
+        let pilot: Doc<'learnPilotFolderTombstones'> | null | undefined
+        if (ordinarySecondary !== undefined) {
+          const verified = documents ? new Set<string>([...documents.values()].flatMap(row => [row._id, row.folderId])) : null
+          const targets = (references: LearnHelpReference[]) => references.flatMap(reference =>
+            verified?.has(reference.id) ? [] : [...pilotTargets(helpReference, reference)])
+          const allTargets = [...targets(request.scope?.references ?? []), ...targets(ordinarySecondary)]
+          pilot = await pilotMarkerForTargets(ctx, userId, allTargets, { indexedSingleTarget: true, routeScope: true })
+          if (pilot && allTargets.length && await matchesPilotTargets(ctx, pilot, allTargets)) throw new PilotHelpScope()
+        }
+        const resolver = scopeResolver(ctx, userId, { pilot, enforceOrdinary: ordinarySecondary !== undefined, bounded: true, documents })
         const scope = emptyScope()
         for (const reference of request.scope!.references) await resolver.reference(scope, reference)
         const matches = []
@@ -574,7 +590,7 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
     return deny('disclosure_unknown')
   }
   const matches: Doc<'learnAssessmentOpportunities'>[] = []
-  const resolver = scopeResolver(ctx, userId, { pilot: ordinarySecondary ? pilot : undefined, documents })
+  const resolver = scopeResolver(ctx, userId, { pilot: ordinarySecondary ? pilot : undefined, enforceOrdinary: ordinarySecondary !== undefined, documents })
   const scope = emptyScope()
   try {
     for (const reference of request.scope.references) await resolver.reference(scope, reference)

@@ -3210,3 +3210,29 @@ test.each([false, true])('stored source inputs refuse pilot documents with respo
   })).rejects.toThrow('pilot_space_generation_off')
   await expect(f.owner.mutation(api.audioOverviewJobs.adoptLegacyRequest, { ...request, taskId })).rejects.toThrow('pilot_space_generation_off')
 })
+
+test.each([false, true])('folders.resolveScope and documents.countsByFolder isolate legacy untagged pilot documents with responses %s', async enabled => {
+  const f = await pilot()
+  const space = (await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: f.graph.learningVoidId }))!
+  const ordinaryFolderId = await f.owner.mutation(api.folders.createFolder, { name: 'Ordinary library' })
+  const { ordinaryDocId, legacyPilotDocId } = await f.t.run(async ctx => {
+    const ordinaryDocId = await ctx.db.insert('documents', {
+      userId, folderId: ordinaryFolderId, filename: 'ordinary.txt', status: 'success',
+      fileSize: 1, sourceRevision: 'ordinary.r1', contentHash: 'b'.repeat(64), r2Key: 'fixture/ordinary',
+    })
+    const legacyPilotDocId = await ctx.db.insert('documents', {
+      userId, folderId: space.folderId, filename: 'legacy-pilot.txt', status: 'success',
+      fileSize: 1, sourceRevision: 'pilot.r1', contentHash: 'c'.repeat(64), r2Key: 'fixture/legacy-pilot',
+    })
+    return { ordinaryDocId, legacyPilotDocId }
+  })
+  policy.enabled = enabled
+  await expect(f.owner.query(api.folders.resolveScope, { fileIds: [legacyPilotDocId] }))
+    .rejects.toThrow('pilot_space_generation_off')
+  await expect(f.owner.query(api.folders.resolveScope, { fileIds: [ordinaryDocId, legacyPilotDocId] }))
+    .rejects.toThrow('pilot_space_generation_off')
+  expect(await f.owner.query(api.folders.resolveScope, { fileIds: [ordinaryDocId] }))
+    .toMatchObject({ documentIds: [ordinaryDocId] })
+  expect(await f.owner.query(api.documents.countsByFolder, {}))
+    .toEqual([{ folderId: ordinaryFolderId, count: 1 }])
+})

@@ -135,6 +135,7 @@ export async function finalizeExpiredPinnedCheck(ctx: MutationCtx, userId: strin
   if (!LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return null
   const assignment = stored?.assignment ?? await ctx.db.get(row.assignmentId)
   if (!assignment || assignment.userId !== userId || assignment.learningVoidId !== row.learningVoidId || assignment.status !== 'admitted') return null
+  if (hasStoredPilotScope(row)) return (await settlePilotCheck(ctx, assignment, row, { kind: 'expiry' }))?.kind === 'closed' ? 'closed' : null
   const work = stored === undefined ? await resolveStoredMeasurementWork(ctx, { userId, assessment: row, assignment }) : stored
   if (await readTodayCloseKind(ctx, row, assignment, work)) return await finalizeExpiredTodayAdmission(ctx, userId, row, verificationExhausted, work) ? 'missed' : 'closed'
   await closeExpiredLegacyCheck(ctx, assignment, row, getFrozenLearnMeasurementProtocol(), work)

@@ -15,6 +15,7 @@ import { LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measuremen
 import { LEARN_CANVAS_CHECK_TIMING_VERSION, LEARN_TODAY_CHECK_POINTER_VERSION, learnCanvasCheckReceiptSchema, learnTodayCheckPointerSchema } from '../shared/learn-v2-today-check'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract'
+import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import type { Doc, Id } from './_generated/dataModel'
@@ -5227,6 +5228,47 @@ test.each(['assessment', 'assessment-state', 'rollback-assessment', 'rollback-as
     expect((await readTodayDomainState(f, check)).row.todayWindowOutcome).toEqual({
       closedAt: check.closeAt, reasonCode: 'system_today_authority_lost_v1',
     })
+  })
+
+test.each(['admit-help', 'deliver-help'] as const)(
+  'mixed ordinary and pilot %s during an active Today gate interruption denies with PILOT_GENERATION_OFF without mutating ordinary journals',
+  async step => {
+    const { f, check } = await presentedTodayCheck('today', 4)
+    const { row } = await readTodayDomainState(f, check)
+    const pilotVoidId = (await f.t.mutation(internal.learnV2PilotSpaces.create, {
+      tokenIdentifier: userId, idempotencyKey: `today_gate_pilot_space_${step}`,
+    }))!
+    const pilotFolderId = (await f.t.run(ctx => ctx.db.get(pilotVoidId)))!.folderId
+    const help = step === 'admit-help' ? api.learnV2Assistance.admitHelp : api.learnV2Assistance.deliverHelp
+    const eventsBefore = await f.t.run(ctx => ctx.db.query('learnMeasurementTodayWindowEvents')
+      .withIndex('by_userId_and_opportunityId_and_eventKey', q => q.eq('userId', userId).eq('opportunityId', row._id)).take(16))
+
+    await sampleTodayWindow(f, check, async () => {
+      await duringTodayGateOutage('responses', async () => {
+        expect(await f.owner.mutation(help, {
+          version: LEARN_HELP_ADMISSION_VERSION, kind: 'source', idempotencyKey: 'mixed_pilot_today_gate_12345',
+          scope: { references: [{ kind: 'learning_void', id: row.learningVoidId }, { kind: 'folder', id: pilotFolderId }] },
+        })).toEqual({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF })
+        expect(await f.owner.mutation(help, {
+          version: LEARN_HELP_ADMISSION_VERSION, kind: 'source', idempotencyKey: 'secondary_pilot_today_gate_12345',
+          scope: { references: [{ kind: 'learning_void', id: row.learningVoidId }] },
+          pilotTarget: { kind: 'learning_void', id: pilotVoidId },
+        })).toEqual({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF })
+        expect(await f.owner.mutation(help, {
+          version: LEARN_HELP_ADMISSION_VERSION, kind: 'source', idempotencyKey: 'pure_pilot_today_gate_12345',
+          scope: { references: [{ kind: 'folder', id: pilotFolderId }] },
+        })).toEqual({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF })
+      })
+    })
+
+    const pending = await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_kind_and_dueAt', q =>
+      q.eq('userId', userId).eq('kind', 'today_authority')).take(8))
+    expect(pending.filter(item => item.assessmentOpportunityId === row._id && item.todayDeliveryInterrupted === true)).toEqual([])
+    const eventsAfter = await f.t.run(ctx => ctx.db.query('learnMeasurementTodayWindowEvents')
+      .withIndex('by_userId_and_opportunityId_and_eventKey', q => q.eq('userId', userId).eq('opportunityId', row._id)).take(16))
+    expect(eventsAfter).toEqual(eventsBefore)
+    await runLearnDueCron(f.t)
+    expect((await readTodayDomainState(f, check)).row.todayWindowOutcome?.reasonCode).not.toBe('system_today_authority_lost_v1')
   })
 
 test.each(['start', 'rollback-start', 'grant', 'delivery', 'canvas-attach', 'canvas-delivery'] as const)('a refused %s between coverage samples prevents a learner miss', async step => {

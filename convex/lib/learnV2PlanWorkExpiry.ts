@@ -6,7 +6,9 @@ import { usesTodayAdmissionClose } from './learnV2TodayAdmission'
 import { matchesLearnCanvasActivity } from './learnV2CanvasBinding'
 import { requireLearnAuthorityReadRoom } from './learnV2AuthorityReads'
 import { closeUnplayableLearnCheck, finalizeExpiredPinnedCheck } from './learnV2MeasurementDueWork'
-import { hasPublishedLearnAssessmentFeedback, isLiveLearnPlanWork, matchesEndedSealedCanvasThread, matchesLearnAssessmentPlanPin, patchLearnAssessment, releaseLearnPlanPinRecord } from './learnV2PlanPins'
+import { hasPublishedLearnAssessmentFeedback, isLiveLearnPlanWork, matchesEndedSealedCanvasThread, matchesLearnAssessmentPlanPin, releaseLearnPlanPinRecord } from './learnV2PlanPins'
+import { patchOrdinaryLearnCheckClosure, writePilotCheckDisposition } from './learnV2PilotCheckDisposition'
+import { hasStoredPilotScope, withStoredPilotMembership } from './learnV2PilotBoundary'
 import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
 import { resolveStoredMeasurementWork } from './learnV2StoredWork'
 
@@ -115,11 +117,19 @@ export async function finalizePinnedPlanWork(ctx: MutationCtx, pin: Doc<'learnPl
   const sessionEnd = ownsSession ? session.scheduledEndAt ?? session.scheduledStartAt : undefined
   if (!unavailable && (row ? now < row.closeAt : sessionEnd === undefined || now <= sessionEnd)) return null
   const reasonCode = scopeLoss ?? (unavailable ? LEARN_SYSTEM_DUE_WORK_LATE : 'session_expired')
-  if (row) await patchLearnAssessment(ctx, row, { phase: unavailable ? 'cancelled' : 'abandoned', reasonCode,
-    operationalEligibility: 'blocked', revision: row.revision + 1 })
+  if (row) {
+    if (hasStoredPilotScope(row)) {
+      const settled = await writePilotCheckDisposition(ctx, row, authorityLost ? 'evidence_lost' : unavailable ? 'delivery_window_unavailable' : 'playable_window_ended', true)
+      if (settled?.kind === 'retry') return null
+    } else {
+      await patchOrdinaryLearnCheckClosure(ctx, row, { phase: unavailable ? 'cancelled' : 'abandoned', reasonCode,
+        operationalEligibility: 'blocked', revision: row.revision + 1 })
+    }
+  }
   if (ownsSession && activeSessions.has(session.status)) {
+    const auditCtx = hasStoredPilotScope(session) ? await withStoredPilotMembership(ctx, session) : ctx
     await patchLearnSession(ctx, session, { status: 'cancelled', revision: session.revision + 1, carriedPlanRevisionId: undefined, auditReasonCode: reasonCode })
-    await ctx.db.insert('learnPlanAuditEvents', { userId: pin.userId, learningVoidId: pin.learningVoidId, studyPlanRevisionId: session.studyPlanRevisionId,
+    await auditCtx.db.insert('learnPlanAuditEvents', { userId: pin.userId, learningVoidId: pin.learningVoidId, studyPlanRevisionId: session.studyPlanRevisionId,
       studySessionId: session._id, reasonCode, details: JSON.stringify({ priorStatus: session.status, scheduledEndAt: sessionEnd }), createdAt: now })
   }
   return row ? 'closed' : await release()

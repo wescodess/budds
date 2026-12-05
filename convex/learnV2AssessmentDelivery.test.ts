@@ -47,7 +47,7 @@ test('readiness is metadata-only; a lost grant and another tab recover exactly o
     const result = await ctx.runMutation(api.learnV2Assessments.grantAssessmentDelivery, f.request)
     const metrics = await ctx.meta.getTransactionMetrics()
     expect({ ranges: metrics.databaseQueries.used, rows: metrics.documentsRead.used, writes: metrics.documentsWritten.used })
-      .toEqual({ ranges: 53, rows: 61, writes: 5 })
+      .toEqual({ ranges: 54, rows: 61, writes: 5 })
     return result
   })
   expect(first).toMatchObject({ status: 'granted', revision: 2 })

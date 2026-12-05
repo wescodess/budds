@@ -1155,7 +1155,9 @@ export const resolveScope = pilotQuery({
       if (!doc || doc.userId !== userId) continue
       assertStoredOrdinaryScope(doc)
       if (doc.status !== 'success') continue
-      if (!(await getLiveFolder(ctx, userId, doc.folderId))) continue
+      const docFolder = await getLiveFolder(ctx, userId, doc.folderId)
+      if (!docFolder) continue
+      assertStoredOrdinaryScope(docFolder)
       if (++inspectedDocuments > 64) throw new Error('Teaching input is unavailable')
       const key = doc._id as unknown as string
       documentIds.add(key)

@@ -11,7 +11,8 @@ import { invalidateTodayAuthority, MAX_TODAY_ADMISSIONS, readTodayAdmissionLedge
 import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, hasLearnReflowPlanAuthority, isDedicatedLearnCheck, isStoredLearnApplication, isStoredDedicatedLearnCheck,
   readLearnOrdinaryPlanSessions, readLearnExpiringCarries, readLearnFixedPlanChecks, readLearnStartedSessionBinding,
   requireLearnActiveWorkPlan, learnSessionReadLimit, readLearnPlanLineage } from './lib/learnV2FixedChecks'
-import { activeLearnVoidPlanPins, patchLearnAssessment, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './lib/learnV2PlanPins'
+import { activeLearnVoidPlanPins, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './lib/learnV2PlanPins'
+import { patchOrdinaryLearnCheckClosure, writePilotCheckDisposition } from './lib/learnV2PilotCheckDisposition'
 import { convertLegacyCarries, mayHaveLegacyWork, shouldConvertLegacyCarries } from './lib/learnV2LegacyCarries'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
@@ -269,7 +270,8 @@ async function expireCarriedSession(ctx: MutationCtx, userId: string, learningVo
   const opportunity = session.assessmentOpportunityId ? await ctx.db.get(session.assessmentOpportunityId) : null
   if (opportunity?.userId === userId && opportunity.contextPins.kind === 'session' && opportunity.contextPins.studySessionId === session._id
     && opportunity.purpose.kind === 'independent_application' && !opportunity.submissionId && ['ready', 'test_open'].includes(opportunity.phase)) {
-    await patchLearnAssessment(ctx, opportunity, { phase: 'abandoned', reasonCode: 'session_expired', operationalEligibility: 'blocked', revision: opportunity.revision + 1 })
+    if (hasStoredPilotScope(opportunity)) await writePilotCheckDisposition(ctx, opportunity, 'playable_window_ended', true)
+    else await patchOrdinaryLearnCheckClosure(ctx, opportunity, { phase: 'abandoned', reasonCode: 'session_expired', operationalEligibility: 'blocked', revision: opportunity.revision + 1 })
   }
   if (!session.hasCompactState) await promoteLearnSession(ctx, session)
   const status = opportunity?.userId === userId && opportunity.contextPins.kind === 'session'

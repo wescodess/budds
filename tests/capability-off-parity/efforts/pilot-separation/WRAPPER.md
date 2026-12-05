@@ -68,7 +68,7 @@ The 16 unowned internal functions in the 61 do pay per target. Their targets in 
 
 A single owner-level read cannot keep that. Any read that finds a provisioned-only marker returns the marker document when the caller owns one, so the same-owner setup pays one more range and one more document than no pilot. It also puts the marker in the read set of the caller's ordinary transactions, so they conflict with retirement and withdrawal writes to that marker.
 
-The candidate patch (`~/.budds-orchestrator/620-wrapper-owner-gate.patch`, with tests in `620-wrapper-owner-gate.test.ts`) does exactly that:
+An owner-level gate approach that reads the caller's marker once does exactly that:
 
 - It cuts the ordinary probes from 3 ranges to 1.
 - It fails about 420 more existing tests than the unchanged code: 258 of them in the same-owner registration parity suite, plus Separation, reports, export and Today tests.

@@ -22,7 +22,8 @@ export default function setup(project: TestProject) {
         return
       }
       if (project.config.testNamePattern) return
-      if (results.has(ordinaryRegistrationSuite)) {
+      const sharded = Boolean(project.vitest.config.shard || process.argv.some(arg => arg === '--shard' || arg.startsWith('--shard=')))
+      if (results.has(ordinaryRegistrationSuite) && !sharded) {
         const missing = [...ordinaryParitySuites.keys()].filter(file => !results.has(file))
         if (missing.length) throw new Error(`Missing executable parity suites: ${missing.join(', ')}`)
       }

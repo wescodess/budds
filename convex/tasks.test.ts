@@ -428,16 +428,22 @@ describe('tasks.fail (internal)', () => {
 
 describe('tasks.cleanupTerminalTasks', () => {
   test('matches the ordinary sweep across 4,100 owners under the range limit', async () => {
-    const t = convexTest({ schema, modules, transactionLimits: true })
-    const old = Date.now() - 25 * 60 * 60 * 1000
-    for (let start = 0; start < 4_100; start += 100) await t.run(async ctx => {
-      for (let index = start; index < start + 100; index++) {
-        await ctx.db.insert('tasks', { userId: `expiry-owner-${index}`, type: 'quiz-generation', title: 'Expired', status: 'completed',
-          createdAt: old, updatedAt: old, completedAt: old })
-      }
-    })
-    expect(await t.mutation(internal.tasks.cleanupTerminalTasks, {})).toEqual({ deleted: 4_100 })
-    expect(await t.run(ctx => ctx.db.query('tasks').first())).toBeNull()
+    vi.useFakeTimers()
+    try {
+      const t = convexTest({ schema, modules, transactionLimits: true })
+      const old = Date.now() - 25 * 60 * 60 * 1000
+      for (let start = 0; start < 4_100; start += 100) await t.run(async ctx => {
+        for (let index = start; index < start + 100; index++) {
+          await ctx.db.insert('tasks', { userId: `expiry-owner-${index}`, type: 'quiz-generation', title: 'Expired', status: 'completed',
+            createdAt: old, updatedAt: old, completedAt: old })
+        }
+      })
+      expect(await t.mutation(internal.tasks.cleanupTerminalTasks, {})).toEqual({ deleted: 100 })
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+      expect(await t.run(ctx => ctx.db.query('tasks').first())).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   test('[P0] deletes old terminal tasks', async () => {

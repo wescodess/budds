@@ -1,4 +1,4 @@
-import { assertStoredOrdinaryScope, outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { assertStoredOrdinaryScope, hasStoredPilotScope, outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { appendTodayDependencyEvent } from './lib/learnV2TodayWindow'
 import { assertTeachingInputs, publishTeaching, teachingPublication, teachingUnavailable } from './lib/learnV2AssessmentLineage'
@@ -351,7 +351,8 @@ export const countsByFolder = query({
     const counts = new Map<string, number>();
     const visible = await outsidePilotSpace(ctx, 'documents', docs);
     for (const d of visible) {
-      if (!(await liveFolders.isFolderIdLive(d.folderId))) continue;
+      const folder = await liveFolders.getLiveFolder(d.folderId);
+      if (!folder || hasStoredPilotScope(folder)) continue;
       const key = d.folderId as unknown as string;
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }

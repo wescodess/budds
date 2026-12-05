@@ -148,7 +148,7 @@ test.each(['score_first', 'practice_first', 'concurrent'] as const)('public seal
       const result = await ctx.runMutation(api.learnV2PostSealTeaching.openPractice, f.reference)
       const metrics = await ctx.meta.getTransactionMetrics()
       expect({ ranges: metrics.databaseQueries.used, rows: metrics.documentsRead.used, writes: metrics.documentsWritten.used })
-        .toEqual({ ranges: 141, rows: 152, writes: 6 })
+        .toEqual({ ranges: 183, rows: 158, writes: 6 })
       return result
     })
     expect(practice).toMatchObject({ status: 'available', feedback: null, lesson: null, practice: { revision: 1 } })
