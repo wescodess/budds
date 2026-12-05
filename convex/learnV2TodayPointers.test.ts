@@ -4293,6 +4293,7 @@ test.each(deadlineOrderings)('all expiry routes preserve $name with $change', as
 }, 120_000)
 
 test('Canvas due checks keep verified rows when a later activity loses its binding', async () => {
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'canvas-due-cursor-hmac-secret')
   const { f, checks } = await todayAdmissionFixture(2, undefined, 'canvas', 4)
   const before = await f.owner.query(api.learnAdaptiveCanvas.listDueChecks, {})
   expect(before.status).toBe('available')
@@ -4314,6 +4315,7 @@ test('Canvas due checks keep verified rows when a later activity loses its bindi
 }, 30_000)
 
 test('Canvas due checks resume from the last verified row after the native document limit', async () => {
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'canvas-due-cursor-hmac-secret')
   const { f, checks } = await todayAdmissionFixture(2, undefined, 'canvas', 4)
   const read = (cursor?: string) => f.owner.query(ctx => ctx.runQuery(api.learnAdaptiveCanvas.listDueChecks,
     cursor === undefined ? {} : { cursor }, { transactionLimits: { documentsRead: 100 } }))
@@ -4328,6 +4330,7 @@ test('Canvas due checks resume from the last verified row after the native docum
 }, 30_000)
 
 test('Canvas due checks do not repeat a returned ready check after it starts between pages', async () => {
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'canvas-due-cursor-hmac-secret')
   const { f, checks } = await todayAdmissionFixture(2, undefined, 'canvas', 4)
   const read = (cursor?: string) => f.owner.query(ctx => ctx.runQuery(api.learnAdaptiveCanvas.listDueChecks,
     cursor === undefined ? {} : { cursor }, { transactionLimits: { documentsRead: 100 } }))
@@ -4357,6 +4360,7 @@ test('Canvas due checks do not repeat a returned ready check after it starts bet
 }, 30_000)
 
 test('Canvas due checks paginate interleaved ready and test_open phases in stable key order without duplicates or omissions', async () => {
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'canvas-due-cursor-hmac-secret')
   const { f, checks } = await todayAdmissionFixture(2, undefined, 'canvas')
   Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, { endsAt: new Date(NOW + 70 * 86_400_000).toISOString() })
   const day30 = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
@@ -4421,6 +4425,8 @@ test('Canvas due checks reject foreign, tampered, legacy, and stale cursors', as
     JSON.stringify({ ...parsed, position: { ...position, reference: `${position.reference}-tampered` } }),
     JSON.stringify({ ...parsed, startedAt: Number(parsed.startedAt) + 1 }),
     JSON.stringify({ ...parsed, extra: true }),
+    cursor.replace(/\}$/, ',"__proto__":{"polluted":true}}'),
+    cursor.replace('"reference":', '"__proto__":{"polluted":true},"reference":'),
     JSON.stringify({ ...parsed, tag: `hmac-sha256:${'0'.repeat(64)}` }),
     JSON.stringify({ ...parsed, tag: await privacyDigest(['learn-v2.canvas-due-cursor.v1', userId, parsed.startedAt, position]) }),
     JSON.stringify({ phase: 'ready', openAt: checks[0]!.openAt, reference: checks[0]!.delayedCheckId }),
@@ -4436,13 +4442,31 @@ test('Canvas due checks reject foreign, tampered, legacy, and stale cursors', as
   await expect(f.owner.query(api.learnAdaptiveCanvas.listDueChecks, { cursor })).rejects.toThrow('Invalid Canvas due continuation')
   vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'canvas-due-cursor-hmac-secret')
 
-  // Stale cursor past TTL is rejected.
+  // Validly signed cursor with future startedAt (clock rollback) is rejected.
   const issuedAt = Date.now()
+  vi.setSystemTime(issuedAt - 1)
+  await expect(f.owner.query(api.learnAdaptiveCanvas.listDueChecks, { cursor })).rejects.toThrow('Invalid Canvas due continuation')
+
+  // Stale cursor past TTL is rejected.
   vi.setSystemTime(issuedAt + 3_600_001)
   await expect(f.owner.query(api.learnAdaptiveCanvas.listDueChecks, { cursor })).rejects.toThrow('Invalid Canvas due continuation')
 
-  // Within TTL, the original cursor still succeeds cleanly.
+  // Unset signing secrets fail closed: reject incoming cursors, never mint unkeyed cursors, and keep single-page reads working.
   vi.setSystemTime(issuedAt + 1000)
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', '')
+  vi.stubEnv('BETTER_AUTH_SECRET', '')
+  await expect(f.owner.query(api.learnAdaptiveCanvas.listDueChecks, { cursor })).rejects.toThrow('Invalid Canvas due continuation')
+  const unsignedBudgetPage = await read()
+  expect(unsignedBudgetPage).toMatchObject({ status: 'unavailable', reasonCode: 'today_preparation_budget' })
+  expect(unsignedBudgetPage.checks).toHaveLength(1)
+  expect(unsignedBudgetPage.continueCursor).toBeUndefined()
+  const unsignedFullPage = await f.owner.query(api.learnAdaptiveCanvas.listDueChecks, {})
+  expect(unsignedFullPage.status).toBe('available')
+  expect(unsignedFullPage.continueCursor).toBeUndefined()
+  expect(unsignedFullPage.checks).toHaveLength(checks.length)
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'canvas-due-cursor-hmac-secret')
+
+  // Within TTL with signing secret restored, the original cursor still succeeds cleanly.
   const resumed = await read(cursor)
   expect(resumed).toMatchObject({ status: 'available', reasonCode: null })
   expect(resumed.checks).toHaveLength(1)
@@ -4450,6 +4474,7 @@ test('Canvas due checks reject foreign, tampered, legacy, and stale cursors', as
 }, 30_000)
 
 test('Canvas due checks handle empty and exact-boundary discovery pages across ready and test_open', async () => {
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'canvas-due-cursor-hmac-secret')
   const emptyFixture = await fixture()
   expect(await emptyFixture.owner.query(api.learnAdaptiveCanvas.listDueChecks, {})).toEqual({
     status: 'available', reasonCode: null, checks: [],
@@ -4503,6 +4528,14 @@ test('Canvas due checks handle empty and exact-boundary discovery pages across r
   expect(page2).toMatchObject({ status: 'available', reasonCode: null })
   expect(page2.continueCursor).toBeUndefined()
   expect(page2.checks.map(row => row.assessmentOpportunityId)).toEqual([secondCheck._id])
+
+  // Without a signing secret, discovery_limit also fails closed without minting an unkeyed cursor.
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', '')
+  vi.stubEnv('BETTER_AUTH_SECRET', '')
+  const unsignedDiscovery = await f.owner.query(api.learnAdaptiveCanvas.listDueChecks, {})
+  expect(unsignedDiscovery).toMatchObject({ status: 'unavailable', reasonCode: 'discovery_limit' })
+  expect(unsignedDiscovery.checks.map(row => row.assessmentOpportunityId)).toEqual([firstCheck._id])
+  expect(unsignedDiscovery.continueCursor).toBeUndefined()
 }, 45_000)
 
 test('saved Canvas checks retain their receipt and Today pointer through rollback', async () => {

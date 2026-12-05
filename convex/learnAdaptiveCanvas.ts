@@ -387,28 +387,29 @@ async function canvasDueCursorOwner(userId: string) {
   return await privacyDigest(['learn-v2.canvas-due-cursor-owner.v1', userId])
 }
 
-async function canvasDueCursorTag(userId: string, progress: CanvasDueProgress) {
+async function canvasDueCursorTag(secret: string, userId: string, progress: CanvasDueProgress) {
   const payload = [CANVAS_DUE_CURSOR_VERSION, userId, progress.startedAt, progress.position]
-  const secret = messageSigningSecret()
-  if (!secret) return await privacyDigest(payload)
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
   const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(canonicalPrivacyJson(payload)))
   return `hmac-sha256:${Array.from(new Uint8Array(signature), byte => byte.toString(16).padStart(2, '0')).join('')}`
 }
 
 async function writeCanvasDueCursor(userId: string, progress: CanvasDueProgress) {
+  const secret = messageSigningSecret()
+  if (!secret) return undefined
   return JSON.stringify({
     version: CANVAS_DUE_CURSOR_VERSION,
     owner: await canvasDueCursorOwner(userId),
     startedAt: progress.startedAt,
     position: progress.position,
-    tag: await canvasDueCursorTag(userId, progress),
+    tag: await canvasDueCursorTag(secret, userId, progress),
   })
 }
 
 async function readCanvasDueCursor(userId: string, cursor: string | undefined, now: number): Promise<CanvasDueProgress> {
   if (cursor === undefined) return { startedAt: now, position: null }
-  if (cursor.length > 2048) throw new Error('Invalid Canvas due continuation')
+  const secret = messageSigningSecret()
+  if (!secret || cursor.length > 2048) throw new Error('Invalid Canvas due continuation')
   let parsed: unknown
   try { parsed = JSON.parse(cursor) }
   catch (error) {
@@ -430,7 +431,7 @@ async function readCanvasDueCursor(userId: string, cursor: string | undefined, n
     position = { openAt: parsed.position.openAt, reference: parsed.position.reference }
   }
   const expectedOwner = await canvasDueCursorOwner(userId)
-  const expectedTag = await canvasDueCursorTag(userId, { startedAt: parsed.startedAt, position })
+  const expectedTag = await canvasDueCursorTag(secret, userId, { startedAt: parsed.startedAt, position })
   if (!timingSafeEqualString(parsed.owner, expectedOwner) || !timingSafeEqualString(parsed.tag, expectedTag))
     throw new Error('Invalid Canvas due continuation')
   return { startedAt: parsed.startedAt, position }
@@ -501,8 +502,11 @@ export const listDueChecks = query({
       sessionRevision: number, contentRevision: number, horizonDays: 7 | 30, dueAt: number, closeAt: number }> = []
     const order = () => checks.sort((a, b) => a.dueAt - b.dueAt || String(a.assessmentOpportunityId).localeCompare(String(b.assessmentOpportunityId)))
     let progress = await readCanvasDueCursor(userId, args.cursor, now)
-    const unavailable = async (reasonCode: string, partial = false) => ({ status: 'unavailable' as const, reasonCode, checks: order(),
-      ...(partial ? { continueCursor: await writeCanvasDueCursor(userId, progress) } : {}) })
+    const unavailable = async (reasonCode: string, partial = false) => {
+      const continueCursor = partial ? await writeCanvasDueCursor(userId, progress) : undefined
+      return { status: 'unavailable' as const, reasonCode, checks: order(),
+        ...(continueCursor !== undefined ? { continueCursor } : {}) }
+    }
     let blocker: string | undefined
     const project = async (row: Doc<'learnAssessmentOpportunities'>) => {
       if (row.purpose.kind !== 'measurement_delayed' || row.submissionId || !Number.isFinite(row.openAt) || now < row.openAt || now >= row.closeAt
