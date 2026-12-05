@@ -21,6 +21,7 @@ export const DISABLED_RESPONSES: readonly JSONValue[] = Object.freeze<JSONValue[
   { version: versionSlot, status: 'disabled', reasonCodes: ['disabled'] },
   { version: versionSlot, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] },
   { version: versionSlot, status: 'disabled', grants: [], isComplete: true },
+  { version: 'learn-v2.public-api.v1', status: 'denied', reasonCode: 'disabled' },
   { kind: 'rejected', version: versionSlot, reasonCode: 'disabled' },
   { kind: 'not_admitted', reasonCode: 'disabled', observations: 'no_observations' },
   { version: learnV2VersionSlot, status: 'ordinary' },
@@ -185,6 +186,8 @@ export function measurementPlaneTables(schemas: JSONValue): Set<string> {
     ? [table.tableName] : []))
 }
 
+export const ARRAY_ELEMENT_SEGMENT = '[]'
+
 export type RequiredMeasurementId = { path: string[], table: string, array?: boolean }
 
 export function requiredMeasurementIds(validator: JSONValue | undefined, tables: ReadonlySet<string>, at: string[] = []): RequiredMeasurementId[] {
@@ -195,10 +198,17 @@ export function requiredMeasurementIds(validator: JSONValue | undefined, tables:
       : []
   }
   if (validator.type === 'array') {
-    if (!at.length || !record(validator.value) || validator.value.type !== 'id') return []
-    return typeof validator.value.tableName === 'string' && isEmptyInOrdinaryStateMeasurementTable(validator.value.tableName, tables)
-      ? [{ path: at, table: validator.value.tableName, array: true }]
-      : []
+    if (!at.length || !record(validator.value)) return []
+    if (validator.value.type === 'id') {
+      return typeof validator.value.tableName === 'string' && isEmptyInOrdinaryStateMeasurementTable(validator.value.tableName, tables)
+        ? [{ path: at, table: validator.value.tableName, array: true }]
+        : []
+    }
+    if (validator.value.type === 'object' || validator.value.type === 'union') {
+      return requiredMeasurementIds(validator.value, tables, [...at, ARRAY_ELEMENT_SEGMENT])
+        .map(entry => ({ ...entry, array: true }))
+    }
+    return []
   }
   if (validator.type === 'union') {
     if (!Array.isArray(validator.value) || !validator.value.length) return []
@@ -219,7 +229,9 @@ export function requiredMeasurementIds(validator: JSONValue | undefined, tables:
   }
   if (validator.type !== 'object' || !record(validator.value)) return []
   return Object.entries(validator.value).flatMap(([key, field]) =>
-    record(field) && field.optional === false ? requiredMeasurementIds(field.fieldType, tables, [...at, key]) : [])
+    key !== ARRAY_ELEMENT_SEGMENT && record(field) && field.optional === false
+      ? requiredMeasurementIds(field.fieldType, tables, [...at, key])
+      : [])
 }
 
 function idTables(validator: JSONValue | undefined): string[] {
@@ -255,15 +267,63 @@ function measurementOnlyReason(validator: JSONValue | undefined, tables: Readonl
   return measurementOnly ? measurementOnly() : 'no call-graph analysis'
 }
 
-function matchesAbsentMeasurementId(value: JSONValue | undefined, entry: RequiredMeasurementId, initial: Snapshot): boolean {
+function arrayPrefixPath(entry: Pick<RequiredMeasurementId, 'path' | 'array'>): string[] | undefined {
+  if (!entry.array) return undefined
+  const idx = entry.path.indexOf(ARRAY_ELEMENT_SEGMENT)
+  return idx >= 0 ? entry.path.slice(0, idx) : entry.path
+}
+
+function matchesAbsentMeasurementPath(
+  value: JSONValue | undefined,
+  path: readonly string[],
+  index: number,
+  table: string,
+  array: boolean,
+  initial: Snapshot,
+): boolean {
+  if (index >= path.length) {
+    if (array) {
+      return Array.isArray(value) && value.length >= 1 && value.every(item => absentId(item, table, initial))
+    }
+    return absentId(value, table, initial)
+  }
+  const seg = path[index]!
+  if (seg === ARRAY_ELEMENT_SEGMENT) {
+    if (!array || !Array.isArray(value) || value.length < 1) return false
+    const hasMoreArray = path.slice(index + 1).includes(ARRAY_ELEMENT_SEGMENT)
+    return value.every(item => matchesAbsentMeasurementPath(item, path, index + 1, table, hasMoreArray, initial))
+  }
+  if (!record(value)) return false
+  return matchesAbsentMeasurementPath(value[seg], path, index + 1, table, array, initial)
+}
+
+function matchesAbsentMeasurementId(args: JSONValue | undefined, entry: RequiredMeasurementId, initial: Snapshot): boolean {
+  if (entry.array && entry.path.includes(ARRAY_ELEMENT_SEGMENT)) {
+    return matchesAbsentMeasurementPath(args, entry.path, 0, entry.table, true, initial)
+  }
+  const value = valueAt(args, entry.path)
   if (entry.array) {
     return Array.isArray(value) && value.length >= 1 && value.every(item => absentId(item, entry.table, initial))
   }
   return absentId(value, entry.table, initial)
 }
 
+function checkEmptyArrayReadOnly(
+  entry: Pick<RequiredMeasurementId, 'path' | 'array'>,
+  emptyArrayReadOnly: ((arrayPath: readonly string[]) => string | undefined) | undefined,
+): string | undefined {
+  if (!entry.array) return undefined
+  const prefix = arrayPrefixPath(entry)
+  if (!prefix?.length) return 'invalid array measurement-id path'
+  // Nested array-of-object measurement IDs always require proving that an empty array `[]` cannot write.
+  if (entry.path.includes(ARRAY_ELEMENT_SEGMENT)) {
+    return emptyArrayReadOnly ? emptyArrayReadOnly(prefix) : 'no empty-array call-graph analysis'
+  }
+  return emptyArrayReadOnly ? emptyArrayReadOnly(prefix) : undefined
+}
+
 // Proof (a) is a recognized capability-disabled envelope or disabled error.
-// Proof (b) is a required v.id() (or union/array thereof) of a measurement-plane table whose row ordinary state cannot hold.
+// Proof (b) is a required v.id() (or union/array thereof, with empty-array zero-write proof) of a measurement-plane table whose row ordinary state cannot hold.
 // Proof (c) is a resolved call graph that only touches measurement-plane tables.
 // Proof (d) is a resolved read-only call graph with zero Convex writes.
 // Proof (e) is a scheduled/cron entry whose handler requires ctx.auth.getUserIdentity() and throws before any read or write.
@@ -276,13 +336,23 @@ export function inertProof(options: {
   measurementOnly?: () => string | undefined
   readOnly?: () => string | undefined
   scheduledRequiresAuth?: () => string | undefined
+  emptyArrayReadOnly?: (arrayPath: readonly string[]) => string | undefined
 }): InertProof {
   const { item: { definition, initial }, args, observed, validator, tables } = options
   assertWithoutEffects(definition.id, observed, 'base')
   if (observed.outcome.kind === 'return' && isDisabledResponse(observed.outcome.value)) return { kind: 'disabled-response' }
   const disabledErr = matchDisabledError(observed, tables)
   if (disabledErr) return { kind: 'disabled-error', message: disabledErr.message }
-  const id = requiredMeasurementIds(validator, tables).find(entry => matchesAbsentMeasurementId(valueAt(args, entry.path), entry, initial))
+  let emptyArrayFailure: string | undefined
+  const id = requiredMeasurementIds(validator, tables).find((entry) => {
+    if (!matchesAbsentMeasurementId(args, entry, initial)) return false
+    const emptyErr = checkEmptyArrayReadOnly(entry, options.emptyArrayReadOnly)
+    if (emptyErr) {
+      emptyArrayFailure ??= emptyErr
+      return false
+    }
+    return true
+  })
   if (id) return { kind: 'measurement-id', path: id.path, table: id.table, ...(id.array ? { array: true } : {}) }
   const reason = measurementOnlyReason(validator, tables, options.measurementOnly)
   if (!reason) return { kind: 'measurement-only' }
@@ -292,7 +362,7 @@ export function inertProof(options: {
   }
   if (options.readOnly && options.readOnly() === undefined) return { kind: 'read-only-call-graph' }
   throw new Error(`${definition.id} inertWhileOff needs an allowlisted disabled response, a required measurement-plane id argument, `
-    + `or a measurement-only call graph (${reason})`)
+    + `or a measurement-only call graph (${emptyArrayFailure ?? reason})`)
 }
 
 export function assertInertReplay(options: {
@@ -304,6 +374,7 @@ export function assertInertReplay(options: {
   measurementOnly?: () => string | undefined
   readOnly?: () => string | undefined
   scheduledRequiresAuth?: () => string | undefined
+  emptyArrayReadOnly?: (arrayPath: readonly string[]) => string | undefined
 }) {
   const { item, actual, validator, tables, charges = [] } = options
   if (!item.definition.inertWhileOff) return
@@ -320,10 +391,15 @@ export function assertInertReplay(options: {
       throw new Error(`${id} inertWhileOff disabled error changed on the PR`)
     }
   }
-  if (proof.kind === 'measurement-id'
-    && !requiredMeasurementIds(validator, tables).some(({ path, table, array }) =>
+  if (proof.kind === 'measurement-id') {
+    if (!requiredMeasurementIds(validator, tables).some(({ path, table, array }) =>
       table === proof.table && Boolean(array) === Boolean(proof.array) && isDeepStrictEqual(path, proof.path))) {
-    throw new Error(`${id} inertWhileOff measurement id is no longer required on the PR`)
+      throw new Error(`${id} inertWhileOff measurement id is no longer required on the PR`)
+    }
+    const emptyErr = checkEmptyArrayReadOnly(proof, options.emptyArrayReadOnly)
+    if (emptyErr) {
+      throw new Error(`${id} inertWhileOff empty-array path is no longer read-only on the PR (${emptyErr})`)
+    }
   }
   const reason = proof.kind === 'measurement-only' ? measurementOnlyReason(validator, tables, options.measurementOnly) : undefined
   if (reason) throw new Error(`${id} inertWhileOff call graph is no longer measurement-only on the PR (${reason})`)

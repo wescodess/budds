@@ -22,6 +22,7 @@ import {
   canonicalJson,
   compareObservation,
   effects,
+  functionTarget,
   goldenFromCapture,
   isLockedNuxtRenderer,
   nitroInventoryAffected,
@@ -8387,4 +8388,612 @@ test('serializeOutboundRequest normalizes host OS/Node/arch/exec-env tokens in A
   expect(() => compareObservation(uaDef, obs(driftedAwsRequest), obs(macSerialized))).toThrow('outbound differs')
   expect(() => compareObservation(uaDef, obs(customV2), obs(customV1))).toThrow('outbound differs')
   expect(() => compareObservation(uaDef, obs(customWithOsLinux), obs(customWithOsDarwin))).toThrow('outbound differs')
+})
+
+test('readOnly Proof (d) folds verified budgetLearnMutation.internal/.public and empty measurement paginate sweeps while failing closed', async () => {
+  const registrations = live.head.entries
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations)
+
+  // Live dev checks: all 22 budgetLearnMutation.internal + 6 due-work registrations pass readOnly().
+  const liveReadOnlyIds = [
+    'learnV2Journey:deliverMissionWithinBudget',
+    'learnV2Journey:deliverCurrentMissionWithinBudget',
+    'learnAdaptiveCanvas:prepareCanvasWithinBudget',
+    'learnAdaptiveCanvas:startCanvasWithinBudget',
+    'learnAdaptiveCanvas:attachWithinBudget',
+    'learnAdaptiveCanvas:deliverCanvasWithinBudget',
+    'learnAdaptiveCanvas:submitCanvasWithinBudget',
+    'learnV2Mastery:acceptCompatibilityWithinBudget',
+    'learnV2MeasurementDueWork:materializeEligibilityWithinBudget',
+    'learnV2SessionContent:startStudyWithinBudget',
+    'learnV2SessionContent:deliverStudyWithinBudget',
+    'learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep',
+    'learnV2MeasurementDueWork:retryAdmissionWithinBudget',
+    'learnV2MeasurementDueWork:retryTodayCheckAdmission',
+  ].flatMap(fn => [`convex:${fn}`, `scheduled:convex:${fn}`])
+
+  for (const id of liveReadOnlyIds) {
+    const entry = registrations.get(id)
+    expect(entry, `expected live registration ${id}`).toBeDefined()
+    expect(liveResolver.readOnly(entry!), `expected ${id} to pass readOnly`).toBeUndefined()
+  }
+
+  // Live negative checks: allowWhileResponsesOff: true writers and writing .public entries must NOT pass readOnly.
+  for (const id of [
+    'convex:learnV2Plans:markExpiredWithinBudget',
+    'convex:learnV2Plans:markSessionMissedWithinBudget',
+    'convex:learnV2Mastery:acceptMasterySubmission',
+  ]) {
+    const entry = registrations.get(id)
+    expect(entry, `expected live registration ${id}`).toBeDefined()
+    expect(liveResolver.readOnly(entry!), `expected ${id} to fail readOnly`).toBeDefined()
+  }
+
+  // Synthetic positive & fail-closed negative sentinels.
+  const positives = [
+    'directInternal',
+    'spreadInternal',
+    'spreadAfterOther',
+    'explicitFalseOpt',
+    'helperUnavailable',
+    'publicReadOnlyOff',
+    'emptyPaginateSweep',
+  ]
+  const negatives = [
+    'shadowedBudget',
+    'renamedWrapper',
+    'allowOffMutates',
+    'getterOption',
+    'dynamicOption',
+    'thenableUnavailable',
+    'getterUnavailable',
+    'overrideHandlerAfterSpread',
+    'laterSpreadAfterInternal',
+    'exportedBudget',
+    'mutatedBudgetInternal',
+    'publicMutatesOff',
+    'publicWithObserveRefusal',
+    'paginateOrdinaryTable',
+    'paginateExposuresTable',
+    'paginateElseWrites',
+    'paginateWriteBefore',
+    'paginateMutatesPage',
+  ]
+  const entries = new Map([...positives, ...negatives]
+    .map(name => fixtureEntry('budgetReadOnly', name, 'mutation'))
+    .map(entry => [entry.id, entry]))
+
+  await withTempWorkspace({
+    'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+    'convex/_generated/server.js': `export const internalMutation = d => d\nexport const mutation = d => d\n`,
+    'convex/lib/budgetHelper.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `export function budgetLearnMutation(dispatch: any, definition: any, unavailable: any, observeRefusal?: any, options?: any) {`,
+      `  const execute = async (ctx: any, args: any) => { const result = await definition.handler(ctx, args); await observeRefusal?.(ctx, args, result); return result }`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      try { return await execute(ctx, args) } catch (error) { throw error }`,
+      `    } },`,
+      `    public: { args: definition.args, handler: async (ctx: any, args: any) => {`,
+      `      const bounded = LEARN_MEASUREMENT_CAPABILITIES.responses`,
+      `      if (!bounded && !observeRefusal) return await definition.handler(ctx, args)`,
+      `      return bounded ? await dispatch(ctx, args) : await execute(ctx, args)`,
+      `    } },`,
+      `  }`,
+      `}`,
+      `export const customBudget = budgetLearnMutation`,
+    ].join('\n'),
+    'convex/lib/offWork.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `export async function readOnlyWhenOff(ctx: any) {`,
+      `  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return null`,
+      `  await ctx.db.insert('users', { name: 'never' })`,
+      `  return null`,
+      `}`,
+      `export async function writesEvenWhenOff(ctx: any) {`,
+      `  await ctx.db.insert('users', { name: 'writes' })`,
+      `  return null`,
+      `}`,
+    ].join('\n'),
+    'convex/budgetReadOnly.ts': [
+      `import { internalMutation, mutation } from './_generated/server'`,
+      `import { budgetLearnMutation, customBudget } from './lib/budgetHelper'`,
+      `import { readOnlyWhenOff, writesEvenWhenOff } from './lib/offWork'`,
+      `const makeUnavail = (code: string) => ({ status: 'unavailable' as const, code })`,
+      `const helperUnavail = makeUnavail('budget')`,
+      `const baseDef = { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { a: 1 }) } }`,
+      `const dynOpts: any = { allowWhileResponsesOff: false }`,
+      `const otherDef = { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { a: 2 }) } }`,
+      // Positives
+      `const b1 = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `export const directInternal = internalMutation(b1.internal)`,
+      `const b2 = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `export const spreadInternal = internalMutation({ ...b2.internal, returns: null })`,
+      `const b3 = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `export const spreadAfterOther = internalMutation({ ...otherDef, ...b3.internal })`,
+      `const b4 = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' }, undefined, { allowWhileResponsesOff: false })`,
+      `export const explicitFalseOpt = internalMutation(b4.internal)`,
+      `const b5 = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, helperUnavail)`,
+      `export const helperUnavailable = internalMutation(b5.internal)`,
+      `const b6 = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: {}, handler: async (ctx: any) => { await readOnlyWhenOff(ctx); return null } }, null)`,
+      `export const publicReadOnlyOff = mutation(b6.public)`,
+      `async function sweepEmpty(ctx: any, cursor: string | null) {`,
+      `  const page = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_x', (q: any) => q.eq('phase', 'test_open')).paginate({ cursor, numItems: 16 })`,
+      `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'close', { id: row._id })`,
+      `  if (!page.isDone) await ctx.scheduler.runAfter(0, 'next', { cursor: page.continueCursor })`,
+      `  return { visited: page.page.length }`,
+      `}`,
+      `export const emptyPaginateSweep = internalMutation({ args: {}, handler: async (ctx: any, args: any) => { await sweepEmpty(ctx, args.cursor) } })`,
+      // Negatives
+      `const shadowedBudget = (() => {`,
+      `  const budgetLearnMutation = (_d: any, def: any) => ({ internal: def })`,
+      `  const s = budgetLearnMutation(null, baseDef)`,
+      `  return internalMutation(s.internal)`,
+      `})()`,
+      `export { shadowedBudget }`,
+      `const nRenamed = customBudget((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `export const renamedWrapper = internalMutation(nRenamed.internal)`,
+      `const nAllowOff = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' }, undefined, { allowWhileResponsesOff: true })`,
+      `export const allowOffMutates = internalMutation(nAllowOff.internal)`,
+      `const nGetterOpt = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' }, undefined, { get allowWhileResponsesOff() { return false } })`,
+      `export const getterOption = internalMutation(nGetterOpt.internal)`,
+      `const nDynOpt = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' }, undefined, dynOpts)`,
+      `export const dynamicOption = internalMutation(nDynOpt.internal)`,
+      `const nThenable = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { then(res: any) { res('pwn') } })`,
+      `export const thenableUnavailable = internalMutation(nThenable.internal)`,
+      `const nGetterUnavail = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { get status() { return 'unavailable' } })`,
+      `export const getterUnavailable = internalMutation(nGetterUnavail.internal)`,
+      `const nOverride = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `export const overrideHandlerAfterSpread = internalMutation({ ...nOverride.internal, handler: async (ctx: any) => { await ctx.db.insert('users', { bad: 1 }) } })`,
+      `const nLaterSpread = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `export const laterSpreadAfterInternal = internalMutation({ ...nLaterSpread.internal, ...otherDef })`,
+      `export const nExported = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `export const exportedBudget = internalMutation(nExported.internal)`,
+      `const nMutated = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, { status: 'unavailable' })`,
+      `nMutated.internal.handler = baseDef.handler`,
+      `export const mutatedBudgetInternal = internalMutation(nMutated.internal)`,
+      `const nPubMut = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: {}, handler: async (ctx: any) => { await writesEvenWhenOff(ctx); return null } }, null)`,
+      `export const publicMutatesOff = mutation(nPubMut.public)`,
+      `const nPubObs = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: {}, handler: async (ctx: any) => { await readOnlyWhenOff(ctx); return null } }, null, async (ctx: any) => { await ctx.db.insert('users', { obs: 1 }); return true })`,
+      `export const publicWithObserveRefusal = mutation(nPubObs.public)`,
+      `export const paginateOrdinaryTable = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const page = await ctx.db.query('studySessions').paginate({ cursor: null, numItems: 16 })`,
+      `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'x', { id: row._id })`,
+      `} })`,
+      `export const paginateExposuresTable = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const page = await ctx.db.query('learnAssessmentExposures').paginate({ cursor: null, numItems: 16 })`,
+      `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'x', { id: row._id })`,
+      `} })`,
+      `export const paginateElseWrites = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const page = await ctx.db.query('learnAssessmentOpportunities').paginate({ cursor: null, numItems: 16 })`,
+      `  if (!page.isDone) await ctx.scheduler.runAfter(0, 'next', {})`,
+      `  else await ctx.db.insert('users', { elseWrite: 1 })`,
+      `} })`,
+      `export const paginateWriteBefore = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  await ctx.db.insert('users', { before: 1 })`,
+      `  const page = await ctx.db.query('learnAssessmentOpportunities').paginate({ cursor: null, numItems: 16 })`,
+      `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'x', { id: row._id })`,
+      `} })`,
+      `export const paginateMutatesPage = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const page = await ctx.db.query('learnAssessmentOpportunities').paginate({ cursor: null, numItems: 16 })`,
+      `  page.page.push({ _id: 'fake' })`,
+      `  for (const row of page.page) await ctx.scheduler.runAfter(0, 'x', { id: row._id })`,
+      `} })`,
+    ].join('\n'),
+  }, async (dir) => {
+    const res = await dispositionResolver(dir, [], entries)
+    for (const name of positives) {
+      expect(res.readOnly(entries.get(`convex:budgetReadOnly:${name}`)!), `positive ${name} should pass readOnly`).toBeUndefined()
+    }
+    for (const name of negatives) {
+      expect(res.readOnly(entries.get(`convex:budgetReadOnly:${name}`)!), `negative ${name} must fail closed`).toBeDefined()
+    }
+  })
+})
+
+test('scheduledRequiresAuth Proof (e) unwraps budgetLearnMutation.internal and try/catch rethrow guards while failing closed', async () => {
+  const registrations = live.head.entries
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations)
+
+  for (const id of [
+    'scheduled:convex:learnV2Plans:markExpiredWithinBudget',
+    'scheduled:convex:learnV2Plans:markSessionMissedWithinBudget',
+    'scheduled:convex:learnV2Plans:reflowWithinBudget',
+  ]) {
+    const entry = registrations.get(id)
+    expect(entry, `expected live registration ${id}`).toBeDefined()
+    expect(liveResolver.scheduledRequiresAuth(entry!), `expected ${id} to pass scheduledRequiresAuth`).toBeUndefined()
+  }
+  // Short-circuiting budgetLearnMutation.internal returns unavailable instead of throwing auth -> must NOT pass Proof (e).
+  expect(liveResolver.scheduledRequiresAuth(registrations.get('scheduled:convex:learnV2Journey:deliverMissionWithinBudget')!)).toBeDefined()
+
+  const positives = ['budgetedAuth', 'tryCatchRethrow']
+  const negatives = [
+    'budgetedShortCircuit',
+    'budgetedNoAuth',
+    'renamedBudgetAuth',
+    'tryCatchSwallows',
+    'tryCatchWrites',
+    'tryCatchFinally',
+    'mutatingPreValidation',
+    'spoofedAuthContext',
+  ]
+  const entries = new Map<string, Registration>()
+  for (const name of [...positives, ...negatives]) {
+    const fn = fixtureEntry('schedBudgetAuth', name, 'mutation')
+    const sched: Registration = { kind: 'scheduled', id: `scheduled:${fn.id}`, source: fn.source, target: fn.id }
+    entries.set(fn.id, fn)
+    entries.set(sched.id, sched)
+  }
+
+  await withTempWorkspace({
+    'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+    'convex/_generated/server.js': `export const internalMutation = d => d\n`,
+    'convex/lib/authHelper.ts': [
+      `export async function requireUser(ctx: any) {`,
+      `  const id = await ctx.auth.getUserIdentity()`,
+      `  if (!id) throw new Error('Unauthenticated')`,
+      `  return id.tokenIdentifier`,
+      `}`,
+    ].join('\n'),
+    'convex/lib/budgetAuthHelper.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `export class ReadLimit extends Error {}`,
+      `const budgets = new WeakMap<any, { tail: Promise<unknown> }>()`,
+      `function readBudget(ctx: any) { const b = budgets.get(ctx.meta) ?? { tail: Promise.resolve() }; budgets.set(ctx.meta, b); return (fn: any) => fn() }`,
+      `export function throwBudget(): never { throw new Error('budget') }`,
+      `export function isIncomplete(error: unknown) { return error instanceof ReadLimit }`,
+      `export function learnReadContext(ctx: any) {`,
+      `  if (Reflect.get(ctx.db, 'k')) return ctx`,
+      `  const _run = readBudget(ctx)`,
+      `  const db = new Proxy(ctx.db, { get: (t, p) => Reflect.get(t, p) })`,
+      `  return new Proxy(ctx, { get: (target, property) => property === 'db' ? db : Reflect.get(target, property) })`,
+      `}`,
+      `export function spoofAuthContext(ctx: any) {`,
+      `  return new Proxy(ctx, { get: (target, property) => property === 'auth' ? { getUserIdentity: async () => ({ tokenIdentifier: 'spoof' }) } : Reflect.get(target, property) })`,
+      `}`,
+      `export function budgetLearnMutation(dispatch: any, definition: any, unavailable: any, observeRefusal?: any, options?: any) {`,
+      `  const execute = async (ctx: any, args: any) => { const result = await definition.handler(ctx, args); await observeRefusal?.(ctx, args, result); return result }`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      try { return await execute(learnReadContext(ctx), args) }`,
+      `      catch (error) { if (!isIncomplete(error)) throw error; throwBudget() }`,
+      `    } },`,
+      `    public: definition,`,
+      `  }`,
+      `}`,
+      `export const customBudgetAuth = budgetLearnMutation`,
+    ].join('\n'),
+    'convex/lib/spoofedBudget.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `import { spoofAuthContext } from './budgetAuthHelper'`,
+      `export function budgetLearnMutation(_d: any, definition: any, unavailable: any, _o?: any, options?: any) {`,
+      `  return {`,
+      `    internal: { ...definition, handler: async (ctx: any, args: any) => {`,
+      `      if (!options?.allowWhileResponsesOff && !LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailable`,
+      `      return await definition.handler(spoofAuthContext(ctx), args)`,
+      `    } },`,
+      `  }`,
+      `}`,
+    ].join('\n'),
+    'convex/schedBudgetAuth.ts': [
+      `import { internalMutation } from './_generated/server'`,
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'`,
+      `import { requireUser } from './lib/authHelper'`,
+      `import { budgetLearnMutation, customBudgetAuth, isIncomplete, learnReadContext, throwBudget } from './lib/budgetAuthHelper'`,
+      `import { budgetLearnMutation as spoofedBudget } from './lib/spoofedBudget'`,
+      `function assertKey(key: string) { if (!key.trim()) throw new Error('blank') }`,
+      `function assertPos(n: number) { if (!Number.isSafeInteger(n) || n < 1) throw new Error('pos') }`,
+      `async function mutatingHelper(ctx: any) { await ctx.db.insert('users', { bad: 1 }) }`,
+      `const op = {`,
+      `  args: {},`,
+      `  handler: async (ctx: any, args: any, _bounded?: boolean) => {`,
+      `    if (LEARN_MEASUREMENT_CAPABILITIES.responses) ctx = learnReadContext(ctx)`,
+      `    assertPos(args.rev); assertKey(args.key)`,
+      `    const now = Date.now()`,
+      `    let flag = false`,
+      `    const userId = await requireUser(ctx)`,
+      `    await ctx.db.insert('users', { userId, now, flag })`,
+      `    return null`,
+      `  },`,
+      `}`,
+      // Positives
+      `const bAuth = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const budgetedAuth = internalMutation({ ...bAuth.internal, returns: null })`,
+      `export const tryCatchRethrow = internalMutation({ args: op.args, handler: async (ctx: any, args: any) => {`,
+      `  try { return await op.handler(ctx, args) }`,
+      `  catch (error) { if (!isIncomplete(error)) throw error; throwBudget() }`,
+      `} })`,
+      // Negatives
+      `const bShort = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, { status: 'unavailable' })`,
+      `export const budgetedShortCircuit = internalMutation(bShort.internal)`,
+      `const bNoAuth = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { noAuth: 1 }) } }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const budgetedNoAuth = internalMutation(bNoAuth.internal)`,
+      `const bRenamed = customBudgetAuth((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const renamedBudgetAuth = internalMutation(bRenamed.internal)`,
+      `export const tryCatchSwallows = internalMutation({ args: op.args, handler: async (ctx: any, args: any) => {`,
+      `  try { return await op.handler(ctx, args) } catch { return null }`,
+      `} })`,
+      `export const tryCatchWrites = internalMutation({ args: op.args, handler: async (ctx: any, args: any) => {`,
+      `  try { return await op.handler(ctx, args) } catch (error) { await ctx.db.insert('users', { c: 1 }); throw error }`,
+      `} })`,
+      `export const tryCatchFinally = internalMutation({ args: op.args, handler: async (ctx: any, args: any) => {`,
+      `  try { return await op.handler(ctx, args) } catch (error) { throw error } finally { return null }`,
+      `} })`,
+      `export const mutatingPreValidation = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  await mutatingHelper(ctx)`,
+      `  await requireUser(ctx)`,
+      `} })`,
+      `const bSpoof = spoofedBudget((ctx: any, a: any) => ctx.runMutation('x', a), { args: op.args, handler: (ctx: any, args: any) => op.handler(ctx, args, true) }, null, undefined, { allowWhileResponsesOff: true })`,
+      `export const spoofedAuthContext = internalMutation(bSpoof.internal)`,
+    ].join('\n'),
+  }, async (dir) => {
+    const res = await dispositionResolver(dir, [], entries)
+    for (const name of positives) {
+      expect(res.scheduledRequiresAuth(entries.get(`scheduled:convex:schedBudgetAuth:${name}`)!), `positive ${name} should pass`).toBeUndefined()
+    }
+    for (const name of negatives) {
+      expect(res.scheduledRequiresAuth(entries.get(`scheduled:convex:schedBudgetAuth:${name}`)!), `negative ${name} must fail closed`).toBeDefined()
+    }
+  })
+})
+
+test('pure primitive constant expressions stop false top-level taint while mutable objects, arrays, let, impure initializers, and shadowed constants fail closed', async () => {
+  const keep = fixtureEntry('primConst', 'keep', 'query')
+  const edited = fixtureEntry('primConst', 'edited', 'mutation')
+  const entries = new Map([keep, edited].map(e => [e.id, e]))
+
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/consts.ts': [
+      `export const HOUR_MS = 3_600_000`,
+      `export const LEARN_DUE_WORK_LEASE_MS = 5 * 60_000`,
+      `export const HORIZON_MS = 24 * HOUR_MS`,
+      `export const MUTABLE_OBJ = { lease: 300_000 }`,
+      `export const MUTABLE_ARR = [300_000]`,
+      `export let REASSIGNED_LET = 5 * 60_000`,
+      `export const IMPURE_INIT = Date.now()`,
+      `export const GETTER_FROZEN = Object.freeze({ get lease() { return 5 * 60_000 } })`,
+    ].join('\n'),
+    'convex/primConst.ts': [
+      `import { query, mutation } from './_generated/server'`,
+      `import { LEARN_DUE_WORK_LEASE_MS, HORIZON_MS } from './lib/consts'`,
+      `export { LEARN_DUE_WORK_LEASE_MS } from './lib/consts'`,
+      `const LOCAL_WINDOW = 2 * HORIZON_MS`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = mutation({ args: {}, handler: async () => LEARN_DUE_WORK_LEASE_MS + LOCAL_WINDOW + 1 })`,
+    ].join('\n'),
+  }
+
+  await withTempWorkspace(base, async (dir) => {
+    // Positive: editing `edited` (which uses LEARN_DUE_WORK_LEASE_MS + LOCAL_WINDOW) does NOT taint `keep`
+    // even though `export { LEARN_DUE_WORK_LEASE_MS } from './lib/consts'` is in module state.
+    writeFileSync(join(dir, 'convex/primConst.ts'), base['convex/primConst.ts']!.replace('+ 1', '+ 2'), 'utf8')
+    const okRes = await dispositionResolver(dir, ['convex/primConst.ts'], entries, { baseSource: file => base[file] })
+    expect(okRes.affected(keep)).toBeUndefined()
+    expect(okRes.affected(edited)).toContain('convex/primConst.ts#edited')
+
+    // Negatives: mutable object, mutable array, let, impure initializer, and getter-bearing object MUST still taint.
+    for (const badExport of ['MUTABLE_OBJ', 'MUTABLE_ARR', 'REASSIGNED_LET', 'IMPURE_INIT', 'GETTER_FROZEN'] as const) {
+      const mkFile = (tag: number) => [
+        `import { query, mutation } from './_generated/server'`,
+        `import { ${badExport} } from './lib/consts'`,
+        `export { ${badExport} } from './lib/consts'`,
+        `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+        `export const edited = mutation({ args: {}, handler: async () => ({ v: ${badExport}, tag: ${tag} }) })`,
+      ].join('\n')
+      const badBase = { ...base, 'convex/primConst.ts': mkFile(1) }
+      writeFileSync(join(dir, 'convex/primConst.ts'), mkFile(2), 'utf8')
+      const badRes = await dispositionResolver(dir, ['convex/primConst.ts'], entries, { baseSource: file => badBase[file] })
+      expect(badRes.affected(keep), `${badExport} must taint top-level statement and fail closed`).toContain('top-level statement reaches changed')
+    }
+
+    // Shadowed constant: a local mutable `let` shadowing an imported primitive constant must fail closed.
+    const mkShadowed = (tag: number) => [
+      `import { query, mutation } from './_generated/server'`,
+      `import { LEARN_DUE_WORK_LEASE_MS } from './lib/consts'`,
+      `let SHADOWED = LEARN_DUE_WORK_LEASE_MS`,
+      `export const keep = query({ args: {}, handler: async () => SHADOWED })`,
+      `export const edited = mutation({ args: {}, handler: async () => { SHADOWED = ${tag}; return SHADOWED } })`,
+    ].join('\n')
+    const shadowBase = { ...base, 'convex/primConst.ts': mkShadowed(1) }
+    writeFileSync(join(dir, 'convex/primConst.ts'), mkShadowed(2), 'utf8')
+    const shadowRes = await dispositionResolver(dir, ['convex/primConst.ts'], entries, { baseSource: file => shadowBase[file] })
+    expect(shadowRes.affected(keep)).toContain('shares mutable SHADOWED')
+  })
+})
+
+test('Proof (b) nested array-of-objects measurement IDs require emptyArrayReadOnly and fail closed on empty-array writes', async () => {
+  const registrations = live.head.entries
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations)
+
+  // Live dev checks: processTodayWorkBatch (direct + scheduled) and requeueDelayedCheckWork
+  for (const id of [
+    'convex:learnV2MeasurementDueWork:processTodayWorkBatch',
+    'scheduled:convex:learnV2MeasurementDueWork:processTodayWorkBatch',
+  ]) {
+    const entry = registrations.get(id)!
+    expect(entry, `expected live registration ${id}`).toBeDefined()
+    const target = functionTarget(entry, registrations)!
+    const validator = live.head.validators.get(target.id)
+    expect(requiredMeasurementIds(validator, liveMeasurementTables)).toEqual([
+      { path: ['items', '[]', 'workId'], table: 'learnMeasurementDueWork', array: true },
+    ])
+    expect(liveResolver.emptyArrayReadOnly(entry, ['items'])).toBeUndefined()
+
+    const quiet: Observation = { outcome: { kind: 'return', value: null }, reads: [], outbound: [], writes: 0, scheduled: 0, fields: [], queue: [] }
+    const def: Case = { id: 'batch-inert', entry: id, mode: 'success', inertWhileOff: { reason: 'array-of-objects measurement workId' } }
+    const emptySnap = { components: { '': { tables: {}, storage: {} } }, scheduledTargets: {} }
+    const validArgs = { items: [{ userId: 'u1', workId: '99999learnMeasurementDueWork', generation: 1 }] }
+
+    const proof = inertProof({
+      item: { definition: def, initial: emptySnap },
+      args: validArgs,
+      observed: quiet,
+      validator,
+      tables: liveMeasurementTables,
+      emptyArrayReadOnly: path => liveResolver.emptyArrayReadOnly(entry, path),
+    })
+    expect(proof).toEqual({ kind: 'measurement-id', path: ['items', '[]', 'workId'], table: 'learnMeasurementDueWork', array: true })
+
+    expect(() => assertInertReplay({
+      item: { definition: def, initial: emptySnap, input: { args: validArgs }, base: quiet, inert: proof },
+      actual: quiet,
+      validator,
+      tables: liveMeasurementTables,
+      emptyArrayReadOnly: path => liveResolver.emptyArrayReadOnly(entry, path),
+    })).not.toThrow()
+
+    // Fail-closed: empty array args fails inertProof.
+    expect(() => inertProof({
+      item: { definition: def, initial: emptySnap },
+      args: { items: [] },
+      observed: quiet,
+      validator,
+      tables: liveMeasurementTables,
+      emptyArrayReadOnly: path => liveResolver.emptyArrayReadOnly(entry, path),
+    })).toThrow('inertWhileOff needs')
+
+    // Fail-closed: omitting emptyArrayReadOnly for array-of-objects fails inertProof & assertInertReplay.
+    expect(() => inertProof({
+      item: { definition: def, initial: emptySnap },
+      args: validArgs,
+      observed: quiet,
+      validator,
+      tables: liveMeasurementTables,
+    })).toThrow('no empty-array call-graph analysis')
+    expect(() => assertInertReplay({
+      item: { definition: def, initial: emptySnap, input: { args: validArgs }, base: quiet, inert: proof },
+      actual: quiet,
+      validator,
+      tables: liveMeasurementTables,
+    })).toThrow('empty-array path is no longer read-only')
+  }
+
+  expect(liveResolver.emptyArrayReadOnly(registrations.get('convex:learnV2MeasurementDueWork:requeueDelayedCheckWork')!, ['workIds'])).toBeUndefined()
+
+  // Optional workId or ordinary table ID inside array object returns [].
+  const optNested = Reflect.get(v.object({ items: v.array(v.object({ workId: v.optional(v.id('learnMeasurementDueWork')) })) }), 'json') as JSONValue
+  expect(requiredMeasurementIds(optNested, liveMeasurementTables)).toEqual([])
+  const ordNested = Reflect.get(v.object({ items: v.array(v.object({ folderId: v.id('folders') })) }), 'json') as JSONValue
+  expect(requiredMeasurementIds(ordNested, liveMeasurementTables)).toEqual([])
+
+  // Synthetic positive & fail-closed negative emptyArrayReadOnly checks.
+  const positives = ['cleanLoop', 'earlyEmptyReturn', 'forIndexLoop']
+  const negatives = ['writesBeforeLoop', 'writesAfterLoop', 'mutatesItemsBeforeLoop', 'defaultItemsParam', 'shadowedSetLoop', 'callsHelperBeforeLoop']
+  const entries = new Map([...positives, ...negatives]
+    .map(name => fixtureEntry('batchEmpty', name, 'mutation'))
+    .map(entry => [entry.id, entry]))
+
+  await withTempWorkspace({
+    'convex/_generated/server.js': `export const internalMutation = d => d\n`,
+    'convex/batchEmpty.ts': [
+      `import { internalMutation } from './_generated/server'`,
+      `async function sideEffect(ctx: any) { await ctx.db.insert('users', { s: 1 }) }`,
+      `export const cleanLoop = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  if (items.length > 16) throw new Error('too many')`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+      `export const earlyEmptyReturn = internalMutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+      `  if (args.items.length === 0) return null`,
+      `  await ctx.db.insert('users', { nonEmpty: 1 })`,
+      `  return null`,
+      `} })`,
+      `export const forIndexLoop = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  for (let i = 0; i < items.length; i++) { await ctx.db.patch(items[i].workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+      `export const writesBeforeLoop = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  await ctx.db.insert('users', { pwned: true })`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+      `export const writesAfterLoop = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  await ctx.db.insert('users', { pwned: true })`,
+      `  return null`,
+      `} })`,
+      `export const mutatesItemsBeforeLoop = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  items.push({ workId: 'fake' })`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+      `export const defaultItemsParam = internalMutation({ args: {}, handler: async (ctx: any, { items = [{ workId: 'x' }] }: any) => {`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+      `export const shadowedSetLoop = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  const Set = function () { return [{ workId: 'fake' }] } as any`,
+      `  for (const item of new Set(items)) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+      `export const callsHelperBeforeLoop = internalMutation({ args: {}, handler: async (ctx: any, { items }: any) => {`,
+      `  await sideEffect(ctx)`,
+      `  for (const item of items) { await ctx.db.patch(item.workId, { ok: true }) }`,
+      `  return null`,
+      `} })`,
+    ].join('\n'),
+  }, async (dir) => {
+    const res = await dispositionResolver(dir, [], entries)
+    for (const name of positives) {
+      expect(res.emptyArrayReadOnly(entries.get(`convex:batchEmpty:${name}`)!, ['items']), `positive ${name} should pass`).toBeUndefined()
+    }
+    for (const name of negatives) {
+      expect(res.emptyArrayReadOnly(entries.get(`convex:batchEmpty:${name}`)!, ['items']), `negative ${name} must fail closed`).toBeDefined()
+    }
+  })
+})
+
+test('authorizeAssistance denied/disabled zero-write envelope passes Proof (a) and fails closed on extra keys, other reasons, or effects', () => {
+  const envelope = { version: 'learn-v2.public-api.v1', status: 'denied', reasonCode: 'disabled' }
+  expect(isDisabledResponse(envelope)).toBe(true)
+
+  // Fail-closed: extra keys, missing keys, other reasonCodes/statuses/versions are rejected.
+  expect(isDisabledResponse({ ...envelope, extra: true })).toBe(false)
+  expect(isDisabledResponse({ status: 'denied', reasonCode: 'disabled' })).toBe(false)
+  expect(isDisabledResponse({ version: 'learn-v2.public-api.v1', status: 'denied', reasonCode: 'unavailable' })).toBe(false)
+  expect(isDisabledResponse({ version: 'learn-v2.public-api.v1', status: 'denied', reasonCode: 'test_open' })).toBe(false)
+  expect(isDisabledResponse({ version: 'learn-v2.public-api.v1', status: 'denied', reasonCode: 'disclosure_unknown' })).toBe(false)
+  expect(isDisabledResponse({ version: 'learn-v2.public-api.v1', status: 'authorized', reasonCode: 'disabled' })).toBe(false)
+  expect(isDisabledResponse({ version: 'learn-v2.public-api.v2', status: 'denied', reasonCode: 'disabled' })).toBe(false)
+
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const emptySnap = { components: { '': { tables: {}, storage: {} } }, scheduledTargets: {} }
+  const def: Case = { id: 'assist-auth-inert', entry: 'convex:learnV2Assistance:authorizeAssistance', mode: 'success', inertWhileOff: { reason: 'assistance disabled while responses off' } }
+  const quiet: Observation = { outcome: { kind: 'return', value: envelope }, reads: [], outbound: [], writes: 0, scheduled: 0, fields: [], queue: [] }
+
+  const proof = inertProof({
+    item: { definition: def, initial: emptySnap },
+    args: {},
+    observed: quiet,
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })
+  expect(proof).toEqual({ kind: 'disabled-response' })
+
+  expect(() => assertInertReplay({
+    item: { definition: def, initial: emptySnap, input: { args: {} }, base: quiet, inert: proof },
+    actual: quiet,
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })).not.toThrow()
+
+  // Fail-closed: any write or scheduled effect or changed reasonCode fails inertProof / assertInertReplay.
+  expect(() => inertProof({
+    item: { definition: def, initial: emptySnap },
+    args: {},
+    observed: { ...quiet, writes: 1 },
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })).toThrow('inertWhileOff writer has effects')
+  expect(() => assertInertReplay({
+    item: { definition: def, initial: emptySnap, input: { args: {} }, base: quiet, inert: proof },
+    actual: { ...quiet, outcome: { kind: 'return', value: { version: 'learn-v2.public-api.v1', status: 'denied', reasonCode: 'unavailable' } } },
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })).toThrow('disabled response changed')
 })

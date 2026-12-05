@@ -136,6 +136,7 @@ test('capture or replay registered capability-off cases', async () => {
           measurementOnly: () => graph.measurementOnly(entry, tables),
           readOnly: () => graph.readOnly(entry),
           scheduledRequiresAuth: () => graph.scheduledRequiresAuth(entry),
+          emptyArrayReadOnly: arrayPath => graph.emptyArrayReadOnly(entry, arrayPath),
         })
       }
       evidence.push(item)
@@ -197,6 +198,7 @@ test('capture or replay registered capability-off cases', async () => {
         measurementOnly: () => resolver.measurementOnly(entry, tables),
         readOnly: () => resolver.readOnly(entry),
         scheduledRequiresAuth: () => resolver.scheduledRequiresAuth(entry),
+        emptyArrayReadOnly: arrayPath => resolver.emptyArrayReadOnly(entry, arrayPath),
       })
     }
     evidence.push(item)
