@@ -7223,7 +7223,7 @@ test('AWS SDK / Node env vars are pinned to null and Nitro execution context att
 
 test('readOnly Proof (d) folds unconditional throwing capability guards on real learnV2MeasurementItems entries and fails closed on unsound variants', async () => {
   const registrations = live.head.entries
-  const liveResolver = await dispositionResolver(repoRoot, [], registrations)
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations, { proved: await getLiveProvedWrappers() })
 
   for (const id of [
     'convex:learnV2MeasurementItems:generateFamilyCandidates',
@@ -8392,7 +8392,7 @@ test('serializeOutboundRequest normalizes host OS/Node/arch/exec-env tokens in A
 
 test('readOnly Proof (d) folds verified budgetLearnMutation.internal/.public and empty measurement paginate sweeps while failing closed', async () => {
   const registrations = live.head.entries
-  const liveResolver = await dispositionResolver(repoRoot, [], registrations)
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations, { proved: await getLiveProvedWrappers() })
 
   // Live dev checks: all 22 budgetLearnMutation.internal + 6 due-work registrations pass readOnly().
   const liveReadOnlyIds = [
@@ -8708,7 +8708,7 @@ test('readOnly Proof (d) folds verified budgetLearnMutation.internal/.public and
 
 test('scheduledRequiresAuth Proof (e) unwraps budgetLearnMutation.internal and try/catch rethrow guards while failing closed', async () => {
   const registrations = live.head.entries
-  const liveResolver = await dispositionResolver(repoRoot, [], registrations)
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations, { proved: await getLiveProvedWrappers() })
 
   for (const id of [
     'scheduled:convex:learnV2Plans:markExpiredWithinBudget',
@@ -9138,7 +9138,7 @@ test('pure primitive constant expressions stop false top-level taint while mutab
 test('Proof (b) nested array-of-objects measurement IDs require emptyArrayReadOnly and fail closed on empty-array writes', async () => {
   const registrations = live.head.entries
   const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
-  const liveResolver = await dispositionResolver(repoRoot, [], registrations)
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations, { proved: await getLiveProvedWrappers() })
 
   // Live dev checks: processTodayWorkBatch (direct + scheduled) and requeueDelayedCheckWork
   for (const id of [
