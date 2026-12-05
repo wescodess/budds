@@ -158,6 +158,7 @@ type ModuleLookup = {
   isValidatorHelperExport?: (file: string, exportName: string, convexOnly?: boolean) => boolean
   isValidatorExport?: (file: string, exportName: string, convexOnly?: boolean) => boolean
   provedModules?: ReadonlyMap<string, ProvedStatus>
+  effectiveSideEffectsCache?: WeakMap<ParsedModule, readonly ts.Node[]>
 }
 
 type Scope = {
@@ -1693,7 +1694,7 @@ function isBindingPotentiallyMutated(
 
 const hoistedVarCache = new WeakMap<ts.Node, Map<string, boolean>>()
 const stmtDeclCache = new WeakMap<ts.Node, Map<string, boolean>>()
-const nameMutatedCache = new WeakMap<ts.Node, Map<string, boolean>>()
+const nameMutatedCache = new WeakMap<ts.Node, ReadonlySet<string>>()
 
 function varDeclListBindsName(list: ts.VariableDeclarationList, name: string): boolean {
   return list.declarations.some((d) => {
@@ -1920,93 +1921,95 @@ function collectAssignedIdentifiers(target: ts.Expression, out: Set<string>) {
   }
 }
 
+function collectVarListBoundNames(list: ts.VariableDeclarationList, out: string[]) {
+  for (const d of list.declarations) {
+    collectBoundNames(d.name, out)
+  }
+}
+
+function collectFnBodyVarBindings(body: ts.Node, out: string[]) {
+  const walk = (n: ts.Node) => {
+    if (n !== body && ts.isFunctionLike(n)) return
+    if (ts.isVariableDeclarationList(n) && (n.flags & (NF.Let | NF.Const)) === 0) {
+      collectVarListBoundNames(n, out)
+    }
+    forEachChild(n, walk)
+  }
+  walk(body)
+}
+
 function isNameMutatedInSubtree(root: ts.Node, name: string): boolean {
-  let byName = nameMutatedCache.get(root)
-  if (byName?.has(name)) return byName.get(name)!
-  let mutated = false
-  function varListBindsName(list: ts.VariableDeclarationList): boolean {
-    return list.declarations.some((d) => {
-      const names: string[] = []
-      collectBoundNames(d.name, names)
-      return names.includes(name)
-    })
+  let mutatedNames = nameMutatedCache.get(root)
+  if (!mutatedNames) {
+    const found = new Set<string>()
+    const shadowCounts = new Map<string, number>()
+    const record = (ident: string) => {
+      if (!shadowCounts.get(ident)) found.add(ident)
+    }
+    const pushShadows = (names: readonly string[]) => {
+      for (const n of names) shadowCounts.set(n, (shadowCounts.get(n) ?? 0) + 1)
+    }
+    const popShadows = (names: readonly string[]) => {
+      for (const n of names) {
+        const next = (shadowCounts.get(n) ?? 1) - 1
+        if (next <= 0) shadowCounts.delete(n)
+        else shadowCounts.set(n, next)
+      }
+    }
+    const scan = (node: ts.Node, fnDepth: number) => {
+      if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind)) {
+        const assigned = new Set<string>()
+        collectAssignedIdentifiers(node.left, assigned)
+        for (const id of assigned) record(id)
+      }
+      if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+        && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) {
+        const operand = unwrapExpression(node.operand)
+        if (ts.isIdentifier(operand)) record(operand.text)
+      }
+      if ((ts.isForInStatement(node) || ts.isForOfStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
+        const assigned = new Set<string>()
+        collectAssignedIdentifiers(node.initializer, assigned)
+        for (const id of assigned) record(id)
+      }
+      // A `var` declaration in the same function scope (even inside a nested block or loop) hoists and mutates `name`.
+      if (fnDepth === 0 && ts.isVariableDeclarationList(node) && (node.flags & (NF.Let | NF.Const)) === 0) {
+        const bound: string[] = []
+        collectVarListBoundNames(node, bound)
+        for (const id of bound) record(id)
+      }
+      // Skip nested scopes that shadow `name`.
+      if (node !== root && ts.isFunctionLike(node)) {
+        const shadowed: string[] = []
+        for (const p of node.parameters) collectBoundNames(p.name, shadowed)
+        if (node.body) collectFnBodyVarBindings(node.body, shadowed)
+        pushShadows(shadowed)
+        forEachChild(node, child => scan(child, fnDepth + 1))
+        popShadows(shadowed)
+        return
+      }
+      if (node !== root && ts.isBlock(node)) {
+        const shadowed: string[] = []
+        for (const stmt of node.statements) {
+          if (!ts.isVariableStatement(stmt)) continue
+          // Only block-scoped (`let`/`const`) declarations shadow `name` in this block; `var` hoists out.
+          if ((stmt.declarationList.flags & (NF.Let | NF.Const)) === 0) continue
+          collectVarListBoundNames(stmt.declarationList, shadowed)
+        }
+        if (shadowed.length) {
+          pushShadows(shadowed)
+          forEachChild(node, child => scan(child, fnDepth))
+          popShadows(shadowed)
+          return
+        }
+      }
+      forEachChild(node, child => scan(child, fnDepth))
+    }
+    scan(root, 0)
+    nameMutatedCache.set(root, found)
+    mutatedNames = found
   }
-  function fnBodyHasVarBinding(body: ts.Node): boolean {
-    let found = false
-    const walk = (n: ts.Node) => {
-      if (found) return
-      if (n !== body && ts.isFunctionLike(n)) return
-      if (ts.isVariableDeclarationList(n) && (n.flags & (NF.Let | NF.Const)) === 0 && varListBindsName(n)) {
-        found = true
-        return
-      }
-      forEachChild(n, walk)
-    }
-    walk(body)
-    return found
-  }
-  function scan(node: ts.Node, fnDepth: number) {
-    if (mutated) return
-    if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind)) {
-      const assigned = new Set<string>()
-      collectAssignedIdentifiers(node.left, assigned)
-      if (assigned.has(name)) {
-        mutated = true
-        return
-      }
-    }
-    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-      && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) {
-      const operand = unwrapExpression(node.operand)
-      if (ts.isIdentifier(operand) && operand.text === name) {
-        mutated = true
-        return
-      }
-    }
-    if ((ts.isForInStatement(node) || ts.isForOfStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
-      const assigned = new Set<string>()
-      collectAssignedIdentifiers(node.initializer, assigned)
-      if (assigned.has(name)) {
-        mutated = true
-        return
-      }
-    }
-    // A `var` declaration in the same function scope (even inside a nested block or loop) hoists and mutates `name`.
-    if (fnDepth === 0 && ts.isVariableDeclarationList(node) && (node.flags & (NF.Let | NF.Const)) === 0) {
-      if (varListBindsName(node)) {
-        mutated = true
-        return
-      }
-    }
-    // Skip nested scopes that shadow `name`.
-    if (node !== root && ts.isFunctionLike(node)) {
-      const shadows = node.parameters.some((p) => {
-        const names: string[] = []
-        collectBoundNames(p.name, names)
-        return names.includes(name)
-      })
-      if (shadows || (node.body && fnBodyHasVarBinding(node.body))) return
-      forEachChild(node, child => scan(child, fnDepth + 1))
-      return
-    }
-    if (node !== root && ts.isBlock(node)) {
-      const shadows = node.statements.some((stmt) => {
-        if (!ts.isVariableStatement(stmt)) return false
-        // Only block-scoped (`let`/`const`) declarations shadow `name` in this block; `var` hoists out.
-        if ((stmt.declarationList.flags & (NF.Let | NF.Const)) === 0) return false
-        return varListBindsName(stmt.declarationList)
-      })
-      if (shadows) return
-    }
-    forEachChild(node, child => scan(child, fnDepth))
-  }
-  scan(root, 0)
-  if (!byName) {
-    byName = new Map()
-    nameMutatedCache.set(root, byName)
-  }
-  byName.set(name, mutated)
-  return mutated
+  return mutatedNames.has(name)
 }
 
 type ProxyGetTrap = {
@@ -2066,61 +2069,68 @@ function isUnshadowedInTrap(scope: Scope, trap: ProxyGetTrap, name: string): boo
   return found.scope.owner === trap.fn
 }
 
-function hasPropertyMutationInSubtree(root: ts.Node, name: string): boolean {
-  let mutated = false
-  const mutatingObjectMethods = new Set(['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf'])
-  const mutatingReflectMethods = new Set(['set', 'defineProperty', 'deleteProperty', 'setPrototypeOf'])
-  function isRootedAtName(expr: ts.Expression): boolean {
-    let cur = unwrapExpression(expr)
-    while (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
-      cur = unwrapExpression(cur.expression)
-    }
-    return ts.isIdentifier(cur) && cur.text === name
+const propertyMutatedNamesCache = new WeakMap<ts.Node, ReadonlySet<string>>()
+const mutatingObjectMethods = new Set(['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf'])
+const mutatingReflectMethods = new Set(['set', 'defineProperty', 'deleteProperty', 'setPrototypeOf'])
+
+function rootIdentifierName(expr: ts.Expression): string | undefined {
+  let cur = unwrapExpression(expr)
+  while (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
+    cur = unwrapExpression(cur.expression)
   }
-  function scan(node: ts.Node) {
-    if (mutated) return
-    if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind)) {
-      const left = unwrapExpression(node.left)
-      if ((ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) && isRootedAtName(left)) {
-        mutated = true
-        return
+  return ts.isIdentifier(cur) ? cur.text : undefined
+}
+
+function hasPropertyMutationInSubtree(root: ts.Node, name: string): boolean {
+  let mutatedNames = propertyMutatedNamesCache.get(root)
+  if (!mutatedNames) {
+    const found = new Set<string>()
+    const scan = (node: ts.Node) => {
+      if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind)) {
+        const left = unwrapExpression(node.left)
+        if (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) {
+          const rootName = rootIdentifierName(left)
+          if (rootName) found.add(rootName)
+        }
       }
-    }
-    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-      && (node.operator === SK.PlusPlusToken || node.operator === SK.MinusMinusToken)) {
-      const op = unwrapExpression(node.operand)
-      if ((ts.isPropertyAccessExpression(op) || ts.isElementAccessExpression(op)) && isRootedAtName(op)) {
-        mutated = true
-        return
+      if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+        && (node.operator === SK.PlusPlusToken || node.operator === SK.MinusMinusToken)) {
+        const op = unwrapExpression(node.operand)
+        if (ts.isPropertyAccessExpression(op) || ts.isElementAccessExpression(op)) {
+          const rootName = rootIdentifierName(op)
+          if (rootName) found.add(rootName)
+        }
       }
-    }
-    if (ts.isDeleteExpression(node)) {
-      const op = unwrapExpression(node.expression)
-      if ((ts.isPropertyAccessExpression(op) || ts.isElementAccessExpression(op)) && isRootedAtName(op)) {
-        mutated = true
-        return
+      if (ts.isDeleteExpression(node)) {
+        const op = unwrapExpression(node.expression)
+        if (ts.isPropertyAccessExpression(op) || ts.isElementAccessExpression(op)) {
+          const rootName = rootIdentifierName(op)
+          if (rootName) found.add(rootName)
+        }
       }
-    }
-    if (ts.isCallExpression(node)) {
-      const callee = unwrapExpression(node.expression)
-      if (ts.isPropertyAccessExpression(callee)) {
-        const recv = unwrapExpression(callee.expression)
-        if (ts.isIdentifier(recv) && (
-          (recv.text === 'Object' && mutatingObjectMethods.has(callee.name.text))
-          || (recv.text === 'Reflect' && mutatingReflectMethods.has(callee.name.text))
-        )) {
-          const targetArg = node.arguments[0]
-          if (targetArg && isRootedAtName(targetArg)) {
-            mutated = true
-            return
+      if (ts.isCallExpression(node)) {
+        const callee = unwrapExpression(node.expression)
+        if (ts.isPropertyAccessExpression(callee)) {
+          const recv = unwrapExpression(callee.expression)
+          if (ts.isIdentifier(recv) && (
+            (recv.text === 'Object' && mutatingObjectMethods.has(callee.name.text))
+            || (recv.text === 'Reflect' && mutatingReflectMethods.has(callee.name.text))
+          )) {
+            const targetArg = node.arguments[0]
+            if (targetArg) {
+              const rootName = rootIdentifierName(targetArg)
+              if (rootName) found.add(rootName)
+            }
           }
         }
       }
+      forEachChild(node, scan)
     }
-    forEachChild(node, scan)
+    scan(root)
+    propertyMutatedNamesCache.set(root, found)
+    mutatedNames = found
   }
-  scan(root)
-  return mutated
+  return mutatedNames.has(name)
 }
 
 function forwardedReflectGetReceiver(
@@ -2911,7 +2921,11 @@ function analyseParsedModule(
     return isPureExpression(init, imports, pureArgOpts)
   }
 
-  const effectiveSideEffects = sideEffects.filter(node => !isExcludedRegistrationSideEffect(node))
+  let effectiveSideEffects = context?.effectiveSideEffectsCache?.get(parsed)
+  if (!effectiveSideEffects) {
+    effectiveSideEffects = sideEffects.filter(node => !isExcludedRegistrationSideEffect(node))
+    context?.effectiveSideEffectsCache?.set(parsed, effectiveSideEffects)
+  }
 
   // Determine the subset of AST root nodes reachable from `symbol` (or whole file for '*').
   let rootsToAnalyse: ts.Node[]
@@ -7909,6 +7923,7 @@ export async function dispositionResolver(
     isValidatorHelperExport: (file, exportName, convexOnly) => isKnownValidatorHelperExport(file, exportName, 'head', convexOnly),
     isValidatorExport: (file, exportName, convexOnly) => isKnownValidatorExport(file, exportName, 'head', convexOnly),
     provedModules,
+    effectiveSideEffectsCache: new WeakMap(),
   }
 
   function dependencies(file: string, symbol = '*'): Edges {
@@ -8301,11 +8316,14 @@ export async function dispositionResolver(
     return resolveMayWrite(entry.source, entryExportSymbol(entry))
   }
 
-  function provedClosure(entry: Registration) {
+  const provedClosureCache = new Map<string, { crossed: ReadonlySet<string>, calls: readonly ProvedCall[] }>()
+  function provedClosure(entry: Registration): { crossed: ReadonlySet<string>, calls: readonly ProvedCall[] } {
+    const start = 'target' in entry ? registrations.get(entry.target) : entry
+    if (!provedModules.size || !start) return { crossed: new Set<string>(), calls: [] }
+    const cached = provedClosureCache.get(start.id)
+    if (cached) return cached
     const crossed = new Set<string>()
     const calls: ProvedCall[] = []
-    const start = 'target' in entry ? registrations.get(entry.target) : entry
-    if (!provedModules.size || !start) return { crossed, calls }
     const visited = new Set<string>()
     const pending: EdgeTarget[] = [{ file: start.source, symbol: entryExportSymbol(start) }]
     while (pending.length) {
@@ -8322,7 +8340,9 @@ export async function dispositionResolver(
         else pending.push(next)
       }
     }
-    return { crossed, calls }
+    const result = { crossed, calls }
+    provedClosureCache.set(start.id, result)
+    return result
   }
 
   const baseParsedModules = new Map<string, ParsedModule>()
@@ -8344,6 +8364,7 @@ export async function dispositionResolver(
     isValidatorHelperExport: (file, exportName, convexOnly) => isKnownValidatorHelperExport(file, exportName, 'base', convexOnly),
     isValidatorExport: (file, exportName, convexOnly) => isKnownValidatorExport(file, exportName, 'base', convexOnly),
     provedModules,
+    effectiveSideEffectsCache: new WeakMap(),
   }
 
   function baseDependencies(file: string, symbol = '*'): Edges | undefined {
@@ -8394,12 +8415,17 @@ export async function dispositionResolver(
     return false
   }
 
+  const chargesCache = new Map<string, readonly ExtraRead[]>()
   function charges(entry: Registration): ExtraRead[] {
-    return [...provedClosure(entry).crossed].sort().flatMap((module) => {
+    const cached = chargesCache.get(entry.id)
+    if (cached) return [...cached]
+    const result = [...provedClosure(entry).crossed].sort().flatMap((module) => {
       const extraRead = provedModules.get(module)?.extraRead
       if (!extraRead || reachedBuilderOnBase(entry, module)) return []
       return [extraRead]
     })
+    chargesCache.set(entry.id, result)
+    return [...result]
   }
 
   // Proof (c): every table the writer's resolved call graph can touch is measurement-plane.
@@ -12086,22 +12112,33 @@ export async function dispositionResolver(
     return checkFn(sourceFile, mod, handlerFn, 0, 0)
   }
 
+  const readOnlyCache = new Map<string, string | undefined>()
   // Proof (d): resolved call graph has zero Convex writes and zero unresolved/opaque edges.
   function readOnly(entry: Registration): string | undefined {
     const start = 'target' in entry ? registrations.get(entry.target) : entry
     if (!start || start.kind !== 'convex') return `${entry.id} is not a root Convex function`
+    if (readOnlyCache.has(start.id)) return readOnlyCache.get(start.id)
     const startMod = readModuleForAnalysis(start.source)
     if (startMod) {
       const symbol = entryExportSymbol(start)
       const unwrapped = unwrapBudgetLearnMutationInternal(startMod, symbol, true)
-      if (unwrapped?.kind === 'short-circuit-off') return undefined
-      if (unwrapped?.kind === 'delegates-public-off'
-        && isBudgetPublicHandlerReadOnly(start.source, startMod, unwrapped.definitionHandler)) {
+      if (unwrapped?.kind === 'short-circuit-off') {
+        readOnlyCache.set(start.id, undefined)
         return undefined
       }
-      if (isEmptyMeasurementPaginateReadOnly(start.source, startMod, symbol)) return undefined
+      if (unwrapped?.kind === 'delegates-public-off'
+        && isBudgetPublicHandlerReadOnly(start.source, startMod, unwrapped.definitionHandler)) {
+        readOnlyCache.set(start.id, undefined)
+        return undefined
+      }
+      if (isEmptyMeasurementPaginateReadOnly(start.source, startMod, symbol)) {
+        readOnlyCache.set(start.id, undefined)
+        return undefined
+      }
     }
-    return readOnlyFromTargets([{ file: start.source, symbol: entryExportSymbol(start) }])
+    const result = readOnlyFromTargets([{ file: start.source, symbol: entryExportSymbol(start) }])
+    readOnlyCache.set(start.id, result)
+    return result
   }
 
   // Proof (e): a scheduled/cron entry whose handler unconditionally checks
@@ -12869,5 +12906,5 @@ export async function dispositionResolver(
     return checkStatements(handlerFn.body.statements)
   }
 
-  return { affected, mayWrite, charges, measurementOnly, readOnly, scheduledRequiresAuth, emptyArrayReadOnly, provedCalls: (entry: Registration) => provedClosure(entry).calls }
+  return { affected, mayWrite, charges, measurementOnly, readOnly, scheduledRequiresAuth, emptyArrayReadOnly, provedCalls: (entry: Registration) => [...provedClosure(entry).calls] }
 }
