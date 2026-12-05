@@ -132,7 +132,7 @@ export function canDiscloseLearnHelp(input: z.infer<typeof learnHelpDisclosureIn
 }
 
 export const LEARN_V2_POST_SEAL_TEACHING_VERSION = 'learn-v2.post-seal-teaching.v1' as const
-export const LEARN_V2_POST_SEAL_TEACHING_REASONS = ['disabled', 'unavailable', 'not_sealed', 'test_open', 'evidence_unavailable', 'disclosure_unknown'] as const
+export const LEARN_V2_POST_SEAL_TEACHING_REASONS = ['disabled', 'unavailable', 'not_sealed', 'test_open', 'evidence_unavailable', 'disclosure_unknown', 'verification_incomplete'] as const
 export const LEARN_V2_PRACTICE_HELP_REASONS = [...LEARN_V2_POST_SEAL_TEACHING_REASONS, 'help_limit_reached'] as const
 export const LEARN_V2_PRACTICE_HELP_LIMIT = 8
 const postSealVersion = z.literal(LEARN_V2_POST_SEAL_TEACHING_VERSION)

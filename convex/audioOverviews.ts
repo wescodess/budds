@@ -1,11 +1,13 @@
+import { startPilotRetirement } from './lib/learnV2PilotRetirementStart'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, pilotMarker } from './lib/learnV2PilotBoundary'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { assertAudioTeaching } from './lib/learnV2AssessmentLineage'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, mutation, query } from './_generated/server'
-import type { Id } from './_generated/dataModel'
+import { internalMutation, mutation, pilotInternalMutation as cleanupMutation, query } from './lib/pilotSpaceFunctions'
+import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
 import { getLiveFolder } from './lib/folderAncestry'
@@ -252,18 +254,19 @@ export const deleteOverview = mutation({
     const overview = await ctx.db.get(args.id)
     if (!overview || overview.userId !== userId) throw new Error('Audio overview not found')
 
-    await scheduleAudioOverviewDeletion(ctx, overview._id, userId)
+    await scheduleAudioOverviewDeletion(ctx, overview, userId)
     return { scheduled: true }
   },
 })
 
 export async function scheduleAudioOverviewDeletion(
   ctx: MutationCtx,
-  overviewId: Id<'audioOverviews'>,
+  target: Id<'audioOverviews'> | Doc<'audioOverviews'>,
   userId: string,
 ): Promise<void> {
-  const overview = await ctx.db.get(overviewId)
-  if (!overview || overview.userId !== userId) return
+  const overview = typeof target === 'string' ? await ctx.db.get(target) : target
+  if (!overview || overview.userId !== userId || hasStoredPilotScope(overview)
+    || await isRetiringPilot(ctx, { folderId: overview.folderId }, userId)) return
   if (overview.status !== 'deleting' || overview.shareToken || overview.publishedAt) {
     await ctx.db.patch(overview._id, {
       status: 'deleting',
@@ -279,13 +282,18 @@ export async function scheduleAudioOverviewDeletion(
   })
 }
 
-export const deleteFolderOverviews = internalMutation({
+export const deleteFolderOverviews = cleanupMutation({
   args: {
     folderId: v.id('folders'),
     userId: v.string(),
     cursor: v.union(v.string(), v.null()),
   },
   handler: async (ctx, args) => {
+    const marker = await pilotMarker(ctx, { folderId: args.folderId })
+    if (marker) {
+      if (marker.userId === args.userId) await startPilotRetirement(ctx, marker, args.userId)
+      return
+    }
     const batch = await ctx.db
       .query('audioOverviews')
       .withIndex('by_folderId', q => q.eq('folderId', args.folderId))
@@ -449,8 +457,11 @@ const getByShareTokenRead = defineTeachingRead({
       .unique()
     if (!overview || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
+    assertStoredOrdinaryScope(overview)
     const folder = await getLiveFolder(ctx, overview.userId, overview.folderId)
     if (!folder) return null
+    assertStoredOrdinaryScope(folder)
+    if (folder.parentId) await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }], overview.userId)
 
     const ids = overview.sourceDocumentIds ?? []
     const sourceFilenames: string[] = []
@@ -495,8 +506,11 @@ const getTurnUrlsByShareTokenRead = defineTeachingRead({
       .unique()
     if (!overview || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
+    assertStoredOrdinaryScope(overview)
     const folder = await getLiveFolder(ctx, overview.userId, overview.folderId)
     if (!folder) return null
+    assertStoredOrdinaryScope(folder)
+    if (folder.parentId) await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }], overview.userId)
 
     await assertAudioTeaching(ctx, overview, false)
     const urls: (string | null)[] = []

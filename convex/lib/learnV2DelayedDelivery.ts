@@ -1,18 +1,25 @@
+import { hasStoredPilotScope, isRetiringPilot, withStoredPilotMembership } from './learnV2PilotBoundary'
+import { ConvexError } from 'convex/values'
 import { deleteLearnSession, getLearnSession, insertLearnSession, legacyLearnSessionReads, patchLearnSession, promoteLearnSession } from './learnV2SessionStates'
-import { deleteLearnPlanPin, patchLearnAssessment, readLearnAssessmentPlanPin, releaseLearnPlanPin, retainLearnAssessmentPlanPin } from './learnV2PlanPins'
+import { deleteLearnPlanPin, readLearnAssessmentPlanPin, releaseLearnPlanPin, retainLearnAssessmentPlanPin } from './learnV2PlanPins'
 import { MeasurementValidationError, requireMeasurementCapability } from './learnV2MeasurementItems'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { ADAPTIVE_ASSESSMENT_PLAN_VERSION, composeAdaptiveActivityPlan } from '../../shared/learn-adaptive-activity-plan'
+import { pilotCanvasManifestAllows } from './learnV2PilotCanvasManifest'
 import { isLearnRetainedPromotionTimeEligible, isLearnSystemMissingReason, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
 import { learnMeasurementItemPinsSchema, learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { getFrozenLearnMeasurementProtocol, matchesLearnMeasurementWindowPolicy } from './learnV2MeasurementAssignment'
-import { measurementCanvasReason, measurementCaseExposed, measurementFlowReason, measurementItemReason, measurementPromptMatches, measurementScopeReason,
+import { measurementCanvasReason, measurementCaseExposed, measurementFlowAccessReason, measurementFlowReason, measurementItemReason, measurementPromptMatches, measurementScopeReason,
   todayMeasurementCaseExposed, writeMeasurementOpportunityFact, type AdmittedAssignment } from './learnV2Measurement'
-import { finalizeExpiredTodayAdmission, materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWork'
+import { finalizeExpiredTodayAdmission, materializeLearnMeasurementAssignment, recordPilotCheckDenial, settlePilotCheck } from './learnV2MeasurementDueWork'
+import { isCheckFailurePhase, patchOrdinaryLearnCheckClosure, pilotCheckDisposition } from './learnV2PilotCheckDisposition'
+import { readPilotCheckDisposition } from './learnV2PilotStimulusExposure'
+import { recordPilotDeliveryWitness } from './learnV2PilotDeliveryWindow'
+import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { masteryScopeKey } from './learnV2MasteryScope'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
@@ -68,31 +75,37 @@ export async function readLearnDelayedCheckBinding(ctx: MutationCtx | QueryCtx, 
 export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
   current?: Doc<'studySessions'>): Promise<'completed' | 'missed' | 'cancelled' | null> {
   if (row.userId !== userId) return null
+  const pilot = hasStoredPilotScope(row)
+  if (pilot && !row.submissionId && !isCheckFailurePhase(row.phase)) return null
+  if (pilot && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, userId)) return null
   const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
   if (row.assignmentId && assignment?.userId !== userId) return null
-  const work = await resolveStoredMeasurementWork(ctx, { userId, assessment: row, session: current, assignment })
+  const work = !pilot ? await resolveStoredMeasurementWork(ctx, { userId, assessment: row, session: current, assignment }) : null
   const now = Date.now()
   const systemLate = row.reasonCode === 'missing_cold' || isLearnSystemMissingReason(row.reasonCode)
-  const terminal = ['invalid', 'cancelled', 'abandoned'].includes(row.phase)
+  const terminal = isCheckFailurePhase(row.phase)
   if (terminal) await releaseLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id })
   if (row.todayAdmission === 'open' && (row.submissionId || terminal)) {
     await transitionTodayAdmission(ctx, userId, { kind: 'release', id: row._id })
     await ctx.db.patch(row._id, { todayAdmission: 'closed' })
   }
-  if (!row.submissionId && !terminal && await usesTodayAdmissionClose(ctx, row)) return null
-  const storedToday = row.todayAdmission !== undefined
+  if (!pilot && !row.submissionId && !terminal && await usesTodayAdmissionClose(ctx, row)) return null
+  const storedToday = !pilot && row.todayAdmission !== undefined
   const missed = storedToday && isFrozenTodayMiss(row, now)
-  const status = row.submissionId ? 'completed' : systemLate || ['invalid', 'cancelled'].includes(row.phase) ? 'cancelled'
+  const status = row.submissionId ? 'completed'
+    : systemLate || ['invalid', 'cancelled'].includes(row.phase) || pilot && row.reasonCode === 'abandoned' ? 'cancelled'
+    : pilot ? (row.phase === 'abandoned' || now >= row.closeAt ? 'missed' : null)
     : missed ? 'missed' : row.phase === 'abandoned' ? 'cancelled' : null
   if (!status) return null
   const binding = storedToday || work?.fixed || systemLate
     ? await readPinnedDelayedSession(ctx, userId, row, current) : await readLearnDelayedCheckBinding(ctx, userId, row, current)
-  if (!binding || !['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(systemLate ? ['missed'] : [])].includes(binding.session.status)) return null
+  const correctMiss = systemLate || pilot && status === 'cancelled'
+  if (!binding || !['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(correctMiss ? ['missed'] : [])].includes(binding.session.status)) return null
   const { session } = binding
   if (isDedicatedLearnCheck(session) && !session.hasCompactState) await promoteLearnSession(ctx, session)
   // Operational closure keeps the accepted content and assistance revision pinned.
   await patchLearnSession(ctx, session._id, { status, ...(status === 'missed' ? { missedAt: storedToday ? row.closeAt : now, auditReasonCode: 'session_expired' }
-    : status === 'cancelled' ? { auditReasonCode: row.reasonCode ?? 'assessment_unavailable', ...(systemLate ? { missedAt: undefined } : {}) } : {}) })
+    : status === 'cancelled' ? { auditReasonCode: row.reasonCode ?? 'assessment_unavailable', ...(correctMiss ? { missedAt: undefined } : {}) } : {}) })
   return status
 }
 
@@ -101,7 +114,7 @@ export async function deleteLearnCheckBatch(ctx: MutationCtx, userId: string, ro
   for (const row of rows) {
     if (row.userId !== userId) throw new Error('Learn check deletion ownership mismatch')
     const admitted = row.todayAdmission === 'open'
-    if (admitted || LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    if (!hasStoredPilotScope(row) && (admitted || LEARN_MEASUREMENT_CAPABILITIES.responses)) {
       if (!await hasTodayReadRoom(ctx, 4)) break
       try {
         if (admitted && reasonCode === 'void_deleted' && Date.now() >= row.closeAt)
@@ -125,8 +138,10 @@ type CanvasPreparation = { providerModel?: string, pilotConfigurationVersion: st
 
 async function recordCheckCapacityMissing(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
   if (row.userId !== assignment.userId || row.assignmentId !== assignment._id) throw new Error('Learn check capacity scope conflicts')
-  if (row.submissionId || row.authoritativeAttemptId || !['preparing', 'ready', 'test_open'].includes(row.phase)) return
-  await patchLearnAssessment(ctx, row, { phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_CHECK_CAPACITY,
+  if (row.submissionId || row.authoritativeAttemptId || !['preparing', 'ready', 'test_open'].includes(row.phase)
+    || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return
+  if (hasStoredPilotScope(row)) return await settlePilotCheck(ctx, assignment, row, { kind: 'capacity_exhausted' })
+  await patchOrdinaryLearnCheckClosure(ctx, row, { phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_CHECK_CAPACITY,
     eligibleAt: undefined, revision: row.revision + 1 })
   const closed = (await ctx.db.get(row._id))!
   await finalizeLearnDelayedCheckSession(ctx, assignment.userId, closed)
@@ -137,9 +152,26 @@ export function learnCheckUsesCanvasSurface(assignment: Pick<AdmittedAssignment,
   return assignment.checkSurface ? assignment.checkSurface.surface === 'canvas' : assignment.flow === 'v2_canvas'
 }
 
+export function isPilotDelayedCanvasCheck(assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
+  return hasStoredPilotScope(row) && row.purpose.kind === 'measurement_delayed' && learnCheckUsesCanvasSurface(assignment)
+}
+
+type PlanPins = Exclude<Doc<'learnAssessmentOpportunities'>['contextPins'], { kind: 'calibration' }>
+export function plannedLearnDelayedCheckPins(pins: PlanPins) {
+  const { studyPlanId, studyPlanRevisionId, planRevision, planRecordRevision, checkSurface } = pins
+  return { kind: 'planned_measurement' as const, studyPlanId, studyPlanRevisionId, planRevision, planRecordRevision, checkSurface }
+}
+
+function canvasConfigurationVersion(assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>, preparation?: CanvasPreparation) {
+  return assignment.pilotCanvasConfigurationVersion ?? preparation?.pilotConfigurationVersion
+    ?? (row.contextPins.kind === 'session' ? row.contextPins.canvas?.pilotConfigurationVersion : undefined)
+}
+
 export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx, assignment: AdmittedAssignment,
-  row: Doc<'learnAssessmentOpportunities'>, canvasPreparation?: CanvasPreparation, dependencies?: Set<string>,
+  row: Doc<'learnAssessmentOpportunities'>, canvasPreparation?: CanvasPreparation, dependenciesOrNovelty?: Set<string> | boolean,
   sourceSnapshotIds?: Set<Id<'learnSourceSnapshots'>>): Promise<string | null> {
+  const dependencies = dependenciesOrNovelty instanceof Set ? dependenciesOrNovelty : undefined
+  const noveltyVerified = dependenciesOrNovelty === true
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery || !LEARN_MEASUREMENT_CAPABILITIES.enrollment) return 'disabled'
   const protocol = getFrozenLearnMeasurementProtocol()
   if (!protocol) return 'protocol_not_frozen'
@@ -154,53 +186,70 @@ export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx,
     || !await measurementAllocationMatches(ctx, assignment.userId, row, assignment)) return 'pins_mismatch'
   const userId = assignment.userId
   const canvasSurface = learnCheckUsesCanvasSurface(assignment)
-  if (assignment.checkSurface && learnAssessmentBoundSurface(assignment, row.contextPins) !== assignment.checkSurface.surface) return 'flow_mismatch'
-  if (assignment.checkSurface && canvasSurface && !await hasAdaptiveExperienceAccess(ctx, userId)) return 'canvas_not_admitted'
+  const pilotCanvas = isPilotDelayedCanvasCheck(assignment, row)
+  if (pilotCanvas && (assignment.baselineSha !== protocol.baselineSha || assignment.cohortVersion !== protocol.cohortVersion)) return 'protocol_not_frozen'
+  const admissionPins = pilotCanvas ? plannedLearnDelayedCheckPins(row.contextPins) : row.contextPins
+  if (assignment.checkSurface && learnAssessmentBoundSurface(assignment, admissionPins) !== assignment.checkSurface.surface) return 'flow_mismatch'
+  if (canvasSurface && (assignment.checkSurface || pilotCanvas) && !await hasAdaptiveExperienceAccess(ctx, userId)) return 'canvas_not_admitted'
   try { await requireMeasurementCapability(ctx, userId) } catch (error) {
     if (!(error instanceof MeasurementValidationError)) throw error
     return 'unknown_history'
   }
   const reason = await measurementScopeReason(ctx, userId, row, dependencies)
-    ?? await measurementFlowReason(ctx, userId, assignment.flow, row, protocol)
+    ?? (pilotCanvas ? await measurementFlowAccessReason(ctx, userId, assignment.flow, protocol)
+      : await measurementFlowReason(ctx, userId, assignment.flow, row, protocol))
     ?? await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins), row, row.scoringBinding,
-      { dependencies, checkContents: dependencies !== undefined, sourceSnapshotIds })
-    ?? (await (dependencies ? todayMeasurementCaseExposed : measurementCaseExposed)(ctx, userId, row.assessmentPins.itemPins.caseId, row._id) ? 'novel_item_unavailable' : null)
+      { dependencies, checkContents: dependencies !== undefined, sourceSnapshotIds, requireCanvasPayload: pilotCanvas })
+    ?? (hasStoredPilotScope(row) ? (noveltyVerified ? null : (await readPilotCheckDisposition(ctx, row))?.reasonCode ?? null)
+      : await (dependencies ? todayMeasurementCaseExposed : measurementCaseExposed)(ctx, userId, row.assessmentPins.itemPins.caseId, row._id) ? 'novel_item_unavailable' : null)
   if (reason) return reason
-  if (row.submissionId || ['invalid', 'abandoned', 'cancelled'].includes(row.phase)) return row.reasonCode ?? 'assessment_unavailable'
+  if (row.submissionId || row.pilotLearnerCancelledAt !== undefined || ['invalid', 'abandoned', 'cancelled'].includes(row.phase)) return row.reasonCode ?? 'assessment_unavailable'
   const existing = row.contextPins.kind === 'session' ? await readDelayedCheckSession(ctx, row.contextPins.studySessionId) : null
   const priorContent = row.contextPins.kind === 'session' ? await ctx.db.get(row.contextPins.sessionContentId) : null
-  if (row.contextPins.kind === 'session' && existing?.userId === userId && existing.assessmentOpportunityId === row._id && priorContent?.assessmentOpportunityId === row._id) {
-    if (!['ready', 'in_progress'].includes(existing.status) || priorContent.status !== 'published'
+  const bound = existing?.userId === userId && existing.assessmentOpportunityId === row._id && priorContent?.assessmentOpportunityId === row._id
+  const wasBound = pilotCanvas && (assignment.pilotCanvasConfigurationVersion !== undefined || row.pilotDeliveryWitness !== undefined
+    || existing?.assessmentOpportunityId === row._id || priorContent?.assessmentOpportunityId === row._id)
+  if (row.contextPins.kind === 'session' && (bound || wasBound)) {
+    if (!bound || !['ready', 'in_progress'].includes(existing.status) || priorContent.status !== 'published'
       || existing.revision !== row.contextPins.sessionRevision || priorContent.revision !== row.contextPins.contentRevision
       || priorContent.inputDigest !== row.contextPins.contentInputDigest || priorContent.generatorVersion !== row.contextPins.generatorVersion) return 'pins_mismatch'
-    return canvasSurface && assignment.checkSurface ? await measurementCanvasReason(ctx, userId, row) : null
+    if (pilotCanvas && learnAssessmentBoundSurface(assignment, row.contextPins) !== 'canvas') return 'flow_mismatch'
+    return canvasSurface && (assignment.checkSurface || pilotCanvas) ? await measurementCanvasReason(ctx, userId, row, pilotCanvas) : null
   }
   if (row.deliveryGrantId) return 'disclosure_unknown'
   const item = (await ctx.db.get(row.assessmentPins.itemPins.itemId))!
   if (dependencies && !await measurementPromptMatches(item, row.assessmentPins.itemPins.promptDigest)) return 'evidence_unavailable'
   if (dependencies && canvasSurface && !validateAdaptiveActivityPrimitive({ type: 'independent_application', action: 'submit_response',
     props: { prompt: item.prompt, responseFormat: 'short_text', draftPersistence: false } }).ok) return 'response_format_unavailable'
-  if (canvasSurface && (item.responseSpec.kind !== 'bounded_rubric' || !canvasPreparation && (row.contextPins.kind !== 'session' || !row.contextPins.canvas))) return 'response_format_unavailable'
+  if (canvasSurface && (item.responseSpec.kind !== 'bounded_rubric' || !pilotCanvas && !canvasPreparation && (row.contextPins.kind !== 'session' || !row.contextPins.canvas))) return 'response_format_unavailable'
   if (canvasSurface) {
-    const pilotConfigurationVersion = canvasPreparation?.pilotConfigurationVersion
-      ?? (row.contextPins.kind === 'session' ? row.contextPins.canvas?.pilotConfigurationVersion : undefined)
-    if (!await canvasPilotDecision(userId, row.scoringBinding, 'learn-adaptive.activity-contract.v1',
-      'learn-adaptive.evaluation.v1', pilotConfigurationVersion)) return assignment.checkSurface ? 'pilot_not_admitted' : 'canvas_not_admitted'
+    const pilotConfigurationVersion = canvasConfigurationVersion(assignment, row, canvasPreparation)
+    const model = row.scoringBinding.kind === 'model' ? row.scoringBinding.requestedModel : ''
+    const contract = 'learn-adaptive.activity-contract.v1', evaluation = 'learn-adaptive.evaluation.v1'
+    const allowed = hasStoredPilotScope(row)
+      ? await pilotCanvasManifestAllows(ctx, row, model, { version: pilotConfigurationVersion, contract, evaluation })
+      : await canvasPilotDecision(userId, row.scoringBinding, contract, evaluation, pilotConfigurationVersion)
+    if (!allowed) return assignment.checkSurface ? 'pilot_not_admitted' : 'canvas_not_admitted'
   }
   return null
 }
 
 export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>,
-  target?: Doc<'studySessions'>, canvasPreparation?: CanvasPreparation, dependencies?: Set<string>): Promise<Binding> {
+  target?: Doc<'studySessions'>, canvasPreparation?: CanvasPreparation, dependenciesOrNovelty?: Set<string> | boolean): Promise<Binding> {
+  const dependencies = dependenciesOrNovelty instanceof Set ? dependenciesOrNovelty : undefined
   const blocked = (reasonCode: string): Binding => ({ kind: 'blocked', reasonCode })
-  if (!dependencies && await usesTodayAdmission(ctx, row, assignment)) {
+  if (!dependencies && !hasStoredPilotScope(row) && await usesTodayAdmission(ctx, row, assignment)) {
     const { entry, reason } = await readTodayAdmission(ctx, assignment.userId, row)
     if (entry) return { kind: 'ready', sessionId: entry.studySessionId, scheduledStartAt: entry.openAt }
     if (row.todayAdmission !== 'scheduled' || Date.now() >= row.openAt) return blocked(reason ?? 'assessment_unavailable')
   }
   const sourceSnapshotIds = new Set<Id<'learnSourceSnapshots'>>()
-  const reason = await learnDelayedCheckBindingBlock(ctx, assignment, row, canvasPreparation, dependencies, sourceSnapshotIds)
-  if (reason) return blocked(reason)
+  const reason = await learnDelayedCheckBindingBlock(ctx, assignment, row, canvasPreparation, dependenciesOrNovelty, sourceSnapshotIds)
+  if (reason) {
+    if (reason === 'novel_item_unavailable' && hasStoredPilotScope(row))
+      await recordPilotCheckDenial(ctx, assignment, row, 'stimulus_exposed')
+    return blocked(reason)
+  }
   if (row.userId !== assignment.userId || row.contextPins.kind === 'calibration') return blocked('pins_mismatch')
   const existing = row.contextPins.kind === 'session' ? await readDelayedCheckSession(ctx, row.contextPins.studySessionId) : null
   const priorContent = row.contextPins.kind === 'session' ? await ctx.db.get(row.contextPins.sessionContentId) : null
@@ -219,7 +268,9 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   if (row.purpose.kind !== 'measurement_delayed' && !cold || row.assessmentPins.kind !== 'measurement') return blocked('pins_mismatch')
   const userId = assignment.userId
   const canvasSurface = learnCheckUsesCanvasSurface(assignment)
+  const pilotCanvas = isPilotDelayedCanvasCheck(assignment, row)
   if (row.contextPins.kind === 'session' && existing?.userId === userId && existing.assessmentOpportunityId === row._id && priorContent?.assessmentOpportunityId === row._id) {
+    await recordPilotDeliveryWitness(ctx, row)
     await retainLearnAssessmentPlanPin(ctx, row, { sourceSnapshotIds: [...sourceSnapshotIds] })
     if (row.todayAdmission !== undefined) await promoteLearnSession(ctx, existing)
     return { kind: 'ready', sessionId: existing._id, scheduledStartAt: existing.scheduledStartAt }
@@ -231,8 +282,9 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   if (!claims) throwLearnReadBudgetExceeded()
   const timezone = row.purpose.kind === 'measurement_delayed' ? row.purpose.clock.timezone : assignment.enrollmentTimezone
   const purpose = cold ? 'measurement_cold' as const : 'measurement_delayed' as const
-  const pilotConfigurationVersion = canvasPreparation?.pilotConfigurationVersion
-    ?? (row.contextPins.kind === 'session' ? row.contextPins.canvas?.pilotConfigurationVersion : undefined)
+  const pilotConfigurationVersion = canvasConfigurationVersion(assignment, row, canvasPreparation)
+  const providerModel = pilotCanvas && assignment.scoringBinding.kind === 'model' ? assignment.scoringBinding.requestedModel
+    : canvasPreparation?.providerModel ?? priorContent?.providerModel
   if (target && (target.userId !== userId || target.primaryObjectiveId !== row.objectiveId
     || target.placementKind !== 'retained_review' || !['planned', 'blocked'].includes(target.status))) return blocked('pins_mismatch')
   if (target && target.studyPlanRevisionId !== row.contextPins.studyPlanRevisionId) {
@@ -245,6 +297,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
     target = undefined
   }
   const now = Date.now()
+  ctx = await withStoredPilotMembership(ctx, row)
   const sessionId = target?._id ?? await insertLearnSession(ctx, { userId, studyPlanRevisionId: row.contextPins.studyPlanRevisionId,
     primaryObjectiveId: row.objectiveId, status: 'ready', revision: 1, scheduledStartAt: row.openAt, scheduledEndAt: row.closeAt,
     timezone, placementKind: 'review', schedulingPriority: 'due_review', schedulerVersion: VERSION })
@@ -252,7 +305,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   const inputDigest = await privacyDigest([VERSION, row._id, row.assessmentPins.itemPins, sessionId, assignment.flow])
   const contentId = await ctx.db.insert('sessionContent', { userId, studySessionId: sessionId, studyPlanRevisionId: row.contextPins.studyPlanRevisionId,
     blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId, revision: 1, status: 'published', inputDigest,
-    generatorVersion: VERSION, providerModel: canvasPreparation?.providerModel ?? priorContent?.providerModel, assessmentPurpose: purpose, assessmentOpportunityId: row._id,
+    generatorVersion: VERSION, providerModel, assessmentPurpose: purpose, assessmentOpportunityId: row._id,
     createdAt: now, publishedAt: now })
   const contextPins = { kind: 'session' as const, studyPlanId: row.contextPins.studyPlanId, studyPlanRevisionId: row.contextPins.studyPlanRevisionId,
     planRevision: row.contextPins.planRevision, planRecordRevision: row.contextPins.planRecordRevision, studySessionId: sessionId, sessionRevision,
@@ -288,8 +341,12 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   const boundPins = { ...contextPins, ...(canvasPins ? { canvas: canvasPins } : {}) }
   await ctx.db.patch(row._id, { contextPins: boundPins, revision: row.revision + 1,
     ...(assignment.checkSurface ? { deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true } } : {}) })
+  const bound = (await ctx.db.get(row._id))!
+  if (pilotCanvas && (learnAssessmentBoundSurface(assignment, bound.contextPins) !== 'canvas'
+    || await measurementCanvasReason(ctx, userId, bound, true))) throw new Error('New pilot Canvas binding is unavailable')
+  await recordPilotDeliveryWitness(ctx, bound)
   await retainLearnAssessmentPlanPin(ctx, { ...row, contextPins: boundPins }, { sourceSnapshotIds: [...sourceSnapshotIds] })
-  await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(row._id))!)
+  await writeMeasurementOpportunityFact(ctx, assignment, bound)
   return { kind: 'ready', sessionId, scheduledStartAt: row.openAt }
 }
 
@@ -305,7 +362,8 @@ export async function resolveLearnRetainedShell(ctx: MutationCtx, userId: string
     if (assignment?.status === 'admitted') {
       if (assignment.protocolVersion !== protocol.version || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest)) reasonCode = 'protocol_not_frozen'
       else {
-        await materializeLearnMeasurementAssignment(ctx, assignment, protocol, Date.now())
+        if (await materializeLearnMeasurementAssignment(ctx, assignment, protocol, Date.now()) === SEPARATION_VERIFICATION_INCOMPLETE)
+          throw new ConvexError(SEPARATION_VERIFICATION_INCOMPLETE)
         const originals = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q => q.eq('userId', userId).eq('assignmentId', assignment._id)).take(9)
         const first = originals.length > 8 ? null : originals.filter(row => row.originalSlot && !row.replacesOpportunityId && row.purpose.kind === 'measurement_delayed'
           && row.openAt >= basis.acceptedAt! && isLearnRetainedPromotionTimeEligible({ previousState: 'independent', acceptedAt: row.openAt,
@@ -313,9 +371,14 @@ export async function resolveLearnRetainedShell(ctx: MutationCtx, userId: string
           .sort((a, b) => a.openAt - b.openAt || a.delayedCheckId.localeCompare(b.delayedCheckId))[0]
         if (first) {
           if (Date.now() >= first.closeAt) {
-            const closed = (await ctx.db.get(first._id))!
-            if (await usesTodayAdmissionClose(ctx, closed, assignment) && !closed.todayWindowOutcome) return null
-            reasonCode = closed.todayWindowOutcome?.reasonCode ?? closed.reasonCode ?? 'system_due_work_late'
+            if (hasStoredPilotScope(first)) {
+              const disposition = pilotCheckDisposition(first.reasonCode, first.purpose.kind)
+              reasonCode = disposition?.reasonCode ?? 'missed_window'
+            } else {
+              const closed = (await ctx.db.get(first._id))!
+              if (await usesTodayAdmissionClose(ctx, closed, assignment) && !closed.todayWindowOutcome) return null
+              reasonCode = closed.todayWindowOutcome?.reasonCode ?? closed.reasonCode ?? 'system_due_work_late'
+            }
           }
           else {
             const bound = await bindLearnDelayedCheck(ctx, assignment, first, session ?? undefined)
@@ -324,6 +387,7 @@ export async function resolveLearnRetainedShell(ctx: MutationCtx, userId: string
               return { sessionId: bound.sessionId, scheduledStartAt: bound.scheduledStartAt }
             }
             reasonCode = bound.reasonCode
+            if (reasonCode === SEPARATION_VERIFICATION_INCOMPLETE) throw new ConvexError(reasonCode)
             if (reasonCode === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
             if (reasonCode === LEARN_SYSTEM_CHECK_CAPACITY || await usesTodayAdmission(ctx, first, assignment)) {
               if (sessionId) await deleteLearnSession(ctx, sessionId)

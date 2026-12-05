@@ -3,11 +3,13 @@ import { publicReviewItem } from './lib/publicReviewItem'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v } from 'convex/values'
-import { query, mutation, internalMutation } from './_generated/server'
+import { query, mutation, internalMutation } from './lib/pilotSpaceFunctions'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
 import { computeSM2 } from './lib/sm2'
 import { updateStreakForActivity } from './learnProfile'
 import { getTodayInTimezone } from './lib/dates'
+import type { QueryCtx } from './_generated/server'
+import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
 
 function getTomorrowDate(): string {
   const d = new Date()
@@ -17,6 +19,11 @@ function getTomorrowDate(): string {
 
 function getTodayDate(): string {
   return new Date().toISOString().slice(0, 10)
+}
+
+async function ordinaryDueReviews(ctx: QueryCtx, userId: string, limit = 200) {
+  return await ctx.db.query('reviewItems').withIndex('by_userId_and_pilotScoped_and_nextReviewDate', q =>
+    q.eq('userId', userId).eq('pilotScoped', undefined).lte('nextReviewDate', getTodayDate())).take(limit)
 }
 
 export const extractFromSection = internalMutation({
@@ -34,6 +41,7 @@ export const extractFromSection = internalMutation({
 
     const roomId = ctx.db.normalizeId('flashcardRooms', flashcardBlock.entityId)
     if (!roomId) return 0
+    await assertPilotGenerationAllowed(ctx, [{ table: 'flashcardRooms', id: roomId }], args.userId)
 
     const room = LEARN_MEASUREMENT_CAPABILITIES.responses ? await ctx.db.get(roomId) : null
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && (!room || room.userId !== args.userId)) return 0
@@ -78,20 +86,12 @@ export const extractFromSection = internalMutation({
 
 const listDueForUserRead = defineTeachingRead({
   name: 'reviewItems.listDueForUser',
-  scope: async (ctx, userId) => { const rows = await ctx.db.query('reviewItems').withIndex('by_userId_and_nextReviewDate', q => q.eq('userId', userId).lte('nextReviewDate', new Date().toISOString().slice(0,10))).take(200); return await teachingReadScope(ctx, userId, rows.filter(row=>!row.flagged).map(row=>({kind:'review_item' as const,id:row._id}))) },
+  scope: async (ctx, userId) => { const rows = await ordinaryDueReviews(ctx, userId); return await teachingReadScope(ctx, userId, rows.filter(row=>!row.flagged).map(row=>({kind:'review_item' as const,id:row._id}))) },
 
   args: {},
   handler: async (ctx) => {
     const userId = await requireAuth(ctx)
-    const today = getTodayDate()
-
-    const items = await ctx.db
-      .query('reviewItems')
-      .withIndex('by_userId_and_nextReviewDate', (q) =>
-        q.eq('userId', userId).lte('nextReviewDate', today),
-      )
-      .take(200)
-
+    const items = await ordinaryDueReviews(ctx, userId)
     return items.filter((item) => !item.flagged).map(publicReviewItem)
   },
 
@@ -104,15 +104,7 @@ export const getReviewBacklogCount = query({
   handler: async (ctx) => {
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return null
-    const today = getTodayDate()
-
-    const items = await ctx.db
-      .query('reviewItems')
-      .withIndex('by_userId_and_nextReviewDate', (q) =>
-        q.eq('userId', userId).lte('nextReviewDate', today),
-      )
-      .take(500)
-
+    const items = await ordinaryDueReviews(ctx, userId, 500)
     const dueCount = items.filter((item) => !item.flagged).length
 
     const profile = await ctx.db
@@ -127,15 +119,13 @@ export const getReviewBacklogCount = query({
 
 const listDueWithContextRead = defineTeachingRead({
   name: 'reviewItems.listDueWithContext',
-  scope: async (ctx, userId) => { const rows = await ctx.db.query('reviewItems').withIndex('by_userId_and_nextReviewDate', q => q.eq('userId', userId).lte('nextReviewDate', new Date().toISOString().slice(0,10))).take(200); return await teachingReadScope(ctx, userId, rows.filter(row=>!row.flagged).map(row=>({kind:'review_item' as const,id:row._id}))) },
+  scope: async (ctx, userId) => { const rows = await ordinaryDueReviews(ctx, userId); return await teachingReadScope(ctx, userId, rows.filter(row=>!row.flagged).map(row=>({kind:'review_item' as const,id:row._id}))) },
 
   args: {
     mode: v.optional(v.union(v.literal('full'), v.literal('quick'))),
   },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
-    const today = getTodayDate()
-
     const profile = await ctx.db
       .query('learnProfile')
       .withIndex('by_userId', (q) => q.eq('userId', userId))
@@ -143,13 +133,7 @@ const listDueWithContextRead = defineTeachingRead({
     const dailyCap = profile?.dailyReviewCap ?? 50
     const cap = args.mode === 'quick' ? Math.min(10, dailyCap) : dailyCap
 
-    const items = await ctx.db
-      .query('reviewItems')
-      .withIndex('by_userId_and_nextReviewDate', (q) =>
-        q.eq('userId', userId).lte('nextReviewDate', today),
-      )
-      .take(200)
-
+    const items = await ordinaryDueReviews(ctx, userId)
     const dueItems = items.filter((item) => !item.flagged).slice(0, cap)
 
     const courseCache = new Map<string, string>()

@@ -4,7 +4,7 @@ import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion }
 import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
 import { v, type Infer } from 'convex/values'
 import type { Doc, Id } from './_generated/dataModel'
-import { action, internalMutation, internalQuery, mutation, type MutationCtx, type QueryCtx } from './_generated/server'
+import { action, internalMutation, internalQuery, mutation, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import { hasLearnV2Access, requireLearnV2MutationAccess } from './lib/learnV2Access'
 import { LEARN_V2_BLUEPRINT_LIMITS } from '../shared/learn-v2-blueprint'

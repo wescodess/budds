@@ -1,7 +1,8 @@
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v } from 'convex/values'
-import { action, internalQuery, mutation, query } from './_generated/server'
+import { internalQuery, mutation, query } from './lib/pilotSpaceFunctions'
+import { action } from './_generated/server'
 import { internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import type { QueryCtx } from './_generated/server'
@@ -9,6 +10,7 @@ import { getOptionalAuthUserId, requireAuth } from './lib/auth'
 import { createLiveFolderChecker, getLiveFolder } from './lib/folderAncestry'
 import { getOrCreateProfile } from './learnProfile'
 import { runCourseDeletionSteps } from './courseDeletion'
+import { insertPendingTask } from './tasks'
 
 export const MAX_SOURCE_DOCS = 100
 
@@ -80,16 +82,8 @@ export const create = mutation({
       })
     }
 
-    const taskId: Id<'tasks'> = await ctx.runMutation(
-      internal.tasks.createInternal,
-      {
-        userId,
-        folderId: args.folderId,
-        type: 'course-outline',
-        title: 'Generating outline...',
-        metadata: { courseId },
-      },
-    )
+    const taskId = await insertPendingTask(ctx, { userId, folderId: args.folderId,
+      type: 'course-outline', title: 'Generating outline...', metadata: { courseId } })
 
     await ctx.db.patch(courseId, { taskId })
 
@@ -99,20 +93,21 @@ export const create = mutation({
   },
 })
 
+async function ordinaryCourses(ctx: QueryCtx, userId: string) {
+  return await ctx.db.query('courses').withIndex('by_userId_and_pilotScoped', q =>
+    q.eq('userId', userId).eq('pilotScoped', undefined)).order('desc').take(100)
+}
+
 const listByUserRead = defineTeachingRead({
   name: 'courses.listByUser',
-  scope: async (ctx, userId) => { const rows = await ctx.db.query('courses').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(100); return await teachingReadScope(ctx, userId, rows.map(row => ({ kind: 'course' as const, id: row._id }))) },
+  scope: async (ctx, userId) => { const rows = await ordinaryCourses(ctx, userId); return await teachingReadScope(ctx, userId, rows.map(row => ({ kind: 'course' as const, id: row._id }))) },
 
   args: {},
   handler: async (ctx) => {
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return []
 
-    return await ctx.db
-      .query('courses')
-      .withIndex('by_userId', (q) => q.eq('userId', userId))
-      .order('desc')
-      .take(100)
+    return await ordinaryCourses(ctx, userId)
   },
 
 }, { hasContent: value => value.some(row => row.outlineSections.length > 0) })
@@ -125,11 +120,11 @@ export const getCalendarSyncPage = internalQuery({
     userId: v.string(),
     cursor: v.union(v.string(), v.null()),
   },
-  handler: async (ctx, args) => await ctx.db
-    .query('courses')
-    .withIndex('by_userId', q => q.eq('userId', args.userId))
-    .order('desc')
-    .paginate({ cursor: args.cursor, numItems: 25 }),
+  handler: async (ctx, args) => {
+    const rows = ctx.db.query('courses').withIndex('by_userId', q => q.eq('userId', args.userId)).order('desc')
+    const page = await rows.paginate({ cursor: args.cursor, numItems: 25 })
+    return { ...page, page: page.page.filter(row => row.pilotScoped !== true) }
+  },
 })
 
 const listByFolderRead = defineTeachingRead({

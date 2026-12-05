@@ -1,7 +1,8 @@
 import { v } from 'convex/values'
 import { LEARN_ARTIFACT_CLASSIFICATIONS, LEARN_ARTIFACT_LINEAGE_VERSION, LEARN_ARTIFACT_PREPARATION_VERSION, LEARN_ARTIFACT_INPUT_ADMISSION_VERSION } from '../../shared/learn-v2-artifact-lineage'
 
-const base = { userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number() }
+const base = { userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number(),
+  pilotScoped: v.optional(v.literal(true)) }
 const evidence = { evidenceStatus: v.union(v.literal('available'), v.literal('evidence_unavailable')), invalidatedAt: v.optional(v.number()) }
 export const artifactClassificationValidator = v.union(...LEARN_ARTIFACT_CLASSIFICATIONS.map(value => v.literal(value)))
 export const artifactReferenceFields = {
@@ -49,6 +50,7 @@ export const artifactValidationFields = {
   preparation: v.optional(preparationEvidence),
 }
 export const artifactLineageFields = {
+  pilotSpaceId: v.optional(v.id('learningVoids')),
   ...base, ...evidence, ...artifactReferenceFields, lineageVersion: v.literal(LEARN_ARTIFACT_LINEAGE_VERSION), manifestDigest: v.string(), classification: artifactClassificationValidator,
   authority: v.union(v.literal('server_producer'), v.literal('personal_authorship'), v.literal('legacy_record')), authorityVersion: v.string(),
   derivation: v.union(v.literal('original'), v.literal('derived')), originCount: v.number(), caseCount: v.number(), sourceCount: v.number(),

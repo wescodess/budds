@@ -1,5 +1,7 @@
+import { definePilotRoute } from '../../utils/pilot-space-route'
 import { assertTeachingCommand, createTeachingHelpGuard } from '../../utils/teaching-source-scope'
 import { createHelpAdmissionGuard } from '../../utils/learn-v2-help-admission'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { api } from "../../../convex/_generated/api";
 import type { Id } from "../../../convex/_generated/dataModel";
 import type { H3Event } from "h3";
@@ -294,7 +296,7 @@ async function startDeterministicWorkflow(
   );
 }
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   const userId = getConvexTokenIdentifier(event);
   const body = await readBody<AudioOverviewRequestBody>(event);
   assertTeachingCommand(body, { taskId: 'string', folderId: 'string', roomId: 'string', scope: 'object', preferences: 'object', voiceProfile: 'object', hostNames: 'object', idempotencyKey: 'string' });
@@ -304,12 +306,15 @@ export default defineEventHandler(async (event) => {
       statusCode: 500,
       message: "Convex client unavailable",
     });
-  const checkScope = body?.folderId
-    ? createTeachingHelpGuard(event, convexClient, { folderId: body.folderId as Id<'folders'>,
-        documentIds: body.scope?.mode === 'explicit' ? body.scope.documentIds as Id<'documents'>[] : undefined }, 'audio')
-    : createHelpAdmissionGuard(event, { kind: 'audio', ordinaryOnly: true, scope: null }, convexClient);
-  const authorizeHelp = async () => { await checkScope(); };
-  await authorizeHelp();
+  const folderId = body?.folderId as Id<'folders'> | undefined;
+  const documentIds = body?.scope?.mode === 'explicit' ? body.scope.documentIds as Id<'documents'>[] : undefined;
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    const admit = createHelpAdmissionGuard(event, { kind: 'audio', ordinaryOnly: true,
+      scope: folderId ? { references: [{ kind: 'folder', id: folderId }] } : null,
+      ...(folderId ? { audioSources: { documentIds } } : {}),
+    }, convexClient);
+    await admit();
+  }
   const config = useRuntimeConfig(event);
   const jobSecret = readConfiguredRuntimeValue(
     config.audioOverviewJobSecret,
@@ -359,6 +364,7 @@ export default defineEventHandler(async (event) => {
       result = await convexClient.mutation(api.audioOverviewJobs.request, {
         folderId: body!.folderId as Id<"folders">,
         roomId: body!.roomId as Id<"audioOverviewRooms">,
+        ...(typeof body!.taskId === 'string' ? { taskId: body!.taskId } : {}),
         scope:
           body!.scope!.mode === "explicit"
             ? {
@@ -378,6 +384,10 @@ export default defineEventHandler(async (event) => {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (/authoritative immutable revision/i.test(message)) {
+        const checkScope = createTeachingHelpGuard(event, convexClient, { folderId, documentIds }, 'audio',
+          { audioOverviewRooms: body.roomId, tasks: body.taskId });
+        const authorizeHelp = async () => { await checkScope(); };
+        await authorizeHelp();
         const repairing = await repairLegacySourceIdentities(
           event,
           convexClient,
@@ -399,9 +409,11 @@ export default defineEventHandler(async (event) => {
     result.status === "failed" ||
     result.status === "cancelled";
   if (!terminal) {
-    const authorizeJobHelp = createHelpAdmissionGuard(event, { kind: 'audio', ordinaryOnly: true,
-      scope: { references: [{ kind: 'audio_job', id: result.jobId }] } }, convexClient);
-    await authorizeJobHelp();
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      const authorizeJobHelp = createHelpAdmissionGuard(event, { kind: 'audio', ordinaryOnly: true,
+        scope: { references: [{ kind: 'audio_job', id: result.jobId }] } }, convexClient);
+      await authorizeJobHelp();
+    }
     try {
       await startDeterministicWorkflow(event, {
         jobId: String(result.jobId),

@@ -1,0 +1,2174 @@
+{
+  "accountDeletion:beginAccountDeletionForAuthUser": {
+    "status": "ok",
+    "sha256": "8a64d7e4d9dbc22463a63aa05c75e15e8880553b8a3c3e5c1fb7266c3fe970bb",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 2
+  },
+  "accountDeletion:cancelActiveAudioJobs": {
+    "status": "ok",
+    "sha256": "39884ea94444499a53d8e02894dc03d90a3ded62a43868458b0d1250c30f0274",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "accountDeletion:deleteAccountCascade": {
+    "status": "ok",
+    "sha256": "8a64d7e4d9dbc22463a63aa05c75e15e8880553b8a3c3e5c1fb7266c3fe970bb",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 2
+  },
+  "accountDeletion:deleteCurrentUser": {
+    "status": "ok",
+    "sha256": "8a64d7e4d9dbc22463a63aa05c75e15e8880553b8a3c3e5c1fb7266c3fe970bb",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 2
+  },
+  "accountDeletion:drainPendingCleanup": {
+    "status": "ok",
+    "sha256": "f75dcd51a7693ec79b748b402d9530ad42e9b9daba664fb6204f459f74d7227e",
+    "ranges": 20,
+    "rows": 0,
+    "writes": 0
+  },
+  "accountDeletion:getDeletionTombstone": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "accountDeletion:getPendingCleanup": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "accountDeletion:listPendingCleanupForUser": {
+    "status": "ok",
+    "sha256": "6a99b00318f69d9b7cab2f05da8b0de03bd595992691ae933f9117b894cc9bb7",
+    "ranges": 20,
+    "rows": 0,
+    "writes": 0
+  },
+  "accountDeletion:listPendingCleanupSweep": {
+    "status": "ok",
+    "sha256": "6a99b00318f69d9b7cab2f05da8b0de03bd595992691ae933f9117b894cc9bb7",
+    "ranges": 6,
+    "rows": 0,
+    "writes": 0
+  },
+  "accountDeletion:performConvexStorageCleanup": {
+    "status": "ok",
+    "sha256": "3cd9f1a3d0d0413c2d524e2cf1d3d8ef431ea3d056b235c423273d674825d814",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "accountDeletion:recordCleanupProgress": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "accountDeletion:recordRetry": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "accountDeletion:removePendingCleanup": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "accountDeletion:resumeStaleDeletionJobs": {
+    "status": "ok",
+    "sha256": "6d06d6f1386d71bb6008b3071cb4ecd6fcbe1da211f5f652666034761b58c433",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "accountDeletion:retryPendingCleanupRow": {
+    "status": "ok",
+    "sha256": "3cd9f1a3d0d0413c2d524e2cf1d3d8ef431ea3d056b235c423273d674825d814",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "accountDeletion:runDeletionBatch": {
+    "status": "ok",
+    "sha256": "d36ca14e6a53f876a8e05c1c8e1aabe9f720da92f4dcc65acd3e6ca715cfe26b",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "accountDeletion:stageUserEpisodesForDeletion": {
+    "status": "error",
+    "sha256": "33919b25bd0714ab2a6b5fd102f94c689dfbde89b5146bae71f5757b49e2cdc4",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "accountDeletion:sweepPendingCleanup": {
+    "status": "ok",
+    "sha256": "f09343dc38f9c101f6c3823f6531245858ed1a0ae189068f1e0dba5ce18a97fc",
+    "ranges": 6,
+    "rows": 0,
+    "writes": 0
+  },
+  "archiveMultiChat:archiveStaleConversations": {
+    "status": "ok",
+    "sha256": "93418450dfc04301f2b62784db7dd7010811b5db009aaa1061c768007313d8e7",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "audioOverviewInterjections:deleteInterjectionBatch": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 2,
+    "rows": 2,
+    "writes": 1
+  },
+  "audioOverviewInterjectionsV2:deleteInterjectionBatch": {
+    "status": "ok",
+    "sha256": "dfd22c67b225d04357e50c3eb58b72f52e32f5c2891fe14227b503e9d1bc4287",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "audioOverviewInterjectionsV2:expireStaleAttempt": {
+    "status": "ok",
+    "sha256": "8104885c6669b76769b9987e307a4cb2f560b883cdcb1e4931cd639609d44cb0",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "audioOverviewJobs:cancelForTask": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "audioOverviewJobs:cleanupStagedMedia": {
+    "status": "ok",
+    "sha256": "fc980bd8a73df29b1fbb94d6a841e50833dee498eda83c6b714d353dba9cb90c",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "audioOverviewJobs:cleanupTerminalJobs": {
+    "status": "ok",
+    "sha256": "fc980bd8a73df29b1fbb94d6a841e50833dee498eda83c6b714d353dba9cb90c",
+    "ranges": 3,
+    "rows": 0,
+    "writes": 0
+  },
+  "audioOverviewJobs:completeVerifiedTurn": {
+    "status": "error",
+    "sha256": "3ec44fc032f42b5daaf3efcbe2cd3dd2f45dac0287144c449dab15d1c97bfff2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "audioOverviewJobs:discardVerifiedTurnUpload": {
+    "status": "error",
+    "sha256": "3ec44fc032f42b5daaf3efcbe2cd3dd2f45dac0287144c449dab15d1c97bfff2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "audioOverviewJobs:getTurnUploadContext": {
+    "status": "error",
+    "sha256": "3ec44fc032f42b5daaf3efcbe2cd3dd2f45dac0287144c449dab15d1c97bfff2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "audioOverviewUploads:cleanupExpired": {
+    "status": "ok",
+    "sha256": "4f02b2dd33ba9dc60e427eca9b6a65f3847be90b5d677ef45d359c9065cd0b64",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "audioOverviewUploads:cleanupUserClaims": {
+    "status": "ok",
+    "sha256": "4f02b2dd33ba9dc60e427eca9b6a65f3847be90b5d677ef45d359c9065cd0b64",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "audioOverviewUploads:finalize": {
+    "status": "error",
+    "sha256": "a5abfa2eb3f6bf9388f0499308a6bf84ea05457d924e36a0c5709eb9b531e202",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "audioOverviewUploads:finishVerifiedAbort": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "audioOverviewUploads:getAbortContext": {
+    "status": "error",
+    "sha256": "4e3cdab0d0e1563e432ebfe9a5942dd88b9624ef88b6313b5c5f8f8abd765f33",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "audioOverviewUploads:getCompletionContext": {
+    "status": "error",
+    "sha256": "a5abfa2eb3f6bf9388f0499308a6bf84ea05457d924e36a0c5709eb9b531e202",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "audioOverviewUploads:reserveVerifiedAbort": {
+    "status": "error",
+    "sha256": "4e3cdab0d0e1563e432ebfe9a5942dd88b9624ef88b6313b5c5f8f8abd765f33",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "audioOverviewV2:deleteEpisodeBatch": {
+    "status": "ok",
+    "sha256": "dfd22c67b225d04357e50c3eb58b72f52e32f5c2891fe14227b503e9d1bc4287",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "audioOverviews:deleteFolderOverviews": {
+    "status": "error",
+    "sha256": "33919b25bd0714ab2a6b5fd102f94c689dfbde89b5146bae71f5757b49e2cdc4",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "audioOverviews:deleteOverviewBatch": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "audioOverviews:deleteUserOverviews": {
+    "status": "error",
+    "sha256": "33919b25bd0714ab2a6b5fd102f94c689dfbde89b5146bae71f5757b49e2cdc4",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarConnections:beginDisconnectForUser": {
+    "status": "ok",
+    "sha256": "df0c625c89cfe6c131d1cab3f1484704d29d4ada5c51506bdb6fcaed5f8521f8",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarConnections:beginOAuthRevoke": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarConnections:disconnect": {
+    "status": "error",
+    "sha256": "f2ae923d7fa45330277045aa9c4646c786cf645d8d8b6d5eac3aa02e27cd07af",
+    "ranges": 2,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarConnections:expireAccessTokenForCleanup": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarConnections:finalizeOAuthRevocation": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarConnections:getConnectedUserPage": {
+    "status": "error",
+    "sha256": "33919b25bd0714ab2a6b5fd102f94c689dfbde89b5146bae71f5757b49e2cdc4",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarConnections:getConnectionByIdForCleanup": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarConnections:getConnectionByUser": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarConnections:getConnectionForDisconnectByUser": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarConnections:getTokens": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarConnections:hasConnectionForUser": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarConnections:recordDisconnectBatch": {
+    "status": "ok",
+    "sha256": "8f7651f1e36d5025e90607f94872ad57e631c562ced5f664cf83bc1a9b3adfe3",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarConnections:updateTokens": {
+    "status": "error",
+    "sha256": "b19b2d66693141fded99140388223950753ed42a964ea411bd5439ad912a7f67",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEventCleanup:claim": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEventCleanup:expedite": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEventCleanup:getStatus": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEventCleanup:isOperationAvailable": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEventCleanup:processOne": {
+    "status": "ok",
+    "sha256": "295029add1ee6cd134bc2d9c61d15c95c562df822aae23486075cd1287118e67",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEventCleanup:purgeTerminal": {
+    "status": "ok",
+    "sha256": "fc980bd8a73df29b1fbb94d6a841e50833dee498eda83c6b714d353dba9cb90c",
+    "ranges": 2,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEventCleanup:recordFailure": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEventCleanup:recordSuccess": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEventCleanup:reserve": {
+    "status": "error",
+    "sha256": "8761696872f1c71f867bbcc5e96d3956d2c1d7550fc12f2167cbc62045033a2f",
+    "ranges": 2,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEventCleanup:retryDeadLetter": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEventCleanup:sweepDue": {
+    "status": "ok",
+    "sha256": "d4ae313ad15d0288e5360fdcb7d10d0009219b64777913c9df83cd860548a51c",
+    "ranges": 2,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEvents:checkMissedSessions": {
+    "status": "ok",
+    "sha256": "816cb6e9ab46fafe3e8628e33a98f45322353346e2df3fd985bd8dfd01d24636",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEvents:checkMissedSessionsForUser": {
+    "status": "error",
+    "sha256": "33919b25bd0714ab2a6b5fd102f94c689dfbde89b5146bae71f5757b49e2cdc4",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEvents:commitCreateWithCompensation": {
+    "status": "error",
+    "sha256": "8761696872f1c71f867bbcc5e96d3956d2c1d7550fc12f2167cbc62045033a2f",
+    "ranges": 2,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEvents:commitReschedule": {
+    "status": "error",
+    "sha256": "8761696872f1c71f867bbcc5e96d3956d2c1d7550fc12f2167cbc62045033a2f",
+    "ranges": 2,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEvents:commitRescheduleWithCompensation": {
+    "status": "error",
+    "sha256": "8761696872f1c71f867bbcc5e96d3956d2c1d7550fc12f2167cbc62045033a2f",
+    "ranges": 2,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEvents:continueDisconnect": {
+    "status": "ok",
+    "sha256": "98d9e14b19ba1c8eaa18e6e4b363bbf48a7b7be6dcf6fb94a74aca6feb1e2e3f",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEvents:continueSyncCalendar": {
+    "status": "error",
+    "sha256": "eaf0df1a105330f7b61985b3556a8450909493f7856f8dd13d422e69576ba022",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEvents:create": {
+    "status": "ok",
+    "sha256": "4dd958f8945d1aa4eecc73b16ac09f9feb5f1c1781301eb931e72ad11422b52a",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 1
+  },
+  "calendarEvents:createRescheduled": {
+    "status": "ok",
+    "sha256": "4dd958f8945d1aa4eecc73b16ac09f9feb5f1c1781301eb931e72ad11422b52a",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 1
+  },
+  "calendarEvents:deleteByCourse": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEvents:deleteByUser": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEvents:getAllByUserPage": {
+    "status": "error",
+    "sha256": "33919b25bd0714ab2a6b5fd102f94c689dfbde89b5146bae71f5757b49e2cdc4",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEvents:getDisconnectBatch": {
+    "status": "ok",
+    "sha256": "6a99b00318f69d9b7cab2f05da8b0de03bd595992691ae933f9117b894cc9bb7",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEvents:getMissedCandidatesPage": {
+    "status": "error",
+    "sha256": "33919b25bd0714ab2a6b5fd102f94c689dfbde89b5146bae71f5757b49e2cdc4",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEvents:getProjectionDisconnectBatch": {
+    "status": "ok",
+    "sha256": "898ee6541ce460388f05705e32c61da026d41c0da4b661c7af29d8e3436af2f4",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEvents:reserveOperationAndCalendarSlot": {
+    "status": "error",
+    "sha256": "2a5220e5531e8972078ee27bfe7ae27da2982ab21f6f33f4db5ac36ed7f41788",
+    "ranges": 2,
+    "rows": 0,
+    "writes": 0
+  },
+  "calendarEvents:startDisconnectForUser": {
+    "status": "ok",
+    "sha256": "98d9e14b19ba1c8eaa18e6e4b363bbf48a7b7be6dcf6fb94a74aca6feb1e2e3f",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "courseDeletion:claimProviderBatch": {
+    "status": "ok",
+    "sha256": "a208e648e66a1cc10e8530c71a5fdc1ab26fb059b912b5cc47ae3d2ffb9e8270",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "courseDeletion:get": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "courseDeletion:process": {
+    "status": "ok",
+    "sha256": "913a63c36b1dbeeed4c5f8c48b27d716c697f46249534c2b32966ce36088d856",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "courseDeletion:recordProviderBatch": {
+    "status": "ok",
+    "sha256": "a208e648e66a1cc10e8530c71a5fdc1ab26fb059b912b5cc47ae3d2ffb9e8270",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "courseDeletion:resumeStale": {
+    "status": "ok",
+    "sha256": "6d06d6f1386d71bb6008b3071cb4ecd6fcbe1da211f5f652666034761b58c433",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "courseDeletion:runLocalBatch": {
+    "status": "ok",
+    "sha256": "a208e648e66a1cc10e8530c71a5fdc1ab26fb059b912b5cc47ae3d2ffb9e8270",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "courseDeletion:start": {
+    "status": "ok",
+    "sha256": "8a083db11682e6f359206cc2c1be9ad0fad046dc4578dd3f22fd1597b6912116",
+    "ranges": 3,
+    "rows": 2,
+    "writes": 2
+  },
+  "courseSections:getForGeneration": {
+    "status": "ok",
+    "sha256": "0b3376e066fae9d777bc2bee417b7ea858eb13820136208b6b156acaab92640a",
+    "ranges": 3,
+    "rows": 3,
+    "writes": 0
+  },
+  "courseSections:markReady": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 2,
+    "rows": 3,
+    "writes": 1
+  },
+  "courseSections:markSectionFailed": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 2,
+    "writes": 1
+  },
+  "courses:getById": {
+    "status": "ok",
+    "sha256": "6518a35ce4c5a99887272d237b350b3f8abcab9b9b6b4195fc3c204821842a0c",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "courses:getCalendarLinkTarget": {
+    "status": "ok",
+    "sha256": "1cf8a8d5be898fe87d25aaab9272c1d5e01d8b85e9e3b4c6cd3cfbff9827da58",
+    "ranges": 2,
+    "rows": 2,
+    "writes": 0
+  },
+  "documentActions:ingestDocument": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "documentActions:ingestText": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "documentActions:performCleanupAttempt": {
+    "status": "ok",
+    "sha256": "bb15a892ee105925cbe8c6a2aadee84584e124cf49e7bee98967d908e215fb2f",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "documentActions:performPilotCleanupAttempt": null,
+  "documentActions:pollIndexingStatus": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "documentActions:startDocumentIndexing": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "documentActions:updateDocumentAiSearchMetadata": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "documents:assignDocumentIndexJob": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "documents:commitIngestionFailure": {
+    "status": "ok",
+    "sha256": "55853f175e76353f36cd84b35e90a448d8e98d10433cdb784728cbaebafa640b",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "documents:enqueueFailedDocumentCleanup": {
+    "status": "ok",
+    "sha256": "bd366a3943ea8c2eea0960d93cec10300032b1252fcae04ea433b645a7b34230",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "documents:finalizeDocumentIndexing": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "documents:getDocument": {
+    "status": "ok",
+    "sha256": "a5391682d724e492e9423309168034bd6e698acfe2cc0525c3fcbbd5ab621c69",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "documents:removeFailedDocument": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "documents:updateDocumentFilename": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 0,
+    "rows": 1,
+    "writes": 1
+  },
+  "documents:updateDocumentStatus": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 2,
+    "writes": 1
+  },
+  "flashcardRooms:createCourseScopedRoom": {
+    "status": "ok",
+    "sha256": "45d65f054f995c9f013366703536d52632fe0b02bf69e8088976a90f9cf3b5a8",
+    "ranges": 0,
+    "rows": 1,
+    "writes": 5
+  },
+  "folders:backfillFolderDefaults": {
+    "status": "ok",
+    "sha256": "d82be2b64cd959f210bb6b19aab87611d0ad84deaad7c1a0a3f6b6e15554c14c",
+    "ranges": 1,
+    "rows": 36,
+    "writes": 18
+  },
+  "folders:resumeStaleFolderDeletionJobs": {
+    "status": "ok",
+    "sha256": "6d06d6f1386d71bb6008b3071cb4ecd6fcbe1da211f5f652666034761b58c433",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "folders:runFolderDeletionBatch": {
+    "status": "ok",
+    "sha256": "a208e648e66a1cc10e8530c71a5fdc1ab26fb059b912b5cc47ae3d2ffb9e8270",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnActivityEventRetention:purgeExpiredLearnActivityEvents": {
+    "status": "ok",
+    "sha256": "924f251f6c63fe6d0024a6fea961004445b56b2e793b54f5017d92b6305e8170",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnAdaptiveAccess:setCohortEntitlement": {
+    "status": "ok",
+    "sha256": "f8eeef365a98abf325150cde3bc3b9d7836e4349f6379174e27d644b8793b906",
+    "ranges": 2,
+    "rows": 2,
+    "writes": 1
+  },
+  "learnAdaptiveActivities:commitActivityPlan": {
+    "status": "error",
+    "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+    "ranges": 5,
+    "rows": 3,
+    "writes": 0
+  },
+  "learnAdaptiveActivities:replayActivityPlan": {
+    "status": "error",
+    "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+    "ranges": 5,
+    "rows": 3,
+    "writes": 0
+  },
+  "learnAdaptiveCanvas:attachWithinBudget": {
+    "status": "ok",
+    "sha256": "df0efa89b8850c4ffb773af929b3d40de0722a8a6404dcb1066c5bacc8c281c2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnAdaptiveCanvas:deliverCanvasWithinBudget": {
+    "status": "ok",
+    "sha256": "39c3a72226057add18bdbccad366d27515cb544476935ff6062378b8cbb656df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnAdaptiveCanvas:getCanvasSubmissionAuthority": {
+    "status": "error",
+    "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+    "ranges": 5,
+    "rows": 3,
+    "writes": 0
+  },
+  "learnAdaptiveCanvas:prepareCanvasWithinBudget": {
+    "status": "ok",
+    "sha256": "df0efa89b8850c4ffb773af929b3d40de0722a8a6404dcb1066c5bacc8c281c2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnAdaptiveCanvas:recordCanvasSubmissionOutcome": {
+    "status": "error",
+    "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+    "ranges": 5,
+    "rows": 3,
+    "writes": 0
+  },
+  "learnAdaptiveCanvas:startCanvasWithinBudget": {
+    "status": "ok",
+    "sha256": "df0efa89b8850c4ffb773af929b3d40de0722a8a6404dcb1066c5bacc8c281c2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnAdaptiveCanvas:submitCanvasWithinBudget": {
+    "status": "ok",
+    "sha256": "eea0e37f1c353c662baebdc7bc31a9837ab231803a1c6691e937b66b2c183fd2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnAdaptiveCommands:detachV2CanvasHistory": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnAdaptiveCommands:redactExpiredReceiptResults": {
+    "status": "ok",
+    "sha256": "0dd027be3a7ef5e1cceac8f8e8cae4dac0b2c3499346a5ab86ceb0dbae0ed12a",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnAdaptiveCommands:runThreadDeletionJob": {
+    "status": "ok",
+    "sha256": "a208e648e66a1cc10e8530c71a5fdc1ab26fb059b912b5cc47ae3d2ffb9e8270",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnAdaptiveContributionRetention:purgeUnavailableContributions": {
+    "status": "ok",
+    "sha256": "4ad275a3392d584b53e781377050c8ea2020eef73732d6558691268224dd5c97",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnAdaptiveEvidence:getActivityEvidence": {
+    "status": "error",
+    "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+    "ranges": 5,
+    "rows": 3,
+    "writes": 0
+  },
+  "learnAdaptiveExperiment:evaluateGuardrails": {
+    "status": "error",
+    "sha256": "1ce5b3484c63ccda901d06a7da60d72ba6bba03640e057401a744e38f42a1a2d",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnAdaptiveExperiment:freezeAnalysisPlan": {
+    "status": "error",
+    "sha256": "5abd63e48ed8ff8be5111bccceffab53f5e20f49b3d53f68b6eb5645f4005cd1",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnAdaptiveExperiment:getRollbackSignal": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnAdaptiveExperiment:recordApproval": {
+    "status": "error",
+    "sha256": "06b36851cd94e5552bc86079b07402183fc1dff41eb6c12a51f87c6c768690e3",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Access:recordTodayDeliveryCoverage": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Access:setCohortEntitlement": {
+    "status": "ok",
+    "sha256": "f8eeef365a98abf325150cde3bc3b9d7836e4349f6379174e27d644b8793b906",
+    "ranges": 4,
+    "rows": 2,
+    "writes": 1
+  },
+  "learnV2Access:setTodayDeliveryAvailability": {
+    "status": "ok",
+    "sha256": "0aaef8faddf1805606bb5494e7e91b2fbff8198b5d180c678748183d60561175",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2ArtifactLineage:resolve": {
+    "status": "error",
+    "sha256": "75184c6048c19b66d547e643efef7e6c89a3d87c1f73a00f63762d905ccc1fcf",
+    "ranges": 2,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2ArtifactLineage:resolveForRecord": {
+    "status": "error",
+    "sha256": "75184c6048c19b66d547e643efef7e6c89a3d87c1f73a00f63762d905ccc1fcf",
+    "ranges": 3,
+    "rows": 2,
+    "writes": 0
+  },
+  "learnV2Assessments:deliverAssessmentStateWithinBudget": {
+    "status": "ok",
+    "sha256": "39c3a72226057add18bdbccad366d27515cb544476935ff6062378b8cbb656df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Assessments:deliverAssessmentWithinBudget": {
+    "status": "ok",
+    "sha256": "39c3a72226057add18bdbccad366d27515cb544476935ff6062378b8cbb656df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Assessments:grantWithinBudget": {
+    "status": "ok",
+    "sha256": "b95116f22a20cf5eb202790858c5f97863a17e900eabc855e3130d1620b2a3af",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Assistance:authorizeFileChat": null,
+  "learnV2Blueprints:beginBlueprintGeneration": {
+    "status": "error",
+    "sha256": "6a61be65d637d1f2b9c4bc56d2f750a77a7427097364ec536a19440bb3a4105e",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Blueprints:blockBlueprintGeneration": {
+    "status": "error",
+    "sha256": "6a61be65d637d1f2b9c4bc56d2f750a77a7427097364ec536a19440bb3a4105e",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Blueprints:commitBlueprintCandidate": {
+    "status": "error",
+    "sha256": "6a61be65d637d1f2b9c4bc56d2f750a77a7427097364ec536a19440bb3a4105e",
+    "ranges": 3,
+    "rows": 1,
+    "writes": 0
+  },
+  "learnV2Blueprints:executeBlueprintGeneration": {
+    "status": "error",
+    "sha256": "6a61be65d637d1f2b9c4bc56d2f750a77a7427097364ec536a19440bb3a4105e",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Blueprints:failBlueprintGeneration": {
+    "status": "error",
+    "sha256": "6a61be65d637d1f2b9c4bc56d2f750a77a7427097364ec536a19440bb3a4105e",
+    "ranges": 3,
+    "rows": 1,
+    "writes": 0
+  },
+  "learnV2Blueprints:getBlueprintGenerationInput": {
+    "status": "error",
+    "sha256": "6a61be65d637d1f2b9c4bc56d2f750a77a7427097364ec536a19440bb3a4105e",
+    "ranges": 3,
+    "rows": 1,
+    "writes": 0
+  },
+  "learnV2Blueprints:leaseBlueprintGeneration": {
+    "status": "error",
+    "sha256": "6a61be65d637d1f2b9c4bc56d2f750a77a7427097364ec536a19440bb3a4105e",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Blueprints:markBlueprintProviderDispatchStarted": {
+    "status": "error",
+    "sha256": "7b679f802d97b9ae2df9cfeaeb2210ebf8370ed4273b7faec7073eb94da10e06",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Blueprints:recoverExpiredBlueprintJobs": {
+    "status": "ok",
+    "sha256": "4f02b2dd33ba9dc60e427eca9b6a65f3847be90b5d677ef45d359c9065cd0b64",
+    "ranges": 2,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Blueprints:resolveProviderOutcomeUnknown": {
+    "status": "error",
+    "sha256": "6a61be65d637d1f2b9c4bc56d2f750a77a7427097364ec536a19440bb3a4105e",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Blueprints:terminalizeBlueprintGeneration": {
+    "status": "ok",
+    "sha256": "3e90b9333c07348e53e77ecde7d1d8ac9a80daf28d1a019efadc5bd907fac71d",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Calendar:claimProviderCreate": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Calendar:commitProjection": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Calendar:getProjectionInput": {
+    "status": "error",
+    "sha256": "abe6a75ea5294f98c2b06303279eb2401a56adae31cd989105a0d669b6e8f8df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Calendar:markProjectionFailed": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Calendar:markProjectionReconciliationNeeded": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Calendar:markProviderCreateAmbiguous": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Calendar:reserveProjection": {
+    "status": "error",
+    "sha256": "abe6a75ea5294f98c2b06303279eb2401a56adae31cd989105a0d669b6e8f8df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:acceptWebhookHint": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:checkpointSyncPage": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:clearStoppedWatch": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:commitSyncToken": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:commitWatch": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:expireProposals": {
+    "status": "ok",
+    "sha256": "995363bdcdbbe94c22b2bff5ae73085d899af436962f1e5f6195e00d7a1fad16",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:getConnectionForSync": {
+    "status": "error",
+    "sha256": "abe6a75ea5294f98c2b06303279eb2401a56adae31cd989105a0d669b6e8f8df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:getMaintenanceCandidates": {
+    "status": "ok",
+    "sha256": "8922711ed470963679b70fb516d48a7e93bc902085c6f4f56fcabdb331fa9f2c",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:getWatchStopBatch": {
+    "status": "ok",
+    "sha256": "6a99b00318f69d9b7cab2f05da8b0de03bd595992691ae933f9117b894cc9bb7",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:maintainConnections": {
+    "status": "ok",
+    "sha256": "05ef1ba00d601213c2b4407377c0ceb43532565a2a62789373b0072f4843e8f0",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:markAttention": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:markWatchStopped": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:purgeStoppedWatches": {
+    "status": "ok",
+    "sha256": "995363bdcdbbe94c22b2bff5ae73085d899af436962f1e5f6195e00d7a1fad16",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:purgeWebhookReceipts": {
+    "status": "ok",
+    "sha256": "995363bdcdbbe94c22b2bff5ae73085d899af436962f1e5f6195e00d7a1fad16",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:recordExternalChange": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:releaseSync": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:renewWatch": {
+    "status": "error",
+    "sha256": "abe6a75ea5294f98c2b06303279eb2401a56adae31cd989105a0d669b6e8f8df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:reserveSync": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:stopPendingWatches": {
+    "status": "ok",
+    "sha256": "5d277b2401bbb546e7b2eaca31736c8f0b6ef9b604ae15930da9cb7a748eb560",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2CalendarReconciliation:syncConnection": {
+    "status": "error",
+    "sha256": "abe6a75ea5294f98c2b06303279eb2401a56adae31cd989105a0d669b6e8f8df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2FolderManifests:continueCapture": {
+    "status": "ok",
+    "sha256": "41a27456f0596fa8422b6cf7fcb7552230ec33358513c533003dd7f9fc866563",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Journey:deliverCurrentMissionWithinBudget": {
+    "status": "ok",
+    "sha256": "39c3a72226057add18bdbccad366d27515cb544476935ff6062378b8cbb656df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Journey:deliverMissionWithinBudget": {
+    "status": "ok",
+    "sha256": "39c3a72226057add18bdbccad366d27515cb544476935ff6062378b8cbb656df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MapCalibration:acceptCalibrationSubmission": {
+    "status": "error",
+    "sha256": "f31f6c059462c43c8f01c68cfa80b3d3fa665491a3e3d7556dab71fee23f651d",
+    "ranges": 8,
+    "rows": 7,
+    "writes": 0
+  },
+  "learnV2MapCalibration:finishCalibrationScoringFailure": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MapCalibration:getCalibrationScoringInput": {
+    "status": "error",
+    "sha256": "3ea7fb7892ea0fbe5e49a6cf7e82f66e1d40a37050b2cfdb2d0ded956e5a994b",
+    "ranges": 3,
+    "rows": 1,
+    "writes": 0
+  },
+  "learnV2MapCalibration:markCalibrationScoringDispatched": {
+    "status": "error",
+    "sha256": "3ea7fb7892ea0fbe5e49a6cf7e82f66e1d40a37050b2cfdb2d0ded956e5a994b",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MapCalibration:recordCalibrationAttempt": {
+    "status": "error",
+    "sha256": "58f33b34055bdc17df8800e71450bbeed21aaa7121b6aaf115f42e3c6e70ce1d",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MapCalibration:reserveCalibrationScoring": {
+    "status": "error",
+    "sha256": "14e51ee5f90063dede71f4e3fdb43bae55fb5442ab4cca2c33c123da9dea5638",
+    "ranges": 8,
+    "rows": 6,
+    "writes": 0
+  },
+  "learnV2Mastery:acceptCompatibilityMasterySubmission": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 14,
+    "rows": 11,
+    "writes": 0
+  },
+  "learnV2Mastery:acceptCompatibilityWithinBudget": {
+    "status": "ok",
+    "sha256": "eea0e37f1c353c662baebdc7bc31a9837ab231803a1c6691e937b66b2c183fd2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:acceptMasteryWithinBudget": {
+    "status": "ok",
+    "sha256": "eea0e37f1c353c662baebdc7bc31a9837ab231803a1c6691e937b66b2c183fd2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:acceptStoredTodayMasterySubmission": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 15,
+    "rows": 12,
+    "writes": 0
+  },
+  "learnV2Mastery:acceptStoredTodayWithinBudget": {
+    "status": "ok",
+    "sha256": "eea0e37f1c353c662baebdc7bc31a9837ab231803a1c6691e937b66b2c183fd2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:authorizeMasteryScoringIo": {
+    "status": "error",
+    "sha256": "80287ce9cfdd8b49edac63a309f05310215f07c824dae5e7ea6d1d2e286d1e05",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:beginMasteryScoring": {
+    "status": "error",
+    "sha256": "d025ced5cc97b03121cb8c43720d9ebf2a204f7f3cfef454644bf661ec82eb31",
+    "ranges": 10,
+    "rows": 7,
+    "writes": 0
+  },
+  "learnV2Mastery:beginSealedMasteryScoring": {
+    "status": "ok",
+    "sha256": "655ef5f6960f6942bd30b99fe9781fb05d559a1ab8af7369a84e1c9d150f1dc9",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:cleanupExpiredMasteryScoringRateEvents": {
+    "status": "ok",
+    "sha256": "fc980bd8a73df29b1fbb94d6a841e50833dee498eda83c6b714d353dba9cb90c",
+    "ranges": 2,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:commitSealedMasteryAttempt": {
+    "status": "error",
+    "sha256": "06968001f1167f72d1374b5ee540074863e204ab0f32da94d0ebabc2bf999fdf",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:failSealedMasteryScoring": {
+    "status": "error",
+    "sha256": "229a381f39874ba049b20e2837fb4dd9e1ca2160a9bb04515a68512426d5e154",
+    "ranges": 4,
+    "rows": 2,
+    "writes": 0
+  },
+  "learnV2Mastery:finishMasteryScoringFailure": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:getMasteryScoringInput": {
+    "status": "error",
+    "sha256": "d025ced5cc97b03121cb8c43720d9ebf2a204f7f3cfef454644bf661ec82eb31",
+    "ranges": 9,
+    "rows": 7,
+    "writes": 0
+  },
+  "learnV2Mastery:getMasterySubmissionScoringState": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 11,
+    "rows": 9,
+    "writes": 0
+  },
+  "learnV2Mastery:getSealedMasteryAttemptOutcome": {
+    "status": "error",
+    "sha256": "76a25f4b5ed08893ca7e9667970a2450462c08617cf5db1c3efaf6f2eb5ff6a1",
+    "ranges": 4,
+    "rows": 1,
+    "writes": 0
+  },
+  "learnV2Mastery:getSealedMasteryScoringInput": {
+    "status": "error",
+    "sha256": "06968001f1167f72d1374b5ee540074863e204ab0f32da94d0ebabc2bf999fdf",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:markMasteryScoringDispatched": {
+    "status": "error",
+    "sha256": "80287ce9cfdd8b49edac63a309f05310215f07c824dae5e7ea6d1d2e286d1e05",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:recordMasteryAttempt": {
+    "status": "error",
+    "sha256": "58f33b34055bdc17df8800e71450bbeed21aaa7121b6aaf115f42e3c6e70ce1d",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:recordMasteryScoringPayload": {
+    "status": "error",
+    "sha256": "80287ce9cfdd8b49edac63a309f05310215f07c824dae5e7ea6d1d2e286d1e05",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:recordMasteryScoringReceipt": {
+    "status": "error",
+    "sha256": "8d4551467a7f1bdecc783190aa9c7179ed7c2fb1f30fa43958389b1f7302555f",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:recoverExpiredMasteryScoringJobs": {
+    "status": "ok",
+    "sha256": "1faeaa5d4c181802c38d8acf75df5944337ddc346aff1ad39e48865ab1ddb0d0",
+    "ranges": 2,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:registerSealedMasteryScoring": {
+    "status": "error",
+    "sha256": "8d4551467a7f1bdecc783190aa9c7179ed7c2fb1f30fa43958389b1f7302555f",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:applyTodayAuthorityChange": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:closeInvalidatedTodayAdmission": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 2,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:closeLegacyDelayedCheck": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:continueDelayedCheckSweep": {
+    "status": "ok",
+    "sha256": "e12d42c2b0037860d0c63d4dbb3f0f120aef17797d89e0d4fcfbd08d308c36bb",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep": {
+    "status": "error",
+    "sha256": "33919b25bd0714ab2a6b5fd102f94c689dfbde89b5146bae71f5757b49e2cdc4",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:listDelayedCheckFaults": {
+    "status": "ok",
+    "sha256": "6a99b00318f69d9b7cab2f05da8b0de03bd595992691ae933f9117b894cc9bb7",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:materializeDelayedCheckEligibility": {
+    "status": "ok",
+    "sha256": "ae00c9dfea7c9e6fdf43833fea170c0dfe50f686fae7f70a297fdd5d2056cc9d",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:materializeEligibilityWithinBudget": {
+    "status": "ok",
+    "sha256": "ddef1931e7345c5845227617eb67dc4ea8f357601815984e4787e7296967b371",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:processDelayedCheckWork": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:processTodayWorkBatch": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:requeueDelayedCheckWork": {
+    "status": "ok",
+    "sha256": "2888f64282ca226d13810c7170ddd5fea8127c4c209c61993af9aee53d31296f",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:retireVoidCheckWork": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:retryAdmissionWithinBudget": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:retryTodayCheckAdmission": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementItems:beginFamilyGeneration": {
+    "status": "error",
+    "sha256": "1d04c9067a6608af30b32d47bd9341b3aa93da3f832188d0dcdee27f643ddb95",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "learnV2MeasurementItems:generateFamilyCandidates": {
+    "status": "error",
+    "sha256": "c3185a976e04298ad9b318136d6d6479483ebfe120a4f998b8fab622ad99e1e0",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementItems:getUnusedReserve": {
+    "status": "error",
+    "sha256": "1d04c9067a6608af30b32d47bd9341b3aa93da3f832188d0dcdee27f643ddb95",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "learnV2MeasurementItems:getValidatedFamily": {
+    "status": "error",
+    "sha256": "1d04c9067a6608af30b32d47bd9341b3aa93da3f832188d0dcdee27f643ddb95",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "learnV2MeasurementItems:invalidateFamily": {
+    "status": "ok",
+    "sha256": "951d261a0499006e3c279216e340ca7fa74743edc9ba7859967bd7f9ba57020e",
+    "ranges": 3,
+    "rows": 8,
+    "writes": 5
+  },
+  "learnV2MeasurementItems:publishFamily": {
+    "status": "error",
+    "sha256": "c3185a976e04298ad9b318136d6d6479483ebfe120a4f998b8fab622ad99e1e0",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementItems:validateFamily": {
+    "status": "error",
+    "sha256": "c3185a976e04298ad9b318136d6d6479483ebfe120a4f998b8fab622ad99e1e0",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:beginReportSnapshot": {
+    "status": "error",
+    "sha256": "c37a2a951a24b0e2ab5fbce716eae03b7ab81f41c8d1f00e83973540b38c9983",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:buildReportBatch": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:commitBuildBatch": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 3,
+    "rows": 2,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:dailyRefresh": {
+    "status": "error",
+    "sha256": "c37a2a951a24b0e2ab5fbce716eae03b7ab81f41c8d1f00e83973540b38c9983",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:failReport": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:finalizeReport": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:pinReportOwners": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:prepareComputedReport": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 3,
+    "rows": 2,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:purgeExpiredAccessAudits": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:readBuildState": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 3,
+    "rows": 2,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:readEvidenceLinkPage": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 3,
+    "rows": 2,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:readInventoryPage": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 3,
+    "rows": 2,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:readInventoryRecord": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 3,
+    "rows": 2,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:readSourcePage": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 3,
+    "rows": 2,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:saveCellPage": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 3,
+    "rows": 2,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:saveSourcePage": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 3,
+    "rows": 2,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:sealReport": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 3,
+    "rows": 2,
+    "writes": 0
+  },
+  "learnV2MeasurementReports:validateEvidenceBatch": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 3,
+    "rows": 2,
+    "writes": 0
+  },
+  "learnV2PilotRetirement:clearInventoryFrontier": null,
+  "learnV2PilotRetirement:deleteVoid": null,
+  "learnV2PilotRetirement:readActivationInventoryPage": null,
+  "learnV2PilotRetirement:resumeStale": null,
+  "learnV2PilotRetirement:runBatch": null,
+  "learnV2PilotSpaces:assertActionTarget": null,
+  "learnV2PilotSpaces:assertRouteTarget": null,
+  "learnV2PilotSpaces:closeWithdrawnChecks": null,
+  "learnV2PilotSpaces:create": null,
+  "learnV2PilotSpaces:get": null,
+  "learnV2PilotSpaces:publishCanvasManifest": null,
+  "learnV2PilotSpaces:resumeStaleWithdrawals": null,
+  "learnV2PilotSpaces:withdrawProof": null,
+  "learnV2Plans:markExpiredWithinBudget": {
+    "status": "ok",
+    "sha256": "c526c392907c9396e13943a419e2ecc2f86b64892e743ace7e36da12e055f4f9",
+    "ranges": 8,
+    "rows": 7,
+    "writes": 3
+  },
+  "learnV2Plans:markSessionMissedWithinBudget": {
+    "status": "ok",
+    "sha256": "31e060a3dc7fbaeab1c3a7ee23bbe69246fde79909efd2b8703429aff42fd426",
+    "ranges": 8,
+    "rows": 7,
+    "writes": 3
+  },
+  "learnV2Plans:reflowWithinBudget": {
+    "status": "ok",
+    "sha256": "02da07d2908a5e36f219799dffbbb117f5c518de2ea669512ba7a841c914cd76",
+    "ranges": 7,
+    "rows": 5,
+    "writes": 0
+  },
+  "learnV2PostSealTeaching:publishTeaching": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 11,
+    "rows": 9,
+    "writes": 0
+  },
+  "learnV2PostSealTeaching:purgeAccess": {
+    "status": "error",
+    "sha256": "33919b25bd0714ab2a6b5fd102f94c689dfbde89b5146bae71f5757b49e2cdc4",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Responses:acceptResponseWithinBudget": {
+    "status": "ok",
+    "sha256": "eea0e37f1c353c662baebdc7bc31a9837ab231803a1c6691e937b66b2c183fd2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Responses:terminalizeResponseWithinBudget": {
+    "status": "ok",
+    "sha256": "23607aeafb6fddedf1828026a87cd3e8e57bb6d0e38f04c9d339a81d020ec098",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Retention:deleteFolderFoundation": {
+    "status": "ok",
+    "sha256": "e287607a894464234b2109e3b84e304485ad3bd4dc841650c359ab91f258b723",
+    "ranges": 11,
+    "rows": 6,
+    "writes": 2
+  },
+  "learnV2Retention:deleteVoidReportRows": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 2,
+    "writes": 1
+  },
+  "learnV2Retention:invalidateReportRows": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Retention:purgeAdaptiveCopies": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Retention:purgeContentCopies": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 2,
+    "rows": 2,
+    "writes": 1
+  },
+  "learnV2Retention:purgeExpiredResponseRejections": {
+    "status": "ok",
+    "sha256": "fc980bd8a73df29b1fbb94d6a841e50833dee498eda83c6b714d353dba9cb90c",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Retention:purgeFolderDocumentManifestHeaders": {
+    "status": "ok",
+    "sha256": "fc254a9ca998ccddb4f7ba3b2d763ab2c06720ba0b79e4623f23b27ccfa4281e",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Retention:purgeFolderDocumentSources": {
+    "status": "ok",
+    "sha256": "60c965d2599af08a0b238fbf9f20daed5893d8af8ccb34992bfb768e89586598",
+    "ranges": 15,
+    "rows": 7,
+    "writes": 2
+  },
+  "learnV2Retention:purgeFolderManifestFolder": {
+    "status": "ok",
+    "sha256": "fc254a9ca998ccddb4f7ba3b2d763ab2c06720ba0b79e4623f23b27ccfa4281e",
+    "ranges": 9,
+    "rows": 3,
+    "writes": 1
+  },
+  "learnV2Retention:purgeLegacyObjectiveCopies": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 3,
+    "rows": 1,
+    "writes": 0
+  },
+  "learnV2Retention:purgeLegacySourceCopies": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 2,
+    "rows": 1,
+    "writes": 0
+  },
+  "learnV2Retention:purgeScopedActivityCopies": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "learnV2Search:acquireDispatchLease": {
+    "status": "error",
+    "sha256": "b1af2be96f75bfeeb80dafdb3f68a295de9582a9911235347b46daacc76ccbaf",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Search:authorizeDispatch": {
+    "status": "error",
+    "sha256": "b1af2be96f75bfeeb80dafdb3f68a295de9582a9911235347b46daacc76ccbaf",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Search:cleanupExpiredUndispatched": {
+    "status": "ok",
+    "sha256": "5f6ca018bd37ed67ffc85f6f041118cd323d93e5ecf5e8b1397d08024007e6b6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Search:consume": {
+    "status": "error",
+    "sha256": "b1af2be96f75bfeeb80dafdb3f68a295de9582a9911235347b46daacc76ccbaf",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Search:markAmbiguous": {
+    "status": "error",
+    "sha256": "b1af2be96f75bfeeb80dafdb3f68a295de9582a9911235347b46daacc76ccbaf",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Search:reconcileFromUsageEvidence": {
+    "status": "error",
+    "sha256": "b1af2be96f75bfeeb80dafdb3f68a295de9582a9911235347b46daacc76ccbaf",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Search:reconcileUsageUnavailable": {
+    "status": "error",
+    "sha256": "b1af2be96f75bfeeb80dafdb3f68a295de9582a9911235347b46daacc76ccbaf",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Search:releasePreDispatch": {
+    "status": "error",
+    "sha256": "b1af2be96f75bfeeb80dafdb3f68a295de9582a9911235347b46daacc76ccbaf",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Search:replayOrReserve": {
+    "status": "error",
+    "sha256": "b2177d403170580920fa50fb65ec7ac076fd6144b297e49b4e2853eb87d97dad",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2SearchActions:reconcileSearchReservation": {
+    "status": "error",
+    "sha256": "b1af2be96f75bfeeb80dafdb3f68a295de9582a9911235347b46daacc76ccbaf",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2SessionContent:beginSessionContentGeneration": {
+    "status": "error",
+    "sha256": "4fc14b9797893511755a48b3679b81a9ef77a8783cb17e6292316dfc2f1a2a09",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2SessionContent:commitSessionContentCandidate": {
+    "status": "error",
+    "sha256": "4fc14b9797893511755a48b3679b81a9ef77a8783cb17e6292316dfc2f1a2a09",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2SessionContent:deliverStudyWithinBudget": {
+    "status": "ok",
+    "sha256": "39c3a72226057add18bdbccad366d27515cb544476935ff6062378b8cbb656df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2SessionContent:getSessionContentGenerationInput": {
+    "status": "error",
+    "sha256": "4a99c7521946b540a8e4d359a3b59a4fd5d88512c160cc3982e0712ee9d6b8ba",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2SessionContent:markSessionContentDispatchStarted": {
+    "status": "error",
+    "sha256": "4fc14b9797893511755a48b3679b81a9ef77a8783cb17e6292316dfc2f1a2a09",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2SessionContent:markSessionContentVerifierDispatchStarted": {
+    "status": "error",
+    "sha256": "4fc14b9797893511755a48b3679b81a9ef77a8783cb17e6292316dfc2f1a2a09",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2SessionContent:publishPilotLesson": null,
+  "learnV2SessionContent:recordSessionContentProviderResponse": {
+    "status": "error",
+    "sha256": "4fc14b9797893511755a48b3679b81a9ef77a8783cb17e6292316dfc2f1a2a09",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2SessionContent:startStudyWithinBudget": {
+    "status": "ok",
+    "sha256": "02da07d2908a5e36f219799dffbbb117f5c518de2ea669512ba7a841c914cd76",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2SessionContent:terminalizeSessionContentGeneration": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Sources:commitFetchResult": {
+    "status": "error",
+    "sha256": "9f4f65e096b32155fcdfa3997cd826b37ee8f9a95cc9a6f679a7dc3e73c0411a",
+    "ranges": 4,
+    "rows": 1,
+    "writes": 0
+  },
+  "learnV2Sources:prepareFolderSource": {
+    "status": "error",
+    "sha256": "52515e026c3d932f4869fd192dbdc2f04e806c800f727d267da7adefaffedff4",
+    "ranges": 6,
+    "rows": 4,
+    "writes": 0
+  },
+  "learnV2Sources:recordEvaluation": {
+    "status": "error",
+    "sha256": "52515e026c3d932f4869fd192dbdc2f04e806c800f727d267da7adefaffedff4",
+    "ranges": 6,
+    "rows": 4,
+    "writes": 0
+  },
+  "learnV2Sources:releaseFetchLease": {
+    "status": "ok",
+    "sha256": "a6518b6626784dda86ad256666c4f59752f83bbd7c4363b57b89eb0234734ec6",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Sources:replayOrAcquireFetch": {
+    "status": "error",
+    "sha256": "52515e026c3d932f4869fd192dbdc2f04e806c800f727d267da7adefaffedff4",
+    "ranges": 6,
+    "rows": 4,
+    "writes": 0
+  },
+  "learnV2Today:recordPresentationWithinBudget": {
+    "status": "ok",
+    "sha256": "2104c03cb45a23e02236c253884366d0e17a4dfd141a1ab701c02f196218c948",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "lib/adaptiveLearnAccess:checkAdaptiveJobAdmission": {
+    "status": "ok",
+    "sha256": "de55a801927f99c18da3352a3c4917019c31848874edc80701f2e589bf366410",
+    "ranges": 3,
+    "rows": 2,
+    "writes": 0
+  },
+  "migrations:migrateLegacyFlashcards": {
+    "status": "ok",
+    "sha256": "53c6149bfa9bc81bbe5c1a0dc9c4c925f8b9b383f8d748cec284aaa20d566850",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "quizGrading:claimBatch": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 11,
+    "rows": 8,
+    "writes": 0
+  },
+  "quizGrading:commitBatch": {
+    "status": "ok",
+    "sha256": "995363bdcdbbe94c22b2bff5ae73085d899af436962f1e5f6195e00d7a1fad16",
+    "ranges": 5,
+    "rows": 3,
+    "writes": 0
+  },
+  "quizGrading:dispatchBatch": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 5,
+    "rows": 3,
+    "writes": 0
+  },
+  "quizGrading:failBatch": {
+    "status": "ok",
+    "sha256": "995363bdcdbbe94c22b2bff5ae73085d899af436962f1e5f6195e00d7a1fad16",
+    "ranges": 5,
+    "rows": 3,
+    "writes": 0
+  },
+  "quizGrading:gradeAttempt": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 15,
+    "rows": 11,
+    "writes": 0
+  },
+  "quizGrading:markDispatched": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 5,
+    "rows": 3,
+    "writes": 0
+  },
+  "quizGrading:recoverBatch": {
+    "status": "ok",
+    "sha256": "995363bdcdbbe94c22b2bff5ae73085d899af436962f1e5f6195e00d7a1fad16",
+    "ranges": 5,
+    "rows": 3,
+    "writes": 0
+  },
+  "quizzes:createCourseScopedQuiz": {
+    "status": "ok",
+    "sha256": "5bb2ec5a146df665b566a2133182542e7ba39638b175fae860523ad211841761",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 2
+  },
+  "quizzes:drainQuizDeletion": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "rateLimits:cleanupExpired": {
+    "status": "ok",
+    "sha256": "fc980bd8a73df29b1fbb94d6a841e50833dee498eda83c6b714d353dba9cb90c",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "reviewItems:extractFromSection": {
+    "status": "ok",
+    "sha256": "995363bdcdbbe94c22b2bff5ae73085d899af436962f1e5f6195e00d7a1fad16",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "tasks:cleanupTerminalTasks": {
+    "status": "ok",
+    "sha256": "fc980bd8a73df29b1fbb94d6a841e50833dee498eda83c6b714d353dba9cb90c",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "tasks:complete": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "tasks:createInternal": {
+    "status": "ok",
+    "sha256": "de22d12dacf771ee27bf0c7c69369dabb3c47d9824afe01f50d6870deda1f6df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 1
+  },
+  "tasks:fail": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "tasks:updateProgress": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  }
+}

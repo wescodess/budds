@@ -1,6 +1,7 @@
 import { getLearnSession, legacyLearnSessionReads } from './learnV2SessionStates'
 import { isLearnCanvasAssessmentPaused, matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import { ConvexError, getDocumentSize } from 'convex/values'
+import { hasStoredPilotScope } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -176,18 +177,19 @@ export async function wakeTodayAdmission(ctx: MutationCtx, userId: string, inclu
 }
 
 export function isTodayDelayedAssignment(assignment: AdmittedAssignment, row: Opportunity) {
-  return row.purpose.kind === 'measurement_delayed'
+  return !hasStoredPilotScope(row) && !hasStoredPilotScope(assignment) && row.purpose.kind === 'measurement_delayed'
     && (assignment.flow === 'v2_today' || isFrozenTodayCanvasAssignment(assignment))
 }
 
 export async function usesTodayAdmission(ctx: ReadCtx, row: Opportunity, assignment?: Doc<'learnMeasurementAssignments'> | null) {
+  if (hasStoredPilotScope(row) || assignment && hasStoredPilotScope(assignment)) return false
   if (row.todayAdmission === undefined && row.phase === 'test_open' && row.deliveryGrantId && row.contextPins.kind === 'session') return false
   return await usesTodayAdmissionClose(ctx, row, assignment)
 }
 
 export async function readTodayCloseKind(ctx: ReadCtx, row: Opportunity, assignment?: Doc<'learnMeasurementAssignments'> | null,
   stored?: StoredMeasurementWork | null) {
-  if (row.purpose.kind !== 'measurement_delayed') return null
+  if (row.purpose.kind !== 'measurement_delayed' || hasStoredPilotScope(row) || assignment && hasStoredPilotScope(assignment)) return null
   if (row.todayAdmission !== undefined) return 'ledger'
   const work = stored !== undefined ? stored : row.phase !== 'preparing' && (row.workPlanPinId || row.deliveryGrantId || row.submissionId)
     ? await resolveStoredMeasurementWork(ctx, { userId: row.userId, assessment: row, assignment }) : null

@@ -1,6 +1,6 @@
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, mutation } from './_generated/server'
+import { internalMutation, mutation } from './lib/pilotSpaceFunctions'
 import { requireAuth } from './lib/auth'
 import { INTERNAL_RATE_LIMIT_PREFIX } from './lib/quizGradingLimits'
 

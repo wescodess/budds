@@ -12,6 +12,8 @@ crons.interval('rescue calendar event cleanup', { minutes: 5 }, internal.calenda
 crons.interval('purge terminal calendar event cleanup', { hours: 1 }, internal.calendarEventCleanup.purgeTerminal, {})
 crons.interval('rescue pending external cleanup', { hours: 6 }, internal.accountDeletion.sweepPendingCleanup, {})
 crons.interval('resume stale account deletion jobs', { minutes: 15 }, internal.accountDeletion.resumeStaleDeletionJobs, {})
+crons.interval('resume stale pilot retirement', { minutes: 5 }, internal.learnV2PilotRetirement.resumeStale, {})
+crons.interval('resume stale pilot proof withdrawals', { minutes: 5 }, internal.learnV2PilotSpaces.resumeStaleWithdrawals, {})
 crons.interval('resume stale course deletion jobs', { minutes: 15 }, internal.courseDeletion.resumeStale, {})
 crons.interval('resume stale folder deletion jobs', { minutes: 15 }, internal.folders.resumeStaleFolderDeletionJobs, {})
 crons.interval('cleanup distributed rate limits', { hours: 1 }, internal.rateLimits.cleanupExpired, {})

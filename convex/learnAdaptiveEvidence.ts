@@ -1,9 +1,9 @@
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { mutation } from './_generated/server'
+import { mutation } from './lib/pilotSpaceFunctions'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v } from 'convex/values'
-import { internalQuery, query, type QueryCtx } from './_generated/server'
+import { internalQuery, query, type QueryCtx } from './lib/pilotSpaceFunctions'
 import type { Id } from './_generated/dataModel'
 import { requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
 import { loadAdaptiveClaimProjection } from './lib/adaptiveClaimProjection'
@@ -11,6 +11,7 @@ import { liveEvidenceState } from './learnAdaptiveRecovery'
 import type { AdaptiveEvidenceIntegrityState } from '../shared/adaptive-claim-adapter'
 import { canReadActivityTeaching, disclosureLiterals } from './lib/learnV2AssessmentDisclosure'
 import { sanitizePublicSourceLocator } from './lib/learnV2SourceSanitization'
+import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
 
 const integrity = disclosureLiterals(['accepted', 'insufficient', 'conflicting', 'stale', 'deleted', 'unavailable'])
 const evidenceFields = {
@@ -31,6 +32,7 @@ async function readActivityEvidence(ctx: QueryCtx, userId: string, activityId: s
     .withIndex('by_userId_and_activityId', q => q.eq('userId', userId).eq('activityId', activityId))
     .unique()
   if (!activity || (expectedThreadId && activity.threadId !== expectedThreadId)) return null
+  if (!expectedThreadId) await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreadActivities', id: activity._id }], activity.userId)
 
   const thread = await ctx.db.get(activity.threadId)
   if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined) return null

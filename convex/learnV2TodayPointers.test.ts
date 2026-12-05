@@ -15,6 +15,7 @@ import { LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measuremen
 import { LEARN_CANVAS_CHECK_TIMING_VERSION, LEARN_TODAY_CHECK_POINTER_VERSION, learnCanvasCheckReceiptSchema, learnTodayCheckPointerSchema } from '../shared/learn-v2-today-check'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract'
+import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import type { Doc, Id } from './_generated/dataModel'
@@ -33,6 +34,7 @@ import { todayCheckLabel } from './lib/learnV2TodayCheckLabel'
 import * as todayAdmissions from './lib/learnV2TodayAdmission'
 import { TODAY_ADMISSION_BYTES } from './lib/learnV2TodayAdmission'
 import { replaceMeasurementOpportunity } from '../tests/fixtures/learn-v2-measurement-replacement'
+import { openOwnerCursor } from './lib/ownerCursor'
 import { runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
 import { bindCanvasCheckProjection, canvasCheckStartArgs, canvasCheckSubmitArgs } from '../app/utils/learn-canvas-check'
 import { studySessionAssistanceArgs } from '../app/utils/learn-session-requests'
@@ -75,6 +77,7 @@ function setUpPointerTest() {
   policy = { pointers: true, responses: true, enrollment: true, delivery: true, scoring: true, reports: false, evidenceRows: 64, protocol: null, scorer: null }
   LEARN_REPORT_APPROVALS.splice(0)
   vi.stubEnv('LEARN_ADAPTIVE_V2_PILOT_MANIFEST', ADAPTIVE_V2_PILOT_MANIFEST.version)
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-today-cursor-secret')
   for (const name of ['OPENROUTER_API_KEY', 'CF_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID']) vi.stubEnv(name, 'synthetic-unused')
 }
 function tearDownPointerTest() {
@@ -1977,6 +1980,160 @@ test('overflow continues across saved, ready and both scored phases without expo
   expect(await f.owner.query(api.learnV2Today.getCheckPointers, { cursor: today.checkPointers.continueCursor! })).toEqual(next)
   expect([...today.checkPointers.checks, ...next.checks].map(pointer => pointer.reference).sort()).toEqual(references.sort())
   expect(JSON.stringify([today.checkPointers, next])).not.toMatch(/scored_pass|scored_fail|criterionResults|scorePercent|feedbackCodes/)
+})
+
+test('saved pointer pages drop retiring checks from discovery and from an existing queue', async () => {
+  const f = await fixture({ fixtureKey: 'ordinary-saved-99' })
+  await f.start()
+  const savedCheck = await coldFor(f)
+  const opened = await attach(f, savedCheck)
+  const receipt = await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, opened.stage)
+  if (receipt.kind !== 'accepted') throw new Error('Expected a saved response')
+  const readyReferences = []
+  for (let i = 0; i < 8; i++) {
+    const current = await fixture({ test: f.t, fixtureKey: `retiring-pointer-ordinary-${i}` })
+    await current.start()
+    readyReferences.push((await coldFor(current)).delayedCheckId)
+  }
+
+  const pilotId = (await f.t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'retiring-pointer-pilot' }))!
+  await f.t.run(ctx => ctx.db.patch(savedCheck._id, { phase: 'cancelled' }))
+  const savedCopies = (references: string[], pilotScoped?: true) => f.t.run(async ctx => {
+    const { _id: _checkId, _creationTime: _checkTime, ...check } = (await ctx.db.get(savedCheck._id))!
+    const { _id: _responseId, _creationTime: _responseTime, ...response } = (await ctx.db.get(receipt.submissionId))!
+    if (!('assessmentOpportunityId' in response)) throw new Error('Expected Canvas assessment response')
+    for (const reference of references) {
+      const assessmentOpportunityId = await ctx.db.insert('learnAssessmentOpportunities', { ...check, learningVoidId: pilotId, delayedCheckId: reference, pilotScoped })
+      const submissionId = await ctx.db.insert('learnResponses', { ...response, learningVoidId: pilotId, assessmentOpportunityId, acceptedAt: response.acceptedAt + 1, pilotScoped })
+      await ctx.db.patch(assessmentOpportunityId, { submissionId })
+    }
+  })
+  await savedCopies(['saved-pilot-legacy'])
+  await savedCopies(['saved-pilot-indexed'], true)
+  const queue = async (cursor: string | null) => {
+    if (!cursor) throw new Error('Expected pointer continuation')
+    return JSON.parse((await openOwnerCursor('today-checks-v3', userId, cursor))!).pending
+  }
+  const first = await f.owner.query(api.learnV2Today.getCheckPointers, {})
+  expect(first.checks).toHaveLength(4)
+  expect(await queue(first.continueCursor)).toEqual(expect.arrayContaining(['saved-pilot-legacy', 'saved-pilot-indexed', savedCheck.delayedCheckId]))
+
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: pilotId })
+  const resumed = await f.owner.query(api.learnV2Today.getCheckPointers, { cursor: first.continueCursor! })
+  expect(resumed.checks).toHaveLength(4)
+  expect(await queue(resumed.continueCursor)).toEqual([savedCheck.delayedCheckId])
+
+  await savedCopies(Array.from({ length: 32 }, (_, i) => `saved-pilot-indexed-${i}`), true)
+  const fresh = await f.owner.query(api.learnV2Today.getCheckPointers, {})
+  expect(fresh.checks).toEqual(first.checks)
+  expect(await queue(fresh.continueCursor)).toEqual([savedCheck.delayedCheckId])
+  const last = await f.owner.query(api.learnV2Today.getCheckPointers, { cursor: resumed.continueCursor! })
+  expect(last).toMatchObject({ isDone: true, continueCursor: null, checks: [expect.objectContaining({ reference: savedCheck.delayedCheckId })] })
+  expect([...first.checks, ...resumed.checks].map(row => row.reference).sort()).toEqual(readyReferences.sort())
+})
+
+test('late legacy pointer exhaustion keeps the verified check and resumes unfinished discovery', async () => {
+  const f = await fixture({ fixtureKey: 'retiring-pointer-budget-201' })
+  await f.start()
+  const ready = await coldFor(f)
+  const later = await fixture({ test: f.t, fixtureKey: 'retiring-pointer-budget-202' })
+  await later.start()
+  const sealed = await coldFor(later)
+  const opened = await attach(later, sealed)
+  expect(await later.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, opened.stage)).toMatchObject({ kind: 'accepted' })
+
+  const pilotId = (await f.t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'retiring-pointer-budget' }))!
+  await f.t.run(async ctx => {
+    const { _id, _creationTime, ...row } = (await ctx.db.get(sealed._id))!
+    expect(row.phase).toBe('submitted_sealed')
+    for (let i = 0; i < 129; i++) await ctx.db.insert('learnAssessmentOpportunities', {
+      ...row, learningVoidId: pilotId, pilotScoped: undefined, delayedCheckId: `legacy-retiring-${i}`, closeAt: row.closeAt + i + 1,
+    })
+  })
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: pilotId })
+  const first = await f.owner.query(api.learnV2Today.getCheckPointers, {})
+  expect(first).toMatchObject({ status: 'available', reasonCode: 'pointer_page_budget', isDone: false,
+    continueCursor: expect.any(String), checks: [expect.objectContaining({ reference: ready.delayedCheckId })] })
+  const continuation = JSON.parse((await openOwnerCursor('today-checks-v3', userId, first.continueCursor!))!)
+  expect(continuation).toMatchObject({ position: null, mainDone: false, legacyScan: { cursor: null, shown: [ready.delayedCheckId] } })
+
+  const references = first.checks.map(row => row.reference)
+  const cursors = new Set<string>()
+  let current = first
+  while (!current.isDone) {
+    const cursor = current.continueCursor!
+    expect(cursor).toBeTruthy()
+    expect(cursors.has(cursor)).toBe(false)
+    cursors.add(cursor)
+    expect(cursors.size).toBeLessThan(12)
+    current = await f.owner.query(api.learnV2Today.getCheckPointers, { cursor })
+    expect(current.status).toBe('available')
+    references.push(...current.checks.map(row => row.reference))
+  }
+  expect(cursors.size).toBeGreaterThan(4)
+  expect(references).toEqual([ready.delayedCheckId, sealed.delayedCheckId])
+  expect(await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q =>
+    q.eq('userId', userId).eq('learningVoidId', pilotId)).take(130))).toHaveLength(129)
+  await f.t.run(async ctx => {
+    const marker = (await ctx.db.query('learnPilotFolderTombstones').withIndex('by_learningVoidId', q => q.eq('learningVoidId', pilotId)).unique())!
+    await ctx.db.patch(marker._id, { retirement: undefined })
+  })
+  expect(await f.owner.query(api.learnV2Today.getCheckPointers, { cursor: first.continueCursor! }))
+    .toMatchObject({ status: 'restart_required', reasonCode: 'cursor_scope_retired', checks: [] })
+})
+
+test('Today rejects foreign and altered cursors and retains a deleted sort boundary during legacy fallback', async () => {
+  const f = await fixture({ fixtureKey: 'retiring-pointer-boundary-290' })
+  const ready = []
+  for (let i = 0; i < 7; i++) {
+    const current = i === 0 ? f : await fixture({ test: f.t, fixtureKey: `retiring-pointer-boundary-${290 + i}` })
+    await current.start()
+    ready.push(await coldFor(current))
+  }
+  const later = await fixture({ test: f.t, fixtureKey: 'retiring-pointer-boundary-299' })
+  await later.start()
+  const sealed = await coldFor(later)
+  const opened = await attach(later, sealed)
+  expect(await later.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, opened.stage)).toMatchObject({ kind: 'accepted' })
+
+  const first = await f.owner.query(api.learnV2Today.getCheckPointers, {})
+  expect(first.checks).toHaveLength(4)
+  const cursor = first.continueCursor!
+  const payload = JSON.parse((await openOwnerCursor('today-checks-v3', userId, cursor))!)
+  const issuerBoundary = payload.position
+  expect(cursor).not.toContain(issuerBoundary.delayedCheckId)
+  const otherId = 'https://today.example|other-cursor-owner'
+  const other = f.t.withIdentity({ tokenIdentifier: otherId, subject: 'other-cursor-owner' })
+  await other.mutation(api.users.upsertUser, {})
+  await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: otherId, enabled: true })
+  expect(await other.query(api.learnV2Today.getCheckPointers, {})).toMatchObject({ status: 'available', isDone: true })
+  expect(await other.query(api.learnV2Today.getCheckPointers, { cursor })).toMatchObject({ status: 'restart_required', reasonCode: 'cursor_invalid', checks: [] })
+  const index = cursor.indexOf(':') + 2
+  const changed = `${cursor.slice(0, index)}${cursor[index] === 'a' ? 'b' : 'a'}${cursor.slice(index + 1)}`
+  expect(await f.owner.query(api.learnV2Today.getCheckPointers, { cursor: changed })).toMatchObject({ status: 'restart_required', reasonCode: 'cursor_invalid', checks: [] })
+
+  const pilotId = (await f.t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'retiring-pointer-deleted-boundary' }))!
+  await f.t.run(async ctx => {
+    const boundary = (await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q =>
+      q.eq('userId', userId).eq('delayedCheckId', issuerBoundary.delayedCheckId)).unique())!
+    await ctx.db.delete(boundary._id)
+    const { _id, _creationTime, ...row } = (await ctx.db.get(sealed._id))!
+    for (let i = 0; i < 129; i++) await ctx.db.insert('learnAssessmentOpportunities', {
+      ...row, learningVoidId: pilotId, pilotScoped: undefined, delayedCheckId: `legacy-deleted-boundary-${i}`, closeAt: issuerBoundary.closeAt - i - 1,
+    })
+  })
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: pilotId })
+  let next = await f.owner.query(api.learnV2Today.getCheckPointers, { cursor })
+  expect(next).toMatchObject({ status: 'available', reasonCode: 'pointer_page_budget', isDone: false })
+  expect(JSON.parse((await openOwnerCursor('today-checks-v3', userId, next.continueCursor!))!).position).toEqual(issuerBoundary)
+  const references = [...first.checks, ...next.checks].map(check => check.reference)
+  for (let page = 0; !next.isDone && page < 12; page++) {
+    next = await f.owner.query(api.learnV2Today.getCheckPointers, { cursor: next.continueCursor! })
+    expect(next.status).toBe('available')
+    references.push(...next.checks.map(check => check.reference))
+  }
+  expect(next.isDone).toBe(true)
+  expect(references.sort()).toEqual([...ready, sealed].map(row => row.delayedCheckId).sort())
 })
 
 test('expired unanswered candidates do not displace the first-page check before cleanup runs', async () => {
@@ -5071,6 +5228,47 @@ test.each(['assessment', 'assessment-state', 'rollback-assessment', 'rollback-as
     expect((await readTodayDomainState(f, check)).row.todayWindowOutcome).toEqual({
       closedAt: check.closeAt, reasonCode: 'system_today_authority_lost_v1',
     })
+  })
+
+test.each(['admit-help', 'deliver-help'] as const)(
+  'mixed ordinary and pilot %s during an active Today gate interruption denies with PILOT_GENERATION_OFF without mutating ordinary journals',
+  async step => {
+    const { f, check } = await presentedTodayCheck('today', 4)
+    const { row } = await readTodayDomainState(f, check)
+    const pilotVoidId = (await f.t.mutation(internal.learnV2PilotSpaces.create, {
+      tokenIdentifier: userId, idempotencyKey: `today_gate_pilot_space_${step}`,
+    }))!
+    const pilotFolderId = (await f.t.run(ctx => ctx.db.get(pilotVoidId)))!.folderId
+    const help = step === 'admit-help' ? api.learnV2Assistance.admitHelp : api.learnV2Assistance.deliverHelp
+    const eventsBefore = await f.t.run(ctx => ctx.db.query('learnMeasurementTodayWindowEvents')
+      .withIndex('by_userId_and_opportunityId_and_eventKey', q => q.eq('userId', userId).eq('opportunityId', row._id)).take(16))
+
+    await sampleTodayWindow(f, check, async () => {
+      await duringTodayGateOutage('responses', async () => {
+        expect(await f.owner.mutation(help, {
+          version: LEARN_HELP_ADMISSION_VERSION, kind: 'source', idempotencyKey: 'mixed_pilot_today_gate_12345',
+          scope: { references: [{ kind: 'learning_void', id: row.learningVoidId }, { kind: 'folder', id: pilotFolderId }] },
+        })).toEqual({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF })
+        expect(await f.owner.mutation(help, {
+          version: LEARN_HELP_ADMISSION_VERSION, kind: 'source', idempotencyKey: 'secondary_pilot_today_gate_12345',
+          scope: { references: [{ kind: 'learning_void', id: row.learningVoidId }] },
+          pilotTarget: { kind: 'learning_void', id: pilotVoidId },
+        })).toEqual({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF })
+        expect(await f.owner.mutation(help, {
+          version: LEARN_HELP_ADMISSION_VERSION, kind: 'source', idempotencyKey: 'pure_pilot_today_gate_12345',
+          scope: { references: [{ kind: 'folder', id: pilotFolderId }] },
+        })).toEqual({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF })
+      })
+    })
+
+    const pending = await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_kind_and_dueAt', q =>
+      q.eq('userId', userId).eq('kind', 'today_authority')).take(8))
+    expect(pending.filter(item => item.assessmentOpportunityId === row._id && item.todayDeliveryInterrupted === true)).toEqual([])
+    const eventsAfter = await f.t.run(ctx => ctx.db.query('learnMeasurementTodayWindowEvents')
+      .withIndex('by_userId_and_opportunityId_and_eventKey', q => q.eq('userId', userId).eq('opportunityId', row._id)).take(16))
+    expect(eventsAfter).toEqual(eventsBefore)
+    await runLearnDueCron(f.t)
+    expect((await readTodayDomainState(f, check)).row.todayWindowOutcome?.reasonCode).not.toBe('system_today_authority_lost_v1')
   })
 
 test.each(['start', 'rollback-start', 'grant', 'delivery', 'canvas-attach', 'canvas-delivery'] as const)('a refused %s between coverage samples prevents a learner miss', async step => {

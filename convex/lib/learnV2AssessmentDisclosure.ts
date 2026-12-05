@@ -26,6 +26,8 @@ import { adaptiveActivityFallbackForReason } from '../../shared/learn-adaptive-a
 import { adaptiveFixedNextPlanValidator, adaptiveOverrideOptionValidator } from '../../shared/learn-adaptive-controls'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
+import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
+import { hasStoredPilotScope, pilotMarkerForOwner, readPilotSpace } from './learnV2PilotBoundary'
 import { projectSchedulingSnapshot } from './learnV2SchedulingProjection'
 
 type ReadCtx = QueryCtx | MutationCtx
@@ -138,7 +140,10 @@ export const attemptSummary = v.object({
 })
 
 export async function canReadSourceEvidence(ctx: ReadCtx, source: Doc<'learnSourceSnapshots'>) {
-  const userId = await requireAuth(ctx)
+  return await sourceEvidenceAvailableToOwner(ctx, await requireAuth(ctx), source)
+}
+
+async function sourceEvidenceAvailableToOwner(ctx: ReadCtx, userId: string, source: Doc<'learnSourceSnapshots'>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return source.userId === userId
   if (source.userId !== userId || source.evidencePurgedAt !== undefined || (source.effectiveStatus ?? source.status) === 'unavailable') return false
   const voidRow = await ctx.db.get(source.learningVoidId)
@@ -172,7 +177,7 @@ async function sourceAvailable(ctx: ReadCtx, userId: string, id: Id<'learnSource
   const source = await ctx.db.get(id)
   return Boolean(source && source.userId === userId && source.learningVoidId === voidId
     && (source.effectiveStatus ?? source.status) === 'user_accepted' && source.rightsStatus === 'permitted'
-    && source.conflictStatus === 'clear' && await canReadSourceEvidence(ctx, source))
+    && source.conflictStatus === 'clear' && await sourceEvidenceAvailableToOwner(ctx, userId, source))
 }
 
 async function postSealSessionRevisionMatches(ctx: ReadCtx, row: Doc<'learnAssessmentOpportunities'>,
@@ -213,7 +218,11 @@ async function postSealSessionRevisionMatches(ctx: ReadCtx, row: Doc<'learnAsses
 }
 
 export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, postSeal = false): Promise<LearnAssessmentDisclosureContext | null> {
-  const userId = await requireAuth(ctx)
+  return await resolveAssessmentDisclosureContextForOwner(ctx, await requireAuth(ctx), assessmentOpportunityId, postSeal)
+}
+
+export async function resolveAssessmentDisclosureContextForOwner(ctx: ReadCtx, userId: string,
+  assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, postSeal = false): Promise<LearnAssessmentDisclosureContext | null> {
   if (LEARN_MEASUREMENT_CAPABILITIES.responses) ctx = responsePrivacyReadContext(ctx, userId)
   const row = await ctx.db.get(assessmentOpportunityId)
   if (!row || row.userId !== userId) return null
@@ -233,7 +242,10 @@ export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmen
   const sealedCancellation = postSeal && row.phase === 'cancelled' && submission?.userId === userId && submission.scopeKind === 'v2'
     && 'assessmentOpportunityId' in submission && submission.assessmentOpportunityId === row._id
     && row.deliveryGrantId !== undefined && submission.deliveryGrantId === row.deliveryGrantId
-  let accessAvailable = Boolean(owned && await getLiveFolder(ctx, userId, voidRow!.folderId))
+  const folder = owned ? await getLiveFolder(ctx, userId, voidRow!.folderId) : null
+  const inPilot = hasStoredPilotScope(row) || hasStoredPilotScope(voidRow) || hasStoredPilotScope(folder)
+  const marker = inPilot ? await pilotMarkerForOwner(ctx, userId, { learningVoidId: row.learningVoidId }) : null
+  let accessAvailable = Boolean(owned && folder && (!inPilot || marker && !marker.retirement))
   let pinsMatch = Boolean(owned && blueprint!.recordRevision === row.blueprintRecordRevision
     && objective!.depth === row.depth && (row.phase !== 'cancelled' || sealedCancellation)
     && (row.phase !== 'invalid' || postSeal && row.submissionId !== undefined) && row.invalidatedAt === undefined)
@@ -288,6 +300,13 @@ export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmen
       && item.publicationValidationId === p.publicationValidationId && ['published', 'retired'].includes(item.status))
     evidenceAvailable &&= item?.evidenceStatus === 'available' && item.invalidatedAt === undefined
     const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
+    if (inPilot || assignment?.pilotSpaceId !== undefined || item && isEqualGroupsRenderer(item.generatorVersion)) {
+      const pilot = await readPilotSpace(ctx, userId, row.learningVoidId)
+      const reservedCase = await ctx.db.get(p.caseId)
+      pinsMatch &&= Boolean(pilot && pilot.objectiveId === row.objectiveId && assignment?.pilotSpaceId === pilot.space._id
+        && reservedCase?.userId === userId && reservedCase.pilotSpaceId === pilot.space._id
+        && reservedCase.usageClass === 'measurement_reserved' && reservedCase.reservedAt !== undefined && item && isEqualGroupsRenderer(item.generatorVersion))
+    }
     const measurementPurpose = row.purpose.kind === 'measurement_cold' || row.purpose.kind === 'measurement_delayed' ? row.purpose : null
     pinsMatch &&= Boolean(measurementPurpose && measurementPurpose.assignmentId === row.assignmentId
       && assignment?.userId === userId && assignment.status === 'admitted' && assignment.learningVoidId === row.learningVoidId
@@ -319,6 +338,7 @@ export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmen
     identity = { kind: 'measurement', itemId: p.itemId, itemRevision: p.itemRevision, promptDigest: p.promptDigest }
   }
   else {
+    if (inPilot) pinsMatch = false
     const expectedKind = row.purpose.kind === 'calibration' ? 'calibration' : 'session_application'
     pinsMatch &&= row.assessmentPins.kind === expectedKind
     const links = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', row.objectiveId)).take(65)

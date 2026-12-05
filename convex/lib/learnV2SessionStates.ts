@@ -4,6 +4,7 @@ import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { hasTodayReadRoom, requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
+import { hasStoredPilotScope, isPilotWriteContext } from './learnV2PilotBoundary'
 
 export const LEARN_DELAYED_DELIVERY_VERSION = 'learn-v2.delayed-delivery.v1'
 export const MAX_LEGACY_FIXED_SESSION_READS = 4
@@ -23,7 +24,7 @@ function bounded(value: string | undefined, limit = 128) {
 function stateFields(row: SessionFields, sessionId: Session['_id'], sessionCreatedAt: number) {
   const state = {
     sessionId, sessionCreatedAt, fixed: row.schedulerVersion === LEARN_DELAYED_DELIVERY_VERSION,
-    userId: row.userId, studyPlanRevisionId: row.studyPlanRevisionId, carriedPlanRevisionId: row.carriedPlanRevisionId,
+    userId: row.userId, pilotScoped: row.pilotScoped, studyPlanRevisionId: row.studyPlanRevisionId, carriedPlanRevisionId: row.carriedPlanRevisionId,
     primaryObjectiveId: row.primaryObjectiveId, canvasColdCheckId: row.canvasColdCheckId,
     status: row.status, revision: row.revision, scheduledStartAt: row.scheduledStartAt, scheduledEndAt: row.scheduledEndAt,
     assessmentOpportunityId: row.assessmentOpportunityId, assessmentPurpose: row.assessmentPurpose, workPlanPinId: row.workPlanPinId,
@@ -146,8 +147,8 @@ export async function hasCompactOrdinarySessions(ctx: ReadCtx, userId: string) {
 export async function hasLegacyFixedSessionInventory(ctx: ReadCtx, userId: string, legacy: LegacyReads, reserve = 0) {
   if (legacy.fixedInventory !== undefined) return legacy.fixedInventory
   if (!await canReadLegacySession(ctx, legacy, reserve)) return false
-  const row = await ctx.db.query('studySessions').withIndex('by_userId_and_hasCompactState_and_schedulerVersion', q =>
-    q.eq('userId', userId).eq('hasCompactState', undefined).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).first()
+  const row = await ctx.db.query('studySessions').withIndex('by_owner_pilot_hasCompactState_schedulerVersion', q =>
+    q.eq('userId', userId).eq('pilotScoped', undefined).eq('hasCompactState', undefined).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).first()
   if (row) {
     legacy.remaining--
     legacy.sessions.set(row._id, row)
@@ -165,18 +166,19 @@ export async function promoteReadLearnLegacySessions(ctx: MutationCtx, userId: s
 }
 
 export async function promoteLearnSession(ctx: MutationCtx, row: Session) {
-  if (row.hasCompactState || await compactSession(ctx, row._id)) return
+  if (hasStoredPilotScope(row) || isPilotWriteContext(ctx) || row.hasCompactState || await compactSession(ctx, row._id)) return
   await ctx.db.insert('learnSessionStates', stateFields(row, row._id, row._creationTime))
   await ctx.db.patch(row._id, { hasCompactState: true })
   clearReadSessionState(ctx, row._id)
 }
 
 export async function insertLearnSession(ctx: MutationCtx, fields: SessionFields) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || fields.schedulerVersion !== LEARN_DELAYED_DELIVERY_VERSION && !fields.canvasColdCheckId && !fields.carriedPlanRevisionId)
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || hasStoredPilotScope(fields) || isPilotWriteContext(ctx)
+    || fields.schedulerVersion !== LEARN_DELAYED_DELIVERY_VERSION && !fields.canvasColdCheckId && !fields.carriedPlanRevisionId)
     return await ctx.db.insert('studySessions', fields)
   const sessionId = await ctx.db.insert('studySessions', { ...fields, hasCompactState: true })
   const row = (await ctx.db.get(sessionId))!
-  await ctx.db.insert('learnSessionStates', stateFields(fields, sessionId, row._creationTime))
+  await ctx.db.insert('learnSessionStates', stateFields({ ...fields, pilotScoped: row.pilotScoped }, sessionId, row._creationTime))
   clearReadSessionState(ctx, sessionId)
   return sessionId
 }
@@ -213,8 +215,8 @@ export async function patchLearnSession(ctx: MutationCtx, target: Id<'studySessi
   const previous = typeof target === 'string' ? reads?.sessions.get(id) : target
   const original = reads?.sessions.get(id)
   const updated = original ? { ...original, ...patch } : null
-  if (LEARN_MEASUREMENT_CAPABILITIES.responses && updated && (updated.canvasColdCheckId || updated.carriedPlanRevisionId
-    || updated.schedulerVersion === LEARN_DELAYED_DELIVERY_VERSION)) {
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses && updated && !hasStoredPilotScope(updated) && !isPilotWriteContext(ctx)
+    && (updated.canvasColdCheckId || updated.carriedPlanRevisionId || updated.schedulerVersion === LEARN_DELAYED_DELIVERY_VERSION)) {
     await ctx.db.insert('learnSessionStates', stateFields(updated, id, updated._creationTime))
     await ctx.db.patch(id, { hasCompactState: true, status: updated.status })
     clearReadSessionState(ctx, id)

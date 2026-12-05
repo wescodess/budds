@@ -4,6 +4,9 @@ import { describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import schema from './schema'
 import { MAX_SOURCE_DOCS } from './courses'
+import { ordinaryCalendarCourseSync } from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
+import { ORDINARY_PARITY_TEST } from '../tests/support/ordinary-parity-contract'
+import { expectWorkerParity } from '../tests/support/ordinary-parity-case'
 
 const modules = import.meta.glob('./**/*.ts')
 
@@ -394,6 +397,45 @@ describe('courses.create — learnProfile upsert', () => {
 })
 
 describe('courses read queries', () => {
+  test(`${ORDINARY_PARITY_TEST} calendar course sync reads the dev page and continuation at the same cost`, async () => {
+    const t = convexTest({ schema, modules, transactionLimits: true })
+    const { asUser, folderId } = await seedFolder(t, USER_A)
+    const userId = USER_A.tokenIdentifier
+    const { courseId } = await asUser.mutation(api.courses.create, { title: 'First course', sourceType: 'web-only', folderId })
+    await t.run(async ctx => {
+      const { _id, _creationTime, ...fields } = (await ctx.db.get(courseId))!
+      for (let index = 0; index < 25; index++) await ctx.db.insert('courses', fields)
+    })
+    const read = (cursor: string | null) => t.query(async ctx => {
+      const result = await ctx.runQuery(internal.courses.getCalendarSyncPage, { userId, cursor })
+      const metrics = await ctx.meta.getTransactionMetrics()
+      return { result, cost: { ranges: metrics.databaseQueries.used, rows: metrics.documentsRead.used, writes: metrics.documentsWritten.used } }
+    })
+    const first = await read(null)
+    expect(first.result.page).toHaveLength(25)
+    expect(first.result.isDone).toBe(false)
+    const last = await read(first.result.continueCursor)
+    expect(last.result).toMatchObject({ page: [{ _id: courseId }], isDone: true })
+    expectWorkerParity('ordinaryCalendarCourseSync', [first.cost, last.cost], ordinaryCalendarCourseSync)
+  })
+
+  test('calendar sync resumes a page issued on the dev course index', async () => {
+    const t = convexTest(schema, modules)
+    const { asUser, folderId } = await seedFolder(t, USER_A)
+    const userId = USER_A.tokenIdentifier
+    const { courseId } = await asUser.mutation(api.courses.create, { title: 'First course', sourceType: 'web-only', folderId })
+    await t.run(async ctx => {
+      const { _id, _creationTime, ...fields } = (await ctx.db.get(courseId))!
+      await ctx.db.insert('courses', { ...fields, pilotScoped: true })
+      for (let i = 0; i < 25; i++) await ctx.db.insert('courses', fields)
+    })
+    const devPage = await t.run(ctx => ctx.db.query('courses').withIndex('by_userId', q => q.eq('userId', userId))
+      .order('desc').paginate({ cursor: null, numItems: 25 }))
+    expect(devPage.isDone).toBe(false)
+    expect(await t.query(internal.courses.getCalendarSyncPage, { userId, cursor: devPage.continueCursor }))
+      .toMatchObject({ page: [{ _id: courseId }], isDone: true })
+  })
+
   test('listByUser returns only own courses ordered desc', async () => {
     const t = convexTest(schema, modules)
     const { asUser: asA, folderId: folderA } = await seedFolder(t, USER_A)

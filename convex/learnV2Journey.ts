@@ -7,11 +7,12 @@ import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { isStoredDedicatedLearnCheck, readLearnSessionPlanAuthority, readLearnOrdinaryPlanSessionPage, readLearnCarriedSessions, readLearnFixedPlanChecks, readLearnPlanLineage, resolveLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { v, type Infer } from 'convex/values'
-import { internalMutation, query, mutation } from './_generated/server'
+import { mutation, pilotInternalMutation, query } from './lib/pilotSpaceFunctions'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, withLearnReadBudget } from './lib/learnV2AuthorityReads'
 import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract'
 import type { Doc, Id } from './_generated/dataModel'
 import { observedTodayAdmission, requireLearnV2QueryAccess } from './lib/learnV2Access'
+import { hasObservedPilotAuthority, hasStoredPilotScope } from './lib/learnV2PilotBoundary'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { getScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { retainedSourceExcerpt, sourceBodyAvailable } from './lib/learnV2ResponsePrivacy'
@@ -283,6 +284,14 @@ const journeyValidator = v.object({
   mastery: v.array(v.object({ objectiveId: v.id('learnObjectives'), record: v.union(masterySummary, v.null()), attempts: v.array(attemptSummary) })),
 })
 
+async function readOrdinaryVoids(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string) {
+  const voids = ctx.db.query('learningVoids')
+  const rows = await (hasObservedPilotAuthority(ctx, userId)
+    ? voids.withIndex('by_owner_pilot', q => q.eq('userId', userId).eq('pilotScoped', undefined))
+    : voids.withIndex('by_userId', q => q.eq('userId', userId))).order('desc').take(MAX_VOIDS + 1)
+  return rows.filter(row => !hasStoredPilotScope(row))
+}
+
 export const listHub = query({
   args: {},
   returns: v.object({ status: v.optional(v.literal('unavailable')), items: v.array(v.object({ _id: v.id('learningVoids'), title: v.string(), status: voidSummary.fields.status,
@@ -295,7 +304,8 @@ export const listHub = query({
       if (enabled) ctx = learnReadContext(ctx)
       const userId = await requireLearnV2QueryAccess(ctx)
       ctx = createResponsePrivacyReadContext(ctx, userId).ctx
-      const range = ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc')
+      const range = ctx.db.query('learningVoids').withIndex('by_owner_pilot', q =>
+        q.eq('userId', userId).eq('pilotScoped', undefined)).order('desc')
       const rows = enabled ? range : await range.take(MAX_VOIDS + 1)
       if (Array.isArray(rows) && rows.length > MAX_VOIDS) throw new Error('Learn V2 Learning Void list exceeds its bounded contract')
       let visited = 0
@@ -328,7 +338,7 @@ async function mission(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], id?
 }
 
 async function currentMissionId(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, requireBounded = true) {
-  const rows = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(MAX_VOIDS + 1)
+  const rows = await readOrdinaryVoids(ctx, userId)
   if (rows.length > MAX_VOIDS) {
     if (requireBounded) throw new Error('Learn V2 Learning Void list exceeds its bounded contract')
     return null
@@ -348,7 +358,7 @@ const missionUnavailable = { admission: { version: LEARN_HELP_ADMISSION_VERSION,
 const missionDelivery = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Journey:deliverMissionWithinBudget'), args), getMissionTeaching.delivery, missionUnavailable)
 export const getMission = query({ ...getMissionTeaching.query,
   handler: (ctx, args) => withLearnReadBudget(ctx, ctx => getMissionTeaching.query.handler(ctx, args), null) })
-export const deliverMissionWithinBudget = internalMutation({ ...getMissionTeaching.delivery, ...missionDelivery.internal })
+export const deliverMissionWithinBudget = pilotInternalMutation({ ...getMissionTeaching.delivery, ...missionDelivery.internal })
 export const getMissionDelivery = mutation({ ...getMissionTeaching.delivery, ...missionDelivery.public })
 
 const getCurrentMissionTeaching = defineTeachingRead({
@@ -365,7 +375,7 @@ const getCurrentMissionTeaching = defineTeachingRead({
 const currentDelivery = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Journey:deliverCurrentMissionWithinBudget'), args), getCurrentMissionTeaching.delivery, missionUnavailable)
 export const getCurrentMission = query({ ...getCurrentMissionTeaching.query,
   handler: (ctx, args) => withLearnReadBudget(ctx, ctx => getCurrentMissionTeaching.query.handler(ctx, args), null) })
-export const deliverCurrentMissionWithinBudget = internalMutation({ ...getCurrentMissionTeaching.delivery, ...currentDelivery.internal })
+export const deliverCurrentMissionWithinBudget = pilotInternalMutation({ ...getCurrentMissionTeaching.delivery, ...currentDelivery.internal })
 export const getCurrentMissionDelivery = mutation({ ...getCurrentMissionTeaching.delivery, ...currentDelivery.public })
 
 /** A bounded, owner-scoped session handoff. Routes use this instead of

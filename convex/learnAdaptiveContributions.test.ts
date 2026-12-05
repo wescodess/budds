@@ -1,8 +1,10 @@
 /// <reference types="vite/client" />
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import { tracePrivacyReads } from '../tests/fixtures/learn-v2-privacy-reads'
 import { convexTest } from 'convex-test'
 import { afterAll, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
+import { recordContribution } from './learnAdaptive'
 import schema from './schema'
 
 const modules = import.meta.glob('./**/*.ts')
@@ -12,8 +14,37 @@ const paginationOpts = { numItems: 50, cursor: null }
 beforeEach(() => { process.env.LEARN_V2_ENABLED = 'true' })
 afterAll(() => { if (originalFlag === undefined) delete process.env.LEARN_V2_ENABLED; else process.env.LEARN_V2_ENABLED = originalFlag })
 
+test('string-valued contribution input refuses a legacy pilot chat source', async () => {
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const owner = t.withIdentity(identity)
+  const userId = identity.tokenIdentifier
+  await owner.mutation(api.users.upsertUser, {})
+  await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+  await owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+  const draft = await owner.mutation(api.learnAdaptiveDrafts.createThreadDraft, {
+    need: 'Understand photosynthesis', outcome: 'Explain it', intent: 'understand', availableTime: '25', sourceScope: { kind: 'none' }, idempotencyKey: 'pilot-source-draft',
+  })
+  if (draft.kind !== 'created') throw new Error('Expected ordinary draft')
+  const sourceId = await t.run(async ctx => {
+    const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
+    await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId })
+    const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+    await ctx.db.patch(user._id, { hasPilotAuthority: true })
+    const conversationId = await ctx.db.insert('conversations', { userId, folderId, title: 'Legacy pilot chat' })
+    return await ctx.db.insert('messages', { userId, conversationId, role: 'user', content: 'Pilot reply' })
+  })
+  const sourceRow = await t.run(ctx => ctx.db.get(sourceId))
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(sourceRow)))
+  const revision = `sha256:${[...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('')}`
+  await expect(owner.mutation(api.learnAdaptive.recordContribution, { threadId: draft.thread.id,
+    source: { feature: 'chat', id: String(sourceId), revision },
+    contributionKind: 'context', classification: 'non_factual', metadata: {}, expectedRevision: 1, idempotencyKey: 'pilot-source-submit',
+  })).rejects.toThrow('pilot_space_generation_off')
+  expect(await t.run(ctx => ctx.db.query('learningThreadContributions').first())).toBeNull()
+})
+
 test('a source-attributed contribution can be retried and exported without private content', async () => {
-  const t = convexTest(schema, modules)
+  const t = convexTest({ schema, modules, transactionLimits: true })
   const owner = t.withIdentity(identity)
   await owner.mutation(api.users.upsertUser, {})
   await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: identity.tokenIdentifier, enabled: true })
@@ -41,6 +72,12 @@ test('a source-attributed contribution can be retried and exported without priva
   const provenanceBytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(provenanceTuple))))
   expect(persisted?.provenanceKey).toBe(`sha256:${[...provenanceBytes].map(byte => byte.toString(16).padStart(2, '0')).join('')}`)
   expect(await owner.mutation(api.learnAdaptive.recordContribution, args)).toMatchObject({ kind: 'recorded', contributionId: recorded.contributionId, replayed: true })
+  await owner.run(async ctx => {
+    const { ctx: traced, stats } = tracePrivacyReads(ctx)
+    const handler = Reflect.get(recordContribution, '_handler')
+    expect(await handler(traced, args)).toMatchObject({ kind: 'recorded', contributionId: recorded.contributionId, replayed: true })
+    expect(stats.byTable['query:learnPilotFolderTombstones']).toBeUndefined()
+  })
   const listed = await owner.query(api.learnAdaptive.listThreadContributions, { threadId, paginationOpts })
   expect(listed.page).toHaveLength(1)
   expect(JSON.stringify(listed.page)).not.toContain('Private biology notes')

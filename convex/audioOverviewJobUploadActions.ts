@@ -1,7 +1,7 @@
 'use node'
 
 import { v } from 'convex/values'
-import { action } from './_generated/server'
+import { action } from './lib/pilotSpaceFunctions'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 
 const wordTimingValidator = v.object({

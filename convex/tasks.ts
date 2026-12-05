@@ -1,7 +1,7 @@
 import { publicTask } from './lib/publicTask'
-import { ConvexError, v } from 'convex/values'
+import { ConvexError, v, type Infer } from 'convex/values'
 import { internal } from './_generated/api'
-import { mutation, query, internalMutation } from './_generated/server'
+import { mutation, query, internalMutation } from './lib/pilotSpaceFunctions'
 import type { Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import {
@@ -11,6 +11,7 @@ import {
 } from './lib/audioOverviewPolicy'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, assertUnloadedPilotRoots } from './lib/learnV2PilotBoundary'
 import { createLiveFolderChecker, getLiveFolder } from './lib/folderAncestry'
 
 async function requireIdentity(ctx: QueryCtx | MutationCtx) {
@@ -85,8 +86,11 @@ export async function reserveAudioOverviewTask(
 ) {
   const folder = await getLiveFolder(ctx, userId, args.folderId)
   if (!folder) throw new Error('Folder not found')
+  assertStoredOrdinaryScope(folder)
   const room = await ctx.db.get(args.roomId)
-  if (!room || room.userId !== userId || room.folderId !== args.folderId) {
+  if (!room || room.userId !== userId) throw new Error('Audio Overview room not found')
+  if (room.folderId !== folder._id) {
+    await assertUnloadedPilotRoots(ctx, userId, [{ table: 'folders', id: room.folderId }])
     throw new Error('Audio Overview room not found')
   }
   const hostA = args.hostNames.hostA.trim().slice(0, 30)
@@ -120,6 +124,7 @@ export async function reserveAudioOverviewTask(
       if (!document || document.userId !== userId || document.status !== 'success') {
         throw new Error('Source not found or not ready')
       }
+      assertStoredOrdinaryScope(document)
       if (document.folderId !== args.folderId && !(await liveFolders.isFolderIdLive(document.folderId))) {
         throw new Error('Source not found or not ready')
       }
@@ -147,6 +152,7 @@ export async function reserveAudioOverviewTask(
     if (folderDocuments.length > AUDIO_OVERVIEW_MAX_EXPLICIT_SOURCES) {
       throw new Error('Folder scope exceeds the source limit')
     }
+    for (const document of folderDocuments) assertStoredOrdinaryScope(document)
     documents.push(...folderDocuments.map(document => ({
       documentId: document._id,
       folderId: document.folderId,
@@ -157,6 +163,11 @@ export async function reserveAudioOverviewTask(
       ...frozenSourceIdentity(document),
     })))
   }
+
+  const outside = documents.filter(document => document.folderId !== folder._id)
+  const outsideFolders = new Set(outside.map(document => document.folderId))
+  if (outsideFolders.size === 1) await assertUnloadedPilotRoots(ctx, userId, [...outsideFolders].map(id => ({ table: 'folders', id })))
+  else if (outsideFolders.size > 1) await assertPilotGenerationAllowed(ctx, outside.map(({ documentId }) => ({ table: 'documents', id: documentId })), userId)
 
   const pendingTask = await ctx.db
     .query('tasks')
@@ -209,6 +220,7 @@ export async function reserveAudioOverviewTask(
   await ctx.db.patch(user._id, { audioOverviewQuota: { date: quotaDate, count: nextUsed } })
   return {
     taskId,
+    documents,
     quota: { used: nextUsed, cap: AUDIO_OVERVIEW_DAILY_CAP, date: quotaDate },
   }
 }
@@ -340,29 +352,17 @@ export const create = mutation({
   },
 })
 
+const pendingTask = v.object({ userId: v.string(), folderId: v.optional(v.id('folders')), type: v.string(), title: v.string(), metadata: v.optional(v.any()) })
+
+export async function insertPendingTask(ctx: MutationCtx, args: Infer<typeof pendingTask>) {
+  const now = Date.now()
+  return await ctx.db.insert('tasks', { userId: args.userId, folderId: args.folderId, type: args.type, status: 'pending', title: args.title,
+    progress: 'Preparing...', metadata: args.metadata, createdAt: now, updatedAt: now })
+}
+
 export const createInternal = internalMutation({
-  args: {
-    userId: v.string(),
-    folderId: v.optional(v.id('folders')),
-    type: v.string(),
-    title: v.string(),
-    metadata: v.optional(v.any()),
-  },
-  handler: async (ctx, args) => {
-    const now = Date.now()
-    const taskId = await ctx.db.insert('tasks', {
-      userId: args.userId,
-      folderId: args.folderId,
-      type: args.type,
-      status: 'pending',
-      title: args.title,
-      progress: 'Preparing...',
-      metadata: args.metadata,
-      createdAt: now,
-      updatedAt: now,
-    })
-    return taskId
-  },
+  args: pendingTask.fields,
+  handler: insertPendingTask,
 })
 
 export const updateProgress = internalMutation({

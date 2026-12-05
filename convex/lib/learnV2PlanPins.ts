@@ -2,6 +2,7 @@ import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
+import { hasStoredPilotScope, withPilotMembership, withStoredPilotMembership } from './learnV2PilotBoundary'
 
 type ReadCtx = MutationCtx | QueryCtx
 type Plan = Doc<'studyPlanRevisions'>
@@ -9,7 +10,7 @@ type Assessment = Doc<'learnAssessmentOpportunities'>
 type Session = Doc<'studySessions'>
 type Pin = Doc<'learnPlanWorkPins'>
 type PlanReference = Pick<Pin, 'studyPlanId' | 'studyPlanRevisionId' | 'planRevision' | 'planRecordRevision'>
-type AssessmentReference = Pick<Assessment, '_id' | 'userId' | 'learningVoidId' | 'contextPins' | 'workPlanPinId'>
+type AssessmentReference = Pick<Assessment, '_id' | 'userId' | 'learningVoidId' | 'contextPins' | 'workPlanPinId' | 'pilotScoped'>
 type Catalog = Doc<'learnAssessmentCatalogs'>
 type AssessmentPinOptions = { plan?: Plan, boundSession?: boolean, sourceSnapshotIds?: Id<'learnSourceSnapshots'>[], catalog?: Catalog | null,
   legacyCarry?: NonNullable<Pin['legacyCarry']> }
@@ -120,6 +121,7 @@ async function setThreadPlanPin(ctx: MutationCtx, threadId: Id<'learningThreads'
 async function insertLearnPlanPin(ctx: MutationCtx, fields: Omit<Pin, '_id' | '_creationTime' | 'releaseDeadline'> & { releaseDeadline: number }) {
   const [root, learningVoid] = await Promise.all([ctx.db.get(fields.studyPlanId), ctx.db.get(fields.learningVoidId)])
   if (root?.userId !== fields.userId || root.learningVoidId !== fields.learningVoidId || learningVoid?.userId !== fields.userId) return undefined
+  if (hasStoredPilotScope(learningVoid)) ctx = await withPilotMembership(ctx, learningVoid.userId, learningVoid._id)
   const id = await ctx.db.insert('learnPlanWorkPins', fields)
   if (!root.hasWorkPlanPins) await ctx.db.patch(root._id, { hasWorkPlanPins: true })
   if (!learningVoid.hasWorkPlanPins) await ctx.db.patch(learningVoid._id, { hasWorkPlanPins: true })
@@ -142,6 +144,7 @@ export async function retainLearnAssessmentPlanPin(ctx: MutationCtx, row: Assess
     fixed: row.purpose.kind === 'measurement_delayed' || row.purpose.kind === 'measurement_cold',
   } : {}
   if (row.workPlanPinId) {
+    ctx = await withStoredPilotMembership(ctx, row)
     const prior = await ctx.db.get(row.workPlanPinId)
     if (!prior || prior.assessmentOpportunityId !== row._id || prior.userId !== row.userId || prior.learningVoidId !== row.learningVoidId
       || prior.studyPlanId !== ref.studyPlanId || prior.studyPlanRevisionId !== ref.studyPlanRevisionId

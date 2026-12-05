@@ -12,6 +12,7 @@ const coverage = {
     projected: ['_id', 'userId', 'sessionContentId', 'order', 'kind', 'content', 'claimOrdersJson'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'The pilot boundary checks scope before projecting teaching content.',
     },
   },
   sessionContent: {
@@ -19,6 +20,7 @@ const coverage = {
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
       status: 'Lifecycle admission is checked separately; it is not teaching content.',
+      pilotSpaceId: 'The pack proof pins this scope separately from the lesson payload.',
       providerModel: 'Provider diagnostics are not teaching content.',
       providerRequestId: 'Provider diagnostics are not teaching content.',
       createdAt: 'Creation time is operational; returned content ordering is pinned separately.',
@@ -29,12 +31,14 @@ const coverage = {
     projected: ['_id', 'userId', 'sessionContentId', 'order', 'claim', 'verifierVersion', 'confidence'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'The pilot boundary checks scope before projecting teaching content.',
     },
   },
   learnClaimSupports: {
     projected: ['_id', 'userId', 'sessionContentClaimId', 'sourceSnapshotId', 'entailment', 'verifierVersion', 'confidence', 'conflictStatus'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'The pilot boundary checks scope before projecting teaching content.',
       sourceExcerptId: 'The consumer returns snapshot identity, not excerpt identity; source access is checked by the manifest.',
       evidenceStatus: 'Current evidence availability is checked separately from the immutable pin.',
     },
@@ -44,6 +48,7 @@ const coverage = {
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
       folderId: 'Access is checked by liveFolder; a document move preserves content and history.',
+      pilotScoped: 'Pilot scope is resolved by the access boundary before the content projection.',
       filename: 'Organizational filename; backing revision, hash and object identify content.',
       status: 'Lifecycle admission is checked separately; it is not teaching content.',
       failureReason: 'Failure diagnostics are separate from current lifecycle admission.',
@@ -66,6 +71,7 @@ const coverage = {
     projected: ['_id', 'courseId', 'userId', 'order', 'title', 'knowledgeType', 'contentBlocks'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'The teaching boundary verifies the section scope separately from its payload.',
       status: 'Lifecycle admission is checked separately; it is not teaching content.',
       failureNotice: 'Failure diagnostics are separate from current lifecycle admission.',
       practiceScore: 'Learner progress does not change teaching content.',
@@ -117,6 +123,7 @@ const coverage = {
       model: 'Generation diagnostics are not teaching content.',
       shareToken: 'Sharing state does not change teaching content.',
       publishedAt: 'Publication time is operational, not content.',
+      pilotScoped: 'Pilot scope controls admission outside the teaching projection.',
     },
   },
   audioOverviewInterjections: {
@@ -132,6 +139,7 @@ const coverage = {
     projected: ['_id', 'userId', 'audioOverviewId', 'episodeId', 'sourceManifestId', 'jobId', 'insertedAfterTurnIndex', 'utteranceCount', 'artifactId', 'audioProfileId', 'audioProfileVersion', 'renderer', 'hostAVoice', 'hostBVoice'],
     excluded: {
       _creationTime: 'Readiness, quota, retry or provider diagnostics are independent of the generated answer pin.',
+      pilotScoped: 'The access boundary checks pilot scope before projecting the answer.',
       question: 'Learner question remains owner work, outside teaching identity and cases.',
       idempotencyKey: 'Readiness, quota, retry or provider diagnostics are independent of the generated answer pin.',
       model: 'Readiness, quota, retry or provider diagnostics are independent of the generated answer pin.',
@@ -172,6 +180,7 @@ const coverage = {
     projected: ['_id', 'userId', 'threadId', 'activityId', 'artifactKind', 'revision', 'title', 'summary', 'r2ObjectKey'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'The pilot boundary checks scope before projecting teaching content.',
       status: 'Lifecycle admission is checked separately; it is not teaching content.',
       createdAt: 'Creation time is operational; returned content ordering is pinned separately.',
       updatedAt: 'Update time does not change teaching content.',
@@ -181,6 +190,7 @@ const coverage = {
     projected: ['_id', 'userId', 'learningVoidId', 'blueprintRevisionId', 'objectiveId', 'blueprintRecordRevision', 'assessmentContractVersion', 'assessmentContractDigest', 'depth', 'familyId', 'familyRevision', 'itemKey', 'revision', 'caseId', 'formLabel', 'reserve', 'prompt', 'declaredStimulus', 'promptDigest', 'responseSpec', 'scoringSpecId', 'scoringSpecRevision', 'scoringSpecDigest', 'generatorVersion', 'generationJobId', 'inputDigest', 'supportManifestDigest', 'publicationValidationId'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'Assessment admission verifies the item scope against the live Void.',
       storageVersion: 'Storage format marker, not teaching content.',
       createdAt: 'Creation time is operational; returned content ordering is pinned separately.',
       evidenceStatus: 'Current evidence availability is checked separately from the immutable pin.',
@@ -193,6 +203,7 @@ const coverage = {
     projected: ['_id', 'userId', 'learningVoidId', 'blueprintRevisionId', 'objectiveId', 'blueprintRecordRevision', 'assessmentContractVersion', 'assessmentContractDigest', 'depth', 'familyKey', 'revision', 'recordRevision', 'equivalenceVersion', 'equivalenceDescriptor', 'coreFormCount', 'totalFormCount', 'validationId', 'validationArtifactDigest'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'Family admission verifies the family scope against the live Void.',
       hasTodayAuthorities: 'Internal marker for journaling family evidence loss to affected Today checks.',
       storageVersion: 'Storage format marker, not teaching content.',
       createdAt: 'Creation time is operational; returned content ordering is pinned separately.',
@@ -200,12 +211,15 @@ const coverage = {
       invalidatedAt: 'Revocation marker is checked separately from the immutable pin.',
       status: 'Lifecycle admission is checked separately; it is not teaching content.',
       reasonCode: 'Lifecycle diagnostics are separate from immutable content.',
+      pilotSpaceId: 'Family authority is verified against the live Void.',
+      pilotReserve: 'Selects the optional form before staging. Published form membership is validated separately.',
     },
   },
   learnMeasurementScoringSpecs: {
     projected: ['_id', 'userId', 'learningVoidId', 'blueprintRevisionId', 'objectiveId', 'blueprintRecordRevision', 'assessmentContractVersion', 'assessmentContractDigest', 'depth', 'itemId', 'revision', 'digest', 'payload', 'referenceSolution', 'derivation', 'scoringBinding'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'Scoring admission verifies the spec scope against the live assessment.',
       storageVersion: 'Storage format marker, not teaching content.',
       createdAt: 'Creation time is operational; returned content ordering is pinned separately.',
       evidenceStatus: 'Current evidence availability is checked separately from the immutable pin.',

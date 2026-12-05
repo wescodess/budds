@@ -1,0 +1,416 @@
+{
+  "baseline": "245320726c088cfc9fc3dfaebab3bd85f82d69fa",
+  "personalZipSha256": "b758844bcb856c6da6bd094c0741fe4dcea8a90d670f92267e058175a07b0c7d",
+  "idlePilotResponseSha256": {
+    "audio.generate.explicit": "dc67fd0a76b32cfa721c09d6f2f0d1ac72970ffc63dcc181ee5c1817040dfcca",
+    "audio.generate.explicit.responsesOn": "19a985588ca7a480bb4b1acfef13b237e47be214452aaf57fce8cde175678fa3",
+    "audio.generate.folder": "dc67fd0a76b32cfa721c09d6f2f0d1ac72970ffc63dcc181ee5c1817040dfcca",
+    "audio.generate.folder.responsesOn": "19a985588ca7a480bb4b1acfef13b237e47be214452aaf57fce8cde175678fa3",
+    "audio.generate.legacy.responsesOn": "2b2ee7c67035f4273ae67aee329d9e9f7bc5b7a96365750438d519c87025eb92",
+    "audio.interject.ready.responsesOn": "849d5980bcfc2d6c9d30e5dab8ad11bc2f3b93ad3b66817db5bf3320d74fbd61",
+    "audio.step.align.responsesOn": "19c029e6062611da0b131f0b00621269dbac26768af413b0393a50a50dd2ca49",
+    "audio.step.claim-render.responsesOn": "905b7787dc5ce95c47649b0a63276d93e245f520fffd84a9b698c0d35ac55f38",
+    "audio.step.commit-scene.responsesOn": "df004be61795359b0bbe12b6164276671a0cb387359ab33b8e3768319cf831d5",
+    "audio.step.existing.responsesOn": "409bf076d36ba52597820fbfee68c2e57f32e5c803682544e7a559d21da69ba4",
+    "audio.step.fail.responsesOn": "4692962246347ffa511deb3d1bbba1ac457e0ce42c8ca67503c9124224d28102",
+    "audio.step.publish.responsesOn": "0b96324e369ece69688d9ebdf4e03e78f343a21173f7de21d69c7be13a8a8dfb",
+    "audio.step.scene-context.responsesOn": "5dfc097c457b65d6ee97e2ced2a5dd6288332ea19daec98e1f47daa645f2d090",
+    "audioInterjection": "74be070a9bc88eaf3237afbe17a0580bcba947c5cb51b3c8fd40c9adabdb4c76",
+    "audioInterjection.responsesOn": "74be070a9bc88eaf3237afbe17a0580bcba947c5cb51b3c8fd40c9adabdb4c76",
+    "documentExport.threeFolders": "b0876912f54483ea6a75bbc0a5c6a9a3227eb0477d7be393aaed71aea68b2cdc",
+    "flashcards.room.taskfalse": "c788917bd63833d6f562b3d75458872ac70f3d12da4e6ce987b27c5605bdbf38",
+    "flashcards.room.tasktrue": "5e996084f06a6dea75fc7291edb4b6b7213d2b5a2ffa3e815c06c7992bf8fbf7",
+    "flashcards.success": "c788917bd63833d6f562b3d75458872ac70f3d12da4e6ce987b27c5605bdbf38",
+    "general.success": "9b6a6948c7c89e58e7f2fbdb9d3c65ad929fbd9d197a4e66045e3c4e6fe0aa5b",
+    "messageExport.responsesOff": "94623a859bc3787a0a754e0a55d01e1e93b471ac3d83faf11a1531a73806f4bb",
+    "messageExport.responsesOn": "68ef8a9bfbfd1e2c021b8134d700292c90422e14ed8218e40a7e2fd8d9b4192e",
+    "outline.65sources": "c66e7bbaf934db89c895066a04126252dbcbf49547bd590c6ee6279468fc6626",
+    "outline.success": "c66e7bbaf934db89c895066a04126252dbcbf49547bd590c6ee6279468fc6626",
+    "personalZip": "90b6ef1656c40cad4d20de09b98870212dda38e11f15febd70f66f685265962f",
+    "quiz.success": "2a3f53d8bf356ff37e53bb25b1cce103300ded0d3683df367eec48eb9d79a962",
+    "quizWizard": "a434344ab6a67e0672f995896259f2ce9a1e5dde72994e772358c9af81758268",
+    "rag.scoped.files": "8bc1fa18a9a160b21e3af5d275aa244d24c52de3116d49acbddfc4578c4271fa",
+    "rag.scoped.folders": "8bc1fa18a9a160b21e3af5d275aa244d24c52de3116d49acbddfc4578c4271fa",
+    "rag.success": "828e8541f36292fef7af6db3e0a877f64ab3761c435fb441a1a40819ab1f11dc",
+    "search.success": "40e4bb1d1070629fded9f6296d7071aeb14e692f656f47b806741e2fed7408ba",
+    "section.65sources": "074a7b834988d105efb440f5d07a86ae8b877633e9fb9d44bf2e242e76b4dc31",
+    "section.success": "074a7b834988d105efb440f5d07a86ae8b877633e9fb9d44bf2e242e76b4dc31",
+    "sectionCache.responsesOn.idle": "13415c9121482cd267ec93fe57125621d7200a3b0a3c2f5b73e701796859d414",
+    "sectionCache.responsesOn.unrelatedCheck": "8d7e7a1813fffe0ed1b3556880d7fa5c04118ae0d55d2d31b5f8ddd75996db02",
+    "topics.success": "b00a76ebebf8dbf41c05ae913fd02da896f5d1dcca8366d335965cfb15a2ceea",
+    "personalZip.pagedCourse": "812f84f4d4edcec0183c94a48ac1eff929bb2f25c8ad6fb72f3ac77bf89eadfd"
+  },
+  "sectionCacheResponsesOnSha256": {
+    "idle": "13415c9121482cd267ec93fe57125621d7200a3b0a3c2f5b73e701796859d414",
+    "unrelatedCheck": "8d7e7a1813fffe0ed1b3556880d7fa5c04118ae0d55d2d31b5f8ddd75996db02"
+  },
+  "requests": {
+    "audio.generate.explicit": {
+      "ranges": 10,
+      "rows": 6,
+      "writes": 3
+    },
+    "audio.generate.explicit.responsesOn": {
+      "ranges": 70,
+      "rows": 43,
+      "writes": 3
+    },
+    "audio.generate.folder": {
+      "ranges": 10,
+      "rows": 6,
+      "writes": 3
+    },
+    "audio.generate.folder.responsesOn": {
+      "ranges": 71,
+      "rows": 44,
+      "writes": 3
+    },
+    "audio.generate.legacy": {
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "audio.generate.legacy.responsesOn": {
+      "ranges": 53,
+      "rows": 27,
+      "writes": 0
+    },
+    "audio.interject.ready": {
+      "ranges": 16,
+      "rows": 15,
+      "writes": 0
+    },
+    "audio.interject.ready.responsesOn": {
+      "ranges": 240,
+      "rows": 141,
+      "writes": 0
+    },
+    "audio.step.align": {
+      "ranges": 18,
+      "rows": 12,
+      "writes": 0
+    },
+    "audio.step.align.responsesOn": {
+      "ranges": 127,
+      "rows": 73,
+      "writes": 0
+    },
+    "audio.step.claim-render": {
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "audio.step.claim-render.responsesOn": {
+      "ranges": 107,
+      "rows": 62,
+      "writes": 0
+    },
+    "audio.step.commit-scene": {
+      "ranges": 21,
+      "rows": 14,
+      "writes": 0
+    },
+    "audio.step.commit-scene.responsesOn": {
+      "ranges": 173,
+      "rows": 102,
+      "writes": 0
+    },
+    "audio.step.existing": {
+      "ranges": 18,
+      "rows": 11,
+      "writes": 0
+    },
+    "audio.step.existing.responsesOn": {
+      "ranges": 175,
+      "rows": 100,
+      "writes": 0
+    },
+    "audio.step.fail": {
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audio.step.fail.responsesOn": {
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audio.step.publish": {
+      "ranges": 8,
+      "rows": 9,
+      "writes": 3
+    },
+    "audio.step.publish.responsesOn": {
+      "ranges": 122,
+      "rows": 74,
+      "writes": 3
+    },
+    "audio.step.scene-context": {
+      "ranges": 21,
+      "rows": 13,
+      "writes": 0
+    },
+    "audio.step.scene-context.responsesOn": {
+      "ranges": 227,
+      "rows": 131,
+      "writes": 0
+    },
+    "audioInterjection": {
+      "ranges": 34,
+      "rows": 33,
+      "writes": 11
+    },
+    "audioInterjection.responsesOn": {
+      "ranges": 418,
+      "rows": 240,
+      "writes": 11
+    },
+    "flashcards.room.taskfalse": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "flashcards.room.tasktrue": {
+      "ranges": 14,
+      "rows": 16,
+      "writes": 12
+    },
+    "flashcards.success": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "general.success": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "interjectionDelete": {
+      "ranges": 6,
+      "rows": 5,
+      "writes": 3
+    },
+    "media.interjection": {
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "media.owner": {
+      "ranges": 5,
+      "rows": 4,
+      "writes": 0
+    },
+    "media.shared": {
+      "ranges": 5,
+      "rows": 4,
+      "writes": 0
+    },
+    "outline.65sources": {
+      "ranges": 7,
+      "rows": 69,
+      "writes": 2
+    },
+    "outline.success": {
+      "ranges": 7,
+      "rows": 5,
+      "writes": 2
+    },
+    "personalZip": {
+      "ranges": 5953,
+      "rows": 3829,
+      "writes": 3
+    },
+    "personalZip.25Folders": {
+      "ranges": 7402,
+      "rows": 4840,
+      "writes": 3
+    },
+    "quiz.success": {
+      "ranges": 3,
+      "rows": 2,
+      "writes": 2
+    },
+    "quizAssessment": {
+      "ranges": 15,
+      "rows": 10,
+      "writes": 2
+    },
+    "quizWizard": {
+      "ranges": 11,
+      "rows": 10,
+      "writes": 6
+    },
+    "rag.scoped.files": {
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "rag.scoped.folders": {
+      "ranges": 4,
+      "rows": 2,
+      "writes": 0
+    },
+    "rag.success": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "search.success": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "section.65sources": {
+      "ranges": 12,
+      "rows": 74,
+      "writes": 8
+    },
+    "section.success": {
+      "ranges": 12,
+      "rows": 10,
+      "writes": 8
+    },
+    "section.task": {
+      "ranges": 20,
+      "rows": 18,
+      "writes": 12
+    },
+    "sectionCache": {
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "sectionCache.responsesOn.idle": {
+      "ranges": 97,
+      "rows": 55,
+      "writes": 0
+    },
+    "sectionCache.responsesOn.unrelatedCheck": {
+      "ranges": 154,
+      "rows": 114,
+      "writes": 0
+    },
+    "topics.success": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "rag.folder.answer.responsesOff": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "rag.scoped.answer.responsesOff": {
+      "ranges": 4,
+      "rows": 2,
+      "writes": 0
+    },
+    "rag.folder.stream.responsesOff": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "rag.scoped.stream.responsesOff": {
+      "ranges": 4,
+      "rows": 2,
+      "writes": 0
+    },
+    "rag.folder.answer.responsesOn": {
+      "ranges": 72,
+      "rows": 22,
+      "writes": 0
+    },
+    "rag.scoped.answer.responsesOn": {
+      "ranges": 74,
+      "rows": 22,
+      "writes": 0
+    },
+    "rag.folder.stream.responsesOn": {
+      "ranges": 128,
+      "rows": 38,
+      "writes": 0
+    },
+    "rag.scoped.stream.responsesOn": {
+      "ranges": 130,
+      "rows": 38,
+      "writes": 0
+    },
+    "rag.files.answer.responsesOn": {
+      "ranges": 73,
+      "rows": 22,
+      "writes": 0
+    },
+    "rag.files.stream.responsesOn": {
+      "ranges": 129,
+      "rows": 38,
+      "writes": 0
+    },
+    "messageExport.responsesOff": {
+      "ranges": 43,
+      "rows": 29,
+      "writes": 0
+    },
+    "messageExport.responsesOn": {
+      "ranges": 51,
+      "rows": 32,
+      "writes": 0
+    },
+    "documentExport.threeFolders": {
+      "ranges": 44,
+      "rows": 30,
+      "writes": 0
+    },
+    "personalZip.pagedCourse": {
+      "ranges": 5996,
+      "rows": 3865,
+      "writes": 3
+    }
+  },
+  "requestResults": {
+    "quizAssessmentAfterDeletion": {
+      "response": {
+        "status": "queued"
+      },
+      "waitUntilCalls": 1,
+      "queuedError": "Attempt not found"
+    }
+  },
+  "audioLaunchSha256": {
+    "explicit": "24dd82fdf82bb751e400a3d5d2345e53a643be015d4af5a2d6fde700359aeec3",
+    "explicit.responsesOn": "8365ab0346c8b0a7e17acd3b8b25870342ae195430d90895c7754e6fb15b2a7a",
+    "folder": "24dd82fdf82bb751e400a3d5d2345e53a643be015d4af5a2d6fde700359aeec3",
+    "folder.responsesOn": "8365ab0346c8b0a7e17acd3b8b25870342ae195430d90895c7754e6fb15b2a7a"
+  },
+  "audioReplaySha256": {
+    "align": "19c029e6062611da0b131f0b00621269dbac26768af413b0393a50a50dd2ca49",
+    "claim-render": "905b7787dc5ce95c47649b0a63276d93e245f520fffd84a9b698c0d35ac55f38",
+    "commit-scene": "df004be61795359b0bbe12b6164276671a0cb387359ab33b8e3768319cf831d5",
+    "fail": "4692962246347ffa511deb3d1bbba1ac457e0ce42c8ca67503c9124224d28102",
+    "publish": "0b96324e369ece69688d9ebdf4e03e78f343a21173f7de21d69c7be13a8a8dfb",
+    "scene-context": "5dfc097c457b65d6ee97e2ced2a5dd6288332ea19daec98e1f47daa645f2d090"
+  },
+  "audioResponsesOnSha256": {
+    "audio.generate.legacy.responsesOn": "2b2ee7c67035f4273ae67aee329d9e9f7bc5b7a96365750438d519c87025eb92",
+    "audio.interject.ready.responsesOn": "849d5980bcfc2d6c9d30e5dab8ad11bc2f3b93ad3b66817db5bf3320d74fbd61",
+    "audio.step.align.responsesOn": "19c029e6062611da0b131f0b00621269dbac26768af413b0393a50a50dd2ca49",
+    "audio.step.claim-render.responsesOn": "905b7787dc5ce95c47649b0a63276d93e245f520fffd84a9b698c0d35ac55f38",
+    "audio.step.commit-scene.responsesOn": "df004be61795359b0bbe12b6164276671a0cb387359ab33b8e3768319cf831d5",
+    "audio.step.existing.responsesOn": "409bf076d36ba52597820fbfee68c2e57f32e5c803682544e7a559d21da69ba4",
+    "audio.step.fail.responsesOn": "4692962246347ffa511deb3d1bbba1ac457e0ce42c8ca67503c9124224d28102",
+    "audio.step.publish.responsesOn": "0b96324e369ece69688d9ebdf4e03e78f343a21173f7de21d69c7be13a8a8dfb",
+    "audio.step.scene-context.responsesOn": "5dfc097c457b65d6ee97e2ced2a5dd6288332ea19daec98e1f47daa645f2d090",
+    "audioInterjection.responsesOn": "1607bde5faaf8a353d6ffb51b9156861c0ca8de6ab33226a427cbde929998bcd"
+  },
+  "ragSha256": {
+    "rag.folder.answer.responsesOff": "b6b96cc217a809ecb06408b40c0032952b425f578d17fb9ef8656ab81d5f09bc",
+    "rag.scoped.answer.responsesOff": "b6b96cc217a809ecb06408b40c0032952b425f578d17fb9ef8656ab81d5f09bc",
+    "rag.folder.stream.responsesOff": "ee1985589dd70a892f16abd97fb613b6ade4308868f39acd4ca1aac1e8135233",
+    "rag.scoped.stream.responsesOff": "ee1985589dd70a892f16abd97fb613b6ade4308868f39acd4ca1aac1e8135233",
+    "rag.folder.answer.responsesOn": "b6b96cc217a809ecb06408b40c0032952b425f578d17fb9ef8656ab81d5f09bc",
+    "rag.scoped.answer.responsesOn": "b6b96cc217a809ecb06408b40c0032952b425f578d17fb9ef8656ab81d5f09bc",
+    "rag.folder.stream.responsesOn": "be588494abe968c5938ee2f8193e5b4646e23b4713117310a1c18d528e36b291",
+    "rag.scoped.stream.responsesOn": "be588494abe968c5938ee2f8193e5b4646e23b4713117310a1c18d528e36b291",
+    "rag.files.answer.responsesOn": "b6b96cc217a809ecb06408b40c0032952b425f578d17fb9ef8656ab81d5f09bc",
+    "rag.files.stream.responsesOn": "be588494abe968c5938ee2f8193e5b4646e23b4713117310a1c18d528e36b291"
+  }
+}

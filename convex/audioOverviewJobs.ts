@@ -1,7 +1,7 @@
-import { assertAudioJobSources, teachingDocuments } from './lib/learnV2AssessmentLineage'
+import { assertAudioJobSources, assertTeachingInputs, teachingDocuments } from './lib/learnV2AssessmentLineage'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, internalQuery, mutation, query } from './_generated/server'
+import { internalMutation, internalQuery, mutation, pilotMutation, pilotQuery, query } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { requireAuth } from './lib/auth'
@@ -19,6 +19,8 @@ import {
 import { reserveAudioOverviewTask } from './tasks'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { rejectAccountDeletion } from './lib/accountDeletionTombstone'
+import { assertNoPilotMembership, assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, PILOT_SCOPE_READ_LIMIT, type PilotTarget } from './lib/learnV2PilotBoundary'
+import { readAudioOverviewWorkflow } from './lib/audioOverviewWorkflow'
 
 const voiceValidator = v.union(
   v.literal('asteria'), v.literal('luna'), v.literal('stella'),
@@ -30,6 +32,7 @@ const voiceValidator = v.union(
 const requestArgs = {
   folderId: v.id('folders'),
   roomId: v.id('audioOverviewRooms'),
+  taskId: v.optional(v.string()),
   scope: v.union(
     v.object({ mode: v.literal('folder') }),
     v.object({ mode: v.literal('explicit'), documentIds: v.array(v.id('documents')) }),
@@ -134,6 +137,7 @@ async function requireCapability(
   const candidate = await capabilityHash(capability)
   if (!job || !equalConstantTime(job.capabilityHash, candidate)) throw new Error('Audio overview job not found')
   await rejectAccountDeletion(ctx, job.userId)
+  await assertPilotGenerationAllowed(ctx, [{ table: 'folders', id: job.folderId }], job.userId)
   return job
 }
 
@@ -141,6 +145,16 @@ function isActiveTask(task: Doc<'tasks'> | null) {
   return task?.type === 'audio-overview-generation'
     && (task.status === 'pending' || task.status === 'running')
     && !!task.audioOverviewRequest
+}
+
+async function assertExistingReservationScope(ctx: MutationCtx, userId: string, task: Doc<'tasks'> | null, job?: Doc<'audioOverviewJobs'>) {
+  assertStoredOrdinaryScope(task)
+  const targets: PilotTarget[] = []
+  if (job) targets.push({ table: 'audioOverviewJobs', id: job._id }, { table: 'tasks', id: job.taskId }, { table: 'folders', id: job.folderId })
+  if (task?.folderId) targets.push({ table: 'tasks', id: task._id }, { table: 'folders', id: task.folderId })
+  await assertNoPilotMembership(ctx, userId, targets)
+  const rooms = new Set([job?.roomId, task?.audioOverviewRequest?.roomId])
+  await assertPilotGenerationAllowed(ctx, [...rooms].flatMap(id => id ? [{ table: 'audioOverviewRooms', id }] : []), userId)
 }
 
 function validateTiming(durationMs: number, wordTimings?: Array<{ word: string, start: number, end: number }>) {
@@ -159,7 +173,7 @@ function validateTiming(durationMs: number, wordTimings?: Array<{ word: string, 
   }
 }
 
-export const request = mutation({
+export const request = pilotMutation({
   args: requestArgs,
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
@@ -167,6 +181,7 @@ export const request = mutation({
     validateIdempotencyKey(args.idempotencyKey)
     await requireServerDerivedCapability(userId, args.idempotencyKey, args.capability)
     const verifiedCapabilityHash = await capabilityHash(args.capability)
+    if (args.taskId) await assertPilotGenerationAllowed(ctx, [{ table: 'tasks', id: args.taskId }], userId)
 
     const existing = await ctx.db
       .query('audioOverviewJobs')
@@ -178,8 +193,9 @@ export const request = mutation({
       if (!equalConstantTime(existing.capabilityHash, verifiedCapabilityHash)) {
         throw new Error('Idempotency capability mismatch')
       }
-      await assertAudioJobSources(ctx, existing, true)
       const task = await ctx.db.get(existing.taskId)
+      await assertExistingReservationScope(ctx, userId, task, existing)
+      await assertAudioJobSources(ctx, existing, { session: true, task })
       if (!task) throw new Error('Existing audio overview task is unavailable')
       const frozen = task.audioOverviewRequest
       const requestedIds = args.scope.mode === 'explicit'
@@ -269,8 +285,7 @@ export const request = mutation({
       throw new Error('Audio overview request exceeds the per-job budget')
     }
     const reservation = await reserveAudioOverviewTask(ctx, userId, args)
-    const reservedTask = await ctx.db.get(reservation.taskId)
-    await teachingDocuments(ctx, userId, reservedTask?.audioOverviewRequest?.documents.map(document => String(document.documentId)) ?? [])
+    await assertTeachingInputs(ctx, userId, reservation.documents.map(({ documentId }) => ({ kind: 'document', id: documentId })))
     const now = Date.now()
     const jobId = await ctx.db.insert('audioOverviewJobs', {
       userId,
@@ -306,7 +321,7 @@ export const admitTeachingHelp = mutation({
   handler: async (ctx, args) => {
     const job = await requireCapability(ctx, args.jobId, args.capability)
     const admission = await admitLearnHelpForAudioJob(ctx, job)
-    if (admission.status === 'ordinary') await assertAudioJobSources(ctx, job)
+    if (admission.status === 'ordinary') await assertAudioJobSources(ctx, job, { helpAdmitted: true })
     return admission
   },
 })
@@ -330,8 +345,9 @@ export const adoptLegacyRequest = mutation({
       if (existing.userId !== userId || !equalConstantTime(existing.capabilityHash, verifiedCapabilityHash)) {
         throw new Error('Legacy audio overview job not found')
       }
-      await assertAudioJobSources(ctx, existing, true)
       const task = await ctx.db.get(existing.taskId)
+      await assertExistingReservationScope(ctx, userId, task, existing)
+      await assertAudioJobSources(ctx, existing, { session: true, task })
       const quotaDate = task?.audioOverviewRequest?.quotaDate ?? new Date().toISOString().slice(0, 10)
       const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
       const used = user?.audioOverviewQuota?.date === quotaDate ? user.audioOverviewQuota.count : 0
@@ -352,6 +368,7 @@ export const adoptLegacyRequest = mutation({
       || task.status !== 'pending' || !task.folderId || !task.audioOverviewRequest) {
       throw new Error('Legacy audio overview generation is not available')
     }
+    await assertExistingReservationScope(ctx, userId, task)
     if (!hasAuthoritativeFrozenSources(task)) {
       throw new Error('Legacy audio overview source has no authoritative immutable revision')
     }
@@ -402,8 +419,8 @@ export const claimProviderBudget = mutation({
   },
   handler: async (ctx, args) => {
     const job = await requireCapability(ctx, args.jobId, args.capability)
-    await assertAudioJobSources(ctx, job)
     const task = await ctx.db.get(job.taskId)
+    await assertAudioJobSources(ctx, job, { task })
     if (!task || task.status === 'failed' || task.status === 'cancelled'
       || job.status === 'failed' || job.status === 'cancelled') {
       return { allowed: false as const, cancelled: true as const }
@@ -475,22 +492,35 @@ export const claimProviderBudget = mutation({
   },
 })
 
-export const getStepContext = query({
-  args: { jobId: v.id('audioOverviewJobs'), capability: v.string(), turnOrder: v.optional(v.number()) },
+export const getStepContext = pilotQuery({
+  args: {
+    jobId: v.id('audioOverviewJobs'), capability: v.string(), turnOrder: v.optional(v.number()),
+    sceneId: v.optional(v.string()), includeWorkflow: v.optional(v.literal(true)),
+  },
   handler: async (ctx, args) => {
     const job = await requireCapability(ctx, args.jobId, args.capability)
-    await assertAudioJobSources(ctx, job)
+    await assertNoPilotMembership(ctx, job.userId, [{ table: 'audioOverviewJobs', id: job._id }])
+    if (args.sceneId !== undefined)
+      await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviewScenes', id: args.sceneId }], job.userId)
     const task = await ctx.db.get(job.taskId)
+    await assertAudioJobSources(ctx, job, { task })
     if (!task || task.userId !== job.userId || task.folderId !== job.folderId || !task.audioOverviewRequest) {
       throw new Error('Audio overview task is unavailable')
     }
+    assertStoredOrdinaryScope(task)
     const turn = args.turnOrder === undefined
       ? null
       : await ctx.db
           .query('audioOverviewJobTurns')
           .withIndex('by_jobId_and_order', q => q.eq('jobId', job._id).eq('order', args.turnOrder!))
           .unique()
-    return { job, task, request: task.audioOverviewRequest, turn, cancelled: task.status === 'cancelled' || job.status === 'cancelled' }
+    const cancelled = task.status === 'cancelled' || job.status === 'cancelled'
+    const workflow = args.includeWorkflow && !cancelled && job.status !== 'completed' && job.status !== 'failed'
+      ? await readAudioOverviewWorkflow(ctx, job._id)
+      : undefined
+    if (workflow?.scenes.length)
+      await assertNoPilotMembership(ctx, job.userId, workflow.scenes.map(scene => ({ table: 'audioOverviewScenes', id: scene._id })))
+    return { job, task, request: task.audioOverviewRequest, turn, cancelled, ...(workflow === undefined ? {} : { workflow }) }
   },
 })
 
@@ -538,8 +568,8 @@ export const beginScriptGeneration = mutation({
   args: { jobId: v.id('audioOverviewJobs'), capability: v.string() },
   handler: async (ctx, args) => {
     const job = await requireCapability(ctx, args.jobId, args.capability)
-    await assertAudioJobSources(ctx, job)
     const task = await ctx.db.get(job.taskId)
+    await assertAudioJobSources(ctx, job, { task })
     if (!isActiveTask(task) || job.status === 'cancelled') return { proceed: false as const, cancelled: true as const }
     if (job.totalTurns !== undefined) return { proceed: false as const, completed: true as const }
     if (job.scriptAttemptId) return { proceed: false as const, ambiguous: true as const }
@@ -662,8 +692,8 @@ export const completeVerifiedTurn = internalMutation({
   handler: async (ctx, args) => {
     validateTiming(args.durationMs, args.wordTimings)
     const job = await requireCapability(ctx, args.jobId, args.capability)
-    await assertAudioJobSources(ctx, job)
     const task = await ctx.db.get(job.taskId)
+    await assertAudioJobSources(ctx, job, { task })
     const turn = await ctx.db
       .query('audioOverviewJobTurns')
       .withIndex('by_jobId_and_order', q => q.eq('jobId', job._id).eq('order', args.turnOrder))
@@ -761,7 +791,8 @@ export const cancelForTask = internalMutation({
       .query('audioOverviewJobs')
       .withIndex('by_taskId', q => q.eq('taskId', args.taskId))
       .unique()
-    if (!job || job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') return null
+    if (!job || job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled'
+      || await isRetiringPilot(ctx, { folderId: job.folderId }, job.userId)) return null
     const now = Date.now()
     await ctx.db.patch(job._id, { status: 'cancelled', stage: 'cancelled', completedAt: now, updatedAt: now })
     await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.cleanupStagedMedia, { jobId: job._id })
@@ -773,6 +804,18 @@ export const reconcileStale = internalMutation({
   args: {},
   handler: async (ctx) => {
     const cutoff = Date.now() - STALE_JOB_MS
+    let retiringOwners: Promise<Set<string> | null> | undefined
+    const loadRetiringOwners = async () => {
+      const markers = await ctx.db.query('learnPilotFolderTombstones').withIndex('by_retirementUpdatedAt', q =>
+        q.gt('retirementUpdatedAt', undefined)).take(PILOT_SCOPE_READ_LIMIT + 1)
+      if (markers.length > PILOT_SCOPE_READ_LIMIT) return null
+      return new Set(markers.flatMap(marker => marker.retirement && marker.userId ? [marker.userId] : []))
+    }
+    const retirementOwns = async (row: Doc<'audioOverviewJobs'> | Doc<'tasks'>) => {
+      if (!hasStoredPilotScope(row)) return false
+      const owners = await (retiringOwners ??= loadRetiringOwners())
+      return owners === null || owners.has(row.userId)
+    }
     let failed = 0
     let shouldContinue = false
     for (const status of ['accepted', 'running'] as const) {
@@ -780,8 +823,10 @@ export const reconcileStale = internalMutation({
         .query('audioOverviewJobs')
         .withIndex('by_status_and_updatedAt', q => q.eq('status', status).lt('updatedAt', cutoff))
         .take(JOB_CLEANUP_BATCH_SIZE)
-      if (jobs.length === JOB_CLEANUP_BATCH_SIZE) shouldContinue = true
+      let advanced = false
       for (const job of jobs) {
+        if (await retirementOwns(job)) continue
+        advanced = true
         const task = await ctx.db.get(job.taskId)
         const now = Date.now()
         if (task?.status === 'cancelled') {
@@ -791,12 +836,14 @@ export const reconcileStale = internalMutation({
         }
         const error = 'Audio overview generation expired before completion'
         await ctx.db.patch(job._id, { status: 'failed', stage: 'failed', error, completedAt: now, updatedAt: now })
-        if (task && (task.status === 'pending' || task.status === 'running')) {
+        if (task && (task.status === 'pending' || task.status === 'running')
+          && !await retirementOwns(task)) {
           await ctx.db.patch(task._id, { status: 'failed', error, completedAt: now, updatedAt: now })
         }
         await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.cleanupStagedMedia, { jobId: job._id })
         failed += 1
       }
+      if (advanced && jobs.length === JOB_CLEANUP_BATCH_SIZE) shouldContinue = true
     }
     if (shouldContinue) {
       await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.reconcileStale, {})
@@ -854,7 +901,8 @@ export const cleanupStagedMedia = internalMutation({
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
-    if (!job || (job.status !== 'failed' && job.status !== 'cancelled')) return { deleted: 0 }
+    if (!job || (job.status !== 'failed' && job.status !== 'cancelled')
+      || await isRetiringPilot(ctx, { folderId: job.folderId }, job.userId)) return { deleted: 0 }
     const turns = await ctx.db
       .query('audioOverviewJobTurns')
       .withIndex('by_jobId_and_order', q => q.eq('jobId', job._id))

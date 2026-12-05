@@ -6,7 +6,7 @@ import {
   query,
   type MutationCtx,
   type QueryCtx,
-} from './_generated/server'
+} from './lib/pilotSpaceFunctions'
 import { requireLearnV2QueryAccess, hasLearnV2Access } from './lib/learnV2Access'
 
 export const SEARCH_PROVIDER = 'tavily_free' as const

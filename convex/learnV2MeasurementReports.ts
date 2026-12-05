@@ -1,7 +1,9 @@
+import { hasStoredPilotScope, outsidePilotSpace, pilotMarkerForOwner, pilotWriteContext } from './lib/learnV2PilotBoundary'
 import { getDocumentSize, v, type Infer } from 'convex/values'
 import type { Doc, Id } from './_generated/dataModel'
 import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server'
-import { mutation, query, internalAction, internalMutation, internalQuery } from './_generated/server'
+import { internalAction } from './_generated/server'
+import { pilotMutation as mutation, pilotQuery as query, pilotInternalMutation as internalMutation, pilotInternalQuery as internalQuery } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import {
   aggregateExportValidator, parsePublicLearnRequest, reportCellsValidator, reportPageArgs, reportPageSchema,
@@ -47,7 +49,7 @@ const REPORT_PROGRESS_LEASE_MS = 15 * 60 * 1000
 const REPORT_RECOVERY_LEASE_LIMIT = 2
 const REPORT_SEALED_LOOKUP_LIMIT = 8
 const sourceRow = v.object({ userId: v.string(), sourceWatermark: v.number(), snapshot: learnReportInputSnapshotValidator })
-const inventoryRecord = v.object({ rows: v.array(sourceRow) })
+const inventoryRecord = v.object({ rows: v.array(sourceRow), pilotScoped: v.optional(v.literal(true)) })
 const runValidator = v.object({ ...reportRunFields, _id: v.id('learnMeasurementReportRuns'), _creationTime: v.number() })
 const controlJson = (value: ReportControl) => {
   const parsed = reportControlSchema.parse(value)
@@ -290,13 +292,19 @@ async function writeSources(ctx: MutationCtx, run: Doc<'learnMeasurementReportRu
     const claimSlot = slotId ? await ctx.db.get(slotId) : null
     if (slotId && (!claimSlot || claimSlot.userId !== row.userId)) throw new Error('source_invalidated')
     let learningVoidId = claimSlot?.learningVoidId
+    let pilot = hasStoredPilotScope(claimSlot)
     if (claim && !slotId) {
       const basis = await ctx.db.get(claim.claim.basisAttemptId)
       const blueprint = basis?.blueprintRevisionId ? await ctx.db.get(basis.blueprintRevisionId) : null
       if (!basis || !blueprint || basis.userId !== row.userId || blueprint.userId !== row.userId) throw new Error('source_invalidated')
       learningVoidId = blueprint.learningVoidId
+      pilot = hasStoredPilotScope(basis) || hasStoredPilotScope(blueprint)
     }
-    await ctx.db.insert('learnMeasurementReportRows', { userId: row.userId, storageVersion, createdAt: Date.now(),
+    const scope = snapshot.kind === 'episode' ? snapshot.learningVoidId : pilot ? learningVoidId : undefined
+    const marker = scope ? await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: scope }) : null
+    if (marker?.retirement) throw new Error('source_invalidated')
+    const writer = marker && scope ? pilotWriteContext(ctx, { markerId: marker._id, userId: row.userId, learningVoidId: scope }) : ctx
+    await writer.db.insert('learnMeasurementReportRows', { userId: row.userId, storageVersion, createdAt: Date.now(),
       reportRunId: run._id, sequence: sequence + index, sourceWatermark: row.sourceWatermark, sourceVersion, rowKind: snapshot.kind, snapshot,
       ...(snapshot.kind === 'episode' ? { learningVoidId: snapshot.learningVoidId, assignmentId: snapshot.assignmentId, horizonDays: snapshot.horizonDays }
         : learningVoidId ? { learningVoidId } : {}),
@@ -358,7 +366,13 @@ export const readSourcePage = internalQuery({
       .withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', run._id).gt('sequence', args.after)).take(args.count ?? 8)
     learnSerializedBytes(rows.map(row => row.snapshot), limits.maxReportPageBytes)
     if (rows.some(row => row.invalidatedAt !== undefined)) throw new Error('source_invalidated')
-    for (const userId of new Set(rows.map(row => row.userId))) await requireLiveReportWatermark(ctx, run, userId)
+    const retiringOwners = new Set<string>()
+    for (const userId of new Set(rows.map(row => row.userId))) {
+      const watermark = await requireLiveReportWatermark(ctx, run, userId)
+      if (watermark.hasRetiringPilot) retiringOwners.add(userId)
+    }
+    const scoped = rows.filter(row => row.rowKind !== 'owner_watermark' && retiringOwners.has(row.userId))
+    if ((await outsidePilotSpace(ctx, 'learnMeasurementReportRows', scoped, true)).length !== scoped.length) throw new Error('source_invalidated')
     return rows.map(row => ({ userId: row.userId, sourceWatermark: row.sourceWatermark, snapshot: row.snapshot }))
   },
 })
@@ -387,8 +401,9 @@ export const readInventoryRecord = internalQuery({
     const { run, approval, owner, pin } = await ownerPin(ctx, args)
     const watermark = pin.snapshot.kind === 'owner_watermark' ? pin.snapshot : null
     const coverage = watermark?.historyCoverage === 'complete' && watermark.dueWorkThrough !== null && watermark.dueWorkThrough >= run.cutoff ? 'complete' : 'unknown'
-    const snapshots = await readLearnReportInventory(ctx, run, approval, owner, pin.sourceWatermark, coverage, args.factId)
-    return { rows: snapshots.map(snapshot => ({ userId: owner, sourceWatermark: pin.sourceWatermark, snapshot })) }
+    const { pilot, snapshots } = await readLearnReportInventory(ctx, run, approval, owner, pin.sourceWatermark, coverage, args.factId)
+    return { rows: snapshots.map(snapshot => ({ userId: owner, sourceWatermark: pin.sourceWatermark, snapshot })),
+      ...(pilot ? { pilotScoped: true as const } : {}) }
   },
 })
 const responseEvidenceScope = v.object({ ...ownerPinArgs, submissionId: v.id('learnResponses') })
@@ -503,7 +518,7 @@ export const buildReportBatch = internalAction({
             const available = await readReportEvidenceAvailable(ctx, { ...ownerScope, submissionId })
             evidence.set(submissionId, available)
             return available
-          })
+          }, inventory.pilotScoped === true)
           rows.push({ ...row, snapshot })
         }
       }

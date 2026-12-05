@@ -1,4 +1,4 @@
-import { insertLearnPinnedAssessment, patchLearnAssessment, retireLearnPlanPinWork } from './learnV2PlanPins'
+import { insertLearnPinnedAssessment, retireLearnPlanPinWork } from './learnV2PlanPins'
 import { getLiveFolder } from './folderAncestry'
 import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import { getLearnSession } from './learnV2SessionStates'
@@ -8,7 +8,8 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { hasLearnV2Access } from './learnV2Access'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { finalizeExpiredTodayAdmission, materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWork'
-import { enqueueLearnOpportunityEdges, learnDueWorkEnabled, learnOpeningWorkFaultedInWindow, retireLearnOpportunityDueWork } from './learnV2DueWorkQueue'
+import { isCheckFailurePhase, patchLearnCheckProgress, patchOrdinaryLearnCheckClosure, pilotCheckDisposition } from './learnV2PilotCheckDisposition'
+import { enqueueLearnOpportunityEdges, isRetiringLearnDueWork, learnDueWorkEnabled, learnOpeningWorkFaultedInWindow, retireLearnOpportunityDueWork } from './learnV2DueWorkQueue'
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { privacyDigest } from './learnV2ResponsePrivacy'
@@ -28,8 +29,15 @@ import { LEARN_V2_ASSISTANCE_POLICY_VERSION, LEARN_V2_VALIDITY_POLICY_VERSION, l
 import { learnFirstCheckClaimSchema, isLearnSystemMissingReason, LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
 import { LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION, learnReportIndependentClaimV2Schema, resolveLearnReportFirstSlotV2, type LearnReportIndependentClaimV2 } from '../../shared/learn-v2-measurement-report'
 import { localDateAt } from '../../shared/learn-v2-mastery'
-import { adaptiveV2PilotDecision } from '../../shared/adaptive-v2-pilot-policy'
+import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../../shared/adaptive-v2-pilot-policy'
 import { todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
+import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
+import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForOwner, pilotMarkerReadContext, pilotWriteContext, readPilotSpace, withStoredPilotMembership } from './learnV2PilotBoundary'
+import { recordPilotDeliveryWitness } from './learnV2PilotDeliveryWindow'
+import { hasRevokedPilotEvidence, readPilotSeparationChecks } from './learnV2SeparationEvidence'
+import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
+import { PILOT_STIMULUS_VERIFICATION_GRACE_MS, pilotStimulusExposureStatus } from './learnV2PilotStimulusExposure'
+import { pilotCanvasManifestAllows } from './learnV2PilotCanvasManifest'
 import { usesTodayAdmissionClose } from './learnV2TodayAdmission'
 import { measurementItemReason, measurementScopeReason } from './learnV2MeasurementChecks'
 
@@ -45,11 +53,17 @@ export type EnrollmentRequest = {
 export type AdmittedAssignment = Extract<Doc<'learnMeasurementAssignments'>, { status: 'admitted' }>
 export type MeasurementScope = Pick<Doc<'learnAssessmentOpportunities'>,
   'learningVoidId' | 'blueprintRevisionId' | 'objectiveId' | 'blueprintRecordRevision' | 'assessmentContractVersion' | 'assessmentContractDigest' | 'depth' | 'contextPins'>
-  & Partial<Pick<Doc<'learnAssessmentOpportunities'>, '_id' | 'userId' | 'purpose' | 'phase' | 'submissionId' | 'workPlanPinId'>>
+  & Partial<Pick<Doc<'learnAssessmentOpportunities'>, '_id' | 'userId' | 'purpose' | 'phase' | 'submissionId' | 'workPlanPinId' | 'scoringBinding'>>
 
 export async function requireMeasurementSession(ctx: ReadCtx, userId: string, request: EnrollmentRequest) {
   if (!await hasLearnV2Access(ctx, userId)) throw new Error('Learn V2 access denied')
-  const session = await getLearnSession(ctx, request.studySessionId)
+  const scope = await readMeasurementSession(ctx, userId, request.studySessionId)
+  if (!scope) throw new Error('Learn measurement scope unavailable')
+  return scope
+}
+
+async function readMeasurementSession(ctx: ReadCtx, userId: string, target: Id<'studySessions'> | Doc<'studySessions'>) {
+  const session = typeof target === 'string' ? await getLearnSession(ctx, target) : target
   const revision = session && await ctx.db.get(session.studyPlanRevisionId)
   const plan = revision && await ctx.db.get(revision.studyPlanId)
   const learningVoid = plan && await ctx.db.get(plan.learningVoidId)
@@ -58,7 +72,7 @@ export async function requireMeasurementSession(ctx: ReadCtx, userId: string, re
   const folder = learningVoid && await getLiveFolder(ctx, userId, learningVoid.folderId)
   if (!session || !revision || !plan || !learningVoid || !objective || !blueprint || !folder
     || [session, revision, plan, learningVoid, objective, blueprint, folder].some(row => row.userId !== userId)
-    || revision.learningVoidId !== learningVoid._id || blueprint.learningVoidId !== learningVoid._id) throw new Error('Learn measurement scope unavailable')
+    || revision.learningVoidId !== learningVoid._id || blueprint.learningVoidId !== learningVoid._id) return null
   return { session, revision, plan, learningVoid, objective, blueprint }
 }
 
@@ -74,17 +88,25 @@ async function withMeasurementCanvasScope(ctx: ReadCtx, userId: string, scope: M
     contentInputDigest: content.inputDigest ?? '', generatorVersion: content.generatorVersion ?? '',
     canvas: { threadId: thread._id, threadRevision: thread.revision, activityId: activity._id, activityRevision: activity.planRevision,
       planVersion: activity.planVersion, replayVersion: activity.replayVersion, rendererVersion: activity.rendererVersion,
-      evaluationVersion: activity.evaluationContract.version, pilotConfigurationVersion: process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST ?? '' } } }
+      evaluationVersion: activity.evaluationContract.version, pilotConfigurationVersion: canvasManifestVersion(hasStoredPilotScope(content)) ?? '' } } }
+}
+
+function canvasManifestVersion(pilot: boolean) {
+  return pilot ? ADAPTIVE_V2_PILOT_MANIFEST.version : process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST
+}
+
+export async function measurementFlowAccessReason(ctx: ReadCtx, userId: string, flow: MeasurementFlow, protocol: LearnMeasurementProtocol) {
+  return protocol.flows.includes(flow) && await hasLearnV2Access(ctx, userId) ? null : 'not_admitted'
 }
 
 export async function measurementFlowReason(ctx: ReadCtx, userId: string, flow: MeasurementFlow, scope: MeasurementScope, protocol: LearnMeasurementProtocol) {
-  if (!protocol.flows.includes(flow) || !await hasLearnV2Access(ctx, userId)) return 'not_admitted'
-  if (flow === 'v2_today') return null
-  return await measurementCanvasReason(ctx, userId, scope)
+  return await measurementFlowAccessReason(ctx, userId, flow, protocol)
+    ?? (flow === 'v2_canvas' ? await measurementCanvasReason(ctx, userId, scope) : null)
 }
 
-export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scope: MeasurementScope) {
-  if (!await hasAdaptiveExperienceAccess(ctx, userId) || scope.contextPins.kind !== 'session' || !scope.contextPins.canvas) return 'canvas_not_admitted'
+export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scope: MeasurementScope, requirePlayable = false, asOf = Date.now()) {
+  if (!await hasAdaptiveExperienceAccess(ctx, userId)
+    || scope.contextPins.kind !== 'session' || !scope.contextPins.canvas) return 'canvas_not_admitted'
   const pins = scope.contextPins.canvas
   const [thread, activity, content] = await Promise.all([ctx.db.get(pins.threadId), ctx.db.get(pins.activityId), ctx.db.get(scope.contextPins.sessionContentId)])
   if (!thread || !activity || !content || thread.userId !== userId || activity.userId !== userId || content.userId !== userId
@@ -95,9 +117,15 @@ export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scop
     || activity.sessionContentId !== content._id || activity.planRevision !== pins.activityRevision
     || activity.planVersion !== pins.planVersion || activity.replayVersion !== pins.replayVersion
     || activity.rendererVersion !== pins.rendererVersion || activity.evaluationContract.version !== pins.evaluationVersion
+    || requirePlayable && ['ended', 'rollback', 'paused'].includes(thread.lifecycle)
     || ['ended', 'replaced', 'blocked'].includes(activity.status)) return 'canvas_not_admitted'
+  if (hasStoredPilotScope(scope) || hasStoredPilotScope(content)) {
+    const model = scope.scoringBinding?.kind === 'model' ? scope.scoringBinding.requestedModel : content.providerModel ?? ''
+    return await pilotCanvasManifestAllows(ctx, { userId, learningVoidId: scope.learningVoidId }, model,
+      { version: pins.pilotConfigurationVersion, contract: activity.contractVersion, evaluation: activity.evaluationContract.version }, asOf) ? null : 'canvas_not_admitted'
+  }
   const pilot = adaptiveV2PilotDecision(pins.pilotConfigurationVersion, {
-    model: content.providerModel ?? '', now: Date.now(), activityContractVersion: activity.contractVersion,
+    model: content.providerModel ?? '', now: asOf, activityContractVersion: activity.contractVersion,
     evaluationContractVersion: activity.evaluationContract.version,
     learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]),
   })
@@ -153,12 +181,17 @@ function sameOpportunityFact(previous: Record<string, unknown>, next: Record<str
 }
 
 export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignment: Pick<AdmittedAssignment, 'userId' | 'epoch' | 'learningVoidId'>, row: Doc<'learnAssessmentOpportunities'>) {
+  ctx = pilotMarkerReadContext(ctx)
+  const pilot = hasStoredPilotScope(row)
+  if (pilot && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return null
+  const pilotDisposition = pilot ? pilotCheckDisposition(row.reasonCode, row.purpose.kind) : null
   const faulted = await retireLearnOpportunityDueWork(ctx, row)
-  if (faulted && !row.todayWindowOutcome && row.purpose.kind === 'measurement_delayed' && ['abandoned', 'cancelled', 'invalid'].includes(row.phase) && Date.now() >= row.closeAt
+  if (!pilot && faulted && !row.todayWindowOutcome && row.purpose.kind === 'measurement_delayed' && isCheckFailurePhase(row.phase) && Date.now() >= row.closeAt
     && !row.submissionId && !row.deliveryGrantId && !row.authoritativeAttemptId && !(row.eligibleAt !== undefined && row.eligibleAt < row.closeAt)
-    && !isLearnSystemMissingReason(row.reasonCode)) {
+    && !isLearnSystemMissingReason(row.reasonCode)
+    && !(row.reasonCode === 'evidence_unavailable' && await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: row.learningVoidId }))) {
     row = { ...row, phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_DUE_WORK_LATE, revision: row.revision + 1 }
-    await ctx.db.patch(row._id, { phase: row.phase, operationalEligibility: row.operationalEligibility, reasonCode: row.reasonCode, revision: row.revision })
+    await patchOrdinaryLearnCheckClosure(ctx, row, { phase: 'abandoned', operationalEligibility: row.operationalEligibility, reasonCode: row.reasonCode, revision: row.revision })
     await finalizeLearnDelayedCheckSession(ctx, assignment.userId, row)
   }
   const previous = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q => q.eq('userId', assignment.userId).eq('fact.assessmentOpportunityId', row._id)).order('desc').first()
@@ -179,7 +212,10 @@ export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignme
   const fact = { kind: 'opportunity' as const, assessmentOpportunityId: row._id, recordRevision: row.revision,
     status: outcome ? 'abandoned' as const : ['cancelled', 'abandoned', 'invalid'].includes(row.phase) ? row.phase as 'cancelled' | 'abandoned' | 'invalid' : row.operationalEligibility,
     dueAt: row.dueAt ?? null, closeAt: row.closeAt, clock: 'clock' in row.purpose ? row.purpose.clock : null, originalSlot: row.originalSlot,
-    ...(tracksMeasurement && (outcome ?? row.reasonCode) ? { reasonCode: outcome ?? row.reasonCode } : {}),
+    ...(tracksMeasurement && (outcome ?? row.reasonCode)
+      || row.reasonCode && (pilotDisposition?.kind === 'closed' || row.reasonCode === 'evidence_unavailable'
+        && await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: row.learningVoidId }))
+      ? { reasonCode: outcome ?? row.reasonCode } : {}),
     ...(stateAtEligibility !== undefined ? { stateAtEligibility } : {}) }
   if (previous?.fact.kind === 'opportunity' && learnDueWorkEnabled() && sameOpportunityFact(previous.fact, fact)) {
     return previous.sequence
@@ -190,20 +226,24 @@ export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignme
 
 export async function retireLearnMeasurementDueWork(ctx: MutationCtx, reference: Doc<'learnMeasurementDueWork'>) {
   if (!learnDueWorkEnabled() && reference.kind !== 'today_close' && reference.kind !== 'plan_pin_release') return
+  ctx = pilotMarkerReadContext(ctx)
   const work = await ctx.db.get(reference._id)
   if (!work) return
   if (work.userId !== reference.userId) throw new Error('Learn due-work retirement scope conflicts')
+  if (await isRetiringLearnDueWork(ctx, work)) return
   if (work.kind === 'plan_pin_release') return await retireLearnPlanPinWork(ctx, work)
   if (work.kind === 'open' && work.assessmentOpportunityId && !await hasAccountDeletionTombstone(ctx, work.userId)) {
     const row = await ctx.db.get(work.assessmentOpportunityId)
-    if (row?.userId === work.userId && await usesTodayAdmissionClose(ctx, row) && Date.now() >= row.closeAt)
+    if (row?.userId === work.userId && hasStoredPilotScope(row) && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, work.userId)) return
+    if (row?.userId === work.userId && !hasStoredPilotScope(row) && await usesTodayAdmissionClose(ctx, row) && Date.now() >= row.closeAt)
       await finalizeExpiredTodayAdmission(ctx, work.userId, row)
-    else if (row && row.userId === work.userId && row.purpose.kind === 'measurement_delayed' && Date.now() >= row.closeAt
+    else if (row && row.userId === work.userId && !hasStoredPilotScope(row) && row.purpose.kind === 'measurement_delayed' && Date.now() >= row.closeAt
       && row.todayAdmission === undefined && !isLearnSystemMissingReason(row.reasonCode)
+      && !(row.reasonCode === 'evidence_unavailable' && await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: row.learningVoidId }))
       && !row.submissionId && !row.deliveryGrantId && !row.authoritativeAttemptId && !(row.eligibleAt !== undefined && row.eligibleAt < row.closeAt)
       && learnOpeningWorkFaultedInWindow(work, row.closeAt)) {
       const closed = { ...row, phase: 'abandoned' as const, operationalEligibility: 'blocked' as const, reasonCode: LEARN_SYSTEM_DUE_WORK_LATE, revision: row.revision + 1 }
-      await patchLearnAssessment(ctx, row, { phase: closed.phase, operationalEligibility: closed.operationalEligibility, reasonCode: closed.reasonCode, revision: closed.revision })
+      await patchOrdinaryLearnCheckClosure(ctx, row, { phase: closed.phase, operationalEligibility: closed.operationalEligibility, reasonCode: closed.reasonCode, revision: closed.revision })
       await finalizeLearnDelayedCheckSession(ctx, work.userId, closed)
       const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
       if (assignment?.userId === work.userId && assignment.status === 'admitted') await writeMeasurementOpportunityFact(ctx, assignment, closed)
@@ -224,9 +264,19 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
   const protocol = parseLearnContract(learnMeasurementProtocolSchema, supplied)
   if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment) return { status: 'disabled' as const, assignmentId: null, reasonCodes: ['disabled'] }
   const { session, revision, plan, learningVoid, objective, blueprint } = authority
+  const inPilot = hasStoredPilotScope(learningVoid)
+  const pilot = inPilot ? await readPilotSpace(ctx, userId, learningVoid._id) : null
+  if (inPilot && pilot?.objectiveId !== objective._id)
+    return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: ['novel_item_unavailable'] }
+  const pilotSpaceId = pilot?.space._id
+  if (pilotSpaceId && await hasRevokedPilotEvidence(ctx, userId, pilotSpaceId))
+    return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: ['evidence_unavailable'] }
+  if (pilot) ctx = pilotWriteContext(ctx, { markerId: pilot.markerId, userId, learningVoidId: pilot.space._id })
   const assignmentKey = await privacyDigest(['learn-v2.measurement-episode.v1', await masteryScopeKey(userId, blueprint._id, objective._id), protocol.epoch])
   const existing = await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_assignmentKey', q => q.eq('userId', userId).eq('assignmentKey', assignmentKey)).unique()
   if (existing) {
+    if (existing.pilotSpaceId !== pilotSpaceId || existing.learningVoidId !== learningVoid._id)
+      return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: ['novel_item_unavailable'] }
     if (existing.checkSurface && request.entryPoint === 'canvas' && existing.flow !== 'v2_canvas')
       return { status: 'not_admitted' as const, assignmentId: existing._id, reasonCodes: ['flow_mismatch'] }
     if (existing.status === 'admitted' && (existing.flow === 'v2_canvas' || request.entryPoint === 'canvas' || request.canvasActivityId)) {
@@ -255,6 +305,16 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
   const family = request.familyId ? await ctx.db.get(request.familyId) : null
   if (family && (family.userId !== userId || family.learningVoidId !== learningVoid._id || family.objectiveId !== objective._id || family.blueprintRevisionId !== blueprint._id)) throw new Error('Learn measurement family unavailable')
   const items = family ? await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', userId).eq('familyId', family._id).eq('familyRevision', family.revision)).take(7) : []
+  if (pilotSpaceId) {
+    const prior = await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_learningVoidId', q =>
+      q.eq('userId', userId).eq('learningVoidId', pilotSpaceId)).first()
+    const checks = await readPilotSeparationChecks(ctx, userId, pilotSpaceId)
+    if (checks === 'incomplete') return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: [SEPARATION_VERIFICATION_INCOMPLETE] }
+    if (prior || !family || checks?.length !== items.length || !checks?.length || checks.some(check => check.pins.familyId !== family._id))
+      return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: ['novel_item_unavailable'] }
+  } else if (items.some(item => isEqualGroupsRenderer(item.generatorVersion))) {
+    return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: ['novel_item_unavailable'] }
+  }
   const core = items.filter(item => !item.reserve)
   const pins: LearnMeasurementItemPins[] = []
   const itemSources = new Map<Id<'learnMeasurementItems'>, Id<'learnSourceSnapshots'>[]>()
@@ -282,6 +342,20 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
     const reason = await measurementItemReason(ctx, userId, parsed.data, scope, protocol.scoringBinding, { sourceSnapshotIds })
     if (reason) reasons.add(reason)
     if (await measurementCaseExposed(ctx, userId, parsed.data.caseId)) reasons.add('novel_item_unavailable')
+    else if (pilot && caseRow) {
+      const exposure = await pilotStimulusExposureStatus(ctx, userId, caseRow.scenarioFingerprint)
+      if (exposure === 'incomplete') {
+        const now = Date.now()
+        const deadline = pilot.noveltyVerificationDeadline ?? Math.min(now + PILOT_STIMULUS_VERIFICATION_GRACE_MS, protocol.enrollmentEndAt)
+        if (now < deadline) {
+          if (pilot.noveltyVerificationDeadline === undefined) await ctx.db.patch(pilot.markerId, { noveltyVerificationDeadline: deadline })
+          return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: [SEPARATION_VERIFICATION_INCOMPLETE] }
+        }
+        reasons.add('evidence_unavailable')
+        break
+      }
+      if (exposure === 'exposed') reasons.add('novel_item_unavailable')
+    }
     pins.push(parsed.data)
     itemSources.set(item._id, [...sourceSnapshotIds])
   }
@@ -299,7 +373,8 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
     baselineSha: protocol.baselineSha, flow, entryPoint: request.entryPoint, cohortVersion: protocol.cohortVersion,
     historyStatus: history.status, historyBasisVersion: history.catalog?.historyBasisVersion ?? 'unknown',
     instrumentationEpoch: history.catalog?.instrumentationEpoch ?? 'unknown', exclusionReasons: [...reasons],
-    ...(family ? { familyId: family._id, familyRevision: family.revision } : {}), ...(checkSurface ? { checkSurface } : {}) }
+    ...(family ? { familyId: family._id, familyRevision: family.revision } : {}), ...(checkSurface ? { checkSurface } : {}),
+    ...(pilotSpaceId ? { pilotSpaceId } : {}) }
   const timezone = learnTimezoneSchema.safeParse(revision.timezone)
   if (!timezone.success) reasons.add('timezone_unavailable')
   if (reasons.size || !family || !timezone.success) {
@@ -308,27 +383,47 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
     return { status: 'not_admitted' as const, assignmentId, reasonCodes: [...reasons] }
   }
   const randomized = allocateLearnMeasurementItems(pins, protocol.windows.length === 1 ? protocol.windows[0]!.horizonDays : undefined)
+  const pilotCanvasConfigurationVersion = pilotSpaceId && (checkSurface?.surface === 'canvas' || flow === 'v2_canvas')
+    ? canvasManifestVersion(true) : undefined
   const assignmentId = await ctx.db.insert('learnMeasurementAssignments', { ...common, familyId: family._id, familyRevision: family.revision,
     ...randomized, status: 'admitted', protocolStatus: 'frozen', responseKind: core[0]!.responseSpec.kind,
     protocolVersion: protocol.version, schedulingPolicyVersion: protocol.schedulingPolicyVersion, enrollmentAt: Date.now(), enrollmentTimezone: timezone.data,
     anchorKind: protocol.anchorKind, anchorEventId: protocol.anchorKind === 'enrollment' ? assignmentKey : null,
-    anchorAt: protocol.anchorKind === 'enrollment' ? Date.now() : null, windowPolicyDigest: await measurementWindowPolicyDigest(protocol), scoringBinding: protocol.scoringBinding })
+    anchorAt: protocol.anchorKind === 'enrollment' ? Date.now() : null, windowPolicyDigest: await measurementWindowPolicyDigest(protocol),
+    scoringBinding: protocol.scoringBinding, pilotCanvasConfigurationVersion })
   const assignment = (await ctx.db.get(assignmentId))! as AdmittedAssignment
   await writeLearnMeasurementEnrollmentFact(ctx, userId, assignment)
   const id = await insertLearnPinnedAssessment(ctx, { ...base, ...scope, scopeKind: 'v2', evidenceStatus: 'available',
     delayedCheckId: await privacyDigest([assignmentId, 'cold']), purpose: { kind: 'measurement_cold', assignmentId, protocolVersion: protocol.version },
     assessmentPins: { kind: 'measurement', itemPins: randomized.allocation.cold }, scoringBinding: protocol.scoringBinding, assignmentId,
     phase: 'ready', revision: 1, eligibilityPolicyVersion: LEARN_MEASUREMENT_ELIGIBILITY_VERSION, operationalEligibility: 'eligible',
+    ...(pilotSpaceId ? { pilotDeliverySessionId: session._id } : {}),
     dueAt: Date.now(), openAt: Date.now(), closeAt: Date.now() + protocol.coldWindowMs, checkSequence: 0, originalSlot: true },
   { plan: revision, sourceSnapshotIds: itemSources.get(randomized.allocation.cold.itemId), catalog: history.catalog })
-  await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(id))!)
+  const cold = (await ctx.db.get(id))!
+  if (pilotSpaceId && flow === 'v2_today' && checkSurface?.surface !== 'canvas') await recordPilotDeliveryWitness(ctx, cold)
+  await writeMeasurementOpportunityFact(ctx, assignment, cold)
   await enqueueLearnOpportunityEdges(ctx, (await ctx.db.get(id))!)
   return { status: 'admitted' as const, assignmentId, reasonCodes: [] }
 }
 
-async function instructionAdmission(ctx: ReadCtx, userId: string, assignment: AdmittedAssignment, session: Doc<'studySessions'>,
+async function instructionAdmission(ctx: ReadCtx, userId: string, assignment: AdmittedAssignment, target: Id<'studySessions'> | Doc<'studySessions'>,
   flow: MeasurementFlow, canvasActivityId?: Id<'learningThreadActivities'>) {
-  const blocked = (reasonCode: string) => ({ kind: 'blocked' as const, reasonCode })
+  const blocked = (reasonCode: string, message = 'Learn measurement flow is not admitted') => ({ kind: 'blocked' as const, reasonCode, message })
+  if (assignment.checkSurface && assignment.flow !== flow) return blocked('flow_mismatch', 'Learn measurement teaching flow mismatch')
+  if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment) return blocked('disabled', 'Learn measurement is disabled')
+  let session: Doc<'studySessions'>
+  if (typeof target === 'string' || hasStoredPilotScope(assignment)) {
+    if (!await hasLearnV2Access(ctx, userId)) return blocked('not_admitted', 'Learn V2 access denied')
+    const authority = await readMeasurementSession(ctx, userId, target)
+    if (!authority) return blocked('pins_mismatch', 'Learn measurement scope unavailable')
+    if (authority.objective._id !== assignment.objectiveId || authority.blueprint._id !== assignment.blueprintRevisionId)
+      return blocked('pins_mismatch', 'Learn measurement instruction scope conflicts')
+    session = authority.session
+  } else {
+    session = target
+    if (session.userId !== userId || session.primaryObjectiveId !== assignment.objectiveId) return blocked('pins_mismatch')
+  }
   const protocol = getFrozenLearnMeasurementProtocol()
   const cold = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q => q.eq('userId', userId).eq('assignmentId', assignment._id).eq('horizonDays', undefined)).unique()
   if (!protocol || protocol.version !== assignment.protocolVersion || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest)) return blocked('protocol_not_frozen')
@@ -340,9 +435,6 @@ async function instructionAdmission(ctx: ReadCtx, userId: string, assignment: Ad
 }
 
 export async function learnMeasurementInstructionBlock(ctx: ReadCtx, userId: string, assignment: AdmittedAssignment, session: Doc<'studySessions'>) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment) return 'disabled'
-  if (assignment.checkSurface && assignment.flow !== 'v2_today') return 'flow_mismatch'
-  if (session.userId !== userId || session.primaryObjectiveId !== assignment.objectiveId) return 'pins_mismatch'
   const admission = await instructionAdmission(ctx, userId, assignment, session, 'v2_today')
   return admission.kind === 'blocked' ? admission.reasonCode : null
 }
@@ -353,12 +445,8 @@ export async function recordLearnMeasurementInstructionForOwner(ctx: MutationCtx
 }) {
   const assignment = await ctx.db.get(input.assignmentId)
   if (!assignment || assignment.userId !== userId || assignment.status !== 'admitted') throw new Error('Learn measurement assignment unavailable')
-  if (assignment.checkSurface && assignment.flow !== input.flow) throw new Error('Learn measurement teaching flow mismatch')
-  if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment) throw new Error('Learn measurement is disabled')
-  const authority = await requireMeasurementSession(ctx, userId, { studySessionId: input.studySessionId, entryPoint: input.flow === 'v2_today' ? 'today' : 'canvas' })
-  if (authority.objective._id !== assignment.objectiveId || authority.blueprint._id !== assignment.blueprintRevisionId) throw new Error('Learn measurement instruction scope conflicts')
-  const admission = await instructionAdmission(ctx, userId, assignment, authority.session, input.flow, input.canvasActivityId)
-  if (admission.kind === 'blocked') throw new Error('Learn measurement flow is not admitted')
+  const admission = await instructionAdmission(ctx, userId, assignment, input.studySessionId, input.flow, input.canvasActivityId)
+  if (admission.kind === 'blocked') throw new Error(admission.message)
   const { cold } = admission
   const previous = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', input.deliveryReceiptHash)).unique()
   if (previous) {
@@ -368,10 +456,13 @@ export async function recordLearnMeasurementInstructionForOwner(ctx: MutationCtx
   }
   const mixed = input.flow !== assignment.flow
   if (mixed && !assignment.exclusionReasons.includes('mixed_flow')) await ctx.db.patch(assignment._id, { exclusionReasons: [...assignment.exclusionReasons, 'mixed_flow'] })
-  if ((mixed || !cold.submissionId) && cold.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY) {
-    await ctx.db.patch(cold._id, { reasonCode: mixed ? 'mixed_flow' : 'cold_after_teaching', operationalEligibility: 'blocked', revision: cold.revision + 1 })
+  const coldDisposition = hasStoredPilotScope(cold) ? pilotCheckDisposition(cold.reasonCode, cold.purpose.kind) : null
+  if ((mixed || !cold.submissionId) && cold.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY && coldDisposition?.kind !== 'closed'
+    && (!hasStoredPilotScope(cold) || !isCheckFailurePhase(cold.phase))) {
+    await patchLearnCheckProgress(ctx, cold, { reasonCode: mixed ? 'mixed_flow' : 'cold_after_teaching', operationalEligibility: 'blocked', revision: cold.revision + 1 })
     await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(cold._id))!)
   }
+  ctx = await withStoredPilotMembership(ctx, assignment)
   return await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: Date.now(),
     learningVoidId: assignment.learningVoidId, blueprintRevisionId: assignment.blueprintRevisionId, objectiveId: assignment.objectiveId,
     studySessionId: input.studySessionId, assignmentId: assignment._id, purpose: 'teaching', status: 'granted',

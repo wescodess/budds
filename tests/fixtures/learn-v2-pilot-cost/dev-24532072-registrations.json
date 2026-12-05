@@ -1,0 +1,2863 @@
+{
+  "base": "245320726c088cfc9fc3dfaebab3bd85f82d69fa",
+  "completedPaths": [
+    "audioOverviewInterjectionsV2:claimRenderingAttempt",
+    "audioOverviewInterjectionsV2:claimScripting",
+    "audioOverviewInterjectionsV2:fail",
+    "audioOverviewInterjectionsV2:publish",
+    "audioOverviewInterjectionsV2:reserve",
+    "audioOverviewInterjectionsV2:startRendering",
+    "audioOverviewJobs:admitTeachingHelp",
+    "audioOverviewJobs:adoptLegacyRequest",
+    "audioOverviewJobs:beginScriptGeneration",
+    "audioOverviewJobs:claimProviderBudget",
+    "audioOverviewJobs:fail",
+    "audioOverviewJobs:getAlignmentContext",
+    "audioOverviewJobs:getStepContext",
+    "audioOverviewJobs:releaseScriptGeneration",
+    "audioOverviewJobs:request",
+    "audioOverviewJobs:setProgress",
+    "audioOverviewV2:appendAlignmentSegments",
+    "audioOverviewV2:completeAlignment",
+    "audioOverviewV2:createPlan",
+    "audioOverviewV2:failAlignment",
+    "audioOverviewV2:getForWorkflow",
+    "audioOverviewV2:listAlignmentSegments",
+    "audioOverviewV2:publishFinalArtifact",
+    "audioOverviewV2:recordSceneEvaluation",
+    "audioOverviews:deleteOverview",
+    "calendarEvents:listByUser",
+    "calendarEvents:listScheduled",
+    "conversations:listRecentForUser",
+    "courses:create",
+    "dataExport:getAttemptAnswersPage",
+    "dataExport:getCourseSourceDocsPage",
+    "dataExport:getDocumentDownloadUrl",
+    "dataExport:getExportMetadata",
+    "dataExport:getUserDataPage",
+    "documents:countsByFolder",
+    "documents:deleteDocument",
+    "folders:deleteFolder",
+    "folders:listAllFolders",
+    "folders:listTopLevelFolders",
+    "folders:resolveScope",
+    "folders:setReferenceScope",
+    "learnAdaptive:inspectContributionSource",
+    "learnAdaptive:listResumeCandidates",
+    "learnAdaptive:listThreadContributions",
+    "learnAdaptive:listThreadHistory",
+    "learnAdaptive:recordContribution",
+    "learnAdaptiveCanvas:attachReadySession",
+    "learnAdaptiveCanvas:getCanvas",
+    "learnAdaptiveCanvas:getCanvasDelivery",
+    "learnAdaptiveCanvas:submitCanvasResponse",
+    "learnV2Assistance:admitHelp",
+    "learnV2Assistance:deliverHelp",
+    "learnV2Calendar:listProjections",
+    "learnV2CalendarReconciliation:listProposals",
+    "learnV2Journey:listHub",
+    "learnV2Lifecycle:listLearningVoids",
+    "learnV2SessionContent:getSessionContent",
+    "learnV2SessionContent:getSessionContentDelivery",
+    "learnV2SessionContent:startStudySession",
+    "quizAnswerAssessments:claimBatch",
+    "quizAnswerAssessments:claimShadowBatch",
+    "quizAnswerAssessments:listPendingForAttempt",
+    "quizAnswerAssessments:listPendingForShadowAttempt",
+    "quizAnswerAssessments:recordAvailable",
+    "quizAnswerAssessments:recordShadowAvailable",
+    "quizAnswerAssessments:recordShadowUnavailable",
+    "quizAnswerAssessments:recordUnavailable",
+    "reviewItems:getReviewBacklogCount"
+  ],
+  "nextSectionResponses": {
+    "getNextSection:-1": {
+      "status": "ok",
+      "sha256": "5c4b28d668bf5aaa56442a2e27b82a7753b89bdd0b1aa84cdfeaabb9bce52dc6",
+      "ranges": 12,
+      "rows": 2,
+      "writes": 0
+    },
+    "getNextSection:0": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 12,
+      "rows": 1,
+      "writes": 0
+    },
+    "getNextSectionDelivery:-1": {
+      "status": "ok",
+      "sha256": "e5c925069b2311f678953057f6f9ff9f1c204112066448c7e6688ace98c3565b",
+      "ranges": 12,
+      "rows": 2,
+      "writes": 0
+    },
+    "getNextSectionDelivery:0": {
+      "status": "ok",
+      "sha256": "6f1a801d1aa5e8a4134ba0c91b8a5681879781b86714bb76186e3787d89e1509",
+      "ranges": 12,
+      "rows": 1,
+      "writes": 0
+    }
+  },
+  "endpoints": {
+    "audioOverviewInterjections:create": {
+      "status": "error",
+      "sha256": "82824c04c0615cce412d2c1b846cd86a0c6a6f5dfd13e9f1a794a942ffe91deb",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "audioOverviewInterjections:deleteInterjection": {
+      "status": "ok",
+      "sha256": "bed9b9fc16ef6464983eb07d5a4f1be52f41ebbfd13f8035868f66d4059dabd5",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "audioOverviewInterjections:getTurnUrls": {
+      "status": "ok",
+      "sha256": "cbdfa4d6eef2fdf600e39d5d8b30fbc9b6014a5e1e217310c9428dbdd3753b5a",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "audioOverviewInterjections:getTurnUrlsDelivery": {
+      "status": "ok",
+      "sha256": "472ed99868ea3a2799487b639d4a29194b23f01529b18146c85fb6bf6cc8c2a9",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "audioOverviewInterjections:listByOverview": {
+      "status": "ok",
+      "sha256": "6c1b49d4e33c469eee2d377d24f5657808ad903d9d40447c05178a66d1004938",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "audioOverviewInterjections:listByOverviewDelivery": {
+      "status": "ok",
+      "sha256": "dbec01dc316be5f402e690f6fd8dd18b2bcd86dcbbca2232c399dca3e540f8a9",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "audioOverviewInterjectionsV2:cancelOrDelete": {
+      "status": "ok",
+      "sha256": "d0aa064f1e14d5fd5057e146d14abefcc2c08f4209018cd2962437726c1324ae",
+      "ranges": 4,
+      "rows": 4,
+      "writes": 3
+    },
+    "audioOverviewInterjectionsV2:claimRenderingAttempt": {
+      "status": "ok",
+      "sha256": "c9fca28725677fd073b4745f1506d4cdfd423652feb849c4218116f1ae0322cb",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "audioOverviewInterjectionsV2:claimScripting": {
+      "status": "ok",
+      "sha256": "460fbdb9661b2b8563ae26725941eed17c19e713de973278ec199d4337dd7b0f",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "audioOverviewInterjectionsV2:fail": {
+      "status": "ok",
+      "sha256": "52b4445c68e18432eb6b4ae2279c19f4f708c46f0fbea75e4179d4f93ba897aa",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "audioOverviewInterjectionsV2:getForOwner": {
+      "status": "ok",
+      "sha256": "8335626366c1abf168639001d37e62213a70a382883326f08ad6bbb17c532843",
+      "ranges": 7,
+      "rows": 8,
+      "writes": 0
+    },
+    "audioOverviewInterjectionsV2:getForOwnerDelivery": {
+      "status": "ok",
+      "sha256": "bdfaa0d72c3c9b5cfcf07d7fb323f142cc5fe16eca94d3ec16d4eb600b048e81",
+      "ranges": 7,
+      "rows": 8,
+      "writes": 0
+    },
+    "audioOverviewInterjectionsV2:getStatusForOwner": {
+      "status": "ok",
+      "sha256": "f062163e589a7c9defda5e4bc0176105a4695fef56babec7c8cf8977301394d6",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "audioOverviewInterjectionsV2:publish": {
+      "status": "ok",
+      "sha256": "1b0e288310cc986dc86bbea8ab6d602d5402348b3f64ca90ce428985624f52b9",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 2
+    },
+    "audioOverviewInterjectionsV2:reserve": {
+      "status": "ok",
+      "sha256": "84234c24a0755eab6770b2aaf511bec8c16d579fd77c72c82f6ac841fa466ca4",
+      "ranges": 8,
+      "rows": 7,
+      "writes": 2
+    },
+    "audioOverviewInterjectionsV2:resolveMediaForOwner": {
+      "status": "ok",
+      "sha256": "cf1f3ad2f39f2aa85f815e31b1fbeecce0909d65ef67a5c7af05b28ae2321650",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audioOverviewInterjectionsV2:resolveMediaForOwnerDelivery": {
+      "status": "ok",
+      "sha256": "72237f1848f3f61814d94242bd6ce0a7f25df4f63f026fc695dbef51283da99b",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audioOverviewInterjectionsV2:resolveMediaForOwnerPreparation": {
+      "status": "ok",
+      "sha256": "72237f1848f3f61814d94242bd6ce0a7f25df4f63f026fc695dbef51283da99b",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audioOverviewInterjectionsV2:startRendering": {
+      "status": "ok",
+      "sha256": "301050ac2ba3d6b81a7650bc892efcef24cf189e673989359f4c2e6133bd23f1",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 5
+    },
+    "audioOverviewJobUploadActions:abortVerified": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviewJobUploadActions:completeVerified": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviewJobs:admitTeachingHelp": {
+      "status": "ok",
+      "sha256": "e0deab7e40633fea04538555dcb596b2ad6e08ca251ce8207018c97f8d505eec",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "audioOverviewJobs:adoptLegacyRequest": {
+      "status": "ok",
+      "sha256": "52875716f51d855545c02a7c2e8fdcd1334ca29fec94db61c4bab12402ad466f",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "audioOverviewJobs:beginScriptGeneration": {
+      "status": "ok",
+      "sha256": "f4ba7a9c03b17dfdbf0fcdf6ac157bce4e71e3b3ca33eb32fa60f0b0431f1501",
+      "ranges": 3,
+      "rows": 3,
+      "writes": 1
+    },
+    "audioOverviewJobs:beginTurnSynthesis": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviewJobs:beginTurnUpload": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviewJobs:claimProviderBudget": {
+      "status": "ok",
+      "sha256": "c71e739708ba6e15ff50ee44164699505e039071eaa5ca27653484288a2b18bc",
+      "ranges": 3,
+      "rows": 3,
+      "writes": 1
+    },
+    "audioOverviewJobs:commitAlignment": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviewJobs:commitScript": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviewJobs:fail": {
+      "status": "ok",
+      "sha256": "7c589db6524e049d802fbd37c4533f142f570cd736912d0e067c645a1dc4a558",
+      "ranges": 3,
+      "rows": 4,
+      "writes": 2
+    },
+    "audioOverviewJobs:finalize": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviewJobs:getAlignmentContext": {
+      "status": "ok",
+      "sha256": "9e873d2f471db2c7430e7f3ba3f46bb3995208139053a78fdae5bb8b9723847e",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audioOverviewJobs:getStepContext": {
+      "status": "ok",
+      "sha256": "0c413928b6c30f202fe3083c2e3c031aa4280cc157fdfc536b7619dff13b6b9f",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audioOverviewJobs:prepareTurnUpload": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviewJobs:releaseScriptGeneration": {
+      "status": "ok",
+      "sha256": "d4f891e7bf5c7b130523a9a3eaddc57bb692edc7e4629086d077928f4e5575af",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "audioOverviewJobs:releaseTurnSynthesis": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviewJobs:request": {
+      "status": "ok",
+      "sha256": "52875716f51d855545c02a7c2e8fdcd1334ca29fec94db61c4bab12402ad466f",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "audioOverviewJobs:setProgress": {
+      "status": "ok",
+      "sha256": "98f6d7cec5a69ac8a1f8def3eb97b62f4b2f7155ba7a9223733f8c19c4e5731a",
+      "ranges": 3,
+      "rows": 4,
+      "writes": 2
+    },
+    "audioOverviewRooms:create": {
+      "status": "ok",
+      "sha256": "1e55b639613a6f11614604513b50314d36b5159bdedb84f563414e6a91f8ac18",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 1
+    },
+    "audioOverviewRooms:ensureLegacyImport": {
+      "status": "ok",
+      "sha256": "1304c05659a4bbc11e0ae06dc651e9e7c223d8d3f15e01217e1c57f85bd787ff",
+      "ranges": 5,
+      "rows": 4,
+      "writes": 2
+    },
+    "audioOverviewRooms:getForConversation": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 4,
+      "rows": 2,
+      "writes": 0
+    },
+    "audioOverviewRooms:listByFolder": {
+      "status": "ok",
+      "sha256": "6a99b00318f69d9b7cab2f05da8b0de03bd595992691ae933f9117b894cc9bb7",
+      "ranges": 3,
+      "rows": 1,
+      "writes": 0
+    },
+    "audioOverviewRooms:remove": {
+      "status": "error",
+      "sha256": "ea97c0e9426002763b8d2ecd72236522580ae6ea328bcf8dd5ca1913bf8960ce",
+      "ranges": 2,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviewUploadActions:abortVerified": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviewUploadActions:completeVerified": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviewUploads:begin": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviewUploads:discard": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviewUploads:prepare": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviewV2:appendAlignmentSegments": {
+      "status": "ok",
+      "sha256": "cbc6ae3ded5bfe712a298e29947bd52821e39355da6f654235512bd1f427007d",
+      "ranges": 6,
+      "rows": 5,
+      "writes": 2
+    },
+    "audioOverviewV2:completeAlignment": {
+      "status": "ok",
+      "sha256": "6554fbc4ff0c47e2238e8fbbe82d1c73787b5c1b1c3d65107f1ab7abc9e32d89",
+      "ranges": 5,
+      "rows": 5,
+      "writes": 1
+    },
+    "audioOverviewV2:createPlan": {
+      "status": "ok",
+      "sha256": "c040694de2401e0f4526125377e9c07234cb9776f3196f611b835ff2abf971f0",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "audioOverviewV2:failAlignment": {
+      "status": "ok",
+      "sha256": "6554fbc4ff0c47e2238e8fbbe82d1c73787b5c1b1c3d65107f1ab7abc9e32d89",
+      "ranges": 3,
+      "rows": 3,
+      "writes": 1
+    },
+    "audioOverviewV2:getForWorkflow": {
+      "status": "ok",
+      "sha256": "b97ab76756740345294de303ea94a2bdfd5152fec5ad4a1e32edad3a4da5e31e",
+      "ranges": 18,
+      "rows": 11,
+      "writes": 0
+    },
+    "audioOverviewV2:getPlaybackByShareToken": {
+      "status": "ok",
+      "sha256": "49e92323bfe0991c87d6c60b6c083bc5ca01d8cc6b9bb3eef9dea6c1d1fb5e38",
+      "ranges": 17,
+      "rows": 11,
+      "writes": 0
+    },
+    "audioOverviewV2:getPlaybackByShareTokenDelivery": {
+      "status": "ok",
+      "sha256": "c4990572eb5b4cde328028ca8b95fcf96fd640c8911b4cdbe79ce10b4f205342",
+      "ranges": 17,
+      "rows": 11,
+      "writes": 0
+    },
+    "audioOverviewV2:getPlaybackForOwner": {
+      "status": "ok",
+      "sha256": "22f5eabf5d7e9878249f466f584fe5160dd0a04ea6fea8bc43616fd05f1a2337",
+      "ranges": 17,
+      "rows": 11,
+      "writes": 0
+    },
+    "audioOverviewV2:getPlaybackForOwnerDelivery": {
+      "status": "ok",
+      "sha256": "7580f04affd5018fa4670e33ecf76d2f0cd87f0e759b6576417ccd2804750fb7",
+      "ranges": 17,
+      "rows": 11,
+      "writes": 0
+    },
+    "audioOverviewV2:listAlignmentSegments": {
+      "status": "ok",
+      "sha256": "f71dd9d4dc0bb29a9300aad1328e504b39a62213fb1e564a81f3d39cdcb6a354",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "audioOverviewV2:publishFinalArtifact": {
+      "status": "ok",
+      "sha256": "5ceccc7e080130d50c6ffcf5d37f6d0851e4c12b04b4fe177f095e27b43504b7",
+      "ranges": 8,
+      "rows": 9,
+      "writes": 3
+    },
+    "audioOverviewV2:recordSceneEvaluation": {
+      "status": "ok",
+      "sha256": "cc0c38b77bd1c40d2a5fb05df9e07406ffd5405a49fd6e45e9e4fc347903e611",
+      "ranges": 5,
+      "rows": 4,
+      "writes": 4
+    },
+    "audioOverviewV2:resolveMediaByShareToken": {
+      "status": "ok",
+      "sha256": "27539ad77644e6d91636158e4b815b65a4542d7a1ca0093d447cc11e7f635d7a",
+      "ranges": 5,
+      "rows": 4,
+      "writes": 0
+    },
+    "audioOverviewV2:resolveMediaByShareTokenDelivery": {
+      "status": "ok",
+      "sha256": "67941d9496dcffc57f46afe2abbeef88d96593e8ddddb617872f179d374f6a59",
+      "ranges": 5,
+      "rows": 4,
+      "writes": 0
+    },
+    "audioOverviewV2:resolveMediaByShareTokenPreparation": {
+      "status": "ok",
+      "sha256": "67941d9496dcffc57f46afe2abbeef88d96593e8ddddb617872f179d374f6a59",
+      "ranges": 5,
+      "rows": 4,
+      "writes": 0
+    },
+    "audioOverviewV2:resolveMediaForOwner": {
+      "status": "ok",
+      "sha256": "27539ad77644e6d91636158e4b815b65a4542d7a1ca0093d447cc11e7f635d7a",
+      "ranges": 5,
+      "rows": 4,
+      "writes": 0
+    },
+    "audioOverviewV2:resolveMediaForOwnerDelivery": {
+      "status": "ok",
+      "sha256": "67941d9496dcffc57f46afe2abbeef88d96593e8ddddb617872f179d374f6a59",
+      "ranges": 5,
+      "rows": 4,
+      "writes": 0
+    },
+    "audioOverviewV2:resolveMediaForOwnerPreparation": {
+      "status": "ok",
+      "sha256": "67941d9496dcffc57f46afe2abbeef88d96593e8ddddb617872f179d374f6a59",
+      "ranges": 5,
+      "rows": 4,
+      "writes": 0
+    },
+    "audioOverviews:createCourseScopedOverview": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviews:createWithTurns": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviews:deleteOverview": {
+      "status": "ok",
+      "sha256": "bed9b9fc16ef6464983eb07d5a4f1be52f41ebbfd13f8035868f66d4059dabd5",
+      "ranges": 7,
+      "rows": 9,
+      "writes": 6
+    },
+    "audioOverviews:getByShareToken": {
+      "status": "ok",
+      "sha256": "e671d4c0cd090b994651885670c2848422354fd9f1c382479ed77f6744b9be89",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "audioOverviews:getByShareTokenDelivery": {
+      "status": "ok",
+      "sha256": "d4888ee9cedf30ebc4f573f926a7607f30c5f99e96f0b7c1563096a72612b167",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "audioOverviews:getCourseScopedOverview": {
+      "status": "ok",
+      "sha256": "fedb02e835813567e483bddf317f4bf715642748e5ac508c0b98800e6e31c9e4",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "audioOverviews:getCourseScopedOverviewDelivery": {
+      "status": "ok",
+      "sha256": "2a1eb28d3d06cfb187832636e2dc311cf06864602e2a274dbd2b65f75753f998",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "audioOverviews:getInterjectionMetadata": {
+      "status": "ok",
+      "sha256": "badc5d0b2333a0d93ed65341ef5f3924f55df499a737403584dd17efa171cf36",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audioOverviews:getTurnUrls": {
+      "status": "ok",
+      "sha256": "cbdfa4d6eef2fdf600e39d5d8b30fbc9b6014a5e1e217310c9428dbdd3753b5a",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audioOverviews:getTurnUrlsByShareToken": {
+      "status": "ok",
+      "sha256": "cbdfa4d6eef2fdf600e39d5d8b30fbc9b6014a5e1e217310c9428dbdd3753b5a",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audioOverviews:getTurnUrlsByShareTokenDelivery": {
+      "status": "ok",
+      "sha256": "472ed99868ea3a2799487b639d4a29194b23f01529b18146c85fb6bf6cc8c2a9",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audioOverviews:getTurnUrlsDelivery": {
+      "status": "ok",
+      "sha256": "472ed99868ea3a2799487b639d4a29194b23f01529b18146c85fb6bf6cc8c2a9",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audioOverviews:getWithTurns": {
+      "status": "ok",
+      "sha256": "faf358c889841beafa8f36a8ce19e5406ff48a91bd204d3c98341248d636b65c",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audioOverviews:getWithTurnsDelivery": {
+      "status": "ok",
+      "sha256": "ba3800b15e1c9b13a4a2bcaa2b817a9ce71b8f2aae0ed3ba4475ebab6fa47225",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audioOverviews:listByFolder": {
+      "status": "ok",
+      "sha256": "7db5dae9d4b9fab3e4f54e0578c2913b5fba9cd4386cbe591ac5c858128b92ac",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audioOverviews:listByRoom": {
+      "status": "ok",
+      "sha256": "6a99b00318f69d9b7cab2f05da8b0de03bd595992691ae933f9117b894cc9bb7",
+      "ranges": 2,
+      "rows": 0,
+      "writes": 0
+    },
+    "audioOverviews:publishOverview": {
+      "status": "ok",
+      "sha256": "d7c4db8ffe1e1efe7fdc6306117a00ad29946fff89e220ba64a9170f13408baf",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audioOverviews:unpublishOverview": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "calendarConnections:getByUser": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 0,
+      "writes": 0
+    },
+    "calendarConnections:updatePreferences": {
+      "status": "error",
+      "sha256": "12ee399c2bec2e52dbc22695331c8eaa76c995654f23ec5ecae904e7a3d74235",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "calendarConnections:upsertConnection": {
+      "status": "error",
+      "sha256": "4f57a6eb0187fa209f30caa427386000dfcd1838aa95c34fa7efd94dd50275d6",
+      "ranges": 2,
+      "rows": 0,
+      "writes": 0
+    },
+    "calendarEvents:disconnectCalendar": {
+      "status": "ok",
+      "sha256": "98d9e14b19ba1c8eaa18e6e4b363bbf48a7b7be6dcf6fb94a74aca6feb1e2e3f",
+      "ranges": 2,
+      "rows": 0,
+      "writes": 0
+    },
+    "calendarEvents:listByCourse": {
+      "status": "ok",
+      "sha256": "6a99b00318f69d9b7cab2f05da8b0de03bd595992691ae933f9117b894cc9bb7",
+      "ranges": 2,
+      "rows": 0,
+      "writes": 0
+    },
+    "calendarEvents:listByUser": {
+      "status": "ok",
+      "sha256": "6a99b00318f69d9b7cab2f05da8b0de03bd595992691ae933f9117b894cc9bb7",
+      "ranges": 2,
+      "rows": 0,
+      "writes": 0
+    },
+    "calendarEvents:listScheduled": {
+      "status": "ok",
+      "sha256": "6a99b00318f69d9b7cab2f05da8b0de03bd595992691ae933f9117b894cc9bb7",
+      "ranges": 3,
+      "rows": 0,
+      "writes": 0
+    },
+    "calendarEvents:syncCalendar": {
+      "status": "error",
+      "sha256": "eaf0df1a105330f7b61985b3556a8450909493f7856f8dd13d422e69576ba022",
+      "ranges": 4,
+      "rows": 1,
+      "writes": 0
+    },
+    "calendarEvents:updateStatus": {
+      "status": "error",
+      "sha256": "ddbed0851f60dd41e1e8772915bfb2f910b88aa5f53606f869d400726d6add4b",
+      "ranges": 2,
+      "rows": 0,
+      "writes": 0
+    },
+    "contentFlags:flagFlashcard": {
+      "status": "ok",
+      "sha256": "06cc33688abc76ce8cc2adb9036036d09788afaba561317ad92446ed435f5439",
+      "ranges": 3,
+      "rows": 4,
+      "writes": 2
+    },
+    "contentFlags:flagQuizQuestion": {
+      "status": "ok",
+      "sha256": "06cc33688abc76ce8cc2adb9036036d09788afaba561317ad92446ed435f5439",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "contentFlags:getFlagRateForCourse": {
+      "status": "ok",
+      "sha256": "95c2e012177debbabd0983804b46fd6b505adbd37bd2cb29a907e479056e39ee",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "contentFlags:unflagFlashcard": {
+      "status": "ok",
+      "sha256": "06cc33688abc76ce8cc2adb9036036d09788afaba561317ad92446ed435f5439",
+      "ranges": 3,
+      "rows": 4,
+      "writes": 2
+    },
+    "contentFlags:unflagQuizQuestion": {
+      "status": "ok",
+      "sha256": "06cc33688abc76ce8cc2adb9036036d09788afaba561317ad92446ed435f5439",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "conversations:createConversation": {
+      "status": "ok",
+      "sha256": "33252fc0cbd0a7efbebf693d670a4280b2c1eda96ef4c1ea785c1c8eff19ac2f",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 1
+    },
+    "conversations:deleteConversation": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 4,
+      "rows": 4,
+      "writes": 2
+    },
+    "conversations:getConversation": {
+      "status": "ok",
+      "sha256": "91465ea535d4d2bb992904e10013cb3f704dc70b4af9625d0312ad1bdd8cb691",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "conversations:getMostRecentForFolder": {
+      "status": "ok",
+      "sha256": "91465ea535d4d2bb992904e10013cb3f704dc70b4af9625d0312ad1bdd8cb691",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "conversations:listRecentForUser": {
+      "status": "ok",
+      "sha256": "e9fdbee3e468b083b6fef09d4f9f6bc4073799f17ab646d8d95bf8b1ac59d6c6",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "courseSections:checkPreFetchStatus": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 3,
+      "rows": 1,
+      "writes": 0
+    },
+    "courseSections:completeSection": {
+      "status": "ok",
+      "sha256": "62d1e5418f5e773dd26a9a02b17620b6723d0def9bdf5794a99406578fd60353",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "courseSections:create": {
+      "status": "ok",
+      "sha256": "44e217ec53e344ee8d0c535f1442e4d4a52fdb789c1417e532fa86e664144d67",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 2
+    },
+    "courseSections:finalizeSectionGeneration": {
+      "status": "ok",
+      "sha256": "b29a9fa881723a72cb63e0ad1a9c78175ce5cbaf9b5061e42de3c46e7ed9250b",
+      "ranges": 3,
+      "rows": 3,
+      "writes": 1
+    },
+    "courseSections:get": {
+      "status": "ok",
+      "sha256": "9f075b5856e1e759bb525e22fae3e3515138521282515cac5cd8477a2d1271ad",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "courseSections:getDelivery": {
+      "status": "ok",
+      "sha256": "c248c92c03a432ce6d6502b1b3df41eed1aff27fbf6fdc8d04af990b7405afa6",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "courseSections:getNextSection": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 3,
+      "rows": 1,
+      "writes": 0
+    },
+    "courseSections:getNextSectionDelivery": {
+      "status": "ok",
+      "sha256": "6f1a801d1aa5e8a4134ba0c91b8a5681879781b86714bb76186e3787d89e1509",
+      "ranges": 3,
+      "rows": 1,
+      "writes": 0
+    },
+    "courseSections:getOfflineCachePayload": {
+      "status": "ok",
+      "sha256": "fca685bdd01396a0faac97faca2e53b4fdc39ccdf57a57c23d52459e81a50dd7",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "courseSections:getOfflineCachePayloadDelivery": {
+      "status": "ok",
+      "sha256": "be5293c556e7381781ee369d83f0b1c98cd723f207a08d52b9eaf0d7b0ccfa6d",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "courseSections:listByCourse": {
+      "status": "ok",
+      "sha256": "b05bca62c3bc295d86d2e7a890deaad62d7bf70d3c1b623a7f1ef1b902d4a97e",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "courseSections:listByCourseDelivery": {
+      "status": "ok",
+      "sha256": "ad8af6ca70c9a37603d7e43844d3f5f8a70ff881c71eeb459c12a88f27f66237",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "courseSections:remove": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 4,
+      "rows": 4,
+      "writes": 2
+    },
+    "courseSections:reviewSection": {
+      "status": "ok",
+      "sha256": "85383918558f16da7ebddf7c1adf6bac3a929e7c8afbe6d001d42e8d3ab095ba",
+      "ranges": 4,
+      "rows": 4,
+      "writes": 3
+    },
+    "courseSections:setOfflineAvailable": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "courseSections:triggerPreFetch": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 3,
+      "rows": 1,
+      "writes": 0
+    },
+    "courseSections:updateKnowledgeType": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 4,
+      "rows": 5,
+      "writes": 2
+    },
+    "courseSections:updateOrder": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 4,
+      "rows": 5,
+      "writes": 2
+    },
+    "courseSections:updateTitle": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 4,
+      "rows": 5,
+      "writes": 2
+    },
+    "courseSourceDocs:listByCourse": {
+      "status": "ok",
+      "sha256": "c01350ce45d191130e353733f6e47383fd4309a8a43d36e1254b10ae08b7d46c",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "courses:create": {
+      "status": "ok",
+      "sha256": "69edbb4b0ffac31a5f2117bad4a02fd9b8134e4369780fc6827de221dfbf5c73",
+      "ranges": 5,
+      "rows": 4,
+      "writes": 5
+    },
+    "courses:deleteCourse": {
+      "status": "ok",
+      "sha256": "913a63c36b1dbeeed4c5f8c48b27d716c697f46249534c2b32966ce36088d856",
+      "ranges": 62,
+      "rows": 48,
+      "writes": 16
+    },
+    "courses:finalizeOutline": {
+      "status": "error",
+      "sha256": "6d5095bec94b97dc4e23d033d4fc4707dbea344edc243e492d797c552cdb419f",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "courses:get": {
+      "status": "ok",
+      "sha256": "6518a35ce4c5a99887272d237b350b3f8abcab9b9b6b4195fc3c204821842a0c",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "courses:getDelivery": {
+      "status": "ok",
+      "sha256": "26a62ee8ca255adc79e460e302f678ba6ca99972f858679bb5729f0984e96fcb",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "courses:listByFolder": {
+      "status": "ok",
+      "sha256": "67fb1c9bd06dc8d3b545f90736a1df15ad588d0241499f8e2159d2a051d77368",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "courses:listByFolderDelivery": {
+      "status": "ok",
+      "sha256": "50e22355e05d93ca9f19549cead58db9f03abd14a419a98c9d5cdb4c163aba04",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "courses:listByUser": {
+      "status": "ok",
+      "sha256": "67fb1c9bd06dc8d3b545f90736a1df15ad588d0241499f8e2159d2a051d77368",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "courses:listByUserDelivery": {
+      "status": "ok",
+      "sha256": "50e22355e05d93ca9f19549cead58db9f03abd14a419a98c9d5cdb4c163aba04",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "courses:markFailed": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "courses:startCourse": {
+      "status": "error",
+      "sha256": "484652cf1205a509221e28a8c7007008fce406f09e5ebfd6f92115bcd6046642",
+      "ranges": 5,
+      "rows": 4,
+      "writes": 0
+    },
+    "courses:updateOutline": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "courses:updatePace": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "dataExport:authorizePersonalExport": {
+      "status": "ok",
+      "sha256": "71f5570d1345ccbb2b4aa3813f87e796cfac5e0bb4069c7b2e026377c3cc24bd",
+      "ranges": 47,
+      "rows": 32,
+      "writes": 2
+    },
+    "dataExport:getAttemptAnswersPage": {
+      "status": "ok",
+      "sha256": "81b859f3d50c57f4311d34b155328fc60c035168deaa72f9a65b15c1def136cd",
+      "ranges": 44,
+      "rows": 30,
+      "writes": 0
+    },
+    "dataExport:getCourseSourceDocsPage": {
+      "status": "ok",
+      "sha256": "0dd99a890fffa9e0c7c2d2744807bfc5fe2f45997aa32ec050b140675ee327e7",
+      "ranges": 44,
+      "rows": 30,
+      "writes": 0
+    },
+    "dataExport:getDocumentDownloadUrl": {
+      "status": "ok",
+      "sha256": "5ec567101ddbd1c2122e2d691dcc1bbd559e67330077300f65e13243ccbf0821",
+      "ranges": 44,
+      "rows": 30,
+      "writes": 0
+    },
+    "dataExport:getExportMetadata": {
+      "status": "ok",
+      "sha256": "b597b8104ee4de748c3a6cdb39a1979a0081d6093d11f8d46a5168ba2ef004f6",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "dataExport:getResponseReceiptPage": {
+      "status": "ok",
+      "sha256": "0dfa85704ed4344bccc54a24704d95ec91ac0c096e575941b30851f586a4749c",
+      "ranges": 43,
+      "rows": 29,
+      "writes": 0
+    },
+    "dataExport:getUserDataPage": {
+      "status": "ok",
+      "sha256": "d98a3e40ca3d0f3742e26de6e2b381f418708287ebfc893e6d74d12cdb5a3437",
+      "ranges": 43,
+      "rows": 28,
+      "writes": 0
+    },
+    "documentImports:importDocumentFromUrl": {
+      "status": "error",
+      "sha256": "6aab9e77c74b74c0928b03d4974e30b831fb624d8c79050332b3e9838c4adc5c",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "documents:countsByFolder": {
+      "status": "ok",
+      "sha256": "ce24d9744d02a6a8a045ae0f3f41f038ab788bb2fc899c4cda01a48ca99f39c0",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "documents:createDocument": {
+      "status": "error",
+      "sha256": "bcff7f540d9ecbc68d2ae1623aea12ccba87a1be8ddf3d730e57b78063475b8a",
+      "ranges": 3,
+      "rows": 1,
+      "writes": 0
+    },
+    "documents:createDocumentFromSource": {
+      "status": "ok",
+      "sha256": "8aaf70ad688cc4c3018959847da34ed208e7f42b3c1300b0bcd59f3919339680",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 3
+    },
+    "documents:createDocumentFromText": {
+      "status": "ok",
+      "sha256": "8aaf70ad688cc4c3018959847da34ed208e7f42b3c1300b0bcd59f3919339680",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 3
+    },
+    "documents:deleteDocument": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 10,
+      "rows": 9,
+      "writes": 4
+    },
+    "documents:generateUploadUrl": {
+      "status": "ok",
+      "sha256": "068125f8fb85e708e6ab4ba9a84ec1c52f646a0590313a850516c18493e13d38",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "documents:getTeachingScope": {
+      "status": "ok",
+      "sha256": "6a99b00318f69d9b7cab2f05da8b0de03bd595992691ae933f9117b894cc9bb7",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "documents:listDocumentsByFolder": {
+      "status": "ok",
+      "sha256": "01afba798fdebe6588f63fb2055ae6ff60b5744918cc735468f3e4a7bff4f797",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "documents:moveDocument": {
+      "status": "error",
+      "sha256": "158820d7a68a67c74e4c043ff6cea374aed55d9c71a51b406f662006f0ebfbfa",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "documents:prepareAudioOverviewSourceRepair": {
+      "status": "error",
+      "sha256": "cdca9403314a7dc6658bbdb4d164dba1044e086e26dbad692b0f68ddc3fd66e0",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "flashcardRooms:createCard": {
+      "status": "ok",
+      "sha256": "79045411fe8b2e2e1269ea7856de4e69ff88f10e4ad78e28e0cb6785b4a583db",
+      "ranges": 3,
+      "rows": 3,
+      "writes": 2
+    },
+    "flashcardRooms:createRoom": {
+      "status": "ok",
+      "sha256": "45d65f054f995c9f013366703536d52632fe0b02bf69e8088976a90f9cf3b5a8",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 1
+    },
+    "flashcardRooms:deleteCard": {
+      "status": "ok",
+      "sha256": "3a6cc25618bad28d1dcb14fc13616bff11814b2c44fd7e5d7be382893100d89d",
+      "ranges": 4,
+      "rows": 5,
+      "writes": 2
+    },
+    "flashcardRooms:deleteRoom": {
+      "status": "ok",
+      "sha256": "bd55859953eb5a62b46c38e49a5c225d147f7da24f1b542ebf89eadd6b5c596a",
+      "ranges": 5,
+      "rows": 8,
+      "writes": 4
+    },
+    "flashcardRooms:generateRoomCards": {
+      "status": "ok",
+      "sha256": "02ea6e4b5f33c9e9e71d47383673e3f0ce4bc14562305cd1e491d155f09079ab",
+      "ranges": 5,
+      "rows": 7,
+      "writes": 8
+    },
+    "flashcardRooms:getRoom": {
+      "status": "ok",
+      "sha256": "aeaa51092b423c1dc0a343c1fb7440fa0858b6564a2b12dc5e4fe6bbbfc88826",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "flashcardRooms:getRoomDelivery": {
+      "status": "ok",
+      "sha256": "550cd086e8ff4cc369b68cea32c7c85c69651bc0c454f4d1984f24b6bb2b9e3a",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "flashcardRooms:getRoomVersion": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "flashcardRooms:getRoomVersionDelivery": {
+      "status": "ok",
+      "sha256": "6f1a801d1aa5e8a4134ba0c91b8a5681879781b86714bb76186e3787d89e1509",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "flashcardRooms:listRoomVersions": {
+      "status": "ok",
+      "sha256": "7efeaaf2b69b1c9549e1d5a2f0039562b7d7e886429df4da6b57c1b138086103",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "flashcardRooms:listRoomVersionsDelivery": {
+      "status": "ok",
+      "sha256": "2c7d366868a6d7208e03e92c2a0e30d3fa67e2bd51bb2dc9f9249a4e9891c971",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "flashcardRooms:listRoomsByFolder": {
+      "status": "ok",
+      "sha256": "9373bae8710e9d12eb7c1cf38f2b94de0e6e9489932c3a4325bae15ebf9ab07c",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "flashcardRooms:renameRoom": {
+      "status": "ok",
+      "sha256": "f039eaf95fec4684a4100570fa330eb9a69c04fe9678d392e7d2d1226990dc93",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "flashcardRooms:reorderCards": {
+      "status": "error",
+      "sha256": "7e294a900c719ea28acd1569a7c676b4459051221c9b6db4d2b920ec5892258b",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "flashcardRooms:restoreRoomVersion": {
+      "status": "ok",
+      "sha256": "14ff04699cc1249e883251fc77c0f5ceab7f34d9bc7b5bac75630de43a4835aa",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "flashcardRooms:updateCard": {
+      "status": "ok",
+      "sha256": "32477cd5ae3f25610f0b202f9ce3e2a4195234e13a7962a42cc9149d92940880",
+      "ranges": 3,
+      "rows": 4,
+      "writes": 2
+    },
+    "folders:createFolder": {
+      "status": "ok",
+      "sha256": "986bfe5bdccb90f7c9741ea96dc2c3f7f00d481de87da967b20306a1b1e81183",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 1
+    },
+    "folders:createSubfolder": {
+      "status": "ok",
+      "sha256": "986bfe5bdccb90f7c9741ea96dc2c3f7f00d481de87da967b20306a1b1e81183",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 1
+    },
+    "folders:deleteFolder": {
+      "status": "ok",
+      "sha256": "3cd82b15529ff50f8c2c7e8df44a97fd9c21124b283e3db4587bdb398076cabe",
+      "ranges": 16,
+      "rows": 9,
+      "writes": 5
+    },
+    "folders:getFolder": {
+      "status": "ok",
+      "sha256": "11c75a9faae0213328810746c90da6e8c1fb037e9233c37ca594036392f303be",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "folders:getFolderDescendantCounts": {
+      "status": "ok",
+      "sha256": "07acfc9647c5fc79ba9e6d54e1ff90cd97132272203645105b9dbe35a3fa1c83",
+      "ranges": 4,
+      "rows": 2,
+      "writes": 0
+    },
+    "folders:listAllFolders": {
+      "status": "ok",
+      "sha256": "446770a4a78793d9c91cafabea5ebaf1073d21883e235c29ef4b99fa45eff5ef",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 0
+    },
+    "folders:listChildFolders": {
+      "status": "ok",
+      "sha256": "8cb4271bc1a1364e5866e65b56f4f5b517ef339fc8f8681572e34d5a117147c1",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "folders:listSubtree": {
+      "status": "ok",
+      "sha256": "f48f5a9d86dd07dc29d5146b7f835aefaafbf1a3df3b02b7855db215a4b49ec3",
+      "ranges": 6,
+      "rows": 3,
+      "writes": 0
+    },
+    "folders:listTopLevelFolders": {
+      "status": "ok",
+      "sha256": "db0653ad1e8d2e67c3baae9a8146da5f8a5202d85403b509d8a8b85392a6a1a7",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "folders:renameFolder": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "folders:resolveScope": {
+      "status": "ok",
+      "sha256": "0067b74be49bd9dacac4b13eaaf10f3678bbab1ab9086ea67c10f20eacf15728",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "folders:searchScopeItems": {
+      "status": "ok",
+      "sha256": "bfea75e2e20cd4e1c6f227ae364bee4fa2fbcd51665cc88249365dac732172ed",
+      "ranges": 12,
+      "rows": 5,
+      "writes": 0
+    },
+    "folders:setPreferredMainPane": {
+      "status": "ok",
+      "sha256": "0121177e5a41397cb915f14a5fc8d0c1468dd531c446a351700aadee65b9e28b",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "folders:setReferenceScope": {
+      "status": "ok",
+      "sha256": "26d347c1c17841bffd2342561ec6dbda609cc1bfe4d1c84ac345c5391708ebc3",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "folders:updateFolder": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "learnAdaptive:applyOverride": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:convertContributionToActivity": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:decideReflectionNextMove": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:deleteArtifact": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:endThread": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:getArtifactCanvas": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:getArtifactCanvasDelivery": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:getMemory": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:getReflectionCanvas": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:getReflectionCanvasDelivery": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:getThread": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:inspectContributionSource": {
+      "status": "ok",
+      "sha256": "3e12336bf87035b891405a4a84627639e6690e017d1216d36448d888ab48417e",
+      "ranges": 6,
+      "rows": 5,
+      "writes": 0
+    },
+    "learnAdaptive:leaveThread": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:listPromotionProposals": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:listResumeCandidates": {
+      "status": "ok",
+      "sha256": "95a7170efe00d0ca741d6ddce906eacfe020bb6c6be4213b0a1c6bb16048f9f0",
+      "ranges": 22,
+      "rows": 10,
+      "writes": 0
+    },
+    "learnAdaptive:listThreadArtifacts": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:listThreadContributions": {
+      "status": "ok",
+      "sha256": "d98a3e40ca3d0f3742e26de6e2b381f418708287ebfc893e6d74d12cdb5a3437",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:listThreadHistory": {
+      "status": "ok",
+      "sha256": "634f0e93e15b3b4395ab877227e5dd4bafdf0a0485d14ed8dcf687d922e145f3",
+      "ranges": 4,
+      "rows": 4,
+      "writes": 0
+    },
+    "learnAdaptive:recordContribution": {
+      "status": "ok",
+      "sha256": "3564d762032012c44ad5ff90df11532601e258dd9c22d69b4cefe256bfe10a9b",
+      "ranges": 13,
+      "rows": 7,
+      "writes": 2
+    },
+    "learnAdaptive:requestPromotion": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:requestThreadDeletion": {
+      "status": "error",
+      "sha256": "5a85c9764fe33005e30478805bd654e1bacb00b4d75134b993f93c1dd63c1f04",
+      "ranges": 3,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnAdaptive:resumeThread": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:saveArtifact": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:setIntent": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:setMemoryPreference": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptive:submitResponse": {
+      "status": "error",
+      "sha256": "5361d0e57c1e7a1ba26189392e8550a6e8b338875a1fae7e0f7297680f9c5036",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnAdaptiveAccess:adaptiveStatus": {
+      "status": "ok",
+      "sha256": "4356138abf77485102c53f5a461359f7b2fd8c3b6a7164d4eb9d25ae2d07f93a",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveAccess:setLocalE2eEntitlement": {
+      "status": "error",
+      "sha256": "2d30777836373a7e7d95c220137eacda8f62ead32dd27d5d9977eb1d1ba7827c",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnAdaptiveCanvas:attachReadySession": {
+      "status": "ok",
+      "sha256": "db1e83e7ba2b7fbde2959a7f85e8c1daac30b7764775a05b3d4906febc850f1b",
+      "ranges": 52,
+      "rows": 47,
+      "writes": 7
+    },
+    "learnAdaptiveCanvas:getCanvas": {
+      "status": "ok",
+      "sha256": "db8f5028ff3cc7849c6dc2ddd0c040e53b269ef74f76b5fba6de3746c213acc7",
+      "ranges": 35,
+      "rows": 35,
+      "writes": 0
+    },
+    "learnAdaptiveCanvas:getCanvasDelivery": {
+      "status": "ok",
+      "sha256": "6bb6d71bce5b3dbd769ca1ded17b353bd79639882d5e3a86178f62860ab84ada",
+      "ranges": 35,
+      "rows": 35,
+      "writes": 0
+    },
+    "learnAdaptiveCanvas:listDueChecks": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveCanvas:prepareCanvasSession": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveCanvas:reportRenderFailure": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveCanvas:startCanvasSession": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveCanvas:submitCanvasResponse": {
+      "status": "ok",
+      "sha256": "5b11c9d55c9468c3e488db075027d300d1a8514b142dd26ea94380c7335e5c27",
+      "ranges": 35,
+      "rows": 37,
+      "writes": 4
+    },
+    "learnAdaptiveClarifications:getInitialDecision": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveClarifications:prepareInitialDecision": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveClarifications:resolveClarification": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveDrafts:createThreadDraft": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveDrafts:getThreadDraft": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveEvidence:getThreadActivityEvidence": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveEvidence:getThreadActivityEvidenceDelivery": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveExperiment:assignForThread": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveExperiment:getGuardrailStatus": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveExperiment:getMyStatus": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveRecovery:continueDraft": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveRecovery:getDiagnosticCanvas": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveRecovery:recordDiagnosticRendered": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveRecovery:submitDiagnosticResponse": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveRouting:decideNextActivity": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnAdaptiveRouting:replayDecision": {
+      "status": "error",
+      "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnProfile:getProfile": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnProfile:setTimezone": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 2
+    },
+    "learnProfile:updateDailyReviewCap": {
+      "status": "error",
+      "sha256": "ab0642cbcccbda31634eae27f6b79be9826268e0948d391eb738beaca70362af",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnV2Access:status": {
+      "status": "ok",
+      "sha256": "326116d7e1fa4b506bbb2f903ea0033bd56ba960c78dca1e5986417cb2d93024",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "learnV2Assessments:getAssessment": {
+      "status": "error",
+      "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+      "ranges": 12,
+      "rows": 9,
+      "writes": 0
+    },
+    "learnV2Assessments:getAssessmentDelivery": {
+      "status": "ok",
+      "sha256": "39c3a72226057add18bdbccad366d27515cb544476935ff6062378b8cbb656df",
+      "ranges": 12,
+      "rows": 9,
+      "writes": 0
+    },
+    "learnV2Assessments:getAssessmentState": {
+      "status": "error",
+      "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+      "ranges": 12,
+      "rows": 9,
+      "writes": 0
+    },
+    "learnV2Assessments:getAssessmentStateDelivery": {
+      "status": "ok",
+      "sha256": "39c3a72226057add18bdbccad366d27515cb544476935ff6062378b8cbb656df",
+      "ranges": 12,
+      "rows": 9,
+      "writes": 0
+    },
+    "learnV2Assessments:getFeatureReadiness": {
+      "status": "ok",
+      "sha256": "d2aec897e8c0382b2fdb45cbd82b0e71ece8423138fea2b30ae16a0c5a623849",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnV2Assessments:getPostSealTeaching": {
+      "status": "error",
+      "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+      "ranges": 12,
+      "rows": 9,
+      "writes": 0
+    },
+    "learnV2Assessments:grantAssessmentDelivery": {
+      "status": "error",
+      "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+      "ranges": 12,
+      "rows": 9,
+      "writes": 0
+    },
+    "learnV2Assistance:admitHelp": {
+      "status": "ok",
+      "sha256": "e0deab7e40633fea04538555dcb596b2ad6e08ca251ce8207018c97f8d505eec",
+      "ranges": 2,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnV2Assistance:authorizeAssistance": {
+      "status": "ok",
+      "sha256": "d40b444df8d44c92687186dcaaab8d1abb0fdb2d31c05cc1094933ca6dc71aa5",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnV2Assistance:authorizePracticeAssistance": {
+      "status": "error",
+      "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+      "ranges": 12,
+      "rows": 9,
+      "writes": 0
+    },
+    "learnV2Assistance:deliverHelp": {
+      "status": "ok",
+      "sha256": "e0deab7e40633fea04538555dcb596b2ad6e08ca251ce8207018c97f8d505eec",
+      "ranges": 2,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnV2Blueprints:configureBlueprintIntent": {
+      "status": "error",
+      "sha256": "bdf126c59aac90cf7d5f83109169877040dcc01f394221956d765bdabdf224a6",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnV2Blueprints:getBlueprintGenerationJob": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 3,
+      "rows": 1,
+      "writes": 0
+    },
+    "learnV2Blueprints:getBlueprintMap": {
+      "status": "ok",
+      "sha256": "aa796baed85c934ac09d01432e2b07436dbde935b7bf1f22e9b5d4341e5be2dc",
+      "ranges": 9,
+      "rows": 5,
+      "writes": 0
+    },
+    "learnV2Blueprints:startBlueprintGeneration": {
+      "status": "error",
+      "sha256": "ee23bc7317d49808a212e212112c3b62a63a47196bb937ba8c9c0c17e4f02774",
+      "ranges": 7,
+      "rows": 5,
+      "writes": 0
+    },
+    "learnV2Calendar:getStatus": {
+      "status": "ok",
+      "sha256": "9e6244a610d1b402fde109433443bf4790b2e116a3faafbb195513c0ce2cae55",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "learnV2Calendar:listProjections": {
+      "status": "ok",
+      "sha256": "6a99b00318f69d9b7cab2f05da8b0de03bd595992691ae933f9117b894cc9bb7",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "learnV2Calendar:projectSession": {
+      "status": "error",
+      "sha256": "abe6a75ea5294f98c2b06303279eb2401a56adae31cd989105a0d669b6e8f8df",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnV2CalendarReconciliation:listProposals": {
+      "status": "ok",
+      "sha256": "6a99b00318f69d9b7cab2f05da8b0de03bd595992691ae933f9117b894cc9bb7",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "learnV2CalendarReconciliation:rejectProposal": {
+      "status": "error",
+      "sha256": "6f813d0337507767263f5e669ab4f2aae94ca7d80b69ecfc3708b7b731517a76",
+      "ranges": 3,
+      "rows": 1,
+      "writes": 0
+    },
+    "learnV2FolderManifests:freezeManifest": {
+      "status": "error",
+      "sha256": "5136ae796d9339e8939572d3e427fc07474be0a695e0b2b6ff2fc5ce8cd1dd55",
+      "ranges": 6,
+      "rows": 4,
+      "writes": 0
+    },
+    "learnV2FolderManifests:getLatestManifestForBlueprint": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 6,
+      "rows": 4,
+      "writes": 0
+    },
+    "learnV2FolderManifests:getManifest": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 3,
+      "rows": 1,
+      "writes": 0
+    },
+    "learnV2FolderManifests:listManifestEntries": {
+      "status": "ok",
+      "sha256": "a24b19568a135441c40db8b9d28e1a040da08ce99c72359118c1264fa5738f4c",
+      "ranges": 3,
+      "rows": 1,
+      "writes": 0
+    },
+    "learnV2FolderManifests:listManifestFolders": {
+      "status": "ok",
+      "sha256": "a24b19568a135441c40db8b9d28e1a040da08ce99c72359118c1264fa5738f4c",
+      "ranges": 3,
+      "rows": 1,
+      "writes": 0
+    },
+    "learnV2Journey:getCurrentMission": {
+      "status": "ok",
+      "sha256": "51845decae816a1638829c05c0a2d1692e2a363123d04aad960a98f325dc7e7f",
+      "ranges": 25,
+      "rows": 13,
+      "writes": 0
+    },
+    "learnV2Journey:getCurrentMissionDelivery": {
+      "status": "ok",
+      "sha256": "59987e67827d6bd4625c25c1ffe30192e80c1d8dbc47bb80fc79dc001e931af2",
+      "ranges": 25,
+      "rows": 13,
+      "writes": 0
+    },
+    "learnV2Journey:getMission": {
+      "status": "ok",
+      "sha256": "51845decae816a1638829c05c0a2d1692e2a363123d04aad960a98f325dc7e7f",
+      "ranges": 24,
+      "rows": 12,
+      "writes": 0
+    },
+    "learnV2Journey:getMissionDelivery": {
+      "status": "ok",
+      "sha256": "59987e67827d6bd4625c25c1ffe30192e80c1d8dbc47bb80fc79dc001e931af2",
+      "ranges": 24,
+      "rows": 12,
+      "writes": 0
+    },
+    "learnV2Journey:getSessionCandidate": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 6,
+      "rows": 5,
+      "writes": 0
+    },
+    "learnV2Journey:listHub": {
+      "status": "ok",
+      "sha256": "4b9d4af64460c054ce0ad8984da3a40243804c007d9c780ba3a375518c7524d6",
+      "ranges": 12,
+      "rows": 9,
+      "writes": 0
+    },
+    "learnV2Lifecycle:createBlueprintDraft": {
+      "status": "error",
+      "sha256": "e9c9a7708bc8d2605772bdeaa7fbf4c20407e256a135516f43e7a94a1d800d28",
+      "ranges": 6,
+      "rows": 4,
+      "writes": 0
+    },
+    "learnV2Lifecycle:createLearningVoid": {
+      "status": "ok",
+      "sha256": "45badf794cfbc2aafb7c54d890b802aa3cc7755abba91b70e228ee52a63c0e01",
+      "ranges": 4,
+      "rows": 2,
+      "writes": 2
+    },
+    "learnV2Lifecycle:forkBlueprintDraft": {
+      "status": "error",
+      "sha256": "8092d9e1d8e02db6cd0ed230e531191be48611cea459c21659de807f1f1701f7",
+      "ranges": 7,
+      "rows": 5,
+      "writes": 0
+    },
+    "learnV2Lifecycle:getBlueprintRevision": {
+      "status": "ok",
+      "sha256": "953f1fd0095579ce90f7b68512b9f254708bf8f22a08e5d9293e832d5c912ee6",
+      "ranges": 5,
+      "rows": 4,
+      "writes": 0
+    },
+    "learnV2Lifecycle:getLearningVoid": {
+      "status": "ok",
+      "sha256": "9554c966ae4d71289ae0b20cbbe4c34a4887a72b0d5e701659a3021995f29228",
+      "ranges": 5,
+      "rows": 4,
+      "writes": 0
+    },
+    "learnV2Lifecycle:listLearningVoids": {
+      "status": "ok",
+      "sha256": "0fbdd2ac4b0b27e9026e8f63209ca9c9bfe51f6ae81524e45e6190cadd350936",
+      "ranges": 5,
+      "rows": 4,
+      "writes": 0
+    },
+    "learnV2Lifecycle:transitionBlueprintRevision": {
+      "status": "error",
+      "sha256": "40f82ddb2c968f8dda2efb8f69667ffbdd9c9f4455470710bbd86d5dfa78e041",
+      "ranges": 4,
+      "rows": 2,
+      "writes": 0
+    },
+    "learnV2Lifecycle:transitionLearningVoid": {
+      "status": "error",
+      "sha256": "6513fd770f9ff78757b8e69cb40d0e8153062ca3e115d32afec4609db5572663",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnV2Lifecycle:updateLearningVoidDraft": {
+      "status": "error",
+      "sha256": "31b9125b6c8273e0558683bd2bc72ff2ca6525cb7afcdea8886b38a0cb9fbe80",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnV2MapCalibration:acceptBlueprintMap": {
+      "status": "error",
+      "sha256": "b340d0323bdec39efbc1fdaa97b9602d80f666a6492a550ca40dfc6ba7c99f33",
+      "ranges": 9,
+      "rows": 7,
+      "writes": 0
+    },
+    "learnV2MapCalibration:completeCalibration": {
+      "status": "error",
+      "sha256": "c9482bd6b2db864c1cd7b1803eecbaa0593e4f525b182f904b9cf73b95579734",
+      "ranges": 9,
+      "rows": 7,
+      "writes": 0
+    },
+    "learnV2MapCalibration:replaceDraftMap": {
+      "status": "error",
+      "sha256": "0c063115080fee74544f6d788a525cb540736b4b13419e0bf52d5423167e9492",
+      "ranges": 9,
+      "rows": 7,
+      "writes": 0
+    },
+    "learnV2MapCalibration:submitCalibrationAttempt": {
+      "status": "error",
+      "sha256": "14e51ee5f90063dede71f4e3fdb43bae55fb5442ab4cca2c33c123da9dea5638",
+      "ranges": 8,
+      "rows": 6,
+      "writes": 0
+    },
+    "learnV2Mastery:acceptMasterySubmission": {
+      "status": "error",
+      "sha256": "c37a2a951a24b0e2ab5fbce716eae03b7ab81f41c8d1f00e83973540b38c9983",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnV2Mastery:recordAssistanceUse": {
+      "status": "error",
+      "sha256": "d025ced5cc97b03121cb8c43720d9ebf2a204f7f3cfef454644bf661ec82eb31",
+      "ranges": 8,
+      "rows": 7,
+      "writes": 0
+    },
+    "learnV2Mastery:scoreMasterySubmission": {
+      "status": "error",
+      "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+      "ranges": 13,
+      "rows": 9,
+      "writes": 0
+    },
+    "learnV2Mastery:submitMasteryAttempt": {
+      "status": "error",
+      "sha256": "d025ced5cc97b03121cb8c43720d9ebf2a204f7f3cfef454644bf661ec82eb31",
+      "ranges": 10,
+      "rows": 7,
+      "writes": 0
+    },
+    "learnV2Measurement:enrollProspect": {
+      "status": "ok",
+      "sha256": "d09980ac7b6643c2d6e423d1d72cd61e2e0a4983d3ad592d67d655710c79285b",
+      "ranges": 10,
+      "rows": 8,
+      "writes": 0
+    },
+    "learnV2MeasurementReports:discoverReports": {
+      "status": "ok",
+      "sha256": "a4da9ff085d9d24dfbdf3d85c78a08fc2f185e52d43cdecd36a3f8c8491a7e11",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnV2MeasurementReports:downloadReportPage": {
+      "status": "ok",
+      "sha256": "94e4771418f791d208e34e365b4a3876a20d82988d43fa98ef8c8ac7b409da05",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "learnV2MeasurementReports:exportAggregateReport": {
+      "status": "ok",
+      "sha256": "94e4771418f791d208e34e365b4a3876a20d82988d43fa98ef8c8ac7b409da05",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "learnV2MeasurementReports:exportReportPage": {
+      "status": "ok",
+      "sha256": "94e4771418f791d208e34e365b4a3876a20d82988d43fa98ef8c8ac7b409da05",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "learnV2MeasurementReports:getReport": {
+      "status": "ok",
+      "sha256": "94e4771418f791d208e34e365b4a3876a20d82988d43fa98ef8c8ac7b409da05",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "learnV2MeasurementReports:getReportCells": {
+      "status": "ok",
+      "sha256": "94e4771418f791d208e34e365b4a3876a20d82988d43fa98ef8c8ac7b409da05",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "learnV2MeasurementReports:readReportCells": {
+      "status": "ok",
+      "sha256": "94e4771418f791d208e34e365b4a3876a20d82988d43fa98ef8c8ac7b409da05",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "learnV2MeasurementReports:readReportManifest": {
+      "status": "ok",
+      "sha256": "94e4771418f791d208e34e365b4a3876a20d82988d43fa98ef8c8ac7b409da05",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "learnV2MeasurementReports:readReportView": {
+      "status": "ok",
+      "sha256": "acd8abe6912ee92d4e4e36d5fdbc6cc3729efb5069971a428bd649e50a3032ff",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnV2MeasurementReports:requestReport": {
+      "status": "error",
+      "sha256": "c37a2a951a24b0e2ab5fbce716eae03b7ab81f41c8d1f00e83973540b38c9983",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnV2Plans:acceptPlanPreview": {
+      "status": "error",
+      "sha256": "0cf862bf6d89bb9aba15cec8119b71000250ee428a0f7499550c7b721bc723dc",
+      "ranges": 6,
+      "rows": 4,
+      "writes": 0
+    },
+    "learnV2Plans:createPlanPreview": {
+      "status": "error",
+      "sha256": "13ece65c11d80a6bdeee0fee112dfad1999c9311a6958f9cede44f7217dac5a0",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnV2Plans:editPlanPreview": {
+      "status": "error",
+      "sha256": "85d28c0c48a918d584276db9a017c121562f966cc0209aabdc5985b5e5be601c",
+      "ranges": 6,
+      "rows": 4,
+      "writes": 0
+    },
+    "learnV2Plans:getPlanPreview": {
+      "status": "ok",
+      "sha256": "f8748db34d4719973f49d72e11fcc8577ff5feec90eec982e4c4cf039eaf79f4",
+      "ranges": 5,
+      "rows": 4,
+      "writes": 0
+    },
+    "learnV2Plans:markExpiredSessionsMissed": {
+      "status": "ok",
+      "sha256": "c526c392907c9396e13943a419e2ecc2f86b64892e743ace7e36da12e055f4f9",
+      "ranges": 8,
+      "rows": 7,
+      "writes": 3
+    },
+    "learnV2Plans:markStudySessionMissed": {
+      "status": "ok",
+      "sha256": "31e060a3dc7fbaeab1c3a7ee23bbe69246fde79909efd2b8703429aff42fd426",
+      "ranges": 8,
+      "rows": 7,
+      "writes": 3
+    },
+    "learnV2Plans:reflowFutureIncomplete": {
+      "status": "ok",
+      "sha256": "02da07d2908a5e36f219799dffbbb117f5c518de2ea669512ba7a841c914cd76",
+      "ranges": 7,
+      "rows": 5,
+      "writes": 0
+    },
+    "learnV2PostSealTeaching:getPostSealCitationSource": {
+      "status": "ok",
+      "sha256": "559a57b6400c7b464b80976ae35418468e3fdefa828930c5ad91c1b32383001b",
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnV2PostSealTeaching:openPractice": {
+      "status": "error",
+      "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+      "ranges": 12,
+      "rows": 9,
+      "writes": 0
+    },
+    "learnV2PostSealTeaching:publishFeedback": {
+      "status": "error",
+      "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+      "ranges": 12,
+      "rows": 9,
+      "writes": 0
+    },
+    "learnV2Responses:acceptResponse": {
+      "status": "error",
+      "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+      "ranges": 12,
+      "rows": 9,
+      "writes": 0
+    },
+    "learnV2Responses:getResponseState": {
+      "status": "error",
+      "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+      "ranges": 12,
+      "rows": 9,
+      "writes": 0
+    },
+    "learnV2Responses:terminalizeResponse": {
+      "status": "error",
+      "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+      "ranges": 12,
+      "rows": 9,
+      "writes": 0
+    },
+    "learnV2Search:quotaStatus": {
+      "status": "ok",
+      "sha256": "71e5a4a9dacc9d863ed1505a02d048edb32901f167d761538bc42f9a390925ed",
+      "ranges": 7,
+      "rows": 2,
+      "writes": 0
+    },
+    "learnV2SearchActions:searchPublicWeb": {
+      "status": "error",
+      "sha256": "0cff3b29d4d5535a220c41ff57292ee6894cb469b55c2717b7d3bfbd43d69ee7",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "learnV2SessionContent:getSessionContent": {
+      "status": "ok",
+      "sha256": "be3fb19ee0122b7b6a57c2634766f8730c9d69fa5563ec46dc468138887aa5da",
+      "ranges": 46,
+      "rows": 34,
+      "writes": 0
+    },
+    "learnV2SessionContent:getSessionContentDelivery": {
+      "status": "ok",
+      "sha256": "366b5487cbe822d1393e4c8aa0466a9f64c94c8bc4ec6737b636d81bfc397017",
+      "ranges": 60,
+      "rows": 42,
+      "writes": 0
+    },
+    "learnV2SessionContent:recordMeaningfulActivityStarted": {
+      "status": "error",
+      "sha256": "9f1b9f5654c85505030f9092d96a885865aea0b43f698b0e303cd23fc4e66a88",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "learnV2SessionContent:retrySessionContentGeneration": {
+      "status": "error",
+      "sha256": "c73e07161aaeb6b10bbc443849020697313fbd192024f0b853eda454fe77e599",
+      "ranges": 4,
+      "rows": 2,
+      "writes": 0
+    },
+    "learnV2SessionContent:startStudySession": {
+      "status": "ok",
+      "sha256": "ba1f64bcc7f0143cfeabecf1c92205f54ca1dd4b05e26a4db2fbe819105e7333",
+      "ranges": 15,
+      "rows": 12,
+      "writes": 2
+    },
+    "learnV2SourceActions:fetchAndPrepareSourceForReview": {
+      "status": "error",
+      "sha256": "52515e026c3d932f4869fd192dbdc2f04e806c800f727d267da7adefaffedff4",
+      "ranges": 6,
+      "rows": 4,
+      "writes": 0
+    },
+    "learnV2SourceActions:fetchSource": {
+      "status": "error",
+      "sha256": "52515e026c3d932f4869fd192dbdc2f04e806c800f727d267da7adefaffedff4",
+      "ranges": 6,
+      "rows": 4,
+      "writes": 0
+    },
+    "learnV2Sources:acceptSource": {
+      "status": "error",
+      "sha256": "52515e026c3d932f4869fd192dbdc2f04e806c800f727d267da7adefaffedff4",
+      "ranges": 6,
+      "rows": 4,
+      "writes": 0
+    },
+    "learnV2Sources:getSource": {
+      "status": "ok",
+      "sha256": "c39e4d6e2716c1a0af0c5e9bd6fcc34980babdcfe2f753b2e4c70fede6dd33e9",
+      "ranges": 9,
+      "rows": 6,
+      "writes": 0
+    },
+    "learnV2Sources:listSourceReview": {
+      "status": "ok",
+      "sha256": "d98a3e40ca3d0f3742e26de6e2b381f418708287ebfc893e6d74d12cdb5a3437",
+      "ranges": 8,
+      "rows": 5,
+      "writes": 0
+    },
+    "learnV2Sources:listSourceReviewDelivery": {
+      "status": "ok",
+      "sha256": "892044e9a8265ea207e2de4c48fad9902c46f58cf1d6a3e10f1ee615c52426fc",
+      "ranges": 8,
+      "rows": 5,
+      "writes": 0
+    },
+    "learnV2Sources:listSources": {
+      "status": "ok",
+      "sha256": "94217923f38e20f7516013c3f0eafc57f5f89b53be13a2586471b13623c8bfc0",
+      "ranges": 9,
+      "rows": 6,
+      "writes": 0
+    },
+    "learnV2Sources:markUnavailable": {
+      "status": "error",
+      "sha256": "52515e026c3d932f4869fd192dbdc2f04e806c800f727d267da7adefaffedff4",
+      "ranges": 6,
+      "rows": 4,
+      "writes": 0
+    },
+    "learnV2Sources:prepareFetchedSourceForReview": {
+      "status": "error",
+      "sha256": "52515e026c3d932f4869fd192dbdc2f04e806c800f727d267da7adefaffedff4",
+      "ranges": 8,
+      "rows": 5,
+      "writes": 0
+    },
+    "learnV2Sources:prepareFolderSourceForReview": {
+      "status": "error",
+      "sha256": "52515e026c3d932f4869fd192dbdc2f04e806c800f727d267da7adefaffedff4",
+      "ranges": 8,
+      "rows": 5,
+      "writes": 0
+    },
+    "learnV2Sources:registerCandidate": {
+      "status": "error",
+      "sha256": "f5a9b2da42566f92a0ccad46874e5b66ed121c3b2b0fe0250e9d0cd726a00c83",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "learnV2Sources:rejectSource": {
+      "status": "error",
+      "sha256": "52515e026c3d932f4869fd192dbdc2f04e806c800f727d267da7adefaffedff4",
+      "ranges": 6,
+      "rows": 4,
+      "writes": 0
+    },
+    "learnV2Today:getCheckPointers": {
+      "status": "ok",
+      "sha256": "9ee2258e6cb6c23a310162bc8e0c7b89827de0b9e262945532c1a10bd08aeab8",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "learnV2Today:getToday": {
+      "status": "ok",
+      "sha256": "cc8510e458b6d7d1f2debc9cff83217d347b978796e27b1d164e320647dd645b",
+      "ranges": 12,
+      "rows": 7,
+      "writes": 0
+    },
+    "learnV2Today:recordCheckPresentation": {
+      "status": "ok",
+      "sha256": "1a06bdc3dafec17ef23eb619af28530a5d79884216355053ed579f8a4ced24cb",
+      "ranges": 4,
+      "rows": 1,
+      "writes": 0
+    },
+    "learnV2Upgrade:upgradeLegacyCourse": {
+      "status": "ok",
+      "sha256": "bd5f67aa13d257a2bf721ad8491ca19c85d0e2a305b76e83ad7b5225d4102c4b",
+      "ranges": 9,
+      "rows": 6,
+      "writes": 2
+    },
+    "messages:appendMessage": {
+      "status": "ok",
+      "sha256": "0bc7618a66744d7d480893dccb01d8c5fd95f023dd2a28a74bc48f776063ae9e",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 1
+    },
+    "messages:listByConversation": {
+      "status": "ok",
+      "sha256": "7b98f3ea82376549b15e9d23b8c1871749d710329c9e9c90f21cc7ac4b2762b0",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "messages:replayByConversation": {
+      "status": "ok",
+      "sha256": "84117e74a57e1f5b37c077e7cd80fa0f3206e6e082807953bbe131db3015d9f4",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "quizAnswerAssessments:claimBatch": {
+      "status": "ok",
+      "sha256": "2c819e724d29b213b3b1484c6fca892113ffb7e4c22747db780f22b26192a919",
+      "ranges": 3,
+      "rows": 3,
+      "writes": 1
+    },
+    "quizAnswerAssessments:claimShadowBatch": {
+      "status": "ok",
+      "sha256": "2c819e724d29b213b3b1484c6fca892113ffb7e4c22747db780f22b26192a919",
+      "ranges": 3,
+      "rows": 3,
+      "writes": 1
+    },
+    "quizAnswerAssessments:listPendingForAttempt": {
+      "status": "ok",
+      "sha256": "1372207b7475ca59be5c1d40d9d4f8a7a0a226d260b2c31e7254c34ac649cf8f",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "quizAnswerAssessments:listPendingForShadowAttempt": {
+      "status": "ok",
+      "sha256": "1372207b7475ca59be5c1d40d9d4f8a7a0a226d260b2c31e7254c34ac649cf8f",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "quizAnswerAssessments:recordAvailable": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "quizAnswerAssessments:recordShadowAvailable": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "quizAnswerAssessments:recordShadowUnavailable": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "quizAnswerAssessments:recordUnavailable": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "quizGrading:requestGradingRetry": {
+      "status": "ok",
+      "sha256": "1f23c1065fe27dfdd394a57e759cee5e2df5a6e8bb44731ff91e85a7fbce4a2b",
+      "ranges": 6,
+      "rows": 4,
+      "writes": 0
+    },
+    "quizGrading:selfAssess": {
+      "status": "error",
+      "sha256": "5e743387d772b29f96f7bbf7797eb73439d88f0d6af7c8fadc5023f96d74c0b9",
+      "ranges": 2,
+      "rows": 0,
+      "writes": 0
+    },
+    "quizzes:abandonAttempt": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 4,
+      "rows": 5,
+      "writes": 2
+    },
+    "quizzes:addQuestion": {
+      "status": "error",
+      "sha256": "8f013cab03bc4f1ed9fcb21f5520cfb22f30e721ced999609ae51c6452e8f350",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "quizzes:completeAttempt": {
+      "status": "error",
+      "sha256": "616f858ed61bb649dc806608a9dca26efde3888e8eded73fd2630bba313e80df",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "quizzes:createWithQuestions": {
+      "status": "ok",
+      "sha256": "5bb2ec5a146df665b566a2133182542e7ba39638b175fae860523ad211841761",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 2
+    },
+    "quizzes:deleteQuestion": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 4,
+      "rows": 4,
+      "writes": 2
+    },
+    "quizzes:deleteQuiz": {
+      "status": "ok",
+      "sha256": "9bac3e4921e32c79d9d5b502a9df248fe8ceb67a1c049e836106cc1180300cbb",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "quizzes:getAttemptResults": {
+      "status": "ok",
+      "sha256": "194a8df7cb6eb4b3a4bf44e46299bbc59bcb88a4fdd0749ffeb94df2b50b166d",
+      "ranges": 7,
+      "rows": 5,
+      "writes": 0
+    },
+    "quizzes:getAttemptResultsDelivery": {
+      "status": "ok",
+      "sha256": "365ca5329789c364ebdeba45bf2634c9118bdf0ffe2fa8bf22d84a1fb3702db7",
+      "ranges": 7,
+      "rows": 5,
+      "writes": 0
+    },
+    "quizzes:getQuizHistory": {
+      "status": "ok",
+      "sha256": "08e5e3cea686fa78349b9a5f4e13f376e7ba42ea0fe4a0e39220ad497a7fb827",
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "quizzes:getWithQuestions": {
+      "status": "ok",
+      "sha256": "5f2ae469fe910ff935c1dc41a9e130b2802e6b99388137edc67e324f7d75588c",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "quizzes:getWithQuestionsDelivery": {
+      "status": "ok",
+      "sha256": "b85994b8d8dc8434a4355f0739312520938d77e560c1c29c8691c3be0908b664",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "quizzes:listAttempts": {
+      "status": "ok",
+      "sha256": "c94c261aab1417e111f3fa6411970486117427aacc71f9db906ad12cb5ca251c",
+      "ranges": 5,
+      "rows": 4,
+      "writes": 0
+    },
+    "quizzes:listByFolder": {
+      "status": "ok",
+      "sha256": "47edb713f16d87de86fa01b75ee9ff5e4420e40fa29f1aacb2a41d33279661f5",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "quizzes:startAttempt": {
+      "status": "ok",
+      "sha256": "b5c227b45dc244aebc49239ef4a3594a73da44a5490afd96ce2deecf46f3e4c9",
+      "ranges": 5,
+      "rows": 5,
+      "writes": 2
+    },
+    "quizzes:submitAllAnswers": {
+      "status": "error",
+      "sha256": "616f858ed61bb649dc806608a9dca26efde3888e8eded73fd2630bba313e80df",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "quizzes:submitAnswer": {
+      "status": "error",
+      "sha256": "616f858ed61bb649dc806608a9dca26efde3888e8eded73fd2630bba313e80df",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "quizzes:submitAttempt": {
+      "status": "ok",
+      "sha256": "ca29ef8afd8171b160c3ce0fe600c0abed5873035f0feba35abc9d0060324a05",
+      "ranges": 8,
+      "rows": 6,
+      "writes": 4
+    },
+    "quizzes:updateQuestion": {
+      "status": "ok",
+      "sha256": "b7f007d24c21509d45b54f1c2e3646fd9fa916584410f1c7ead5a85ac5033974",
+      "ranges": 5,
+      "rows": 5,
+      "writes": 1
+    },
+    "quizzes:updateQuiz": {
+      "status": "ok",
+      "sha256": "1477f77f8b2feefea2044412d81f7e9676bcac603245076ae3977042067a049e",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "rateLimits:consume": {
+      "status": "ok",
+      "sha256": "ecd71395eb65e59695f4462739a17b4583fb1ff8563785730858781d31c6bf36",
+      "ranges": 2,
+      "rows": 0,
+      "writes": 1
+    },
+    "reviewItems:completeReviewSession": {
+      "status": "ok",
+      "sha256": "5110998dd9b84b1ef880fc243ea4a132ef77f02c45507e6553b1188bb3fe8956",
+      "ranges": 4,
+      "rows": 2,
+      "writes": 3
+    },
+    "reviewItems:getReviewBacklogCount": {
+      "status": "ok",
+      "sha256": "7825652fe918be55fb53f03c06ec3a7c797cbe7df83e8941a1d16d769b206b94",
+      "ranges": 3,
+      "rows": 1,
+      "writes": 0
+    },
+    "reviewItems:listBySection": {
+      "status": "ok",
+      "sha256": "c9bd83f512151c9075f8c94839f9d5db417e622b67d7e339bb1d2c7802db5a43",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "reviewItems:listBySectionDelivery": {
+      "status": "ok",
+      "sha256": "aaf287d150cc83328b1a7108a4cccd720767c799f6c0a7b0d5d017e45ff5ca30",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "reviewItems:listDueForUser": {
+      "status": "ok",
+      "sha256": "c9bd83f512151c9075f8c94839f9d5db417e622b67d7e339bb1d2c7802db5a43",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "reviewItems:listDueForUserDelivery": {
+      "status": "ok",
+      "sha256": "aaf287d150cc83328b1a7108a4cccd720767c799f6c0a7b0d5d017e45ff5ca30",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "reviewItems:listDueWithContext": {
+      "status": "ok",
+      "sha256": "b20f7f581e7b6281a766eed2915f054ee0b14de346faa90bda1df8548e0fc289",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "reviewItems:listDueWithContextDelivery": {
+      "status": "ok",
+      "sha256": "b058871f7d080efed7607f2bb052faaa524e526294fbbc6c867dc09d5543ba6d",
+      "ranges": 5,
+      "rows": 3,
+      "writes": 0
+    },
+    "reviewItems:submitReview": {
+      "status": "error",
+      "sha256": "17c93b82ab41e1139eb5c39e0d3be7f18f23b83b692e06276d3c080f2d943e8c",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "tasks:cancel": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "tasks:claimAudioOverviewGeneration": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "tasks:create": {
+      "status": "ok",
+      "sha256": "08938382dcbc64a76e7955f384b9e98ad641f7083e34c67de4f4cc1662647021",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 1
+    },
+    "tasks:dismiss": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "tasks:failAudioOverviewGeneration": {
+      "status": "error",
+      "sha256": "8572d8945b43f0ee4653ff4783c69068df2c1f6f72690c7cc06fac734e1bc6a3",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "tasks:get": {
+      "status": "ok",
+      "sha256": "72ee624aa4b873885f66bcbd78adf2b3af0ede72c8a75d2f3d9609edf98bccb8",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "tasks:listByFolder": {
+      "status": "ok",
+      "sha256": "6a99b00318f69d9b7cab2f05da8b0de03bd595992691ae933f9117b894cc9bb7",
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "tasks:markComplete": {
+      "status": "error",
+      "sha256": "898c39f3044dab89b34bbddfe8fe0f5f8dd553b63598373a67725e7e26ce76e3",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "tasks:markFailed": {
+      "status": "error",
+      "sha256": "cc700884ad79fb256d921197facf52e0c2a7fd22027742187d03142b13ba8d59",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "tasks:requestAudioOverview": {
+      "status": "error",
+      "sha256": "1759b51472344785584477a8bbae6837f976386e18416b0a91851b8ee3f14035",
+      "ranges": 1,
+      "rows": 0,
+      "writes": 0
+    },
+    "tasks:retry": {
+      "status": "error",
+      "sha256": "35d44a706bd07f9f5d8947e92ac628b89288793eb490426e786cd5dd99938f1d",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "tasks:setProgress": {
+      "status": "ok",
+      "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "users:getDailyQuota": {
+      "status": "ok",
+      "sha256": "740d13f16f329ce6fd7286ef9698dbd58ae1829d87f31a219817a4a35ba3d5ca",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "users:getUser": {
+      "status": "ok",
+      "sha256": "cd21f1d1c4b9748c44e0ca3984f6b475c475af45e0422c9f788c565489ea19b3",
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "users:incrementDailyQuota": {
+      "status": "ok",
+      "sha256": "5f6a63b088a29e75ff3ebe92db8ad4d1b0b92dbd608658a3bd5fee912f0dc93c",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    },
+    "users:upsertUser": {
+      "status": "ok",
+      "sha256": "cc595ee334bf819f7429ba58e3db21822d86b50b7932055d82bbc456edf36d7d",
+      "ranges": 2,
+      "rows": 2,
+      "writes": 1
+    }
+  }
+}

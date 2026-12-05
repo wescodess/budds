@@ -1,5 +1,6 @@
+import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { v } from 'convex/values'
-import { action, internalAction, internalMutation, internalQuery, mutation, query, type ActionCtx } from './_generated/server'
+import { action, internalAction, internalMutation, internalQuery, mutation, query, type ActionCtx } from './lib/pilotSpaceFunctions'
 import { api, internal } from './_generated/api'
 import { requireAuth } from './lib/auth'
 import { buildV1CoursePath } from '../shared/learn-v1-routes'
@@ -161,7 +162,8 @@ export const listByUser = query({
       .query('calendarEvents')
       .withIndex('by_userId', q => q.eq('userId', userId))
       .take(200)
-    return events.map(({ calendarEventId: _, ...rest }) => rest)
+    const visible = await outsidePilotSpace(ctx, 'calendarEvents', events)
+    return visible.map(({ calendarEventId: _, ...rest }) => rest)
   },
 })
 
@@ -192,7 +194,8 @@ export const listScheduled = query({
         .take(100),
     ])
     const events = [...scheduled, ...rescheduled].sort((a, b) => a.scheduledAt - b.scheduledAt)
-    return events.map(({ calendarEventId: _, ...rest }) => rest)
+    const visible = await outsidePilotSpace(ctx, 'calendarEvents', events)
+    return visible.map(({ calendarEventId: _, ...rest }) => rest)
   },
 })
 

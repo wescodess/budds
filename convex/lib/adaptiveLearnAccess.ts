@@ -1,4 +1,4 @@
-import { internalQuery, type MutationCtx, type QueryCtx } from '../_generated/server'
+import { internalQuery, type MutationCtx, type QueryCtx } from './pilotSpaceFunctions'
 import { ConvexError, v } from 'convex/values'
 import { hasLearnV2Access } from './learnV2Access'
 import { hasMeasurementReadContext } from './learnV2MeasurementReadContext'

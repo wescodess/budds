@@ -1,5 +1,5 @@
 import { v } from 'convex/values'
-import { mutation } from './_generated/server'
+import { pilotMutation as mutation } from './lib/pilotSpaceFunctions'
 import { requireAuth } from './lib/auth'
 import { enrollLearnMeasurementForOwner } from './lib/learnV2Measurement'
 

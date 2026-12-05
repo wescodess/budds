@@ -20,6 +20,8 @@ import {
   type LearnResponseReceipt,
 } from '../shared/learn-v2-responses'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
+import { ordinaryResponseRejection as devRejection } from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
+import { withPilotMembership } from './lib/learnV2PilotBoundary'
 import { LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION, deriveLearnReportLearnerKey,
   learnReportFactSchema, learnReportSourceWatermarkSchema, learnReportWatermarkSnapshotSchema } from '../shared/learn-v2-measurement-report'
 import { measurementReportSourceFixture } from '../tests/fixtures/learn-v2-measurement-report'
@@ -180,6 +182,36 @@ function accepted(result: LearnResponseReceipt) {
   if (result.kind !== 'accepted') throw new Error(`Response rejected: ${result.reasonCode}`)
   return result
 }
+
+test.each([false, true])('ordinary response rejection matches dev with recent pilot rejections=%s', async pilotReceipts => {
+  const f = await fixture()
+  if (pilotReceipts) await f.t.run(async ctx => {
+    const userId = OWNER.tokenIdentifier
+    const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
+    const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Pilot', status: 'active', revision: 1,
+      pilotScoped: true, createdAt: NOW, updatedAt: NOW })
+    await ctx.db.patch(folderId, { pilotSpaceId: learningVoidId })
+    await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId })
+    const learner = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+    await ctx.db.patch(learner._id, { hasPilotAuthority: true })
+    const writer = await withPilotMembership(ctx, userId, learningVoidId)
+    for (let index = 0; index < 8; index++) await writer.db.insert('learnResponseCommandReceipts', {
+      ...f.f.base, learningVoidId, idempotencyKeyHash: await hash(`pilot-rejection-${index}`), requestDigest: HASH,
+      commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION, result: { kind: 'rejected', reasonCode: 'stale_revision' }, expiresAt: REJECTION_EXPIRES_AT,
+    })
+  })
+  const stale = { ...f.request, response: { ...f.response, expectedRevision: 2 } }
+  const measured = await f.owner.mutation(async ctx => {
+    const result = await ctx.runMutation(api.learnV2Responses.acceptResponse, stale)
+    const metrics = await ctx.meta.getTransactionMetrics()
+    return { result, ranges: metrics.databaseQueries.used, rows: metrics.documentsRead.used, writes: metrics.documentsWritten.used }
+  })
+  expect(measured).toEqual(devRejection)
+  const receipts = await f.t.run(ctx => ctx.db.query('learnResponseCommandReceipts').withIndex('by_userId_and_learningVoidId', q =>
+    q.eq('userId', OWNER.tokenIdentifier).eq('learningVoidId', f.f.learningVoidId)).take(2))
+  expect(receipts).toMatchObject([{ target: f.target, result: { kind: 'rejected', reasonCode: 'stale_revision' }, expiresAt: REJECTION_EXPIRES_AT }])
+  expect(await f.owner.mutation(api.learnV2Responses.acceptResponse, f.request)).toMatchObject({ kind: 'rejected', reasonCode: 'idempotency_conflict' })
+})
 
 test('ordinary assessment acceptance still requires its session-content claims', async () => {
   const f = await fixture('ordinary')

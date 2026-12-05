@@ -1137,4 +1137,56 @@ describe("documents.deleteDocument", () => {
     expect(rows.length).toBeGreaterThan(0);
     for (const r of rows) expect(r.userId).toBe(TEST_IDENTITY.tokenIdentifier);
   });
+
+  it("[P1] countsByFolder excludes legacy untagged documents inside a pilot folder", async () => {
+    const t = convexTest(schema, modules);
+    const asUser = t.withIdentity(TEST_IDENTITY);
+
+    const ordinaryFolderId = await asUser.mutation(api.folders.createFolder, {
+      name: "Ordinary",
+    });
+    const storageId = await t.run(async (ctx) =>
+      await ctx.storage.store(new Blob(["pdf"], { type: "application/pdf" })),
+    );
+    await asUser.mutation(api.documents.createDocument, {
+      folderId: ordinaryFolderId,
+      filename: "ordinary.pdf",
+      fileId: storageId,
+      fileSize: 100,
+    });
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      const pilotFolderId = await ctx.db.insert("folders", {
+        userId: TEST_IDENTITY.tokenIdentifier,
+        name: "Pilot",
+        documentCount: 1,
+      });
+      const pilotVoidId = await ctx.db.insert("learningVoids", {
+        userId: TEST_IDENTITY.tokenIdentifier,
+        folderId: pilotFolderId,
+        title: "Pilot Void",
+        status: "draft",
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await ctx.db.patch(pilotFolderId, { pilotSpaceId: pilotVoidId });
+      await ctx.db.insert("learnPilotFolderTombstones", {
+        userId: TEST_IDENTITY.tokenIdentifier,
+        folderId: pilotFolderId,
+        learningVoidId: pilotVoidId,
+      });
+      await ctx.db.insert("documents", {
+        userId: TEST_IDENTITY.tokenIdentifier,
+        folderId: pilotFolderId,
+        filename: "legacy-pilot.pdf",
+        fileId: storageId,
+        status: "success",
+        fileSize: 100,
+      });
+    });
+
+    const counts = await asUser.query(api.documents.countsByFolder, {});
+    expect(counts).toEqual([{ folderId: ordinaryFolderId, count: 1 }]);
+  });
 });

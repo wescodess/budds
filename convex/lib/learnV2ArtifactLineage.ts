@@ -2,7 +2,7 @@ import { hasLearnCarriedSessionAuthority } from './learnV2FixedChecks'
 import { MAX_FOLDER_ANCESTRY_DEPTH } from './folderAncestry'
 import { acceptedPlanRecordRevision, readLearnSessionPlanPin } from './learnV2PlanPins'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
-import { propagatesResponseReadBudget } from './learnV2PrivacyReadContext'
+import { PrivacyReadBudgetExceeded, propagatesResponseReadBudget } from './learnV2PrivacyReadContext'
 import { normalizeLearnCasePrompt } from '../../shared/learn-v2-case-prompt'
 import { LearnBlueprintAuthorityError, LearnInputValidationError } from '../../shared/learn-v2-errors'
 import { ConvexError, getDocumentSize, type Infer, type Value } from 'convex/values'
@@ -17,7 +17,7 @@ import { liveEvidenceState } from '../learnAdaptiveRecovery'
 import type { artifactSourceDependencyValidator } from './learnV2ArtifactLineageContract'
 import {
   LEARN_ARTIFACT_LINEAGE_LIMITS as limits, LEARN_ARTIFACT_LINEAGE_VERSION, LEARN_ARTIFACT_CONTENT_VERSION, LEARN_ARTIFACT_DOCUMENT_CHUNK_SET_KEY,
-  LEARN_ARTIFACT_PREPARATION_VERSION, LEARN_ARTIFACT_CASE_IDENTITY_VERSION, LEARN_ARTIFACT_RESERVATION_VERSION, LEARN_ARTIFACT_SEMANTIC_VERSION,
+  LEARN_ARTIFACT_PREPARATION_VERSION, LEARN_ARTIFACT_CASE_IDENTITY_VERSION, LEARN_ARTIFACT_RESERVATION_VERSION,
   LEARN_ARTIFACT_INPUT_ADMISSION_VERSION, LEARN_ARTIFACT_CASE_LIMITS,
   learnArtifactCaseSchema, learnArtifactRegistrationArgsSchema, learnArtifactRegistrationResultSchema,
   learnArtifactBatchRegistrationArgsSchema, learnArtifactBatchRegistrationResultSchema, learnArtifactOwnerRecordSchema, learnArtifactSupersessionArgsSchema,
@@ -27,6 +27,13 @@ import {
   type LearnArtifactReference, type LearnArtifactLookupResult, type LearnArtifactOwnerRecord, type LearnArtifactPreparationArgs, type LearnArtifactInputAdmissionResult,
 } from '../../shared/learn-v2-artifact-lineage'
 import { learnSequenceSchema, learnVersionSchema, learnSerializedBytes, parseLearnContract } from '../../shared/learn-v2-responses'
+import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
+import {
+  hasRevokedPilotEvidence, readPilotSeparationChecks, readSeparationChecks, readSeparationSession, requireSeparation, separationProofMatches, separationTeachingPins, writeSeparationProofs, type SeparationTeachingEvidence,
+} from './learnV2SeparationEvidence'
+import { compareLearnSeparation, isPackTeaching, SEPARATION_LIMITS, SEPARATION_POLICY, SEPARATION_VERIFICATION_INCOMPLETE, type SeparationComparison, type SeparationTeaching } from './learnV2SeparationPolicy'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, pilotMarkerForOwner } from './learnV2PilotBoundary'
+import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
 
 type ReadCtx = QueryCtx | MutationCtx
 type Lineage = Doc<'learnArtifactLineages'>
@@ -37,10 +44,17 @@ class ArtifactContentChanged extends Unavailable {}
 class RegistrationRequired extends Unavailable {}
 class ReadBudgetExceeded extends Unavailable {}
 class MeasurementReadBudgetExceeded extends Error {}
+export function isArtifactLineageReadBudgetExceeded(error: unknown): boolean {
+  return error instanceof ReadBudgetExceeded || error instanceof MeasurementReadBudgetExceeded
+}
 export class ArtifactProjectionBudgetError extends ConvexError<Extract<LearnArtifactInputAdmissionResult, { status: 'rejected' }>> {
   constructor() { super({ version: LEARN_ARTIFACT_INPUT_ADMISSION_VERSION, status: 'rejected', reasonCode: 'projection_exceeds_budget' }) }
 }
 function unavailable(): never { throw new Unavailable('Artifact lineage unavailable') }
+export function isSeparationReadIncomplete(error: unknown) {
+  return isArtifactLineageReadBudgetExceeded(error) || error instanceof PrivacyReadBudgetExceeded || error instanceof ArtifactProjectionBudgetError
+    || error instanceof ConvexError && error.data === SEPARATION_VERIFICATION_INCOMPLETE
+}
 function caseLimit(kind: LearnArtifactReference['artifact']['kind']) { return LEARN_ARTIFACT_CASE_LIMITS[kind] }
 function available(row: { evidenceStatus: string, invalidatedAt?: number } | null) {
   return row?.evidenceStatus === 'available' && row.invalidatedAt === undefined
@@ -279,9 +293,7 @@ export function artifactContentProjection(input: ArtifactContent) {
         return { ...objectIdentity(d), sourceRevision: d.sourceRevision, contentHash: d.contentHash, r2Key: d.r2Key, fileId: d.fileId,
           fileSize: d.fileSize, sourceType: d.sourceType, sourceUrl: d.sourceUrl, mimeType: d.mimeType }
       }
-      case 'quiz_question': {
-        return questionContent(input.question)
-      }
+      case 'quiz_question': return questionContent(input.question)
       case 'section_block': {
         const s = input.section
         return { ...objectIdentity(s), courseId: s.courseId, order: s.order, title: s.title, knowledgeType: s.knowledgeType, contentBlocks: s.contentBlocks,
@@ -342,6 +354,7 @@ export async function artifactPayloadDigest(payload: unknown) { return canonical
 
 async function liveFolder(scope: Invocation, userId: string, id: Id<'folders'>) {
   return validated(scope, ['folder', userId, id], async () => {
+    let first: Doc<'folders'> | undefined
     let current: Id<'folders'> | undefined = id
     const seen = new Set<string>()
     while (current) {
@@ -349,8 +362,10 @@ async function liveFolder(scope: Invocation, userId: string, id: Id<'folders'>) 
       seen.add(current)
       const folder: Doc<'folders'> | null = await scope.get(current)
       if (!folder || folder.userId !== userId) unavailable()
+      first ??= folder
       current = folder.parentId
     }
+    return first!
   })
 }
 
@@ -367,7 +382,9 @@ async function liveDocument(scope: Invocation, userId: string, id: Id<'documents
     const row = await scope.get(id)
     // Mirrors learnAdaptive.loadContributionSource; content pins are bound below.
     if (!row || row.userId !== userId || (row.status !== 'success' && !(id === indexingDocument && row.status === 'indexing'))) unavailable()
-    await liveFolder(scope, userId, row.folderId)
+    const folder = await liveFolder(scope, userId, row.folderId)
+    assertStoredOrdinaryScope(folder)
+    assertStoredOrdinaryScope(row)
     return row
   })
 }
@@ -412,7 +429,8 @@ async function readSessionBlockContentProjection(scope: Invocation, block: Doc<'
 }
 
 async function liveAudioScope(scope: Invocation, overview: Doc<'audioOverviews'>) {
-  await liveFolder(scope, overview.userId, overview.folderId)
+  assertStoredOrdinaryScope(overview)
+  assertStoredOrdinaryScope(await liveFolder(scope, overview.userId, overview.folderId))
   if (overview.roomId) {
     const room = await scope.get(overview.roomId)
     if (!room || room.userId !== overview.userId || room.folderId !== overview.folderId) unavailable()
@@ -489,6 +507,7 @@ async function readInterjectionContent(scope: Invocation, userId: string, artifa
   return boundedAudioProjection(async () => {
     const interjection = await scope.get(artifact.id)
     if (!interjection || interjection.userId !== userId) unavailable()
+    assertStoredOrdinaryScope(interjection)
     const overview = await scope.get(interjection.audioOverviewId)
     if (!overview || overview.userId !== userId || overview.status !== 'ready') unavailable()
     await liveAudioScope(scope, overview)
@@ -499,6 +518,7 @@ async function readInterjectionContent(scope: Invocation, userId: string, artifa
       if (interjection.taskId) {
         const task = await scope.get(interjection.taskId)
         if (!task || task.userId !== userId || task.folderId !== overview.folderId || task.type !== 'audio-overview-generation' || !task.audioOverviewRequest || ['failed', 'cancelled'].includes(task.status)) unavailable()
+        assertStoredOrdinaryScope(task)
         payload.sourceManifest = { sources: task.audioOverviewRequest.documents.map(document => ({ documentId: document.documentId, revision: document.sourceRevision, contentHash: document.contentHash, objectKey: document.r2Key })) }
       } else payload.sourceDocumentIds = [...new Set([...(overview.sourceDocumentIds ?? []), ...(overview.scopeDocIds ?? [])])]
     } else {
@@ -708,6 +728,7 @@ async function liveMeasurementInventory(scope: Invocation, userId: string, item:
   // Mirrors learnV2MeasurementStorage.measurementItemValidator's published branch.
   if (!family || family.userId !== userId || !available(family) || !['provisional_equivalent', 'empirically_supported'].includes(family.status)
     || family.revision !== item.familyRevision || family.learningVoidId !== item.learningVoidId
+    || family.pilotSpaceId !== (hasStoredPilotScope(learningVoid) ? learningVoid._id : undefined)
     || family.blueprintRevisionId !== item.blueprintRevisionId || family.blueprintRecordRevision !== item.blueprintRecordRevision
     || family.objectiveId !== item.objectiveId) unavailable()
   const spec = item.scoringSpecId ? await scope.get(item.scoringSpecId) : null
@@ -751,13 +772,31 @@ async function requireLiveArtifact(scope: Invocation, userId: string, row: Artif
   })
 }
 
-async function readCatalog(scope: Invocation, userId: string) {
+export function publicationCatalog(catalog: Doc<'learnAssessmentCatalogs'>, pilot?: Doc<'learningVoids'>) {
+  return pilot?.pilotCatalogRevision === undefined ? catalog : { ...catalog, catalogRevision: pilot.pilotCatalogRevision }
+}
+
+export async function advancePublicationCatalog(db: MutationCtx['db'], catalog: Doc<'learnAssessmentCatalogs'>, pilotSpaceId?: Id<'learningVoids'>) {
+  const revision = catalog.catalogRevision + 1
+  if (!Number.isSafeInteger(revision)) unavailable()
+  if (pilotSpaceId) await db.patch(pilotSpaceId, { pilotCatalogRevision: revision })
+  else await db.patch(catalog._id, { catalogRevision: revision })
+  return revision
+}
+
+async function readCatalog(scope: Invocation, userId: string, pilotSpaceId?: Id<'learningVoids'>) {
   const ctx = scope.ctx
-  return validated(scope, ['catalogue', userId], async () => {
+  const catalog = await validated(scope, ['catalogue', userId], async () => {
     const rows = await scope.read(() => ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).take(2))
     if (rows.length !== 1 || !learnSequenceSchema.safeParse(rows[0]!.catalogRevision).success) unavailable()
     return rows[0]!
   })
+  if (!pilotSpaceId) return catalog
+  const pilot = await scope.get(pilotSpaceId)
+  if (!pilot || pilot.userId !== userId || pilot.status === 'archived') unavailable()
+  const partition = publicationCatalog(catalog, pilot)
+  if (!learnSequenceSchema.safeParse(partition.catalogRevision).success) unavailable()
+  return partition
 }
 
 async function activeArtifactLineages(scope: Invocation, artifact: LearnArtifactReference['artifact'], staged = 0) {
@@ -780,30 +819,33 @@ async function findLineage(scope: Invocation, userId: string, reference: LearnAr
   return matches[0]!
 }
 
-async function sourceAvailable(scope: Invocation, userId: string, source: Dependency, indexingDocument?: Id<'documents'>) {
-  return validated(scope, ['source', userId, source, indexingDocument], async () => {
+async function sourceAvailable(scope: Invocation, userId: string, source: Dependency, pilotSpaceId?: Id<'learningVoids'>, indexingDocument?: Id<'documents'>) {
+  return validated(scope, ['source', userId, source, pilotSpaceId, indexingDocument], async () => {
     if (source.kind === 'document') {
       // inspectGraph has already verified this document's hash and object key
       // through its sealed manifest commitment, using the same read budget.
       const document = await liveDocument(scope, userId, source.documentId, indexingDocument)
-      return document.sourceRevision === source.sourceRevision
+      const folder = await liveFolder(scope, userId, document.folderId)
+      return folder.pilotSpaceId === pilotSpaceId && document.sourceRevision === source.sourceRevision
     }
     if (source.kind === 'folder') {
-      await liveFolder(scope, userId, source.folderId)
-      return true
+      const folder = await liveFolder(scope, userId, source.folderId)
+      return folder.pilotSpaceId === pilotSpaceId
     }
     const snapshot = await scope.get(source.sourceSnapshotId)
     if (!snapshot || snapshot.userId !== userId || snapshot.status !== 'user_accepted' || (snapshot.effectiveStatus ?? snapshot.status) !== 'user_accepted'
       || snapshot.evidencePurgedAt !== undefined || snapshot.rightsStatus !== 'permitted' || snapshot.conflictStatus !== 'clear'
       || snapshot.revision !== source.revision || (snapshot.recordRevision ?? 1) !== source.recordRevision || snapshot.contentHash !== source.contentHash) return false
-    await liveVoid(scope, userId, snapshot.learningVoidId)
+    const learningVoid = await liveVoid(scope, userId, snapshot.learningVoidId)
+    if ((hasStoredPilotScope(learningVoid) ? learningVoid._id : undefined) !== pilotSpaceId) return false
     const identity = await scope.get(snapshot.sourceIdentityId)
     if (!identity || identity.userId !== userId || identity.learningVoidId !== snapshot.learningVoidId || identity.tombstonedAt !== undefined) return false
     if (identity.folderDocumentId) {
       const document = await liveDocument(scope, userId, identity.folderDocumentId, indexingDocument)
       // Mirrors learnV2Sources.prepareFetchedSourceForReview and learnAdaptive.loadContributionSource. Compare
       // every current pin, even when the document is still marked successful.
-      if (!documentMatchesSnapshot(document, snapshot)) return false
+      const folder = await liveFolder(scope, userId, document.folderId)
+      if (folder.pilotSpaceId !== pilotSpaceId || !documentMatchesSnapshot(document, snapshot)) return false
     }
     else if (identity.origin === 'folder_document') return false
     if (source.kind === 'snapshot') return true
@@ -895,30 +937,31 @@ async function inspectNode(scope: Invocation, userId: string, row: Lineage, stal
       if (await computeArtifactManifestDigest(scope, row, origins, bindings, sources, indexingDocument) !== row.manifestDigest) unavailable()
     }
     catch (error) {
+      if (row.pilotSpaceId && isSeparationReadIncomplete(error)) throw error
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnInputValidationError || error instanceof Unavailable)) throw error
       unavailable()
     }
     const dependencies: Dependency[] = []
     for (const link of sources) {
       const dependency = learnArtifactSourceDependencySchema.safeParse(link.dependency)
-      if (!available(link) || !dependency.success || !(await sourceAvailable(scope, userId, dependency.data, indexingDocument))) unavailable()
+      if (!available(link) || !dependency.success || !(await sourceAvailable(scope, userId, dependency.data, row.pilotSpaceId, indexingDocument))) unavailable()
       dependencies.push(dependency.data)
     }
     const caseFacts = []
     for (const binding of bindings) {
       const teaching = row.classification === 'teaching'
-      const candidate = await validated(scope, ['case', userId, binding.caseId, binding.scenarioFingerprint, binding.solutionFingerprint, binding.identityPolicyVersion, parsed.data.identityPolicyVersion, teaching], async () => {
+      const candidate = await validated(scope, ['case', userId, row.pilotSpaceId, binding.caseId, binding.scenarioFingerprint, binding.solutionFingerprint, binding.identityPolicyVersion, parsed.data.identityPolicyVersion, teaching], async () => {
         const pin = learnArtifactCaseSchema.safeParse({ caseId: binding.caseId, scenarioFingerprint: binding.scenarioFingerprint,
           solutionFingerprint: binding.solutionFingerprint, identityPolicyVersion: binding.identityPolicyVersion })
         const candidate = await scope.get(binding.caseId)
-        if (!pin.success || !candidate || candidate.userId !== userId || candidate.scenarioFingerprint !== binding.scenarioFingerprint
+        if (!pin.success || !candidate || candidate.userId !== userId || candidate.pilotSpaceId !== row.pilotSpaceId || candidate.scenarioFingerprint !== binding.scenarioFingerprint
           || candidate.solutionFingerprint !== binding.solutionFingerprint || candidate.identityPolicyVersion !== binding.identityPolicyVersion
           || binding.identityPolicyVersion !== parsed.data.identityPolicyVersion) unavailable()
-        if ((await casesForPair(scope, userId, binding)).some(other => other._id !== candidate._id)) unavailable()
+        if ((await scope.read(() => assessmentCasesForPair(ctx, userId, binding, row.pilotSpaceId))).some(other => other._id !== candidate._id)) unavailable()
         if (teaching) {
           const fingerprints = new Set([candidate.scenarioFingerprint, candidate.solutionFingerprint])
           // A reservation fingerprinted under another identity policy cannot be compared.
-          if ((await reservedCases(scope, userId)).some(reserved => reserved._id !== candidate._id && (reserved.identityPolicyVersion !== candidate.identityPolicyVersion
+          if ((await reservedCases(scope, userId, row.pilotSpaceId)).some(reserved => reserved._id !== candidate._id && (reserved.identityPolicyVersion !== candidate.identityPolicyVersion
             || fingerprints.has(reserved.scenarioFingerprint) || fingerprints.has(reserved.solutionFingerprint)))) unavailable()
         }
         return candidate
@@ -947,7 +990,7 @@ async function inspectGraph(scope: Invocation, userId: string, root: Lineage, ca
       if (depth + cachedHeight > limits.maxDepth) unavailable()
       return cachedHeight
     }
-    if (nodes.size >= limits.maxNodes || row.classification !== root.classification) unavailable()
+    if (nodes.size >= limits.maxNodes || row.classification !== root.classification || row.pilotSpaceId !== root.pilotSpaceId) unavailable()
     const fact = await inspectNode(scope, userId, row, stalePins, indexingDocument)
     if (fact.validation.comparedCatalogRevision > catalogRevision) unavailable()
     const { origins, bindings, sources } = fact
@@ -1020,8 +1063,9 @@ async function requireRecordOwner(scope: Invocation, input: LearnArtifactOwnerRe
 
 async function resolveForOwner(scope: Invocation, userId: string, input: unknown, capture?: (graph: Awaited<ReturnType<typeof inspectGraph>>) => void, stalePins = false): Promise<LearnArtifactLookupResult> {
   const { reference } = validateLearnArtifactLookup(input)
-  const catalog = await readCatalog(scope, userId)
+  const ownerCatalog = await readCatalog(scope, userId)
   const root = await findLineage(scope, userId, reference)
+  const catalog = root.pilotSpaceId ? await readCatalog(scope, userId, root.pilotSpaceId) : ownerCatalog
   const graph = await inspectGraph(scope, userId, root, catalog.catalogRevision, true, stalePins)
   capture?.(graph)
   return validateLearnArtifactLookupResult({ status: 'bound', version: LEARN_ARTIFACT_LINEAGE_VERSION,
@@ -1032,21 +1076,22 @@ async function resolveForOwner(scope: Invocation, userId: string, input: unknown
     validation: graph.validation })
 }
 
-async function lookup(operation: () => Promise<LearnArtifactLookupResult>): Promise<LearnArtifactLookupResult> {
+async function lookup(operation: () => Promise<LearnArtifactLookupResult>, retryOnBudget = false): Promise<LearnArtifactLookupResult> {
   try { return await operation() }
   catch (error) {
+    if (retryOnBudget && isSeparationReadIncomplete(error)) throw new ConvexError(SEPARATION_VERIFICATION_INCOMPLETE)
     if (!(error instanceof Unavailable) && !(error instanceof ArtifactProjectionBudgetError)) throw error
     return { status: 'unavailable', version: LEARN_ARTIFACT_LINEAGE_VERSION }
   }
 }
 
-export async function resolveArtifactLineageForOwner(ctx: ReadCtx, userId: string, input: unknown, pinnedInstructionalContentId?: Id<'sessionContent'>): Promise<LearnArtifactLookupResult> {
+export async function resolveArtifactLineageForOwner(ctx: ReadCtx, userId: string, input: unknown, pinnedInstructionalContentId?: Id<'sessionContent'>, retryOnBudget = false): Promise<LearnArtifactLookupResult> {
   return withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
     const ctx = scope.ctx
     return lookup(async () => {
       if (await requireAuth(ctx) !== userId) throw new Error('Learn access denied')
       return resolveForOwner(scope, userId, input)
-    })
+    }, retryOnBudget)
   }, pinnedInstructionalContentId)
 }
 
@@ -1056,12 +1101,10 @@ export async function resolveArtifactLineageForRecord(ctx: ReadCtx, record: Lear
   })
 }
 
-async function advanceCatalog(scope: Invocation<MutationCtx>, userId: string, expectedRevision: number) {
-  const catalog = await readCatalog(scope, userId)
-  if (!learnSequenceSchema.safeParse(expectedRevision).success || catalog.catalogRevision !== expectedRevision
-    || !Number.isSafeInteger(expectedRevision + 1)) unavailable()
-  await scope.write(async db => db.patch(catalog._id, { catalogRevision: expectedRevision + 1 }))
-  return expectedRevision + 1
+async function advanceCatalog(scope: Invocation<MutationCtx>, userId: string, expectedRevision: number, pilotSpaceId?: Id<'learningVoids'>) {
+  const catalog = await readCatalog(scope, userId, pilotSpaceId)
+  if (!learnSequenceSchema.safeParse(expectedRevision).success || catalog.catalogRevision !== expectedRevision) unavailable()
+  return await scope.write(db => advancePublicationCatalog(db, catalog, pilotSpaceId))
 }
 
 export async function advanceAssessmentCatalogForOwner(ctx: MutationCtx, userId: string, expectedRevision: number) {
@@ -1072,18 +1115,18 @@ export async function advanceAssessmentCatalogForOwner(ctx: MutationCtx, userId:
   })
 }
 
-async function registerBatch(scope: Invocation<MutationCtx>, userId: string, input: unknown) {
+async function registerBatch(scope: Invocation<MutationCtx>, userId: string, input: unknown, pilotSpaceId?: Id<'learningVoids'>) {
   const ctx = scope.ctx
   const budget = createArtifactLineageReadContext(ctx)
   const args = parseLearnContract(learnArtifactBatchRegistrationArgsSchema, input)
-  const catalog = await readCatalog(scope, userId)
+  const catalog = await readCatalog(scope, userId, pilotSpaceId)
   if (catalog.catalogRevision !== args.expectedCatalogRevision || catalog.historyCompleteness !== 'prospective_complete') unavailable()
   const pending = []
   const ids = new Set<Id<'learnArtifactLineages'>>()
   for (const artifact of args.artifacts) {
     const root = await findLineage(scope, userId, artifact.reference, artifact.validationId)
     if (ids.has(root._id) || (root.classification !== 'teaching' && root.classification !== 'genuine_personal_work')
-      || root.publication || root.validationId !== artifact.validationId) unavailable()
+      || root.publication || root.validationId !== artifact.validationId || root.pilotSpaceId !== pilotSpaceId) unavailable()
     ids.add(root._id)
     const active = (await activeArtifactLineages(scope, root.artifact, args.artifacts.length)).filter(row => row.key === root.key && row._id !== root._id)
     if (active.length > 1) unavailable()
@@ -1097,7 +1140,7 @@ async function registerBatch(scope: Invocation<MutationCtx>, userId: string, inp
   }
   // Nothing is written until every member passes against the same catalogue.
   // No reads follow this guard advance: even a budget denial leaves no receipts.
-  const catalogRevision = await advanceCatalog(scope, userId, args.expectedCatalogRevision)
+  const catalogRevision = await advanceCatalog(scope, userId, args.expectedCatalogRevision, pilotSpaceId)
   const publishedAt = Date.now()
   // A recorded proof is never rewritten. Otherwise the member that binds the
   // case itself, then the first member in batch order, supplies its decision.
@@ -1212,7 +1255,7 @@ async function admitActiveLineageDependencies(
   if ([...graph.usage.values()].some(usage => usage === 'measurement_reserved')) restrictedLineage()
   const reference = { artifact: row.artifact, key: row.key, revision: row.revision, payloadDigest: row.payloadDigest }
   const nested = await inputReferences(scope, userId, reference, [{ dependencies: graph.dependencies,
-    origins: [...graph.nodes.values()].map(node => ({ artifact: node.artifact, key: node.key, revision: node.revision, payloadDigest: node.payloadDigest })) }])
+    origins: [...graph.nodes.values()].map(node => ({ artifact: node.artifact, key: node.key, revision: node.revision, payloadDigest: node.payloadDigest })) }], row.pilotSpaceId)
   if (nested.ordinaryComponent) unavailable()
   const admit = async (child: LearnArtifactReference) => {
     const admission = (await admitInput(scope, userId, { reference: child }, admissions)).result
@@ -1296,7 +1339,10 @@ async function admitInput(scope: Invocation, userId: string, input: unknown, gra
 
 async function admitInputGraph(scope: Invocation, userId: string, reference: LearnArtifactReference, graph: InputAdmissionGraph): Promise<AdmittedInput> {
   const version = LEARN_ARTIFACT_INPUT_ADMISSION_VERSION
-  if (reference.artifact.kind === 'measurement_item' || reference.artifact.kind === 'scoring_spec') restrictedLineage()
+  const { artifact } = reference
+  if (artifact.kind === 'measurement_item' || artifact.kind === 'scoring_spec') restrictedLineage()
+  if (!['document', 'document_chunk', 'audio_overview', 'audio_interjection', 'audio_interjection_v2'].includes(artifact.kind))
+    await assertPilotGenerationAllowed(scope.ctx, [artifactPilotTarget(artifact)], userId)
   if (reference.artifact.kind === 'session_block') {
     const block = await scope.get(reference.artifact.id)
     const content = block ? await scope.get(block.sessionContentId) : null
@@ -1378,7 +1424,8 @@ async function ordinaryLegacyDocument(scope: Invocation, userId: string, documen
   return true
 }
 
-async function inputReferences(scope: Invocation, userId: string, root: LearnArtifactReference, bindings: Array<Pick<InputBinding, 'dependencies' | 'origins'>>) {
+async function inputReferences(scope: Invocation, userId: string, root: LearnArtifactReference, bindings: Array<Pick<InputBinding, 'dependencies' | 'origins'>>,
+  pilotSpaceId?: Id<'learningVoids'>) {
   const ctx = scope.ctx
   const documents = new Set<Id<'documents'>>()
   const snapshots = new Set<Id<'learnSourceSnapshots'>>()
@@ -1467,7 +1514,7 @@ async function inputReferences(scope: Invocation, userId: string, root: LearnArt
   for (const id of snapshots) {
     const snapshot = await scope.get(id)
     if (!snapshot || snapshot.userId !== userId || !snapshot.contentHash) unavailable()
-    if (!await sourceAvailable(scope, userId, { kind: 'snapshot', sourceSnapshotId: id, revision: snapshot.revision, recordRevision: snapshot.recordRevision ?? 1, contentHash: snapshot.contentHash })) unavailable()
+    if (!await sourceAvailable(scope, userId, { kind: 'snapshot', sourceSnapshotId: id, revision: snapshot.revision, recordRevision: snapshot.recordRevision ?? 1, contentHash: snapshot.contentHash }, pilotSpaceId)) unavailable()
     const source = await scope.get(snapshot.sourceIdentityId)
     if (!source || source.userId !== userId) unavailable()
     if (source.folderDocumentId) documents.add(source.folderDocumentId)
@@ -1608,20 +1655,22 @@ export type InstructionalReservationSemanticAdapter = {
   compare: (input: {
     ctx: ReadCtx, projection: ContentProjection, fingerprints: CaseFingerprints[],
     reservedCases: ReadonlyArray<Doc<'learnAssessmentCases'>>, catalog: Readonly<Doc<'learnAssessmentCatalogs'>>,
+    separation?: SeparationComparison,
   }) => Promise<{ decision: 'pass' | 'reject' | 'unknown', coverage: 'complete' | 'unknown' }>
 }
 
-// C5.1 replaces this implementation with the shared validator. It is never a
-// producer argument, and no generator verdict can substitute for its result.
 export const instructionalReservationSemanticAdapter: InstructionalReservationSemanticAdapter = {
-  version: LEARN_ARTIFACT_SEMANTIC_VERSION,
-  async compare() { return { decision: 'unknown', coverage: 'unknown' } },
+  version: SEPARATION_POLICY.policyVersion,
+  async compare({ separation }) { return compareLearnSeparation(separation) },
+}
+
+export function normalizedInstructionalCaseFingerprint(text: string) {
+  return canonicalDigest({ version: LEARN_ARTIFACT_CASE_IDENTITY_VERSION,
+    text: normalizeLearnCasePrompt(text) }, ARTIFACT_CONTENT_BYTES)
 }
 
 export async function normalizedInstructionalCaseFingerprints(scenario: string, solution: string): Promise<CaseFingerprints> {
-  const fingerprint = (text: string) => canonicalDigest({ version: LEARN_ARTIFACT_CASE_IDENTITY_VERSION,
-    text: normalizeLearnCasePrompt(text) }, ARTIFACT_CONTENT_BYTES)
-  return { scenarioFingerprint: await fingerprint(scenario), solutionFingerprint: await fingerprint(solution) }
+  return { scenarioFingerprint: await normalizedInstructionalCaseFingerprint(scenario), solutionFingerprint: await normalizedInstructionalCaseFingerprint(solution) }
 }
 
 function caseTexts(projection: ContentProjection) {
@@ -1682,7 +1731,7 @@ async function preparationContent(scope: Invocation, userId: string, artifact: P
   })
 }
 
-async function preparationSources(scope: Invocation, userId: string, member: PreparationMember, projection: ContentProjection, inherited: Dependency[], graph: InputAdmissionGraph) {
+async function preparationSources(scope: Invocation, userId: string, member: PreparationMember, projection: ContentProjection, inherited: Dependency[], graph: InputAdmissionGraph, pilotSpaceId?: Id<'learningVoids'>) {
   const ctx = scope.ctx
   const documents = new Set<Id<'documents'>>()
   const snapshots = new Set<Id<'learnSourceSnapshots'>>()
@@ -1719,7 +1768,7 @@ async function preparationSources(scope: Invocation, userId: string, member: Pre
   const unique = [...new Map(sources.map(source => [canonicalJson(source), source])).values()]
   if (unique.length > limits.maxSources) unavailable()
   for (const source of unique) {
-    if (!await sourceAvailable(scope, userId, source)) unavailable()
+    if (!await sourceAvailable(scope, userId, source, pilotSpaceId)) unavailable()
     let documentId: Id<'documents'> | undefined
     if (source.kind === 'document') documentId = source.documentId
     if (source.kind === 'snapshot' || source.kind === 'excerpt') {
@@ -1737,8 +1786,8 @@ async function preparationSources(scope: Invocation, userId: string, member: Pre
 
 // Linked Quiz questions, the active deck version and Audio Overviews outside
 // this batch must already admit as registered teaching, recursively.
-async function preparationComponents(scope: Invocation, userId: string, reference: LearnArtifactReference, batch: Set<string>, graph: InputAdmissionGraph) {
-  const nested = await inputReferences(scope, userId, reference, [])
+async function preparationComponents(scope: Invocation, userId: string, reference: LearnArtifactReference, batch: Set<string>, graph: InputAdmissionGraph, pilotSpaceId?: Id<'learningVoids'>) {
+  const nested = await inputReferences(scope, userId, reference, [], pilotSpaceId)
   if (nested.ordinaryComponent) unavailable()
   for (const component of nested.references) {
     if (component.artifact.kind === 'document' || component.artifact.kind === 'document_chunk' || batch.has(canonicalJson(component.artifact))) continue
@@ -1748,27 +1797,225 @@ async function preparationComponents(scope: Invocation, userId: string, referenc
   }
 }
 
-async function reservedCases(scope: Invocation, userId: string) {
+async function reservedCases(scope: Invocation, userId: string, pilotSpaceId?: Id<'learningVoids'>) {
   const ctx = scope.ctx
-  return validated(scope, ['reservations', userId], async () => {
-    const byClass = await scope.read(() => ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_usageClass', q => q.eq('userId', userId).eq('usageClass', 'measurement_reserved')).take(limits.maxReservedCases + 1))
-    const byReservation = await scope.read(() => ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_reservedAt', q => q.eq('userId', userId).gt('reservedAt', undefined)).take(limits.maxReservedCases + 1))
+  return validated(scope, ['reservations', userId, pilotSpaceId ?? null], async () => {
+    const byClass = await scope.read(() => ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_pilotSpaceId_and_usageClass', q => q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).eq('usageClass', 'measurement_reserved')).take(limits.maxReservedCases + 1))
+    const byReservation = await scope.read(() => ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_pilotSpaceId_and_reservedAt', q => q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).gt('reservedAt', undefined)).take(limits.maxReservedCases + 1))
     const rows = [...new Map([...byClass, ...byReservation].map(row => [row._id, row])).values()]
     if (rows.length > limits.maxReservedCases) unavailable()
     return rows
   })
 }
 
-async function casesForPair(scope: Invocation, userId: string, pin: CaseFingerprints) {
-  const ctx = scope.ctx
-  return scope.read(() => ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_scenarioFingerprint_and_solutionFingerprint', q => q.eq('userId', userId)
-    .eq('scenarioFingerprint', pin.scenarioFingerprint).eq('solutionFingerprint', pin.solutionFingerprint)).take(2))
+async function separationSession(scope: Invocation, userId: string, content: Doc<'sessionContent'>) {
+  return validated(scope, ['separation-session', userId, content._id], () => readSeparationSession(scope.ctx, userId, content))
+}
+
+function separationSessionSources(session: NonNullable<Awaited<ReturnType<typeof separationSession>>>): Dependency[] {
+  const { snapshot, excerpt } = session.source
+  const pin = { sourceSnapshotId: snapshot._id, revision: snapshot.revision, recordRevision: snapshot.recordRevision!, contentHash: snapshot.contentHash! }
+  return [{ kind: 'snapshot', ...pin }, { kind: 'excerpt', sourceExcerptId: excerpt._id, ...pin }]
+}
+
+function artifactPilotTarget(artifact: LearnArtifactReference['artifact']) {
+  const tables = {
+    session_block: 'sessionContentBlocks', document: 'documents', document_chunk: 'documents', quiz_question: 'quizQuestions',
+    section_block: 'courseSections', flashcard_version: 'flashcardRoomVersions', audio_overview: 'audioOverviews',
+    audio_interjection: 'audioOverviewInterjections', audio_interjection_v2: 'audioOverviewInterjectionsV2',
+    learner_artifact: 'learningThreadArtifacts', measurement_item: 'learnMeasurementItems', scoring_spec: 'learnMeasurementScoringSpecs',
+  } as const
+  return { table: tables[artifact.kind], id: artifact.id }
+}
+
+async function separationTeaching(scope: Invocation, userId: string, artifact: LearnArtifactReference['artifact'], sources: Dependency[], originCount: number, pilotSpaceId: Id<'learningVoids'>): Promise<SeparationTeaching | null> {
+  if (originCount !== 0 || artifact.kind !== 'session_block') return null
+  const block = await scope.get(artifact.id)
+  const content = block?.userId === userId ? await scope.get(block.sessionContentId) : null
+  const session = content?.pilotSpaceId === pilotSpaceId && await separationSession(scope, userId, content)
+  if (!session || !session.blocks.some(row => row._id === artifact.id)
+    || canonicalJson(sources.map(canonicalJson).sort()) !== canonicalJson(separationSessionSources(session).map(canonicalJson).sort())) return null
+  return session.projection
+}
+
+async function currentPilotPublication(scope: Invocation, userId: string, row: Lineage, catalog: Doc<'learnAssessmentCatalogs'>, pilotSpaceId: Id<'learningVoids'>) {
+  if (row.pilotSpaceId !== pilotSpaceId || row.artifact.kind !== 'session_block' || row.classification !== 'teaching'
+    || row.nextId || !row.publication || row.originCount !== 0 || row.caseCount !== 1 || row.sourceCount !== 2) unavailable()
+  const { validation, dependencies, caseFacts } = await inspectNode(scope, userId, row)
+  if (row.publication.validationId !== validation.validationId || row.publication.catalogRevision !== validation.comparedCatalogRevision + 1
+    || row.publication.catalogRevision > catalog.catalogRevision || caseFacts.length !== 1
+    || caseFacts.some(({ candidate }) => candidate.usageClass !== 'instructional' || candidate.reservedAt !== undefined || candidate.pilotSpaceId !== pilotSpaceId)
+    || validation.preparation?.kind !== 'instructional_reservation' || validation.preparation.historyBasisVersion !== catalog.historyBasisVersion
+    || validation.preparation.instrumentationEpoch !== catalog.instrumentationEpoch || validation.coverageWatermark !== catalog.historyCoverageWatermark) unavailable()
+  return { dependencies, caseFacts }
+}
+
+export async function readPilotSessionProofs(ctx: ReadCtx, userId: string, content: Doc<'sessionContent'>) {
+  const pilotSpaceId = content.pilotSpaceId
+  if (!pilotSpaceId) return null
+  try {
+    return await withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
+      if (await hasRevokedPilotEvidence(scope.ctx, userId, pilotSpaceId)) return null
+      const catalog = await readCatalog(scope, userId, pilotSpaceId)
+      const session = await separationSession(scope, userId, content)
+      if (!session || !isPackTeaching(session.projection)) return null
+      const checks = await readPilotSeparationChecks(scope.ctx, userId, pilotSpaceId)
+      if (checks === 'incomplete') return checks
+      if (!checks?.length) return null
+      const itemIds = checks.map(check => check.pins.itemId).sort()
+      const proofIds: Id<'learnSeparationProofs'>[] = []
+      const commitments = new Set<string>()
+      for (const block of session.blocks) {
+        const rows = await activeArtifactLineages(scope, { kind: 'session_block', id: block._id })
+        if (rows.length !== 1 || rows[0]!.key !== 'whole') return null
+        const lineage = rows[0]!
+        const { dependencies } = await currentPilotPublication(scope, userId, lineage, catalog, pilotSpaceId)
+        if (canonicalJson(dependencies.map(canonicalJson).sort()) !== canonicalJson(separationSessionSources(session).map(canonicalJson).sort())) return null
+        const teaching = await separationTeachingPins(lineage, session.projection)
+        for (const { pins } of checks) {
+          const proofs = await scope.read(() => scope.ctx.db.query('learnSeparationProofs').withIndex('by_userId_and_teaching_lineageId_and_check_itemId', q =>
+            q.eq('userId', userId).eq('teaching.lineageId', lineage._id).eq('check.itemId', pins.itemId)).take(2))
+          const proof = proofs[0]
+          if (proofs.length !== 1 || !proof || !separationProofMatches(proof, catalog, pilotSpaceId, teaching, pins)
+            || canonicalJson([...proof.inventory.items].sort()) !== canonicalJson(itemIds)) return null
+          proofIds.push(proof._id)
+          commitments.add(proof.inventory.digest)
+        }
+      }
+      return commitments.size === 1 ? { session, checks, proofIds, inventoryDigest: [...commitments][0]! } : null
+    })
+  } catch (error) {
+    if (isSeparationReadIncomplete(error)) return 'incomplete' as const
+    if (error instanceof Unavailable || error instanceof LearnInputValidationError) return null
+    throw error
+  }
+}
+
+export async function pilotLessonEvidenceStatus(ctx: ReadCtx, userId: string, content: Doc<'sessionContent'>, learningVoidId: Id<'learningVoids'>): Promise<'available' | 'unavailable' | 'incomplete'> {
+  if (content.pilotSpaceId !== learningVoidId) return 'unavailable'
+  ctx = withReadBudget(ctx)
+  try {
+    if (!await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoidId)) return 'unavailable'
+    const proofs = await readPilotSessionProofs(ctx, userId, content)
+    return proofs === 'incomplete' ? proofs : proofs ? 'available' : 'unavailable'
+  } catch (error) {
+    if (isSeparationReadIncomplete(error)) return 'incomplete'
+    throw error
+  }
+}
+
+async function readPilotTeachingInventory(scope: Invocation, userId: string, pilotSpaceId: Id<'learningVoids'>, pendingLineages = 0) {
+  const rows = await scope.read(() => scope.ctx.db.query('learnArtifactLineages').withIndex('by_userId_and_pilotSpaceId_and_classification', q =>
+    q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).eq('classification', 'teaching')).take(SEPARATION_LIMITS.lineages + 1))
+  if (rows.length + pendingLineages > SEPARATION_LIMITS.lineages) return 'incomplete' as const
+  const contents = await scope.read(() => scope.ctx.db.query('sessionContent').withIndex('by_userId_and_pilotSpaceId_and_assessmentPurpose', q =>
+    q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).eq('assessmentPurpose', undefined)).take(SEPARATION_LIMITS.sessions + 1))
+  return contents.length > SEPARATION_LIMITS.sessions ? 'incomplete' as const : { rows, contents }
+}
+
+async function readPilotInstructionalCases(scope: Invocation, userId: string, pilotSpaceId: Id<'learningVoids'>) {
+  return scope.read(() => scope.ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_pilotSpaceId_and_usageClass', q =>
+    q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).eq('usageClass', 'instructional')).take(SEPARATION_LIMITS.instructionalCases + 1))
+}
+
+export async function readPublishedSeparationTeaching(ctx: ReadCtx, catalog: Doc<'learnAssessmentCatalogs'>, cases: Doc<'learnAssessmentCases'>[], pilotSpaceId: Id<'learningVoids'>) {
+  try {
+    return await withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
+      const { userId } = catalog
+      const inventory = await readPilotTeachingInventory(scope, userId, pilotSpaceId)
+      if (inventory === 'incomplete') return inventory
+      const { rows, contents } = inventory
+      const teaching: SeparationTeachingEvidence[] = []
+      const covered = new Set<string>()
+      const blocks = new Set<string>()
+      for (const row of rows) {
+        const { dependencies, caseFacts } = await currentPilotPublication(scope, userId, row, catalog, pilotSpaceId)
+        const projection = await separationTeaching(scope, userId, row.artifact, dependencies, row.originCount, pilotSpaceId)
+        if (!projection || !isPackTeaching(projection)) return null
+        if (row.artifact.kind === 'session_block') {
+          if (blocks.has(row.artifact.id)) return null
+          blocks.add(row.artifact.id)
+        }
+        for (const { candidate } of caseFacts) covered.add(candidate._id)
+        teaching.push({ pins: await separationTeachingPins(row, projection), projection })
+      }
+      for (const content of contents) {
+        if (content.publishedAt === undefined && !['published', 'superseded'].includes(content.status)) continue
+        if (content.assessmentOpportunityId && content.generatorVersion === 'learn-v2.validated-item.v1' && !content.assessmentRubricSnapshot) {
+          const block = await scope.read(() => scope.ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
+            q.eq('userId', userId).eq('sessionContentId', content._id)).first())
+          const claim = await scope.read(() => scope.ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q =>
+            q.eq('userId', userId).eq('sessionContentId', content._id)).first())
+          if (block || claim) return null
+          continue
+        }
+        const session = await separationSession(scope, userId, content)
+        if (!session || session.blocks.some(block => !blocks.has(block._id)) || session.projection.kind !== 'session') return null
+        const { candidate } = session.projection
+        for (const text of [...candidate.claims.map(claim => claim.claim), canonicalJson(candidate.assessmentRubric)]) {
+          const fingerprints = await normalizedInstructionalCaseFingerprints(text, text)
+          const matches = cases.filter(row => row.scenarioFingerprint === fingerprints.scenarioFingerprint && row.solutionFingerprint === fingerprints.solutionFingerprint)
+          if (matches.length !== 1) return null
+          covered.add(matches[0]!._id)
+        }
+      }
+      return cases.every(row => row.usageClass === 'instructional' && row.reservedAt === undefined && covered.has(row._id)) ? teaching : null
+    })
+  } catch (error) {
+    if (isSeparationReadIncomplete(error)) return 'incomplete' as const
+    if (error instanceof Unavailable || error instanceof LearnInputValidationError) return null
+    throw error
+  }
+}
+
+export async function pilotCheckSeparationStatus(ctx: ReadCtx, userId: string,
+  row: Doc<'learnAssessmentOpportunities'>): Promise<'available' | 'unavailable' | 'incomplete'> {
+  if (row.assessmentPins.kind !== 'measurement' || !hasStoredPilotScope(row)) return 'available'
+  const pilotSpaceId = row.learningVoidId
+  const { itemId } = row.assessmentPins.itemPins
+  try {
+    const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId: pilotSpaceId })
+    if (!marker || marker.userId !== userId || marker.retirement || await hasRevokedPilotEvidence(ctx, userId, pilotSpaceId, marker)) return 'unavailable'
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return 'available'
+    return await withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
+      const catalog = await readCatalog(scope, userId, pilotSpaceId)
+      const cases = await readPilotInstructionalCases(scope, userId, pilotSpaceId)
+      if (cases.length > SEPARATION_LIMITS.instructionalCases) return 'incomplete'
+      const teaching = await readPublishedSeparationTeaching(scope.ctx, catalog, cases, pilotSpaceId)
+      if (teaching === 'incomplete') return 'incomplete'
+      if (!teaching) return 'unavailable'
+      const checks = await readPilotSeparationChecks(scope.ctx, userId, pilotSpaceId)
+      if (checks === 'incomplete') return 'incomplete'
+      if (!checks?.some(check => check.pins.itemId === itemId)) return 'unavailable'
+      const items = checks.map(check => check.pins.itemId).sort()
+      for (const { pins: lesson } of teaching) {
+        for (const { pins: check } of checks) {
+          const proofs = await scope.read(() => scope.ctx.db.query('learnSeparationProofs')
+            .withIndex('by_userId_and_teaching_lineageId_and_check_itemId', q =>
+              q.eq('userId', userId).eq('teaching.lineageId', lesson.lineageId).eq('check.itemId', check.itemId)).take(2))
+          const proof = proofs[0]
+          if (proofs.length !== 1 || !proof || !separationProofMatches(proof, catalog, pilotSpaceId, lesson, check)
+            || canonicalJson([...proof.inventory.items].sort()) !== canonicalJson(items)) return 'unavailable'
+        }
+      }
+      return 'available'
+    })
+  } catch (error) {
+    if (isSeparationReadIncomplete(error)) return 'incomplete'
+    if (error instanceof Unavailable || error instanceof LearnInputValidationError) return 'unavailable'
+    throw error
+  }
+}
+
+export async function assessmentCasesForPair(ctx: Pick<ReadCtx, 'db'>, userId: string, pin: CaseFingerprints, pilotSpaceId?: Id<'learningVoids'>) {
+  return await ctx.db.query('learnAssessmentCases').withIndex('by_userId_pilotSpaceId_scenarioFingerprint_solutionFingerprint', q => q.eq('userId', userId)
+    .eq('pilotSpaceId', pilotSpaceId).eq('scenarioFingerprint', pin.scenarioFingerprint).eq('solutionFingerprint', pin.solutionFingerprint)).take(2)
 }
 
 // Identity is the exact normalized scenario and solution pair; a partial
 // match never merges two taught cases.
-async function instructionalCase(scope: Invocation, userId: string, fingerprints: CaseFingerprints) {
-  const pairs = await casesForPair(scope, userId, fingerprints)
+async function instructionalCase(scope: Invocation, userId: string, fingerprints: CaseFingerprints, pilotSpaceId?: Id<'learningVoids'>) {
+  const pairs = await scope.read(() => assessmentCasesForPair(scope.ctx, userId, fingerprints, pilotSpaceId))
   if (pairs.length > 1) unavailable()
   const existing = pairs[0]
   if (existing && (existing.identityPolicyVersion !== LEARN_ARTIFACT_CASE_IDENTITY_VERSION || existing.usageClass === 'measurement_reserved' || existing.reservedAt !== undefined)) {
@@ -1787,7 +2034,7 @@ async function activeOrigin(scope: Invocation, userId: string, edge: Doc<'learnA
     if (visited.has(row._id) || visited.size >= limits.maxNodes) unavailable()
     visited.add(row._id)
     const next: Lineage | null = await scope.get(row.nextId)
-    if (!next || next.userId !== userId || canonicalJson(next.artifact) !== canonicalJson(row.artifact)
+    if (!next || next.userId !== userId || next.pilotSpaceId !== row.pilotSpaceId || canonicalJson(next.artifact) !== canonicalJson(row.artifact)
       || next.key !== row.key || next.classification !== row.classification) unavailable()
     row = next
   }
@@ -1823,32 +2070,27 @@ async function inheritedSources(scope: Invocation, userId: string, previous: Lin
   })
 }
 
-async function prepareAndRegister(scope: Invocation<MutationCtx>, userId: string, input: unknown) {
-  try { return await prepareAndRegisterBatch(scope, userId, input) }
+async function prepareAndRegister(scope: Invocation<MutationCtx>, userId: string, input: unknown, pilotSpaceId?: Id<'learningVoids'>) {
+  try { return await prepareAndRegisterBatch(scope, userId, input, pilotSpaceId) }
   catch (error) {
     if (error instanceof ReadBudgetExceeded) throw new ArtifactProjectionBudgetError()
     throw error
   }
 }
 
-async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: string, input: unknown) {
+async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: string, input: unknown, pilotSpaceId?: Id<'learningVoids'>) {
   const ctx = scope.ctx
   const args = parseLearnContract(learnArtifactPreparationArgsSchema, input, ARTIFACT_LINEAGE_READ_BYTES)
-  const catalog = await readCatalog(scope, userId)
+  const catalog = await readCatalog(scope, userId, pilotSpaceId)
   if (catalog.measurementCapability?.enabled !== true || catalog.historyCompleteness !== 'prospective_complete'
     || ![catalog.instrumentationEpoch, catalog.historyBasisVersion, catalog.historyCoverageWatermark].every(value => learnVersionSchema.safeParse(value).success)) unavailable()
   const personalKind = (artifact: PreparationMember['artifact']) => artifact.kind === 'document' || artifact.kind === 'document_chunk'
-  const reservations = args.artifacts.some(member => !personalKind(member.artifact)) ? await reservedCases(scope, userId) : []
+  const reservations = args.artifacts.some(member => !personalKind(member.artifact)) ? await reservedCases(scope, userId, pilotSpaceId) : []
   // A reservation fingerprinted under another identity policy cannot be compared.
   if (reservations.some(row => row.identityPolicyVersion !== LEARN_ARTIFACT_CASE_IDENTITY_VERSION)) throw new Error('Instructional reservation check unknown')
   const reservedFingerprints = new Set(reservations.flatMap(row => [row.scenarioFingerprint, row.solutionFingerprint]))
   const collides = (fingerprints: CaseFingerprints[]) => fingerprints.some(pin => reservedFingerprints.has(pin.scenarioFingerprint) || reservedFingerprints.has(pin.solutionFingerprint))
-  const semanticCheck = async (projection: ContentProjection, fingerprints: CaseFingerprints[]) => {
-    if (!reservations.length) return 'not_required' as const
-    const semantic = await instructionalReservationSemanticAdapter.compare({ ctx, projection, fingerprints, reservedCases: reservations, catalog })
-    if (semantic.decision !== 'pass' || semantic.coverage !== 'complete') throw new Error('Instructional reservation check unknown')
-    return semantic.decision
-  }
+  const separationChecks = () => validated(scope, ['separation-checks', userId], () => readSeparationChecks(ctx, userId, reservations))
   const corpusDigest = await artifactPayloadDigest({ version: LEARN_ARTIFACT_RESERVATION_VERSION, catalogRevision: catalog.catalogRevision,
     instrumentationEpoch: catalog.instrumentationEpoch, historyCompleteness: catalog.historyCompleteness, historyBasisVersion: catalog.historyBasisVersion,
     coverageWatermark: catalog.historyCoverageWatermark, reservations: reservations.map(row => ({ id: row._id, scenarioFingerprint: row.scenarioFingerprint,
@@ -1863,6 +2105,7 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
   const plannedCases = new Map<string, CasePlan>()
   for (const member of args.artifacts) {
     const personal = personalKind(member.artifact)
+    if (!pilotSpaceId) await assertPilotGenerationAllowed(ctx, [artifactPilotTarget(member.artifact)], userId)
     if (personal && member.origins.length) unavailable()
     if (member.artifact.kind === 'document' || member.artifact.kind === 'document_chunk') await personalWorkDocument(scope, userId, member.artifact.id, true)
     if (member.artifact.kind === 'document_chunk' && member.key !== LEARN_ARTIFACT_DOCUMENT_CHUNK_SET_KEY) unavailable()
@@ -1875,18 +2118,22 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
     const active = (await activeArtifactLineages(scope, member.artifact)).filter(row => row.key === member.key)
     if (active.length > 1) unavailable()
     const previous = active[0]
-    if (previous && (previous.userId !== userId || !available(previous))) unavailable()
+    if (previous && (previous.userId !== userId || previous.pilotSpaceId !== pilotSpaceId || !available(previous))) unavailable()
     const inherited = previous ? await inheritedOrigins(scope, userId, previous) : []
     const fingerprints: CaseFingerprints[] = []
     if (!personal) {
-      for (const text of caseTexts(content.projection)) fingerprints.push(await normalizedInstructionalCaseFingerprints(text.scenario, text.solution))
+      const block = member.artifact.kind === 'session_block' ? await scope.get(member.artifact.id) : null
+      const session = block ? await scope.get(block.sessionContentId) : null
+      const texts = session?.generatorVersion === EQUAL_GROUPS_RENDERER && block?.content
+        ? [{ scenario: block.content, solution: equalGroupsTeachingSolution(session.generatorVersion, block.content) }] : caseTexts(content.projection)
+      for (const text of texts) fingerprints.push(await normalizedInstructionalCaseFingerprints(text.scenario, text.solution))
       if (collides(fingerprints)) throw new Error('Instructional reservation check rejected')
     }
     if (!personal) await preparationLineages(scope, userId, member.artifact, member.key, catalog.catalogRevision, admissions, batch)
     const cases: CasePlan[] = []
     for (const pin of new Map(fingerprints.map(pin => [canonicalJson(pin), pin])).values()) {
       const key = canonicalJson(pin)
-      const plan = plannedCases.get(key) ?? { pin, existing: await instructionalCase(scope, userId, pin) }
+      const plan = plannedCases.get(key) ?? { pin, existing: await instructionalCase(scope, userId, pin, pilotSpaceId) }
       plannedCases.set(key, plan)
       cases.push(plan)
     }
@@ -1909,13 +2156,28 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
     }
     if (origins.size > limits.maxOrigins) unavailable()
     for (const { row } of origins.values()) {
-      if (row.classification !== 'teaching') throw new Error('Instructional reservation check rejected')
+      if (row.classification !== 'teaching' || row.pilotSpaceId !== pilotSpaceId) throw new Error('Instructional reservation check rejected')
       await admitActiveLineageDependencies(scope, userId, row, catalog.catalogRevision, admissions, {})
     }
-    const semanticDecision = personal ? 'not_required' as const : await semanticCheck(content.projection, fingerprints)
     const retainedSources = previous ? await inheritedSources(scope, userId, previous) : []
-    const sources = await preparationSources(scope, userId, member, content.projection, retainedSources, admissions)
-    if (!personal) await preparationComponents(scope, userId, reference, batch, admissions)
+    let separation: SeparationTeaching | null = null
+    let comparedSources: Dependency[] = []
+    let semanticDecision: 'not_required' | 'pass' = 'not_required'
+    if (!personal && reservations.length) {
+      if (pilotSpaceId) {
+        comparedSources = [...new Map([...retainedSources, ...member.sources].map(source => [canonicalJson(source), source])).values()]
+        separation = await separationTeaching(scope, userId, member.artifact, comparedSources, origins.size, pilotSpaceId)
+      }
+      const checks = separation ? await separationChecks() : null
+      const semantic = await instructionalReservationSemanticAdapter.compare({ ctx, projection: content.projection, fingerprints, reservedCases: reservations, catalog,
+        separation: separation && checks ? { teaching: [separation], checks: checks.map(check => check.projection) } : undefined })
+      if (semantic.decision === 'reject') throw new Error('Instructional reservation check rejected')
+      if (pilotSpaceId && (!separation || !checks) || semantic.decision !== 'pass' || semantic.coverage !== 'complete') throw new Error('Instructional reservation check unknown')
+      semanticDecision = 'pass'
+    }
+    const sources = await preparationSources(scope, userId, member, content.projection, retainedSources, admissions, pilotSpaceId)
+    if (separation && canonicalJson(sources.map(canonicalJson).sort()) !== canonicalJson(comparedSources.map(canonicalJson).sort())) unavailable()
+    if (!personal) await preparationComponents(scope, userId, reference, batch, admissions, pilotSpaceId)
     if (previous && previous.revision === reference.revision && previous.payloadDigest === reference.payloadDigest && !inherited.some(origin => origin.repinned)
       && canonicalJson(sources.map(canonicalJson).sort()) === canonicalJson(retainedSources.map(canonicalJson).sort())
       && canonicalJson([...origins.values()].map(({ row, transformation }) => canonicalJson([row._id, transformation])).sort())
@@ -1931,12 +2193,19 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
     const preparation = personal ? { kind: 'personal_work' as const, version: LEARN_ARTIFACT_PREPARATION_VERSION, ...history }
       : { kind: 'instructional_reservation' as const, version: LEARN_ARTIFACT_PREPARATION_VERSION, ...history, reservedCaseCount: reservations.length,
           deterministicDecision: 'pass' as const, semanticDecision, semanticVersion: instructionalReservationSemanticAdapter.version }
-    pending.push({ reference, personal, cases, origins: [...origins.values()], sources, preparation })
+    pending.push({ reference, personal, cases, origins: [...origins.values()], sources, preparation, separation })
     members.push({ reference })
   }
   if (!pending.length) {
     return parseLearnContract(learnArtifactPreparationResultSchema, { version: LEARN_ARTIFACT_LINEAGE_VERSION, lineageIds: members.map(member => member.lineageId),
       references: members.map(member => member.reference), catalogRevision: catalog.catalogRevision, readUsage: createArtifactLineageReadContext(ctx).readUsage })
+  }
+  if (pilotSpaceId) {
+    const inventory = await readPilotTeachingInventory(scope, userId, pilotSpaceId, pending.length)
+    if (inventory === 'incomplete') throw new ConvexError({ code: 'pilot_publication_inventory_limit' })
+    const cases = await readPilotInstructionalCases(scope, userId, pilotSpaceId)
+    const newCases = [...plannedCases.values()].filter(plan => !plan.existing).length
+    if (cases.length + newCases > SEPARATION_LIMITS.instructionalCases) throw new ConvexError({ code: 'pilot_publication_inventory_limit' })
   }
   const base = { userId, storageVersion: 'learn-v2.measurement-storage.v1' as const, createdAt: Date.now() }
   const harnessArtifactDigest = await artifactPayloadDigest({ version: LEARN_ARTIFACT_PREPARATION_VERSION, identity: LEARN_ARTIFACT_CASE_IDENTITY_VERSION,
@@ -1949,13 +2218,13 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
       let caseId = plan.existing?._id ?? registeredCases.get(plan)
       if (!caseId) {
         const pin = plan.pin
-        caseId = await scope.write(async db => db.insert('learnAssessmentCases', { ...base, ...pin, caseKey: `instructional:${await artifactPayloadDigest(pin)}`,
+        caseId = await scope.write(async db => db.insert('learnAssessmentCases', { ...base, ...pin, ...(pilotSpaceId ? { pilotSpaceId } : {}), caseKey: `instructional:${await artifactPayloadDigest(pin)}`,
           identityPolicyVersion: LEARN_ARTIFACT_CASE_IDENTITY_VERSION, usageClass: 'unknown' }))
       }
       registeredCases.set(plan, caseId)
       bindings.push({ caseId, scenarioFingerprint: plan.pin.scenarioFingerprint, solutionFingerprint: plan.pin.solutionFingerprint, identityPolicyVersion: LEARN_ARTIFACT_CASE_IDENTITY_VERSION })
     }
-    const lineageId = await scope.write(async db => db.insert('learnArtifactLineages', { ...base, ...member.reference, lineageVersion: LEARN_ARTIFACT_LINEAGE_VERSION,
+    const lineageId = await scope.write(async db => db.insert('learnArtifactLineages', { ...base, ...member.reference, ...(pilotSpaceId ? { pilotSpaceId } : {}), lineageVersion: LEARN_ARTIFACT_LINEAGE_VERSION,
       manifestDigest: '0'.repeat(64), classification: member.personal ? 'genuine_personal_work' : 'teaching', evidenceStatus: 'available',
       authority: member.personal ? 'personal_authorship' : 'server_producer', authorityVersion: LEARN_ARTIFACT_PREPARATION_VERSION,
       derivation: member.origins.length ? 'derived' : 'original', originCount: member.origins.length, caseCount: bindings.length, sourceCount: member.sources.length }))
@@ -1983,7 +2252,15 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
     await scope.write(async db => db.patch(lineageId, { manifestDigest, validationId }))
     artifacts.push({ reference: member.reference, validationId })
   }
-  const result = await registerBatch(scope, userId, { artifacts, expectedCatalogRevision: catalog.catalogRevision })
+  const result = await registerBatch(scope, userId, { artifacts, expectedCatalogRevision: catalog.catalogRevision }, pilotSpaceId)
+  const proofTeaching: SeparationTeachingEvidence[] = []
+  for (const { member, row, manifestDigest } of sealed) {
+    if (member.separation) proofTeaching.push({ pins: await separationTeachingPins({ ...row, manifestDigest }, member.separation), projection: member.separation })
+  }
+  if (proofTeaching.length) {
+    const checks = requireSeparation(await separationChecks())
+    await scope.write(db => writeSeparationProofs({ db }, catalog, requireSeparation(pilotSpaceId), proofTeaching, checks))
+  }
   const registered = new Map(artifacts.map((artifact, index) => [canonicalJson(artifact.reference), result.lineageIds[index]]))
   return parseLearnContract(learnArtifactPreparationResultSchema, { ...result, lineageIds: members.map(member => member.lineageId ?? registered.get(canonicalJson(member.reference))),
     references: members.map(member => member.reference) })
@@ -1994,6 +2271,20 @@ export async function prepareAndRegisterInstructionalArtifactsForOwner(ctx: Muta
     const ctx = scope.ctx
     if (await requireAuth(ctx) !== userId) throw new Error('Learn access denied')
     return prepareAndRegister(scope, userId, input)
+  })
+}
+
+export async function registerEqualGroupsSession(ctx: MutationCtx, job: Doc<'learnJobs'>, session: NonNullable<Awaited<ReturnType<typeof readSeparationSession>>>) {
+  return withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
+    const { content, blocks, source } = session
+    if (job.type !== 'session_content_generation' || job.status !== 'running' || (job.leaseExpiresAt ?? 0) <= Date.now()
+      || content.userId !== job.userId || content.studySessionId !== job.studySessionId || content.studyPlanRevisionId !== job.studyPlanRevisionId
+      || content.blueprintRevisionId !== job.blueprintRevisionId || content.inputDigest !== job.inputDigest
+      || job.dispatchSupportingSourceSnapshotIds?.length !== 1 || job.dispatchSupportingSourceSnapshotIds[0] !== source.snapshot._id) unavailable()
+    await rejectAccountDeletion(scope.ctx, job.userId)
+    return prepareAndRegister(scope, job.userId, { artifacts: blocks.map(block => ({
+      artifact: { kind: 'session_block', id: block._id }, key: 'whole', origins: [], sources: separationSessionSources(session),
+    })) }, requireSeparation(content.pilotSpaceId))
   })
 }
 export async function prepareAndRegisterInstructionalArtifactsForRecord(ctx: MutationCtx, record: LearnArtifactOwnerRecord, input: unknown) {
@@ -2066,7 +2357,7 @@ async function requireSuccession(scope: Invocation, userId: string, previous: Li
   if (!revisable.includes(previous.artifact.kind) && previous.revision !== replacement.revision) unavailable()
   if (!previous || !replacement || previous._id === replacement._id || previous.userId !== userId || replacement.userId !== userId
     || !available(previous) || previous.nextId !== undefined || replacement.nextId !== undefined || replacement.publication
-    || canonicalJson(previous.artifact) !== canonicalJson(replacement.artifact) || previous.key !== replacement.key
+    || canonicalJson(previous.artifact) !== canonicalJson(replacement.artifact) || previous.key !== replacement.key || previous.pilotSpaceId !== replacement.pilotSpaceId
     || (previous.revision === replacement.revision && previous.payloadDigest === replacement.payloadDigest && previous.manifestDigest === replacement.manifestDigest)
     || previous.classification !== replacement.classification || previous.authority !== replacement.authority || previous.derivation !== replacement.derivation) unavailable()
   const active = (await activeArtifactLineages(scope, previous.artifact, limits.maxBatch)).filter(row => row.key === previous.key)
@@ -2109,7 +2400,7 @@ async function supersede(scope: Invocation<MutationCtx>, userId: string, input: 
   const replacement = await scope.get(args.replacementLineageId)
   if (!previous || !replacement) unavailable()
   await requireSuccession(scope, userId, previous, replacement)
-  const catalog = await readCatalog(scope, userId)
+  const catalog = await readCatalog(scope, userId, replacement.pilotSpaceId)
   const graph = await inspectGraph(scope, userId, replacement, catalog.catalogRevision, false)
   if (graph.validation.comparedCatalogRevision !== catalog.catalogRevision || graph.validation.coverageWatermark !== catalog.historyCoverageWatermark) unavailable()
   // Existing reservations and publication history live on their original rows.

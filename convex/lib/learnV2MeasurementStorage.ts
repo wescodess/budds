@@ -13,7 +13,8 @@ export { postSealTeachingSourceValidator, postSealPracticeBindingFields, postSea
 
 // Storage shapes only. Admission, payload limits and command validators are
 // supplied by the following serial contracts; no current player writes these.
-const base = { userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number() }
+const base = { userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number(),
+  pilotScoped: v.optional(v.literal(true)) }
 const evidenceState = {
   evidenceStatus: v.union(v.literal('available'), v.literal('evidence_unavailable')),
   invalidatedAt: v.optional(v.number()),
@@ -123,7 +124,7 @@ export const assessmentCatalogFields = {
   measurementCapability: v.optional(v.object({ enabled: v.boolean() })),
 }
 export const assessmentCaseFields = {
-  ...base, caseKey: v.string(), scenarioFingerprint: v.string(), solutionFingerprint: v.string(),
+  ...base, pilotSpaceId: v.optional(v.id('learningVoids')), caseKey: v.string(), scenarioFingerprint: v.string(), solutionFingerprint: v.string(),
   identityPolicyVersion: v.string(), identityValidationId: v.optional(v.id('learnMeasurementValidations')),
   artifactIdentityValidationId: v.optional(v.id('learnArtifactValidations')),
   usageClass: v.union(v.literal('instructional'), v.literal('measurement_reserved'), v.literal('unknown')),
@@ -131,6 +132,7 @@ export const assessmentCaseFields = {
 }
 export const measurementFamilyFields = {
   ...base, ...capability, ...evidenceState, familyKey: v.string(), revision: v.number(), recordRevision: v.number(),
+  pilotSpaceId: v.optional(v.id('learningVoids')), pilotReserve: v.optional(v.boolean()),
   equivalenceVersion: v.string(), equivalenceDescriptor: v.object({ operation: v.string(), contentCoverage: v.string(), transferDemand: v.string(), responseModality: v.string(), scoreScale: v.literal('percent_0_100'), criteriaDigest: v.string(), thresholdVersion: v.string(), rationale: v.string(), difficultyPrior: v.string() }),
   coreFormCount: v.union(v.literal(2), v.literal(3)), totalFormCount: v.number(),
   validationId: v.optional(v.id('learnMeasurementValidations')), validationArtifactDigest: v.string(),
@@ -204,7 +206,7 @@ export const measurementValidationFields = {
   harnessArtifactDigest: v.string(), comparedCatalogRevision: v.number(), corpusDigest: v.string(), coverageWatermark: v.string(),
 }
 const assignmentBase = {
-  ...base, ...capability, ...evidenceState, assignmentKey: v.string(), epoch: v.string(), baselineSha: v.string(),
+  ...base, ...capability, ...evidenceState, pilotSpaceId: v.optional(v.id('learningVoids')), assignmentKey: v.string(), epoch: v.string(), baselineSha: v.string(),
   flow: v.union(v.literal('v2_today'), v.literal('v2_canvas')), entryPoint: v.string(), cohortVersion: v.string(),
   checkSurface: v.optional(checkSurface),
   historyStatus: v.union(v.literal('prospectively_unexposed'), v.literal('returning'), v.literal('unknown')),
@@ -223,7 +225,7 @@ export const measurementAssignmentValidator = v.union(
     randomizationSeed: v.string(), allocationVersion: v.string(), sequenceIndex: v.number(),
     protocolVersion: v.string(), schedulingPolicyVersion: v.string(), enrollmentAt: v.number(), enrollmentTimezone: v.string(),
     anchorKind: v.string(), anchorEventId: v.union(v.string(), v.null()), anchorAt: v.union(v.number(), v.null()),
-    windowPolicyDigest: v.string(), scoringBinding,
+    windowPolicyDigest: v.string(), scoringBinding, pilotCanvasConfigurationVersion: v.optional(v.string()),
   }),
 )
 const purpose = v.union(
@@ -235,6 +237,10 @@ const purpose = v.union(
 )
 export const assessmentOpportunityFields = {
   ...base, ...v2Scope, ...evidenceState, delayedCheckId: v.string(), purpose, assessmentPins, scoringBinding,
+  pilotDeliverySessionId: v.optional(v.id('studySessions')), pilotDeliveryDeniedAt: v.optional(v.number()), pilotLearnerCancelledAt: v.optional(v.number()),
+  pilotDeliveryWitness: v.optional(v.object({ effectiveAt: v.number(), openAt: v.number(), closeAt: v.number(), surface: v.union(v.literal('today'), v.literal('canvas')),
+    discoveredAtOpening: v.optional(v.literal(true)), surfaceEndsAt: v.optional(v.number()) })),
+  pilotSurfaceLostAt: v.optional(v.number()),
   workPlanPinId: v.optional(v.id('learnPlanWorkPins')),
   assignmentId: v.optional(v.id('learnMeasurementAssignments')), horizonDays: v.optional(horizon),
   phase: v.union(v.literal('preparing'), v.literal('ready'), v.literal('test_open'), v.literal('submitted_sealed'), v.literal('scoring_pending'), v.literal('scored_pass'), v.literal('scored_fail'), v.literal('retryable_failure'), v.literal('reconciliation_required'), v.literal('invalid'), v.literal('cancelled'), v.literal('abandoned')),
@@ -302,6 +308,7 @@ export const todayWindowEventValidator = v.union(
 )
 export const assessmentExposureFields = {
   ...base, caseId: v.optional(v.id('learnAssessmentCases')), itemId: v.optional(v.id('learnMeasurementItems')),
+  stimulusHash: v.optional(v.string()),
   itemRevision: v.optional(v.number()), familyId: v.optional(v.id('learnMeasurementFamilies')), formLabel: v.optional(v.string()),
   learningVoidId: v.optional(v.id('learningVoids')), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')),
   objectiveId: v.optional(v.id('learnObjectives')), studySessionId: v.optional(v.id('studySessions')),
@@ -313,7 +320,11 @@ export const assessmentExposureFields = {
   policyVersion: v.string(), provenanceVersion: v.string(),
 }
 const { assessmentOpportunityId: _assessmentOpportunityId, ...practiceExposureFields } = assessmentExposureFields
-const legacyExposureValidator = v.object(assessmentExposureFields)
+const legacyExposureValidator = v.object({
+  ...assessmentExposureFields,
+  archiveExcludedFolderDigest: v.optional(v.string()),
+  archivePilotPartition: v.optional(v.literal(true)),
+})
 const practiceExposureValidator = v.object({
   ...practiceExposureFields, purpose: v.literal('practice'), status: v.literal('granted'),
   practiceHelp: practiceHelpExposureValidator,
@@ -361,9 +372,11 @@ const responseChildScope = v.union(
   v.object({ threadId: v.id('learningThreads') }),
 )
 // Child aggregate anchors are repeated for indexed, child-first cleanup.
+const responseBodyFields = { ...base, submissionId: v.id('learnResponses'),
+  payload: body, payloadBytes: v.number(), payloadDigest: v.string() }
 export const responseBodyValidator = v.union(
-  v.object({ ...base, submissionId: v.id('learnResponses'), learningVoidId: v.id('learningVoids'), payload: body, payloadBytes: v.number(), payloadDigest: v.string() }),
-  v.object({ ...base, submissionId: v.id('learnResponses'), threadId: v.id('learningThreads'), payload: body, payloadBytes: v.number(), payloadDigest: v.string() }),
+  v.object({ ...responseBodyFields, learningVoidId: v.id('learningVoids') }),
+  v.object({ ...responseBodyFields, threadId: v.id('learningThreads') }),
 )
 export const responseEvidenceLinkFields = {
   ...base, ...evidenceState, submissionId: v.id('learnResponses'), aggregate: responseChildScope,
@@ -416,9 +429,10 @@ const linkedFirstSlot = v.object({
   linkedAt: v.number(), clock, stratum: learnReportFirstSlotStratumValidator,
 })
 export const reportFactFields = {
-  ...base, learningVoidId: v.optional(v.id('learningVoids')), sequence: v.number(), epoch: v.string(),
+  ...base, learningVoidId: v.optional(v.id('learningVoids')), sequence: v.number(), retiredThrough: v.optional(v.number()), epoch: v.string(),
   factVersion: v.literal(LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION), occurredAt: v.number(),
   fact: v.union(
+    v.object({ kind: v.literal('scope_retired') }),
     v.object({ kind: v.literal('enrollment'), assignmentId: v.id('learnMeasurementAssignments'), recordRevision: v.number(), status: v.union(v.literal('considered'), v.literal('not_admitted'), v.literal('admitted')), snapshot: reportAssignmentSnapshot }),
     v.object({ kind: v.literal('opportunity'), assessmentOpportunityId: v.id('learnAssessmentOpportunities'), recordRevision: v.number(), status: v.string(), dueAt: v.union(v.number(), v.null()), closeAt: v.number(), clock: v.union(clock, v.null()), originalSlot: v.boolean(), stateAtEligibility: v.optional(learnReportCapturedMasteryStateValidator), reasonCode: v.optional(v.string()) }),
     v.object({ kind: v.literal('response'), submissionId: v.id('learnResponses'), acceptedAt: v.number(), measurementEligible: v.boolean(), masteryEligible: v.boolean(), assistanceSnapshot, validitySnapshot, stateAtAcceptance: v.optional(learnReportCapturedMasteryStateValidator) }),
@@ -437,6 +451,8 @@ export const reportFactFields = {
   ),
 }
 export const reportWatermarkFields = {
+  pilotEvidenceRevision: v.optional(v.number()),
+  hasRetiringPilot: v.optional(v.literal(true)),
   ...base, sequence: v.number(), sourceVersion: v.literal(LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION),
   dueWorkThrough: v.union(v.number(), v.null()), historyCoverage: v.union(v.literal('complete'), v.literal('unknown')), updatedAt: v.number(),
   reportRevokedAt: v.optional(v.number()),

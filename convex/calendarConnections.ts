@@ -1,5 +1,5 @@
 import { v } from 'convex/values'
-import { internalMutation, internalQuery, mutation, query } from './_generated/server'
+import { internalMutation, internalQuery, mutation, query } from './lib/pilotSpaceFunctions'
 import { requireAuth } from './lib/auth'
 import type { Doc } from './_generated/dataModel'
 import { assertCalendarCleanupSettled } from './calendarEventCleanup'

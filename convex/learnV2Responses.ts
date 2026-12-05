@@ -1,5 +1,5 @@
 import { makeFunctionReference } from 'convex/server'
-import { internalMutation, mutation, query, type MutationCtx } from './_generated/server'
+import { pilotInternalMutation as internalMutation, pilotMutation as mutation, pilotQuery as query, type MutationCtx } from './lib/pilotSpaceFunctions'
 import { requireAuth } from './lib/auth'
 import {
   acceptResponseArgs, LEARN_V2_PUBLIC_API_VERSION, parsePublicLearnRequest,

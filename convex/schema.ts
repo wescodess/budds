@@ -9,9 +9,9 @@ import { adaptiveRoutingAnalysisPlanValidator } from '../shared/learn-adaptive-e
 import { masteryStateValidator, masteryTransitionReasonValidator } from '../shared/learn-v2-mastery'
 import { QUIZ_RUBRIC_GRADE_VERSION, quizGradingCriterionValidator, quizCriterionResultValidator, quizGradeSourceValidator } from '../shared/quiz-grading'
 
-const legacyMasteryAttemptFields = { userId: v.string(), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), objectiveId: v.id('learnObjectives'), studySessionId: v.optional(v.id('studySessions')), sessionContentId: v.optional(v.id('sessionContent')), studyPlanRevisionId: v.optional(v.id('studyPlanRevisions')), kind: v.optional(v.union(v.literal('calibration'), v.literal('independent_application'), v.literal('retained_transfer'))), activityContractVersion: v.optional(v.string()), providerVersion: v.optional(v.string()), attemptedAt: v.number(), attemptLocalDate: v.optional(v.string()), attemptTimezone: v.optional(v.string()), idempotencyKey: v.string(), requestFingerprint: v.optional(v.string()), serverScorePercent: v.optional(v.number()), response: v.optional(v.string()), criterionResultsJson: v.optional(v.string()), misconceptionTagsJson: v.optional(v.string()), feedbackTemplateVersion: v.optional(v.literal('learn-adaptive.feedback-templates.v1')), misconceptionTaxonomyVersion: v.optional(v.literal('learn-adaptive.misconception-taxonomy.v1')), feedbackProjectionJson: v.optional(v.string()), usedHint: v.optional(v.boolean()), usedReveal: v.optional(v.boolean()), confidence: v.optional(v.number()), rubricVersion: v.optional(v.string()), rubricSnapshot: v.optional(v.string()), scorerVersion: v.optional(v.string()), scorerModel: v.optional(v.string()), verifierVersionsJson: v.optional(v.string()), sourceSnapshotIdsJson: v.optional(v.string()), contentRevisionPinsJson: v.optional(v.string()), sessionRevision: v.optional(v.number()), contentRevision: v.optional(v.number()), planRevision: v.optional(v.number()), planRecordRevision: v.optional(v.number()), blueprintRecordRevision: v.optional(v.number()), masteryStateBefore: v.optional(masteryStateValidator), masteryStateAfter: v.optional(masteryStateValidator), masteryTransitionReason: v.optional(masteryTransitionReasonValidator), masteryTransitionVersion: v.optional(v.literal('learn-v2.mastery-transition.v1')), masteryRecordRevision: v.optional(v.number()), result: v.optional(v.string()) }
+const legacyMasteryAttemptFields = { userId: v.string(), pilotScoped: v.optional(v.literal(true)), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), objectiveId: v.id('learnObjectives'), studySessionId: v.optional(v.id('studySessions')), sessionContentId: v.optional(v.id('sessionContent')), studyPlanRevisionId: v.optional(v.id('studyPlanRevisions')), kind: v.optional(v.union(v.literal('calibration'), v.literal('independent_application'), v.literal('retained_transfer'))), activityContractVersion: v.optional(v.string()), providerVersion: v.optional(v.string()), attemptedAt: v.number(), attemptLocalDate: v.optional(v.string()), attemptTimezone: v.optional(v.string()), idempotencyKey: v.string(), requestFingerprint: v.optional(v.string()), serverScorePercent: v.optional(v.number()), response: v.optional(v.string()), criterionResultsJson: v.optional(v.string()), misconceptionTagsJson: v.optional(v.string()), feedbackTemplateVersion: v.optional(v.literal('learn-adaptive.feedback-templates.v1')), misconceptionTaxonomyVersion: v.optional(v.literal('learn-adaptive.misconception-taxonomy.v1')), feedbackProjectionJson: v.optional(v.string()), usedHint: v.optional(v.boolean()), usedReveal: v.optional(v.boolean()), confidence: v.optional(v.number()), rubricVersion: v.optional(v.string()), rubricSnapshot: v.optional(v.string()), scorerVersion: v.optional(v.string()), scorerModel: v.optional(v.string()), verifierVersionsJson: v.optional(v.string()), sourceSnapshotIdsJson: v.optional(v.string()), contentRevisionPinsJson: v.optional(v.string()), sessionRevision: v.optional(v.number()), contentRevision: v.optional(v.number()), planRevision: v.optional(v.number()), planRecordRevision: v.optional(v.number()), blueprintRecordRevision: v.optional(v.number()), masteryStateBefore: v.optional(masteryStateValidator), masteryStateAfter: v.optional(masteryStateValidator), masteryTransitionReason: v.optional(masteryTransitionReasonValidator), masteryTransitionVersion: v.optional(v.literal('learn-v2.mastery-transition.v1')), masteryRecordRevision: v.optional(v.number()), result: v.optional(v.string()) }
 
-const studySessionFields = { ...measurementStorage.optionalAssessmentReferenceFields, userId: v.string(), workPlanPinId: v.optional(v.id('learnPlanWorkPins')), studyPlanRevisionId: v.id('studyPlanRevisions'), carriedPlanRevisionId: v.optional(v.id('studyPlanRevisions')), canvasColdCheckId: v.optional(v.id('learnAssessmentOpportunities')), primaryObjectiveId: v.id('learnObjectives'), placementId: v.optional(v.string()), status: v.union(v.literal('planned'), v.literal('ready'), v.literal('in_progress'), v.literal('completed'), v.literal('missed'), v.literal('cancelled'), v.literal('blocked'), v.literal('generation_failed'), v.literal('needs_reschedule')), revision: v.number(), scheduledStartAt: v.number(), scheduledEndAt: v.optional(v.number()), timezone: v.optional(v.string()), offsetMinutes: v.optional(v.number()), placementKind: v.optional(v.union(v.literal('learning'), v.literal('review'), v.literal('retained_review'))), schedulingPriority: v.optional(v.string()), schedulerVersion: v.optional(v.string()), startedSessionContentId: v.optional(v.id('sessionContent')), startedSessionContentRevision: v.optional(v.number()), substantiveHintUsedAt: v.optional(v.number()), answerRevealedAt: v.optional(v.number()), assistanceRevision: v.optional(v.number()), missedAt: v.optional(v.number()), auditReasonCode: v.optional(v.string()) }
+const studySessionFields = { ...measurementStorage.optionalAssessmentReferenceFields, userId: v.string(), pilotScoped: v.optional(v.literal(true)), workPlanPinId: v.optional(v.id('learnPlanWorkPins')), studyPlanRevisionId: v.id('studyPlanRevisions'), carriedPlanRevisionId: v.optional(v.id('studyPlanRevisions')), canvasColdCheckId: v.optional(v.id('learnAssessmentOpportunities')), primaryObjectiveId: v.id('learnObjectives'), placementId: v.optional(v.string()), status: v.union(v.literal('planned'), v.literal('ready'), v.literal('in_progress'), v.literal('completed'), v.literal('missed'), v.literal('cancelled'), v.literal('blocked'), v.literal('generation_failed'), v.literal('needs_reschedule')), revision: v.number(), scheduledStartAt: v.number(), scheduledEndAt: v.optional(v.number()), timezone: v.optional(v.string()), offsetMinutes: v.optional(v.number()), placementKind: v.optional(v.union(v.literal('learning'), v.literal('review'), v.literal('retained_review'))), schedulingPriority: v.optional(v.string()), schedulerVersion: v.optional(v.string()), startedSessionContentId: v.optional(v.id('sessionContent')), startedSessionContentRevision: v.optional(v.number()), substantiveHintUsedAt: v.optional(v.number()), answerRevealedAt: v.optional(v.number()), assistanceRevision: v.optional(v.number()), missedAt: v.optional(v.number()), auditReasonCode: v.optional(v.string()) }
 
 export default defineSchema({
   users: defineTable({
@@ -36,6 +36,13 @@ export default defineSchema({
       updatedAt: v.number(),
     })),
     learnTodayCheckSurfaceVersion: v.optional(v.string()),
+    hasPilotCanvasChecks: v.optional(v.literal(true)),
+    hasPilotAuthority: v.optional(v.literal(true)),
+    pilotLearningVoidId: v.optional(v.id('learningVoids')),
+    hasRetiringPilot: v.optional(v.literal(true)),
+    hasPilotProofs: v.optional(v.literal(true)),
+    hasPilotStimulusHistory: v.optional(v.literal(true)),
+    hasPilotContentIds: v.optional(v.literal(true)),
     hasTodayAdmissions: v.optional(v.literal(true)),
     activeTodayAdmissions: v.optional(v.array(v.object({
       opportunityId: v.id('learnAssessmentOpportunities'), studySessionId: v.id('studySessions'),
@@ -44,8 +51,90 @@ export default defineSchema({
   }).index('by_tokenIdentifier', ['tokenIdentifier'])
     .index('by_tokenIdentifier_and_hasTodayAdmissions', ['tokenIdentifier', 'hasTodayAdmissions']),
 
+  learnPilotFolderTombstones: defineTable({
+    folderId: v.id('folders'),
+    userId: v.optional(v.string()),
+    learningVoidId: v.optional(v.id('learningVoids')),
+    objectiveId: v.optional(v.id('learnObjectives')),
+    creationKey: v.optional(v.string()),
+    provisionedOnly: v.optional(v.literal(true)),
+    evidenceWithdrawnAt: v.optional(v.number()),
+    noveltyVerificationDeadline: v.optional(v.number()),
+    evidenceWithdrawal: v.optional(v.object({
+      cursor: v.union(v.string(), v.null()),
+      updatedAt: v.number(),
+    })),
+    retirement: v.optional(v.object({
+      phase: v.union(v.literal('discover'), v.literal('delete'), v.literal('verify'), v.literal('finish')),
+      table: v.number(),
+      cursor: v.union(v.string(), v.null()),
+      found: v.boolean(),
+      memberAfter: v.optional(v.string()),
+    })),
+    retirementUpdatedAt: v.optional(v.number()),
+  }).index('by_folderId', ['folderId'])
+    .index('by_learningVoidId', ['learningVoidId'])
+    .index('by_userId_and_creationKey', ['userId', 'creationKey'])
+    .index('by_userId_and_provisionedOnly', ['userId', 'provisionedOnly'])
+    .index('by_evidenceWithdrawal_updatedAt', ['evidenceWithdrawal.updatedAt'])
+    .index('by_retirementUpdatedAt', ['retirementUpdatedAt']),
+
+  learnPilotRetirementRows: defineTable({
+    markerId: v.id('learnPilotFolderTombstones'),
+    table: v.string(),
+    rowId: v.string(),
+    deleted: v.boolean(),
+    cursor: v.optional(v.string()),
+  }).index('by_markerId_and_rowId', ['markerId', 'rowId'])
+    .index('by_markerId_and_table_and_rowId', ['markerId', 'table', 'rowId'])
+    .index('by_markerId_and_deleted', ['markerId', 'deleted'])
+    .index('by_table', ['table'])
+    .index('by_rowId', ['rowId']),
+
+  learnPilotInventoryFrontiers: defineTable({
+    markerId: v.id('learnPilotFolderTombstones'), walkId: v.string(), depth: v.number(),
+    targetKey: v.optional(v.string()), previousId: v.optional(v.id('learnPilotInventoryFrontiers')),
+    ancestorFilter: v.optional(v.bytes()), expiresAt: v.optional(v.number()), data: v.string(),
+  }).index('by_markerId_and_walkId_and_depth', ['markerId', 'walkId', 'depth'])
+    .index('by_markerId_and_walkId_and_targetKey', ['markerId', 'walkId', 'targetKey']),
+
+  learnPilotInventoryWalkOwners: defineTable({
+    userId: v.string(), markerId: v.id('learnPilotFolderTombstones'), walkId: v.string(),
+  }).index('by_userId', ['userId']).index('by_markerId_and_walkId_and_userId', ['markerId', 'walkId', 'userId']),
+
+  learnPilotContentIds: defineTable({
+    userId: v.string(),
+    rowId: v.string(),
+  }).index('by_rowId', ['rowId'])
+    .index('by_userId_and_rowId', ['userId', 'rowId'])
+    .index('by_userId', ['userId']),
+
+  learnPilotAccessLosses: defineTable({
+    userId: v.string(),
+    learningVoidId: v.id('learningVoids'),
+    entitlement: v.union(v.literal('learn_v2'), v.literal('canvas')),
+    revokedAt: v.number(),
+    restoredAt: v.optional(v.number()),
+  }).index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId_and_entitlement_and_revokedAt', ['userId', 'learningVoidId', 'entitlement', 'revokedAt']),
+
+  learnPilotCanvasManifestEvents: defineTable({
+    userId: v.string(),
+    learningVoidId: v.id('learningVoids'),
+    effectiveAt: v.number(),
+    authority: v.union(v.null(), v.object({ version: v.string(), startsAt: v.number(), endsAt: v.number(), models: v.array(v.string()) })),
+  }).index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId_and_effectiveAt', ['userId', 'learningVoidId', 'effectiveAt']),
+
+  learnPilotStimulusExposures: defineTable({
+    userId: v.string(),
+    stimulusHash: v.string(),
+  }).index('by_userId', ['userId'])
+    .index('by_userId_and_stimulusHash', ['userId', 'stimulusHash']),
+
   folders: defineTable({
     userId: v.string(),
+    pilotSpaceId: v.optional(v.id('learningVoids')),
     name: v.string(),
     parentId: v.optional(v.id('folders')),
     documentCount: v.number(),
@@ -60,10 +149,13 @@ export default defineSchema({
     })),
   })
     .index('by_userId', ['userId'])
-    .index('by_userId_and_parentId', ['userId', 'parentId']),
+    .index('by_userId_and_parentId', ['userId', 'parentId'])
+    .index('by_userId_and_parentId_and_pilotSpaceId', ['userId', 'parentId', 'pilotSpaceId'])
+    .index('by_userId_and_pilotSpaceId', ['userId', 'pilotSpaceId']),
 
   documents: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     folderId: v.id('folders'),
     filename: v.string(),
     fileId: v.optional(v.id('_storage')),
@@ -89,11 +181,13 @@ export default defineSchema({
 
   conversations: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     folderId: v.id('folders'),
     title: v.string(),
     archivedAt: v.optional(v.number()),
   })
     .index('by_userId', ['userId'])
+    .index('by_userId_and_pilotScoped', ['userId', 'pilotScoped'])
     .index('by_userId_and_folderId', ['userId', 'folderId']),
 
   audioOverviewRooms: defineTable({
@@ -139,6 +233,7 @@ export default defineSchema({
 
   quizzes: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     folderId: v.id('folders'),
     title: v.string(),
     status: v.union(v.literal('generating'), v.literal('ready'), v.literal('failed')),
@@ -215,6 +310,7 @@ export default defineSchema({
 
   flashcardRooms: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     folderId: v.id('folders'),
     title: v.string(),
     updatedAt: v.number(),
@@ -306,6 +402,7 @@ export default defineSchema({
 
   quizAttempts: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     quizId: v.id('quizzes'),
     answers: v.optional(v.array(
       v.object({
@@ -348,10 +445,12 @@ export default defineSchema({
     answeredAt: v.number(),
   })
     .index('by_attemptId', ['attemptId'])
-    .index('by_attemptId_and_questionId', ['attemptId', 'questionId']),
+    .index('by_attemptId_and_questionId', ['attemptId', 'questionId'])
+    .index('by_questionId', ['questionId']),
 
   quizAnswerAssessments: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     attemptId: v.id('quizAttempts'),
     attemptAnswerId: v.id('attemptAnswers'),
     questionId: v.id('quizQuestions'),
@@ -452,6 +551,7 @@ export default defineSchema({
 
   tasks: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     folderId: v.optional(v.id('folders')),
     type: v.string(),
     status: v.string(),
@@ -511,11 +611,13 @@ export default defineSchema({
     .index('by_userId_and_folderId', ['userId', 'folderId'])
     .index('by_userId', ['userId'])
     .index('by_userId_and_type_and_status', ['userId', 'type', 'status'])
+    .index('by_folderId', ['folderId'])
     .index('by_status', ['status'])
     .index('by_completedAt', ['completedAt']),
 
   audioOverviewJobs: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     taskId: v.id('tasks'),
     folderId: v.id('folders'),
     roomId: v.optional(v.id('audioOverviewRooms')),
@@ -929,6 +1031,7 @@ export default defineSchema({
 
   audioOverviews: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     folderId: v.id('folders'),
     roomId: v.optional(v.id('audioOverviewRooms')),
     taskId: v.optional(v.id('tasks')),
@@ -1037,6 +1140,7 @@ export default defineSchema({
     .index('by_userId', ['userId']),
 
   audioOverviewInterjectionsV2: defineTable({
+    pilotScoped: v.optional(v.literal(true)),
     audioOverviewId: v.id('audioOverviews'),
     episodeId: v.id('audioOverviewEpisodes'),
     sourceManifestId: v.id('audioOverviewSourceManifests'),
@@ -1114,6 +1218,7 @@ export default defineSchema({
 
   courses: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     folderId: v.id('folders'),
     title: v.string(),
     status: v.union(v.literal('generating'), v.literal('ready'), v.literal('failed'), v.literal('deleting')),
@@ -1137,12 +1242,14 @@ export default defineSchema({
     updatedAt: v.number(),
   })
     .index('by_userId', ['userId'])
+    .index('by_userId_and_pilotScoped', ['userId', 'pilotScoped'])
     .index('by_userId_and_folderId', ['userId', 'folderId'])
     .index('by_folderId', ['folderId']),
 
   courseSections: defineTable({
     courseId: v.id('courses'),
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     order: v.number(),
     title: v.string(),
     knowledgeType: v.union(
@@ -1195,6 +1302,7 @@ export default defineSchema({
   })
     .index('by_courseId', ['courseId'])
     .index('by_courseId_and_order', ['courseId', 'order'])
+    .index('by_owner_pilot', ['userId', 'pilotScoped'])
     .index('by_userId', ['userId']),
 
   courseSourceDocs: defineTable({
@@ -1208,6 +1316,7 @@ export default defineSchema({
 
   reviewItems: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     courseId: v.id('courses'),
     sectionId: v.id('courseSections'),
     flashcardRoomCardId: v.optional(v.id('flashcardRoomCards')),
@@ -1227,6 +1336,7 @@ export default defineSchema({
   })
     .index('by_userId', ['userId'])
     .index('by_userId_and_nextReviewDate', ['userId', 'nextReviewDate'])
+    .index('by_userId_and_pilotScoped_and_nextReviewDate', ['userId', 'pilotScoped', 'nextReviewDate'])
     .index('by_courseId', ['courseId'])
     .index('by_sectionId', ['sectionId'])
     .index('by_flashcardRoomCardId', ['flashcardRoomCardId']),
@@ -1355,6 +1465,7 @@ export default defineSchema({
 
   courseDeletionJobs: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     courseId: v.id('courses'),
     status: v.literal('active'),
     phase: v.union(
@@ -1425,7 +1536,9 @@ export default defineSchema({
 
   pendingCleanup: defineTable({
     userId: v.string(),
+    pilotRetirementId: v.optional(v.id('learnPilotFolderTombstones')),
     documentId: v.string(),
+    ordinaryDocument: v.optional(v.literal(true)),
     r2Key: v.optional(v.string()),
     audioArtifactId: v.optional(v.id('audioOverviewAudioArtifacts')),
     learningThreadArtifactId: v.optional(v.id('learningThreadArtifacts')),
@@ -1443,6 +1556,7 @@ export default defineSchema({
     .index('by_audioArtifactId', ['audioArtifactId'])
     .index('by_learningThreadArtifactId', ['learningThreadArtifactId'])
     .index('by_fileId', ['fileId'])
+    .index('by_pilotRetirementId', ['pilotRetirementId'])
     .index('by_r2Key', ['r2Key'])
     .index('by_lastAttemptAt', ['lastAttemptAt'])
     .index('by_kind_and_attempts', ['kind', 'attempts'])
@@ -1450,14 +1564,16 @@ export default defineSchema({
 
   // Learn Anything V2 is deliberately additive. These records do not share
   // mutable V1 course/session shapes and are unreachable until the V2 gate.
-  learningThreads: defineTable({ ...learningThreadFields, hasTodayAuthorities: v.optional(v.literal(true)),
+  learningThreads: defineTable({ ...learningThreadFields, pilotScoped: v.optional(v.literal(true)), hasTodayAuthorities: v.optional(v.literal(true)),
     canvasLifecycleBinding: v.optional(v.object({ activityId: v.id('learningThreadActivities'), revision: v.number(), boundRevision: v.number() })),
     workPlanPinId: v.optional(v.id('learnPlanWorkPins')) })
-    .index('by_userId', ['userId'])
+    .index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped'])
     .index('by_userId_and_learningVoidId_and_authorityKind', ['userId', 'learningVoidId', 'authorityKind'])
     .index('by_userId_and_lifecycle_and_updatedAt', ['userId', 'lifecycle', 'updatedAt'])
     .index('by_userId_and_updatedAt', ['userId', 'updatedAt'])
-    .index('by_userId_and_evidenceState_and_updatedAt', ['userId', 'evidenceState', 'updatedAt']),
+    .index('by_userId_and_evidenceState_and_updatedAt', ['userId', 'evidenceState', 'updatedAt'])
+    .index('by_owner_pilot_updatedAt', ['userId', 'pilotScoped', 'updatedAt'])
+    .index('by_owner_pilot_evidenceState_updatedAt', ['userId', 'pilotScoped', 'evidenceState', 'updatedAt']),
   learningThreadContributions: defineTable(learningThreadContributionFields)
     .index('by_userId', ['userId'])
     .index('by_userId_and_threadId_and_createdAt', ['userId', 'threadId', 'createdAt'])
@@ -1465,17 +1581,19 @@ export default defineSchema({
     .index('by_userId_and_idempotencyKeyHash', ['userId', 'idempotencyKeyHash'])
     .index('by_userId_and_evidenceSnapshotId', ['userId', 'evidenceSnapshotId'])
     .index('by_userId_and_sourceFeature_and_sourceIdentity_and_sourceStatus', ['userId', 'sourceFeature', 'sourceIdentity', 'sourceStatus']),
-  learningThreadActivities: defineTable(learningThreadActivityFields)
-    .index('by_userId', ['userId'])
+  learningThreadActivities: defineTable({ ...learningThreadActivityFields, pilotScoped: v.optional(v.literal(true)) })
+    .index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped'])
     .index('by_userId_and_attribution_contributionId', ['userId', 'attribution.contributionId'])
     .index('by_userId_and_threadId_and_boundaryOrdinal', ['userId', 'threadId', 'boundaryOrdinal'])
     .index('by_userId_and_activityId', ['userId', 'activityId'])
     .index('by_userId_and_sessionContentId_and_updatedAt', ['userId', 'sessionContentId', 'updatedAt'])
     .index('by_userId_and_status_and_updatedAt', ['userId', 'status', 'updatedAt'])
-    .index('by_userId_and_objectiveId_and_updatedAt', ['userId', 'objectiveId', 'updatedAt']),
+    .index('by_userId_and_objectiveId_and_updatedAt', ['userId', 'objectiveId', 'updatedAt'])
+    .index('by_owner_pilot_status_updatedAt', ['userId', 'pilotScoped', 'status', 'updatedAt'])
+    .index('by_owner_pilot_objective_updatedAt', ['userId', 'pilotScoped', 'objectiveId', 'updatedAt']),
 
-  learningThreadArtifacts: defineTable(learningThreadArtifactFields)
-    .index('by_userId', ['userId'])
+  learningThreadArtifacts: defineTable({ ...learningThreadArtifactFields, pilotScoped: v.optional(v.literal(true)) })
+    .index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped'])
     .index('by_userId_and_threadId_and_updatedAt', ['userId', 'threadId', 'updatedAt'])
     .index('by_userId_and_threadId_and_status_and_updatedAt', ['userId', 'threadId', 'status', 'updatedAt'])
     .index('by_userId_and_activityId_and_updatedAt', ['userId', 'activityId', 'updatedAt'])
@@ -1487,16 +1605,16 @@ export default defineSchema({
     .index('by_userId_and_activityId_and_createdAt', ['userId', 'activityId', 'createdAt'])
     .index('by_userId_and_activityId_and_selectedRevision', ['userId', 'activityId', 'selectedRevision']),
 
-  learnActivityEvidenceLinks: defineTable(learnActivityEvidenceLinkFields)
-    .index('by_userId', ['userId'])
+  learnActivityEvidenceLinks: defineTable({ ...learnActivityEvidenceLinkFields, pilotScoped: v.optional(v.literal(true)) })
+    .index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped'])
     .index('by_userId_and_threadId', ['userId', 'threadId'])
     .index('by_userId_and_threadId_and_invalidatedAt', ['userId', 'threadId', 'invalidatedAt'])
     .index('by_userId_and_activityId', ['userId', 'activityId'])
     .index('by_userId_and_activityId_and_invalidatedAt', ['userId', 'activityId', 'invalidatedAt'])
     .index('by_userId_and_sourceSnapshotId_and_invalidatedAt', ['userId', 'sourceSnapshotId', 'invalidatedAt']),
 
-  learnActivityDecisions: defineTable(learnActivityDecisionFields)
-    .index('by_userId', ['userId'])
+  learnActivityDecisions: defineTable({ ...learnActivityDecisionFields, pilotScoped: v.optional(v.literal(true)) })
+    .index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped'])
     .index('by_userId_and_threadId_and_createdAt', ['userId', 'threadId', 'createdAt'])
     .index('by_userId_and_threadId_and_boundaryOrdinal', ['userId', 'threadId', 'boundaryOrdinal'])
     .index('by_userId_and_activityId_and_createdAt', ['userId', 'activityId', 'createdAt'])
@@ -1552,9 +1670,9 @@ export default defineSchema({
   }).index('by_planId', ['planId']),
 
   learnActivityEvents: defineTable(v.union(
-    v.object(learnActivityEventFields),
+    v.object({ ...learnActivityEventFields, pilotScoped: v.optional(v.literal(true)) }),
     v.object({
-      ...learnActivityEventFields,
+      ...learnActivityEventFields, pilotScoped: v.optional(v.literal(true)),
       threadId: v.optional(v.id('learningThreads')),
       taxonomyVersion: v.literal('learn-v2.measurement-events.v1'),
       eventType: v.union(v.literal('delayed_check_eligible'), v.literal('delayed_check_attempt'), v.literal('representative_pass'), v.literal('representative_fail'), v.literal('retained')),
@@ -1565,7 +1683,7 @@ export default defineSchema({
       measurementEligible: v.boolean(), masteryEligible: v.boolean(),
     }),
   ))
-    .index('by_userId', ['userId'])
+    .index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped'])
     .index('by_occurredAt', ['occurredAt'])
     .index('by_userId_and_occurredAt', ['userId', 'occurredAt'])
     .index('by_userId_and_threadId_and_occurredAt', ['userId', 'threadId', 'occurredAt'])
@@ -1576,14 +1694,14 @@ export default defineSchema({
     .index('by_userId_and_assessmentOpportunityId', ['userId', 'assessmentOpportunityId'])
     .index('by_userId_and_submissionId', ['userId', 'submissionId']),
 
-  learnActivityCommandReceipts: defineTable(learnActivityCommandReceiptFields)
-    .index('by_userId', ['userId'])
+  learnActivityCommandReceipts: defineTable({ ...learnActivityCommandReceiptFields, pilotScoped: v.optional(v.literal(true)) })
+    .index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped'])
     .index('by_userId_and_idempotencyKeyHash', ['userId', 'idempotencyKeyHash'])
     .index('by_userId_and_threadId', ['userId', 'threadId'])
     .index('by_redactionStatus_and_resultExpiresAt', ['redactionStatus', 'resultExpiresAt']),
 
-  learnAdaptiveThreadDeletionJobs: defineTable(learnAdaptiveThreadDeletionJobFields)
-    .index('by_userId', ['userId'])
+  learnAdaptiveThreadDeletionJobs: defineTable({ ...learnAdaptiveThreadDeletionJobFields, pilotScoped: v.optional(v.literal(true)) })
+    .index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped'])
     .index('by_userId_and_threadId', ['userId', 'threadId']),
   learningThreadPreferences: defineTable(learningThreadPreferenceFields)
     .index('by_userId', ['userId'])
@@ -1606,25 +1724,25 @@ export default defineSchema({
     createdAt: v.number(),
   }).index('by_userId', ['userId'])
     .index('by_userId_and_threadId_and_createdAt', ['userId', 'threadId', 'createdAt']),
-  learningVoids: defineTable({ userId: v.string(), folderId: v.id('folders'), title: v.string(), status: v.union(v.literal('draft'), v.literal('sourcing'), v.literal('source_review'), v.literal('map_review'), v.literal('calibration'), v.literal('plan_review'), v.literal('scheduled'), v.literal('active'), v.literal('completed'), v.literal('paused'), v.literal('needs_attention'), v.literal('failed'), v.literal('archived')), revision: v.number(), activeBlueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), hasTodayAuthorities: v.optional(v.literal(true)), hasWorkPlanPins: v.optional(v.literal(true)), lastIdempotencyKey: v.optional(v.string()), legacyCourseId: v.optional(v.id('courses')), legacyUpgradeIdempotencyKey: v.optional(v.string()), legacyUpgradeRequestFingerprint: v.optional(v.string()), legacySourcePolicy: v.optional(v.union(v.literal('folder_only'), v.literal('folder_plus_web'), v.literal('web_only'))), createdAt: v.number(), updatedAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_folderId', ['userId', 'folderId']).index('by_userId_and_status', ['userId', 'status']).index('by_userId_and_legacyCourseId', ['userId', 'legacyCourseId']).index('by_userId_and_legacyUpgradeIdempotencyKey', ['userId', 'legacyUpgradeIdempotencyKey']),
-  learnBlueprints: defineTable({ userId: v.string(), learningVoidId: v.id('learningVoids'), revision: v.number(), createdAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
-  learnBlueprintRevisions: defineTable({ userId: v.string(), blueprintId: v.id('learnBlueprints'), learningVoidId: v.id('learningVoids'), revision: v.number(), recordRevision: v.number(), status: v.union(v.literal('draft'), v.literal('source_review'), v.literal('map_review'), v.literal('accepted'), v.literal('active'), v.literal('superseded')), intentVersion: v.optional(v.literal('learn-v2.blueprint-intent.v1')), desiredOutcome: v.optional(v.string()), mode: v.optional(v.union(v.literal('understand'), v.literal('prepare'), v.literal('apply'))), desiredDepth: v.optional(v.union(v.literal('overview'), v.literal('working'), v.literal('deep'))), sourcePolicy: v.optional(v.union(v.literal('folder_only'), v.literal('folder_plus_web'), v.literal('web_only'))), targetLocalDate: v.optional(v.string()), sessionMinutes: v.optional(v.number()), generationInputDigest: v.optional(v.string()), generationSupportingSourceSnapshotIds: v.optional(v.array(v.id('learnSourceSnapshots'))), generatorVersion: v.optional(v.string()), generationProvider: v.optional(v.literal('openrouter_via_cloudflare_ai_gateway')), generationModel: v.optional(v.string()), generationRequestId: v.optional(v.string()), generatedAt: v.optional(v.number()), acceptedAt: v.optional(v.number()), createdAt: v.number(), updatedAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_blueprintId_and_revision', ['userId', 'blueprintId', 'revision']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']).index('by_userId_and_learningVoidId_and_status', ['userId', 'learningVoidId', 'status']),
+  learningVoids: defineTable({ userId: v.string(), pilotScoped: v.optional(v.literal(true)), pilotCatalogRevision: v.optional(v.number()), folderId: v.id('folders'), pilotPack: v.optional(v.string()), pilotObjectiveId: v.optional(v.id('learnObjectives')), pilotCreationKey: v.optional(v.string()), title: v.string(), status: v.union(v.literal('draft'), v.literal('sourcing'), v.literal('source_review'), v.literal('map_review'), v.literal('calibration'), v.literal('plan_review'), v.literal('scheduled'), v.literal('active'), v.literal('completed'), v.literal('paused'), v.literal('needs_attention'), v.literal('failed'), v.literal('archived')), revision: v.number(), activeBlueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), hasTodayAuthorities: v.optional(v.literal(true)), hasWorkPlanPins: v.optional(v.literal(true)), lastIdempotencyKey: v.optional(v.string()), legacyCourseId: v.optional(v.id('courses')), legacyUpgradeIdempotencyKey: v.optional(v.string()), legacyUpgradeRequestFingerprint: v.optional(v.string()), legacySourcePolicy: v.optional(v.union(v.literal('folder_only'), v.literal('folder_plus_web'), v.literal('web_only'))), createdAt: v.number(), updatedAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_folderId', ['userId', 'folderId']).index('by_userId_and_status', ['userId', 'status']).index('by_userId_and_legacyCourseId', ['userId', 'legacyCourseId']).index('by_userId_and_legacyUpgradeIdempotencyKey', ['userId', 'legacyUpgradeIdempotencyKey']).index('by_userId_and_pilotCreationKey', ['userId', 'pilotCreationKey']).index('by_userId_and_pilotPack', ['userId', 'pilotPack']).index('by_owner_pilot', ['userId', 'pilotScoped']),
+  learnBlueprints: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), learningVoidId: v.id('learningVoids'), revision: v.number(), createdAt: v.number() }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
+  learnBlueprintRevisions: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), blueprintId: v.id('learnBlueprints'), learningVoidId: v.id('learningVoids'), revision: v.number(), recordRevision: v.number(), status: v.union(v.literal('draft'), v.literal('source_review'), v.literal('map_review'), v.literal('accepted'), v.literal('active'), v.literal('superseded')), intentVersion: v.optional(v.literal('learn-v2.blueprint-intent.v1')), desiredOutcome: v.optional(v.string()), mode: v.optional(v.union(v.literal('understand'), v.literal('prepare'), v.literal('apply'))), desiredDepth: v.optional(v.union(v.literal('overview'), v.literal('working'), v.literal('deep'))), sourcePolicy: v.optional(v.union(v.literal('folder_only'), v.literal('folder_plus_web'), v.literal('web_only'))), targetLocalDate: v.optional(v.string()), sessionMinutes: v.optional(v.number()), generationInputDigest: v.optional(v.string()), generationSupportingSourceSnapshotIds: v.optional(v.array(v.id('learnSourceSnapshots'))), generatorVersion: v.optional(v.string()), generationProvider: v.optional(v.literal('openrouter_via_cloudflare_ai_gateway')), generationModel: v.optional(v.string()), generationRequestId: v.optional(v.string()), generatedAt: v.optional(v.number()), acceptedAt: v.optional(v.number()), createdAt: v.number(), updatedAt: v.number() }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_blueprintId_and_revision', ['userId', 'blueprintId', 'revision']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']).index('by_userId_and_learningVoidId_and_status', ['userId', 'learningVoidId', 'status']),
   learnMilestones: defineTable({ userId: v.string(), blueprintRevisionId: v.id('learnBlueprintRevisions'), stableKey: v.optional(v.string()), order: v.number(), title: v.string(), description: v.optional(v.string()) }).index('by_userId', ['userId']).index('by_userId_and_blueprintRevisionId_and_order', ['userId', 'blueprintRevisionId', 'order']),
-  learnObjectives: defineTable({ userId: v.string(), blueprintRevisionId: v.id('learnBlueprintRevisions'), stableKey: v.optional(v.string()), milestoneId: v.optional(v.id('learnMilestones')), order: v.number(), title: v.string(), capability: v.optional(v.string()), estimatedMinutes: v.optional(v.number()), depth: v.optional(v.union(v.literal('foundational'), v.literal('working'), v.literal('advanced'))), coverage: v.optional(v.union(v.literal('strong'), v.literal('partial'), v.literal('gap'))), gapReason: v.optional(v.string()), assessmentContract: v.optional(v.union(v.string(), v.object({ version: v.literal('learn-v2.assessment.v1'), kind: v.union(v.literal('machine_checkable'), v.literal('bounded_rubric')), responseFormat: v.union(v.literal('short_text'), v.literal('structured')), instructions: v.string(), passingScorePercent: v.literal(80), criteria: v.array(v.object({ key: v.string(), description: v.string(), weightPercent: v.number() })) }))) }).index('by_userId', ['userId']).index('by_userId_and_blueprintRevisionId_and_order', ['userId', 'blueprintRevisionId', 'order']).index('by_userId_and_milestoneId_and_order', ['userId', 'milestoneId', 'order']),
+  learnObjectives: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), blueprintRevisionId: v.id('learnBlueprintRevisions'), stableKey: v.optional(v.string()), milestoneId: v.optional(v.id('learnMilestones')), order: v.number(), title: v.string(), capability: v.optional(v.string()), estimatedMinutes: v.optional(v.number()), depth: v.optional(v.union(v.literal('foundational'), v.literal('working'), v.literal('advanced'))), coverage: v.optional(v.union(v.literal('strong'), v.literal('partial'), v.literal('gap'))), gapReason: v.optional(v.string()), assessmentContract: v.optional(v.union(v.string(), v.object({ version: v.literal('learn-v2.assessment.v1'), kind: v.union(v.literal('machine_checkable'), v.literal('bounded_rubric')), responseFormat: v.union(v.literal('short_text'), v.literal('structured')), instructions: v.string(), passingScorePercent: v.literal(80), criteria: v.array(v.object({ key: v.string(), description: v.string(), weightPercent: v.number() })) }))) }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_blueprintRevisionId_and_order', ['userId', 'blueprintRevisionId', 'order']).index('by_userId_and_milestoneId_and_order', ['userId', 'milestoneId', 'order']),
   learnObjectivePrerequisites: defineTable({ userId: v.string(), blueprintRevisionId: v.id('learnBlueprintRevisions'), objectiveId: v.id('learnObjectives'), prerequisiteObjectiveId: v.id('learnObjectives') }).index('by_userId', ['userId']).index('by_userId_and_blueprintRevisionId_and_objectiveId', ['userId', 'blueprintRevisionId', 'objectiveId']).index('by_userId_and_prerequisiteObjectiveId', ['userId', 'prerequisiteObjectiveId']),
-  learnSourceIdentities: defineTable({ userId: v.string(), learningVoidId: v.id('learningVoids'), origin: v.union(v.literal('folder_document'), v.literal('user_url'), v.literal('open_database'), v.literal('general_web_search')), externalKey: v.string(), canonicalUrl: v.optional(v.string()), publicLocator: v.optional(v.string()), privateLocator: v.optional(v.string()), folderDocumentId: v.optional(v.id('documents')), title: v.optional(v.string()), tombstonedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']).index('by_userId_and_origin_and_externalKey', ['userId', 'origin', 'externalKey']).index('by_userId_and_learningVoidId_and_origin_and_externalKey', ['userId', 'learningVoidId', 'origin', 'externalKey']).index('by_userId_and_folderDocumentId', ['userId', 'folderDocumentId']).index('by_userId_and_learningVoidId_and_folderDocumentId', ['userId', 'learningVoidId', 'folderDocumentId']),
-  learnSourceSnapshots: defineTable({ userId: v.string(), sourceIdentityId: v.id('learnSourceIdentities'), learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), folderManifestId: v.optional(v.id('learnFolderSourceManifests')), revision: v.number(), recordRevision: v.optional(v.number()), status: v.union(v.literal('candidate'), v.literal('fetched'), v.literal('evaluated'), v.literal('user_accepted'), v.literal('rejected'), v.literal('unavailable')), effectiveStatus: v.optional(v.union(v.literal('candidate'), v.literal('fetched'), v.literal('evaluated'), v.literal('user_accepted'), v.literal('rejected'), v.literal('unavailable'))), contentHash: v.optional(v.string()), sourceRevision: v.optional(v.string()), objectKey: v.optional(v.string()), folderId: v.optional(v.id('folders')), folderRevision: v.optional(v.string()), filename: v.optional(v.string()), publicLocator: v.optional(v.string()), privateLocator: v.optional(v.string()), contentType: v.optional(v.union(v.literal('text/html'), v.literal('text/plain'), v.literal('application/pdf'))), wireBytes: v.optional(v.number()), decodedBytes: v.optional(v.number()), rightsStatus: v.optional(v.union(v.literal('permitted'), v.literal('unknown'), v.literal('prohibited'))), rightsProvenance: v.optional(v.union(v.literal('noarchive'), v.literal('link_license'), v.literal('html_license'), v.literal('none'))), rightsPolicyVersion: v.optional(v.string()), fetchPolicyVersion: v.optional(v.string()), conflictStatus: v.optional(v.union(v.literal('clear'), v.literal('unresolved'))), trustClassification: v.optional(v.literal('untrusted_source_data')), unavailableReason: v.optional(v.string()), fetchedAt: v.optional(v.number()), evaluatedAt: v.optional(v.number()), acceptedAt: v.optional(v.number()), rejectedAt: v.optional(v.number()), evidencePurgedAt: v.optional(v.number()), createdAt: v.number(), updatedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_userId_and_sourceIdentityId_and_revision', ['userId', 'sourceIdentityId', 'revision']).index('by_userId_and_sourceIdentityId_and_evidencePurgedAt', ['userId', 'sourceIdentityId', 'evidencePurgedAt']).index('by_userId_and_learningVoidId_and_status', ['userId', 'learningVoidId', 'status']).index('by_userId_and_learningVoidId_and_effectiveStatus', ['userId', 'learningVoidId', 'effectiveStatus']).index('by_userId_and_voidId_and_effective_and_purgedAt', ['userId', 'learningVoidId', 'effectiveStatus', 'evidencePurgedAt']).index('by_userId_and_voidId_and_effective_and_status_and_purgedAt', ['userId', 'learningVoidId', 'effectiveStatus', 'status', 'evidencePurgedAt']).index('by_userId_and_blueprintRevisionId', ['userId', 'blueprintRevisionId']).index('by_userId_and_blueprintRevisionId_and_status', ['userId', 'blueprintRevisionId', 'status']).index('by_userId_and_blueprintRevisionId_and_effectiveStatus', ['userId', 'blueprintRevisionId', 'effectiveStatus']).index('by_userId_and_blueprintRevisionId_and_effectiveStatus_and_status', ['userId', 'blueprintRevisionId', 'effectiveStatus', 'status']).index('by_userId_and_folderManifestId', ['userId', 'folderManifestId']),
-  learnSourceExcerpts: defineTable({ userId: v.string(), sourceSnapshotId: v.id('learnSourceSnapshots'), locator: v.string(), privateLocator: v.optional(v.string()), excerpt: v.optional(v.string()), rightsStatus: v.union(v.literal('permitted'), v.literal('unknown'), v.literal('prohibited')), trustClassification: v.optional(v.literal('untrusted_source_data')), evidencePurgedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_userId_and_sourceSnapshotId', ['userId', 'sourceSnapshotId']).index('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', ['userId', 'sourceSnapshotId', 'evidencePurgedAt']),
+  learnSourceIdentities: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), learningVoidId: v.id('learningVoids'), origin: v.union(v.literal('folder_document'), v.literal('user_url'), v.literal('open_database'), v.literal('general_web_search')), externalKey: v.string(), canonicalUrl: v.optional(v.string()), publicLocator: v.optional(v.string()), privateLocator: v.optional(v.string()), folderDocumentId: v.optional(v.id('documents')), title: v.optional(v.string()), tombstonedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']).index('by_userId_and_origin_and_externalKey', ['userId', 'origin', 'externalKey']).index('by_userId_and_learningVoidId_and_origin_and_externalKey', ['userId', 'learningVoidId', 'origin', 'externalKey']).index('by_userId_and_folderDocumentId', ['userId', 'folderDocumentId']).index('by_userId_and_learningVoidId_and_folderDocumentId', ['userId', 'learningVoidId', 'folderDocumentId']),
+  learnSourceSnapshots: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), sourceIdentityId: v.id('learnSourceIdentities'), learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), folderManifestId: v.optional(v.id('learnFolderSourceManifests')), revision: v.number(), recordRevision: v.optional(v.number()), status: v.union(v.literal('candidate'), v.literal('fetched'), v.literal('evaluated'), v.literal('user_accepted'), v.literal('rejected'), v.literal('unavailable')), effectiveStatus: v.optional(v.union(v.literal('candidate'), v.literal('fetched'), v.literal('evaluated'), v.literal('user_accepted'), v.literal('rejected'), v.literal('unavailable'))), contentHash: v.optional(v.string()), sourceRevision: v.optional(v.string()), objectKey: v.optional(v.string()), folderId: v.optional(v.id('folders')), folderRevision: v.optional(v.string()), filename: v.optional(v.string()), publicLocator: v.optional(v.string()), privateLocator: v.optional(v.string()), contentType: v.optional(v.union(v.literal('text/html'), v.literal('text/plain'), v.literal('application/pdf'))), wireBytes: v.optional(v.number()), decodedBytes: v.optional(v.number()), rightsStatus: v.optional(v.union(v.literal('permitted'), v.literal('unknown'), v.literal('prohibited'))), rightsProvenance: v.optional(v.union(v.literal('noarchive'), v.literal('link_license'), v.literal('html_license'), v.literal('none'))), rightsPolicyVersion: v.optional(v.string()), fetchPolicyVersion: v.optional(v.string()), conflictStatus: v.optional(v.union(v.literal('clear'), v.literal('unresolved'))), trustClassification: v.optional(v.literal('untrusted_source_data')), unavailableReason: v.optional(v.string()), fetchedAt: v.optional(v.number()), evaluatedAt: v.optional(v.number()), acceptedAt: v.optional(v.number()), rejectedAt: v.optional(v.number()), evidencePurgedAt: v.optional(v.number()), createdAt: v.number(), updatedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_sourceIdentityId_and_revision', ['userId', 'sourceIdentityId', 'revision']).index('by_userId_and_sourceIdentityId_and_evidencePurgedAt', ['userId', 'sourceIdentityId', 'evidencePurgedAt']).index('by_userId_and_learningVoidId_and_status', ['userId', 'learningVoidId', 'status']).index('by_userId_and_learningVoidId_and_effectiveStatus', ['userId', 'learningVoidId', 'effectiveStatus']).index('by_userId_and_voidId_and_effective_and_purgedAt', ['userId', 'learningVoidId', 'effectiveStatus', 'evidencePurgedAt']).index('by_userId_and_voidId_and_effective_and_status_and_purgedAt', ['userId', 'learningVoidId', 'effectiveStatus', 'status', 'evidencePurgedAt']).index('by_userId_and_blueprintRevisionId', ['userId', 'blueprintRevisionId']).index('by_userId_and_blueprintRevisionId_and_status', ['userId', 'blueprintRevisionId', 'status']).index('by_userId_and_blueprintRevisionId_and_effectiveStatus', ['userId', 'blueprintRevisionId', 'effectiveStatus']).index('by_userId_and_blueprintRevisionId_and_effectiveStatus_and_status', ['userId', 'blueprintRevisionId', 'effectiveStatus', 'status']).index('by_userId_and_folderManifestId', ['userId', 'folderManifestId']),
+  learnSourceExcerpts: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), sourceSnapshotId: v.id('learnSourceSnapshots'), locator: v.string(), privateLocator: v.optional(v.string()), excerpt: v.optional(v.string()), rightsStatus: v.union(v.literal('permitted'), v.literal('unknown'), v.literal('prohibited')), trustClassification: v.optional(v.literal('untrusted_source_data')), evidencePurgedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_sourceSnapshotId', ['userId', 'sourceSnapshotId']).index('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', ['userId', 'sourceSnapshotId', 'evidencePurgedAt']),
   learnSourceFetchLeases: defineTable({ userId: v.string(), learningVoidId: v.id('learningVoids'), sourceSnapshotId: v.id('learnSourceSnapshots'), idempotencyKeyHash: v.string(), requestFingerprint: v.string(), leaseToken: v.string(), expiresAt: v.number(), createdAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']).index('by_userId_and_expiresAt', ['userId', 'expiresAt']).index('by_expiresAt', ['expiresAt']).index('by_userId_and_sourceSnapshotId_and_expiresAt', ['userId', 'sourceSnapshotId', 'expiresAt']).index('by_userId_and_idempotencyKeyHash', ['userId', 'idempotencyKeyHash']),
   learnSourceFetchRateEvents: defineTable({ userId: v.string(), learningVoidId: v.id('learningVoids'), sourceSnapshotId: v.id('learnSourceSnapshots'), createdAt: v.number(), expiresAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']).index('by_userId_and_sourceSnapshotId', ['userId', 'sourceSnapshotId']).index('by_userId_and_createdAt', ['userId', 'createdAt']).index('by_userId_and_expiresAt', ['userId', 'expiresAt']).index('by_expiresAt', ['expiresAt']),
   learnSourceCommandReceipts: defineTable({ userId: v.string(), learningVoidId: v.id('learningVoids'), sourceSnapshotId: v.id('learnSourceSnapshots'), idempotencyKeyHash: v.string(), command: v.string(), requestFingerprint: v.string(), response: v.string(), createdAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_idempotencyKeyHash', ['userId', 'idempotencyKeyHash']).index('by_userId_and_sourceSnapshotId', ['userId', 'sourceSnapshotId']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
-  learnObjectiveSources: defineTable({ userId: v.string(), objectiveId: v.id('learnObjectives'), sourceSnapshotId: v.id('learnSourceSnapshots'), coverage: v.union(v.literal('strong'), v.literal('partial'), v.literal('gap')) }).index('by_userId', ['userId']).index('by_userId_and_objectiveId_and_sourceSnapshotId', ['userId', 'objectiveId', 'sourceSnapshotId']).index('by_userId_and_sourceSnapshotId', ['userId', 'sourceSnapshotId']),
-  learnClaimSupports: defineTable({ userId: v.string(), sessionContentClaimId: v.id('sessionContentClaims'), sourceExcerptId: v.id('learnSourceExcerpts'), sourceSnapshotId: v.optional(v.id('learnSourceSnapshots')), entailment: v.union(v.literal('entailed'), v.literal('not_entailed'), v.literal('not_evaluated')), verifierVersion: v.optional(v.string()), confidence: v.optional(v.number()), conflictStatus: v.union(v.literal('clear'), v.literal('unresolved')), evidenceStatus: v.optional(v.union(v.literal('evidence_available'), v.literal('evidence_unavailable'))) }).index('by_userId', ['userId']).index('by_userId_and_sessionContentClaimId', ['userId', 'sessionContentClaimId']).index('by_userId_and_sourceExcerptId', ['userId', 'sourceExcerptId']).index('by_userId_and_sourceExcerptId_and_evidenceStatus', ['userId', 'sourceExcerptId', 'evidenceStatus']),
+  learnObjectiveSources: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), objectiveId: v.id('learnObjectives'), sourceSnapshotId: v.id('learnSourceSnapshots'), coverage: v.union(v.literal('strong'), v.literal('partial'), v.literal('gap')) }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_objectiveId_and_sourceSnapshotId', ['userId', 'objectiveId', 'sourceSnapshotId']).index('by_userId_and_sourceSnapshotId', ['userId', 'sourceSnapshotId']),
+  learnClaimSupports: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), sessionContentClaimId: v.id('sessionContentClaims'), sourceExcerptId: v.id('learnSourceExcerpts'), sourceSnapshotId: v.optional(v.id('learnSourceSnapshots')), entailment: v.union(v.literal('entailed'), v.literal('not_entailed'), v.literal('not_evaluated')), verifierVersion: v.optional(v.string()), confidence: v.optional(v.number()), conflictStatus: v.union(v.literal('clear'), v.literal('unresolved')), evidenceStatus: v.optional(v.union(v.literal('evidence_available'), v.literal('evidence_unavailable'))) }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_sessionContentClaimId', ['userId', 'sessionContentClaimId']).index('by_userId_and_sourceExcerptId', ['userId', 'sourceExcerptId']).index('by_userId_and_sourceExcerptId_and_evidenceStatus', ['userId', 'sourceExcerptId', 'evidenceStatus']),
   masteryAttempts: defineTable(v.union(
     v.object({ ...legacyMasteryAttemptFields, ...measurementStorage.optionalMeasurementLegacyFields }),
     v.object({ ...legacyMasteryAttemptFields, ...measurementStorage.optionalMeasurementLegacyFields, kind: v.literal('measurement_cold'), blueprintRevisionId: v.id('learnBlueprintRevisions'), serverScorePercent: v.number(), measurementStorage: measurementStorage.measurementAttemptPins, submissionId: v.id('learnResponses'), assessmentOpportunityId: v.id('learnAssessmentOpportunities') }),
     v.object({ ...legacyMasteryAttemptFields, ...measurementStorage.optionalMeasurementLegacyFields, kind: v.literal('measurement_delayed'), blueprintRevisionId: v.id('learnBlueprintRevisions'), serverScorePercent: v.number(), horizonDays: v.union(v.literal(7), v.literal(30)), measurementStorage: measurementStorage.measurementAttemptPins, submissionId: v.id('learnResponses'), assessmentOpportunityId: v.id('learnAssessmentOpportunities') }),
-  )).index('by_userId', ['userId']).index('by_userId_and_blueprintRevisionId', ['userId', 'blueprintRevisionId']).index('by_userId_and_blueprintRevisionId_and_kind', ['userId', 'blueprintRevisionId', 'kind']).index('by_userId_blueprintRevisionId_objectiveId_attemptedAt', ['userId', 'blueprintRevisionId', 'objectiveId', 'attemptedAt']).index('by_userId_and_objectiveId_and_attemptedAt', ['userId', 'objectiveId', 'attemptedAt']).index('by_userId_and_idempotencyKey', ['userId', 'idempotencyKey']).index('by_userId_and_submissionId', ['userId', 'submissionId']).index('by_userId_and_assessmentOpportunityId', ['userId', 'assessmentOpportunityId']).index('by_userId_and_firstCheckClaim_claimKey_and_checkSequence', ['userId', 'firstCheckClaim.claimKey', 'checkSequence']),
+  )).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_blueprintRevisionId', ['userId', 'blueprintRevisionId']).index('by_userId_and_blueprintRevisionId_and_kind', ['userId', 'blueprintRevisionId', 'kind']).index('by_userId_blueprintRevisionId_objectiveId_attemptedAt', ['userId', 'blueprintRevisionId', 'objectiveId', 'attemptedAt']).index('by_userId_and_objectiveId_and_attemptedAt', ['userId', 'objectiveId', 'attemptedAt']).index('by_userId_and_idempotencyKey', ['userId', 'idempotencyKey']).index('by_userId_and_submissionId', ['userId', 'submissionId']).index('by_userId_and_assessmentOpportunityId', ['userId', 'assessmentOpportunityId']).index('by_userId_and_firstCheckClaim_claimKey_and_checkSequence', ['userId', 'firstCheckClaim.claimKey', 'checkSequence']),
   // One row is written immediately before a scorer-provider dispatch. This is
   // deliberately separate from jobs: retries retain a single job but provider
   // attempts must be bounded over time.
@@ -1636,8 +1754,8 @@ export default defineSchema({
     eligibleStarts: v.number(), ambiguousOutcomes: v.number(), budgetDenials: v.number(),
     rollbackLatched: v.boolean(), expiresAt: v.optional(v.number()), updatedAt: v.number(),
   }).index('by_scope_and_periodStart', ['scope', 'periodStart']).index('by_expiresAt', ['expiresAt']),
-  masteryRecords: defineTable({ userId: v.string(), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), objectiveId: v.id('learnObjectives'), scopeKey: v.optional(v.string()), state: masteryStateValidator, schedulingPriority: v.optional(v.union(v.literal('remediation'), v.literal('standard'), v.literal('deprioritized'))), recordRevision: v.optional(v.number()), firstIndependentPassAt: v.optional(v.number()), firstIndependentLocalDate: v.optional(v.string()), firstIndependentTimezone: v.optional(v.string()), lastAttemptAt: v.optional(v.number()), lastAttemptId: v.optional(v.id('masteryAttempts')), remediationAttemptId: v.optional(v.id('masteryAttempts')), nextReviewAt: v.optional(v.number()), updatedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_userId_and_scopeKey', ['userId', 'scopeKey']).index('by_userId_and_blueprintRevisionId', ['userId', 'blueprintRevisionId']).index('by_userId_and_blueprintRevisionId_and_objectiveId', ['userId', 'blueprintRevisionId', 'objectiveId']).index('by_userId_and_objectiveId', ['userId', 'objectiveId']).index('by_userId_and_nextReviewAt', ['userId', 'nextReviewAt']).index('by_userId_and_state_and_updatedAt', ['userId', 'state', 'updatedAt']),
-  studyPlans: defineTable({ userId: v.string(), learningVoidId: v.id('learningVoids'), revision: v.number(),
+  masteryRecords: defineTable({ userId: v.string(), pilotScoped: v.optional(v.literal(true)), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), objectiveId: v.id('learnObjectives'), scopeKey: v.optional(v.string()), state: masteryStateValidator, schedulingPriority: v.optional(v.union(v.literal('remediation'), v.literal('standard'), v.literal('deprioritized'))), recordRevision: v.optional(v.number()), firstIndependentPassAt: v.optional(v.number()), firstIndependentLocalDate: v.optional(v.string()), firstIndependentTimezone: v.optional(v.string()), lastAttemptAt: v.optional(v.number()), lastAttemptId: v.optional(v.id('masteryAttempts')), remediationAttemptId: v.optional(v.id('masteryAttempts')), nextReviewAt: v.optional(v.number()), updatedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_scopeKey', ['userId', 'scopeKey']).index('by_userId_and_blueprintRevisionId', ['userId', 'blueprintRevisionId']).index('by_userId_and_blueprintRevisionId_and_objectiveId', ['userId', 'blueprintRevisionId', 'objectiveId']).index('by_userId_and_objectiveId', ['userId', 'objectiveId']).index('by_userId_and_nextReviewAt', ['userId', 'nextReviewAt']).index('by_userId_and_state_and_updatedAt', ['userId', 'state', 'updatedAt']).index('by_owner_pilot_state_updatedAt', ['userId', 'pilotScoped', 'state', 'updatedAt']),
+  studyPlans: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), learningVoidId: v.id('learningVoids'), revision: v.number(),
     activeRevisionId: v.optional(v.id('studyPlanRevisions')), createdAt: v.number(), updatedAt: v.optional(v.number()),
     hasCanvasContinuations: v.optional(v.literal(true)),
     hasCarriedApplications: v.optional(v.boolean()),
@@ -1653,9 +1771,9 @@ export default defineSchema({
       ancestors: v.array(v.object({ id: v.id('studyPlanRevisions'), revision: v.number(), acceptedRecordRevision: v.number() })),
       legacyParentRevisionId: v.optional(v.id('studyPlanRevisions')),
     })),
-  }).index('by_userId', ['userId']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
+  }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
     .index('by_userId_and_activeRevisionId', ['userId', 'activeRevisionId']),
-  studyPlanRevisions: defineTable({ userId: v.string(), studyPlanId: v.id('studyPlans'), learningVoidId: v.id('learningVoids'), revision: v.number(), recordRevision: v.optional(v.number()), status: v.union(v.literal('draft'), v.literal('accepted'), v.literal('active'), v.literal('superseded')), parentRevisionId: v.optional(v.id('studyPlanRevisions')), changeReason: v.optional(v.union(v.literal('availability_changed'), v.literal('deadline_changed'), v.literal('session_length_changed'), v.literal('future_incomplete_reflow'))), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), blueprintRecordRevision: v.optional(v.number()), schedulerVersion: v.optional(v.string()), timezone: v.optional(v.string()), inputSnapshot: v.optional(v.string()), resultSnapshot: v.optional(v.string()), feasibility: v.optional(v.union(v.literal('feasible'), v.literal('infeasible'))), createdAt: v.number(), acceptedAt: v.optional(v.number()), updatedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_userId_and_studyPlanId_and_revision', ['userId', 'studyPlanId', 'revision']).index('by_userId_and_studyPlanId_and_status_and_revision', ['userId', 'studyPlanId', 'status', 'revision']).index('by_userId_and_studyPlanId_and_feasibility_and_revision', ['userId', 'studyPlanId', 'feasibility', 'revision']).index('by_userId_and_learningVoidId_and_status', ['userId', 'learningVoidId', 'status']),
+  studyPlanRevisions: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), studyPlanId: v.id('studyPlans'), learningVoidId: v.id('learningVoids'), revision: v.number(), recordRevision: v.optional(v.number()), status: v.union(v.literal('draft'), v.literal('accepted'), v.literal('active'), v.literal('superseded')), parentRevisionId: v.optional(v.id('studyPlanRevisions')), changeReason: v.optional(v.union(v.literal('availability_changed'), v.literal('deadline_changed'), v.literal('session_length_changed'), v.literal('future_incomplete_reflow'))), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), blueprintRecordRevision: v.optional(v.number()), schedulerVersion: v.optional(v.string()), timezone: v.optional(v.string()), inputSnapshot: v.optional(v.string()), resultSnapshot: v.optional(v.string()), feasibility: v.optional(v.union(v.literal('feasible'), v.literal('infeasible'))), createdAt: v.number(), acceptedAt: v.optional(v.number()), updatedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_studyPlanId_and_revision', ['userId', 'studyPlanId', 'revision']).index('by_userId_and_studyPlanId_and_status_and_revision', ['userId', 'studyPlanId', 'status', 'revision']).index('by_userId_and_studyPlanId_and_feasibility_and_revision', ['userId', 'studyPlanId', 'feasibility', 'revision']).index('by_userId_and_learningVoidId_and_status', ['userId', 'learningVoidId', 'status']),
   learnPlanWorkPins: defineTable({
     userId: v.string(), learningVoidId: v.id('learningVoids'), studyPlanId: v.id('studyPlans'),
     studyPlanRevisionId: v.id('studyPlanRevisions'), planRevision: v.number(), planRecordRevision: v.number(),
@@ -1670,14 +1788,17 @@ export default defineSchema({
     .index('by_userId_and_learningVoidId_and_releasedAt', ['userId', 'learningVoidId', 'releasedAt'])
     .index('by_userId_and_studyPlanId_and_releasedAt_and_fixed', ['userId', 'studyPlanId', 'releasedAt', 'fixed'])
     .index('by_userId_and_releasedAt_and_fixed', ['userId', 'releasedAt', 'fixed']),
-  studySessions: defineTable({ ...studySessionFields, hasCompactState: v.optional(v.literal(true)) }).index('by_userId', ['userId']).index('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', ['userId', 'studyPlanRevisionId', 'scheduledStartAt']).index('by_userId_and_status_and_scheduledStartAt', ['userId', 'status', 'scheduledStartAt']).index('by_userId_and_assessmentOpportunityId', ['userId', 'assessmentOpportunityId']).index('by_userId_and_studyPlanRevisionId_and_assessmentPurpose', ['userId', 'studyPlanRevisionId', 'assessmentPurpose']).index('by_userId_and_studyPlanRevisionId_and_schedulerVersion', ['userId', 'studyPlanRevisionId', 'schedulerVersion']).index('by_userId_and_status_and_schedulerVersion', ['userId', 'status', 'schedulerVersion']).index('by_userId_and_carriedPlanRevisionId_and_canvasColdCheckId', ['userId', 'carriedPlanRevisionId', 'canvasColdCheckId'])
+  studySessions: defineTable({ ...studySessionFields, hasCompactState: v.optional(v.literal(true)) }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', ['userId', 'studyPlanRevisionId', 'scheduledStartAt']).index('by_userId_and_status_and_scheduledStartAt', ['userId', 'status', 'scheduledStartAt']).index('by_userId_and_status_and_primaryObjectiveId', ['userId', 'status', 'primaryObjectiveId']).index('by_owner_status_pilot_scheduledStartAt', ['userId', 'status', 'pilotScoped', 'scheduledStartAt']).index('by_owner_status_pilot_schedulerVersion', ['userId', 'status', 'pilotScoped', 'schedulerVersion']).index('by_userId_and_status_and_schedulerVersion_and_primaryObjectiveId', ['userId', 'status', 'schedulerVersion', 'primaryObjectiveId']).index('by_userId_and_assessmentOpportunityId', ['userId', 'assessmentOpportunityId']).index('by_userId_and_studyPlanRevisionId_and_assessmentPurpose', ['userId', 'studyPlanRevisionId', 'assessmentPurpose']).index('by_userId_and_studyPlanRevisionId_and_schedulerVersion', ['userId', 'studyPlanRevisionId', 'schedulerVersion']).index('by_userId_and_status_and_schedulerVersion', ['userId', 'status', 'schedulerVersion']).index('by_userId_and_carriedPlanRevisionId_and_canvasColdCheckId', ['userId', 'carriedPlanRevisionId', 'canvasColdCheckId'])
     .index('by_userId_status_carriedPlanRevisionId_schedulerVersion', ['userId', 'status', 'carriedPlanRevisionId', 'schedulerVersion'])
     .index('by_userId_hasCompactState_studyPlanRevisionId_scheduledStartAt', ['userId', 'hasCompactState', 'studyPlanRevisionId', 'scheduledStartAt'])
     .index('by_userId_and_hasCompactState_and_status_and_scheduledStartAt', ['userId', 'hasCompactState', 'status', 'scheduledStartAt'])
     .index('by_userId_and_hasCompactState_and_schedulerVersion', ['userId', 'hasCompactState', 'schedulerVersion'])
+    .index('by_owner_pilot_hasCompactState_schedulerVersion', ['userId', 'pilotScoped', 'hasCompactState', 'schedulerVersion'])
     .index('by_userId_hasCompactState_studyPlanRevisionId_schedulerVersion', ['userId', 'hasCompactState', 'studyPlanRevisionId', 'schedulerVersion'])
     .index('userIdHasCompactStateStatusCarriedPlanRevisionIdSchedulerVersion', ['userId', 'hasCompactState', 'status', 'carriedPlanRevisionId', 'schedulerVersion'])
+    .index('ownerPilotHasCompactStatusCarriedSchedulerVersion', ['userId', 'pilotScoped', 'hasCompactState', 'status', 'carriedPlanRevisionId', 'schedulerVersion'])
     .index('by_userId_and_hasCompactState_and_status_and_schedulerVersion', ['userId', 'hasCompactState', 'status', 'schedulerVersion'])
+    .index('by_owner_pilot_hasCompactState_status_schedulerVersion', ['userId', 'pilotScoped', 'hasCompactState', 'status', 'schedulerVersion'])
     .index('by_userId_status_assessmentPurpose_carriedPlanRevisionId', ['userId', 'status', 'assessmentPurpose', 'carriedPlanRevisionId'])
     .index('by_userId_and_hasCompactState_and_carriedPlanRevisionId', ['userId', 'hasCompactState', 'carriedPlanRevisionId']),
   learnSessionStates: defineTable({ ...studySessionFields, sessionId: v.id('studySessions'), sessionCreatedAt: v.number(), fixed: v.boolean() })
@@ -1686,13 +1807,14 @@ export default defineSchema({
     .index('by_userId_and_fixed', ['userId', 'fixed'])
     .index('by_userId_and_studyPlanRevisionId_and_fixed', ['userId', 'studyPlanRevisionId', 'fixed'])
     .index('by_userId_and_carriedPlanRevisionId', ['userId', 'carriedPlanRevisionId'])
-    .index('by_userId_and_status_and_fixed_and_carriedPlanRevisionId', ['userId', 'status', 'fixed', 'carriedPlanRevisionId']),
-  learnPlanCommandReceipts: defineTable({ userId: v.string(), learningVoidId: v.id('learningVoids'), idempotencyKey: v.string(), command: v.string(), requestFingerprint: v.string(), response: v.string(), createdAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_idempotencyKey', ['userId', 'idempotencyKey']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
-  learnPlanAuditEvents: defineTable({ userId: v.string(), learningVoidId: v.id('learningVoids'), studyPlanRevisionId: v.optional(v.id('studyPlanRevisions')), studySessionId: v.optional(v.id('studySessions')), reasonCode: v.string(), details: v.string(), createdAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']).index('by_userId_and_studyPlanRevisionId', ['userId', 'studyPlanRevisionId']),
-  studySessionRetrievalObjectives: defineTable({ userId: v.string(), studySessionId: v.id('studySessions'), objectiveId: v.id('learnObjectives'), order: v.number() }).index('by_userId', ['userId']).index('by_userId_and_studySessionId_and_order', ['userId', 'studySessionId', 'order']),
-  sessionContent: defineTable({ ...measurementStorage.optionalAssessmentReferenceFields, userId: v.string(), studySessionId: v.id('studySessions'), studyPlanRevisionId: v.optional(v.id('studyPlanRevisions')), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), objectiveId: v.optional(v.id('learnObjectives')), revision: v.number(), status: v.union(v.literal('draft'), v.literal('ready'), v.literal('published'), v.literal('superseded')), inputDigest: v.optional(v.string()), candidateDigest: v.optional(v.string()), providerModel: v.optional(v.string()), providerRequestId: v.optional(v.string()), assessmentRubricSnapshot: v.optional(v.string()), generatorVersion: v.optional(v.string()), createdAt: v.number(), publishedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_userId_and_studySessionId_and_revision', ['userId', 'studySessionId', 'revision']).index('by_userId_and_status', ['userId', 'status']).index('by_userId_and_assessmentOpportunityId', ['userId', 'assessmentOpportunityId']),
-  sessionContentBlocks: defineTable({ userId: v.string(), sessionContentId: v.id('sessionContent'), order: v.number(), kind: v.string(), content: v.optional(v.string()), claimOrdersJson: v.optional(v.string()) }).index('by_userId', ['userId']).index('by_userId_and_sessionContentId_and_order', ['userId', 'sessionContentId', 'order']),
-  sessionContentClaims: defineTable({ userId: v.string(), sessionContentId: v.id('sessionContent'), order: v.number(), claim: v.string(), verifierVersion: v.optional(v.string()), confidence: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_userId_and_sessionContentId_and_order', ['userId', 'sessionContentId', 'order']),
+    .index('by_userId_and_status_and_fixed_and_carriedPlanRevisionId', ['userId', 'status', 'fixed', 'carriedPlanRevisionId'])
+    .index('by_owner_pilot_status_fixed_carriedPlanRevisionId', ['userId', 'pilotScoped', 'status', 'fixed', 'carriedPlanRevisionId']),
+  learnPlanCommandReceipts: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), learningVoidId: v.id('learningVoids'), idempotencyKey: v.string(), command: v.string(), requestFingerprint: v.string(), response: v.string(), createdAt: v.number() }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_idempotencyKey', ['userId', 'idempotencyKey']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
+  learnPlanAuditEvents: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), learningVoidId: v.id('learningVoids'), studyPlanRevisionId: v.optional(v.id('studyPlanRevisions')), studySessionId: v.optional(v.id('studySessions')), reasonCode: v.string(), details: v.string(), createdAt: v.number() }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']).index('by_userId_and_studyPlanRevisionId', ['userId', 'studyPlanRevisionId']),
+  studySessionRetrievalObjectives: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), studySessionId: v.id('studySessions'), objectiveId: v.id('learnObjectives'), order: v.number() }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_studySessionId_and_order', ['userId', 'studySessionId', 'order']),
+  sessionContent: defineTable({ ...measurementStorage.optionalAssessmentReferenceFields, pilotSpaceId: v.optional(v.id('learningVoids')), userId: v.string(), studySessionId: v.id('studySessions'), studyPlanRevisionId: v.optional(v.id('studyPlanRevisions')), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), objectiveId: v.optional(v.id('learnObjectives')), revision: v.number(), status: v.union(v.literal('draft'), v.literal('ready'), v.literal('published'), v.literal('superseded')), inputDigest: v.optional(v.string()), candidateDigest: v.optional(v.string()), providerModel: v.optional(v.string()), providerRequestId: v.optional(v.string()), assessmentRubricSnapshot: v.optional(v.string()), generatorVersion: v.optional(v.string()), createdAt: v.number(), publishedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_userId_and_pilotSpaceId', ['userId', 'pilotSpaceId']).index('by_userId_and_pilotSpaceId_and_assessmentPurpose', ['userId', 'pilotSpaceId', 'assessmentPurpose']).index('by_userId_and_studySessionId_and_revision', ['userId', 'studySessionId', 'revision']).index('by_userId_and_status', ['userId', 'status']).index('by_userId_and_assessmentOpportunityId', ['userId', 'assessmentOpportunityId']),
+  sessionContentBlocks: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), sessionContentId: v.id('sessionContent'), order: v.number(), kind: v.string(), content: v.optional(v.string()), claimOrdersJson: v.optional(v.string()) }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_sessionContentId_and_order', ['userId', 'sessionContentId', 'order']),
+  sessionContentClaims: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), sessionContentId: v.id('sessionContent'), order: v.number(), claim: v.string(), verifierVersion: v.optional(v.string()), confidence: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_sessionContentId_and_order', ['userId', 'sessionContentId', 'order']),
   // V2-only provider projection ledger. External values and opaque private
   // metadata never leave server-owned functions or redacted export.
   calendarProjections: defineTable({
@@ -1803,10 +1925,10 @@ export default defineSchema({
     .index('by_userId_and_status_and_dispatchState', ['userId', 'status', 'dispatchState'])
     .index('by_provider_and_status_and_dispatchState_and_expiresAt', ['provider', 'status', 'dispatchState', 'expiresAt'])
     .index('by_provider_and_reconciliationRequired_and_updatedAt', ['provider', 'reconciliationRequired', 'updatedAt']),
-  learnJobs: defineTable({ ...measurementStorage.optionalMeasurementJobFields, ...adaptiveProviderJobFields, userId: v.string(), learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), studyPlanRevisionId: v.optional(v.id('studyPlanRevisions')), studySessionId: v.optional(v.id('studySessions')), adaptiveThreadId: v.optional(v.id('learningThreads')), adaptiveActivityId: v.optional(v.id('learningThreadActivities')), type: v.string(), status: v.union(v.literal('queued'), v.literal('leased'), v.literal('running'), v.literal('awaiting_approval'), v.literal('blocked'), v.literal('succeeded'), v.literal('failed'), v.literal('cancelled')), revision: v.number(), idempotencyKey: v.string(), requestFingerprint: v.optional(v.string()), inputDigest: v.optional(v.string()), candidateDigest: v.optional(v.string()), expectedVoidRevision: v.optional(v.number()), expectedBlueprintRecordRevision: v.optional(v.number()), expectedSessionRevision: v.optional(v.number()), attempts: v.optional(v.number()), providerEnabled: v.optional(v.boolean()), providerVersion: v.optional(v.string()), providerModel: v.optional(v.string()), providerPolicyVersion: v.optional(v.string()), providerRequestVersion: v.optional(v.string()), providerJobVersion: v.optional(v.string()), providerPayloadPolicyVersion: v.optional(v.string()), providerLogPolicyVersion: v.optional(v.string()), providerRetentionPolicyVersion: v.optional(v.string()), providerDeletionPolicyVersion: v.optional(v.string()), providerTimeoutPolicyVersion: v.optional(v.string()), providerQuotaPolicyVersion: v.optional(v.string()), providerPilotManifestVersion: v.optional(v.string()), providerRequestDigest: v.optional(v.string()), providerRequestBytes: v.optional(v.number()), providerMaxRequestBytes: v.optional(v.number()), providerMaxResponseBytes: v.optional(v.number()), providerMaxOutputTokens: v.optional(v.number()), providerTimeoutMs: v.optional(v.number()), providerCostCeilingUsd: v.optional(v.number()), providerResponseId: v.optional(v.string()), providerResponseModel: v.optional(v.string()), dispatchSupportingSourceSnapshotIds: v.optional(v.array(v.id('learnSourceSnapshots'))), leaseToken: v.optional(v.string()), leaseExpiresAt: v.optional(v.number()), checkpoint: v.optional(v.string()), terminalReason: v.optional(v.string()), createdAt: v.optional(v.number()), updatedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_userId_and_idempotencyKey', ['userId', 'idempotencyKey']).index('by_userId_and_status_and_leaseExpiresAt', ['userId', 'status', 'leaseExpiresAt']).index('by_status_and_leaseExpiresAt', ['status', 'leaseExpiresAt']).index('by_type_and_status_and_leaseExpiresAt', ['type', 'status', 'leaseExpiresAt']).index('by_userId_and_learningVoidId_and_type', ['userId', 'learningVoidId', 'type']).index('by_userId_and_blueprintRevisionId_and_type_and_status', ['userId', 'blueprintRevisionId', 'type', 'status']).index('by_userId_and_blueprintId_and_type_and_status_and_terminalReason', ['userId', 'blueprintRevisionId', 'type', 'status', 'terminalReason']).index('by_userId_and_studySessionId_and_type_and_status', ['userId', 'studySessionId', 'type', 'status']).index('by_userId_and_assessmentOpportunityId', ['userId', 'assessmentOpportunityId']),
+  learnJobs: defineTable({ pilotScoped: v.optional(v.literal(true)), ...measurementStorage.optionalMeasurementJobFields, ...adaptiveProviderJobFields, userId: v.string(), learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), studyPlanRevisionId: v.optional(v.id('studyPlanRevisions')), studySessionId: v.optional(v.id('studySessions')), adaptiveThreadId: v.optional(v.id('learningThreads')), adaptiveActivityId: v.optional(v.id('learningThreadActivities')), type: v.string(), status: v.union(v.literal('queued'), v.literal('leased'), v.literal('running'), v.literal('awaiting_approval'), v.literal('blocked'), v.literal('succeeded'), v.literal('failed'), v.literal('cancelled')), revision: v.number(), idempotencyKey: v.string(), requestFingerprint: v.optional(v.string()), inputDigest: v.optional(v.string()), candidateDigest: v.optional(v.string()), expectedVoidRevision: v.optional(v.number()), expectedBlueprintRecordRevision: v.optional(v.number()), expectedSessionRevision: v.optional(v.number()), attempts: v.optional(v.number()), providerEnabled: v.optional(v.boolean()), providerVersion: v.optional(v.string()), providerModel: v.optional(v.string()), providerPolicyVersion: v.optional(v.string()), providerRequestVersion: v.optional(v.string()), providerJobVersion: v.optional(v.string()), providerPayloadPolicyVersion: v.optional(v.string()), providerLogPolicyVersion: v.optional(v.string()), providerRetentionPolicyVersion: v.optional(v.string()), providerDeletionPolicyVersion: v.optional(v.string()), providerTimeoutPolicyVersion: v.optional(v.string()), providerQuotaPolicyVersion: v.optional(v.string()), providerPilotManifestVersion: v.optional(v.string()), providerRequestDigest: v.optional(v.string()), providerRequestBytes: v.optional(v.number()), providerMaxRequestBytes: v.optional(v.number()), providerMaxResponseBytes: v.optional(v.number()), providerMaxOutputTokens: v.optional(v.number()), providerTimeoutMs: v.optional(v.number()), providerCostCeilingUsd: v.optional(v.number()), providerResponseId: v.optional(v.string()), providerResponseModel: v.optional(v.string()), dispatchSupportingSourceSnapshotIds: v.optional(v.array(v.id('learnSourceSnapshots'))), leaseToken: v.optional(v.string()), leaseExpiresAt: v.optional(v.number()), checkpoint: v.optional(v.string()), terminalReason: v.optional(v.string()), createdAt: v.optional(v.number()), updatedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_idempotencyKey', ['userId', 'idempotencyKey']).index('by_userId_and_status_and_leaseExpiresAt', ['userId', 'status', 'leaseExpiresAt']).index('by_status_and_leaseExpiresAt', ['status', 'leaseExpiresAt']).index('by_type_and_status_and_leaseExpiresAt', ['type', 'status', 'leaseExpiresAt']).index('by_userId_and_learningVoidId_and_type', ['userId', 'learningVoidId', 'type']).index('by_userId_and_blueprintRevisionId_and_type_and_status', ['userId', 'blueprintRevisionId', 'type', 'status']).index('by_userId_and_blueprintId_and_type_and_status_and_terminalReason', ['userId', 'blueprintRevisionId', 'type', 'status', 'terminalReason']).index('by_userId_and_studySessionId_and_type_and_status', ['userId', 'studySessionId', 'type', 'status']).index('by_userId_and_assessmentOpportunityId', ['userId', 'assessmentOpportunityId']),
   // Exact-once lifecycle responses survive later transitions; it is included
   // in redacted owner export and account deletion like every V2 table.
-  learnLifecycleReceipts: defineTable({ userId: v.string(), learningVoidId: v.id('learningVoids'), idempotencyKey: v.string(), command: v.string(), requestFingerprint: v.string(), revision: v.number(), status: v.optional(v.union(v.literal('draft'), v.literal('sourcing'), v.literal('source_review'), v.literal('map_review'), v.literal('calibration'), v.literal('plan_review'), v.literal('scheduled'), v.literal('active'), v.literal('completed'), v.literal('paused'), v.literal('needs_attention'), v.literal('failed'), v.literal('archived'), v.literal('accepted'), v.literal('superseded'))), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), blueprintRevisionOrdinal: v.optional(v.number()), blueprintRecordRevision: v.optional(v.number()), createdAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_idempotencyKey', ['userId', 'idempotencyKey']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
+  learnLifecycleReceipts: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), learningVoidId: v.id('learningVoids'), idempotencyKey: v.string(), command: v.string(), requestFingerprint: v.string(), revision: v.number(), status: v.optional(v.union(v.literal('draft'), v.literal('sourcing'), v.literal('source_review'), v.literal('map_review'), v.literal('calibration'), v.literal('plan_review'), v.literal('scheduled'), v.literal('active'), v.literal('completed'), v.literal('paused'), v.literal('needs_attention'), v.literal('failed'), v.literal('archived'), v.literal('accepted'), v.literal('superseded'))), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), blueprintRevisionOrdinal: v.optional(v.number()), blueprintRecordRevision: v.optional(v.number()), createdAt: v.number() }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_idempotencyKey', ['userId', 'idempotencyKey']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
   // Folder manifests freeze owner-authorized V1 document revisions for one
   // editable Blueprint revision. Queue cursors keep traversal transactional.
   learnFolderSourceManifests: defineTable({ userId: v.string(), learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.id('learnBlueprintRevisions'), rootFolderId: v.id('folders'), expectedVoidRevision: v.number(), expectedBlueprintRecordRevision: v.number(), recordRevision: v.number(), status: v.union(v.literal('capturing'), v.literal('frozen'), v.literal('failed')), coverage: v.union(v.literal('empty'), v.literal('gap'), v.literal('partial'), v.literal('complete')), failureReason: v.optional(v.string()), idempotencyKey: v.string(), requestFingerprint: v.string(), explicitDocumentIds: v.array(v.id('documents')), explicitDocumentCursor: v.number(), nextFolderOrder: v.number(), nextEntryOrder: v.number(), entryCount: v.number(), availableCount: v.number(), unavailableCount: v.number(), createdAt: v.number(), frozenAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_userId_and_idempotencyKey', ['userId', 'idempotencyKey']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']).index('by_userId_and_blueprintRevisionId', ['userId', 'blueprintRevisionId']),
@@ -1814,6 +1936,7 @@ export default defineSchema({
   learnFolderSourceManifestEntries: defineTable({ userId: v.string(), manifestId: v.id('learnFolderSourceManifests'), order: v.number(), documentId: v.optional(v.id('documents')), folderId: v.optional(v.id('folders')), folderRevision: v.string(), sourceIdentityId: v.id('learnSourceIdentities'), sourceSnapshotId: v.id('learnSourceSnapshots'), contentHash: v.optional(v.string()), documentRevision: v.optional(v.string()), availability: v.union(v.literal('available'), v.literal('unavailable')), unavailableReason: v.optional(v.union(v.literal('processing'), v.literal('failed'), v.literal('missing_object_key'), v.literal('invalid_content_hash'), v.literal('invalid_source_revision'), v.literal('source_deleted'), v.literal('access_lost'), v.literal('policy_denied'))), evidencePurgedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_userId_and_manifestId_and_order', ['userId', 'manifestId', 'order']).index('by_userId_and_manifestId_and_documentId', ['userId', 'manifestId', 'documentId']).index('by_userId_and_sourceIdentityId_and_evidencePurgedAt', ['userId', 'sourceIdentityId', 'evidencePurgedAt']),
 
   accountDeletionJobs: defineTable({
+    pilotRetirementPending: v.optional(v.boolean()),
     userId: v.string(),
     status: v.union(v.literal('active'), v.literal('complete')),
     phase: v.union(
@@ -1947,6 +2070,7 @@ export default defineSchema({
     .index('by_userId_and_threadId', ['userId', 'threadId']),
   learnResponseCommandReceipts: defineTable(measurementStorage.responseReceiptValidator)
     .index('by_userId', ['userId'])
+    .index('by_userId_and_pilotScoped', ['userId', 'pilotScoped'])
     .index('by_userId_and_idempotencyKeyHash', ['userId', 'idempotencyKeyHash'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
     .index('by_userId_and_threadId', ['userId', 'threadId'])
@@ -1962,6 +2086,7 @@ export default defineSchema({
   learnResponses: defineTable(measurementStorage.responseValidator)
     .index('by_userId', ['userId'])
     .index('by_userId_and_flow_and_assessmentPins_kind_and_acceptedAt', ['userId', 'flow', 'assessmentPins.kind', 'acceptedAt'])
+    .index('by_owner_flow_assessmentKind_pilotScoped_acceptedAt', ['userId', 'flow', 'assessmentPins.kind', 'pilotScoped', 'acceptedAt'])
     .index('by_userId_and_contextPins_canvas_threadId_and_acceptedAt', ['userId', 'contextPins.canvas.threadId', 'acceptedAt'])
     .index('by_userId_and_assessmentOpportunityId', ['userId', 'assessmentOpportunityId'])
     .index('by_userId_and_responseSlotId', ['userId', 'responseSlotId'])
@@ -1977,12 +2102,15 @@ export default defineSchema({
     .index('by_userId_and_threadId', ['userId', 'threadId'])
     .index('by_userId_and_slotKey', ['userId', 'slotKey']),
   learnAssessmentOpportunities: defineTable(measurementStorage.assessmentOpportunityFields)
+    .index('by_userId_and_pilotScoped', ['userId', 'pilotScoped'])
+    .index('by_userId_and_pilotDeliverySessionId', ['userId', 'pilotDeliverySessionId'])
     .index('userIdLearningVoidIdStudyPlanIdWorkPlanPinIdContextKindPhase', ['userId', 'learningVoidId', 'contextPins.studyPlanId', 'workPlanPinId', 'contextPins.kind', 'phase'])
     .index('byUserIdTodayAdmissionPlanVersionKindPhaseCloseAtDelayedCheckId', ['userId', 'todayAdmission', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', ['userId', 'todayAdmission', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_todayAdmission_and_openAt', ['userId', 'todayAdmission', 'openAt'])
     .index('by_userId_todayAdmission_phase_purpose_kind_closeAt', ['userId', 'todayAdmission', 'phase', 'purpose.kind', 'closeAt'])
     .index('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', ['userId', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
+    .index('by_owner_pilot_canvasPlan_purpose_phase_closeAt_delayedCheckId', ['userId', 'pilotScoped', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', ['userId', 'objectiveId', 'firstSlotEpoch', 'openAt'])
     .index('by_userId', ['userId'])
     .index('by_userId_and_phase', ['userId', 'phase'])
@@ -1997,9 +2125,13 @@ export default defineSchema({
     .index('by_phase_and_closeAt', ['phase', 'closeAt'])
     .index('by_userId_and_phase_and_openAt', ['userId', 'phase', 'openAt'])
     .index('by_userId_and_phase_and_openAt_and_delayedCheckId', ['userId', 'phase', 'openAt', 'delayedCheckId'])
+    .index('by_owner_pilot_cancelled_phase_openAt_delayedCheckId', ['userId', 'pilotScoped', 'pilotLearnerCancelledAt', 'phase', 'openAt', 'delayedCheckId'])
     .index('byTodayAdmissionWorkPlanPinIdPhaseContextKindPurposeKindCloseAt',
       ['todayAdmission', 'workPlanPinId', 'phase', 'contextPins.kind', 'purpose.kind', 'closeAt'])
     .index('by_userId_and_phase_and_closeAt', ['userId', 'phase', 'closeAt'])
+    .index('by_owner_pilot_phase_closeAt', ['userId', 'pilotScoped', 'phase', 'closeAt'])
+    .index('by_userId_phase_pilotLearnerCancelledAt_closeAt', ['userId', 'phase', 'pilotLearnerCancelledAt', 'closeAt'])
+    .index('by_userId_pilotScoped_phase_pilotLearnerCancelledAt_closeAt', ['userId', 'pilotScoped', 'phase', 'pilotLearnerCancelledAt', 'closeAt'])
     .index('by_userId_and_firstCheckClaim_claimKey_and_checkSequence', ['userId', 'firstCheckClaim.claimKey', 'checkSequence']),
   learnMeasurementTodayLedgers: defineTable(measurementStorage.todayAdmissionLedgerFields)
     .index('by_userId', ['userId']),
@@ -2052,10 +2184,12 @@ export default defineSchema({
     .index('by_userId_and_familyId_and_familyRevision_and_formLabel', ['userId', 'familyId', 'familyRevision', 'formLabel'])
     .index('by_userId_and_itemKey_and_revision', ['userId', 'itemKey', 'revision'])
     .index('by_userId_and_caseId', ['userId', 'caseId'])
+    .index('by_userId_and_caseId_and_status', ['userId', 'caseId', 'status'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
   learnMeasurementFamilies: defineTable(measurementStorage.measurementFamilyValidator)
     .index('by_userId', ['userId'])
     .index('by_userId_and_familyKey_and_revision', ['userId', 'familyKey', 'revision'])
+    .index('by_userId_and_pilotSpaceId_and_familyKey_and_revision', ['userId', 'pilotSpaceId', 'familyKey', 'revision'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
     .index('by_userId_and_blueprintRevisionId_and_objectiveId', ['userId', 'blueprintRevisionId', 'objectiveId']),
   learnMeasurementValidations: defineTable(measurementStorage.measurementValidationFields)
@@ -2066,6 +2200,7 @@ export default defineSchema({
     .index('by_userId_and_subject_scoringSpecId', ['userId', 'subject.scoringSpecId'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
   learnMeasurementReportFacts: defineTable(measurementStorage.reportFactFields)
+    .index('by_userId_and_retiredThrough_and_sequence', ['userId', 'retiredThrough', 'sequence'])
     .index('by_userId', ['userId'])
     .index('by_userId_and_sequence', ['userId', 'sequence'])
     .index('by_userId_and_fact_kind_and_sequence', ['userId', 'fact.kind', 'sequence'])
@@ -2092,6 +2227,7 @@ export default defineSchema({
   }).index('by_key', ['key']),
   learnMeasurementDueWork: defineTable({
     userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number(), updatedAt: v.number(),
+    pilotScoped: v.optional(v.literal(true)),
     learningVoidId: v.optional(v.id('learningVoids')), assignmentId: v.optional(v.id('learnMeasurementAssignments')),
     assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')), key: v.string(),
     kind: v.union(v.literal('owner'), v.literal('assignment'), v.literal('open'), v.literal('close'), v.literal('today_authority'), v.literal('today_close'), v.literal('today_retry'), v.literal('today_dependency'), v.literal('plan_pin_release')),
@@ -2117,6 +2253,7 @@ export default defineSchema({
     undeliveredDispatchAt: v.optional(v.number()),
     cursor: v.optional(v.string()), through: v.optional(v.number()), expectedSequence: v.optional(v.number()), coverageComplete: v.optional(v.boolean()),
   }).index('by_userId', ['userId'])
+    .index('by_owner_pilot', ['userId', 'pilotScoped'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
     .index('by_userId_and_key', ['userId', 'key'])
     .index('by_userId_and_kind_and_dueAt', ['userId', 'kind', 'dueAt'])
@@ -2136,10 +2273,13 @@ export default defineSchema({
   learnAssessmentExposures: defineTable(measurementStorage.assessmentExposureValidator)
     .index('by_userId_and_caseId_and_status_and_assessmentOpportunityId', ['userId', 'caseId', 'status', 'assessmentOpportunityId'])
     .index('by_userId', ['userId'])
+    .index('by_userId_and_stimulusHash_and_caseId', ['userId', 'stimulusHash', 'caseId'])
+    .index('by_userId_and_stimulusHash_and_serverTime', ['userId', 'stimulusHash', 'serverTime'])
     .index('by_userId_and_assignmentId_and_purpose_and_status_and_serverTime', ['userId', 'assignmentId', 'purpose', 'status', 'serverTime'])
     .index('by_userId_and_practiceHelp_responseSlotId', ['userId', 'practiceHelp.responseSlotId'])
     .index('by_userId_and_practiceHelp_practiceBindingId', ['userId', 'practiceHelp.practiceBindingId'])
     .index('by_userId_and_caseId_and_serverTime', ['userId', 'caseId', 'serverTime'])
+    .index('by_userId_and_caseId_and_status', ['userId', 'caseId', 'status'])
     .index('by_userId_and_assessmentOpportunityId', ['userId', 'assessmentOpportunityId'])
     .index('by_userId_and_deliveryReceiptHash', ['userId', 'deliveryReceiptHash'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
@@ -2164,18 +2304,44 @@ export default defineSchema({
   learnArtifactValidations: defineTable(artifactLineage.artifactValidationStorageFields)
     .index('by_userId', ['userId'])
     .index('by_userId_and_lineageId', ['userId', 'lineageId']),
+  learnSeparationProofs: defineTable({
+    userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number(),
+    pilotSpaceId: v.id('learningVoids'), decision: v.literal('pass'), coverage: v.literal('complete'),
+    withdrawnAt: v.optional(v.number()),
+    withdrawal: v.optional(v.object({ cursor: v.union(v.string(), v.null()), updatedAt: v.number() })),
+    policy: v.object({ policyVersion: v.string(), extractorVersion: v.string(), thresholdVersion: v.string(),
+      packVersion: v.string(), teachingRendererVersion: v.string() }),
+    teaching: v.object({ lineageId: v.id('learnArtifactLineages'), artifactId: v.string(), artifactRevision: v.string(),
+      payloadDigest: v.string(), lineageManifestDigest: v.string(), teachingInventoryDigest: v.string(), sourceManifestDigest: v.string() }),
+    check: v.object({ caseId: v.id('learnAssessmentCases'), familyId: v.id('learnMeasurementFamilies'), familyRevision: v.number(),
+      itemId: v.id('learnMeasurementItems'), itemRevision: v.number(), scoringSpecId: v.id('learnMeasurementScoringSpecs'), scoringSpecRevision: v.number(),
+      publicationValidationId: v.optional(v.id('learnMeasurementValidations')),
+      promptDigest: v.string(), scoringDigest: v.string(), supportManifestDigest: v.string(), sourceDigest: v.string(), rendererVersion: v.string() }),
+    inventory: v.object({ digest: v.string(), lineages: v.array(v.id('learnArtifactLineages')), items: v.array(v.id('learnMeasurementItems')) }),
+    catalogRevision: v.number(), instrumentationEpoch: v.string(), historyBasisVersion: v.string(), coverageWatermark: v.string(),
+  }).index('by_userId', ['userId'])
+    .index('by_userId_and_pilotSpaceId_and_withdrawnAt', ['userId', 'pilotSpaceId', 'withdrawnAt'])
+    .index('by_withdrawal_updatedAt', ['withdrawal.updatedAt'])
+    .index('by_userId_and_teaching_lineageId_and_check_itemId', ['userId', 'teaching.lineageId', 'check.itemId']),
   learnArtifactLineages: defineTable(artifactLineage.artifactLineageFields)
     .index('by_userId', ['userId'])
+    .index('by_userId_and_pilotSpaceId_and_classification', ['userId', 'pilotSpaceId', 'classification'])
     .index('by_artifact_kind_and_artifact_id_and_nextId', ['artifact.kind', 'artifact.id', 'nextId'])
     .index('by_userId_and_artifact_kind_and_artifact_id_and_key_and_revision', ['userId', 'artifact.kind', 'artifact.id', 'key', 'revision'])
     .index('by_artifact_kind_and_artifact_id_and_key_and_revision_and_nextId', ['artifact.kind', 'artifact.id', 'key', 'revision', 'nextId']),
   learnAssessmentCases: defineTable(measurementStorage.assessmentCaseValidator)
     .index('by_userId', ['userId'])
+    .index('by_userId_and_pilotSpaceId', ['userId', 'pilotSpaceId'])
+    .index('by_userId_and_pilotSpaceId_and_usageClass', ['userId', 'pilotSpaceId', 'usageClass'])
+    .index('by_userId_and_pilotSpaceId_and_reservedAt', ['userId', 'pilotSpaceId', 'reservedAt'])
     .index('by_userId_and_usageClass', ['userId', 'usageClass'])
     .index('by_userId_and_reservedAt', ['userId', 'reservedAt'])
     .index('by_userId_and_caseKey', ['userId', 'caseKey'])
     .index('by_userId_and_scenarioFingerprint', ['userId', 'scenarioFingerprint'])
     .index('by_userId_and_scenarioFingerprint_and_solutionFingerprint', ['userId', 'scenarioFingerprint', 'solutionFingerprint'])
+    .index('by_userId_and_pilotSpaceId_and_scenarioFingerprint', ['userId', 'pilotSpaceId', 'scenarioFingerprint'])
+    .index('by_userId_and_pilotSpaceId_and_solutionFingerprint', ['userId', 'pilotSpaceId', 'solutionFingerprint'])
+    .index('by_userId_pilotSpaceId_scenarioFingerprint_solutionFingerprint', ['userId', 'pilotSpaceId', 'scenarioFingerprint', 'solutionFingerprint'])
     .index('by_userId_and_solutionFingerprint', ['userId', 'solutionFingerprint']),
   learnAssessmentCatalogs: defineTable(measurementStorage.assessmentCatalogFields)
     .index('by_userId', ['userId']),

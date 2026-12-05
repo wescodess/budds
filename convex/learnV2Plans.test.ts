@@ -3,16 +3,25 @@ import { convexTest } from 'convex-test'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
+import type { ActionCtx, QueryCtx } from './_generated/server'
 import schema from './schema'
+import { executeSessionContentGeneration } from './learnV2SessionContent'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
+import { deliveryRubric } from '../tests/fixtures/learn-v2-assessment-delivery'
+import { LEARN_V2_MASTERY_LOOP_BLOCKS } from '../shared/learn-v2-session-content'
+import devGolden from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
+import { ORDINARY_PARITY_TEST } from '../tests/support/ordinary-parity-contract'
+import { expectWorkerParity } from '../tests/support/ordinary-parity-case'
+import { captureOrdinaryState, expectOrdinaryEffects } from '../tests/support/ordinary-parity-effects'
+import { getFunctionName, type FunctionArgs, type FunctionReturnType } from 'convex/server'
 
 const modules = import.meta.glob('./**/*.ts')
 const identity = { tokenIdentifier: 'https://auth.example.com|plan-owner', name: 'Plan Owner' }
-afterEach(() => vi.useRealTimers())
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers() })
 
 async function setupPlan() {
   process.env.LEARN_V2_ENABLED = 'true'
-  const t = convexTest(schema, modules)
+  const t = convexTest({ schema, modules, transactionLimits: true })
   const owner = t.withIdentity(identity)
   await owner.mutation(api.users.upsertUser, {})
   await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: identity.tokenIdentifier, enabled: true })
@@ -43,7 +52,119 @@ function input() {
   }
 }
 
+async function initialGenerationFixture() {
+  const fixture = await setupPlan()
+  const { t, owner, learningVoid, blueprint, objectiveIds } = fixture
+  const { snapshotId, excerptId } = await t.run(async ctx => {
+    const userId = identity.tokenIdentifier
+    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId: learningVoid._id,
+      origin: 'user_url', externalKey: 'https://source.example/study-material' })
+    const snapshotId = await ctx.db.insert('learnSourceSnapshots', { userId, learningVoidId: learningVoid._id, sourceIdentityId,
+      blueprintRevisionId: blueprint._id, revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted',
+      rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: Date.now() })
+    const excerptId = await ctx.db.insert('learnSourceExcerpts', { userId, sourceSnapshotId: snapshotId, locator: 'section:1',
+      excerpt: 'The sample explains the worked example.', rightsStatus: 'permitted' })
+    for (const objectiveId of objectiveIds) {
+      await ctx.db.patch(objectiveId, { assessmentContract: deliveryRubric })
+      await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId: snapshotId, coverage: 'strong' })
+    }
+    return { snapshotId, excerptId }
+  })
+  const preview = await owner.mutation(api.learnV2Plans.createPlanPreview, { learningVoidId: learningVoid._id,
+    blueprintRevisionId: blueprint._id, expectedVoidRevision: 5, expectedBlueprintRecordRevision: 4,
+    idempotencyKey: 'ordered-prefetch-preview', schedulingInput: { ...input(), minRestMinutes: 720 } })
+  const accept = { studyPlanRevisionId: preview._id as Id<'studyPlanRevisions'>,
+    expectedVoidRevision: 5, expectedPlanRecordRevision: 1, idempotencyKey: 'ordered-prefetch-accept' }
+  const candidate = { version: 'learn-v2.session-content.v1', generatorVersion: 'ordered-prefetch-test', assessmentRubric: deliveryRubric,
+    blocks: LEARN_V2_MASTERY_LOOP_BLOCKS.map((kind, order) => ({ kind, order, content: `${kind} example`, claimOrders: [0] })),
+    claims: [{ order: 0, claim: 'The sample explains the worked example.', supportSourceSnapshotIds: [snapshotId] }] }
+  const verification = { version: 'learn-v2.entailment.v2', decisions: [{ claimOrder: 0, sourceSnapshotId: snapshotId,
+    sourceExcerptId: excerptId, decision: 'entailed', verifierVersion: 'learn-v2.entailment.v2', confidence: 0.99 }] }
+  const scheduledWork = async () => await t.run(async ctx => (await ctx.db.system.query('_scheduled_functions').take(8))
+    .filter(row => row.name === 'learnV2SessionContent:executeSessionContentGeneration')
+    .map(row => ({ args: row.args[0] as FunctionArgs<typeof internal.learnV2SessionContent.executeSessionContentGeneration>, at: row.scheduledTime })))
+  const stubProvider = (runs: number) => {
+    for (const name of ['OPENROUTER_API_KEY', 'CF_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID']) vi.stubEnv(name, 'synthetic-unused')
+    const completion = (value: unknown) => new Response(JSON.stringify({ id: 'synthetic-generation', model: 'synthetic/model',
+      choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(value) } }] }))
+    const fetch = vi.fn()
+    for (let index = 0; index < runs; index++) fetch.mockResolvedValueOnce(completion(candidate)).mockResolvedValueOnce(completion(verification))
+    vi.stubGlobal('fetch', fetch)
+    return fetch
+  }
+  return { ...fixture, accept, candidate, verification, scheduledWork, stubProvider }
+}
+
+async function readTransactionCost(ctx: QueryCtx) {
+  const metrics = await ctx.meta.getTransactionMetrics()
+  return { documents: metrics.documentsRead.used, ranges: metrics.databaseQueries.used, writes: metrics.documentsWritten.used }
+}
+
 describe('Learn V2 study-plan preview and acceptance', () => {
+  test('dispatches both initial lessons in the acceptance transaction', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(Date.parse('2030-09-16T12:58:30Z'))
+    const { t, owner, learningVoid, accept, scheduledWork } = await initialGenerationFixture()
+    await owner.mutation(api.learnV2Plans.acceptPlanPreview, accept)
+    const sessions = (await owner.query(api.learnV2Journey.getMission, { learningVoidId: learningVoid._id }))!.plan.sessions
+    const work = await scheduledWork()
+    expect(work.map(row => row.at)).toEqual([Date.now(), Date.now()])
+    const jobs = await t.run(ctx => Promise.all(work.map(row => ctx.db.get(row.args.jobId))))
+    expect(jobs.map(job => job?.studySessionId)).toEqual(sessions.slice(0, 2).map(session => session._id))
+    expect(work.map(row => row.args)).toEqual(jobs.map(job => ({ jobId: job!._id, tokenIdentifier: identity.tokenIdentifier, expectedRevision: 1 })))
+  })
+
+  test(`${ORDINARY_PARITY_TEST} measures accepted-plan generation through both lessons`, async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(Date.parse('2030-09-16T12:58:30Z'))
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', 'synthetic/model')
+    const { t, owner, accept, scheduledWork, stubProvider } = await initialGenerationFixture()
+    const fetch = stubProvider(2)
+    vi.spyOn(crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-000000000001')
+    const costs: Array<Awaited<ReturnType<typeof readTransactionCost>>> = []
+    const leases: typeof costs = []
+    const leaseFunction = getFunctionName(internal.learnV2SessionContent.leaseSessionContentGeneration)
+    const record = async <T>(ctx: QueryCtx, pending: Promise<T>, functionName?: string) => {
+      const result = await pending
+      const cost = await readTransactionCost(ctx)
+      costs.push(cost)
+      if (functionName === leaseFunction) leases.push(cost)
+      return result
+    }
+    type Generation = typeof internal.learnV2SessionContent.executeSessionContentGeneration
+    const action = executeSessionContentGeneration as typeof executeSessionContentGeneration & {
+      _handler: (ctx: ActionCtx, args: FunctionArgs<Generation>) => Promise<FunctionReturnType<Generation>>
+    }
+    const handler = action._handler
+    vi.spyOn(action, '_handler').mockImplementation((ctx, args) => handler({ ...ctx,
+      runQuery: (ref, ...params) => t.query(tx => record(tx, tx.runQuery(ref, ...params))),
+      runMutation: (ref, ...params) => t.mutation(tx => record(tx, tx.runMutation(ref, ...params), getFunctionName(ref))),
+    }, args))
+    const before = await captureOrdinaryState(t)
+    const acceptance = await owner.mutation(async ctx => {
+      expect(await ctx.runMutation(api.learnV2Plans.acceptPlanPreview, accept)).toMatchObject({ status: 'accepted' })
+      return await readTransactionCost(ctx)
+    })
+    expectOrdinaryEffects('acceptPlanPreview', before, await captureOrdinaryState(t))
+    const [first, second] = await scheduledWork()
+    const measure = async (work: NonNullable<typeof first>, status: string) => {
+      vi.setSystemTime(work.at)
+      await expect(t.action(internal.learnV2SessionContent.executeSessionContentGeneration, work.args)).resolves.toMatchObject({ status })
+      const transactions = costs.splice(0)
+      const cost = transactions.reduce((total, cost) => ({ documents: total.documents + cost.documents,
+        ranges: total.ranges + cost.ranges, writes: total.writes + cost.writes }), { documents: 0, ranges: 0, writes: 0 })
+      return { ...cost, transactions: transactions.length }
+    }
+    const firstLesson = await measure(first!, 'ready')
+    const secondLesson = await measure(second!, 'ready')
+    expect(fetch).toHaveBeenCalledTimes(4)
+    expectWorkerParity('initialSessionSecondLease', leases[1], devGolden.initialSessionSecondLease)
+    expectOrdinaryEffects('initialSessionGenerationWorkflow', before, await captureOrdinaryState(t))
+    const measured = { acceptance, firstLesson, secondLesson, deadline: null, scheduled: (await scheduledWork()).length }
+    expectWorkerParity('initialSessionGenerationWorkflow', measured, devGolden.initialSessionGenerationWorkflow)
+  })
+
   test.each(['draft', 'accepted'] as const)('source purge preserves %s scheduling snapshots, projection, acceptance and reflow', async state => {
     vi.useFakeTimers()
     vi.setSystemTime(Date.parse('2030-09-01T12:00:00Z'))

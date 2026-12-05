@@ -1,8 +1,21 @@
 import type { ADAPTIVE_LEARN_EXPORT_COLLECTIONS } from '../../shared/adaptive-learn-storage-manifest'
 import type { LEARN_MEASUREMENT_COLLECTIONS } from '../../shared/learn-v2-measurement-storage-manifest'
+import type { Doc } from '../_generated/dataModel'
+import type { MutationCtx } from '../_generated/server'
 
 type RegisteredCollection = typeof ADAPTIVE_LEARN_EXPORT_COLLECTIONS[number] | typeof LEARN_MEASUREMENT_COLLECTIONS[number]
 type ContentKind = 'metadata' | 'content' | 'response_body' | 'legacy_response'
+
+export const PILOT_EXPORT_FLAGS = {
+  learnSeparationProofs: 'hasPilotProofs',
+  learnPilotStimulusExposures: 'hasPilotStimulusHistory',
+} as const satisfies Record<string, keyof Doc<'users'>>
+
+export async function setPilotExportFlag(ctx: Pick<MutationCtx, 'db'>, userId: string, collection: keyof typeof PILOT_EXPORT_FLAGS, present: true | undefined) {
+  const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+  const field = PILOT_EXPORT_FLAGS[collection]
+  if (user && user[field] !== present) await ctx.db.patch(user._id, { [field]: present })
+}
 
 // One inventory for both export paths. Content includes saved work, source
 // downloads, free-form descriptions, prompts, feedback, transcripts and caches.
@@ -32,6 +45,8 @@ export const PERSONAL_EXPORT_COLLECTION_POLICY = {
   learnArtifactLineageOrigins: 'metadata',
   learnArtifactCaseBindings: 'metadata',
   learnArtifactValidations: 'metadata',
+  learnSeparationProofs: 'metadata',
+  learnPilotStimulusExposures: 'metadata',
   learnArtifactSourceLinks: 'metadata',
   learnMeasurementReportCells: 'metadata',
   learnMeasurementReportRows: 'metadata',
@@ -148,6 +163,25 @@ export const PERSONAL_EXPORT_COLLECTION_POLICY = {
 } as const satisfies Record<RegisteredCollection, ContentKind> & Record<string, ContentKind>
 
 export type PersonalExportCollection = keyof typeof PERSONAL_EXPORT_COLLECTION_POLICY
+const PILOT_TAGGED_EXPORT_TABLES = [
+  'learningVoids', 'learnBlueprints', 'learnBlueprintRevisions', 'learnObjectives', 'learnSourceIdentities',
+  'learnSourceSnapshots', 'learnSourceExcerpts', 'learnObjectiveSources', 'learnClaimSupports', 'studyPlans',
+  'studyPlanRevisions', 'studySessions', 'studySessionRetrievalObjectives', 'sessionContentBlocks', 'sessionContentClaims',
+  'learnJobs', 'learnLifecycleReceipts', 'learnPlanCommandReceipts', 'learnPlanAuditEvents', 'masteryAttempts', 'masteryRecords',
+  'learningThreads', 'learningThreadActivities', 'learningThreadArtifacts', 'learnActivityEvidenceLinks', 'learnActivityDecisions',
+  'learnActivityEvents', 'learnActivityCommandReceipts', 'learnAdaptiveThreadDeletionJobs',
+  'learnMeasurementDueWork', 'courseSections',
+] as const satisfies readonly PersonalExportCollection[]
+
+const taggedExportTables = new Set<string>(PILOT_TAGGED_EXPORT_TABLES)
+export function hasPilotExportTag(table: string): table is typeof PILOT_TAGGED_EXPORT_TABLES[number] {
+  return taggedExportTables.has(table)
+}
+
+export function partitionsPilotExport(table: string) {
+  return table === 'folders' || table === 'sessionContent' || hasPilotExportTag(table)
+}
+
 export type PersonalExportContentCollection = {
   [Table in PersonalExportCollection]: typeof PERSONAL_EXPORT_COLLECTION_POLICY[Table] extends 'metadata' ? never : Table
 }[PersonalExportCollection]

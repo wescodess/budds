@@ -312,6 +312,75 @@ describe('versioned report computation', () => {
     expect(report.missingOutcomeBounds).toEqual(endpoint === 'cold' ? { lower: -100, upper: 100 } : { lower: -60, upper: 40 })
   })
 
+  it.each([
+    { removal: 'cold source purge', purged: 'cold', gainBounds: { lower: -100, upper: 100 }, checked: 1, replacementPairs: 0 },
+    { removal: 'delayed source purge', purged: 'delayed', gainBounds: { lower: -60, upper: 40 }, checked: 0, replacementPairs: 1 },
+    { removal: 'proof withdrawal', purged: null, gainBounds: { lower: -100, upper: 100 }, checked: 0, replacementPairs: 0 },
+  ] as const)('keeps historical cold and delayed counters after a post-close $removal', async ({ purged, gainBounds, checked, replacementPairs }) => {
+    const { episode, day30, claim, watermark } = await measurementReportIdentityFixture(true)
+    watermark.dueWorkThrough = Date.UTC(2026, 10, 2)
+    episode.delayed!.masteryEligible = true
+    claim.result = episode.delayed
+    claim.unresolvedReason = null
+    const build = async () => buildLearningMeasurementReport(await computationInput([watermark, episode, day30, claim]))
+    const before = await build()
+    const priorGain = cell(before)
+    const priorClaim = cell(before, 'false_mastery_next_delayed.v1')
+    expect(priorGain.counts).toMatchObject({ validColdScores: 1, validDelayedScores: 1, comparablePairs: 1 })
+    expect(priorClaim.counts).toMatchObject({ checkedClaims: 1, failedClaims: 1 })
+    expect(priorGain.replacements).toMatchObject({ withValidReplacement: 1, withComparableReplacement: 1 })
+
+    if (purged === 'cold') {
+      episode.cold!.evidenceExcludedBySource = true
+      day30.cold!.evidenceExcludedBySource = true
+    } else if (purged === 'delayed') episode.delayed!.evidenceExcludedBySource = true
+    else for (const row of [episode, day30, claim]) row.evidenceExcludedByWithdrawal = true
+
+    const after = await build()
+    const gain = cell(after)
+    const first = cell(after, 'false_mastery_next_delayed.v1')
+    expect(gain.counts).toEqual({ ...priorGain.counts, comparablePairs: 0, scoredEvidenceExcluded: 1,
+      distinctLearners: { ...priorGain.counts.distinctLearners, comparablePairs: 0 } })
+    expect(first.counts).toEqual({ ...priorClaim.counts, checkedClaims: checked, failedClaims: checked,
+      ...(!checked ? { scoredEvidenceExcluded: 1 } : {}),
+      distinctLearners: { ...priorClaim.counts.distinctLearners, checkedClaims: checked, failedClaims: checked } })
+
+    for (const { prior, rebuilt, paired, purgedEvidence } of [
+      { prior: priorGain, rebuilt: gain, paired: 0, purgedEvidence: purged ? 1 : 0 },
+      { prior: priorClaim, rebuilt: first, paired: checked, purgedEvidence: purged === 'delayed' ? 1 : 0 },
+    ]) {
+      expect(rebuilt.attritionByStartingBand).toEqual({ ...prior.attritionByStartingBand,
+        from40To80: { population: 1, accepted: 1, validScored: 1, paired } })
+      expect(rebuilt.allocations).toEqual(prior.allocations)
+      expect(rebuilt.instrumentation).toEqual(prior.instrumentation)
+      expect(rebuilt.legacyIndependentAudit).toEqual(prior.legacyIndependentAudit)
+      expect(rebuilt.sourceAccounting).toEqual({ ...prior.sourceAccounting,
+        purgedEvidence: { ...prior.sourceAccounting.purgedEvidence, affected: purgedEvidence } })
+      expect(rebuilt.sensitivity.excludingFlagged).toMatchObject({ population: 1, observed: paired, contributingLearners: paired })
+    }
+    expect(gain).toMatchObject({ observedValue: null, allEligibleValue: null, missingOutcomeBounds: gainBounds })
+    const claimValue = checked ? 1 : null
+    expect(first).toMatchObject({ observedValue: claimValue, allEligibleValue: claimValue, missingOutcomeBounds: { lower: checked, upper: 1 } })
+    const { secondary: _before, ...replacementCounts } = priorGain.replacements
+    const { secondary, ...rebuiltReplacementCounts } = gain.replacements
+    expect(rebuiltReplacementCounts).toEqual({ ...replacementCounts, withComparableReplacement: replacementPairs })
+    expect(secondary).toMatchObject({ population: 1, observed: replacementPairs, contributingLearners: replacementPairs,
+      observedValue: replacementPairs ? -20 : null })
+    expect(cell(after, 'verified_learning_gain.v1', 30).sourceAccounting.purgedEvidence.affected).toBe(purged ? 1 : 0)
+  })
+
+  it('keeps a predeclared replacement valid after its score is excluded from both gain estimates', async () => {
+    const { episode, watermark } = await measurementReportIdentityFixture()
+    watermark.dueWorkThrough = Date.UTC(2026, 10, 2)
+    episode.replacementPolicy = { kind: 'predeclared', protocolVersion: 'protocol.v1', ruleVersion: 'replacement.v1', ruleDigest: `sha256:${'c'.repeat(64)}` }
+    episode.replacement!.evidenceExcludedBySource = true
+    const report = cell(await buildLearningMeasurementReport(await computationInput([watermark, episode])))
+    expect(report).toMatchObject({ observedValue: null, allEligibleValue: null, missingOutcomeBounds: { lower: -60, upper: 40 },
+      counts: { validColdScores: 1, validDelayedScores: 1, comparablePairs: 0, scoredEvidenceExcluded: 1, dispositions: { valid_scored: 1 } },
+      replacements: { originalPopulation: 1, withLinkedReplacement: 1, withAcceptedReplacement: 1, withValidReplacement: 1,
+        withComparableReplacement: 0, primaryIncludedPairs: 0, secondary: { population: 1, observed: 0, observedValue: null } } })
+  })
+
   it('retains a permitted immutable outcome after body loss', async () => {
     const source = await computationEpisode(1)
     source.episode.reasonCodes = ['body_purged']
@@ -631,4 +700,13 @@ it.each(['system_due_work_late', 'system_check_capacity'])('counts a never-playa
   expect(lateCell.reasonCodes).toContain(reason)
   expect(lateCell.reasonCodes).not.toContain('unknown_prior_state')
   expect(missedCell.reasonCodes).not.toContain(reason)
+})
+
+it.each(['system_due_work_late', 'system_check_capacity'] as const)('preserves the cold disposition on a saved snapshot with %s', async reason => {
+  const { episode, watermark } = await computationEpisode(1, { cold: null, delayed: null })
+  const saved = learnReportEpisodeSnapshotSchema.parse({ ...episode, coldClosureReason: reason, disposition: 'missing_cold', reasonCodes: [reason] })
+  const result = cell(await buildLearningMeasurementReport(await computationInput([watermark, saved])))
+  expect(result.counts).toMatchObject({ maturedEpisodes: 1, comparablePairs: 0,
+    dispositions: { missing_cold: 1, missing_delayed: 0 } })
+  expect(result.reasonCodes).toContain(reason)
 })

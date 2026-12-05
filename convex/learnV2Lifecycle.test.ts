@@ -221,10 +221,30 @@ describe('Learn V2 foundational lifecycle', () => {
         ids.push(created!._id)
       }
       const first = await owner.query(api.learnV2Lifecycle.listLearningVoids, { paginationOpts: { cursor: null, numItems: 50 } })
-      const second = await owner.query(api.learnV2Lifecycle.listLearningVoids, { paginationOpts: { cursor: first.continueCursor, numItems: 50 } })
+      const userId = identity.tokenIdentifier
+      const devPage = await t.run(ctx => ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId))
+        .paginate({ cursor: null, numItems: 8 }))
+      expect(first.continueCursor).toBe(devPage.continueCursor)
+      await t.run(async ctx => {
+        const pilotFolderId = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
+        const now = Date.now()
+        const pilotVoidId = await ctx.db.insert('learningVoids', { userId, folderId: pilotFolderId, title: 'Pilot', pilotScoped: true,
+          status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+        await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId: pilotFolderId, learningVoidId: pilotVoidId })
+        const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+        await ctx.db.patch(user._id, { hasPilotAuthority: true })
+      })
+      const second = await owner.query(api.learnV2Lifecycle.listLearningVoids, { paginationOpts: { cursor: devPage.continueCursor, numItems: 50 } })
       expect(first.page).toHaveLength(8)
       expect(second.page).toHaveLength(1)
       expect([...first.page, ...second.page].map(row => row._id).sort()).toEqual(ids.sort())
+      const partitioned = await owner.query(api.learnV2Lifecycle.listLearningVoids, { paginationOpts: { cursor: null, numItems: 50 } })
+      expect(partitioned).toMatchObject({ page: first.page, continueCursor: expect.stringMatching(/^pilot-ordinary-v1:/) })
+      await expect(owner.query(api.learnV2Lifecycle.listLearningVoids, { paginationOpts: { cursor: partitioned.continueCursor, numItems: 50 } }))
+        .resolves.toMatchObject({ page: second.page, isDone: true })
+      await t.run(ctx => ctx.db.delete(devPage.page.at(-1)!._id))
+      await expect(owner.query(api.learnV2Lifecycle.listLearningVoids, { paginationOpts: { cursor: devPage.continueCursor, numItems: 50 } }))
+        .resolves.toMatchObject({ page: second.page, isDone: true })
     }
     finally {
       if (previous === undefined) delete process.env.LEARN_V2_ENABLED

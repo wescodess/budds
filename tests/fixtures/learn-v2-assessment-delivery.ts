@@ -157,7 +157,8 @@ export async function assessmentDeliveryFixture(options: { core?: 2 | 3, reserve
 export type DeliveryTeachingShape = { claims: number, supports: number, sources?: number, extraSupports?: number, excerpt?: string,
   blockContents?: Partial<Record<(typeof LEARN_V2_MASTERY_LOOP_BLOCKS)[number], string>> }
 
-export async function publishDeliveryTeaching(f: Pick<Awaited<ReturnType<typeof assessmentDeliveryFixture>>, 't' | 'graph'>, shape?: DeliveryTeachingShape) {
+export async function publishDeliveryTeaching(f: Pick<Awaited<ReturnType<typeof assessmentDeliveryFixture>>, 't' | 'graph'>, shape?: DeliveryTeachingShape,
+  rendered?: import('../../shared/learn-v2-session-content').LearnV2SessionContentCandidate) {
   const session = await f.t.run(ctx => ctx.db.get(f.graph.studySessionId))
   if (!session) throw new Error('Missing teaching session')
   const userId = session.userId
@@ -184,7 +185,7 @@ export async function publishDeliveryTeaching(f: Pick<Awaited<ReturnType<typeof 
     type: 'session_content_generation', status: 'running', revision: 1, providerResponseModel: 'synthetic/model', idempotencyKey: 'synthetic-teaching-job', inputDigest: `sha256:${'a'.repeat(64)}`,
     expectedVoidRevision: 2, expectedBlueprintRecordRevision: 1, expectedSessionRevision: 1, attempts: 1,
     leaseToken: 'synthetic-teaching-lease', leaseExpiresAt: Date.now() + 60_000, dispatchSupportingSourceSnapshotIds: sources.map(row => row.sourceSnapshotId) }))
-  const candidate = { version: 'learn-v2.session-content.v1', generatorVersion: 'synthetic.teaching.v1', assessmentRubric: rubric,
+  const candidate = rendered ?? { version: 'learn-v2.session-content.v1', generatorVersion: 'synthetic.teaching.v1', assessmentRubric: rubric,
     blocks: LEARN_V2_MASTERY_LOOP_BLOCKS.map((kind, order) => ({ order, kind,
       content: shape?.blockContents?.[kind] ?? (kind === 'faded_example'
         ? 'TEACHING-CANARY-faded_example: A workshop has four rows with eight chairs each. Calculate the seating capacity.'

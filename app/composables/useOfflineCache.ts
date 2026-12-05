@@ -22,6 +22,7 @@ const PRIMARY_KEY = 'primary'
 export interface CachedSection {
   sectionId: string
   courseId: string
+  scope?: { folderId: string, kind: 'ordinary' | 'pilot' }
   title: string
   contentBlocks: Array<{
     type: 'text' | 'quiz' | 'flashcard' | 'audio'
@@ -422,8 +423,24 @@ export async function clearOfflineData(): Promise<void> {
   migrationPromise = null
 }
 
-export function useOfflineCache() {
+type SectionReplayAuthority = (sectionId: string) => Promise<Omit<CachedSection, 'cachedAt'> | null>
+
+function sectionReplayAuthority(): SectionReplayAuthority {
+  const router = tryUseNuxtApp()?.$router
+  return async sectionId => {
+    const { id: folderId, courseId, sectionId: currentSectionId } = router?.currentRoute.value.params ?? {}
+    if (typeof folderId !== 'string' || typeof courseId !== 'string' || currentSectionId !== sectionId) return null
+    const current = await $fetch<Omit<CachedSection, 'cachedAt'> | null>('/api/learn/section-cache-payload', {
+      query: { sectionId, courseId, folderId }, cache: 'no-store', retry: 0,
+    })
+    const params = router?.currentRoute.value.params
+    return params?.id === folderId && params.courseId === courseId && params.sectionId === sectionId ? current : null
+  }
+}
+
+export function useOfflineCache(readAuthority?: SectionReplayAuthority) {
   const cacheStatus = ref<Map<string, boolean>>(new Map())
+  const authorizeReplay = readAuthority ?? sectionReplayAuthority()
 
   async function cacheSectionContent(
     sectionId: string,
@@ -431,6 +448,7 @@ export function useOfflineCache() {
     title: string,
     contentBlocks: CachedSection['contentBlocks'],
     audioUrls: string[],
+    scope?: CachedSection['scope'],
   ): Promise<void> {
     const revision = courseRevisions.get(courseId)
     const cleared = clearRevision
@@ -438,15 +456,25 @@ export function useOfflineCache() {
     const deletion = courseDeletions.get(courseId)
     if (deletion) await deletion
     if (!current()) return
-    await storeSection({ sectionId, courseId, title, contentBlocks, cachedAt: Date.now() }, current)
+    await storeSection({ sectionId, courseId, ...(scope ? { scope } : {}), title, contentBlocks, cachedAt: Date.now() }, current)
     await cacheAudioUrls(audioUrls, current)
     if (!current()) return
     revokedCourses.delete(courseId)
     cacheStatus.value.set(sectionId, true)
   }
 
-  async function getCachedSection(sectionId: string): Promise<CachedSection | null> {
-    return await getSection(sectionId)
+  async function getCachedSection(sectionId: string, routeScope?: { folderId: string, courseId: string }): Promise<CachedSection | null> {
+    const revision = cacheRevision
+    const cached = await getSection(sectionId)
+    if (!cached) return null
+    if (routeScope && (cached.courseId !== routeScope.courseId || cached.scope && cached.scope.folderId !== routeScope.folderId)) return null
+    if (cached.scope?.kind !== 'pilot') return cached
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return null
+    const current = await authorizeReplay(sectionId).catch(() => null)
+    if (!current || revision !== cacheRevision || cached.sectionId !== current.sectionId || cached.courseId !== current.courseId
+      || current.scope?.kind !== 'pilot' || cached.scope.folderId !== current.scope.folderId
+      || cached.title !== current.title || JSON.stringify(cached.contentBlocks) !== JSON.stringify(current.contentBlocks)) return null
+    return cached
   }
 
   async function checkCacheStatus(sectionIds: string[]): Promise<Map<string, boolean>> {

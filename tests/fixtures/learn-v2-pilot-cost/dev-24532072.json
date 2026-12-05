@@ -1,0 +1,346 @@
+{
+  "base": "245320726c088cfc9fc3dfaebab3bd85f82d69fa",
+  "sha256": {
+    "withheld operational export pagination": "c149412150974d5189e64a6d692738f0a6b3be952dbfede6e76447354e8f391e",
+    "ordinary thread history resume": "ef267f22deb71bfad694fbadc39f008253ee64abe97c7b8610f04681e6a35f69",
+    "setReferenceScope with 512 references": "b6b05161528b27aadea6dc35d1ee741389b6d299e7a2ba4244f386ad14a6cb92",
+    "setReferenceScope with 2,047 references": "6f3e606ac558f0923734972e5d68fdd352333de6e65eda93beee848b7574650c",
+    "resolveScope with 1,365 folders": "3898f727f3ab65fb5c8e64ef4353a4584c3dacccde82b960f23d51e68b9bfef7",
+    "scoped chat with 1,365 folders": "ee78b9e119a4a18e0b226cb23f2f3fef888530bfada863ea2f75ffd24ab35cc5",
+    "root folders at 50": "6e08321a5e8484d4308a7448361bb646697adf472ea620b7927f776dfb098a8b",
+    "all folders at 500": "ac8ae82ebb5449b5b7062c3821c38a73b313c6645310578566216ca9564d8b89",
+    "quiz detail at 200 questions": "419c205525c923ee6a411d0a7586f3008e826553150767af674d25d45c882d23",
+    "quiz folder at 100 quizzes": "2acacbc4800222d94ce2be102d929d86f78b6b262224532ff4066793d530bd03",
+    "conversation detail, list and replay at 500 messages": "0a704518d134ac7d1c47f8c9ebbebb55645dda4afaece8c9023b3eb3079ffd28",
+    "large task detail at 1,023 KiB": "56e47d404dd2af8b1b1576ff56cfa062fa4be0c5bfad460c9a9ab45ad0f8e48a",
+    "course detail": "e90509d33839c31b67790287862d7d2dbf785a984f894bbf5c44b8c5d15e6df6",
+    "flashcard room at 200 cards": "c69e89e11a9af413b40fceeb2e66d4b5199098f468db4627a267cab001ad4af0",
+    "audio detail and interjection metadata": "2926d4fc14b55e2f90a72243eb849daaf88f057516cfac59b9c42be6813900f0",
+    "scoped help admission and delivery at 64 references, responses off": "a0f07145aad3343a530cb4d658cff884fea84ad4df605f8e6b7f814f0f63eab4",
+    "scoped help admission and delivery at 64 references, responses on": "a0f07145aad3343a530cb4d658cff884fea84ad4df605f8e6b7f814f0f63eab4",
+    "scoped help with an open ordinary check": "c519f9a17f12a54deced012a64d9170b335b7c739801c8388cf6693fad424c4c",
+    "personal export with 8 × 1023 KiB tasks, responses off": "51f7fe3074e4fde5565679edc9994fd7c26176ca5eeeea85b55611ecc9eec8c4",
+    "personal export with 8 × 1023 KiB tasks, responses on": "782a4a3191d37364d46aba38dddb33e2cbcd7521f41de7a43cd4ab751e4e6e5a",
+    "ordinary ZIP, responses off": "40e754872e796e56d48e5bf106e66f197b5950b69dd6aee7ad2c0fc201a89653",
+    "ordinary ZIP, responses on": "e13d842e6f4ceda96cdad92448d5fe72b514e79b253da051392ad1c6fe8b8b30",
+    "courses at 100": "01d217815532c8212598090a7d20be556a2281f7d6056c144d0d2f31dc92a456",
+    "due review items at 200": "a1352d46824cf7a4ff227e2b81875668e7d72fb9bb4557635039dd5289763952",
+    "Hub at 32 Voids": "8cefa0bbda59a0e20da3af55c8678e03e32e28e6be4e4401946a9536066d3d13",
+    "Current Mission at 32 Voids": "db634932a2c0adaf9e5638a22b08e6ba9358e491962ce0a69c1e2fe933976f19",
+    "first ordinary check grant": "d27405e55d72d9018e2fda5141ae4af04ad71bf9b9b6e6045d5c8550ef197dbb",
+    "Today at 128 sessions": "4aeb652d8364a9f6c602c89fd2ca02899e1c89b71b26149f6f8278a3cf140d6b",
+    "Today check pointers across two pages": "fec9f0d18471401e70e20d81b024ec00d8aaf7201c2e6261d4ffdcdb19815077",
+    "Today resumes a dev cursor": "5bcbd22dcedf9292235b7f913b6d0c1e8dcab707f6473f8c941b2bf5e315f9d5"
+  },
+  "reads": {
+    "withheld operational export pagination": {
+      "ranges": 215,
+      "rows": 24
+    },
+    "ordinary thread history resume": {
+      "ranges": 4,
+      "rows": 10
+    },
+    "setReferenceScope with 512 references": {
+      "ranges": 770,
+      "rows": 770
+    },
+    "setReferenceScope with 2,047 references": {
+      "ranges": 4096,
+      "rows": 4096
+    },
+    "resolveScope with 1,365 folders": {
+      "ranges": 4096,
+      "rows": 1365
+    },
+    "scoped chat with 1,365 folders": {
+      "ranges": 4096,
+      "rows": 1365
+    },
+    "root folders at 50": {
+      "ranges": 2,
+      "rows": 50
+    },
+    "all folders at 500": {
+      "ranges": 2,
+      "rows": 500
+    },
+    "quiz detail at 200 questions": {
+      "ranges": 3,
+      "rows": 201
+    },
+    "quiz folder at 100 quizzes": {
+      "ranges": 104,
+      "rows": 301
+    },
+    "conversation detail, list and replay at 500 messages": {
+      "ranges": 9,
+      "rows": 1004
+    },
+    "large task detail at 1,023 KiB": {
+      "ranges": 2,
+      "rows": 1
+    },
+    "course detail": {
+      "ranges": 2,
+      "rows": 1
+    },
+    "flashcard room at 200 cards": {
+      "ranges": 3,
+      "rows": 201
+    },
+    "audio detail and interjection metadata": {
+      "ranges": 6,
+      "rows": 4
+    },
+    "scoped help admission and delivery at 64 references, responses off": {
+      "ranges": 4,
+      "rows": 0
+    },
+    "scoped help admission and delivery at 64 references, responses on": {
+      "ranges": 12,
+      "rows": 0
+    },
+    "scoped help with an open ordinary check": {
+      "ranges": 14,
+      "rows": 8
+    },
+    "personal export with 8 × 1023 KiB tasks, responses off": {
+      "ranges": 89,
+      "rows": 15
+    },
+    "personal export with 8 × 1023 KiB tasks, responses on": {
+      "ranges": 97,
+      "rows": 23
+    },
+    "ordinary ZIP, responses off": {
+      "ranges": 5811,
+      "rows": 410
+    },
+    "ordinary ZIP, responses on": {
+      "ranges": 5940,
+      "rows": 420
+    },
+    "courses at 100": {
+      "ranges": 2,
+      "rows": 100
+    },
+    "due review items at 200": {
+      "ranges": 2,
+      "rows": 200
+    },
+    "Hub at 32 Voids": {
+      "ranges": 131,
+      "rows": 97
+    },
+    "Current Mission at 32 Voids": {
+      "ranges": 7,
+      "rows": 35
+    },
+    "first ordinary check grant": {
+      "ranges": 54,
+      "rows": 61
+    },
+    "Today at 128 sessions": {
+      "ranges": 1044,
+      "rows": 1026
+    },
+    "Today check pointers across two pages": {
+      "ranges": 340,
+      "rows": 313
+    },
+    "Today resumes a dev cursor": {
+      "ranges": 206,
+      "rows": 186
+    }
+  },
+  "legacyTodayCursorSha256": {
+    "5": "fd7f826994e032b309bd43cf75d4d3f0a0579cee4b3f2087fb2e4f0707fb96fe",
+    "7": "37ba8f5bb773b819ed0199480c6ce5cfa45e900fb48833d324b7816144b94448",
+    "9": "87cb1dc399930b8bcc472127a68c79d92b5ff0d6a402606c9656935306ea95d6"
+  },
+  "legacyTodayResumeAfterDeletion": {
+    "ranges": 206,
+    "rows": 186
+  },
+  "initialSessionSecondLease": {
+    "documents": 11,
+    "ranges": 12,
+    "writes": 1
+  },
+  "initialSessionGenerationWorkflow": {
+    "acceptance": {
+      "documents": 19,
+      "ranges": 17,
+      "writes": 11
+    },
+    "firstLesson": {
+      "documents": 58,
+      "ranges": 58,
+      "writes": 20,
+      "transactions": 7
+    },
+    "secondLesson": {
+      "documents": 58,
+      "ranges": 58,
+      "writes": 20,
+      "transactions": 7
+    },
+    "deadline": null,
+    "scheduled": 2
+  },
+  "personalExportAuthorizationPages": [
+    {
+      "ranges": 54,
+      "rows": 12
+    },
+    {
+      "ranges": 46,
+      "rows": 5
+    }
+  ],
+  "ordinaryArchivePages": {
+    "resultDigest": "sha256:82f02152dcb08afa71a52e0c7b7cdbd1f8658f9b5c87b7f771ae927b854c4be3",
+    "default": {
+      "ranges": 43,
+      "rows": 2
+    },
+    "exceptions": [
+      {
+        "ranges": 42,
+        "rows": 2,
+        "collections": [
+          "learnMeasurementReportCells",
+          "learnMeasurementReportRows",
+          "learnMeasurementReportRuns"
+        ]
+      },
+      {
+        "ranges": 43,
+        "rows": 3,
+        "collections": [
+          "learnAssessmentExposures",
+          "folders"
+        ]
+      }
+    ]
+  },
+  "reportPages": {
+    "watermarks": {
+      "documents": 12,
+      "ranges": 9,
+      "sha256": "d2ed6c6f38093e9bc74d0e8a2c0429f6f1b25996b82f9ebc3aca2426904bbbb4"
+    },
+    "content": {
+      "documents": 12,
+      "ranges": 9,
+      "sha256": "7f3c725c7d48c77b273afd23fe3623a45e818daf4963bd487eb17b60b13e6d88"
+    },
+    "purgeAfterClose": {
+      "documents": 25,
+      "ranges": 24,
+      "evidence": [
+        [
+          false,
+          false
+        ]
+      ]
+    }
+  },
+  "sessionContentRecovery": {
+    "documents": 80,
+    "ranges": 10,
+    "result": {
+      "blocked": 8,
+      "recovered": 24
+    },
+    "writes": 40
+  },
+  "ordinaryResponseRejection": {
+    "ranges": 16,
+    "rows": 10,
+    "writes": 1,
+    "result": {
+      "kind": "rejected",
+      "reasonCode": "stale_revision",
+      "version": "learn-v2.responses.v1"
+    }
+  },
+  "ordinaryDueWorkSweep": {
+    "ranges": 6,
+    "result": {
+      "continued": true,
+      "scheduledLearners": 5,
+      "status": "scheduled",
+      "visited": 5
+    },
+    "rows": 13,
+    "writes": 7
+  },
+  "ordinaryAssignmentWork": {
+    "ranges": 31,
+    "result": null,
+    "rows": 25,
+    "writes": 15
+  },
+  "ordinaryStaleAudioReconciliation": {
+    "ranges": 3,
+    "result": {
+      "failed": 1
+    },
+    "rows": 4,
+    "writes": 2
+  },
+  "ordinaryStaleAudioBatch": {
+    "ranges": 4,
+    "result": {
+      "failed": 2
+    },
+    "rows": 8,
+    "writes": 4
+  },
+  "ordinaryCalendarCourseSync": [
+    {
+      "ranges": 1,
+      "rows": 25,
+      "writes": 0
+    },
+    {
+      "ranges": 1,
+      "rows": 1,
+      "writes": 0
+    }
+  ],
+  "ordinaryPurgesOff": {
+    "response": {
+      "ranges": 5,
+      "result": null,
+      "rows": 8,
+      "writes": 5
+    },
+    "source": {
+      "ranges": 10,
+      "result": {
+        "pending": true
+      },
+      "rows": 13,
+      "writes": 4
+    }
+  },
+  "ordinaryPurgesOn": {
+    "response": {
+      "ranges": 5,
+      "result": null,
+      "rows": 8,
+      "writes": 5
+    },
+    "source": {
+      "ranges": 10,
+      "result": {
+        "pending": true
+      },
+      "rows": 13,
+      "writes": 4
+    }
+  }
+}

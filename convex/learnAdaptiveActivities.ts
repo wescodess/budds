@@ -1,5 +1,5 @@
 import { v, type Infer } from 'convex/values'
-import { internalMutation, internalQuery, type MutationCtx } from './_generated/server'
+import { internalMutation, internalQuery, type MutationCtx } from './lib/pilotSpaceFunctions'
 import type { Doc } from './_generated/dataModel'
 import { commitAdaptiveActivityPlanValidator } from '../shared/adaptive-learn-storage-manifest'
 import {
@@ -11,6 +11,7 @@ import { projectAdaptiveClaimAuthority } from '../shared/adaptive-claim-adapter'
 import { requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
 import { loadAdaptiveClaimGraph, loadAdaptiveClaimProjection } from './lib/adaptiveClaimProjection'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
+import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
 import { AdaptiveCommandConflict, executeAdaptiveThreadCommand } from './learnAdaptiveCommands'
 import { writeLearnActivityEvent } from './lib/learnAdaptiveEvents'
 import { reasonTextForActivity } from '../shared/learn-adaptive-controls'
@@ -264,6 +265,7 @@ export const replayActivityPlan = internalQuery({
       .withIndex('by_userId_and_activityId', q => q.eq('userId', userId).eq('activityId', args.activityId))
       .unique()
     if (!row) return { ok: false as const, reason: 'activity_not_found' as const }
+    await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreadActivities', id: row._id }], row.userId)
     if (row.activityClass === 'factual') {
       const thread = await ctx.db.get(row.threadId)
       if (!thread || thread.userId !== userId) return { ok: false as const, reason: 'activity_not_found' as const }

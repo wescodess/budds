@@ -4,14 +4,15 @@ import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { assertAudioTeaching, assertInterjectionTeaching, interjectionAnswerAvailable, publishTeaching } from './lib/learnV2AssessmentLineage'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, mutation, query } from './_generated/server'
+import { internalMutation, mutation, pilotInternalMutation, pilotMutation, pilotQuery, query } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { interjectionUtteranceVerificationId } from '../shared/audio-overview-grounding'
 import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../shared/audio-overview-profile'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
-import { AUDIO_OVERVIEW_MAX_EXPLICIT_SOURCES, todayUtcYmd } from './lib/audioOverviewPolicy'
+import { AUDIO_OVERVIEW_MAX_EXPLICIT_SOURCES, interjectionAudioObjectKey, todayUtcYmd } from './lib/audioOverviewPolicy'
 import { requireAudioOverviewOrchestrationCredential } from './lib/audioOverviewOrchestrationAuth'
+import { assertStoredOrdinaryScope, isPilotTarget } from './lib/learnV2PilotBoundary'
 
 const MAX_UTTERANCES = 4
 const MAX_SOURCES_PER_UTTERANCE = 4
@@ -82,6 +83,7 @@ async function requireOwnedInterjection(
 ) {
   const interjection = await ctx.db.get(interjectionId)
   if (!interjection || interjection.userId !== userId) throw new Error('Interjection not found')
+  assertStoredOrdinaryScope(interjection)
   return interjection
 }
 
@@ -114,7 +116,7 @@ async function stageDeterministicArtifactCleanup(
   ctx: MutationCtx,
   interjection: Doc<'audioOverviewInterjectionsV2'>,
 ) {
-  const objectKey = `audio-overviews/jobs/${interjection.jobId}/interjections/${interjection._id}.wav`
+  const objectKey = interjectionAudioObjectKey(interjection.jobId, interjection._id)
   const existingCleanup = await ctx.db
     .query('pendingCleanup')
     .withIndex('by_r2Key', q => q.eq('r2Key', objectKey))
@@ -175,7 +177,7 @@ export const reserve = mutation({
         .eq('idempotencyKey', args.idempotencyKey))
       .unique()
     if (existing) {
-      if (['rendering', 'ready'].includes(existing.status)) await assertInterjectionTeaching(ctx, userId, existing)
+      if (['rendering', 'ready'].includes(existing.status)) await assertInterjectionTeaching(ctx, userId, existing, overview)
       if (existing.question !== question) throw new Error('Interjection idempotency key was already used')
       return {
         duplicate: true,
@@ -251,7 +253,7 @@ export const reserve = mutation({
 })
 
 /** Atomically elects one synchronous request to perform the paid script step. */
-export const claimScripting = mutation({
+export const claimScripting = pilotMutation({
   args: { interjectionId: v.id('audioOverviewInterjectionsV2'), orchestrationToken: v.string() },
   handler: async (ctx, args) => {
     requireAudioOverviewOrchestrationCredential(args.orchestrationToken)
@@ -274,7 +276,7 @@ export const claimScripting = mutation({
   },
 })
 
-export const startRendering = mutation({
+export const startRendering = pilotMutation({
   args: {
     interjectionId: v.id('audioOverviewInterjectionsV2'),
     orchestrationToken: v.string(),
@@ -402,7 +404,7 @@ export const startRendering = mutation({
 })
 
 /** Records the single paid Gemini attempt before the Worker is called. */
-export const claimRenderingAttempt = mutation({
+export const claimRenderingAttempt = pilotMutation({
   args: { interjectionId: v.id('audioOverviewInterjectionsV2'), orchestrationToken: v.string() },
   handler: async (ctx, args) => {
     requireAudioOverviewOrchestrationCredential(args.orchestrationToken)
@@ -423,7 +425,7 @@ export const claimRenderingAttempt = mutation({
   },
 })
 
-export const expireStaleAttempt = internalMutation({
+export const expireStaleAttempt = pilotInternalMutation({
   args: {
     interjectionId: v.id('audioOverviewInterjectionsV2'),
     phase: v.union(v.literal('scripting'), v.literal('rendering')),
@@ -435,7 +437,7 @@ export const expireStaleAttempt = internalMutation({
     const matches = args.phase === 'scripting'
       ? interjection.status === 'scripting' && interjection.scriptingClaimedAt === args.claimedAt
       : interjection.status === 'rendering' && interjection.renderAttemptedAt === args.claimedAt
-    if (!matches) return { expired: false }
+    if (!matches || await isPilotTarget(ctx, [{ table: 'audioOverviewInterjectionsV2', id: interjection._id }], interjection.userId)) return { expired: false }
 
     const now = Date.now()
     await ctx.db.patch(interjection._id, {
@@ -451,7 +453,7 @@ export const expireStaleAttempt = internalMutation({
   },
 })
 
-export const publish = mutation({
+export const publish = pilotMutation({
   args: {
     interjectionId: v.id('audioOverviewInterjectionsV2'),
     orchestrationToken: v.string(),
@@ -465,7 +467,7 @@ export const publish = mutation({
     if (interjection.status === 'failed') throw new Error('Interjection has failed')
     if (interjection.renderAttemptedAt === undefined) throw new Error('Interjection render attempt was not claimed')
     await assertInterjectionTeaching(ctx, userId, interjection)
-    const expectedKey = `audio-overviews/jobs/${interjection.jobId}/interjections/${interjection._id}.wav`
+    const expectedKey = interjectionAudioObjectKey(interjection.jobId, interjection._id)
     const checksum = args.artifact.checksumSha256.trim().toLowerCase()
     if (args.artifact.objectKey !== expectedKey) throw new Error('Invalid private R2 object key')
     if (!SHA256.test(checksum)) throw new Error('Invalid interjection artifact checksum')
@@ -586,19 +588,22 @@ const getForOwnerRead = defineTeachingRead({
     if (!userId) return null
     const interjection = await ctx.db.get(args.interjectionId)
     if (!interjection || interjection.userId !== userId) return null
+    assertStoredOrdinaryScope(interjection)
     return await projection(ctx, interjection, await interjectionAnswerAvailable(ctx, userId, interjection))
   },
 
 }, { hasContent: value => Boolean(value?.utterances.length) })
-export const getForOwner = query(getForOwnerRead.query)
-export const getForOwnerDelivery = mutation(getForOwnerRead.delivery)
+export const getForOwner = pilotQuery(getForOwnerRead.query)
+export const getForOwnerDelivery = pilotMutation(getForOwnerRead.delivery)
 
-export const getStatusForOwner = query({
+export const getStatusForOwner = pilotQuery({
   args: { interjectionId: v.id('audioOverviewInterjectionsV2') },
   handler: async (ctx, args) => {
     const userId = await getOptionalAuthUserId(ctx)
     const row = await ctx.db.get(args.interjectionId)
-    return userId && row?.userId === userId ? { _id: row._id, status: row.status, jobId: row.jobId, idempotencyKey: row.idempotencyKey } : null
+    if (!userId || row?.userId !== userId) return null
+    assertStoredOrdinaryScope(row)
+    return { _id: row._id, status: row.status, jobId: row.jobId, idempotencyKey: row.idempotencyKey }
   },
 })
 
@@ -722,7 +727,7 @@ export const deleteInterjectionBatch = internalMutation({
   },
 })
 
-export const fail = mutation({
+export const fail = pilotMutation({
   args: {
     interjectionId: v.id('audioOverviewInterjectionsV2'),
     orchestrationToken: v.string(),

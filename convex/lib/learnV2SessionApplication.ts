@@ -5,11 +5,13 @@ import { LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measure
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { baselineMasteryScoringArtifacts } from '../../server/utils/learn-v2-mastery-scorer'
 import { sessionMeasurementScope } from './learnV2MeasurementItems'
-import { normalizedInstructionalCaseFingerprints } from './learnV2ArtifactLineage'
+import { assessmentCasesForPair, normalizedInstructionalCaseFingerprints } from './learnV2ArtifactLineage'
+import { equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
 import { readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady'
 import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
 import { grantLearnAssessmentDeliveryForOwner } from './learnV2AssessmentDelivery'
 import { privacyDigest } from './learnV2ResponsePrivacy'
+import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
 import { insertLearnPinnedAssessment, readLearnPlanPinCatalog, releaseLearnPlanPin } from './learnV2PlanPins'
 
 export async function bindSessionApplication(ctx: MutationCtx, userId: string, session: Doc<'studySessions'>, content: Doc<'sessionContent'>, surface: 'today' | 'canvas' = 'today') {
@@ -20,7 +22,9 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
   const existing = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q =>
     q.eq('userId', userId).eq('contextPins.studySessionId', session._id)).take(2)
   if (existing.length) throw new Error('Learn application is already bound')
-  const { scope, plan } = await sessionMeasurementScope(ctx, userId, session)
+  const { scope, plan, learningVoid } = await sessionMeasurementScope(ctx, userId, session)
+  const pilotSpaceId = hasStoredPilotScope(learningVoid) ? learningVoid._id : undefined
+  if (content.pilotSpaceId !== pilotSpaceId) throw new Error('Learn application evidence unavailable')
   const sourceIds = await readLearnV2ContentEvidenceSources(ctx, userId, content, scope.learningVoidId)
   if (!sourceIds) return
   if (session.status !== 'in_progress' || session.startedSessionContentId !== content._id || !content.inputDigest || !content.generatorVersion) throw new Error('Learn application evidence unavailable')
@@ -28,9 +32,9 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
   const prompts = blocks.filter(block => block.kind === 'independent_application' && block.content)
   if (blocks.length > 16 || prompts.length !== 1 || !content.assessmentRubricSnapshot) throw new Error('Learn application prompt unavailable')
   const rubric = JSON.parse(content.assessmentRubricSnapshot) as { version: string }
-  const fingerprints = await normalizedInstructionalCaseFingerprints(prompts[0]!.content!, prompts[0]!.content!)
-  const cases = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_scenarioFingerprint_and_solutionFingerprint', q =>
-    q.eq('userId', userId).eq('scenarioFingerprint', fingerprints.scenarioFingerprint).eq('solutionFingerprint', fingerprints.solutionFingerprint)).take(2)
+  const prompt = prompts[0]!.content!
+  const fingerprints = await normalizedInstructionalCaseFingerprints(prompt, equalGroupsTeachingSolution(content.generatorVersion, prompt))
+  const cases = await assessmentCasesForPair(ctx, userId, fingerprints, pilotSpaceId)
   const caseRow = cases[0]
   if (cases.length !== 1 || !caseRow || caseRow.usageClass !== 'instructional' || caseRow.reservedAt !== undefined) throw new Error('Learn application case unavailable')
   const { registry } = await getLearnMeasurementScorer()
@@ -40,6 +44,7 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
   const supports = []
   for (const claim of claims) supports.push(...await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id)).take(9))
   const now = Date.now()
+  if (pilotSpaceId) ctx = await withPilotMembership(ctx, userId, pilotSpaceId)
   const id = await insertLearnPinnedAssessment(ctx, { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
     ...scope, scopeKind: 'v2', evidenceStatus: 'available',
     contextPins: { kind: 'session', studyPlanId: plan.studyPlanId, studyPlanRevisionId: plan._id, planRevision: plan.revision,

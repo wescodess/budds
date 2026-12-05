@@ -1294,7 +1294,7 @@ function canvasSnapshot(s: Awaited<ReturnType<typeof awaitingStartFixture>>, can
   const identities = [
     [s.threadId, '00000000000010096learningThreads'],
     [s.opportunity._id, '10103learnAssessmentOpportunities'],
-    [canvas.assessment?.submissionId, '000000000000010113learnResponses'],
+    [canvas.assessment?.submissionId, '<submission-id>'],
     [canvas.checkReceipt?.reference, 'sha256:72a7fb29d7e128d0adef343f1c2813fa16741376788ee9a7e85b75b7399d6b7d'],
   ] as const
   return identities.reduce((json, [actual, pinned]) => actual ? json.replaceAll(actual, pinned) : json, projection)

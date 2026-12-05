@@ -33,11 +33,19 @@ targetRules = ["generic-api-key"]
 paths = ['''(?:^|/)tests/capability-off-parity/efforts/[^/]+/golden\.json$''']
 
 [[allowlists]]
+description = "Deterministic idempotency keys in pilot-separation capability-off parity scenarios"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = ['''(?:^|/)tests/capability-off-parity/efforts/pilot-separation/[^/]+\.ts$''']
+regexes = ['''\bidempotencyKey\s*:\s*'[A-Za-z0-9._:-]+'(?:\s*[,}]|\s*$)''']
+
+[[allowlists]]
 description = "Synthetic Better Auth convex_jwt cookie signed with test-only parity key in captured capability-off parity golden"
 targetRules = ["jwt"]
 condition = "AND"
 regexTarget = "line"
-paths = ['''(?:^|/)tests/capability-off-parity/efforts/today-admission-ledger/golden\.json$''']
+paths = ['''(?:^|/)tests/capability-off-parity/efforts/[^/]+/golden\.json$''']
 regexes = ['''better-auth\.convex_jwt=''']
 
 [[allowlists]]

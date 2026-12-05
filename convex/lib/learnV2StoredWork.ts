@@ -1,3 +1,4 @@
+import { hasStoredPilotScope } from './learnV2PilotBoundary'
 import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { isFrozenTodayCanvasAssignment } from '../../shared/learn-v2-today-check'
@@ -100,7 +101,7 @@ export async function resolveStoredMeasurementWork(ctx: ReadCtx, target: Target)
   const phase = assessment.submissionId ? assessment.authoritativeAttemptId ? 'scored' : 'sealed'
     : !isLiveLearnPlanWork(assessment) ? 'closed' : canvas?.thread.lifecycle === 'paused' ? 'paused'
       : assessment.deliveryGrantId || assessment.phase === 'test_open' || session?.status === 'in_progress' ? 'started' : 'prepared'
-  const today = assessment.purpose.kind === 'measurement_delayed' && (hasAdmission
+  const today = !hasStoredPilotScope(assessment) && assessment.purpose.kind === 'measurement_delayed' && (hasAdmission
     || pin?.legacyCarry?.todayClose === true || !!surface && !!assignment
       && (assignment.flow === 'v2_today' || isFrozenTodayCanvasAssignment(assignment)))
   return { assessment, session, assignment, phase, authority, surface, fixed, today, pin }

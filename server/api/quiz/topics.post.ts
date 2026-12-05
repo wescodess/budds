@@ -1,10 +1,11 @@
+import { definePilotRoute } from '../../utils/pilot-space-route'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { makeConvexClient } from '../../utils/convex-client'
 import type { Id } from '../../../convex/_generated/dataModel'
 import { assertTeachingCommand, createTeachingHelpGuard, TeachingSourceError } from '../../utils/teaching-source-scope'
 const TOPIC_EXTRACTION_QUERY = 'main topics, themes, and key concepts'
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   const userId = getConvexTokenIdentifier(event)
 
   const body = await readBody<{

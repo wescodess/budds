@@ -40,7 +40,9 @@ vi.mock('convex/browser', () => {
     ConvexHttpClient: class MockConvexHttpClient {
       setAuth = mockSetAuth
       query(reference: FunctionReference<'query'>, args: unknown) {
-        return getFunctionName(reference) === 'documents:getTeachingScope' ? mockTeachingScope() : mockQuery(reference, args)
+        const name = getFunctionName(reference)
+        if (name === 'learnV2PilotSpaces:assertRouteTarget') return Promise.resolve(null)
+        return name === 'documents:getTeachingScope' ? mockTeachingScope() : mockQuery(reference, args)
       }
       mutation = mockMutation
     },

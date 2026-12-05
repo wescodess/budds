@@ -1,6 +1,7 @@
 "use node";
 import { v } from 'convex/values'
-import { internalAction, type ActionCtx } from './_generated/server'
+import { internalAction, type ActionCtx } from './lib/pilotSpaceFunctions'
+import { internalAction as cleanupAction } from './_generated/server'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
 import { S3Client, PutObjectCommand, DeleteObjectCommand, CopyObjectCommand } from '@aws-sdk/client-s3'
@@ -1103,15 +1104,20 @@ function isAwsNotFound(error: unknown): boolean {
   return msg.includes('NoSuchKey') || msg.includes('404')
 }
 
-export const performCleanupAttempt = internalAction({
+export const performCleanupAttempt = cleanupAction({
   args: {
-    kind: v.union(v.literal('ai-search'), v.literal('r2')),
-    userId: v.string(),
-    documentId: v.string(),
-    r2Key: v.optional(v.string()),
-    scanPage: v.optional(v.number()),
+    kind: v.union(v.literal('ai-search'), v.literal('r2')), userId: v.string(), documentId: v.string(),
+    r2Key: v.optional(v.string()), scanPage: v.optional(v.number()),
   },
-  handler: async (_ctx, args): Promise<CleanupAttemptResult> => {
-    return await performCleanupAttemptInternal(args)
+  handler: async (_ctx, args): Promise<CleanupAttemptResult> => await performCleanupAttemptInternal(args),
+})
+
+export const performPilotCleanupAttempt = cleanupAction({
+  args: { id: v.id('pendingCleanup') },
+  handler: async (ctx, args): Promise<CleanupAttemptResult> => {
+    const row: Doc<'pendingCleanup'> | null = await ctx.runQuery(internal.accountDeletion.getPendingCleanup, args)
+    if (!row) return { ok: true }
+    if (row.kind === 'convex-storage') return { ok: false, error: 'External cleanup metadata is invalid' }
+    return await performCleanupAttemptInternal({ ...row, kind: row.kind })
   },
 })

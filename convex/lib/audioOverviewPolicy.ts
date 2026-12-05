@@ -2,6 +2,10 @@
 export const AUDIO_OVERVIEW_DAILY_CAP = 100
 export const AUDIO_OVERVIEW_MAX_EXPLICIT_SOURCES = 50
 
+export function interjectionAudioObjectKey(jobId: string, interjectionId: string) {
+  return `audio-overviews/jobs/${jobId}/interjections/${interjectionId}.wav`
+}
+
 // Budget values are micro-USD (1 USD = 1,000,000 micro-USD). Script generation
 // has a meaningful fixed cost because its grounded JSON includes a Claim
 // Ledger. Reserve all three bounded script attempts, one final exact-evidence

@@ -6,7 +6,9 @@ import type { LearnMeasurementItemPins } from '../../shared/learn-v2-measurement
 import type { AdaptiveAssessmentReference } from '../../shared/learn-adaptive-activity-plan'
 import { validateAdaptiveProviderPayload } from '../../shared/adaptive-v2-pilot-policy'
 import { LEARN_MEASUREMENT_ITEM_LIMITS as itemLimits } from '../../shared/learn-v2-measurement-item-limits'
-import { LEARN_MEASUREMENT_STORAGE_LIMITS as storageLimits } from '../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_LIMITS as storageLimits } from '../../shared/learn-v2-measurement-storage-manifest'
+import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
+import { hasStoredPilotScope, isRetiringPilot, readPilotSpace } from './learnV2PilotBoundary'
 import { measurementSupportPins, readMeasurementClaims, readMeasurementSupports } from './learnV2MeasurementEvidenceReads'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
@@ -26,7 +28,9 @@ export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope
   const folder = learningVoid && await getLiveFolder(ctx, userId, learningVoid.folderId)
   if (!learningVoid || !blueprint || !objective || !folder
     || [learningVoid, blueprint, objective, folder].some(row => row.userId !== userId)
-    || learningVoid.status === 'archived' || blueprint.learningVoidId !== learningVoid._id
+    || learningVoid.status === 'archived'
+    || hasStoredPilotScope(learningVoid) && await isRetiringPilot(ctx, { learningVoidId: scope.learningVoidId }, userId)
+    || blueprint.learningVoidId !== learningVoid._id
     || objective.blueprintRevisionId !== blueprint._id) return 'pins_mismatch'
   if (learningVoid.activeBlueprintRevisionId !== blueprint._id || !['accepted', 'active'].includes(blueprint.status)
     || blueprint.acceptedAt === undefined || blueprint.recordRevision !== scope.blueprintRecordRevision
@@ -70,10 +74,12 @@ export function measurementDeliveryProviderAvailable(binding: Doc<'learnAssessme
 }
 
 export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: LearnMeasurementItemPins, scope: MeasurementScope,
-  scoringBinding: Doc<'learnAssessmentOpportunities'>['scoringBinding'], { dependencies, checkContents = false, canvasReference, checkDeliverySettings = true, availableSince, sourceSnapshotIds }: {
+  scoringBinding: Doc<'learnAssessmentOpportunities'>['scoringBinding'], options: {
     dependencies?: Set<string>, checkContents?: boolean, canvasReference?: AdaptiveAssessmentReference, checkDeliverySettings?: boolean,
-    availableSince?: number, sourceSnapshotIds?: Set<Id<'learnSourceSnapshots'>>,
-  } = {}) {
+    availableSince?: number, sourceSnapshotIds?: Set<Id<'learnSourceSnapshots'>>, requireCanvasPayload?: boolean,
+  } | boolean = {}) {
+  const { dependencies, checkContents = false, canvasReference, checkDeliverySettings = true, availableSince, sourceSnapshotIds, requireCanvasPayload = false } =
+    typeof options === 'boolean' ? { requireCanvasPayload: options } : options
   ctx = measurementReadContext(ctx, userId)
   if (checkContents) await requireLearnAuthorityReadRoom(ctx, 5)
   if (dependencies && !await hasTodayReadRoom(ctx, 5)) throwLearnReadBudgetExceeded()
@@ -81,6 +87,11 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
     ctx.db.get(pins.itemId), ctx.db.get(pins.familyId), ctx.db.get(pins.scoringSpecId), ctx.db.get(pins.caseId), ctx.db.get(pins.publicationValidationId),
   ])
   if (!item || !family || !spec || !caseRow || !validation || [item, family, spec, caseRow, validation].some(row => row.userId !== userId)) return 'novel_item_unavailable'
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses && (isEqualGroupsRenderer(item.generatorVersion) || caseRow.pilotSpaceId !== undefined)) {
+    const pilot = await readPilotSpace(ctx, userId, scope.learningVoidId)
+    if (!isEqualGroupsRenderer(item.generatorVersion) || pilot?.objectiveId !== scope.objectiveId
+      || caseRow.pilotSpaceId !== scope.learningVoidId) return 'novel_item_unavailable'
+  }
   if (family.status === 'quarantined' || family.status === 'retired') return 'family_quarantined'
   if (item.status !== 'published' || caseRow.usageClass !== 'measurement_reserved' || !caseRow.identityValidationId
     || validation.decision !== 'pass' || validation.check !== 'publication' || !validation.coverageWatermark
@@ -170,7 +181,7 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
     }
   }
   if (checkContents && await privacyDigest(manifest) !== pins.supportManifestDigest) return 'pins_mismatch'
-  if (scope.contextPins.kind === 'session' && scope.contextPins.canvas) {
+  if (requireCanvasPayload || scope.contextPins.kind === 'session' && scope.contextPins.canvas) {
     const sourceRows = await Promise.all([...sources].map(id => ctx.db.get(id)))
     if (sourceRows.some(source => source?.rightsStatus !== 'permitted')) return 'provider_blocked'
     if (!validateAdaptiveProviderPayload({ learnerResponse: 'pending', challenge: item.prompt, evidence: claims.map(claim => claim.claim ?? ''),

@@ -1,4 +1,4 @@
-import { internalQuery } from './_generated/server'
+import { internalQuery } from './lib/pilotSpaceFunctions'
 import { requireAuth } from './lib/auth'
 import { artifactLookupArgs, artifactLookupResultValidator, artifactOwnerRecordValidator } from './lib/learnV2ArtifactLineageContract'
 import { createArtifactLineageReadContext, resolveArtifactLineageForOwner, resolveArtifactLineageForRecord } from './lib/learnV2ArtifactLineage'
