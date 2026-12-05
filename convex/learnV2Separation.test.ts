@@ -17,6 +17,7 @@ import type { LearnScorerBinding } from '../shared/learn-v2-measurement'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
 import { learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment'
 import { recordPilotCheckDenial, settlePilotCheck } from './lib/learnV2MeasurementDueWork'
+import { finalizePinnedPlanWork } from './lib/learnV2PlanWorkExpiry'
 import { recordPilotDeliveryWitness } from './lib/learnV2PilotDeliveryWindow'
 import { MEASUREMENT_HARNESS_VERSION, equalGroupsFamilyRenderer, measurementDigest, measurementItemAdapters } from './lib/learnV2MeasurementItems'
 import { instructionalReservationSemanticAdapter, normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
@@ -3236,3 +3237,155 @@ test.each([false, true])('folders.resolveScope and documents.countsByFolder isol
   expect(await f.owner.query(api.documents.countsByFolder, {}))
     .toEqual([{ folderId: ordinaryFolderId, count: 1 }])
 })
+
+test('finalizePinnedPlanWork tags pilot learnPlanAuditEvents, tracks retirement membership, and excludes them from ordinary export', async () => {
+  const f = await pilot()
+  const { pinId, sessionId, markerId } = await f.t.run(async ctx => {
+    const session = (await ctx.db.get(f.graph.studySessionId))!
+    const plan = (await ctx.db.get(f.graph.studyPlanRevisionId))!
+    const marker = (await ctx.db.query('learnPilotFolderTombstones')
+      .withIndex('by_learningVoidId', q => q.eq('learningVoidId', f.graph.learningVoidId)).unique())!
+    const pinId = await ctx.db.insert('learnPlanWorkPins', {
+      userId, learningVoidId: f.graph.learningVoidId, studyPlanId: plan.studyPlanId,
+      studyPlanRevisionId: plan._id, planRevision: plan.revision, planRecordRevision: plan.recordRevision ?? 1,
+      studySessionId: session._id, fixed: false, releaseDeadline: now + 1000,
+    })
+    await ctx.db.patch(session._id, { status: 'in_progress', pilotScoped: true, workPlanPinId: pinId })
+    return { pinId, sessionId: session._id, markerId: marker._id }
+  })
+  vi.setSystemTime(now + 2000)
+  const outcome = await f.t.run(async ctx => {
+    const pin = (await ctx.db.get(pinId))!
+    return await finalizePinnedPlanWork(ctx, pin, Date.now(), { sweep: true })
+  })
+  expect(outcome).toBe('closed')
+  const { session, events, retirementRow } = await f.t.run(async ctx => {
+    const session = await ctx.db.get(sessionId)
+    const events = await ctx.db.query('learnPlanAuditEvents')
+      .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', f.graph.learningVoidId)).take(8)
+    const auditId = events[0]?._id
+    const retirementRow = auditId ? await ctx.db.query('learnPilotRetirementRows')
+      .withIndex('by_markerId_and_rowId', q => q.eq('markerId', markerId).eq('rowId', auditId)).first() : null
+    return { session, events, retirementRow }
+  })
+  expect(session).toMatchObject({ status: 'cancelled' })
+  expect(events).toHaveLength(1)
+  expect(events[0]).toMatchObject({ pilotScoped: true, studySessionId: sessionId })
+  expect(retirementRow).toMatchObject({ markerId, table: 'learnPlanAuditEvents', rowId: events[0]!._id, deleted: false })
+
+  const authorizationId = await authorizeExport(f.owner)
+  const exported = await f.owner.query(api.dataExport.getUserDataPage, {
+    authorizationId, collection: 'learnPlanAuditEvents', paginationOpts: { cursor: null, numItems: 8 },
+  })
+  expect(exported.page).toEqual([])
+})
+
+test('pinned pilot fixed check settles on post-closeAt authority loss and defers pin release on pre-closeAt cancellation or retry', async () => {
+  const applyWork = makeFunctionReference<'mutation', { userId: string, workId: Id<'learnMeasurementDueWork'>, generation: number }>(
+    'learnV2MeasurementDueWork:applyDelayedCheckWork')
+
+  // 1) Post-closeAt authority loss settles the check and releases the pin instead of no-oping and deleting plan_pin_release
+  {
+    const { f, attached } = await attachPilotCanvas()
+    const cold = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
+      .withIndex('by_userId', q => q.eq('userId', userId)).first()))!
+    expect(cold.workPlanPinId).toBeDefined()
+    const pinId = cold.workPlanPinId!
+    await f.t.run(ctx => ctx.db.patch(attached.threadId, { lifecycle: 'ended' }))
+    vi.setSystemTime(cold.closeAt + 1)
+    const workId = await f.t.run(async ctx => {
+      const existing = (await ctx.db.query('learnMeasurementDueWork')
+        .withIndex('by_userId_and_key', q => q.eq('userId', userId).eq('key', `plan-pin-release:${pinId}`)).unique())!
+      await ctx.db.patch(existing._id, { inFlight: true, generation: existing.generation + 1, nextAttemptAt: Date.now() })
+      return { id: existing._id, generation: existing.generation + 1 }
+    })
+    await f.t.mutation(applyWork, { userId, workId: workId.id, generation: workId.generation })
+    const after = await f.t.run(async ctx => ({
+      row: await ctx.db.get(cold._id),
+      pin: await ctx.db.get(pinId),
+      work: await ctx.db.get(workId.id),
+    }))
+    expect(after.row?.phase).toBe('abandoned')
+    expect(after.pin?.releasedAt).toBeDefined()
+    expect(after.work).toBeNull()
+  }
+
+  // 2) Pre-closeAt learner-cancelled pilot check with authority loss defers plan_pin_release instead of deleting it
+  {
+    const { f, attached } = await attachPilotCanvas()
+    const cold = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
+      .withIndex('by_userId', q => q.eq('userId', userId)).first()))!
+    const pinId = cold.workPlanPinId!
+    await f.t.run(async ctx => {
+      await ctx.db.patch(cold._id, { pilotLearnerCancelledAt: now })
+      await ctx.db.patch(attached.threadId, { lifecycle: 'ended' })
+    })
+    const work = await f.t.run(async ctx => {
+      const existing = (await ctx.db.query('learnMeasurementDueWork')
+        .withIndex('by_userId_and_key', q => q.eq('userId', userId).eq('key', `plan-pin-release:${pinId}`)).unique())!
+      await ctx.db.patch(existing._id, { inFlight: true, generation: existing.generation + 1, nextAttemptAt: now })
+      return { id: existing._id, generation: existing.generation + 1 }
+    })
+    await f.t.mutation(applyWork, { userId, workId: work.id, generation: work.generation })
+    const after = await f.t.run(async ctx => ({
+      row: await ctx.db.get(cold._id),
+      pin: await ctx.db.get(pinId),
+      work: await ctx.db.get(work.id),
+    }))
+    expect(['preparing', 'ready', 'test_open']).toContain(after.row?.phase)
+    expect(after.pin?.releasedAt).toBeUndefined()
+    expect(after.work).toMatchObject({ _id: work.id, inFlight: false })
+  }
+
+  // 3) Post-closeAt verification_incomplete retry defers both plan_pin_release and rollback close due work
+  {
+    const { f } = await preparePilotCanvas()
+    const cold = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
+      .withIndex('by_userId', q => q.eq('userId', userId)).first()))!
+    const pinId = cold.workPlanPinId!
+    if (cold.assessmentPins.kind !== 'measurement') throw new Error('Expected measurement cold check')
+    const coldCase = (await f.t.run(ctx => ctx.db.get(cold.assessmentPins.kind === 'measurement' ? cold.assessmentPins.itemPins.caseId : cold.assessmentPins.caseId)))!
+    const { scenarioFingerprint } = coldCase
+    await f.t.run(async ctx => {
+      const base = { userId, storageVersion: 'learn-v2.measurement-storage.v1' as const, createdAt: now }
+      const insertCase = (caseKey: string, scenario: string) => ctx.db.insert('learnAssessmentCases', {
+        ...base, caseKey, scenarioFingerprint: scenario, solutionFingerprint: caseKey,
+        identityPolicyVersion: 'fixture', usageClass: 'unknown',
+      })
+      const unrelated = await insertCase('pin-retry-unrelated', 'pin-retry-unrelated')
+      for (let i = 0; i < 33; i++) await ctx.db.insert('learnAssessmentExposures', {
+        ...base, caseId: unrelated, purpose: 'practice', status: 'known', projectionDigest: 'fixture',
+        deliveryReceiptHash: `pin-retry-unrelated-${i}`, serverTime: now, policyVersion: 'fixture', provenanceVersion: 'fixture',
+      })
+      for (let i = 0; i < 65; i++) await insertCase(`pin-retry-variant-${i}`, scenarioFingerprint)
+    })
+    vi.setSystemTime(cold.closeAt + 1)
+    const pinWork = await f.t.run(async ctx => {
+      const existing = (await ctx.db.query('learnMeasurementDueWork')
+        .withIndex('by_userId_and_key', q => q.eq('userId', userId).eq('key', `plan-pin-release:${pinId}`)).unique())!
+      await ctx.db.patch(pinId, { releaseDeadline: cold.closeAt + 1 })
+      await ctx.db.patch(existing._id, { inFlight: true, generation: existing.generation + 1, dueAt: cold.closeAt + 1, nextAttemptAt: Date.now() })
+      return { id: existing._id, generation: existing.generation + 1 }
+    })
+    await f.t.mutation(applyWork, { userId, workId: pinWork.id, generation: pinWork.generation })
+    expect(await f.t.run(ctx => ctx.db.get(pinWork.id))).toMatchObject({ _id: pinWork.id, inFlight: false })
+    expect((await f.t.run(ctx => ctx.db.get(pinId)))?.releasedAt).toBeUndefined()
+
+    // Rollback close due work also reschedules via waitForDomain instead of deleting work or leaving inFlight true
+    policy.enabled = false
+    const closeWork = await f.t.run(async ctx => {
+      const id = await ctx.db.insert('learnMeasurementDueWork', {
+        userId, storageVersion: 'learn-v2.measurement-storage.v1', learningVoidId: cold.learningVoidId,
+        assignmentId: cold.assignmentId, assessmentOpportunityId: cold._id,
+        key: `${cold._id}:close`, kind: 'close', state: 'pending',
+        dueAt: cold.closeAt, nextAttemptAt: Date.now(), inFlight: true, generation: 1, attempts: 0,
+        createdAt: now, updatedAt: Date.now(), duringRollback: true, pilotScoped: true,
+      })
+      return { id, generation: 1 }
+    })
+    await f.t.mutation(applyWork, { userId, workId: closeWork.id, generation: closeWork.generation })
+    expect(await f.t.run(ctx => ctx.db.get(closeWork.id))).toMatchObject({
+      _id: closeWork.id, state: 'pending', inFlight: false,
+    })
+  }
+}, 30_000)

@@ -10,6 +10,7 @@ import { retireLearnMeasurementDueWork } from './lib/learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
+import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
 import { PILOT_STIMULUS_VERIFICATION_GRACE_MS } from './lib/learnV2PilotStimulusExposure'
 import { applyTodayAuthorityChangeWork, applyTodayDeliveryInterruption, readTodayAdmissionLedger, usesTodayAdmissionClose } from './lib/learnV2TodayAdmission'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
@@ -443,7 +444,11 @@ async function applyDelayedCheckWorkWithinBudget(ctx: MutationCtx, input: WorkAr
           await waitForDomain(ctx, work, opportunity?.closeAt ?? Infinity)
           return null
         }
-        await finalizeExpiredPinnedCheck(ctx, work.userId, opportunity, work.todayVerificationExhausted, stored)
+        const outcome = await finalizeExpiredPinnedCheck(ctx, work.userId, opportunity, work.todayVerificationExhausted, stored)
+        if (!outcome && hasStoredPilotScope(opportunity) && !opportunity.submissionId
+          && ['preparing', 'ready', 'test_open'].includes(opportunity.phase)) {
+          result = SEPARATION_VERIFICATION_INCOMPLETE
+        }
       }
       else if (opportunity?.purpose.kind === 'measurement_delayed') {
         const now = Date.now()

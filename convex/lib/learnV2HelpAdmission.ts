@@ -287,8 +287,17 @@ async function admitOwnedLearnHelp(ctx: MutationCtx, userId: string, input: Lear
           const targets = (references: LearnHelpReference[]) => references.flatMap(reference =>
             verified?.has(reference.id) ? [] : [...pilotTargets(helpReference, reference)])
           const allTargets = [...targets(request.scope?.references ?? []), ...targets(ordinarySecondary)]
-          pilot = await pilotMarkerForTargets(ctx, userId, allTargets, { indexedSingleTarget: true, routeScope: true })
+          pilot = await pilotMarkerForTargets(ctx, userId, allTargets)
           if (pilot && allTargets.length && await matchesPilotTargets(ctx, pilot, allTargets)) throw new PilotHelpScope()
+          if (!pilot && allTargets.length > 1) {
+            const roots = [...new Map(allTargets
+              .filter(target => target.table === 'folders' || target.table === 'learningVoids')
+              .map(target => [target.id, target])).values()]
+            if (roots.length) {
+              pilot = await pilotMarkerForTargets(ctx, userId, roots, { routeScope: true })
+              if (pilot && await matchesPilotTargets(ctx, pilot, roots)) throw new PilotHelpScope()
+            }
+          }
         }
         const resolver = scopeResolver(ctx, userId, { pilot, enforceOrdinary: ordinarySecondary !== undefined, bounded: true, documents })
         const scope = emptyScope()

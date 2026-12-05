@@ -5235,6 +5235,7 @@ test.each(['admit-help', 'deliver-help'] as const)(
   async step => {
     const { f, check } = await presentedTodayCheck('today', 4)
     const { row } = await readTodayDomainState(f, check)
+    const ordinaryFolderId = (await f.t.run(ctx => ctx.db.get(row.learningVoidId)))!.folderId
     const pilotVoidId = (await f.t.mutation(internal.learnV2PilotSpaces.create, {
       tokenIdentifier: userId, idempotencyKey: `today_gate_pilot_space_${step}`,
     }))!
@@ -5258,6 +5259,38 @@ test.each(['admit-help', 'deliver-help'] as const)(
           version: LEARN_HELP_ADMISSION_VERSION, kind: 'source', idempotencyKey: 'pure_pilot_today_gate_12345',
           scope: { references: [{ kind: 'folder', id: pilotFolderId }] },
         })).toEqual({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF })
+
+        const pilotDocId = await f.t.run(async ctx => {
+          const marker = (await ctx.db.query('learnPilotFolderTombstones')
+            .withIndex('by_folderId', q => q.eq('folderId', pilotFolderId)).unique())!
+          await ctx.db.patch(marker._id, { provisionedOnly: undefined })
+          const docId = await ctx.db.insert('documents', {
+            userId, folderId: pilotFolderId, filename: 'pilot-secret.txt', status: 'success',
+            fileSize: 1, sourceRevision: 'pilot.r1', contentHash: 'd'.repeat(64), r2Key: 'fixture/pilot-secret',
+            pilotScoped: true,
+          })
+          await ctx.db.insert('learnPilotRetirementRows', {
+            markerId: marker._id, table: 'documents', rowId: docId, deleted: false,
+          })
+          return docId
+        })
+        expect(await f.owner.mutation(help, {
+          version: LEARN_HELP_ADMISSION_VERSION, kind: 'source', idempotencyKey: 'ordinary_void_pilot_doc_12345',
+          scope: { references: [{ kind: 'learning_void', id: row.learningVoidId }] },
+          pilotTarget: { kind: 'document', id: pilotDocId },
+        })).toEqual({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF })
+        expect(await f.owner.mutation(help, {
+          version: LEARN_HELP_ADMISSION_VERSION, kind: 'source', idempotencyKey: 'ordinary_folder_pilot_doc_12345',
+          scope: { references: [{ kind: 'folder', id: ordinaryFolderId }] },
+          pilotTarget: { kind: 'document', id: pilotDocId },
+        })).toEqual({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF })
+        if (step === 'admit-help') {
+          await expect(f.owner.mutation(api.learnV2Assistance.admitHelp, {
+            version: LEARN_HELP_ADMISSION_VERSION, kind: 'audio', ordinaryOnly: true, idempotencyKey: 'audio_pilot_doc_12345',
+            scope: { references: [{ kind: 'folder', id: ordinaryFolderId }] },
+            audioSources: { documentIds: [pilotDocId] },
+          })).rejects.toThrow(PILOT_GENERATION_OFF)
+        }
       })
     })
 
@@ -5269,7 +5302,7 @@ test.each(['admit-help', 'deliver-help'] as const)(
     expect(eventsAfter).toEqual(eventsBefore)
     await runLearnDueCron(f.t)
     expect((await readTodayDomainState(f, check)).row.todayWindowOutcome?.reasonCode).not.toBe('system_today_authority_lost_v1')
-  })
+  }, 15_000)
 
 test.each(['start', 'rollback-start', 'grant', 'delivery', 'canvas-attach', 'canvas-delivery'] as const)('a refused %s between coverage samples prevents a learner miss', async step => {
   const surface = step === 'canvas-attach' || step === 'canvas-delivery' ? 'canvas' : 'today'

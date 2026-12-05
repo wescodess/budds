@@ -8,7 +8,7 @@ import { requireLearnAuthorityReadRoom } from './learnV2AuthorityReads'
 import { closeUnplayableLearnCheck, finalizeExpiredPinnedCheck } from './learnV2MeasurementDueWork'
 import { hasPublishedLearnAssessmentFeedback, isLiveLearnPlanWork, matchesEndedSealedCanvasThread, matchesLearnAssessmentPlanPin, releaseLearnPlanPinRecord } from './learnV2PlanPins'
 import { patchOrdinaryLearnCheckClosure, writePilotCheckDisposition } from './learnV2PilotCheckDisposition'
-import { hasStoredPilotScope, withStoredPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
 import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
 import { resolveStoredMeasurementWork } from './learnV2StoredWork'
 
@@ -96,15 +96,17 @@ export async function finalizePinnedPlanWork(ctx: MutationCtx, pin: Doc<'learnPl
   const authorityLost = inspectAuthority && (!!scopeLoss || !!row && await lostAssessmentAuthority(ctx, row, pin))
   const unavailable = expired || authorityLost
   if (row && fixed) {
-    if (now >= row.closeAt && (!sweep || closedTodayWindow && unavailable || expired && !authorityLost && !options.verificationExhausted)) {
+    const pilot = hasStoredPilotScope(row)
+    if (now >= row.closeAt && (pilot ? !sweep || unavailable
+      : !sweep || closedTodayWindow && unavailable || expired && !authorityLost && !options.verificationExhausted)) {
       const outcome = await finalizeExpiredPinnedCheck(ctx, pin.userId, row, options.verificationExhausted, work)
-      if (outcome) return outcome
+      if (outcome || pilot) return outcome
     }
     if (!unavailable) return null
     const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
     if (assignment?.userId === pin.userId && assignment.learningVoidId === pin.learningVoidId && assignment.status === 'admitted') {
-      await closeUnplayableLearnCheck(ctx, assignment, row, scopeLoss ?? LEARN_SYSTEM_DUE_WORK_LATE)
-      return 'closed'
+      const settled = await closeUnplayableLearnCheck(ctx, assignment, row, scopeLoss ?? LEARN_SYSTEM_DUE_WORK_LATE)
+      return pilot && settled?.kind !== 'closed' ? null : 'closed'
     }
     if (row.todayAdmission !== undefined) return await release()
   }
@@ -127,7 +129,8 @@ export async function finalizePinnedPlanWork(ctx: MutationCtx, pin: Doc<'learnPl
     }
   }
   if (ownsSession && activeSessions.has(session.status)) {
-    const auditCtx = hasStoredPilotScope(session) ? await withStoredPilotMembership(ctx, session) : ctx
+    const auditCtx = hasStoredPilotScope(session) || !!row && hasStoredPilotScope(row) || hasStoredPilotScope(pin)
+      ? await withPilotMembership(ctx, pin.userId, pin.learningVoidId) : ctx
     await patchLearnSession(ctx, session, { status: 'cancelled', revision: session.revision + 1, carriedPlanRevisionId: undefined, auditReasonCode: reasonCode })
     await auditCtx.db.insert('learnPlanAuditEvents', { userId: pin.userId, learningVoidId: pin.learningVoidId, studyPlanRevisionId: session.studyPlanRevisionId,
       studySessionId: session._id, reasonCode, details: JSON.stringify({ priorStatus: session.status, scheduledEndAt: sessionEnd }), createdAt: now })
