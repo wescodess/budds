@@ -173,7 +173,7 @@ test.each(['admitHelp', 'deliverHelp'] as const)('two responses-off scoped %s ca
     }))
     expect(value).toEqual({ version: 'learn-v2.help-admission.v1', status: 'ordinary' })
     expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used,
-      metrics.documentsWritten.used, metrics.functionsScheduled.used]).toEqual([0, 0, 2, 0, 0])
+      metrics.documentsWritten.used, metrics.functionsScheduled.used]).toEqual([0, 0, 3, 0, 0])
   }
 })
 

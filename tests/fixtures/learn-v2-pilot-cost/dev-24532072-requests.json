@@ -76,13 +76,13 @@
       "writes": 0
     },
     "audio.interject.ready": {
-      "ranges": 15,
-      "rows": 14,
+      "ranges": 16,
+      "rows": 15,
       "writes": 0
     },
     "audio.interject.ready.responsesOn": {
-      "ranges": 239,
-      "rows": 140,
+      "ranges": 240,
+      "rows": 141,
       "writes": 0
     },
     "audio.step.align": {
@@ -156,13 +156,13 @@
       "writes": 0
     },
     "audioInterjection": {
-      "ranges": 33,
-      "rows": 32,
+      "ranges": 34,
+      "rows": 33,
       "writes": 11
     },
     "audioInterjection.responsesOn": {
-      "ranges": 417,
-      "rows": 239,
+      "ranges": 418,
+      "rows": 240,
       "writes": 11
     },
     "flashcards.room.taskfalse": {
@@ -196,13 +196,13 @@
       "writes": 0
     },
     "media.owner": {
-      "ranges": 4,
-      "rows": 3,
+      "ranges": 5,
+      "rows": 4,
       "writes": 0
     },
     "media.shared": {
-      "ranges": 4,
-      "rows": 3,
+      "ranges": 5,
+      "rows": 4,
       "writes": 0
     },
     "outline.65sources": {
@@ -216,12 +216,12 @@
       "writes": 2
     },
     "personalZip": {
-      "ranges": 5949,
+      "ranges": 5953,
       "rows": 3829,
       "writes": 3
     },
     "personalZip.25Folders": {
-      "ranges": 7392,
+      "ranges": 7402,
       "rows": 4840,
       "writes": 3
     },
@@ -241,8 +241,8 @@
       "writes": 6
     },
     "rag.scoped.files": {
-      "ranges": 2,
-      "rows": 1,
+      "ranges": 3,
+      "rows": 2,
       "writes": 0
     },
     "rag.scoped.folders": {
@@ -336,13 +336,13 @@
       "writes": 0
     },
     "rag.files.answer.responsesOn": {
-      "ranges": 72,
-      "rows": 21,
+      "ranges": 73,
+      "rows": 22,
       "writes": 0
     },
     "rag.files.stream.responsesOn": {
-      "ranges": 128,
-      "rows": 37,
+      "ranges": 129,
+      "rows": 38,
       "writes": 0
     },
     "messageExport.responsesOff": {
@@ -356,12 +356,12 @@
       "writes": 0
     },
     "documentExport.threeFolders": {
-      "ranges": 43,
+      "ranges": 44,
       "rows": 30,
       "writes": 0
     },
     "personalZip.pagedCourse": {
-      "ranges": 5992,
+      "ranges": 5996,
       "rows": 3865,
       "writes": 3
     }

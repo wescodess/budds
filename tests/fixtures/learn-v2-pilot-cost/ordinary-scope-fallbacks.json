@@ -27,7 +27,9 @@
     "audioOverviewV2:getForWorkflow",
     "audioOverviewV2:listAlignmentSegments",
     "audioOverviewV2:publishFinalArtifact",
-    "audioOverviewV2:recordSceneEvaluation"
+    "audioOverviewV2:recordSceneEvaluation",
+    "learnV2Assistance:admitHelp",
+    "learnV2Assistance:deliverHelp"
   ],
   "legacyParent": [
     "dataExport:authorizePersonalExport",
@@ -230,6 +232,7 @@
     "documents:updateDocumentFilename",
     "documents:updateDocumentStatus",
     "flashcardRooms:createCourseScopedRoom",
+    "folders:runFolderDeletionBatch",
     "learnAdaptiveActivities:commitActivityPlan",
     "learnV2ArtifactLineage:resolve",
     "learnV2ArtifactLineage:resolveForRecord",

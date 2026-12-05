@@ -11,6 +11,8 @@ const responseContractVersion = 'learn-v2.responses.v1'
 const missingOpportunity = missingId('learnAssessmentOpportunities') as Id<'learnAssessmentOpportunities'>
 const missingResponseSlot = missingId('learnResponseSlots') as Id<'learnResponseSlots'>
 const missingSession = missingId('studySessions') as Id<'studySessions'>
+const missingPlanRevision = missingId('studyPlanRevisions') as Id<'studyPlanRevisions'>
+const missingThread = missingId('learningThreads') as Id<'learningThreads'>
 const missingVoid = missingId('learningVoids') as Id<'learningVoids'>
 const missingDueWork = missingId('learnMeasurementDueWork') as Id<'learnMeasurementDueWork'>
 const missingTodayAuthority = missingId('learnMeasurementTodayAuthorities') as Id<'learnMeasurementTodayAuthorities'>
@@ -193,9 +195,33 @@ const familyLeaseArgs = {
 }
 
 const legacyCloseArgs = { opportunityId: missingOpportunity }
+const legacySweepArgs = { through: 1_800_000_000_000, cursor: '_end_cursor' }
 const authorityChangeArgs = { workId: missingDueWork }
 const retireVoidWorkArgs = { userId, learningVoidId: missingVoid, workId: missingDueWork }
 const closeInvalidatedArgs = { userId, opportunityId: missingOpportunity, authorityId: missingTodayAuthority }
+const todayWorkBatchArgs = { items: [{ userId, workId: missingDueWork, generation: 1 }] }
+const journeyMissionArgs = { learningVoidId: null, idempotencyKey: 'parity-journey-mission-budget' }
+const journeyCurrentMissionArgs = { idempotencyKey: 'parity-journey-current-budget' }
+const canvasPrepareArgs = { studySessionId: missingSession, expectedSessionRevision: 1, idempotencyKey: 'parity-canvas-prepare-budget' }
+const canvasStartArgs = { studySessionId: missingSession, expectedSessionRevision: 1, expectedContentRevision: 1, idempotencyKey: 'parity-canvas-start-budget' }
+const canvasAttachArgs = { studySessionId: missingSession, expectedSessionRevision: 1, idempotencyKey: 'parity-canvas-attach-budget' }
+const canvasDeliverArgs = { threadId: missingThread, idempotencyKey: 'parity-canvas-deliver-budget' }
+const canvasSubmitArgs = {
+  threadId: missingThread,
+  activityId: 'parity-activity',
+  studySessionId: missingSession,
+  expectedSessionRevision: 1,
+  expectedRevision: 1,
+  response: 'Gravity attracts masses.',
+  confidence: 3,
+  idempotencyKey: 'parity-canvas-submit-budget',
+}
+const studyStartArgs = { studySessionId: missingSession, expectedSessionRevision: 1, expectedContentRevision: 1, idempotencyKey: 'parity-study-start-budget' }
+const studyDeliverArgs = { studySessionId: missingSession, idempotencyKey: 'parity-study-deliver-budget' }
+const planExpiryScheduledArgs = { learningVoidId: missingVoid, idempotencyKey: 'parity-plan-expiry-scheduled' }
+const sessionMissedScheduledArgs = { studySessionId: missingSession, expectedSessionRevision: 1, idempotencyKey: 'parity-session-missed-scheduled' }
+const planReflowScheduledArgs = { studyPlanRevisionId: missingPlanRevision, expectedPlanRecordRevision: 1, idempotencyKey: 'parity-plan-reflow-scheduled' }
+const authorizeAssistanceArgs = { version: publicApiVersion, kind: 'hint' as const, idempotencyKey: 'parity-authorize-assistance' }
 
 export const todayAdmissionSetup = {
   async 'mastery-accept-within-budget'() {
@@ -402,5 +428,108 @@ export const todayAdmissionSetup = {
       identity: learner,
       args: { threadId: scope.attached.threadId },
     }
+  },
+  async 'journey-deliver-mission-within-budget'() {
+    return { args: journeyMissionArgs }
+  },
+  async 'scheduled-journey-deliver-mission-within-budget'() {
+    return { args: journeyMissionArgs }
+  },
+  async 'journey-deliver-current-mission-within-budget'() {
+    return { args: journeyCurrentMissionArgs }
+  },
+  async 'scheduled-journey-deliver-current-mission-within-budget'() {
+    return { args: journeyCurrentMissionArgs }
+  },
+  async 'canvas-prepare-within-budget'() {
+    return { args: canvasPrepareArgs }
+  },
+  async 'scheduled-canvas-prepare-within-budget'() {
+    return { args: canvasPrepareArgs }
+  },
+  async 'canvas-start-within-budget'() {
+    return { args: canvasStartArgs }
+  },
+  async 'scheduled-canvas-start-within-budget'() {
+    return { args: canvasStartArgs }
+  },
+  async 'canvas-attach-within-budget'() {
+    return { args: canvasAttachArgs }
+  },
+  async 'scheduled-canvas-attach-within-budget'() {
+    return { args: canvasAttachArgs }
+  },
+  async 'canvas-deliver-within-budget'() {
+    return { args: canvasDeliverArgs }
+  },
+  async 'scheduled-canvas-deliver-within-budget'() {
+    return { args: canvasDeliverArgs }
+  },
+  async 'canvas-submit-within-budget'() {
+    return { args: canvasSubmitArgs }
+  },
+  async 'scheduled-canvas-submit-within-budget'() {
+    return { args: canvasSubmitArgs }
+  },
+  async 'mastery-accept-compat-within-budget'() {
+    return { args: masteryCompatArgs }
+  },
+  async 'scheduled-mastery-accept-compat-within-budget'() {
+    return { args: masteryCompatArgs }
+  },
+  async 'due-work-materialize-eligibility-within-budget'() {
+    return { args: { userId } }
+  },
+  async 'scheduled-due-work-materialize-eligibility-within-budget'() {
+    return { args: { userId } }
+  },
+  async 'session-content-start-study-within-budget'() {
+    return { args: studyStartArgs }
+  },
+  async 'scheduled-session-content-start-study-within-budget'() {
+    return { args: studyStartArgs }
+  },
+  async 'session-content-deliver-study-within-budget'() {
+    return { args: studyDeliverArgs }
+  },
+  async 'scheduled-session-content-deliver-study-within-budget'() {
+    return { args: studyDeliverArgs }
+  },
+  async 'scheduled-plans-mark-expired-within-budget'() {
+    return { args: planExpiryScheduledArgs }
+  },
+  async 'scheduled-plans-mark-session-missed-within-budget'() {
+    return { args: sessionMissedScheduledArgs }
+  },
+  async 'scheduled-plans-reflow-within-budget'() {
+    return { args: planReflowScheduledArgs }
+  },
+  async 'due-work-continue-legacy-delayed-close-sweep'() {
+    return { args: legacySweepArgs }
+  },
+  async 'scheduled-due-work-continue-legacy-delayed-close-sweep'() {
+    return { args: legacySweepArgs }
+  },
+  async 'due-work-retry-admission-within-budget'() {
+    return { args: { userId } }
+  },
+  async 'scheduled-due-work-retry-admission-within-budget'() {
+    return { args: { userId } }
+  },
+  async 'due-work-retry-today-check-admission'() {
+    return { args: { userId } }
+  },
+  async 'scheduled-due-work-retry-today-check-admission'() {
+    return { args: { userId } }
+  },
+  async 'due-work-process-today-work-batch'() {
+    return { args: todayWorkBatchArgs }
+  },
+  async 'scheduled-due-work-process-today-work-batch'() {
+    return { args: todayWorkBatchArgs }
+  },
+  async 'assistance-authorize-assistance'(t) {
+    await entitledLearner(t)
+    return { identity: learner, args: authorizeAssistanceArgs }
   },
 } satisfies Record<string, (t: Backend) => Promise<Input>>

@@ -591,7 +591,7 @@ test.each([0, 32])('Canvas due-check discovery reads only the %i ordinary phase 
     const { _id, _creationTime, ...template } = row
     await ctx.db.patch(_id, { phase: 'cancelled' })
     for (let index = 0; index < ordinaryCount; index++) await ctx.db.insert('learnAssessmentOpportunities', { ...template,
-      delayedCheckId: `ordinary-due-check-${index}`, phase: 'ready', submissionId: undefined, closeAt: Date.now() - 1 })
+      delayedCheckId: `ordinary-due-check-${index}`, phase: 'ready', submissionId: undefined, openAt: Date.now() - 2, closeAt: Date.now() - 1 })
     return _id
   })
   const read = () => owner.query(async ctx => {

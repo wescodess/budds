@@ -40,6 +40,7 @@ const pilotCompactIndexes: ReadonlySet<string> = new Set([
   'learnPilotFolderTombstones.by_userId_and_provisionedOnly',
   'learnPilotFolderTombstones.by_userId_and_creationKey',
   'learnPilotFolderTombstones.by_folderId',
+  'learnPilotFolderTombstones.by_learningVoidId',
 ])
 
 const accountDeletionCompactIndexes: ReadonlySet<string> = new Set([
@@ -80,15 +81,21 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnV2PilotSpaces:get': { status: 'ok', value: null },
 }
 
+const helpAdmissionIndexSubstitutions = [
+  ['accountDeletionJobs.by_userId', 'users.by_tokenIdentifier_and_hasTodayAdmissions'],
+] as const
+
 function parityAllowance(name: string): ParityAllowance {
   const compactIndexes = name === 'Convex POST /api/auth/*' ? accountDeletionCompactIndexes
     : allowedCompactRange[name] ? new Set([...pilotCompactIndexes, allowedCompactRange[name]]) : pilotCompactIndexes
   const indexSubstitutions = name === 'dataExport:authorizePersonalExport' || name === 'GET /api/export/me'
-    ? exportIndexSubstitutions : undefined
+    ? exportIndexSubstitutions
+    : name === 'learnV2Assistance:admitHelp' || name === 'learnV2Assistance:deliverHelp'
+      ? helpAdmissionIndexSubstitutions : undefined
   return { compactIndexes, indexSubstitutions, savings: pilotSavings[name] }
 }
 
-type FolderLivenessReadDelta = Readonly<{ bytes: number, documents: number, ranges: number }>
+type FolderLivenessReadDelta = Readonly<{ bytes: number, documents: number, ranges: number, indexes?: Readonly<Record<string, number>> }>
 
 const SINGLE_ROOT_FOLDER_READ: FolderLivenessReadDelta = { bytes: 160, documents: 1, ranges: 1 }
 
@@ -99,7 +106,7 @@ const SINGLE_ROOT_FOLDER_READ: FolderLivenessReadDelta = { bytes: 160, documents
 const folderLivenessReadDeltas: Readonly<Record<string, FolderLivenessReadDelta>> = {
   'GET /api/audio-overview/media/:artifactId': SINGLE_ROOT_FOLDER_READ,
   'GET /api/audio-overview/public/:token/media': SINGLE_ROOT_FOLDER_READ,
-  'GET /api/export/me': { bytes: 0, documents: 0, ranges: 4 },
+  'GET /api/export/me': { bytes: 0, documents: 0, ranges: 4, indexes: { 'folderDeletionJobs.by_userId': 4 } },
   'POST /api/audio-overview/generate': SINGLE_ROOT_FOLDER_READ,
   'POST /api/audio-overview/interject': SINGLE_ROOT_FOLDER_READ,
   'audioOverviewInterjections:create': SINGLE_ROOT_FOLDER_READ,
@@ -134,6 +141,10 @@ const folderLivenessReadDeltas: Readonly<Record<string, FolderLivenessReadDelta>
 function withFolderLivenessDelta(name: string, expected: Sample): Sample {
   const delta = folderLivenessReadDeltas[name]
   if (!delta) return expected
+  const indexes = delta.indexes ? { ...expected.cost.indexes } : expected.cost.indexes
+  if (delta.indexes) {
+    for (const [key, count] of Object.entries(delta.indexes)) indexes[key] = (indexes[key] ?? 0) + count
+  }
   return {
     ...expected,
     cost: {
@@ -141,6 +152,7 @@ function withFolderLivenessDelta(name: string, expected: Sample): Sample {
       bytes: expected.cost.bytes + delta.bytes,
       documents: expected.cost.documents + delta.documents,
       ranges: expected.cost.ranges + delta.ranges,
+      indexes,
     },
   }
 }

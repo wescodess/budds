@@ -4,7 +4,7 @@
     "withheld operational export pagination": "c149412150974d5189e64a6d692738f0a6b3be952dbfede6e76447354e8f391e",
     "ordinary thread history resume": "ef267f22deb71bfad694fbadc39f008253ee64abe97c7b8610f04681e6a35f69",
     "setReferenceScope with 512 references": "b6b05161528b27aadea6dc35d1ee741389b6d299e7a2ba4244f386ad14a6cb92",
-    "setReferenceScope with 4,094 references": "d208185793756b7261af6a862c8abc2d9e81334460e43b38a6c3cdd4a094ef38",
+    "setReferenceScope with 2,047 references": "6f3e606ac558f0923734972e5d68fdd352333de6e65eda93beee848b7574650c",
     "resolveScope with 1,365 folders": "3898f727f3ab65fb5c8e64ef4353a4584c3dacccde82b960f23d51e68b9bfef7",
     "scoped chat with 1,365 folders": "ee78b9e119a4a18e0b226cb23f2f3fef888530bfada863ea2f75ffd24ab35cc5",
     "root folders at 50": "6e08321a5e8484d4308a7448361bb646697adf472ea620b7927f776dfb098a8b",
@@ -42,10 +42,10 @@
       "rows": 10
     },
     "setReferenceScope with 512 references": {
-      "ranges": 514,
-      "rows": 514
+      "ranges": 770,
+      "rows": 770
     },
-    "setReferenceScope with 4,094 references": {
+    "setReferenceScope with 2,047 references": {
       "ranges": 4096,
       "rows": 4096
     },
@@ -74,8 +74,8 @@
       "rows": 301
     },
     "conversation detail, list and replay at 500 messages": {
-      "ranges": 8,
-      "rows": 1003
+      "ranges": 9,
+      "rows": 1004
     },
     "large task detail at 1,023 KiB": {
       "ranges": 2,
@@ -90,19 +90,19 @@
       "rows": 201
     },
     "audio detail and interjection metadata": {
-      "ranges": 4,
-      "rows": 2
+      "ranges": 6,
+      "rows": 4
     },
     "scoped help admission and delivery at 64 references, responses off": {
       "ranges": 4,
       "rows": 0
     },
     "scoped help admission and delivery at 64 references, responses on": {
-      "ranges": 10,
+      "ranges": 12,
       "rows": 0
     },
     "scoped help with an open ordinary check": {
-      "ranges": 13,
+      "ranges": 14,
       "rows": 8
     },
     "personal export with 8 × 1023 KiB tasks, responses off": {
@@ -114,11 +114,11 @@
       "rows": 23
     },
     "ordinary ZIP, responses off": {
-      "ranges": 5807,
+      "ranges": 5811,
       "rows": 410
     },
     "ordinary ZIP, responses on": {
-      "ranges": 5936,
+      "ranges": 5940,
       "rows": 420
     },
     "courses at 100": {
@@ -319,11 +319,11 @@
       "writes": 5
     },
     "source": {
-      "ranges": 8,
+      "ranges": 10,
       "result": {
         "pending": true
       },
-      "rows": 11,
+      "rows": 13,
       "writes": 4
     }
   },
@@ -335,11 +335,11 @@
       "writes": 5
     },
     "source": {
-      "ranges": 8,
+      "ranges": 10,
       "result": {
         "pending": true
       },
-      "rows": 11,
+      "rows": 13,
       "writes": 4
     }
   }

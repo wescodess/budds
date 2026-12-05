@@ -368,18 +368,18 @@ const cases: Case[] = [
     },
   },
   {
-    endpoint: 'setReferenceScope with 4,094 references',
+    endpoint: 'setReferenceScope with 2,047 references',
     setup: async (t, owner) => {
       const [folderId] = await folders(t, 1)
       const fileIds = await t.run(async ctx => {
         const ids: Id<'documents'>[] = []
-        for (let i = 0; i < 4_095; i++) ids.push(await ctx.db.insert('documents', { userId, folderId: folderId!,
+        for (let i = 0; i < 2_048; i++) ids.push(await ctx.db.insert('documents', { userId, folderId: folderId!,
           filename: `Source ${i}`, status: 'failed', fileSize: 1 }))
         return ids
       })
       return async () => {
         await expect(owner.mutation(api.folders.setReferenceScope, { folderId: folderId!, scope: { fileIds } })).rejects.toThrow(/database queries|index ranges/u)
-        const result = await owner.mutation(api.folders.setReferenceScope, { folderId: folderId!, scope: { fileIds: fileIds.slice(0, 4_094) } })
+        const result = await owner.mutation(api.folders.setReferenceScope, { folderId: folderId!, scope: { fileIds: fileIds.slice(0, 2_047) } })
         const stored = (await t.run(ctx => ctx.db.get(folderId!)))?.referenceScope
         return { result, stored }
       }
@@ -539,7 +539,8 @@ const cases: Case[] = [
   ...[false, true].map((responses): Case => ({
     endpoint: `scoped help admission and delivery at 64 references, responses ${responses ? 'on' : 'off'}`,
     responses,
-    ownPilotReads: { ranges: 2, rows: 2 },
+    ...(responses ? {} : { compactRanges: 2 }),
+    ownPilotReads: { ranges: responses ? 2 : 4, rows: 2 },
     setup: async (t, owner) => {
       const ids = await folders(t, 64)
       return async () => {

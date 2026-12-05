@@ -264,7 +264,8 @@ export async function admitLearnHelpForCurrentUser(ctx: MutationCtx, input: Lear
 }
 
 async function admitOwnedLearnHelp(ctx: MutationCtx, userId: string, input: LearnHelpRequest, delivery: boolean,
-  baselineSessionContent: Id<'sessionContent'> | null): Promise<LearnHelpAdmission> {
+  baselineSessionContent: Id<'sessionContent'> | null, ordinarySecondary?: LearnHelpReference[],
+  documents?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>): Promise<LearnHelpAdmission> {
   if (input.scope) {
     try {
       const hasTodayAdmissions = LEARN_MEASUREMENT_CAPABILITIES.responses || await learnReadContext(ctx).db.query('users')
@@ -273,7 +274,7 @@ async function admitOwnedLearnHelp(ctx: MutationCtx, userId: string, input: Lear
       const candidates = hasTodayAdmissions ? await readTodayGateInterruptions(ctx, userId) : []
       if (candidates.length) {
         const request = parsePublicLearnRequest(admitHelpSchema, input)
-        const resolver = scopeResolver(ctx, userId, { bounded: true })
+        const resolver = scopeResolver(ctx, userId, { bounded: true, documents })
         const scope = emptyScope()
         for (const reference of request.scope!.references) await resolver.reference(scope, reference)
         const matches = []
@@ -292,7 +293,7 @@ async function admitOwnedLearnHelp(ctx: MutationCtx, userId: string, input: Lear
       if (!(error instanceof ScopeUnknown || error instanceof ScopeUnavailable)) throw error
     }
   }
-  return await admitLearnHelp(ctx, userId, input, delivery, false, baselineSessionContent)
+  return await admitLearnHelp(ctx, userId, input, delivery, false, baselineSessionContent, ordinarySecondary, documents)
 }
 
 export async function admitScopedLearnHelp(ctx: MutationCtx, args: LearnHelpRequest & { pilotTarget?: LearnHelpReference, pilotReferences?: LearnHelpReference[] },
@@ -301,7 +302,7 @@ export async function admitScopedLearnHelp(ctx: MutationCtx, args: LearnHelpRequ
   const { pilotTarget, pilotReferences, ...request } = args
   const secondary = [...pilotReferences ?? [], ...(pilotTarget ? [pilotTarget] : [])].filter(reference =>
     !request.scope?.references.some(input => input.kind === reference.kind && input.id === reference.id))
-  try { return await admitLearnHelp(ctx, userId, request, delivery, false, null, secondary, documents) }
+  try { return await admitOwnedLearnHelp(ctx, userId, request, delivery, null, secondary, documents) }
   catch (error) {
     if (!(error instanceof PilotHelpScope)) throw error
     return { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF }

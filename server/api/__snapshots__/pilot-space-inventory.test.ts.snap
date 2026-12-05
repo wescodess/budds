@@ -344,6 +344,8 @@ folders
   listTopLevelFolders [shared guard]
   renameFolder [shared guard]: id -> folders
   resolveScope [specific authority]: fileIds -> documents, folderIds -> folders, rootFolderId -> folders
+  resumeStaleFolderDeletionJobs [shared guard]
+  runFolderDeletionBatch [shared guard]: jobId -> folderDeletionJobs
   searchScopeItems [shared guard]: rootFolderId -> folders
   setPreferredMainPane [shared guard]: folderId -> folders
   setReferenceScope [specific authority]: folderId -> folders, scope.fileIds -> documents, scope.folderIds -> folders
@@ -686,11 +688,11 @@ learnV2Plans
   editPlanPreview [shared guard]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
   getPlanPreview [shared guard]: studyPlanRevisionId -> studyPlanRevisions
   markExpiredSessionsMissed [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
-  markExpiredWithinBudget [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
-  markSessionMissedWithinBudget [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  markExpiredWithinBudget [specific authority]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+  markSessionMissedWithinBudget [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   markStudySessionMissed [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   reflowFutureIncomplete [specific authority]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
-  reflowWithinBudget [shared guard]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
+  reflowWithinBudget [specific authority]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
 
 learnV2PostSealTeaching
   getPostSealCitationSource [specific authority]: postSealReference.assessmentOpportunityId -> learnAssessmentOpportunities
@@ -1066,6 +1068,11 @@ flashcardVersionCards [owner]
 flashcards [owner]
   setId -> flashcardSets
   sourceDocumentId -> documents
+folderDeletionJobs [owner]
+  rootFolderId -> folders
+folderDeletionQueue [owner]
+  folderId -> folders
+  jobId -> folderDeletionJobs
 folders [owner]
   parentId -> folders
   pilotSpaceId -> learningVoids

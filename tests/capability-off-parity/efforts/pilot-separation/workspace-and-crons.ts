@@ -1001,4 +1001,112 @@ export const workspaceAndCronsSetup = {
   'scheduled-document-actions-ingest-document': seedIngestDocumentNoFile,
   'document-actions-ingest-text': seedIngestText,
   'scheduled-document-actions-ingest-text': seedIngestText,
+  async 'cron-resume-stale-folder-deletion'(t) {
+    const { folderId } = await ordinarySpace(t)
+    await t.run(async ctx => {
+      await ctx.db.insert('folderDeletionJobs', {
+        userId,
+        rootFolderId: folderId,
+        status: 'active',
+        generation: 1,
+        reportRevokedAt: null,
+        anyCleanupEnqueued: false,
+        deletedFolders: 1,
+        deletedDocuments: 0,
+        createdAt: CLOCK - 3_600_000,
+        updatedAt: CLOCK - 3_600_000,
+      })
+    })
+    return {}
+  },
+  async 'folders-resume-stale-folder-deletion-jobs'(t) {
+    const { folderId } = await ordinarySpace(t)
+    await t.run(async ctx => {
+      await ctx.db.insert('folderDeletionJobs', {
+        userId,
+        rootFolderId: folderId,
+        status: 'active',
+        generation: 1,
+        reportRevokedAt: null,
+        anyCleanupEnqueued: false,
+        deletedFolders: 1,
+        deletedDocuments: 0,
+        createdAt: CLOCK - 3_600_000,
+        updatedAt: CLOCK - 3_600_000,
+      })
+    })
+    return { args: {} }
+  },
+  async 'scheduled-folders-resume-stale-folder-deletion-jobs'(t) {
+    const { folderId } = await ordinarySpace(t)
+    await t.run(async ctx => {
+      await ctx.db.insert('folderDeletionJobs', {
+        userId,
+        rootFolderId: folderId,
+        status: 'active',
+        generation: 1,
+        reportRevokedAt: null,
+        anyCleanupEnqueued: false,
+        deletedFolders: 1,
+        deletedDocuments: 0,
+        createdAt: CLOCK - 3_600_000,
+        updatedAt: CLOCK - 3_600_000,
+      })
+    })
+    return { args: {} }
+  },
+  async 'folders-run-folder-deletion-batch'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const jobId = await t.run(async ctx => {
+      await ctx.db.delete(folderId)
+      const id = await ctx.db.insert('folderDeletionJobs', {
+        userId,
+        rootFolderId: folderId,
+        status: 'active',
+        generation: 1,
+        reportRevokedAt: null,
+        anyCleanupEnqueued: false,
+        deletedFolders: 1,
+        deletedDocuments: 0,
+        createdAt: CLOCK - 60_000,
+        updatedAt: CLOCK - 60_000,
+      })
+      await ctx.db.insert('folderDeletionQueue', {
+        jobId: id,
+        userId,
+        folderId,
+        stage: 'discover',
+        updatedAt: CLOCK - 60_000,
+      })
+      return id
+    })
+    return { args: { jobId, generation: 1 } }
+  },
+  async 'scheduled-folders-run-folder-deletion-batch'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const jobId = await t.run(async ctx => {
+      await ctx.db.delete(folderId)
+      const id = await ctx.db.insert('folderDeletionJobs', {
+        userId,
+        rootFolderId: folderId,
+        status: 'active',
+        generation: 1,
+        reportRevokedAt: null,
+        anyCleanupEnqueued: false,
+        deletedFolders: 1,
+        deletedDocuments: 0,
+        createdAt: CLOCK - 60_000,
+        updatedAt: CLOCK - 60_000,
+      })
+      await ctx.db.insert('folderDeletionQueue', {
+        jobId: id,
+        userId,
+        folderId,
+        stage: 'discover',
+        updatedAt: CLOCK - 60_000,
+      })
+      return id
+    })
+    return { args: { jobId, generation: 1 } }
+  },
 } satisfies Record<string, (t: Backend) => Promise<Input>>

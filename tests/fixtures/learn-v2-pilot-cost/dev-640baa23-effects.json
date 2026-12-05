@@ -123,6 +123,8 @@
     "documents": "c9ae9cba2de3452e39f709cc0656df0a2a47d885a9932ed2ee9fd430ed6e07ee",
     "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
   },
+  "convex-extra:folders:resumeStaleFolderDeletionJobs": null,
+  "convex-extra:folders:runFolderDeletionBatch": null,
   "convex-extra:learnActivityEventRetention:purgeExpiredLearnActivityEvents": null,
   "convex-extra:learnAdaptiveAccess:setCohortEntitlement": {
     "documents": "09c78bb7aa89bf6f75769ab518326b2f8fbf0a86abba4b4f4e32d606127b4e95",

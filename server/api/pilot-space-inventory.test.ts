@@ -63,7 +63,7 @@ const alternateAuthority = {
     'sealReport', 'validateEvidenceBatch'],
   learnV2PilotRetirement: ['clearInventoryFrontier', 'deleteVoid', 'readActivationInventoryPage', 'resumeStale', 'runBatch'],
   learnV2PilotSpaces: ['assertActionTarget', 'assertRouteTarget', 'closeWithdrawnChecks', 'create', 'get', 'publishCanvasManifest', 'resumeStaleWithdrawals', 'withdrawProof'],
-  learnV2Plans: ['reflowFutureIncomplete'],
+  learnV2Plans: ['markExpiredWithinBudget', 'markSessionMissedWithinBudget', 'reflowFutureIncomplete', 'reflowWithinBudget'],
   learnV2PostSealTeaching: ['getPostSealCitationSource', 'openPractice', 'publishFeedback', 'publishTeaching', 'purgeAccess'],
   learnV2Responses: ['acceptResponse', 'acceptResponseWithinBudget', 'getResponseState', 'terminalizeResponse', 'terminalizeResponseWithinBudget'],
   learnV2SearchActions: ['reconcileSearchReservation', 'searchPublicWeb'],
@@ -260,6 +260,8 @@ const retirementFixtures = {
   flashcardSets: ['folderId', 'folders'],
   flashcardVersionCards: ['roomId', 'flashcardRooms'],
   flashcards: ['setId', 'flashcardSets'],
+  folderDeletionJobs: ['rootFolderId', 'folders'],
+  folderDeletionQueue: ['folderId', 'folders'],
   learnActivityCommandReceipts: ['threadId', 'learningThreads'],
   learnActivityDecisions: ['threadId', 'learningThreads'],
   learnActivityEvents: ['learningVoidId', 'learningVoids'],
@@ -758,7 +760,7 @@ test.each([[4094, 8], [4094, 5906]])('activation covers %i selected ordinary fol
     })
     folderIds.push(...ids)
   }
-  expect(await owner.mutation(api.folders.setReferenceScope, { folderId, scope: { folderIds } })).toEqual({ cleared: false })
+  await t.run(ctx => ctx.db.patch(folderId, { referenceScope: { folderIds, fileIds: [] } }))
   const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === 'folders')
   let next: InventoryNext = { tableIndex, cursor: null }
   for (let page = 0; page < 128 && next?.tableIndex === tableIndex; page++) {

@@ -3983,5 +3983,316 @@
     "inertWhileOff": {
       "reason": "Returns experiment_disabled exclusion without writes while adaptive routing experiment is off"
     }
+  },
+  {
+    "id": "journey-deliver-mission-within-budget",
+    "entry": "convex:learnV2Journey:deliverMissionWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns mission unavailable envelope without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "scheduled-journey-deliver-mission-within-budget",
+    "entry": "scheduled:convex:learnV2Journey:deliverMissionWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns mission unavailable envelope without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "journey-deliver-current-mission-within-budget",
+    "entry": "convex:learnV2Journey:deliverCurrentMissionWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns mission unavailable envelope without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "scheduled-journey-deliver-current-mission-within-budget",
+    "entry": "scheduled:convex:learnV2Journey:deliverCurrentMissionWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns mission unavailable envelope without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "canvas-prepare-within-budget",
+    "entry": "convex:learnAdaptiveCanvas:prepareCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns canvas unavailable envelope without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "scheduled-canvas-prepare-within-budget",
+    "entry": "scheduled:convex:learnAdaptiveCanvas:prepareCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns canvas unavailable envelope without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "canvas-start-within-budget",
+    "entry": "convex:learnAdaptiveCanvas:startCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns canvas unavailable envelope without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "scheduled-canvas-start-within-budget",
+    "entry": "scheduled:convex:learnAdaptiveCanvas:startCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns canvas unavailable envelope without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "canvas-attach-within-budget",
+    "entry": "convex:learnAdaptiveCanvas:attachWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns canvas unavailable envelope without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "scheduled-canvas-attach-within-budget",
+    "entry": "scheduled:convex:learnAdaptiveCanvas:attachWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns canvas unavailable envelope without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "canvas-deliver-within-budget",
+    "entry": "convex:learnAdaptiveCanvas:deliverCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns canvas delivery unavailable envelope without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "scheduled-canvas-deliver-within-budget",
+    "entry": "scheduled:convex:learnAdaptiveCanvas:deliverCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns canvas delivery unavailable envelope without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "canvas-submit-within-budget",
+    "entry": "convex:learnAdaptiveCanvas:submitCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns retryable response receipt without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "scheduled-canvas-submit-within-budget",
+    "entry": "scheduled:convex:learnAdaptiveCanvas:submitCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns retryable response receipt without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "mastery-accept-compat-within-budget",
+    "entry": "convex:learnV2Mastery:acceptCompatibilityWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns retryable response receipt without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "scheduled-mastery-accept-compat-within-budget",
+    "entry": "scheduled:convex:learnV2Mastery:acceptCompatibilityWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns retryable response receipt without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "due-work-materialize-eligibility-within-budget",
+    "entry": "convex:learnV2MeasurementDueWork:materializeEligibilityWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns unavailable materialization receipt without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "scheduled-due-work-materialize-eligibility-within-budget",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:materializeEligibilityWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns unavailable materialization receipt without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "session-content-start-study-within-budget",
+    "entry": "convex:learnV2SessionContent:startStudyWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns unavailable study start receipt without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "scheduled-session-content-start-study-within-budget",
+    "entry": "scheduled:convex:learnV2SessionContent:startStudyWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns unavailable study start receipt without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "session-content-deliver-study-within-budget",
+    "entry": "convex:learnV2SessionContent:deliverStudyWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns unavailable study delivery receipt without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "scheduled-session-content-deliver-study-within-budget",
+    "entry": "scheduled:convex:learnV2SessionContent:deliverStudyWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns unavailable study delivery receipt without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "scheduled-plans-mark-expired-within-budget",
+    "entry": "scheduled:convex:learnV2Plans:markExpiredWithinBudget",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Scheduled invocation fails auth before any reads or writes via requireLearnV2MutationAccess"
+    }
+  },
+  {
+    "id": "scheduled-plans-mark-session-missed-within-budget",
+    "entry": "scheduled:convex:learnV2Plans:markSessionMissedWithinBudget",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Scheduled invocation fails auth before any reads or writes via requireLearnV2MutationAccess"
+    }
+  },
+  {
+    "id": "scheduled-plans-reflow-within-budget",
+    "entry": "scheduled:convex:learnV2Plans:reflowWithinBudget",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Scheduled invocation fails auth before any reads or writes via requireLearnV2MutationAccess"
+    }
+  },
+  {
+    "id": "due-work-continue-legacy-delayed-close-sweep",
+    "entry": "convex:learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Legacy delayed close sweep scans empty measurement opportunities and returns null without writes"
+    },
+    "allowEmptyMeasurementReads": {
+      "reason": "Reads only empty learnAssessmentOpportunities index while capabilities are off"
+    }
+  },
+  {
+    "id": "scheduled-due-work-continue-legacy-delayed-close-sweep",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Legacy delayed close sweep scans empty measurement opportunities and returns null without writes"
+    },
+    "allowEmptyMeasurementReads": {
+      "reason": "Reads only empty learnAssessmentOpportunities index while capabilities are off"
+    }
+  },
+  {
+    "id": "due-work-retry-admission-within-budget",
+    "entry": "convex:learnV2MeasurementDueWork:retryAdmissionWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns null without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "scheduled-due-work-retry-admission-within-budget",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:retryAdmissionWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted internal returns null without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "due-work-retry-today-check-admission",
+    "entry": "convex:learnV2MeasurementDueWork:retryTodayCheckAdmission",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Retry admission returns null without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "scheduled-due-work-retry-today-check-admission",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:retryTodayCheckAdmission",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Retry admission returns null without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "due-work-process-today-work-batch",
+    "entry": "convex:learnV2MeasurementDueWork:processTodayWorkBatch",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement due-work id inside items[] and returns null without writes"
+    }
+  },
+  {
+    "id": "scheduled-due-work-process-today-work-batch",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:processTodayWorkBatch",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement due-work id inside items[] and returns null without writes"
+    }
+  },
+  {
+    "id": "assistance-authorize-assistance",
+    "entry": "convex:learnV2Assistance:authorizeAssistance",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Returns disabled assistance denial envelope without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "cron-resume-stale-folder-deletion",
+    "entry": "cron:resume stale folder deletion jobs",
+    "mode": "success"
+  },
+  {
+    "id": "folders-resume-stale-folder-deletion-jobs",
+    "entry": "convex:folders:resumeStaleFolderDeletionJobs",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-folders-resume-stale-folder-deletion-jobs",
+    "entry": "scheduled:convex:folders:resumeStaleFolderDeletionJobs",
+    "mode": "success"
+  },
+  {
+    "id": "folders-run-folder-deletion-batch",
+    "entry": "convex:folders:runFolderDeletionBatch",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotRetirementRows.by_rowId"
+    }
+  },
+  {
+    "id": "scheduled-folders-run-folder-deletion-batch",
+    "entry": "scheduled:convex:folders:runFolderDeletionBatch",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotRetirementRows.by_rowId"
+    }
   }
 ]

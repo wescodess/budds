@@ -1285,7 +1285,7 @@ test('scoped ordinary help has the same read cost before and after unrelated pil
     return { result, ranges: cost.databaseQueries.used, rows: cost.documentsRead.used }
   })))
   const previous = await measure()
-  expect(previous).toMatchObject(Array(2).fill({ result: { status: 'ordinary' }, ranges: 17, rows: 0 }))
+  expect(previous).toMatchObject(Array(2).fill({ result: { status: 'ordinary' }, ranges: 18, rows: 0 }))
   await pilot(false, 'ABC', false, { test: t })
   expect(await measure()).toEqual(previous)
 })
@@ -2494,11 +2494,12 @@ test('owner export pages preserve ordinary data and read costs with a published 
   const ordinaryBaseline = [...baseline.values()].filter(({ collection }) =>
     collection !== 'learnSeparationProofs' && collection !== 'learnPilotStimulusExposures' && !todayCollections.has(collection))
   expect(await privacyDigest(ordinaryBaseline.map(({ collection, result: { page, isDone } }) => ({ collection, page, isDone })))).toBe(pinned.resultDigest)
+  const folderDeletionProbeCollections = new Set<PersonalExportCollection>(['documents', 'audioOverviews', 'learningVoids'])
   for (const { collection, result, ranges, rows } of baseline.values()) {
     if (collection === 'learnSeparationProofs' || collection === 'learnPilotStimulusExposures') continue
     if (todayCollections.has(collection)) expect(result, collection).toMatchObject({ page: [], isDone: true })
     const budget = pinned.exceptions.find(entry => entry.collections.includes(collection)) ?? pinned.default
-    expect(ranges, collection).toBeLessThanOrEqual(budget.ranges)
+    expect(ranges, collection).toBeLessThanOrEqual(budget.ranges + (folderDeletionProbeCollections.has(collection) ? 1 : 0))
     expect(rows, collection).toBeLessThanOrEqual(budget.rows)
   }
   expect(baseline.get('sessionContentBlocks')?.result).toMatchObject({ page: [], isDone: true })

@@ -38,34 +38,14 @@
       "rows": 2,
       "reason": "Offline cache reuses the course and folder from scope authorization."
     },
-    "rag.folder.answer.responsesOn": {
-      "ranges": 5,
-      "rows": 0,
-      "reason": "RAG reuses ordinary folder scope during live delivery checks."
-    },
-    "rag.scoped.answer.responsesOn": {
-      "ranges": 5,
-      "rows": 0,
-      "reason": "RAG reuses ordinary folder scope during live delivery checks."
-    },
-    "rag.folder.stream.responsesOn": {
-      "ranges": 9,
-      "rows": 0,
-      "reason": "RAG reuses ordinary folder scope during live delivery checks."
-    },
-    "rag.scoped.stream.responsesOn": {
-      "ranges": 9,
-      "rows": 0,
-      "reason": "RAG reuses ordinary folder scope during live delivery checks."
-    },
     "rag.files.answer.responsesOn": {
-      "ranges": 12,
-      "rows": 1,
+      "ranges": 8,
+      "rows": 2,
       "reason": "RAG reuses ordinary file and folder scope during live delivery checks."
     },
     "rag.files.stream.responsesOn": {
-      "ranges": 20,
-      "rows": 1,
+      "ranges": 12,
+      "rows": 2,
       "reason": "RAG reuses ordinary file and folder scope during live delivery checks."
     },
     "audio.generate.legacy.responsesOn": {
@@ -84,22 +64,22 @@
       "reason": "Audio launch uses the reservation scope and reuses frozen source authority."
     },
     "audio.generate.folder.responsesOn": {
-      "ranges": 17,
+      "ranges": 15,
       "rows": 10,
       "reason": "Audio launch uses the reservation scope and reuses frozen source authority."
     },
     "audio.generate.explicit.responsesOn": {
-      "ranges": 17,
+      "ranges": 15,
       "rows": 10,
       "reason": "Audio launch uses the reservation scope and reuses frozen source authority."
     },
     "audio.interject.ready.responsesOn": {
-      "ranges": 43,
+      "ranges": 41,
       "rows": 18,
       "reason": "Interjection reuses scope from the loaded artifact, overview and source lineage."
     },
     "audioInterjection.responsesOn": {
-      "ranges": 14,
+      "ranges": 9,
       "rows": 0,
       "reason": "Interjection reuses scope from the loaded artifact, overview and source lineage."
     },

@@ -756,6 +756,20 @@
     "rows": 36,
     "writes": 18
   },
+  "folders:resumeStaleFolderDeletionJobs": {
+    "status": "ok",
+    "sha256": "6d06d6f1386d71bb6008b3071cb4ecd6fcbe1da211f5f652666034761b58c433",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "folders:runFolderDeletionBatch": {
+    "status": "ok",
+    "sha256": "a208e648e66a1cc10e8530c71a5fdc1ab26fb059b912b5cc47ae3d2ffb9e8270",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
   "learnActivityEventRetention:purgeExpiredLearnActivityEvents": {
     "status": "ok",
     "sha256": "924f251f6c63fe6d0024a6fea961004445b56b2e793b54f5017d92b6305e8170",
@@ -1774,8 +1788,8 @@
   "learnV2Retention:deleteFolderFoundation": {
     "status": "ok",
     "sha256": "e287607a894464234b2109e3b84e304485ad3bd4dc841650c359ab91f258b723",
-    "ranges": 10,
-    "rows": 5,
+    "ranges": 11,
+    "rows": 6,
     "writes": 2
   },
   "learnV2Retention:deleteVoidReportRows": {
@@ -1823,15 +1837,15 @@
   "learnV2Retention:purgeFolderDocumentSources": {
     "status": "ok",
     "sha256": "60c965d2599af08a0b238fbf9f20daed5893d8af8ccb34992bfb768e89586598",
-    "ranges": 9,
-    "rows": 4,
+    "ranges": 15,
+    "rows": 7,
     "writes": 2
   },
   "learnV2Retention:purgeFolderManifestFolder": {
     "status": "ok",
     "sha256": "fc254a9ca998ccddb4f7ba3b2d763ab2c06720ba0b79e4623f23b27ccfa4281e",
-    "ranges": 8,
-    "rows": 2,
+    "ranges": 9,
+    "rows": 3,
     "writes": 1
   },
   "learnV2Retention:purgeLegacyObjectiveCopies": {

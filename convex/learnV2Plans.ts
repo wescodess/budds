@@ -3,7 +3,7 @@ import { getLiveFolder, isFolderAncestryLive } from './lib/folderAncestry'
 import { getLearnSession, legacyLearnSessionReads, patchLearnSession, promoteLearnSession, promoteReadLearnLegacySessions } from './lib/learnV2SessionStates'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
-import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, assertUnloadedPilotRoots, hasStoredPilotScope } from './lib/learnV2PilotBoundary'
 import { finalizeExpiredPinnedCheck, finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
 import { hasStoredMeasurementPlanPin, resolveStoredMeasurementWork } from './lib/learnV2StoredWork'
 import { finalizePinnedPlanWork } from './lib/learnV2PlanWorkExpiry'
@@ -21,7 +21,7 @@ import { z } from 'zod'
 import { learnIdSchema } from '../shared/learn-v2-responses'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
-import { internalMutation, mutation, pilotMutation, query, type MutationCtx } from './lib/pilotSpaceFunctions'
+import { mutation, pilotInternalMutation, pilotMutation, query, type MutationCtx } from './lib/pilotSpaceFunctions'
 import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { LEARN_V2_SCHEDULER_VERSION, rescheduleStudySessions, scheduleStudyPlan, type SchedulingPriority, type StudyPlanSchedulingInput } from '../shared/learn-v2-scheduling'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
@@ -300,8 +300,18 @@ const bulkExpiryOperation = {
     assertIdempotencyKey(args.idempotencyKey)
     const now = Date.now()
     const userId = await requireLearnV2MutationAccess(ctx); const requestFingerprint = fingerprint('markExpiredSessionsMissed', args)
+    await assertUnloadedPilotRoots(ctx, userId, [{ table: 'learningVoids', id: args.learningVoidId }])
     const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
-    const { row: learningVoid, folder } = await readOwnedVoidScope(ctx, userId, args.learningVoidId)
+    let learningVoid: Doc<'learningVoids'>
+    let folder: Doc<'folders'> | null
+    try {
+      ({ row: learningVoid, folder } = await readOwnedVoidScope(ctx, userId, args.learningVoidId))
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Learning Void not found')
+        await assertPilotGenerationAllowed(ctx, [{ table: 'learningVoids', id: args.learningVoidId }], userId)
+      throw error
+    }
+    assertStoredOrdinaryScope(learningVoid)
     if (!folder && !learningVoid.hasTodayAuthorities) throw new Error('Learning Void folder not found')
     if (!bounded && (learningVoid.hasTodayAuthorities || learningVoid.hasWorkPlanPins)) {
       try { return await ctx.runMutation(internal.learnV2Plans.markExpiredWithinBudget, args) }
@@ -398,7 +408,7 @@ const bulkExpiryOperation = {
 const bulkExpiry = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Plans:markExpiredWithinBudget'), args), {
   args: bulkExpiryOperation.args, handler: (ctx, args) => bulkExpiryOperation.handler(ctx, args, true),
 }, schedulingUnavailable, undefined, { allowWhileResponsesOff: true })
-export const markExpiredWithinBudget = internalMutation({ ...bulkExpiry.internal, returns: schedulingReceipt })
+export const markExpiredWithinBudget = pilotInternalMutation({ ...bulkExpiry.internal, returns: schedulingReceipt })
 export const markExpiredSessionsMissed = mutation({
   args: bulkExpiryOperation.args, returns: schedulingReceipt,
   handler: (ctx, args): Promise<Infer<typeof schedulingReceipt>> => LEARN_MEASUREMENT_CAPABILITIES.responses
@@ -433,7 +443,12 @@ const sessionExpiryOperation = {
   handler: async (ctx: MutationCtx, args: { studySessionId: Id<'studySessions'>, expectedSessionRevision: number, idempotencyKey: string }, bounded: boolean): Promise<Infer<typeof schedulingReceipt>> => {
     assertPositiveInteger(args.expectedSessionRevision, 'Expected Study Session revision'); assertIdempotencyKey(args.idempotencyKey)
     const userId = await requireLearnV2MutationAccess(ctx); const requestFingerprint = fingerprint('markStudySessionMissed', args)
-    const session = await getLearnSession(ctx, args.studySessionId); if (!session || session.userId !== userId) throw new Error('Study Session not found')
+    const session = await getLearnSession(ctx, args.studySessionId)
+    if (session?.userId === userId) assertStoredOrdinaryScope(session)
+    if (!session || session.userId !== userId) {
+      await assertPilotGenerationAllowed(ctx, [{ table: 'studySessions', id: args.studySessionId }], userId)
+      throw new Error('Study Session not found')
+    }
     const storedFixed = (LEARN_MEASUREMENT_CAPABILITIES.responses || session.hasCompactState) && isStoredDedicatedLearnCheck(session)
     const addressedCheck = shouldResolveFixedExpiry(session)
     if (addressedCheck && !bounded) {
@@ -535,7 +550,7 @@ const sessionExpiryOperation = {
 const sessionExpiry = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Plans:markSessionMissedWithinBudget'), args), {
   args: sessionExpiryOperation.args, handler: (ctx, args) => sessionExpiryOperation.handler(ctx, args, true),
 }, schedulingUnavailable, undefined, { allowWhileResponsesOff: true })
-export const markSessionMissedWithinBudget = internalMutation({ ...sessionExpiry.internal, returns: schedulingReceipt })
+export const markSessionMissedWithinBudget = pilotInternalMutation({ ...sessionExpiry.internal, returns: schedulingReceipt })
 export const markStudySessionMissed = mutation({
   args: sessionExpiryOperation.args, returns: schedulingReceipt,
   handler: (ctx, args): Promise<Infer<typeof schedulingReceipt>> => LEARN_MEASUREMENT_CAPABILITIES.responses
@@ -552,7 +567,12 @@ const reflow = {
     const userId = await requireLearnV2MutationAccess(ctx, owner => { hasStoredCanvasEntitlement = owner?.learnAdaptiveExperienceEntitlement !== undefined })
     const requestFingerprint = fingerprint('reflowFutureIncomplete', args)
     ctx = measurementReadContext(ctx, userId)
-    const plan = await ctx.db.get(args.studyPlanRevisionId); if (!plan || plan.userId !== userId) throw new Error('Study-plan revision not found')
+    const plan = await ctx.db.get(args.studyPlanRevisionId)
+    if (plan?.userId === userId) assertStoredOrdinaryScope(plan)
+    if (!plan || plan.userId !== userId) {
+      await assertPilotGenerationAllowed(ctx, [{ table: 'studyPlanRevisions', id: args.studyPlanRevisionId }], userId)
+      throw new Error('Study-plan revision not found')
+    }
     const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
     const learningVoid = await requireLiveVoid(ctx, userId, plan.learningVoidId)
     if (plan.recordRevision !== args.expectedPlanRecordRevision || !['accepted', 'active'].includes(plan.status)) throw new Error('Study-plan revision conflict')
@@ -658,7 +678,7 @@ const reflow = {
     return response
   },
 }
-export const reflowWithinBudget = internalMutation({
+export const reflowWithinBudget = pilotInternalMutation({
   args: reflow.args, returns: schedulingReceipt,
   handler: async (ctx, args) => {
     try { return await reflow.handler(ctx, args) }

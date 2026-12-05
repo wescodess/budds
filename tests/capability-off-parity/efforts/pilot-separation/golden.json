@@ -1,5 +1,5 @@
 {
-  "base": "08754a281149c60782aecea8fe91a1997b812e02",
+  "base": "023f92142162e94903040a970aceb22881766281",
   "cases": [
     {
       "base": null,
@@ -63738,6 +63738,13 @@
             "source": "accountDeletionJobs.by_userId"
           },
           {
+            "bytes": 157,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_id"
+          },
+          {
             "bytes": 209,
             "component": "",
             "documents": 1,
@@ -64247,6 +64254,13 @@
             "documents": 1,
             "range": false,
             "source": "folders.read_for_write"
+          },
+          {
+            "bytes": 157,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_id"
           },
           {
             "bytes": 157,
@@ -93378,6 +93392,34 @@
             "documents": 0,
             "range": true,
             "source": "flashcards.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
           },
           {
             "bytes": 0,
@@ -142564,6 +142606,76 @@
             "component": "",
             "documents": 0,
             "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
             "source": "learnActivityCommandReceipts.by_userId"
           },
           {
@@ -187112,6 +187224,34 @@
             "component": "",
             "documents": 0,
             "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folderDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
             "source": "learnActivityCommandReceipts.by_userId"
           },
           {
@@ -221940,6 +222080,13 @@
             "source": "user.by_id"
           },
           {
+            "bytes": 180,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_id"
+          },
+          {
             "bytes": 201,
             "component": "betterAuth",
             "documents": 1,
@@ -238654,6 +238801,13 @@
             "documents": 0,
             "range": true,
             "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 157,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_id"
           },
           {
             "bytes": 595,
@@ -301778,6 +301932,3460 @@
           "tokenIdentifier": "https://fixture.invalid|ordinary-learner"
         }
       }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "admission": {
+              "reasonCode": "unavailable",
+              "status": "denied",
+              "version": "learn-v2.help-admission.v1"
+            },
+            "value": null
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2Journey:deliverMissionWithinBudget",
+        "id": "journey-deliver-mission-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns mission unavailable envelope without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "idempotencyKey": "parity-journey-mission-budget",
+          "learningVoidId": null
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "admission": {
+              "reasonCode": "unavailable",
+              "status": "denied",
+              "version": "learn-v2.help-admission.v1"
+            },
+            "value": null
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnV2Journey:deliverMissionWithinBudget",
+        "id": "scheduled-journey-deliver-mission-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns mission unavailable envelope without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "idempotencyKey": "parity-journey-mission-budget",
+          "learningVoidId": null
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "admission": {
+              "reasonCode": "unavailable",
+              "status": "denied",
+              "version": "learn-v2.help-admission.v1"
+            },
+            "value": null
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2Journey:deliverCurrentMissionWithinBudget",
+        "id": "journey-deliver-current-mission-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns mission unavailable envelope without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "idempotencyKey": "parity-journey-current-budget"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "admission": {
+              "reasonCode": "unavailable",
+              "status": "denied",
+              "version": "learn-v2.help-admission.v1"
+            },
+            "value": null
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnV2Journey:deliverCurrentMissionWithinBudget",
+        "id": "scheduled-journey-deliver-current-mission-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns mission unavailable envelope without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "idempotencyKey": "parity-journey-current-budget"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "kind": "not_admitted",
+            "observations": "no_observations",
+            "reasonCode": "assessment_unavailable"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnAdaptiveCanvas:prepareCanvasWithinBudget",
+        "id": "canvas-prepare-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns canvas unavailable envelope without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedSessionRevision": 1,
+          "idempotencyKey": "parity-canvas-prepare-budget",
+          "studySessionId": "19999studySessions"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "kind": "not_admitted",
+            "observations": "no_observations",
+            "reasonCode": "assessment_unavailable"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnAdaptiveCanvas:prepareCanvasWithinBudget",
+        "id": "scheduled-canvas-prepare-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns canvas unavailable envelope without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedSessionRevision": 1,
+          "idempotencyKey": "parity-canvas-prepare-budget",
+          "studySessionId": "19999studySessions"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "kind": "not_admitted",
+            "observations": "no_observations",
+            "reasonCode": "assessment_unavailable"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnAdaptiveCanvas:startCanvasWithinBudget",
+        "id": "canvas-start-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns canvas unavailable envelope without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedContentRevision": 1,
+          "expectedSessionRevision": 1,
+          "idempotencyKey": "parity-canvas-start-budget",
+          "studySessionId": "19999studySessions"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "kind": "not_admitted",
+            "observations": "no_observations",
+            "reasonCode": "assessment_unavailable"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnAdaptiveCanvas:startCanvasWithinBudget",
+        "id": "scheduled-canvas-start-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns canvas unavailable envelope without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedContentRevision": 1,
+          "expectedSessionRevision": 1,
+          "idempotencyKey": "parity-canvas-start-budget",
+          "studySessionId": "19999studySessions"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "kind": "not_admitted",
+            "observations": "no_observations",
+            "reasonCode": "assessment_unavailable"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnAdaptiveCanvas:attachWithinBudget",
+        "id": "canvas-attach-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns canvas unavailable envelope without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedSessionRevision": 1,
+          "idempotencyKey": "parity-canvas-attach-budget",
+          "studySessionId": "19999studySessions"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "kind": "not_admitted",
+            "observations": "no_observations",
+            "reasonCode": "assessment_unavailable"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnAdaptiveCanvas:attachWithinBudget",
+        "id": "scheduled-canvas-attach-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns canvas unavailable envelope without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedSessionRevision": 1,
+          "idempotencyKey": "parity-canvas-attach-budget",
+          "studySessionId": "19999studySessions"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "admission": {
+              "reasonCode": "unavailable",
+              "status": "denied",
+              "version": "learn-v2.help-admission.v1"
+            },
+            "value": null
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnAdaptiveCanvas:deliverCanvasWithinBudget",
+        "id": "canvas-deliver-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns canvas delivery unavailable envelope without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "idempotencyKey": "parity-canvas-deliver-budget",
+          "threadId": "19999learningThreads"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "admission": {
+              "reasonCode": "unavailable",
+              "status": "denied",
+              "version": "learn-v2.help-admission.v1"
+            },
+            "value": null
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnAdaptiveCanvas:deliverCanvasWithinBudget",
+        "id": "scheduled-canvas-deliver-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns canvas delivery unavailable envelope without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "idempotencyKey": "parity-canvas-deliver-budget",
+          "threadId": "19999learningThreads"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "kind": "retryable",
+            "reasonCode": "verification_incomplete",
+            "version": "learn-v2.responses.v1"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnAdaptiveCanvas:submitCanvasWithinBudget",
+        "id": "canvas-submit-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns retryable response receipt without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "activityId": "parity-activity",
+          "confidence": 3,
+          "expectedRevision": 1,
+          "expectedSessionRevision": 1,
+          "idempotencyKey": "parity-canvas-submit-budget",
+          "response": "Gravity attracts masses.",
+          "studySessionId": "19999studySessions",
+          "threadId": "19999learningThreads"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "kind": "retryable",
+            "reasonCode": "verification_incomplete",
+            "version": "learn-v2.responses.v1"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnAdaptiveCanvas:submitCanvasWithinBudget",
+        "id": "scheduled-canvas-submit-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns retryable response receipt without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "activityId": "parity-activity",
+          "confidence": 3,
+          "expectedRevision": 1,
+          "expectedSessionRevision": 1,
+          "idempotencyKey": "parity-canvas-submit-budget",
+          "response": "Gravity attracts masses.",
+          "studySessionId": "19999studySessions",
+          "threadId": "19999learningThreads"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "kind": "retryable",
+            "reasonCode": "verification_incomplete",
+            "version": "learn-v2.responses.v1"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2Mastery:acceptCompatibilityWithinBudget",
+        "id": "mastery-accept-compat-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns retryable response receipt without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "confidence": 3,
+          "expectedBlueprintRecordRevision": 1,
+          "expectedContentRevision": 1,
+          "expectedPlanRecordRevision": 1,
+          "expectedSessionRevision": 1,
+          "idempotencyKey": "parity-mastery-compat-01",
+          "response": "Gravity attracts masses.",
+          "studySessionId": "19999studySessions",
+          "tokenIdentifier": "https://fixture.invalid|ordinary-learner"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "kind": "retryable",
+            "reasonCode": "verification_incomplete",
+            "version": "learn-v2.responses.v1"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnV2Mastery:acceptCompatibilityWithinBudget",
+        "id": "scheduled-mastery-accept-compat-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns retryable response receipt without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "confidence": 3,
+          "expectedBlueprintRecordRevision": 1,
+          "expectedContentRevision": 1,
+          "expectedPlanRecordRevision": 1,
+          "expectedSessionRevision": 1,
+          "idempotencyKey": "parity-mastery-compat-01",
+          "response": "Gravity attracts masses.",
+          "studySessionId": "19999studySessions",
+          "tokenIdentifier": "https://fixture.invalid|ordinary-learner"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "complete": false,
+            "cursor": null,
+            "processed": 0,
+            "sequence": 0,
+            "status": "unavailable"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2MeasurementDueWork:materializeEligibilityWithinBudget",
+        "id": "due-work-materialize-eligibility-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns unavailable materialization receipt without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "userId": "https://fixture.invalid|ordinary-learner"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "complete": false,
+            "cursor": null,
+            "processed": 0,
+            "sequence": 0,
+            "status": "unavailable"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnV2MeasurementDueWork:materializeEligibilityWithinBudget",
+        "id": "scheduled-due-work-materialize-eligibility-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns unavailable materialization receipt without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "userId": "https://fixture.invalid|ordinary-learner"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "reasonCode": "evidence_unavailable",
+            "status": "unavailable"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2SessionContent:startStudyWithinBudget",
+        "id": "session-content-start-study-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns unavailable study start receipt without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedContentRevision": 1,
+          "expectedSessionRevision": 1,
+          "idempotencyKey": "parity-study-start-budget",
+          "studySessionId": "19999studySessions"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "reasonCode": "evidence_unavailable",
+            "status": "unavailable"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnV2SessionContent:startStudyWithinBudget",
+        "id": "scheduled-session-content-start-study-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns unavailable study start receipt without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedContentRevision": 1,
+          "expectedSessionRevision": 1,
+          "idempotencyKey": "parity-study-start-budget",
+          "studySessionId": "19999studySessions"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "admission": {
+              "reasonCode": "unavailable",
+              "status": "denied",
+              "version": "learn-v2.help-admission.v1"
+            },
+            "value": null
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2SessionContent:deliverStudyWithinBudget",
+        "id": "session-content-deliver-study-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns unavailable study delivery receipt without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "idempotencyKey": "parity-study-deliver-budget",
+          "studySessionId": "19999studySessions"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "admission": {
+              "reasonCode": "unavailable",
+              "status": "denied",
+              "version": "learn-v2.help-admission.v1"
+            },
+            "value": null
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnV2SessionContent:deliverStudyWithinBudget",
+        "id": "scheduled-session-content-deliver-study-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns unavailable study delivery receipt without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "idempotencyKey": "parity-study-deliver-budget",
+          "studySessionId": "19999studySessions"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Learn V2 access denied"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnV2Plans:markExpiredWithinBudget",
+        "id": "scheduled-plans-mark-expired-within-budget",
+        "inertWhileOff": {
+          "reason": "Scheduled invocation fails auth before any reads or writes via requireLearnV2MutationAccess"
+        },
+        "mode": "refusal"
+      },
+      "inert": {
+        "kind": "scheduled-requires-auth"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "idempotencyKey": "parity-plan-expiry-scheduled",
+          "learningVoidId": "19999learningVoids"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Learn V2 access denied"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnV2Plans:markSessionMissedWithinBudget",
+        "id": "scheduled-plans-mark-session-missed-within-budget",
+        "inertWhileOff": {
+          "reason": "Scheduled invocation fails auth before any reads or writes via requireLearnV2MutationAccess"
+        },
+        "mode": "refusal"
+      },
+      "inert": {
+        "kind": "scheduled-requires-auth"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedSessionRevision": 1,
+          "idempotencyKey": "parity-session-missed-scheduled",
+          "studySessionId": "19999studySessions"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Learn V2 access denied"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnV2Plans:reflowWithinBudget",
+        "id": "scheduled-plans-reflow-within-budget",
+        "inertWhileOff": {
+          "reason": "Scheduled invocation fails auth before any reads or writes via requireLearnV2MutationAccess"
+        },
+        "mode": "refusal"
+      },
+      "inert": {
+        "kind": "scheduled-requires-auth"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedPlanRecordRevision": 1,
+          "idempotencyKey": "parity-plan-reflow-scheduled",
+          "studyPlanRevisionId": "19999studyPlanRevisions"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": null
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "learnAssessmentOpportunities.byTodayAdmissionWorkPlanPinIdPhaseContextKindPurposeKindCloseAt"
+          }
+        ],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "allowEmptyMeasurementReads": {
+          "reason": "Reads only empty learnAssessmentOpportunities index while capabilities are off"
+        },
+        "entry": "convex:learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep",
+        "id": "due-work-continue-legacy-delayed-close-sweep",
+        "inertWhileOff": {
+          "reason": "Legacy delayed close sweep scans empty measurement opportunities and returns null without writes"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "cursor": "_end_cursor",
+          "through": 1800000000000
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": null
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "learnAssessmentOpportunities.byTodayAdmissionWorkPlanPinIdPhaseContextKindPurposeKindCloseAt"
+          }
+        ],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "allowEmptyMeasurementReads": {
+          "reason": "Reads only empty learnAssessmentOpportunities index while capabilities are off"
+        },
+        "entry": "scheduled:convex:learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep",
+        "id": "scheduled-due-work-continue-legacy-delayed-close-sweep",
+        "inertWhileOff": {
+          "reason": "Legacy delayed close sweep scans empty measurement opportunities and returns null without writes"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "cursor": "_end_cursor",
+          "through": 1800000000000
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": null
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2MeasurementDueWork:retryAdmissionWithinBudget",
+        "id": "due-work-retry-admission-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns null without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "userId": "https://fixture.invalid|ordinary-learner"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": null
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnV2MeasurementDueWork:retryAdmissionWithinBudget",
+        "id": "scheduled-due-work-retry-admission-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted internal returns null without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "userId": "https://fixture.invalid|ordinary-learner"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": null
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2MeasurementDueWork:retryTodayCheckAdmission",
+        "id": "due-work-retry-today-check-admission",
+        "inertWhileOff": {
+          "reason": "Retry admission returns null without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "userId": "https://fixture.invalid|ordinary-learner"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": null
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnV2MeasurementDueWork:retryTodayCheckAdmission",
+        "id": "scheduled-due-work-retry-today-check-admission",
+        "inertWhileOff": {
+          "reason": "Retry admission returns null without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "userId": "https://fixture.invalid|ordinary-learner"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": null
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "learnMeasurementDueWork.by_id"
+          }
+        ],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2MeasurementDueWork:processTodayWorkBatch",
+        "id": "due-work-process-today-work-batch",
+        "inertWhileOff": {
+          "reason": "Requires an absent measurement due-work id inside items[] and returns null without writes"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "array": true,
+        "kind": "measurement-id",
+        "path": [
+          "items",
+          "[]",
+          "workId"
+        ],
+        "table": "learnMeasurementDueWork"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "items": [
+            {
+              "generation": 1,
+              "userId": "https://fixture.invalid|ordinary-learner",
+              "workId": "19999learnMeasurementDueWork"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": null
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "learnMeasurementDueWork.by_id"
+          }
+        ],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnV2MeasurementDueWork:processTodayWorkBatch",
+        "id": "scheduled-due-work-process-today-work-batch",
+        "inertWhileOff": {
+          "reason": "Requires an absent measurement due-work id inside items[] and returns null without writes"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "array": true,
+        "kind": "measurement-id",
+        "path": [
+          "items",
+          "[]",
+          "workId"
+        ],
+        "table": "learnMeasurementDueWork"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "items": [
+            {
+              "generation": 1,
+              "userId": "https://fixture.invalid|ordinary-learner",
+              "workId": "19999learnMeasurementDueWork"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "reasonCode": "disabled",
+            "status": "denied",
+            "version": "learn-v2.public-api.v1"
+          }
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2Assistance:authorizeAssistance",
+        "id": "assistance-authorize-assistance",
+        "inertWhileOff": {
+          "reason": "Returns disabled assistance denial envelope without writes while responses capability is off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "disabled-response"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|ordinary-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "idempotencyKey": "parity-authorize-assistance",
+          "kind": "hint",
+          "version": "learn-v2.public-api.v1"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|ordinary-learner"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [
+          {
+            "after": 2,
+            "at": [
+              "",
+              "folderDeletionJobs",
+              "00000000010004folderDeletionJobs",
+              "generation"
+            ],
+            "before": 1
+          },
+          {
+            "after": 1790856000000,
+            "at": [
+              "",
+              "folderDeletionJobs",
+              "00000000010004folderDeletionJobs",
+              "updatedAt"
+            ],
+            "before": 1790852400000
+          }
+        ],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "resumed": 1
+          }
+        },
+        "queue": [
+          {
+            "after": {
+              "_creationTime": 1790856000000.005,
+              "_id": "000000010005_scheduled_functions",
+              "args": [
+                {
+                  "generation": 2,
+                  "jobId": "00000000010004folderDeletionJobs"
+                }
+              ],
+              "name": "folders:runFolderDeletionBatch",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010005_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "folders:runFolderDeletionBatch"
+            },
+            "at": [
+              "destination",
+              ":000000010005_scheduled_functions"
+            ]
+          }
+        ],
+        "reads": [
+          {
+            "bytes": 319,
+            "component": "",
+            "documents": 1,
+            "range": false,
+            "source": "folderDeletionJobs.read_for_write"
+          },
+          {
+            "bytes": 319,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folderDeletionJobs.by_status_and_updatedAt"
+          }
+        ],
+        "scheduled": 1,
+        "writes": 2
+      },
+      "definition": {
+        "entry": "cron:resume stale folder deletion jobs",
+        "id": "cron-resume-stale-folder-deletion",
+        "mode": "success"
+      },
+      "initial": {
+        "commitTime": "1790856000000000002",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.004,
+            "nextDocId": 10005,
+            "nextQueryId": 3,
+            "storage": {},
+            "tables": {
+              "documents": {
+                "00000000000000000010003documents": {
+                  "_creationTime": 1790856000000.003,
+                  "_id": "00000000000000000010003documents",
+                  "fileSize": 12,
+                  "filename": "notes.txt",
+                  "folderId": "0000000000000000000010001folders",
+                  "status": "success",
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "folderDeletionJobs": {
+                "00000000010004folderDeletionJobs": {
+                  "_creationTime": 1790856000000.004,
+                  "_id": "00000000010004folderDeletionJobs",
+                  "anyCleanupEnqueued": false,
+                  "createdAt": 1790852400000,
+                  "deletedDocuments": 0,
+                  "deletedFolders": 1,
+                  "generation": 1,
+                  "reportRevokedAt": null,
+                  "rootFolderId": "0000000000000000000010001folders",
+                  "status": "active",
+                  "updatedAt": 1790852400000,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 1,
+                  "name": "Ordinary folder",
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "learningVoids": {
+                "0000000000000010002learningVoids": {
+                  "_creationTime": 1790856000000.002,
+                  "_id": "0000000000000010002learningVoids",
+                  "createdAt": 1790856000000,
+                  "folderId": "0000000000000000000010001folders",
+                  "revision": 1,
+                  "status": "draft",
+                  "title": "Ordinary Void",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|ordinary-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {}
+    },
+    {
+      "base": {
+        "fields": [
+          {
+            "after": 2,
+            "at": [
+              "",
+              "folderDeletionJobs",
+              "00000000010004folderDeletionJobs",
+              "generation"
+            ],
+            "before": 1
+          },
+          {
+            "after": 1790856000000,
+            "at": [
+              "",
+              "folderDeletionJobs",
+              "00000000010004folderDeletionJobs",
+              "updatedAt"
+            ],
+            "before": 1790852400000
+          }
+        ],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "resumed": 1
+          }
+        },
+        "queue": [
+          {
+            "after": {
+              "_creationTime": 1790856000000.005,
+              "_id": "000000010005_scheduled_functions",
+              "args": [
+                {
+                  "generation": 2,
+                  "jobId": "00000000010004folderDeletionJobs"
+                }
+              ],
+              "name": "folders:runFolderDeletionBatch",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010005_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "folders:runFolderDeletionBatch"
+            },
+            "at": [
+              "destination",
+              ":000000010005_scheduled_functions"
+            ]
+          }
+        ],
+        "reads": [
+          {
+            "bytes": 319,
+            "component": "",
+            "documents": 1,
+            "range": false,
+            "source": "folderDeletionJobs.read_for_write"
+          },
+          {
+            "bytes": 319,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folderDeletionJobs.by_status_and_updatedAt"
+          }
+        ],
+        "scheduled": 1,
+        "writes": 2
+      },
+      "definition": {
+        "entry": "convex:folders:resumeStaleFolderDeletionJobs",
+        "id": "folders-resume-stale-folder-deletion-jobs",
+        "mode": "success"
+      },
+      "initial": {
+        "commitTime": "1790856000000000002",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.004,
+            "nextDocId": 10005,
+            "nextQueryId": 3,
+            "storage": {},
+            "tables": {
+              "documents": {
+                "00000000000000000010003documents": {
+                  "_creationTime": 1790856000000.003,
+                  "_id": "00000000000000000010003documents",
+                  "fileSize": 12,
+                  "filename": "notes.txt",
+                  "folderId": "0000000000000000000010001folders",
+                  "status": "success",
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "folderDeletionJobs": {
+                "00000000010004folderDeletionJobs": {
+                  "_creationTime": 1790856000000.004,
+                  "_id": "00000000010004folderDeletionJobs",
+                  "anyCleanupEnqueued": false,
+                  "createdAt": 1790852400000,
+                  "deletedDocuments": 0,
+                  "deletedFolders": 1,
+                  "generation": 1,
+                  "reportRevokedAt": null,
+                  "rootFolderId": "0000000000000000000010001folders",
+                  "status": "active",
+                  "updatedAt": 1790852400000,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 1,
+                  "name": "Ordinary folder",
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "learningVoids": {
+                "0000000000000010002learningVoids": {
+                  "_creationTime": 1790856000000.002,
+                  "_id": "0000000000000010002learningVoids",
+                  "createdAt": 1790856000000,
+                  "folderId": "0000000000000000000010001folders",
+                  "revision": 1,
+                  "status": "draft",
+                  "title": "Ordinary Void",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|ordinary-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {}
+      }
+    },
+    {
+      "base": {
+        "fields": [
+          {
+            "after": 2,
+            "at": [
+              "",
+              "folderDeletionJobs",
+              "00000000010004folderDeletionJobs",
+              "generation"
+            ],
+            "before": 1
+          },
+          {
+            "after": 1790856000000,
+            "at": [
+              "",
+              "folderDeletionJobs",
+              "00000000010004folderDeletionJobs",
+              "updatedAt"
+            ],
+            "before": 1790852400000
+          }
+        ],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "resumed": 1
+          }
+        },
+        "queue": [
+          {
+            "after": {
+              "_creationTime": 1790856000000.005,
+              "_id": "000000010005_scheduled_functions",
+              "args": [
+                {
+                  "generation": 2,
+                  "jobId": "00000000010004folderDeletionJobs"
+                }
+              ],
+              "name": "folders:runFolderDeletionBatch",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010005_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "folders:runFolderDeletionBatch"
+            },
+            "at": [
+              "destination",
+              ":000000010005_scheduled_functions"
+            ]
+          }
+        ],
+        "reads": [
+          {
+            "bytes": 319,
+            "component": "",
+            "documents": 1,
+            "range": false,
+            "source": "folderDeletionJobs.read_for_write"
+          },
+          {
+            "bytes": 319,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folderDeletionJobs.by_status_and_updatedAt"
+          }
+        ],
+        "scheduled": 1,
+        "writes": 2
+      },
+      "definition": {
+        "entry": "scheduled:convex:folders:resumeStaleFolderDeletionJobs",
+        "id": "scheduled-folders-resume-stale-folder-deletion-jobs",
+        "mode": "success"
+      },
+      "initial": {
+        "commitTime": "1790856000000000002",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.004,
+            "nextDocId": 10005,
+            "nextQueryId": 3,
+            "storage": {},
+            "tables": {
+              "documents": {
+                "00000000000000000010003documents": {
+                  "_creationTime": 1790856000000.003,
+                  "_id": "00000000000000000010003documents",
+                  "fileSize": 12,
+                  "filename": "notes.txt",
+                  "folderId": "0000000000000000000010001folders",
+                  "status": "success",
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "folderDeletionJobs": {
+                "00000000010004folderDeletionJobs": {
+                  "_creationTime": 1790856000000.004,
+                  "_id": "00000000010004folderDeletionJobs",
+                  "anyCleanupEnqueued": false,
+                  "createdAt": 1790852400000,
+                  "deletedDocuments": 0,
+                  "deletedFolders": 1,
+                  "generation": 1,
+                  "reportRevokedAt": null,
+                  "rootFolderId": "0000000000000000000010001folders",
+                  "status": "active",
+                  "updatedAt": 1790852400000,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 1,
+                  "name": "Ordinary folder",
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "learningVoids": {
+                "0000000000000010002learningVoids": {
+                  "_creationTime": 1790856000000.002,
+                  "_id": "0000000000000010002learningVoids",
+                  "createdAt": 1790856000000,
+                  "folderId": "0000000000000000000010001folders",
+                  "revision": 1,
+                  "status": "draft",
+                  "title": "Ordinary Void",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|ordinary-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {}
+      }
+    },
+    {
+      "base": {
+        "fields": [
+          {
+            "at": [
+              "",
+              "documents",
+              "00000000000000000010003documents"
+            ],
+            "before": {
+              "_creationTime": 1790856000000.003,
+              "_id": "00000000000000000010003documents",
+              "fileSize": 12,
+              "filename": "notes.txt",
+              "folderId": "0000000000000000000010001folders",
+              "status": "success",
+              "userId": "https://fixture.invalid|ordinary-learner"
+            }
+          },
+          {
+            "after": true,
+            "at": [
+              "",
+              "folderDeletionJobs",
+              "00000000010004folderDeletionJobs",
+              "anyCleanupEnqueued"
+            ],
+            "before": false
+          },
+          {
+            "after": 1,
+            "at": [
+              "",
+              "folderDeletionJobs",
+              "00000000010004folderDeletionJobs",
+              "deletedDocuments"
+            ],
+            "before": 0
+          },
+          {
+            "after": 2,
+            "at": [
+              "",
+              "folderDeletionJobs",
+              "00000000010004folderDeletionJobs",
+              "generation"
+            ],
+            "before": 1
+          },
+          {
+            "after": 1790856000000,
+            "at": [
+              "",
+              "folderDeletionJobs",
+              "00000000010004folderDeletionJobs",
+              "updatedAt"
+            ],
+            "before": 1790855940000
+          },
+          {
+            "at": [
+              "",
+              "folderDeletionQueue",
+              "0000000010005folderDeletionQueue"
+            ],
+            "before": {
+              "_creationTime": 1790856000000.005,
+              "_id": "0000000010005folderDeletionQueue",
+              "folderId": "0000000000000000000010001folders",
+              "jobId": "00000000010004folderDeletionJobs",
+              "stage": "discover",
+              "updatedAt": 1790855940000,
+              "userId": "https://fixture.invalid|ordinary-learner"
+            }
+          },
+          {
+            "after": {
+              "_creationTime": 1790856000000.0059,
+              "_id": "000000000000010006pendingCleanup",
+              "attempts": 0,
+              "documentId": "00000000000000000010003documents",
+              "kind": "ai-search",
+              "userId": "https://fixture.invalid|ordinary-learner"
+            },
+            "at": [
+              "",
+              "pendingCleanup",
+              "000000000000010006pendingCleanup"
+            ]
+          }
+        ],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "cleanedFolders": 1,
+            "deletedDocs": 1,
+            "discoveredFolders": 0,
+            "state": "running"
+          }
+        },
+        "queue": [
+          {
+            "after": {
+              "_creationTime": 1790856000000.0068,
+              "_id": "000000010007_scheduled_functions",
+              "args": [
+                {
+                  "documentId": "00000000000000000010003documents",
+                  "reportRevokedAt": null,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              ],
+              "name": "learnV2Retention:purgeFolderDocumentSources",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010007_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "_creationTime": 1790856000000.0078,
+              "_id": "000000010008_scheduled_functions",
+              "args": [
+                {
+                  "documentId": "00000000000000000010003documents",
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              ],
+              "name": "learnV2Retention:purgeFolderDocumentManifestHeaders",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010008_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "_creationTime": 1790856000000.0088,
+              "_id": "000000010009_scheduled_functions",
+              "args": [
+                {
+                  "folderId": "0000000000000000000010001folders",
+                  "reportRevokedAt": null,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              ],
+              "name": "learnV2Retention:deleteFolderFoundation",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010009_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "_creationTime": 1790856000000.0098,
+              "_id": "000000010010_scheduled_functions",
+              "args": [
+                {
+                  "folderId": "0000000000000000000010001folders",
+                  "reportRevokedAt": null,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              ],
+              "name": "learnV2Retention:purgeFolderManifestFolder",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010010_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "_creationTime": 1790856000000.0107,
+              "_id": "000000010011_scheduled_functions",
+              "args": [
+                {
+                  "cursor": null,
+                  "folderId": "0000000000000000000010001folders",
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              ],
+              "name": "audioOverviews:deleteFolderOverviews",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010011_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "_creationTime": 1790856000000.0117,
+              "_id": "000000010012_scheduled_functions",
+              "args": [
+                {
+                  "generation": 2,
+                  "jobId": "00000000010004folderDeletionJobs"
+                }
+              ],
+              "name": "folders:runFolderDeletionBatch",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010012_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "learnV2Retention:purgeFolderDocumentSources"
+            },
+            "at": [
+              "destination",
+              ":000000010007_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "learnV2Retention:purgeFolderDocumentManifestHeaders"
+            },
+            "at": [
+              "destination",
+              ":000000010008_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "learnV2Retention:deleteFolderFoundation"
+            },
+            "at": [
+              "destination",
+              ":000000010009_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "learnV2Retention:purgeFolderManifestFolder"
+            },
+            "at": [
+              "destination",
+              ":000000010010_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "audioOverviews:deleteFolderOverviews"
+            },
+            "at": [
+              "destination",
+              ":000000010011_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "folders:runFolderDeletionBatch"
+            },
+            "at": [
+              "destination",
+              ":000000010012_scheduled_functions"
+            ]
+          }
+        ],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "audioOverviewRooms.by_userId_and_folderId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folders.by_id"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folders.by_userId_and_parentId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "tasks.by_userId_and_type_and_status"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "tasks.by_userId_and_type_and_status"
+          },
+          {
+            "bytes": 209,
+            "component": "",
+            "documents": 1,
+            "range": false,
+            "source": "documents.read_for_write"
+          },
+          {
+            "bytes": 209,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "documents.by_userId_and_folderId"
+          },
+          {
+            "bytes": 230,
+            "component": "",
+            "documents": 1,
+            "range": false,
+            "source": "folderDeletionQueue.read_for_write"
+          },
+          {
+            "bytes": 230,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folderDeletionQueue.by_jobId_and_stage"
+          },
+          {
+            "bytes": 319,
+            "component": "",
+            "documents": 1,
+            "range": false,
+            "source": "folderDeletionJobs.read_for_write"
+          },
+          {
+            "bytes": 319,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folderDeletionJobs.by_id"
+          }
+        ],
+        "scheduled": 6,
+        "writes": 10
+      },
+      "definition": {
+        "compactRange": {
+          "component": "",
+          "source": "learnPilotRetirementRows.by_rowId"
+        },
+        "entry": "convex:folders:runFolderDeletionBatch",
+        "id": "folders-run-folder-deletion-batch",
+        "mode": "success"
+      },
+      "initial": {
+        "commitTime": "1790856000000000002",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.005,
+            "nextDocId": 10006,
+            "nextQueryId": 3,
+            "storage": {},
+            "tables": {
+              "documents": {
+                "00000000000000000010003documents": {
+                  "_creationTime": 1790856000000.003,
+                  "_id": "00000000000000000010003documents",
+                  "fileSize": 12,
+                  "filename": "notes.txt",
+                  "folderId": "0000000000000000000010001folders",
+                  "status": "success",
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "folderDeletionJobs": {
+                "00000000010004folderDeletionJobs": {
+                  "_creationTime": 1790856000000.004,
+                  "_id": "00000000010004folderDeletionJobs",
+                  "anyCleanupEnqueued": false,
+                  "createdAt": 1790855940000,
+                  "deletedDocuments": 0,
+                  "deletedFolders": 1,
+                  "generation": 1,
+                  "reportRevokedAt": null,
+                  "rootFolderId": "0000000000000000000010001folders",
+                  "status": "active",
+                  "updatedAt": 1790855940000,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "folderDeletionQueue": {
+                "0000000010005folderDeletionQueue": {
+                  "_creationTime": 1790856000000.005,
+                  "_id": "0000000010005folderDeletionQueue",
+                  "folderId": "0000000000000000000010001folders",
+                  "jobId": "00000000010004folderDeletionJobs",
+                  "stage": "discover",
+                  "updatedAt": 1790855940000,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "learningVoids": {
+                "0000000000000010002learningVoids": {
+                  "_creationTime": 1790856000000.002,
+                  "_id": "0000000000000010002learningVoids",
+                  "createdAt": 1790856000000,
+                  "folderId": "0000000000000000000010001folders",
+                  "revision": 1,
+                  "status": "draft",
+                  "title": "Ordinary Void",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|ordinary-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "generation": 1,
+          "jobId": "00000000010004folderDeletionJobs"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [
+          {
+            "at": [
+              "",
+              "documents",
+              "00000000000000000010003documents"
+            ],
+            "before": {
+              "_creationTime": 1790856000000.003,
+              "_id": "00000000000000000010003documents",
+              "fileSize": 12,
+              "filename": "notes.txt",
+              "folderId": "0000000000000000000010001folders",
+              "status": "success",
+              "userId": "https://fixture.invalid|ordinary-learner"
+            }
+          },
+          {
+            "after": true,
+            "at": [
+              "",
+              "folderDeletionJobs",
+              "00000000010004folderDeletionJobs",
+              "anyCleanupEnqueued"
+            ],
+            "before": false
+          },
+          {
+            "after": 1,
+            "at": [
+              "",
+              "folderDeletionJobs",
+              "00000000010004folderDeletionJobs",
+              "deletedDocuments"
+            ],
+            "before": 0
+          },
+          {
+            "after": 2,
+            "at": [
+              "",
+              "folderDeletionJobs",
+              "00000000010004folderDeletionJobs",
+              "generation"
+            ],
+            "before": 1
+          },
+          {
+            "after": 1790856000000,
+            "at": [
+              "",
+              "folderDeletionJobs",
+              "00000000010004folderDeletionJobs",
+              "updatedAt"
+            ],
+            "before": 1790855940000
+          },
+          {
+            "at": [
+              "",
+              "folderDeletionQueue",
+              "0000000010005folderDeletionQueue"
+            ],
+            "before": {
+              "_creationTime": 1790856000000.005,
+              "_id": "0000000010005folderDeletionQueue",
+              "folderId": "0000000000000000000010001folders",
+              "jobId": "00000000010004folderDeletionJobs",
+              "stage": "discover",
+              "updatedAt": 1790855940000,
+              "userId": "https://fixture.invalid|ordinary-learner"
+            }
+          },
+          {
+            "after": {
+              "_creationTime": 1790856000000.0059,
+              "_id": "000000000000010006pendingCleanup",
+              "attempts": 0,
+              "documentId": "00000000000000000010003documents",
+              "kind": "ai-search",
+              "userId": "https://fixture.invalid|ordinary-learner"
+            },
+            "at": [
+              "",
+              "pendingCleanup",
+              "000000000000010006pendingCleanup"
+            ]
+          }
+        ],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "cleanedFolders": 1,
+            "deletedDocs": 1,
+            "discoveredFolders": 0,
+            "state": "running"
+          }
+        },
+        "queue": [
+          {
+            "after": {
+              "_creationTime": 1790856000000.0068,
+              "_id": "000000010007_scheduled_functions",
+              "args": [
+                {
+                  "documentId": "00000000000000000010003documents",
+                  "reportRevokedAt": null,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              ],
+              "name": "learnV2Retention:purgeFolderDocumentSources",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010007_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "_creationTime": 1790856000000.0078,
+              "_id": "000000010008_scheduled_functions",
+              "args": [
+                {
+                  "documentId": "00000000000000000010003documents",
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              ],
+              "name": "learnV2Retention:purgeFolderDocumentManifestHeaders",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010008_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "_creationTime": 1790856000000.0088,
+              "_id": "000000010009_scheduled_functions",
+              "args": [
+                {
+                  "folderId": "0000000000000000000010001folders",
+                  "reportRevokedAt": null,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              ],
+              "name": "learnV2Retention:deleteFolderFoundation",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010009_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "_creationTime": 1790856000000.0098,
+              "_id": "000000010010_scheduled_functions",
+              "args": [
+                {
+                  "folderId": "0000000000000000000010001folders",
+                  "reportRevokedAt": null,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              ],
+              "name": "learnV2Retention:purgeFolderManifestFolder",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010010_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "_creationTime": 1790856000000.0107,
+              "_id": "000000010011_scheduled_functions",
+              "args": [
+                {
+                  "cursor": null,
+                  "folderId": "0000000000000000000010001folders",
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              ],
+              "name": "audioOverviews:deleteFolderOverviews",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010011_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "_creationTime": 1790856000000.0117,
+              "_id": "000000010012_scheduled_functions",
+              "args": [
+                {
+                  "generation": 2,
+                  "jobId": "00000000010004folderDeletionJobs"
+                }
+              ],
+              "name": "folders:runFolderDeletionBatch",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010012_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "learnV2Retention:purgeFolderDocumentSources"
+            },
+            "at": [
+              "destination",
+              ":000000010007_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "learnV2Retention:purgeFolderDocumentManifestHeaders"
+            },
+            "at": [
+              "destination",
+              ":000000010008_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "learnV2Retention:deleteFolderFoundation"
+            },
+            "at": [
+              "destination",
+              ":000000010009_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "learnV2Retention:purgeFolderManifestFolder"
+            },
+            "at": [
+              "destination",
+              ":000000010010_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "audioOverviews:deleteFolderOverviews"
+            },
+            "at": [
+              "destination",
+              ":000000010011_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "folders:runFolderDeletionBatch"
+            },
+            "at": [
+              "destination",
+              ":000000010012_scheduled_functions"
+            ]
+          }
+        ],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "audioOverviewRooms.by_userId_and_folderId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folders.by_id"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folders.by_userId_and_parentId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "tasks.by_userId_and_type_and_status"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "tasks.by_userId_and_type_and_status"
+          },
+          {
+            "bytes": 209,
+            "component": "",
+            "documents": 1,
+            "range": false,
+            "source": "documents.read_for_write"
+          },
+          {
+            "bytes": 209,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "documents.by_userId_and_folderId"
+          },
+          {
+            "bytes": 230,
+            "component": "",
+            "documents": 1,
+            "range": false,
+            "source": "folderDeletionQueue.read_for_write"
+          },
+          {
+            "bytes": 230,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folderDeletionQueue.by_jobId_and_stage"
+          },
+          {
+            "bytes": 319,
+            "component": "",
+            "documents": 1,
+            "range": false,
+            "source": "folderDeletionJobs.read_for_write"
+          },
+          {
+            "bytes": 319,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folderDeletionJobs.by_id"
+          }
+        ],
+        "scheduled": 6,
+        "writes": 10
+      },
+      "definition": {
+        "compactRange": {
+          "component": "",
+          "source": "learnPilotRetirementRows.by_rowId"
+        },
+        "entry": "scheduled:convex:folders:runFolderDeletionBatch",
+        "id": "scheduled-folders-run-folder-deletion-batch",
+        "mode": "success"
+      },
+      "initial": {
+        "commitTime": "1790856000000000002",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.005,
+            "nextDocId": 10006,
+            "nextQueryId": 3,
+            "storage": {},
+            "tables": {
+              "documents": {
+                "00000000000000000010003documents": {
+                  "_creationTime": 1790856000000.003,
+                  "_id": "00000000000000000010003documents",
+                  "fileSize": 12,
+                  "filename": "notes.txt",
+                  "folderId": "0000000000000000000010001folders",
+                  "status": "success",
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "folderDeletionJobs": {
+                "00000000010004folderDeletionJobs": {
+                  "_creationTime": 1790856000000.004,
+                  "_id": "00000000010004folderDeletionJobs",
+                  "anyCleanupEnqueued": false,
+                  "createdAt": 1790855940000,
+                  "deletedDocuments": 0,
+                  "deletedFolders": 1,
+                  "generation": 1,
+                  "reportRevokedAt": null,
+                  "rootFolderId": "0000000000000000000010001folders",
+                  "status": "active",
+                  "updatedAt": 1790855940000,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "folderDeletionQueue": {
+                "0000000010005folderDeletionQueue": {
+                  "_creationTime": 1790856000000.005,
+                  "_id": "0000000010005folderDeletionQueue",
+                  "folderId": "0000000000000000000010001folders",
+                  "jobId": "00000000010004folderDeletionJobs",
+                  "stage": "discover",
+                  "updatedAt": 1790855940000,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "learningVoids": {
+                "0000000000000010002learningVoids": {
+                  "_creationTime": 1790856000000.002,
+                  "_id": "0000000000000010002learningVoids",
+                  "createdAt": 1790856000000,
+                  "folderId": "0000000000000000000010001folders",
+                  "revision": 1,
+                  "status": "draft",
+                  "title": "Ordinary Void",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|ordinary-learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|ordinary-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "generation": 1,
+          "jobId": "00000000010004folderDeletionJobs"
+        }
+      }
     }
   ],
   "environment": "d80440549532466cb46b801eb26f8218dd0dcd9193b337415a0d7f5df3eac037",
@@ -344378,6 +347986,28 @@
       "visibility": "public"
     },
     {
+      "argsDigest": "002b148dd9be573eea99ad31b8f58c0ed0091270ea27ac68e1cc80e71f4a0f6f",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:folders:resumeStaleFolderDeletionJobs",
+      "kind": "convex",
+      "path": "folders:resumeStaleFolderDeletionJobs",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/folders.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "2cff2d5dc0038969a95f9de7c7f9604685e65f26519757d7231b74fa2fc35289",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:folders:runFolderDeletionBatch",
+      "kind": "convex",
+      "path": "folders:runFolderDeletionBatch",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/folders.ts",
+      "visibility": "internal"
+    },
+    {
       "argsDigest": "734d56d172606de49ba9c326e74ecf4f83f43539b5131dbb949a1698ec59ff0b",
       "component": "",
       "functionKind": "query",
@@ -349303,6 +352933,19 @@
       "target": "convex:courseDeletion:resumeStale"
     },
     {
+      "args": [
+        {}
+      ],
+      "id": "cron:resume stale folder deletion jobs",
+      "kind": "cron",
+      "schedule": {
+        "minutes": 15,
+        "type": "interval"
+      },
+      "source": "convex/crons.ts",
+      "target": "convex:folders:resumeStaleFolderDeletionJobs"
+    },
+    {
       "id": "middleware:/:server/middleware/0.learn-thread-redirect.ts",
       "kind": "middleware",
       "lazy": false,
@@ -350106,6 +353749,18 @@
       "kind": "scheduled",
       "source": "convex/folders.ts",
       "target": "convex:folders:backfillFolderDefaults"
+    },
+    {
+      "id": "scheduled:convex:folders:resumeStaleFolderDeletionJobs",
+      "kind": "scheduled",
+      "source": "convex/folders.ts",
+      "target": "convex:folders:resumeStaleFolderDeletionJobs"
+    },
+    {
+      "id": "scheduled:convex:folders:runFolderDeletionBatch",
+      "kind": "scheduled",
+      "source": "convex/folders.ts",
+      "target": "convex:folders:runFolderDeletionBatch"
     },
     {
       "id": "scheduled:convex:learnActivityEventRetention:purgeExpiredLearnActivityEvents",
@@ -351176,6 +354831,6 @@
       "target": "convex:tasks:updateProgress"
     }
   ],
-  "schemaDigest": "8b88542a5dc8484f7fa220f9129c56dfd0fc89856366719f428c00916591b28d",
+  "schemaDigest": "7aad272b15237e10890ed7a0fe513bdf9276587ab53241bf423372533314cd17",
   "version": 1
 }
