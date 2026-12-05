@@ -8489,6 +8489,36 @@ export async function dispositionResolver(
     return countLocalBindingDeclarations(root, name) > 0
   }
 
+  function countBindingsInFunctionScope(targetFn: ts.FunctionLikeDeclarationBase, name: string): number {
+    let count = 0
+    const binds = (bindingName: ts.BindingName) => {
+      const names: string[] = []
+      collectBoundNames(bindingName, names)
+      return names.includes(name)
+    }
+    for (const param of targetFn.parameters) {
+      if (binds(param.name)) count += 1
+    }
+    if (!targetFn.body) return count
+    const walk = (n: ts.Node) => {
+      if (isTypeSyntaxNode(n)) return
+      if (ts.isFunctionLike(n)) {
+        if (ts.isFunctionDeclaration(n) && n.name?.text === name) {
+          count += 1
+        }
+        return
+      }
+      if (ts.isVariableDeclaration(n) && binds(n.name)) {
+        count += 1
+      } else if ((ts.isClassDeclaration(n) || ts.isEnumDeclaration(n)) && n.name?.text === name) {
+        count += 1
+      }
+      forEachChild(n, walk)
+    }
+    walk(targetFn.body)
+    return count
+  }
+
   function hasUnsafeBindingName(binding: ts.BindingName): boolean {
     if (ts.isIdentifier(binding)) return false
     if (ts.isObjectBindingPattern(binding)) {
@@ -8751,15 +8781,15 @@ export async function dispositionResolver(
     }
 
     // Verify `defParam`, `unavailParam`, and `optParam` are never mutated or leaked anywhere in `helperFn`.
-    const isInsideNode = (child: ts.Node, ancestor: ts.Node | undefined): boolean => {
-      if (!ancestor) return false
-      let cur: ts.Node | undefined = child
+    const findImmediateEnclosingFn = (node: ts.Node): ts.FunctionLikeDeclarationBase | undefined => {
+      let cur: ts.Node | undefined = node.parent
       while (cur) {
-        if (cur === ancestor) return true
+        if (ts.isFunctionLike(cur)) return cur
         cur = cur.parent
       }
-      return false
+      return undefined
     }
+    const localHelperFnSet = new Set(localHelperFns.values())
     if (hasLocalBindingDeclaration(helperFn.body, defParam)
       || hasLocalBindingDeclaration(helperFn.body, unavailParam)
       || (optParam && hasLocalBindingDeclaration(helperFn.body, optParam))) {
@@ -8779,10 +8809,17 @@ export async function dispositionResolver(
             && !p.questionDotToken && p.name.text === 'args'
             && unwrapParentWrappers(p).parent && ts.isPropertyAssignment(unwrapParentWrappers(p).parent!)
             && (unwrapParentWrappers(p).parent!.parent === internalObj || unwrapParentWrappers(p).parent!.parent === publicObj))
-          const allowedHandlerCall = Boolean(p && ts.isPropertyAccessExpression(p) && p.expression === cur
+          const handlerCall = p && ts.isPropertyAccessExpression(p) && p.expression === cur
             && !p.questionDotToken && p.name.text === 'handler'
             && unwrapParentWrappers(p).parent && ts.isCallExpression(unwrapParentWrappers(p).parent!)
-            && (unwrapParentWrappers(p).parent as ts.CallExpression).expression === unwrapParentWrappers(p))
+            && (unwrapParentWrappers(p).parent as ts.CallExpression).expression === unwrapParentWrappers(p)
+            ? (unwrapParentWrappers(p).parent as ts.CallExpression)
+            : undefined
+          const handlerCallEnclosing = handlerCall ? findImmediateEnclosingFn(handlerCall) : undefined
+          const allowedHandlerCall = Boolean(handlerCall
+            && (handlerCallEnclosing === internalHandler
+              || (publicHandler !== undefined && handlerCallEnclosing === publicHandler)
+              || (handlerCallEnclosing !== undefined && localHelperFnSet.has(handlerCallEnclosing))))
           if (!allowedSpread && !allowedArgs && !allowedHandlerCall) {
             paramEscaped = true
             return
@@ -8790,8 +8827,9 @@ export async function dispositionResolver(
         } else if (name === unavailParam) {
           const cur = unwrapParentWrappers(n)
           const p = cur.parent
+          const enclosing = p ? findImmediateEnclosingFn(p) : undefined
           const allowedReturn = Boolean(p && ts.isReturnStatement(p) && p.expression === cur
-            && (isInsideNode(p, internalHandler) || isInsideNode(p, publicHandler)))
+            && (enclosing === internalHandler || (publicHandler !== undefined && enclosing === publicHandler)))
           if (!allowedReturn) {
             paramEscaped = true
             return
@@ -8800,7 +8838,7 @@ export async function dispositionResolver(
           const cur = unwrapParentWrappers(n)
           const p = cur.parent
           const optAccess = p && ts.isPropertyAccessExpression(p) && p.expression === cur
-            && p.name.text === 'allowWhileResponsesOff' && isInsideNode(p, internalHandler)
+            && p.name.text === 'allowWhileResponsesOff' && findImmediateEnclosingFn(p) === internalHandler
             ? unwrapParentWrappers(p)
             : undefined
           const opParent = optAccess?.parent
@@ -9802,6 +9840,17 @@ export async function dispositionResolver(
       return outer
     }
 
+    const isTopLevelConstVarDecl = (
+      mod: AnalysisMod,
+      decl: ts.Node | undefined,
+    ): decl is ts.VariableDeclaration & { name: ts.Identifier } => Boolean(
+      decl && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name)
+      && decl.parent && ts.isVariableDeclarationList(decl.parent)
+      && (decl.parent.flags & NF.Const) !== 0
+      && decl.parent.parent && ts.isVariableStatement(decl.parent.parent)
+      && decl.parent.parent.parent === mod.parsed.file,
+    )
+
     const checkValueUse = (
       file: string,
       mod: AnalysisMod,
@@ -9812,13 +9861,11 @@ export async function dispositionResolver(
       const parent = cur.parent
       if (!parent) return false
 
-      // Arg 2 (`unavailable`) of a verified `budgetLearnMutation(...)` call bound to an unexported non-escaping const.
+      // Arg 2 (`unavailable`) of a verified `budgetLearnMutation(...)` call bound to an unexported non-escaping top-level const.
       if (!wrappedProp && isVerifiedBudgetCallArg(mod, cur, 2)) {
         const budgetCall = cur.parent as ts.CallExpression
         const budgetDecl = unwrapParentWrappers(budgetCall).parent
-        if (budgetDecl && ts.isVariableDeclaration(budgetDecl) && ts.isIdentifier(budgetDecl.name)
-          && budgetDecl.parent && ts.isVariableDeclarationList(budgetDecl.parent)
-          && (budgetDecl.parent.flags & NF.Const) !== 0) {
+        if (isTopLevelConstVarDecl(mod, budgetDecl)) {
           return traceBudgetConstReturn(file, mod, budgetDecl.name.text, budgetDecl.name, undefined)
         }
         return false
@@ -9970,7 +10017,10 @@ export async function dispositionResolver(
       const p = calleeFn.parameters[paramIdx]
       if (!p || !ts.isIdentifier(p.name) || !calleeFn.body) return false
       const cbName = p.name.text
-      if (isNameMutatedInSubtree(calleeFn, cbName) || hasPropertyMutationInSubtree(calleeFn, cbName)) return false
+      if (isNameMutatedInSubtree(calleeFn, cbName) || hasPropertyMutationInSubtree(calleeFn, cbName)
+        || hasLocalBindingDeclaration(calleeFn.body, cbName)) {
+        return false
+      }
       const localVars = new Set<string>()
       let ok = true
       const checkCbValueUse = (node: ts.Node): boolean => {
@@ -10018,7 +10068,10 @@ export async function dispositionResolver(
       scanCb(calleeFn.body)
       if (!ok) return false
       for (const vName of localVars) {
-        if (isNameMutatedInSubtree(calleeFn, vName) || hasPropertyMutationInSubtree(calleeFn, vName)) return false
+        if (countLocalBindingDeclarations(calleeFn, vName) !== 1
+          || isNameMutatedInSubtree(calleeFn, vName) || hasPropertyMutationInSubtree(calleeFn, vName)) {
+          return false
+        }
         const scanVar = (n: ts.Node) => {
           if (!ok || isTypeSyntaxNode(n)) return
           if (ts.isIdentifier(n) && n.text === vName && isIdentifierReference(n)) {
@@ -10077,7 +10130,7 @@ export async function dispositionResolver(
               if (isVerifiedBudgetCallArg(cMod, obj, 1)) {
                 const budgetCall = obj.parent as ts.CallExpression
                 const budgetDecl = unwrapParentWrappers(budgetCall).parent
-                if (budgetDecl && ts.isVariableDeclaration(budgetDecl) && ts.isIdentifier(budgetDecl.name)) {
+                if (isTopLevelConstVarDecl(cMod, budgetDecl)) {
                   if (!traceBudgetConstReturn(cFile, cMod, budgetDecl.name.text, budgetDecl.name, wrappedProp)) ok = false
                   return
                 }
@@ -10124,7 +10177,11 @@ export async function dispositionResolver(
       budgetDeclName: ts.Node,
       wrappedProp: string | undefined,
     ): boolean => {
-      if (isLocallyExportedName(mod, budgetName) || hasPropertyMutationInSubtree(mod.parsed.file, budgetName)) return false
+      if (isLocallyExportedName(mod, budgetName)
+        || isNameMutatedInSubtree(mod.parsed.file, budgetName)
+        || hasPropertyMutationInSubtree(mod.parsed.file, budgetName)) {
+        return false
+      }
       let ok = true
       const scan = (n: ts.Node) => {
         if (!ok || isTypeSyntaxNode(n)) return
@@ -10142,11 +10199,17 @@ export async function dispositionResolver(
           if (isVerifiedBuilderDirectOrSpreadArg(mod, sideNode)) return
           const sp = sideNode.parent
           if (sp && ts.isPropertyAccessExpression(sp) && sp.expression === sideNode && !sp.questionDotToken) {
-            if (sp.name.text === 'args') return
+            const propAccess = unwrapParentWrappers(sp)
+            const propParent = propAccess.parent
+            if (sp.name.text === 'args'
+              && !(propParent && ts.isCallExpression(propParent) && propParent.expression === propAccess)
+              && !(propParent && ts.isBinaryExpression(propParent) && isAssignmentOperator(propParent.operatorToken.kind) && propParent.left === propAccess)
+              && !(propParent && ts.isDeleteExpression(propParent))) {
+              return
+            }
             if (sp.name.text === 'handler') {
-              const callNode = unwrapParentWrappers(sp).parent
-              if (callNode && ts.isCallExpression(callNode) && callNode.expression === unwrapParentWrappers(sp)) {
-                if (!checkValueUse(file, mod, callNode, wrappedProp)) ok = false
+              if (propParent && ts.isCallExpression(propParent) && propParent.expression === propAccess) {
+                if (!checkValueUse(file, mod, propParent, wrappedProp)) ok = false
                 return
               }
             }
@@ -10203,7 +10266,7 @@ export async function dispositionResolver(
           if (isVerifiedBudgetCallArg(item.mod, obj, 1)) {
             const budgetCall = obj.parent as ts.CallExpression
             const budgetDecl = unwrapParentWrappers(budgetCall).parent
-            if (budgetDecl && ts.isVariableDeclaration(budgetDecl) && ts.isIdentifier(budgetDecl.name)) {
+            if (isTopLevelConstVarDecl(item.mod, budgetDecl)) {
               if (!traceBudgetConstReturn(item.file, item.mod, budgetDecl.name.text, budgetDecl.name, item.wrappedProp)) {
                 return finish(false)
               }
@@ -10334,7 +10397,9 @@ export async function dispositionResolver(
           const cur = unwrapParentWrappers(callNode)
           const p = cur.parent
           if (!p) return false
-          if (ts.isAwaitExpression(p) && p.expression === cur) return true
+          if (ts.isAwaitExpression(p) && p.expression === cur && findEnclosingFunction(p) === enclosingFn) {
+            return true
+          }
           if (allowReturn) {
             if (ts.isReturnStatement(p) && p.expression === cur && findEnclosingFunction(p) === enclosingFn) {
               return true
@@ -10430,6 +10495,10 @@ export async function dispositionResolver(
                 }
               }
             }
+            if (ts.isTryStatement(n) && n.finallyBlock) {
+              safe = false
+              return
+            }
             if (ts.isCatchClause(n)) {
               if (!n.variableDeclaration || !ts.isIdentifier(n.variableDeclaration.name)) {
                 safe = false
@@ -10458,6 +10527,8 @@ export async function dispositionResolver(
                 const cr = unwrapExpression(cond.right)
                 if (!ts.isIdentifier(cl) || cl.text !== eName || !ts.isIdentifier(cr)) { safe = false; return }
                 if (!isVerifiedDistinctErrorClassIn(cr, calleeFile, calleeMod)) { safe = false; return }
+                scanCallee(s.thenStatement)
+                if (!safe) return
               }
               return
             }
@@ -10480,7 +10551,7 @@ export async function dispositionResolver(
               if (!ts.isStringLiteralLike(arg) || arg.text === 'catch' || arg.text === 'then') return false
             }
             if (ts.isTryStatement(cur) && cur.tryBlock === prev) {
-              return Boolean(cur.catchClause && verifySafeErrorCatchClause(cur.catchClause))
+              return Boolean(cur.catchClause && !cur.finallyBlock && verifySafeErrorCatchClause(cur.catchClause))
             }
             if (ts.isFunctionLike(cur)) return false
             prev = cur
@@ -10553,7 +10624,10 @@ export async function dispositionResolver(
             return finish(false)
           }
           const wName = wrapperDecl.name.text
-          if (isNameMutatedInSubtree(outerFn, wName) || hasPropertyMutationInSubtree(outerFn, wName)) return finish(false)
+          if (countLocalBindingDeclarations(outerFn, wName) !== 1
+            || isNameMutatedInSubtree(outerFn, wName) || hasPropertyMutationInSubtree(outerFn, wName)) {
+            return finish(false)
+          }
           let wrapperOk = true
           let wrapperCalled = false
           const scanWrapperCalls = (n: ts.Node) => {
@@ -10791,7 +10865,10 @@ export async function dispositionResolver(
       return false
     }
     const ctxParam = fn.parameters[0]!.name.text
-    if (isNameMutatedInSubtree(fn, ctxParam) || hasPropertyMutationInSubtree(fn, ctxParam)) return false
+    if (isNameMutatedInSubtree(fn, ctxParam) || hasPropertyMutationInSubtree(fn, ctxParam)
+      || countBindingsInFunctionScope(fn, ctxParam) !== 1) {
+      return false
+    }
     // Ensure the synchronous body (excluding deferred closures/proxy traps) has no Convex syscalls
     // and every return statement returns either `ctx` or `new Proxy(ctx, { get: (target, property) => property === 'db' ? ... : Reflect.get(target, property) })`.
     let sawProxyReturn = false
@@ -10814,15 +10891,49 @@ export async function dispositionResolver(
         && !hasPropertyMutationInSubtree(mod.parsed.file, 'WeakMap')
     }
     const proxyBindings = new Set<string>()
+    const isCtxRootedPropChain = (expr: ts.Expression, currentFn: ts.FunctionLikeDeclarationBase): boolean => {
+      if (currentFn !== fn) return false
+      let cur = unwrapExpression(expr)
+      while (ts.isPropertyAccessExpression(cur) && !cur.questionDotToken) {
+        cur = unwrapExpression(cur.expression)
+      }
+      return ts.isIdentifier(cur) && cur.text === ctxParam && !proxyBindings.has(cur.text)
+    }
+    const isPureReflectKey = (expr: ts.Expression, currentFn: ts.FunctionLikeDeclarationBase): boolean => {
+      const inner = unwrapExpression(expr)
+      if (isPurePrimitiveConstExpr(inner)) return true
+      if (!ts.isIdentifier(inner)) return false
+      if (mod.parsed.imports.has(inner.text)
+        || countBindingsInFunctionScope(fn, inner.text) > 0
+        || countBindingsInFunctionScope(currentFn, inner.text) > 0
+        || isNameShadowedAt(inner, inner.text, 'top-level-local')
+        || isLocallyExportedName(mod, inner.text)) {
+        return false
+      }
+      const local = resolveModuleLocalConst(mod, inner.text)
+      if (!local || hasPropertyMutationInSubtree(mod.parsed.file, inner.text)) return false
+      const init = unwrapExpression(local.init)
+      if (!ts.isCallExpression(init)) return false
+      const symCallee = unwrapExpression(init.expression)
+      if (!ts.isIdentifier(symCallee) || symCallee.text !== 'Symbol'
+        || mod.parsed.imports.has('Symbol')
+        || isNameShadowedAt(symCallee, 'Symbol', 'global')
+        || hasPropertyMutationInSubtree(mod.parsed.file, 'Symbol')) {
+        return false
+      }
+      return init.arguments.length <= 1
+        && init.arguments.every(a => !ts.isSpreadElement(a) && isPurePrimitiveConstExpr(unwrapExpression(a)))
+    }
     const hasSyscallInSyncExpr = (
       node: ts.Node,
       visitedFns = new Set<ts.Node>(),
       allowTopLevelProxy = false,
       result?: { returnsProxy: boolean },
+      currentFn: ts.FunctionLikeDeclarationBase = fn,
     ): boolean => {
       if (isTypeSyntaxNode(node)) return false
       if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)) {
-        return hasSyscallInSyncExpr(node.expression, visitedFns, allowTopLevelProxy, result)
+        return hasSyscallInSyncExpr(node.expression, visitedFns, allowTopLevelProxy, result, currentFn)
       }
       if (ts.isIdentifier(node) && proxyBindings.has(node.text) && isIdentifierReference(node)) {
         return true
@@ -10868,7 +10979,7 @@ export async function dispositionResolver(
           const key = ts.isShorthandPropertyAssignment(prop) ? prop.name.text : staticPropName(prop.name)
           if (!key || forbiddenCoercionObjectKeys.has(key)) return true
           if (ts.isShorthandPropertyAssignment(prop) && proxyBindings.has(prop.name.text)) return true
-          if (ts.isPropertyAssignment(prop) && hasSyscallInSyncExpr(prop.initializer, visitedFns, false)) return true
+          if (ts.isPropertyAssignment(prop) && hasSyscallInSyncExpr(prop.initializer, visitedFns, false, undefined, currentFn)) return true
         }
         return false
       }
@@ -10881,7 +10992,7 @@ export async function dispositionResolver(
           const targetArg = node.arguments![0]!
           const handlerArg = node.arguments![1]!
           if (ts.isSpreadElement(targetArg) || ts.isSpreadElement(handlerArg)) return true
-          if (hasSyscallInSyncExpr(targetArg, visitedFns, false)) return true
+          if (hasSyscallInSyncExpr(targetArg, visitedFns, false, undefined, currentFn)) return true
           const handlerObj = unwrapExpression(handlerArg)
           if (!ts.isObjectLiteralExpression(handlerObj)) return true
           for (const prop of handlerObj.properties) {
@@ -10912,17 +11023,27 @@ export async function dispositionResolver(
           const prop = inner.name.text
           const recv = unwrapExpression(inner.expression)
           if (ts.isIdentifier(recv) && isModulePrivateWeakMap(recv) && (prop === 'get' || prop === 'set')) {
-            return node.arguments.some(arg => hasSyscallInSyncExpr(arg, visitedFns, false))
+            return node.arguments.some(arg => hasSyscallInSyncExpr(arg, visitedFns, false, undefined, currentFn))
           }
           if (ts.isIdentifier(recv) && recv.text === 'Promise' && prop === 'resolve'
             && !isNameShadowedAt(recv, 'Promise', 'global')
             && !hasPropertyMutationInSubtree(mod.parsed.file, 'Promise')) {
-            return node.arguments.some(arg => hasSyscallInSyncExpr(arg, visitedFns, false))
+            if (node.arguments.length === 0) return false
+            if (node.arguments.length === 1 && !ts.isSpreadElement(node.arguments[0]!)
+              && isPurePrimitiveConstExpr(unwrapExpression(node.arguments[0]!))) {
+              return false
+            }
+            return true
           }
           if (ts.isIdentifier(recv) && recv.text === 'Reflect' && prop === 'get'
             && !isNameShadowedAt(recv, 'Reflect', 'global')
             && !hasPropertyMutationInSubtree(mod.parsed.file, 'Reflect')) {
-            return node.arguments.some(arg => hasSyscallInSyncExpr(arg, visitedFns, false))
+            if (node.arguments.length !== 2) return true
+            const arg0 = node.arguments[0]!
+            const arg1 = node.arguments[1]!
+            if (ts.isSpreadElement(arg0) || ts.isSpreadElement(arg1)) return true
+            if (!isCtxRootedPropChain(arg0, currentFn) || !isPureReflectKey(arg1, currentFn)) return true
+            return false
           }
           if (sensitiveProps.has(prop) || dbTableMethods.has(prop) || storageMethods.has(prop)
             || prop === 'getUserIdentity' || prop === 'getTransactionMetrics') {
@@ -10933,12 +11054,16 @@ export async function dispositionResolver(
         if (ts.isIdentifier(inner)) {
           // Allow calling a local synchronous helper (e.g. `readBudget(ctx)` / `scope(ctx.db)`) only if its sync body also has no syscalls.
           let targetFn: ts.FunctionLikeDeclarationBase | undefined
-          if (!hasLocalBindingDeclaration(fn, inner.text)) {
+          if (countBindingsInFunctionScope(fn, inner.text) === 0
+            && countBindingsInFunctionScope(currentFn, inner.text) === 0
+            && !isNameShadowedAt(inner, inner.text, 'top-level-local')) {
             targetFn = extractSingleLocalFnIn(mod, inner.text)
           }
-          if (!targetFn) {
-            for (const s of fn.body && ts.isBlock(fn.body) ? fn.body.statements : []) {
-              if (ts.isVariableStatement(s)) {
+          if (!targetFn && currentFn.body && ts.isBlock(currentFn.body)
+            && countBindingsInFunctionScope(currentFn, inner.text) === 1
+            && !isNameMutatedInSubtree(currentFn, inner.text)) {
+            for (const s of currentFn.body.statements) {
+              if (ts.isVariableStatement(s) && (s.declarationList.flags & NF.Const) !== 0) {
                 for (const d of s.declarationList.declarations) {
                   if (ts.isIdentifier(d.name) && d.name.text === inner.text && d.initializer) {
                     const init = unwrapExpression(d.initializer)
@@ -10962,7 +11087,7 @@ export async function dispositionResolver(
                 if (cs.expression) {
                   const ret = unwrapExpression(cs.expression)
                   if (!ts.isArrowFunction(ret) && !ts.isFunctionExpression(ret)
-                    && hasSyscallInSyncExpr(cs.expression, visitedFns, allowTopLevelProxy, subRes)) {
+                    && hasSyscallInSyncExpr(cs.expression, visitedFns, allowTopLevelProxy, subRes, targetFn)) {
                     subHit = true
                     break
                   }
@@ -10977,7 +11102,7 @@ export async function dispositionResolver(
                   }
                   const init = unwrapExpression(d.initializer)
                   if (!ts.isArrowFunction(init) && !ts.isFunctionExpression(init)
-                    && hasSyscallInSyncExpr(d.initializer, visitedFns, false)) {
+                    && hasSyscallInSyncExpr(d.initializer, visitedFns, false, undefined, targetFn)) {
                     subHit = true
                     break
                   }
@@ -10985,24 +11110,24 @@ export async function dispositionResolver(
                 if (subHit) break
                 continue
               }
-              if (hasSyscallInSyncExpr(cs, visitedFns, false)) {
+              if (hasSyscallInSyncExpr(cs, visitedFns, false, undefined, targetFn)) {
                 subHit = true
                 break
               }
             }
-          } else if (hasSyscallInSyncExpr(targetFn.body, visitedFns, allowTopLevelProxy, subRes)) {
+          } else if (hasSyscallInSyncExpr(targetFn.body, visitedFns, allowTopLevelProxy, subRes, targetFn)) {
             subHit = true
           }
           visitedFns.delete(targetFn)
           if (subHit) return true
           if (subRes.returnsProxy && result) result.returnsProxy = true
-          return node.arguments.some(arg => hasSyscallInSyncExpr(arg, visitedFns, false))
+          return node.arguments.some(arg => hasSyscallInSyncExpr(arg, visitedFns, false, undefined, currentFn))
         }
         return true
       }
       let hit = false
       forEachChild(node, (child) => {
-        if (!hit && hasSyscallInSyncExpr(child, visitedFns, false)) hit = true
+        if (!hit && hasSyscallInSyncExpr(child, visitedFns, false, undefined, currentFn)) hit = true
       })
       return hit
     }
@@ -11081,10 +11206,15 @@ export async function dispositionResolver(
               valid = false
               return
             }
+            if (ts.isIdentifier(decl.name)
+              && (decl.name.text === ctxParam || countBindingsInFunctionScope(fn, decl.name.text) !== 1)) {
+              valid = false
+              return
+            }
             const init = unwrapExpression(decl.initializer)
             if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) continue
             const initRes = { returnsProxy: false }
-            if (hasSyscallInSyncExpr(decl.initializer, new Set(), ts.isIdentifier(decl.name), initRes)) {
+            if (hasSyscallInSyncExpr(decl.initializer, new Set(), ts.isIdentifier(decl.name), initRes, fn)) {
               valid = false
               return
             }
