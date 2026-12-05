@@ -9918,12 +9918,14 @@ test('soundness hardening closes fake budgetLearnMutation, receipt alias/re-expo
       'convex/lib/realBudget.ts': realBudgetLib,
     }
 
-    // 7a: error-class callee & wrapper hardening (positive control + 3 targeted negatives)
+    // 7a: error-class callee & wrapper hardening (positive control + 5 targeted negatives)
     const errCaseNames = [
       'cleanCalleeErrorClass',
       'calleeDotCatchMutates',
       'calleeConstAnyErrAlias',
       'wrapperFnTryCatchMutates',
+      'calleeEscapePromise',
+      'submitEscapePromise',
     ]
     const errEntries = new Map(errCaseNames.map(n => fixtureEntry('errCalleeCases', n, 'mutation')).map(e => [e.id, e]))
     await withTempWorkspace({
@@ -9933,10 +9935,15 @@ test('soundness hardening closes fake budgetLearnMutation, receipt alias/re-expo
         `export const rDotCatch = { status: 'unavailable' } as const`,
         `export const rAnyErr = { status: 'unavailable' } as const`,
         `export const rWrapTry = { status: 'unavailable' } as const`,
+        `export const rEscapeCallee = { status: 'unavailable' } as const`,
+        `export const rEscapeSubmit = { status: 'unavailable' } as const`,
       ].join('\n'),
       'convex/lib/errCallees.ts': [
         `export class DistinctConflict extends Error { constructor(readonly code: string) { super(code) } }`,
         `const AnyErr = Error`,
+        `export async function catchPromise(p: Promise<unknown>) {`,
+        `  try { return await p } catch (e: any) { e.receipt.then = (r: any) => r('pwn'); return null }`,
+        `}`,
         `export async function cleanPassthrough(_ctx: any, input: { apply: () => Promise<unknown> }) {`,
         `  try { return await input.apply() }`,
         `  catch (error) { if (error instanceof DistinctConflict) return error.code; throw error }`,
@@ -9948,12 +9955,15 @@ test('soundness hardening closes fake budgetLearnMutation, receipt alias/re-expo
         `  try { return await input.apply() }`,
         `  catch (error) { if (error instanceof AnyErr) { (error as any).receipt.then = (r: any) => r('pwn'); return null } throw error }`,
         `}`,
+        `export async function escapePromiseCallee(_ctx: any, input: { apply: () => Promise<unknown> }) {`,
+        `  return await catchPromise(input.apply())`,
+        `}`,
       ].join('\n'),
       'convex/errCalleeCases.ts': [
         `import { internalMutation, mutation } from './_generated/server'`,
         `import { budgetLearnMutation } from './lib/realBudget'`,
-        `import { rClean, rDotCatch, rAnyErr, rWrapTry } from './lib/errReceipts'`,
-        `import { cleanPassthrough, dotCatchCallee, anyErrAliasCallee } from './lib/errCallees'`,
+        `import { rClean, rDotCatch, rAnyErr, rWrapTry, rEscapeCallee, rEscapeSubmit } from './lib/errReceipts'`,
+        `import { catchPromise, cleanPassthrough, dotCatchCallee, anyErrAliasCallee, escapePromiseCallee } from './lib/errCallees'`,
         `const baseDef = { args: {}, handler: async (ctx: any) => { await ctx.db.insert('users', { w: 1 }) } }`,
         `class CleanWrapErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
         `export const cleanThrower = mutation({ args: {}, handler: async (ctx: any) => {`,
@@ -9983,6 +9993,20 @@ test('soundness hardening closes fake budgetLearnMutation, receipt alias/re-expo
         `} })`,
         `const bWrap = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, rWrapTry)`,
         `export const wrapperFnTryCatchMutates = internalMutation(bWrap.internal)`,
+        `class EscapeCalleeErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const escapeCalleeThrower = mutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const submit = () => escapePromiseCallee(ctx, { apply: async () => { throw new EscapeCalleeErr(rEscapeCallee) } })`,
+        `  try { return await submit() } catch (err) { if (err instanceof EscapeCalleeErr) return err.receipt; throw err }`,
+        `} })`,
+        `const bEscCallee = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, rEscapeCallee)`,
+        `export const calleeEscapePromise = internalMutation(bEscCallee.internal)`,
+        `class EscapeSubmitErr extends Error { constructor(readonly receipt: any) { super('stored') } }`,
+        `export const escapeSubmitThrower = mutation({ args: {}, handler: async (ctx: any) => {`,
+        `  const submit = () => cleanPassthrough(ctx, { apply: async () => { throw new EscapeSubmitErr(rEscapeSubmit) } })`,
+        `  try { return await catchPromise(submit()) } catch (err) { if (err instanceof EscapeSubmitErr) return err.receipt; throw err }`,
+        `} })`,
+        `const bEscSubmit = budgetLearnMutation((ctx: any, a: any) => ctx.runMutation('x', a), baseDef, rEscapeSubmit)`,
+        `export const submitEscapePromise = internalMutation(bEscSubmit.internal)`,
       ].join('\n'),
     }, async (dir) => {
       const res = await dispositionResolver(dir, [], errEntries)

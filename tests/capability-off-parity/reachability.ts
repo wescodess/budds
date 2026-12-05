@@ -10326,17 +10326,22 @@ export async function dispositionResolver(
           return isPureErrorClassDecl(localDecls[0]!, cMod)
         }
 
-        const hasRejectionChain = (node: ts.Node): boolean => {
-          const cur = unwrapParentWrappers(node)
+        const isDirectlyAwaitedOrReturned = (
+          callNode: ts.CallExpression,
+          enclosingFn: ts.FunctionLikeDeclarationBase,
+          allowReturn = true,
+        ): boolean => {
+          const cur = unwrapParentWrappers(callNode)
           const p = cur.parent
           if (!p) return false
-          if (ts.isPropertyAccessExpression(p) && p.expression === cur) {
-            const prop = p.name.text
-            if (prop === 'catch' || prop === 'then') return true
-          }
-          if (ts.isElementAccessExpression(p) && p.expression === cur) {
-            const arg = unwrapExpression(p.argumentExpression)
-            if (!ts.isStringLiteralLike(arg) || arg.text === 'catch' || arg.text === 'then') return true
+          if (ts.isAwaitExpression(p) && p.expression === cur) return true
+          if (allowReturn) {
+            if (ts.isReturnStatement(p) && p.expression === cur && findEnclosingFunction(p) === enclosingFn) {
+              return true
+            }
+            if (ts.isArrowFunction(p) && p === enclosingFn && p.body === cur) {
+              return true
+            }
           }
           return false
         }
@@ -10399,7 +10404,7 @@ export async function dispositionResolver(
                 return
               }
             }
-            // Verify callback parameter never propagates to unverified helpers or rejection chains.
+            // Verify callback parameter is only directly invoked and directly awaited or directly returned.
             if (ts.isIdentifier(n) && n.text === cbParamName && n !== cbParam.name && isIdentifierReference(n)) {
               const cur = unwrapParentWrappers(n)
               const p = cur.parent
@@ -10411,13 +10416,15 @@ export async function dispositionResolver(
                 if (p.name.text === cbPropName) {
                   const access = unwrapParentWrappers(p)
                   const call = access.parent
-                  if (!call || !ts.isCallExpression(call) || call.expression !== access || hasRejectionChain(call)) {
+                  if (!call || !ts.isCallExpression(call) || call.expression !== access
+                    || !isDirectlyAwaitedOrReturned(call, calleeFn)) {
                     safe = false
                     return
                   }
                 }
               } else {
-                if (!p || !ts.isCallExpression(p) || p.expression !== cur || hasRejectionChain(p)) {
+                if (!p || !ts.isCallExpression(p) || p.expression !== cur
+                  || !isDirectlyAwaitedOrReturned(p, calleeFn)) {
                   safe = false
                   return
                 }
@@ -10528,14 +10535,17 @@ export async function dispositionResolver(
             || !isDistinctErrorPassthroughCallee(resolvedCallee.file, resolvedCallee.mod, resolvedCallee.fn, cbArgIndex, cbPropName)) {
             return finish(false)
           }
-          if (isNodeInsideVerifiedTryCatch(callExpr, outerFn)) {
+          if (isDirectlyAwaitedOrReturned(callExpr, outerFn, false) && isNodeInsideVerifiedTryCatch(callExpr, outerFn)) {
             sawSafeCatch = true
             continue
           }
-          // Check `const submit = () => executeAdaptiveThreadCommand(...)` called only inside verified try/catch in `outerFn`.
+          // Check `const submit = () => executeAdaptiveThreadCommand(...)` called only via direct `await` inside verified try/catch in `outerFn`.
           const wrapperFn = findEnclosingFunction(callExpr)
           if (!wrapperFn || wrapperFn === outerFn || findEnclosingFunction(wrapperFn) !== outerFn) return finish(false)
-          if (hasUnverifiedCatchOrRejectionHandler(callExpr, wrapperFn)) return finish(false)
+          if (hasUnverifiedCatchOrRejectionHandler(callExpr, wrapperFn)
+            || !isDirectlyAwaitedOrReturned(callExpr, wrapperFn, true)) {
+            return finish(false)
+          }
           const wrapperDecl = unwrapParentWrappers(wrapperFn).parent
           if (!wrapperDecl || !ts.isVariableDeclaration(wrapperDecl) || !ts.isIdentifier(wrapperDecl.name)
             || !wrapperDecl.parent || !ts.isVariableDeclarationList(wrapperDecl.parent)
@@ -10551,6 +10561,7 @@ export async function dispositionResolver(
             if (ts.isIdentifier(n) && n.text === wName && n !== wrapperDecl.name && isIdentifierReference(n)) {
               const c = unwrapParentWrappers(n)
               if (c.parent && ts.isCallExpression(c.parent) && c.parent.expression === c
+                && isDirectlyAwaitedOrReturned(c.parent, outerFn, false)
                 && isNodeInsideVerifiedTryCatch(c.parent, outerFn)) {
                 wrapperCalled = true
                 return
