@@ -2285,14 +2285,6 @@
     }
   },
   {
-    "id": "assistance-authorize-assistance",
-    "entry": "convex:learnV2Assistance:authorizeAssistance",
-    "mode": "success",
-    "inertWhileOff": {
-      "reason": "Assistance authorization returns the disabled envelope while responses are off"
-    }
-  },
-  {
     "id": "nitro-course-generate-outline",
     "entry": "nitro:POST /api/course/generate-outline",
     "mode": "success",
@@ -3273,6 +3265,36 @@
     ]
   },
   {
+    "id": "document-actions-ingest-text",
+    "entry": "convex:documentActions:ingestText",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      {
+        "component": "",
+        "source": "learnPilotRetirementRows.by_rowId"
+      }
+    ]
+  },
+  {
+    "id": "scheduled-document-actions-ingest-text",
+    "entry": "scheduled:convex:documentActions:ingestText",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      {
+        "component": "",
+        "source": "learnPilotRetirementRows.by_rowId"
+      }
+    ]
+  },
+  {
     "id": "learn-v2-reflow-future-incomplete",
     "entry": "convex:learnV2Plans:reflowFutureIncomplete",
     "mode": "success"
@@ -3461,17 +3483,14 @@
   {
     "id": "journey-get-current-mission",
     "entry": "convex:learnV2Journey:getCurrentMission",
-    "mode": "success",
-    "allowIndexSubstitution": [
-      { "from": "learningVoids.by_userId", "to": "learningVoids.by_owner_pilot" }
-    ]
+    "mode": "success"
   },
   {
     "id": "journey-get-current-mission-delivery",
     "entry": "convex:learnV2Journey:getCurrentMissionDelivery",
-    "mode": "refusal",
+    "mode": "success",
     "inertWhileOff": {
-      "reason": "Current mission teaching delivery is statically read-only while responses are off"
+      "reason": "Current mission teaching delivery returns the ordinary teaching delivery envelope while responses are off"
     }
   },
   {
@@ -3632,6 +3651,337 @@
       "component": "",
       "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
       "maxExtra": 2
+    }
+  },
+  {
+    "id": "mastery-accept-within-budget",
+    "entry": "convex:learnV2Mastery:acceptMasteryWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity or response-slot id and returns unavailable while responses are off"
+    }
+  },
+  {
+    "id": "scheduled-mastery-accept-within-budget",
+    "entry": "scheduled:convex:learnV2Mastery:acceptMasteryWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity or response-slot id and returns unavailable while responses are off"
+    }
+  },
+  {
+    "id": "mastery-accept-compat",
+    "entry": "convex:learnV2Mastery:acceptCompatibilityMasterySubmission",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Throws allowlisted Learn assessment opportunity unavailable on empty measurement tables while responses are off"
+    }
+  },
+  {
+    "id": "scheduled-mastery-accept-compat",
+    "entry": "scheduled:convex:learnV2Mastery:acceptCompatibilityMasterySubmission",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Scheduled invocation fails auth before any read or write"
+    }
+  },
+  {
+    "id": "mastery-accept-stored-today-within-budget",
+    "entry": "convex:learnV2Mastery:acceptStoredTodayWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and returns unavailable while responses are off"
+    }
+  },
+  {
+    "id": "scheduled-mastery-accept-stored-today-within-budget",
+    "entry": "scheduled:convex:learnV2Mastery:acceptStoredTodayWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and returns unavailable while responses are off"
+    }
+  },
+  {
+    "id": "mastery-accept-stored-today",
+    "entry": "convex:learnV2Mastery:acceptStoredTodayMasterySubmission",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and returns null without writes while responses are off"
+    }
+  },
+  {
+    "id": "scheduled-mastery-accept-stored-today",
+    "entry": "scheduled:convex:learnV2Mastery:acceptStoredTodayMasterySubmission",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and authenticated identity before any write"
+    }
+  },
+  {
+    "id": "responses-accept-within-budget",
+    "entry": "convex:learnV2Responses:acceptResponseWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement response-target id and returns unavailable while responses are off"
+    }
+  },
+  {
+    "id": "scheduled-responses-accept-within-budget",
+    "entry": "scheduled:convex:learnV2Responses:acceptResponseWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement response-target id and returns unavailable while responses are off"
+    }
+  },
+  {
+    "id": "today-record-presentation-within-budget",
+    "entry": "convex:learnV2Today:recordPresentationWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and returns unavailable while responses are off"
+    }
+  },
+  {
+    "id": "scheduled-today-record-presentation-within-budget",
+    "entry": "scheduled:convex:learnV2Today:recordPresentationWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and returns unavailable while responses are off"
+    }
+  },
+  {
+    "id": "today-record-check-presentation",
+    "entry": "convex:learnV2Today:recordCheckPresentation",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Returns disabled and requires an absent measurement assessment-opportunity id while responses are off"
+    }
+  },
+  {
+    "id": "assessments-get-feature-readiness",
+    "entry": "convex:learnV2Assessments:getFeatureReadiness",
+    "mode": "success"
+  },
+  {
+    "id": "assessments-grant-within-budget",
+    "entry": "convex:learnV2Assessments:grantWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and returns unavailable while responses are off"
+    }
+  },
+  {
+    "id": "scheduled-assessments-grant-within-budget",
+    "entry": "scheduled:convex:learnV2Assessments:grantWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and returns unavailable while responses are off"
+    }
+  },
+  {
+    "id": "assessments-deliver-within-budget",
+    "entry": "convex:learnV2Assessments:deliverAssessmentWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and returns unavailable while responses are off"
+    }
+  },
+  {
+    "id": "scheduled-assessments-deliver-within-budget",
+    "entry": "scheduled:convex:learnV2Assessments:deliverAssessmentWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and returns unavailable while responses are off"
+    }
+  },
+  {
+    "id": "assessments-get-delivery",
+    "entry": "convex:learnV2Assessments:getAssessmentDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and returns unavailable without writes while responses are off"
+    }
+  },
+  {
+    "id": "assessments-deliver-state-within-budget",
+    "entry": "convex:learnV2Assessments:deliverAssessmentStateWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and returns unavailable while responses are off"
+    }
+  },
+  {
+    "id": "scheduled-assessments-deliver-state-within-budget",
+    "entry": "scheduled:convex:learnV2Assessments:deliverAssessmentStateWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and returns unavailable while responses are off"
+    }
+  },
+  {
+    "id": "assessments-get-state-delivery",
+    "entry": "convex:learnV2Assessments:getAssessmentStateDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and returns unavailable without writes while responses are off"
+    }
+  },
+  {
+    "id": "measurement-enroll-prospect",
+    "entry": "convex:learnV2Measurement:enrollProspect",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Returns disabled enrollment envelope without writes while measurement enrollment is off"
+    }
+  },
+  {
+    "id": "journey-get-session-candidate",
+    "entry": "convex:learnV2Journey:getSessionCandidate",
+    "mode": "success"
+  },
+  {
+    "id": "measurement-items-generate-family-candidates",
+    "entry": "convex:learnV2MeasurementItems:generateFamilyCandidates",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Fails closed with measurement_disabled before any write while measurement items capability is off"
+    }
+  },
+  {
+    "id": "scheduled-measurement-items-generate-family-candidates",
+    "entry": "scheduled:convex:learnV2MeasurementItems:generateFamilyCandidates",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Fails closed with measurement_disabled before any write while measurement items capability is off"
+    }
+  },
+  {
+    "id": "measurement-items-validate-family",
+    "entry": "convex:learnV2MeasurementItems:validateFamily",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Fails closed with measurement_disabled before any write while measurement items capability is off"
+    }
+  },
+  {
+    "id": "scheduled-measurement-items-validate-family",
+    "entry": "scheduled:convex:learnV2MeasurementItems:validateFamily",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Fails closed with measurement_disabled before any write while measurement items capability is off"
+    }
+  },
+  {
+    "id": "measurement-items-publish-family",
+    "entry": "convex:learnV2MeasurementItems:publishFamily",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Fails closed with measurement_disabled before any write while measurement items capability is off"
+    }
+  },
+  {
+    "id": "scheduled-measurement-items-publish-family",
+    "entry": "scheduled:convex:learnV2MeasurementItems:publishFamily",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Fails closed with measurement_disabled before any write while measurement items capability is off"
+    }
+  },
+  {
+    "id": "due-work-close-legacy-delayed-check",
+    "entry": "convex:learnV2MeasurementDueWork:closeLegacyDelayedCheck",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and returns null without writes"
+    }
+  },
+  {
+    "id": "scheduled-due-work-close-legacy-delayed-check",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:closeLegacyDelayedCheck",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement assessment-opportunity id and returns null without writes"
+    }
+  },
+  {
+    "id": "due-work-apply-today-authority-change",
+    "entry": "convex:learnV2MeasurementDueWork:applyTodayAuthorityChange",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement due-work id and returns null without writes"
+    }
+  },
+  {
+    "id": "scheduled-due-work-apply-today-authority-change",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:applyTodayAuthorityChange",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement due-work id and returns null without writes"
+    }
+  },
+  {
+    "id": "due-work-retire-void-check-work",
+    "entry": "convex:learnV2MeasurementDueWork:retireVoidCheckWork",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement due-work id and returns null without writes"
+    }
+  },
+  {
+    "id": "scheduled-due-work-retire-void-check-work",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:retireVoidCheckWork",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires an absent measurement due-work id and returns null without writes"
+    }
+  },
+  {
+    "id": "due-work-close-invalidated-today-admission",
+    "entry": "convex:learnV2MeasurementDueWork:closeInvalidatedTodayAdmission",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires absent measurement assessment-opportunity and today-authority ids and returns null without writes"
+    }
+  },
+  {
+    "id": "scheduled-due-work-close-invalidated-today-admission",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:closeInvalidatedTodayAdmission",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Requires absent measurement assessment-opportunity and today-authority ids and returns null without writes"
+    }
+  },
+  {
+    "id": "plans-mark-expired-within-budget",
+    "entry": "convex:learnV2Plans:markExpiredWithinBudget",
+    "mode": "success"
+  },
+  {
+    "id": "plans-mark-session-missed-within-budget",
+    "entry": "convex:learnV2Plans:markSessionMissedWithinBudget",
+    "mode": "success"
+  },
+  {
+    "id": "plans-reflow-within-budget",
+    "entry": "convex:learnV2Plans:reflowWithinBudget",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-leave-thread",
+    "entry": "convex:learnAdaptive:leaveThread",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-resume-thread",
+    "entry": "convex:learnAdaptive:resumeThread",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-experiment-assign-for-thread",
+    "entry": "convex:learnAdaptiveExperiment:assignForThread",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Returns experiment_disabled exclusion without writes while adaptive routing experiment is off"
     }
   }
 ]

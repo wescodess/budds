@@ -16,7 +16,7 @@
       "reason": "Teaching delivery reuses scope from its session and lineage reads."
     },
     "learnV2SessionContent:getSessionContentDelivery": {
-      "ranges": 8,
+      "ranges": 9,
       "rows": 0,
       "reason": "Teaching delivery reuses scope from its session and lineage reads."
     }
@@ -29,7 +29,7 @@
   },
   "http": {
     "sectionCache.responsesOn.idle": {
-      "ranges": 9,
+      "ranges": 10,
       "rows": 2,
       "reason": "Offline cache reuses the course and folder from scope authorization."
     },
@@ -38,13 +38,33 @@
       "rows": 2,
       "reason": "Offline cache reuses the course and folder from scope authorization."
     },
+    "rag.folder.answer.responsesOn": {
+      "ranges": 5,
+      "rows": 0,
+      "reason": "RAG reuses ordinary folder scope during live delivery checks."
+    },
+    "rag.scoped.answer.responsesOn": {
+      "ranges": 5,
+      "rows": 0,
+      "reason": "RAG reuses ordinary folder scope during live delivery checks."
+    },
+    "rag.folder.stream.responsesOn": {
+      "ranges": 9,
+      "rows": 0,
+      "reason": "RAG reuses ordinary folder scope during live delivery checks."
+    },
+    "rag.scoped.stream.responsesOn": {
+      "ranges": 9,
+      "rows": 0,
+      "reason": "RAG reuses ordinary folder scope during live delivery checks."
+    },
     "rag.files.answer.responsesOn": {
-      "ranges": 7,
+      "ranges": 12,
       "rows": 1,
       "reason": "RAG reuses ordinary file and folder scope during live delivery checks."
     },
     "rag.files.stream.responsesOn": {
-      "ranges": 11,
+      "ranges": 20,
       "rows": 1,
       "reason": "RAG reuses ordinary file and folder scope during live delivery checks."
     },
@@ -64,22 +84,22 @@
       "reason": "Audio launch uses the reservation scope and reuses frozen source authority."
     },
     "audio.generate.folder.responsesOn": {
-      "ranges": 14,
+      "ranges": 17,
       "rows": 10,
       "reason": "Audio launch uses the reservation scope and reuses frozen source authority."
     },
     "audio.generate.explicit.responsesOn": {
-      "ranges": 14,
+      "ranges": 17,
       "rows": 10,
       "reason": "Audio launch uses the reservation scope and reuses frozen source authority."
     },
     "audio.interject.ready.responsesOn": {
-      "ranges": 40,
+      "ranges": 43,
       "rows": 18,
       "reason": "Interjection reuses scope from the loaded artifact, overview and source lineage."
     },
     "audioInterjection.responsesOn": {
-      "ranges": 8,
+      "ranges": 14,
       "rows": 0,
       "reason": "Interjection reuses scope from the loaded artifact, overview and source lineage."
     },

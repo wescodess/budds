@@ -323,15 +323,4 @@ export const inertWritersSetup = {
       },
     }
   },
-  async 'assistance-authorize-assistance'(t) {
-    await ordinaryUser(t, learner)
-    return {
-      identity: learner,
-      args: {
-        version: 'learn-v2.public-api.v1',
-        kind: 'chat',
-        idempotencyKey: 'parity_authorize_assistance_01',
-      },
-    }
-  },
 } satisfies Record<string, (t: Backend) => Promise<Input>>

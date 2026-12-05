@@ -38,7 +38,7 @@ import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readT
   isFrozenTodayMiss, readTodayCloseKind, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayCapacityAuthorityDigest, transitionTodayAdmission, usesTodayAdmission, usesTodayAdmissionClose,
   wakeTodayAdmission, TODAY_PLAYABILITY_READ_LIMIT, TODAY_QUEUE_PAGE_SIZE } from './learnV2TodayAdmission'
 import { readTodayFamilyBlocker, readTodayOffSample, readTodayWindowOutcome, todayCanvasSubjectHash } from './learnV2TodayWindow'
-import { insertLearnPinnedAssessment, patchLearnAssessment } from './learnV2PlanPins'
+import { insertLearnPinnedAssessment } from './learnV2PlanPins'
 import { resolveStoredMeasurementWork, type StoredMeasurementWork } from './learnV2StoredWork'
 
 export { learnDueWorkEnabled } from './learnV2DueWorkQueue'

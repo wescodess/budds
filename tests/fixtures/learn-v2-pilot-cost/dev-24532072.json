@@ -22,19 +22,25 @@
     "personal export with 8 × 1023 KiB tasks, responses off": "51f7fe3074e4fde5565679edc9994fd7c26176ca5eeeea85b55611ecc9eec8c4",
     "personal export with 8 × 1023 KiB tasks, responses on": "782a4a3191d37364d46aba38dddb33e2cbcd7521f41de7a43cd4ab751e4e6e5a",
     "ordinary ZIP, responses off": "40e754872e796e56d48e5bf106e66f197b5950b69dd6aee7ad2c0fc201a89653",
-    "ordinary ZIP, responses on": "40b61f7a1f2594caf00466de1af3923bfc238af2a20b41a89d28b19aa1e62fac",
+    "ordinary ZIP, responses on": "e13d842e6f4ceda96cdad92448d5fe72b514e79b253da051392ad1c6fe8b8b30",
     "courses at 100": "01d217815532c8212598090a7d20be556a2281f7d6056c144d0d2f31dc92a456",
     "due review items at 200": "a1352d46824cf7a4ff227e2b81875668e7d72fb9bb4557635039dd5289763952",
     "Hub at 32 Voids": "8cefa0bbda59a0e20da3af55c8678e03e32e28e6be4e4401946a9536066d3d13",
     "Current Mission at 32 Voids": "db634932a2c0adaf9e5638a22b08e6ba9358e491962ce0a69c1e2fe933976f19",
     "first ordinary check grant": "d27405e55d72d9018e2fda5141ae4af04ad71bf9b9b6e6045d5c8550ef197dbb",
     "Today at 128 sessions": "4aeb652d8364a9f6c602c89fd2ca02899e1c89b71b26149f6f8278a3cf140d6b",
-    "Today check pointers across two pages": "ba29152a0488e9fdc06d33dca7dab015f6f266afcca933cd3289987b2de74386",
-    "Today resumes a dev cursor": "e11fea43d523649354972ee489df79705efebd3b5c55d80a2bae38e4f9af0c9c"
+    "Today check pointers across two pages": "fec9f0d18471401e70e20d81b024ec00d8aaf7201c2e6261d4ffdcdb19815077",
+    "Today resumes a dev cursor": "5bcbd22dcedf9292235b7f913b6d0c1e8dcab707f6473f8c941b2bf5e315f9d5"
   },
   "reads": {
-    "withheld operational export pagination": { "ranges": 215, "rows": 24 },
-    "ordinary thread history resume": { "ranges": 4, "rows": 10 },
+    "withheld operational export pagination": {
+      "ranges": 215,
+      "rows": 24
+    },
+    "ordinary thread history resume": {
+      "ranges": 4,
+      "rows": 10
+    },
     "setReferenceScope with 512 references": {
       "ranges": 514,
       "rows": 514
@@ -112,8 +118,8 @@
       "rows": 410
     },
     "ordinary ZIP, responses on": {
-      "ranges": 5808,
-      "rows": 411
+      "ranges": 5936,
+      "rows": 420
     },
     "courses at 100": {
       "ranges": 2,
@@ -132,7 +138,7 @@
       "rows": 35
     },
     "first ordinary check grant": {
-      "ranges": 53,
+      "ranges": 54,
       "rows": 61
     },
     "Today at 128 sessions": {
@@ -140,38 +146,83 @@
       "rows": 1026
     },
     "Today check pointers across two pages": {
-      "ranges": 335,
-      "rows": 308
+      "ranges": 340,
+      "rows": 313
     },
     "Today resumes a dev cursor": {
-      "ranges": 203,
-      "rows": 183
+      "ranges": 206,
+      "rows": 186
     }
   },
   "legacyTodayCursorSha256": {
-    "5": "fd1b6da0cd69bcc35dd902ee5a981deee26d44f7130ff37585c2081e17e074e0",
-    "7": "19eb5fa271a2b7fc0f23b1e297ffcb42c9da8ac43e6b49dc604e910c26cf4d02",
-    "9": "2d0be853011852b79eba6a0f67df1c69313d0e2c0985cfd074d7204ab1ae82e0"
+    "5": "fd7f826994e032b309bd43cf75d4d3f0a0579cee4b3f2087fb2e4f0707fb96fe",
+    "7": "37ba8f5bb773b819ed0199480c6ce5cfa45e900fb48833d324b7816144b94448",
+    "9": "87cb1dc399930b8bcc472127a68c79d92b5ff0d6a402606c9656935306ea95d6"
   },
-  "legacyTodayResumeAfterDeletion": { "ranges": 203, "rows": 183 },
-  "initialSessionSecondLease": { "documents": 11, "ranges": 12, "writes": 1 },
+  "legacyTodayResumeAfterDeletion": {
+    "ranges": 206,
+    "rows": 186
+  },
+  "initialSessionSecondLease": {
+    "documents": 11,
+    "ranges": 12,
+    "writes": 1
+  },
   "initialSessionGenerationWorkflow": {
-    "acceptance": { "documents": 19, "ranges": 17, "writes": 11 },
-    "firstLesson": { "documents": 58, "ranges": 58, "writes": 20, "transactions": 7 },
-    "secondLesson": { "documents": 58, "ranges": 58, "writes": 20, "transactions": 7 },
+    "acceptance": {
+      "documents": 19,
+      "ranges": 17,
+      "writes": 11
+    },
+    "firstLesson": {
+      "documents": 58,
+      "ranges": 58,
+      "writes": 20,
+      "transactions": 7
+    },
+    "secondLesson": {
+      "documents": 58,
+      "ranges": 58,
+      "writes": 20,
+      "transactions": 7
+    },
     "deadline": null,
     "scheduled": 2
   },
   "personalExportAuthorizationPages": [
-    { "ranges": 54, "rows": 12 },
-    { "ranges": 46, "rows": 5 }
+    {
+      "ranges": 54,
+      "rows": 12
+    },
+    {
+      "ranges": 46,
+      "rows": 5
+    }
   ],
   "ordinaryArchivePages": {
     "resultDigest": "sha256:82f02152dcb08afa71a52e0c7b7cdbd1f8658f9b5c87b7f771ae927b854c4be3",
-    "default": { "ranges": 43, "rows": 2 },
+    "default": {
+      "ranges": 43,
+      "rows": 2
+    },
     "exceptions": [
-      { "ranges": 42, "rows": 2, "collections": ["learnMeasurementReportCells", "learnMeasurementReportRows", "learnMeasurementReportRuns"] },
-      { "ranges": 43, "rows": 3, "collections": ["learnAssessmentExposures", "folders"] }
+      {
+        "ranges": 42,
+        "rows": 2,
+        "collections": [
+          "learnMeasurementReportCells",
+          "learnMeasurementReportRows",
+          "learnMeasurementReportRuns"
+        ]
+      },
+      {
+        "ranges": 43,
+        "rows": 3,
+        "collections": [
+          "learnAssessmentExposures",
+          "folders"
+        ]
+      }
     ]
   },
   "reportPages": {
@@ -188,37 +239,108 @@
     "purgeAfterClose": {
       "documents": 25,
       "ranges": 24,
-      "evidence": [[false, false]]
+      "evidence": [
+        [
+          false,
+          false
+        ]
+      ]
     }
   },
   "sessionContentRecovery": {
     "documents": 80,
     "ranges": 10,
-    "result": { "blocked": 8, "recovered": 24 },
+    "result": {
+      "blocked": 8,
+      "recovered": 24
+    },
     "writes": 40
   },
   "ordinaryResponseRejection": {
-    "ranges": 15,
+    "ranges": 16,
     "rows": 10,
     "writes": 1,
-    "result": { "kind": "rejected", "reasonCode": "stale_revision", "version": "learn-v2.responses.v1" }
+    "result": {
+      "kind": "rejected",
+      "reasonCode": "stale_revision",
+      "version": "learn-v2.responses.v1"
+    }
   },
   "ordinaryDueWorkSweep": {
-    "ranges": 5,
+    "ranges": 6,
+    "result": {
+      "continued": true,
+      "scheduledLearners": 5,
+      "status": "scheduled",
+      "visited": 5
+    },
     "rows": 13,
-    "writes": 7,
-    "result": { "status": "scheduled", "visited": 5, "scheduledLearners": 5, "continued": true }
+    "writes": 7
   },
-  "ordinaryAssignmentWork": { "ranges": 27, "rows": 19, "writes": 11, "result": null },
-  "ordinaryStaleAudioReconciliation": { "ranges": 3, "rows": 4, "writes": 2, "result": { "failed": 1 } },
-  "ordinaryStaleAudioBatch": { "ranges": 4, "rows": 8, "writes": 4, "result": { "failed": 2 } },
-  "ordinaryCalendarCourseSync": [{ "ranges": 1, "rows": 25, "writes": 0 }, { "ranges": 1, "rows": 1, "writes": 0 }],
+  "ordinaryAssignmentWork": {
+    "ranges": 31,
+    "result": null,
+    "rows": 25,
+    "writes": 15
+  },
+  "ordinaryStaleAudioReconciliation": {
+    "ranges": 3,
+    "result": {
+      "failed": 1
+    },
+    "rows": 4,
+    "writes": 2
+  },
+  "ordinaryStaleAudioBatch": {
+    "ranges": 4,
+    "result": {
+      "failed": 2
+    },
+    "rows": 8,
+    "writes": 4
+  },
+  "ordinaryCalendarCourseSync": [
+    {
+      "ranges": 1,
+      "rows": 25,
+      "writes": 0
+    },
+    {
+      "ranges": 1,
+      "rows": 1,
+      "writes": 0
+    }
+  ],
   "ordinaryPurgesOff": {
-    "response": { "ranges": 6, "rows": 9, "writes": 5, "result": null },
-    "source": { "ranges": 8, "rows": 11, "writes": 4, "result": { "pending": true } }
+    "response": {
+      "ranges": 5,
+      "result": null,
+      "rows": 8,
+      "writes": 5
+    },
+    "source": {
+      "ranges": 8,
+      "result": {
+        "pending": true
+      },
+      "rows": 11,
+      "writes": 4
+    }
   },
   "ordinaryPurgesOn": {
-    "response": { "ranges": 6, "rows": 9, "writes": 5, "result": null },
-    "source": { "ranges": 8, "rows": 11, "writes": 4, "result": { "pending": true } }
+    "response": {
+      "ranges": 5,
+      "result": null,
+      "rows": 8,
+      "writes": 5
+    },
+    "source": {
+      "ranges": 8,
+      "result": {
+        "pending": true
+      },
+      "rows": 11,
+      "writes": 4
+    }
   }
 }

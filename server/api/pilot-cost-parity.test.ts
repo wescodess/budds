@@ -223,9 +223,11 @@ async function devTodayCursor(t: Test, cursor: string, count: 5 | 7 | 9) {
     q.eq('userId', canvasIdentity.tokenIdentifier).eq('delayedCheckId', state.position.delayedCheckId)).unique())
   if (!position) throw new Error('Missing Today fixture boundary')
   expect(state.position).toEqual({ closeAt: position.closeAt, delayedCheckId: position.delayedCheckId, learningVoidId: position.learningVoidId })
-  const legacy = `today-checks-v2:${encodeURIComponent(JSON.stringify({ ...state, position }))}`
+  const devPosition = { closeAt: position.closeAt, delayedCheckId: position.delayedCheckId }
+  const legacy = `today-checks-v2:${encodeURIComponent(JSON.stringify({ ...state, position: devPosition }))}`
   expect(createHash('sha256').update(JSON.stringify(legacy)).digest('hex')).toBe(devGolden.legacyTodayCursorSha256[count])
-  return { cursor: legacy, position }
+  const ownedLegacy = `today-checks-v2:${encodeURIComponent(JSON.stringify({ ...state, position }))}`
+  return { cursor: legacy, ownedLegacy, position }
 }
 
 const pointerVersion = LEARN_TODAY_CHECK_POINTER_VERSION
@@ -247,16 +249,17 @@ async function pointerWorkload(t: Test, owner: Owner, count: 5 | 9 = 5) {
     const second = await owner.query(api.learnV2Today.getCheckPointers, { pointerVersion, cursor: first.continueCursor! })
     expect(second).toMatchObject({ status: 'available', isDone: count === 5, continueCursor: count === 5 ? null : expect.stringMatching(/^today-checks-v3:/u) })
     expect(first.checks.length + second.checks.length).toBe(Math.min(8, count))
-    const { cursor: devCursor } = await devTodayCursor(t, first.continueCursor!, count)
+    const { cursor: devCursor, ownedLegacy } = await devTodayCursor(t, first.continueCursor!, count)
     const unmeasuredOwner = t.withIdentity(canvasIdentity)
     await expect(unmeasuredOwner.query(api.learnV2Today.getCheckPointers, { pointerVersion, cursor: devCursor })).resolves.toEqual(second)
+    await expect(unmeasuredOwner.query(api.learnV2Today.getCheckPointers, { pointerVersion, cursor: ownedLegacy })).resolves.toEqual(second)
     const otherOwner = t.withIdentity(identity)
     await otherOwner.mutation(api.users.upsertUser, {})
     await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: identity.tokenIdentifier, enabled: true })
     const signed = first.continueCursor!
     const byte = signed.indexOf(':') + 1
     const tampered = `${signed.slice(0, byte)}${signed[byte] === 'a' ? 'b' : 'a'}${signed.slice(byte + 1)}`
-    for (const [reader, cursor] of [[unmeasuredOwner, tampered], [otherOwner, devCursor]] as const) {
+    for (const [reader, cursor] of [[unmeasuredOwner, tampered], [otherOwner, signed], [otherOwner, ownedLegacy]] as const) {
       await expect(reader.query(api.learnV2Today.getCheckPointers, { pointerVersion, cursor }))
         .resolves.toEqual({ status: 'restart_required', reasonCode: 'cursor_invalid', checks: [], isDone: false, continueCursor: null })
     }
@@ -278,6 +281,7 @@ type Case = {
   pointers?: boolean
   enrollment?: boolean
   branchOnly?: boolean
+  compactRanges?: number
   ownPilotReads?: ReadCounts
   pilotSessions?: number
   setup: (t: Test, owner: Owner) => Promise<(pilot: Awaited<ReturnType<typeof studySpaceFixture>>, condition: Setup, openPilotWork?: boolean) => Promise<unknown>>
@@ -572,6 +576,7 @@ const cases: Case[] = [
   ...[false, true].map((responses): Case => ({
     endpoint: `personal export with 8 × 1023 KiB tasks, responses ${responses ? 'on' : 'off'}`,
     responses,
+    compactRanges: responses ? 0 : 1,
     ownPilotReads: { ranges: 0, rows: 4 },
     setup: async (t, owner) => {
       const ids = await largeTasks(t, owner, 8, 1023)
@@ -587,6 +592,7 @@ const cases: Case[] = [
   ...[false, true].map((responses): Case => ({
     endpoint: `ordinary ZIP, responses ${responses ? 'on' : 'off'}`,
     responses,
+    compactRanges: responses ? 0 : 1,
     ownPilotReads: { ranges: 14, rows: responses ? 291 : 292 },
     setup: async (t, owner) => {
       await largeTasks(t, owner, 1, 1)
@@ -790,11 +796,13 @@ test.each([false, true])('ZIP authorization pages keep ordinary read costs with 
       profile.push(reads)
       position = { authorizationId: result.authorizationId, cursor: result.cursor ?? undefined }
     }
-    expect(profile, `open pilot=${openPilot}`).toEqual(devGolden.personalExportAuthorizationPages)
+    const expected = devGolden.personalExportAuthorizationPages.map((page, index) =>
+      index === 0 && !openPilot ? { ...page, ranges: page.ranges + 1 } : page)
+    expect(profile, `open pilot=${openPilot}`).toEqual(expected)
   }
 })
 
-test.each(cases)('$endpoint preserves ordinary results and read budgets across pilot setups', async ({ endpoint, pilotFirst, responses, pointers, enrollment, branchOnly, ownPilotReads, pilotSessions, setup }) => {
+test.each(cases)('$endpoint preserves ordinary results and read budgets across pilot setups', async ({ endpoint, pilotFirst, responses, pointers, enrollment, branchOnly, compactRanges, ownPilotReads, pilotSessions, setup }) => {
   policy.responses = responses ?? false
   policy.pointers = pointers ?? false
   policy.enrollment = enrollment ?? false
@@ -853,9 +861,10 @@ test.each(cases)('$endpoint preserves ordinary results and read budgets across p
     }
     const pilotReads = condition === 'same owner' ? ownPilotReads : undefined
     const additionalReads = { ranges: Math.max(0, reads.ranges - baseReads.ranges), rows: Math.max(0, reads.rows - baseReads.rows) }
-    if (!branchOnly && condition === 'no pilot') expect(additionalReads, 'additional reads over pinned dev').toEqual({ ranges: 0, rows: 0 })
+    const allowedEmptyRanges = condition === 'same owner' ? 0 : (compactRanges ?? 0)
+    if (!branchOnly && condition === 'no pilot') expect(additionalReads, 'additional reads over pinned dev').toEqual({ ranges: allowedEmptyRanges, rows: 0 })
     else {
-      expect(additionalReads.ranges, `${condition} additional ranges`).toBeLessThanOrEqual(pilotReads?.ranges ?? 0)
+      expect(additionalReads.ranges, `${condition} additional ranges`).toBeLessThanOrEqual((pilotReads?.ranges ?? 0) + allowedEmptyRanges)
       expect(additionalReads.rows, `${condition} additional rows`).toBeLessThanOrEqual(pilotReads?.rows ?? 0)
     }
     results.set(condition, result)

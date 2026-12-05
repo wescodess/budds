@@ -21,6 +21,15 @@ const root = fileURLToPath(new URL('../../', import.meta.url))
 const builders = new Set(['query', 'mutation', 'action', 'internalQuery', 'internalMutation', 'internalAction', 'httpAction'])
 const pilotBuilders = new Set(['pilotQuery', 'pilotMutation', 'pilotInternalQuery', 'pilotInternalMutation'])
 const unscopedSweeps = new Set(['learnActivityEventRetention.purgeExpiredLearnActivityEvents', 'learnAdaptiveContributionRetention.purgeUnavailableContributions'])
+const handlerPilotContexts = new Set([
+  'learnV2MeasurementItems.beginFamilyGeneration',
+  'learnV2MeasurementItems.generateFamilyCandidates',
+  'learnV2MeasurementItems.validateFamily',
+  'learnV2MeasurementItems.publishFamily',
+  'learnV2MeasurementItems.invalidateFamily',
+  'learnV2MeasurementItems.getValidatedFamily',
+  'learnV2MeasurementItems.getUnusedReserve',
+])
 const alternateAuthority = {
   accountDeletion: ['retryPendingCleanupRow'],
   audioOverviews: ['deleteFolderOverviews'],
@@ -37,28 +46,31 @@ const alternateAuthority = {
   folders: ['deleteFolder', 'resolveScope', 'setReferenceScope'],
   learnAdaptive: ['requestThreadDeletion', 'submitResponse'],
   learnAdaptiveCommands: ['detachV2CanvasHistory', 'runThreadDeletionJob'],
-  learnAdaptiveCanvas: ['attachReadySession', 'prepareCanvasSession', 'submitCanvasResponse', 'getCanvas', 'getCanvasDelivery', 'getCanvasSubmissionAuthority', 'recordCanvasSubmissionOutcome'],
-  learnV2Assessments: ['getFeatureReadiness', 'grantAssessmentDelivery', 'getAssessment', 'getAssessmentState', 'getPostSealTeaching'],
+  learnAdaptiveCanvas: ['attachReadySession', 'attachWithinBudget', 'deliverCanvasWithinBudget', 'prepareCanvasSession', 'prepareCanvasWithinBudget', 'startCanvasWithinBudget', 'submitCanvasResponse', 'submitCanvasWithinBudget', 'getCanvas', 'getCanvasDelivery', 'getCanvasSubmissionAuthority', 'recordCanvasSubmissionOutcome'],
+  learnV2Assessments: ['deliverAssessmentStateWithinBudget', 'deliverAssessmentWithinBudget', 'getFeatureReadiness', 'grantAssessmentDelivery', 'grantWithinBudget', 'getAssessment', 'getAssessmentDelivery', 'getAssessmentState', 'getAssessmentStateDelivery', 'getPostSealTeaching'],
   learnV2Assistance: ['admitHelp', 'authorizeFileChat', 'deliverHelp', 'authorizePracticeAssistance'],
   learnV2Blueprints: ['executeBlueprintGeneration'],
   learnV2Calendar: ['projectSession'],
-  learnV2Mastery: ['recordAssistanceUse', 'acceptMasterySubmission', 'getMasterySubmissionScoringState', 'scoreMasterySubmission', 'beginSealedMasteryScoring', 'getSealedMasteryScoringInput', 'registerSealedMasteryScoring', 'recordMasteryScoringReceipt', 'failSealedMasteryScoring', 'getSealedMasteryAttemptOutcome', 'commitSealedMasteryAttempt'],
+  learnV2Journey: ['deliverCurrentMissionWithinBudget', 'deliverMissionWithinBudget'],
+  learnV2Mastery: ['acceptCompatibilityWithinBudget', 'acceptMasteryWithinBudget', 'acceptStoredTodayWithinBudget', 'recordAssistanceUse', 'acceptMasterySubmission', 'getMasterySubmissionScoringState', 'scoreMasterySubmission', 'beginSealedMasteryScoring', 'getSealedMasteryScoringInput', 'registerSealedMasteryScoring', 'recordMasteryScoringReceipt', 'failSealedMasteryScoring', 'getSealedMasteryAttemptOutcome', 'commitSealedMasteryAttempt'],
   learnV2Measurement: ['enrollProspect'],
-  learnV2MeasurementDueWork: ['sweepDelayedCheckEligibility', 'continueDelayedCheckSweep', 'processDelayedCheckWork', 'applyDelayedCheckWork', 'materializeDelayedCheckEligibility', 'listDelayedCheckFaults', 'requeueDelayedCheckWork'],
+  learnV2MeasurementDueWork: ['applyTodayAuthorityChange', 'closeInvalidatedTodayAdmission', 'closeLegacyDelayedCheck', 'continueLegacyDelayedCloseSweep', 'materializeEligibilityWithinBudget', 'processTodayWorkBatch', 'retireVoidCheckWork', 'retryAdmissionWithinBudget', 'retryTodayCheckAdmission', 'sweepDelayedCheckEligibility', 'continueDelayedCheckSweep', 'processDelayedCheckWork', 'applyDelayedCheckWork', 'materializeDelayedCheckEligibility', 'listDelayedCheckFaults', 'requeueDelayedCheckWork'],
   learnV2MeasurementItems: ['beginFamilyGeneration', 'generateFamilyCandidates', 'validateFamily', 'publishFamily', 'invalidateFamily', 'getValidatedFamily', 'getUnusedReserve'],
   learnV2MeasurementReports: ['beginReportSnapshot', 'buildReportBatch', 'commitBuildBatch', 'dailyRefresh', 'discoverReports',
     'downloadReportPage', 'exportAggregateReport', 'exportReportPage', 'failReport', 'finalizeReport', 'getReport', 'getReportCells',
     'pinReportOwners', 'prepareComputedReport', 'purgeExpiredAccessAudits', 'readBuildState', 'readEvidenceLinkPage', 'readInventoryPage',
-    'readInventoryRecord', 'readReportCells', 'readReportManifest', 'readSourcePage', 'requestReport', 'saveCellPage', 'saveSourcePage',
+    'readInventoryRecord', 'readReportCells', 'readReportManifest', 'readReportView', 'readSourcePage', 'requestReport', 'saveCellPage', 'saveSourcePage',
     'sealReport', 'validateEvidenceBatch'],
   learnV2PilotRetirement: ['clearInventoryFrontier', 'deleteVoid', 'readActivationInventoryPage', 'resumeStale', 'runBatch'],
   learnV2PilotSpaces: ['assertActionTarget', 'assertRouteTarget', 'closeWithdrawnChecks', 'create', 'get', 'publishCanvasManifest', 'resumeStaleWithdrawals', 'withdrawProof'],
+  learnV2Plans: ['reflowFutureIncomplete'],
   learnV2PostSealTeaching: ['getPostSealCitationSource', 'openPractice', 'publishFeedback', 'publishTeaching', 'purgeAccess'],
-  learnV2Responses: ['acceptResponse', 'getResponseState', 'terminalizeResponse'],
+  learnV2Responses: ['acceptResponse', 'acceptResponseWithinBudget', 'getResponseState', 'terminalizeResponse', 'terminalizeResponseWithinBudget'],
   learnV2SearchActions: ['reconcileSearchReservation', 'searchPublicWeb'],
   learnV2Retention: ['invalidateReportRows', 'deleteVoidReportRows', 'purgeResponseCopies', 'purgeLegacyObjectiveCopies', 'purgeLegacySourceCopies', 'purgeContentCopies', 'purgeScopedActivityCopies', 'purgeAdaptiveCopies', 'purgeExpiredResponseRejections', 'deleteFolderFoundation', 'purgeSourceEvidence', 'purgeFolderDocumentSources', 'purgeFolderDocumentManifestHeaders', 'purgeFolderManifestFolder'],
-  learnV2SessionContent: ['commitSessionContentCandidate', 'publishPilotLesson', 'startStudySession', 'recordMeaningfulActivityStarted', 'getSessionContent', 'getSessionContentDelivery', 'executeSessionContentGeneration'],
+  learnV2SessionContent: ['commitSessionContentCandidate', 'deliverStudyWithinBudget', 'publishPilotLesson', 'startStudySession', 'startStudyWithinBudget', 'recordMeaningfulActivityStarted', 'getSessionContent', 'getSessionContentDelivery', 'executeSessionContentGeneration'],
   learnV2SourceActions: ['fetchSource', 'fetchAndPrepareSourceForReview'],
+  learnV2Today: ['recordPresentationWithinBudget'],
   quizAnswerAssessments: ['listPendingForAttempt', 'listPendingForShadowAttempt', 'claimBatch', 'recordAvailable', 'recordUnavailable',
     'claimShadowBatch', 'recordShadowAvailable', 'recordShadowUnavailable'],
   quizGrading: ['dispatchBatch'],
@@ -182,7 +194,8 @@ test('schema scope references have a pilot retirement policy', () => {
   const policies: string[] = []
   for (const [table, definition] of Object.entries(schema.tables)) {
     const fields = [...new Set([...scopeFields(definition.validator)].flatMap(({ path, tables }) => {
-      if (table === 'users' && path === 'pilotLearningVoidId') return []
+      if (table === 'users' && (path === 'pilotLearningVoidId' || path.startsWith('activeTodayAdmissions.'))) return []
+      if (table === 'learnMeasurementSourceWatermarks' && path === 'todayLedgerId') return []
       return tables.filter(isPilotScopedTable).map(target => `${path} -> ${target}`)
     }))].sort()
     if (!fields.length && !isPilotScopedTable(table)) continue
@@ -279,6 +292,9 @@ const retirementFixtures = {
   learnMeasurementReportRows: ['learningVoidId', 'learningVoids'],
   learnMeasurementScoringSpecs: ['learningVoidId', 'learningVoids'],
   learnMeasurementSupports: ['learningVoidId', 'learningVoids'],
+  learnMeasurementTodayAuthorities: ['learningVoidId', 'learningVoids'],
+  learnMeasurementTodayLedgers: ['entries.learningVoidId', 'learningVoids'],
+  learnMeasurementTodayWindowEvents: ['learningVoidId', 'learningVoids'],
   learnMeasurementValidations: ['learningVoidId', 'learningVoids'],
   learnMilestones: ['blueprintRevisionId', 'learnBlueprintRevisions'],
   learnObjectivePrerequisites: ['blueprintRevisionId', 'learnBlueprintRevisions'],
@@ -286,6 +302,7 @@ const retirementFixtures = {
   learnObjectives: ['blueprintRevisionId', 'learnBlueprintRevisions'],
   learnPlanAuditEvents: ['learningVoidId', 'learningVoids'],
   learnPlanCommandReceipts: ['learningVoidId', 'learningVoids'],
+  learnPlanWorkPins: ['learningVoidId', 'learningVoids'],
   learnPostSealHelpReceipts: ['learningVoidId', 'learningVoids'],
   learnPostSealPracticeBindings: ['learningVoidId', 'learningVoids'],
   learnPostSealSourceLinks: ['dependency.folderId', 'folders'],
@@ -298,6 +315,7 @@ const retirementFixtures = {
   learnResponses: ['learningVoidId', 'learningVoids'],
   learnScoringExecutions: ['learningVoidId', 'learningVoids'],
   learnSeparationProofs: ['pilotSpaceId', 'learningVoids'],
+  learnSessionStates: ['sessionId', 'studySessions'],
   learnSourceCommandReceipts: ['learningVoidId', 'learningVoids'],
   learnSourceExcerpts: ['sourceSnapshotId', 'learnSourceSnapshots'],
   learnSourceFetchLeases: ['learningVoidId', 'learningVoids'],
@@ -403,7 +421,8 @@ test('the retirement classifier follows schema-declared IDs outside the primary 
     for (const field of validatorPaths(validator, '', { path: '', target: '' })) {
       if (!expectedTables.has(field.target) || table === 'folders' && field.path.startsWith('referenceScope.')
         || table === 'searchQuotaBuckets' && field.path !== 'learningVoidId'
-        || table === 'users' && field.path === 'pilotLearningVoidId') continue
+        || table === 'users' && (field.path === 'pilotLearningVoidId' || field.path.startsWith('activeTodayAdmissions.'))
+        || table === 'learnMeasurementSourceWatermarks' && field.path === 'todayLedgerId') continue
       const id = fixtureId(field.target, true)
       const row = testArguments(validator, { ...field, id }, new Set(), '', true)
       expect([...retirementReferences(table, row)], `${table}.${field.path}`).toContainEqual({ table: field.target, id })
@@ -1552,7 +1571,14 @@ test('all registered Convex generators and reads use the shared boundary or a re
       if (!policy) return
       if (!ts.isVariableDeclaration(node.parent) || !ts.isIdentifier(node.parent.name)) throw new Error(`Unclassified registration in ${module}`)
       const name = node.parent.name.text
-      if (policy === 'unscoped' && !unscopedSweeps.has(`${module}.${name}`)) throw new Error(`${module}.${name} is missing the pilot marker context`)
+      if (policy === 'unscoped' && !unscopedSweeps.has(`${module}.${name}`)) {
+        if (!handlerPilotContexts.has(`${module}.${name}`)) throw new Error(`${module}.${name} is missing the pilot marker context`)
+        let wrapsContext = false
+        visit(node, inner => {
+          if (ts.isCallExpression(inner) && ts.isIdentifier(inner.expression) && inner.expression.text === 'pilotMarkerReadContext') wrapsContext = true
+        })
+        if (!wrapsContext) throw new Error(`${module}.${name} is missing an in-handler pilotMarkerReadContext`)
+      }
       registered.add(name)
       if (policy === 'guarded') guarded.add(name)
       else raw.push(`${module}.${name}`)

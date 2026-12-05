@@ -15,11 +15,10 @@ import { pilotCheckSeparationStatus, readPilotSessionProofs } from './lib/learnV
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { assertPilotGenerationAllowed, hasObservedPilotCanvasChecks, hasStoredPilotScope, isRetiringPilot, withPilotMembership, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
 import { hasUnresolvedPilotDeliveryLoss } from './lib/learnV2CheckActionability'
-import { uncancelledLearnCheckPhase } from './lib/learnV2HelpAdmission'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { ConvexError, v, type Infer } from 'convex/values'
-import { internalMutation, mutation, query, pilotInternalMutation, pilotInternalQuery, pilotMutation, pilotQuery, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
+import { mutation, query, pilotInternalMutation, pilotInternalQuery, pilotMutation, pilotQuery, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { hasAdaptiveExperienceAccess, requireAdaptiveMutationAccess, requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
 import { observedTodayAdmission } from './lib/learnV2Access'
@@ -28,7 +27,7 @@ import { findCurrentAdaptiveActivityForSessionContent, hasLearnActivityEvent, wr
 import { loadAdaptiveClaimProjection } from './lib/adaptiveClaimProjection'
 import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady'
 import { boundedAdaptiveCommandReference, prepareAdaptiveCommand } from '../shared/adaptive-command-authority'
-import { ADAPTIVE_ACTIVITY_PLAN_VERSION, ADAPTIVE_ASSESSMENT_PLAN_VERSION, canonicalAdaptiveActivityJson, composeAdaptiveActivityPlan, readAdaptiveAssessmentReference, replayAdaptiveActivityPlan, type AdaptiveEvidenceState } from '../shared/learn-adaptive-activity-plan'
+import { ADAPTIVE_ACTIVITY_PLAN_VERSION, ADAPTIVE_ASSESSMENT_PLAN_VERSION, composeAdaptiveActivityPlan, readAdaptiveAssessmentReference, replayAdaptiveActivityPlan, type AdaptiveEvidenceState } from '../shared/learn-adaptive-activity-plan'
 import { localDateAt } from '../shared/learn-v2-mastery'
 import { adaptiveRecoveryCopy } from '../shared/learn-adaptive-recovery'
 import { executeAdaptiveThreadCommand } from './learnAdaptiveCommands'
@@ -375,7 +374,7 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
 }, canvasReadLimit)
 const startCanvasResult = v.union(canvasNotAdmitted,
   v.object({ kind: v.literal('attached'), threadId: v.id('learningThreads'), activityId: v.string(), replayed: v.boolean() }))
-export const startCanvasWithinBudget = internalMutation({ ...startCanvas.internal, returns: startCanvasResult })
+export const startCanvasWithinBudget = pilotInternalMutation({ ...startCanvas.internal, returns: startCanvasResult })
 export const startCanvasSession = mutation({ ...startCanvas.public, returns: startCanvasResult })
 
 const canvasDuePhases = ['ready', 'test_open'] as const
@@ -433,7 +432,7 @@ export const listDueChecks = query({
       for (const phase of canvasDuePhases.slice(canvasDuePhases.indexOf(progress.phase))) {
         if (phase !== progress.phase) progress = { phase }
         const { openAt, reference } = progress
-        const query = (sameTime: boolean) => ctx.db.query('learnAssessmentOpportunities')
+        const opportunityQuery = (sameTime: boolean) => ctx.db.query('learnAssessmentOpportunities')
           .withIndex('by_owner_pilot_cancelled_phase_openAt_delayedCheckId', q => {
             const range = q.eq('userId', userId).eq('pilotScoped', undefined).eq('pilotLearnerCancelledAt', undefined).eq('phase', phase)
             if (openAt === undefined) return range
@@ -441,7 +440,7 @@ export const listDueChecks = query({
           })
         let visited = 0
         for (const sameTime of openAt === undefined ? [false] : [true, false]) {
-          const rows = query(sameTime)[Symbol.asyncIterator]()
+          const rows = opportunityQuery(sameTime)[Symbol.asyncIterator]()
           try {
             for (;;) {
               if (!await hasTodayReadRoom(ctx, 1)) return unavailable(TODAY_PLAYABILITY_READ_LIMIT, true)

@@ -7,7 +7,7 @@ import { getLearnSession, legacyLearnSessionReads } from './lib/learnV2SessionSt
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import type { Doc, Id } from './_generated/dataModel'
 import { getDocumentSize, v } from 'convex/values'
-import { internalMutation, mutation, query } from './lib/pilotSpaceFunctions'
+import { mutation, pilotInternalMutation, query } from './lib/pilotSpaceFunctions'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { observedLearnOwner, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { hasStoredMeasurementHistory, resolveStoredMeasurementWork } from './lib/learnV2StoredWork'
@@ -385,7 +385,7 @@ async function pointerCursorReference(userId: string, cursor: string | null, sco
   if (!messageSigningSecret() || scan !== undefined || value.savedOutsidePilot !== undefined) return null
   // Legacy positions supply sort keys only. The authenticated owner supplies the index scope.
   const { position } = value
-  if (position && (!('userId' in position) || position.userId !== userId)) return null
+  if (position && 'userId' in position && position.userId !== userId) return null
   return { ...value, position: position && { closeAt: position.closeAt, delayedCheckId: position.delayedCheckId } }
 }
 
@@ -756,7 +756,7 @@ const checkPresentation = budgetLearnMutation((ctx, args) => ctx.runMutation(mak
     || !todayDeliveryAccessDenied(error) && result?.status !== 'disabled' && result?.status !== 'unavailable') return false
   return await queueTodayDeliveryInterruption(ctx, { opportunityId: args.assessmentOpportunityId, presentationRevision: args.ledgerRevision }, error)
 })
-export const recordPresentationWithinBudget = internalMutation({ ...checkPresentation.internal, returns: presentationStatus })
+export const recordPresentationWithinBudget = pilotInternalMutation({ ...checkPresentation.internal, returns: presentationStatus })
 export const recordCheckPresentation = mutation({ ...checkPresentation.public, returns: presentationStatus })
 
 async function currentTodayContent(ctx: QueryCtx, userId: string, session: Doc<'studySessions'>, plan: Doc<'studyPlanRevisions'>, blueprint: Doc<'learnBlueprintRevisions'>) {

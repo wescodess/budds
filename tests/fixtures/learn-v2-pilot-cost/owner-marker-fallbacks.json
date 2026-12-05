@@ -1,6 +1,6 @@
 {
   "convex/learnV2PilotRetirement.ts:readActivationInventoryPage:by_userId_and_creationKey": "pilot activation inventory",
-  "convex/learnV2PilotRetirement.ts:startNextAccountPilotRetirement:by_userId_and_creationKey": "account deletion retirement dispatch",
+  "convex/lib/learnV2PilotRetirementStart.ts:startNextAccountPilotRetirement:by_userId_and_creationKey": "account deletion retirement dispatch",
   "convex/learnV2PilotSpaces.ts:create:ownerPilotMarker": "pilot provisioning",
   "convex/learnV2Today.ts:readTodayCheckPointers:retiringPilotMarkerForObservedScope": ["learnV2Today:getCheckPointers"],
   "convex/learnV2Today.ts:selectTodayLesson:potentiallyDeliverablePilot": ["learnV2Today:getToday"],

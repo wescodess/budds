@@ -51,7 +51,7 @@
       "writes": 3
     },
     "audio.generate.explicit.responsesOn": {
-      "ranges": 67,
+      "ranges": 70,
       "rows": 43,
       "writes": 3
     },
@@ -61,7 +61,7 @@
       "writes": 3
     },
     "audio.generate.folder.responsesOn": {
-      "ranges": 68,
+      "ranges": 71,
       "rows": 44,
       "writes": 3
     },
@@ -81,7 +81,7 @@
       "writes": 0
     },
     "audio.interject.ready.responsesOn": {
-      "ranges": 236,
+      "ranges": 239,
       "rows": 140,
       "writes": 0
     },
@@ -161,7 +161,7 @@
       "writes": 11
     },
     "audioInterjection.responsesOn": {
-      "ranges": 411,
+      "ranges": 417,
       "rows": 239,
       "writes": 11
     },
@@ -281,12 +281,12 @@
       "writes": 0
     },
     "sectionCache.responsesOn.idle": {
-      "ranges": 96,
+      "ranges": 97,
       "rows": 55,
       "writes": 0
     },
     "sectionCache.responsesOn.unrelatedCheck": {
-      "ranges": 152,
+      "ranges": 154,
       "rows": 114,
       "writes": 0
     },
@@ -316,32 +316,32 @@
       "writes": 0
     },
     "rag.folder.answer.responsesOn": {
-      "ranges": 67,
+      "ranges": 72,
       "rows": 22,
       "writes": 0
     },
     "rag.scoped.answer.responsesOn": {
-      "ranges": 69,
+      "ranges": 74,
       "rows": 22,
       "writes": 0
     },
     "rag.folder.stream.responsesOn": {
-      "ranges": 119,
+      "ranges": 128,
       "rows": 38,
       "writes": 0
     },
     "rag.scoped.stream.responsesOn": {
-      "ranges": 121,
+      "ranges": 130,
       "rows": 38,
       "writes": 0
     },
     "rag.files.answer.responsesOn": {
-      "ranges": 67,
+      "ranges": 72,
       "rows": 21,
       "writes": 0
     },
     "rag.files.stream.responsesOn": {
-      "ranges": 119,
+      "ranges": 128,
       "rows": 37,
       "writes": 0
     },

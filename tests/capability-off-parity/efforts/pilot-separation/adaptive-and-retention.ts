@@ -781,7 +781,7 @@ export const adaptiveAndRetentionSetup = {
   },
   async 'journey-get-current-mission-delivery'(t) {
     await entitledAdaptiveCanvas(t)
-    return { args: { idempotencyKey: 'parity_current_mission_del_01' } }
+    return { identity: learner, args: { idempotencyKey: 'parity_current_mission_del_01' } }
   },
   async 'journey-get-mission'(t) {
     const { learningVoidId } = await entitledAdaptiveCanvas(t)

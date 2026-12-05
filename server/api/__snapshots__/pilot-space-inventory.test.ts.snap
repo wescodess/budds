@@ -294,6 +294,7 @@ documentImports
 
 documents
   assignDocumentIndexJob [shared guard]: expectedFolderId -> folders, expectedIndexJobId -> identifier or key, expectedR2Key -> identifier or key, id -> documents, indexJobId -> identifier or key
+  commitIngestionFailure [shared guard]: id -> documents, r2Key -> identifier or key, taskId -> tasks
   countsByFolder [shared guard]
   createDocument [shared guard]: folderId -> folders
   createDocumentFromSource [shared guard]: folderId -> folders
@@ -377,7 +378,7 @@ learnAdaptive
   saveArtifact [shared guard]: activityId -> learningThreadActivities, artifactId -> learningThreadArtifacts, idempotencyKey -> identifier or key, threadId -> learningThreads
   setIntent [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
   setMemoryPreference [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
-  submitResponse [specific authority]: activityId -> learningThreadActivities, idempotencyKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses, threadId -> learningThreads
+  submitResponse [specific authority]: activityId -> learningThreadActivities, assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses, threadId -> learningThreads
 
 learnAdaptiveAccess
   adaptiveStatus [shared guard]
@@ -389,16 +390,21 @@ learnAdaptiveActivities
   replayActivityPlan [shared guard]: activityId -> learningThreadActivities
 
 learnAdaptiveCanvas
-  attachReadySession [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions
-  getCanvas [specific authority]: checkReference -> identifier or key, threadId -> learningThreads
-  getCanvasDelivery [specific authority]: checkReference -> identifier or key, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, threadId -> learningThreads
+  attachReadySession [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  attachWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  deliverCanvasWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, checkReference -> identifier or key, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, threadId -> learningThreads
+  getCanvas [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, checkReference -> identifier or key, threadId -> learningThreads
+  getCanvasDelivery [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, checkReference -> identifier or key, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, threadId -> learningThreads
   getCanvasSubmissionAuthority [specific authority]: activityId -> learningThreadActivities, submissionId -> learnResponses, threadId -> learningThreads
   listDueChecks [shared guard]
-  prepareCanvasSession [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  prepareCanvasSession [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  prepareCanvasWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
   recordCanvasSubmissionOutcome [specific authority]: activityId -> learningThreadActivities, submissionId -> learnResponses, threadId -> learningThreads
   reportRenderFailure [shared guard]: activityId -> learningThreadActivities, threadId -> learningThreads
   startCanvasSession [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
-  submitCanvasResponse [specific authority]: activityId -> learningThreadActivities, idempotencyKey -> identifier or key, studySessionId -> studySessions, threadId -> learningThreads
+  startCanvasWithinBudget [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  submitCanvasResponse [specific authority]: activityId -> learningThreadActivities, assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions, threadId -> learningThreads
+  submitCanvasWithinBudget [specific authority]: activityId -> learningThreadActivities, assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions, threadId -> learningThreads
 
 learnAdaptiveClarifications
   getInitialDecision [shared guard]: threadId -> learningThreads
@@ -447,7 +453,9 @@ learnProfile
   updateDailyReviewCap [shared guard]
 
 learnV2Access
+  recordTodayDeliveryCoverage [shared guard]
   setCohortEntitlement [shared guard]
+  setTodayDeliveryAvailability [shared guard]
   status [shared guard]
 
 learnV2ArtifactLineage
@@ -455,11 +463,16 @@ learnV2ArtifactLineage
   resolveForRecord [shared guard]: ownerRecord.id -> audioOverviewJobs, ownerRecord.id -> documents, reference.artifact.id -> audioOverviewInterjections, reference.artifact.id -> audioOverviewInterjectionsV2, reference.artifact.id -> audioOverviews, reference.artifact.id -> courseSections, reference.artifact.id -> documents, reference.artifact.id -> flashcardRoomVersions, reference.artifact.id -> learnMeasurementItems, reference.artifact.id -> learnMeasurementScoringSpecs, reference.artifact.id -> learningThreadArtifacts, reference.artifact.id -> quizQuestions, reference.artifact.id -> sessionContentBlocks
 
 learnV2Assessments
+  deliverAssessmentStateWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
+  deliverAssessmentWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
   getAssessment [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities
+  getAssessmentDelivery [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
   getAssessmentState [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities
+  getAssessmentStateDelivery [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
   getFeatureReadiness [specific authority]
   getPostSealTeaching [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities
   grantAssessmentDelivery [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
+  grantWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
 
 learnV2Assistance
   admitHelp [specific authority]: audioSources.documentIds -> documents, idempotencyKey -> identifier or key, pilotReferences.id -> audioOverviewJobs, pilotReferences.id -> audioOverviews, pilotReferences.id -> conversations, pilotReferences.id -> courses, pilotReferences.id -> documents, pilotReferences.id -> folders, pilotReferences.id -> learnSourceSnapshots, pilotReferences.id -> learningThreads, pilotReferences.id -> learningVoids, pilotTarget.id -> audioOverviewJobs, pilotTarget.id -> audioOverviews, pilotTarget.id -> conversations, pilotTarget.id -> courses, pilotTarget.id -> documents, pilotTarget.id -> folders, pilotTarget.id -> learnSourceSnapshots, pilotTarget.id -> learningThreads, pilotTarget.id -> learningVoids, scope.references.id -> audioOverviewJobs, scope.references.id -> audioOverviews, scope.references.id -> conversations, scope.references.id -> courses, scope.references.id -> documents, scope.references.id -> folders, scope.references.id -> learnSourceSnapshots, scope.references.id -> learningThreads, scope.references.id -> learningVoids
@@ -530,6 +543,8 @@ learnV2FolderManifests
   listManifestFolders [shared guard]: manifestId -> learnFolderSourceManifests
 
 learnV2Journey
+  deliverCurrentMissionWithinBudget [specific authority]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
+  deliverMissionWithinBudget [specific authority]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids, orchestrationToken -> identifier or key
   getCurrentMission [shared guard]
   getCurrentMissionDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
   getMission [shared guard]: learningVoidId -> learningVoids
@@ -562,7 +577,11 @@ learnV2MapCalibration
 
 learnV2Mastery
   acceptCompatibilityMasterySubmission [shared guard]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  acceptCompatibilityWithinBudget [specific authority]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, idempotencyKey -> identifier or key, studySessionId -> studySessions
   acceptMasterySubmission [specific authority]: submission.application.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.application.target.responseSlotId -> learnResponseSlots, submission.idempotencyKey -> identifier or key, submission.response.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.response.target.responseSlotId -> learnResponseSlots, submission.teachBack.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.teachBack.target.responseSlotId -> learnResponseSlots
+  acceptMasteryWithinBudget [specific authority]: submission.application.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.application.target.responseSlotId -> learnResponseSlots, submission.idempotencyKey -> identifier or key, submission.response.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.response.target.responseSlotId -> learnResponseSlots, submission.teachBack.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.teachBack.target.responseSlotId -> learnResponseSlots
+  acceptStoredTodayMasterySubmission [shared guard]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  acceptStoredTodayWithinBudget [specific authority]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
   authorizeMasteryScoringIo [shared guard]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, jobId -> learnJobs, leaseToken -> identifier or key
   beginMasteryScoring [shared guard]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, idempotencyKey -> identifier or key, studySessionId -> studySessions
   beginSealedMasteryScoring [specific authority]: submissionId -> learnResponses
@@ -575,25 +594,34 @@ learnV2Mastery
   getSealedMasteryAttemptOutcome [specific authority]: attemptId -> masteryAttempts
   getSealedMasteryScoringInput [specific authority]: submissionId -> learnResponses
   markMasteryScoringDispatched [shared guard]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, jobId -> learnJobs, leaseToken -> identifier or key
-  recordAssistanceUse [specific authority]: studySessionId -> studySessions
+  recordAssistanceUse [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, studySessionId -> studySessions
   recordMasteryAttempt [shared guard]: idempotencyKey -> identifier or key, providerResponseId -> identifier or key, scoredContentRevisionPins.claimId -> identifier or key, scoredContentRevisionPins.excerptLocator -> identifier or key, scoredContentRevisionPins.sourceExcerptId -> identifier or key, scoredContentRevisionPins.sourceSnapshotId -> learnSourceSnapshots, scoredContentRevisionPins.supportId -> identifier or key, scoredSourceSnapshotIds -> learnSourceSnapshots, scoringJobId -> learnJobs, scoringLeaseToken -> identifier or key, studySessionId -> studySessions
   recordMasteryScoringPayload [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   recordMasteryScoringReceipt [specific authority]: executionId -> learnScoringExecutions
   recoverExpiredMasteryScoringJobs [shared guard]
   registerSealedMasteryScoring [specific authority]: submissionId -> learnResponses
   scoreMasterySubmission [specific authority]: idempotencyKey -> identifier or key, submissionId -> learnResponses
-  submitMasteryAttempt [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  submitMasteryAttempt [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
 
 learnV2Measurement
   enrollProspect [specific authority]: canvasActivityId -> learningThreadActivities, familyId -> learnMeasurementFamilies, studySessionId -> studySessions
 
 learnV2MeasurementDueWork
   applyDelayedCheckWork [specific authority]: userId -> identifier or key, workId -> learnMeasurementDueWork
+  applyTodayAuthorityChange [specific authority]: workId -> learnMeasurementDueWork
+  closeInvalidatedTodayAdmission [specific authority]: authorityId -> learnMeasurementTodayAuthorities, opportunityId -> learnAssessmentOpportunities, userId -> identifier or key
+  closeLegacyDelayedCheck [specific authority]: opportunityId -> learnAssessmentOpportunities
   continueDelayedCheckSweep [specific authority]: leaseId -> identifier or key
+  continueLegacyDelayedCloseSweep [specific authority]
   listDelayedCheckFaults [specific authority]
   materializeDelayedCheckEligibility [specific authority]: userId -> identifier or key
+  materializeEligibilityWithinBudget [specific authority]: userId -> identifier or key
   processDelayedCheckWork [specific authority]: userId -> identifier or key, workId -> learnMeasurementDueWork
+  processTodayWorkBatch [specific authority]: items.userId -> identifier or key, items.workId -> learnMeasurementDueWork
   requeueDelayedCheckWork [specific authority]: workIds -> learnMeasurementDueWork
+  retireVoidCheckWork [specific authority]: learningVoidId -> learningVoids, userId -> identifier or key, workId -> learnMeasurementDueWork
+  retryAdmissionWithinBudget [specific authority]: userId -> identifier or key
+  retryTodayCheckAdmission [specific authority]: userId -> identifier or key
   sweepDelayedCheckEligibility [specific authority]
 
 learnV2MeasurementItems
@@ -627,6 +655,7 @@ learnV2MeasurementReports
   readInventoryRecord [specific authority]: factId -> learnMeasurementReportFacts
   readReportCells [specific authority]
   readReportManifest [specific authority]
+  readReportView [specific authority]
   readSourcePage [specific authority]
   requestReport [specific authority]: idempotencyKey -> identifier or key
   saveCellPage [specific authority]
@@ -657,8 +686,11 @@ learnV2Plans
   editPlanPreview [shared guard]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
   getPlanPreview [shared guard]: studyPlanRevisionId -> studyPlanRevisions
   markExpiredSessionsMissed [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+  markExpiredWithinBudget [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+  markSessionMissedWithinBudget [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   markStudySessionMissed [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
-  reflowFutureIncomplete [shared guard]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
+  reflowFutureIncomplete [specific authority]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
+  reflowWithinBudget [shared guard]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
 
 learnV2PostSealTeaching
   getPostSealCitationSource [specific authority]: postSealReference.assessmentOpportunityId -> learnAssessmentOpportunities
@@ -669,8 +701,10 @@ learnV2PostSealTeaching
 
 learnV2Responses
   acceptResponse [specific authority]: idempotencyKey -> identifier or key, response.target.assessmentOpportunityId -> learnAssessmentOpportunities, response.target.responseSlotId -> learnResponseSlots
+  acceptResponseWithinBudget [specific authority]: idempotencyKey -> identifier or key, response.target.assessmentOpportunityId -> learnAssessmentOpportunities, response.target.responseSlotId -> learnResponseSlots
   getResponseState [specific authority]: target.assessmentOpportunityId -> learnAssessmentOpportunities, target.responseSlotId -> learnResponseSlots
   terminalizeResponse [specific authority]: idempotencyKey -> identifier or key, target.assessmentOpportunityId -> learnAssessmentOpportunities, target.responseSlotId -> learnResponseSlots
+  terminalizeResponseWithinBudget [specific authority]: idempotencyKey -> identifier or key, target.assessmentOpportunityId -> learnAssessmentOpportunities, target.responseSlotId -> learnResponseSlots
 
 learnV2Retention
   deleteFolderFoundation [specific authority]: folderId -> folders, userId -> identifier or key
@@ -707,9 +741,10 @@ learnV2SearchActions
 learnV2SessionContent
   beginSessionContentGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   commitSessionContentCandidate [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key
+  deliverStudyWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, studySessionId -> studySessions
   executeSessionContentGeneration [specific authority]: jobId -> learnJobs
-  getSessionContent [specific authority]: studySessionId -> studySessions
-  getSessionContentDelivery [specific authority]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, studySessionId -> studySessions
+  getSessionContent [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, studySessionId -> studySessions
+  getSessionContentDelivery [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, studySessionId -> studySessions
   getSessionContentGenerationInput [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   leaseSessionContentGeneration [shared guard]: jobId -> learnJobs
   markSessionContentDispatchStarted [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
@@ -719,7 +754,8 @@ learnV2SessionContent
   recordSessionContentProviderResponse [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key, providerResponseId -> identifier or key
   recoverExpiredSessionContentJobs [shared guard]
   retrySessionContentGeneration [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
-  startStudySession [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  startStudySession [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  startStudyWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
   terminalizeSessionContentGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
 
 learnV2SourceActions
@@ -746,6 +782,8 @@ learnV2Sources
 learnV2Today
   getCheckPointers [shared guard]
   getToday [shared guard]
+  recordCheckPresentation [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities
+  recordPresentationWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities
 
 learnV2Upgrade
   upgradeLegacyCourse [shared guard]: idempotencyKey -> identifier or key, legacyCourseId -> courses
@@ -1135,6 +1173,7 @@ learnAssessmentOpportunities [owner]
   replacesOpportunityId -> learnAssessmentOpportunities
   scoringJobId -> learnJobs
   submissionId -> learnResponses
+  workPlanPinId -> learnPlanWorkPins
 learnBlueprintRevisions [owner]
   blueprintId -> learnBlueprints
   generationSupportingSourceSnapshotIds -> learnSourceSnapshots
@@ -1214,7 +1253,12 @@ learnMeasurementClaims [owner]
 learnMeasurementDueWork [owner]
   assessmentOpportunityId -> learnAssessmentOpportunities
   assignmentId -> learnMeasurementAssignments
+  indexingDocumentId -> documents
+  invalidatedFamilyId -> learnMeasurementFamilies
   learningVoidId -> learningVoids
+  todayAuthorityChange.except -> learnAssessmentOpportunities
+  todayAuthorityId -> learnMeasurementTodayAuthorities
+  workPlanPinId -> learnPlanWorkPins
 learnMeasurementFamilies [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   learningVoidId -> learningVoids
@@ -1327,6 +1371,26 @@ learnMeasurementSupports [owner]
   scoringSpecId -> learnMeasurementScoringSpecs
   sourceExcerptId -> learnSourceExcerpts
   sourceSnapshotId -> learnSourceSnapshots
+learnMeasurementTodayAuthorities [owner]
+  activePlanRevisionId -> studyPlanRevisions
+  learningVoidId -> learningVoids
+  opportunityId -> learnAssessmentOpportunities
+  originPlanRevisionId -> studyPlanRevisions
+  studyPlanId -> studyPlans
+learnMeasurementTodayLedgers [owner]
+  entries.assignmentId -> learnMeasurementAssignments
+  entries.authorityId -> learnMeasurementTodayAuthorities
+  entries.canvasThreadId -> learningThreads
+  entries.grantId -> learnAssessmentExposures
+  entries.learningVoidId -> learningVoids
+  entries.objectiveId -> learnObjectives
+  entries.opportunityId -> learnAssessmentOpportunities
+  entries.sessionContentId -> sessionContent
+  entries.studySessionId -> studySessions
+learnMeasurementTodayWindowEvents [owner]
+  indexingDocumentIds -> documents
+  learningVoidId -> learningVoids
+  opportunityId -> learnAssessmentOpportunities
 learnMeasurementValidations [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   learningVoidId -> learningVoids
@@ -1368,6 +1432,15 @@ learnPlanAuditEvents [owner]
   studySessionId -> studySessions
 learnPlanCommandReceipts [owner]
   learningVoidId -> learningVoids
+learnPlanWorkPins [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  learningVoidId -> learningVoids
+  legacyCarry.coldPlan.id -> studyPlanRevisions
+  sourceSnapshotIds -> learnSourceSnapshots
+  studyPlanId -> studyPlans
+  studyPlanRevisionId -> studyPlanRevisions
+  studySessionId -> studySessions
+  threadId -> learningThreads
 learnPostSealHelpReceipts [owner]
   assessmentOpportunityId -> learnAssessmentOpportunities
   authorizationId -> learnAssessmentExposures
@@ -1487,6 +1560,15 @@ learnSeparationProofs [owner]
   teaching.artifactId -> learningThreadArtifacts
   teaching.artifactId -> sessionContentBlocks
   teaching.lineageId -> learnArtifactLineages
+learnSessionStates [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  canvasColdCheckId -> learnAssessmentOpportunities
+  carriedPlanRevisionId -> studyPlanRevisions
+  primaryObjectiveId -> learnObjectives
+  sessionId -> studySessions
+  startedSessionContentId -> sessionContent
+  studyPlanRevisionId -> studyPlanRevisions
+  workPlanPinId -> learnPlanWorkPins
 learnSourceCommandReceipts [owner]
   learningVoidId -> learningVoids
   sourceSnapshotId -> learnSourceSnapshots
@@ -1542,12 +1624,14 @@ learningThreadPromotionProposals [owner]
   sessionContentId -> sessionContent
   threadId -> learningThreads
 learningThreads [owner]
+  canvasLifecycleBinding.activityId -> learningThreadActivities
   currentActivityId -> learningThreadActivities
   learningVoidId -> learningVoids
   nextAction.activityId -> learningThreadActivities
   sourceScope.sourceId -> documents
   sourceScope.sourceId -> folders
   sourceScope.sourceId -> learnSourceSnapshots
+  workPlanPinId -> learnPlanWorkPins
 learningVoids [owner]
   activeBlueprintRevisionId -> learnBlueprintRevisions
   folderId -> folders
@@ -1657,6 +1741,12 @@ studyPlanRevisions [owner]
 studyPlans [owner]
   activeRevisionId -> studyPlanRevisions
   learningVoidId -> learningVoids
+  legacyCarryConversion.headRevisionId -> studyPlanRevisions
+  legacyCarryConversion.pending -> learnAssessmentOpportunities
+  reflowAuthority.ancestors.id -> studyPlanRevisions
+  reflowAuthority.blueprintRevisionId -> learnBlueprintRevisions
+  reflowAuthority.headRevisionId -> studyPlanRevisions
+  reflowAuthority.legacyParentRevisionId -> studyPlanRevisions
 studySessionRetrievalObjectives [owner]
   objectiveId -> learnObjectives
   studySessionId -> studySessions
@@ -1667,6 +1757,7 @@ studySessions [owner]
   primaryObjectiveId -> learnObjectives
   startedSessionContentId -> sessionContent
   studyPlanRevisionId -> studyPlanRevisions
+  workPlanPinId -> learnPlanWorkPins
 tasks [owner]
   audioOverviewRequest.documents.documentId -> documents
   audioOverviewRequest.documents.folderId -> folders

@@ -165,7 +165,8 @@
       "learnV2FolderManifests:listManifestFolders",
       "learnV2MapCalibration:replaceDraftMap",
       "learnV2Plans:createPlanPreview",
-      "learnV2Sources:registerCandidate"
+      "learnV2Sources:registerCandidate",
+      "learnV2Today:recordCheckPresentation"
     ],
     "Proposal rejection verifies the addressed session scope after loading the proposal.": [
       "learnV2CalendarReconciliation:rejectProposal"

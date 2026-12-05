@@ -22,7 +22,7 @@ import { deleteLearnSession } from './lib/learnV2SessionStates'
 import { deleteMeasurementReportRunsBatch, invalidateMeasurementReportRowsBatch } from './lib/learnV2MeasurementRetention'
 import { ADAPTIVE_LEARN_ACCOUNT_DELETE_ORDER } from '../shared/adaptive-learn-storage-manifest'
 import { privateAdaptiveArtifactR2Key, queueAdaptiveArtifactDeletion } from './lib/learnAdaptiveArtifacts'
-import { assertPilotCleanupAuthority, hasStoredPilotScope } from './lib/learnV2PilotBoundary'
+import { assertPilotCleanupAuthority } from './lib/learnV2PilotBoundary'
 
 export { isAccountDeletionActive } from './lib/accountDeletionTombstone'
 

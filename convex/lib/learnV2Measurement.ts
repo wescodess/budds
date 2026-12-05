@@ -1,4 +1,4 @@
-import { insertLearnPinnedAssessment, patchLearnAssessment, retireLearnPlanPinWork } from './learnV2PlanPins'
+import { insertLearnPinnedAssessment, retireLearnPlanPinWork } from './learnV2PlanPins'
 import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import { getLearnSession } from './learnV2SessionStates'
 import { measurementReadContext } from './learnV2MeasurementReadContext'

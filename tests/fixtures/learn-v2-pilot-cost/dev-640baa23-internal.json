@@ -195,27 +195,6 @@
     "rows": 0,
     "writes": 0
   },
-  "audioOverviews:deleteFolderOverviews": {
-    "status": "error",
-    "sha256": "33919b25bd0714ab2a6b5fd102f94c689dfbde89b5146bae71f5757b49e2cdc4",
-    "ranges": 0,
-    "rows": 0,
-    "writes": 0
-  },
-  "audioOverviews:deleteOverviewBatch": {
-    "status": "ok",
-    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
-    "ranges": 1,
-    "rows": 1,
-    "writes": 0
-  },
-  "audioOverviews:deleteUserOverviews": {
-    "status": "error",
-    "sha256": "33919b25bd0714ab2a6b5fd102f94c689dfbde89b5146bae71f5757b49e2cdc4",
-    "ranges": 0,
-    "rows": 0,
-    "writes": 0
-  },
   "audioOverviewUploads:cleanupExpired": {
     "status": "ok",
     "sha256": "4f02b2dd33ba9dc60e427eca9b6a65f3847be90b5d677ef45d359c9065cd0b64",
@@ -270,6 +249,27 @@
     "sha256": "dfd22c67b225d04357e50c3eb58b72f52e32f5c2891fe14227b503e9d1bc4287",
     "ranges": 1,
     "rows": 1,
+    "writes": 0
+  },
+  "audioOverviews:deleteFolderOverviews": {
+    "status": "error",
+    "sha256": "33919b25bd0714ab2a6b5fd102f94c689dfbde89b5146bae71f5757b49e2cdc4",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "audioOverviews:deleteOverviewBatch": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "audioOverviews:deleteUserOverviews": {
+    "status": "error",
+    "sha256": "33919b25bd0714ab2a6b5fd102f94c689dfbde89b5146bae71f5757b49e2cdc4",
+    "ranges": 0,
+    "rows": 0,
     "writes": 0
   },
   "calendarConnections:beginDisconnectForUser": {
@@ -608,20 +608,6 @@
     "rows": 2,
     "writes": 2
   },
-  "courses:getById": {
-    "status": "ok",
-    "sha256": "6518a35ce4c5a99887272d237b350b3f8abcab9b9b6b4195fc3c204821842a0c",
-    "ranges": 1,
-    "rows": 1,
-    "writes": 0
-  },
-  "courses:getCalendarLinkTarget": {
-    "status": "ok",
-    "sha256": "1cf8a8d5be898fe87d25aaab9272c1d5e01d8b85e9e3b4c6cd3cfbff9827da58",
-    "ranges": 2,
-    "rows": 2,
-    "writes": 0
-  },
   "courseSections:getForGeneration": {
     "status": "ok",
     "sha256": "0b3376e066fae9d777bc2bee417b7ea858eb13820136208b6b156acaab92640a",
@@ -642,6 +628,20 @@
     "ranges": 1,
     "rows": 2,
     "writes": 1
+  },
+  "courses:getById": {
+    "status": "ok",
+    "sha256": "6518a35ce4c5a99887272d237b350b3f8abcab9b9b6b4195fc3c204821842a0c",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
+  "courses:getCalendarLinkTarget": {
+    "status": "ok",
+    "sha256": "1cf8a8d5be898fe87d25aaab9272c1d5e01d8b85e9e3b4c6cd3cfbff9827da58",
+    "ranges": 2,
+    "rows": 2,
+    "writes": 0
   },
   "documentActions:ingestDocument": {
     "status": "ok",
@@ -693,6 +693,13 @@
     "rows": 1,
     "writes": 0
   },
+  "documents:commitIngestionFailure": {
+    "status": "ok",
+    "sha256": "55853f175e76353f36cd84b35e90a448d8e98d10433cdb784728cbaebafa640b",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
   "documents:enqueueFailedDocumentCleanup": {
     "status": "ok",
     "sha256": "bd366a3943ea8c2eea0960d93cec10300032b1252fcae04ea433b645a7b34230",
@@ -731,8 +738,8 @@
   "documents:updateDocumentStatus": {
     "status": "ok",
     "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
-    "ranges": 0,
-    "rows": 1,
+    "ranges": 1,
+    "rows": 2,
     "writes": 1
   },
   "flashcardRooms:createCourseScopedRoom": {
@@ -777,6 +784,20 @@
     "rows": 3,
     "writes": 0
   },
+  "learnAdaptiveCanvas:attachWithinBudget": {
+    "status": "ok",
+    "sha256": "df0efa89b8850c4ffb773af929b3d40de0722a8a6404dcb1066c5bacc8c281c2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnAdaptiveCanvas:deliverCanvasWithinBudget": {
+    "status": "ok",
+    "sha256": "39c3a72226057add18bdbccad366d27515cb544476935ff6062378b8cbb656df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
   "learnAdaptiveCanvas:getCanvasSubmissionAuthority": {
     "status": "error",
     "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
@@ -784,11 +805,32 @@
     "rows": 3,
     "writes": 0
   },
+  "learnAdaptiveCanvas:prepareCanvasWithinBudget": {
+    "status": "ok",
+    "sha256": "df0efa89b8850c4ffb773af929b3d40de0722a8a6404dcb1066c5bacc8c281c2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
   "learnAdaptiveCanvas:recordCanvasSubmissionOutcome": {
     "status": "error",
     "sha256": "878ea394f2e43faac5d2f2be9c215a770997d03261fd0b86c1f906c301d593c2",
     "ranges": 5,
     "rows": 3,
+    "writes": 0
+  },
+  "learnAdaptiveCanvas:startCanvasWithinBudget": {
+    "status": "ok",
+    "sha256": "df0efa89b8850c4ffb773af929b3d40de0722a8a6404dcb1066c5bacc8c281c2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnAdaptiveCanvas:submitCanvasWithinBudget": {
+    "status": "ok",
+    "sha256": "eea0e37f1c353c662baebdc7bc31a9837ab231803a1c6691e937b66b2c183fd2",
+    "ranges": 0,
+    "rows": 0,
     "writes": 0
   },
   "learnAdaptiveCommands:detachV2CanvasHistory": {
@@ -854,12 +896,26 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2Access:recordTodayDeliveryCoverage": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
   "learnV2Access:setCohortEntitlement": {
     "status": "ok",
     "sha256": "f8eeef365a98abf325150cde3bc3b9d7836e4349f6379174e27d644b8793b906",
     "ranges": 4,
     "rows": 2,
     "writes": 1
+  },
+  "learnV2Access:setTodayDeliveryAvailability": {
+    "status": "ok",
+    "sha256": "0aaef8faddf1805606bb5494e7e91b2fbff8198b5d180c678748183d60561175",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
   },
   "learnV2ArtifactLineage:resolve": {
     "status": "error",
@@ -873,6 +929,27 @@
     "sha256": "75184c6048c19b66d547e643efef7e6c89a3d87c1f73a00f63762d905ccc1fcf",
     "ranges": 3,
     "rows": 2,
+    "writes": 0
+  },
+  "learnV2Assessments:deliverAssessmentStateWithinBudget": {
+    "status": "ok",
+    "sha256": "39c3a72226057add18bdbccad366d27515cb544476935ff6062378b8cbb656df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Assessments:deliverAssessmentWithinBudget": {
+    "status": "ok",
+    "sha256": "39c3a72226057add18bdbccad366d27515cb544476935ff6062378b8cbb656df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Assessments:grantWithinBudget": {
+    "status": "ok",
+    "sha256": "b95116f22a20cf5eb202790858c5f97863a17e900eabc855e3130d1620b2a3af",
+    "ranges": 0,
+    "rows": 0,
     "writes": 0
   },
   "learnV2Assistance:authorizeFileChat": null,
@@ -1149,6 +1226,20 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2Journey:deliverCurrentMissionWithinBudget": {
+    "status": "ok",
+    "sha256": "39c3a72226057add18bdbccad366d27515cb544476935ff6062378b8cbb656df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Journey:deliverMissionWithinBudget": {
+    "status": "ok",
+    "sha256": "39c3a72226057add18bdbccad366d27515cb544476935ff6062378b8cbb656df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
   "learnV2MapCalibration:acceptCalibrationSubmission": {
     "status": "error",
     "sha256": "f31f6c059462c43c8f01c68cfa80b3d3fa665491a3e3d7556dab71fee23f651d",
@@ -1196,6 +1287,34 @@
     "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
     "ranges": 14,
     "rows": 11,
+    "writes": 0
+  },
+  "learnV2Mastery:acceptCompatibilityWithinBudget": {
+    "status": "ok",
+    "sha256": "eea0e37f1c353c662baebdc7bc31a9837ab231803a1c6691e937b66b2c183fd2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:acceptMasteryWithinBudget": {
+    "status": "ok",
+    "sha256": "eea0e37f1c353c662baebdc7bc31a9837ab231803a1c6691e937b66b2c183fd2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Mastery:acceptStoredTodayMasterySubmission": {
+    "status": "error",
+    "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
+    "ranges": 15,
+    "rows": 12,
+    "writes": 0
+  },
+  "learnV2Mastery:acceptStoredTodayWithinBudget": {
+    "status": "ok",
+    "sha256": "eea0e37f1c353c662baebdc7bc31a9837ab231803a1c6691e937b66b2c183fd2",
+    "ranges": 0,
+    "rows": 0,
     "writes": 0
   },
   "learnV2Mastery:authorizeMasteryScoringIo": {
@@ -1317,9 +1436,37 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2MeasurementDueWork:applyTodayAuthorityChange": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:closeInvalidatedTodayAdmission": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 2,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:closeLegacyDelayedCheck": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 1,
+    "writes": 0
+  },
   "learnV2MeasurementDueWork:continueDelayedCheckSweep": {
     "status": "ok",
     "sha256": "e12d42c2b0037860d0c63d4dbb3f0f120aef17797d89e0d4fcfbd08d308c36bb",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep": {
+    "status": "error",
+    "sha256": "33919b25bd0714ab2a6b5fd102f94c689dfbde89b5146bae71f5757b49e2cdc4",
     "ranges": 0,
     "rows": 0,
     "writes": 0
@@ -1338,16 +1485,51 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2MeasurementDueWork:materializeEligibilityWithinBudget": {
+    "status": "ok",
+    "sha256": "ddef1931e7345c5845227617eb67dc4ea8f357601815984e4787e7296967b371",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
   "learnV2MeasurementDueWork:processDelayedCheckWork": {
     "status": "ok",
     "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
-    "ranges": 0,
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:processTodayWorkBatch": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
     "rows": 0,
     "writes": 0
   },
   "learnV2MeasurementDueWork:requeueDelayedCheckWork": {
     "status": "ok",
     "sha256": "2888f64282ca226d13810c7170ddd5fea8127c4c209c61993af9aee53d31296f",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:retireVoidCheckWork": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:retryAdmissionWithinBudget": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2MeasurementDueWork:retryTodayCheckAdmission": {
+    "status": "ok",
+    "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",
     "ranges": 0,
     "rows": 0,
     "writes": 0
@@ -1383,9 +1565,9 @@
   "learnV2MeasurementItems:invalidateFamily": {
     "status": "ok",
     "sha256": "951d261a0499006e3c279216e340ca7fa74743edc9ba7859967bd7f9ba57020e",
-    "ranges": 2,
+    "ranges": 3,
     "rows": 8,
-    "writes": 4
+    "writes": 5
   },
   "learnV2MeasurementItems:publishFamily": {
     "status": "error",
@@ -1540,6 +1722,27 @@
   "learnV2PilotSpaces:publishCanvasManifest": null,
   "learnV2PilotSpaces:resumeStaleWithdrawals": null,
   "learnV2PilotSpaces:withdrawProof": null,
+  "learnV2Plans:markExpiredWithinBudget": {
+    "status": "ok",
+    "sha256": "c526c392907c9396e13943a419e2ecc2f86b64892e743ace7e36da12e055f4f9",
+    "ranges": 8,
+    "rows": 7,
+    "writes": 3
+  },
+  "learnV2Plans:markSessionMissedWithinBudget": {
+    "status": "ok",
+    "sha256": "31e060a3dc7fbaeab1c3a7ee23bbe69246fde79909efd2b8703429aff42fd426",
+    "ranges": 8,
+    "rows": 7,
+    "writes": 3
+  },
+  "learnV2Plans:reflowWithinBudget": {
+    "status": "ok",
+    "sha256": "02da07d2908a5e36f219799dffbbb117f5c518de2ea669512ba7a841c914cd76",
+    "ranges": 7,
+    "rows": 5,
+    "writes": 0
+  },
   "learnV2PostSealTeaching:publishTeaching": {
     "status": "error",
     "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",
@@ -1550,6 +1753,20 @@
   "learnV2PostSealTeaching:purgeAccess": {
     "status": "error",
     "sha256": "33919b25bd0714ab2a6b5fd102f94c689dfbde89b5146bae71f5757b49e2cdc4",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Responses:acceptResponseWithinBudget": {
+    "status": "ok",
+    "sha256": "eea0e37f1c353c662baebdc7bc31a9837ab231803a1c6691e937b66b2c183fd2",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2Responses:terminalizeResponseWithinBudget": {
+    "status": "ok",
+    "sha256": "23607aeafb6fddedf1828026a87cd3e8e57bb6d0e38f04c9d339a81d020ec098",
     "ranges": 0,
     "rows": 0,
     "writes": 0
@@ -1722,6 +1939,13 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2SessionContent:deliverStudyWithinBudget": {
+    "status": "ok",
+    "sha256": "39c3a72226057add18bdbccad366d27515cb544476935ff6062378b8cbb656df",
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0
+  },
   "learnV2SessionContent:getSessionContentGenerationInput": {
     "status": "error",
     "sha256": "4a99c7521946b540a8e4d359a3b59a4fd5d88512c160cc3982e0712ee9d6b8ba",
@@ -1748,6 +1972,13 @@
     "status": "error",
     "sha256": "4fc14b9797893511755a48b3679b81a9ef77a8783cb17e6292316dfc2f1a2a09",
     "ranges": 1,
+    "rows": 0,
+    "writes": 0
+  },
+  "learnV2SessionContent:startStudyWithinBudget": {
+    "status": "ok",
+    "sha256": "02da07d2908a5e36f219799dffbbb117f5c518de2ea669512ba7a841c914cd76",
+    "ranges": 0,
     "rows": 0,
     "writes": 0
   },
@@ -1791,6 +2022,13 @@
     "sha256": "52515e026c3d932f4869fd192dbdc2f04e806c800f727d267da7adefaffedff4",
     "ranges": 6,
     "rows": 4,
+    "writes": 0
+  },
+  "learnV2Today:recordPresentationWithinBudget": {
+    "status": "ok",
+    "sha256": "2104c03cb45a23e02236c253884366d0e17a4dfd141a1ab701c02f196218c948",
+    "ranges": 0,
+    "rows": 0,
     "writes": 0
   },
   "lib/adaptiveLearnAccess:checkAdaptiveJobAdmission": {
@@ -1887,8 +2125,8 @@
   "tasks:cleanupTerminalTasks": {
     "status": "ok",
     "sha256": "fc980bd8a73df29b1fbb94d6a841e50833dee498eda83c6b714d353dba9cb90c",
-    "ranges": 3,
-    "rows": 1,
+    "ranges": 1,
+    "rows": 0,
     "writes": 0
   },
   "tasks:complete": {

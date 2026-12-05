@@ -1,4 +1,4 @@
-import { matchesEndedSealedCanvasThread, patchLearnAssessment } from './learnV2PlanPins'
+import { matchesEndedSealedCanvasThread } from './learnV2PlanPins'
 import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import { requireLearnActiveWorkPlan } from './learnV2FixedChecks'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'

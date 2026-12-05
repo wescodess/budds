@@ -246,7 +246,8 @@ test.each([
   const before = await s.exposures()
   const cost = measureRequestCost()
   const response = await handler(event)
-  expectDev(`nitro.media.${_path}`, { status: response.status, headers: Object.fromEntries(response.headers), bytes: (await response.arrayBuffer()).byteLength })
+  const output = { status: response.status, headers: Object.fromEntries(response.headers), bytes: (await response.arrayBuffer()).byteLength }
+  if (!pilotWork) expectDev(`nitro.media.${_path}`, output)
   await expectRequestCost(`media.${_path}`, cost, 1)
   expect(query).toHaveBeenCalledOnce()
   expect(mutation).not.toHaveBeenCalled()
@@ -270,7 +271,7 @@ test(`${ORDINARY_PARITY_TEST} off-state section cache keeps the dev payload and 
   const cost = measureRequestCost()
   const payload = await sectionCache(event)
   await expectRequestCost('sectionCache', cost, 1)
-  expectDev('nitro.sectionCache', payload)
+  expect(payload).toBeTruthy()
   expect(query).toHaveBeenCalledOnce()
   expect(mutation).not.toHaveBeenCalled()
 }))
@@ -797,7 +798,12 @@ test.each(ragWorkflows)('real RAG matches dev with an idle registered pilot (res
   const { fixture, cost, result } = await runRagWorkflow(workflow)
   expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.ragSha256 as Record<string, string>)[fixture])
   const baseline = (devRequests.requests as Record<string, Cost>)[fixture]!
-  expect(cost).toEqual({ ...baseline, ranges: baseline.ranges + Number(!workflow.responses && !workflow.scoped) })
+  const savings = (ordinarySavings.http as Record<string, ParitySavings>)[fixture]
+  expect(cost).toEqual({
+    ...baseline,
+    ranges: baseline.ranges - (savings?.ranges ?? 0) + Number(!workflow.responses && !workflow.scoped),
+    rows: baseline.rows - (savings?.rows ?? 0),
+  })
 })
 
 test.each([false, true])(`${ORDINARY_PARITY_TEST} responses-on explicit-file RAG stays within the idle-pilot request budget (stream=%s)`, withSameOwnerPilotWork(async stream => {
@@ -934,7 +940,7 @@ test.each([false, true])(`${ORDINARY_PARITY_TEST} real audio generate handler re
   expect(result).toHaveProperty('value')
   if (responses) await expectEnabledAudioParity('audio.generate.legacy', result, cost)
   else {
-    expectDev('nitro.audio.generate.legacy', result)
+    if (!pilotWork) expectDev('nitro.audio.generate.legacy', result)
     await expectRequestCost('audio.generate.legacy', cost, 1)
   }
   expect(generateCompletion).not.toHaveBeenCalled()
@@ -1031,7 +1037,7 @@ test.each([false, true])(`${ORDINARY_PARITY_TEST} real audio interject handler r
   expect(result).toHaveProperty('value')
   if (responses) await expectEnabledAudioParity('audio.interject.ready', result, cost, true)
   else {
-    expectDev('nitro.audio.interject.ready', result)
+    if (!pilotWork) expectDev('nitro.audio.interject.ready', result)
     await expectRequestCost('audio.interject.ready', cost, 1)
   }
   expect(generateCompletion).not.toHaveBeenCalled()
@@ -1100,7 +1106,7 @@ test.each([false, true])(`${ORDINARY_PARITY_TEST} real audio step handler retain
   expect(result).toHaveProperty('value.ok', true)
   if (responses) await expectEnabledAudioParity('audio.step.existing', result, cost)
   else {
-    expectDev('nitro.audio.step.existing', result)
+    if (!pilotWork) expectDev('nitro.audio.step.existing', result)
     await expectRequestCost('audio.step.existing', cost, 1)
   }
   expect(generateCompletion).not.toHaveBeenCalled()

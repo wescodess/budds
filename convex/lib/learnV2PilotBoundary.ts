@@ -266,12 +266,24 @@ export function pilotWriteContext(ctx: MutationCtx, pilot: PilotWriteScope): Mut
         if (scoped) return await insertPilotMember(ctx, pilot, table, insert)
         return await insert()
       }
-      if (key === 'patch' || key === 'replace' || key === 'delete') return async (...args: unknown[]) => {
-        const id = args.at(key === 'delete' ? -1 : -2)
+      if (key === 'patch') return async (...args: Parameters<MutationCtx['db']['patch']>) => {
+        const id = args.at(-2)
         const fields = args.at(-1)
-        if (typeof id === 'string' && (key === 'delete' || fields && typeof fields === 'object'))
-          await recordPilotSurfaceMutation(ctx, pilot.userId, id, key === 'delete' ? null : fields as Record<string, unknown>)
-        return await Reflect.apply(target[key], target, args)
+        if (typeof id === 'string' && fields && typeof fields === 'object')
+          await recordPilotSurfaceMutation(ctx, pilot.userId, id, fields as Record<string, unknown>)
+        return await target.patch(...args)
+      }
+      if (key === 'replace') return async (...args: Parameters<MutationCtx['db']['replace']>) => {
+        const id = args.at(-2)
+        const fields = args.at(-1)
+        if (typeof id === 'string' && fields && typeof fields === 'object')
+          await recordPilotSurfaceMutation(ctx, pilot.userId, id, fields as Record<string, unknown>)
+        return await target.replace(...args)
+      }
+      if (key === 'delete') return async (...args: Parameters<MutationCtx['db']['delete']>) => {
+        const id = args.at(-1)
+        if (typeof id === 'string') await recordPilotSurfaceMutation(ctx, pilot.userId, id, null)
+        return await target.delete(...args)
       }
       return Reflect.get(target, key)
     },

@@ -9,6 +9,7 @@ import { learnV2PlansAndSessionsSetup } from './learn-v2-plans-and-sessions'
 import { measurementPlaneSetup } from './measurement-plane'
 import { nitroRoutesSetup } from './nitro-routes'
 import { pilotOnlySetup } from './pilot-only'
+import { todayAdmissionSetup } from './today-admission'
 import { workspaceAndCronsSetup } from './workspace-and-crons'
 
 export const setup = {
@@ -20,6 +21,7 @@ export const setup = {
   ...adaptiveAndRetentionSetup,
   ...inertWritersSetup,
   ...measurementPlaneSetup,
+  ...todayAdmissionSetup,
   ...workspaceAndCronsSetup,
   ...nitroRoutesSetup,
 } satisfies Record<string, (t: Backend) => Promise<Input>>

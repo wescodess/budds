@@ -258,6 +258,35 @@ async function seedFailedDocumentRemoval(t: Backend): Promise<Input> {
   return { args: { id: docId } }
 }
 
+async function seedIngestText(t: Backend): Promise<Input> {
+  const { folderId } = await ordinarySpace(t)
+  const documentId = await t.run(ctx => ctx.db.insert('documents', {
+    userId,
+    folderId,
+    filename: 'notes.md',
+    status: 'processing',
+    fileSize: 42,
+  }))
+  return {
+    args: {
+      documentId,
+      userId,
+      folderId,
+      filename: 'notes.md',
+      text: 'Gravity attracts masses toward each other.',
+    },
+    outbound: [{
+      method: 'PUT',
+      urlPrefix: 'https://ci-only-r2-bucket.r2.parity.invalid/fixture.invalid_ordinary-learner/',
+      bodyIncludes: 'Gravity attracts masses toward each other.',
+      once: true,
+      status: 200,
+      headers: { etag: '"parity-r2-etag"' },
+      body: '',
+    }],
+  }
+}
+
 async function seedIngestDocumentNoFile(t: Backend): Promise<Input> {
   const { folderId } = await ordinarySpace(t)
   const { documentId, taskId } = await t.run(async ctx => {
@@ -970,4 +999,6 @@ export const workspaceAndCronsSetup = {
   },
   'document-actions-ingest-document': seedIngestDocumentNoFile,
   'scheduled-document-actions-ingest-document': seedIngestDocumentNoFile,
+  'document-actions-ingest-text': seedIngestText,
+  'scheduled-document-actions-ingest-text': seedIngestText,
 } satisfies Record<string, (t: Backend) => Promise<Input>>

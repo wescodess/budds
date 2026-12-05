@@ -1415,7 +1415,7 @@ const compatibilityMasterySubmission = budgetLearnMutation((ctx, args) => ctx.ru
     return await acceptCompatibilityAuthorized(ctx, args)
   },
 }, retryableResponseReceipt)
-export const acceptCompatibilityWithinBudget = internalMutation(compatibilityMasterySubmission.internal)
+export const acceptCompatibilityWithinBudget = pilotInternalMutation(compatibilityMasterySubmission.internal)
 export const acceptCompatibilityMasterySubmission = internalMutation({
   args: compatibilityMasteryArgs,
   handler: async (ctx, args) => {
@@ -1436,7 +1436,7 @@ const storedTodayMasterySubmission = budgetLearnMutation((ctx, args) => ctx.runM
     return await acceptCompatibilityResponse(ctx, args, opportunity)
   },
 }, retryableResponseReceipt, async (_ctx, _args, _result, error) => isLearnReadIncomplete(error))
-export const acceptStoredTodayWithinBudget = internalMutation(storedTodayMasterySubmission.internal)
+export const acceptStoredTodayWithinBudget = pilotInternalMutation(storedTodayMasterySubmission.internal)
 export const acceptStoredTodayMasterySubmission = internalMutation(storedTodayMasterySubmission.public)
 
 async function reserveStoredTodayMastery(ctx: MutationCtx, args: MasteryAttemptRequest & { tokenIdentifier: string, adaptiveAdmission?: AdaptiveAdmissionContext },

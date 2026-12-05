@@ -1,13 +1,14 @@
 import { v } from 'convex/values'
 import { internal } from '../../../../convex/_generated/api'
-import type { Id } from '../../../../convex/_generated/dataModel'
+import type { Doc, Id } from '../../../../convex/_generated/dataModel'
 import type { ActionCtx, MutationCtx, QueryCtx } from '../../../../convex/_generated/server'
 import { createResponsePrivacyReadContext } from '../../../../convex/lib/learnV2PrivacyReadContext'
+import { hasLearnV2Access } from '../../../../convex/lib/learnV2Access'
 import { measurementReadContext } from '../../../../convex/lib/learnV2MeasurementReadContext'
 import type { Backend } from '../../convex-test-adapter'
 import { CLOCK } from '../../environment'
 import type { ProvedCase, ProvedModule } from '../../proved'
-import { missingId } from './fixtures'
+import { missingId, ordinaryCanvasGraph } from './fixtures'
 import { helperProvedModules } from './proved-helpers'
 
 const IDENTITY = { name: 'Ordinary learner', tokenIdentifier: 'https://fixture.invalid|proved-learner' }
@@ -391,6 +392,35 @@ export const provedModules: ProvedModule[] = [
         setup: async t => await seedUser(t, { entitled: true }),
         handler: async (ctx: MutationCtx, _args: unknown, target: (ctx: MutationCtx) => Promise<string>) => await target(ctx),
       },
+      {
+        id: 'observed-learn-owner',
+        export: 'observedLearnOwner',
+        kind: 'query',
+        setup: async t => await seedUser(t, { entitled: true }),
+        handler: async (ctx: QueryCtx, _args: unknown, target: (ctx: QueryCtx, userId: string) => Doc<'users'> | null | undefined) => {
+          const before = target(ctx, IDENTITY.tokenIdentifier)
+          await hasLearnV2Access(ctx, IDENTITY.tokenIdentifier)
+          const after = target(ctx, IDENTITY.tokenIdentifier)
+          return { before: before ?? null, afterFound: after !== null && after !== undefined }
+        },
+      },
+      {
+        id: 'observed-today-admission',
+        export: 'observedTodayAdmission',
+        kind: 'query',
+        setup: async t => await seedUser(t, { entitled: true }),
+        handler: async (
+          ctx: QueryCtx,
+          _args: unknown,
+          target: (ctx: QueryCtx, userId: string, ref: { studySessionId: Id<'studySessions'> } | { canvasThreadId: Id<'learningThreads'> }) => unknown,
+        ) => {
+          const before = target(ctx, IDENTITY.tokenIdentifier, { studySessionId: missingId('studySessions') as Id<'studySessions'> })
+          await hasLearnV2Access(ctx, IDENTITY.tokenIdentifier)
+          const bySession = target(ctx, IDENTITY.tokenIdentifier, { studySessionId: missingId('studySessions') as Id<'studySessions'> })
+          const byThread = target(ctx, IDENTITY.tokenIdentifier, { canvasThreadId: missingId('learningThreads') as Id<'learningThreads'> })
+          return { before: before ?? null, bySession, byThread }
+        },
+      },
     ],
   },
   {
@@ -647,6 +677,229 @@ export const provedModules: ProvedModule[] = [
         handler: async () => {
           throw new Error('probe-route-error')
         },
+      },
+    ],
+  },
+  {
+    module: 'convex/lib/learnV2Responses.ts',
+    cases: [
+      {
+        id: 'authorize-assistance-owner-off',
+        export: 'authorizeLearnResponseAssistanceForOwner',
+        kind: 'mutation',
+        handler: async (
+          ctx: MutationCtx,
+          _args: unknown,
+          target: (ctx: MutationCtx, userId: string, input: { version: string, kind: 'hint', idempotencyKey: string }) => Promise<unknown>,
+        ) => await target(ctx, IDENTITY.tokenIdentifier, {
+          version: 'learn-v2.public-api.v1',
+          kind: 'hint',
+          idempotencyKey: 'proved-authorize-assistance',
+        }),
+        setup: t => seedUser(t, { entitled: true }),
+      },
+      {
+        id: 'terminalize-response-owner-off',
+        export: 'terminalizeLearnResponseForOwner',
+        kind: 'mutation',
+        handler: async (
+          ctx: MutationCtx,
+          _args: unknown,
+          target: (ctx: MutationCtx, userId: string, input: {
+            version: string
+            target: { assessmentOpportunityId: Id<'learnAssessmentOpportunities'> }
+            expectedRevision: number
+            reason: 'abandoned'
+            idempotencyKey: string
+          }) => Promise<unknown>,
+        ) => await target(ctx, IDENTITY.tokenIdentifier, {
+          version: 'learn-v2.public-api.v1',
+          target: { assessmentOpportunityId: missingId('learnAssessmentOpportunities') as Id<'learnAssessmentOpportunities'> },
+          expectedRevision: 1,
+          reason: 'abandoned',
+          idempotencyKey: 'proved-terminalize-response',
+        }),
+        setup: t => seedUser(t, { entitled: true }),
+      },
+    ],
+  },
+  {
+    module: 'convex/lib/learnV2DueWorkQueue.ts',
+    cases: [
+      { id: 'due-work-max-attempts', export: 'LEARN_DUE_WORK_MAX_ATTEMPTS' },
+      { id: 'due-work-max-recovery-attempts', export: 'LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS' },
+      { id: 'due-work-lease-ms', export: 'LEARN_DUE_WORK_LEASE_MS' },
+      { id: 'due-work-hour-ms', export: 'LEARN_DUE_WORK_HOUR_MS' },
+      {
+        id: 'due-work-backoff',
+        export: 'learnDueWorkBackoff',
+        kind: 'query',
+        handler: async (_ctx: QueryCtx, _args: unknown, target: (attempts: number) => number) => [target(0), target(1), target(5)],
+      },
+      {
+        id: 'due-work-recovery-backoff',
+        export: 'learnDueWorkRecoveryBackoff',
+        kind: 'query',
+        handler: async (_ctx: QueryCtx, _args: unknown, target: (attempts: number) => number) => [target(0), target(1), target(5)],
+      },
+      {
+        id: 'due-work-enabled-off',
+        export: 'learnDueWorkEnabled',
+        kind: 'query',
+        handler: async (_ctx: QueryCtx, _args: unknown, target: () => boolean) => target(),
+      },
+      {
+        id: 'enqueue-due-work-off',
+        export: 'enqueueLearnDueWork',
+        kind: 'mutation',
+        handler: async (
+          ctx: MutationCtx,
+          _args: unknown,
+          target: (ctx: MutationCtx, input: { userId: string, key: string, kind: 'assignment', dueAt: number }) => Promise<void>,
+        ) => {
+          await target(ctx, { userId: IDENTITY.tokenIdentifier, key: 'proved-due-work', kind: 'assignment', dueAt: CLOCK })
+          return true
+        },
+      },
+    ],
+  },
+  {
+    module: 'convex/lib/learnV2SessionStates.ts',
+    cases: [
+      {
+        id: 'get-learn-session-ordinary',
+        export: 'getLearnSession',
+        kind: 'query',
+        args: { studySessionId: v.id('studySessions') },
+        handler: async (
+          ctx: QueryCtx,
+          args: { studySessionId: Id<'studySessions'> },
+          target: (ctx: QueryCtx, id: Id<'studySessions'>) => Promise<Doc<'studySessions'> | null>,
+        ) => await target(ctx, args.studySessionId),
+        setup: async (t) => {
+          await seedUser(t, { entitled: true })
+          const { studySessionId } = await ordinaryCanvasGraph(t, IDENTITY.tokenIdentifier)
+          return { args: { studySessionId } }
+        },
+      },
+      {
+        id: 'read-learn-session-from-original',
+        export: 'readLearnSessionFromOriginal',
+        kind: 'query',
+        args: { studySessionId: v.id('studySessions') },
+        handler: async (
+          ctx: QueryCtx,
+          args: { studySessionId: Id<'studySessions'> },
+          target: (ctx: QueryCtx, row: Doc<'studySessions'>) => Promise<Doc<'studySessions'> | null>,
+        ) => {
+          const row = (await ctx.db.get(args.studySessionId))!
+          return await target(ctx, row)
+        },
+        setup: async (t) => {
+          await seedUser(t, { entitled: true })
+          const { studySessionId } = await ordinaryCanvasGraph(t, IDENTITY.tokenIdentifier)
+          return { args: { studySessionId } }
+        },
+      },
+      {
+        id: 'patch-learn-session-ordinary',
+        export: 'patchLearnSession',
+        kind: 'mutation',
+        args: { studySessionId: v.id('studySessions') },
+        handler: async (
+          ctx: MutationCtx,
+          args: { studySessionId: Id<'studySessions'> },
+          target: (ctx: MutationCtx, id: Id<'studySessions'>, patch: { status: 'in_progress' }) => Promise<void>,
+        ) => {
+          const row = (await ctx.db.get(args.studySessionId))!
+          await target(ctx, row._id, { status: 'in_progress' })
+          return true
+        },
+        setup: async (t) => {
+          await seedUser(t, { entitled: true })
+          const { studySessionId } = await ordinaryCanvasGraph(t, IDENTITY.tokenIdentifier)
+          return { args: { studySessionId } }
+        },
+      },
+      {
+        id: 'insert-learn-session-ordinary',
+        export: 'insertLearnSession',
+        kind: 'mutation',
+        args: { studyPlanRevisionId: v.id('studyPlanRevisions'), primaryObjectiveId: v.id('learnObjectives') },
+        handler: async (
+          ctx: MutationCtx,
+          args: { studyPlanRevisionId: Id<'studyPlanRevisions'>, primaryObjectiveId: Id<'learnObjectives'> },
+          target: (ctx: MutationCtx, fields: Omit<Doc<'studySessions'>, '_id' | '_creationTime' | 'hasCompactState'>) => Promise<Id<'studySessions'>>,
+        ) => await target(ctx, {
+          userId: IDENTITY.tokenIdentifier,
+          studyPlanRevisionId: args.studyPlanRevisionId,
+          primaryObjectiveId: args.primaryObjectiveId,
+          status: 'planned',
+          revision: 1,
+          scheduledStartAt: CLOCK,
+          scheduledEndAt: CLOCK + 900_000,
+          timezone: 'UTC',
+          placementKind: 'learning',
+        }),
+        setup: async (t) => {
+          await seedUser(t, { entitled: true })
+          const { studyPlanRevisionId, objectiveId } = await ordinaryCanvasGraph(t, IDENTITY.tokenIdentifier)
+          return { args: { studyPlanRevisionId, primaryObjectiveId: objectiveId } }
+        },
+      },
+      {
+        id: 'delete-learn-session-ordinary',
+        export: 'deleteLearnSession',
+        kind: 'mutation',
+        args: { studySessionId: v.id('studySessions') },
+        handler: async (
+          ctx: MutationCtx,
+          args: { studySessionId: Id<'studySessions'> },
+          target: (ctx: MutationCtx, id: Id<'studySessions'>) => Promise<void>,
+        ) => {
+          await target(ctx, args.studySessionId)
+          return true
+        },
+        setup: async (t) => {
+          await seedUser(t, { entitled: true })
+          const { studySessionId } = await ordinaryCanvasGraph(t, IDENTITY.tokenIdentifier)
+          return { args: { studySessionId } }
+        },
+      },
+      {
+        id: 'legacy-learn-session-reads',
+        export: 'legacyLearnSessionReads',
+        kind: 'query',
+        handler: async (ctx: QueryCtx, _args: unknown, target: (ctx: QueryCtx) => { remaining: number, incomplete: number }) => {
+          const state = target(ctx)
+          return { remaining: state.remaining, incomplete: state.incomplete }
+        },
+      },
+    ],
+  },
+  {
+    module: 'convex/learnV2Mastery.ts',
+    cases: [
+      {
+        id: 'accept-mastery-owner-off',
+        export: 'acceptMasterySubmissionForOwner',
+        kind: 'mutation',
+        handler: async (
+          ctx: MutationCtx,
+          _args: unknown,
+          target: (ctx: MutationCtx, userId: string, input: unknown) => Promise<unknown>,
+        ) => await target(ctx, IDENTITY.tokenIdentifier, {
+          submission: {
+            version: 'learn-v2.responses.v1',
+            idempotencyKey: 'proved-mastery-accept-off',
+            response: {
+              target: { assessmentOpportunityId: missingId('learnAssessmentOpportunities') as Id<'learnAssessmentOpportunities'> },
+              expectedRevision: 1,
+              payload: { kind: 'text', text: 'Gravity attracts mass.' },
+            },
+          },
+        }),
+        setup: t => seedUser(t, { entitled: true }),
       },
     ],
   },

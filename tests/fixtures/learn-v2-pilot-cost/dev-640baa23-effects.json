@@ -38,15 +38,15 @@
   "convex-extra:audioOverviewJobs:cleanupTerminalJobs": null,
   "convex-extra:audioOverviewJobs:completeVerifiedTurn": null,
   "convex-extra:audioOverviewJobs:discardVerifiedTurnUpload": null,
-  "convex-extra:audioOverviews:deleteFolderOverviews": null,
-  "convex-extra:audioOverviews:deleteOverviewBatch": null,
-  "convex-extra:audioOverviews:deleteUserOverviews": null,
   "convex-extra:audioOverviewUploads:cleanupExpired": null,
   "convex-extra:audioOverviewUploads:cleanupUserClaims": null,
   "convex-extra:audioOverviewUploads:finalize": null,
   "convex-extra:audioOverviewUploads:finishVerifiedAbort": null,
   "convex-extra:audioOverviewUploads:reserveVerifiedAbort": null,
   "convex-extra:audioOverviewV2:deleteEpisodeBatch": null,
+  "convex-extra:audioOverviews:deleteFolderOverviews": null,
+  "convex-extra:audioOverviews:deleteOverviewBatch": null,
+  "convex-extra:audioOverviews:deleteUserOverviews": null,
   "convex-extra:calendarConnections:beginDisconnectForUser": null,
   "convex-extra:calendarConnections:beginOAuthRevoke": null,
   "convex-extra:calendarConnections:disconnect": null,
@@ -106,6 +106,7 @@
   "convex-extra:documentActions:startDocumentIndexing": null,
   "convex-extra:documentActions:updateDocumentAiSearchMetadata": null,
   "convex-extra:documents:assignDocumentIndexJob": null,
+  "convex-extra:documents:commitIngestionFailure": null,
   "convex-extra:documents:enqueueFailedDocumentCleanup": null,
   "convex-extra:documents:finalizeDocumentIndexing": null,
   "convex-extra:documents:removeFailedDocument": null,
@@ -128,7 +129,12 @@
     "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
   },
   "convex-extra:learnAdaptiveActivities:commitActivityPlan": null,
+  "convex-extra:learnAdaptiveCanvas:attachWithinBudget": null,
+  "convex-extra:learnAdaptiveCanvas:deliverCanvasWithinBudget": null,
+  "convex-extra:learnAdaptiveCanvas:prepareCanvasWithinBudget": null,
   "convex-extra:learnAdaptiveCanvas:recordCanvasSubmissionOutcome": null,
+  "convex-extra:learnAdaptiveCanvas:startCanvasWithinBudget": null,
+  "convex-extra:learnAdaptiveCanvas:submitCanvasWithinBudget": null,
   "convex-extra:learnAdaptiveCommands:detachV2CanvasHistory": null,
   "convex-extra:learnAdaptiveCommands:redactExpiredReceiptResults": null,
   "convex-extra:learnAdaptiveCommands:runThreadDeletionJob": null,
@@ -136,10 +142,15 @@
   "convex-extra:learnAdaptiveExperiment:evaluateGuardrails": null,
   "convex-extra:learnAdaptiveExperiment:freezeAnalysisPlan": null,
   "convex-extra:learnAdaptiveExperiment:recordApproval": null,
+  "convex-extra:learnV2Access:recordTodayDeliveryCoverage": null,
   "convex-extra:learnV2Access:setCohortEntitlement": {
     "documents": "987d036a08f68b593789e9dbbc9c6037ca245c28d064c9b8c01bba47b1b9e5fe",
     "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
   },
+  "convex-extra:learnV2Access:setTodayDeliveryAvailability": null,
+  "convex-extra:learnV2Assessments:deliverAssessmentStateWithinBudget": null,
+  "convex-extra:learnV2Assessments:deliverAssessmentWithinBudget": null,
+  "convex-extra:learnV2Assessments:grantWithinBudget": null,
   "convex-extra:learnV2Blueprints:beginBlueprintGeneration": null,
   "convex-extra:learnV2Blueprints:blockBlueprintGeneration": null,
   "convex-extra:learnV2Blueprints:commitBlueprintCandidate": null,
@@ -174,12 +185,18 @@
   "convex-extra:learnV2CalendarReconciliation:stopPendingWatches": null,
   "convex-extra:learnV2CalendarReconciliation:syncConnection": null,
   "convex-extra:learnV2FolderManifests:continueCapture": null,
+  "convex-extra:learnV2Journey:deliverCurrentMissionWithinBudget": null,
+  "convex-extra:learnV2Journey:deliverMissionWithinBudget": null,
   "convex-extra:learnV2MapCalibration:acceptCalibrationSubmission": null,
   "convex-extra:learnV2MapCalibration:finishCalibrationScoringFailure": null,
   "convex-extra:learnV2MapCalibration:markCalibrationScoringDispatched": null,
   "convex-extra:learnV2MapCalibration:recordCalibrationAttempt": null,
   "convex-extra:learnV2MapCalibration:reserveCalibrationScoring": null,
   "convex-extra:learnV2Mastery:acceptCompatibilityMasterySubmission": null,
+  "convex-extra:learnV2Mastery:acceptCompatibilityWithinBudget": null,
+  "convex-extra:learnV2Mastery:acceptMasteryWithinBudget": null,
+  "convex-extra:learnV2Mastery:acceptStoredTodayMasterySubmission": null,
+  "convex-extra:learnV2Mastery:acceptStoredTodayWithinBudget": null,
   "convex-extra:learnV2Mastery:authorizeMasteryScoringIo": null,
   "convex-extra:learnV2Mastery:beginMasteryScoring": null,
   "convex-extra:learnV2Mastery:beginSealedMasteryScoring": null,
@@ -193,14 +210,23 @@
   "convex-extra:learnV2Mastery:recordMasteryScoringReceipt": null,
   "convex-extra:learnV2Mastery:recoverExpiredMasteryScoringJobs": null,
   "convex-extra:learnV2Mastery:registerSealedMasteryScoring": null,
+  "convex-extra:learnV2MeasurementDueWork:applyTodayAuthorityChange": null,
+  "convex-extra:learnV2MeasurementDueWork:closeInvalidatedTodayAdmission": null,
+  "convex-extra:learnV2MeasurementDueWork:closeLegacyDelayedCheck": null,
   "convex-extra:learnV2MeasurementDueWork:continueDelayedCheckSweep": null,
+  "convex-extra:learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep": null,
   "convex-extra:learnV2MeasurementDueWork:materializeDelayedCheckEligibility": null,
+  "convex-extra:learnV2MeasurementDueWork:materializeEligibilityWithinBudget": null,
   "convex-extra:learnV2MeasurementDueWork:processDelayedCheckWork": null,
+  "convex-extra:learnV2MeasurementDueWork:processTodayWorkBatch": null,
   "convex-extra:learnV2MeasurementDueWork:requeueDelayedCheckWork": null,
+  "convex-extra:learnV2MeasurementDueWork:retireVoidCheckWork": null,
+  "convex-extra:learnV2MeasurementDueWork:retryAdmissionWithinBudget": null,
+  "convex-extra:learnV2MeasurementDueWork:retryTodayCheckAdmission": null,
   "convex-extra:learnV2MeasurementItems:beginFamilyGeneration": null,
   "convex-extra:learnV2MeasurementItems:generateFamilyCandidates": null,
   "convex-extra:learnV2MeasurementItems:invalidateFamily": {
-    "documents": "93c92804cc700d707324c2a524306366def842390ee78a86d3ed048cb0ec547e",
+    "documents": "cfbd6ba0e475026ba350c67305f98db2a8cd2dbf230addb4ce197e7bdba0393f",
     "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
   },
   "convex-extra:learnV2MeasurementItems:publishFamily": null,
@@ -217,8 +243,19 @@
   "convex-extra:learnV2MeasurementReports:saveCellPage": null,
   "convex-extra:learnV2MeasurementReports:saveSourcePage": null,
   "convex-extra:learnV2MeasurementReports:sealReport": null,
+  "convex-extra:learnV2Plans:markExpiredWithinBudget": {
+    "documents": "b903208cd2a335783f32889bad3874dba3c6c2b2bfc9d57720caee0b19ae7285",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:learnV2Plans:markSessionMissedWithinBudget": {
+    "documents": "baa9e332792ac5328eae292948d4162e25d42980f2d915f33da0c67867be58d0",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex-extra:learnV2Plans:reflowWithinBudget": null,
   "convex-extra:learnV2PostSealTeaching:publishTeaching": null,
   "convex-extra:learnV2PostSealTeaching:purgeAccess": null,
+  "convex-extra:learnV2Responses:acceptResponseWithinBudget": null,
+  "convex-extra:learnV2Responses:terminalizeResponseWithinBudget": null,
   "convex-extra:learnV2Retention:deleteFolderFoundation": {
     "documents": "200482c1cc4d4404935737642eb2efd8330148918e24cb49446485021d9290df",
     "scheduled": "817bc6aa54ab2b672acc5866a17d250bb1885609f48079fa2b50b57a0f5cb5ba"
@@ -264,15 +301,18 @@
   "convex-extra:learnV2SearchActions:reconcileSearchReservation": null,
   "convex-extra:learnV2SessionContent:beginSessionContentGeneration": null,
   "convex-extra:learnV2SessionContent:commitSessionContentCandidate": null,
+  "convex-extra:learnV2SessionContent:deliverStudyWithinBudget": null,
   "convex-extra:learnV2SessionContent:markSessionContentDispatchStarted": null,
   "convex-extra:learnV2SessionContent:markSessionContentVerifierDispatchStarted": null,
   "convex-extra:learnV2SessionContent:recordSessionContentProviderResponse": null,
+  "convex-extra:learnV2SessionContent:startStudyWithinBudget": null,
   "convex-extra:learnV2SessionContent:terminalizeSessionContentGeneration": null,
   "convex-extra:learnV2Sources:commitFetchResult": null,
   "convex-extra:learnV2Sources:prepareFolderSource": null,
   "convex-extra:learnV2Sources:recordEvaluation": null,
   "convex-extra:learnV2Sources:releaseFetchLease": null,
   "convex-extra:learnV2Sources:replayOrAcquireFetch": null,
+  "convex-extra:learnV2Today:recordPresentationWithinBudget": null,
   "convex-extra:migrations:migrateLegacyFlashcards": null,
   "convex-extra:quizGrading:claimBatch": null,
   "convex-extra:quizGrading:commitBatch": null,
@@ -334,6 +374,8 @@
     "documents": "47a388500a85fd20c2f3a88c971ddd5f2aa876e98cc979a15d8c37899368e0fc",
     "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
   },
+  "convex:audioOverviewJobUploadActions:abortVerified": null,
+  "convex:audioOverviewJobUploadActions:completeVerified": null,
   "convex:audioOverviewJobs:admitTeachingHelp": null,
   "convex:audioOverviewJobs:adoptLegacyRequest": null,
   "convex:audioOverviewJobs:beginScriptGeneration": {
@@ -364,8 +406,6 @@
     "documents": "293f8573ea5fd065a4ccf80559f91a429b8ee123f82920bd6037b97ccdd74610",
     "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
   },
-  "convex:audioOverviewJobUploadActions:abortVerified": null,
-  "convex:audioOverviewJobUploadActions:completeVerified": null,
   "convex:audioOverviewRooms:create": {
     "documents": "5ac1bee88ae444cf5f9dccbbc078957ee6fe93a187f3beb816a168f0debedf44",
     "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
@@ -375,22 +415,6 @@
     "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
   },
   "convex:audioOverviewRooms:remove": null,
-  "convex:audioOverviews:createCourseScopedOverview": null,
-  "convex:audioOverviews:createWithTurns": null,
-  "convex:audioOverviews:deleteOverview": {
-    "documents": "1ee6746177e0b77709f80d660bcbd3158f6705a18029372bb400d370fc9f9d5a",
-    "scheduled": "e098cd38ffb2fc90b03ee05a2cf994f6beb9744b339313bb09dd4fd0cc2d4407"
-  },
-  "convex:audioOverviews:getByShareTokenDelivery": null,
-  "convex:audioOverviews:getCourseScopedOverviewDelivery": null,
-  "convex:audioOverviews:getTurnUrlsByShareTokenDelivery": null,
-  "convex:audioOverviews:getTurnUrlsDelivery": null,
-  "convex:audioOverviews:getWithTurnsDelivery": null,
-  "convex:audioOverviews:publishOverview": null,
-  "convex:audioOverviews:unpublishOverview": {
-    "documents": "b4de70c3bea304666ff145643f54a99ff174ea88005970a1add42aff34a182ea",
-    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
-  },
   "convex:audioOverviewUploadActions:abortVerified": null,
   "convex:audioOverviewUploadActions:completeVerified": null,
   "convex:audioOverviewUploads:begin": null,
@@ -423,6 +447,22 @@
   "convex:audioOverviewV2:resolveMediaByShareTokenPreparation": null,
   "convex:audioOverviewV2:resolveMediaForOwnerDelivery": null,
   "convex:audioOverviewV2:resolveMediaForOwnerPreparation": null,
+  "convex:audioOverviews:createCourseScopedOverview": null,
+  "convex:audioOverviews:createWithTurns": null,
+  "convex:audioOverviews:deleteOverview": {
+    "documents": "1ee6746177e0b77709f80d660bcbd3158f6705a18029372bb400d370fc9f9d5a",
+    "scheduled": "e098cd38ffb2fc90b03ee05a2cf994f6beb9744b339313bb09dd4fd0cc2d4407"
+  },
+  "convex:audioOverviews:getByShareTokenDelivery": null,
+  "convex:audioOverviews:getCourseScopedOverviewDelivery": null,
+  "convex:audioOverviews:getTurnUrlsByShareTokenDelivery": null,
+  "convex:audioOverviews:getTurnUrlsDelivery": null,
+  "convex:audioOverviews:getWithTurnsDelivery": null,
+  "convex:audioOverviews:publishOverview": null,
+  "convex:audioOverviews:unpublishOverview": {
+    "documents": "b4de70c3bea304666ff145643f54a99ff174ea88005970a1add42aff34a182ea",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
   "convex:calendarConnections:updatePreferences": null,
   "convex:calendarConnections:upsertConnection": null,
   "convex:calendarEvents:disconnectCalendar": null,
@@ -445,31 +485,6 @@
   "convex:conversations:deleteConversation": {
     "documents": "816644ad505e1bc923a27a781ce8cc9faff7e5807259220db373d18ae5bf8127",
     "scheduled": "580a9c5ab601587277a6e5e8e86a3cd4e80592045641f85872ce278353e727b7"
-  },
-  "convex:courses:create": {
-    "documents": "3ffa3fd68c4e99177d0b574a2c85e403c51684da404d5be7bddb7ae4883ea04c",
-    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
-  },
-  "convex:courses:deleteCourse": {
-    "documents": "4e7a318cdeac831f437e6cdc39ae301cc920ef2fd59b3879f055e101f037600f",
-    "scheduled": "cc84f01f3c5dbfda9a7610f5a428d3d874bdc141b11e63f8e8df635d8d2c4192"
-  },
-  "convex:courses:finalizeOutline": null,
-  "convex:courses:getDelivery": null,
-  "convex:courses:listByFolderDelivery": null,
-  "convex:courses:listByUserDelivery": null,
-  "convex:courses:markFailed": {
-    "documents": "aa766c08fcaf416e59a4cfac033b672ba25fa60520d347cfa463c3859bd60009",
-    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
-  },
-  "convex:courses:startCourse": null,
-  "convex:courses:updateOutline": {
-    "documents": "512e2f5727f34fa97e7cb3637193baec695177cb32f996e13324680b9266db74",
-    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
-  },
-  "convex:courses:updatePace": {
-    "documents": "2ad4731977a5a4a114a9be7a5eb577cce1fc4046e20f10771afc4463570c0fb8",
-    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
   },
   "convex:courseSections:completeSection": null,
   "convex:courseSections:create": {
@@ -504,6 +519,31 @@
   "convex:courseSections:updateOrder": null,
   "convex:courseSections:updateTitle": {
     "documents": "30910191d642ab09e1c6717ca8dfe33cb0c9bd51cf24f22cf8c04a0715446947",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:courses:create": {
+    "documents": "3ffa3fd68c4e99177d0b574a2c85e403c51684da404d5be7bddb7ae4883ea04c",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:courses:deleteCourse": {
+    "documents": "4e7a318cdeac831f437e6cdc39ae301cc920ef2fd59b3879f055e101f037600f",
+    "scheduled": "cc84f01f3c5dbfda9a7610f5a428d3d874bdc141b11e63f8e8df635d8d2c4192"
+  },
+  "convex:courses:finalizeOutline": null,
+  "convex:courses:getDelivery": null,
+  "convex:courses:listByFolderDelivery": null,
+  "convex:courses:listByUserDelivery": null,
+  "convex:courses:markFailed": {
+    "documents": "aa766c08fcaf416e59a4cfac033b672ba25fa60520d347cfa463c3859bd60009",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:courses:startCourse": null,
+  "convex:courses:updateOutline": {
+    "documents": "512e2f5727f34fa97e7cb3637193baec695177cb32f996e13324680b9266db74",
+    "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "convex:courses:updatePace": {
+    "documents": "2ad4731977a5a4a114a9be7a5eb577cce1fc4046e20f10771afc4463570c0fb8",
     "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
   },
   "convex:dataExport:authorizePersonalExport": {
@@ -635,6 +675,8 @@
     "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
   },
   "convex:learnProfile:updateDailyReviewCap": null,
+  "convex:learnV2Assessments:getAssessmentDelivery": null,
+  "convex:learnV2Assessments:getAssessmentStateDelivery": null,
   "convex:learnV2Assessments:grantAssessmentDelivery": null,
   "convex:learnV2Assistance:admitHelp": null,
   "convex:learnV2Assistance:authorizeAssistance": null,
@@ -670,6 +712,7 @@
   "convex:learnV2MeasurementReports:exportReportPage": null,
   "convex:learnV2MeasurementReports:readReportCells": null,
   "convex:learnV2MeasurementReports:readReportManifest": null,
+  "convex:learnV2MeasurementReports:readReportView": null,
   "convex:learnV2MeasurementReports:requestReport": null,
   "convex:learnV2Plans:acceptPlanPreview": null,
   "convex:learnV2Plans:createPlanPreview": null,
@@ -704,6 +747,7 @@
   "convex:learnV2Sources:prepareFolderSourceForReview": null,
   "convex:learnV2Sources:registerCandidate": null,
   "convex:learnV2Sources:rejectSource": null,
+  "convex:learnV2Today:recordCheckPresentation": null,
   "convex:learnV2Upgrade:upgradeLegacyCourse": {
     "documents": "9b5cf5c16d37c44bbbaa43c7c704e4cea1c90cb02c20f54b2634d548a97106d4",
     "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
@@ -1084,12 +1128,12 @@
   "mounted:calendar.sync": null,
   "mounted:calendar.webhook": null,
   "worker:ordinaryAssignmentWork": {
-    "documents": "12f7fb1c3f5b356febef1ebb8d699b22f21dda23f0abc9d605c7bd0f641078c4",
+    "documents": "bf3dc7e97088864a7257fbbdb980c8b89d96b6c64860248f575f653019e1a5bf",
     "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
   },
   "worker:ordinaryDueWorkSweep": {
-    "documents": "7626e0eaca539ac740b3110cb49270b248bb2e985f31a4535f250f1faeb3637a",
-    "scheduled": "d9fdb2a4ef9ce6d8ef4f59ada7be6541282151566676c5c5caf17e0365c6d3fe"
+    "documents": "0c422f07ce935e3ece1322c193435374e0568649ff565d31e0321f5f0b3de7a4",
+    "scheduled": "267958dc10213e2c2fbbfc3ca419641f16b1408f59c6571c7ddb75a3d00af2ce"
   },
   "worker:ordinaryPurgesOff": {
     "documents": "c7f047af16ca83297d3f62e34f2c756bf0bcb0e98ba295768138df8b8fbb9e07",
