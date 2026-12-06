@@ -532,8 +532,8 @@ figcaption { margin-bottom: 8px; font-family: 'Inter', system-ui, sans-serif; fo
     <div class="state-chips">
       <span class="chip">reason: test_open</span>
       <span class="chip">retryable: false</span>
-      <span class="chip">destinationHref: /app/learn/void/…</span>
-      <span class="chip">topicLabel: optional learner-safe string</span>
+      <span class="chip">checkDestination.href: /app/learn/void/…</span>
+      <span class="chip">checkDestination.topicLabel: optional learner-safe string</span>
     </div>
     <p class="state-desc">Applies to Course Section, Quiz Taker/Editor, Audio Overview Player, Review, and Void threads when a check is open and the server provides a safe destination link. Never leaks question text, answers, or rubrics; one filled primary CTA; no retry button.</p>
     <div class="frames-stack">
@@ -565,7 +565,7 @@ figcaption { margin-bottom: 8px; font-family: 'Inter', system-ui, sans-serif; fo
     <div class="min-w-0 stack-xs">
       <p class="title-sm">Paused while your check is open</p>
       <p class="topic-line">Enzymes and temperature</p>
-      <p class="body-sm">Finish the open check, then come back here. Your study materials stay safe while you answer.</p>
+      <p class="body-sm">Finish the open check, then come back here.</p>
     </div>
   </div>
   <div class="c1-row-action">
@@ -605,7 +605,7 @@ figcaption { margin-bottom: 8px; font-family: 'Inter', system-ui, sans-serif; fo
     <div class="min-w-0 stack-xs">
       <p class="title-sm">Paused while your check is open</p>
       <p class="topic-line">Enzymes and temperature</p>
-      <p class="body-sm">Finish the open check, then come back here. Your study materials stay safe while you answer.</p>
+      <p class="body-sm">Finish the open check, then come back here.</p>
     </div>
   </div>
   <div class="c1-row-action">
@@ -641,7 +641,7 @@ figcaption { margin-bottom: 8px; font-family: 'Inter', system-ui, sans-serif; fo
     <div class="min-w-0 stack-xs">
       <p class="title-sm">Paused while your check is open</p>
       <p class="topic-line">Enzymes and temperature</p>
-      <p class="body-sm">Finish the open check, then come back here. Your study materials stay safe while you answer.</p>
+      <p class="body-sm">Finish the open check, then come back here.</p>
     </div>
   </div>
   <div class="c1-row-action">
@@ -676,7 +676,7 @@ figcaption { margin-bottom: 8px; font-family: 'Inter', system-ui, sans-serif; fo
     <div class="min-w-0 stack-xs">
       <p class="title-sm">Paused while your check is open</p>
       <p class="topic-line">Allosteric enzyme inhibition and denaturation thresholds in thermophiles</p>
-      <p class="body-sm">Finish the open check, then come back here. Your study materials stay safe while you answer.</p>
+      <p class="body-sm">Finish the open check, then come back here.</p>
     </div>
   </div>
   <div class="c1-row-action">
@@ -698,7 +698,7 @@ figcaption { margin-bottom: 8px; font-family: 'Inter', system-ui, sans-serif; fo
     <div class="state-chips">
       <span class="chip">reason: test_open</span>
       <span class="chip">retryable: false</span>
-      <span class="chip">destinationHref: null</span>
+      <span class="chip">checkDestination.href: null</span>
     </div>
     <p class="state-desc">Honest fallback when the server cannot supply a direct check link (or the link fails same-origin validation). Never renders a broken check button; calmly guides the learner to finish the check or open Today.</p>
     <div class="frames-stack">
@@ -780,13 +780,13 @@ figcaption { margin-bottom: 8px; font-family: 'Inter', system-ui, sans-serif; fo
 
   <section id="state-3" aria-labelledby="s3-title" class="state-section">
     <p class="caption muted">State 3 of 6 · Full-page unconfirmed status</p>
-    <h2 id="s3-title" class="state-title">Check status unconfirmed (disclosure_unknown / unavailable)</h2>
+    <h2 id="s3-title" class="state-title">Check status unconfirmed (disclosure_unknown)</h2>
     <div class="state-chips">
-      <span class="chip">reason: disclosure_unknown | unavailable</span>
+      <span class="chip">reason: disclosure_unknown</span>
       <span class="chip">retryable: false</span>
       <span class="chip">no retry button</span>
     </div>
-    <p class="state-desc">Calm, honest pause when disclosure status cannot be verified right now. Visually distinct from a destructive network error, carries no retry spam, and reveals no hidden check metadata.</p>
+    <p class="state-desc">Calm, honest pause when disclosure status cannot be verified right now (non-retryable pause denial). Visually distinct from a destructive network error, carries no retry spam, and reveals no hidden check metadata. Transient <code>unavailable</code> preserves <code>useTeachingQuery.ts</code>’s existing <code>retryable: true, revoked: true</code> error path.</p>
     <div class="frames-stack">
       <figure class="w-desktop">
   <figcaption>Desktop, 1120 wide · dark</figcaption>
