@@ -10668,3 +10668,106 @@ test('live pilotSpaceFunctions-wrapped mutations prove and replay inertWhileOff 
     scheduledRequiresAuth: () => checkResolver.scheduledRequiresAuth(schedCompatEntry),
   })).toThrow('scheduled auth guard changed')
 })
+
+test('Teaching mutation subtransaction disabled error proves and replays inertWhileOff with zero uncharged reads/writes and fails closed otherwise', async () => {
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const expectedMessage = 'Teaching mutation subtransaction is unavailable'
+  const identity = { name: 'Ordinary learner', tokenIdentifier: 'https://fixture.invalid|learner' }
+  const initial = await withCaseClock(async () => {
+    const t = live.head.backend()
+    return await backendState(t).snapshot()
+  })
+  const args: Record<string, JSONValue> = {
+    studySessionId: '19999studySessions',
+    expectedSessionRevision: 1,
+    kind: 'substantive_hint',
+  }
+
+  for (const [id, entryId, input] of [
+    ['live-record-assistance-subtx', 'convex:learnV2Mastery:recordAssistanceUseTeachingSubtransaction', { identity, args }],
+    ['live-record-assistance-subtx-sched', 'scheduled:convex:learnV2Mastery:recordAssistanceUseTeachingSubtransaction', { args }],
+  ] as const) {
+    const entry = registrations.get(entryId)!
+    expect(entry, `expected ${entryId} in live registrations`).toBeDefined()
+    const target = functionTarget(entry, registrations)!
+    const validator = live.head.validators.get(target.id)
+    const def: Case = {
+      id,
+      entry: entry.id,
+      mode: 'refusal',
+      inertWhileOff: { reason: 'teaching mutation subtransaction unavailable while responses capability is off' },
+    }
+    const obs = await executeFromSnapshot(live.head, def, initial, input)
+    expect(obs.outcome).toEqual({ kind: 'error', name: 'Error', value: expectedMessage })
+    expect(obs.reads).toEqual([])
+    expect(obs.writes).toBe(0)
+    expect(obs.scheduled).toBe(0)
+
+    const proof = inertProof({
+      item: { definition: def, initial },
+      args,
+      observed: obs,
+      validator,
+      tables: liveMeasurementTables,
+    })
+    expect(proof).toEqual({ kind: 'disabled-error', message: expectedMessage })
+
+    const item: CapturedCase = { definition: def, initial, input, base: obs, inert: proof }
+    expect(() => assertInertReplay({
+      item,
+      actual: obs,
+      validator,
+      tables: liveMeasurementTables,
+    })).not.toThrow()
+
+    // Fail closed on any uncharged or non-zero read with the same disabled error message.
+    const chargedSource: ExtraRead = { component: '', source: 'learnPilotFolderTombstones.by_userId_and_provisionedOnly' }
+    const chargedZeroRead = { ...chargedSource, range: true, documents: 0, bytes: 0 }
+    for (const [label, reads, charges] of [
+      ['uncharged empty ordinary read', [{ component: '', source: 'folders.by_userId', range: true, documents: 0, bytes: 0 }], []],
+      ['uncharged empty measurement read', [{ component: '', source: 'learnAssessmentCatalogs.by_userId', range: true, documents: 0, bytes: 0 }], []],
+      ['uncharged tombstone read', [chargedZeroRead], []],
+      ['non-zero docs on charged read', [{ ...chargedZeroRead, documents: 1 }], [chargedSource]],
+      ['non-zero bytes on charged read', [{ ...chargedZeroRead, bytes: 16 }], [chargedSource]],
+      ['non-range charged read', [{ ...chargedZeroRead, range: false }], [chargedSource]],
+    ] as const) {
+      const badReadObs: Observation = { ...obs, reads: [...reads] }
+      expect(() => inertProof({
+        item: { definition: def, initial },
+        args,
+        observed: badReadObs,
+        validator,
+        tables: liveMeasurementTables,
+        charges: [...charges],
+      }), `${id}: expected inertProof to reject ${label}`).toThrow('inertWhileOff needs')
+      expect(() => assertInertReplay({
+        item,
+        actual: badReadObs,
+        validator,
+        tables: liveMeasurementTables,
+        charges: [...charges],
+      }), `${id}: expected assertInertReplay to reject ${label}`).toThrow('disabled error changed')
+    }
+
+    // Fail closed on any write or scheduled effect with the same disabled error message.
+    for (const [label, patch] of [
+      ['non-zero write', { writes: 1 }],
+      ['non-zero scheduled work', { scheduled: 1 }],
+    ] as const) {
+      const badEffectObs: Observation = { ...obs, ...patch }
+      expect(() => inertProof({
+        item: { definition: def, initial },
+        args,
+        observed: badEffectObs,
+        validator,
+        tables: liveMeasurementTables,
+      }), `${id}: expected inertProof to reject ${label}`).toThrow('inertWhileOff writer has effects on the base')
+      expect(() => assertInertReplay({
+        item,
+        actual: badEffectObs,
+        validator,
+        tables: liveMeasurementTables,
+      }), `${id}: expected assertInertReplay to reject ${label}`).toThrow('inertWhileOff writer has effects on the PR')
+    }
+  }
+})
