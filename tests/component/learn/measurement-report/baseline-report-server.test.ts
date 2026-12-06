@@ -49,12 +49,18 @@ function authRef(key: string, value: unknown) {
   else useNuxtApp().provide(key, ref(value))
 }
 
-async function seed(options: { learners?: number, grant?: boolean } = {}) {
+async function seed(options: { learners?: number, grant?: boolean, liveValidated?: boolean } = {}) {
   const learners = options.learners ?? 11
   const t = convexTest(schema, import.meta.glob('/convex/**/*.ts'))
   const sources: Awaited<ReturnType<typeof seedReportSource>>[] = []
   for (let index = 0; index < learners; index++) sources.push(await t.run((ctx: any) => seedReportSource(ctx, index === 0 ? OWNER : `https://learner.example|learner-${index + 1}`)))
   await t.run(async (ctx: any) => {
+    if (options.liveValidated) {
+      for (const source of sources) {
+        await ctx.db.patch(source.rows.learnMeasurementValidations, { reasonCode: 'validated_inventory' })
+        await ctx.db.patch(source.rows.learnMeasurementFamilies, { reasonCode: 'validated_inventory' })
+      }
+    }
     if (learners > 5) {
       const id = sources[5]!.rows.learnMeasurementAssignments
       await ctx.db.patch(id, { checkSurface: { version: 'learn-v2.check-surface.v1', surface: 'canvas', measurementFlow: 'v2_today' } })
@@ -167,15 +173,16 @@ describe('Baseline report against the registered report endpoints', () => {
     expect(tile).toContain('−20.0 pp')
     expect(tile).toContain('5 of 5 episodes paired')
     const manifest = await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId })
-    expect(manifest).not.toHaveProperty('syntheticEvidence')
+    expect(manifest).toMatchObject({ syntheticEvidence: true })
     for (const entry of manifest.populationAdmission) {
       const column = page.find(`[data-testid="baseline-matrix"] [data-testid="baseline-population-${entry.population}-${entry.status}"]`)
       if (entry.status === 'published') expect(page.find(`[data-testid="baseline-tile-${entry.population}-vlg-7"]`).exists()).toBe(true)
       else expect(column.text()).toBe(entry.status === 'not_admitted' ? `Not admittedAll four measures withheld for this population.0 admitted. ${entry.population === 'canvas' ? 'Canvas' : 'Today with Canvas check'} joins only after owner approval.` : 'WithheldNot published for this report.')
     }
     expect(manifest.populationAdmission.map((entry: { status: string }) => entry.status)).toEqual(['published', 'withheld', expect.stringMatching(/withheld|not_admitted/)])
-    expect(page.get('[data-testid="baseline-provenance-note"]').text()).toContain('Evidence provenance unknown')
-    expect(page.find('[data-testid="baseline-synthetic-chip"]').exists()).toBe(false)
+    expect(page.find('[data-testid="baseline-provenance-note"]').exists()).toBe(false)
+    expect(page.get('[data-testid="baseline-tile-today-vlg-7"] [data-testid="baseline-synthetic-chip"]').text()).toBe('Synthetic')
+    expect(page.get('[data-testid="baseline-banner-synthetic"]').text()).toContain('Synthetic evidence only')
 
     const created: Blob[] = []
     vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => { created.push(blob as Blob); return 'blob:baseline' })
@@ -186,12 +193,24 @@ describe('Baseline report against the registered report endpoints', () => {
     ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
     await until(() => created.length > 0)
     const exported = await created[0]!.text()
-    expect(JSON.parse(exported)).toMatchObject({ status: 'aggregate_export', manifest: { reportRunId: runId, populationAdmission: manifest.populationAdmission } })
-    expect(JSON.parse(exported).manifest).not.toHaveProperty('syntheticEvidence')
+    expect(JSON.parse(exported)).toMatchObject({ status: 'aggregate_export', manifest: { reportRunId: runId, populationAdmission: manifest.populationAdmission, syntheticEvidence: true } })
     for (const secret of [...Object.values(STORAGE_CANARIES), VIEWER.tokenIdentifier, OWNER, 'learnerKey', 'capabilityKey', 'submissionId']) expect(exported).not.toContain(secret)
     const audits = await f.t.run((ctx: any) => ctx.db.query('learnMeasurementReportAccessAudits').collect())
     expect(audits.map((row: { action: string }) => row.action)).toEqual(expect.arrayContaining(['manifest', 'page', 'download']))
     vi.restoreAllMocks()
+  }, 180_000)
+
+  it('omits the Synthetic chip and provenance-unknown line for a live-validated cohort', async () => {
+    const f = await seed({ learners: 5, liveValidated: true })
+    const runId = await f.sealed()
+    const page = await mountPage()
+    expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
+    const manifest = await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId })
+    expect(manifest).toMatchObject({ status: 'sealed', syntheticEvidence: false })
+    expect(page.find('[data-testid="baseline-synthetic-chip"]').exists()).toBe(false)
+    expect(page.find('[data-testid="baseline-banner-synthetic"]').exists()).toBe(false)
+    expect(page.find('[data-testid="baseline-provenance-note"]').exists()).toBe(false)
+    expect(page.get('[data-testid="baseline-versions"]').text()).toContain('Evidence provenancelive')
   }, 180_000)
 
   it('shows the uniform failed receipt for a run invalidated after sealing, with no reason and no export', async () => {
@@ -269,7 +288,8 @@ describe('Baseline report against the registered report endpoints', () => {
     expect(manifest).toMatchObject({ status: 'sealed', reportRunId: run._id, query: { enrollmentStartAt: enrollableFrom } })
     expect(page.get('[data-testid="baseline-meta"]').text()).toBe('Enrollment 29 Sep 2026 to 10 Oct 2026 · Cutoff 10 Oct 2026, 00:00 UTC · Extracted 10 Oct 2026, 00:00 UTC')
     expect(page.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('Complete coverage')
-    expect(page.get('[data-testid="baseline-provenance-note"]').text()).toContain('Evidence provenance unknown')
+    expect(page.get('[data-testid="baseline-tile-today-vlg-7"] [data-testid="baseline-synthetic-chip"]').text()).toBe('Synthetic')
+    expect(page.find('[data-testid="baseline-provenance-note"]').exists()).toBe(false)
     expect(page.get('[data-testid="baseline-live"]').text()).toBe('The new report sealed and is now shown.')
   }, 180_000)
 

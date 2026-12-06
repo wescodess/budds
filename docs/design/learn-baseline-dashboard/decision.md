@@ -858,3 +858,12 @@ Resolve these against the real report API before building:
   - **Refusals:** one that arrives after its session ended still sets the shared gate.
 
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.
+
+### 2026-12-05: report-level synthetic-evidence marker restores the Synthetic chip (#627)
+
+**Reason:** [#627](https://github.com/wescodess/budds/issues/627) adds a cohort-level `syntheticEvidence?: boolean` marker to sealed v3 manifests, fixed across enrollment ranges for the same cohort state, with its viewer residual documented in `docs/plans/learn-v2-c1-public-api-contract.md`.
+
+**Change:**
+- When `manifest.syntheticEvidence === true`, the dashboard restores the approved dashed "Synthetic" chip (`baseline-synthetic-chip`) on every measure tile and cell drawer stratum, restores the approved warning banner ("Synthetic evidence only"), omits the provenance-unknown note, and records `Evidence provenance: synthetic` in the versions panel.
+- When `manifest.syntheticEvidence === false`, the dashboard omits the provenance-unknown note, omits the "Synthetic" chip and banner, and records `Evidence provenance: live` in the versions panel.
+- When `manifest.syntheticEvidence` is omitted (older sealed v3 reports sealed before #627), the dashboard keeps the page-level provenance-unknown note and records `Evidence provenance: unknown`.

@@ -1688,6 +1688,7 @@
     "rows": 2,
     "writes": 0
   },
+  "learnV2MeasurementReports:readInventorySynthetic": null,
   "learnV2MeasurementReports:readSourcePage": {
     "status": "error",
     "sha256": "8b86a2f77b87f9566d40aa51434beb9879aef5674814c54820681325cb23461c",

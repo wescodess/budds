@@ -697,6 +697,7 @@ export function publishLearnReportProvenance(provenance: z.infer<typeof learnRep
 export const learnPublishedMeasurementReportSchema = z.discriminatedUnion('status', [
   learnMeasurementReportSchema.options[0].extend({
     provenance: learnPublishedReportProvenanceSchema, populationAdmission: learnReportPopulationAdmissionSchema.optional(),
+    syntheticEvidence: z.boolean().optional(),
   }),
   learnMeasurementReportSchema.options[1].extend({ populationAdmission: learnReportPopulationAdmissionSchema.optional() }),
 ])
@@ -1189,6 +1190,7 @@ function reportPopulation(stratum: Pick<LearnReportMetric['stratum'], 'flow' | '
 }
 type ReportPublicationOptions = {
   excludedPopulations: readonly LearnReportPopulation[]
+  syntheticEvidence?: boolean
 }
 function summarizeReportPublication(released: readonly ReportGroup[], options: ReportPublicationOptions) {
   const publishedGroups = new Set(released.map(group => reportPopulation(group.stratum)))
@@ -1371,6 +1373,7 @@ export async function buildPublishedLearningMeasurementReport(input: LearnReport
   const metadata = computed.populationAdmission ? { populationAdmission: computed.populationAdmission } : {}
   if (computed.report.status !== 'sealed') return { report: { ...computed.report, ...metadata }, pages: [] }
   const cells = computed.cells.map(({ cell, disclosure }) => publishLearnReportCell(cell, disclosure))
-  return { report: learnPublishedMeasurementReportSchema.parse({ ...computed.report, ...metadata, provenance: publishLearnReportProvenance(computed.report.provenance) }),
+  const synthetic = options?.syntheticEvidence !== undefined ? { syntheticEvidence: options.syntheticEvidence } : {}
+  return { report: learnPublishedMeasurementReportSchema.parse({ ...computed.report, ...metadata, ...synthetic, provenance: publishLearnReportProvenance(computed.report.provenance) }),
     pages: reportPages(input.reportRunId, cells, validateLearnPublishedMeasurementReportCells) }
 }

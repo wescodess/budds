@@ -6,7 +6,7 @@ import {
 } from './model'
 
 const open = defineModel<boolean>('open', { required: true })
-const { measure, returnFocus } = defineProps<{ measure: MeasureView | null, returnFocus?: () => HTMLElement | null | undefined }>()
+const { measure, returnFocus, synthetic = false } = defineProps<{ measure: MeasureView | null, returnFocus?: () => HTMLElement | null | undefined, synthetic?: boolean }>()
 
 function focusClose(event: Event) {
   const close = document.querySelector<HTMLElement>('[data-testid=baseline-drawer] [data-slot=sheet-close]')
@@ -97,7 +97,7 @@ const bandRows = (cell: ReportCell) => cell.attritionByStartingBand
         <section v-for="stratum in measure.strata" :key="stratum.key" class="space-y-4 border-t border-border pt-4 first:border-t-0" :data-testid="`baseline-drawer-stratum`">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h3 class="font-medium">{{ stratum.label }}</h3>
-            <LearnMeasurementReportStatusChip :status="statusKey(stratum.cell)" />
+            <LearnMeasurementReportStatusChip :status="statusKey(stratum.cell)" :synthetic="synthetic" />
           </div>
           <p class="text-sm text-muted-foreground">{{ STATUS[statusKey(stratum.cell)].plain }}</p>
           <template v-if="stratum.cell.counts">

@@ -336,13 +336,13 @@ Pass `latestRun.reportRunId` to `readReportManifest`. The requested run is the f
 
 ```text
 readReportManifest({ version, reportRunId, exactRun?: boolean })
-  { version, status: 'sealed', reportRunId, query, provenance, populationAdmission? }
+  { version, status: 'sealed', reportRunId, query, provenance, populationAdmission?, syntheticEvidence? }
   { version, status: 'building', reasonCodes: ['report_building'] }
   { version, status: 'failed', reasonCodes: ['report_unavailable'] }
   { version, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] }
 ```
 
-The fixed failure receipt also applies to cell, aggregate export and download reads. Direction to a readable seal is an audited publication decision. Completed runs with no released groups, extraction and computation failures, invalidated runs, retained failures and publication-policy mismatches all produce the same receipt when no seal is returned. Failed receipts omit `populationAdmission`. Terminal build reasons stay on the internal run for diagnosis. `report_building` requires a live continuation and an unexpired progress lease. A stranded run returns the same failure receipt when no seal is returned. Request and refresh check matching builds at the requested cutoff and inspect up to two of the oldest building leases indexed under the current approval digest across cutoffs.
+The fixed failure receipt also applies to cell, aggregate export and download reads. Direction to a readable seal is an audited publication decision. Completed runs with no released groups, extraction and computation failures, invalidated runs, retained failures and publication-policy mismatches all produce the same receipt when no seal is returned. Failed receipts omit `populationAdmission` and `syntheticEvidence`. Terminal build reasons stay on the internal run for diagnosis. `report_building` requires a live continuation and an unexpired progress lease. A stranded run returns the same failure receipt when no seal is returned. Request and refresh check matching builds at the requested cutoff and inspect up to two of the oldest building leases indexed under the current approval digest across cutoffs.
 
 Public operational outcomes reflect current configuration, command state and access authority.
 
@@ -378,9 +378,13 @@ Newly computed manifests carry an optional `populationAdmission` array in fixed 
 
 Observed population counts are withheld across all ranges and cutoffs. A five-learner threshold applied to each run separately would allow subtraction of overlapping ranges to isolate a single assignment. The dashboard can show the protocol exclusion and its policy zero. The array accompanies sealed aggregate export manifests.
 
-V3 currently carries no synthetic-evidence marker. Dashboards must show evidence provenance as **unknown** for every v3 report until the follow-up defines and publishes a marker. Keep that state when displaying form or scorer validation. [Marker follow-up #627](https://github.com/wescodess/budds/issues/627)
+Newly computed sealed manifests also carry an optional boolean `syntheticEvidence` marker ([#627](https://github.com/wescodess/budds/issues/627)), repeated on sealed aggregate export manifests and `readReportView` manifests and omitted on failed receipts:
 
-Older sealed v3 reports can omit `populationAdmission`. [C1.4 #614](https://github.com/wescodess/budds/issues/614)
+- `syntheticEvidence: true` means the cohort is classified synthetic (`evidenceClass: 'synthetic'` on the cohort approval) or any pinned cohort assignment or measurement-backed first-check claim across the approved roster and epoch uses fixture-only or `offline_contract_only` validation (not `validated_inventory`). The cohort-level classification evaluates every roster owner's pinned facts in the cohort and epoch independently of the requested `[enrollmentStartAt, enrollmentEndAt)` window, so differencing two enrollment ranges against the same cohort state produces the same marker. Dashboards light the approved dashed "Synthetic" chip and "Synthetic evidence only" banner.
+- `syntheticEvidence: false` means the cohort approval is not synthetic and every pinned cohort measurement validation across the roster and epoch is `validated_inventory`. Dashboards omit both the "Synthetic" chip and the provenance-unknown note.
+- Omitted (`undefined`) identifies older sealed v3 reports sealed before #627 recorded provenance. Dashboards must keep showing evidence provenance as **unknown** for those reports.
+
+Older sealed v3 reports can omit `populationAdmission` and `syntheticEvidence`. [C1.4 #614](https://github.com/wescodess/budds/issues/614)
 
 #### Viewer-grant residuals
 
@@ -389,6 +393,7 @@ Learner-facing outputs, including personal exports and errors, must stay indepen
 - **Command replay.** Reuse or allocation of a run ID can distinguish terminal states behind the uniform read receipt. Allocations count toward the run inventory that can produce `refresh_inventory_overflow`. That outcome also covers the bounded replay-key inventory.
 - **Cross-approval inventory.** Discovery shares one run-read budget across grants. Runs from other approvals in the indexed scope can consume that budget, leave `latestRun` empty and set `isComplete: false`. Request admission counts rows at the viewer, epoch and cutoff before filtering by approval, so another approval's runs can contribute to `refresh_inventory_overflow`.
 - **Temporal differencing.** Comparing released snapshots across ranges or cutoffs can reveal population changes. Released Today gain cells carry exact cohort-wide `counts.notAdmitted`, and the frozen protocol identifies the excluded treatment flow. This remains inside the existing owner-only disclosure limit.
+- **Synthetic-evidence classification (#627).** Sealed manifests publish cohort-level `syntheticEvidence` (`true` or `false`) derived from the cohort approval's `evidenceClass` and all pinned cohort validations across the approved roster and epoch, fixed across `[enrollmentStartAt, enrollmentEndAt)` ranges for the same cohort state. Because the database scan reflects the cohort's pinned watermarks at run start, comparing two snapshots built before and after a fixture-seeded or `offline_contract_only` record enters the cohort roster—or comparing across cohort approvals—can reveal that a non-live validation entered the cohort. Setting `evidenceClass: 'synthetic'` on fixture cohort approvals keeps the marker fixed across cutoffs as well as ranges. This residual applies only to trusted internal viewer-grant holders; learner-facing outputs remain isolated.
 - **Fallback scope.** The audited response can reveal whether another seal is readable within the current indexed approval, enrollment range, cutoff and validation budget. Any returned seal passes current grant and source checks and is recorded in the access audit.
 - **Build timing.** Progress and completion latency can vary with asynchronous work and the source inventory. The fixed failure receipt standardizes the terminal response body.
 - **Open browser tabs (provisional, 2026-12-01).** In an open, resumed or restored tab of a browser where a viewer was signed in, report data that was already loaded, or that the tab's still-valid viewer credential can read, may remain visible until the tab's next check detects a session change. The server never returns report data to a principal without a live grant, and every new read is authorized server-side. The dashboard clears report content on `pagehide`, revalidates the session and Convex token before reopening a restored tab, ends sessions at grant or token expiry, keys denials to the signed-in account and reads its authority from the installed Convex credential. It does not coordinate across tabs.

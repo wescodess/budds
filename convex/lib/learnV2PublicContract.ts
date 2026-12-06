@@ -285,7 +285,10 @@ export const reportPopulationAdmissionValidator = v.array(v.union(
   v.object({ ...reportPopulationFields, status: v.literal('not_admitted'), admitted: v.literal(0) }),
   v.object({ ...reportPopulationFields, status: literals(['withheld', 'published']), admitted: v.null() }),
 ))
-const reportAdmissionFields = { populationAdmission: v.optional(reportPopulationAdmissionValidator) }
+const reportAdmissionFields = {
+  populationAdmission: v.optional(reportPopulationAdmissionValidator),
+  syntheticEvidence: v.optional(v.boolean()),
+}
 export const REPORT_FAILURE_REASON = 'report_unavailable'
 const reportOperationalReasons = ['disabled', 'protocol_not_frozen', 'roster_capacity_exceeded', 'refresh_inventory_overflow',
   'idempotency_conflict', 'report_building', 'audited_access_required'] as const

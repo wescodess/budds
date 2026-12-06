@@ -107,6 +107,7 @@ export const BANNER_TITLES = {
   building: 'Building a new report',
   latestUnconfirmed: 'The latest report’s status couldn’t be confirmed',
   latestUnavailable: 'The latest report run isn’t available',
+  synthetic: 'Synthetic evidence only',
   denied: 'You don’t have access to this report',
   error: 'The report didn’t load',
   protocol: 'Nothing measured yet: the protocol isn’t frozen',

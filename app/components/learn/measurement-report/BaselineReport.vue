@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ChevronRight, Clock, Download, Info, Lock, RefreshCw, TriangleAlert } from '@lucide/vue'
+import { ChevronRight, Clock, Download, FlaskConical, Info, Lock, RefreshCw, TriangleAlert } from '@lucide/vue'
 import type { Component } from 'vue'
 import {
   BANNER_TITLES, formatDate, formatDateTime, groupMeasures, legacyAudit, populationColumns, populationLabel, populationOf, recoveryFor,
@@ -28,6 +28,8 @@ const tab = ref<PopulationKey>('today')
 const selected = computed(() => session?.state.selected ?? null)
 const drawerOpen = computed({ get: () => selected.value !== null, set: (value) => { if (!value) session?.select(null) } })
 const sealed = computed(() => view.value.kind === 'sealed' ? view.value : null)
+const synthetic = computed(() => sealed.value?.manifest.syntheticEvidence === true)
+const provenanceUnknown = computed(() => !!sealed.value && sealed.value.manifest.syntheticEvidence === undefined)
 const placeholderView = computed(() => view.value.kind === 'placeholder' ? view.value : null)
 const cells = computed(() => sealed.value?.cells ?? [])
 const grouped = computed(() => groupMeasures(cells.value))
@@ -146,6 +148,10 @@ const banners = computed<Banner[]>(() => {
     list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-latest-unavailable', title: BANNER_TITLES.latestUnavailable,
       body: `${fallbackShown.value ? 'An earlier sealed report for this range is shown instead.' : ''}${canRefresh.value ? ' Refresh to build a new one.' : ''}`.trim() })
   }
+  if (current.kind === 'sealed' && current.manifest.syntheticEvidence === true) {
+    list.push({ tone: 'warning', icon: FlaskConical, testid: 'baseline-banner-synthetic', title: BANNER_TITLES.synthetic,
+      body: 'This cohort includes fixture-only or offline_contract_only evidence. These numbers prove the report works end to end. They are not learning results and cannot pass the Phase C exit.' })
+  }
   if (current.kind === 'denied') {
     list.push({ tone: 'destructive', icon: Lock, testid: 'baseline-banner-denied', title: BANNER_TITLES.denied,
       body: 'Reading baseline reports needs a viewer grant for this cohort. Ask the project owner to add one for your account; grants are set on the server, not on this page.' })
@@ -239,7 +245,7 @@ async function copyReference() {
         <h1 ref="heading" tabindex="-1" class="mt-1 font-dm-sans text-2xl font-bold leading-tight focus-visible:outline-none" data-testid="baseline-heading">Baseline report</h1>
         <p class="mt-1 max-w-2xl text-sm text-muted-foreground">Aggregate results for the frozen baseline. Owner-only. No individual learner appears here.</p>
         <p v-if="metaLine" class="mt-2 font-inter text-xs font-medium text-muted-foreground" data-testid="baseline-meta">{{ metaLine }}</p>
-        <p v-if="metaLine" class="mt-1 flex items-start gap-1.5 font-inter text-xs font-medium text-foreground" data-testid="baseline-provenance-note">
+        <p v-if="metaLine && provenanceUnknown" class="mt-1 flex items-start gap-1.5 font-inter text-xs font-medium text-foreground" data-testid="baseline-provenance-note">
           <Info class="mt-px size-3.5 shrink-0" aria-hidden="true" />
           <span class="max-w-2xl text-balance">Evidence provenance unknown. This report doesn’t record whether its evidence is synthetic or&nbsp;live.</span>
         </p>
@@ -309,6 +315,7 @@ async function copyReference() {
         :measures="grouped.measures"
         :placeholder="placeholderView?.placeholder ?? null"
         :selected="selected"
+        :synthetic="synthetic"
         @open="openMeasure"
       />
       <p v-if="sealed && audit !== null" class="font-inter text-xs font-medium text-muted-foreground" data-testid="baseline-legacy">
@@ -321,6 +328,6 @@ async function copyReference() {
 
     <LearnMeasurementReportVersionsPanel v-if="showsGrid" :manifest="sealed?.manifest ?? null" :grant="placeholderView?.placeholder === 'protocol_not_frozen' ? null : grant" :cells="cells" />
 
-    <LearnMeasurementReportCellDrawer v-model:open="drawerOpen" :measure="selectedMeasure" :return-focus="returnFocus" />
+    <LearnMeasurementReportCellDrawer v-model:open="drawerOpen" :measure="selectedMeasure" :return-focus="returnFocus" :synthetic="synthetic" />
   </div>
 </template>
