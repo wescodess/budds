@@ -1,5 +1,7 @@
 import { getLearnSession, insertLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
 import * as assessmentDelivery from './lib/learnV2AssessmentDelivery'
+import * as privacyReads from './lib/learnV2PrivacyReadContext'
+import { loadReadyCanvas } from './learnAdaptiveCanvas'
 import * as scoringContract from '../server/utils/learn-v2-measurement-item-contract'
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
@@ -966,7 +968,7 @@ test('legacy factual attachment is not a non-factual diagnostic or prospective m
   expect(await s.t.run(ctx => ctx.db.query('learnAssessmentExposures').take(8))).toEqual([])
 })
 
-async function purposeFixture(kind: 'measurement_cold' | 'measurement_delayed' | 'retained_transfer' | 'independent_application' | 'calibration') {
+async function purposeFixture(kind: 'measurement_cold' | 'measurement_delayed' | 'retained_transfer' | 'independent_application' | 'calibration', attach = true) {
   const s = await fixture({ attach: false })
   let selectedPrompt = s.prompt
   await s.t.run(async ctx => {
@@ -1028,6 +1030,15 @@ async function purposeFixture(kind: 'measurement_cold' | 'measurement_delayed' |
       legacyAllowlist: [definition.configurationId], prospectiveConfigurationId: null })
     policy.scorer = { registry, saved }
     await s.t.run(ctx => ctx.db.patch(s.prepared.opportunityId, { scoringBinding: saved.binding }))
+  }
+  if (!attach) {
+    const opportunity = (await s.t.run(ctx => ctx.db.get(s.prepared.opportunityId)))!
+    if (opportunity.contextPins.kind !== 'session' || !opportunity.contextPins.canvas) throw new Error('Expected prepared Canvas')
+    const canvasPins = opportunity.contextPins.canvas
+    const activity = (await s.t.run(ctx => ctx.db.get(canvasPins.activityId)))!
+    const attached = { kind: 'attached' as const, threadId: canvasPins.threadId, activityId: activity.activityId, replayed: false }
+    return { ...s, prompt: selectedPrompt, attached, stage: { threadId: attached.threadId, activityId: attached.activityId, studySessionId: s.f.studySessionId,
+      expectedSessionRevision: 2, expectedRevision: 1, response: answer, confidence: 3, idempotencyKey: `adaptive-canvas-submit-${crypto.randomUUID()}` } }
   }
   const attached = await s.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { ...s.attach, studySessionId: s.f.studySessionId })
   if (attached.kind !== 'attached') throw new Error(JSON.stringify(attached))
@@ -1555,4 +1566,75 @@ test.each([false, true])('C7 awaiting-start: responses off retains dev bytes aft
     expect(canvas.assessment).not.toHaveProperty('checkReference')
     expect(canvasSnapshot(s, canvas)).toMatchSnapshot(`dev responses off ${todayCanvasChecks}`)
   }
+})
+
+test.each(['non_finite_plan_input', 'malformed_item_pins'] as const)(
+  'C7 awaiting-start: start-reason validation throw (%s) degrades to not_admitted instead of failing', async failure => {
+    const s = await awaitingStartFixture()
+    await s.t.run(async ctx => {
+      if (failure === 'non_finite_plan_input') {
+        const activity = (await ctx.db.get(s.activityId))!
+        await ctx.db.patch(s.activityId, { decisionInputs: { ...activity.decisionInputs, confidence: Number.NaN } })
+      } else {
+        const opportunity = (await ctx.db.get(s.opportunity._id))!
+        if (opportunity.assessmentPins.kind !== 'measurement') throw new Error('Expected measurement pins')
+        await ctx.db.patch(s.opportunity._id, {
+          assessmentPins: { ...opportunity.assessmentPins, itemPins: { ...opportunity.assessmentPins.itemPins, scoringSpecDigest: 'not-a-digest' } },
+        })
+      }
+    })
+    const canvas = await readAwaitingCanvas(s)
+    expect(canvas).toMatchObject({ status: 'blocked', responsePrompt: null, responseSpec: null, declaredStimulus: null,
+      savedResponse: null, activity: { primitive: null },
+      assessment: { phase: 'ready', reasonCode: 'not_admitted', observations: 'no_observations', checkReference: s.opportunity.delayedCheckId } })
+    expectSafeCanvas(canvas, s)
+    expect(await s.t.run(ctx => ctx.db.query('learnAssessmentExposures').take(8))).toEqual([])
+    expect(await s.t.run(ctx => ctx.db.get(s.opportunity._id))).not.toHaveProperty('deliveryGrantId')
+  })
+
+test('C7 awaiting-start: internal loadReadyCanvas callers skip start-reason checks and preserve budget degradation', async () => {
+  const s = await awaitingStartFixture()
+  const grantReason = vi.spyOn(assessmentDelivery, 'readLearnAssessmentGrantReason')
+  const internalCanvas = await s.owner.run(ctx => loadReadyCanvas(ctx, OWNER.tokenIdentifier, s.threadId, { includeSavedResponse: false }))
+  expect(internalCanvas).toMatchObject({ status: 'blocked', assessment: { reasonCode: 'not_admitted', observations: 'no_observations' } })
+  const activity = (await s.t.run(ctx => ctx.db.get(s.activityId)))!
+  await expect(s.owner.mutation(api.learnAdaptive.applyOverride, {
+    threadId: s.threadId, activityId: activity.activityId, option: 'easier',
+    expectedRevision: 1, idempotencyKey: 'awaiting_start_override_internal_12345',
+  })).rejects.toThrow(/Override unavailable/)
+  expect(grantReason).not.toHaveBeenCalled()
+  const canvas = await readAwaitingCanvas(s)
+  expect(canvas.assessment).toMatchObject({ reasonCode: 'awaiting_start' })
+  expect(grantReason).toHaveBeenCalledTimes(2)
+
+  // Ungranted application check enters loadReadyCanvas from projectThread (getThread & listResumeCandidates).
+  grantReason.mockClear()
+  const app = await purposeFixture('independent_application', false)
+  const appThreadId = app.attached.threadId
+  await app.t.run(async ctx => {
+    for (const row of await ctx.db.query('learnAssessmentOpportunities').take(16)) {
+      if (row._id !== app.prepared.opportunityId) await ctx.db.patch(row._id, { phase: 'cancelled' })
+    }
+  })
+  const thread = await app.owner.query(api.learnAdaptive.getThread, { threadId: appThreadId })
+  expect(thread).toMatchObject({ thread: { id: appThreadId, evidenceState: 'blocked' } })
+  const resume = await app.owner.query(api.learnAdaptive.listResumeCandidates, {})
+  expect(resume).toEqual(expect.arrayContaining([expect.objectContaining({ threadId: appThreadId, evidenceState: 'blocked' })]))
+  expect(grantReason).not.toHaveBeenCalled()
+
+  const create = privacyReads.createResponsePrivacyReadContext
+  const budget = vi.spyOn(privacyReads, 'createResponsePrivacyReadContext').mockImplementation((ctx, owner, _limit, options) => create(ctx, owner, 24, options))
+  try {
+    expect(await app.owner.query(api.learnAdaptive.getThread, { threadId: appThreadId }))
+      .toMatchObject({ thread: { id: appThreadId, evidenceState: 'unavailable' }, currentActivity: null, completion: null, history: [] })
+    expect(await app.owner.query(api.learnAdaptive.listResumeCandidates, {}))
+      .toEqual(expect.arrayContaining([expect.objectContaining({ threadId: appThreadId, currentActivity: null, evidenceState: 'unavailable' })]))
+    expect(grantReason).not.toHaveBeenCalled()
+  } finally {
+    budget.mockRestore()
+  }
+
+  expect(await app.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: appThreadId }))
+    .toMatchObject({ status: 'blocked', assessment: { reasonCode: 'awaiting_start' } })
+  expect(grantReason).toHaveBeenCalledTimes(1)
 })

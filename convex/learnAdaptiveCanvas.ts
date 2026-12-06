@@ -1701,10 +1701,11 @@ function assessmentPrimitive(prompt: string | undefined) {
 }
 
 async function loadSavedCheckCanvas(ctx: QueryCtx | MutationCtx, userId: string, threadId: Id<'learningThreads'>,
-  options: { includeSavedResponse?: boolean, checkReference?: string } = {}): Promise<CanvasProjection | null> {
-  ctx = measurementReadContext(ctx, userId)
+  options: { includeSavedResponse?: boolean, checkReference?: string, includeStartReason?: boolean } = {}): Promise<CanvasProjection | null> {
+  if (options.includeStartReason) ctx = measurementReadContext(ctx, userId)
   const saved = await savedCanvasCheckForThread(ctx, userId, threadId, options.checkReference)
   if (!saved) return null
+  ctx = measurementReadContext(ctx, userId)
   const { thread, response, opportunity, canvasNativeReceipt } = saved
   if (response.contextPins.kind !== 'session' || !response.contextPins.canvas) return null
   const pins = response.contextPins
@@ -1758,7 +1759,7 @@ async function loadSavedCheckCanvas(ctx: QueryCtx | MutationCtx, userId: string,
   }
 }
 
-async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string, threadId: Id<'learningThreads'>, options: { includeSavedResponse?: boolean }): Promise<CanvasProjection | null> {
+async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string, threadId: Id<'learningThreads'>, options: { includeSavedResponse?: boolean, includeStartReason?: boolean }): Promise<CanvasProjection | null> {
   const scope = await canvasAssessmentScope(ctx, userId, threadId)
   if (!scope) return null
   const { thread, activity, session, content, opportunity } = scope
@@ -1770,7 +1771,7 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
   const ungranted = canvasAssessmentUngranted(opportunity)
   const paused = isLearnCanvasAssessmentPaused(thread, opportunity)
   const assessment: LearnV2AssessmentDelivery | null = allowed && !ungranted ? await readLearnAssessmentForOwner(ctx, userId, opportunity._id, 'canvas') : null
-  const startReason = LEARN_MEASUREMENT_CAPABILITIES.responses && ungranted && !paused
+  const startReason = options.includeStartReason && LEARN_MEASUREMENT_CAPABILITIES.responses && ungranted && !paused
     ? await canvasAssessmentStartReason(ctx, userId, scope).catch(error => {
       if (error instanceof LearnInputValidationError || error instanceof ZodError || error instanceof SyntaxError) return 'disclosure_unknown'
       throw error
@@ -1820,7 +1821,7 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
   }
 }
 
-export async function loadReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string, threadId: Id<'learningThreads'>, options: { includeSavedResponse?: boolean, checkReference?: string } = {}): Promise<CanvasProjection | null> {
+export async function loadReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string, threadId: Id<'learningThreads'>, options: { includeSavedResponse?: boolean, checkReference?: string, includeStartReason?: boolean } = {}): Promise<CanvasProjection | null> {
   const target = await readCanvasAssessmentTarget(ctx, userId, threadId)
   const stored = target?.session?.assessmentOpportunityId && await resolveStoredMeasurementWork(ctx, { userId, session: target.session })
   if (LEARN_MEASUREMENT_CAPABILITIES.responses || stored && (stored.phase === 'sealed' || stored.phase === 'scored')
@@ -1848,7 +1849,7 @@ const getCanvasRead = defineTeachingRead({name:'learnAdaptiveCanvas.getCanvas',s
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
     const scoped = createResponsePrivacyReadContext(ctx, userId).ctx
-    return await privacyRead(scoped, userId, ['canvas-projection', args], null, readCtx => loadReadyCanvas(readCtx, userId, args.threadId, args))
+    return await privacyRead(scoped, userId, ['canvas-projection', args], null, readCtx => loadReadyCanvas(readCtx, userId, args.threadId, { ...args, includeStartReason: true }))
   },
 }, {hasContent:value=>Boolean(value?.activity.primitive)})
 function canvasDeliveryTarget(ctx: QueryCtx | MutationCtx, args: { threadId: Id<'learningThreads'>, checkReference?: string,
@@ -1872,7 +1873,7 @@ export const getCanvas = pilotQuery({ ...getCanvasRead.query, handler: (ctx, arg
     return value
   }
   const ownerId = await savedCanvasOwner(ctx)
-  const saved = ownerId ? await loadSavedCheckCanvas(ctx, ownerId, args.threadId, args) : null
+  const saved = ownerId ? await loadSavedCheckCanvas(ctx, ownerId, args.threadId, { ...args, includeStartReason: true }) : null
   if (saved) return saved
   let userId: string
   try { userId = await requireAdaptiveQueryAccess(ctx) }
@@ -1884,19 +1885,19 @@ export const getCanvas = pilotQuery({ ...getCanvasRead.query, handler: (ctx, arg
     await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreads', id: args.threadId }], userId)
     return await getCanvasRead.query.handler(ctx, args)
   }
-  const value = await loadReadyCanvas(ctx, userId, args.threadId, args)
+  const value = await loadReadyCanvas(ctx, userId, args.threadId, { ...args, includeStartReason: true })
   if (value?.status === 'blocked' || !value) await observe()
   return value
 }, null) })
 const canvasDelivery = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnAdaptiveCanvas:deliverCanvasWithinBudget'), args), { ...getCanvasRead.delivery, handler: async (ctx, args) => {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await getCanvasRead.delivery.handler(ctx, args)
   const ownerId = await savedCanvasOwner(ctx)
-  const saved = ownerId ? await loadSavedCheckCanvas(ctx, ownerId, args.threadId, args) : null
+  const saved = ownerId ? await loadSavedCheckCanvas(ctx, ownerId, args.threadId, { ...args, includeStartReason: true }) : null
   if (saved) return { admission: { version: 'learn-v2.help-admission.v1' as const, status: 'ordinary' as const }, value: saved }
   const userId = await requireAdaptiveMutationAccess(ctx)
   if (await hasCanvasAssessment(ctx, userId, args.threadId)) return {
     admission: { version: 'learn-v2.help-admission.v1' as const, status: 'ordinary' as const },
-    value: await loadReadyCanvas(ctx, userId, args.threadId, args),
+    value: await loadReadyCanvas(ctx, userId, args.threadId, { ...args, includeStartReason: true }),
   }
   await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreads', id: args.threadId }], userId)
   return await getCanvasRead.delivery.handler(ctx, args)
