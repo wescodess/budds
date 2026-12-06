@@ -65,6 +65,9 @@ const missingTodayAuthority = missingId('learnMeasurementTodayAuthorities') as I
 const missingAttempt = missingId('masteryAttempts') as Id<'masteryAttempts'>
 const missingViewerGrant = missingId('learnMeasurementReportViewerGrants') as Id<'learnMeasurementReportViewerGrants'>
 const missingReportRun = missingId('learnMeasurementReportRuns') as Id<'learnMeasurementReportRuns'>
+const missingCalendarProposal = missingId('calendarReconciliationProposals') as Id<'calendarReconciliationProposals'>
+const missingCalendarProjection = missingId('calendarProjections') as Id<'calendarProjections'>
+const missingCalendarConnection = missingId('calendarConnections') as Id<'calendarConnections'>
 const postSealTeachingVersion = 'learn-v2.post-seal-teaching.v1'
 const reportQueryVersion = 'learn-v2.measurement-report-query.v1'
 
@@ -164,6 +167,70 @@ const reportCommitBatchArgs = {
   bytes: 0,
   sequence: 1,
   rows: [],
+}
+const offSchedulingInput = {
+  version: 'learn-v2.schedule-input.v1' as const,
+  timezone: 'UTC',
+  startLocalDate: '2026-12-07',
+  targetLocalDate: null,
+  sessionMinutes: 25,
+  minRestMinutes: 10,
+  availability: [{ weekday: 1, start: '09:00', end: '11:00' }],
+  blackoutDates: [],
+  reviewIntervalsDays: [1, 3],
+}
+const offMapCandidate = {
+  version: 'learn-v2.blueprint-candidate.v1' as const,
+  generatorVersion: 's4-fixture.v1',
+  milestones: [{ key: 'm-1', order: 0, title: 'Milestone 1' }],
+  objectives: [{
+    key: 'o-1',
+    milestoneKey: 'm-1',
+    order: 0,
+    title: 'Objective 1',
+    capability: 'Apply objective 1',
+    estimatedMinutes: 25,
+    coverage: 'gap' as const,
+    gapReason: 'Fixture',
+    sourceSnapshotIds: [],
+    prerequisiteObjectiveKeys: [],
+  }],
+}
+const s4ReserveProjectionArgs = {
+  contract: CONTRACT,
+  userId,
+  studySessionId: missingSession,
+  externalEventId: 'b00000000000000000002',
+}
+const s4TransitionProjectionArgs = {
+  projectionId: missingCalendarProjection,
+  userId,
+  action: 'claim' as const,
+  leaseToken: 'd1-slice5-s4-lease-01',
+}
+const s4RecordExternalChangeArgs = {
+  calendarConnectionId: missingCalendarConnection,
+  externalEventId: 'b00000000000000000001',
+  kind: 'deleted' as const,
+}
+const s4ExpireProposalArgs = {
+  userId,
+  proposalId: missingCalendarProposal,
+}
+const s4TransitionSessionContentJobArgs = {
+  action: 'lease' as const,
+  tokenIdentifier: userId,
+  jobId: missingJob,
+  expectedRevision: 1,
+}
+const s4RecoverSessionContentJobArgs = {
+  userId,
+  jobId: missingJob,
+}
+const s4ExecuteSessionContentGenArgs = {
+  tokenIdentifier: userId,
+  jobId: missingJob,
+  expectedRevision: 1,
 }
 
 const canvasAttachBudgetArgs = { studySessionId: missingSession, expectedSessionRevision: 1, idempotencyKey: 's4_budget_attach_01' }
@@ -1799,4 +1866,161 @@ export const setup = {
       },
     }
   },
+
+  // 28 Slice 4 learnV2Teaching base writers (statically read-only via empty APPROVED_LEARN_TEACHING_EPOCHS).
+  'teaching-s4-configure-blueprint-intent-off': async (): Promise<Input> => ({
+    identity: learner,
+    args: {
+      contract: CONTRACT,
+      blueprintRevisionId: missingBlueprintRevision,
+      expectedBlueprintRecordRevision: 1,
+      desiredOutcome: 'Learn physics',
+      mode: 'understand',
+      desiredDepth: 'working',
+      sourcePolicy: 'web_only',
+      targetLocalDate: null,
+      sessionMinutes: 25,
+      idempotencyKey: 'd1-slice5-s4-key-0001',
+    },
+  }),
+  'teaching-s4-start-blueprint-generation-off': async (): Promise<Input> => ({
+    identity: learner,
+    args: {
+      contract: CONTRACT,
+      learningVoidId: missingVoid,
+      blueprintRevisionId: missingBlueprintRevision,
+      expectedVoidRevision: 1,
+      expectedBlueprintRecordRevision: 1,
+      idempotencyKey: 'd1-slice5-s4-key-0002',
+    },
+  }),
+  'teaching-s4-replace-draft-map-off': async (): Promise<Input> => ({
+    identity: learner,
+    args: {
+      contract: CONTRACT,
+      blueprintRevisionId: missingBlueprintRevision,
+      expectedRecordRevision: 1,
+      expectedVoidRevision: 1,
+      idempotencyKey: 'd1-slice5-s4-key-0003',
+      candidate: offMapCandidate,
+    },
+  }),
+  'teaching-s4-accept-blueprint-map-off': async (): Promise<Input> => ({
+    identity: learner,
+    args: {
+      contract: CONTRACT,
+      blueprintRevisionId: missingBlueprintRevision,
+      expectedRecordRevision: 1,
+      expectedVoidRevision: 1,
+      idempotencyKey: 'd1-slice5-s4-key-0004',
+    },
+  }),
+  'teaching-s4-create-plan-preview-off': async (): Promise<Input> => ({
+    identity: learner,
+    args: {
+      contract: CONTRACT,
+      learningVoidId: missingVoid,
+      blueprintRevisionId: missingBlueprintRevision,
+      expectedVoidRevision: 1,
+      expectedBlueprintRecordRevision: 1,
+      idempotencyKey: 'd1-slice5-s4-key-0005',
+      schedulingInput: offSchedulingInput,
+    },
+  }),
+  'teaching-s4-edit-plan-preview-off': async (): Promise<Input> => ({
+    identity: learner,
+    args: {
+      contract: CONTRACT,
+      studyPlanRevisionId: missingPlanRevision,
+      expectedPlanRecordRevision: 1,
+      expectedVoidRevision: 1,
+      expectedBlueprintRecordRevision: 1,
+      changeReason: 'availability_changed',
+      idempotencyKey: 'd1-slice5-s4-key-0006',
+      schedulingInput: offSchedulingInput,
+    },
+  }),
+  'teaching-s4-accept-plan-preview-off': async (): Promise<Input> => ({
+    identity: learner,
+    args: {
+      contract: CONTRACT,
+      studyPlanRevisionId: missingPlanRevision,
+      expectedVoidRevision: 1,
+      expectedPlanRecordRevision: 1,
+      idempotencyKey: 'd1-slice5-s4-key-0007',
+    },
+  }),
+  'teaching-s4-mark-study-session-missed-off': async (): Promise<Input> => ({
+    identity: learner,
+    args: {
+      contract: CONTRACT,
+      studySessionId: missingSession,
+      expectedSessionRevision: 1,
+      idempotencyKey: 'd1-slice5-s4-key-0008',
+    },
+  }),
+  'teaching-s4-mark-expired-sessions-missed-off': async (): Promise<Input> => ({
+    identity: learner,
+    args: {
+      contract: CONTRACT,
+      learningVoidId: missingVoid,
+      idempotencyKey: 'd1-slice5-s4-key-0009',
+    },
+  }),
+  'teaching-s4-reflow-future-incomplete-off': async (): Promise<Input> => ({
+    identity: learner,
+    args: {
+      contract: CONTRACT,
+      studyPlanRevisionId: missingPlanRevision,
+      expectedPlanRecordRevision: 1,
+      idempotencyKey: 'd1-slice5-s4-key-0010',
+    },
+  }),
+  'teaching-s4-retry-session-content-generation-off': async (): Promise<Input> => ({
+    identity: learner,
+    args: {
+      contract: CONTRACT,
+      studySessionId: missingSession,
+      expectedSessionRevision: 1,
+      idempotencyKey: 'd1-slice5-s4-key-0011',
+    },
+  }),
+  'teaching-s4-start-study-session-off': async (): Promise<Input> => ({
+    identity: learner,
+    args: {
+      contract: CONTRACT,
+      studySessionId: missingSession,
+      expectedSessionRevision: 1,
+      expectedContentRevision: 1,
+      idempotencyKey: 'd1-slice5-s4-key-0012',
+    },
+  }),
+  'teaching-s4-reject-calendar-proposal-off': async (): Promise<Input> => ({
+    identity: learner,
+    args: {
+      contract: CONTRACT,
+      proposalId: missingCalendarProposal,
+    },
+  }),
+  'teaching-s4-project-session-off': async (): Promise<Input> => ({
+    identity: learner,
+    args: {
+      contract: CONTRACT,
+      studySessionId: missingSession,
+    },
+  }),
+  'teaching-s4-reserve-treatment-projection-off': async (): Promise<Input> => ({ args: s4ReserveProjectionArgs }),
+  'scheduled-teaching-s4-reserve-treatment-projection-off': async (): Promise<Input> => ({ args: s4ReserveProjectionArgs }),
+  'teaching-s4-transition-treatment-projection-off': async (): Promise<Input> => ({ args: s4TransitionProjectionArgs }),
+  'scheduled-teaching-s4-transition-treatment-projection-off': async (): Promise<Input> => ({ args: s4TransitionProjectionArgs }),
+  'teaching-s4-record-treatment-external-change-off': async (): Promise<Input> => ({ args: s4RecordExternalChangeArgs }),
+  'scheduled-teaching-s4-record-treatment-external-change-off': async (): Promise<Input> => ({ args: s4RecordExternalChangeArgs }),
+  'teaching-s4-expire-treatment-proposal-off': async (): Promise<Input> => ({ args: s4ExpireProposalArgs }),
+  'scheduled-teaching-s4-expire-treatment-proposal-off': async (): Promise<Input> => ({ args: s4ExpireProposalArgs }),
+  'teaching-s4-transition-treatment-session-content-job-off': async (): Promise<Input> => ({ args: s4TransitionSessionContentJobArgs }),
+  'scheduled-teaching-s4-transition-treatment-session-content-job-off': async (): Promise<Input> => ({ args: s4TransitionSessionContentJobArgs }),
+  'teaching-s4-recover-treatment-session-content-job-off': async (): Promise<Input> => ({ args: s4RecoverSessionContentJobArgs }),
+  'scheduled-teaching-s4-recover-treatment-session-content-job-off': async (): Promise<Input> => ({ args: s4RecoverSessionContentJobArgs }),
+  'teaching-s4-execute-treatment-session-content-generation-off': async (): Promise<Input> => ({ args: s4ExecuteSessionContentGenArgs }),
+  'scheduled-teaching-s4-execute-treatment-session-content-generation-off': async (): Promise<Input> => ({ args: s4ExecuteSessionContentGenArgs }),
 } satisfies Record<string, (t: Backend) => Promise<Input>>
