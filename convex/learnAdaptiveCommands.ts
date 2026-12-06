@@ -10,6 +10,7 @@ import type { Doc, Id } from './_generated/dataModel'
 import { internalMutation, pilotInternalMutation as retentionMutation, type MutationCtx } from './lib/pilotSpaceFunctions'
 import { boundedAdaptiveCommandReference, prepareAdaptiveCommand } from '../shared/adaptive-command-authority'
 import { requireAdaptiveMutationAccess } from './lib/adaptiveLearnAccess'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { queueAdaptiveArtifactDeletion } from './lib/learnAdaptiveArtifacts'
 
 const RECEIPT_DETAIL_TTL_MS = 30 * 24 * 60 * 60 * 1000
@@ -109,6 +110,7 @@ export async function executeAdaptiveThreadCommand<T, Early = never>(ctx: Mutati
     .withIndex('by_userId_and_idempotencyKeyHash', q => q.eq('userId', userId).eq('idempotencyKeyHash', prepared.idempotencyKeyHash))
     .unique()
   if (prior) {
+    if (!isLegacyTeachingAllowed([prior.teachingExecutionRef], { surface: 'canvas' })) return { kind: 'blocked', code: 'unavailable', message: 'Thread is unavailable', retryable: false }
     if (prior.requestFingerprint !== prepared.requestFingerprint) return { kind: 'conflict', code: 'duplicate_key', expectedRevision: input.expectedRevision, actualRevision: prior.targetRevision, authority: 'convex' }
     if (prior.resultRedactedAt !== undefined || prior.resultReference === null) {
       const durable = await input.replayExpiredResult?.(ctx, prior, userId)
@@ -118,6 +120,7 @@ export async function executeAdaptiveThreadCommand<T, Early = never>(ctx: Mutati
   }
   const thread = await ctx.db.get(input.threadId)
   if (!thread || thread.userId !== userId) throw new Error('Thread not found')
+  if (!isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) return { kind: 'blocked', code: 'unavailable', message: 'Thread is unavailable', retryable: false }
   const now = Date.now()
   const persistConflict = async (code: 'stale_revision' | 'activity_boundary_changed', actualRevision: number): Promise<AdaptiveResult<T>> => {
     const receiptId = await ctx.db.insert('learnActivityCommandReceipts', {

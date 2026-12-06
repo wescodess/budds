@@ -1,6 +1,7 @@
 import { hasRevokedPilotEvidence } from './lib/learnV2SeparationEvidence'
 import { createArtifactLineageReadContext, pilotLessonEvidenceStatus, pilotCheckSeparationStatus } from './lib/learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { hasStoredPilotScope, ownerPilotMarker, PILOT_SPACE_TITLE, potentiallyDeliverablePilot, retiringPilotMarkerForObservedScope } from './lib/learnV2PilotBoundary'
 import { makeFunctionReference, type IndexRange, type IndexRangeBuilder } from 'convex/server'
 import { getLiveFolder } from './lib/folderAncestry'
@@ -873,6 +874,7 @@ async function selectTodayLesson(ctx: QueryCtx, userId: string, options: {
       const voidRow = plan && await ctx.db.get(plan.learningVoidId); const folder = voidRow && await getLiveFolder(ctx, userId, voidRow.folderId)
       const currentPlan = plan && root && await readLearnSessionPlanAuthority(ctx, userId, session, plan, root)
       if (!plan || !root || !blueprint || !objective || !voidRow || !folder || plan.userId !== userId || root.userId !== userId || blueprint.userId !== userId || objective.userId !== userId || voidRow.userId !== userId || folder.userId !== userId || !currentPlan || blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision || objective.blueprintRevisionId !== blueprint._id) continue
+      if (!isLegacyTeachingAllowed([voidRow.teachingExecutionRef, blueprint.teachingExecutionRef])) continue
       const inPilot = hasStoredPilotScope(voidRow)
       if (inPilot && (pilotHidden || marker?.folderId !== voidRow.folderId)) continue
       try { await requireActiveBlueprint(ctx, userId, voidRow, blueprint._id) }

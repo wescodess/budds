@@ -782,6 +782,17 @@ learnV2Sources
   releaseFetchLease [shared guard]: leaseId -> learnSourceFetchLeases, leaseToken -> identifier or key
   replayOrAcquireFetch [shared guard]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
 
+learnV2Teaching
+  attachReadySession [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  createBlueprintDraft [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+  createLearningVoid [shared guard]: folderId -> folders, idempotencyKey -> identifier or key
+  createThreadDraft [shared guard]: idempotencyKey -> identifier or key, sourceScope.documentId -> documents, sourceScope.folderId -> folders
+  forkBlueprintDraft [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
+  getBlueprintRevision [shared guard]: blueprintRevisionId -> learnBlueprintRevisions
+  getLearningVoid [shared guard]: learningVoidId -> learningVoids
+  getThreadDraft [shared guard]: threadId -> learningThreads
+  upgradeLegacyCourse [shared guard]: idempotencyKey -> identifier or key, legacyCourseId -> courses
+
 learnV2TeachingMembership
   bindAccountTeachingMembership [shared guard]: epochId -> identifier or key
 

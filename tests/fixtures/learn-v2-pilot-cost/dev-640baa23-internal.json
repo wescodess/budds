@@ -2039,6 +2039,15 @@
     "rows": 4,
     "writes": 0
   },
+  "learnV2Teaching:attachReadySession": null,
+  "learnV2Teaching:createBlueprintDraft": null,
+  "learnV2Teaching:createLearningVoid": null,
+  "learnV2Teaching:createThreadDraft": null,
+  "learnV2Teaching:forkBlueprintDraft": null,
+  "learnV2Teaching:getBlueprintRevision": null,
+  "learnV2Teaching:getLearningVoid": null,
+  "learnV2Teaching:getThreadDraft": null,
+  "learnV2Teaching:upgradeLegacyCourse": null,
   "learnV2TeachingMembership:bindAccountTeachingMembership": null,
   "learnV2Today:recordPresentationWithinBudget": {
     "status": "ok",

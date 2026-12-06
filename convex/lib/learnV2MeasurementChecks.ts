@@ -17,6 +17,7 @@ import { readLearnAssessmentPlanPin } from './learnV2PlanPins'
 import { documentMatchesSnapshot } from './learnV2BackingSource'
 import { hasTodayReadRoom, readLearnAuthorityRows, readTodayPreparationRows, requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import type { MeasurementScope } from './learnV2Measurement'
+import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 
 type ReadCtx = QueryCtx | MutationCtx
 
@@ -29,6 +30,7 @@ export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope
   if (!learningVoid || !blueprint || !objective || !folder
     || [learningVoid, blueprint, objective, folder].some(row => row.userId !== userId)
     || learningVoid.status === 'archived'
+    || !isLegacyTeachingAllowed([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef])
     || hasStoredPilotScope(learningVoid) && await isRetiringPilot(ctx, { learningVoidId: scope.learningVoidId }, userId)
     || blueprint.learningVoidId !== learningVoid._id
     || objective.blueprintRevisionId !== blueprint._id) return 'pins_mismatch'

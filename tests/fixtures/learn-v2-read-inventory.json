@@ -490,6 +490,18 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnV2Teaching.getBlueprintRevision",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnV2Teaching.getLearningVoid",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnV2Teaching.getThreadDraft",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnV2Today.getCheckPointers",
     "handling": "summary_or_own_work"
   },

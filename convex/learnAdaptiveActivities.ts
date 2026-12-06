@@ -9,6 +9,7 @@ import {
 } from '../shared/learn-adaptive-activity-plan'
 import { projectAdaptiveClaimAuthority } from '../shared/adaptive-claim-adapter'
 import { requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { loadAdaptiveClaimGraph, loadAdaptiveClaimProjection } from './lib/adaptiveClaimProjection'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
@@ -264,11 +265,12 @@ export const replayActivityPlan = internalQuery({
     const row = await ctx.db.query('learningThreadActivities')
       .withIndex('by_userId_and_activityId', q => q.eq('userId', userId).eq('activityId', args.activityId))
       .unique()
-    if (!row) return { ok: false as const, reason: 'activity_not_found' as const }
+    if (!row || !isLegacyTeachingAllowed([row.teachingExecutionRef], { surface: 'canvas' })) return { ok: false as const, reason: 'activity_not_found' as const }
     await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreadActivities', id: row._id }], row.userId)
+    const thread = await ctx.db.get(row.threadId)
+    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined
+      || !isLegacyTeachingAllowed([thread.teachingExecutionRef, row.teachingExecutionRef], { surface: 'canvas' })) return { ok: false as const, reason: 'activity_not_found' as const }
     if (row.activityClass === 'factual') {
-      const thread = await ctx.db.get(row.threadId)
-      if (!thread || thread.userId !== userId) return { ok: false as const, reason: 'activity_not_found' as const }
       if (!row.sessionContentId
         || row.generationInputs.sessionContentRevision === null
         || row.evidenceReferences.length < 1

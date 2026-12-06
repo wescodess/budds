@@ -79,6 +79,15 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnV2PilotRetirement:deleteVoid': { status: 'error', value: 'Learning Void is unavailable' },
   'learnV2PilotSpaces:assertRouteTarget': { status: 'ok', value: null },
   'learnV2PilotSpaces:get': { status: 'ok', value: null },
+  'learnV2Teaching:attachReadySession': { status: 'ok', value: { status: 'unavailable' } },
+  'learnV2Teaching:createBlueprintDraft': { status: 'ok', value: { status: 'unavailable' } },
+  'learnV2Teaching:createLearningVoid': { status: 'ok', value: { status: 'unavailable' } },
+  'learnV2Teaching:createThreadDraft': { status: 'ok', value: { status: 'unavailable' } },
+  'learnV2Teaching:forkBlueprintDraft': { status: 'ok', value: { status: 'unavailable' } },
+  'learnV2Teaching:getBlueprintRevision': { status: 'ok', value: { status: 'unavailable' } },
+  'learnV2Teaching:getLearningVoid': { status: 'ok', value: { status: 'unavailable' } },
+  'learnV2Teaching:getThreadDraft': { status: 'ok', value: { status: 'unavailable' } },
+  'learnV2Teaching:upgradeLegacyCourse': { status: 'ok', value: { status: 'unavailable' } },
 }
 
 const helpAdmissionIndexSubstitutions = [

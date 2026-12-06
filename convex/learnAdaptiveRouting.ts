@@ -4,6 +4,7 @@ import { mutation, query } from './lib/pilotSpaceFunctions'
 import type { Doc } from './_generated/dataModel'
 import { executeAdaptiveThreadCommand, AdaptiveCommandRejection } from './learnAdaptiveCommands'
 import { requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { isOperableDiagnosticActivity, liveEvidenceState } from './learnAdaptiveRecovery'
 import { loadReadyCanvas } from './learnAdaptiveCanvas'
 import { representativeCompletion } from './learnAdaptive'
@@ -300,6 +301,7 @@ export const replayDecision = query({
     const row = await ctx.db.get(args.decisionId)
     if (!row || row.userId !== userId) return null
     const thread = await ctx.db.get(row.threadId)
+    if (thread && thread.userId === userId && !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) return null
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined)) return null
     if (!(await decisionReplays(row))) return { status: 'integrity_failed' as const }
     return { status: 'replayed' as const, value: decisionValue(row) }

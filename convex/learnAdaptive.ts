@@ -11,6 +11,7 @@ import { recordTodayDeliveryInterruption } from './lib/learnV2TodayAdmission'
 import { LearnInputValidationError, LearnScoringInputError, LearnAccessError, LearnScoringProtocolError } from '../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v, type Infer } from 'convex/values'
 import { paginationOptsValidator } from 'convex/server'
@@ -156,7 +157,7 @@ export const listThreadContributions = query({
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined) return { page: [], isDone: true, continueCursor: '' }
+    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) return { page: [], isDone: true, continueCursor: '' }
     const result = await ctx.db.query('learningThreadContributions')
       .withIndex('by_userId_and_threadId_and_createdAt', q => q.eq('userId', userId).eq('threadId', args.threadId))
       .order('desc').paginate({ cursor: args.paginationOpts.cursor, numItems: Math.min(50, Math.max(1, Math.floor(args.paginationOpts.numItems))) })
@@ -204,7 +205,7 @@ export const recordContribution = mutation({
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveMutationAccess(ctx)
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined || ['ended', 'rollback'].includes(thread.lifecycle))
+    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' }) || ['ended', 'rollback'].includes(thread.lifecycle))
       return { kind: 'rejected' as const, code: 'thread_unavailable' as const, recovery: 'select_thread' as const }
     const reject = async (code: 'invalid_key' | 'source_unavailable' | 'source_revision_changed' | 'evidence_unavailable' | 'invalid_provenance' | 'duplicate_key' | 'unsupported_source' | 'oversized_payload') => {
       const semanticKey = `contribution:rejection:${await contributionDigest(JSON.stringify([args.idempotencyKey.slice(0, 128), code]))}`
@@ -412,7 +413,7 @@ export const listPromotionProposals = query({
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined) return []
+    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) return []
     const rows = await ctx.db.query('learningThreadPromotionProposals')
       .withIndex('by_userId_and_threadId_and_createdAt', q => q.eq('userId', userId).eq('threadId', thread._id))
       .order('desc').take(PROMOTION_HISTORY_LIMIT)
@@ -520,7 +521,7 @@ export const getMemory = query({
   handler: async (ctx, args): Promise<MemoryProjection | null> => {
     const userId = await requireAdaptiveQueryAccess(ctx)
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined) return null
+    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) return null
     const [owner, preferences, artifacts, recent, proposalRows] = await Promise.all([
       ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique(),
       ctx.db.query('learningThreadPreferences')
@@ -534,6 +535,7 @@ export const getMemory = query({
         .order('desc').take(MEMORY_HISTORY_LIMIT),
     ])
     if (!owner) return null
+    if (recent.some(row => !isLegacyTeachingAllowed([thread.teachingExecutionRef, row.teachingExecutionRef], { surface: 'canvas' }))) return null
     const history = await Promise.all(recent.filter(row => row._id !== thread.currentActivityId).map(async row => {
       const evidenceStatus = row.activityClass === 'non_factual' ? 'not_required' as const
         : row.evidenceReferences.length === 0 || await artifactEvidenceUnavailable(ctx, thread, row)
@@ -550,6 +552,7 @@ export const getMemory = query({
     }))
     const continuation: { nextAction: { label: string } | null } | null = await ctx.runQuery(api.learnAdaptive.getThread, { threadId: thread._id })
     const current = thread.currentActivityId ? await ctx.db.get(thread.currentActivityId) : null
+    if (current && !isLegacyTeachingAllowed([thread.teachingExecutionRef, current.teachingExecutionRef], { surface: 'canvas' })) return null
     const currentCompletion = current && current.userId === userId && current.threadId === thread._id
       && !await artifactEvidenceUnavailable(ctx, thread, current)
       ? await representativeCompletion(ctx, userId, current) : null
@@ -734,7 +737,7 @@ export const listThreadArtifacts = query({
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined) throw new Error('Thread not found')
+    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) throw new Error('Thread not found')
     const [drafts, saved] = await Promise.all([
       ctx.db.query('learningThreadArtifacts')
         .withIndex('by_userId_and_threadId_and_status_and_updatedAt', q => q.eq('userId', userId).eq('threadId', thread._id).eq('status', 'draft'))
@@ -767,9 +770,10 @@ const getArtifactCanvasRead = defineTeachingRead({
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined || !thread.currentActivityId) return null
+    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined || !thread.currentActivityId || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) return null
     const activity = await ctx.db.get(thread.currentActivityId)
     if (!activity || activity.userId !== userId || activity.threadId !== thread._id
+      || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' })
       || activity.activityClass !== 'non_factual' || activity.primitivePlan.length !== 1
       || activity.primitivePlan[0]?.type !== 'artifact_workspace') return null
     const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
@@ -863,9 +867,10 @@ const getReflectionCanvasRead = defineTeachingRead({
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined || !thread.currentActivityId) return null
+    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined || !thread.currentActivityId || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) return null
     const activity = await ctx.db.get(thread.currentActivityId)
-    if (!activity || activity.userId !== userId || activity.threadId !== thread._id) return null
+    if (!activity || activity.userId !== userId || activity.threadId !== thread._id
+      || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' })) return null
     if (activity.primitivePlan.length !== 1 || activity.primitivePlan[0]?.type !== 'reflection_next_move') return null
     const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
     if (!owner) return null
@@ -1298,10 +1303,12 @@ async function projectThread(ctx: QueryCtx, userId: string, thread: Doc<'learnin
   const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
   if (!owner) return null
   const activity = thread.currentActivityId ? await ctx.db.get(thread.currentActivityId) : null
-  if (activity && (activity.userId !== userId || activity.threadId !== thread._id)) return null
+  if (activity && (activity.userId !== userId || activity.threadId !== thread._id
+    || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' }))) return null
   if (thread.authorityKind === 'v2_mission') {
     const learningVoid = thread.learningVoidId && await ctx.db.get(thread.learningVoidId)
     if (!learningVoid || learningVoid.userId !== userId
+      || !isLegacyTeachingAllowed([learningVoid.teachingExecutionRef], { surface: 'canvas' })
       || activity?.activityClass === 'factual' && activity.learningVoidId !== learningVoid._id) return null
   }
   const sourceEvidenceState = await liveEvidenceState(ctx, thread)
@@ -1325,6 +1332,7 @@ async function projectThread(ctx: QueryCtx, userId: string, thread: Doc<'learnin
   const recent = await ctx.db.query('learningThreadActivities')
     .withIndex('by_userId_and_threadId_and_boundaryOrdinal', q => q.eq('userId', userId).eq('threadId', thread._id))
     .order('desc').take(HISTORY_LIMIT + 1)
+  if (recent.some(row => !isLegacyTeachingAllowed([thread.teachingExecutionRef, row.teachingExecutionRef], { surface: 'canvas' }))) return null
   const currentAttribution = activity ? await projectActivityAttribution(ctx, userId, activity) : null
   const history = await Promise.all(recent.filter(row => row._id !== thread.currentActivityId).slice(0, HISTORY_LIMIT).map(async row => ({
     id: row.activityId, status: row.status, activityClass: row.activityClass,
@@ -1367,7 +1375,7 @@ export const getThread = query({
     const userId = await requireAdaptiveQueryAccess(ctx)
     ctx = createResponsePrivacyReadContext(ctx, userId).ctx
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined) return null
+    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) return null
     const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
     if (!owner) return null
     return await privacyRead<Awaited<ReturnType<typeof projectThread>>>(ctx, userId, ['thread-projection', thread._id], unavailableThreadProjection(thread, owner._id), async ctx => await projectThread(ctx, userId, thread))
@@ -1429,7 +1437,7 @@ export const listResumeCandidates = query({
     }
     const candidates = []
     for (const thread of threads.values()) {
-      if (thread.pilotScoped || pilotVoid && thread.learningVoidId === pilotVoid) continue
+      if (thread.pilotScoped || pilotVoid && thread.learningVoidId === pilotVoid || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) continue
       if (thread.deletionStartedAt !== undefined || ['ended', 'rollback'].includes(thread.lifecycle)) continue
       const projectionFallback = unavailableThreadProjection(thread, owner._id)
       const fallback = { ownerId: owner._id, threadId: thread._id, outcome: projectionFallback.thread.outcome, intent: thread.intent,
@@ -1487,7 +1495,8 @@ export const listThreadHistory = query({
       .paginate({ cursor: paging.cursor, numItems: THREAD_HISTORY_PAGE_SIZE })
     return {
       page: result.page.filter(thread =>
-        thread.deletionStartedAt === undefined && !thread.pilotScoped && (!pilotVoid || thread.learningVoidId !== pilotVoid)).map(thread => ({
+        thread.deletionStartedAt === undefined && !thread.pilotScoped && (!pilotVoid || thread.learningVoidId !== pilotVoid)
+        && isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })).map(thread => ({
         threadId: thread._id,
         outcome: thread.outcome ?? thread.originalNeed,
         lifecycle: thread.lifecycle,

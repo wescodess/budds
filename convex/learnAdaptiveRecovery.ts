@@ -4,6 +4,7 @@ import { v } from 'convex/values'
 import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireAdaptiveMutationAccess, requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { getLiveFolder } from './lib/folderAncestry'
 import { composeAdaptiveActivityPlan, replayAdaptiveActivityPlan, type AdaptiveEvidenceState, type ComposedAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
 import { adaptiveRecoveryCopy } from '../shared/learn-adaptive-recovery'
@@ -154,9 +155,9 @@ export const recordDiagnosticRendered = mutation({
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveMutationAccess(ctx)
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId || thread.authorityKind !== 'standalone' || thread.deletionStartedAt !== undefined) throw new Error('Diagnostic is unavailable')
+    if (!thread || thread.userId !== userId || thread.authorityKind !== 'standalone' || thread.deletionStartedAt !== undefined || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) throw new Error('Diagnostic is unavailable')
     const activity = thread.currentActivityId && await ctx.db.get(thread.currentActivityId)
-    if (!activity || activity.userId !== userId || activity.threadId !== thread._id || activity.activityId !== args.activityId
+    if (!activity || activity.userId !== userId || activity.threadId !== thread._id || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' }) || activity.activityId !== args.activityId
       || activity.activityClass !== 'non_factual' || !['eligible', 'started', 'submitted'].includes(activity.status)
       || activity.boundaryOrdinal !== 1 || activity.planRevision !== 1
       || activity.activityId !== `diagnostic:${String(thread._id)}`
@@ -183,14 +184,14 @@ export const getDiagnosticCanvas = query({
     const userId = await requireAdaptiveQueryAccess(ctx)
     ctx = createResponsePrivacyReadContext(ctx, userId).ctx
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId || thread.authorityKind !== 'standalone' || thread.deletionStartedAt !== undefined) return null
+    if (!thread || thread.userId !== userId || thread.authorityKind !== 'standalone' || thread.deletionStartedAt !== undefined || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) return null
     const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
     if (!owner) return null
     const activity = thread.currentActivityId && await ctx.db.get(thread.currentActivityId)
     const evidenceState = await liveEvidenceState(ctx, thread)
     const recovery = adaptiveRecoveryCopy(evidenceState)
     if (!activity) return { ownerId: owner._id, thread: { id: thread._id, outcome: thread.outcome ?? thread.originalNeed, intent: thread.intent, revision: thread.revision }, status: 'draft' as const, evidenceState, recovery, decisionPending: !thread.initialDecision || thread.initialDecision.status === 'pending', activity: null }
-    if (activity.userId !== userId || activity.threadId !== thread._id || activity.activityClass !== 'non_factual') return null
+    if (activity.userId !== userId || activity.threadId !== thread._id || activity.activityClass !== 'non_factual' || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' })) return null
     const teachingAllowed = await canReadActivityTeaching(ctx, thread, activity)
     const allowed = teachingAllowed && await isOperableDiagnosticActivity(activity)
     const payload = projectNonFactualPayload(activity, allowed, teachingAllowed)

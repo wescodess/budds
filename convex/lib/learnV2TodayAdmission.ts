@@ -25,6 +25,7 @@ import { readLearnAssessmentPlanPin } from './learnV2PlanPins'
 import { measurementDeliveryProviderAvailable, measurementItemReason, measurementScopeReason, todayMeasurementCaseExposed } from './learnV2MeasurementChecks'
 import { LEARN_HELP_ADMISSION_VERSION } from './learnV2HelpContract'
 import { isLearnReadIncomplete, learnReadContext, readLearnAuthorityDocument, requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
+import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 import { enqueueLearnDueWork, learnDueWorkEnabled, retainTodayCloseWork } from './learnV2DueWorkQueue'
 import { appendTodayWindowEvent, appendTodayWindowInterruption, todayCanvasSubjectHash, TODAY_COVERAGE_INTERVAL_MS, TODAY_COVERAGE_TOLERANCE_MS } from './learnV2TodayWindow'
 
@@ -344,6 +345,7 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
       || thread.authorityKind !== 'v2_mission' || thread.learningVoidId !== row.learningVoidId
       || thread.deletionStartedAt !== undefined || ['ended', 'rollback'].includes(thread.lifecycle)
       || !activity || activity.userId !== row.userId || activity.threadId !== thread._id || activity.planRevision !== canvas.activityRevision
+      || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' })
       || activity.sessionContentId !== content._id || activity.blueprintRevisionId !== row.blueprintRevisionId
       || activity.objectiveId !== row.objectiveId || activity.learningVoidId !== row.learningVoidId
       || activity.activityClass !== 'factual' || ['ended', 'replaced', 'blocked'].includes(activity.status)

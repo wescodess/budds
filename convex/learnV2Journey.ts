@@ -3,6 +3,7 @@ import { inspectFolderAncestry } from './lib/folderAncestry'
 import { getLearnSession, legacyLearnSessionReads } from './lib/learnV2SessionStates'
 import { LearnBlueprintAuthorityError, LearnTeachingScopeError } from '../shared/learn-v2-errors'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { isStoredDedicatedLearnCheck, readLearnSessionPlanAuthority, readLearnOrdinaryPlanSessionPage, readLearnCarriedSessions, readLearnFixedPlanChecks, readLearnPlanLineage, resolveLearnPlanLineage } from './lib/learnV2FixedChecks'
@@ -45,7 +46,7 @@ async function ownedVoid(
   rejectInvalidAncestry = false,
 ) {
   const row = await ctx.db.get(id)
-  if (!row || row.userId !== userId) return null
+  if (!row || row.userId !== userId || !isLegacyTeachingAllowed([row.teachingExecutionRef])) return null
   const folder = await ctx.db.get(row.folderId)
   if (!folder || folder.userId !== userId) return null
   const state = await inspectFolderAncestry(ctx, userId, folder)
@@ -224,6 +225,7 @@ function nextAction(voidRow: VoidRow, blueprint: BlueprintRow | null, sourceCoun
 
 async function journey(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, voidRow: VoidRow, folder: Doc<'folders'>, requireBrokenCarry = false) {
   const blueprint = await currentBlueprint(ctx, userId, voidRow)
+  if (blueprint && !isLegacyTeachingAllowed([voidRow.teachingExecutionRef, blueprint.teachingExecutionRef])) return null
   const projection = LEARN_MEASUREMENT_CAPABILITIES.responses
     ? await privacyRead(ctx, userId, ['mission-plan', voidRow._id], null, ctx => planProjection(ctx, userId, voidRow))
     : await planProjection(ctx, userId, voidRow)
@@ -289,7 +291,7 @@ async function readOrdinaryVoids(ctx: Parameters<typeof requireLearnV2QueryAcces
   const rows = await (hasObservedPilotAuthority(ctx, userId)
     ? voids.withIndex('by_owner_pilot', q => q.eq('userId', userId).eq('pilotScoped', undefined))
     : voids.withIndex('by_userId', q => q.eq('userId', userId))).order('desc').take(MAX_VOIDS + 1)
-  return rows.filter(row => !hasStoredPilotScope(row))
+  return rows.filter(row => !hasStoredPilotScope(row) && isLegacyTeachingAllowed([row.teachingExecutionRef]))
 }
 
 export const listHub = query({
@@ -314,6 +316,7 @@ export const listHub = query({
         const owned = await ownedVoid(ctx, userId, row._id)
         if (!owned) continue
         const blueprint = await currentBlueprint(ctx, userId, row)
+        if (blueprint && !isLegacyTeachingAllowed([row.teachingExecutionRef, blueprint.teachingExecutionRef])) continue
         const sources = await sourceProjection(ctx, userId, LEARN_MEASUREMENT_CAPABILITIES.responses && row.status !== 'source_review' ? null : blueprint, true)
         const plan = await planProjection(ctx, userId, row, true)
         incomplete ||= !!plan.incomplete
@@ -402,6 +405,7 @@ export const getSessionCandidate = query({
     const blueprint = await ctx.db.get(plan.blueprintRevisionId)
     const objective = await ctx.db.get(session.primaryObjectiveId)
     if (!blueprint || blueprint.userId !== userId || blueprint.status !== 'accepted'
+      || !isLegacyTeachingAllowed([owned.row.teachingExecutionRef, blueprint.teachingExecutionRef])
       || plan.blueprintRecordRevision !== blueprint.recordRevision
       || !objective || objective.userId !== userId || objective.blueprintRevisionId !== blueprint._id) return null
     try { await requireActiveBlueprint(ctx, userId, owned.row, blueprint._id) }
