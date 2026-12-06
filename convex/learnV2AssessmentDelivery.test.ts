@@ -60,6 +60,7 @@ test('readiness is metadata-only; a lost grant and another tab recover exactly o
   const grants = await f.t.run(ctx => ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_assessmentOpportunityId', q => q.eq('userId', deliveryIdentity.tokenIdentifier).eq('assessmentOpportunityId', f.opportunity._id)).take(8))
   expect(grants).toHaveLength(1)
   expect(grants[0]).toMatchObject({ provenanceVersion: 'learn-v2.assessment-delivery.today.v1', status: 'granted' })
+  expect(grants[0]).not.toHaveProperty('stimulusHash')
   expect(await f.owner.query(api.dataExport.getExportMetadata, {})).toEqual(exportBefore)
   const authorizationId = await authorizeExport(f.owner)
   const exported = await f.owner.query(api.dataExport.getUserDataPage, { collection: 'learnAssessmentExposures', authorizationId,

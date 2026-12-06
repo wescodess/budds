@@ -595,9 +595,24 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
       const exposure = (await ctx.db.get(check.deliveryGrantId!))!
       return { exposure, caseId: check.assessmentPins.itemPins.caseId }
     })
-    expect(exposure).toMatchObject({ userId, caseId, status: 'granted', stimulusHash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u) })
+    expect(exposure).toMatchObject({ userId, caseId, status: 'granted' })
+    expect(exposure).not.toHaveProperty('stimulusHash')
     expect(await f.owner.query(api.dataExport.getExportMetadata, {})).not.toHaveProperty('pilotCollections')
-    if (order === 'legacy ordinary exposure before pilot admission') await f.t.run(ctx => ctx.db.patch(exposure._id, { stimulusHash: undefined }))
+    if (order === 'legacy ordinary exposure before pilot admission') {
+      await f.t.run(async ctx => {
+        const base = { userId, storageVersion: 'learn-v2.measurement-storage.v1' as const, createdAt: now }
+        const unrelated = await ctx.db.insert('learnAssessmentCases', {
+          ...base, caseKey: 'ordinary-history-padding', scenarioFingerprint: 'ordinary-history-padding',
+          solutionFingerprint: 'ordinary-history-padding', identityPolicyVersion: 'fixture', usageClass: 'unknown',
+        })
+        for (let i = 0; i < 33; i++) {
+          await ctx.db.insert('learnAssessmentExposures', {
+            ...base, caseId: unrelated, purpose: 'practice', status: 'granted', projectionDigest: 'fixture',
+            deliveryReceiptHash: `ordinary-history-padding-${i}`, serverTime: now - 1, policyVersion: 'fixture', provenanceVersion: 'fixture',
+          })
+        }
+      })
+    }
     await f.publish()
     expect(await f.owner.mutation(measurement.enrollProspect, { studySessionId: f.graph.studySessionId,
       familyId: f.begun.familyId, entryPoint: 'today' })).toMatchObject({ status: 'not_admitted', reasonCodes: expect.arrayContaining(['novel_item_unavailable']) })
@@ -3512,15 +3527,19 @@ test('export excludes untagged legacy documents and courses under a provisionedO
     folderId: marker.folderId, title: 'Blocked course', sourceType: 'web-only',
   })).rejects.toThrow('pilot_space_generation_off')
 
-  // Seed synthetic untagged legacy document and course under the provisionedOnly pilot root folder.
+  // Seed synthetic untagged legacy document, course, and section under the provisionedOnly pilot root folder.
   await t.run(async ctx => {
     await ctx.db.insert('documents', {
       userId, folderId: marker.folderId, filename: 'legacy-untagged-pilot.txt', status: 'success', fileSize: 16,
     })
-    await ctx.db.insert('courses', {
+    const legacyCourseId = await ctx.db.insert('courses', {
       userId, folderId: marker.folderId, title: 'Legacy untagged pilot course', status: 'ready', sourceType: 'web-only',
       sourceConfidence: { docCount: 0, webPercent: 100 }, pace: 'steady', outlineSections: [], completedSectionCount: 0,
-      totalSectionCount: 0, webSearchEnabled: false, createdAt: now, updatedAt: now,
+      totalSectionCount: 1, webSearchEnabled: false, createdAt: now, updatedAt: now,
+    })
+    await ctx.db.insert('courseSections', {
+      userId, courseId: legacyCourseId, order: 0, title: 'Legacy untagged pilot section',
+      knowledgeType: 'factual', status: 'ready', masteryLevel: 'new', contentBlocks: [],
     })
   })
   expect((await t.run(ctx => ctx.db.get(marker._id)))?.provisionedOnly).toBe(true)
@@ -3536,4 +3555,108 @@ test('export excludes untagged legacy documents and courses under a provisionedO
     collection: 'courses', authorizationId, paginationOpts: { cursor: null, numItems: 8 },
   })
   expect(exportedCourses.page).toEqual([])
+  const exportedSections = await owner.query(api.dataExport.getUserDataPage, {
+    collection: 'courseSections', authorizationId, paginationOpts: { cursor: null, numItems: 8 },
+  })
+  expect(exportedSections.page).toEqual([])
+})
+
+test('export reuses verified course scope after pilot publication and invalidates fail-closed when pilot courses change (#670)', async () => {
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  const owner = t.withIdentity(identity)
+  await owner.mutation(api.users.upsertUser, {})
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+  await t.run(ctx => ctx.db.insert('learnAssessmentCatalogs', {
+    userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now,
+    catalogRevision: 1, instrumentationEpoch: 'fixture-epoch', historyCompleteness: 'prospective_complete',
+    historyBasisVersion: 'history.v1', historyCoverageWatermark: 'history-watermark',
+    measurementCapability: { enabled: true },
+  }))
+
+  const ordinaryFolderId = await owner.mutation(api.folders.createFolder, { name: 'Ordinary course folder' })
+  const ordinaryCourseId = await t.run(async ctx => {
+    const courseId = await ctx.db.insert('courses', {
+      userId, folderId: ordinaryFolderId, title: 'Ordinary course', status: 'ready', sourceType: 'web-only',
+      sourceConfidence: { docCount: 0, webPercent: 100 }, pace: 'steady', outlineSections: [], completedSectionCount: 0,
+      totalSectionCount: 9, webSearchEnabled: false, createdAt: now, updatedAt: now,
+    })
+    for (let order = 0; order < 9; order++) {
+      await ctx.db.insert('courseSections', {
+        userId, courseId, order, title: `Ordinary section ${order}`,
+        knowledgeType: 'factual', status: 'ready', masteryLevel: 'new', contentBlocks: [],
+      })
+    }
+    await ctx.db.insert('folders', { userId, name: 'Newer empty folder', documentCount: 0 })
+    return courseId
+  })
+
+  const readSectionPages = async (authorizationId: Id<'learnAssessmentExposures'>) => {
+    const pages: Array<{ page: Array<{ _id: string, courseId?: string }>, isDone: boolean, continueCursor: string, ranges: number, rows: number }> = []
+    let cursor: string | null = null
+    while (true) {
+      const page = await owner.query(async ctx => {
+        const result = await ctx.runQuery(api.dataExport.getUserDataPage, {
+          collection: 'courseSections', authorizationId, paginationOpts: { cursor, numItems: 8 },
+        })
+        const metrics = await ctx.meta.getTransactionMetrics()
+        const rows = (result.page as Array<{ _id: string, courseId?: string }>).map(row => ({ _id: row._id, courseId: row.courseId }))
+        return { page: rows, isDone: result.isDone, continueCursor: result.continueCursor, ranges: metrics.databaseQueries.used, rows: metrics.documentsRead.used }
+      })
+      pages.push(page)
+      if (page.isDone) break
+      cursor = page.continueCursor
+    }
+    return pages
+  }
+
+  policy.enabled = false
+  const ordinaryAuth = await authorizeExport(owner)
+  const baselinePages = await readSectionPages(ordinaryAuth)
+  expect(baselinePages).toHaveLength(2)
+
+  // Provision and publish the Canvas manifest, then roll back capabilities.
+  policy.enabled = true
+  const learningVoidId = (await t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'published-export-670' }))!
+  const marker = (await t.run(ctx => ctx.db.query('learnPilotFolderTombstones')
+    .withIndex('by_learningVoidId', q => q.eq('learningVoidId', learningVoidId)).unique()))!
+  expect(await t.mutation(internal.learnV2PilotSpaces.publishCanvasManifest, { learningVoidId })).toBeTruthy()
+  expect((await t.run(ctx => ctx.db.get(marker._id)))?.provisionedOnly).toBeUndefined()
+  policy.enabled = false
+
+  // Section pages reuse verified scope from the receipt with exact ordinary page costs (no per-page scope re-resolution).
+  const publishedAuth = await authorizeExport(owner)
+  const publishedPages = await readSectionPages(publishedAuth)
+  expect(publishedPages.map(p => ({ ranges: p.ranges, rows: p.rows, ids: p.page.map(row => row._id) })))
+    .toEqual(baselinePages.map(p => ({ ranges: p.ranges, rows: p.rows, ids: p.page.map(row => row._id) })))
+
+  // Fail-closed invalidation when an existing course is patched into the pilot folder mid-export.
+  await t.run(ctx => ctx.db.patch(ordinaryCourseId, { folderId: marker.folderId }))
+  await expect(owner.query(api.dataExport.getUserDataPage, {
+    collection: 'courseSections', authorizationId: publishedAuth, paginationOpts: { cursor: null, numItems: 8 },
+  })).rejects.toThrow('Export authorization unavailable')
+
+  // Re-authorizing does not reuse the verified receipt and excludes all untagged sections of the pilot-root course.
+  const refreshedAuth = await authorizeExport(owner)
+  expect(refreshedAuth).not.toBe(publishedAuth)
+  expect((await readSectionPages(refreshedAuth)).flatMap(p => p.page)).toEqual([])
+
+  // Moving the course back to the ordinary folder and inserting a separate tagged pilot course with untagged sections
+  // also excludes only the pilot course's sections.
+  await t.run(async ctx => {
+    await ctx.db.patch(ordinaryCourseId, { folderId: ordinaryFolderId })
+    const pilotCourseId = await ctx.db.insert('courses', {
+      userId, folderId: ordinaryFolderId, pilotScoped: true, title: 'Tagged pilot course', status: 'ready', sourceType: 'web-only',
+      sourceConfidence: { docCount: 0, webPercent: 100 }, pace: 'steady', outlineSections: [], completedSectionCount: 0,
+      totalSectionCount: 1, webSearchEnabled: false, createdAt: now, updatedAt: now,
+    })
+    await ctx.db.insert('courseSections', {
+      userId, courseId: pilotCourseId, order: 0, title: 'Untagged section under tagged pilot course',
+      knowledgeType: 'factual', status: 'ready', masteryLevel: 'new', contentBlocks: [],
+    })
+  })
+  const mixedAuth = await authorizeExport(owner)
+  const mixedSections = (await readSectionPages(mixedAuth)).flatMap(p => p.page)
+  expect(mixedSections).toHaveLength(9)
+  expect(mixedSections.every(section => section.courseId === ordinaryCourseId)).toBe(true)
 })

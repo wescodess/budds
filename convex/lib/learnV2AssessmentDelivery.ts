@@ -266,9 +266,11 @@ export async function grantLearnAssessmentDeliveryForOwner(
   const pins = row.assessmentPins
   const now = Date.now()
   if (!await recordPilotDeliveryWitness(ctx, row, { surface: flow, effectiveAt: now })) return unavailable('evidence_unavailable')
-  const scenarioFingerprint = authority.studyCase?.scenarioFingerprint ?? await normalizedInstructionalCaseFingerprint(projection.prompt)
-  const stimulusHash = await stimulusExposureHash(userId, scenarioFingerprint)
-  if (hasStoredPilotScope(row)) ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
+  const pilotScoped = hasStoredPilotScope(row)
+  const stimulusHash = pilotScoped
+    ? await stimulusExposureHash(userId, authority.studyCase?.scenarioFingerprint ?? await normalizedInstructionalCaseFingerprint(projection.prompt))
+    : undefined
+  if (pilotScoped) ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
   const caseId = pins.kind === 'measurement' ? pins.itemPins.caseId : pins.caseId
   const deliveryGrantId = await ctx.db.insert('learnAssessmentExposures', {
     userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now, serverTime: now,
@@ -281,7 +283,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
       : { caseId: pins.caseId, projectionDigest: pins.promptDigest }),
     purpose: row.purpose.kind === 'measurement_cold' ? 'cold_measurement' : row.purpose.kind === 'measurement_delayed' ? 'delayed_measurement'
       : row.purpose.kind === 'retained_transfer' ? 'retained_check' : row.purpose.kind === 'calibration' ? 'calibration' : 'practice',
-    status: 'granted', stimulusHash, deliveryReceiptHash: await privacyDigest([command, row._id]),
+    status: 'granted', ...(stimulusHash ? { stimulusHash } : {}), deliveryReceiptHash: await privacyDigest([command, row._id]),
     policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, provenanceVersion: provenance(flow),
   })
   await ctx.db.patch(row._id, { deliveryGrantId, phase: 'test_open', revision: row.revision + 1,
@@ -298,7 +300,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
     deliveryGrantId, revision: row.revision + 1, phase: 'test_open' as const }
   await ctx.db.insert('learnPlanCommandReceipts', { userId, learningVoidId: row.learningVoidId, idempotencyKey: key,
     command, requestFingerprint: fingerprint, response: JSON.stringify(result), createdAt: now })
-  if (hasStoredPilotScope(row)) await retainPilotStimulusExposure(ctx, userId, caseId, stimulusHash)
+  if (stimulusHash) await retainPilotStimulusExposure(ctx, userId, caseId, stimulusHash)
   return result
 }
 

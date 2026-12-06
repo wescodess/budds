@@ -45,14 +45,24 @@ async function inventoryDigest(ctx: QueryCtx | MutationCtx, userId: string, docu
   const folder = ctx.db.query('folders')
     .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', userId).eq('pilotSpaceId', undefined)).order('desc').first()
   const latest = await Promise.all(tables.map(table => table === 'folders' ? folder : latestInventoryRow(ctx, userId, table)))
-  const ordinaryFolderId = (await folder)?._id
   const course = latest[tables.indexOf('courses')]
-  const ordinaryCourseId = course && 'outlineSections' in course && course.folderId === ordinaryFolderId && !hasStoredPilotScope(course)
-    ? course._id : undefined
+  const latestCourse = course && 'outlineSections' in course ? course : null
+  const hasCourseSections = latest[tables.indexOf('courseSections')] !== null
   return { digest: await privacyDigest([tables.map((table, index) => [table,
     table === 'learnAssessmentOpportunities' ? 'authority' : PERSONAL_EXPORT_COLLECTION_POLICY[table], latest[index]?._id ?? null]), documentId ?? null]),
   mayHelp: PERSONAL_EXPORT_CONTENT_COLLECTIONS.some((table, index) => PERSONAL_EXPORT_COLLECTION_POLICY[table] === 'content' && latest[index + 1] !== null),
-  hasFolderContent: !!(course || latest[tables.indexOf('documents')]), ordinaryCourseId }
+  hasFolderContent: !!(course || latest[tables.indexOf('documents')]), hasCourseSections, latestCourse }
+}
+
+async function hasPilotCourseScope(ctx: MutationCtx, userId: string, pilot: Doc<'learnPilotFolderTombstones'>) {
+  if (pilot.retirement) return true
+  if (await ctx.db.query('courses').withIndex('by_userId_and_folderId', q =>
+    q.eq('userId', userId).eq('folderId', pilot.folderId)).first()) return true
+  if (pilot.provisionedOnly) return false
+  if (await ctx.db.query('courses').withIndex('by_userId_and_pilotScoped', q =>
+    q.eq('userId', userId).eq('pilotScoped', true)).first()) return true
+  return !!await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_table_and_rowId', q =>
+    q.eq('markerId', pilot._id).gte('table', 'courseSections').lte('table', 'courses')).first()
 }
 
 export async function authorizePersonalExportPage(ctx: MutationCtx, userId: string, args: {
@@ -72,9 +82,11 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
   if (!authorizationId) {
     if (args.cursor !== undefined) throw new Error('Export authorization unavailable')
     const pilot = await ownerPilotMarker(ctx, userId)
-    const archiveExcludedFolderDigest = pilot && !args.documentId && inventory.hasFolderContent
+    const archiveExcludedFolderDigest = pilot && !args.documentId && (inventory.hasFolderContent || inventory.hasCourseSections)
       ? await archiveFolderDigest(pilot.folderId) : undefined
-    const archivePilotPartition = pilot && (pilot.provisionedOnly || archiveExcludedFolderDigest === undefined) ? true as const : undefined
+    const pilotCourseScope = pilot && !args.documentId && inventory.hasCourseSections
+      ? await hasPilotCourseScope(ctx, userId, pilot) : false
+    const archivePilotPartition = pilot && !pilotCourseScope ? true as const : undefined
     const previous = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', completeReceiptHash)).order('desc').take(8)
     const reusable = previous.find(row => row.policyVersion === PERSONAL_EXPORT_POLICY && row.provenanceVersion === PERSONAL_EXPORT_POLICY
       && row.status === 'granted' && row.projectionDigest === inventory.digest
@@ -141,13 +153,21 @@ export async function requirePersonalExportAuthorization(ctx: QueryCtx, userId: 
     throw new ConvexError({ code: 'personal_export_inventory_changed', message: 'Export authorization unavailable' })
   }
   const { archiveExcludedFolderDigest, archivePilotPartition } = authorization
+  const excludesFolder = archiveExcludedFolderDigest === undefined ? undefined
+    : async (folderId: string) => await archiveFolderDigest(folderId) === archiveExcludedFolderDigest
+  const latestCoursePilot = full.hasCourseSections && !!full.latestCourse && (
+    hasStoredPilotScope(full.latestCourse)
+    || archivePilotPartition === true && excludesFolder !== undefined && await excludesFolder(full.latestCourse.folderId)
+  )
+  if (latestCoursePilot && archivePilotPartition === true) {
+    throw new ConvexError({ code: 'personal_export_inventory_changed', message: 'Export authorization unavailable' })
+  }
   return {
     pilotPartition: archiveUsesPilotPartition(authorization),
-    ordinaryCourseId: full.ordinaryCourseId,
     folderScopeVerified: true,
-    courseScopeVerified: archiveExcludedFolderDigest === undefined || archivePilotPartition === true ? true : undefined,
-    excludesFolder: archiveExcludedFolderDigest === undefined ? undefined
-      : async folderId => await archiveFolderDigest(folderId) === archiveExcludedFolderDigest,
+    courseScopeVerified: !latestCoursePilot && (archiveExcludedFolderDigest === undefined || archivePilotPartition === true)
+      ? true : undefined,
+    excludesFolder,
   }
 }
 

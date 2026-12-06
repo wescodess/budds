@@ -576,11 +576,11 @@ export async function preparePostSealPracticeForOwner(ctx: MutationCtx, userId: 
     const row = authority.row
     writing = true
     ctx = await withStoredPilotMembership(ctx, row)
-    const stimulusHash = await stimulusExposureHash(userId, proof.bound.cases[0]!.scenarioFingerprint)
-    if (hasStoredPilotScope(row)) await retainPilotStimulusExposure(ctx, userId, proof.caseId, stimulusHash)
+    const stimulusHash = hasStoredPilotScope(row) ? await stimulusExposureHash(userId, proof.bound.cases[0]!.scenarioFingerprint) : undefined
+    if (stimulusHash) await retainPilotStimulusExposure(ctx, userId, proof.caseId, stimulusHash)
     const exposureId = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       createdAt: now, serverTime: now, learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,
-      caseId: proof.caseId, stimulusHash, purpose: 'practice', status: 'granted', projectionDigest: promptDigest,
+      caseId: proof.caseId, ...(stimulusHash ? { stimulusHash } : {}), purpose: 'practice', status: 'granted', projectionDigest: promptDigest,
       deliveryReceiptHash: await privacyDigest([policy, authority.response._id, 'prompt']), policyVersion: policy, provenanceVersion: policy })
     const responseSlotId = await ctx.db.insert('learnResponseSlots', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       scopeKind: 'v2', learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,
