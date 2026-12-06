@@ -1,0 +1,27 @@
+{
+  "GHSA-fc5q-39xc-vjpf": {
+    "package": "picomatch",
+    "tracking": "#555",
+    "trackingUrl": "https://github.com/wescodess/budds/issues/555",
+    "manifests": [
+      "package.json",
+      "workers/audio-overview/package.json",
+      "workers/laya-evaluator/package.json"
+    ],
+    "reason": "Build and test tooling only; unreachable in deployed Pages server and worker bundles (see docs/qa/dependency-audit-picomatch-2026-11-17.md).",
+    "disallowedBundlePackages": [
+      "picomatch"
+    ],
+    "disallowedBundleMarkers": [
+      "analyzeRepeatedExtglob"
+    ]
+  },
+  "GHSA-gcqx-w48m-w2h4": {
+    "package": "deepmerge",
+    "tracking": "docs/qa/dependency-audit-2026-11-05.md",
+    "manifests": [
+      "package.json"
+    ],
+    "reason": "Build-time Rollup plugin dependency only; no patched release existed when ignored."
+  }
+}

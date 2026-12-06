@@ -7,7 +7,7 @@
   },
   "packageManager": "pnpm@9.12.3",
   "scripts": {
-    "build": "node scripts/validate-env.mjs build --strict && node scripts/build.mjs && node scripts/check-build-secrets.mjs",
+    "build": "node scripts/validate-env.mjs build --strict && node scripts/build.mjs && node scripts/check-build-secrets.mjs && node scripts/check-ignored-audit-advisories.mjs --check-bundle dist/_worker.js --manifest package.json",
     "deploy": "pnpm build && pnpm dlx wrangler@4.157.0 pages deploy dist --project-name budds",
     "dev": "node scripts/dev.mjs",
     "dev:stack": "node scripts/dev-stack.mjs",
@@ -38,10 +38,12 @@
     "laya:quiz-semantic:evaluate": "node scripts/evaluate-laya-calibration.mjs",
     "typecheck": "vue-tsc --noEmit",
     "typecheck:convex": "node scripts/validate-convex-index-names.mjs && tsc --noEmit -p convex/tsconfig.json",
+    "audit:ignored:metadata": "node scripts/check-ignored-audit-advisories.mjs --metadata-only",
+    "audit:ignored:check": "node scripts/check-ignored-audit-advisories.mjs",
     "design:ratchet": "node scripts/design-ratchet.mjs",
     "lint": "eslint .",
     "lint:ci": "eslint . --max-warnings 0 && pnpm design:ratchet",
-    "verify": "pnpm lint:ci && pnpm typecheck && pnpm typecheck:convex && pnpm test && pnpm test:component && pnpm test:component:audio && pnpm audio:workflow:typecheck && pnpm audio:workflow:test && pnpm laya:evaluator:test && pnpm audit && pnpm --dir workers/audio-overview audit && pnpm --dir workers/laya-evaluator audit"
+    "verify": "pnpm lint:ci && pnpm audit:ignored:metadata && pnpm typecheck && pnpm typecheck:convex && pnpm test && pnpm test:component && pnpm test:component:audio && pnpm audio:workflow:typecheck && pnpm audio:workflow:test && pnpm laya:evaluator:test && pnpm audit && pnpm --dir workers/audio-overview audit && pnpm --dir workers/laya-evaluator audit"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1029.0",
