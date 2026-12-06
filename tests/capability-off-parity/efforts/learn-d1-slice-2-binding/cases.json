@@ -1,0 +1,82 @@
+[
+  {
+    "id": "bind-account-teaching-membership-off",
+    "entry": "convex:learnV2TeachingMembership:bindAccountTeachingMembership",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": {
+          "kind": "unavailable",
+          "reason": "unapproved_epoch"
+        }
+      },
+      "reads": []
+    }
+  },
+  {
+    "id": "scheduled-bind-account-teaching-membership-off",
+    "entry": "scheduled:convex:learnV2TeachingMembership:bindAccountTeachingMembership",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": {
+          "kind": "unavailable",
+          "reason": "unapproved_epoch"
+        }
+      },
+      "reads": []
+    }
+  },
+  {
+    "id": "pilot-retirement-clear-frontier",
+    "entry": "convex:learnV2PilotRetirement:clearInventoryFrontier",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-pilot-retirement-clear-frontier",
+    "entry": "scheduled:convex:learnV2PilotRetirement:clearInventoryFrontier",
+    "mode": "success"
+  },
+  {
+    "id": "pilot-retirement-inventory-page",
+    "entry": "convex:learnV2PilotRetirement:readActivationInventoryPage",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-pilot-retirement-inventory-page",
+    "entry": "scheduled:convex:learnV2PilotRetirement:readActivationInventoryPage",
+    "mode": "success"
+  },
+  {
+    "id": "pilot-retirement-run-batch",
+    "entry": "convex:learnV2PilotRetirement:runBatch",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-pilot-retirement-run-batch",
+    "entry": "scheduled:convex:learnV2PilotRetirement:runBatch",
+    "mode": "success"
+  },
+  {
+    "id": "pilot-retirement-resume-stale",
+    "entry": "convex:learnV2PilotRetirement:resumeStale",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-pilot-retirement-resume-stale",
+    "entry": "scheduled:convex:learnV2PilotRetirement:resumeStale",
+    "mode": "success"
+  },
+  {
+    "id": "cron-pilot-retirement-resume-stale",
+    "entry": "cron:resume stale pilot retirement",
+    "mode": "success"
+  },
+  {
+    "id": "pilot-retirement-delete-void",
+    "entry": "convex:learnV2PilotRetirement:deleteVoid",
+    "mode": "success"
+  }
+]

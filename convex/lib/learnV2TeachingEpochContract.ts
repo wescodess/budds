@@ -7,6 +7,10 @@ export const learnTeachingContractSchema = z.enum(LEARN_TEACHING_CONTRACTS)
 export type LearnTeachingContract = z.infer<typeof learnTeachingContractSchema>
 
 export const LEARN_TEACHING_EXECUTION_REF_VERSION = 'learn-v2.teaching-execution.v1'
+export const LEARN_TEACHING_MEMBERSHIP_VERSION = 'learn-v2.teaching-membership.v1'
+export const LEARN_TEACHING_ARMS = Object.freeze(['baseline', 'treatment'] as const)
+export const learnTeachingArmSchema = z.enum(LEARN_TEACHING_ARMS)
+export type LearnTeachingArm = z.infer<typeof learnTeachingArmSchema>
 
 const epochRefFields = {
   epochId: learnVersionSchema,
@@ -33,6 +37,69 @@ export const learnTeachingExecutionRefSchema = z.strictObject({
   ...epochRefFields,
 }).readonly()
 export type LearnTeachingExecutionRef = z.infer<typeof learnTeachingExecutionRefSchema>
+
+const tokenIdentifierSchema = z.string()
+  .min(1)
+  .max(512)
+  .refine(value => value.trim() === value, 'Token identifier must not have leading or trailing whitespace')
+
+export const learnTeachingMembershipSchema = z.strictObject({
+  version: z.literal(LEARN_TEACHING_MEMBERSHIP_VERSION),
+  arm: learnTeachingArmSchema,
+  epochId: epochRefFields.epochId,
+  digest: learnTeachingCanonicalDigestSchema,
+  boundAt: z.number().int().nonnegative(),
+}).readonly()
+export type LearnTeachingMembership = z.infer<typeof learnTeachingMembershipSchema>
+
+export const learnTeachingMembershipBindRequestSchema = z.strictObject({
+  tokenIdentifier: tokenIdentifierSchema,
+  arm: learnTeachingArmSchema,
+  epochId: epochRefFields.epochId,
+  digest: learnTeachingCanonicalDigestSchema,
+}).readonly()
+export type LearnTeachingMembershipBindRequest = z.infer<typeof learnTeachingMembershipBindRequestSchema>
+
+export type ObservedLearnTeachingMembership =
+  | { readonly arm: 'baseline' }
+  | { readonly arm: 'treatment', readonly ref: LearnTeachingExecutionRef }
+
+export type ObservedLearnTeachingMembershipResult =
+  | { readonly kind: 'unbound' }
+  | { readonly kind: 'valid', readonly membership: ObservedLearnTeachingMembership }
+  | { readonly kind: 'invalid' }
+
+export function sameLearnTeachingMembership(
+  existing: Pick<LearnTeachingMembership, 'arm' | 'epochId' | 'digest'>,
+  candidate: Pick<LearnTeachingMembership, 'arm' | 'epochId' | 'digest'>,
+): boolean {
+  return existing.arm === candidate.arm
+    && existing.epochId === candidate.epochId
+    && existing.digest === candidate.digest
+}
+
+export function observeLearnTeachingMembership(
+  stored: unknown,
+): ObservedLearnTeachingMembershipResult {
+  if (stored === undefined) return { kind: 'unbound' }
+  const parsed = learnTeachingMembershipSchema.safeParse(stored)
+  if (!parsed.success) return { kind: 'invalid' }
+  if (parsed.data.arm === 'baseline') {
+    return { kind: 'valid', membership: Object.freeze({ arm: 'baseline' }) }
+  }
+  return {
+    kind: 'valid',
+    membership: Object.freeze({
+      arm: 'treatment',
+      ref: learnTeachingExecutionRefSchema.parse({
+        version: LEARN_TEACHING_EXECUTION_REF_VERSION,
+        kind: 'treatment',
+        epochId: parsed.data.epochId,
+        digest: parsed.data.digest,
+      }),
+    }),
+  }
+}
 
 // Phase C continues to own the protocol, assignments and measurement policy.
 export const learnTeachingProtocolRefSchema = z.strictObject({
@@ -194,7 +261,7 @@ function canonicalJson(value: unknown): string {
 
 const epochSnapshotFields = {
   epochId: epochRefFields.epochId,
-  arm: z.enum(['baseline', 'treatment']),
+  arm: learnTeachingArmSchema,
   supportedContracts: z.array(learnTeachingContractSchema)
     .max(LEARN_TEACHING_CONTRACTS.length)
     .refine(values => new Set(values).size === values.length, 'Duplicate supported contract')

@@ -48,6 +48,13 @@ export default defineSchema({
       opportunityId: v.id('learnAssessmentOpportunities'), studySessionId: v.id('studySessions'),
       canvasThreadId: v.optional(v.id('learningThreads')), openAt: v.number(), closeAt: v.number(),
     }))),
+    learnTeachingMembership: v.optional(v.object({
+      version: v.literal('learn-v2.teaching-membership.v1'),
+      arm: v.union(v.literal('baseline'), v.literal('treatment')),
+      epochId: v.string(),
+      digest: v.string(),
+      boundAt: v.number(),
+    })),
   }).index('by_tokenIdentifier', ['tokenIdentifier'])
     .index('by_tokenIdentifier_and_hasTodayAdmissions', ['tokenIdentifier', 'hasTodayAdmissions']),
 
