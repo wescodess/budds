@@ -10356,3 +10356,16 @@ test('soundness hardening closes fake budgetLearnMutation, receipt alias/re-expo
     })
   }
 })
+
+test('pins QUIZ_GRADING_MODE to null so quiz submission parity runs with rubric grading off', async () => {
+  expect(Object.hasOwn(environment, 'QUIZ_GRADING_MODE')).toBe(true)
+  expect(environment.QUIZ_GRADING_MODE).toBeNull()
+  const observed = await withPinnedEnvironment(async () => {
+    const { isQuizGradingEnabled } = await import('../../convex/lib/quizAnswerAssessment')
+    return {
+      raw: process.env.QUIZ_GRADING_MODE,
+      enabled: isQuizGradingEnabled(),
+    }
+  })
+  expect(observed).toEqual({ raw: undefined, enabled: false })
+})
