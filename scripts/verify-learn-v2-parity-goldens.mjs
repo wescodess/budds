@@ -1,8 +1,7 @@
-import { spawn, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { cp, mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import { ORDINARY_PARITY_DEV, ORDINARY_PARITY_RECORD_MODE, ORDINARY_PARITY_TEST } from '../tests/support/ordinary-parity-contract.ts'
 
@@ -33,18 +32,24 @@ const support = [
   'tests/fixtures/learn-v2-pilot-cost',
 ]
 
-function awaitProcess(child, name) {
-  return new Promise((ok, fail) => {
-    child.once('error', fail)
-    child.once('close', (code) => code === 0 ? ok() : fail(new Error(`${name} exited with status ${code}`)))
-  })
+function runStep(command, args, options, name) {
+  const result = spawnSync(command, args, options)
+  if (result.error) throw result.error
+  if (result.status !== 0) {
+    throw new Error(result.signal ? `${name} terminated by signal ${result.signal}` : `${name} exited with status ${result.status}`)
+  }
 }
 
-const tree = await mkdtemp(join(tmpdir(), 'budds-pinned-parity-'))
+const work = await mkdtemp(join(tmpdir(), 'budds-pinned-parity-'))
+const archivePath = join(work, 'archive.tar')
+const tree = join(work, 'tree')
 try {
-  const archive = spawn('git', ['archive', ORDINARY_PARITY_DEV], { cwd: root, stdio: ['ignore', 'pipe', 'inherit'] })
-  const extract = spawn('tar', ['-xf', '-', '-C', tree], { stdio: ['pipe', 'ignore', 'inherit'] })
-  await Promise.all([awaitProcess(archive, 'git archive'), awaitProcess(extract, 'tar'), pipeline(archive.stdout, extract.stdin)])
+  await mkdir(tree)
+  runStep('git', ['archive', '--format=tar', '--output', archivePath, ORDINARY_PARITY_DEV], {
+    cwd: root, stdio: ['ignore', 'inherit', 'inherit'],
+  }, 'git archive')
+  runStep('tar', ['-xf', archivePath, '-C', tree], { stdio: ['ignore', 'inherit', 'inherit'] }, 'tar')
+  await rm(archivePath, { force: true })
   for (const path of [...suites, ...support]) {
     const target = resolve(tree, path)
     await mkdir(dirname(target), { recursive: true })
@@ -65,5 +70,5 @@ try {
   if (run.status !== 0) throw new Error(`Parity replay failed at pinned dev ${ORDINARY_PARITY_DEV}`)
   console.log(`${destination ? 'Recorded ordinary parity observations' : 'Verified ordinary parity goldens'} on dev ${ORDINARY_PARITY_DEV}`)
 } finally {
-  await rm(tree, { force: true, recursive: true })
+  await rm(work, { force: true, recursive: true })
 }
