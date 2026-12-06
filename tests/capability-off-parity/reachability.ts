@@ -8428,6 +8428,27 @@ export async function dispositionResolver(
     return [...result]
   }
 
+  // Zero-doc extraRead charges from crossed proved modules, including proved builders
+  // already present on base, for single-observation inertProof / assertInertReplay checks.
+  const inertChargesCache = new Map<string, readonly ExtraRead[]>()
+  function inertCharges(entry: Registration): ExtraRead[] {
+    const cached = inertChargesCache.get(entry.id)
+    if (cached) return [...cached]
+    const closure = provedClosure(entry)
+    const result = [...closure.crossed].sort().flatMap((module) => {
+      const status = provedModules.get(module)
+      const extraRead = status?.extraRead
+      if (!extraRead) return []
+      if (Object.keys(status.builders).length
+        && !closure.calls.some(call => call.module === module && call.proved && Boolean(status.builders[call.symbol]))) {
+        return []
+      }
+      return [extraRead]
+    })
+    inertChargesCache.set(entry.id, result)
+    return [...result]
+  }
+
   // Proof (c): every table the writer's resolved call graph can touch is measurement-plane.
   function measurementOnly(entry: Registration, tables: ReadonlySet<string>): string | undefined {
     const start = 'target' in entry ? registrations.get(entry.target) : entry
@@ -12906,5 +12927,5 @@ export async function dispositionResolver(
     return checkStatements(handlerFn.body.statements)
   }
 
-  return { affected, mayWrite, charges, measurementOnly, readOnly, scheduledRequiresAuth, emptyArrayReadOnly, provedCalls: (entry: Registration) => [...provedClosure(entry).calls] }
+  return { affected, mayWrite, charges, inertCharges, measurementOnly, readOnly, scheduledRequiresAuth, emptyArrayReadOnly, provedCalls: (entry: Registration) => [...provedClosure(entry).calls] }
 }
