@@ -507,6 +507,11 @@
     "mode": "success"
   },
   {
+    "id": "nitro-rag-chat",
+    "entry": "nitro:POST /api/rag/chat",
+    "mode": "success"
+  },
+  {
     "id": "today-get-today",
     "entry": "convex:learnV2Today:getToday",
     "mode": "success"

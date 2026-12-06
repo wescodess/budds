@@ -11,6 +11,8 @@ import { requireMeasurementCapability } from './lib/learnV2MeasurementItems'
 import { LearnAccessError } from '../shared/learn-v2-errors'
 import { helpReference } from './lib/learnV2HelpContract'
 import { writePilotCanvasManifest } from './lib/learnV2PilotCanvasManifest'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
+import { assertLegacyRouteTeachingTargetsAllowed } from './lib/learnV2TeachingRouteGuard'
 
 const routeTarget = v.object({ table: v.string(), id: v.string() })
 
@@ -31,6 +33,9 @@ export const assertRouteTarget = query({
     const targets = [...args.references.flatMap(reference => [...pilotTargets(helpReference, reference)]), ...(args.targets ?? [])]
     const marker = await pilotMarkerForTargets(ctx, identity.tokenIdentifier, targets, { routeScope: true })
     if (marker && await matchesPilotTargets(ctx, marker, targets)) throw new ConvexError({ code: PILOT_GENERATION_OFF })
+    if (HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+      await assertLegacyRouteTeachingTargetsAllowed(ctx, identity.tokenIdentifier, args.references, args.targets ?? [])
+    }
     return null
   },
 })

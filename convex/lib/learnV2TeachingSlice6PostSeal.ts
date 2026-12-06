@@ -1,10 +1,11 @@
-import type { Doc, Id } from '../_generated/dataModel'
+import type { Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../../shared/learn-v2-assessment-disclosure'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+import { getLiveFolder } from './folderAncestry'
 import { withLearnReadBudget } from './learnV2AuthorityReads'
 import { admitLearnHelpForOwner } from './learnV2HelpAdmission'
-import type { LearnHelpAdmission, LearnHelpRequest } from './learnV2HelpContract'
+import { admitHelpSchema, type LearnHelpAdmission, type LearnHelpRequest } from './learnV2HelpContract'
 import { hasStoredPilotScope } from './learnV2PilotBoundary'
 import { unavailablePostSealCitation, type PostSealCitationSource } from './learnV2PostSealCitationContract'
 import {
@@ -25,10 +26,13 @@ import {
   type LearnV2PracticeAssistanceAuthorization,
 } from './learnV2PublicContract'
 import { authorizeLearnResponseAssistanceForOwner } from './learnV2Responses'
-import { LearnTeachingUnavailableError, requireTreatmentTeachingRef } from './learnV2TeachingErrors'
+import { LearnTeachingUnavailableError, requireTreatmentTeachingRef, sameStoredTeachingRef } from './learnV2TeachingErrors'
+import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
 import {
+  extractTeachingRef,
   resolveTeachingGuardDecision,
   type InternalTeachingContinuationGuard,
+  type TeachingGuardDecision,
   type VersionedTeachingTxGuard,
 } from './learnV2TeachingSlice5Guards'
 
@@ -169,6 +173,21 @@ export async function authorizeTreatmentAssistanceInTx(
   }
 }
 
+function pinVersionedTeachingTxGuard(
+  guard: VersionedTeachingTxGuard,
+  expectedRef: StoredLearnTeachingExecutionRef,
+): VersionedTeachingTxGuard {
+  return {
+    resolveContinue(args): TeachingGuardDecision {
+      const decision = guard.resolveContinue(args)
+      if (!decision.allowed || !('teachingExecutionRef' in decision.patch)) return { allowed: false }
+      if (!sameStoredTeachingRef(decision.patch.teachingExecutionRef, expectedRef)) return { allowed: false }
+      return decision
+    },
+    hasPilotScope: row => guard.hasPilotScope(row),
+  }
+}
+
 export async function admitTreatmentHelpInTx(
   ctx: MutationCtx,
   userId: string,
@@ -176,32 +195,69 @@ export async function admitTreatmentHelpInTx(
   delivery: boolean,
   guard: VersionedTeachingTxGuard,
 ): Promise<LearnHelpAdmission | null> {
-  const references = request.scope?.references ?? []
+  const parsed = parsePublicLearnRequest(admitHelpSchema, request)
+  const references = parsed.scope?.references ?? []
   if (!references.length) return null
-  let matchedStampedAnchor = false
+  let expectedRef: StoredLearnTeachingExecutionRef | null = null
   for (const reference of references) {
+    if (reference.kind === 'folder') {
+      const folder = await ctx.db.get(reference.id)
+      if (folder && folder.userId === userId && hasStoredPilotScope(folder)) return null
+      continue
+    }
     if (reference.kind !== 'learning_void' && reference.kind !== 'thread' && reference.kind !== 'source_snapshot') continue
-    let row: Doc<'learningVoids'> | Doc<'learningThreads'> | null
-    let surface: 'canvas' | 'other' = 'other'
+    let decision: TeachingGuardDecision
     if (reference.kind === 'source_snapshot') {
       const snapshot = await ctx.db.get(reference.id)
       if (!snapshot || snapshot.userId !== userId) return null
-      row = await ctx.db.get(snapshot.learningVoidId)
+      const voidRow = await ctx.db.get(snapshot.learningVoidId)
+      if (!voidRow || voidRow.userId !== userId) return null
+      const folder = await getLiveFolder(ctx, userId, voidRow.folderId)
+      if (!folder) return null
+      decision = resolveTeachingGuardDecision(guard, {
+        rawRefs: [voidRow.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(voidRow) && !hasStoredPilotScope(folder),
+        surface: 'other',
+      })
+    } else if (reference.kind === 'learning_void') {
+      const voidRow = await ctx.db.get(reference.id)
+      if (!voidRow || voidRow.userId !== userId) return null
+      const folder = await getLiveFolder(ctx, userId, voidRow.folderId)
+      if (!folder) return null
+      decision = resolveTeachingGuardDecision(guard, {
+        rawRefs: [voidRow.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(voidRow) && !hasStoredPilotScope(folder),
+        surface: 'other',
+      })
     } else {
-      row = await ctx.db.get(reference.id)
-      surface = reference.kind === 'thread' ? 'canvas' : 'other'
+      const thread = await ctx.db.get(reference.id)
+      if (!thread || thread.userId !== userId) return null
+      if (thread.authorityKind === 'v2_mission' || thread.learningVoidId !== undefined) {
+        const parentVoid = thread.learningVoidId ? await ctx.db.get(thread.learningVoidId) : null
+        if (!parentVoid || parentVoid.userId !== userId) return null
+        const folder = await getLiveFolder(ctx, userId, parentVoid.folderId)
+        if (!folder) return null
+        decision = resolveTeachingGuardDecision(guard, {
+          rawRefs: [thread.teachingExecutionRef, parentVoid.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(thread) && !hasStoredPilotScope(parentVoid) && !hasStoredPilotScope(folder),
+          surface: 'canvas',
+        })
+      } else {
+        decision = resolveTeachingGuardDecision(guard, {
+          rawRefs: [thread.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(thread),
+          surface: 'canvas',
+        })
+      }
     }
-    if (!row || row.userId !== userId) return null
-    const decision = resolveTeachingGuardDecision(guard, {
-      rawRefs: [row.teachingExecutionRef],
-      pilotAllows: !hasStoredPilotScope(row),
-      surface,
-    })
-    if (!decision.allowed) return null
-    matchedStampedAnchor = true
+    const ref = extractTeachingRef(decision)
+    if (!ref) return null
+    if (expectedRef && !sameStoredTeachingRef(expectedRef, ref)) return null
+    expectedRef = ref
   }
-  if (!matchedStampedAnchor) return null
-  return await admitLearnHelpForOwner(ctx, userId, request, delivery, null, guard)
+  if (!expectedRef) return null
+  const pinnedGuard = pinVersionedTeachingTxGuard(guard, expectedRef)
+  return await admitLearnHelpForOwner(ctx, userId, parsed, delivery, null, pinnedGuard)
 }
 
 export async function publishTreatmentPostSealTeachingInternalInTx(

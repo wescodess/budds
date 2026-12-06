@@ -52724,6 +52724,564 @@
     },
     {
       "base": {
+        "fields": [
+          {
+            "after": {
+              "_creationTime": 1790856000000.0254,
+              "_id": "0000000000010026rateLimitBuckets",
+              "count": 1,
+              "expiresAt": 1790856060000,
+              "key": "https://backend.parity.invalid|0000000000000000000000010001user::rag.chat",
+              "route": "rag.chat",
+              "userId": "https://backend.parity.invalid|0000000000000000000000010001user",
+              "windowStartedAt": 1790856000000
+            },
+            "at": [
+              "",
+              "rateLimitBuckets",
+              "0000000000010026rateLimitBuckets"
+            ]
+          }
+        ],
+        "outbound": [
+          {
+            "body": "eyJxdWVyeSI6IkV4cGxhaW4gZXF1YWwgZ3JvdXBzIiwibWF4X251bV9yZXN1bHRzIjo1MCwic2NvcmVfdGhyZXNob2xkIjowLjA1LCJmaWx0ZXJzIjp7InR5cGUiOiJlcSIsImtleSI6InVzZXJpZCIsInZhbHVlIjoiaHR0cHM6Ly9iYWNrZW5kLnBhcml0eS5pbnZhbGlkfDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTAwMDF1c2VyIn19",
+            "headers": [
+              [
+                "authorization",
+                "Bearer ci-only-ai-search-token-00000000"
+              ],
+              [
+                "content-type",
+                "application/json"
+              ]
+            ],
+            "method": "POST",
+            "url": "https://api.cloudflare.com/client/v4/accounts/ci-only-cf-account-000000000000/autorag/rags/ci-only-ai-search/search"
+          },
+          {
+            "body": "eyJtb2RlbCI6Im9wZW5haS9ncHQtNG8tbWluaSIsIm1lc3NhZ2VzIjpbeyJyb2xlIjoic3lzdGVtIiwiY29udGVudCI6IllvdSBhcmUgYSBoZWxwZnVsIGFzc2lzdGFudCB0aGF0IGFuc3dlcnMgcXVlc3Rpb25zIGJhc2VkIG9uIHRoZSBwcm92aWRlZCBjb250ZXh0LlxuVXNlIHRoZSBjb250ZXh0IGJlbG93IHRvIGFuc3dlciB0aGUgdXNlcidzIHF1ZXN0aW9uIGFjY3VyYXRlbHkuXG5JZiB0aGUgY29udGV4dCBkb2Vzbid0IGNvbnRhaW4gZW5vdWdoIGluZm9ybWF0aW9uIHRvIGFuc3dlciwgc2F5IHNvIGNsZWFybHkuXG5XaGVuIGNpdGluZyBzb3VyY2VzLCB1c2UgaW5saW5lIG51bWJlcmVkIHJlZmVyZW5jZXMgbGlrZSBbMV0sIFsyXSwgZXRjLiBjb3JyZXNwb25kaW5nIHRvIHRoZSBwcm92aWRlZCBzb3VyY2UgcGFzc2FnZXMuIEVhY2ggbnVtYmVyIG1hcHMgdG8gdGhlIHNvdXJjZSBwYXNzYWdlIGF0IHRoYXQgaW5kZXguXG5Vc2Ugb25seSB0aGUgW05dIGZvcm1hdCBmb3IgY2l0YXRpb25zLlxuRG8gbm90IHdyaXRlIGNpdGF0aW9ucyBhcyAoU291cmNlIDEpLCBTb3VyY2UgMSwgb3IgW1NvdXJjZSAxOiBmaWxlbmFtZV0uXG5EbyBub3QgaW5jbHVkZSBhIHRyYWlsaW5nIFwiUmVmZXJlbmNlc1wiIG9yIFwiU291cmNlc1wiIHNlY3Rpb24gaW4gdGhlIGFuc3dlci5cbkRvIG5vdCByZXBlYXQgc291cmNlIGZpbGVuYW1lcyBpbiB0aGUgYW5zd2VyIGJvZHkgdW5sZXNzIHRoZSB1c2VyIGV4cGxpY2l0bHkgYXNrcyBmb3IgdGhlbS4ifSx7InJvbGUiOiJ1c2VyIiwiY29udGVudCI6IkV4cGxhaW4gZXF1YWwgZ3JvdXBzIn1dLCJ0ZW1wZXJhdHVyZSI6MC43LCJtYXhfdG9rZW5zIjoyMDQ4LCJzdHJlYW0iOmZhbHNlfQ==",
+            "headers": [
+              [
+                "authorization",
+                "Bearer ci-only-openrouter-key-0000000000"
+              ],
+              [
+                "content-type",
+                "application/json"
+              ]
+            ],
+            "method": "POST",
+            "url": "https://gateway.ai.cloudflare.com/v1/ci-only-cf-account-000000000000/ci-only-ai-gateway/openrouter/v1/chat/completions"
+          }
+        ],
+        "outcome": {
+          "body": "eyJhbnN3ZXIiOiJObyBtYXRjaGluZyBleGNlcnB0cyBmb3VuZC4iLCJwcm92ZW5hbmNlIjp7InZlcnNpb24iOiJsZWFybi12Mi5tZXNzYWdlLXByb3ZlbmFuY2UudjMiLCJzY29wZSI6InVua25vd24iLCJyZWZlcmVuY2VzIjpudWxsLCJzaWduYXR1cmUiOiJhZjMxYTc0NGFmNjkyYzFlZWEyY2U5Yjc2YmIwNjc3ZGEyYjk4NTE4NjZkZDk4MTgxNzg5ZDA5N2JlYTkxMjM0In0sIm1vZGVsIjoib3BlbmFpL2dwdC00by1taW5pIiwidXNhZ2UiOnsicHJvbXB0X3Rva2VucyI6MTAsImNvbXBsZXRpb25fdG9rZW5zIjo2LCJ0b3RhbF90b2tlbnMiOjE2fSwic291cmNlcyI6W119",
+          "headers": [
+            [
+              "content-type",
+              "application/json"
+            ]
+          ],
+          "kind": "http",
+          "status": 200
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "documents.by_userId_and_folderId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folders.by_userId_and_parentId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "rateLimitBuckets.by_key"
+          },
+          {
+            "bytes": 177,
+            "component": "betterAuth",
+            "documents": 1,
+            "range": true,
+            "source": "user.by_id"
+          },
+          {
+            "bytes": 187,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_id"
+          },
+          {
+            "bytes": 204,
+            "component": "betterAuth",
+            "documents": 1,
+            "range": true,
+            "source": "session.token"
+          },
+          {
+            "bytes": 3803,
+            "component": "betterAuth",
+            "documents": 1,
+            "range": true,
+            "source": "jwks.by_creation_time"
+          }
+        ],
+        "scheduled": 0,
+        "writes": 1
+      },
+      "definition": {
+        "entry": "nitro:POST /api/rag/chat",
+        "id": "nitro-rag-chat",
+        "mode": "success"
+      },
+      "initial": {
+        "commitTime": "1790856000000000005",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.0244,
+            "nextDocId": 10026,
+            "nextQueryId": 4,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Slice 4 canvas sources",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                }
+              },
+              "learnBlueprintRevisions": {
+                "000010004learnBlueprintRevisions": {
+                  "_creationTime": 1790856000000.004,
+                  "_id": "000010004learnBlueprintRevisions",
+                  "blueprintId": "00000000000010003learnBlueprints",
+                  "createdAt": 1790856000000,
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "recordRevision": 3,
+                  "revision": 1,
+                  "status": "accepted",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                }
+              },
+              "learnBlueprints": {
+                "00000000000010003learnBlueprints": {
+                  "_creationTime": 1790856000000.003,
+                  "_id": "00000000000010003learnBlueprints",
+                  "createdAt": 1790856000000,
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "revision": 1,
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                }
+              },
+              "learnClaimSupports": {
+                "00000000010019learnClaimSupports": {
+                  "_creationTime": 1790856000000.0186,
+                  "_id": "00000000010019learnClaimSupports",
+                  "confidence": 0.95,
+                  "conflictStatus": "clear",
+                  "entailment": "entailed",
+                  "evidenceStatus": "evidence_available",
+                  "sessionContentClaimId": "000000010018sessionContentClaims",
+                  "sourceExcerptId": "0000000010017learnSourceExcerpts",
+                  "sourceSnapshotId": "000000010015learnSourceSnapshots",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                },
+                "00000000010025learnClaimSupports": {
+                  "_creationTime": 1790856000000.0244,
+                  "_id": "00000000010025learnClaimSupports",
+                  "confidence": 0.95,
+                  "conflictStatus": "clear",
+                  "entailment": "entailed",
+                  "evidenceStatus": "evidence_available",
+                  "sessionContentClaimId": "000000010024sessionContentClaims",
+                  "sourceExcerptId": "0000000010023learnSourceExcerpts",
+                  "sourceSnapshotId": "000000010021learnSourceSnapshots",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                }
+              },
+              "learnObjectiveSources": {
+                "00000010016learnObjectiveSources": {
+                  "_creationTime": 1790856000000.0156,
+                  "_id": "00000010016learnObjectiveSources",
+                  "coverage": "strong",
+                  "objectiveId": "00000000000010005learnObjectives",
+                  "sourceSnapshotId": "000000010015learnSourceSnapshots",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                },
+                "00000010022learnObjectiveSources": {
+                  "_creationTime": 1790856000000.0215,
+                  "_id": "00000010022learnObjectiveSources",
+                  "coverage": "strong",
+                  "objectiveId": "00000000000010005learnObjectives",
+                  "sourceSnapshotId": "000000010021learnSourceSnapshots",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                }
+              },
+              "learnObjectives": {
+                "00000000000010005learnObjectives": {
+                  "_creationTime": 1790856000000.005,
+                  "_id": "00000000000010005learnObjectives",
+                  "assessmentContract": {
+                    "criteria": [
+                      {
+                        "description": "Accurate explanation.",
+                        "key": "accuracy",
+                        "weightPercent": 100
+                      }
+                    ],
+                    "instructions": "Explain from the evidence.",
+                    "kind": "machine_checkable",
+                    "passingScorePercent": 80,
+                    "responseFormat": "short_text",
+                    "version": "learn-v2.assessment.v1"
+                  },
+                  "blueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "order": 0,
+                  "title": "Explain gravity",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                }
+              },
+              "learnSourceExcerpts": {
+                "0000000010017learnSourceExcerpts": {
+                  "_creationTime": 1790856000000.0166,
+                  "_id": "0000000010017learnSourceExcerpts",
+                  "excerpt": "Gravity attracts masses.",
+                  "locator": "p:1",
+                  "rightsStatus": "permitted",
+                  "sourceSnapshotId": "000000010015learnSourceSnapshots",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                },
+                "0000000010023learnSourceExcerpts": {
+                  "_creationTime": 1790856000000.0225,
+                  "_id": "0000000010023learnSourceExcerpts",
+                  "excerpt": "Earth attracts nearby apples.",
+                  "locator": "p:2",
+                  "rightsStatus": "permitted",
+                  "sourceSnapshotId": "000000010021learnSourceSnapshots",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                }
+              },
+              "learnSourceIdentities": {
+                "00000010014learnSourceIdentities": {
+                  "_creationTime": 1790856000000.0137,
+                  "_id": "00000010014learnSourceIdentities",
+                  "externalKey": "gravity-source",
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "origin": "user_url",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                },
+                "00000010020learnSourceIdentities": {
+                  "_creationTime": 1790856000000.0195,
+                  "_id": "00000010020learnSourceIdentities",
+                  "externalKey": "apple-source",
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "origin": "user_url",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                }
+              },
+              "learnSourceSnapshots": {
+                "000000010015learnSourceSnapshots": {
+                  "_creationTime": 1790856000000.0146,
+                  "_id": "000000010015learnSourceSnapshots",
+                  "blueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "conflictStatus": "clear",
+                  "createdAt": 1790856000000,
+                  "effectiveStatus": "user_accepted",
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "recordRevision": 1,
+                  "revision": 1,
+                  "rightsStatus": "permitted",
+                  "sourceIdentityId": "00000010014learnSourceIdentities",
+                  "status": "user_accepted",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                },
+                "000000010021learnSourceSnapshots": {
+                  "_creationTime": 1790856000000.0205,
+                  "_id": "000000010021learnSourceSnapshots",
+                  "blueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "conflictStatus": "clear",
+                  "createdAt": 1790856000000,
+                  "effectiveStatus": "user_accepted",
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "recordRevision": 1,
+                  "revision": 1,
+                  "rightsStatus": "permitted",
+                  "sourceIdentityId": "00000010020learnSourceIdentities",
+                  "status": "user_accepted",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                }
+              },
+              "learningVoids": {
+                "0000000000000010002learningVoids": {
+                  "_creationTime": 1790856000000.002,
+                  "_id": "0000000000000010002learningVoids",
+                  "activeBlueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "createdAt": 1790856000000,
+                  "folderId": "0000000000000000000010001folders",
+                  "revision": 1,
+                  "status": "active",
+                  "title": "Explain gravity",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                }
+              },
+              "sessionContent": {
+                "000000000000010009sessionContent": {
+                  "_creationTime": 1790856000000.0088,
+                  "_id": "000000000000010009sessionContent",
+                  "assessmentRubricSnapshot": "{\"version\":\"learn-v2.assessment.v1\",\"kind\":\"machine_checkable\",\"responseFormat\":\"short_text\",\"instructions\":\"Explain from the evidence.\",\"passingScorePercent\":80,\"criteria\":[{\"key\":\"accuracy\",\"description\":\"Accurate explanation.\",\"weightPercent\":100}]}",
+                  "blueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "createdAt": 1790856000000,
+                  "generatorVersion": "learn-v2.session-content.v1",
+                  "inputDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "objectiveId": "00000000000010005learnObjectives",
+                  "providerModel": "test/mastery-model",
+                  "publishedAt": 1790856000000,
+                  "revision": 1,
+                  "status": "published",
+                  "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+                  "studySessionId": "0000000000000010008studySessions",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                }
+              },
+              "sessionContentBlocks": {
+                "000000010010sessionContentBlocks": {
+                  "_creationTime": 1790856000000.0098,
+                  "_id": "000000010010sessionContentBlocks",
+                  "claimOrdersJson": "[0]",
+                  "content": "Gravity attracts masses.",
+                  "kind": "explanation",
+                  "order": 0,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                },
+                "000000010011sessionContentBlocks": {
+                  "_creationTime": 1790856000000.0107,
+                  "_id": "000000010011sessionContentBlocks",
+                  "claimOrdersJson": "[0,1]",
+                  "content": "Explain why an apple falls.",
+                  "kind": "independent_application",
+                  "order": 1,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                },
+                "000000010012sessionContentBlocks": {
+                  "_creationTime": 1790856000000.0117,
+                  "_id": "000000010012sessionContentBlocks",
+                  "claimOrdersJson": "[0]",
+                  "content": "The apple accelerates toward Earth.",
+                  "kind": "worked_example",
+                  "order": 2,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                },
+                "000000010013sessionContentBlocks": {
+                  "_creationTime": 1790856000000.0127,
+                  "_id": "000000010013sessionContentBlocks",
+                  "claimOrdersJson": "[0]",
+                  "content": "Think about mass and distance.",
+                  "kind": "faded_example",
+                  "order": 3,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                }
+              },
+              "sessionContentClaims": {
+                "000000010018sessionContentClaims": {
+                  "_creationTime": 1790856000000.0176,
+                  "_id": "000000010018sessionContentClaims",
+                  "claim": "Gravity attracts masses.",
+                  "confidence": 0.95,
+                  "order": 0,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                },
+                "000000010024sessionContentClaims": {
+                  "_creationTime": 1790856000000.0234,
+                  "_id": "000000010024sessionContentClaims",
+                  "claim": "Earth attracts nearby apples.",
+                  "confidence": 0.95,
+                  "order": 1,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                }
+              },
+              "studyPlanRevisions": {
+                "00000000010007studyPlanRevisions": {
+                  "_creationTime": 1790856000000.0068,
+                  "_id": "00000000010007studyPlanRevisions",
+                  "acceptedAt": 1790856000000,
+                  "blueprintRecordRevision": 3,
+                  "blueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "createdAt": 1790856000000,
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "recordRevision": 5,
+                  "revision": 1,
+                  "status": "accepted",
+                  "studyPlanId": "0000000000000000010006studyPlans",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                }
+              },
+              "studyPlans": {
+                "0000000000000000010006studyPlans": {
+                  "_creationTime": 1790856000000.0059,
+                  "_id": "0000000000000000010006studyPlans",
+                  "activeRevisionId": "00000000010007studyPlanRevisions",
+                  "createdAt": 1790856000000,
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "revision": 1,
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                }
+              },
+              "studySessions": {
+                "0000000000000010008studySessions": {
+                  "_creationTime": 1790856000000.0078,
+                  "_id": "0000000000000010008studySessions",
+                  "primaryObjectiveId": "00000000000010005learnObjectives",
+                  "revision": 2,
+                  "scheduledEndAt": 1790857800000,
+                  "scheduledStartAt": 1790855999000,
+                  "status": "ready",
+                  "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+                  "timezone": "UTC",
+                  "userId": "https://backend.parity.invalid|0000000000000000000000010001user"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnAdaptiveExperienceEntitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://backend.parity.invalid|0000000000000000000000010001user"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 1790856000000.002,
+            "nextDocId": 10003,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "jwks": {
+                "0000000000000000000000010000jwks": {
+                  "_creationTime": 1790856000000,
+                  "_id": "0000000000000000000000010000jwks",
+                  "alg": "RS256",
+                  "createdAt": 1790856000000,
+                  "privateKey": "\"1ed38fa0fa826eaa74203a5d6d398a32daf88a3a58a6740c1f4d6db1215cd9f3ea195bc6102df7c945389b927b7d5dd0031f8ab4ef3413ce45723857c9f73e42dc95b5d81a11cd853c7ca5dc8c8e63abeaf24eb4cca7bb08f5ebcda8fc0719b05eee31b6162ad79bd9787635f7b76023dc20e72f1cd9d49d11313b6b3be7fdd07b7a8e89037de4696fa5af051d0667d56102d5ac3ff79df77e75d180415b404534d7308eeb1d88bc3cf6812801a1dc3bb400c2b792be5c9265e3dad174c3974a3118e1bb6e90515e15c28b8c2628d55d4c8a6db408825908f91bd342d83386e29d96a7f9785ca64bea1d00fc734b0c5f9ede5891d27d372309fac9519dbe2701a36dd2809ebf4251f10e5448150071d5a7c3f3e3f4cc72e9234656ffb288b8a4a8ba29ca67835635c90118e635ac8159ee5010c1d7c3ca43d4556eb37b2020dc09dfd409a60e521bbee88afa0dce8f60d2361820375a70e0039053e37cf1c06f4f9c373e2d2459c5386267e752497451ac5638a2cc5cb277cd3a18a380aa99e1d709e85d9a39c95f60323ea6311ae1f0a381e3ad62333160390f1a4e43f196a955324e7c3fa11ca69095d211d788fca3faf47b5b6fed5058ab28448ef842a1d52ab058c897b43242df66cb649d88c1081891f890d36da79cce5c7066f500388b44665e072b31adf2fd10ba3d3b33a9bce9ad0bc6e0df43bc117640ad7f402d4f729bad5f46e4e51fd23076a3d7b7d3f896635991e835e19283f85fb973331102f798d31ed1d4a074516c263d517d941507c3ba7a033b32596e91a4143cd2d4bf7792051fb69970fb3d8e4007c9e8f36e421c3f0552cdbce406b24c5100decea513fe0f92f32745ac505d5a647086bf7b63fb5030d983a511a58f9dae6338d578c6b0c13549e16ee27d5ef61b0196920207d80814a1294a2140dc34c97a1ae13ee5468bfac8ce7a64ffccfe1645445040a77e3dbe902d31082e8edb27d5cbc2e73833cf91580fc61284375752a09465b5572bfaf8270d66f0176236330a171f2a32ea848a5d9a6d9bde06913f6b604098d580eb70bfff1769821ca29d06ddfe365731f69127aec7b97e08c400aedc438aaf9316f041a73778dca48b4fcfc0bb9e22f660fd4eb5c171975c6da1799d2b1624e01942f6c9a3d738274011c04495a5b53adc865e0672ad73f193f88c4c449a8b334b4c99449bffbfc646f77b139003c9220e8a690342ca2d96ff72333ad90e9a1260b001313b6d582d5238abb5b2acd8b123c93a7c8444c0c5a3a947843437468aa53b7dc1d693aab0dc227e5d0266e7a5a8bd2136e576ddd2b6d5e1956f524103d117796bc90174fcf8ba42bd231f70afe0a128b087221ab27c95d163b7e52c15bbd2d981c9c63715e9f79ac7791a0cd69f1064eb0ca6f9995287248eacbbd9f01dba7ecff861602171d8e58acd06bbe53cce23101ab26d40fb296fcf48bac0dc69fb1ec371cf723b5e8334f59d611cf33ef2c8bf5ebc13b5472e1af8adb51422e238c5a9262eb6d88ab65b8ce874b239866a9aff13cbd29e1d4a7a7285f3c3f03c4717836111107501c959be0f44dd2a2a3fcd00c2b6381ab41671e509cb2164afe1b03bbe6150ed49e296a1bd557eb1d2d20a8ff3fd09e6b5855d619379167364f0e6eb55f6b535d371b9ca6f65dde4f80f0b175451404a5ad15cc17f208bd02f9441505018b6e00871009da3f18b854c7fd23f554815091d694a84555f22f3dbe1e22db71489fc9d3bc790b09428df64ab801b33b490c3c10d2fcdce5c9494c09c05bb05dfd0e67a3cd472ba515f84f70c77962559cdb48a6632cf899355d6e4100df5850eaf1d4ef59f6cb84e0242785836fd89a9b4f9963876c2fc1f3512002532a4eed1d223e29b1519a956060d94ca3a9d530f44425af079865a9cc5d2546c07d48427723ad2dc91cc955b50e06ba9adc10c33dff1c27bf456e4fcf880643f2423dd0af32507c8be713d89c5da632ed2b86f09931a98b257b3be96495239807c54553ee100d71bf5b78c3689e0b9005bb6ff49d30ebdc384f5d34f02fc5cf88ebf267793fa36c34967e642b70be202da6d5f7bc2d8871e8edd4a62aa13903afef95ce494c3c679cf52d2dcbd25cf87b040ea0fa23be52211c8b5a1f425f71a34d4268d9992fb2fbd6be1e6f48d9e8c5a3be26ea0a4d6e3ce7679119c42e99b0498313b4cbd7f9df10f5858baeb2d1764dc92355becf90db0f02c2c891ecbd51f66b508e7dbcd588fb24488a318bb09cb4c3dca1842f264f1d16c492c02b1b91543b5814f70d1f0f42506c6dca8789cf268322015d48266ece51234912d1bde35edc8\"",
+                  "publicKey": "{\"kty\":\"RSA\",\"n\":\"kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAwABYwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACtd9dDRVMT9wHTWsJiSwnw\",\"e\":\"AQAB\"}"
+                }
+              },
+              "session": {
+                "0000000000000000000010002session": {
+                  "_creationTime": 1790856000000.002,
+                  "_id": "0000000000000000000010002session",
+                  "createdAt": 1790856000000,
+                  "expiresAt": 1793448000000,
+                  "token": "s5-ordinary-parity-session-token-01",
+                  "updatedAt": 1790856000000,
+                  "userId": "0000000000000000000000010001user"
+                }
+              },
+              "user": {
+                "0000000000000000000000010001user": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000000010001user",
+                  "createdAt": 1790856000000,
+                  "email": "slice5-ordinary@parity.invalid",
+                  "emailVerified": true,
+                  "name": "Ordinary learner",
+                  "updatedAt": 1790856000000
+                }
+              }
+            }
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "issuer": "https://backend.parity.invalid",
+          "name": "Ordinary learner",
+          "subject": "0000000000000000000000010001user",
+          "tokenIdentifier": "https://backend.parity.invalid|0000000000000000000000010001user"
+        },
+        "outbound": [
+          {
+            "body": "{\"success\":true,\"result\":{\"search_query\":\"Explain equal groups\",\"data\":[]}}",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "method": "POST",
+            "status": 200,
+            "urlPrefix": "https://api.cloudflare.com/client/v4/accounts/ci-only-cf-account-000000000000/autorag/rags/ci-only-ai-search/search"
+          },
+          {
+            "body": "{\"id\":\"gen-rag-parity-1\",\"model\":\"openai/gpt-4o-mini\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"No matching excerpts found.\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":6,\"total_tokens\":16}}",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "method": "POST",
+            "status": 200,
+            "urlPrefix": "https://gateway.ai.cloudflare.com/"
+          }
+        ],
+        "request": {
+          "body": "{\"query\":\"Explain equal groups\",\"model\":\"openai/gpt-4o-mini\",\"folderId\":\"0000000000000000000010001folders\",\"stream\":false,\"scope\":{\"folderIds\":[\"0000000000000000000010001folders\"]}}",
+          "headers": {
+            "content-type": "application/json",
+            "cookie": "__Secure-better-auth.session_token=s5-ordinary-parity-session-token-01.31%2Fl6JCaXLRj8ub6oXZonm8pk%2FyrOqzcTMk9aZX4uF8%3D",
+            "origin": "https://budds.parity.invalid"
+          },
+          "method": "POST",
+          "path": "/api/rag/chat"
+        }
+      }
+    },
+    {
+      "base": {
         "fields": [],
         "outbound": [],
         "outcome": {
@@ -184496,6 +185054,391 @@
         }
       },
       "module": "convex/lib/learnV2Measurement.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "ok": true,
+            "status": "ordinary"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "definePilotRoute",
+        "id": "define-pilot-route-return"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "server/utils/pilot-space-route.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "probe-route-error"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "definePilotRoute",
+        "id": "define-pilot-route-error"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "server/utils/pilot-space-route.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "calls": []
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "createPilotInputGuard",
+        "id": "create-pilot-input-guard-empty",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "server/utils/pilot-space-route.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "calls": [
+              {
+                "references": [],
+                "targets": [
+                  {
+                    "id": "0000000000000000000010001folders",
+                    "table": "folders"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "folderId": {
+                "fieldType": {
+                  "tableName": "folders",
+                  "type": "id"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "createPilotInputGuard",
+        "id": "create-pilot-input-guard-folder",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|d1-slice-5-proved"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "d1-slice5-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|d1-slice-5-proved"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "folderId": "0000000000000000000010001folders"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|d1-slice-5-proved"
+        }
+      },
+      "module": "server/utils/pilot-space-route.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "calls": []
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "createHelpAdmissionGuard",
+        "id": "help-admission-guard-empty-off",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "server/utils/learn-v2-help-admission.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "calls": [
+              {
+                "references": [
+                  {
+                    "id": "0000000000000000000010001folders",
+                    "kind": "folder"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "folderId": {
+                "fieldType": {
+                  "tableName": "folders",
+                  "type": "id"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "createHelpAdmissionGuard",
+        "id": "help-admission-guard-folder-off",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|d1-slice-5-proved"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "d1-slice5-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|d1-slice-5-proved"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "folderId": "0000000000000000000010001folders"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|d1-slice-5-proved"
+        }
+      },
+      "module": "server/utils/learn-v2-help-admission.ts"
     }
   ],
   "provedModules": [
@@ -185255,6 +186198,47 @@
         }
       ],
       "module": "convex/lib/learnV2Measurement.ts"
+    },
+    {
+      "cases": [
+        {
+          "export": "definePilotRoute",
+          "id": "define-pilot-route-return"
+        },
+        {
+          "export": "definePilotRoute",
+          "id": "define-pilot-route-error"
+        },
+        {
+          "export": "createPilotInputGuard",
+          "id": "create-pilot-input-guard-empty",
+          "kind": "query"
+        },
+        {
+          "export": "createPilotInputGuard",
+          "id": "create-pilot-input-guard-folder",
+          "kind": "query"
+        }
+      ],
+      "module": "server/utils/pilot-space-route.ts",
+      "routeWrappers": [
+        "definePilotRoute"
+      ]
+    },
+    {
+      "cases": [
+        {
+          "export": "createHelpAdmissionGuard",
+          "id": "help-admission-guard-empty-off",
+          "kind": "query"
+        },
+        {
+          "export": "createHelpAdmissionGuard",
+          "id": "help-admission-guard-folder-off",
+          "kind": "query"
+        }
+      ],
+      "module": "server/utils/learn-v2-help-admission.ts"
     }
   ],
   "registrations": [

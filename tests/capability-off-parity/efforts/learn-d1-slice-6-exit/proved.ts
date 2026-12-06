@@ -12,6 +12,8 @@ import type * as measurementDueWork from '../../../../convex/lib/learnV2Measurem
 import type * as assessmentDisclosure from '../../../../convex/lib/learnV2AssessmentDisclosure'
 import type * as delayedDelivery from '../../../../convex/lib/learnV2DelayedDelivery'
 import type * as measurement from '../../../../convex/lib/learnV2Measurement'
+import type * as nitroHelpAdmission from '../../../../server/utils/learn-v2-help-admission'
+import type * as pilotSpaceRoute from '../../../../server/utils/pilot-space-route'
 import type { Doc, Id } from '../../../../convex/_generated/dataModel'
 import type { ActionCtx, MutationCtx, QueryCtx } from '../../../../convex/_generated/server'
 import type { Backend } from '../../convex-test-adapter'
@@ -1562,6 +1564,103 @@ export const provedModules: readonly ProvedModule[] = [
           const session = (await ctx.db.get(args.sessionId))!
           const assignment = { _id: missingId('learnMeasurementAssignments'), userId: PROVED_USER_ID, flow: 'v2_today' as const, objectiveId: session.primaryObjectiveId } as unknown as Parameters<typeof measurement.learnMeasurementInstructionBlock>[2]
           return await target(ctx, PROVED_USER_ID, assignment, session)
+        },
+      },
+    ],
+  },
+  {
+    module: 'server/utils/pilot-space-route.ts',
+    routeWrappers: ['definePilotRoute'],
+    cases: [
+      {
+        id: 'define-pilot-route-return',
+        export: 'definePilotRoute',
+        handler: async () => ({ ok: true, status: 'ordinary' }),
+      },
+      {
+        id: 'define-pilot-route-error',
+        export: 'definePilotRoute',
+        handler: async () => {
+          throw new Error('probe-route-error')
+        },
+      },
+      {
+        id: 'create-pilot-input-guard-empty',
+        export: 'createPilotInputGuard',
+        kind: 'query',
+        args: {},
+        handler: async (_ctx: QueryCtx, _args: Record<string, never>, target: typeof pilotSpaceRoute.createPilotInputGuard) => {
+          const calls: unknown[] = []
+          const client = {
+            query: async (_ref: unknown, queryArgs: unknown) => {
+              calls.push(queryArgs)
+              return null
+            },
+          }
+          const guard = target(client as never, {})
+          await guard()
+          return { calls }
+        },
+      },
+      {
+        id: 'create-pilot-input-guard-folder',
+        export: 'createPilotInputGuard',
+        kind: 'query',
+        args: { folderId: v.id('folders') },
+        setup: seedFolder,
+        handler: async (_ctx: QueryCtx, args: { folderId: Id<'folders'> }, target: typeof pilotSpaceRoute.createPilotInputGuard) => {
+          const calls: unknown[] = []
+          const client = {
+            query: async (_ref: unknown, queryArgs: unknown) => {
+              calls.push(queryArgs)
+              return null
+            },
+          }
+          const guard = target(client as never, { folders: args.folderId })
+          await guard()
+          return { calls }
+        },
+      },
+    ],
+  },
+  {
+    module: 'server/utils/learn-v2-help-admission.ts',
+    cases: [
+      {
+        id: 'help-admission-guard-empty-off',
+        export: 'createHelpAdmissionGuard',
+        kind: 'query',
+        args: {},
+        handler: async (_ctx: QueryCtx, _args: Record<string, never>, target: typeof nitroHelpAdmission.createHelpAdmissionGuard) => {
+          const calls: string[] = []
+          const client = {
+            query: async () => {
+              calls.push('query')
+              return null
+            },
+          }
+          const guard = target({} as never, { kind: 'chat', scope: null }, client as never)
+          await guard()
+          return { calls }
+        },
+      },
+      {
+        id: 'help-admission-guard-folder-off',
+        export: 'createHelpAdmissionGuard',
+        kind: 'query',
+        args: { folderId: v.id('folders') },
+        setup: seedFolder,
+        handler: async (_ctx: QueryCtx, args: { folderId: Id<'folders'> }, target: typeof nitroHelpAdmission.createHelpAdmissionGuard) => {
+          const calls: unknown[] = []
+          const client = {
+            query: async (_ref: unknown, queryArgs: unknown) => {
+              calls.push(queryArgs)
+              return null
+            },
+          }
+          const guard = target({} as never, { kind: 'chat', scope: { references: [{ kind: 'folder', id: args.folderId }] } }, client as never)
+          await guard()
+          return { calls }
         },
       },
     ],

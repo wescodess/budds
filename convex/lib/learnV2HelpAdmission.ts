@@ -18,10 +18,12 @@ import { isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded }
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, admitHelpSchema, helpReference,
   type LearnHelpAdmission, type LearnHelpRequest, type LearnHelpReference, type ScopedHelpAdmission } from './learnV2HelpContract'
 import { observedLearnHelpDenialSchema, type DeniedHelpAdmission, type ObservedLearnHelpDenial } from './learnV2TeachingMutationContract'
+import { getLiveFolder } from './folderAncestry'
 import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './learnV2TeachingEpochFlag'
+import { sameStoredTeachingRef } from './learnV2TeachingErrors'
 import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
-import { resolveTeachingGuardDecision, type AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
+import { extractTeachingRef, resolveTeachingGuardDecision, type AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 
 function resolveRowTeachingRef(guard: AnyTeachingTxGuard, row: Doc<'learnAssessmentOpportunities'>): StoredLearnTeachingExecutionRef | null {
   if (row.teachingExecutionRef === undefined) return null
@@ -38,28 +40,75 @@ async function directTeachingScopeAllowed(
   teachingGuard?: AnyTeachingTxGuard,
 ): Promise<boolean> {
   if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) return true
+  let expectedRef: StoredLearnTeachingExecutionRef | null = null
   for (const reference of references) {
     if (reference.kind !== 'learning_void' && reference.kind !== 'thread' && reference.kind !== 'source_snapshot') continue
-    let row: Doc<'learningVoids'> | Doc<'learningThreads'> | null
-    let surface: 'canvas' | 'other' = 'other'
     if (reference.kind === 'source_snapshot') {
       const snapshot = await ctx.db.get(reference.id)
       if (!snapshot || snapshot.userId !== userId) continue
-      row = await ctx.db.get(snapshot.learningVoidId)
+      const voidRow = await ctx.db.get(snapshot.learningVoidId)
+      if (!voidRow || voidRow.userId !== userId) continue
+      if (!teachingGuard) {
+        if (!isLegacyTeachingAllowed([voidRow.teachingExecutionRef], { surface: 'other' })) return false
+      } else {
+        const folder = await getLiveFolder(ctx, userId, voidRow.folderId)
+        if (!folder) return false
+        const ref = extractTeachingRef(resolveTeachingGuardDecision(teachingGuard, {
+          rawRefs: [voidRow.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(voidRow) && !hasStoredPilotScope(folder),
+          surface: 'other',
+        }))
+        if (!ref || (expectedRef && !sameStoredTeachingRef(expectedRef, ref))) return false
+        expectedRef = ref
+      }
+    } else if (reference.kind === 'learning_void') {
+      const voidRow = await ctx.db.get(reference.id)
+      if (!voidRow || voidRow.userId !== userId) continue
+      if (!teachingGuard) {
+        if (!isLegacyTeachingAllowed([voidRow.teachingExecutionRef], { surface: 'other' })) return false
+      } else {
+        const folder = await getLiveFolder(ctx, userId, voidRow.folderId)
+        if (!folder) return false
+        const ref = extractTeachingRef(resolveTeachingGuardDecision(teachingGuard, {
+          rawRefs: [voidRow.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(voidRow) && !hasStoredPilotScope(folder),
+          surface: 'other',
+        }))
+        if (!ref || (expectedRef && !sameStoredTeachingRef(expectedRef, ref))) return false
+        expectedRef = ref
+      }
     } else {
-      row = await ctx.db.get(reference.id)
-      surface = reference.kind === 'thread' ? 'canvas' : 'other'
-    }
-    if (!row || row.userId !== userId) continue
-    if (!teachingGuard) {
-      if (!isLegacyTeachingAllowed([row.teachingExecutionRef], { surface })) return false
-    } else {
-      const decision = resolveTeachingGuardDecision(teachingGuard, {
-        rawRefs: [row.teachingExecutionRef],
-        pilotAllows: !hasStoredPilotScope(row),
-        surface,
-      })
-      if (!decision.allowed) return false
+      const thread = await ctx.db.get(reference.id)
+      if (!thread || thread.userId !== userId) continue
+      if (!teachingGuard) {
+        const parentVoid = (thread.authorityKind === 'v2_mission' || thread.learningVoidId !== undefined) && thread.learningVoidId
+          ? await ctx.db.get(thread.learningVoidId)
+          : null
+        const rawRefs = parentVoid && parentVoid.userId === userId
+          ? [thread.teachingExecutionRef, parentVoid.teachingExecutionRef]
+          : [thread.teachingExecutionRef]
+        if (!isLegacyTeachingAllowed(rawRefs, { surface: 'canvas' })) return false
+      } else if (thread.authorityKind === 'v2_mission' || thread.learningVoidId !== undefined) {
+        const parentVoid = thread.learningVoidId ? await ctx.db.get(thread.learningVoidId) : null
+        if (!parentVoid || parentVoid.userId !== userId) return false
+        const folder = await getLiveFolder(ctx, userId, parentVoid.folderId)
+        if (!folder) return false
+        const ref = extractTeachingRef(resolveTeachingGuardDecision(teachingGuard, {
+          rawRefs: [thread.teachingExecutionRef, parentVoid.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(thread) && !hasStoredPilotScope(parentVoid) && !hasStoredPilotScope(folder),
+          surface: 'canvas',
+        }))
+        if (!ref || (expectedRef && !sameStoredTeachingRef(expectedRef, ref))) return false
+        expectedRef = ref
+      } else {
+        const ref = extractTeachingRef(resolveTeachingGuardDecision(teachingGuard, {
+          rawRefs: [thread.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(thread),
+          surface: 'canvas',
+        }))
+        if (!ref || (expectedRef && !sameStoredTeachingRef(expectedRef, ref))) return false
+        expectedRef = ref
+      }
     }
   }
   return true

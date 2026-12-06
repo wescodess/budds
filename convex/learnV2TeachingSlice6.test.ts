@@ -36,13 +36,17 @@ import {
   learnPostSealTeachingSourceStorageSchema,
 } from '../shared/learn-v2-post-seal-storage'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
+import { canvasFamilyFixture } from '../tests/fixtures/learn-v2-canvas'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
 import { instructionalReservationSemanticAdapter, prepareAndRegisterInstructionalArtifactsForOwner } from './lib/learnV2ArtifactLineage'
 import { collectNonLedgerOpenChecks, hasOpenLearnHelp } from './lib/learnV2HelpAdmission'
 import { LEARN_REPORT_APPROVALS } from './lib/learnV2MeasurementReportAccess'
 import { deleteMeasurementVoidBatch } from './lib/learnV2MeasurementRetention'
 import { purgePostSealSourceLink } from './lib/learnV2PostSealRetention'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
+import { getLearnSession } from './lib/learnV2SessionStates'
+import { ADAPTIVE_V2_PILOT_MANIFEST } from '../shared/adaptive-v2-pilot-policy'
 
 const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
 
@@ -60,6 +64,7 @@ const registryControl = vi.hoisted(() => ({
     reports: false,
   },
   protocol: null as unknown,
+  scorer: null as unknown,
   actualApprovedEpochs: [] as readonly unknown[],
   actualControls: { phaseDAdmission: false as boolean | undefined, phaseDCanvasAdmission: false as boolean | undefined },
 }))
@@ -118,8 +123,23 @@ vi.mock('./lib/learnV2MeasurementAssignment', async (importOriginal) => {
   }
 })
 
+vi.mock('./lib/learnV2MeasurementScorerInventory', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./lib/learnV2MeasurementScorerInventory')>()
+  return {
+    ...actual,
+    getLearnMeasurementScorer: async (binding?: { configurationId: string }) => {
+      const scorer = registryControl.scorer as { registry: unknown, saved: unknown, legacy?: { binding: { configurationId: string } } } | null
+      if (!scorer) return await actual.getLearnMeasurementScorer(binding as never)
+      return scorer.legacy && scorer.legacy.binding.configurationId === binding?.configurationId
+        ? { ...scorer, saved: scorer.legacy }
+        : scorer
+    },
+  }
+})
+
 const [CONTRACT] = LEARN_TEACHING_CONTRACTS
 const BASE_NOW = Date.parse('2027-03-07T15:00:00Z')
+const ORIGINAL_ADAPTIVE_MANIFEST = structuredClone(ADAPTIVE_V2_PILOT_MANIFEST)
 const SLICE6_TABLES = [
   'learnPostSealTeachingSources',
   'learnPostSealPracticeBindings',
@@ -216,11 +236,13 @@ beforeEach(() => {
   disableEpochs()
   setMeasurementCaps({})
   registryControl.protocol = syntheticDeliveryProtocol()
+  registryControl.scorer = null
   LEARN_REPORT_APPROVALS.length = 0
   vi.spyOn(instructionalReservationSemanticAdapter, 'compare').mockResolvedValue({ decision: 'pass', coverage: 'complete' })
 })
 
 afterEach(() => {
+  Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, structuredClone(ORIGINAL_ADAPTIVE_MANIFEST))
   disableEpochs()
   setMeasurementCaps({})
   LEARN_REPORT_APPROVALS.length = 0
@@ -1201,5 +1223,634 @@ describe('D1 Slice 6: retention purge, void/account deletion, export withholding
     expect(afterDeletion.receipts).toBe(0)
     expect(afterDeletion.links).toBe(0)
     expect(afterDeletion.hashCheck).toMatch(/^sha256:[0-9a-f]{64}$/)
+  })
+})
+
+describe('D1 Slice 6 Stage A Round 1 regression guards (P1 #1-#2, P2 #4-#6)', () => {
+  test('P1 #1: blocks multi-anchor cross-epoch mixing and prevents single-anchor cross-epoch open-check and intervening-learning contamination', async () => {
+    const f = await seedStampedPostSealFixture({
+      epoch: treatmentEpochB,
+      openCheck: true,
+      extraEpochs: [treatmentEpochA],
+    })
+    const stampA = refFor(treatmentEpochA)
+    const stampB = refFor(treatmentEpochB)
+    const folderId = (await f.t.run(ctx => ctx.db.get(f.graph.learningVoidId)))!.folderId!
+
+    // Convert epochB's open check into a non-test-only open check (`independent_application` in `test_open`)
+    // and add a second void stamped with epochA sharing the exact same folder.
+    const voidAId = await f.t.run(async (ctx) => {
+      await ctx.db.patch(f.opportunity._id, {
+        purpose: { kind: 'independent_application' },
+        phase: 'test_open',
+        revision: f.opportunity.revision + 1,
+      })
+      return await ctx.db.insert('learningVoids', {
+        userId: deliveryIdentity.tokenIdentifier,
+        folderId,
+        title: 'Epoch A Void Sharing Folder',
+        status: 'active',
+        revision: 1,
+        teachingExecutionRef: stampA,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+    })
+
+    // 1a. Multi-anchor mixing (epochA + epochB in one call) MUST fail closed on both admitHelp and deliverHelp.
+    const mixedAdmit = await f.owner.mutation(api.learnV2Teaching.admitHelp, {
+      contract: CONTRACT,
+      version: LEARN_HELP_ADMISSION_VERSION,
+      kind: 'chat',
+      scope: {
+        references: [
+          { kind: 'learning_void', id: voidAId },
+          { kind: 'learning_void', id: f.graph.learningVoidId },
+        ],
+      },
+      idempotencyKey: 'slice6_r1_mixed_anchors_admit_01',
+    })
+    expect(mixedAdmit).toEqual({ status: 'unavailable' })
+
+    const mixedDeliver = await f.owner.mutation(api.learnV2Teaching.deliverHelp, {
+      contract: CONTRACT,
+      version: LEARN_HELP_ADMISSION_VERSION,
+      kind: 'chat',
+      scope: {
+        references: [
+          { kind: 'learning_void', id: voidAId },
+          { kind: 'learning_void', id: f.graph.learningVoidId },
+        ],
+      },
+      idempotencyKey: 'slice6_r1_mixed_anchors_deliver_01',
+    })
+    expect(mixedDeliver).toEqual({ status: 'unavailable' })
+
+    // 1b. Single-anchor epochA deliverHelp overlapping epochB's open non-test-only check via shared folder
+    // MUST deny with `unavailable` and MUST NOT grant teaching exposure or mutate epochB's session.
+    const sessionBefore = (await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId)))!
+    const crossDeliverOpen = await f.owner.mutation(api.learnV2Teaching.deliverHelp, {
+      contract: CONTRACT,
+      version: LEARN_HELP_ADMISSION_VERSION,
+      kind: 'chat',
+      scope: { references: [{ kind: 'learning_void', id: voidAId }] },
+      idempotencyKey: 'slice6_r1_single_anchor_open_01',
+    })
+    expect(crossDeliverOpen).toEqual({
+      status: 'ok',
+      contract: CONTRACT,
+      admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' },
+    })
+    const afterOpenCheck = await f.t.run(async (ctx) => {
+      const granted = await ctx.db.query('learnAssessmentExposures')
+        .withIndex('by_userId_and_assessmentOpportunityId_and_status', q =>
+          q.eq('userId', deliveryIdentity.tokenIdentifier).eq('assessmentOpportunityId', f.opportunity._id).eq('status', 'granted'))
+        .collect()
+      const session = (await getLearnSession(ctx, f.graph.studySessionId))!
+      return { teachingGrantedCount: granted.filter(row => row.purpose === 'teaching').length, session }
+    })
+    expect(afterOpenCheck.teachingGrantedCount).toBe(0)
+    expect(afterOpenCheck.session.assistanceRevision).toBe(sessionBefore.assistanceRevision)
+    expect(afterOpenCheck.session.substantiveHintUsedAt).toBe(sessionBefore.substantiveHintUsedAt)
+
+    // 1c. Single-anchor epochA deliverHelp overlapping epochB's future unopened check via shared folder
+    // MUST NOT insert an epochB intervening-learning exposure.
+    await f.t.run(async (ctx) => {
+      await ctx.db.patch(f.opportunity._id, {
+        phase: 'ready',
+        openAt: BASE_NOW + 3_600_000,
+        closeAt: BASE_NOW + 7_200_000,
+        revision: f.opportunity.revision + 2,
+      })
+    })
+    const crossDeliverFuture = await f.owner.mutation(api.learnV2Teaching.deliverHelp, {
+      contract: CONTRACT,
+      version: LEARN_HELP_ADMISSION_VERSION,
+      kind: 'chat',
+      scope: { references: [{ kind: 'learning_void', id: voidAId }] },
+      idempotencyKey: 'slice6_r1_single_anchor_future_01',
+    })
+    expect(crossDeliverFuture).toEqual({
+      status: 'ok',
+      contract: CONTRACT,
+      admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'authorized', authorizations: [] },
+    })
+    const interveningRows = await f.t.run(async (ctx) => {
+      const all = await ctx.db.query('learnAssessmentExposures')
+        .withIndex('by_userId', q => q.eq('userId', deliveryIdentity.tokenIdentifier))
+        .collect()
+      return all.filter(row => row.learningVoidId === f.graph.learningVoidId && row.provenanceVersion === 'learn-v2.intervening-learning.v1')
+    })
+    expect(interveningRows).toHaveLength(0)
+    expect(stampB.epochId).toBe(treatmentEpochB.epochId)
+  })
+
+  test('P1 #2: rejects split-stamped v2_mission threads and split-pilot parent voids or folders across legacy and treatment help admission', async () => {
+    const t = convexTest(schema, modules)
+    const userId = deliveryIdentity.tokenIdentifier
+    const stampA = refFor(treatmentEpochA)
+    const stampB = refFor(treatmentEpochB)
+    enableEpochs([treatmentEpochA, treatmentEpochB])
+
+    const ids = await t.run(async (ctx) => {
+      await ctx.db.insert('users', {
+        tokenIdentifier: userId,
+        name: 'Regression Owner',
+        learnV2Entitlement: { enabled: true, updatedAt: BASE_NOW },
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'treatment',
+          epochId: treatmentEpochA.epochId,
+          digest: treatmentEpochA.digest,
+          boundAt: BASE_NOW,
+        },
+      })
+      const normalFolderId = await ctx.db.insert('folders', {
+        userId, name: 'Normal Folder', documentCount: 0,
+      })
+      const pilotFolderId = await ctx.db.insert('folders', {
+        userId, name: 'Pilot Folder', documentCount: 0,
+      })
+      const stampedVoidAId = await ctx.db.insert('learningVoids', {
+        userId, folderId: normalFolderId, title: 'Void A', status: 'active', revision: 1,
+        teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const unstampedVoidId = await ctx.db.insert('learningVoids', {
+        userId, folderId: normalFolderId, title: 'Unstamped Void', status: 'active', revision: 1,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const stampedVoidBId = await ctx.db.insert('learningVoids', {
+        userId, folderId: normalFolderId, title: 'Void B', status: 'active', revision: 1,
+        teachingExecutionRef: stampB, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const pilotParentVoidId = await ctx.db.insert('learningVoids', {
+        userId, folderId: normalFolderId, title: 'Pilot Parent Void', status: 'active', revision: 1,
+        pilotScoped: true, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const voidInPilotFolderId = await ctx.db.insert('learningVoids', {
+        userId, folderId: pilotFolderId, title: 'Void In Pilot Folder', status: 'active', revision: 1,
+        teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(pilotFolderId, { pilotSpaceId: voidInPilotFolderId })
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId, learningVoidId: voidInPilotFolderId, origin: 'folder_document', externalKey: 'r1-pilot-folder-doc',
+      })
+      const snapshotInPilotFolderId = await ctx.db.insert('learnSourceSnapshots', {
+        userId, sourceIdentityId, learningVoidId: voidInPilotFolderId, folderId: pilotFolderId,
+        sourceRevision: 'rev-1', contentHash: 'b'.repeat(64),
+        revision: 1, recordRevision: 1, status: 'user_accepted', createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+
+      const makeMissionThread = (learningVoidId: Id<'learningVoids'>, stamp?: StoredLearnTeachingExecutionRef) =>
+        ctx.db.insert('learningThreads', {
+          userId,
+          authorityKind: 'v2_mission',
+          learningVoidId,
+          originalNeed: 'Mission thread',
+          outcome: 'Mission thread',
+          outcomeProvenance: 'need_fallback',
+          intent: 'understand',
+          availableTime: '15',
+          sourceScope: { kind: 'none' },
+          evidenceState: 'none',
+          lifecycle: 'active',
+          revision: 1,
+          ...(stamp ? { teachingExecutionRef: stamp } : {}),
+          createdAt: BASE_NOW,
+          updatedAt: BASE_NOW,
+        })
+
+      return {
+        voidInPilotFolderId,
+        snapshotInPilotFolderId,
+        // Unstamped thread under stamped void -> legacy MUST deny
+        unstampedThreadStampedVoid: await makeMissionThread(stampedVoidAId),
+        // Stamped thread under unstamped void -> treatment MUST refuse
+        stampedThreadUnstampedVoid: await makeMissionThread(unstampedVoidId, stampA),
+        // Stamped epochA thread under epochB void -> treatment MUST refuse
+        stampedThreadCrossEpochVoid: await makeMissionThread(stampedVoidBId, stampA),
+        // Stamped epochA thread under pilot-scoped parent void -> treatment MUST refuse
+        stampedThreadPilotParentVoid: await makeMissionThread(pilotParentVoidId, stampA),
+        // Stamped epochA thread under non-pilot void inside pilot folder -> treatment MUST refuse
+        stampedThreadPilotFolderVoid: await makeMissionThread(voidInPilotFolderId, stampA),
+        // Valid stamped epochA thread under stamped epochA void in normal folder -> treatment MUST allow
+        validStampedThread: await makeMissionThread(stampedVoidAId, stampA),
+      }
+    })
+    const owner = t.withIdentity(deliveryIdentity)
+
+    // 2a. Legacy admitHelp & deliverHelp MUST deny unstamped v2_mission thread with stamped parent void
+    // under both responses=true and responses=false.
+    for (const responses of [true, false]) {
+      setMeasurementCaps({ responses })
+      const legacyAdmit = await owner.mutation(api.learnV2Assistance.admitHelp, {
+        version: LEARN_HELP_ADMISSION_VERSION,
+        kind: 'chat',
+        scope: { references: [{ kind: 'thread', id: ids.unstampedThreadStampedVoid }] },
+        idempotencyKey: `slice6_r1_legacy_split_admit_${String(responses)}`,
+      })
+      expect(legacyAdmit).toEqual({
+        version: LEARN_HELP_ADMISSION_VERSION,
+        status: 'denied',
+        reasonCode: 'unavailable',
+      })
+      const legacyDeliver = await owner.mutation(api.learnV2Assistance.deliverHelp, {
+        version: LEARN_HELP_ADMISSION_VERSION,
+        kind: 'chat',
+        scope: { references: [{ kind: 'thread', id: ids.unstampedThreadStampedVoid }] },
+        idempotencyKey: `slice6_r1_legacy_split_deliver_${String(responses)}`,
+      })
+      expect(legacyDeliver).toEqual({
+        version: LEARN_HELP_ADMISSION_VERSION,
+        status: 'denied',
+        reasonCode: 'unavailable',
+      })
+    }
+
+    // 2b. Treatment admitHelp & deliverHelp MUST reject split-stamped, cross-epoch, pilot-parent, and pilot-folder anchors.
+    setMeasurementCaps({ responses: true })
+    for (const [label, reference] of [
+      ['unstamped_parent', { kind: 'thread' as const, id: ids.stampedThreadUnstampedVoid }],
+      ['cross_epoch_parent', { kind: 'thread' as const, id: ids.stampedThreadCrossEpochVoid }],
+      ['pilot_parent_void', { kind: 'thread' as const, id: ids.stampedThreadPilotParentVoid }],
+      ['pilot_folder_thread', { kind: 'thread' as const, id: ids.stampedThreadPilotFolderVoid }],
+      ['pilot_folder_void', { kind: 'learning_void' as const, id: ids.voidInPilotFolderId }],
+      ['pilot_folder_snapshot', { kind: 'source_snapshot' as const, id: ids.snapshotInPilotFolderId }],
+    ] as const) {
+      const res = await owner.mutation(api.learnV2Teaching.admitHelp, {
+        contract: CONTRACT,
+        version: LEARN_HELP_ADMISSION_VERSION,
+        kind: 'chat',
+        scope: { references: [reference] },
+        idempotencyKey: `slice6_r1_treat_reject_${label}`,
+      })
+      expect(res, label).toEqual({ status: 'unavailable' })
+    }
+
+    // Control: valid stamped epochA v2_mission thread with matching non-pilot parent void + live folder succeeds.
+    const validRes = await owner.mutation(api.learnV2Teaching.admitHelp, {
+      contract: CONTRACT,
+      version: LEARN_HELP_ADMISSION_VERSION,
+      kind: 'chat',
+      scope: { references: [{ kind: 'thread', id: ids.validStampedThread }] },
+      idempotencyKey: 'slice6_r1_treat_valid_thread_01',
+    })
+    expect(validRes).toEqual({
+      status: 'ok',
+      contract: CONTRACT,
+      admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' },
+    })
+  })
+
+  test('P2 #4: validates admitHelpSchema (idempotencyKey and <= 64 references) in learnV2Teaching.admitHelp/deliverHelp even when responses=false', async () => {
+    const t = convexTest(schema, modules)
+    const userId = deliveryIdentity.tokenIdentifier
+    const stampA = refFor(treatmentEpochA)
+    enableEpochs([treatmentEpochA])
+    setMeasurementCaps({ responses: false })
+
+    const voidAId = await t.run(async (ctx) => {
+      await ctx.db.insert('users', {
+        tokenIdentifier: userId,
+        name: 'Regression Owner',
+        learnV2Entitlement: { enabled: true, updatedAt: BASE_NOW },
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'treatment',
+          epochId: treatmentEpochA.epochId,
+          digest: treatmentEpochA.digest,
+          boundAt: BASE_NOW,
+        },
+      })
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Folder', documentCount: 0 })
+      return await ctx.db.insert('learningVoids', {
+        userId, folderId, title: 'Void A', status: 'active', revision: 1,
+        teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+    })
+    const owner = t.withIdentity(deliveryIdentity)
+
+    // Empty / invalid idempotencyKey MUST reject even with responses=false.
+    await expect(owner.mutation(api.learnV2Teaching.admitHelp, {
+      contract: CONTRACT,
+      version: LEARN_HELP_ADMISSION_VERSION,
+      kind: 'chat',
+      scope: { references: [{ kind: 'learning_void', id: voidAId }] },
+      idempotencyKey: '',
+    })).rejects.toThrow()
+
+    await expect(owner.mutation(api.learnV2Teaching.deliverHelp, {
+      contract: CONTRACT,
+      version: LEARN_HELP_ADMISSION_VERSION,
+      kind: 'chat',
+      scope: { references: [{ kind: 'learning_void', id: voidAId }] },
+      idempotencyKey: 'short',
+    })).rejects.toThrow()
+
+    // >64 references MUST reject before iterating DB reads even with responses=false.
+    const tooManyRefs = Array.from({ length: 65 }, () => ({ kind: 'learning_void' as const, id: voidAId }))
+    await expect(owner.mutation(api.learnV2Teaching.admitHelp, {
+      contract: CONTRACT,
+      version: LEARN_HELP_ADMISSION_VERSION,
+      kind: 'chat',
+      scope: { references: tooManyRefs },
+      idempotencyKey: 'slice6_r1_too_many_refs_01',
+    })).rejects.toThrow()
+
+    // Valid request with responses=false still succeeds cleanly.
+    const ok = await owner.mutation(api.learnV2Teaching.admitHelp, {
+      contract: CONTRACT,
+      version: LEARN_HELP_ADMISSION_VERSION,
+      kind: 'chat',
+      scope: { references: [{ kind: 'learning_void', id: voidAId }] },
+      idempotencyKey: 'slice6_r1_valid_responses_off_01',
+    })
+    expect(ok).toEqual({
+      status: 'ok',
+      contract: CONTRACT,
+      admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' },
+    })
+  })
+
+  test('P2 #5: startCanvasSession ordinary replay path rejects a split-stamped coldGrant', async () => {
+    vi.stubEnv('LEARN_ADAPTIVE_EXPERIENCE_ENABLED', 'true')
+    disableEpochs()
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: true, dueWork: true })
+    const definition = {
+      configurationId: 'slice6-r1.canvas',
+      configurationVersion: 'slice6-r1.canvas.v1',
+      kind: 'measurement_rubric' as const,
+      requestedModel: 'synthetic/model',
+      endpoint: null,
+      identity: {
+        mappingVersion: 'synthetic.identity.v1',
+        canonicalModel: 'synthetic/model',
+        family: 'synthetic',
+        snapshotAssurance: 'unknown' as const,
+        verifiedReturnedModels: [],
+      },
+    }
+    const saved = await sealLearnScorerConfiguration(definition)
+    const baselineDef = { ...definition, configurationId: 'slice6-r1.baseline', kind: 'legacy_baseline' as const }
+    const legacy = await sealLearnScorerConfiguration(baselineDef)
+    const registry = await createLearnScorerRegistry({
+      epoch: 'synthetic.epoch.v1',
+      configurations: [
+        { definition, expectedDigest: saved.binding.configurationDigest },
+        { definition: baselineDef, expectedDigest: legacy.binding.configurationDigest },
+      ],
+      legacyAllowlist: [baselineDef.configurationId],
+      prospectiveConfigurationId: null,
+    })
+    registryControl.scorer = { registry, saved, legacy }
+    registryControl.protocol = { ...syntheticDeliveryProtocol(BASE_NOW, true), scoringBinding: saved.binding }
+    const f = await canvasFamilyFixture(saved.binding, { rubric: true, transactionLimits: true })
+    const contentId = await publishDeliveryTeaching(f)
+    const blocks = await f.t.run(ctx => ctx.db.query('sessionContentBlocks')
+      .withIndex('by_userId_and_sessionContentId_and_order', q =>
+        q.eq('userId', deliveryIdentity.tokenIdentifier).eq('sessionContentId', contentId))
+      .take(16))
+    await f.owner.run(ctx => prepareAndRegisterInstructionalArtifactsForOwner(ctx, deliveryIdentity.tokenIdentifier, {
+      artifacts: blocks.map(block => ({
+        artifact: { kind: 'session_block', id: block._id },
+        key: 'whole',
+        origins: [],
+        sources: [{
+          kind: 'excerpt',
+          sourceSnapshotId: f.graph.sourceSnapshotId,
+          sourceExcerptId: f.graph.sourceExcerptId,
+          revision: 1,
+          recordRevision: 1,
+          contentHash: f.graph.support.sourceContentHash,
+        }],
+      })),
+    }))
+    await f.t.run(async (ctx) => {
+      const user = (await ctx.db.query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', deliveryIdentity.tokenIdentifier))
+        .unique())!
+      await ctx.db.patch(user._id, {
+        learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: BASE_NOW },
+      })
+    })
+    Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, {
+      pilotApproved: true,
+      startsAt: new Date(BASE_NOW - 86_400_000).toISOString(),
+      endsAt: new Date(BASE_NOW + 40 * 86_400_000).toISOString(),
+      cohort: {
+        ...ORIGINAL_ADAPTIVE_MANIFEST.cohort,
+        subjectHashes: [await privacyDigest(['adaptive-v2-pilot-cohort.v1', deliveryIdentity.tokenIdentifier])],
+      },
+      modelPolicies: [{ model: 'synthetic/model', inputUsdPerMillionTokens: 0.1, outputUsdPerMillionTokens: 0.1 }],
+      productControls: {
+        ...ORIGINAL_ADAPTIVE_MANIFEST.productControls,
+        maxDispatchesPerHour: 4,
+        maxDispatchesPerDay: 8,
+        maxConcurrent: 2,
+        maxReservedMicroUsdPerDay: 100_000,
+      },
+      rollback: {
+        ...ORIGINAL_ADAPTIVE_MANIFEST.rollback,
+        ownerSubjectHash: await privacyDigest(['adaptive-v2-rollback-owner.tokenIdentifier-sha256.v1', deliveryIdentity.tokenIdentifier]),
+      },
+    })
+    vi.stubEnv('LEARN_ADAPTIVE_V2_PILOT_MANIFEST', ADAPTIVE_V2_PILOT_MANIFEST.version)
+    vi.stubEnv('OPENROUTER_API_KEY', 'test-r1-canvas-key')
+    vi.stubEnv('CF_ACCOUNT_ID', 'synthetic-account')
+    vi.stubEnv('CLOUDFLARE_AI_GATEWAY_ID', 'synthetic-gateway')
+
+    // Run an ordinary Canvas cold check -> submit -> score -> startCanvasSession (creating the prior replay receipt).
+    const preparedCanvas = await f.owner.mutation(api.learnAdaptiveCanvas.prepareCanvasSession, {
+      studySessionId: f.graph.studySessionId,
+      expectedSessionRevision: 2,
+      idempotencyKey: 'slice6_r1_canvas_prepare_01',
+    })
+    expect(preparedCanvas).toEqual({
+      kind: 'prepared',
+      assessmentOpportunityId: expect.any(String),
+      sessionContentId: expect.any(String),
+    })
+
+    const coldOpp = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
+      .withIndex('by_userId', q => q.eq('userId', deliveryIdentity.tokenIdentifier))
+      .take(8))).find(row => row.purpose.kind === 'measurement_cold')!
+    if (coldOpp.contextPins.kind !== 'session' || !coldOpp.contextPins.canvas) throw new Error('Expected Canvas cold check')
+    const attachedCold = await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+      studySessionId: coldOpp.contextPins.studySessionId,
+      expectedSessionRevision: coldOpp.contextPins.sessionRevision,
+      idempotencyKey: 'slice6_r1_canvas_attach_cold_01',
+    })
+    if (attachedCold.kind !== 'attached') throw new Error(`Expected cold attachment: ${JSON.stringify(attachedCold)}`)
+    const canvas = (await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attachedCold.threadId }))!
+    const receipt = await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
+      threadId: attachedCold.threadId,
+      activityId: attachedCold.activityId,
+      studySessionId: coldOpp.contextPins.studySessionId,
+      expectedRevision: canvas.thread.revision,
+      expectedSessionRevision: canvas.session.revision,
+      response: 'Ordinary baseline cold check response for Canvas replay test.',
+      confidence: 3,
+      idempotencyKey: 'slice6_r1_canvas_submit_cold_01',
+    })
+    if (receipt.kind !== 'accepted') throw new Error('Expected cold response accepted')
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      id: 'gen-r1-canvas-score',
+      model: 'synthetic/model',
+      choices: [{
+        index: 0,
+        finish_reason: 'stop',
+        message: {
+          role: 'assistant',
+          content: JSON.stringify({
+            criterionResults: [{ key: 'private-criterion', awarded: true }],
+            misconceptionTags: [],
+          }),
+        },
+      }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      openrouter_metadata: {
+        requested: 'synthetic/model',
+        strategy: 'direct',
+        attempt: 1,
+        endpoints: { available: [{ provider: 'Synthetic Provider', model: 'synthetic/model', selected: true }] },
+        pipeline: [],
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })))
+    expect(await f.owner.action(api.learnAdaptive.submitResponse, {
+      threadId: attachedCold.threadId,
+      activityId: attachedCold.activityId,
+      submissionId: receipt.submissionId,
+      idempotencyKey: 'slice6_r1_canvas_score_cold_01',
+    })).toMatchObject({ kind: 'accepted', status: 'completed' })
+
+    const startArgs = {
+      studySessionId: f.graph.studySessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 'slice6_r1_canvas_start_replay_01',
+    }
+    const firstStart = await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startArgs)
+    expect(firstStart).toMatchObject({ kind: 'attached', replayed: false })
+
+    // Confirm ordinary replay works while coldGrant is unstamped.
+    const ordinaryReplay = await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startArgs)
+    expect(ordinaryReplay).toMatchObject({ kind: 'attached', replayed: true })
+
+    // Now split-stamp ONLY coldGrant while leaving cold and coldResponse unstamped, and enable D1 epochs.
+    await f.t.run(async (ctx) => {
+      const cold = (await ctx.db.get(coldOpp._id))!
+      expect(cold.teachingExecutionRef).toBeUndefined()
+      expect(cold.deliveryGrantId).toBeTruthy()
+      await ctx.db.patch(cold.deliveryGrantId!, { teachingExecutionRef: refFor(treatmentEpochA) })
+    })
+    enableEpochs([treatmentEpochA])
+
+    const splitReplay = await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startArgs)
+    expect(splitReplay).toEqual({ kind: 'not_admitted', reasonCode: 'disclosure_unknown', observations: 'no_observations' })
+  })
+
+  test('P2 #6: authorizePostSealPractice rejects cross-epoch (assessmentOpportunityId, responseSlotId) pairs even when responses=false', async () => {
+    const f = await seedStampedPostSealFixture({
+      epoch: treatmentEpochA,
+      pass: false,
+      score: true,
+      extraEpochs: [treatmentEpochB],
+    })
+    const opened = await f.owner.mutation(api.learnV2Teaching.openPostSealPractice, {
+      contract: CONTRACT,
+      ...f.reference,
+    })
+    if (opened.status !== 'ok' || opened.teaching.status !== 'available' || !opened.teaching.practice) {
+      throw new Error('Expected open post-seal practice')
+    }
+    const slotId = opened.teaching.practice.responseSlotId
+
+    // Create a second stamped epochB graph so slotId (and its scope) are validly owned and stamped with epochB,
+    // while f.opportunity remains stamped with epochA.
+    const slotBId = await f.t.run(async (ctx) => {
+      const slotA = (await ctx.db.get(slotId))!
+      const voidA = (await ctx.db.get(f.graph.learningVoidId))!
+      const objA = (await ctx.db.get(f.graph.objectiveId))!
+      const stampB = refFor(treatmentEpochB)
+
+      const voidBId = await ctx.db.insert('learningVoids', {
+        userId: voidA.userId,
+        folderId: voidA.folderId,
+        title: 'Epoch B Void',
+        status: 'active',
+        revision: 1,
+        teachingExecutionRef: stampB,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      const blueprintBId = await ctx.db.insert('learnBlueprints', {
+        userId: voidA.userId,
+        learningVoidId: voidBId,
+        revision: 1,
+        createdAt: BASE_NOW,
+      })
+      const bpRevBId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: voidA.userId,
+        learningVoidId: voidBId,
+        blueprintId: blueprintBId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'accepted',
+        teachingExecutionRef: stampB,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      const objBId = await ctx.db.insert('learnObjectives', {
+        userId: voidA.userId,
+        blueprintRevisionId: bpRevBId,
+        order: 0,
+        title: objA.title,
+        depth: objA.depth,
+        assessmentContract: objA.assessmentContract,
+      })
+      if (slotA.scopeKind !== 'v2') throw new Error('Expected v2 practice slot')
+      const { _id: _omitId, _creationTime: _omitCreated, ...slotTemplate } = slotA
+      return await ctx.db.insert('learnResponseSlots', {
+        ...slotTemplate,
+        learningVoidId: voidBId,
+        blueprintRevisionId: bpRevBId,
+        objectiveId: objBId,
+        blueprintRecordRevision: 1,
+        contextPins: { kind: 'calibration' },
+        slotKey: 'post-seal:cross-epoch-b',
+        status: 'open',
+        revision: 1,
+        teachingExecutionRef: stampB,
+      })
+    })
+
+    // Turn responses OFF while both treatment epochs remain active: cross-epoch pair MUST return unavailable (not disabled)!
+    setMeasurementCaps({ responses: false })
+    const crossEpochRes = await f.owner.mutation(api.learnV2Teaching.authorizePostSealPractice, {
+      contract: CONTRACT,
+      version: LEARN_V2_POST_SEAL_TEACHING_VERSION,
+      assessmentOpportunityId: f.opportunity._id,
+      target: { responseSlotId: slotBId },
+      expectedRevision: 1,
+      kind: 'hint',
+      idempotencyKey: 'slice6_r1_cross_epoch_practice_off_01',
+    })
+    expect(crossEpochRes).toEqual({ status: 'unavailable' })
+
+    // Control: matching same-epoch pair returns `disabled` when responses=false.
+    const sameEpochRes = await f.owner.mutation(api.learnV2Teaching.authorizePostSealPractice, {
+      contract: CONTRACT,
+      version: LEARN_V2_POST_SEAL_TEACHING_VERSION,
+      assessmentOpportunityId: f.opportunity._id,
+      target: { responseSlotId: slotId },
+      expectedRevision: 1,
+      kind: 'hint',
+      idempotencyKey: 'slice6_r1_same_epoch_practice_off_01',
+    })
+    expect(sameEpochRes).toEqual({
+      status: 'ok',
+      contract: CONTRACT,
+      authorization: { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'denied', reasonCode: 'disabled' },
+    })
   })
 })

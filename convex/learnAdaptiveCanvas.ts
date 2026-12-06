@@ -363,7 +363,8 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
         : coldResponseRequired) return canvasUnavailable('evidence_unavailable')
       const coldGrant = await ctx.db.get(cold.deliveryGrantId)
       if (!coldGrant || coldGrant.userId !== userId || coldGrant.assessmentOpportunityId !== cold._id
-        || !['granted', 'acknowledged'].includes(coldGrant.status)) return canvasUnavailable('disclosure_unknown')
+        || !['granted', 'acknowledged'].includes(coldGrant.status)
+        || (HAS_APPROVED_LEARN_TEACHING_EPOCHS && !isLegacyTeachingAllowed([coldGrant.teachingExecutionRef], { surface: 'canvas' }))) return canvasUnavailable('disclosure_unknown')
       if (pilotTeaching || hasStoredPilotScope(cold) || cold.phase === 'reconciliation_required') {
         const reason = await postSealApplicationAdmissionForOwner(ctx, userId, cold._id, scope.content._id,
           { replay: true, applicationOpportunityId: scope.opportunity._id })

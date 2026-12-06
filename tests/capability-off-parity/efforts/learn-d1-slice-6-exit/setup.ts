@@ -870,6 +870,46 @@ export const setup = {
     await seedOrdinaryCanvasGraph(t, ownerId)
     return { identity, request: { method: 'GET', path: '/api/export/me', headers: { cookie, origin: SITE } } }
   },
+  'nitro-rag-chat': async (t: Backend): Promise<Input> => {
+    const { cookie, identity, userId: ownerId } = await signedBetterAuthSession(t)
+    const { folderId } = await seedOrdinaryCanvasGraph(t, ownerId)
+    return {
+      identity,
+      request: {
+        method: 'POST',
+        path: '/api/rag/chat',
+        headers: { cookie, origin: SITE, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          query: 'Explain equal groups',
+          model: 'openai/gpt-4o-mini',
+          folderId,
+          stream: false,
+          scope: { folderIds: [folderId] },
+        }),
+      },
+      outbound: [
+        {
+          method: 'POST',
+          urlPrefix: 'https://api.cloudflare.com/client/v4/accounts/ci-only-cf-account-000000000000/autorag/rags/ci-only-ai-search/search',
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ success: true, result: { search_query: 'Explain equal groups', data: [] } }),
+        },
+        {
+          method: 'POST',
+          urlPrefix: 'https://gateway.ai.cloudflare.com/',
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            id: 'gen-rag-parity-1',
+            model: 'openai/gpt-4o-mini',
+            choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'No matching excerpts found.' } }],
+            usage: { prompt_tokens: 10, completion_tokens: 6, total_tokens: 16 },
+          }),
+        },
+      ],
+    }
+  },
 
   // Today.
   'today-get-today': async (t: Backend): Promise<Input> => {

@@ -884,8 +884,11 @@ export async function authorizePostSealPracticeForOwner(
   teachingGuard?: AnyTeachingTxGuard,
 ): Promise<LearnPracticeAssistanceAuthorization> {
   ctx = measurementReadContext(ctx, userId)
-  await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: request.assessmentOpportunityId }, undefined, teachingGuard)
-  await requireOwnedResponseTarget(ctx, userId, request.target, undefined, teachingGuard)
+  const opportunityRow = await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: request.assessmentOpportunityId }, undefined, teachingGuard)
+  const slotRow = await requireOwnedResponseTarget(ctx, userId, request.target, undefined, teachingGuard)
+  if (teachingGuard && !sameStoredTeachingRef(opportunityRow.teachingExecutionRef, slotRow.teachingExecutionRef)) {
+    throw new LearnTeachingUnavailableError()
+  }
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return deniedHelp('disabled')
   let writing = false
   try {

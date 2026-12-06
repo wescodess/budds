@@ -29,6 +29,8 @@ import {
   prepareAndRegisterInstructionalArtifactsForOwner,
 } from '../../convex/lib/learnV2ArtifactLineage'
 import { createFileChatHelpGuard, createHelpAdmissionGuard } from '../utils/learn-v2-help-admission'
+import { createPilotInputGuard, definePilotRoute } from '../utils/pilot-space-route'
+import { LEARN_TEACHING_UNAVAILABLE } from '../../shared/learn-v2-teaching-route-error'
 
 const modules = import.meta.glob('../../convex/**/*.ts')
 
@@ -182,6 +184,7 @@ beforeEach(() => {
   vi.setSystemTime(BASE_NOW)
   vi.stubEnv('LEARN_V2_ENABLED', 'true')
   vi.stubGlobal('getRequestHeader', () => undefined)
+  vi.stubGlobal('defineEventHandler', <T,>(fn: T) => fn)
   vi.stubGlobal('createError', (opts: { statusCode: number, message?: string, data?: unknown }) =>
     Object.assign(new Error(opts.message ?? 'error'), opts))
   disableEpochs()
@@ -343,5 +346,172 @@ describe('D1 Slice 6: Nitro route help-admission guard parity and treatment isol
       statusCode: 403,
       data: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'disclosure_unknown' },
     })
+  })
+
+  test('denies D-stamped learning_void, source_snapshot, split v2_mission thread, and route targets with 403 when responses=false and D1 is active', async () => {
+    const t = convexTest(schema, modules)
+    const treatUser = { tokenIdentifier: 'https://nitro-s6-r1.example|treat', name: 'Treat' }
+    const baseUser = { tokenIdentifier: 'https://nitro-s6-r1.example|base', name: 'Base' }
+    const stamp = refFor(treatmentEpoch)
+    const seeded = await t.run(async (ctx) => {
+      await ctx.db.insert('users', {
+        tokenIdentifier: treatUser.tokenIdentifier,
+        name: treatUser.name,
+        learnV2Entitlement: { enabled: true, updatedAt: BASE_NOW },
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'treatment',
+          epochId: treatmentEpoch.epochId,
+          digest: treatmentEpoch.digest,
+          boundAt: BASE_NOW,
+        },
+      })
+      await ctx.db.insert('users', {
+        tokenIdentifier: baseUser.tokenIdentifier,
+        name: baseUser.name,
+        learnV2Entitlement: { enabled: true, updatedAt: BASE_NOW },
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'baseline',
+          epochId: baselineEpoch.epochId,
+          digest: baselineEpoch.digest,
+          boundAt: BASE_NOW,
+        },
+      })
+      const treatFolderId = await ctx.db.insert('folders', {
+        userId: treatUser.tokenIdentifier, name: 'Treat Folder', documentCount: 0,
+      })
+      const baseFolderId = await ctx.db.insert('folders', {
+        userId: baseUser.tokenIdentifier, name: 'Base Folder', documentCount: 0,
+      })
+      const stampedVoidId = await ctx.db.insert('learningVoids', {
+        userId: treatUser.tokenIdentifier,
+        folderId: treatFolderId,
+        title: 'Stamped Void (responses=false)',
+        status: 'active',
+        revision: 1,
+        teachingExecutionRef: stamp,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: treatUser.tokenIdentifier,
+        learningVoidId: stampedVoidId,
+        origin: 'folder_document',
+        externalKey: 'nitro-r1-doc-1',
+      })
+      const snapshotId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: treatUser.tokenIdentifier,
+        sourceIdentityId,
+        learningVoidId: stampedVoidId,
+        folderId: treatFolderId,
+        sourceRevision: 'rev-1',
+        contentHash: 'a'.repeat(64),
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      // Unstamped v2_mission thread whose parent learningVoid is D-stamped (split-stamped).
+      const splitThreadId = await ctx.db.insert('learningThreads', {
+        userId: treatUser.tokenIdentifier,
+        authorityKind: 'v2_mission',
+        learningVoidId: stampedVoidId,
+        originalNeed: 'Split v2_mission thread',
+        outcome: 'Split v2_mission thread',
+        outcomeProvenance: 'need_fallback',
+        intent: 'understand',
+        availableTime: '15',
+        sourceScope: { kind: 'none' },
+        evidenceState: 'none',
+        lifecycle: 'active',
+        revision: 1,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      const baseVoidId = await ctx.db.insert('learningVoids', {
+        userId: baseUser.tokenIdentifier,
+        folderId: baseFolderId,
+        title: 'Baseline Unstamped Void',
+        status: 'active',
+        revision: 1,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      return { treatFolderId, baseFolderId, stampedVoidId, snapshotId, splitThreadId, baseVoidId }
+    })
+
+    const treatOwner = t.withIdentity(treatUser)
+    const baseOwner = t.withIdentity(baseUser)
+    const treatClient = {
+      query: (ref: Parameters<typeof treatOwner.query>[0], args: Record<string, unknown>) => treatOwner.query(ref, args as never),
+      mutation: (ref: Parameters<typeof treatOwner.mutation>[0], args: Record<string, unknown>) => treatOwner.mutation(ref, args as never),
+    } as never
+    const baseClient = {
+      query: (ref: Parameters<typeof baseOwner.query>[0], args: Record<string, unknown>) => baseOwner.query(ref, args as never),
+      mutation: (ref: Parameters<typeof baseOwner.mutation>[0], args: Record<string, unknown>) => baseOwner.mutation(ref, args as never),
+    } as never
+
+    // With D1 epochs OFF and responses=false, assertRouteTarget stays inert (returns null).
+    disableEpochs()
+    setMeasurementCaps({ responses: false })
+    await expect(treatOwner.query(api.learnV2PilotSpaces.assertRouteTarget, {
+      references: [{ kind: 'learning_void', id: seeded.stampedVoidId }],
+    })).resolves.toBeNull()
+
+    // With D1 epochs ACTIVE and responses=false, every legacy Nitro route guard fails closed with 403.
+    enableEpochs([treatmentEpoch, baselineEpoch])
+    setMeasurementCaps({ responses: false })
+
+    // 1. POST /api/chat/general pattern (`scope: null`, `pilotTarget: { kind: 'learning_void', id }`)
+    const generalChatGuard = createHelpAdmissionGuard({} as never, {
+      kind: 'chat',
+      scope: null,
+      pilotTarget: { kind: 'learning_void', id: seeded.stampedVoidId },
+    }, treatClient)
+    await expect(generalChatGuard()).rejects.toMatchObject({
+      statusCode: 403,
+      data: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' },
+    })
+
+    // 2. source_snapshot belonging to stamped learning_void
+    const snapshotGuard = createHelpAdmissionGuard({} as never, {
+      kind: 'source',
+      scope: { references: [{ kind: 'source_snapshot', id: seeded.snapshotId }] },
+    }, treatClient)
+    await expect(snapshotGuard()).rejects.toMatchObject({
+      statusCode: 403,
+      data: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' },
+    })
+
+    // 3. Split-stamped v2_mission thread (thread unstamped, parent learningVoid stamped)
+    const splitThreadGuard = createHelpAdmissionGuard({} as never, {
+      kind: 'chat',
+      scope: { references: [{ kind: 'thread', id: seeded.splitThreadId }] },
+    }, treatClient)
+    await expect(splitThreadGuard()).rejects.toMatchObject({
+      statusCode: 403,
+      data: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' },
+    })
+
+    // 4. definePilotRoute + createPilotInputGuard targeting stamped learningVoids via args.targets
+    const handler = definePilotRoute(async () => {
+      const checkInput = createPilotInputGuard(treatClient, { learningVoids: seeded.stampedVoidId })
+      await checkInput()
+      return { ok: true }
+    }) as unknown as (event: unknown) => Promise<unknown>
+    await expect(handler({})).rejects.toMatchObject({
+      statusCode: 403,
+      data: { code: LEARN_TEACHING_UNAVAILABLE },
+    })
+
+    // 5. Baseline unstamped learning_void and folder continue to pass cleanly with responses=false.
+    const baseVoidGuard = createHelpAdmissionGuard({} as never, {
+      kind: 'chat',
+      scope: null,
+      pilotTarget: { kind: 'learning_void', id: seeded.baseVoidId },
+    }, baseClient)
+    await expect(baseVoidGuard()).resolves.toBeUndefined()
   })
 })
