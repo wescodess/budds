@@ -2080,6 +2080,7 @@
   "learnV2Teaching:markStudySessionMissed": null,
   "learnV2Teaching:projectSession": null,
   "learnV2Teaching:recordAssistanceUse": null,
+  "learnV2Teaching:recordAssistanceUseTeachingSubtransaction": null,
   "learnV2Teaching:recordTreatmentExternalChange": null,
   "learnV2Teaching:recordTreatmentMasteryAttempt": null,
   "learnV2Teaching:recoverTreatmentDueWork": null,

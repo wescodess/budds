@@ -30,6 +30,8 @@ import { LEARN_V2_RESPONSE_CONTRACT_VERSION } from '../shared/learn-v2-responses
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import { readLearnPlanPinReleaseTarget, readLearnSessionPlanPin, releaseLearnPlanPin } from './lib/learnV2PlanPins'
+import { applyTodayDeliveryInterruption } from './lib/learnV2TodayAdmission'
 
 const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
 
@@ -142,11 +144,12 @@ function makeEpoch(overrides: {
   epochId: string
   arm: 'baseline' | 'treatment'
   scorerPolicy?: string
+  supportedContracts?: LearnTeachingEpoch['supportedContracts']
 }): LearnTeachingEpoch {
   const snapshot: LearnTeachingEpochSnapshotInput = {
     epochId: overrides.epochId,
     arm: overrides.arm,
-    supportedContracts: overrides.arm === 'treatment' ? [CONTRACT] : [],
+    supportedContracts: overrides.supportedContracts ?? (overrides.arm === 'treatment' ? [CONTRACT] : []),
     convexAdapterVersion: LEARN_TEACHING_CONVEX_ADAPTER_VERSION,
     policies: overrides.scorerPolicy
       ? { ...basePolicies, scorer: overrides.scorerPolicy }
@@ -898,7 +901,7 @@ describe('D1 Slice 5: treatment mastery assistance, scoring, follow-up, and reco
       kind: 'substantive_hint',
     })
     expect(assist.status).toBe('ok')
-    if (assist.status !== 'ok') throw new Error('Expected ok assistance response')
+    if (assist.status !== 'ok' || !('status' in assist.result)) throw new Error('Expected ok assistance response')
     expect(assist.result.status).toBe('recorded')
     expect(assist.result.revision).toBe(8)
 
@@ -1358,18 +1361,20 @@ describe('D1 Slice 5: delivery, responses, receipts, sealed scoring, pins, due w
     const sweepDelayedCheckEligibility = makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:sweepDelayedCheckEligibility')
     await t.mutation(sweepDelayedCheckEligibility, {})
 
+    // Before continuations run, the legacy sweep must NEVER have mutated a treatment due-work row to inFlight: true.
+    const immediatelyAfterFirstPass = await t.run(ctx => ctx.db.get(treatWorkIds[0]!))
+    expect(immediatelyAfterFirstPass?.inFlight).toBeUndefined()
+
+    // Finishing scheduled continuations advances queueCursor past all 20 D-stamped rows and dispatches both legacy rows.
+    await t.finishAllScheduledFunctions(() => vi.runAllTimers())
+
     const afterSweep = await t.run(async (ctx) => {
       const legacy = await Promise.all(legacyWorkIds.map(id => ctx.db.get(id)))
       const treat = await ctx.db.get(treatWorkIds[0]!)
-      const scheduled = await ctx.db.system.query('_scheduled_functions').collect()
-      return { legacy, treat, scheduled }
+      return { legacy, treat }
     })
-    // Both legacy due-work rows were dispatched without starvation!
-    expect(afterSweep.legacy.every(w => w?.inFlight === true)).toBe(true)
-    expect(afterSweep.scheduled.some(fn => fn.name.includes('learnV2MeasurementDueWork:processDelayedCheckWork'))).toBe(true)
-    // D-stamped due-work row was handed off to treatment recovery (never processDelayedCheckWork)!
-    expect(afterSweep.treat?.inFlight).toBe(true)
-    expect(afterSweep.scheduled.some(fn => fn.name.includes('learnV2Teaching:recoverTreatmentDueWork'))).toBe(true)
+    expect(afterSweep.legacy.every(w => w === null)).toBe(true)
+    expect(afterSweep.treat).toBeNull()
   })
 })
 
@@ -1507,9 +1512,11 @@ describe('D1 Slice 5: fail-closed cross-parent checks, legacy isolation, export 
       idempotencyKey: 's5-legacy-term-01',
     })).rejects.toThrow(/Learn access denied|unavailable/)
 
-    // Legacy Today & Journey exclude D-stamped rows.
+    // Legacy Today excludes D-stamped rows; legacy Journey denies while an open D-stamped check exists and returns null once closed.
     const today = await owner.query(api.learnV2Today.getToday, {})
     expect(today.status).not.toBe('error')
+    await expect(owner.query(api.learnV2Journey.getMission, { learningVoidId: ids.voidId })).rejects.toThrow()
+    await t.run(async ctx => await ctx.db.patch(surface.opportunityId, { phase: 'cancelled' }))
     const mission = await owner.query(api.learnV2Journey.getMission, { learningVoidId: ids.voidId })
     expect(mission).toBeNull()
   })
@@ -1651,5 +1658,1055 @@ describe('D1 Slice 5: fail-closed cross-parent checks, legacy isolation, export 
     for (const table of SLICE5_TABLES) {
       expect(remaining[table], `Expected 0 remaining rows in ${table} after account deletion`).toBe(0)
     }
+  })
+})
+
+describe('D1 Slice 5: Stage A review regressions (P1 #1–#7, P2 #8–#10, P3 #11)', () => {
+  test('P1 #1: learnV2Teaching.acceptResponse rejects assessmentOpportunityId so mastery opportunities must seal through acceptMasterySubmission', async () => {
+    enableEpochs([treatmentEpochA], { phaseDAdmission: true, phaseDCanvasAdmission: true })
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: true, dueWork: true, todayAdmission: true })
+    const t = convexTest(schema, modules)
+    const { owner, ids } = await seedMasteryGraph(t, LEARNER, { epoch: treatmentEpochA })
+    const surface = await seedSlice5MeasurementSurface(t, LEARNER.tokenIdentifier, ids, { ref: refFor(treatmentEpochA) })
+
+    const grant = await owner.mutation(api.learnV2Teaching.grantAssessmentDelivery, {
+      contract: CONTRACT,
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      assessmentOpportunityId: surface.opportunityId,
+      expectedRevision: 1,
+      idempotencyKey: 'p1-1-grant-delivery-0001',
+      flow: 'today',
+    })
+    expect(grant.status).toBe('ok')
+
+    const oppBefore = await t.run(ctx => ctx.db.get(surface.opportunityId))
+    await expect(owner.mutation(api.learnV2Teaching.acceptResponse, {
+      contract: CONTRACT,
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'p1-1-bad-target-0001',
+        response: {
+          target: { assessmentOpportunityId: surface.opportunityId } as unknown as { responseSlotId: Id<'learnResponseSlots'> },
+          expectedRevision: oppBefore!.revision,
+          payload: { kind: 'text', text: 'Should be rejected on acceptResponse.' },
+        },
+      },
+    })).rejects.toThrow()
+
+    const oppAfter = await t.run(ctx => ctx.db.get(surface.opportunityId))
+    expect(oppAfter?.submissionId).toBeUndefined()
+    expect(oppAfter?.phase).toBe('test_open')
+  })
+
+  test('P1 #2: open D-stamped test-only check denies overlapping teaching reads and gates learnV2Teaching.recordAssistanceUse with rollback-safe D-stamped denial exposure', async () => {
+    enableEpochs([treatmentEpochA], { phaseDAdmission: true, phaseDCanvasAdmission: true })
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: true, dueWork: true, todayAdmission: true })
+    const t = convexTest(schema, modules)
+    const { owner, ids } = await seedMasteryGraph(t, LEARNER, { epoch: treatmentEpochA })
+    const surface = await seedSlice5MeasurementSurface(t, LEARNER.tokenIdentifier, ids, { ref: refFor(treatmentEpochA) })
+
+    // Create a second D-stamped session and an open D-stamped test-only (retained_transfer) check on the same Void.
+    const { testCheckId } = await t.run(async (ctx) => {
+      const basisAttemptId = await ctx.db.insert('masteryAttempts', {
+        userId: LEARNER.tokenIdentifier,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        studySessionId: ids.studySessionId,
+        sessionContentId: ids.sessionContentId,
+        studyPlanRevisionId: ids.studyPlanRevisionId,
+        kind: 'independent_application',
+        attemptedAt: BASE_NOW - 10 * 86_400_000,
+        attemptLocalDate: '2026-11-27',
+        attemptTimezone: 'UTC',
+        idempotencyKey: 'p1-2-basis-attempt',
+        requestFingerprint: `sha256:${'1'.repeat(64)}`,
+        serverScorePercent: 90,
+        response: 'Basis response',
+        usedHint: false,
+        usedReveal: false,
+        confidence: 4,
+        rubricVersion: 'learn-v2.assessment.v1',
+        masteryStateBefore: 'unseen',
+        masteryStateAfter: 'independent',
+        masteryTransitionReason: 'unassisted_pass_independent',
+        masteryTransitionVersion: 'learn-v2.mastery-transition.v1',
+        masteryRecordRevision: 1,
+        result: 'independent',
+        teachingExecutionRef: refFor(treatmentEpochA),
+      })
+      const existingOpp = (await ctx.db.get(surface.opportunityId))!
+      await ctx.db.patch(surface.opportunityId, { phase: 'cancelled' })
+      const secondSessionId = await ctx.db.insert('studySessions', {
+        userId: LEARNER.tokenIdentifier,
+        studyPlanRevisionId: ids.studyPlanRevisionId,
+        primaryObjectiveId: ids.objectiveId,
+        status: 'in_progress',
+        revision: 1,
+        scheduledStartAt: BASE_NOW - 30 * 60_000,
+        scheduledEndAt: BASE_NOW + 30 * 60_000,
+        timezone: 'UTC',
+        placementKind: 'retained_review',
+        teachingExecutionRef: refFor(treatmentEpochA),
+      })
+      const existingContent = (await ctx.db.get(ids.sessionContentId))!
+      const secondContentId = await ctx.db.insert('sessionContent', {
+        userId: LEARNER.tokenIdentifier,
+        studySessionId: secondSessionId,
+        studyPlanRevisionId: ids.studyPlanRevisionId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        revision: 1,
+        status: 'published',
+        inputDigest: existingContent.inputDigest,
+        generatorVersion: existingContent.generatorVersion,
+        providerModel: existingContent.providerModel,
+        assessmentRubricSnapshot: existingContent.assessmentRubricSnapshot,
+        createdAt: BASE_NOW,
+        teachingExecutionRef: refFor(treatmentEpochA),
+      })
+      await ctx.db.patch(secondSessionId, {
+        startedSessionContentId: secondContentId,
+        startedSessionContentRevision: 1,
+      })
+      const secondClaimId = await ctx.db.insert('sessionContentClaims', {
+        userId: LEARNER.tokenIdentifier,
+        sessionContentId: secondContentId,
+        order: 1,
+        claim: 'Velocity changes linearly under constant acceleration.',
+        verifierVersion: 'test.verifier.v1',
+        confidence: 0.95,
+      })
+      await ctx.db.insert('learnClaimSupports', {
+        userId: LEARNER.tokenIdentifier,
+        sessionContentClaimId: secondClaimId,
+        sourceExcerptId: ids.sourceExcerptId,
+        sourceSnapshotId: ids.sourceSnapshotId,
+        entailment: 'entailed',
+        verifierVersion: 'test.verifier.v1',
+        confidence: 0.95,
+        conflictStatus: 'clear',
+        evidenceStatus: 'evidence_available',
+      })
+      const checkId = await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: LEARNER.tokenIdentifier,
+        storageVersion: existingOpp.storageVersion,
+        createdAt: BASE_NOW,
+        scopeKind: 'v2',
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: existingOpp.blueprintRecordRevision,
+        assessmentContractVersion: existingOpp.assessmentContractVersion,
+        assessmentContractDigest: existingOpp.assessmentContractDigest,
+        depth: existingOpp.depth,
+        evidenceStatus: 'available',
+        contextPins: {
+          ...existingOpp.contextPins,
+          kind: 'session',
+          studyPlanId: ids.studyPlanId,
+          studyPlanRevisionId: ids.studyPlanRevisionId,
+          planRevision: 1,
+          planRecordRevision: 5,
+          studySessionId: secondSessionId,
+          sessionRevision: 1,
+          sessionContentId: secondContentId,
+          contentRevision: 1,
+          contentInputDigest: existingContent.inputDigest!,
+          generatorVersion: existingContent.generatorVersion!,
+        },
+        delayedCheckId: 'p1-2-retained-check',
+        purpose: {
+          kind: 'retained_transfer',
+          basisAttemptId,
+          clock: {
+            protocolVersion: 'learn-v2.delayed-check.v1',
+            schedulingPolicyVersion: 'learn-v2.delayed-check.v1',
+            anchorKind: 'first_independent_pass',
+            anchorEventId: String(basisAttemptId),
+            anchorAt: BASE_NOW - 10 * 86_400_000,
+            horizonDays: 7,
+            timezone: 'UTC',
+            dueLocalDate: '2026-12-07',
+            dueAt: BASE_NOW,
+            openAt: BASE_NOW - 60_000,
+            closeAt: BASE_NOW + 60 * 60_000,
+          },
+        },
+        assessmentPins: existingOpp.assessmentPins,
+        scoringBinding: existingOpp.scoringBinding,
+        phase: 'test_open',
+        revision: 2,
+        eligibilityPolicyVersion: existingOpp.eligibilityPolicyVersion,
+        operationalEligibility: 'eligible',
+        openAt: BASE_NOW - 60_000,
+        closeAt: BASE_NOW + 60 * 60_000,
+        checkSequence: 2,
+        originalSlot: true,
+        teachingExecutionRef: refFor(treatmentEpochA),
+      })
+      return { testCheckId: checkId }
+    })
+
+    // 1. Overlapping legacy teaching read (getMissionDelivery) is denied while the D-stamped test-only check is open!
+    const missionDelivery = await owner.mutation(api.learnV2Journey.getMissionDelivery, {
+      learningVoidId: ids.voidId,
+      idempotencyKey: 'p1-2-mission-delivery-01',
+    })
+    expect(missionDelivery.admission).toMatchObject({ status: 'denied', reasonCode: 'test_open' })
+    expect(missionDelivery.value).toBeNull()
+
+    // 2. learnV2Teaching.recordAssistanceUse on the sibling teaching session is denied by help admission and rolls back any session mutation.
+    const sessionBefore = await t.run(ctx => ctx.db.get(ids.studySessionId))
+    const assist = await owner.mutation(api.learnV2Teaching.recordAssistanceUse, {
+      contract: CONTRACT,
+      studySessionId: ids.studySessionId,
+      expectedSessionRevision: sessionBefore!.revision,
+      kind: 'substantive_hint',
+    })
+    expect(assist.status).toBe('ok')
+    if (assist.status !== 'ok') throw new Error('Expected ok envelope with denied admission')
+    expect('admission' in assist.result).toBe(true)
+    if (!('admission' in assist.result)) throw new Error('Expected TeachingMutationDenied')
+    expect(assist.result.admission.reasonCode).toBe('test_open')
+    expect(assist.result.value).toBeNull()
+
+    const sessionAfter = await t.run(ctx => ctx.db.get(ids.studySessionId))
+    expect(sessionAfter?.revision).toBe(sessionBefore?.revision)
+    expect(sessionAfter?.substantiveHintUsedAt).toBeUndefined()
+
+    // 3. Denial exposures recorded against the D-stamped open check carry the check's teachingExecutionRef.
+    const denialExposures = await t.run(async ctx => (await ctx.db.query('learnAssessmentExposures').collect())
+      .filter(row => row.assessmentOpportunityId === testCheckId && row.purpose === 'assistance_requested_denied'))
+    expect(denialExposures.length).toBeGreaterThanOrEqual(1)
+    for (const exposure of denialExposures) {
+      expect(exposure.teachingExecutionRef).toEqual(refFor(treatmentEpochA))
+    }
+  })
+
+  test('P1 #3: legacy due-work sweep never mutates treatment plan_pin_release rows, paginates past 70+ unrecoverable treatment rows & stuck pins, and skips D-stamped today_retry', async () => {
+    enableEpochs([treatmentEpochA], { phaseDAdmission: true, phaseDCanvasAdmission: true })
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: true, dueWork: true, todayAdmission: true })
+    const t = convexTest(schema, modules)
+    const { ids: legacyIds } = await seedMasteryGraph(t, BASELINE_LEARNER, {})
+    const { ids: treatIds } = await seedMasteryGraph(t, LEARNER, { epoch: treatmentEpochA })
+
+    // Create 70 unrecoverable treatment plan_pin_release rows (split-stamped so recovery skips them)
+    // and 70 stuck inFlight=true treatment plan_pin_release rows ahead of legacy rows.
+    const unapprovedRef: StoredLearnTeachingExecutionRef = {
+      version: LEARN_TEACHING_EXECUTION_REF_VERSION,
+      kind: 'treatment',
+      epochId: 'd1.revoked.epoch.v1',
+      digest: `sha256:${'9'.repeat(64)}`,
+    }
+    const { firstTreatmentWorkId, legacyPinId, legacyPinWorkId, legacyStuckWorkId, dTodayRetryId } = await t.run(async (ctx) => {
+      let firstId: Id<'learnMeasurementDueWork'> | null = null
+      for (let i = 0; i < 70; i += 1) {
+        const id = await ctx.db.insert('learnMeasurementDueWork', {
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          userId: LEARNER.tokenIdentifier,
+          learningVoidId: treatIds.voidId,
+          key: `p1-3-unrec-due-${i}`,
+          kind: 'plan_pin_release',
+          state: 'maintenance',
+          duringRollback: true,
+          dueAt: BASE_NOW - 120_000 - (100 - i),
+          nextAttemptAt: BASE_NOW - 120_000 - (100 - i),
+          createdAt: BASE_NOW - 120_000,
+          updatedAt: BASE_NOW - 120_000,
+          generation: 0,
+          attempts: 0,
+          teachingExecutionRef: unapprovedRef,
+        })
+        if (!firstId) firstId = id
+      }
+      for (let i = 0; i < 70; i += 1) {
+        await ctx.db.insert('learnMeasurementDueWork', {
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          userId: LEARNER.tokenIdentifier,
+          learningVoidId: treatIds.voidId,
+          key: `p1-3-stuck-pin-${i}`,
+          kind: 'plan_pin_release',
+          state: 'maintenance',
+          duringRollback: true,
+          inFlight: true,
+          dueAt: BASE_NOW - 1_000_000 - (100 - i),
+          nextAttemptAt: BASE_NOW - 1_000_000 - (100 - i),
+          createdAt: BASE_NOW - 1_000_000,
+          updatedAt: BASE_NOW - 1_000_000,
+          generation: 1,
+          attempts: 1,
+          teachingExecutionRef: unapprovedRef,
+        })
+      }
+      const lPinId = await ctx.db.insert('learnPlanWorkPins', {
+        userId: BASELINE_LEARNER.tokenIdentifier,
+        learningVoidId: legacyIds.voidId,
+        studyPlanId: legacyIds.studyPlanId,
+        studyPlanRevisionId: legacyIds.studyPlanRevisionId,
+        planRevision: 1,
+        planRecordRevision: 5,
+        studySessionId: legacyIds.studySessionId,
+        fixed: false,
+        releaseDeadline: BASE_NOW - 5_000,
+      })
+      const lPinWorkId = await ctx.db.insert('learnMeasurementDueWork', {
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        userId: BASELINE_LEARNER.tokenIdentifier,
+        learningVoidId: legacyIds.voidId,
+        key: `plan-pin-release:${lPinId}`,
+        kind: 'plan_pin_release',
+        state: 'maintenance',
+        workPlanPinId: lPinId,
+        duringRollback: true,
+        dueAt: BASE_NOW - 5_000,
+        nextAttemptAt: BASE_NOW - 5_000,
+        createdAt: BASE_NOW - 10_000,
+        updatedAt: BASE_NOW - 10_000,
+        generation: 0,
+        attempts: 0,
+      })
+      const lStuckPinId = await ctx.db.insert('learnPlanWorkPins', {
+        userId: BASELINE_LEARNER.tokenIdentifier,
+        learningVoidId: legacyIds.voidId,
+        studyPlanId: legacyIds.studyPlanId,
+        studyPlanRevisionId: legacyIds.studyPlanRevisionId,
+        planRevision: 1,
+        planRecordRevision: 5,
+        fixed: false,
+        releaseDeadline: BASE_NOW - 500_000,
+      })
+      const lStuckWorkId = await ctx.db.insert('learnMeasurementDueWork', {
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        userId: BASELINE_LEARNER.tokenIdentifier,
+        learningVoidId: legacyIds.voidId,
+        key: `plan-pin-release:${lStuckPinId}`,
+        kind: 'plan_pin_release',
+        state: 'maintenance',
+        workPlanPinId: lStuckPinId,
+        duringRollback: true,
+        inFlight: true,
+        dueAt: BASE_NOW - 500_000,
+        nextAttemptAt: BASE_NOW - 500_000,
+        createdAt: BASE_NOW - 600_000,
+        updatedAt: BASE_NOW - 600_000,
+        generation: 1,
+        attempts: 1,
+      })
+      const retryId = await ctx.db.insert('learnMeasurementDueWork', {
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        userId: LEARNER.tokenIdentifier,
+        learningVoidId: treatIds.voidId,
+        key: 'p1-3-d-today-retry',
+        kind: 'today_retry',
+        state: 'maintenance',
+        dueAt: BASE_NOW + 60_000,
+        nextAttemptAt: BASE_NOW + 60_000,
+        createdAt: BASE_NOW - 5_000,
+        updatedAt: BASE_NOW - 5_000,
+        generation: 0,
+        attempts: 0,
+        teachingExecutionRef: refFor(treatmentEpochA),
+      })
+      return {
+        firstTreatmentWorkId: firstId!,
+        legacyPinId: lPinId,
+        legacyPinWorkId: lPinWorkId,
+        legacyStuckWorkId: lStuckWorkId,
+        dTodayRetryId: retryId,
+      }
+    })
+
+    const sweepDelayedCheckEligibility = makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:sweepDelayedCheckEligibility')
+    await t.mutation(sweepDelayedCheckEligibility, {})
+    await t.finishAllScheduledFunctions(() => vi.runAllTimers())
+
+    // 1. Legacy sweep never patched unrecoverable treatment plan_pin_release rows to inFlight: true.
+    const firstTreatmentRow = await t.run(ctx => ctx.db.get(firstTreatmentWorkId))
+    expect(firstTreatmentRow?.inFlight).toBeUndefined()
+
+    // 2. Legacy plan_pin_release row behind 70 unrecoverable treatment rows WAS dispatched & released!
+    const releasedLegacyPin = await t.run(ctx => ctx.db.get(legacyPinId))
+    expect(releasedLegacyPin?.releasedAt).toBeDefined()
+    expect(await t.run(ctx => ctx.db.get(legacyPinWorkId))).toBeNull()
+
+    // 3. Legacy stuck inFlight=true plan_pin_release row behind 70 stuck treatment rows WAS reclaimed & released!
+    expect(await t.run(ctx => ctx.db.get(legacyStuckWorkId))).toBeNull()
+
+    // 4. D-stamped today_retry row was NOT patched by legacy sweepDelayedCheckEligibility.
+    const dRetryAfter = await t.run(ctx => ctx.db.get(dTodayRetryId))
+    expect(dRetryAfter?.nextAttemptAt).toBe(BASE_NOW + 60_000)
+  })
+
+  test('P1 #4: recoverExpiredMasteryScoringJobs paginates past 135+ unrecoverable treatment jobs without starving legacy recovery and recovers treatment sealed & calibration scoring jobs', async () => {
+    enableEpochs([treatmentEpochA], { phaseDAdmission: true, phaseDCanvasAdmission: true })
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: true, dueWork: true, todayAdmission: true })
+    const t = convexTest(schema, modules)
+    const { ids: legacyIds } = await seedMasteryGraph(t, BASELINE_LEARNER, {})
+    const { ids: treatIds } = await seedMasteryGraph(t, LEARNER, { epoch: treatmentEpochA })
+    const surface = await seedSlice5MeasurementSurface(t, LEARNER.tokenIdentifier, treatIds, { ref: refFor(treatmentEpochA) })
+
+    const unapprovedRef: StoredLearnTeachingExecutionRef = {
+      version: LEARN_TEACHING_EXECUTION_REF_VERSION,
+      kind: 'treatment',
+      epochId: 'd1.unapproved.scoring.v1',
+      digest: `sha256:${'8'.repeat(64)}`,
+    }
+
+    const { legacyJobId1, legacyJobId2, sealedLeasedJobId, calibrationRunningJobId } = await t.run(async (ctx) => {
+      // 135 unrecoverable expired treatment mastery_scoring leased jobs ahead of 2 legacy jobs.
+      for (let i = 0; i < 135; i += 1) {
+        await ctx.db.insert('learnJobs', {
+          userId: LEARNER.tokenIdentifier,
+          learningVoidId: treatIds.voidId,
+          blueprintRevisionId: treatIds.blueprintRevisionId,
+          studyPlanRevisionId: treatIds.studyPlanRevisionId,
+          studySessionId: treatIds.studySessionId,
+          type: 'mastery_scoring',
+          status: 'leased',
+          revision: 1,
+          idempotencyKey: `p1-4-unrec-${i}`,
+          requestFingerprint: `sha256:${'a'.repeat(64)}`,
+          attempts: 0,
+          leaseToken: `unrec-lease-${i}`,
+          leaseExpiresAt: BASE_NOW - 500_000 + i,
+          createdAt: BASE_NOW - 600_000,
+          updatedAt: BASE_NOW - 600_000,
+          teachingExecutionRef: unapprovedRef,
+        })
+      }
+      const l1 = await ctx.db.insert('learnJobs', {
+        userId: BASELINE_LEARNER.tokenIdentifier,
+        learningVoidId: legacyIds.voidId,
+        blueprintRevisionId: legacyIds.blueprintRevisionId,
+        studyPlanRevisionId: legacyIds.studyPlanRevisionId,
+        studySessionId: legacyIds.studySessionId,
+        type: 'mastery_scoring',
+        status: 'leased',
+        revision: 1,
+        idempotencyKey: 'p1-4-legacy-1',
+        requestFingerprint: `sha256:${'b'.repeat(64)}`,
+        attempts: 0,
+        leaseToken: 'legacy-lease-1',
+        leaseExpiresAt: BASE_NOW - 10_000,
+        createdAt: BASE_NOW - 60_000,
+        updatedAt: BASE_NOW - 60_000,
+      })
+      const l2 = await ctx.db.insert('learnJobs', {
+        userId: BASELINE_LEARNER.tokenIdentifier,
+        learningVoidId: legacyIds.voidId,
+        blueprintRevisionId: legacyIds.blueprintRevisionId,
+        studyPlanRevisionId: legacyIds.studyPlanRevisionId,
+        studySessionId: legacyIds.studySessionId,
+        type: 'mastery_scoring',
+        status: 'leased',
+        revision: 1,
+        idempotencyKey: 'p1-4-legacy-2',
+        requestFingerprint: `sha256:${'c'.repeat(64)}`,
+        attempts: 0,
+        leaseToken: 'legacy-lease-2',
+        leaseExpiresAt: BASE_NOW - 5_000,
+        createdAt: BASE_NOW - 60_000,
+        updatedAt: BASE_NOW - 60_000,
+      })
+      const sealedJob = await ctx.db.insert('learnJobs', {
+        userId: LEARNER.tokenIdentifier,
+        learningVoidId: treatIds.voidId,
+        blueprintRevisionId: treatIds.blueprintRevisionId,
+        assessmentOpportunityId: surface.opportunityId,
+        type: 'sealed_response_scoring',
+        status: 'leased',
+        revision: 1,
+        idempotencyKey: 'p1-4-sealed-leased',
+        requestFingerprint: `sha256:${'d'.repeat(64)}`,
+        attempts: 0,
+        leaseToken: 'sealed-lease-1',
+        leaseExpiresAt: BASE_NOW - 10_000,
+        createdAt: BASE_NOW - 60_000,
+        updatedAt: BASE_NOW - 60_000,
+        teachingExecutionRef: refFor(treatmentEpochA),
+      })
+      const calJob = await ctx.db.insert('learnJobs', {
+        userId: LEARNER.tokenIdentifier,
+        learningVoidId: treatIds.voidId,
+        blueprintRevisionId: treatIds.blueprintRevisionId,
+        type: 'calibration_scoring',
+        status: 'running',
+        revision: 1,
+        idempotencyKey: 'p1-4-cal-running',
+        requestFingerprint: `sha256:${'e'.repeat(64)}`,
+        attempts: 1,
+        leaseToken: 'cal-lease-1',
+        leaseExpiresAt: BASE_NOW - 10_000,
+        createdAt: BASE_NOW - 60_000,
+        updatedAt: BASE_NOW - 60_000,
+        teachingExecutionRef: refFor(treatmentEpochA),
+      })
+      return { legacyJobId1: l1, legacyJobId2: l2, sealedLeasedJobId: sealedJob, calibrationRunningJobId: calJob }
+    })
+
+    await t.mutation(internal.learnV2Mastery.recoverExpiredMasteryScoringJobs, {})
+    await t.finishAllScheduledFunctions(() => vi.runAllTimers())
+
+    // Both legacy jobs behind 135 unrecoverable treatment jobs were recovered!
+    expect((await t.run(ctx => ctx.db.get(legacyJobId1)))?.status).toBe('queued')
+    expect((await t.run(ctx => ctx.db.get(legacyJobId2)))?.status).toBe('queued')
+
+    // Treatment sealed_response_scoring (leased -> queued) and calibration_scoring (running -> blocked) were also recovered!
+    expect((await t.run(ctx => ctx.db.get(sealedLeasedJobId)))?.status).toBe('queued')
+    expect((await t.run(ctx => ctx.db.get(calibrationRunningJobId)))?.status).toBe('blocked')
+  })
+
+  test('P1 #5: expired D-stamped rejection receipt is not deleted by legacy or another treatment epoch reusing the idempotencyKey', async () => {
+    enableEpochs([treatmentEpochA, treatmentEpochB], { phaseDAdmission: true, phaseDCanvasAdmission: true })
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: true, dueWork: true, todayAdmission: true })
+    const t = convexTest(schema, modules)
+    const { owner, ids: legacyIds } = await seedMasteryGraph(t, LEARNER, {})
+    const legacySurface = await seedSlice5MeasurementSurface(t, LEARNER.tokenIdentifier, legacyIds, { suffix: 'p1-5-leg' })
+
+    const sharedKey = 'p1-5-shared-expired-key'
+    const keyHash = await privacyDigest(sharedKey)
+    const expiredReceiptId = await t.run(async ctx => await ctx.db.insert('learnResponseCommandReceipts', {
+      userId: LEARNER.tokenIdentifier,
+      storageVersion: 'learn-v2.measurement-storage.v1',
+      createdAt: BASE_NOW - 60 * 86_400_000,
+      learningVoidId: legacyIds.voidId,
+      idempotencyKeyHash: keyHash,
+      requestDigest: `sha256:${'f'.repeat(64)}`,
+      commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      target: { responseSlotId: legacySurface.slotId },
+      result: { kind: 'rejected', reasonCode: 'revision_conflict' },
+      expiresAt: BASE_NOW - 10_000,
+      teachingExecutionRef: refFor(treatmentEpochA),
+    }))
+
+    // Legacy acceptResponse reusing the same idempotencyKey must fail closed AND must NOT delete the D-stamped expired receipt.
+    const legacyAccept = await owner.mutation(api.learnV2Responses.acceptResponse, {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: sharedKey,
+      response: {
+        target: { responseSlotId: legacySurface.slotId },
+        expectedRevision: 1,
+        payload: { kind: 'text', text: 'Attempt to clobber expired D receipt.' },
+      },
+    })
+    expect(legacyAccept).toMatchObject({ kind: 'rejected', reasonCode: 'unavailable' })
+    expect(await t.run(ctx => ctx.db.get(expiredReceiptId))).not.toBeNull()
+
+    // Legacy terminalizeResponse reusing the same idempotencyKey must also fail closed AND keep the D-stamped receipt intact.
+    const legacyTerm = await owner.mutation(api.learnV2Responses.terminalizeResponse, {
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      target: { responseSlotId: legacySurface.slotId },
+      expectedRevision: 1,
+      idempotencyKey: sharedKey,
+      reason: 'cancelled',
+    })
+    expect(legacyTerm).toMatchObject({ status: 'unavailable', reasonCodes: ['unavailable'] })
+    expect(await t.run(ctx => ctx.db.get(expiredReceiptId))).not.toBeNull()
+
+    // Treatment epoch B reusing the same idempotencyKey against an epoch B slot must return unavailable AND keep epoch A's receipt intact.
+    const { ids: epochBIds } = await seedMasteryGraph(t, LEARNER, { epoch: treatmentEpochB })
+    const epochBSurface = await seedSlice5MeasurementSurface(t, LEARNER.tokenIdentifier, epochBIds, { ref: refFor(treatmentEpochB), suffix: 'p1-5-epb' })
+    const epochBAccept = await owner.mutation(api.learnV2Teaching.acceptResponse, {
+      contract: CONTRACT,
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: sharedKey,
+        response: {
+          target: { responseSlotId: epochBSurface.slotId },
+          expectedRevision: 1,
+          payload: { kind: 'text', text: 'Epoch B attempt.' },
+        },
+      },
+    })
+    expect(epochBAccept).toEqual({ status: 'unavailable' })
+    expect(await t.run(ctx => ctx.db.get(expiredReceiptId))).not.toBeNull()
+  })
+
+  test('P1 #6 & P3 #11: scoreMasterySubmission enforces contract against epoch supportedContracts, releases lease on intermediate unavailable, and validates full parent chain when scoring is disabled', async () => {
+    enableEpochs([treatmentEpochA, treatmentEpochB], { phaseDAdmission: true, phaseDCanvasAdmission: true })
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: true, dueWork: true, todayAdmission: true })
+    stubScorerFetch(true, true)
+    const t = convexTest(schema, modules)
+
+    // Seed a valid D-stamped sealed submission under treatmentEpochA.
+    const { owner, ids } = await seedMasteryGraph(t, LEARNER, { epoch: treatmentEpochA })
+    const surface = await seedSlice5MeasurementSurface(t, LEARNER.tokenIdentifier, ids, { ref: refFor(treatmentEpochA), suffix: 'p1-6-a' })
+    const grant = await owner.mutation(api.learnV2Teaching.grantAssessmentDelivery, {
+      contract: CONTRACT,
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      assessmentOpportunityId: surface.opportunityId,
+      expectedRevision: 1,
+      idempotencyKey: 'p1-6-grant-delivery-0001',
+      flow: 'today',
+    })
+    expect(grant.status).toBe('ok')
+    const opp = (await t.run(ctx => ctx.db.get(surface.opportunityId)))!
+    const sub = await owner.mutation(api.learnV2Teaching.acceptMasterySubmission, {
+      contract: CONTRACT,
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'p1-6-accept-sub-0001',
+        response: {
+          target: { assessmentOpportunityId: surface.opportunityId },
+          expectedRevision: opp.revision,
+          payload: { kind: 'text', text: 'Sealed submission for scoring contract & lease tests.' },
+          confidence: 4,
+        },
+      },
+    })
+    if (sub.status !== 'ok' || sub.receipt.kind !== 'accepted') throw new Error('Expected accepted submission')
+    const submissionId = sub.receipt.submissionId
+
+    // 1. If the epoch does not list CONTRACT in supportedContracts, scoreMasterySubmission returns unavailable without leasing.
+    const noContractEpoch = { ...treatmentEpochA, supportedContracts: [] as const } as unknown as LearnTeachingEpoch
+    registryControl.lookup.mockImplementation((epochId, digest) =>
+      epochId === treatmentEpochA.epochId && digest === treatmentEpochA.digest ? noContractEpoch : undefined)
+    const unsupportedRes = await owner.action(api.learnV2Teaching.scoreMasterySubmission, {
+      contract: CONTRACT,
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      submissionId,
+      idempotencyKey: 'p1-6-unsupported-0001',
+    })
+    expect(unsupportedRes).toEqual({ status: 'unavailable' })
+    const oppAfterUnsupported = (await t.run(ctx => ctx.db.get(surface.opportunityId)))!
+    const jobAfterUnsupported = oppAfterUnsupported.scoringJobId ? await t.run(ctx => ctx.db.get(oppAfterUnsupported.scoringJobId!)) : null
+    expect(jobAfterUnsupported?.status).toBe('queued')
+
+    // Restore treatmentEpochA in registry.
+    enableEpochs([treatmentEpochA, treatmentEpochB], { phaseDAdmission: true, phaseDCanvasAdmission: true })
+
+    // 2. If an intermediate step after lease acquisition returns unavailable (scoring disabled after begin), the lease is released back to queued.
+    const savedScorer = registryControl.scorer as Record<string, unknown>
+    let flippedOnce = false
+    registryControl.scorer = new Proxy(savedScorer, {
+      get(target, prop, receiver) {
+        if (!flippedOnce) {
+          flippedOnce = true
+          registryControl.measurementCaps.scoring = false
+        }
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const midFailRes = await owner.action(api.learnV2Teaching.scoreMasterySubmission, {
+      contract: CONTRACT,
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      submissionId,
+      idempotencyKey: 'p1-6-mid-unavail-0001',
+    })
+    expect(midFailRes).toEqual({ status: 'unavailable' })
+    const jobAfterMidFail = oppAfterUnsupported.scoringJobId ? await t.run(ctx => ctx.db.get(oppAfterUnsupported.scoringJobId!)) : null
+    expect(jobAfterMidFail?.status).toBe('queued')
+    expect(jobAfterMidFail?.leaseToken).toBeUndefined()
+
+    // 3. When scoring is disabled (scoring=false), getTreatmentMasterySubmissionScoringState validates the FULL parent chain (P3 #11).
+    registryControl.scorer = savedScorer
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: false, dueWork: true, todayAdmission: true })
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.voidId, { teachingExecutionRef: refFor(treatmentEpochB) })
+    })
+    const splitScoringState = await t.query(internal.learnV2Teaching.getTreatmentMasterySubmissionScoringState, {
+      contract: CONTRACT,
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      submissionId,
+    })
+    expect(splitScoringState).toEqual({ kind: 'unavailable' })
+  })
+
+  test('P1 #7: split-stamped deliveryGrantId, submissionId, canvasColdCheckId, and basisAttemptId fail closed on both treatment and legacy assessment delivery/state', async () => {
+    enableEpochs([treatmentEpochA, treatmentEpochB], { phaseDAdmission: true, phaseDCanvasAdmission: true })
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: true, dueWork: true, todayAdmission: true })
+    const t = convexTest(schema, modules)
+
+    // 1. Treatment opportunity with split-stamped deliveryGrantId (epoch B grant on epoch A opportunity) fails closed.
+    const { owner, ids } = await seedMasteryGraph(t, LEARNER, { epoch: treatmentEpochA })
+    const surface = await seedSlice5MeasurementSurface(t, LEARNER.tokenIdentifier, ids, { ref: refFor(treatmentEpochA), suffix: 'p1-7-a' })
+    const grant = await owner.mutation(api.learnV2Teaching.grantAssessmentDelivery, {
+      contract: CONTRACT,
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      assessmentOpportunityId: surface.opportunityId,
+      expectedRevision: 1,
+      idempotencyKey: 'p1-7-grant-delivery-0001',
+      flow: 'today',
+    })
+    if (grant.status !== 'ok' || grant.delivery.status !== 'granted') throw new Error('Expected granted')
+    const grantId = grant.delivery.deliveryGrantId
+    await t.run(async ctx => await ctx.db.patch(grantId, { teachingExecutionRef: refFor(treatmentEpochB) }))
+
+    expect(await owner.query(api.learnV2Teaching.getAssessment, {
+      contract: CONTRACT,
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      assessmentOpportunityId: surface.opportunityId,
+      flow: 'today',
+    })).toEqual({ status: 'unavailable' })
+    expect(await owner.query(api.learnV2Teaching.getAssessmentState, {
+      contract: CONTRACT,
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      assessmentOpportunityId: surface.opportunityId,
+      flow: 'today',
+    })).toEqual({ status: 'unavailable' })
+
+    // 2. Legacy opportunity with D-stamped deliveryGrantId fails closed on legacy getAssessment & getAssessmentState.
+    const { owner: legOwner, ids: legIds } = await seedMasteryGraph(t, BASELINE_LEARNER, {})
+    const legSurface = await seedSlice5MeasurementSurface(t, BASELINE_LEARNER.tokenIdentifier, legIds, { suffix: 'p1-7-leg' })
+    const legGrant = await legOwner.mutation(api.learnV2Assessments.grantAssessmentDelivery, {
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      assessmentOpportunityId: legSurface.opportunityId,
+      expectedRevision: 1,
+      idempotencyKey: 'p1-7-leg-grant-delivery-01',
+    })
+    if (legGrant.status !== 'granted') throw new Error('Expected legacy granted')
+    await t.run(async ctx => await ctx.db.patch(legGrant.deliveryGrantId, { teachingExecutionRef: refFor(treatmentEpochA) }))
+
+    const legDelivery = await legOwner.query(api.learnV2Assessments.getAssessment, {
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      assessmentOpportunityId: legSurface.opportunityId,
+    })
+    expect(legDelivery).toMatchObject({ status: 'unavailable', reasonCodes: ['pins_mismatch'] })
+    const legState = await legOwner.query(api.learnV2Assessments.getAssessmentState, {
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      assessmentOpportunityId: legSurface.opportunityId,
+    })
+    expect(legState).toMatchObject({ status: 'unavailable', reasonCodes: ['pins_mismatch'] })
+
+    // 3. Split-stamped retained_transfer basisAttemptId fails closed on legacy getAssessment.
+    await t.run(async (ctx) => {
+      const opp = (await ctx.db.get(legSurface.opportunityId))!
+      const caseId = opp.assessmentPins.kind === 'measurement' ? opp.assessmentPins.itemPins.caseId : opp.assessmentPins.caseId
+      const exposures = await ctx.db.query('learnAssessmentExposures').collect()
+      for (const exp of exposures) {
+        if (exp.userId === BASELINE_LEARNER.tokenIdentifier && (exp._id === legGrant.deliveryGrantId || exp.caseId === caseId)) {
+          await ctx.db.delete(exp._id)
+        }
+      }
+      const validationId = await ctx.db.insert('learnMeasurementValidations', {
+        userId: BASELINE_LEARNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: BASE_NOW - 86_400_000,
+        evidenceStatus: 'available',
+        learningVoidId: legIds.voidId,
+        blueprintRevisionId: legIds.blueprintRevisionId,
+        objectiveId: legIds.objectiveId,
+        blueprintRecordRevision: 3,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: opp.assessmentContractDigest,
+        depth: 'working',
+        subject: { kind: 'case', caseId },
+        subjectRevision: 1,
+        subjectDigest: `sha256:${'5'.repeat(64)}`,
+        check: 'same_case_novelty',
+        decision: 'pass',
+        reasonCode: 'fixture',
+        validatorVersion: 'test.verifier.v1',
+        validatorModel: null,
+        promptVersion: 'fixture.v1',
+        harnessArtifactDigest: `sha256:${'6'.repeat(64)}`,
+        comparedCatalogRevision: 1,
+        corpusDigest: `sha256:${'7'.repeat(64)}`,
+        coverageWatermark: 'learn-v2.watermark.v1',
+      })
+      await ctx.db.patch(caseId, { identityValidationId: validationId })
+      const dBasisId = await ctx.db.insert('masteryAttempts', {
+        userId: BASELINE_LEARNER.tokenIdentifier,
+        blueprintRevisionId: legIds.blueprintRevisionId,
+        objectiveId: legIds.objectiveId,
+        studySessionId: legIds.studySessionId,
+        sessionContentId: legIds.sessionContentId,
+        studyPlanRevisionId: legIds.studyPlanRevisionId,
+        kind: 'independent_application',
+        attemptedAt: BASE_NOW - 10 * 86_400_000,
+        attemptLocalDate: '2026-11-27',
+        attemptTimezone: 'UTC',
+        idempotencyKey: 'p1-7-d-basis',
+        requestFingerprint: `sha256:${'5'.repeat(64)}`,
+        serverScorePercent: 95,
+        response: 'Basis',
+        usedHint: false,
+        usedReveal: false,
+        confidence: 5,
+        rubricVersion: 'learn-v2.assessment.v1',
+        masteryStateBefore: 'unseen',
+        masteryStateAfter: 'independent',
+        masteryTransitionReason: 'unassisted_pass_independent',
+        masteryTransitionVersion: 'learn-v2.mastery-transition.v1',
+        masteryRecordRevision: 1,
+        result: 'independent',
+        teachingExecutionRef: refFor(treatmentEpochA),
+      })
+      await ctx.db.insert('learnAssessmentCatalogs', {
+        userId: BASELINE_LEARNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        catalogRevision: 1,
+        createdAt: BASE_NOW - 86_400_000,
+        historyCompleteness: 'prospective_complete',
+        historyBasisVersion: 'learn-v2.history-basis.v1',
+        historyCoverageWatermark: 'learn-v2.watermark.v1',
+        instrumentationEpoch: 'learn-v2.instrumentation.v1',
+        measurementCapability: { enabled: true },
+      })
+      await ctx.db.patch(legSurface.opportunityId, {
+        purpose: {
+          kind: 'retained_transfer',
+          basisAttemptId: dBasisId,
+          clock: {
+            protocolVersion: 'learn-v2.delayed-check.v1',
+            schedulingPolicyVersion: 'learn-v2.delayed-check.v1',
+            anchorKind: 'first_independent_pass',
+            anchorEventId: String(dBasisId),
+            anchorAt: BASE_NOW - 10 * 86_400_000,
+            horizonDays: 7,
+            timezone: 'UTC',
+            dueLocalDate: '2026-12-07',
+            dueAt: BASE_NOW,
+            openAt: BASE_NOW - 60_000,
+            closeAt: BASE_NOW + 60 * 60_000,
+          },
+        },
+        deliveryGrantId: undefined,
+        phase: 'ready',
+      })
+    })
+    const basisDelivery = await legOwner.query(api.learnV2Assessments.getAssessment, {
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      assessmentOpportunityId: legSurface.opportunityId,
+    })
+    expect(basisDelivery).toMatchObject({ status: 'unavailable', reasonCodes: ['pins_mismatch'] })
+  })
+
+  test('P2 #8: enforces job-to-target bindings on calibration/mastery input queries, calibration status on reserve, and cohort checks on calibration attempts & reflowed plan roots', async () => {
+    enableEpochs([treatmentEpochA, treatmentEpochB], { phaseDAdmission: true, phaseDCanvasAdmission: true })
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: true, dueWork: true, todayAdmission: true })
+    const t = convexTest(schema, modules)
+    const { ids } = await seedMasteryGraph(t, LEARNER, { epoch: treatmentEpochA, voidStatus: 'calibration', withExtraCalibrationObjectives: true })
+    const otherObjectiveId = ids.extraObjectives[0]!
+    const voidRow = (await t.run(ctx => ctx.db.get(ids.voidId)))!
+
+    // 1. Calibration reserve rejects non-calibration (draft) blueprint status.
+    await t.run(async ctx => await ctx.db.patch(ids.blueprintRevisionId, { status: 'draft' }))
+    await expect(t.mutation(internal.learnV2Teaching.transitionTreatmentCalibrationScoring, {
+      action: 'reserve',
+      contract: CONTRACT,
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      blueprintRevisionId: ids.blueprintRevisionId,
+      objectiveId: ids.objectiveId,
+      expectedBlueprintRecordRevision: 3,
+      expectedVoidRevision: voidRow.revision,
+      response: 'Velocity is displacement over time.',
+      confidence: 3,
+      idempotencyKey: 'p2-8-draft-calibration-01',
+    })).rejects.toThrow(/Blueprint is not in calibration/)
+    await t.run(async ctx => await ctx.db.patch(ids.blueprintRevisionId, { status: 'accepted' }))
+
+    // 2. getTreatmentCalibrationScoringInput rejects mismatched objectiveId for a running calibration job.
+    const reserved = await t.mutation(internal.learnV2Teaching.transitionTreatmentCalibrationScoring, {
+      action: 'reserve',
+      contract: CONTRACT,
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      blueprintRevisionId: ids.blueprintRevisionId,
+      objectiveId: ids.objectiveId,
+      expectedBlueprintRecordRevision: 3,
+      expectedVoidRevision: voidRow.revision,
+      response: 'Velocity is displacement over time.',
+      confidence: 3,
+      idempotencyKey: 'p2-8-cal-binding-0001',
+    })
+    if (reserved.kind !== 'acquired') throw new Error('Expected acquired calibration job')
+    const dispatched = await t.mutation(internal.learnV2Teaching.transitionTreatmentCalibrationScoring, {
+      action: 'mark_dispatched',
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: reserved.jobId,
+      leaseToken: reserved.leaseToken,
+      expectedRevision: reserved.revision,
+    })
+    expect(dispatched.kind).toBe('ok')
+    const wrongCalObj = await t.query(internal.learnV2Teaching.getTreatmentCalibrationScoringInput, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: reserved.jobId,
+      leaseToken: reserved.leaseToken,
+      blueprintRevisionId: ids.blueprintRevisionId,
+      objectiveId: otherObjectiveId,
+      response: 'Velocity is displacement over time.',
+    })
+    expect(wrongCalObj).toEqual({ kind: 'unavailable' })
+
+    // 3. getTreatmentMasteryScoringInput rejects mismatched idempotencyKey for a leased mastery scoring job.
+    const { ids: activeIds } = await seedMasteryGraph(t, LEARNER, { epoch: treatmentEpochA })
+    const begin = await t.mutation(internal.learnV2Teaching.beginTreatmentMasteryScoring, {
+      contract: CONTRACT,
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      studySessionId: activeIds.studySessionId,
+      expectedSessionRevision: 7,
+      expectedContentRevision: 11,
+      expectedPlanRecordRevision: 5,
+      expectedBlueprintRecordRevision: 3,
+      response: 'Constant acceleration implies linear velocity.',
+      confidence: 4,
+      idempotencyKey: 'p2-8-mastery-key-1',
+    })
+    if (begin.kind !== 'acquired') throw new Error('Expected acquired mastery scoring job')
+    const wrongMasteryKey = await t.query(internal.learnV2Teaching.getTreatmentMasteryScoringInput, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: begin.jobId,
+      leaseToken: begin.leaseToken,
+      studySessionId: activeIds.studySessionId,
+      expectedSessionRevision: 7,
+      expectedContentRevision: 11,
+      expectedPlanRecordRevision: 5,
+      expectedBlueprintRecordRevision: 3,
+      response: 'Constant acceleration implies linear velocity.',
+      confidence: 4,
+      idempotencyKey: 'p2-8-mastery-key-WRONG',
+    })
+    expect(wrongMasteryKey).toEqual({ kind: 'unavailable' })
+  })
+
+  test('P2 #9: split-stamped rows never trigger legacy Today refusal/interruption side effects and applyTodayDeliveryInterruption ignores D-stamped rows', async () => {
+    enableEpochs([treatmentEpochA], { phaseDAdmission: true, phaseDCanvasAdmission: true })
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: true, dueWork: true, todayAdmission: true })
+    const t = convexTest(schema, modules)
+    const { owner, ids } = await seedMasteryGraph(t, LEARNER, {})
+    const surface = await seedSlice5MeasurementSurface(t, LEARNER.tokenIdentifier, ids, { suffix: 'p2-9-split' })
+
+    // Make the opportunity look like an open legacy Today admission, but stamp its parent studySession with treatmentEpochA (split-stamped!).
+    await t.run(async (ctx) => {
+      await ctx.db.patch(surface.opportunityId, { todayAdmission: 'open', phase: 'test_open' })
+      await ctx.db.patch(ids.studySessionId, { teachingExecutionRef: refFor(treatmentEpochA) })
+    })
+
+    // Legacy acceptMasterySubmission & terminalizeResponse must throw LearnAccessError without touching todaySystemRefusal or enqueuing today_authority work.
+    await expect(owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'p2-9-accept-response-0001',
+        response: {
+          target: { assessmentOpportunityId: surface.opportunityId },
+          expectedRevision: 1,
+          payload: { kind: 'text', text: 'Split-stamped Today attempt.' },
+        },
+      },
+    })).rejects.toThrow(/Learn access denied/)
+
+    await expect(owner.mutation(api.learnV2Responses.terminalizeResponse, {
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      target: { assessmentOpportunityId: surface.opportunityId },
+      expectedRevision: 1,
+      idempotencyKey: 'p2-9-terminalize-resp-01',
+      reason: 'cancelled',
+    })).rejects.toThrow(/Learn access denied/)
+
+    const oppAfter = await t.run(ctx => ctx.db.get(surface.opportunityId))
+    expect(oppAfter?.todaySystemRefusal).toBeUndefined()
+    const dueWorkRows = await t.run(async ctx => (await ctx.db.query('learnMeasurementDueWork').collect())
+      .filter(row => row.assessmentOpportunityId === surface.opportunityId && row.kind === 'today_authority'))
+    expect(dueWorkRows).toEqual([])
+
+    // applyTodayDeliveryInterruption must neither patch a D-stamped opportunity nor delete a D-stamped due-work row.
+    const { dOppId, dWorkId } = await t.run(async (ctx) => {
+      await ctx.db.patch(surface.opportunityId, { teachingExecutionRef: refFor(treatmentEpochA) })
+      const wId = await ctx.db.insert('learnMeasurementDueWork', {
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        userId: LEARNER.tokenIdentifier,
+        learningVoidId: ids.voidId,
+        key: 'p2-9-today-interrupt',
+        kind: 'today_authority',
+        state: 'maintenance',
+        todayDeliveryInterrupted: true,
+        assessmentOpportunityId: surface.opportunityId,
+        dueAt: BASE_NOW,
+        nextAttemptAt: BASE_NOW,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+        generation: 0,
+        attempts: 0,
+        teachingExecutionRef: refFor(treatmentEpochA),
+      })
+      const work = (await ctx.db.get(wId))!
+      await applyTodayDeliveryInterruption(ctx, work)
+      return { dOppId: surface.opportunityId, dWorkId: wId }
+    })
+    expect((await t.run(ctx => ctx.db.get(dOppId)))?.todayDeliveryInterruptedAt).toBeUndefined()
+    expect(await t.run(ctx => ctx.db.get(dWorkId))).not.toBeNull()
+  })
+
+  test('P2 #10: plan pin helpers enforce teachingExecutionRef parity, recoverTreatmentDueWork checks parent refs, and startStudySession fails closed without mutating session on split-stamped opportunity', async () => {
+    enableEpochs([treatmentEpochA, treatmentEpochB], { phaseDAdmission: true, phaseDCanvasAdmission: true })
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: true, dueWork: true, todayAdmission: true })
+    const t = convexTest(schema, modules)
+    const { owner, ids } = await seedMasteryGraph(t, LEARNER, { epoch: treatmentEpochA })
+
+    // 1. Plan pin helpers refuse split-stamped pins & due-work rows.
+    const { splitPinId, splitWorkId } = await t.run(async (ctx) => {
+      const pinId = await ctx.db.insert('learnPlanWorkPins', {
+        userId: LEARNER.tokenIdentifier,
+        learningVoidId: ids.voidId,
+        studyPlanId: ids.studyPlanId,
+        studyPlanRevisionId: ids.studyPlanRevisionId,
+        planRevision: 1,
+        planRecordRevision: 5,
+        studySessionId: ids.studySessionId,
+        fixed: false,
+        releaseDeadline: BASE_NOW - 1_000,
+        teachingExecutionRef: refFor(treatmentEpochB),
+      })
+      await ctx.db.patch(ids.studySessionId, { workPlanPinId: pinId })
+      const workId = await ctx.db.insert('learnMeasurementDueWork', {
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        userId: LEARNER.tokenIdentifier,
+        learningVoidId: ids.voidId,
+        key: `plan-pin-release:${pinId}`,
+        kind: 'plan_pin_release',
+        state: 'maintenance',
+        workPlanPinId: pinId,
+        duringRollback: true,
+        dueAt: BASE_NOW - 1_000,
+        nextAttemptAt: BASE_NOW - 1_000,
+        createdAt: BASE_NOW - 2_000,
+        updatedAt: BASE_NOW - 2_000,
+        generation: 0,
+        attempts: 0,
+        teachingExecutionRef: refFor(treatmentEpochA),
+      })
+      const session = (await ctx.db.get(ids.studySessionId))!
+      const plan = (await ctx.db.get(ids.studyPlanRevisionId))!
+      const work = (await ctx.db.get(workId))!
+
+      expect(await readLearnSessionPlanPin(ctx, session, plan)).toBeNull()
+      expect(await readLearnPlanPinReleaseTarget(ctx, work)).toBeNull()
+      await releaseLearnPlanPin(ctx, pinId, LEARNER.tokenIdentifier, { studySessionId: ids.studySessionId, teachingExecutionRef: session.teachingExecutionRef })
+      expect((await ctx.db.get(pinId))?.releasedAt).toBeUndefined()
+      await ctx.db.patch(ids.studySessionId, { workPlanPinId: undefined })
+      return { splitPinId: pinId, splitWorkId: workId }
+    })
+    const rec = await t.mutation(internal.learnV2Teaching.recoverTreatmentDueWork, {
+      userId: LEARNER.tokenIdentifier,
+      workId: splitWorkId,
+    })
+    expect(rec).toEqual({ status: 'skipped' })
+    expect((await t.run(ctx => ctx.db.get(splitPinId)))?.releasedAt).toBeUndefined()
+
+    // 2. startStudySession on a planned D-stamped session with a split-stamped existing opportunity returns unavailable WITHOUT mutating session!
+    const { ids: plannedIds } = await seedMasteryGraph(t, LEARNER, { epoch: treatmentEpochA })
+    const plannedSurface = await seedSlice5MeasurementSurface(t, LEARNER.tokenIdentifier, plannedIds, { ref: refFor(treatmentEpochB), suffix: 'p2-10-sp' })
+    await t.run(async (ctx) => {
+      await ctx.db.patch(plannedIds.studySessionId, {
+        status: 'ready',
+        revision: 2,
+        startedSessionContentId: undefined,
+        startedSessionContentRevision: undefined,
+        assessmentOpportunityId: undefined,
+        assessmentPurpose: undefined,
+      })
+    })
+    expect(plannedSurface.opportunityId).toBeDefined()
+    const startRes = await owner.mutation(api.learnV2Teaching.startStudySession, {
+      contract: CONTRACT,
+      studySessionId: plannedIds.studySessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 11,
+      idempotencyKey: 'p2-10-start-session-0001',
+    })
+    expect(startRes).toEqual({ status: 'unavailable' })
+    const plannedAfter = await t.run(ctx => ctx.db.get(plannedIds.studySessionId))
+    expect(plannedAfter?.status).toBe('ready')
+    expect(plannedAfter?.revision).toBe(2)
   })
 })

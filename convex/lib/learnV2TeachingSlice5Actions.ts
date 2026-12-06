@@ -130,6 +130,7 @@ export async function runTreatmentMasteryAttempt(
       },
     }
   }
+  if (reservation.kind !== 'acquired') return { status: 'unavailable' as const }
   const { jobId, leaseToken } = reservation
   const failJob = async (outcome: 'not_dispatched' | 'definitive_failure' | 'ambiguous') => {
     await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentMasteryScoringJob, {
@@ -512,7 +513,7 @@ export async function runTreatmentScoreMasterySubmission(
   try {
     const reservation: Infer<typeof treatmentSealedScoringTransitionResultValidator> = await ctx.runMutation(
       internal.learnV2Teaching.transitionTreatmentSealedMasteryScoring,
-      { action: 'begin', tokenIdentifier, submissionId: args.submissionId },
+      { action: 'begin', contract, tokenIdentifier, submissionId: args.submissionId },
     )
     if (reservation.kind === 'unavailable') return { status: 'unavailable' as const }
     if (reservation.kind === 'receipt') {
@@ -522,12 +523,23 @@ export async function runTreatmentScoreMasterySubmission(
       )
       if (committed.kind === 'unavailable') return { status: 'unavailable' as const }
     } else if (reservation.kind === 'acquired') {
+      const releaseLease = async () => {
+        await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSealedMasteryScoring, {
+          action: 'fail',
+          tokenIdentifier,
+          submissionId: args.submissionId,
+          leaseToken: reservation.leaseToken,
+        })
+      }
       try {
         const rawInput: Infer<typeof treatmentSealedScoringInputValidator> = await ctx.runQuery(
           internal.learnV2Teaching.getTreatmentSealedMasteryScoringInput,
           { tokenIdentifier, submissionId: args.submissionId },
         )
-        if (rawInput.kind !== 'ready') return { status: 'unavailable' as const }
+        if (rawInput.kind !== 'ready') {
+          await releaseLease()
+          return { status: 'unavailable' as const }
+        }
         const input = JSON.parse(rawInput.payloadJson) as SavedLearnScoringInput
         const context = {
           dispatchedAt: Date.now(),
@@ -540,48 +552,58 @@ export async function runTreatmentScoreMasterySubmission(
             internal.learnV2Teaching.transitionTreatmentSealedMasteryScoring,
             { action: 'register', tokenIdentifier, submissionId: args.submissionId, receiptJson: JSON.stringify(receipt) },
           )
-          if (registered.kind !== 'registered') return { status: 'unavailable' as const }
+          if (registered.kind !== 'registered') {
+            await releaseLease()
+            return { status: 'unavailable' as const }
+          }
           const committed: Infer<typeof treatmentSealedScoringTransitionResultValidator> = await ctx.runMutation(
             internal.learnV2Teaching.transitionTreatmentSealedMasteryScoring,
             { action: 'commit', tokenIdentifier, submissionId: args.submissionId, executionId: registered.executionId },
           )
-          if (committed.kind === 'unavailable') return { status: 'unavailable' as const }
+          if (committed.kind === 'unavailable') {
+            await releaseLease()
+            return { status: 'unavailable' as const }
+          }
         } else {
           const { service, prepared } = await prepareSavedLearnModelScoring(input, context)
           const registered: Infer<typeof treatmentSealedScoringTransitionResultValidator> = await ctx.runMutation(
             internal.learnV2Teaching.transitionTreatmentSealedMasteryScoring,
             { action: 'register', tokenIdentifier, submissionId: args.submissionId, receiptJson: JSON.stringify(prepared.receipt) },
           )
-          if (registered.kind !== 'registered') return { status: 'unavailable' as const }
+          if (registered.kind !== 'registered') {
+            await releaseLease()
+            return { status: 'unavailable' as const }
+          }
           const result = await service.dispatch(prepared)
           const recorded: Infer<typeof treatmentSealedScoringTransitionResultValidator> = await ctx.runMutation(
             internal.learnV2Teaching.transitionTreatmentSealedMasteryScoring,
             { action: 'record_receipt', tokenIdentifier, executionId: registered.executionId, resultJson: JSON.stringify(result) },
           )
-          if (recorded.kind !== 'recorded') return { status: 'unavailable' as const }
+          if (recorded.kind !== 'recorded') {
+            await releaseLease()
+            return { status: 'unavailable' as const }
+          }
           if (recorded.verified) {
             const committed: Infer<typeof treatmentSealedScoringTransitionResultValidator> = await ctx.runMutation(
               internal.learnV2Teaching.transitionTreatmentSealedMasteryScoring,
               { action: 'commit', tokenIdentifier, submissionId: args.submissionId, executionId: registered.executionId },
             )
-            if (committed.kind === 'unavailable') return { status: 'unavailable' as const }
+            if (committed.kind === 'unavailable') {
+              await releaseLease()
+              return { status: 'unavailable' as const }
+            }
           }
         }
       }
       catch (error) {
         if (error instanceof ConvexError && error.data === SEPARATION_VERIFICATION_INCOMPLETE) throw error
         if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnScoringInputError || error instanceof LearnScoringProtocolError || error instanceof LearnInputValidationError || isKnownAiGatewayFailure(error) || error instanceof MeasurementItemBoundsError)) throw error
-        await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSealedMasteryScoring, {
-          action: 'fail',
-          tokenIdentifier,
-          submissionId: args.submissionId,
-          leaseToken: reservation.leaseToken,
-        })
+        await releaseLease()
       }
     }
     const state: Infer<typeof treatmentSealedScoringStateValidator> = await ctx.runQuery(
       internal.learnV2Teaching.getTreatmentMasterySubmissionScoringState,
-      { tokenIdentifier, submissionId: args.submissionId },
+      { contract, tokenIdentifier, submissionId: args.submissionId },
     )
     if (state.kind !== 'ok') return { status: 'unavailable' as const }
     return { status: 'ok' as const, contract, scoring: state.scoring }

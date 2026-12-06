@@ -22,6 +22,34 @@
     }
   },
   {
+    "id": "teaching-record-assistance-use-subtransaction-off",
+    "entry": "convex:learnV2Teaching:recordAssistanceUseTeachingSubtransaction",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": {
+          "status": "unavailable"
+        }
+      },
+      "reads": []
+    }
+  },
+  {
+    "id": "scheduled-teaching-record-assistance-use-subtransaction-off",
+    "entry": "scheduled:convex:learnV2Teaching:recordAssistanceUseTeachingSubtransaction",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": {
+        "kind": "return",
+        "value": {
+          "status": "unavailable"
+        }
+      },
+      "reads": []
+    }
+  },
+  {
     "id": "teaching-submit-mastery-attempt-off",
     "entry": "convex:learnV2Teaching:submitMasteryAttempt",
     "mode": "disabled",
@@ -824,6 +852,11 @@
   {
     "id": "adaptive-submit-response",
     "entry": "convex:learnAdaptive:submitResponse",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-end-thread",
+    "entry": "convex:learnAdaptive:endThread",
     "mode": "success"
   },
   {

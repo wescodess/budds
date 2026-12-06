@@ -787,7 +787,7 @@ learnV2Teaching
   acceptBlueprintMap [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
   acceptMasterySubmission [shared guard]: submission.application.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.application.target.responseSlotId -> learnResponseSlots, submission.idempotencyKey -> identifier or key, submission.response.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.response.target.responseSlotId -> learnResponseSlots, submission.teachBack.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.teachBack.target.responseSlotId -> learnResponseSlots
   acceptPlanPreview [shared guard]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
-  acceptResponse [shared guard]: submission.idempotencyKey -> identifier or key, submission.response.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.response.target.responseSlotId -> learnResponseSlots
+  acceptResponse [shared guard]: submission.idempotencyKey -> identifier or key, submission.response.target.responseSlotId -> learnResponseSlots
   attachReadySession [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   beginTreatmentMasteryScoring [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   completeCalibration [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
@@ -824,6 +824,7 @@ learnV2Teaching
   markStudySessionMissed [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   projectSession [specific authority]: studySessionId -> studySessions
   recordAssistanceUse [shared guard]: studySessionId -> studySessions
+  recordAssistanceUseTeachingSubtransaction [specific authority]: studySessionId -> studySessions
   recordTreatmentExternalChange [shared guard]: externalEventId -> identifier or key
   recordTreatmentMasteryAttempt [specific authority]: idempotencyKey -> identifier or key, providerResponseId -> identifier or key, scoredContentRevisionPins.claimId -> identifier or key, scoredContentRevisionPins.excerptLocator -> identifier or key, scoredContentRevisionPins.sourceExcerptId -> identifier or key, scoredContentRevisionPins.sourceSnapshotId -> learnSourceSnapshots, scoredContentRevisionPins.supportId -> identifier or key, scoredSourceSnapshotIds -> learnSourceSnapshots, scoringJobId -> learnJobs, scoringLeaseToken -> identifier or key, studySessionId -> studySessions
   recoverTreatmentDueWork [specific authority]: userId -> identifier or key, workId -> learnMeasurementDueWork

@@ -15,6 +15,9 @@ import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 
 type ReadContext = QueryCtx | MutationCtx
 type ResponseScope = Doc<'learnAssessmentOpportunities'> | Doc<'learnResponseSlots'> | Doc<'learnResponses'>
+class TeachingScopeBlockedError extends LearnAccessError {
+  constructor() { super('Learn access denied') }
+}
 function deny(): never { throw new LearnAccessError('Learn access denied') }
 
 async function requireResponseScope(
@@ -29,6 +32,9 @@ async function requireResponseScope(
   }
   if (row.scopeKind === 'standalone') {
     const [thread, activity] = await Promise.all([ctx.db.get(row.threadId), ctx.db.get(row.activityId)])
+    if (!teachingGuard && !isLegacyTeachingAllowed([row.teachingExecutionRef, thread?.teachingExecutionRef, activity?.teachingExecutionRef], { surface: 'canvas' })) {
+      throw new TeachingScopeBlockedError()
+    }
     if (!thread || thread.userId !== userId || thread.authorityKind !== 'standalone'
       || hasStoredPilotScope(thread) || hasStoredPilotScope(activity)
       || !activity || activity.userId !== userId || activity.threadId !== thread._id
@@ -38,7 +44,7 @@ async function requireResponseScope(
     }
     const rawRefs = [row.teachingExecutionRef, thread.teachingExecutionRef, activity.teachingExecutionRef]
     if (!teachingGuard) {
-      if (!isLegacyTeachingAllowed(rawRefs, { surface: 'canvas' })) deny()
+      if (!isLegacyTeachingAllowed(rawRefs, { surface: 'canvas' })) throw new TeachingScopeBlockedError()
       return undefined
     }
     return requireTreatmentTeachingRef(teachingGuard, {
@@ -50,6 +56,9 @@ async function requireResponseScope(
   const [learningVoid, blueprint, objective] = await Promise.all([
     ctx.db.get(row.learningVoidId), ctx.db.get(row.blueprintRevisionId), ctx.db.get(row.objectiveId),
   ])
+  if (!teachingGuard && !isLegacyTeachingAllowed([row.teachingExecutionRef, learningVoid?.teachingExecutionRef, blueprint?.teachingExecutionRef])) {
+    throw new TeachingScopeBlockedError()
+  }
   if (!learningVoid || learningVoid.userId !== userId || !blueprint || blueprint.userId !== userId
     || hasStoredPilotScope(learningVoid) && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, userId)
     || blueprint.learningVoidId !== learningVoid._id || !objective || objective.userId !== userId
@@ -68,6 +77,9 @@ async function requireResponseScope(
   if (row.contextPins.kind !== 'calibration') {
     const pins = row.contextPins
     const [plan, revision] = await Promise.all([ctx.db.get(pins.studyPlanId), ctx.db.get(pins.studyPlanRevisionId)])
+    if (!teachingGuard && !isLegacyTeachingAllowed([plan?.teachingExecutionRef, revision?.teachingExecutionRef])) {
+      throw new TeachingScopeBlockedError()
+    }
     if (!plan || plan.userId !== userId || plan.learningVoidId !== learningVoid._id
       || !revision || revision.userId !== userId || revision.studyPlanId !== plan._id || revision.learningVoidId !== learningVoid._id) {
       if (teachingGuard) throw new LearnTeachingUnavailableError()
@@ -77,6 +89,9 @@ async function requireResponseScope(
     pilotAllows &&= !hasStoredPilotScope(plan) && !hasStoredPilotScope(revision)
     if (pins.kind === 'session') {
       const [session, content] = await Promise.all([getLearnSession(ctx, pins.studySessionId), ctx.db.get(pins.sessionContentId)])
+      if (!teachingGuard && !isLegacyTeachingAllowed([session?.teachingExecutionRef, content?.teachingExecutionRef])) {
+        throw new TeachingScopeBlockedError()
+      }
       if (!session || session.userId !== userId || session.studyPlanRevisionId !== revision._id
         || !content || content.userId !== userId || content.studySessionId !== session._id
         || content.blueprintRevisionId !== blueprint._id) {
@@ -87,6 +102,9 @@ async function requireResponseScope(
       pilotAllows &&= !hasStoredPilotScope(session) && !hasStoredPilotScope(content)
       if (pins.canvas) {
         const [thread, activity] = await Promise.all([ctx.db.get(pins.canvas.threadId), ctx.db.get(pins.canvas.activityId)])
+        if (!teachingGuard && !isLegacyTeachingAllowed([thread?.teachingExecutionRef, activity?.teachingExecutionRef], { surface: 'canvas' })) {
+          throw new TeachingScopeBlockedError()
+        }
         if (!thread || thread.userId !== userId || thread.authorityKind !== 'v2_mission' || thread.learningVoidId !== learningVoid._id
           || !activity || activity.userId !== userId || activity.threadId !== thread._id || activity.sessionContentId !== content._id
           || !(await hasAdaptiveExperienceAccess(ctx, userId))) {
@@ -100,7 +118,7 @@ async function requireResponseScope(
     }
   }
   if (!teachingGuard) {
-    if (!isLegacyTeachingAllowed(rawRefs, { surface })) deny()
+    if (!isLegacyTeachingAllowed(rawRefs, { surface })) throw new TeachingScopeBlockedError()
     return undefined
   }
   return requireTreatmentTeachingRef(teachingGuard, { rawRefs, pilotAllows, surface })
@@ -137,8 +155,14 @@ export async function requireResponseTargetForOwner(ctx: ReadContext, userId: st
     deny()
   }
   if (!teachingGuard && !isLegacyTeachingAllowed([row.teachingExecutionRef])) deny()
-  onOwnedTarget?.(row)
-  await requireResponseScope(ctx, userId, row, teachingGuard)
+  try {
+    await requireResponseScope(ctx, userId, row, teachingGuard)
+  } catch (error) {
+    if (error instanceof TeachingScopeBlockedError) throw error
+    if (!teachingGuard && error instanceof LearnAccessError) onOwnedTarget?.(row)
+    throw error
+  }
+  if (!teachingGuard) onOwnedTarget?.(row)
   return row
 }
 

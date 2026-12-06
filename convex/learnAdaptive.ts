@@ -1156,7 +1156,7 @@ export const endThread = mutation({
         semanticKey: `thread:${String(thread._id)}:explicit_end`, occurredAt: changedAt,
         reasonCode: 'learner_ended_thread', outcomeCode: 'ended', metadata: {},
       })
-      await releaseLearnPlanPin(commandCtx, thread.workPlanPinId, userId, { threadId: thread._id, sessionOnly: true })
+      await releaseLearnPlanPin(commandCtx, thread.workPlanPinId, userId, { threadId: thread._id, sessionOnly: true, teachingExecutionRef: thread.teachingExecutionRef })
       return { value: { lifecycle: 'ended' as const, changedAt }, revision }
     },
   }),

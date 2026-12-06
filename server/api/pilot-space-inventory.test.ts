@@ -72,7 +72,7 @@ const alternateAuthority = {
   learnV2SourceActions: ['fetchSource', 'fetchAndPrepareSourceForReview'],
   learnV2Teaching: [
     'projectSession', 'getTreatmentSessionContentInput', 'transitionTreatmentSessionContentJob', 'recoverTreatmentSessionContentJob', 'executeTreatmentSessionContentGeneration',
-    'submitMasteryAttempt', 'beginTreatmentMasteryScoring', 'getTreatmentMasteryScoringInput', 'transitionTreatmentMasteryScoringJob', 'recordTreatmentMasteryAttempt', 'recoverTreatmentMasteryScoringJob',
+    'submitMasteryAttempt', 'beginTreatmentMasteryScoring', 'getTreatmentMasteryScoringInput', 'transitionTreatmentMasteryScoringJob', 'recordTreatmentMasteryAttempt', 'recoverTreatmentMasteryScoringJob', 'recordAssistanceUseTeachingSubtransaction',
     'submitCalibrationAttempt', 'transitionTreatmentCalibrationScoring', 'getTreatmentCalibrationScoringInput',
     'scoreMasterySubmission', 'transitionTreatmentSealedMasteryScoring', 'getTreatmentSealedMasteryScoringInput', 'getTreatmentMasterySubmissionScoringState', 'recoverTreatmentDueWork',
   ],

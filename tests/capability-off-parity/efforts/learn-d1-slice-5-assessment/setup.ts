@@ -589,10 +589,18 @@ async function foldersResumeStaleArgs(t: Backend): Promise<Input> {
 }
 
 export const setup = {
-  // 24 + 7 = 31 new Slice 5 versioned learnV2Teaching endpoints (disabled while capabilities off).
+  // 25 + 8 = 33 new Slice 5 versioned learnV2Teaching endpoints (disabled while capabilities off).
   'teaching-record-assistance-use-off': async (t) => {
     const g = await seedSlice5Graph(t)
     return { identity: learner, args: { contract: CONTRACT, studySessionId: g.studySessionId, expectedSessionRevision: 1, kind: 'substantive_hint' } }
+  },
+  'teaching-record-assistance-use-subtransaction-off': async (t) => {
+    const g = await seedSlice5Graph(t)
+    return { args: { contract: CONTRACT, studySessionId: g.studySessionId, expectedSessionRevision: 1, kind: 'substantive_hint' } }
+  },
+  'scheduled-teaching-record-assistance-use-subtransaction-off': async (t) => {
+    const g = await seedSlice5Graph(t)
+    return { args: { contract: CONTRACT, studySessionId: g.studySessionId, expectedSessionRevision: 1, kind: 'substantive_hint' } }
   },
   'teaching-submit-mastery-attempt-off': async (t) => {
     const g = await seedSlice5Graph(t)
@@ -981,6 +989,13 @@ export const setup = {
     return {
       identity: learner,
       args: { threadId: diag.threadId, activityId: diag.activityId, option: 'time_25', expectedRevision: diag.revision, idempotencyKey: 's4_apply_override_01' },
+    }
+  },
+  'adaptive-end-thread': async (t: Backend): Promise<Input> => {
+    const diag = await seedStandaloneDiagnostic(t)
+    return {
+      identity: learner,
+      args: { threadId: diag.threadId, expectedRevision: diag.revision, idempotencyKey: 's5_end_thread_01' },
     }
   },
   'adaptive-submit-response': async (t: Backend): Promise<Input> => {

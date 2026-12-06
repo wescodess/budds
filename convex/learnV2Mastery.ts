@@ -25,7 +25,7 @@ import type { Doc, Id } from './_generated/dataModel'
 import { action, internalMutation, internalQuery, pilotInternalMutation, pilotInternalQuery, pilotMutation, type ActionCtx, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import { action as pilotAction } from './_generated/server'
 import { requireAuth } from './lib/auth'
-import { requireOwnedSubmission } from './lib/learnV2PublicAccess'
+import { requireOwnedSubmission, verifyTreatmentResponseScope } from './lib/learnV2PublicAccess'
 import {
   acceptMasterySubmissionArgs, acceptMasterySubmissionSchema, parsePublicLearnRequest,
   responseReceiptValidator, retryableResponseReceipt, scoreMasterySubmissionArgs, scoreMasterySubmissionSchema, scoreMasterySubmissionValidator,
@@ -637,10 +637,28 @@ async function createFollowUp(ctx: MutationCtx, input: { userId: string, scope: 
   const plan = await requireLearnActiveWorkPlan(ctx, input.userId, input.scope.plan, input.work)
   if (input.teachingGuard || input.teachingRef) {
     if (!input.teachingGuard || !input.teachingRef) throw new LearnTeachingUnavailableError()
+    const reflowedStudyPlan = plan._id !== input.scope.plan._id ? await ctx.db.get(plan.studyPlanId) : null
+    const folder = await getLiveFolder(ctx, input.userId, input.scope.voidRow.folderId)
+    if (!folder
+      || (plan._id !== input.scope.plan._id
+        && (!reflowedStudyPlan || reflowedStudyPlan.userId !== input.userId || reflowedStudyPlan.learningVoidId !== input.scope.voidRow._id))) {
+      throw new LearnTeachingUnavailableError()
+    }
     requireTreatmentTeachingRef(input.teachingGuard, {
-      rawRefs: [input.teachingRef, plan.teachingExecutionRef, input.scope.plan.teachingExecutionRef, input.scope.blueprint.teachingExecutionRef, input.scope.voidRow.teachingExecutionRef],
-      pilotAllows: !hasStoredPilotScope(plan) && !hasStoredPilotScope(input.scope.plan)
-        && !hasStoredPilotScope(input.scope.blueprint) && !hasStoredPilotScope(input.scope.voidRow),
+      rawRefs: [
+        input.teachingRef,
+        plan.teachingExecutionRef,
+        ...(reflowedStudyPlan ? [reflowedStudyPlan.teachingExecutionRef] : []),
+        input.scope.plan.teachingExecutionRef,
+        input.scope.blueprint.teachingExecutionRef,
+        input.scope.voidRow.teachingExecutionRef,
+      ],
+      pilotAllows: !hasStoredPilotScope(plan)
+        && (!reflowedStudyPlan || !hasStoredPilotScope(reflowedStudyPlan))
+        && !hasStoredPilotScope(folder)
+        && !hasStoredPilotScope(input.scope.plan)
+        && !hasStoredPilotScope(input.scope.blueprint)
+        && !hasStoredPilotScope(input.scope.voidRow),
     })
   }
   const teachingPatch = input.teachingRef ? { teachingExecutionRef: input.teachingRef } : {}
@@ -705,7 +723,9 @@ const recordAssistanceUseTeaching = defineTeachingMutation({
   handler: async (ctx, args) => {
     const userId = await requireLearnV2MutationAccess(ctx)
     const session = await getLearnSession(ctx, args.studySessionId)
+    if (session && !isLegacyTeachingAllowed([session.teachingExecutionRef])) throw new Error('Study session not found')
     const work = session?.assessmentOpportunityId && await resolveStoredMeasurementWork(ctx, { userId, session }) || null
+    if (work && !isLegacyTeachingAllowed([work.assessment.teachingExecutionRef])) throw new Error('Study session not found')
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses && await rollbackAssistanceUnavailable(ctx, work, args.expectedSessionRevision))
       return assistanceDenied(args.expectedSessionRevision)
     const scope = await sessionScope(ctx, userId, session)
@@ -760,6 +780,14 @@ export const recordAssistanceUse = pilotMutation({
   returns: recordAssistanceUseTeaching.returns,
   handler: async (ctx, { assessmentOpportunityId, ...args }) => {
     const target = { sessionId: args.studySessionId, sessionRevision: args.expectedSessionRevision, opportunityId: assessmentOpportunityId }
+    if (HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+      const session = await getLearnSession(ctx, args.studySessionId)
+      const opportunity = assessmentOpportunityId ? await ctx.db.get(assessmentOpportunityId) : null
+      if ((session && !isLegacyTeachingAllowed([session.teachingExecutionRef]))
+        || (opportunity && !isLegacyTeachingAllowed([opportunity.teachingExecutionRef]))) {
+        throw new Error('Study session not found')
+      }
+    }
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && assessmentOpportunityId && await queueTodayDeliveryInterruption(ctx, target, undefined, true))
       return assistanceDenied(args.expectedSessionRevision)
     try { return await recordAssistanceUseTeaching.public.handler(ctx, args) }
@@ -977,15 +1005,19 @@ export const recordMasteryScoringPayload = internalMutation({
  * running, a provider may have accepted it even if this worker lost the reply.
  */
 export const recoverExpiredMasteryScoringJobs = internalMutation({
-  args: {},
-  handler: async (ctx) => {
+  args: {
+    statusIndex: v.optional(v.number()),
+    cursor: v.optional(v.string()),
+    passes: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
     const now = Date.now()
     let recovered = 0
     let blocked = 0
-    for (const status of ['leased', 'running'] as const) {
-      const remaining = SCORING_RECOVERY_BATCH - recovered - blocked
-      if (remaining <= 0) break
-      if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+    if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+      for (const status of ['leased', 'running'] as const) {
+        const remaining = SCORING_RECOVERY_BATCH - recovered - blocked
+        if (remaining <= 0) break
         const jobs = await ctx.db.query('learnJobs')
           .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', SCORING_JOB_TYPE).eq('status', status).lte('leaseExpiresAt', now))
           .take(remaining)
@@ -1001,40 +1033,80 @@ export const recoverExpiredMasteryScoringJobs = internalMutation({
             await ctx.db.patch(job._id, { status: 'queued', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, terminalReason: 'provider_not_dispatched', revision: job.revision + 1, updatedAt: now })
           }
         }
+        if (recovered + blocked >= SCORING_RECOVERY_BATCH) break
+      }
+      if (recovered + blocked >= SCORING_RECOVERY_BATCH) await ctx.scheduler.runAfter(0, internal.learnV2Mastery.recoverExpiredMasteryScoringJobs, {})
+      return { recovered, blocked }
+    }
+    const MAX_RECOVERY_CONTINUATION_PASSES = 64
+    const scanTargets = [
+      { type: SCORING_JOB_TYPE, status: 'leased' as const, legacy: true },
+      { type: SCORING_JOB_TYPE, status: 'running' as const, legacy: true },
+      { type: 'sealed_response_scoring' as const, status: 'leased' as const, legacy: false },
+      { type: 'sealed_response_scoring' as const, status: 'running' as const, legacy: false },
+      { type: 'calibration_scoring' as const, status: 'leased' as const, legacy: false },
+      { type: 'calibration_scoring' as const, status: 'running' as const, legacy: false },
+    ] as const
+    const startIndex = Math.max(0, Math.min(scanTargets.length, args.statusIndex ?? 0))
+    const passes = args.passes ?? 0
+    let activeIndex = startIndex
+    if (!args.cursor) {
+      while (activeIndex < scanTargets.length) {
+        const probe = scanTargets[activeIndex]!
+        const first = await ctx.db.query('learnJobs')
+          .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', probe.type).eq('status', probe.status).lte('leaseExpiresAt', now))
+          .first()
+        if (first) break
+        activeIndex += 1
+      }
+    }
+    if (activeIndex >= scanTargets.length) return { recovered, blocked }
+    const target = scanTargets[activeIndex]!
+    const page = await ctx.db.query('learnJobs')
+      .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', target.type).eq('status', target.status).lte('leaseExpiresAt', now))
+      .paginate({ cursor: args.cursor ?? null, numItems: SCORING_RECOVERY_BATCH })
+    for (const job of page.page) {
+      const preloadedSession = job.studySessionId ? await getLearnSession(ctx, job.studySessionId) : undefined
+      const preloadedOpportunity = job.assessmentOpportunityId ? await ctx.db.get(job.assessmentOpportunityId) : undefined
+      if (!isLegacyTeachingAllowed([job.teachingExecutionRef, preloadedSession?.teachingExecutionRef, preloadedOpportunity?.teachingExecutionRef])) {
+        await ctx.scheduler.runAfter(0, internal.learnV2Teaching.recoverTreatmentMasteryScoringJob, {
+          userId: job.userId,
+          jobId: job._id,
+        })
+        continue
+      }
+      if (!target.legacy) continue
+      if (hasStoredPilotScope(job) && await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue
+      if (target.status === 'running') {
+        blocked += 1
+        await blockAmbiguousMasteryJob(ctx, job, now)
       }
       else {
-        let scanned = 0
-        const maxScan = SCORING_RECOVERY_BATCH * 4
-        for await (const job of ctx.db.query('learnJobs')
-          .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', SCORING_JOB_TYPE).eq('status', status).lte('leaseExpiresAt', now))) {
-          scanned += 1
-          const preloadedSession = job.studySessionId ? await getLearnSession(ctx, job.studySessionId) : undefined
-          if (!isLegacyTeachingAllowed([job.teachingExecutionRef, preloadedSession?.teachingExecutionRef])) {
-            await ctx.scheduler.runAfter(0, internal.learnV2Teaching.recoverTreatmentMasteryScoringJob, {
-              userId: job.userId,
-              jobId: job._id,
-            })
-            if (scanned >= maxScan) break
-            continue
-          }
-          if (hasStoredPilotScope(job) && await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) {
-            if (scanned >= maxScan) break
-            continue
-          }
-          if (status === 'running') {
-            blocked += 1
-            await blockAmbiguousMasteryJob(ctx, job, now)
-          }
-          else {
-            recovered += 1
-            await ctx.db.patch(job._id, { status: 'queued', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, terminalReason: 'provider_not_dispatched', revision: job.revision + 1, updatedAt: now })
-          }
-          if (recovered + blocked >= SCORING_RECOVERY_BATCH || scanned >= maxScan) break
+        recovered += 1
+        await ctx.db.patch(job._id, { status: 'queued', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, terminalReason: 'provider_not_dispatched', revision: job.revision + 1, updatedAt: now })
+      }
+    }
+    let nextContinuation: { statusIndex: number, cursor?: string } | null = null
+    if (!page.isDone) {
+      nextContinuation = { statusIndex: activeIndex, cursor: page.continueCursor }
+    } else {
+      for (let idx = activeIndex + 1; idx < scanTargets.length; idx++) {
+        const probe = scanTargets[idx]!
+        const first = await ctx.db.query('learnJobs')
+          .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', probe.type).eq('status', probe.status).lte('leaseExpiresAt', now))
+          .first()
+        if (first) {
+          nextContinuation = { statusIndex: idx }
+          break
         }
       }
-      if (recovered + blocked >= SCORING_RECOVERY_BATCH) break
     }
-    if (recovered + blocked >= SCORING_RECOVERY_BATCH) await ctx.scheduler.runAfter(0, internal.learnV2Mastery.recoverExpiredMasteryScoringJobs, {})
+    if (nextContinuation && passes < MAX_RECOVERY_CONTINUATION_PASSES) {
+      await ctx.scheduler.runAfter(0, internal.learnV2Mastery.recoverExpiredMasteryScoringJobs, {
+        ...nextContinuation,
+        passes: passes + 1,
+      })
+    }
     return { recovered, blocked }
   },
 })
@@ -1614,6 +1686,7 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
       if (learningVoid?.status !== 'calibration') throw new Error('Blueprint is not in calibration')
       const attempts = await ctx.db.query('masteryAttempts').withIndex('by_userId_and_blueprintRevisionId_and_kind', q =>
         q.eq('userId', args.tokenIdentifier).eq('blueprintRevisionId', response.blueprintRevisionId).eq('kind', 'calibration')).take(8)
+      if (!isLegacyTeachingAllowed(attempts.map(row => row.teachingExecutionRef))) throw new Error('Blueprint is not in calibration')
       if (attempts.length >= 7 || attempts.some(row => row.objectiveId === response.objectiveId)) throw new Error('Calibration objective already attempted or inventory exhausted')
     }
     const measured = kind === 'measurement_cold' || kind === 'measurement_delayed'
@@ -1916,7 +1989,7 @@ export async function recordAssistanceUseInTx(
   }
 }
 
-async function resolveTreatmentSessionParentChain(
+export async function resolveTreatmentSessionParentChain(
   ctx: MutationCtx | QueryCtx,
   userId: string,
   studySessionId: Id<'studySessions'>,
@@ -2022,7 +2095,9 @@ export async function getTreatmentMasteryScoringInputInTx(
   try {
     validateAttemptRequest(args)
     const job = await ctx.db.get(args.jobId)
-    if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE || job.leaseToken !== args.leaseToken || job.status !== 'leased' || (job.leaseExpiresAt ?? 0) <= Date.now()) {
+    if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE
+      || job.studySessionId !== args.studySessionId || job.idempotencyKey !== args.idempotencyKey
+      || job.leaseToken !== args.leaseToken || job.status !== 'leased' || (job.leaseExpiresAt ?? 0) <= Date.now()) {
       return { kind: 'unavailable' as const }
     }
     const fingerprints = await requestFingerprints(args)
@@ -2372,8 +2447,9 @@ export async function getTreatmentSealedMasteryScoringInputInTx(
 export async function getTreatmentMasterySubmissionScoringStateInTx(
   ctx: QueryCtx,
   args: { tokenIdentifier: string, submissionId: Id<'learnResponses'> },
-  guard: InternalTeachingContinuationGuard,
+  guard: AnyTeachingTxGuard,
 ) {
+  if (!await hasLearnV2Access(ctx, args.tokenIdentifier)) return { kind: 'unavailable' as const }
   try {
     const response = await ctx.db.get(args.submissionId)
     if (!response || response.userId !== args.tokenIdentifier || !('assessmentOpportunityId' in response)) {
@@ -2384,9 +2460,13 @@ export async function getTreatmentMasterySubmissionScoringStateInTx(
       return { kind: 'unavailable' as const }
     }
     if (!LEARN_MEASUREMENT_CAPABILITIES.scoring && !opportunity.authoritativeAttemptId) {
+      const responseRef = await verifyTreatmentResponseScope(ctx, args.tokenIdentifier, response, guard)
+      const opportunityRef = await verifyTreatmentResponseScope(ctx, args.tokenIdentifier, opportunity, guard)
+      const surface = response.contextPins.kind === 'session' && response.contextPins.canvas ? 'canvas' as const : 'other' as const
       requireTreatmentTeachingRef(guard, {
-        rawRefs: [response.teachingExecutionRef, opportunity.teachingExecutionRef],
+        rawRefs: [responseRef, opportunityRef],
         pilotAllows: !hasStoredPilotScope(response) && !hasStoredPilotScope(opportunity),
+        surface,
       })
       return { kind: 'ok' as const, scoring: disabledLearnV2Result() }
     }
@@ -2410,7 +2490,7 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
     resultJson?: string
     leaseToken?: string
   },
-  guard: InternalTeachingContinuationGuard,
+  guard: AnyTeachingTxGuard,
 ) {
   try {
     if (args.action === 'begin') {
@@ -2442,6 +2522,41 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
         return { kind: 'unavailable' as const }
       }
       const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId, undefined, guard)
+      const pins = input.response.contextPins
+      if (pins.kind === 'session' && pins.canvas && input.response.scoringBinding.kind === 'model') {
+        const canvas = pins.canvas
+        const activity = await ctx.db.get(canvas.activityId)
+        if (!activity || activity.userId !== args.tokenIdentifier || activity.threadId !== canvas.threadId) {
+          throw new Error('Adaptive scoring authority unavailable')
+        }
+        requireTreatmentTeachingRef(guard, {
+          rawRefs: [input.teachingRef, activity.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(activity),
+          surface: 'canvas',
+        })
+        const admission = { threadId: canvas.threadId, activityId: activity.activityId, manifestVersion: canvas.pilotConfigurationVersion }
+        const ledger = await masteryScoringLedger({
+          studySessionId: pins.studySessionId,
+          expectedSessionRevision: pins.sessionRevision,
+          expectedContentRevision: pins.contentRevision,
+          expectedPlanRecordRevision: pins.planRecordRevision,
+          expectedBlueprintRecordRevision: input.response.blueprintRecordRevision,
+          response: input.scoringInput.learnerResponse,
+          confidence: input.response.confidence ?? 1,
+          idempotencyKey: `submission:${input.response._id}`,
+        }, admission)
+        const daily = await ctx.db.query('learnMasteryScoringRateEvents')
+          .withIndex('by_userId_and_createdAt', q =>
+            q.eq('userId', args.tokenIdentifier).gt('createdAt', Date.now() - ADAPTIVE_V2_PILOT_MANIFEST.limits.dailyQuotaWindowMs))
+          .take(ADAPTIVE_V2_PILOT_MANIFEST.limits.maxProviderDispatchesPerDay + 1)
+        if (daily.length >= ADAPTIVE_V2_PILOT_MANIFEST.limits.maxProviderDispatchesPerDay) {
+          throw new Error('Adaptive daily scoring quota reached')
+        }
+        const fields = { ...ledger, providerModel: input.response.scoringBinding.requestedModel, adaptiveThreadId: canvas.threadId, adaptiveActivityId: canvas.activityId }
+        await ctx.db.patch(input.job._id, fields)
+        const product = await admitAdaptiveProductDispatch(ctx, { ...input.job, ...fields }, true)
+        if (product.kind !== 'allowed') throw new Error('Adaptive scoring budget unavailable')
+      }
       const executionId = await saveLearnScoringExecution(ctx, args.tokenIdentifier, input, JSON.parse(args.receiptJson))
       return { kind: 'registered' as const, executionId }
     }
@@ -2524,6 +2639,12 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       if (learningVoid?.status !== 'calibration') throw new Error('Blueprint is not in calibration')
       const attempts = await ctx.db.query('masteryAttempts').withIndex('by_userId_and_blueprintRevisionId_and_kind', q =>
         q.eq('userId', args.tokenIdentifier).eq('blueprintRevisionId', response.blueprintRevisionId).eq('kind', 'calibration')).take(8)
+      if (attempts.length > 0) {
+        requireTreatmentTeachingRef(guard, {
+          rawRefs: [teachingRef, ...attempts.map(row => row.teachingExecutionRef)],
+          pilotAllows: attempts.every(row => !hasStoredPilotScope(row)),
+        })
+      }
       if (attempts.length >= 7 || attempts.some(row => row.objectiveId === response.objectiveId)) throw new Error('Calibration objective already attempted or inventory exhausted')
     }
     const measured = kind === 'measurement_cold' || kind === 'measurement_delayed'

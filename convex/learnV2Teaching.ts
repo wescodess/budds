@@ -1228,6 +1228,25 @@ export const executeTreatmentSessionContentGeneration = internalAction({
   },
 })
 
+export const recordAssistanceUseTeachingSubtransaction = pilotInternalMutation({
+  allowTreatmentSessionJobs: true,
+  args: {
+    contract: learnTeachingContractValidator,
+    studySessionId: v.id('studySessions'),
+    expectedSessionRevision: v.number(),
+    kind: v.union(v.literal('substantive_hint'), v.literal('answer_reveal')),
+  },
+  returns: recordAssistanceUseOutcomeValidator,
+  handler: async (ctx, args) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const [{ runTreatmentRecordAssistanceUseSubtransaction }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./lib/learnV2TeachingSlice5Mastery'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    return await runTreatmentRecordAssistanceUseSubtransaction(ctx, args, createVersionedTeachingTxGuard(args.contract))
+  },
+})
+
 export const recordAssistanceUse = mutation({
   args: {
     contract: learnTeachingContractValidator,
@@ -1236,17 +1255,15 @@ export const recordAssistanceUse = mutation({
     kind: v.union(v.literal('substantive_hint'), v.literal('answer_reveal')),
   },
   returns: recordAssistanceUseOutcomeValidator,
-  handler: async (ctx, { contract, ...rest }) => {
+  handler: async (ctx, args) => {
     if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
     const identity = await ctx.auth.getUserIdentity()
     if (!identity) return { status: 'unavailable' as const }
-    const [{ recordAssistanceUseInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+    const [{ runTreatmentRecordAssistanceUsePublic }, { createVersionedTeachingTxGuard }] = await Promise.all([
       import('./lib/learnV2TeachingSlice5Mastery'),
       import('./lib/learnV2TeachingSlice5Guards'),
     ])
-    const result = await recordAssistanceUseInTx(ctx, identity.tokenIdentifier, rest, createVersionedTeachingTxGuard(contract))
-    if (!result) return { status: 'unavailable' as const }
-    return { status: 'ok' as const, contract, result }
+    return await runTreatmentRecordAssistanceUsePublic(ctx, identity.tokenIdentifier, args, createVersionedTeachingTxGuard(args.contract))
   },
 })
 
@@ -1800,6 +1817,7 @@ export const transitionTreatmentSealedMasteryScoring = pilotInternalMutation({
       v.literal('commit'),
       v.literal('fail'),
     ),
+    contract: v.optional(learnTeachingContractValidator),
     tokenIdentifier: v.string(),
     submissionId: v.optional(v.id('learnResponses')),
     executionId: v.optional(v.id('learnScoringExecutions')),
@@ -1810,11 +1828,13 @@ export const transitionTreatmentSealedMasteryScoring = pilotInternalMutation({
   returns: treatmentSealedScoringTransitionResultValidator,
   handler: async (ctx, args) => {
     if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { kind: 'unavailable' as const }
-    const [{ transitionTreatmentSealedMasteryScoringInTx }, { createInternalTeachingContinuationGuard }] = await Promise.all([
+    if (args.action === 'begin' && !args.contract) return { kind: 'unavailable' as const }
+    const [{ transitionTreatmentSealedMasteryScoringInTx }, { createInternalTeachingContinuationGuard, createVersionedTeachingTxGuard }] = await Promise.all([
       import('./lib/learnV2TeachingSlice5Mastery'),
       import('./lib/learnV2TeachingSlice5Guards'),
     ])
-    return await transitionTreatmentSealedMasteryScoringInTx(ctx, args, createInternalTeachingContinuationGuard())
+    const guard = args.contract ? createVersionedTeachingTxGuard(args.contract) : createInternalTeachingContinuationGuard()
+    return await transitionTreatmentSealedMasteryScoringInTx(ctx, args, guard)
   },
 })
 
@@ -1836,17 +1856,19 @@ export const getTreatmentSealedMasteryScoringInput = pilotInternalQuery({
 
 export const getTreatmentMasterySubmissionScoringState = pilotInternalQuery({
   args: {
+    contract: v.optional(learnTeachingContractValidator),
     tokenIdentifier: v.string(),
     submissionId: v.id('learnResponses'),
   },
   returns: treatmentSealedScoringStateValidator,
   handler: async (ctx, args) => {
     if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { kind: 'unavailable' as const }
-    const [{ getTreatmentMasterySubmissionScoringStateInTx }, { createInternalTeachingContinuationGuard }] = await Promise.all([
+    const [{ getTreatmentMasterySubmissionScoringStateInTx }, { createInternalTeachingContinuationGuard, createVersionedTeachingTxGuard }] = await Promise.all([
       import('./lib/learnV2TeachingSlice5Mastery'),
       import('./lib/learnV2TeachingSlice5Guards'),
     ])
-    return await getTreatmentMasterySubmissionScoringStateInTx(ctx, args, createInternalTeachingContinuationGuard())
+    const guard = args.contract ? createVersionedTeachingTxGuard(args.contract) : createInternalTeachingContinuationGuard()
+    return await getTreatmentMasterySubmissionScoringStateInTx(ctx, args, guard)
   },
 })
 

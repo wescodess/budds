@@ -65,7 +65,7 @@ async function matchesCalibrationFingerprint(stored: string | undefined, expecte
     || await digestLegacyFingerprint(stored) === expected.digest)
 }
 
-function calibrationJobObjective(ctx: MutationCtx, job: Doc<'learnJobs'>) {
+function calibrationJobObjective(ctx: MutationCtx | QueryCtx, job: Doc<'learnJobs'>) {
   for (const encoded of [job.checkpoint, job.requestFingerprint]) {
     if (!encoded) continue
     try {
@@ -886,6 +886,7 @@ export async function reserveTreatmentCalibrationScoringInTx(
     assertPositiveInteger(args.expectedBlueprintRecordRevision, 'Expected Blueprint record revision')
     assertPositiveInteger(args.expectedVoidRevision, 'Expected Learning Void revision')
     const { blueprint, learningVoid, teachingRef } = await requireTreatmentCalibrationScope(ctx, args.tokenIdentifier, args.blueprintRevisionId, guard)
+    if (blueprint.status !== 'accepted' || learningVoid.status !== 'calibration') throw new Error('Blueprint is not in calibration')
     const objective = await ctx.db.get(args.objectiveId)
     if (!objective || objective.userId !== args.tokenIdentifier || objective.blueprintRevisionId !== blueprint._id) throw new Error('Calibration objective not found')
     await calibrationEvidence(ctx, args.tokenIdentifier, args.objectiveId)
@@ -951,6 +952,7 @@ export async function markTreatmentCalibrationScoringDispatchedInTx(
       rawRefs: [teachingRef, job.teachingExecutionRef],
       pilotAllows: !guard.hasPilotScope(job),
     })
+    if (blueprint.status !== 'accepted' || learningVoid.status !== 'calibration') throw new Error('Blueprint is not in calibration')
     if (blueprint.recordRevision !== job.expectedBlueprintRecordRevision || learningVoid.revision !== job.expectedVoidRevision) throw new Error('Calibration revision conflict')
     if (!await hasLearnV2Access(ctx, args.tokenIdentifier)) return { kind: 'unavailable' as const }
     const objective = await ctx.db.get(calibrationJobObjective(ctx, job))
@@ -1005,7 +1007,14 @@ export async function getTreatmentCalibrationScoringInputInTx(
   try {
     if (!args.response.trim() || args.response.length > MAX_RESPONSE_LENGTH) throw new Error('Calibration response is invalid')
     const job = await ctx.db.get(args.jobId)
-    if (!job || job.userId !== args.tokenIdentifier || job.type !== CALIBRATION_JOB_TYPE || job.status !== 'running' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) {
+    if (!job || job.userId !== args.tokenIdentifier || job.type !== CALIBRATION_JOB_TYPE
+      || job.blueprintRevisionId !== args.blueprintRevisionId
+      || job.status !== 'running' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) {
+      return { kind: 'unavailable' as const }
+    }
+    try {
+      if (calibrationJobObjective(ctx, job) !== args.objectiveId) return { kind: 'unavailable' as const }
+    } catch {
       return { kind: 'unavailable' as const }
     }
     const { blueprint, learningVoid, teachingRef } = await requireTreatmentCalibrationScope(ctx, args.tokenIdentifier, args.blueprintRevisionId, guard)

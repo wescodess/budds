@@ -563,6 +563,7 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
 }
 
 export async function recordTodayResponseRefusal(ctx: MutationCtx, userId: string, row: Opportunity, expectedRevision: number, reasonCode: string) {
+  if (!isLegacyTeachingAllowed([row.teachingExecutionRef])) return false
   if (row.userId !== userId || row.todayAdmission !== 'open' || row.revision !== expectedRevision || row.submissionId
     || !['disabled', 'unavailable', 'pins_mismatch', 'evidence_unavailable', 'disclosure_unknown', 'not_admitted', 'not_delivered',
       'source_scope_too_large', 'item_evidence_limit', 'item_payload_limit', 'item_scoring_request_limit', 'provider_payload_unavailable'].includes(reasonCode)) return false
@@ -573,7 +574,7 @@ export async function recordTodayResponseRefusal(ctx: MutationCtx, userId: strin
   if (!entry || !matchesLiveAdmission(row, entry, userId, refusedAt) || entry.presentedAt !== undefined && entry.presentedAt > refusedAt) return false
   if (entry.grantId === undefined || row.deliveryGrantId !== entry.grantId || row.phase !== 'test_open') {
     const session = await getLearnSession(ctx, entry.studySessionId)
-    if (session?.userId !== userId || session.assessmentOpportunityId !== row._id || session.status !== 'in_progress'
+    if (session?.userId !== userId || !isLegacyTeachingAllowed([session.teachingExecutionRef]) || session.assessmentOpportunityId !== row._id || session.status !== 'in_progress'
       || session.startedSessionContentId !== entry.sessionContentId || session.revision !== entry.sessionRevision + 1) return false
   }
   const assignment = await ctx.db.get(entry.assignmentId)
@@ -610,7 +611,7 @@ export function isTodayDeliveryRefusal(reason: string) {
 
 const todayDeliveryInterruptionKey = (entry: Entry) => `today-delivery-interruption:${entry.authorityId}`
 function matchesLiveAdmission(row: Opportunity | null, entry: Entry, userId: string, now: number): row is Opportunity {
-  return !!row && row.userId === userId && row.assignmentId === entry.assignmentId && row.contextPins.kind === 'session'
+  return !!row && row.userId === userId && isLegacyTeachingAllowed([row.teachingExecutionRef]) && row.assignmentId === entry.assignmentId && row.contextPins.kind === 'session'
     && row.learningVoidId === entry.learningVoidId && row.objectiveId === entry.objectiveId
     && row.contextPins.studySessionId === entry.studySessionId && row.contextPins.sessionContentId === entry.sessionContentId
     && (row.contextPins.sessionRevision === entry.sessionRevision || entry.grantId !== undefined
@@ -724,7 +725,9 @@ export async function queueTodayDeliveryInterruption(ctx: MutationCtx, target: D
 
 export async function applyTodayDeliveryInterruption(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>) {
   if (!work.todayDeliveryInterrupted || !work.assessmentOpportunityId) return
+  if (!isLegacyTeachingAllowed([work.teachingExecutionRef])) return
   const row = await ctx.db.get(work.assessmentOpportunityId)
+  if (row && !isLegacyTeachingAllowed([row.teachingExecutionRef])) return
   if (row?.userId === work.userId && row.assignmentId === work.assignmentId && row.todayAdmission === 'open'
     && !row.todayWindowOutcome && !row.submissionId && work.dueAt >= row.openAt && work.dueAt < row.closeAt
     && (row.todayDeliveryInterruptedAt === undefined || row.todayDeliveryInterruptedAt > work.dueAt))

@@ -67,6 +67,7 @@ const D1_REGISTERED_FUNCTIONS: Readonly<Record<string, 'slice2_internal_binder' 
   'learnV2Teaching:markStudySessionMissed': 'slice4_versioned_teaching',
   'learnV2Teaching:projectSession': 'slice4_versioned_teaching',
   'learnV2Teaching:recordAssistanceUse': 'slice5_versioned_teaching',
+  'learnV2Teaching:recordAssistanceUseTeachingSubtransaction': 'slice5_versioned_teaching',
   'learnV2Teaching:recordTreatmentExternalChange': 'slice4_versioned_teaching',
   'learnV2Teaching:recordTreatmentMasteryAttempt': 'slice5_versioned_teaching',
   'learnV2Teaching:recoverTreatmentDueWork': 'slice5_versioned_teaching',
@@ -1138,6 +1139,18 @@ describe('D1 registered capability-off parity inventory (seeded from #620)', () 
         maxQueries: 1,
         run: () => owner.mutation(async (ctx) => {
           const result = await ctx.runMutation(api.learnV2Teaching.recordAssistanceUse, {
+            contract, studySessionId: seeded.studySessionId, expectedSessionRevision: 1,
+            kind: 'substantive_hint',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:recordAssistanceUseTeachingSubtransaction',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => t.mutation(async (ctx) => {
+          const result = await ctx.runMutation(internal.learnV2Teaching.recordAssistanceUseTeachingSubtransaction, {
             contract, studySessionId: seeded.studySessionId, expectedSessionRevision: 1,
             kind: 'substantive_hint',
           })

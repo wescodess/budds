@@ -109,6 +109,12 @@ export async function recoverTreatmentDueWorkInTx(
   if (!work || work.userId !== args.userId || work.kind !== 'plan_pin_release') {
     return { status: 'skipped' }
   }
+  if (work.inFlight && work.scheduledFunctionId) {
+    const receipt = await ctx.db.system.get(work.scheduledFunctionId)
+    if (receipt?.state.kind === 'pending' || receipt?.state.kind === 'inProgress') {
+      return { status: 'skipped' }
+    }
+  }
   const pin = work.workPlanPinId ? await ctx.db.get(work.workPlanPinId) : null
   const learningVoidId = pin?.learningVoidId ?? work.learningVoidId
   const learningVoid = learningVoidId ? await ctx.db.get(learningVoidId) : null
@@ -120,9 +126,16 @@ export async function recoverTreatmentDueWorkInTx(
   const planRevision = pin ? await ctx.db.get(pin.studyPlanRevisionId) : null
   const opportunity = pin?.assessmentOpportunityId ? await ctx.db.get(pin.assessmentOpportunityId) : null
   const session = pin?.studySessionId ? await getLearnSession(ctx, pin.studySessionId) : null
+  const thread = pin?.threadId ? await ctx.db.get(pin.threadId) : null
+  const canvasActivityId = opportunity?.contextPins.kind === 'session' ? opportunity.contextPins.canvas?.activityId : undefined
+  const activity = canvasActivityId ? await ctx.db.get(canvasActivityId) : null
+  const submission = opportunity?.submissionId ? await ctx.db.get(opportunity.submissionId) : null
   if ((pin && (pin.userId !== args.userId || !studyPlan || studyPlan.userId !== args.userId || !planRevision || planRevision.userId !== args.userId))
     || (opportunity && opportunity.userId !== args.userId)
-    || (session && session.userId !== args.userId)) {
+    || (session && session.userId !== args.userId)
+    || (thread && thread.userId !== args.userId)
+    || (activity && activity.userId !== args.userId)
+    || (submission && submission.userId !== args.userId)) {
     return { status: 'skipped' }
   }
   const rawRefs: unknown[] = [
@@ -133,6 +146,9 @@ export async function recoverTreatmentDueWorkInTx(
     ...(planRevision ? [planRevision.teachingExecutionRef] : []),
     ...(opportunity ? [opportunity.teachingExecutionRef] : []),
     ...(session ? [session.teachingExecutionRef] : []),
+    ...(thread ? [thread.teachingExecutionRef] : []),
+    ...(activity ? [activity.teachingExecutionRef] : []),
+    ...(submission ? [submission.teachingExecutionRef] : []),
   ]
   const pilotAllows = !hasStoredPilotScope(work) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder)
     && (!pin || !hasStoredPilotScope(pin))
@@ -140,8 +156,12 @@ export async function recoverTreatmentDueWorkInTx(
     && (!planRevision || !hasStoredPilotScope(planRevision))
     && (!opportunity || !hasStoredPilotScope(opportunity))
     && (!session || !hasStoredPilotScope(session))
+    && (!thread || !hasStoredPilotScope(thread))
+    && (!activity || !hasStoredPilotScope(activity))
+    && (!submission || !hasStoredPilotScope(submission))
+  const surface = thread || activity ? 'canvas' as const : 'other' as const
   try {
-    requireTreatmentTeachingRef(guard, { rawRefs, pilotAllows })
+    requireTreatmentTeachingRef(guard, { rawRefs, pilotAllows, surface })
   }
   catch (error) {
     if (error instanceof LearnTeachingUnavailableError) return { status: 'skipped' }
@@ -233,6 +253,9 @@ export async function acceptTreatmentResponseInTx(
   submission: LearnV2AcceptResponseCommand,
   guard: VersionedTeachingTxGuard,
 ) {
+  if (!('response' in submission) || !('responseSlotId' in submission.response.target)) {
+    throw new Error('Invalid Learn request')
+  }
   try {
     return await acceptLearnResponseForOwner(ctx, userId, submission, guard)
   }

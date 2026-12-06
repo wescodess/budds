@@ -115,7 +115,7 @@ export async function bindSessionApplication(
     checkSequence: 0, originalSlot: true, deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true },
     ...(teachingRef ? { teachingExecutionRef: teachingRef } : {}) },
   { plan, boundSession: surface !== 'canvas', sourceSnapshotIds: [...sourceIds], catalog })
-  await releaseLearnPlanPin(ctx, session.workPlanPinId, userId, { studySessionId: session._id })
+  await releaseLearnPlanPin(ctx, session.workPlanPinId, userId, { studySessionId: session._id, teachingExecutionRef: session.teachingExecutionRef })
   await patchLearnSession(ctx, session._id, { assessmentPurpose: 'independent_application', assessmentOpportunityId: id,
     assistanceRevision: session.assistanceRevision ?? (historyKnown ? 0 : undefined) })
   if (surface === 'canvas') {

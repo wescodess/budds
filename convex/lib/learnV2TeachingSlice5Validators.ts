@@ -45,6 +45,7 @@ const responseTargetValidator = v.union(
   v.object({ responseSlotId: v.id('learnResponseSlots') }),
   v.object({ assessmentOpportunityId: v.id('learnAssessmentOpportunities') }),
 )
+const slotResponseTargetValidator = v.object({ responseSlotId: v.id('learnResponseSlots') })
 const responsePayloadValidator = v.union(
   v.object({ kind: v.literal('text'), text: v.string() }),
   v.object({ kind: v.literal('keyed'), keys: v.array(v.string()) }),
@@ -63,6 +64,18 @@ const acceptResponseArgs = v.object({
   version: v.literal(LEARN_V2_RESPONSE_CONTRACT_VERSION),
   idempotencyKey: v.string(),
   response: responseEntryValidator,
+})
+const slotResponseEntryValidator = v.object({
+  target: slotResponseTargetValidator,
+  expectedRevision: v.number(),
+  payload: responsePayloadValidator,
+  confidence: v.optional(v.number()),
+  instrumentation: v.optional(v.object({ pasteObserved: observation, focusLossObserved: observation, version: v.string() })),
+})
+const acceptSlotResponseArgs = v.object({
+  version: v.literal(LEARN_V2_RESPONSE_CONTRACT_VERSION),
+  idempotencyKey: v.string(),
+  response: slotResponseEntryValidator,
 })
 const acceptMasterySubmissionArgs = v.object({
   submission: v.union(acceptResponseArgs, v.object({
@@ -276,6 +289,14 @@ export const treatmentAssistanceResultValidator = v.union(
     revision: v.number(),
     reasonCode: v.literal('unavailable'),
   }),
+  v.object({
+    admission: v.object({
+      version: v.literal('learn-v2.help-admission.v1'),
+      status: v.literal('denied'),
+      reasonCode: v.union(v.literal('test_open'), v.literal('disclosure_unknown'), v.literal('unavailable')),
+    }),
+    value: v.null(),
+  }),
 )
 
 export const recordAssistanceUseOutcomeValidator = slice5ClosedOutcome(v.object({
@@ -325,12 +346,6 @@ export const treatmentBeginMasteryScoringResultValidator = v.union(
   v.object({ kind: v.literal('pending'), status: v.literal('in_progress') }),
   v.object({
     kind: v.literal('blocked'),
-    code: v.string(),
-    message: v.string(),
-    retryable: v.boolean(),
-  }),
-  v.object({
-    kind: v.literal('denied'),
     code: v.string(),
     message: v.string(),
     retryable: v.boolean(),
@@ -581,7 +596,7 @@ export const getAssessmentStateOutcomeValidator = slice5ClosedOutcome(v.object({
 
 export const acceptResponseArgsValidator = {
   contract: learnTeachingContractValidator,
-  submission: acceptResponseArgs,
+  submission: acceptSlotResponseArgs,
 }
 
 export const acceptResponseOutcomeValidator = slice5ClosedOutcome(v.object({

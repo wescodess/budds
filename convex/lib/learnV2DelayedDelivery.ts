@@ -85,7 +85,7 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   const now = Date.now()
   const systemLate = row.reasonCode === 'missing_cold' || isLearnSystemMissingReason(row.reasonCode)
   const terminal = isCheckFailurePhase(row.phase)
-  if (terminal) await releaseLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id })
+  if (terminal) await releaseLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id, teachingExecutionRef: row.teachingExecutionRef })
   let observedRouteLoss = false
   if (row.todayAdmission === 'open' && (row.submissionId || terminal)) {
     if (!pilot) {
@@ -138,7 +138,7 @@ export async function deleteLearnCheckBatch(ctx: MutationCtx, userId: string, ro
       await transitionTodayAdmission(ctx, userId,
         { kind: 'release', id: row._id, wake: reasonCode === 'account_deleted' ? false : undefined })
     }
-    await deleteLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id })
+    await deleteLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id, teachingExecutionRef: row.teachingExecutionRef })
     await ctx.db.delete(row._id)
   }
   return rows.length > 0

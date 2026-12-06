@@ -38,7 +38,7 @@ import { invalidateTodayAuthority, readTodayAdmission, transitionTodayAdmission,
 import { relevantOpenLearnCheck } from './learnV2HelpAdmission'
 import { requireAuth } from './auth'
 import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
-import { LearnTeachingUnavailableError, requireTreatmentTeachingRef } from './learnV2TeachingErrors'
+import { LearnTeachingUnavailableError, requireTreatmentTeachingRef, sameStoredTeachingRef } from './learnV2TeachingErrors'
 import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
 import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 
@@ -135,6 +135,15 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
         || ['cancelled', 'abandoned', 'invalid'].includes(cold.phase)
         || cold.evidenceStatus !== 'available' || cold.invalidatedAt !== undefined) return deny('evidence_unavailable')
       if (hasStoredPilotScope(row) !== hasStoredPilotScope(cold)) return deny('pins_mismatch')
+      if (!teachingGuard) {
+        if (!isLegacyTeachingAllowed([cold.teachingExecutionRef])) return deny('pins_mismatch')
+      } else {
+        requireTreatmentTeachingRef(teachingGuard, {
+          rawRefs: [teachingRef, cold.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(cold),
+          surface: flow === 'canvas' ? 'canvas' : 'other',
+        })
+      }
       const coldResponse = await ctx.db.get(cold.submissionId)
       const coldResponseRequired = hasStoredPilotScope(cold) || cold.phase === 'reconciliation_required' || !cold.authoritativeAttemptId
       if (coldResponse
@@ -143,9 +152,29 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
           || coldResponse.deliveryGrantId !== cold.deliveryGrantId
           || coldResponse.evidenceStatus !== 'available' || coldResponse.invalidatedAt !== undefined
         : coldResponseRequired) return deny('evidence_unavailable')
+      if (coldResponse) {
+        if (!teachingGuard) {
+          if (!isLegacyTeachingAllowed([coldResponse.teachingExecutionRef])) return deny('pins_mismatch')
+        } else {
+          requireTreatmentTeachingRef(teachingGuard, {
+            rawRefs: [teachingRef, coldResponse.teachingExecutionRef],
+            pilotAllows: !hasStoredPilotScope(coldResponse),
+            surface: flow === 'canvas' ? 'canvas' : 'other',
+          })
+        }
+      }
       const coldGrant = await ctx.db.get(cold.deliveryGrantId)
       if (!coldGrant || coldGrant.userId !== userId || coldGrant.assessmentOpportunityId !== cold._id
         || !['granted', 'acknowledged'].includes(coldGrant.status)) return deny('disclosure_unknown')
+      if (!teachingGuard) {
+        if (!isLegacyTeachingAllowed([coldGrant.teachingExecutionRef])) return deny('pins_mismatch')
+      } else {
+        requireTreatmentTeachingRef(teachingGuard, {
+          rawRefs: [teachingRef, coldGrant.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(coldGrant),
+          surface: flow === 'canvas' ? 'canvas' : 'other',
+        })
+      }
       const openCheck = await relevantOpenLearnCheck(ctx, userId, cold, row._id, true)
       if (openCheck !== 'no') return deny(openCheck === 'yes' ? 'test_open' : 'disclosure_unknown')
       if (hasStoredPilotScope(cold)) {
@@ -172,7 +201,19 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
       }
     }
   }
-  const context = await resolveAssessmentDisclosureContextForOwner(ctx, userId, id)
+  if (teachingGuard && row.deliveryGrantId) {
+    const grant = await ctx.db.get(row.deliveryGrantId)
+    if (grant && (!sameStoredTeachingRef(teachingRef, grant.teachingExecutionRef) || hasStoredPilotScope(grant))) {
+      throw new LearnTeachingUnavailableError()
+    }
+  }
+  if (teachingGuard && row.submissionId) {
+    const submission = await ctx.db.get(row.submissionId)
+    if (submission && (!sameStoredTeachingRef(teachingRef, submission.teachingExecutionRef) || hasStoredPilotScope(submission))) {
+      throw new LearnTeachingUnavailableError()
+    }
+  }
+  const context = await resolveAssessmentDisclosureContextForOwner(ctx, userId, id, false, teachingGuard)
   if (!context?.owned || !context.accessAvailable) return deny('unavailable')
   if (!context.evidenceAvailable) return deny('evidence_unavailable')
   if (!context.pinsMatch) return deny('pins_mismatch')
@@ -190,6 +231,15 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
   }
   if (row.deliveryGrantId) {
     const grant = await ctx.db.get(row.deliveryGrantId)
+    if (!teachingGuard) {
+      if (grant && !isLegacyTeachingAllowed([grant.teachingExecutionRef])) return deny('pins_mismatch')
+    } else if (grant) {
+      requireTreatmentTeachingRef(teachingGuard, {
+        rawRefs: [teachingRef, grant.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(grant),
+        surface: flow === 'canvas' ? 'canvas' : 'other',
+      })
+    }
     const promptDigest = pins.data.kind === 'measurement' ? pins.data.itemPins.promptDigest : pins.data.promptDigest
     if (!context.grant || grant?.provenanceVersion !== provenance(flow) || grant.projectionDigest !== promptDigest) return deny('disclosure_unknown')
   }
@@ -228,6 +278,17 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
   }
   if (purpose.data.kind === 'retained_transfer' && !row.submissionId) {
     const basis = await ctx.db.get(purpose.data.basisAttemptId)
+    if (basis) {
+      if (!teachingGuard) {
+        if (!isLegacyTeachingAllowed([basis.teachingExecutionRef])) return deny('pins_mismatch')
+      } else {
+        requireTreatmentTeachingRef(teachingGuard, {
+          rawRefs: [teachingRef, basis.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(basis),
+          surface: flow === 'canvas' ? 'canvas' : 'other',
+        })
+      }
+    }
     const { record } = await getScopedMasteryRecord(ctx, userId, row.blueprintRevisionId, row.objectiveId)
     if (!basis || basis.userId !== userId || basis.objectiveId !== row.objectiveId || basis.blueprintRevisionId !== row.blueprintRevisionId
       || !isLearnRetainedPromotionTimeEligible({ previousState: record?.state ?? 'unseen', acceptedAt: Date.now(),

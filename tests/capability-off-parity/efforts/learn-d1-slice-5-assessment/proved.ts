@@ -270,7 +270,7 @@ async function seedOrdinarySession(t: Backend) {
       userId: PROVED_USER_ID, studyPlanRevisionId, primaryObjectiveId: objectiveId,
       status: 'planned', revision: 1, scheduledStartAt: CLOCK + 60_000,
     })
-    return { studyPlanRevisionId, objectiveId, sessionId }
+    return { learningVoidId, studyPlanRevisionId, objectiveId, sessionId }
   })
 }
 
@@ -694,6 +694,33 @@ export const provedModules: readonly ProvedModule[] = [
           return await target(ctx, ledger, CLOCK)
         },
       },
+      {
+        id: 'today-admission-record-response-refusal-ordinary',
+        export: 'recordTodayResponseRefusal',
+        kind: 'mutation',
+        args: {},
+        handler: async (ctx: MutationCtx, _args: Record<string, never>, target: typeof todayAdmission.recordTodayResponseRefusal) => {
+          const row = {
+            _id: missingId('learnAssessmentOpportunities'), userId: PROVED_USER_ID, revision: 1,
+            todayAdmission: undefined,
+          } as unknown as Doc<'learnAssessmentOpportunities'>
+          return await target(ctx, PROVED_USER_ID, row, 1, 'unavailable')
+        },
+      },
+      {
+        id: 'today-admission-apply-delivery-interruption-ordinary',
+        export: 'applyTodayDeliveryInterruption',
+        kind: 'mutation',
+        args: {},
+        handler: async (ctx: MutationCtx, _args: Record<string, never>, target: typeof todayAdmission.applyTodayDeliveryInterruption) => {
+          const work = {
+            _id: missingId('learnMeasurementDueWork'), userId: PROVED_USER_ID, kind: 'today_authority',
+            dueAt: CLOCK, todayDeliveryInterrupted: undefined,
+          } as unknown as Doc<'learnMeasurementDueWork'>
+          await target(ctx, work)
+          return null
+        },
+      },
     ],
   },
   {
@@ -955,6 +982,165 @@ export const provedModules: readonly ProvedModule[] = [
         handler: async (ctx: MutationCtx, _args: Record<string, never>, target: typeof planPins.deleteLearnPlanPin) => {
           await target(ctx, undefined, PROVED_USER_ID, { studySessionId: missingId('studySessions') as Id<'studySessions'> })
           return null
+        },
+      },
+      {
+        id: 'plan-pins-read-release-target',
+        export: 'readLearnPlanPinReleaseTarget',
+        kind: 'query',
+        args: {},
+        handler: async (ctx: QueryCtx, _args: Record<string, never>, target: typeof planPins.readLearnPlanPinReleaseTarget) => {
+          const work = {
+            _id: missingId('learnMeasurementDueWork'), userId: PROVED_USER_ID, kind: 'plan_pin_release',
+            workPlanPinId: undefined,
+          } as unknown as Doc<'learnMeasurementDueWork'>
+          return await target(ctx, work)
+        },
+      },
+      {
+        id: 'plan-pins-release-record',
+        export: 'releaseLearnPlanPinRecord',
+        kind: 'mutation',
+        args: {},
+        handler: async (ctx: MutationCtx, _args: Record<string, never>, target: typeof planPins.releaseLearnPlanPinRecord) => {
+          const pin = {
+            _id: missingId('learnPlanWorkPins'), userId: PROVED_USER_ID, releasedAt: CLOCK,
+          } as unknown as Doc<'learnPlanWorkPins'>
+          await target(ctx, pin, CLOCK)
+          return null
+        },
+      },
+      {
+        id: 'plan-pins-retire-work',
+        export: 'retireLearnPlanPinWork',
+        kind: 'mutation',
+        args: { voidId: v.id('learningVoids') },
+        setup: async (t) => {
+          const { learningVoidId } = await seedOrdinarySession(t)
+          return { args: { voidId: learningVoidId } }
+        },
+        handler: async (ctx: MutationCtx, args: { voidId: Id<'learningVoids'> }, target: typeof planPins.retireLearnPlanPinWork) => {
+          const workId = await ctx.db.insert('learnMeasurementDueWork', {
+            storageVersion: 'learn-v2.measurement-storage.v1',
+            userId: PROVED_USER_ID,
+            learningVoidId: args.voidId,
+            key: 'proved-retire-pin-work',
+            kind: 'plan_pin_release',
+            state: 'maintenance',
+            duringRollback: true,
+            dueAt: CLOCK,
+            nextAttemptAt: CLOCK,
+            createdAt: CLOCK,
+            updatedAt: CLOCK,
+            generation: 0,
+            attempts: 0,
+          })
+          const work = (await ctx.db.get(workId))!
+          await target(ctx, work)
+          return null
+        },
+      },
+      {
+        id: 'plan-pins-patch-assessment',
+        export: 'patchLearnAssessment',
+        kind: 'mutation',
+        args: { sessionId: v.id('studySessions') },
+        setup: async (t) => {
+          const { sessionId } = await seedOrdinarySession(t)
+          return { args: { sessionId } }
+        },
+        handler: async (ctx: MutationCtx, args: { sessionId: Id<'studySessions'> }, target: typeof planPins.patchLearnAssessment) => {
+          const oppId = await ctx.db.insert('learnAssessmentOpportunities', {
+            userId: PROVED_USER_ID,
+            storageVersion: 'learn-v2.measurement-storage.v1',
+            createdAt: CLOCK,
+            scopeKind: 'v2',
+            learningVoidId: missingId('learningVoids') as Id<'learningVoids'>,
+            blueprintRevisionId: missingId('learnBlueprintRevisions') as Id<'learnBlueprintRevisions'>,
+            objectiveId: missingId('learnObjectives') as Id<'learnObjectives'>,
+            blueprintRecordRevision: 1,
+            assessmentContractVersion: 'learn-v2.assessment.v1',
+            assessmentContractDigest: `sha256:${'a'.repeat(64)}`,
+            depth: 'working',
+            evidenceStatus: 'available',
+            contextPins: { kind: 'calibration', origin: 'today' },
+            delayedCheckId: `proved-patch:${args.sessionId}`,
+            purpose: { kind: 'calibration' },
+            assessmentPins: {
+              kind: 'calibration',
+              caseId: missingId('learnAssessmentCases') as Id<'learnAssessmentCases'>,
+              promptDigest: `sha256:${'b'.repeat(64)}`,
+              assessmentContractVersion: 'learn-v2.assessment.v1',
+              assessmentContractDigest: `sha256:${'a'.repeat(64)}`,
+              supportManifestDigest: `sha256:${'d'.repeat(64)}`,
+            },
+            scoringBinding: {
+              kind: 'deterministic',
+              engineVersion: 'learn-v2.deterministic-scorer.v1',
+              thresholdVersion: 'learn-v2.threshold.v1',
+              thresholdPercent: 80,
+              transitionVersion: 'learn-v2.mastery-transition.v1',
+            },
+            phase: 'ready',
+            revision: 1,
+            eligibilityPolicyVersion: 'learn-v2.session-application.v1',
+            operationalEligibility: 'eligible',
+            openAt: CLOCK,
+            closeAt: CLOCK + 60_000,
+            checkSequence: 0,
+            originalSlot: true,
+          })
+          await target(ctx, { _id: oppId, userId: PROVED_USER_ID, workPlanPinId: undefined }, { phase: 'cancelled' })
+          return null
+        },
+      },
+      {
+        id: 'plan-pins-insert-pinned-assessment',
+        export: 'insertLearnPinnedAssessment',
+        kind: 'mutation',
+        args: {},
+        handler: async (ctx: MutationCtx, _args: Record<string, never>, target: typeof planPins.insertLearnPinnedAssessment) => {
+          const id = await target(ctx, {
+            userId: PROVED_USER_ID,
+            storageVersion: 'learn-v2.measurement-storage.v1',
+            createdAt: CLOCK,
+            scopeKind: 'v2',
+            learningVoidId: missingId('learningVoids') as Id<'learningVoids'>,
+            blueprintRevisionId: missingId('learnBlueprintRevisions') as Id<'learnBlueprintRevisions'>,
+            objectiveId: missingId('learnObjectives') as Id<'learnObjectives'>,
+            blueprintRecordRevision: 1,
+            assessmentContractVersion: 'learn-v2.assessment.v1',
+            assessmentContractDigest: `sha256:${'a'.repeat(64)}`,
+            depth: 'working',
+            evidenceStatus: 'available',
+            contextPins: { kind: 'calibration', origin: 'today' },
+            delayedCheckId: 'proved-insert-pinned',
+            purpose: { kind: 'calibration' },
+            assessmentPins: {
+              kind: 'calibration',
+              caseId: missingId('learnAssessmentCases') as Id<'learnAssessmentCases'>,
+              promptDigest: `sha256:${'b'.repeat(64)}`,
+              assessmentContractVersion: 'learn-v2.assessment.v1',
+              assessmentContractDigest: `sha256:${'a'.repeat(64)}`,
+              supportManifestDigest: `sha256:${'d'.repeat(64)}`,
+            },
+            scoringBinding: {
+              kind: 'deterministic',
+              engineVersion: 'learn-v2.deterministic-scorer.v1',
+              thresholdVersion: 'learn-v2.threshold.v1',
+              thresholdPercent: 80,
+              transitionVersion: 'learn-v2.mastery-transition.v1',
+            },
+            phase: 'ready',
+            revision: 1,
+            eligibilityPolicyVersion: 'learn-v2.session-application.v1',
+            operationalEligibility: 'eligible',
+            openAt: CLOCK,
+            closeAt: CLOCK + 60_000,
+            checkSequence: 0,
+            originalSlot: true,
+          })
+          return typeof id === 'string'
         },
       },
     ],
@@ -1263,6 +1449,23 @@ export const provedModules: readonly ProvedModule[] = [
           const objective = { _id: missingId('learnObjectives'), userId: PROVED_USER_ID, blueprintRevisionId: missingId('learnBlueprintRevisions') } as unknown as Doc<'learnObjectives'>
           return await target(ctx, objective, missingId('learningVoids') as Id<'learningVoids'>)
         },
+      },
+      {
+        id: 'assessment-disclosure-resolve-context-missing',
+        export: 'resolveAssessmentDisclosureContext',
+        kind: 'query',
+        args: {},
+        setup: SIGNED_IN,
+        handler: async (ctx: QueryCtx, _args: Record<string, never>, target: typeof assessmentDisclosure.resolveAssessmentDisclosureContext) =>
+          await target(ctx, missingId('learnAssessmentOpportunities') as Id<'learnAssessmentOpportunities'>),
+      },
+      {
+        id: 'assessment-disclosure-resolve-context-for-owner-missing',
+        export: 'resolveAssessmentDisclosureContextForOwner',
+        kind: 'query',
+        args: {},
+        handler: async (ctx: QueryCtx, _args: Record<string, never>, target: typeof assessmentDisclosure.resolveAssessmentDisclosureContextForOwner) =>
+          await target(ctx, PROVED_USER_ID, missingId('learnAssessmentOpportunities') as Id<'learnAssessmentOpportunities'>),
       },
     ],
   },

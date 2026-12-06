@@ -1817,7 +1817,7 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
       const workPlanPinId = await ctx.db.insert('learnPlanWorkPins', {
         userId: LEARNER.tokenIdentifier, learningVoidId, studyPlanId,
         studyPlanRevisionId: oldPlanRevId, planRevision: 1, planRecordRevision: 1,
-        studySessionId: carriedSessionId,
+        studySessionId: carriedSessionId, teachingExecutionRef: stampA,
       })
       await ctx.db.patch(carriedSessionId, { workPlanPinId })
       const carriedContentId = await ctx.db.insert('sessionContent', {
