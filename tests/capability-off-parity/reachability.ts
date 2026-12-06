@@ -152,7 +152,7 @@ type ModuleLookup = {
   readModule: (file: string) => { parsed: ParsedModule, resolve: (specifier: string) => string | undefined } | undefined
   capabilityFlags?: () => Readonly<Record<string, boolean>> | undefined
   teachingDeliveryResult?: () => boolean | undefined
-  teachingEpochsEmpty?: () => 'frozen' | 'unfrozen' | undefined
+  teachingEpochsEmpty?: () => boolean | undefined
   teachingEpochFlagOff?: () => boolean | undefined
   capabilityPredicateResult?: (file: string, exportName: string) => boolean | undefined
   resolveExportedType?: (file: string, exportName: string, seen?: Set<string>) => Set<ReceiverRole>
@@ -2383,7 +2383,7 @@ function hasObjectFreezeTampering(file: ts.SourceFile): boolean {
   const scan = (node: ts.Node) => {
     if (tampered || isTypeSyntaxNode(node)) return
     if (ts.isIdentifier(node) && isIdentifierReference(node)) {
-      if (globalIdentifiers.has(node.text) || node.text === 'Reflect') {
+      if (globalIdentifiers.has(node.text) || node.text === 'Reflect' || dynamicCode.has(node.text)) {
         tampered = true
         return
       }
@@ -2470,32 +2470,7 @@ function hasMutatingArrayReference(file: ts.SourceFile, name: string): boolean {
   return mutated
 }
 
-function hasOnlyReadOnlyLengthReferences(file: ts.SourceFile, name: string): boolean {
-  let ok = true
-  const scan = (node: ts.Node) => {
-    if (!ok || isTypeSyntaxNode(node)) return
-    if (ts.isIdentifier(node) && node.text === name && isIdentifierReference(node)) {
-      const parent = node.parent
-      const isLengthRead = Boolean(
-        parent && ts.isPropertyAccessExpression(parent) && !parent.questionDotToken
-        && parent.expression === node && parent.name.text === 'length'
-        && !(parent.parent && ts.isDeleteExpression(parent.parent))
-        && !(parent.parent && ts.isBinaryExpression(parent.parent) && isAssignmentOperator(parent.parent.operatorToken.kind) && parent.parent.left === parent)
-        && !(parent.parent && (ts.isPrefixUnaryExpression(parent.parent) || ts.isPostfixUnaryExpression(parent.parent))
-          && (parent.parent.operator === SK.PlusPlusToken || parent.parent.operator === SK.MinusMinusToken)),
-      )
-      if (!isLengthRead) {
-        ok = false
-        return
-      }
-    }
-    forEachChild(node, scan)
-  }
-  scan(file)
-  return ok
-}
-
-function extractTeachingEpochsEmptyFromParsed(parsed: ParsedModule): 'frozen' | 'unfrozen' | undefined {
+function extractTeachingEpochsEmptyFromParsed(parsed: ParsedModule): boolean | undefined {
   const exp = parsed.exports.get('APPROVED_LEARN_TEACHING_EPOCHS')
   if (!exp || exp.kind !== 'local' || exp.names.length !== 1) return undefined
   const localName = exp.names[0]!
@@ -2507,9 +2482,6 @@ function extractTeachingEpochsEmptyFromParsed(parsed: ParsedModule): 'frozen' | 
     && (decl.parent.flags & NF.Const) !== 0)
   if (!isConst) return undefined
   const init = unwrapExpression(decl.initializer)
-  if (ts.isArrayLiteralExpression(init) && init.elements.length === 0) {
-    return hasDisallowedBindingReference(parsed.file, decl, localName) ? undefined : 'unfrozen'
-  }
   const frozenArg = isUnshadowedObjectFreezeCall(init, parsed)
   if (!frozenArg) return undefined
   const frozenArray = unwrapExpression(frozenArg)
@@ -2521,7 +2493,7 @@ function extractTeachingEpochsEmptyFromParsed(parsed: ParsedModule): 'frozen' | 
     if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.includes(decl)) {
       for (const prior of stmt.declarationList.declarations) {
         if (prior === decl) break
-        if (!prior.initializer || !isPureLiteralOrFrozenLiteral(prior.initializer, parsed)) return undefined
+        if (!ts.isIdentifier(prior.name) || !prior.initializer || !isPureLiteralOrFrozenLiteral(prior.initializer, parsed)) return undefined
       }
       foundDeclStmt = true
       break
@@ -2531,12 +2503,12 @@ function extractTeachingEpochsEmptyFromParsed(parsed: ParsedModule): 'frozen' | 
       continue
     }
     if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & NF.Const) !== 0
-      && stmt.declarationList.declarations.every(d => d.initializer && isPureLiteralOrFrozenLiteral(d.initializer, parsed))) {
+      && stmt.declarationList.declarations.every(d => ts.isIdentifier(d.name) && d.initializer && isPureLiteralOrFrozenLiteral(d.initializer, parsed))) {
       continue
     }
     return undefined
   }
-  return foundDeclStmt ? 'frozen' : undefined
+  return foundDeclStmt ? true : undefined
 }
 
 function extractTeachingEpochFlagOffFromParsed(parsed: ParsedModule): boolean | undefined {
@@ -3269,7 +3241,6 @@ function analyseParsedModule(
   }
   const rootScope = buildRootScope()
 
-  const teachingEpochsReadOnlyLengthCache = new Map<string, boolean>()
   function isEmptyTeachingEpochsLength(expr: ts.Expression, scope: Scope): boolean {
     const inner = unwrapExpression(expr)
     if (!ts.isPropertyAccessExpression(inner) || inner.questionDotToken || inner.name.text !== 'length') return false
@@ -3279,17 +3250,7 @@ function analyseParsedModule(
     }
     const binding = lookupBinding(scope, recv.text)
     if (binding && binding.scope !== rootScope) return false
-    const state = context?.teachingEpochsEmpty ? context.teachingEpochsEmpty() : undefined
-    if (state === 'frozen') return true
-    if (state === 'unfrozen') {
-      let onlyLength = teachingEpochsReadOnlyLengthCache.get(recv.text)
-      if (onlyLength === undefined) {
-        onlyLength = hasOnlyReadOnlyLengthReferences(file, recv.text)
-        teachingEpochsReadOnlyLengthCache.set(recv.text, onlyLength)
-      }
-      return onlyLength
-    }
-    return false
+    return context?.teachingEpochsEmpty ? context.teachingEpochsEmpty() === true : false
   }
 
   function evalNonNegativeIntegerLiteral(expr: ts.Expression): number | undefined {
@@ -7819,8 +7780,8 @@ export async function dispositionResolver(
     return cachedTeachingDelivery
   }
 
-  let cachedTeachingEpochsEmpty: 'frozen' | 'unfrozen' | undefined | null = null
-  function teachingEpochsEmpty(): 'frozen' | 'unfrozen' | undefined {
+  let cachedTeachingEpochsEmpty: boolean | undefined | null = null
+  function teachingEpochsEmpty(): boolean | undefined {
     if (cachedTeachingEpochsEmpty !== null) return cachedTeachingEpochsEmpty
     const mod = readModuleForAnalysis(TEACHING_EPOCH_REGISTRY_PATH)
     cachedTeachingEpochsEmpty = mod ? extractTeachingEpochsEmptyFromParsed(mod.parsed) : undefined

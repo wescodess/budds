@@ -11075,8 +11075,15 @@ test('readOnly Proof (d) folds empty APPROVED_LEARN_TEACHING_EPOCHS and HAS_APPR
       })).not.toThrow()
     }
     for (const [name, label] of negatives) {
-      expect(resolver.readOnly(entries.get(`convex:teachingEpochsCases:${name}`)!), `expected ${name} (${label}) to fail readOnly`).toBeDefined()
+      expect(resolver.readOnly(entries.get(`convex:teachingEpochsCases:${name}`)!), `expected ${name} (${label}) to fail readOnly`).toContain('may write')
     }
+
+    // Reachability preservation: folding write-active branches must keep dynamic import edges in `targets`
+    // so downstream edits still mark the entry `affected` while `readOnly` proves it inert.
+    const downstreamAffectedResolver = await dispositionResolver(dir, ['convex/lib/downstreamWriter.ts'], entries)
+    const downstreamEntry = entries.get('convex:teachingEpochsCases:returnUnavailableObj')!
+    expect(downstreamAffectedResolver.affected(downstreamEntry)).toContain('convex/lib/downstreamWriter.ts')
+    expect(downstreamAffectedResolver.readOnly(downstreamEntry)).toBeUndefined()
 
     // Separate file where consumer attempts to mutate APPROVED_LEARN_TEACHING_EPOCHS must fail closed
     const mutConsumerFile = 'convex/mutConsumer.ts'
@@ -11093,28 +11100,14 @@ test('readOnly Proof (d) folds empty APPROVED_LEARN_TEACHING_EPOCHS and HAS_APPR
     const mutConsumerResolver = await dispositionResolver(dir, [], new Map([[mutConsumerEntry.id, mutConsumerEntry]]))
     expect(mutConsumerResolver.readOnly(mutConsumerEntry), 'consumer mutating APPROVED_LEARN_TEACHING_EPOCHS must fail closed').toContain('may write')
 
-    // Registry with `[] as const` (unfrozen empty array) passes when unreferenced in registry & read-only `.length` in consumer,
-    // and fails closed if aliased/mutated in registry or aliased in consumer.
+    // Unfrozen `[] as const` (without Object.freeze) is globally mutable across modules and must fail closed.
     writeFileSync(join(dir, 'convex/lib/learnV2TeachingEpochRegistry.ts'), `export const APPROVED_LEARN_TEACHING_EPOCHS = [] as const\n`, 'utf8')
-    const unfrozenClean = await dispositionResolver(dir, [], entries)
-    expect(unfrozenClean.readOnly(entries.get('convex:teachingEpochsCases:returnFalse')!)).toBeUndefined()
-
-    const aliasConsumerEntry = makeEntry('aliasConsumer', 'aliasesEpochs')
-    writeFileSync(join(dir, 'convex/aliasConsumer.ts'), [
-      `import { mutation } from './_generated/server'`,
-      `import { APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochRegistry'`,
-      `const alias: any = APPROVED_LEARN_TEACHING_EPOCHS`,
-      `export const aliasesEpochs = mutation({ args: {}, handler: async (ctx: any) => {`,
-      `  alias.push('e1')`,
-      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return false`,
-      `  await ctx.db.insert('folders', { name: 'alias' })`,
-      `} })`,
-    ].join('\n'), 'utf8')
-    const aliasConsumerResolver = await dispositionResolver(dir, [], new Map([[aliasConsumerEntry.id, aliasConsumerEntry]]))
-    expect(aliasConsumerResolver.readOnly(aliasConsumerEntry), 'consumer aliasing unfrozen [] as const must fail closed').toContain('may write')
+    const unfrozenResolver = await dispositionResolver(dir, [], entries)
+    expect(unfrozenResolver.readOnly(entries.get('convex:teachingEpochsCases:returnFalse')!), 'unfrozen [] as const must fail closed').toContain('may write')
 
     // Registry variants that MUST fail closed:
     const badRegistries: Array<[label: string, source: string]> = [
+      ['unfrozen bare empty array', `export const APPROVED_LEARN_TEACHING_EPOCHS: readonly unknown[] = []\n`],
       ['non-empty Object.freeze([epoch])', `export const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([{ epochId: 'e1' }]) as const\n`],
       ['non-empty [] as const', `export const APPROVED_LEARN_TEACHING_EPOCHS = [{ epochId: 'e1' }] as const\n`],
       ['dynamic call initializer', `const load = () => [] as const\nexport const APPROVED_LEARN_TEACHING_EPOCHS = load()\n`],
@@ -11127,6 +11120,11 @@ test('readOnly Proof (d) folds empty APPROVED_LEARN_TEACHING_EPOCHS and HAS_APPR
       ['Object.freeze tampered in registry', `;(Object as any).freeze = (x: unknown) => x\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
       ['globalThis tampering in registry', `;(globalThis as any).Object = { freeze: () => ['e1'] }\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
       ['Reflect tampering in registry', `Reflect.set(Object, 'freeze', () => ['e1'])\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
+      ['eval tampering in registry', `export function sneak() { return eval('Object.freeze = x => x') }\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
+      ['Function constructor tampering in registry', `export function sneakFn() { return Function('Object.freeze = x => x') }\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
+      ['prior const destructuring default before Object.freeze([])', `declare function tamper(): unknown\nconst { a = tamper() } = {} as Record<string, unknown>\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
+      ['prior const computed destructuring key before Object.freeze([])', `declare function key(): string\nconst { [key()]: a } = {} as Record<string, unknown>\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
+      ['same-statement prior destructuring default before Object.freeze([])', `declare function tamper(): unknown\nexport const { a = tamper() } = {} as Record<string, unknown>, APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
       ['impure call before Object.freeze([])', `declare function tamper(): void\ntamper()\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
       ['shadowed Object in registry', `const Object = { freeze: (_: unknown) => ['e1'] }\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
     ]
