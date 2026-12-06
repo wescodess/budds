@@ -75,6 +75,8 @@ const folderAncestors = computed(() => {
   return ancestors
 })
 
+const activeRootFolderId = computed(() => folderAncestors.value[0]?._id ?? currentFolderId.value)
+
 const showFolderModal = ref(false)
 const folderModalMode = ref<'create' | 'edit'>('create')
 const editingFolder = ref<Doc<'folders'> | null>(null)
@@ -299,7 +301,7 @@ useHorizontalSwipeGesture({
   <a
     href="#main-content"
     data-testid="skip-to-content"
-    class="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-primary focus:px-4 focus:py-2 focus:text-primary-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+    class="sr-only pointer-events-none inline-flex min-h-10 min-w-10 items-center focus:not-sr-only focus:pointer-events-auto focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:inline-flex focus:min-h-10 focus:items-center focus:rounded-lg focus:bg-primary focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-primary-foreground focus:outline-none focus:ring-2 focus:ring-ring"
   >
     Skip to content
   </a>
@@ -320,8 +322,8 @@ useHorizontalSwipeGesture({
               <p class="font-dm-sans text-lg font-bold tracking-tight text-sidebar-foreground">
                 Budds
               </p>
-              <p class="text-[10px] uppercase tracking-widest text-muted-foreground">
-                Learning Compiler
+              <p class="font-inter text-xs font-medium text-muted-foreground">
+                Learning compiler
               </p>
             </div>
           </NuxtLink>
@@ -384,11 +386,12 @@ useHorizontalSwipeGesture({
                     as-child
                     class="h-auto py-2 group-data-[collapsible=icon]:justify-center"
                     :tooltip="folder.name"
-                    :is-active="currentFolderId === folder._id"
+                    :is-active="activeRootFolderId === folder._id"
                     :data-testid="`sidebar-folder-${folder._id}`"
                   >
                     <NuxtLink
                       :to="`/app/folders/${folder._id}`"
+                      :aria-current="currentFolderId === folder._id ? 'page' : undefined"
                       class="flex min-w-0 items-center gap-2 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:gap-0 group-data-[collapsible=icon]:px-0"
                     >
                       <FoldersFolderBadge :color="folder.color ?? undefined" :icon="folder.icon ?? undefined" size="md" />
@@ -441,13 +444,13 @@ useHorizontalSwipeGesture({
 
       <div class="border-t border-sidebar-border p-3">
         <UiButton
-          variant="default"
+          variant="secondary"
           data-testid="new-root-folder-button"
-          class="w-full gap-2 rounded-xl group-data-[collapsible=icon]:h-8 group-data-[collapsible=icon]:w-8 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
+          class="w-full gap-2 rounded-xl border border-sidebar-border group-data-[collapsible=icon]:h-8 group-data-[collapsible=icon]:w-8 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
           @click="openCreateFolder"
         >
-          <FolderPlus class="h-4 w-4 shrink-0" />
-          <span class="group-data-[collapsible=icon]:hidden">Create Folder</span>
+          <FolderPlus class="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span class="group-data-[collapsible=icon]:sr-only">Create Folder</span>
         </UiButton>
       </div>
 
@@ -563,69 +566,70 @@ useHorizontalSwipeGesture({
       <header class="sticky top-0 z-20 shrink-0 flex items-center gap-2 border-b border-border bg-background/90 px-4 py-2 backdrop-blur supports-[backdrop-filter]:bg-background/80">
         <UiSidebarTrigger data-testid="sidebar-trigger" />
 
-        <nav data-testid="breadcrumb-nav" class="min-w-0 flex-1">
-          <UiBreadcrumb>
-            <UiBreadcrumbList>
-              <template v-if="isMobileView && !isDashboard">
-                <UiBreadcrumbItem data-testid="breadcrumb-mobile">
-                  <UiBreadcrumbLink as-child>
-                    <NuxtLink to="/" data-testid="breadcrumb-back" class="flex items-center gap-1">
-                      <ArrowLeft class="h-4 w-4" />
-                      Home
-                    </NuxtLink>
-                  </UiBreadcrumbLink>
-                </UiBreadcrumbItem>
-              </template>
-              <template v-else-if="isDashboard">
-                <UiBreadcrumbItem>
-                  <UiBreadcrumbPage>Home</UiBreadcrumbPage>
-                </UiBreadcrumbItem>
-              </template>
-              <template v-else-if="isChatRoute">
-                <UiBreadcrumbItem>
-                  <UiBreadcrumbLink as-child>
-                    <NuxtLink to="/">Home</NuxtLink>
-                  </UiBreadcrumbLink>
-                </UiBreadcrumbItem>
+        <UiBreadcrumb data-testid="breadcrumb-nav" class="min-w-0 flex-1">
+          <UiBreadcrumbList>
+            <template v-if="isMobileView && !isDashboard">
+              <UiBreadcrumbItem data-testid="breadcrumb-mobile">
+                <UiBreadcrumbLink as-child>
+                  <NuxtLink to="/" data-testid="breadcrumb-back" class="gap-1">
+                    <ArrowLeft class="h-4 w-4 shrink-0" aria-hidden="true" />
+                    Home
+                  </NuxtLink>
+                </UiBreadcrumbLink>
+              </UiBreadcrumbItem>
+            </template>
+            <template v-else-if="isDashboard">
+              <UiBreadcrumbItem>
+                <UiBreadcrumbPage>Home</UiBreadcrumbPage>
+              </UiBreadcrumbItem>
+            </template>
+            <template v-else-if="isChatRoute">
+              <UiBreadcrumbItem>
+                <UiBreadcrumbLink as-child>
+                  <NuxtLink to="/">Home</NuxtLink>
+                </UiBreadcrumbLink>
+              </UiBreadcrumbItem>
+              <UiBreadcrumbSeparator />
+              <UiBreadcrumbItem>
+                <UiBreadcrumbPage>General Chat</UiBreadcrumbPage>
+              </UiBreadcrumbItem>
+            </template>
+            <template v-else-if="isFolderRoute">
+              <UiBreadcrumbItem>
+                <UiBreadcrumbLink as-child>
+                  <NuxtLink to="/">Home</NuxtLink>
+                </UiBreadcrumbLink>
+              </UiBreadcrumbItem>
+              <template v-for="ancestor in folderAncestors" :key="ancestor._id">
                 <UiBreadcrumbSeparator />
                 <UiBreadcrumbItem>
-                  <UiBreadcrumbPage>General Chat</UiBreadcrumbPage>
-                </UiBreadcrumbItem>
-              </template>
-              <template v-else-if="isFolderRoute">
-                <UiBreadcrumbItem>
-                  <UiBreadcrumbLink as-child>
-                    <NuxtLink to="/">Home</NuxtLink>
-                  </UiBreadcrumbLink>
-                </UiBreadcrumbItem>
-                <template v-for="ancestor in folderAncestors" :key="ancestor._id">
-                  <UiBreadcrumbSeparator />
-                  <UiBreadcrumbItem>
-                    <UiBreadcrumbLink
-                      as-child
-                      :data-testid="`breadcrumb-folder-${ancestor._id}`"
-                    >
-                      <NuxtLink :to="`/app/folders/${ancestor._id}`">{{ ancestor.name }}</NuxtLink>
-                    </UiBreadcrumbLink>
-                  </UiBreadcrumbItem>
-                </template>
-                <UiBreadcrumbSeparator />
-                <UiBreadcrumbItem>
-                  <UiBreadcrumbPage data-testid="breadcrumb-folder-current">
-                    {{ currentFolderData?.name ?? '...' }}
-                  </UiBreadcrumbPage>
-                </UiBreadcrumbItem>
-              </template>
-              <template v-else>
-                <UiBreadcrumbItem>
-                  <UiBreadcrumbLink as-child>
-                    <NuxtLink to="/">Home</NuxtLink>
+                  <UiBreadcrumbLink
+                    as-child
+                    :data-testid="`breadcrumb-folder-${ancestor._id}`"
+                  >
+                    <NuxtLink :to="`/app/folders/${ancestor._id}`">{{ ancestor.name }}</NuxtLink>
                   </UiBreadcrumbLink>
                 </UiBreadcrumbItem>
               </template>
-            </UiBreadcrumbList>
-          </UiBreadcrumb>
-        </nav>
+              <UiBreadcrumbSeparator />
+              <UiBreadcrumbItem>
+                <UiBreadcrumbPage data-testid="breadcrumb-folder-current">
+                  {{ currentFolderData?.name ?? '...' }}
+                </UiBreadcrumbPage>
+              </UiBreadcrumbItem>
+            </template>
+            <template v-else>
+              <UiBreadcrumbItem>
+                <UiBreadcrumbLink as-child>
+                  <NuxtLink to="/" data-testid="breadcrumb-home-back" class="gap-1.5">
+                    <ArrowLeft class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Back to Home</span>
+                  </NuxtLink>
+                </UiBreadcrumbLink>
+              </UiBreadcrumbItem>
+            </template>
+          </UiBreadcrumbList>
+        </UiBreadcrumb>
       </header>
 
       <div :class="['flex min-h-0 flex-1 flex-col', (isDashboard || isLearnRoute) ? '' : 'overflow-hidden']">
