@@ -2,8 +2,13 @@ import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../shared/learn-v2-asses
 /// <reference types="vite/client" />
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { makeFunctionReference } from 'convex/server'
-import { ConvexError } from 'convex/values'
-import type { LearnHelpAdmission } from './lib/learnV2HelpContract'
+import { ConvexError, v } from 'convex/values'
+import { LEARN_HELP_ADMISSION_VERSION, type LearnHelpAdmission } from './lib/learnV2HelpContract'
+import { TEACHING_MUTATION_FAILURE_VERSION, type TeachingMutationFailureV1 } from './lib/learnV2TeachingMutationContract'
+import { defineTeachingMutation } from './lib/learnV2TeachingReads'
+import { teachingReadScope } from './lib/learnV2TeachingReadScope'
+import { internalMutation, mutation } from './lib/pilotSpaceFunctions'
+import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { prepareAndRegisterInstructionalArtifacts } from './lib/learnV2ArtifactLineage'
 import { protectProducerArtifact } from '../tests/fixtures/learn-v2-producer-lineage'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
@@ -428,9 +433,12 @@ test.each(['listPendingForAttempt', 'listPendingForShadowAttempt'] as const)('qu
   expect(await s.owner.query(api.quizAnswerAssessments[name],{attemptId:s.r.attemptId})).toEqual([])
 })
 
-test.each(['quizzes.startAttempt','quizzes.submitAnswer','quizzes.submitAllAnswers','quizzes.submitAttempt','quizzes.updateQuiz','quizzes.updateQuestion','learnV2Mastery.recordAssistanceUse'])('%s cannot return teaching through a mutation during a held-out check',async path=>{
+test.each(['quizzes.startAttempt','quizzes.submitAnswer','quizzes.submitAllAnswers','quizzes.submitAttempt','quizzes.updateQuiz','quizzes.updateQuestion','learnV2Mastery.recordAssistanceUse'])('%s returns TeachingMutationDenied, persists requested_denied idempotently, and skips handler writes during a held-out check',async path=>{
   const s=await readFixture()
-  await s.t.run(ctx=>ctx.db.patch(s.f.rows.learnAssessmentOpportunities,{purpose:{kind:'measurement_cold',assignmentId:s.f.rows.learnMeasurementAssignments,protocolVersion:'protocol.fixture'}}))
+  await s.t.run(async ctx=>{
+    await ctx.db.insert('sessionContentBlocks',{userId:HELP_OWNER.tokenIdentifier,sessionContentId:s.f.scope.contextPins.sessionContentId,order:4,kind:'faded_example',content:'HINT_BLOCK_CANARY'})
+    await ctx.db.patch(s.f.rows.learnAssessmentOpportunities,{purpose:{kind:'measurement_cold',assignmentId:s.f.rows.learnMeasurementAssignments,protocolVersion:'protocol.fixture'}})
+  })
   const args=path==='quizzes.startAttempt'?{quizId:s.r.quizId,settings:{shuffleQuestions:false,showAllQuestions:false,immediateFeedback:false}}
     :path==='quizzes.submitAnswer'?{attemptId:s.r.attemptId,questionId:s.r.questionId,userAnswer:'My answer'}
       :path==='quizzes.submitAllAnswers'?{attemptId:s.r.attemptId,answers:[{questionId:s.r.questionId,userAnswer:'My answer'}]}
@@ -438,9 +446,324 @@ test.each(['quizzes.startAttempt','quizzes.submitAnswer','quizzes.submitAllAnswe
           :path==='quizzes.updateQuiz'?{quizId:s.r.quizId,title:'My title'}
             :path==='quizzes.updateQuestion'?{questionId:s.r.questionId,question:'My question'}
               :{studySessionId:s.f.studySessionId,expectedSessionRevision:1,kind:'substantive_hint'}
+  const snapshot=()=>s.t.run(async ctx=>({
+    quiz:await ctx.db.get(s.r.quizId),
+    question:await ctx.db.get(s.r.questionId),
+    attempts:await ctx.db.query('quizAttempts').withIndex('by_quizId',q=>q.eq('quizId',s.r.quizId)).collect(),
+    answers:await ctx.db.query('attemptAnswers').withIndex('by_attemptId',q=>q.eq('attemptId',s.r.attemptId)).collect(),
+    session:await ctx.db.get(s.f.studySessionId),
+  }))
+  const beforeState=await snapshot()
+  const beforeExposures=await s.exposures()
   const command=makeFunctionReference<'mutation',Record<string,unknown>,unknown>(path.replace('.',':'))
-  await expect(s.owner.mutation(command,args)).rejects.toThrow(/test_open/)
+  const expected={admission:{version:LEARN_HELP_ADMISSION_VERSION,status:'denied',reasonCode:'test_open'},value:null}
+  expect(await s.owner.mutation(command,args)).toEqual(expected)
+  expect(await snapshot()).toEqual(beforeState)
+  const deniedAfterFirst=(await s.exposures()).slice(beforeExposures.length)
+  expect(deniedAfterFirst).toHaveLength(1)
+  expect(deniedAfterFirst[0]).toMatchObject({
+    assessmentOpportunityId:s.f.rows.learnAssessmentOpportunities,
+    purpose:'assistance_requested_denied',
+    status:'requested_denied',
+  })
   expect((await s.exposures()).filter(row=>row.purpose==='teaching')).toHaveLength(0)
+  // Retry is idempotent: identical receipt, no duplicate requested_denied row, no handler writes.
+  expect(await s.owner.mutation(command,args)).toEqual(expected)
+  expect((await s.exposures()).slice(beforeExposures.length)).toHaveLength(1)
+  expect(await snapshot()).toEqual(beforeState)
+})
+
+test('wrapped teaching mutation persists disclosure_unknown denial fact idempotently without running the handler',async()=>{
+  const s=await readFixture()
+  const otherFolder=await s.owner.mutation(api.folders.createFolder,{name:'Unrelated container'})
+  await s.t.run(async ctx=>{
+    await ctx.db.patch(s.r.quizId,{folderId:otherFolder})
+    await ctx.db.patch(s.r.questionId,{sourceDocumentId:undefined})
+  })
+  const beforeTitle=(await s.t.run(ctx=>ctx.db.get(s.r.quizId)))?.title
+  const beforeExposures=await s.exposures()
+  const expected={admission:{version:LEARN_HELP_ADMISSION_VERSION,status:'denied',reasonCode:'disclosure_unknown'},value:null}
+  expect(await s.owner.mutation(api.quizzes.updateQuiz,{quizId:s.r.quizId,title:'Blocked rename'})).toEqual(expected)
+  expect(await s.owner.mutation(api.quizzes.updateQuiz,{quizId:s.r.quizId,title:'Blocked rename'})).toEqual(expected)
+  expect((await s.t.run(ctx=>ctx.db.get(s.r.quizId)))?.title).toBe(beforeTitle)
+  const added=(await s.exposures()).slice(beforeExposures.length)
+  expect(added).toHaveLength(1)
+  expect(added[0]).toMatchObject({assessmentOpportunityId:s.f.rows.learnAssessmentOpportunities,purpose:'assistance_requested_denied',status:'requested_denied'})
+})
+
+test('learnV2Mastery.recordAssistanceUse rolls back handler writes and persists observed requested_denied idempotently on genuine post-handler delivery denial',async()=>{
+  const s=await readFixture()
+  const HASH=`sha256:${'a'.repeat(64)}`
+  await s.t.run(async ctx=>{
+    await ctx.db.insert('sessionContentBlocks',{userId:HELP_OWNER.tokenIdentifier,sessionContentId:s.f.scope.contextPins.sessionContentId,order:4,kind:'faded_example',content:'POST_HANDLER_HINT_CANARY'})
+    await ctx.db.patch(s.f.rows.learnAssessmentOpportunities,{
+      revision:1,
+      purpose:{kind:'calibration'},
+      phase:'test_open',
+      submissionId:undefined,
+      contextPins:{
+        kind:'session',
+        studyPlanId:s.f.scope.contextPins.studyPlanId,
+        studyPlanRevisionId:s.f.scope.contextPins.studyPlanRevisionId,
+        planRevision:1,
+        planRecordRevision:1,
+        studySessionId:s.f.studySessionId,
+        sessionContentId:s.f.scope.contextPins.sessionContentId,
+        sessionRevision:1,
+        contentRevision:1,
+        contentInputDigest:HASH,
+        generatorVersion:s.f.scope.contextPins.generatorVersion,
+      },
+    })
+  })
+  const beforeSession=await s.t.run(ctx=>ctx.db.get(s.f.studySessionId))
+  const beforeEvents=await s.t.run(ctx=>ctx.db.query('learnActivityEvents').collect())
+  const beforeExposures=await s.exposures()
+  const request={studySessionId:s.f.studySessionId,expectedSessionRevision:1,kind:'substantive_hint' as const}
+  const expected={admission:{version:LEARN_HELP_ADMISSION_VERSION,status:'denied',reasonCode:'unavailable'},value:null}
+
+  // Entry admission authorizes (calibration at sessionRevision 1), handler mutates session.revision -> 2,
+  // post-handler delivery denies on stale sessionRevision, subtransaction rolls back session writes,
+  // and parent persists the exact observed requested_denied exposure.
+  const first=await s.owner.mutation(api.learnV2Mastery.recordAssistanceUse,request)
+  expect(first).toEqual(expected)
+  expect(JSON.stringify(first)).not.toContain('POST_HANDLER_HINT_CANARY')
+  expect(await s.t.run(ctx=>ctx.db.get(s.f.studySessionId))).toEqual(beforeSession)
+  expect(await s.t.run(ctx=>ctx.db.query('learnActivityEvents').collect())).toEqual(beforeEvents)
+  const added=(await s.exposures()).slice(beforeExposures.length)
+  expect(added).toHaveLength(1)
+  expect(added[0]).toMatchObject({
+    assessmentOpportunityId:s.f.rows.learnAssessmentOpportunities,
+    studySessionId:s.f.studySessionId,
+    purpose:'assistance_requested_denied',
+    status:'requested_denied',
+  })
+  expect(added.filter(row=>row.status==='granted')).toHaveLength(0)
+
+  // Retry is idempotent and leaves state rolled back with no duplicate denial row.
+  expect(await s.owner.mutation(api.learnV2Mastery.recordAssistanceUse,request)).toEqual(expected)
+  expect(await s.t.run(ctx=>ctx.db.get(s.f.studySessionId))).toEqual(beforeSession)
+  expect((await s.exposures()).slice(beforeExposures.length)).toHaveLength(1)
+})
+
+test('learnV2Mastery.recordAssistanceUse rolls back bumped independent_application opportunity revision and persists both observed denials on post-handler denial',async()=>{
+  const s=await readFixture()
+  const HASH=`sha256:${'a'.repeat(64)}`
+  const secondOpportunityId=await s.t.run(async ctx=>{
+    await ctx.db.insert('sessionContentBlocks',{userId:HELP_OWNER.tokenIdentifier,sessionContentId:s.f.scope.contextPins.sessionContentId,order:4,kind:'faded_example',content:'MULTI_OPP_HINT_CANARY'})
+    const sessionPins={
+      kind:'session' as const,
+      studyPlanId:s.f.scope.contextPins.studyPlanId,
+      studyPlanRevisionId:s.f.scope.contextPins.studyPlanRevisionId,
+      planRevision:1,
+      planRecordRevision:1,
+      studySessionId:s.f.studySessionId,
+      sessionContentId:s.f.scope.contextPins.sessionContentId,
+      sessionRevision:1,
+      contentRevision:1,
+      contentInputDigest:HASH,
+      generatorVersion:s.f.scope.contextPins.generatorVersion,
+    }
+    await ctx.db.patch(s.f.rows.learnAssessmentOpportunities,{
+      revision:1,
+      purpose:{kind:'calibration'},
+      phase:'test_open',
+      submissionId:undefined,
+      contextPins:sessionPins,
+    })
+    const existing=(await ctx.db.get(s.f.rows.learnAssessmentOpportunities))!
+    const {_id:_id,_creationTime:_time,...base}=existing
+    return await ctx.db.insert('learnAssessmentOpportunities',{
+      ...base,
+      delayedCheckId:'independent-app-sibling-check',
+      purpose:{kind:'independent_application'},
+      revision:1,
+      contextPins:sessionPins,
+    })
+  })
+  const beforeSession=await s.t.run(ctx=>ctx.db.get(s.f.studySessionId))
+  const beforeSecond=await s.t.run(ctx=>ctx.db.get(secondOpportunityId))
+  const beforeExposures=await s.exposures()
+  const request={studySessionId:s.f.studySessionId,expectedSessionRevision:1,kind:'substantive_hint' as const}
+  const expected={admission:{version:LEARN_HELP_ADMISSION_VERSION,status:'denied',reasonCode:'unavailable'},value:null}
+
+  expect(await s.owner.mutation(api.learnV2Mastery.recordAssistanceUse,request)).toEqual(expected)
+  expect(await s.t.run(ctx=>ctx.db.get(s.f.studySessionId))).toEqual(beforeSession)
+  expect(await s.t.run(ctx=>ctx.db.get(secondOpportunityId))).toEqual(beforeSecond)
+  const added=(await s.exposures()).slice(beforeExposures.length)
+  expect(added).toHaveLength(2)
+  expect(added.map(row=>row.assessmentOpportunityId).sort()).toEqual([s.f.rows.learnAssessmentOpportunities,secondOpportunityId].sort())
+  expect(added.every(row=>row.status==='requested_denied'&&row.purpose==='assistance_requested_denied')).toBe(true)
+
+  // Retry deduplicates both observed denials cleanly (including the opportunity whose revision advanced inside the rolled-back child).
+  expect(await s.owner.mutation(api.learnV2Mastery.recordAssistanceUse,request)).toEqual(expected)
+  expect((await s.exposures()).slice(beforeExposures.length)).toHaveLength(2)
+})
+
+test('defineTeachingMutation rolls back DB writes and scheduled work on post-handler delivery and current_scope denials, and rejects forged proofs',async()=>{
+  const probeSubRef=makeFunctionReference<'mutation',{folderId:string,documentId:string,mode:'delivery_deny'|'current_scope_deny'|'spoof_proof'|'bad_digest',opportunityId:string},{ok:boolean}>('teachingMutationRollbackTest:probeSubtransaction')
+  const probePubRef=makeFunctionReference<'mutation',{folderId:string,documentId:string,mode:'delivery_deny'|'current_scope_deny'|'spoof_proof'|'bad_digest',opportunityId:string},unknown>('teachingMutationRollbackTest:probePublic')
+  const noopRef=makeFunctionReference<'mutation',Record<string,never>,null>('teachingMutationRollbackTest:noopScheduled')
+  const fixtureHolder: { current?: Awaited<ReturnType<typeof helpConsumerFixture>> } = {}
+
+  const probe=defineTeachingMutation({
+    name:'quizzes.updateQuiz',
+    args:{
+      folderId:v.id('folders'),
+      documentId:v.id('documents'),
+      mode:v.union(v.literal('delivery_deny'),v.literal('current_scope_deny'),v.literal('spoof_proof'),v.literal('bad_digest')),
+      opportunityId:v.id('learnAssessmentOpportunities'),
+    },
+    returns:v.object({ok:v.boolean()}),
+    scope:async(ctx,userId,args)=>{
+      const folder=await ctx.db.get(args.folderId)
+      if(!folder||folder.userId!==userId||folder.name==='BROKEN_SCOPE') return null
+      return await teachingReadScope(ctx,userId,[{kind:'document',id:args.documentId}])
+    },
+    subtransaction:async(ctx,args)=>{
+      if(args.mode==='bad_digest'){
+        throw new ConvexError<TeachingMutationFailureV1>({
+          version:TEACHING_MUTATION_FAILURE_VERSION,
+          command:'quizzes.updateQuiz',
+          argsDigest:await privacyDigest({tampered:true}),
+          stage:'current_scope',
+          admission:{version:LEARN_HELP_ADMISSION_VERSION,status:'denied',reasonCode:'unavailable'},
+          denials:[],
+        })
+      }
+      return await ctx.runMutation(probeSubRef as never,args as never)
+    },
+    handler:async(ctx,args)=>{
+      const folder=(await ctx.db.get(args.folderId))!
+      await ctx.db.insert('folders',{userId:folder.userId,name:'SUBTX_SHOULD_ROLL_BACK',documentCount:0})
+      await ctx.scheduler.runAfter(0,noopRef as never,{} as never)
+      if(args.mode==='delivery_deny'){
+        const opp=(await ctx.db.get(args.opportunityId))!
+        const f=fixtureHolder.current!.f
+        await ctx.db.patch(opp._id,{
+          assignmentId:f.rows.learnMeasurementAssignments,
+          purpose:{kind:'measurement_cold',assignmentId:f.rows.learnMeasurementAssignments,protocolVersion:'protocol.fixture'},
+          contextPins:{kind:'planned_measurement',studyPlanId:f.scope.contextPins.studyPlanId,studyPlanRevisionId:f.scope.contextPins.studyPlanRevisionId,planRevision:1,planRecordRevision:1},
+          assessmentPins:{kind:'measurement',itemPins:{...f.itemPins,promptDigest:`sha256:${'a'.repeat(64)}`,scoringSpecDigest:`sha256:${'a'.repeat(64)}`,supportManifestDigest:`sha256:${'a'.repeat(64)}`}},
+        })
+      } else if(args.mode==='current_scope_deny'){
+        await ctx.db.patch(args.folderId,{name:'BROKEN_SCOPE'})
+      } else if(args.mode==='spoof_proof'){
+        throw new ConvexError<TeachingMutationFailureV1>({
+          version:TEACHING_MUTATION_FAILURE_VERSION,
+          command:'quizzes.updateQuiz',
+          argsDigest:await privacyDigest({fake:true}),
+          stage:'current_scope',
+          admission:{version:LEARN_HELP_ADMISSION_VERSION,status:'denied',reasonCode:'unavailable'},
+          denials:[],
+        })
+      }
+      return {ok:true}
+    },
+  })
+
+  const customModules={
+    ...modules,
+    './teachingMutationRollbackTest.ts':async()=>({
+      noopScheduled:internalMutation({args:{},returns:v.null(),handler:async()=>null}),
+      probeSubtransaction:internalMutation(probe.internal),
+      probePublic:mutation(probe.public),
+    }),
+  }
+  const s=await helpConsumerFixture(customModules,false)
+  fixtureHolder.current=s
+
+  const folderCount=()=>s.t.run(ctx=>ctx.db.query('folders').collect()).then(rows=>rows.length)
+  const scheduledCount=()=>s.t.run(ctx=>ctx.db.system.query('_scheduled_functions').collect()).then(rows=>rows.length)
+
+  // 1) Post-handler delivery denial rolls back DB insert + scheduled job and persists requested_denied once.
+  const beforeFolders=await folderCount()
+  const beforeExposures=await s.exposures()
+  expect(await s.owner.mutation(probePubRef,{folderId:s.f.folderId,documentId:s.f.documentId,mode:'delivery_deny',opportunityId:s.f.rows.learnAssessmentOpportunities}))
+    .toEqual({admission:{version:LEARN_HELP_ADMISSION_VERSION,status:'denied',reasonCode:'test_open'},value:null})
+  expect(await folderCount()).toBe(beforeFolders)
+  expect(await scheduledCount()).toBe(0)
+  const afterDelivery=(await s.exposures()).slice(beforeExposures.length)
+  expect(afterDelivery).toHaveLength(1)
+  expect(afterDelivery[0]).toMatchObject({assessmentOpportunityId:s.f.rows.learnAssessmentOpportunities,purpose:'assistance_requested_denied',status:'requested_denied'})
+  // Idempotent on retry.
+  expect(await s.owner.mutation(probePubRef,{folderId:s.f.folderId,documentId:s.f.documentId,mode:'delivery_deny',opportunityId:s.f.rows.learnAssessmentOpportunities}))
+    .toEqual({admission:{version:LEARN_HELP_ADMISSION_VERSION,status:'denied',reasonCode:'test_open'},value:null})
+  expect((await s.exposures()).slice(beforeExposures.length)).toHaveLength(1)
+
+  // 2) Post-handler current_scope denial rolls back DB insert + scheduled job and fabricates zero denial facts.
+  const beforeScopeExposures=await s.exposures()
+  expect(await s.owner.mutation(probePubRef,{folderId:s.f.folderId,documentId:s.f.documentId,mode:'current_scope_deny',opportunityId:s.f.rows.learnAssessmentOpportunities}))
+    .toEqual({admission:{version:LEARN_HELP_ADMISSION_VERSION,status:'denied',reasonCode:'unavailable'},value:null})
+  expect(await folderCount()).toBe(beforeFolders)
+  expect(await scheduledCount()).toBe(0)
+  expect((await s.t.run(ctx=>ctx.db.get(s.f.folderId)))?.name).not.toBe('BROKEN_SCOPE')
+  expect(await s.exposures()).toEqual(beforeScopeExposures)
+
+  // 3) Handler throwing spoofed TeachingMutationFailureV1 is neutralized and keeps throwing with rollback and zero denial facts.
+  await expect(s.owner.mutation(probePubRef,{folderId:s.f.folderId,documentId:s.f.documentId,mode:'spoof_proof',opportunityId:s.f.rows.learnAssessmentOpportunities})).rejects.toThrow(/Teaching mutation failed/)
+  expect(await folderCount()).toBe(beforeFolders)
+  expect(await scheduledCount()).toBe(0)
+  expect(await s.exposures()).toEqual(beforeScopeExposures)
+
+  // 4) Tampered argsDigest in subtransaction proof is rejected by parent with zero denial facts.
+  await expect(s.owner.mutation(probePubRef,{folderId:s.f.folderId,documentId:s.f.documentId,mode:'bad_digest',opportunityId:s.f.rows.learnAssessmentOpportunities})).rejects.toThrow(/Teaching mutation denial proof is invalid/)
+  expect(await s.exposures()).toEqual(beforeScopeExposures)
+})
+
+test('unexpected handler errors on wrapped teaching mutations keep throwing and fabricate zero denial facts while responses are enabled',async()=>{
+  const s=await readFixture()
+  const beforeExposures=await s.exposures()
+  await expect(s.owner.mutation(api.quizzes.updateQuestion,{questionId:s.r.questionId,question:'   '})).rejects.toThrow(/Question text required/)
+  await expect(s.owner.mutation(api.learnV2Mastery.recordAssistanceUse,{studySessionId:s.f.studySessionId,expectedSessionRevision:999,kind:'substantive_hint'})).rejects.toThrow(/Requested assistance is unavailable|Study session revision conflict/)
+  expect(await s.exposures()).toEqual(beforeExposures)
+})
+
+test('admitted responses-ON wrapped teaching mutations commit writes and granted delivery exposure atomically',async()=>{
+  const s=await readFixture()
+  const beforeExposures=await s.exposures()
+  // Metadata-only updateQuiz (no description) commits writes without writing a teaching exposure.
+  const renamed=await s.owner.mutation(api.quizzes.updateQuiz,{quizId:s.r.quizId,title:'Admitted rename'})
+  expect(renamed).toMatchObject({_id:s.r.quizId,title:'Admitted rename'})
+  expect((await s.t.run(ctx=>ctx.db.get(s.r.quizId)))?.title).toBe('Admitted rename')
+  expect(await s.exposures()).toEqual(beforeExposures)
+
+  // Content-bearing updateQuiz (with description) commits writes and granted teaching exposure atomically.
+  const described=await s.owner.mutation(api.quizzes.updateQuiz,{quizId:s.r.quizId,description:'Admitted description'})
+  expect(described).toMatchObject({_id:s.r.quizId,description:'Admitted description'})
+  expect((await s.t.run(ctx=>ctx.db.get(s.r.quizId)))?.description).toBe('Admitted description')
+  const added=(await s.exposures()).slice(beforeExposures.length)
+  expect(added).toHaveLength(1)
+  expect(added[0]).toMatchObject({assessmentOpportunityId:s.f.rows.learnAssessmentOpportunities,purpose:'teaching',status:'granted'})
+})
+
+test('responses-OFF runs public wrapped mutations directly without exposures and fails closed on every internal subtransaction',async()=>{
+  const s=await readFixture()
+  await s.t.run(async ctx=>{
+    await ctx.db.insert('sessionContentBlocks',{userId:HELP_OWNER.tokenIdentifier,sessionContentId:s.f.scope.contextPins.sessionContentId,order:4,kind:'faded_example',content:'OFF_HINT'})
+    await ctx.db.patch(s.f.rows.learnAssessmentOpportunities,{purpose:{kind:'measurement_cold',assignmentId:s.f.rows.learnMeasurementAssignments,protocolVersion:'protocol.fixture'}})
+  })
+  policy.responses=false
+  const beforeExposures=await s.exposures()
+  const subtransactions: Array<[string, Record<string, unknown>]> = [
+    ['quizzes:updateQuizTeachingSubtransaction', { quizId: s.r.quizId, title: 'Should fail' }],
+    ['quizzes:updateQuestionTeachingSubtransaction', { questionId: s.r.questionId, question: 'Should fail' }],
+    ['quizzes:startAttemptTeachingSubtransaction', { quizId: s.r.quizId, settings: { shuffleQuestions: false, showAllQuestions: false, immediateFeedback: false } }],
+    ['quizzes:submitAnswerTeachingSubtransaction', { attemptId: s.r.attemptId, questionId: s.r.questionId, userAnswer: 'Should fail' }],
+    ['quizzes:submitAllAnswersTeachingSubtransaction', { attemptId: s.r.attemptId, answers: [{ questionId: s.r.questionId, userAnswer: 'Should fail' }] }],
+    ['quizzes:submitAttemptTeachingSubtransaction', { quizId: s.r.quizId, answers: [{ questionId: s.r.questionId, response: 'Should fail' }] }],
+    ['learnV2Mastery:recordAssistanceUseTeachingSubtransaction', { studySessionId: s.f.studySessionId, expectedSessionRevision: 1, kind: 'substantive_hint' }],
+  ]
+  for (const [name, args] of subtransactions) {
+    const ref=makeFunctionReference<'mutation',Record<string,unknown>,unknown>(name)
+    await expect(s.owner.mutation(ref,args)).rejects.toThrow('Teaching mutation subtransaction is unavailable')
+  }
+  expect(await s.exposures()).toEqual(beforeExposures)
+  expect(await s.t.run(ctx=>ctx.db.system.query('_scheduled_functions').collect())).toEqual([])
+  // Public wrapped mutation succeeds directly in responses-OFF despite test_open opportunity.
+  const renamed=await s.owner.mutation(api.quizzes.updateQuiz,{quizId:s.r.quizId,title:'Off direct rename'})
+  expect(renamed).toMatchObject({_id:s.r.quizId,title:'Off direct rename'})
+  expect(await s.exposures()).toEqual(beforeExposures)
 })
 
 test('a cross-folder Quiz uses its source provenance rather than only its container', async()=>{

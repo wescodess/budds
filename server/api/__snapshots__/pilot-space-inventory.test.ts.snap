@@ -597,6 +597,7 @@ learnV2Mastery
   getSealedMasteryScoringInput [specific authority]: submissionId -> learnResponses
   markMasteryScoringDispatched [shared guard]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, jobId -> learnJobs, leaseToken -> identifier or key
   recordAssistanceUse [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, studySessionId -> studySessions
+  recordAssistanceUseTeachingSubtransaction [specific authority]: studySessionId -> studySessions
   recordMasteryAttempt [shared guard]: idempotencyKey -> identifier or key, providerResponseId -> identifier or key, scoredContentRevisionPins.claimId -> identifier or key, scoredContentRevisionPins.excerptLocator -> identifier or key, scoredContentRevisionPins.sourceExcerptId -> identifier or key, scoredContentRevisionPins.sourceSnapshotId -> learnSourceSnapshots, scoredContentRevisionPins.supportId -> identifier or key, scoredSourceSnapshotIds -> learnSourceSnapshots, scoringJobId -> learnJobs, scoringLeaseToken -> identifier or key, studySessionId -> studySessions
   recordMasteryScoringPayload [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   recordMasteryScoringReceipt [specific authority]: executionId -> learnScoringExecutions
@@ -854,11 +855,17 @@ quizzes
   listAttempts [shared guard]: quizId -> quizzes
   listByFolder [shared guard]: folderId -> folders
   startAttempt [shared guard]: quizId -> quizzes
+  startAttemptTeachingSubtransaction [shared guard]: quizId -> quizzes
   submitAllAnswers [shared guard]: answers.questionId -> quizQuestions, attemptId -> quizAttempts
+  submitAllAnswersTeachingSubtransaction [shared guard]: answers.questionId -> quizQuestions, attemptId -> quizAttempts
   submitAnswer [shared guard]: attemptId -> quizAttempts, questionId -> quizQuestions
+  submitAnswerTeachingSubtransaction [shared guard]: attemptId -> quizAttempts, questionId -> quizQuestions
   submitAttempt [shared guard]: answers.questionId -> quizQuestions, quizId -> quizzes
+  submitAttemptTeachingSubtransaction [shared guard]: answers.questionId -> quizQuestions, quizId -> quizzes
   updateQuestion [shared guard]: questionId -> quizQuestions
+  updateQuestionTeachingSubtransaction [shared guard]: questionId -> quizQuestions
   updateQuiz [shared guard]: quizId -> quizzes
+  updateQuizTeachingSubtransaction [shared guard]: quizId -> quizzes
 
 rateLimits
   cleanupExpired [shared guard]

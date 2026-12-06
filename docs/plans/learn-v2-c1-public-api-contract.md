@@ -681,6 +681,28 @@ This contract enables no capability, enrollment, UI or producer. C4.2 #430 insta
 
 `admitHelp` checks permission before retrieval and dispatch. Its authorized result has an empty `authorizations` array and records no delivered exposure. `deliverHelp` accepts the same closed input, rechecks current admission, and commits exposure IDs immediately before substantive content is returned or enqueued. Consumers use the same idempotency key for both calls and commit delivery once. A failure before delivery creates no assistance fact; a partial delivery retains its fact after a later failure. Denied requests still record only requested-denied facts. No storage or capability is added. Only delivery invokes the C2 commit closure; permission checks do not.
 
+#### #560 Wrapped teaching mutation denial receipts and subtransaction rollback
+
+The seven wrapped teaching mutations (`quizzes.updateQuiz`, `quizzes.updateQuestion`, `quizzes.startAttempt`, `quizzes.submitAnswer`, `quizzes.submitAllAnswers`, `quizzes.submitAttempt`, and `learnV2Mastery.recordAssistanceUse`) retain their exact public argument validators and direct responses-off paths when `LEARN_MEASUREMENT_CAPABILITIES.responses` is off: responses-off runs the original handler directly with zero nested RPCs, zero extra reads or writes, zero new authorization, and unchanged return values and errors.
+
+With `responses` enabled, each wrapped public mutation's explicit return validator is the union of its original success payload and the closed refusal receipt `TeachingMutationDenied`:
+
+```ts
+{
+  admission: {
+    version: 'learn-v2.help-admission.v1',
+    status: 'denied',
+    reasonCode: 'test_open' | 'disclosure_unknown' | 'unavailable',
+  },
+  value: null,
+}
+```
+
+- **Entry denial:** When pre-handler help admission denies (`test_open`, `disclosure_unknown`, or `unavailable`), the public mutation returns `TeachingMutationDenied` without running the substantive handler so its idempotent `requested_denied` exposure facts commit instead of rolling back.
+- **Post-handler denial via registered internal subtransaction:** When entry admission permits execution, the public mutation invokes its dedicated registered internal subtransaction (`quizzes:updateQuizTeachingSubtransaction`, `quizzes:updateQuestionTeachingSubtransaction`, `quizzes:startAttemptTeachingSubtransaction`, `quizzes:submitAnswerTeachingSubtransaction`, `quizzes:submitAllAnswersTeachingSubtransaction`, `quizzes:submitAttemptTeachingSubtransaction`, or `learnV2Mastery:recordAssistanceUseTeachingSubtransaction`). Inside that subtransaction, the handler executes, current post-handler scope is re-verified, and delivery admission commits delivered exposure facts atomically with the handler's writes.
+- **Atomic rollback and idempotent denial persistence:** If post-handler current-scope verification or delivery admission denies inside the subtransaction, the subtransaction throws a closed server-generated internal failure proof (`learn-v2.teaching-mutation-failure.v1`) naming the command, canonical server-computed argument digest, denial stage (`current_scope` or `delivery`), denied admission, and exact observed denial bindings (bounded by `LEARN_HELP_LIMITS.openOpportunities`). Throwing rolls back all handler writes, scheduled jobs, and child exposure writes atomically. The public parent mutation catches only a valid proof matching its command and argument digest, persists the exact observed `requested_denied` facts idempotently via `recordObservedLearnHelpDenialsForOwner` (never fabricating facts for unknown/unbound or `current_scope` failures), and returns `TeachingMutationDenied`. Unexpected handler, validation, or authority errors continue to throw and roll back cleanly. Each internal subtransaction fails closed when `responses` is off with zero writes and zero scheduled work.
+- **Typed consumers:** Production frontend and test callers narrow `TeachingMutationDenied` explicitly via `shared/learn-v2-teaching-mutation.ts` before applying saved, started, submitted, or revealed state.
+
 #### #540 Interjection publication and reads
 
 `audio_interjection` identifies `audioOverviewInterjections`; `audio_interjection_v2` identifies `audioOverviewInterjectionsV2`. Both use `key: 'whole'`, a server-computed content digest/revision, and the existing preparation/admission helpers. The generated answer is teaching. The listener's question is owner-authored work: it is excluded from the teaching projection and case fingerprints, and remains readable as own work when the generated answer is unavailable. Changing only the question does not create a new instructional revision.

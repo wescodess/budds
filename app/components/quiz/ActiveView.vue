@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { useTeachingQuery } from '~/composables/useTeachingQuery'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
+import { toast } from 'vue-sonner'
+import { getErrorMessage } from '~~/shared/errors'
+import { isTeachingMutationDeniedError, unwrapTeachingMutationResult } from '#shared/learn-v2-teaching-mutation'
 
 import { api } from '#convex/api'
 import type { Id } from '../../../convex/_generated/dataModel'
@@ -108,22 +111,40 @@ function applyAttemptResult(result: AttemptResult) {
 
 async function handleStartAttempt(settings: AttemptSettings) {
   const generation = attemptGeneration
-  const result = await startAttemptMutation.mutate({
-    quizId: props.quizId,
-    settings,
-    restart: true,
-  })
-  if (result && generation === attemptGeneration) applyAttemptResult(result)
+  try {
+    const result = unwrapTeachingMutationResult(await startAttemptMutation.mutate({
+      quizId: props.quizId,
+      settings,
+      restart: true,
+    }))
+    if (result && generation === attemptGeneration) applyAttemptResult(result)
+  }
+  catch (cause) {
+    if (isTeachingMutationDeniedError(cause)) {
+      toast.error(getErrorMessage(cause, 'Could not start quiz'))
+      return
+    }
+    throw cause
+  }
 }
 
 async function handleResume() {
   const generation = attemptGeneration
-  const result = await startAttemptMutation.mutate({
-    quizId: props.quizId,
-    settings: { shuffleQuestions: false, showAllQuestions: false, immediateFeedback: true },
-    restart: false,
-  })
-  if (result && generation === attemptGeneration) applyAttemptResult(result)
+  try {
+    const result = unwrapTeachingMutationResult(await startAttemptMutation.mutate({
+      quizId: props.quizId,
+      settings: { shuffleQuestions: false, showAllQuestions: false, immediateFeedback: true },
+      restart: false,
+    }))
+    if (result && generation === attemptGeneration) applyAttemptResult(result)
+  }
+  catch (cause) {
+    if (isTeachingMutationDeniedError(cause)) {
+      toast.error(getErrorMessage(cause, 'Could not resume quiz'))
+      return
+    }
+    throw cause
+  }
 }
 
 function handleComplete(attemptId: Id<'quizAttempts'>) {

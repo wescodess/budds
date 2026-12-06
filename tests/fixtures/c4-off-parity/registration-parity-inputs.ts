@@ -5,6 +5,7 @@ import { api, internal } from '../../../convex/_generated/api'
 import type { Id } from '../../../convex/_generated/dataModel'
 import { interjectionUtteranceVerificationId } from '../../../shared/audio-overview-grounding'
 import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../../../shared/audio-overview-profile'
+import { unwrapTeachingMutationResult } from '../../../shared/learn-v2-teaching-mutation'
 import { LEARN_V2_PUBLIC_API_VERSION } from '../../../convex/lib/learnV2PublicContract'
 import { deriveAudioOverviewJobCapability } from '../../../server/utils/audio-overview-job-auth'
 import { seedOrdinaryCanvas } from '../learn-v2-ordinary-canvas'
@@ -240,8 +241,8 @@ async function assessmentArguments(t: Test, owner: Owner, ids: Record<string, st
   vi.stubEnv('QUIZ_GRADING_MODE', '')
   const evaluatorSecret = 'ordinary-parity-quiz-assessment-fixture'
   vi.stubEnv('QUIZ_ASSESSMENT_WRITE_SECRET', evaluatorSecret)
-  const { attemptId } = await owner.mutation(api.quizzes.submitAttempt, { quizId: ids.quizzes as Id<'quizzes'>,
-    answers: [{ questionId: ids.quizQuestions as Id<'quizQuestions'>, response: 'A different answer' }] })
+  const { attemptId } = unwrapTeachingMutationResult(await owner.mutation(api.quizzes.submitAttempt, { quizId: ids.quizzes as Id<'quizzes'>,
+    answers: [{ questionId: ids.quizQuestions as Id<'quizQuestions'>, response: 'A different answer' }] }))
   if (name.startsWith('listPending')) return { attemptId }
   const assessment = (await t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique()))!
   expect(assessment.status).toBe('pending')

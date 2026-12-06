@@ -1,11 +1,12 @@
 import { LearnAccessError, LearnBlueprintAuthorityError, LearnTeachingScopeError } from '../../shared/learn-v2-errors'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { ConvexError, convexToJson, v, type ObjectType, type PropertyValidators, type Validator, type Value } from 'convex/values'
 import type { QueryCtx, MutationCtx } from '../_generated/server'
 import type { Id } from '../_generated/dataModel'
-import { getOptionalAuthUserId, requireAuth } from './auth'
-import { admitLearnHelpForOwner, hasOpenLearnHelp, inspectLearnHelpForOwner, uncancelledLearnCheckPhase } from './learnV2HelpAdmission'
+import { TEACHING_MUTATION_FAILURE_VERSION, TEACHING_MUTATION_NAMES, teachingMutationDeniedValidator, teachingMutationFailureSchema, type DeniedHelpAdmission, type TeachingMutationDenied, type TeachingMutationFailureV1, type TeachingMutationName } from './learnV2TeachingMutationContract'
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, helpAdmissionKey, helpAdmissionValidator, type LearnHelpAdmission, type LearnHelpRequest } from './learnV2HelpContract'
-import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+import { getOptionalAuthUserId, requireAuth } from './auth'
+import { admitLearnHelpForOwner, admitLearnHelpWithObservedDenialsForOwner, hasOpenLearnHelp, inspectLearnHelpForOwner, recordObservedLearnHelpDenialsForOwner, uncancelledLearnCheckPhase } from './learnV2HelpAdmission'
 import { canonicalPrivacyJson, privacyDigest } from './learnV2ResponsePrivacy'
 import { createResponsePrivacyReadContext, responsePrivacyReadContext } from './learnV2PrivacyReadContext'
 import { requireAudioOverviewOrchestrationCredential } from './audioOverviewOrchestrationAuth'
@@ -177,30 +178,188 @@ export function defineTeachingRead<Args extends PropertyValidators, Result>(defi
   return { query: read, delivery, preparation }
 }
 
-export function defineTeachingMutation<Args extends PropertyValidators, Result>(definition: Omit<Definition<Args, Result>, 'handler'> & {
-  handler: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result>
-}, options: { hasContent?: (result: Result) => boolean } = {}) {
-  return {
+function isTeachingMutationFailureData(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    && (value as Record<string, unknown>).version === TEACHING_MUTATION_FAILURE_VERSION
+}
+
+function isTeachingMutationFailureError(error: unknown): boolean {
+  return error instanceof ConvexError && isTeachingMutationFailureData(error.data)
+}
+
+function parseTeachingMutationFailure(error: unknown): TeachingMutationFailureV1 | null {
+  if (!isTeachingMutationFailureError(error)) return null
+  const parsed = teachingMutationFailureSchema.safeParse((error as ConvexError<Value>).data)
+  if (!parsed.success) throw new Error('Teaching mutation denial proof is invalid')
+  return parsed.data
+}
+
+function deniedReceipt(admission: DeniedHelpAdmission): TeachingMutationDenied {
+  return { admission, value: null }
+}
+
+type TeachingMutationWithReturns<Args extends PropertyValidators, Result> = {
+  args: Args
+  returns: Validator<Result | TeachingMutationDenied, 'required', string>
+  handler: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result | TeachingMutationDenied>
+  public: {
+    args: Args
+    returns: Validator<Result | TeachingMutationDenied, 'required', string>
+    handler: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result | TeachingMutationDenied>
+  }
+  internal: {
+    args: Args
+    returns: Validator<Result, 'required', string>
+    handler: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result>
+  }
+}
+
+type TeachingMutationWithoutReturns<Args extends PropertyValidators, Result> = {
+  args: Args
+  returns?: Validator<Result | TeachingMutationDenied, 'required', string>
+  handler: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result | TeachingMutationDenied>
+  public: {
+    args: Args
+    returns?: Validator<Result | TeachingMutationDenied, 'required', string>
+    handler: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result | TeachingMutationDenied>
+  }
+  internal: {
+    args: Args
+    returns?: Validator<Result, 'required', string>
+    handler: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result>
+  }
+}
+
+export function defineTeachingMutation<Args extends PropertyValidators, Result>(
+  definition: Omit<Definition<Args, Result>, 'handler' | 'name' | 'returns'> & {
+    name: TeachingMutationName
+    returns: Validator<Result, 'required', string>
+    subtransaction: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result>
+    handler: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result>
+  },
+  options?: { hasContent?: (result: Result) => boolean },
+): TeachingMutationWithReturns<Args, Result>
+export function defineTeachingMutation<Args extends PropertyValidators, Result>(
+  definition: Omit<Definition<Args, Result>, 'handler'> & {
+    subtransaction?: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result>
+    handler: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result>
+  },
+  options?: { hasContent?: (result: Result) => boolean },
+): TeachingMutationWithoutReturns<Args, Result>
+export function defineTeachingMutation<Args extends PropertyValidators, Result>(
+  definition: Omit<Definition<Args, Result>, 'handler'> & {
+    subtransaction?: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result>
+    handler: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result>
+  },
+  options: { hasContent?: (result: Result) => boolean } = {},
+): TeachingMutationWithoutReturns<Args, Result> {
+  const publicReturns: Validator<Result | TeachingMutationDenied, 'required', string> | undefined = definition.returns
+    ? v.union(definition.returns, teachingMutationDeniedValidator)
+    : undefined
+  const internalHandler = async (ctx: MutationCtx, args: ObjectType<Args>): Promise<Result> => {
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) throw new Error('Teaching mutation subtransaction is unavailable')
+    if (!(TEACHING_MUTATION_NAMES as readonly string[]).includes(definition.name)) throw new Error('Teaching mutation subtransaction is unavailable')
+    const command = definition.name as TeachingMutationName
+    const userId = await requireAuth(ctx)
+    const argsDigest = await privacyDigest(convexToJson(args as Value))
+    let value: Result
+    try {
+      value = await definition.handler(ctx, args)
+    } catch (error) {
+      if (isTeachingMutationFailureError(error)) throw new Error('Teaching mutation failed', { cause: error })
+      throw error
+    }
+    const hasContent = options.hasContent ? options.hasContent(value) : value !== null && value !== undefined
+    if (!hasContent) return value
+    let current: ReadScope
+    try {
+      current = await definition.scope(ctx, userId, args).catch(unavailableScope)
+    } catch (error) {
+      if (isTeachingMutationFailureError(error)) throw new Error('Teaching mutation failed', { cause: error })
+      throw error
+    }
+    if (!isCurrentTeachingReadScope(current)) {
+      const admission: DeniedHelpAdmission = { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' }
+      throw new ConvexError<TeachingMutationFailureV1>({
+        version: TEACHING_MUTATION_FAILURE_VERSION,
+        command,
+        argsDigest,
+        stage: 'current_scope',
+        admission,
+        denials: [],
+      })
+    }
+    const delivered = await admitLearnHelpWithObservedDenialsForOwner(ctx, userId, {
+      version: LEARN_HELP_ADMISSION_VERSION,
+      kind: 'replay',
+      scope: current?.references.length ? current : null,
+      idempotencyKey: await helpAdmissionKey(command, argsDigest),
+    }, true)
+    if (delivered.admission.status === 'denied') {
+      throw new ConvexError<TeachingMutationFailureV1>({
+        version: TEACHING_MUTATION_FAILURE_VERSION,
+        command,
+        argsDigest,
+        stage: 'delivery',
+        admission: delivered.admission,
+        denials: delivered.denials,
+      })
+    }
+    return value
+  }
+  const publicHandler = async (ctx: MutationCtx, args: ObjectType<Args>): Promise<Result | TeachingMutationDenied> => {
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await definition.handler(ctx, args)
+    if (!(TEACHING_MUTATION_NAMES as readonly string[]).includes(definition.name) || !definition.subtransaction) {
+      throw new Error('Teaching mutation subtransaction is unavailable')
+    }
+    const command = definition.name as TeachingMutationName
+    const userId = await requireAuth(ctx)
+    const scope = await definition.scope(ctx, userId, args).catch(unavailableScope)
+    const argsDigest = await privacyDigest(convexToJson(args as Value))
+    const idempotencyKey = await helpAdmissionKey(command, argsDigest)
+    const input = {
+      version: LEARN_HELP_ADMISSION_VERSION,
+      kind: 'replay' as const,
+      scope: scope?.references.length ? scope : null,
+      idempotencyKey,
+    }
+    const admission = await admitLearnHelpForOwner(ctx, userId, input)
+    if (admission.status === 'denied') return deniedReceipt(admission)
+    try {
+      return await definition.subtransaction(ctx, args)
+    } catch (error) {
+      const failure = parseTeachingMutationFailure(error)
+      if (!failure) throw error
+      if (failure.command !== command
+        || failure.argsDigest !== argsDigest
+        || (failure.stage === 'current_scope' && (failure.denials.length > 0 || failure.admission.reasonCode !== 'unavailable'))) {
+        throw new Error('Teaching mutation denial proof is invalid', { cause: error })
+      }
+      if (failure.denials.length > 0) {
+        await recordObservedLearnHelpDenialsForOwner(ctx, userId, {
+          idempotencyKey,
+          kind: input.kind,
+          reasonCode: failure.admission.reasonCode,
+          denials: failure.denials,
+        })
+      }
+      return deniedReceipt(failure.admission)
+    }
+  }
+  const publicDefinition = {
+    args: definition.args,
+    ...(publicReturns ? { returns: publicReturns } : {}),
+    handler: publicHandler,
+  }
+  const internalDefinition = {
     args: definition.args,
     ...(definition.returns ? { returns: definition.returns } : {}),
-    handler: async (ctx: MutationCtx, args: ObjectType<Args>) => {
-      if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await definition.handler(ctx, args)
-      const userId = await requireAuth(ctx)
-      const scope = await definition.scope(ctx, userId, args).catch(unavailableScope)
-      const input = { version: LEARN_HELP_ADMISSION_VERSION, kind: 'replay' as const, scope: scope?.references.length ? scope : null,
-        idempotencyKey: await helpAdmissionKey(definition.name, await privacyDigest(args)) }
-      const admission = LEARN_MEASUREMENT_CAPABILITIES.responses ? await admitLearnHelpForOwner(ctx, userId, input) : { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }
-      if (admission.status === 'denied') reject(admission)
-      const value = await definition.handler(ctx, args)
-      const current = await definition.scope(ctx, userId, args).catch(unavailableScope)
-      const hasContent = options.hasContent ? options.hasContent(value) : value !== null && value !== undefined
-      if (hasContent && !isCurrentTeachingReadScope(current)) reject({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' })
-      if (LEARN_MEASUREMENT_CAPABILITIES.responses && hasContent) {
-        const delivered = await admitLearnHelpForOwner(ctx, userId, { ...input, scope: current?.references.length ? current : null }, true)
-        if (delivered.status === 'denied') reject(delivered)
-      }
-      return value
-    },
+    handler: internalHandler,
+  }
+  return {
+    ...publicDefinition,
+    public: publicDefinition,
+    internal: internalDefinition,
   }
 }
 

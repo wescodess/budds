@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { getErrorMessage } from '~~/shared/errors'
+import { unwrapTeachingMutationResult } from '#shared/learn-v2-teaching-mutation'
 import { Plus, X } from '@lucide/vue'
 import { api } from '#convex/api'
 import type { Id } from '../../../convex/_generated/dataModel'
@@ -99,7 +100,7 @@ async function handleSave() {
 
   try {
     if (props.editQuestion) {
-      await updateMutation.mutate({
+      unwrapTeachingMutationResult(await updateMutation.mutate({
         questionId: props.editQuestion._id,
         question: text,
         type: questionType.value,
@@ -108,7 +109,7 @@ async function handleSave() {
           : questionType.value === 'true_false' ? ['True', 'False'] : undefined,
         correctAnswer: correct,
         explanation: explanation.value.trim() || undefined,
-      })
+      }))
     }
     else {
       await addMutation.mutate({

@@ -3,6 +3,7 @@ import { useTeachingQuery } from '~/composables/useTeachingQuery'
 
 import { toast } from 'vue-sonner'
 import { getErrorMessage } from '~~/shared/errors'
+import { unwrapTeachingMutationResult } from '#shared/learn-v2-teaching-mutation'
 import { ArrowLeft, CircleAlert, Pencil, Plus, X } from '@lucide/vue'
 import { api } from '#convex/api'
 import type { Id } from '../../../convex/_generated/dataModel'
@@ -212,7 +213,7 @@ async function saveEdit(qid: string) {
 
   saving.value = true
   try {
-    await updateQuestionMutation.mutate(payload)
+    unwrapTeachingMutationResult(await updateQuestionMutation.mutate(payload))
     cancelEdit(qid)
     toast.success('Question updated')
   }

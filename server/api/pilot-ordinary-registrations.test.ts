@@ -254,8 +254,10 @@ async function assessmentArguments(t: Test, owner: Owner, ids: Record<string, st
   vi.stubEnv('QUIZ_GRADING_MODE', '')
   const evaluatorSecret = 'ordinary-parity-quiz-assessment-fixture'
   vi.stubEnv('QUIZ_ASSESSMENT_WRITE_SECRET', evaluatorSecret)
-  const { attemptId } = await owner.mutation(api.quizzes.submitAttempt, { quizId: ids.quizzes as Id<'quizzes'>,
+  const submitted = await owner.mutation(api.quizzes.submitAttempt, { quizId: ids.quizzes as Id<'quizzes'>,
     answers: [{ questionId: ids.quizQuestions as Id<'quizQuestions'>, response: 'A different answer' }] })
+  if (!('attemptId' in submitted)) throw new Error('Expected submitted quiz attempt')
+  const { attemptId } = submitted
   if (name.startsWith('listPending')) return { attemptId }
   const assessment = (await t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique()))!
   expect(assessment.status).toBe('pending')

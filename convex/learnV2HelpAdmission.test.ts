@@ -6,6 +6,7 @@ import schema from './schema'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, type LearnHelpReference } from './lib/learnV2HelpContract'
+import { recordObservedLearnHelpDenialsForOwner } from './lib/learnV2HelpAdmission'
 import { signMessageProvenance } from '../shared/learn-v2-message-provenance'
 
 const policy = vi.hoisted(() => ({ responses: true }))
@@ -210,5 +211,93 @@ describe('registered server-derived help admission', () => {
     await s.t.run(ctx => ctx.db.patch(s.f.rows.learnAssessmentOpportunities, { purpose: { kind: 'measurement_cold', assignmentId: s.f.rows.learnMeasurementAssignments, protocolVersion: 'protocol.fixture' }, revision: 2 }))
     expect(await deliver()).toMatchObject({ status: 'denied', reasonCode: 'test_open' })
     expect((await s.exposures()).at(-1)).toMatchObject({ status: 'requested_denied' })
+  })
+
+  test('recordObservedLearnHelpDenialsForOwner validates ownership, hashes, open state, revision monotonicity, and deduplicates idempotently', async () => {
+    const s = await fixture(true)
+    const oppId = s.f.rows.learnAssessmentOpportunities
+    const scopeDigest = await privacyDigest({ kind: 'replay', scope: { references: [{ kind: 'folder', id: s.f.folderId }] } })
+    const makeHash = (revision: number, reason: 'test_open' | 'disclosure_unknown' | 'unavailable' = 'unavailable', key = command.idempotencyKey) =>
+      privacyDigest(['help-denied', key, 'replay', scopeDigest, oppId, revision, reason])
+    const validDenial = async (revision = 1, reason: 'test_open' | 'disclosure_unknown' | 'unavailable' = 'unavailable') => ({
+      assessmentOpportunityId: oppId,
+      opportunityRevision: revision,
+      scopeDigest,
+      deliveryReceiptHash: await makeHash(revision, reason),
+      observedAt: Date.now(),
+    })
+
+    // Wrong authenticated caller is rejected.
+    await expect(s.t.withIdentity(FOREIGN).mutation(async ctx => {
+      await recordObservedLearnHelpDenialsForOwner(ctx, OWNER.tokenIdentifier, {
+        idempotencyKey: command.idempotencyKey, kind: 'replay', reasonCode: 'unavailable', denials: [await validDenial()],
+      })
+    })).rejects.toThrow(/Learn access denied/)
+
+    // Mismatched deliveryReceiptHash is rejected.
+    await expect(s.owner.mutation(async ctx => {
+      await recordObservedLearnHelpDenialsForOwner(ctx, OWNER.tokenIdentifier, {
+        idempotencyKey: command.idempotencyKey, kind: 'replay', reasonCode: 'unavailable',
+        denials: [{ ...(await validDenial()), deliveryReceiptHash: `sha256:${'f'.repeat(64)}` }],
+      })
+    })).rejects.toThrow(/Help denial proof is invalid/)
+
+    // Duplicate opportunity IDs are rejected.
+    const dup = await validDenial()
+    await expect(s.owner.mutation(async ctx => {
+      await recordObservedLearnHelpDenialsForOwner(ctx, OWNER.tokenIdentifier, {
+        idempotencyKey: command.idempotencyKey, kind: 'replay', reasonCode: 'unavailable', denials: [dup, dup],
+      })
+    })).rejects.toThrow(/Help denial proof is invalid/)
+
+    // Stale revision (< live row.revision) is rejected.
+    await s.t.run(ctx => ctx.db.patch(oppId, { revision: 3 }))
+    await expect(s.owner.mutation(async ctx => {
+      await recordObservedLearnHelpDenialsForOwner(ctx, OWNER.tokenIdentifier, {
+        idempotencyKey: command.idempotencyKey, kind: 'replay', reasonCode: 'unavailable', denials: [await validDenial(2)],
+      })
+    })).rejects.toThrow(/Help denial proof is invalid/)
+
+    // Valid denial at >= row.revision commits once and replays idempotently.
+    const before = (await s.exposures()).length
+    const accepted = await validDenial(4)
+    await s.owner.mutation(async ctx => {
+      await recordObservedLearnHelpDenialsForOwner(ctx, OWNER.tokenIdentifier, {
+        idempotencyKey: command.idempotencyKey, kind: 'replay', reasonCode: 'unavailable', denials: [accepted],
+      })
+    })
+    await s.owner.mutation(async ctx => {
+      await recordObservedLearnHelpDenialsForOwner(ctx, OWNER.tokenIdentifier, {
+        idempotencyKey: command.idempotencyKey, kind: 'replay', reasonCode: 'unavailable', denials: [accepted],
+      })
+    })
+    const added = (await s.exposures()).slice(before)
+    expect(added).toHaveLength(1)
+    expect(added[0]).toMatchObject({ assessmentOpportunityId: oppId, purpose: 'assistance_requested_denied', status: 'requested_denied' })
+
+    // Closed/sealed opportunity is rejected.
+    await s.t.run(ctx => ctx.db.patch(oppId, { phase: 'submitted_sealed', submissionId: s.f.rows.learnResponses }))
+    await expect(s.owner.mutation(async ctx => {
+      await recordObservedLearnHelpDenialsForOwner(ctx, OWNER.tokenIdentifier, {
+        idempotencyKey: 'help_command_closed_1234', kind: 'replay', reasonCode: 'unavailable',
+        denials: [{
+          assessmentOpportunityId: oppId,
+          opportunityRevision: 4,
+          scopeDigest,
+          deliveryReceiptHash: await makeHash(4, 'unavailable', 'help_command_closed_1234'),
+          observedAt: Date.now(),
+        }],
+      })
+    })).rejects.toThrow(/Help denial proof is invalid/)
+
+    // Responses OFF is a no-op with zero writes.
+    policy.responses = false
+    const countBeforeOff = (await s.exposures()).length
+    await s.owner.mutation(async ctx => {
+      await recordObservedLearnHelpDenialsForOwner(ctx, OWNER.tokenIdentifier, {
+        idempotencyKey: command.idempotencyKey, kind: 'replay', reasonCode: 'unavailable', denials: [accepted],
+      })
+    })
+    expect((await s.exposures()).length).toBe(countBeforeOff)
   })
 })

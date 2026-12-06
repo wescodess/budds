@@ -13,6 +13,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { flushPromises } from '@vue/test-utils'
+import { toast } from 'vue-sonner'
 
 const mockQuizData = ref<any>(null)
 const mockSubmitAttempt = vi.fn()
@@ -203,5 +204,34 @@ describe('QuizTaker — Story 6.2 happy-path ATDD', () => {
     expect(back.exists()).toBe(true)
     await back.trigger('click')
     expect(wrapper.emitted('back')).toBeTruthy()
+  })
+
+  it('[P0] surfaces TeachingMutationDenied on submitAttempt without transitioning to results mode', async () => {
+    const toastError = vi.spyOn(toast, 'error').mockImplementation(() => '')
+    const Taker = await import(takerPath)
+    mockQuizData.value = sampleQuiz()
+    mockSubmitAttempt.mockResolvedValueOnce({
+      admission: { version: 'learn-v2.help-admission.v1', status: 'denied', reasonCode: 'test_open' },
+      value: null,
+    })
+
+    const wrapper = await mountSuspended(Taker.default, {
+      props: { quizId: 'quiz_1' },
+    })
+    await flushPromises()
+
+    const mcRadios = wrapper.findAll('input[type="radio"], [role="radio"]')
+    if (mcRadios.length > 0) await mcRadios[0]!.trigger('click')
+    const textareas = wrapper.findAll('textarea')
+    if (textareas.length > 0) await textareas[0]!.setValue('my answer')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="quiz-submit-button"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="quiz-results-score"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="quiz-submit-button"]').exists()).toBe(true)
+    expect(toastError).toHaveBeenCalledWith('This is paused while you have a check open. Finish the check, then come back.')
+    toastError.mockRestore()
   })
 })

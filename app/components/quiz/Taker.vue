@@ -4,6 +4,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-sto
 
 import { toast } from 'vue-sonner'
 import { getErrorMessage } from '~~/shared/errors'
+import { unwrapTeachingMutationResult } from '#shared/learn-v2-teaching-mutation'
 import { ArrowLeft, CircleAlert } from '@lucide/vue'
 import { api } from '#convex/api'
 import type { Doc, Id } from '../../../convex/_generated/dataModel'
@@ -131,18 +132,8 @@ async function handleSubmit() {
         response: answerState.value[q._id as unknown as string] ?? '',
       })),
     }
-    const result = await submitAttemptMutation.mutate(payload) as {
-      attemptId: string
-      score: number
-      total: number
-      correctCount: number
-      results: Array<{
-        questionId: string
-        isCorrect: boolean
-        correctAnswer: string
-        userResponse: string
-      }>
-    }
+    const result = unwrapTeachingMutationResult(await submitAttemptMutation.mutate(payload))
+    if (!result) throw new Error('Failed to submit quiz')
 
     if (generation !== attemptGeneration || quizRevoked.value) {
       return

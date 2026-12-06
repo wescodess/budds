@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { useTeachingQuery } from '~/composables/useTeachingQuery'
+import { toast } from 'vue-sonner'
+import { getErrorMessage } from '~~/shared/errors'
+import { isTeachingMutationDeniedError, unwrapTeachingMutationResult } from '#shared/learn-v2-teaching-mutation'
 
 import { Pencil, Trash2, Plus, Sparkles, Check, X, CircleAlert } from '@lucide/vue'
 import { api } from '#convex/api'
@@ -63,7 +66,16 @@ function startEditTitle() {
 
 async function saveTitle() {
   if (titleDraft.value.trim()) {
-    await updateQuizMutation.mutate({ quizId: props.quizId, title: titleDraft.value.trim() })
+    try {
+      unwrapTeachingMutationResult(await updateQuizMutation.mutate({ quizId: props.quizId, title: titleDraft.value.trim() }))
+    }
+    catch (cause) {
+      if (isTeachingMutationDeniedError(cause)) {
+        toast.error(getErrorMessage(cause, 'Could not update quiz'))
+        return
+      }
+      throw cause
+    }
   }
   editingTitle.value = false
 }

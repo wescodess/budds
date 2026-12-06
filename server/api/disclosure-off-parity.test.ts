@@ -664,9 +664,11 @@ async function pendingQuizAssessment() {
     sourceDocumentId: s.f.documentId, sourceChunkContent: 'ATP transfers energy between reactions.',
   }] })
   const detail = await s.owner.query(api.quizzes.getWithQuestions, { id: quizId })
-  const { attemptId } = await s.owner.mutation(api.quizzes.submitAttempt, { quizId, answers: [{
+  const submitted = await s.owner.mutation(api.quizzes.submitAttempt, { quizId, answers: [{
     questionId: detail!.questions[0]!._id, response: 'It carries energy between reactions.',
   }] })
+  if (!('attemptId' in submitted)) throw new Error('Expected submitted quiz attempt')
+  const { attemptId } = submitted
   const assessment = () => s.t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique())
   expect(await assessment()).toMatchObject({ status: 'pending' })
   return { quizId, attemptId, assessment }

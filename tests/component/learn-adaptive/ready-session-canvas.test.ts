@@ -1087,4 +1087,52 @@ describe('ready adaptive Canvas', () => {
     await wrapper.get('[data-testid="learn-canvas-submit"]').trigger('click')
     await vi.waitFor(() => expect(stage).toHaveBeenCalledWith(expect.objectContaining({ expectedSessionRevision: 8 })))
   })
+
+  it('surfaces TeachingMutationDenied on worked-example reveal and keeps worked steps hidden without advancing revision', async () => {
+    assist.mockResolvedValueOnce({
+      admission: { version: 'learn-v2.help-admission.v1', status: 'denied', reasonCode: 'test_open' },
+      value: null,
+    })
+    const Comp = await import('~/components/learn-adaptive/ReadySessionCanvas.vue')
+    const worked = {
+      ...canvas,
+      status: 'started',
+      activity: {
+        ...canvas.activity,
+        primitive: {
+          ...canvas.activity.primitive,
+          type: 'worked_example',
+          action: 'reveal_example',
+          testId: 'learn-primitive-worked-example',
+          props: { heading: 'Guided gravity', problem: 'Trace the apple.', steps: ['Find the mass.'], guidedConsequence: 'This is guided.', sourceRefs: ['source_1'] },
+        },
+        requiredAction: { kind: 'reveal_example', label: 'Reveal example' },
+      },
+    }
+    const wrapper = await mountSuspended(Comp.default, { props: { canvas: worked } })
+    await wrapper.get('[data-testid="learn-canvas-reveal-example"]').trigger('click')
+    await vi.waitFor(() => expect(assist).toHaveBeenCalledTimes(1))
+    expect(wrapper.get('[data-testid="learn-canvas-error"]').text()).toContain('This is paused while you have a check open. Finish the check, then come back.')
+    expect(wrapper.text()).not.toContain('Find the mass.')
+    expect(wrapper.find('[data-testid="learn-canvas-reveal-example"]').exists()).toBe(true)
+  })
+
+  it('surfaces TeachingMutationDenied on hint assistance and keeps assistance empty without advancing revision', async () => {
+    assist.mockResolvedValueOnce({
+      admission: { version: 'learn-v2.help-admission.v1', status: 'denied', reasonCode: 'unavailable' },
+      value: null,
+    })
+    const Comp = await import('~/components/learn-adaptive/ReadySessionCanvas.vue')
+    const wrapper = await mountSuspended(Comp.default, { props: { canvas: { ...canvas, status: 'started' } } })
+    await wrapper.get('[data-testid="learn-canvas-continue"]').trigger('click')
+    await wrapper.get('[data-testid="learn-canvas-hint"]').trigger('click')
+    await vi.waitFor(() => expect(assist).toHaveBeenCalledTimes(1))
+    expect(wrapper.get('[data-testid="learn-canvas-error"]').text()).toContain('Teaching content is unavailable.')
+    expect(wrapper.text()).not.toContain('Think about mass.')
+    expect(wrapper.text()).not.toContain('Hint added.')
+    await wrapper.get('[data-testid="learn-canvas-response"]').setValue('Earth attracts the apple.')
+    await wrapper.get('[data-testid="learn-canvas-confidence-4"]').setValue()
+    await wrapper.get('[data-testid="learn-canvas-submit"]').trigger('click')
+    await vi.waitFor(() => expect(stage).toHaveBeenCalledWith(expect.objectContaining({ expectedSessionRevision: 2 })))
+  })
 })

@@ -4,6 +4,7 @@ import { describe, expect, test, vi } from 'vitest'
 import { api } from './_generated/api'
 import schema from './schema'
 import { withOrdinaryTeachingSources } from '../tests/fixtures/ordinary-teaching-source'
+import { unwrapTeachingMutationResult } from '../shared/learn-v2-teaching-mutation'
 
 const modules = import.meta.glob('./**/*.ts')
 const USER_A = { tokenIdentifier: 'https://auth.example.com|semantic_a', name: 'Alice' }
@@ -30,7 +31,7 @@ async function createAttempt() {
       sourceFilename: 'biology.pdf',
     }],
   })
-  const started = await alice.mutation(api.quizzes.startAttempt, { quizId, settings })
+  const started = unwrapTeachingMutationResult(await alice.mutation(api.quizzes.startAttempt, { quizId, settings }))
   const questionId = started.questions[0]!._id
   await alice.mutation(api.quizzes.submitAnswer, {
     attemptId: started.attemptId,
@@ -125,7 +126,7 @@ describe('quiz answer semantic assessments', () => {
         { order: 2, question: 'Pick one', type: 'multiple-choice', options: ['A', 'B'], correctAnswer: 'A' },
       ],
     })
-    const started = await alice.mutation(api.quizzes.startAttempt, { quizId, settings })
+    const started = unwrapTeachingMutationResult(await alice.mutation(api.quizzes.startAttempt, { quizId, settings }))
     await alice.mutation(api.quizzes.submitAllAnswers, {
       attemptId: started.attemptId,
       answers: started.questions.map(question => ({ questionId: question._id, userAnswer: question.type === 'multiple-choice' ? 'A' : 'R'.repeat(900) })),

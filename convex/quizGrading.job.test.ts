@@ -9,6 +9,7 @@ import { withOrdinaryTeachingSources } from '../tests/fixtures/ordinary-teaching
 import { gradeAttempt as scheduledEntry } from './quizGrading'
 import { generateCompletion, serializeCompletionRequest, type GenerateParams, type GenerateResponse } from '../server/utils/ai-gateway'
 import { QUIZ_GRADER_POLICY, quizGradingRequestBytes, QUIZ_GRADING_MAX_REQUEST_BYTES, type QuizGradingInput } from '../server/utils/quiz-grading'
+import { unwrapTeachingMutationResult } from '../shared/learn-v2-teaching-mutation'
 
 vi.mock('../server/utils/ai-gateway', async (importOriginal) => ({
   ...await importOriginal<typeof import('../server/utils/ai-gateway')>(), generateCompletion: vi.fn(),
@@ -78,11 +79,11 @@ async function finish(fixture: Fixture, answers?: string[], path: 'completeAttem
   const { user, quizId, questions } = fixture
   const responses = questions.map((question, index) => ({ questionId: question._id, userAnswer: answers?.[index] ?? 'A pair of daughter cells' }))
   if (path === 'submitAttempt') {
-    return (await user.mutation(api.quizzes.submitAttempt, {
+    return unwrapTeachingMutationResult(await user.mutation(api.quizzes.submitAttempt, {
       quizId, answers: responses.map(answer => ({ questionId: answer.questionId, response: answer.userAnswer })),
     })).attemptId
   }
-  const { attemptId } = await user.mutation(api.quizzes.startAttempt, { quizId, settings, restart: true })
+  const { attemptId } = unwrapTeachingMutationResult(await user.mutation(api.quizzes.startAttempt, { quizId, settings, restart: true }))
   if (path === 'completeAttempt') {
     for (const answer of responses) await user.mutation(api.quizzes.submitAnswer, { attemptId, ...answer })
     expect(generateCompletion).not.toHaveBeenCalled()
@@ -227,7 +228,7 @@ describe('course parent grading fence', () => {
 
   test.each(['completeAttempt', 'submitAllAnswers'] as const)('%s still accepts linked rubric work after the flag changes', async (path) => {
     const fixture = await createCourseQuiz()
-    const { attemptId } = await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings })
+    const { attemptId } = unwrapTeachingMutationResult(await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings }))
     await fixture.user.mutation(api.quizzes.submitAnswer, {
       attemptId, questionId: fixture.questions[0]!._id, userAnswer: 'A pair of daughter cells',
     })
@@ -353,7 +354,7 @@ describe('course parent grading fence', () => {
   describe.each(['unlinked', 'missing', 'foreign', 'deleting'] as const)('%s parent submission eligibility', (kind) => {
     test.each(['submitAnswer', 'submitAllAnswers', 'completeAttempt', 'submitAttempt'] as const)('%s rejects before writing answers, rubric rows or scores', async (path) => {
       const fixture = await createCourseQuiz()
-      const { attemptId } = await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings })
+      const { attemptId } = unwrapTeachingMutationResult(await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings }))
       await invalidateCourseParent(fixture, kind)
       const before = await gradingSnapshot(fixture, attemptId)
       const jobs = await scheduled(fixture)
@@ -376,7 +377,7 @@ describe('course parent grading fence', () => {
 
   test.each(['submitAnswer', 'submitAllAnswers', 'completeAttempt'] as const)('%s honors stored rubric mode at acceptance after the flag changes', async (path) => {
     const fixture = await createCourseQuiz()
-    const { attemptId } = await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings })
+    const { attemptId } = unwrapTeachingMutationResult(await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings }))
     const answer = { questionId: fixture.questions[0]!._id, userAnswer: 'A pair of daughter cells' }
     await fixture.user.mutation(api.quizzes.submitAnswer, { attemptId, ...answer })
     await startCourseDeletion(fixture)
@@ -455,7 +456,7 @@ describe('dispatch and scoring', () => {
     })
 
     test('settles all eligible answers and projects the complete result', async () => {
-      const { attemptId } = await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings })
+      const { attemptId } = unwrapTeachingMutationResult(await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings }))
       const deleted = fixture.questions[0]!
       await fixture.user.mutation(api.quizzes.submitAnswer, { attemptId, questionId: deleted._id, userAnswer: deleted.correctAnswer })
       await fixture.user.mutation(api.quizzes.deleteQuestion, { questionId: deleted._id })
@@ -490,7 +491,7 @@ describe('dispatch and scoring', () => {
 
   test.each(['completeAttempt', 'submitAllAnswers'] as const)('%s excludes questions deleted before completion from later score updates', async (path) => {
     const fixture = await createQuiz(1, [{ order: 1, question: 'What do mitochondria produce?', type: 'multiple-choice', options: ['ATP', 'DNA'], correctAnswer: 'ATP' }])
-    const { attemptId } = await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings })
+    const { attemptId } = unwrapTeachingMutationResult(await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings }))
     await fixture.user.mutation(api.quizzes.submitAnswer, { attemptId, questionId: fixture.questions[1]!._id, userAnswer: 'ATP' })
     await fixture.user.mutation(api.quizzes.submitAnswer, { attemptId, questionId: fixture.questions[0]!._id, userAnswer: 'A pair of daughter cells' })
     await fixture.user.mutation(api.quizzes.deleteQuestion, { questionId: fixture.questions[1]!._id })
@@ -508,7 +509,7 @@ describe('dispatch and scoring', () => {
 
   test.each(['completeAttempt', 'submitAllAnswers'] as const)('%s keeps deleted rubric answers hidden after grading is switched off', async (path) => {
     const fixture = await createQuiz(1, [{ order: 1, question: 'Pick A', type: 'multiple-choice', options: ['A', 'B'], correctAnswer: 'A' }])
-    const { attemptId } = await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings })
+    const { attemptId } = unwrapTeachingMutationResult(await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings }))
     await fixture.user.mutation(api.quizzes.submitAnswer, { attemptId, questionId: fixture.questions[0]!._id, userAnswer: 'A pair of daughter cells' })
     await fixture.user.mutation(api.quizzes.deleteQuestion, { questionId: fixture.questions[0]!._id })
     vi.stubEnv('QUIZ_GRADING_MODE', 'off')
@@ -533,7 +534,7 @@ describe('dispatch and scoring', () => {
 
   test('does not dispatch or report pending grading for a free response deleted before completion', async () => {
     const fixture = await createQuiz(2)
-    const { attemptId } = await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings })
+    const { attemptId } = unwrapTeachingMutationResult(await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings }))
     for (const question of fixture.questions) {
       await fixture.user.mutation(api.quizzes.submitAnswer, { attemptId, questionId: question._id, userAnswer: 'A pair of daughter cells' })
     }
@@ -801,7 +802,7 @@ describe('history grading attention', () => {
 
   test.each(['completeAttempt', 'submitAllAnswers'] as const)('%s ignores replaced rows and retains rubric questions deleted after completion', async (path) => {
     const fixture = await createQuiz()
-    const { attemptId } = await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings })
+    const { attemptId } = unwrapTeachingMutationResult(await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings }))
     const deleted = fixture.questions[0]!
     await fixture.user.mutation(api.quizzes.submitAnswer, { attemptId, questionId: deleted._id, userAnswer: 'A pair of daughter cells' })
     const [excluded] = await assessments(fixture, attemptId)
@@ -1433,7 +1434,7 @@ describe('Stage B folder ownership and deletion phases', () => {
 
   test.each(['off', 'graded'])('stored rubric rows fail closed on acceptance after folder loss (%s)', async (mode) => {
     const fixture = await createQuiz()
-    const { attemptId } = await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings })
+    const { attemptId } = unwrapTeachingMutationResult(await fixture.user.mutation(api.quizzes.startAttempt, { quizId: fixture.quizId, settings }))
     await fixture.user.mutation(api.quizzes.submitAnswer, { attemptId, questionId: fixture.questions[0]!._id, userAnswer: 'A pair of daughter cells' })
     const quiz = (await fixture.t.run(ctx => ctx.db.get(fixture.quizId)))!
     await fixture.user.mutation(api.folders.deleteFolder, { id: quiz.folderId })

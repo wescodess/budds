@@ -13,6 +13,7 @@ import { artifactRegistrationArgs, artifactRegistrationResultValidator } from '.
 import { invalidateMeasurementSourceBatch } from './lib/learnV2MeasurementRetention'
 import { LEARN_ARTIFACT_DOCUMENT_CHUNK_SET_KEY, LEARN_ARTIFACT_LINEAGE_VERSION, LEARN_ARTIFACT_LINEAGE_LIMITS, type LearnArtifactReference, type LearnArtifactOwnerRecord, learnArtifactInputAdmissionResultSchema } from '../shared/learn-v2-artifact-lineage'
 import { composeAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
+import { unwrapTeachingMutationResult } from '../shared/learn-v2-teaching-mutation'
 import { initiateAdaptiveThreadDeletion } from './learnAdaptiveCommands'
 import { privateAdaptiveArtifactR2Key } from './lib/learnAdaptiveArtifacts'
 
@@ -1744,7 +1745,7 @@ describe.each(['quiz_question', 'section_block'] as const)('A5 %s Quiz operation
     const f = kind === 'section_block' ? await prepareLinkedSection(t) : await t.run(ctx => prepareMatrix(ctx, kind))
     await expectDifferential(t, f, async () => {
       if (command === 'submitAttempt') return consumerMutation(t, api.quizzes.submitAttempt, { quizId: f.quizId, answers: [{ questionId: f.questionId, response: 'Two' }] })
-      const started = await consumerMutation(t, api.quizzes.startAttempt, { quizId: f.quizId, settings: { shuffleQuestions: false, showAllQuestions: true, immediateFeedback: true } })
+      const started = unwrapTeachingMutationResult(await consumerMutation(t, api.quizzes.startAttempt, { quizId: f.quizId, settings: { shuffleQuestions: false, showAllQuestions: true, immediateFeedback: true } }))
       if (command === 'startAttempt') return started
       if (command === 'completeAttempt') return consumerMutation(t, api.quizzes.completeAttempt, { attemptId: started.attemptId })
       if (command === 'abandonAttempt') return consumerMutation(t, api.quizzes.abandonAttempt, { attemptId: started.attemptId })
