@@ -403,7 +403,7 @@ learnAdaptiveCanvas
   prepareCanvasWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
   recordCanvasSubmissionOutcome [specific authority]: activityId -> learningThreadActivities, submissionId -> learnResponses, threadId -> learningThreads
   reportRenderFailure [shared guard]: activityId -> learningThreadActivities, threadId -> learningThreads
-  startCanvasSession [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  startCanvasSession [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   startCanvasWithinBudget [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   submitCanvasResponse [specific authority]: activityId -> learningThreadActivities, assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions, threadId -> learningThreads
   submitCanvasWithinBudget [specific authority]: activityId -> learningThreadActivities, assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions, threadId -> learningThreads

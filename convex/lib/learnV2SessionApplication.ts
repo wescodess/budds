@@ -9,6 +9,7 @@ import { assessmentCasesForPair, normalizedInstructionalCaseFingerprints } from 
 import { equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
 import { readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady'
 import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
+import { getFrozenLearnMeasurementProtocol } from './learnV2MeasurementAssignment'
 import { grantLearnAssessmentDeliveryForOwner } from './learnV2AssessmentDelivery'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
@@ -38,7 +39,10 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
   const caseRow = cases[0]
   if (cases.length !== 1 || !caseRow || caseRow.usageClass !== 'instructional' || caseRow.reservedAt !== undefined) throw new Error('Learn application case unavailable')
   const { registry } = await getLearnMeasurementScorer()
-  const { binding } = registry.resolveNew({ kind: 'legacy_published', publishedContent: { providerModel: content.providerModel ?? '',
+  const protocol = pilotSpaceId ? getFrozenLearnMeasurementProtocol() : null
+  const providerModel = pilotSpaceId && protocol?.scoringBinding.kind === 'model'
+    ? protocol.scoringBinding.requestedModel : (content.providerModel ?? '')
+  const { binding } = registry.resolveNew({ kind: 'legacy_published', publishedContent: { providerModel,
     requestSettingsDigest: (await baselineMasteryScoringArtifacts()).requestSettingsDigest } })
   const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(33)
   const supports = []
