@@ -262,7 +262,14 @@ opportunity is `ready` with no delivery grant or submission, inside its open
 window, with all current attachment and delivery authority intact. Start calls
 `attachReadySession` with the projection's `session.studySessionId` and
 `session.revision` as `studySessionId` and `expectedSessionRevision`; a successful
-attach grants delivery and the next Canvas read returns the delivered check. This adds no
+attach grants delivery and the next Canvas read returns the delivered check.
+Attach is authoritative: `awaiting_start` can go stale at `openAt`/`closeAt`
+boundaries because cached queries do not re-run as time passes, and a refusal
+from `attachReadySession` after `awaiting_start` is final for that view.
+For consumers, `assessment.reasonCode === 'awaiting_start'` takes precedence
+over top-level `status: 'blocked'` as well as `recoveryState`, `recovery`, and
+`activity.evidenceScope.integrityState` (`integrityState`), which remain blocked
+in that state. This adds no
 prompt, response specification, answer content or timing authority. It changes
 neither `assessmentPurpose` nor `checkTiming`. Unanswered checks that are closed
 or otherwise not admitted retain `reasonCode: 'not_admitted'` and

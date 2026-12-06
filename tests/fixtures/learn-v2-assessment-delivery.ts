@@ -37,7 +37,7 @@ export function syntheticDeliveryProtocol(now = Date.now(), model = false) {
 }
 
 export async function assessmentDeliveryFixture(options: { core?: 2 | 3, reserve?: boolean, reserveCount?: number, rubric?: boolean, keyed?: boolean, adapters?: boolean, scorerBinding?: LearnScorerBinding,
-  publish?: boolean, test?: TestConvex<typeof schema>, identity?: typeof deliveryIdentity, inventory?: { claims: number, supports: number, sources: number, extraSupports?: number, backingDocuments?: boolean, claimText?: string }, transactionLimits?: boolean } = {}) {
+  publish?: boolean, test?: TestConvex<typeof schema>, fixtureKey?: string, identity?: typeof deliveryIdentity, inventory?: { claims: number, supports: number, sources: number, extraSupports?: number, backingDocuments?: boolean, claimText?: string }, transactionLimits?: boolean } = {}) {
   vi.stubEnv('LEARN_V2_ENABLED', 'true')
   const identity = options.identity ?? deliveryIdentity
   const userId = identity.tokenIdentifier
@@ -58,7 +58,7 @@ export async function assessmentDeliveryFixture(options: { core?: 2 | 3, reserve
       blueprintRevisionId, blueprintRecordRevision: 1, status: 'accepted', acceptedAt: now, timezone: 'UTC', createdAt: now, updatedAt: now })
     await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
     const studySessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'planned', revision: 1, scheduledStartAt: now })
-    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId, origin: 'user_url', externalKey: 'synthetic-rule.v1' })
+    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId, origin: 'user_url', externalKey: `synthetic-rule.v1${options.fixtureKey ?? ''}` })
     const sourceContentHash = await measurementDigest('Synthetic source: total = groups * members.')
     const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId, learningVoidId, blueprintRevisionId, sourceIdentityId,
       revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
@@ -66,9 +66,10 @@ export async function assessmentDeliveryFixture(options: { core?: 2 | 3, reserve
     const excerpt = 'Synthetic rule: total equals groups multiplied by members per group. Source worked example: 2 groups of 3 yield 6.'
     const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', { userId, sourceSnapshotId, locator: 'rule:1', excerpt, rightsStatus: 'permitted' })
     await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId, coverage: 'strong' })
-    const catalogId = await ctx.db.insert('learnAssessmentCatalogs', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now,
-      catalogRevision: 1, instrumentationEpoch: 'synthetic.epoch.v1', historyCompleteness: 'prospective_complete', historyBasisVersion: 'synthetic.history.v1',
-      historyCoverageWatermark: 'synthetic.coverage.v1', measurementCapability: { enabled: true } })
+    const catalogId = (await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).unique())?._id
+      ?? await ctx.db.insert('learnAssessmentCatalogs', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now,
+        catalogRevision: 1, instrumentationEpoch: 'synthetic.epoch.v1', historyCompleteness: 'prospective_complete', historyBasisVersion: 'synthetic.history.v1',
+        historyCoverageWatermark: 'synthetic.coverage.v1', measurementCapability: { enabled: true } })
     const support = { sourceSnapshotId, sourceSnapshotRevision: 1, sourceRecordRevision: 1, sourceContentHash, sourceRevision: 'source.v1',
       sourceExcerptId, excerptDigest: await measurementDigest(excerpt), locatorDigest: await measurementDigest('rule:1'), supportRevision: 1,
       rightsStatus: 'permitted' as const, accessStatus: 'available' as const, conflictStatus: 'none' as const, entailment: 'entailed' as const,
@@ -79,9 +80,9 @@ export async function assessmentDeliveryFixture(options: { core?: 2 | 3, reserve
   const core = options.core ?? 3
   const labels = 'ABC'.slice(0, core) + 'DEF'.slice(0, options.reserveCount ?? (options.reserve ? 1 : 0))
   const members = [...labels].map((formLabel, index) => {
-    const groups = index + 3
+    const groups = index + 3 + (options.fixtureKey ? 100 * (Number(options.fixtureKey.match(/\d+$/u)?.[0] ?? 0) + 1) : 0)
     const size = index + 5
-    const prompt = `Hypothetical ${formLabel}: ${groups} groups of ${size} members. Find the total.`
+    const prompt = `Hypothetical ${formLabel}${options.fixtureKey ? ` (${options.fixtureKey})` : ''}: ${groups} groups of ${size} members. Find the total.`
     return { formLabel, reserve: index >= core, prompt, declaredStimulus: `Hypothetical givens: groups=${groups}, size=${size}.`,
       responseSpec: options.rubric ? { kind: 'bounded_rubric', version: 'response.v1', maxCodeUnits: 12000 }
         : options.keyed ? { kind: 'keyed', version: 'response.v1', maxSelections: 1 } : { kind: 'numeric', version: 'response.v1', unit: 'members' },
@@ -143,7 +144,7 @@ export async function assessmentDeliveryFixture(options: { core?: 2 | 3, reserve
     criteriaDigest: await measurementDigest(options.rubric ? privateRubric.criteria : { kind: options.keyed ? 'keyed' : 'numeric' }), thresholdVersion: 'threshold.v1',
     rationale: 'Synthetic comparability fixture only.', difficultyPrior: 'Unverified outside this fixture.' }
   const begun = await t.mutation(commands.beginFamilyGeneration, { tokenIdentifier: userId, studySessionId: graph.studySessionId, expectedSessionRevision: 1,
-    familyKey: 'synthetic.family.v1', revision: 1, coreFormCount: core, equivalenceVersion: 'equivalence.v1', equivalenceDescriptorJson: JSON.stringify(descriptor), idempotencyKey: 'fixture-generation' })
+    familyKey: `synthetic.family.v1${options.fixtureKey ?? ''}`, revision: 1, coreFormCount: core, equivalenceVersion: 'equivalence.v1', equivalenceDescriptorJson: JSON.stringify(descriptor), idempotencyKey: `fixture-generation${options.fixtureKey ?? ''}` })
   if (!begun.leaseToken) throw new Error('Expected an active lease')
   const args = { tokenIdentifier: userId, jobId: begun.jobId, leaseToken: begun.leaseToken, expectedRevision: begun.revision }
   const staged = await t.mutation(commands.generateFamilyCandidates, args)
