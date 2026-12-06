@@ -73,6 +73,8 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Enforce a single Vue runtime
         run: node --test scripts/check-vue-runtime.test.mjs && node scripts/check-vue-runtime.mjs
+      - name: Verify ignored audit advisory metadata
+        run: node scripts/check-ignored-audit-advisories.mjs --metadata-only
       - name: Test production smoke fixtures
         run: node --test scripts/smoke-production.test.mjs
       - name: Enforce lint warning baseline
@@ -180,6 +182,10 @@ jobs:
           pnpm audio:workflow:typecheck
           pnpm audio:workflow:test 2>&1 | tee test-output.log
           pnpm --dir workers/audio-overview audit
+          bundle_dir=$(mktemp -d)
+          trap 'rm -rf "$bundle_dir"' EXIT
+          WRANGLER_SEND_METRICS=false pnpm --dir workers/audio-overview exec wrangler deploy --dry-run --env="" --outdir "$bundle_dir"
+          node scripts/check-ignored-audit-advisories.mjs --check-bundle "$bundle_dir" --manifest workers/audio-overview/package.json
       - name: Validate and test Laya evaluator without model weights
         if: matrix.suite == 'laya-worker'
         run: |
@@ -188,6 +194,10 @@ jobs:
           pnpm --dir workers/laya-evaluator test 2>&1 | tee test-output.log
           python -m unittest discover -s workers/laya-evaluator/service/tests -p 'test_*.py'
           pnpm --dir workers/laya-evaluator audit
+          bundle_dir=$(mktemp -d)
+          trap 'rm -rf "$bundle_dir"' EXIT
+          WRANGLER_SEND_METRICS=false pnpm --dir workers/laya-evaluator exec wrangler deploy --dry-run --containers-rollout=none --outdir "$bundle_dir"
+          node scripts/check-ignored-audit-advisories.mjs --check-bundle "$bundle_dir" --manifest workers/laya-evaluator/package.json
       - name: Upload test log
         if: always()
         uses: actions/upload-artifact@v7
@@ -223,6 +233,8 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm build
+      - name: Check production server bundle for ignored advisories
+        run: node scripts/check-ignored-audit-advisories.mjs --check-bundle dist/_worker.js --manifest package.json
       - name: Smoke render production Pages output
         timeout-minutes: 5
         run: node scripts/smoke-production.mjs

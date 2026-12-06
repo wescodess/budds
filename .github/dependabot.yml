@@ -26,6 +26,19 @@ updates:
           - '*'
     open-pull-requests-limit: 5
 
+  - package-ecosystem: npm
+    directory: /workers/laya-evaluator
+    schedule:
+      interval: weekly
+      day: monday
+      time: '10:45'
+      timezone: America/Toronto
+    groups:
+      worker-dependencies:
+        patterns:
+          - '*'
+    open-pull-requests-limit: 5
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

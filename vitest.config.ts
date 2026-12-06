@@ -10,11 +10,12 @@ export default defineConfig({
   test: {
     globalSetup: ['tests/support/ordinary-parity-setup.ts'],
     setupFiles: ['tests/support/adaptive-activation-configuration.ts'],
-    include: ['convex/**/*.test.ts', 'server/**/*.test.ts', 'shared/**/*.test.ts', 'scripts/design-capture.test.ts', 'scripts/design-ratchet.test.mjs', 'scripts/learn-v2-scorer-harness.test.ts', 'scripts/learn-v2-scorer-corpus.test.ts', 'scripts/learn-v2-measurement-report.test.ts'],
+    include: ['convex/**/*.test.ts', 'server/**/*.test.ts', 'shared/**/*.test.ts', 'scripts/check-ignored-audit-advisories.test.mjs', 'scripts/design-capture.test.ts', 'scripts/design-ratchet.test.mjs', 'scripts/learn-v2-scorer-harness.test.ts', 'scripts/learn-v2-scorer-corpus.test.ts', 'scripts/learn-v2-measurement-report.test.ts'],
     environmentMatchGlobs: [
       ['convex/**', 'edge-runtime'],
       ['server/**', 'node'],
       ['shared/**', 'node'],
+      ['scripts/check-ignored-audit-advisories.test.mjs', 'node'],
       ['scripts/design-ratchet.test.mjs', 'node'],
     ],
   },
