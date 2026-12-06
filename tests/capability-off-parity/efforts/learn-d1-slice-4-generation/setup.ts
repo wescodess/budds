@@ -1258,6 +1258,13 @@ export const setup = {
     const scope = await seedStartedMasteryFixture(t)
     return { identity: learner, args: { studySessionId: scope.studySessionId, expectedSessionRevision: 3, kind: 'substantive_hint' } }
   },
+  'mastery-record-assistance-subtx-inert': async (t: Backend): Promise<Input> => {
+    await seedEntitledUser(t)
+    return { identity: learner, args: { studySessionId: missingSession, expectedSessionRevision: 1, kind: 'substantive_hint' } }
+  },
+  'scheduled-mastery-record-assistance-subtx-inert': async (): Promise<Input> => ({
+    args: { studySessionId: missingSession, expectedSessionRevision: 1, kind: 'substantive_hint' },
+  }),
   'mastery-begin-scoring': masteryBeginScoringArgs,
   'scheduled-mastery-begin-scoring': masteryBeginScoringArgs,
   'mastery-mark-dispatched': masteryMarkDispatchedArgs,

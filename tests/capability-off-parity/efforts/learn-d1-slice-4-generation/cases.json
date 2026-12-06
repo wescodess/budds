@@ -716,6 +716,18 @@
   },
   { "id": "mastery-submit-attempt", "entry": "convex:learnV2Mastery:submitMasteryAttempt", "mode": "success" },
   { "id": "mastery-record-assistance", "entry": "convex:learnV2Mastery:recordAssistanceUse", "mode": "success" },
+  {
+    "id": "mastery-record-assistance-subtx-inert",
+    "entry": "convex:learnV2Mastery:recordAssistanceUseTeachingSubtransaction",
+    "mode": "refusal",
+    "inertWhileOff": { "reason": "Teaching mutation subtransaction throws before any read or write while responses are off" }
+  },
+  {
+    "id": "scheduled-mastery-record-assistance-subtx-inert",
+    "entry": "scheduled:convex:learnV2Mastery:recordAssistanceUseTeachingSubtransaction",
+    "mode": "refusal",
+    "inertWhileOff": { "reason": "Teaching mutation subtransaction throws before any read or write while responses are off" }
+  },
   { "id": "mastery-begin-scoring", "entry": "convex:learnV2Mastery:beginMasteryScoring", "mode": "success" },
   { "id": "scheduled-mastery-begin-scoring", "entry": "scheduled:convex:learnV2Mastery:beginMasteryScoring", "mode": "success" },
   { "id": "mastery-mark-dispatched", "entry": "convex:learnV2Mastery:markMasteryScoringDispatched", "mode": "success" },

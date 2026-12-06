@@ -1,5 +1,5 @@
 {
-  "base": "8d73b9d7ce6615881baab6bc2e09b1f12d5d3ee4",
+  "base": "bd4e4997bf3e958a5a8b687ecc368b796b701aaa",
   "cases": [
     {
       "base": null,
@@ -139168,6 +139168,135 @@
     },
     {
       "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Teaching mutation subtransaction is unavailable"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2Mastery:recordAssistanceUseTeachingSubtransaction",
+        "id": "mastery-record-assistance-subtx-inert",
+        "inertWhileOff": {
+          "reason": "Teaching mutation subtransaction throws before any read or write while responses are off"
+        },
+        "mode": "refusal"
+      },
+      "inert": {
+        "kind": "disabled-error",
+        "message": "Teaching mutation subtransaction is unavailable"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 2,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnAdaptiveExperienceEntitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|d1-slice-4-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedSessionRevision": 1,
+          "kind": "substantive_hint",
+          "studySessionId": "19999studySessions"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|d1-slice-4-learner"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Teaching mutation subtransaction is unavailable"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnV2Mastery:recordAssistanceUseTeachingSubtransaction",
+        "id": "scheduled-mastery-record-assistance-subtx-inert",
+        "inertWhileOff": {
+          "reason": "Teaching mutation subtransaction throws before any read or write while responses are off"
+        },
+        "mode": "refusal"
+      },
+      "inert": {
+        "kind": "disabled-error",
+        "message": "Teaching mutation subtransaction is unavailable"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedSessionRevision": 1,
+          "kind": "substantive_hint",
+          "studySessionId": "19999studySessions"
+        }
+      }
+    },
+    {
+      "base": {
         "fields": [
           {
             "after": {
@@ -177302,9 +177431,20 @@
       "id": "convex:learnV2Mastery:recordAssistanceUse",
       "kind": "convex",
       "path": "learnV2Mastery:recordAssistanceUse",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "returnsDigest": "24b0cae2a96a1e2bf78ce05d25aab72ed954f74f7c235d987a7cf9e086b7fd9d",
       "source": "convex/learnV2Mastery.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "74cdaa380eeb40df10905bba3e47be08caf8c0d4d1386f02cfee73526b7d45b7",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Mastery:recordAssistanceUseTeachingSubtransaction",
+      "kind": "convex",
+      "path": "learnV2Mastery:recordAssistanceUseTeachingSubtransaction",
+      "returnsDigest": "a1e918166c25e719cbc90da88d9ec326008756c57d5c3b9e97d151287f41f6ee",
+      "source": "convex/learnV2Mastery.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "486ba1d2d9c72071aa1928957c960360ce9280c15ec87ef4abf8a263e9807419",
@@ -179579,9 +179719,20 @@
       "id": "convex:quizzes:startAttempt",
       "kind": "convex",
       "path": "quizzes:startAttempt",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "returnsDigest": "5302b8eeb58cb0525df91ebad0b38623db650b648133b70c850fcdfca2893d5d",
       "source": "convex/quizzes.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "6cc8c0f402c8fffd4a0675af69303b599afee40e79eb9fbcf150dddba662a450",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:quizzes:startAttemptTeachingSubtransaction",
+      "kind": "convex",
+      "path": "quizzes:startAttemptTeachingSubtransaction",
+      "returnsDigest": "7a87f19ff80fcbe094067ffd88ffb32fe0f8939e220b823b041d47197a992b14",
+      "source": "convex/quizzes.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "0a0c1b77ab16d9f457a643b967012d2a658fc980225ba10160e018c60768cbb9",
@@ -179590,9 +179741,20 @@
       "id": "convex:quizzes:submitAllAnswers",
       "kind": "convex",
       "path": "quizzes:submitAllAnswers",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "returnsDigest": "481d18aaa462eaf61d1dc407b6dd94448a9ef4b58fac28457ab14f6ba339f76f",
       "source": "convex/quizzes.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "0a0c1b77ab16d9f457a643b967012d2a658fc980225ba10160e018c60768cbb9",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:quizzes:submitAllAnswersTeachingSubtransaction",
+      "kind": "convex",
+      "path": "quizzes:submitAllAnswersTeachingSubtransaction",
+      "returnsDigest": "ff728dbcd7740848119192be378c06684245ee7f4b9ec85e0d725156c16cea0d",
+      "source": "convex/quizzes.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "5db5ee9d35ec59a2ee6050fcbb8003492cc8fddade2d985e3aeb2d8e7bc0859e",
@@ -179601,9 +179763,20 @@
       "id": "convex:quizzes:submitAnswer",
       "kind": "convex",
       "path": "quizzes:submitAnswer",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "returnsDigest": "72e6754b6a7a54ae3c1ca53cf164abebf9a8a792002503636dd04d0489452b13",
       "source": "convex/quizzes.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "5db5ee9d35ec59a2ee6050fcbb8003492cc8fddade2d985e3aeb2d8e7bc0859e",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:quizzes:submitAnswerTeachingSubtransaction",
+      "kind": "convex",
+      "path": "quizzes:submitAnswerTeachingSubtransaction",
+      "returnsDigest": "5e08b0baef80fd9cea74dc6b2f6f059b023d4c3f1aad4f6b2d0fadaf7b583758",
+      "source": "convex/quizzes.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "a66450ff2d4a1f706cc810fe57fcaed756e98a9f05561f6d472fd0425611a2b1",
@@ -179612,9 +179785,20 @@
       "id": "convex:quizzes:submitAttempt",
       "kind": "convex",
       "path": "quizzes:submitAttempt",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "returnsDigest": "8edf4dbbbda8933abf93bdbd290fdf30a66a1f7360bf16f56dee219c0ac44787",
       "source": "convex/quizzes.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "a66450ff2d4a1f706cc810fe57fcaed756e98a9f05561f6d472fd0425611a2b1",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:quizzes:submitAttemptTeachingSubtransaction",
+      "kind": "convex",
+      "path": "quizzes:submitAttemptTeachingSubtransaction",
+      "returnsDigest": "58ddf95b5f5f8204148dc1c80f1fea31fe5b092464b93dcbe86aa28bd5283727",
+      "source": "convex/quizzes.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "965bba3e9ed13f1b45a4e32b240ddabc30dec4d132b8037f311c1436615b0694",
@@ -179623,9 +179807,20 @@
       "id": "convex:quizzes:updateQuestion",
       "kind": "convex",
       "path": "quizzes:updateQuestion",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "returnsDigest": "f03df53409188b020cbe10d1d1d1f4f78bdb4d48e4df87b1c45926d218e1f304",
       "source": "convex/quizzes.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "965bba3e9ed13f1b45a4e32b240ddabc30dec4d132b8037f311c1436615b0694",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:quizzes:updateQuestionTeachingSubtransaction",
+      "kind": "convex",
+      "path": "quizzes:updateQuestionTeachingSubtransaction",
+      "returnsDigest": "1fcdeeae5e94b11391064a763e9f66416808448f0f0ccbf99fa05d092214d788",
+      "source": "convex/quizzes.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "a2a327ab7a063b7e61b85aa10e41193461e1f05e05e51361e13e999444882c7b",
@@ -179634,9 +179829,20 @@
       "id": "convex:quizzes:updateQuiz",
       "kind": "convex",
       "path": "quizzes:updateQuiz",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "returnsDigest": "e7a0e2764bd7224fe122332a88995696646d424dc1e70684566f51d3a6cabff4",
       "source": "convex/quizzes.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "a2a327ab7a063b7e61b85aa10e41193461e1f05e05e51361e13e999444882c7b",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:quizzes:updateQuizTeachingSubtransaction",
+      "kind": "convex",
+      "path": "quizzes:updateQuizTeachingSubtransaction",
+      "returnsDigest": "f46eac5b720a1cbb2bf6d9c396690519b89818d98108267fe4da3f9bea8845a2",
+      "source": "convex/quizzes.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "002b148dd9be573eea99ad31b8f58c0ed0091270ea27ac68e1cc80e71f4a0f6f",
@@ -181647,6 +181853,12 @@
       "target": "convex:learnV2Mastery:markMasteryScoringDispatched"
     },
     {
+      "id": "scheduled:convex:learnV2Mastery:recordAssistanceUseTeachingSubtransaction",
+      "kind": "scheduled",
+      "source": "convex/learnV2Mastery.ts",
+      "target": "convex:learnV2Mastery:recordAssistanceUseTeachingSubtransaction"
+    },
+    {
       "id": "scheduled:convex:learnV2Mastery:recordMasteryAttempt",
       "kind": "scheduled",
       "source": "convex/learnV2Mastery.ts",
@@ -182281,6 +182493,42 @@
       "kind": "scheduled",
       "source": "convex/quizzes.ts",
       "target": "convex:quizzes:drainQuizDeletion"
+    },
+    {
+      "id": "scheduled:convex:quizzes:startAttemptTeachingSubtransaction",
+      "kind": "scheduled",
+      "source": "convex/quizzes.ts",
+      "target": "convex:quizzes:startAttemptTeachingSubtransaction"
+    },
+    {
+      "id": "scheduled:convex:quizzes:submitAllAnswersTeachingSubtransaction",
+      "kind": "scheduled",
+      "source": "convex/quizzes.ts",
+      "target": "convex:quizzes:submitAllAnswersTeachingSubtransaction"
+    },
+    {
+      "id": "scheduled:convex:quizzes:submitAnswerTeachingSubtransaction",
+      "kind": "scheduled",
+      "source": "convex/quizzes.ts",
+      "target": "convex:quizzes:submitAnswerTeachingSubtransaction"
+    },
+    {
+      "id": "scheduled:convex:quizzes:submitAttemptTeachingSubtransaction",
+      "kind": "scheduled",
+      "source": "convex/quizzes.ts",
+      "target": "convex:quizzes:submitAttemptTeachingSubtransaction"
+    },
+    {
+      "id": "scheduled:convex:quizzes:updateQuestionTeachingSubtransaction",
+      "kind": "scheduled",
+      "source": "convex/quizzes.ts",
+      "target": "convex:quizzes:updateQuestionTeachingSubtransaction"
+    },
+    {
+      "id": "scheduled:convex:quizzes:updateQuizTeachingSubtransaction",
+      "kind": "scheduled",
+      "source": "convex/quizzes.ts",
+      "target": "convex:quizzes:updateQuizTeachingSubtransaction"
     },
     {
       "id": "scheduled:convex:rateLimits:cleanupExpired",
