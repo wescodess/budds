@@ -67,6 +67,10 @@ export default definePilotRoute(async (event) => {
   const client = new ConvexHttpClient(convexUrl)
   client.setAuth(token)
 
+  const isExportCursorRestart = (error: unknown) =>
+    error instanceof ConvexError && typeof error.data === 'object' && error.data !== null
+    && 'code' in error.data && error.data.code === 'personal_export_cursor_restart'
+
   const authorize = async () => {
     let authorization = await client.mutation(api.dataExport.authorizePersonalExport, {})
     let restarts = 0
@@ -79,8 +83,7 @@ export default definePilotRoute(async (event) => {
         authorization = next
       }
       catch (error) {
-        if (!(error instanceof ConvexError) || typeof error.data !== 'object' || error.data === null
-          || !('code' in error.data) || error.data.code !== 'personal_export_cursor_restart' || restarts >= 3) throw error
+        if (!isExportCursorRestart(error) || restarts >= 3) throw error
         restarts++
         authorization = await client.mutation(api.dataExport.authorizePersonalExport, {})
       }
@@ -146,14 +149,30 @@ export default definePilotRoute(async (event) => {
 
   const readCollection = async function* (collection: ExportCollection): AsyncGenerator<ExportRow> {
     let cursor: string | null = null
+    let yielded = 0
+    let cursorRestarts = 0
 
     while (true) {
       const paginationOpts = { cursor, numItems: EXPORT_PAGE_SIZE }
-      const result: ExportPage = await authorizedRead(authorizationId => collection === 'learnResponseCommandReceipts'
-        ? client.mutation(api.dataExport.getResponseReceiptPage, { authorizationId, paginationOpts })
-        : client.query(api.dataExport.getUserDataPage, { collection, authorizationId, paginationOpts }))
+      let result: ExportPage
+      try {
+        result = await authorizedRead(authorizationId => collection === 'learnResponseCommandReceipts'
+          ? client.mutation(api.dataExport.getResponseReceiptPage, { authorizationId, paginationOpts })
+          : client.query(api.dataExport.getUserDataPage, { collection, authorizationId, paginationOpts }))
+      }
+      catch (error) {
+        if (cursor !== null && yielded === 0 && cursorRestarts < 3 && isExportCursorRestart(error)) {
+          cursorRestarts++
+          cursor = null
+          continue
+        }
+        throw error
+      }
 
-      for (const row of result.page) yield row
+      for (const row of result.page) {
+        yielded++
+        yield row
+      }
       if (result.isDone) return
       if (!result.continueCursor || result.continueCursor === cursor) {
         throw new Error(`Export pagination did not advance for ${collection}`)

@@ -1,15 +1,24 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
-import { describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import { orchestrateSourceFetch } from './learnV2SourceActions'
+import { ConvexError } from 'convex/values'
 import { LEARN_V2_FETCH_ADMISSION_POLICY } from './learnV2Sources'
+import { openOwnerCursor } from './lib/ownerCursor'
 import { SafeFetchError, classifyRetentionRights } from '../server/utils/learn-v2-safe-fetch'
 import schema from './schema'
 
 const modules = import.meta.glob('./**/*.ts')
 const identity = { tokenIdentifier: 'https://auth.example.com|source-owner', name: 'Source Owner' }
+
+beforeEach(() => {
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-source-cursor-secret')
+})
+afterEach(() => {
+  vi.unstubAllEnvs()
+})
 
 async function setup() {
   const t = convexTest(schema, modules)
@@ -1362,6 +1371,138 @@ describe('Learn V2 source lifecycle', () => {
     finally {
       if (previous === undefined) delete process.env.LEARN_V2_ENABLED
       else process.env.LEARN_V2_ENABLED = previous
+    }
+  })
+
+  test('binds status-filtered listSources cursors to viewer, Void, and status across segment boundaries and restarts cleanly on rejection', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_800_000_000_000)
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    try {
+      const setupResult = await setup()
+      const { t, owner, learningVoidId } = setupResult
+      const otherIdentity = { tokenIdentifier: 'https://auth.example.com|other-source-owner', name: 'Other Source Owner' }
+      const otherOwner = t.withIdentity(otherIdentity)
+      await otherOwner.mutation(api.users.upsertUser, {})
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: otherIdentity.tokenIdentifier, enabled: true })
+      const otherFolderId = await otherOwner.mutation(api.folders.createFolder, { name: 'Other lifecycle' })
+      const secondOwnerFolderId = await owner.mutation(api.folders.createFolder, { name: 'Second owner void' })
+      const { otherVoidId, secondOwnerVoidId, legacyIds, currentId } = await t.run(async (ctx) => {
+        const otherVoidId = await ctx.db.insert('learningVoids', {
+          userId: otherIdentity.tokenIdentifier, folderId: otherFolderId, title: 'Other Void', status: 'draft', revision: 1, createdAt: 1, updatedAt: 1,
+        })
+        const secondOwnerVoidId = await ctx.db.insert('learningVoids', {
+          userId: identity.tokenIdentifier, folderId: secondOwnerFolderId, title: 'Second Void', status: 'draft', revision: 1, createdAt: 1, updatedAt: 1,
+        })
+        const legacyIdentityId = await ctx.db.insert('learnSourceIdentities', {
+          userId: identity.tokenIdentifier, learningVoidId, origin: 'user_url', externalKey: 'https://example.com/cursor-legacy',
+        })
+        const currentIdentityId = await ctx.db.insert('learnSourceIdentities', {
+          userId: identity.tokenIdentifier, learningVoidId, origin: 'user_url', externalKey: 'https://example.com/cursor-current',
+        })
+        const legacyIds = [
+          await ctx.db.insert('learnSourceSnapshots', { userId: identity.tokenIdentifier, learningVoidId, sourceIdentityId: legacyIdentityId, revision: 1, status: 'candidate', createdAt: 1 }),
+          await ctx.db.insert('learnSourceSnapshots', { userId: identity.tokenIdentifier, learningVoidId, sourceIdentityId: legacyIdentityId, revision: 2, status: 'candidate', createdAt: 2 }),
+        ]
+        const currentId = await ctx.db.insert('learnSourceSnapshots', {
+          userId: identity.tokenIdentifier, learningVoidId, sourceIdentityId: currentIdentityId, revision: 1, status: 'candidate', effectiveStatus: 'candidate', createdAt: 3,
+        })
+        const otherIdentityId = await ctx.db.insert('learnSourceIdentities', {
+          userId: otherIdentity.tokenIdentifier, learningVoidId: otherVoidId, origin: 'user_url', externalKey: 'https://example.com/other-current',
+        })
+        await ctx.db.insert('learnSourceSnapshots', {
+          userId: otherIdentity.tokenIdentifier, learningVoidId: otherVoidId, sourceIdentityId: otherIdentityId, revision: 1, status: 'candidate', effectiveStatus: 'candidate', createdAt: 4,
+        })
+        return { otherVoidId, secondOwnerVoidId, legacyIds, currentId }
+      })
+
+      const page1 = await owner.query(api.learnV2Sources.listSources, {
+        learningVoidId, status: 'candidate', paginationOpts: { cursor: null, numItems: 1 },
+      })
+      expect(page1.isDone).toBe(false)
+      expect(page1.page.map(row => row._id)).toEqual([legacyIds[0]])
+      expect(page1.continueCursor.startsWith('learn-v2-source-v3:')).toBe(true)
+      expect(page1.continueCursor).not.toContain('legacy_status')
+      expect(page1.continueCursor).not.toContain(learningVoidId)
+
+      // Page 2 finishes legacy_status and emits a segment-boundary continuation with an empty (null) native cursor.
+      const page2 = await owner.query(api.learnV2Sources.listSources, {
+        learningVoidId, status: 'candidate', paginationOpts: { cursor: page1.continueCursor, numItems: 2 },
+      })
+      expect(page2.isDone).toBe(false)
+      expect(page2.page.map(row => row._id)).toEqual([legacyIds[1]])
+      const boundaryCursor = page2.continueCursor
+      const openedBoundary = JSON.parse((await openOwnerCursor('learn-v2-source-v3', JSON.stringify([identity.tokenIdentifier, learningVoidId, 'candidate']), boundaryCursor))!)
+      expect(openedBoundary).toMatchObject({ status: 'candidate', segment: 'current', cursor: null })
+
+      const expectRestart = async (call: Promise<unknown>) => {
+        await expect(call).rejects.toSatisfy((error: unknown) =>
+          error instanceof ConvexError
+          && typeof error.data === 'object' && error.data !== null
+          && 'code' in error.data && error.data.code === 'learn_source_cursor_restart'
+          && 'message' in error.data && error.data.message === 'Invalid source cursor')
+      }
+
+      // Foreign viewer (including at the empty-native-cursor segment boundary) is rejected.
+      await expectRestart(otherOwner.query(api.learnV2Sources.listSources, {
+        learningVoidId: otherVoidId, status: 'candidate', paginationOpts: { cursor: page1.continueCursor, numItems: 2 },
+      }))
+      await expectRestart(otherOwner.query(api.learnV2Sources.listSources, {
+        learningVoidId: otherVoidId, status: 'candidate', paginationOpts: { cursor: boundaryCursor, numItems: 2 },
+      }))
+      // Same viewer on a different Learning Void is rejected (both mid-segment and at segment boundary).
+      await expectRestart(owner.query(api.learnV2Sources.listSources, {
+        learningVoidId: secondOwnerVoidId, status: 'candidate', paginationOpts: { cursor: page1.continueCursor, numItems: 2 },
+      }))
+      await expectRestart(owner.query(api.learnV2Sources.listSources, {
+        learningVoidId: secondOwnerVoidId, status: 'candidate', paginationOpts: { cursor: boundaryCursor, numItems: 2 },
+      }))
+      // Different requested status is rejected.
+      await expectRestart(owner.query(api.learnV2Sources.listSources, {
+        learningVoidId, status: 'unavailable', paginationOpts: { cursor: boundaryCursor, numItems: 2 },
+      }))
+      // Modified cursor, legacy unsigned cursor, raw native cursor, and empty string are all rejected.
+      const tampered = `${boundaryCursor.slice(0, -1)}${boundaryCursor.endsWith('A') ? 'B' : 'A'}`
+      for (const badCursor of [tampered, 'learn-v2-source:v2:candidate:current:', 'raw-native-cursor', '']) {
+        await expectRestart(owner.query(api.learnV2Sources.listSources, {
+          learningVoidId, status: 'candidate', paginationOpts: { cursor: badCursor, numItems: 2 },
+        }))
+      }
+      // Secret rotation makes an issued cursor stale.
+      vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'rotated-source-cursor-secret')
+      await expectRestart(owner.query(api.learnV2Sources.listSources, {
+        learningVoidId, status: 'candidate', paginationOpts: { cursor: boundaryCursor, numItems: 2 },
+      }))
+      vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-source-cursor-secret')
+      // Expired cursor (past 1-hour TTL) is stale.
+      vi.setSystemTime(1_800_000_000_000 + 3_600_001)
+      await expectRestart(owner.query(api.learnV2Sources.listSources, {
+        learningVoidId, status: 'candidate', paginationOpts: { cursor: boundaryCursor, numItems: 2 },
+      }))
+      vi.setSystemTime(1_800_000_000_000 + 1_000)
+
+      // Valid owner finishes segment boundary cleanly and terminal page returns empty continueCursor.
+      const page3 = await owner.query(api.learnV2Sources.listSources, {
+        learningVoidId, status: 'candidate', paginationOpts: { cursor: boundaryCursor, numItems: 2 },
+      })
+      expect(page3.isDone).toBe(true)
+      expect(page3.continueCursor).toBe('')
+      expect(page3.page.map(row => row._id)).toEqual([currentId])
+
+      // Missing signing secret fails closed.
+      vi.stubEnv('NUXT_BETTER_AUTH_SECRET', '')
+      vi.stubEnv('BETTER_AUTH_SECRET', '')
+      await expect(owner.query(api.learnV2Sources.listSources, {
+        learningVoidId, status: 'candidate', paginationOpts: { cursor: null, numItems: 1 },
+      })).rejects.toThrow('Cursor signing is unavailable')
+      vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-source-cursor-secret')
+
+      // Client restart from first page (cursor: null) after rejection walks all rows cleanly.
+      const restarted = await collectSourcesByStatus(setupResult, 'candidate', 1)
+      expect(restarted.rows.map(row => row._id)).toEqual([...legacyIds, currentId])
+    }
+    finally {
+      vi.useRealTimers()
     }
   })
 })

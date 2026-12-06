@@ -11,6 +11,7 @@ import { listSourceReview } from './learnV2Sources'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import * as readContext from './lib/learnV2PrivacyReadContext'
 import { PERSONAL_RESPONSE_COLLECTIONS } from './lib/learnV2PersonalExportPage'
+import { openOwnerCursor, sealOwnerCursor } from './lib/ownerCursor'
 import { activityResponseAvailable, legacyResponseAvailable, retainedResponsePayload, retainedSourceExcerpt, privacyDigest, threadSourceAvailable, liveResponseAggregate } from './lib/learnV2ResponsePrivacy'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { appendActivityResponseTargets, legacyActivityResponseFixture, activityResponseFixture } from '../tests/fixtures/learn-v2-activity-responses'
@@ -21,7 +22,7 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async importOriginal 
   const original = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, responses: true } }
 })
-beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(1_800_000_000_001); vi.stubEnv('LEARN_V2_ENABLED', 'true') })
+beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(1_800_000_000_001); vi.stubEnv('LEARN_V2_ENABLED', 'true'); vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-privacy-budget-cursor-secret') })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks() })
 type Page = { page: Array<Record<string, unknown>>, isDone: boolean, continueCursor: string }
 
@@ -350,17 +351,40 @@ test.each(['owner', 'collection', 'foreign_row'] as const)('pending export IDs r
   const args = { authorizationId, collection: 'masteryAttempts' as const, paginationOpts: { cursor: null as string | null, numItems: 8 } }
   const first = await f.owner.query(api.dataExport.getUserDataPage, args)
   expect(first.isDone).toBe(false)
+  expect(first.continueCursor.startsWith('learn-v2-personal-content-page-v2:')).toBe(true)
   spy.mockRestore()
-  const prefix = 'learn-v2.personal-content-page.v1:'
-  const cursor = JSON.parse(first.continueCursor.slice(prefix.length)) as { owner: string, collection: string, pending: string[] }
-  if (boundary === 'owner') cursor.owner = 'https://foreign.example|same-subject'
-  else if (boundary === 'collection') cursor.collection = 'learningThreadActivities'
-  else cursor.pending = [await f.t.run(async ctx => {
+  const scope = 'learn-v2-personal-content-page-v2'
+  const binding = JSON.stringify([f.userId, 'masteryAttempts', authorizationId, false])
+  const opened = JSON.parse((await openOwnerCursor(scope, binding, first.continueCursor))!) as {
+    owner: string, collection: string, pending: string[], cursor: string, done: boolean,
+  }
+  await expect(f.owner.query(api.dataExport.getUserDataPage, {
+    ...args,
+    paginationOpts: { cursor: `learn-v2.personal-content-page.v1:${JSON.stringify({ owner: f.userId, collection: 'masteryAttempts', pending: opened.pending, cursor: opened.cursor, done: opened.done })}`, numItems: 8 },
+  })).rejects.toThrow('Export continuation unavailable')
+  if (boundary === 'owner') {
+    const foreign = f.t.withIdentity({ tokenIdentifier: 'https://foreign.example|same-subject' })
+    const foreignAuth = await authorizeExport(foreign)
+    await expect(foreign.query(api.dataExport.getUserDataPage, {
+      authorizationId: foreignAuth, collection: 'masteryAttempts', paginationOpts: { cursor: first.continueCursor, numItems: 8 },
+    })).rejects.toThrow('Export continuation unavailable')
+    return
+  }
+  if (boundary === 'collection') {
+    await expect(f.owner.query(api.dataExport.getUserDataPage, {
+      ...args, collection: 'learningThreadActivities', paginationOpts: { cursor: first.continueCursor, numItems: 8 },
+    })).rejects.toThrow('Export continuation unavailable')
+    return
+  }
+  const foreignRowId = await f.t.run(async ctx => {
     const attempt = (await ctx.db.get(f.attempts[0]!))!
     return await ctx.db.insert('masteryAttempts', { userId: 'https://foreign.example|same-subject', objectiveId: attempt.objectiveId,
       kind: 'calibration', attemptedAt: Date.now(), serverScorePercent: 13, idempotencyKey: 'foreign-pending' })
-  })]
-  await expect(f.owner.query(api.dataExport.getUserDataPage, { ...args, paginationOpts: { cursor: prefix + JSON.stringify(cursor), numItems: 8 } })).rejects.toThrow('Export continuation unavailable')
+  })
+  const forgedCursor = await sealOwnerCursor(scope, binding, JSON.stringify({ ...opened, pending: [foreignRowId] }))
+  await expect(f.owner.query(api.dataExport.getUserDataPage, {
+    ...args, paginationOpts: { cursor: forgedCursor, numItems: 8 },
+  })).rejects.toThrow('Export continuation unavailable')
 })
 
 test.each(['deleted', 'revoked'] as const)('a pending continuation reads current %s authority', async change => {

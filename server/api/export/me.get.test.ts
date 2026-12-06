@@ -130,6 +130,7 @@ describe('GET /api/export/me', () => {
     fetchMock.mockReset()
     for (const key of Object.keys(recordedHeaders)) Reflect.deleteProperty(recordedHeaders, key)
     process.env.CONVEX_URL = 'https://test.convex.cloud'
+    vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-export-zip-cursor-secret')
   })
 
   test('the responses-off ZIP retains stimulus history and omits proofs', async () => {
@@ -1123,5 +1124,35 @@ describe('GET /api/export/me', () => {
     })
 
     await expect(handler(makeEvent('fake-jwt'))).rejects.toThrow('upstream reset')
+  })
+
+  test('ZIP restarts a collection from cursor null when a continuation is rejected before emitting rows, and aborts after emitting rows', async () => {
+    mockExportData({ userId: 'tok|user1', user: { name: 'Alice', email: 'alice@example.com' } })
+    let learnResponseCalls = 0
+    getUserDataPageMock.mockImplementation(({ collection, paginationOpts }: { collection: string, paginationOpts: { cursor: string | null } }) => {
+      if (collection !== 'learnResponses') return { page: [], isDone: true, continueCursor: '' }
+      learnResponseCalls++
+      if (learnResponseCalls === 1) return { page: [], isDone: false, continueCursor: 'stale-empty-first-page-cursor' }
+      if (learnResponseCalls === 2) {
+        expect(paginationOpts.cursor).toBe('stale-empty-first-page-cursor')
+        throw new ConvexError({ code: 'personal_export_cursor_restart', message: 'Export continuation unavailable' })
+      }
+      expect(paginationOpts.cursor).toBeNull()
+      return { page: [{ _id: 'resp-1' }], isDone: true, continueCursor: '' }
+    })
+    const entries = unzipSync(await handler(makeEvent('fake-jwt')))
+    expect(learnResponseCalls).toBe(3)
+    expect(JSON.parse(strFromU8(entries['learnResponses.json']!))).toEqual([{ _id: 'resp-1' }])
+
+    // Once rows have already been streamed into the ZIP entry, a mid-collection cursor rejection aborts cleanly instead of duplicating rows.
+    let emittedCalls = 0
+    getUserDataPageMock.mockImplementation(({ collection }: { collection: string }) => {
+      if (collection !== 'learnResponses') return { page: [], isDone: true, continueCursor: '' }
+      emittedCalls++
+      if (emittedCalls === 1) return { page: [{ _id: 'resp-1' }], isDone: false, continueCursor: 'mid-stream-cursor' }
+      throw new ConvexError({ code: 'personal_export_cursor_restart', message: 'Export continuation unavailable' })
+    })
+    await expect(handler(makeEvent('fake-jwt'))).rejects.toThrow('personal_export_cursor_restart')
+    expect(emittedCalls).toBe(2)
   })
 })

@@ -1,5 +1,6 @@
 import { hasStoredPilotScope, outsidePilotSpace, pilotMarkerForOwner, pilotWriteContext } from './lib/learnV2PilotBoundary'
-import { getDocumentSize, v, type Infer } from 'convex/values'
+import { ConvexError, getDocumentSize, v, type Infer } from 'convex/values'
+import { z } from 'zod'
 import type { Doc, Id } from './_generated/dataModel'
 import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server'
 import { internalAction } from './_generated/server'
@@ -38,7 +39,12 @@ import { requireAuth } from './lib/auth'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { decideReportView } from './lib/learnV2MeasurementReportView'
 
-import { deniedReportAccess, failedReportAccess, reportAccessError, reportOperationalFailure, writeReportAccessAudit, REPORT_ACCESS_AUDIT_BATCH, REPORT_ACCESS_AUDIT_RETENTION_MS, type ReportAccessAction } from './lib/learnV2MeasurementReportAudit'
+import { openOwnerCursor, sealOwnerCursor } from './lib/ownerCursor'
+import {
+  deniedReportAccess, failedReportAccess, reportAccessError, reportOperationalFailure, writeReportAccessAudit,
+  REPORT_ACCESS_AUDIT_BATCH, REPORT_ACCESS_AUDIT_RETENTION_MS, REPORT_CURSOR_RESTART_MESSAGE,
+  type ReportAccessAction, type ReportErrorData,
+} from './lib/learnV2MeasurementReportAudit'
 
 const unavailable = (status: 'disabled' | 'unavailable' | 'building', reason: LearnV2ReportOperationalReason) => ({ version, status, reasonCodes: status === 'disabled' ? [reason, 'protocol_not_frozen' as const] : [reason] })
 const failedReceipt: Extract<LearnV2Report, { status: 'failed' }> = { version, status: 'failed', reasonCodes: [REPORT_FAILURE_REASON] }
@@ -726,24 +732,86 @@ async function resolveManifest(ctx: QueryCtx | MutationCtx, { run, approval, sco
   }
   return failedReceipt
 }
-async function manifestFor(ctx: QueryCtx | MutationCtx, reportRunId: Id<'learnMeasurementReportRuns'>): Promise<LearnV2Report> {
+const REPORT_CELL_CURSOR_SCOPE = 'learn-v2-report-cells-v1'
+const REPORT_CELL_PAGE_LIMIT = 8
+const REPORT_CELL_CURSOR_TTL_MS = 3_600_000
+type ReportCellPageShape = 'cells' | 'export' | 'download'
+const reportCellCursorPayloadSchema = z.strictObject({
+  after: z.number().int().positive(),
+  nextSequence: z.number().int().positive(),
+  nextCount: z.number().int().min(1).max(REPORT_CELL_PAGE_LIMIT),
+  nextDigest: z.string().min(1).max(128),
+  totalCells: z.number().int().positive(),
+  pageCount: z.number().int().positive(),
+  startedAt: z.number().int().nonnegative(),
+})
+function restartReportCursor(): never {
+  throw new ConvexError<ReportErrorData>({ code: 'report_cursor_restart', message: REPORT_CURSOR_RESTART_MESSAGE })
+}
+function reportCellCursorBinding(viewerId: string, run: Doc<'learnMeasurementReportRuns'>, shape: ReportCellPageShape, limit: number) {
+  return JSON.stringify([viewerId, run._id, shape, limit, run.approvalDigest, run.inputDigest ?? null, run.codeVersion])
+}
+async function manifestFor(ctx: QueryCtx | MutationCtx, reportRunId: Id<'learnMeasurementReportRuns'>, allowFallback?: boolean): Promise<LearnV2Report> {
   if (!LEARN_MEASUREMENT_CAPABILITIES.reports) { await requireOwnedReport(ctx, reportRunId); return unavailable('disabled', 'disabled') }
   const authorized = await requireReportRun(ctx, reportRunId)
-  return resolveManifest(ctx, authorized, authorized.run.status === 'building')
+  return resolveManifest(ctx, authorized, allowFallback ?? authorized.run.status === 'building')
 }
-async function cellsFor(ctx: QueryCtx | MutationCtx, reportRunId: Id<'learnMeasurementReportRuns'>, cursor: string | null, resolved?: SealedReport): Promise<LearnV2ReportCells> {
-  const manifest = resolved ?? await manifestFor(ctx, reportRunId)
+async function cellsFor(
+  ctx: QueryCtx | MutationCtx,
+  reportRunId: Id<'learnMeasurementReportRuns'>,
+  cursor: string | null,
+  shape: ReportCellPageShape,
+  resolved?: SealedReport,
+): Promise<LearnV2ReportCells> {
+  const manifest = resolved ?? await manifestFor(ctx, reportRunId, cursor === null ? undefined : false)
   if (manifest.status !== 'sealed') return manifest
   const { run } = await requireReportRun(ctx, manifest.reportRunId)
-  return cellPage(ctx, run, cursor)
+  return cellPage(ctx, run, cursor, run.userId, shape)
 }
-async function cellPage(ctx: QueryCtx | MutationCtx, run: Doc<'learnMeasurementReportRuns'>, cursor: string | null): Promise<LearnV2ReportCells> {
-  const after = cursor === null ? 0 : Number(cursor)
-  if (!Number.isSafeInteger(after) || after < 0 || (cursor !== null && String(after) !== cursor)) throw new Error('Invalid Learn request')
+async function cellPage(
+  ctx: QueryCtx | MutationCtx,
+  run: Doc<'learnMeasurementReportRuns'>,
+  cursor: string | null,
+  viewerId: string,
+  shape: ReportCellPageShape,
+): Promise<LearnV2ReportCells> {
   const control = reportControl(run)
   const total = control.cellPages.reduce((sum, page) => sum + page.count, 0)
-  if (after > total || (after !== 0 && !control.cellPages.some(page => page.sequence + page.count - 1 === after))) throw new Error('Invalid Learn request')
+  const binding = reportCellCursorBinding(viewerId, run, shape, REPORT_CELL_PAGE_LIMIT)
+  const now = Date.now()
+  let after = 0
+  let startedAt = now
+  let expectedNext: { sequence: number, count: number, digest: string } | null = null
+  if (cursor !== null) {
+    const plain = await openOwnerCursor(REPORT_CELL_CURSOR_SCOPE, binding, cursor)
+    if (plain === null) restartReportCursor()
+    let raw: unknown
+    try { raw = JSON.parse(plain) }
+    catch (error) {
+      if (error instanceof SyntaxError) restartReportCursor()
+      throw error
+    }
+    const checked = reportCellCursorPayloadSchema.safeParse(raw)
+    if (!checked.success) restartReportCursor()
+    const parsed = checked.data
+    if (parsed.totalCells !== total
+      || parsed.pageCount !== control.cellPages.length
+      || parsed.after >= total
+      || parsed.startedAt > now
+      || now - parsed.startedAt > REPORT_CELL_CURSOR_TTL_MS
+      || !control.cellPages.some(page => page.sequence + page.count - 1 === parsed.after)) {
+      restartReportCursor()
+    }
+    after = parsed.after
+    startedAt = parsed.startedAt
+    expectedNext = { sequence: parsed.nextSequence, count: parsed.nextCount, digest: parsed.nextDigest }
+  }
   const next = control.cellPages.find(page => page.sequence === after + 1)
+  if (expectedNext) {
+    if (!next || next.sequence !== expectedNext.sequence || next.count !== expectedNext.count || next.digest !== expectedNext.digest) {
+      restartReportCursor()
+    }
+  }
   if (!next) return { version, reportRunId: run._id, cells: [], cursor: null, isDone: true }
   const stored = await ctx.db.query('learnMeasurementReportCells')
     .withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', run._id).gt('sequence', after)).take(next.count)
@@ -754,8 +822,27 @@ async function cellPage(ctx: QueryCtx | MutationCtx, run: Doc<'learnMeasurementR
   } catch { return failedReceipt }
   const digest = LEARN_MEASUREMENT_CAPABILITIES.reports ? await privacyDigest(cells) : await privacyDigest(cells).catch(() => null)
   if (digest !== next.digest) return failedReceipt
+  let nextCursor: string | null = null
+  const nextAfter = after + cells.length
+  if (nextAfter < total) {
+    const upcoming = control.cellPages.find(page => page.sequence === nextAfter + 1)
+    if (!upcoming) return failedReceipt
+    nextCursor = await sealOwnerCursor(
+      REPORT_CELL_CURSOR_SCOPE,
+      binding,
+      JSON.stringify({
+        after: nextAfter,
+        nextSequence: upcoming.sequence,
+        nextCount: upcoming.count,
+        nextDigest: upcoming.digest,
+        totalCells: total,
+        pageCount: control.cellPages.length,
+        startedAt,
+      }),
+    )
+  }
   try {
-    return validateLearnPublishedMeasurementReportCells({ version, reportRunId: run._id, cells, cursor: after + cells.length < total ? String(after + cells.length) : null, isDone: after + cells.length === total })
+    return validateLearnPublishedMeasurementReportCells({ version, reportRunId: run._id, cells, cursor: nextCursor, isDone: nextAfter === total })
   } catch { return failedReceipt }
 }
 async function legacyReportRead(ctx: QueryCtx, reference: () => Id<'learnMeasurementReportRuns'>) {
@@ -763,10 +850,10 @@ async function legacyReportRead(ctx: QueryCtx, reference: () => Id<'learnMeasure
   deniedReportAccess()
   return unavailable('unavailable', 'audited_access_required')
 }
-async function exportFor(ctx: QueryCtx | MutationCtx, request: ReturnType<typeof reportPageSchema.parse>): Promise<LearnV2AggregateExport> {
-  const manifest = await manifestFor(ctx, request.reportRunId)
+async function exportFor(ctx: QueryCtx | MutationCtx, request: ReturnType<typeof reportPageSchema.parse>, shape: Extract<ReportCellPageShape, 'export' | 'download'>): Promise<LearnV2AggregateExport> {
+  const manifest = await manifestFor(ctx, request.reportRunId, request.cursor === null ? undefined : false)
   if (manifest.status !== 'sealed') return manifest
-  const page = await cellsFor(ctx, manifest.reportRunId, request.cursor, manifest)
+  const page = await cellsFor(ctx, manifest.reportRunId, request.cursor, shape, manifest)
   if ('status' in page) return page
   const { reportRunId, query, provenance, populationAdmission, syntheticEvidence } = manifest
   return { version, status: 'aggregate_page', manifest: { reportRunId, query, provenance,
@@ -783,13 +870,13 @@ export const getReportCells = query({
   args: reportPageArgs, returns: reportCellsValidator, handler: async (ctx, args): Promise<LearnV2ReportCells> => {
     if (LEARN_MEASUREMENT_CAPABILITIES.reports) return legacyReportRead(ctx, () => parsePublicLearnRequest(reportPageSchema, args).reportRunId)
     const request = parsePublicLearnRequest(reportPageSchema, args)
-    return cellsFor(ctx, request.reportRunId, request.cursor)
+    return cellsFor(ctx, request.reportRunId, request.cursor, 'cells')
   },
 })
 export const exportAggregateReport = query({
   args: reportPageArgs, returns: aggregateExportValidator, handler: async (ctx, args): Promise<LearnV2AggregateExport> => {
     if (LEARN_MEASUREMENT_CAPABILITIES.reports) return legacyReportRead(ctx, () => parsePublicLearnRequest(reportPageSchema, args).reportRunId)
-    return exportFor(ctx, parsePublicLearnRequest(reportPageSchema, args))
+    return exportFor(ctx, parsePublicLearnRequest(reportPageSchema, args), 'export')
   },
 })
 export const readReportManifest = mutation({
@@ -828,7 +915,7 @@ async function resolveView(ctx: MutationCtx, refresh: Id<'learnMeasurementReport
   let cursor: string | null = null
   let pagesFailed = false
   for (let page = 0; shown && page < REPORT_VIEW_PAGE_LIMIT; page++) {
-    const result = await cellPage(ctx, shown.run, cursor)
+    const result = await cellPage(ctx, shown.run, cursor, userId, 'cells')
     if ('status' in result) { pagesFailed = true; break }
     cells.push(...result.cells)
     cursor = result.cursor
@@ -867,21 +954,21 @@ export const readReportCells = mutation({
   args: reportPageArgs, returns: reportCellsValidator, handler: async (ctx, args): Promise<LearnV2ReportCells> => {
     if (!LEARN_MEASUREMENT_CAPABILITIES.reports) {
       const request = parsePublicLearnRequest(reportPageSchema, args)
-      return cellsFor(ctx, request.reportRunId, request.cursor)
+      return cellsFor(ctx, request.reportRunId, request.cursor, 'cells')
     }
     return auditedAccess(ctx, 'page', async () => {
       const { reportRunId, cursor } = parsePublicLearnRequest(reportPageSchema, args)
       const { run } = await requireReportRun(ctx, reportRunId)
-      return { userId: run.userId, reportRunId, result: await cellsFor(ctx, reportRunId, cursor) }
+      return { userId: run.userId, reportRunId, result: await cellsFor(ctx, reportRunId, cursor, 'cells') }
     })
   },
 })
 async function auditedExport(ctx: MutationCtx, args: ReturnType<typeof reportPageSchema.parse>, action: 'export' | 'download'): Promise<LearnV2AggregateExport> {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return exportFor(ctx, parsePublicLearnRequest(reportPageSchema, args))
+  if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return exportFor(ctx, parsePublicLearnRequest(reportPageSchema, args), action)
   return auditedAccess(ctx, action, async () => {
     const request = parsePublicLearnRequest(reportPageSchema, args)
     const { run } = await requireReportRun(ctx, request.reportRunId)
-    return { userId: run.userId, reportRunId: request.reportRunId, result: await exportFor(ctx, request) }
+    return { userId: run.userId, reportRunId: request.reportRunId, result: await exportFor(ctx, request, action) }
   })
 }
 export const exportReportPage = mutation({

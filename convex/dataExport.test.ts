@@ -1,9 +1,9 @@
 /// <reference types="vite/client" />
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { defineSchema } from 'convex/server'
-import type { GenericValidator } from 'convex/values'
+import { ConvexError, type GenericValidator } from 'convex/values'
 import { convexTest } from 'convex-test'
-import { describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
@@ -16,6 +16,13 @@ import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContex
 import * as pilotBoundary from './lib/learnV2PilotBoundary'
 
 const modules = import.meta.glob('./**/*.ts')
+
+beforeEach(() => {
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-export-cursor-secret')
+})
+afterEach(() => {
+  vi.unstubAllEnvs()
+})
 
 const USER_A = {
   tokenIdentifier: 'https://auth.example.com|user_aaa',
@@ -129,7 +136,7 @@ test.each(PERSONAL_RESPONSE_COLLECTIONS)('%s projection preserves a split across
     return personalResponsePage(readCtx, userId, collection, options, async row => {
       await readCtx.db.get(row._id)
       return row._id
-    })
+    }, false, authorizationId)
   })
   expect(limited).toMatchObject({ ...split, page: ids.slice(0, 1), isDone: false })
   const resume = (cursor: string) => owner.query(api.dataExport.getUserDataPage, { collection, authorizationId, paginationOpts: { cursor, numItems: 8 } })
@@ -1060,4 +1067,144 @@ describe('dataExport.getDocumentDownloadUrl', () => {
       t.query(api.dataExport.getDocumentDownloadUrl, { documentId: a.docId }),
     ).rejects.toThrow(/Unauthenticated/)
   })
+})
+
+describe('dataExport.getUserDataPage protected response-content continuations', () => {
+  test.each(PERSONAL_RESPONSE_COLLECTIONS)(
+    '%s rejects foreign, tampered, cross-collection, reauthorized, and stale continuations while preserving grant and row reauthorization checks',
+    async (collection) => {
+      vi.useFakeTimers()
+      vi.setSystemTime(1_800_000_000_000)
+      try {
+        const t = convexTest({ schema, modules, transactionLimits: true })
+        const owner = t.withIdentity(USER_A)
+        const foreign = t.withIdentity(USER_B)
+        const userId = USER_A.tokenIdentifier
+        const foreignId = USER_B.tokenIdentifier
+        const { ids, foreignAuthorizationId } = await t.run(async (ctx) => {
+          const f = await seedMeasurementStorage(ctx, userId)
+          await seedMeasurementStorage(ctx, foreignId)
+          const attemptId = await ctx.db.insert('masteryAttempts', { userId, objectiveId: f.scope.objectiveId, attemptedAt: 0, idempotencyKey: `protected-attempt-${collection}` })
+          const templateId = {
+            masteryAttempts: attemptId,
+            learningThreadActivities: f.activityId,
+            learnResponses: f.rows.learnResponses,
+            learnResponseBodies: f.rows.learnResponseBodies,
+          }[collection]
+          const { _id, _creationTime, ...fields } = (await ctx.db.get(collection, templateId))!
+          const ids = [templateId]
+          for (let index = 0; index < 3; index++) ids.push(await ctx.db.insert(collection, fields))
+          return { ids, foreignAuthorizationId: null as Id<'learnAssessmentExposures'> | null }
+        })
+        const authorizationId = await authorizeExport(owner)
+        const foreignAuth = foreignAuthorizationId ?? await authorizeExport(foreign)
+
+        // Issue a protected continuation via budget split for owner + collection + authorizationId.
+        const limited = await t.query((ctx) => {
+          const limit = usesOrdinaryExportPartition(collection, null) ? 2 : 3
+          const readCtx = createResponsePrivacyReadContext(ctx, userId, limit).ctx
+          return personalResponsePage(readCtx, userId, collection, { cursor: null, numItems: 8 }, async (row) => {
+            await readCtx.db.get(row._id)
+            return row._id
+          }, false, authorizationId)
+        })
+        expect(limited.isDone).toBe(false)
+        expect(limited.page).toEqual(ids.slice(0, 1))
+        expect(limited.continueCursor.startsWith('learn-v2-personal-content-page-v2:')).toBe(true)
+        expect(limited.continueCursor).not.toContain(userId)
+        expect(limited.continueCursor).not.toContain(collection)
+        expect(limited.continueCursor).not.toContain(String(ids[1]))
+
+        const expectRestart = async (call: Promise<unknown>) => {
+          await expect(call).rejects.toSatisfy((error: unknown) =>
+            error instanceof ConvexError
+            && typeof error.data === 'object' && error.data !== null
+            && 'code' in error.data && error.data.code === 'personal_export_cursor_restart')
+        }
+
+        // Foreign requester with their own valid authorization grant cannot use owner's continuation.
+        await expectRestart(foreign.query(api.dataExport.getUserDataPage, {
+          collection, authorizationId: foreignAuth, paginationOpts: { cursor: limited.continueCursor, numItems: 8 },
+        }))
+        // Foreign requester passing owner's authorizationId still fails grant check first.
+        await expect(foreign.query(api.dataExport.getUserDataPage, {
+          collection, authorizationId, paginationOpts: { cursor: limited.continueCursor, numItems: 8 },
+        })).rejects.toThrow('Export authorization unavailable')
+        // Different collection is rejected.
+        const otherCollection = PERSONAL_RESPONSE_COLLECTIONS.find(candidate => candidate !== collection)!
+        await expectRestart(owner.query(api.dataExport.getUserDataPage, {
+          collection: otherCollection, authorizationId, paginationOpts: { cursor: limited.continueCursor, numItems: 8 },
+        }))
+        // Modified ciphertext and legacy unsigned JSON envelope are rejected.
+        const tampered = `${limited.continueCursor.slice(0, -1)}${limited.continueCursor.endsWith('A') ? 'B' : 'A'}`
+        const legacyUnsigned = `learn-v2.personal-content-page.v1:${JSON.stringify({
+          owner: userId, collection, pending: [ids[1]], cursor: '', done: true,
+        })}`
+        for (const badCursor of [tampered, legacyUnsigned]) {
+          await expectRestart(owner.query(api.dataExport.getUserDataPage, {
+            collection, authorizationId, paginationOpts: { cursor: badCursor, numItems: 8 },
+          }))
+        }
+        // Secret rotation and TTL expiration reject the continuation as stale.
+        vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'rotated-export-cursor-secret')
+        await expectRestart(owner.query(api.dataExport.getUserDataPage, {
+          collection, authorizationId, paginationOpts: { cursor: limited.continueCursor, numItems: 8 },
+        }))
+        vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-export-cursor-secret')
+        vi.setSystemTime(1_800_000_000_000 + 3_600_001)
+        await expectRestart(owner.query(api.dataExport.getUserDataPage, {
+          collection, authorizationId, paginationOpts: { cursor: limited.continueCursor, numItems: 8 },
+        }))
+        vi.setSystemTime(1_800_000_000_000 + 1_000)
+
+        // Revoked grant is still rejected before resuming pending rows.
+        await t.run(ctx => ctx.db.patch(authorizationId, { status: 'requested_denied' }))
+        await expect(owner.query(api.dataExport.getUserDataPage, {
+          collection, authorizationId, paginationOpts: { cursor: limited.continueCursor, numItems: 8 },
+        })).rejects.toThrow('Export authorization unavailable')
+        await t.run(ctx => ctx.db.patch(authorizationId, { status: 'granted' }))
+
+        // Reauthorization of pending rows: changing a pending row's owner rejects the resume.
+        await t.run(ctx => ctx.db.patch(ids[1]!, { userId: foreignId }))
+        await expectRestart(owner.query(api.dataExport.getUserDataPage, {
+          collection, authorizationId, paginationOpts: { cursor: limited.continueCursor, numItems: 8 },
+        }))
+        await t.run(ctx => ctx.db.patch(ids[1]!, { userId }))
+
+        // Changing authorizationId (fresh grant after inventory change) rejects the stale continuation.
+        await owner.mutation(api.folders.createFolder, { name: `Inventory bump ${collection}` })
+        const freshAuthorizationId = await authorizeExport(owner)
+        expect(freshAuthorizationId).not.toBe(authorizationId)
+        await expectRestart(owner.query(api.dataExport.getUserDataPage, {
+          collection, authorizationId: freshAuthorizationId, paginationOpts: { cursor: limited.continueCursor, numItems: 8 },
+        }))
+
+        // Restarting cleanly from page 1 (cursor: null) under the fresh grant returns all owner rows.
+        const restarted = await owner.query(api.dataExport.getUserDataPage, {
+          collection, authorizationId: freshAuthorizationId, paginationOpts: { cursor: null, numItems: 8 },
+        })
+        expect(restarted.isDone).toBe(true)
+        expect(restarted.page.map(row => row._id)).toEqual(ids)
+
+        // Missing signing secret fails closed when emitting a split continuation,
+        // while ordinary non-split pages continue to succeed without a secret.
+        vi.stubEnv('NUXT_BETTER_AUTH_SECRET', '')
+        vi.stubEnv('BETTER_AUTH_SECRET', '')
+        await expect(owner.query(api.dataExport.getUserDataPage, {
+          collection, authorizationId: freshAuthorizationId, paginationOpts: { cursor: null, numItems: 8 },
+        })).resolves.toMatchObject({ isDone: true })
+        await expect(t.query((ctx) => {
+          const limit = usesOrdinaryExportPartition(collection, null) ? 2 : 3
+          const readCtx = createResponsePrivacyReadContext(ctx, userId, limit).ctx
+          return personalResponsePage(readCtx, userId, collection, { cursor: null, numItems: 8 }, async (row) => {
+            await readCtx.db.get(row._id)
+            return row._id
+          }, false, freshAuthorizationId)
+        })).rejects.toThrow('Cursor signing is unavailable')
+      }
+      finally {
+        vi.useRealTimers()
+      }
+    },
+  )
 })

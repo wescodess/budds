@@ -5,7 +5,8 @@ import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { createResponsePrivacyReadContext, privacyRead } from './lib/learnV2PrivacyReadContext'
 import { paginationOptsValidator } from 'convex/server'
-import { v } from 'convex/values'
+import { ConvexError, v } from 'convex/values'
+import { isInvalidPaginationCursor, openOwnerCursor, sealOwnerCursor } from './lib/ownerCursor'
 import { z } from 'zod'
 import { learnIdSchema } from '../shared/learn-v2-responses'
 import { isLearnV2TransitionAllowed, type SourceState } from '../shared/learn-v2-contract'
@@ -39,43 +40,73 @@ const MAX_KEY_LENGTH = 128
 const MAX_TITLE_LENGTH = 300
 const MAX_PAGE = 16
 const CLEANUP_BATCH = 32
-const SOURCE_CURSOR_PREFIX = 'learn-v2-source:v2:'
+const SOURCE_CURSOR_SCOPE = 'learn-v2-source-v3'
+const SOURCE_CURSOR_TTL_MS = 3_600_000
 
 type SourceCursorSegment = 'legacy_status' | 'legacy_purged' | 'current'
 
-function decodeSourceCursor(value: string | null, requestedStatus: SourceState): {
-  segment: SourceCursorSegment
-  cursor: string | null
-} {
-  if (!value) return { segment: 'legacy_status', cursor: null }
-  if (!value.startsWith(SOURCE_CURSOR_PREFIX)) {
-    // Native Convex cursors issued before the compatibility cursor was
-    // introduced already address the current effective-status index.
-    return { segment: 'current', cursor: value }
-  }
-  const encoded = value.slice(SOURCE_CURSOR_PREFIX.length)
-  const firstSeparator = encoded.indexOf(':')
-  const secondSeparator = encoded.indexOf(':', firstSeparator + 1)
-  if (firstSeparator < 1 || secondSeparator < 0) throw new Error('Invalid source cursor')
-  const status = encoded.slice(0, firstSeparator)
-  const segment = encoded.slice(firstSeparator + 1, secondSeparator) as SourceCursorSegment
-  if (status !== requestedStatus || !['legacy_status', 'legacy_purged', 'current'].includes(segment)) {
-    throw new Error('Invalid source cursor')
-  }
-  if (segment === 'legacy_purged' && requestedStatus !== 'unavailable') {
-    throw new Error('Invalid source cursor')
-  }
-  try {
-    const rawCursor = encoded.slice(secondSeparator + 1)
-    return { segment, cursor: rawCursor ? decodeURIComponent(rawCursor) : null }
-  }
-  catch {
-    throw new Error('Invalid source cursor')
-  }
+const sourceCursorPayloadSchema = z.strictObject({
+  status: z.enum(['candidate', 'fetched', 'evaluated', 'user_accepted', 'rejected', 'unavailable']),
+  segment: z.enum(['legacy_status', 'legacy_purged', 'current']),
+  cursor: z.string().min(1).max(8192).nullable(),
+  startedAt: z.number().int().nonnegative(),
+})
+
+function restartSourceCursor(): never {
+  throw new ConvexError({ code: 'learn_source_cursor_restart', message: 'Invalid source cursor' })
 }
 
-function encodeSourceCursor(status: SourceState, segment: SourceCursorSegment, cursor: string | null) {
-  return `${SOURCE_CURSOR_PREFIX}${status}:${segment}:${cursor ? encodeURIComponent(cursor) : ''}`
+function sourceCursorBinding(userId: string, learningVoidId: Id<'learningVoids'>, status: SourceState) {
+  return JSON.stringify([userId, learningVoidId, status])
+}
+
+async function decodeSourceCursor(
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  value: string | null,
+  requestedStatus: SourceState,
+  now: number,
+): Promise<{
+  segment: SourceCursorSegment
+  cursor: string | null
+  startedAt: number
+}> {
+  if (value === null) return { segment: 'legacy_status', cursor: null, startedAt: now }
+  const plain = await openOwnerCursor(SOURCE_CURSOR_SCOPE, sourceCursorBinding(userId, learningVoidId, requestedStatus), value)
+  if (plain === null) restartSourceCursor()
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(plain)
+  }
+  catch (error) {
+    if (error instanceof SyntaxError) restartSourceCursor()
+    throw error
+  }
+  const checked = sourceCursorPayloadSchema.safeParse(parsed)
+  if (!checked.success) restartSourceCursor()
+  const { status, segment, cursor, startedAt } = checked.data
+  if (status !== requestedStatus
+    || (segment === 'legacy_purged' && requestedStatus !== 'unavailable')
+    || startedAt > now
+    || now - startedAt > SOURCE_CURSOR_TTL_MS) {
+    restartSourceCursor()
+  }
+  return { segment, cursor, startedAt }
+}
+
+async function encodeSourceCursor(
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  status: SourceState,
+  segment: SourceCursorSegment,
+  cursor: string | null,
+  startedAt: number,
+) {
+  return await sealOwnerCursor(
+    SOURCE_CURSOR_SCOPE,
+    sourceCursorBinding(userId, learningVoidId, status),
+    JSON.stringify({ status, segment, cursor, startedAt }),
+  )
 }
 
 function nextSourceSegment(status: SourceState, segment: SourceCursorSegment): SourceCursorSegment | null {
@@ -453,24 +484,24 @@ export const listSources = query({
     }
     if (args.status) {
       const requestedStatus = args.status
-      // A versioned cursor walks three fully indexed projections. Each call
-      // executes exactly one bounded pagination while the cursor spans every
-      // legacy row, rather than truncating compatibility at a fixed total.
-      const state = decodeSourceCursor(paginationOpts.cursor, requestedStatus)
-      const result = state.segment === 'current'
-        ? await ctx.db.query('learnSourceSnapshots')
+      // A sealed owner-bound continuation walks three fully indexed projections.
+      // Each call executes one bounded pagination while binding segment and
+      // native cursor state to the viewer, Learning Void, and requested status.
+      const state = await decodeSourceCursor(userId, args.learningVoidId, paginationOpts.cursor, requestedStatus, Date.now())
+      const paginateSegment = () => state.segment === 'current'
+        ? ctx.db.query('learnSourceSnapshots')
             .withIndex('by_userId_and_learningVoidId_and_effectiveStatus', q => q
               .eq('userId', userId).eq('learningVoidId', args.learningVoidId).eq('effectiveStatus', requestedStatus))
             .paginate({ cursor: state.cursor, numItems: paginationOpts.numItems })
         : state.segment === 'legacy_purged'
-          ? await ctx.db.query('learnSourceSnapshots')
+          ? ctx.db.query('learnSourceSnapshots')
               .withIndex('by_userId_and_voidId_and_effective_and_purgedAt', q => q
                 .eq('userId', userId)
                 .eq('learningVoidId', args.learningVoidId)
                 .eq('effectiveStatus', undefined)
                 .gt('evidencePurgedAt', undefined))
               .paginate({ cursor: state.cursor, numItems: paginationOpts.numItems })
-          : await ctx.db.query('learnSourceSnapshots')
+          : ctx.db.query('learnSourceSnapshots')
               .withIndex('by_userId_and_voidId_and_effective_and_status_and_purgedAt', q => {
                 const range = q
                   .eq('userId', userId)
@@ -480,13 +511,17 @@ export const listSources = query({
                 return range.eq('evidencePurgedAt', undefined)
               })
               .paginate({ cursor: state.cursor, numItems: paginationOpts.numItems })
+      const result = await paginateSegment().catch((error: unknown) => {
+        if (state.cursor !== null && isInvalidPaginationCursor(error)) restartSourceCursor()
+        throw error
+      })
       const nextSegment = result.isDone ? nextSourceSegment(requestedStatus, state.segment) : null
       return {
         page: await Promise.all(result.page.map(async row => sourceView(row, teachingAllowed && await canReadSourceEvidence(ctx, row)))),
         isDone: result.isDone && nextSegment === null,
         continueCursor: result.isDone
-          ? nextSegment === null ? result.continueCursor : encodeSourceCursor(requestedStatus, nextSegment, null)
-          : encodeSourceCursor(requestedStatus, state.segment, result.continueCursor),
+          ? nextSegment === null ? '' : await encodeSourceCursor(userId, args.learningVoidId, requestedStatus, nextSegment, null, state.startedAt)
+          : await encodeSourceCursor(userId, args.learningVoidId, requestedStatus, state.segment, result.continueCursor, state.startedAt),
       }
     }
     const result = await ctx.db.query('learnSourceSnapshots')

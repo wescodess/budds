@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import { createHash } from 'node:crypto'
 import { convexTest } from 'convex-test'
-import { getDocumentSize, v } from 'convex/values'
+import { ConvexError, getDocumentSize, v } from 'convex/values'
 import { makeFunctionReference, type FunctionArgs } from 'convex/server'
 import { internalAction, internalMutation } from './_generated/server'
 import * as reportFunctions from './learnV2MeasurementReports'
@@ -40,7 +40,7 @@ const OWNER = 'https://learner.example|learner-1'
 const failedReceipt = { reasonCodes: ['report_unavailable'], status: 'failed', version }
 const modules = import.meta.glob('./**/*.ts')
 const originalSealReport = makeFunctionReference<'mutation', FunctionArgs<typeof internal.learnV2MeasurementReports.sealReport>, null>('measurementReportRecoveryOriginals:sealReport')
-beforeEach(() => { capabilities.reports = true; capabilities.responses = false; capabilities.enrollment = false; capabilities.maxInputBytes = 64 * 1024 * 1024; capabilities.maxEpisodes = 10_000; LEARN_REPORT_APPROVALS.splice(0); vi.useFakeTimers(); vi.setSystemTime(REPORT_NOW) })
+beforeEach(() => { capabilities.reports = true; capabilities.responses = false; capabilities.enrollment = false; capabilities.maxInputBytes = 64 * 1024 * 1024; capabilities.maxEpisodes = 10_000; LEARN_REPORT_APPROVALS.splice(0); vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-report-cursor-secret'); vi.useFakeTimers(); vi.setSystemTime(REPORT_NOW) })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers(); LEARN_REPORT_APPROVALS.splice(0) })
 async function drainScheduled(t: Awaited<ReturnType<typeof fixture>>['t']) {
   for (let round = 0; round < 1000; round++) {
@@ -2923,4 +2923,160 @@ describe('scoped report revocation', () => {
     await f.t.action(internal.learnV2MeasurementReports.buildReportBatch, { reportRunId: buildingRunId })
     expect(await f.t.run(ctx => ctx.db.get(buildingRunId))).toMatchObject({ status: 'failed', reasonCode: 'source_invalidated' })
   }, 30_000)
+
+  test('binds measurement report cell continuations to viewer, report run, and page shape across all endpoints and restarts cleanly', async () => {
+    const f = await fixture(5)
+    const run1 = await f.begin({ idempotencyKey: 'report-cursor-run-0001', cutoff: REPORT_NOW - 10_000 })
+    expect(await f.complete(run1)).toMatchObject({ status: 'sealed', reportRunId: run1, syntheticEvidence: true })
+    const run2 = await f.begin({ idempotencyKey: 'report-cursor-run-0002', cutoff: REPORT_NOW })
+    expect(await f.complete(run2)).toMatchObject({ status: 'sealed', reportRunId: run2, syntheticEvidence: true })
+    // Also create a building run whose fallback would be run2 when cursor is null.
+    const buildingRun = await f.begin({ idempotencyKey: 'report-cursor-run-0003', cutoff: REPORT_NOW })
+    expect(buildingRun).not.toBe(run2)
+
+    // Provision a second authorized viewer with their own valid grant and sealed report run.
+    LEARN_REPORT_APPROVALS.push({
+      tokenIdentifier: FOREIGN.tokenIdentifier, principalBindingVersion: 'binding.fixture', grantVersion: 'grant.v1',
+      cohortVersion: 'cohort.v1', epoch: 'fixture-epoch', protocolVersion: 'protocol.fixture', baselineSha: 'a'.repeat(40),
+      frozenAt: REPORT_START - 1, owners: f.sources.map(value => value.base.userId), replacementPolicy: { kind: 'secondary_only' },
+    })
+    const foreignGrantId = await f.t.run(ctx => ctx.db.insert('learnMeasurementReportViewerGrants', {
+      userId: FOREIGN.tokenIdentifier, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: REPORT_NOW,
+      cohortVersion: 'cohort.v1', epoch: 'fixture-epoch', principalBindingVersion: 'binding.fixture', grantVersion: 'grant.v1',
+      status: 'active', grantedAt: REPORT_NOW - 1000, expiresAt: REPORT_NOW + 10 * 86_400_000,
+    }))
+    const foreignViewer = f.t.withIdentity(FOREIGN)
+    const foreignRequest = await foreignViewer.mutation(api.learnV2MeasurementReports.requestReport, {
+      version: queryVersion, viewerGrantId: foreignGrantId, idempotencyKey: 'foreign-report-cursor-0001',
+      enrollmentStartAt: REPORT_START, enrollmentEndAt: REPORT_END, cutoff: REPORT_NOW,
+    })
+    if (foreignRequest.status !== 'requested') throw new Error(JSON.stringify(foreignRequest))
+    const foreignRun = foreignRequest.reportRunId
+    await f.extract(foreignRun)
+    await f.t.action(internal.learnV2MeasurementReports.finalizeReport, { reportRunId: foreignRun })
+    expect(await foreignViewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: foreignRun }))
+      .toMatchObject({ status: 'sealed', reportRunId: foreignRun })
+
+    const cellsPage1 = await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: run1, cursor: null })
+    if ('status' in cellsPage1) throw new Error(JSON.stringify(cellsPage1))
+    expect(cellsPage1.isDone).toBe(false)
+    expect(cellsPage1.cursor).toMatch(/^learn-v2-report-cells-v1:/)
+    expect(cellsPage1.cursor).not.toBe('8')
+    expect(cellsPage1.cursor).not.toContain(VIEWER.tokenIdentifier)
+    expect(cellsPage1.cursor).not.toContain(String(run1))
+
+    const exportPage1 = await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: run1, cursor: null })
+    if (exportPage1.status !== 'aggregate_page') throw new Error(JSON.stringify(exportPage1))
+    expect(exportPage1.manifest.syntheticEvidence).toBe(true)
+    expect(exportPage1.page.cursor).toMatch(/^learn-v2-report-cells-v1:/)
+    expect(exportPage1.page.cursor).not.toBe(cellsPage1.cursor)
+
+    const downloadPage1 = await f.viewer.mutation(api.learnV2MeasurementReports.downloadReportPage, { version, reportRunId: run1, cursor: null })
+    if (downloadPage1.status !== 'aggregate_page') throw new Error(JSON.stringify(downloadPage1))
+    expect(downloadPage1.manifest.syntheticEvidence).toBe(true)
+    expect(downloadPage1.page.cursor).toMatch(/^learn-v2-report-cells-v1:/)
+    expect(downloadPage1.page.cursor).not.toBe(cellsPage1.cursor)
+    expect(downloadPage1.page.cursor).not.toBe(exportPage1.page.cursor)
+
+    const expectRestart = async (call: Promise<unknown>) => {
+      await expect(call).rejects.toSatisfy((error: unknown) =>
+        error instanceof ConvexError
+        && typeof error.data === 'object' && error.data !== null
+        && 'code' in error.data && error.data.code === 'report_cursor_restart')
+    }
+
+    // Raw numeric offsets are rejected across all three endpoints.
+    for (const badOffset of ['0', '8', 'cells:8']) {
+      await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: run1, cursor: badOffset }))
+      await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: run1, cursor: badOffset }))
+      await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.downloadReportPage, { version, reportRunId: run1, cursor: badOffset }))
+    }
+
+    // Foreign viewer cannot replay viewer's cursor on viewer's run (access denied) or on foreign viewer's own sealed run (cursor restart).
+    await expect(foreignViewer.mutation(api.learnV2MeasurementReports.readReportCells, {
+      version, reportRunId: run1, cursor: cellsPage1.cursor,
+    })).rejects.toThrow('Learn access denied')
+    await expectRestart(foreignViewer.mutation(api.learnV2MeasurementReports.readReportCells, {
+      version, reportRunId: foreignRun, cursor: cellsPage1.cursor,
+    }))
+    await expectRestart(foreignViewer.mutation(api.learnV2MeasurementReports.exportReportPage, {
+      version, reportRunId: foreignRun, cursor: exportPage1.page.cursor,
+    }))
+    await expectRestart(foreignViewer.mutation(api.learnV2MeasurementReports.downloadReportPage, {
+      version, reportRunId: foreignRun, cursor: downloadPage1.page.cursor,
+    }))
+
+    // Report-run change rejects run1's cursor on run2, and buildingRun never accepts run2's cursor via fallback.
+    await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: run2, cursor: cellsPage1.cursor }))
+    await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: run2, cursor: exportPage1.page.cursor }))
+    await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.downloadReportPage, { version, reportRunId: run2, cursor: downloadPage1.page.cursor }))
+    const run2Page1 = await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: run2, cursor: null })
+    if ('status' in run2Page1) throw new Error(JSON.stringify(run2Page1))
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, {
+      version, reportRunId: buildingRun, cursor: run2Page1.cursor,
+    })).toEqual({ version, status: 'building', reasonCodes: ['report_building'] })
+
+    // Page-shape changes reject cross-endpoint cursor replay across readReportCells / exportReportPage / downloadReportPage.
+    await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: run1, cursor: cellsPage1.cursor }))
+    await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.downloadReportPage, { version, reportRunId: run1, cursor: cellsPage1.cursor }))
+    await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: run1, cursor: exportPage1.page.cursor }))
+    await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.downloadReportPage, { version, reportRunId: run1, cursor: exportPage1.page.cursor }))
+    await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: run1, cursor: downloadPage1.page.cursor }))
+    await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: run1, cursor: downloadPage1.page.cursor }))
+
+    // Modified cursor is rejected.
+    const tampered = `${cellsPage1.cursor!.slice(0, -1)}${cellsPage1.cursor!.endsWith('A') ? 'B' : 'A'}`
+    await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: run1, cursor: tampered }))
+
+    // Stale continuations: secret rotation and TTL expiration both reject with report_cursor_restart.
+    vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'rotated-report-cursor-secret')
+    await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: run1, cursor: cellsPage1.cursor }))
+    vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-report-cursor-secret')
+    vi.setSystemTime(REPORT_NOW + 3_600_001)
+    await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: run1, cursor: cellsPage1.cursor }))
+    vi.setSystemTime(REPORT_NOW + 1_000)
+
+    // Page-shape manifest tampering on the run rejects an earlier cursor bound to the old page layout.
+    const originalRun = (await f.t.run(ctx => ctx.db.get(run1)))!
+    const control = reportControl(originalRun)
+    const altered = { ...control, cellPages: control.cellPages.map((page, index) => index === 1 ? { ...page, digest: 'sha256:altered-page-digest' } : page) }
+    await f.t.run(ctx => ctx.db.patch(run1, { cursor: JSON.stringify(altered) }))
+    await expectRestart(f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: run1, cursor: cellsPage1.cursor }))
+    await f.t.run(ctx => ctx.db.patch(run1, { cursor: originalRun.cursor }))
+
+    // Compatibility queries still enforce owner/grant authorization and audited_access_required while reports are enabled,
+    // and return disabled while reports are off.
+    await expect(foreignViewer.query(api.learnV2MeasurementReports.getReportCells, {
+      version, reportRunId: run1, cursor: cellsPage1.cursor,
+    })).rejects.toThrow('Learn access denied')
+    expect(await f.viewer.query(api.learnV2MeasurementReports.getReportCells, {
+      version, reportRunId: run1, cursor: tampered,
+    })).toEqual({ version, status: 'unavailable', reasonCodes: ['audited_access_required'] })
+    expect(await f.viewer.query(api.learnV2MeasurementReports.exportAggregateReport, {
+      version, reportRunId: run1, cursor: tampered,
+    })).toEqual({ version, status: 'unavailable', reasonCodes: ['audited_access_required'] })
+
+    // Missing signing secret fails closed with operational failure.
+    vi.stubEnv('NUXT_BETTER_AUTH_SECRET', '')
+    vi.stubEnv('BETTER_AUTH_SECRET', '')
+    await expect(f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, {
+      version, reportRunId: run1, cursor: cellsPage1.cursor,
+    })).rejects.toSatisfy((error: unknown) =>
+      error instanceof ConvexError
+      && typeof error.data === 'object' && error.data !== null
+      && 'code' in error.data && error.data.code === 'report_operational_failure')
+    vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-report-cursor-secret')
+
+    // Valid continuation advances cleanly on each endpoint, and restarting from cursor null reads all pages.
+    const cellsPage2 = await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: run1, cursor: cellsPage1.cursor })
+    expect(cellsPage2).toMatchObject({ reportRunId: run1, cells: expect.any(Array) })
+    const exportPage2 = await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: run1, cursor: exportPage1.page.cursor })
+    expect(exportPage2).toMatchObject({ status: 'aggregate_page', manifest: { reportRunId: run1, syntheticEvidence: true } })
+    const downloadPage2 = await f.viewer.mutation(api.learnV2MeasurementReports.downloadReportPage, { version, reportRunId: run1, cursor: downloadPage1.page.cursor })
+    expect(downloadPage2).toMatchObject({ status: 'aggregate_page', manifest: { reportRunId: run1, syntheticEvidence: true } })
+    const viewResult = await f.viewer.mutation(api.learnV2MeasurementReports.readReportView, { version })
+    expect(viewResult).toMatchObject({ status: 'ready', report: { manifest: { reportRunId: run2, syntheticEvidence: true }, cursor: null } })
+    const restartedCells = await allCells(f, run1)
+    expect(restartedCells.length).toBeGreaterThan(8)
+  }, 60_000)
 })
