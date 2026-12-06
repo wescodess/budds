@@ -19,7 +19,7 @@ import {
 } from './learnV2Measurement'
 import { privacyDigest, liveResponseAggregate } from './learnV2ResponsePrivacy'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
-import { pilotDeliveryWindowLoss, recordPilotDeliveryWitness } from './learnV2PilotDeliveryWindow'
+import { observePilotTodayRouteLoss, pilotDeliveryWindowLoss, recordPilotDeliveryWitness } from './learnV2PilotDeliveryWindow'
 import { getScopedMasteryRecord } from './learnV2MasteryScope'
 import { writeLearnMeasurementEnrollmentFact, nextLearnMeasurementSourceSequence } from './learnV2MeasurementFacts'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -339,6 +339,7 @@ export async function reconcileTodayAdmissions(ctx: MutationCtx, userId: string,
       if (assignment?.userId === userId && assignment.status === 'admitted')
         await closeUnplayableLearnCheck(ctx, assignment, row, 'assessment_unavailable')
     }
+    if (entry.surface === 'today') await observePilotTodayRouteLoss(ctx, userId)
     await transitionTodayAdmission(ctx, userId, { kind: 'release', id: entry.opportunityId })
   }
 }
@@ -437,8 +438,10 @@ async function openTodayAdmission(ctx: MutationCtx, assignment: AdmittedAssignme
   await updateOpportunity(ctx, assignment, row, { phase: 'ready', todayAdmission: 'open', operationalEligibility: 'eligible',
     reasonCode: undefined, eligibleAt: observedAt })
   const ready = (await ctx.db.get(row._id))!
+  const surface = learnCheckUsesCanvasSurface(assignment) ? 'canvas' : 'today'
   await transitionTodayAdmission(ctx, row.userId, { kind: 'open', row: ready, assignment, protocol, dependencies,
-    surface: learnCheckUsesCanvasSurface(assignment) ? 'canvas' : 'today', activePlan, teachingScope, availabilityGenerationId })
+    surface, activePlan, teachingScope, availabilityGenerationId })
+  if (surface === 'today') await observePilotTodayRouteLoss(ctx, row.userId)
   await emitEligibility(ctx, assignment, ready)
   await wakeTodayAdmission(ctx, row.userId)
 }
@@ -567,14 +570,15 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
     if (assigned.some(row => row.assessmentPins.kind === 'measurement' && row.assessmentPins.itemPins.caseId === item.caseId)) continue
     const { _id, _creationTime, deliveryGrantId: _grant, submissionId: _submission, scoringJobId: _job,
       authoritativeAttemptId: _attempt, firstCheckClaim: _claim, eligibleAt: _eligible, replacementBinding: _replacement,
-      todayAdmission: _admission, todayCapacityWaited: _capacity, workPlanPinId: _pin, ...fields } = original
+      todayAdmission: _admission, todayCapacityWaited: _capacity, workPlanPinId: _pin,
+      pilotDeliveryWitness: _witness, pilotDeliverySessionId: _pilotSession,
+      pilotDeliveryDeniedAt: _denied, pilotSurfaceLostAt: _surfaceLost, pilotDeliveryInterruptedAt: _interrupted, ...fields } = original
     const today = !pilot && todayAdmissionEnabled() && isTodayDelayedAssignment(assignment, original)
     const id = await insertLearnPinnedAssessment(ctx, { ...fields, createdAt: Date.now(), delayedCheckId,
       assessmentPins: { kind: 'measurement', itemPins: parsed.data }, phase: today || pilotCanvas ? 'preparing' : 'ready', revision: 1,
       ...(today ? { todayAdmission: 'queued' as const, operationalEligibility: 'pending' as const }
         : pilotCanvas ? { contextPins: delayedContextPins(assignment, original.contextPins),
-          operationalEligibility: 'pending' as const, eligibleAt: undefined, pilotDeliveryWitness: undefined, pilotDeliverySessionId: undefined,
-          pilotDeliveryDeniedAt: undefined, pilotSurfaceLostAt: undefined }
+          operationalEligibility: 'pending' as const, eligibleAt: undefined }
         : { operationalEligibility: 'eligible' as const, eligibleAt: Date.now() }),
       reasonCode: undefined, replacesOpportunityId: original._id, replacementReason: input.reason, originalSlot: false, checkSequence: 0 })
     const replacementBinding = LEARN_MEASUREMENT_CAPABILITIES.responses ? { assessmentOpportunityId: id, itemPinsDigest: await privacyDigest(parsed.data) } : undefined

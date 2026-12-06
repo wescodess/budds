@@ -13,6 +13,7 @@ import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, hasLearnReflow
   requireLearnActiveWorkPlan, learnSessionReadLimit, readLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { activeLearnVoidPlanPins, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './lib/learnV2PlanPins'
 import { patchOrdinaryLearnCheckClosure, writePilotCheckDisposition } from './lib/learnV2PilotCheckDisposition'
+import { observePilotTodayRouteLoss } from './lib/learnV2PilotDeliveryWindow'
 import { convertLegacyCarries, mayHaveLegacyWork, shouldConvertLegacyCarries } from './lib/learnV2LegacyCarries'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
@@ -248,6 +249,7 @@ export const acceptPlanPreview = mutation({
     await ctx.db.patch(planRevision.studyPlanId, { activeRevisionId: planRevision._id, reflowAuthority: undefined, hasCarriedApplications: undefined, updatedAt: now })
     const initialSessionIds: Id<'studySessions'>[] = []
     for (const placement of result.placements) initialSessionIds.push(await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: planRevision._id, primaryObjectiveId: placement.objectiveId as Id<'learnObjectives'>, placementId: placement.id, status: 'planned', revision: 1, scheduledStartAt: placement.startUtcMs, scheduledEndAt: placement.endUtcMs, timezone: planRevision.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind, schedulingPriority: placement.priority, schedulerVersion: planRevision.schedulerVersion }))
+    await observePilotTodayRouteLoss(ctx, userId)
     const firstTwo = initialSessionIds.map((id, index) => ({ id, at: result.placements[index]!.startUtcMs })).sort((a, b) => a.at - b.at || String(a.id).localeCompare(String(b.id))).slice(0, 2)
     for (const [index, item] of firstTwo.entries()) {
       const session = await ctx.db.get(item.id)
@@ -276,6 +278,7 @@ async function expireCarriedSession(ctx: MutationCtx, userId: string, learningVo
   if (!session.hasCompactState) await promoteLearnSession(ctx, session)
   const status = opportunity?.userId === userId && opportunity.contextPins.kind === 'session'
     && opportunity.contextPins.studySessionId === session._id && opportunity.submissionId ? 'completed' : 'cancelled'
+  await observePilotTodayRouteLoss(ctx, userId)
   await patchLearnSession(ctx, session._id, { status, revision: session.revision + 1, carriedPlanRevisionId: undefined, auditReasonCode: 'session_expired' })
   await audit(ctx, { userId, learningVoidId, studyPlanRevisionId: session.studyPlanRevisionId, studySessionId: session._id, reasonCode: 'session_expired',
     details: { priorStatus: session.status, scheduledEndAt: session.scheduledEndAt }, nowUtcMs: now })
@@ -397,6 +400,7 @@ const bulkExpiryOperation = {
         }
       }
       if ((session.status === 'planned' || session.status === 'ready') && (session.scheduledEndAt ?? session.scheduledStartAt) < now) {
+        if (!missedSessionIds.length) await observePilotTodayRouteLoss(ctx, userId)
         await patchLearnSession(ctx, session, { status: 'missed', revision: session.revision + 1, missedAt: now, auditReasonCode: 'session_expired' }); missedSessionIds.push(session._id)
         await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: revision._id, studySessionId: session._id, reasonCode: 'session_expired', details: { priorStatus: session.status, scheduledEndAt: session.scheduledEndAt ?? session.scheduledStartAt }, nowUtcMs: now })
       }
@@ -542,7 +546,10 @@ const sessionExpiryOperation = {
         if (!await finalizeExpiredTodayAdmission(ctx, userId, todayAdmission)) return await unavailable()
       } else if (!opportunity || await finalizeLearnDelayedCheckSession(ctx, userId, opportunity, session) !== 'missed') throw new Error('Fixed check window is unavailable')
       revision = session.revision
-    } else await patchLearnSession(ctx, session, { status: 'missed', revision, missedAt: now, auditReasonCode: 'session_expired' })
+    } else {
+      await observePilotTodayRouteLoss(ctx, userId)
+      await patchLearnSession(ctx, session, { status: 'missed', revision, missedAt: now, auditReasonCode: 'session_expired' })
+    }
     const response = { _id: session._id, status: 'missed' as const, revision }
     await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: plan._id, studySessionId: session._id, reasonCode: 'session_expired', details: { scheduledEndAt: session.scheduledEndAt ?? session.scheduledStartAt }, nowUtcMs: now })
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'markStudySessionMissed', requestFingerprint, response, nowUtcMs: now })
@@ -632,6 +639,7 @@ const reflow = {
         return { id: String(session._id), placementId: session.placementId, objectiveId: String(session.primaryObjectiveId), objectiveOrder: index, kind: session.placementKind, priority: session.schedulingPriority as SchedulingPriority, status: session.status, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt }
       }),
     })
+    await observePilotTodayRouteLoss(ctx, userId)
     for (const sessionId of reflow.replacedSessionIds) {
       const session = sessions.find(row => String(row._id) === sessionId)
       if (!session) throw new Error('Reflow session disappeared')
@@ -673,6 +681,7 @@ const reflow = {
       ...conversionPatch,
       reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId),
       updatedAt: now })
+    await observePilotTodayRouteLoss(ctx, userId)
     const response = { successorPlanRevisionId: successorId, changedSessionIds: reflow.replacedSessionIds,
       preservedSessionIds: reflow.preservedSessionIds, recordRevision: 1 }
     await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: successorId, reasonCode: 'future_incomplete_reflow_accepted', details: { ...response, parentRevisionId: plan._id }, nowUtcMs: now })

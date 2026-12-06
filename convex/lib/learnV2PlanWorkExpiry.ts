@@ -6,6 +6,7 @@ import { usesTodayAdmissionClose } from './learnV2TodayAdmission'
 import { matchesLearnCanvasActivity } from './learnV2CanvasBinding'
 import { requireLearnAuthorityReadRoom } from './learnV2AuthorityReads'
 import { closeUnplayableLearnCheck, finalizeExpiredPinnedCheck } from './learnV2MeasurementDueWork'
+import { observePilotTodayRouteLoss } from './learnV2PilotDeliveryWindow'
 import { hasPublishedLearnAssessmentFeedback, isLiveLearnPlanWork, matchesEndedSealedCanvasThread, matchesLearnAssessmentPlanPin, releaseLearnPlanPinRecord } from './learnV2PlanPins'
 import { patchOrdinaryLearnCheckClosure, writePilotCheckDisposition } from './learnV2PilotCheckDisposition'
 import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
@@ -129,7 +130,9 @@ export async function finalizePinnedPlanWork(ctx: MutationCtx, pin: Doc<'learnPl
     }
   }
   if (ownsSession && activeSessions.has(session.status)) {
-    const auditCtx = hasStoredPilotScope(session) || !!row && hasStoredPilotScope(row) || hasStoredPilotScope(pin)
+    const inPilot = hasStoredPilotScope(session) || !!row && hasStoredPilotScope(row) || hasStoredPilotScope(pin)
+    if (!inPilot) await observePilotTodayRouteLoss(ctx, pin.userId)
+    const auditCtx = inPilot
       ? await withPilotMembership(ctx, pin.userId, pin.learningVoidId) : ctx
     await patchLearnSession(ctx, session, { status: 'cancelled', revision: session.revision + 1, carriedPlanRevisionId: undefined, auditReasonCode: reasonCode })
     await auditCtx.db.insert('learnPlanAuditEvents', { userId: pin.userId, learningVoidId: pin.learningVoidId, studyPlanRevisionId: session.studyPlanRevisionId,

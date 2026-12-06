@@ -48,6 +48,15 @@ export async function recordPilotDeliveryDenial(ctx: MutationCtx, row: Opportuni
   await ctx.db.patch(row._id, { pilotDeliveryDeniedAt: now })
 }
 
+export async function recordPilotDeliveryInterruption(ctx: MutationCtx, row: Opportunity, effectiveAt = Date.now(), verifiedLivePilot = false) {
+  if (!hasStoredPilotScope(row) || row.submissionId
+    || !['preparing', 'ready', 'test_open'].includes(row.phase) || effectiveAt < row.openAt || effectiveAt >= row.closeAt
+    || !verifiedLivePilot && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return false
+  if (row.pilotDeliveryInterruptedAt !== undefined && row.pilotDeliveryInterruptedAt >= row.openAt && row.pilotDeliveryInterruptedAt < row.closeAt) return true
+  await ctx.db.patch(row._id, { pilotDeliveryInterruptedAt: effectiveAt })
+  return true
+}
+
 const protectedCheckWrite = Symbol('protectedCheckWrite')
 type CheckState = Pick<Opportunity, 'phase' | 'operationalEligibility' | 'eligibleAt' | 'reasonCode' | 'replacementBinding' | 'revision'
   | 'todayAdmission' | 'todayCapacityWaited' | 'todayWindowOutcome'>

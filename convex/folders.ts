@@ -17,6 +17,7 @@ import { getOptionalAuthUserId, requireAuth } from './lib/auth'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { filterLiveFolders, getLiveFolder, isFolderAncestryLive } from './lib/folderAncestry'
 import { revokeMeasurementReports } from './lib/learnV2MeasurementRetention'
+import { observePilotTodayRouteLoss } from './lib/learnV2PilotDeliveryWindow'
 
 const INLINE_MAX_FOLDERS = 16
 const INLINE_MAX_DOCS = 5
@@ -433,7 +434,13 @@ async function startBoundedFolderDeletion(
   rootFolderId: Id<'folders'>,
 ) {
   const now = Date.now()
-  const reportRevokedAt = await revokeMeasurementReports(ctx, userId, [rootFolderId], { kind: 'unbounded' })
+  const reportRevokedAt = await revokeMeasurementReports(
+    ctx,
+    userId,
+    [rootFolderId],
+    { kind: 'unbounded' },
+    LEARN_MEASUREMENT_CAPABILITIES.responses ? () => observePilotTodayRouteLoss(ctx, userId) : undefined,
+  )
   await ctx.db.delete(rootFolderId)
   await cancelActiveAudioOverviewTasksWithDeadFolders(ctx, userId)
 
@@ -538,6 +545,7 @@ export const deleteFolder = pilotMutation({
       userId,
       documentIds.length ? [...folderIds, ...documentIds] : folderIds,
       { kind: 'folders', folderIds, documentIds },
+      LEARN_MEASUREMENT_CAPABILITIES.responses ? () => observePilotTodayRouteLoss(ctx, userId) : undefined,
     )
 
     await cancelActiveAudioOverviewTasksForFolders(
