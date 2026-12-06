@@ -12,13 +12,16 @@ import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { canvasFamilyFixture, canvasIdentity } from '../../tests/fixtures/learn-v2-canvas'
 import { assessmentDeliveryFixture, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../../tests/fixtures/learn-v2-assessment-delivery'
 import { seedMeasurementStorage } from '../../tests/fixtures/learn-v2-measurement-storage'
-import { seedParityPilotWork } from '../../tests/fixtures/learn-v2-pilot-work'
+import { provisionParityPilot, seedParityPilotWork } from '../../tests/fixtures/learn-v2-pilot-work'
+import { HELP_OWNER, helpConsumerFixture } from '../../tests/fixtures/learn-v2-help-consumers'
+import { seedTeachingReads } from '../../tests/fixtures/learn-v2-teaching-reads'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from '../../convex/lib/learnV2ScorerConfig'
 import { privacyDigest } from '../../convex/lib/learnV2ResponsePrivacy'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
 import { LEARN_TODAY_CHECK_POINTER_VERSION } from '../../shared/learn-v2-today-check'
 import { LEARN_V2_PUBLIC_API_VERSION } from '../../convex/lib/learnV2PublicContract'
 import devGolden from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
+import devRequests from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-requests.json'
 import { isAllowedModel, SERVER_DEFAULT_MODEL } from '../utils/models'
 import { openOwnerCursor } from '../../convex/lib/ownerCursor'
 
@@ -892,3 +895,94 @@ test('scoped chat leaves the full resolver budget available when the context fol
   await expect(loadScopedChat(owner, sourceIds, context)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
   expect(generateCompletion).not.toHaveBeenCalled()
 }, 45_000)
+
+test('GET /api/export/me after pilot publication and rollback reuses verified scope across both ZIP passes and section pages (#670)', async () => {
+  const runPublishedRollbackExport = async (fixture: 'personalZip.25Folders' | 'personalZip.pagedCourse', mode: 'ordinary' | 'publishedRollback') => {
+    policy.responses = false
+    policy.pointers = false
+    policy.enrollment = false
+    vi.useFakeTimers()
+    vi.setSystemTime(now)
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    vi.stubEnv('CONVEX_URL', 'https://parity.example')
+    const s = await helpConsumerFixture(modules, true, true)
+    const r = await s.t.run(async ctx => {
+      await ctx.db.patch(s.f.documentId, { contentHash: 'a'.repeat(64), sourceRevision: 'source.r1' })
+      return await seedTeachingReads(ctx, HELP_OWNER.tokenIdentifier, s.f.folderId, s.f.documentId, await ctx.storage.store(new Blob(['audio'])))
+    })
+    if (fixture === 'personalZip.25Folders') {
+      await s.t.run(async ctx => {
+        for (let index = 1; index < 25; index++) {
+          const folderId = await ctx.db.insert('folders', { userId: HELP_OWNER.tokenIdentifier, name: `Archive folder ${index}`, documentCount: 1 })
+          await ctx.db.insert('documents', { userId: HELP_OWNER.tokenIdentifier, folderId, filename: `Archive file ${index}.txt`, status: 'success', fileSize: 8 })
+        }
+      })
+    } else {
+      await s.t.run(async ctx => {
+        const { _id, _creationTime, ...section } = (await ctx.db.get(r.sectionId))!
+        for (let order = 1; order < 9; order++) await ctx.db.insert('courseSections', { ...section, order, title: `Section ${order}` })
+        await ctx.db.insert('folders', { userId: HELP_OWNER.tokenIdentifier, name: 'Newer empty folder', documentCount: 0 })
+      })
+    }
+    if (mode === 'publishedRollback') {
+      const spaceId = await provisionParityPilot(s.t, HELP_OWNER.tokenIdentifier, s.f.rows.learnAssessmentCatalogs, policy)
+      policy.responses = true
+      policy.enrollment = true
+      expect(await s.t.mutation(internal.learnV2PilotSpaces.publishCanvasManifest, { learningVoidId: spaceId })).toBeTruthy()
+      policy.responses = false
+      policy.enrollment = false
+    }
+    const cost = { ranges: 0, rows: 0, writes: 0 }
+    const sectionPageCosts: ReadCounts[] = []
+    query.mockReset().mockImplementation(async (reference: FunctionReference<'query'>, args: Record<string, unknown>) =>
+      await s.owner.query(async ctx => {
+        const result = await ctx.runQuery(reference, args as never)
+        const metrics = await ctx.meta.getTransactionMetrics()
+        cost.ranges += metrics.databaseQueries.used
+        cost.rows += metrics.documentsRead.used
+        if (getFunctionName(reference) === 'dataExport:getUserDataPage' && args?.collection === 'courseSections') {
+          sectionPageCosts.push({ ranges: metrics.databaseQueries.used, rows: metrics.documentsRead.used })
+        }
+        return result
+      }),
+    )
+    mutation.mockReset().mockImplementation(async (reference: FunctionReference<'mutation'>, args: Record<string, unknown>) =>
+      await s.owner.mutation(async ctx => {
+        const result = await ctx.runMutation(reference, args as never)
+        const metrics = await ctx.meta.getTransactionMetrics()
+        cost.ranges += metrics.databaseQueries.used
+        cost.rows += metrics.documentsRead.used
+        cost.writes += metrics.documentsWritten.used
+        return result
+      }),
+    )
+    vi.stubGlobal('defineEventHandler', (handler: unknown) => handler)
+    vi.stubGlobal('setResponseHeader', vi.fn())
+    vi.stubGlobal('sendStream', (_event: unknown, stream: ReadableStream) => new Response(stream).arrayBuffer())
+    const exportZip = (await import('./export/me.get')).default
+    const buffer = await exportZip({ context: { convexToken: 'fixture-token' } } as never)
+    const archive = unzipSync(new Uint8Array(buffer))
+    const entries = Object.fromEntries(Object.entries(archive).map(([file, bytes]) => {
+      const text = Buffer.from(bytes).toString('utf8')
+      if (file !== 'learnAssessmentExposures.json') return [file, text]
+      const rows = (JSON.parse(text) as Array<Record<string, unknown>>).map(row =>
+        row.policyVersion === 'learn-v2.personal-export.v1' ? { ...row, _id: 'export-exposure', _creationTime: 0 } : row)
+      return [file, JSON.stringify(rows)]
+    }))
+    return { cost, sectionPageCosts, entries }
+  }
+
+  for (const fixture of ['personalZip.25Folders', 'personalZip.pagedCourse'] as const) {
+    const devBaseline = devRequests.requests[fixture]
+    const ordinary = await runPublishedRollbackExport(fixture, 'ordinary')
+    const published = await runPublishedRollbackExport(fixture, 'publishedRollback')
+    expect(published.entries, `${fixture} archive parity`).toEqual(ordinary.entries)
+    // Every courseSections page reuses the verified receipt scope with zero extra reads or ranges.
+    expect(published.sectionPageCosts, `${fixture} courseSections page costs`).toEqual(ordinary.sectionPageCosts)
+    // Zero extra document reads and zero extra writes over pinned dev; matches ordinary owner ranges (+1 over dev).
+    expect(published.cost.rows, `${fixture} document reads vs dev`).toBe(devBaseline.rows)
+    expect(published.cost.writes, `${fixture} writes vs dev`).toBe(devBaseline.writes)
+    expect(published.cost.ranges, `${fixture} ranges vs ordinary`).toBe(ordinary.cost.ranges)
+    expect(published.cost.ranges - devBaseline.ranges, `${fixture} extra ranges vs dev`).toBeLessThanOrEqual(1)
+  }
+}, 60_000)

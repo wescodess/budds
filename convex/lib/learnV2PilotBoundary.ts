@@ -548,7 +548,6 @@ export async function outsidePilotSpace<T extends ScopeRow>(ctx: ReadCtx, table:
 
 export type PersonalArchiveAuthority = {
   pilotPartition?: true
-  ordinaryCourseId?: Id<'courses'>
   folderScopeVerified?: true
   courseScopeVerified?: true
   excludesFolder?: (folderId: string) => Promise<boolean>
@@ -573,13 +572,31 @@ export async function personalArchiveRows<T extends ScopeRow>(ctx: ReadCtx, user
     return candidates.filter((_, index) => !excluded[index])
   }
   if (collection === 'courseSections') {
-    const { ordinaryCourseId } = authority
-    if (authority.courseScopeVerified || authority.folderScopeVerified && !authority.excludesFolder)
-      return owned.filter(row => !hasStoredPilotScope(row))
-    const mayBeLegacy = owned.filter(row => !hasStoredPilotScope(row)
-      && !('courseId' in row && row.courseId === ordinaryCourseId))
-    const visible = new Set((await outsidePilotSpace(ctx, collection, mayBeLegacy, false, userId)).map(row => row._id))
-    return owned.filter(row => !hasStoredPilotScope(row) && (visible.has(row._id) || 'courseId' in row && row.courseId === ordinaryCourseId))
+    const candidates = owned.filter(row => !hasStoredPilotScope(row))
+    if (authority.courseScopeVerified)
+      return candidates
+    if (!candidates.length) return []
+    const courseChecks = new Map<Id<'courses'>, Promise<boolean>>()
+    const isExcludedCourse = (courseId: Id<'courses'>) => {
+      let pending = courseChecks.get(courseId)
+      if (!pending) {
+        pending = (async () => {
+          const course = await ctx.db.get(courseId)
+          if (!course || course.userId !== userId) return false
+          if (hasStoredPilotScope(course)) return true
+          return authority.excludesFolder ? await authority.excludesFolder(course.folderId) : false
+        })()
+        courseChecks.set(courseId, pending)
+      }
+      return pending
+    }
+    const remaining: T[] = []
+    for (const row of candidates) {
+      const courseId = 'courseId' in row && typeof row.courseId === 'string' ? ctx.db.normalizeId('courses', row.courseId) : null
+      if (courseId && await isExcludedCourse(courseId)) continue
+      remaining.push(row)
+    }
+    return await outsidePilotSpace(ctx, collection, remaining, false, userId)
   }
   if (collection === 'sessionContent') {
     const candidates = owned.filter(row => !hasStoredPilotScope(row))

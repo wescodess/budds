@@ -1032,3 +1032,18 @@ test('citation resolver denies a legacy measurement-only source with a valid pub
   await replacePublishedCitations(f, [sourceRef])
   expect(await f.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, { postSealReference: f.reference, sourceRef })).toEqual({ version, status: 'unavailable', reasonCode: 'unavailable' })
 })
+
+test('ordinary delivery and post-seal practice exposures never persist stimulusHash when responses are enabled (#669)', async () => {
+  const f = await fixture({ score: false })
+  const practiceBinding = await f.binding()
+  const slot = await f.t.run(ctx => ctx.db.get(practiceBinding.responseSlotId))
+  expect(slot?.deliveryExposureId).toBeDefined()
+  const exposures = await f.t.run(ctx => ctx.db.query('learnAssessmentExposures').take(16))
+  const deliveryExposure = exposures.find(row => row.assessmentOpportunityId === f.opportunity._id)
+  const practiceExposure = exposures.find(row => row._id === slot!.deliveryExposureId)
+  expect(deliveryExposure).toMatchObject({ status: 'granted' })
+  expect(practiceExposure).toMatchObject({ purpose: 'practice', status: 'granted', caseId: practiceBinding.practiceCaseId })
+  for (const exposure of exposures) {
+    expect(exposure).not.toHaveProperty('stimulusHash')
+  }
+})

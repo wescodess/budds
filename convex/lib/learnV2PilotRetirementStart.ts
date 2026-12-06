@@ -1,6 +1,7 @@
 import { internal } from '../_generated/api'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
+import { invalidatePilotExportCourseScope } from './learnV2PersonalExport'
 import { forgetOwnerPilotMarker, recordPilotEvidenceChange } from './learnV2PilotBoundary'
 
 type Marker = Doc<'learnPilotFolderTombstones'>
@@ -47,6 +48,7 @@ export async function startPilotRetirement(ctx: MutationCtx, marker: Marker, use
   await recordPilotEvidenceChange(ctx, userId, true)
   await scheduleReportCacheInvalidation(ctx, userId, reportRevokedAt)
   await ctx.db.patch(marker._id, { retirement: initial, retirementUpdatedAt: Date.now() })
+  await invalidatePilotExportCourseScope(ctx, userId)
   const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
   if (user) await ctx.db.patch(user._id, { hasRetiringPilot: true, hasPilotCanvasChecks: undefined })
   forgetOwnerPilotMarker(ctx, userId)
