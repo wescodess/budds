@@ -329,22 +329,23 @@ function checkEmptyArrayReadOnly(
 // Proof (b) is a required v.id() (or union/array thereof, with empty-array zero-write proof) of a measurement-plane table whose row ordinary state cannot hold.
 // Proof (c) is a resolved call graph that only touches measurement-plane tables.
 // Proof (d) is a resolved read-only call graph with zero Convex writes.
-// Proof (e) is a scheduled/cron entry whose handler requires ctx.auth.getUserIdentity() and throws before any read or write.
+// Proof (e) is a scheduled/cron entry whose handler requires ctx.auth.getUserIdentity() and throws before any read or write (aside from zero-doc proved-builder extraRead charges).
 export function inertProof(options: {
   item: Pick<CapturedCase, 'definition' | 'initial'>
   args: JSONValue
   observed: Observation
   validator: JSONValue | undefined
   tables: ReadonlySet<string>
+  charges?: readonly ExtraRead[]
   measurementOnly?: () => string | undefined
   readOnly?: () => string | undefined
   scheduledRequiresAuth?: () => string | undefined
   emptyArrayReadOnly?: (arrayPath: readonly string[]) => string | undefined
 }): InertProof {
-  const { item: { definition, initial }, args, observed, validator, tables } = options
+  const { item: { definition, initial }, args, observed, validator, tables, charges = [] } = options
   assertWithoutEffects(definition.id, observed, 'base')
   if (observed.outcome.kind === 'return' && isDisabledResponse(observed.outcome.value)) return { kind: 'disabled-response' }
-  const disabledErr = matchDisabledError(observed, tables)
+  const disabledErr = matchDisabledError(observed, tables, charges)
   if (disabledErr) return { kind: 'disabled-error', message: disabledErr.message }
   let emptyArrayFailure: string | undefined
   const id = requiredMeasurementIds(validator, tables).find((entry) => {
@@ -359,7 +360,8 @@ export function inertProof(options: {
   if (id) return { kind: 'measurement-id', path: id.path, table: id.table, ...(id.array ? { array: true } : {}) }
   const reason = measurementOnlyReason(validator, tables, options.measurementOnly)
   if (!reason) return { kind: 'measurement-only' }
-  if (observed.outcome.kind === 'error' && observed.reads.length === 0
+  const remainingReads = stripChargedZeroDocReads(observed.reads, charges)
+  if (observed.outcome.kind === 'error' && remainingReads.length === 0
     && options.scheduledRequiresAuth && options.scheduledRequiresAuth() === undefined) {
     return { kind: 'scheduled-requires-auth' }
   }
