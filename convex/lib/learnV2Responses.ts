@@ -1,7 +1,7 @@
 import { hasStoredPilotScope, withPilotMembership, withStoredPilotMembership } from './learnV2PilotBoundary'
 import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
 import { closePilotCheckForSeparation, finalizeExpiredTodayAdmission, settlePilotCheck } from './learnV2MeasurementDueWork'
-import { patchOrdinaryLearnCheckClosure } from './learnV2PilotCheckDisposition'
+import { patchOrdinaryLearnCheckClosure, recordPilotDeliveryInterruption } from './learnV2PilotCheckDisposition'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './learnV2PlanPins'
 import { getLiveFolder } from './folderAncestry'
@@ -574,11 +574,14 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
   for (const entry of entries) {
     let row: Target
     let storedAdmission: Doc<'learnAssessmentOpportunities'> | undefined
+    let storedPilot: Doc<'learnAssessmentOpportunities'> | undefined
     try {
       row = await requireOwnedResponseTarget(ctx, userId, entry.target, target => {
         if ('todayAdmission' in target && target.todayAdmission === 'open') storedAdmission = target
+        if ('assessmentPins' in target && hasStoredPilotScope(target)) storedPilot = target
       })
     } catch (error) {
+      if (error instanceof LearnAccessError && storedPilot) await recordPilotDeliveryInterruption(ctx, storedPilot)
       if (!(error instanceof LearnAccessError) || !('response' in request) || !storedAdmission
         || !await recordTodayResponseRefusal(ctx, userId, storedAdmission, entry.expectedRevision, 'unavailable')) throw error
       return rejected('unavailable')
@@ -600,7 +603,10 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
   const main = rows[rows.length - 1]!
   const expectedRevision = entries[entries.length - 1]!.expectedRevision
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !main.submissionId) {
-    if ('response' in request && 'assessmentPins' in main) await recordTodayResponseRefusal(ctx, userId, main, expectedRevision, 'disabled')
+    if ('response' in request && 'assessmentPins' in main) {
+      await recordTodayResponseRefusal(ctx, userId, main, expectedRevision, 'disabled')
+      await recordPilotDeliveryInterruption(ctx, main)
+    }
     return disabledResponseReceipt()
   }
   const requestDigest = await digest(request)
@@ -755,6 +761,7 @@ export async function getLearnResponseStateForOwner(ctx: ReadCtx, userId: string
 export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId: string, input: z.infer<typeof terminalizeResponseSchema>): Promise<LearnV2Terminalization> {
   const request = parsePublicLearnRequest(terminalizeResponseSchema, input)
   let storedAdmission: Doc<'learnAssessmentOpportunities'> | undefined
+  let storedPilot: Doc<'learnAssessmentOpportunities'> | undefined
   const observe = (error?: unknown) => storedAdmission && queueTodayDeliveryInterruption(ctx, {
     surface: storedAdmission.contextPins.kind === 'session' && storedAdmission.contextPins.canvas ? 'canvas' : 'today',
     opportunityId: storedAdmission._id, opportunityRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey,
@@ -763,14 +770,19 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
   try {
     owned = await requireOwnedResponseTarget(ctx, userId, request.target, target => {
       if ('todayAdmission' in target && target.todayAdmission === 'open') storedAdmission = target
+      if ('assessmentPins' in target && hasStoredPilotScope(target)) storedPilot = target
     })
   } catch (error) {
+    if (error instanceof LearnAccessError && storedPilot) await recordPilotDeliveryInterruption(ctx, storedPilot)
     if (await observe(error)) return disabledLearnV2Result()
     throw error
   }
   if (await observe()) return disabledLearnV2Result()
   const row = owned
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return disabledLearnV2Result()
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    if ('assessmentPins' in row) await recordPilotDeliveryInterruption(ctx, row)
+    return disabledLearnV2Result()
+  }
   const unavailable = (reason: string): LearnV2Terminalization => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable', reasonCodes: [reason] })
   if (!await liveResponseAggregate(ctx, userId, row)) return unavailable('unavailable')
   if ('assessmentPins' in row && Date.now() < row.closeAt) {

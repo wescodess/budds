@@ -3,7 +3,7 @@ import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
 import { readPilotCheckDisposition, retainPilotStimulusExposure, stimulusExposureHash } from './learnV2PilotStimulusExposure'
 import { closePilotCheckForSeparation, recordPilotCheckDenial } from './learnV2MeasurementDueWork'
-import { recordPilotDeliveryDenial } from './learnV2PilotCheckDisposition'
+import { recordPilotDeliveryDenial, recordPilotDeliveryInterruption } from './learnV2PilotCheckDisposition'
 import { hasPilotDeliveryWitness, recordPilotDeliveryWitness } from './learnV2PilotDeliveryWindow'
 import { retainLearnAssessmentPlanPin } from './learnV2PlanPins'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
@@ -43,7 +43,7 @@ const provenance = (flow: Flow) => `learn-v2.assessment-delivery.${flow}.v1`
 const unavailable = (reasonCode: string) => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable' as const, reasonCodes: [reasonCode] })
 
 async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow,
-  onOpenAdmission?: () => void, verifiedOwner = false) {
+  onOpenAdmission?: () => void, verifiedOwner = false, onPilotTarget?: (row: Doc<'learnAssessmentOpportunities'>) => void) {
   ctx = measurementReadContext(ctx, userId)
   if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
     const row = await ctx.db.get(id)
@@ -74,6 +74,7 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
   const readTarget = verifiedOwner ? requireResponseTargetForOwner : requireOwnedResponseTarget
   const target = await readTarget(ctx, userId, { assessmentOpportunityId: id }, row => {
     if ('todayAdmission' in row && row.todayAdmission === 'open') onOpenAdmission?.()
+    if ('assessmentPins' in row && hasStoredPilotScope(row)) onPilotTarget?.(row)
   })
   if (!('assessmentPins' in target)) throw new Error('Assessment is unavailable')
   const row = target
@@ -224,13 +225,16 @@ export async function grantLearnAssessmentDeliveryForOwner(
   userId: string,
   request: { assessmentOpportunityId: Id<'learnAssessmentOpportunities'>; expectedRevision: number; idempotencyKey: string; flow: 'today' | 'canvas' },
   onOpenAdmission?: () => void,
+  onPilotTarget?: (row: Doc<'learnAssessmentOpportunities'>) => void,
 ): Promise<LearnV2DeliveryGrant> {
   ctx = measurementReadContext(ctx, userId)
   const { flow, ...input } = request
   parsePublicLearnRequest(grantAssessmentDeliverySchema, { version: LEARN_V2_PUBLIC_API_VERSION, ...input })
-  const authority = await deliveryAuthority(ctx, userId, request.assessmentOpportunityId, flow, onOpenAdmission)
+  const authority = await deliveryAuthority(ctx, userId, request.assessmentOpportunityId, flow, onOpenAdmission, false, onPilotTarget)
   if ('separationLost' in authority && authority.separationLost?.status === 'admitted') {
     await closePilotCheckForSeparation(ctx, authority.separationLost, authority.row)
+  } else if (authority.reasonCode === 'disabled' || authority.reasonCode === 'not_admitted' || authority.reasonCode === 'protocol_not_frozen') {
+    await recordPilotDeliveryInterruption(ctx, authority.row)
   } else if (authority.row.revision === request.expectedRevision && (authority.reasonCode === 'evidence_unavailable' || authority.reasonCode === 'pins_mismatch')) {
     await recordPilotDeliveryDenial(ctx, authority.row)
   }
@@ -303,9 +307,9 @@ export async function grantLearnAssessmentDeliveryForOwner(
 }
 
 export async function readLearnAssessmentForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow,
-  onOpenAdmission?: () => void): Promise<LearnV2AssessmentDelivery> {
+  onOpenAdmission?: () => void, onPilotTarget?: (row: Doc<'learnAssessmentOpportunities'>) => void): Promise<LearnV2AssessmentDelivery> {
   ctx = measurementReadContext(ctx, userId)
-  const authority = await deliveryAuthority(ctx, userId, id, flow, onOpenAdmission)
+  const authority = await deliveryAuthority(ctx, userId, id, flow, onOpenAdmission, false, onPilotTarget)
   if (authority.reasonCode) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
   if (authority.row.deliveryGrantId && hasStoredPilotScope(authority.row) && !hasPilotDeliveryWitness(authority.row, flow)) return unavailable('evidence_unavailable')
   const projection = await assessmentProjection(ctx, userId, authority.row)
@@ -314,9 +318,9 @@ export async function readLearnAssessmentForOwner(ctx: ReadCtx, userId: string, 
 }
 
 export async function readLearnAssessmentStateForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow,
-  option?: true | (() => void)): Promise<LearnV2AssessmentState> {
+  option?: true | (() => void), onPilotTarget?: (row: Doc<'learnAssessmentOpportunities'>) => void): Promise<LearnV2AssessmentState> {
   ctx = measurementReadContext(ctx, userId)
-  const authority = await deliveryAuthority(ctx, userId, id, flow, typeof option === 'function' ? option : undefined, option === true)
+  const authority = await deliveryAuthority(ctx, userId, id, flow, typeof option === 'function' ? option : undefined, option === true, onPilotTarget)
   if (authority.reasonCode) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
   if (!authority.context) return unavailable('disclosure_unknown')
   const { row, context, studyCase } = authority

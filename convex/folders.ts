@@ -17,6 +17,7 @@ import { getOptionalAuthUserId, requireAuth } from './lib/auth'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { filterLiveFolders, getLiveFolder, isFolderAncestryLive } from './lib/folderAncestry'
 import { revokeMeasurementReports } from './lib/learnV2MeasurementRetention'
+import { observePilotTodayRouteLoss } from './lib/learnV2PilotDeliveryWindow'
 
 const INLINE_MAX_FOLDERS = 16
 const INLINE_MAX_DOCS = 5
@@ -539,6 +540,9 @@ export const deleteFolder = pilotMutation({
       documentIds.length ? [...folderIds, ...documentIds] : folderIds,
       { kind: 'folders', folderIds, documentIds },
     )
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && reportRevokedAt !== null) {
+      await observePilotTodayRouteLoss(ctx, userId)
+    }
 
     await cancelActiveAudioOverviewTasksForFolders(
       ctx,

@@ -19,6 +19,7 @@ import { LEARN_V2_RESPONSE_CONTRACT_VERSION } from '../shared/learn-v2-responses
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { acceptMasterySubmissionForOwner, scoreMasterySubmissionForOwner } from './learnV2Mastery'
 import { requireAuth } from './lib/auth'
+import { observePilotTodayRouteLoss } from './lib/learnV2PilotDeliveryWindow'
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128
 const MIN_CALIBRATION_ITEMS = 3
@@ -465,6 +466,7 @@ export async function recordLegacyCalibrationAttemptForOwner(ctx: MutationCtx, a
     const masteryRecordRevision = (record?.recordRevision ?? 0) + 1
     const attemptId = await ctx.db.insert('masteryAttempts', { userId: args.tokenIdentifier, blueprintRevisionId: blueprint._id, objectiveId: objective._id, kind: 'calibration', activityContractVersion: 'learn-v2.calibration-attempt.v1', providerVersion: args.scorerModel ? 'openrouter-via-cloudflare-ai-gateway.v1' : undefined, attemptedAt: now, idempotencyKey: args.idempotencyKey, requestFingerprint, serverScorePercent: args.serverScorePercent, usedHint: args.usedHint, usedReveal: args.usedReveal, confidence: args.confidence, rubricVersion: args.rubricVersion, response: args.response, scorerVersion: args.scorerVersion, scorerModel: args.scorerModel, criterionResultsJson: args.criterionResultsJson, rubricSnapshot: args.rubricSnapshot, verifierVersionsJson: JSON.stringify(evidencePins.verifierVersions), sourceSnapshotIdsJson: JSON.stringify(evidencePins.sourceSnapshotIds), contentRevisionPinsJson: JSON.stringify(evidencePins.contentRevisionPins), blueprintRecordRevision: blueprint.recordRevision, masteryStateBefore: outcome.previousState, masteryStateAfter: outcome.state, masteryTransitionReason: outcome.reason, masteryTransitionVersion: outcome.transitionVersion, masteryRecordRevision, result })
     await transitionScopedMasteryRecord(ctx, { userId: args.tokenIdentifier, blueprintRevisionId: blueprint._id, objectiveId: objective._id, historyAttemptId: attemptId, transition: { state: result, schedulingPriority, recordRevision: masteryRecordRevision, updatedAt: now } })
+    await observePilotTodayRouteLoss(ctx, args.tokenIdentifier)
     if (scoringJob && args.scoringLeaseToken) await ctx.db.patch(scoringJob._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: 'recorded', providerResponseId: args.providerResponseId, providerResponseModel: args.scorerModel, revision: scoringJob.revision + 1, updatedAt: now })
     return { attemptId, result, schedulingPriority, replayed: false }
 }

@@ -241,6 +241,7 @@ export const assessmentOpportunityFields = {
   pilotDeliveryWitness: v.optional(v.object({ effectiveAt: v.number(), openAt: v.number(), closeAt: v.number(), surface: v.union(v.literal('today'), v.literal('canvas')),
     discoveredAtOpening: v.optional(v.literal(true)), surfaceEndsAt: v.optional(v.number()) })),
   pilotSurfaceLostAt: v.optional(v.number()),
+  pilotDeliveryInterruptedAt: v.optional(v.number()),
   workPlanPinId: v.optional(v.id('learnPlanWorkPins')),
   assignmentId: v.optional(v.id('learnMeasurementAssignments')), horizonDays: v.optional(horizon),
   phase: v.union(v.literal('preparing'), v.literal('ready'), v.literal('test_open'), v.literal('submitted_sealed'), v.literal('scoring_pending'), v.literal('scored_pass'), v.literal('scored_fail'), v.literal('retryable_failure'), v.literal('reconciliation_required'), v.literal('invalid'), v.literal('cancelled'), v.literal('abandoned')),

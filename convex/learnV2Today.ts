@@ -1,7 +1,7 @@
 import { hasRevokedPilotEvidence } from './lib/learnV2SeparationEvidence'
 import { createArtifactLineageReadContext, pilotLessonEvidenceStatus, pilotCheckSeparationStatus } from './lib/learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
-import { hasStoredPilotScope, PILOT_SPACE_TITLE, potentiallyDeliverablePilot, retiringPilotMarkerForObservedScope } from './lib/learnV2PilotBoundary'
+import { hasStoredPilotScope, ownerPilotMarker, PILOT_SPACE_TITLE, potentiallyDeliverablePilot, retiringPilotMarkerForObservedScope } from './lib/learnV2PilotBoundary'
 import { makeFunctionReference, type IndexRange, type IndexRangeBuilder } from 'convex/server'
 import { getLiveFolder } from './lib/folderAncestry'
 import { getLearnSession, legacyLearnSessionReads } from './lib/learnV2SessionStates'
@@ -40,7 +40,7 @@ import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../shared/learn-adaptive-activit
 import { LEARN_CHECK_SURFACE_VERSION } from '../shared/learn-v2-measurement'
 import { isInvalidPaginationCursor, openOwnerCursor, sealOwnerCursor } from './lib/ownerCursor'
 import { messageSigningSecret } from './lib/learnV2MessageProvenance'
-import { hasTodayReadRoom, MAX_TODAY_ADMISSIONS, queueTodayDeliveryInterruption, readTodayAdmissionInventory, readTodayPreparationRows,
+import { hasTodayReadRoom, MAX_TODAY_ADMISSIONS, queueTodayDeliveryInterruption, readTodayAdmissionInventory, readTodayAdmissionLedger, readTodayPreparationRows,
   todayAdmissionEnabled, todayDeliveryAccessDenied, TODAY_PLAYABILITY_READ_LIMIT, transitionTodayAdmission, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 import { budgetLearnMutation, isLearnReadIncomplete, throwLearnReadBudgetExceeded, withLearnReadBudget } from './lib/learnV2AuthorityReads'
 
@@ -66,13 +66,31 @@ const TODAY_CANVAS_CHECK_SURFACE = { version: LEARN_CHECK_SURFACE_VERSION, surfa
 const TRANSIENT_TODAY_CHECK_REASONS: ReadonlySet<string> = new Set(['disabled', 'protocol_not_frozen', 'session_unavailable',
   'outside_window', 'evidence_unavailable', 'scorer_unavailable'])
 
-function rank(session: { assessmentPurpose?: string, placementKind?: string, schedulingPriority?: string, scheduledStartAt: number }, record: { state: string, nextReviewAt?: number } | null, now = Date.now()) {
-  if (LEARN_MEASUREMENT_CAPABILITIES.responses && session.assessmentPurpose === 'measurement_delayed' && session.scheduledStartAt <= now) return -1
+function rank(session: { assessmentPurpose?: string, placementKind?: string, schedulingPriority?: string, scheduledStartAt: number }, record: { state: string, nextReviewAt?: number } | null, now = Date.now(), responsesEnabled: boolean = LEARN_MEASUREMENT_CAPABILITIES.responses) {
+  if (responsesEnabled && session.assessmentPurpose === 'measurement_delayed' && session.scheduledStartAt <= now) return -1
   if (session.placementKind === 'retained_review' && session.scheduledStartAt <= now) return 0
   if (session.schedulingPriority === 'overdue_retained_review') return 0
   if (record?.state === 'needs_review' || record?.nextReviewAt !== undefined && record.nextReviewAt <= now || session.schedulingPriority === 'prerequisite_remediation') return 1
   if (session.schedulingPriority === 'due_review' || session.placementKind === 'review') return 2
   return 3
+}
+
+function isTodayCandidateSelectableAt(session: Doc<'studySessions'>, tz: string, at: number, treatInProgress: boolean, responsesEnabled: boolean = LEARN_MEASUREMENT_CAPABILITIES.responses) {
+  if (responsesEnabled && session.assessmentPurpose === 'measurement_delayed' && session.scheduledStartAt > at) return false
+  if (treatInProgress) return true
+  if (session.scheduledEndAt !== undefined && session.scheduledEndAt < at) return false
+  if (session.scheduledStartAt <= at) return true
+  return localDateAt(session.scheduledStartAt, tz) === localDateAt(at, tz)
+}
+
+function compareTodayCandidates(
+  aSession: Doc<'studySessions'>, aRecord: Doc<'masteryRecords'> | null,
+  bSession: Doc<'studySessions'>, bRecord: Doc<'masteryRecords'> | null,
+  at: number, responsesEnabled: boolean = LEARN_MEASUREMENT_CAPABILITIES.responses,
+) {
+  return rank(aSession, aRecord, at, responsesEnabled) - rank(bSession, bRecord, at, responsesEnabled)
+    || aSession.scheduledStartAt - bSession.scheduledStartAt
+    || String(aSession._id).localeCompare(String(bSession._id))
 }
 
 type PilotDelivery = { content: Doc<'sessionContent'>, assessment: Exclude<TodayAssessment, { kind: 'blocked' }> }
@@ -902,6 +920,149 @@ export async function isTodayCheckDiscovered(ctx: QueryCtx, row: Doc<'learnAsses
   if (selected.status !== 'selected') return false
   const assessment = selected.candidate.pilot?.assessment
   return assessment?.kind === 'check' && assessment.flow === 'today' && assessment.opportunity._id === row._id
+}
+
+export async function pilotTodayRouteCoverage(ctx: QueryCtx | MutationCtx, row: Doc<'learnAssessmentOpportunities'>,
+  cutoff = row.closeAt, live = false): Promise<'covered' | 'lost' | 'incomplete'> {
+  const { userId, openAt } = row
+  if (cutoff <= openAt) return 'covered'
+  const pilotSessionId = row.contextPins.kind === 'session' ? row.contextPins.studySessionId : row.pilotDeliverySessionId
+  if (!pilotSessionId) return 'lost'
+  try {
+    const legacy = legacyLearnSessionReads(ctx)
+    const pilotSession = await getLearnSession(ctx, pilotSessionId, legacy)
+    if (!pilotSession || pilotSession.userId !== userId) return live ? 'lost' : 'covered'
+    if (live && !['ready', 'in_progress'].includes(pilotSession.status)) return 'lost'
+    if (pilotSession.status !== 'in_progress' && pilotSession.scheduledEndAt !== undefined && pilotSession.scheduledEndAt < cutoff - 1) return 'lost'
+    const pilotPlan = await ctx.db.get(pilotSession.studyPlanRevisionId)
+    const pilotBlueprintId = pilotPlan?.blueprintRevisionId ?? row.blueprintRevisionId
+    const pilotRecordRaw = (await getScopedMasteryRecord(ctx, userId, pilotBlueprintId, pilotSession.primaryObjectiveId)).record
+    const pilotRecord = pilotRecordRaw && pilotRecordRaw.updatedAt !== undefined && pilotRecordRaw.updatedAt >= cutoff ? null : pilotRecordRaw
+
+    const ledger = await readTodayAdmissionLedger(ctx, userId)
+    for (const entry of ledger?.entries ?? []) {
+      if (entry.surface !== 'today' || entry.opportunityId === row._id || entry.admittedAt >= cutoff || entry.openAt >= cutoff || entry.closeAt <= openAt) continue
+      const nativeSession = await getLearnSession(ctx, entry.studySessionId, legacy)
+      if (!nativeSession || nativeSession.userId !== userId || nativeSession._id === pilotSession._id) continue
+      const start = Math.max(openAt, entry.admittedAt, nativeSession.scheduledStartAt)
+      const end = Math.min(cutoff, entry.closeAt)
+      if (start < end && compareTodayCandidates(nativeSession, null, pilotSession, pilotRecord, start, true) < 0) return 'lost'
+    }
+
+    const gated = todayAdmissionEnabled()
+    const plans = await readTodayPlanSessions(ctx, userId, gated, legacy, true)
+    if (plans.status === 'incomplete') return 'incomplete'
+    if (plans.status === 'capacity') return 'lost'
+    const sessions: Doc<'studySessions'>[] = [...plans.sessions]
+    const dedicated: Doc<'studySessions'>[] = []
+    let dedicatedOverflow = false
+    for (const status of ACTIVE_LEARN_SESSION_STATUSES) {
+      if (!dedicatedOverflow) {
+        const limit = MAX_LEARN_DEDICATED_CHECKS - dedicated.length + 1
+        const checks = await readLearnFixedStatusSessions(ctx, userId, status, limit, legacy)
+        if (!checks) return 'incomplete'
+        if (checks.length + dedicated.length > MAX_LEARN_DEDICATED_CHECKS) dedicatedOverflow = true
+        else dedicated.push(...checks)
+      }
+    }
+    if (!dedicatedOverflow) sessions.push(...dedicated.filter(isDedicatedLearnCheck))
+    const marker = await ownerPilotMarker(ctx, userId)
+    if (marker && !marker.retirement && marker.objectiveId) {
+      const pilotSessions: Doc<'studySessions'>[] = []
+      for (const status of ['in_progress', 'ready'] as const) {
+        const rows = await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_primaryObjectiveId', q =>
+          q.eq('userId', userId).eq('status', status).eq('primaryObjectiveId', marker.objectiveId!)).take(MAX_SESSIONS + 1 - pilotSessions.length)
+        for (const s of rows) {
+          const current = s.hasCompactState ? await getLearnSession(ctx, s._id, legacy) : s
+          if (current && current.status === status) pilotSessions.push(current)
+        }
+        if (pilotSessions.length > MAX_SESSIONS) break
+      }
+      if (pilotSessions.length <= MAX_SESSIONS) {
+        sessions.push(...pilotSessions.filter(session =>
+          session.schedulerVersion !== LEARN_DELAYED_DELIVERY_VERSION || isDedicatedLearnCheck(session)))
+      }
+    }
+
+    const seen = new Set<string>([String(pilotSession._id)])
+    for (const session of sessions) {
+      if (seen.has(String(session._id))) continue
+      seen.add(String(session._id))
+      if (session._creationTime >= cutoff) continue
+      let checkOpenAt: number | undefined
+      let checkCloseAt: number | undefined
+      if (session.assessmentOpportunityId) {
+        const check = await ctx.db.get(session.assessmentOpportunityId)
+        if (check && check.userId !== userId) continue
+        if (isTestOnlyMeasurementSession(session)) {
+          if (!check) continue
+          if (check.contextPins.kind === 'session' && check.contextPins.canvas && todayCanvasChecksEnabled()) continue
+          const assignment = check.assignmentId ? await ctx.db.get(check.assignmentId) : null
+          if (check.assignmentId && assignment?.userId !== userId) continue
+          if (check.contextPins.kind === 'session' && check.contextPins.canvas && isFrozenTodayCanvasAssignment(assignment)) continue
+          const work = await resolveStoredMeasurementWork(ctx, { userId, assessment: check, session, assignment })
+          if (!work?.fixed) continue
+          if (await usesTodayAdmission(ctx, check, assignment)) continue
+        }
+        if (session.assessmentPurpose === 'measurement_delayed') {
+          if (!check || check.contextPins.kind === 'session' && check.contextPins.canvas || check.openAt >= cutoff || check.closeAt <= openAt) continue
+          if (check.submissionId) {
+            const response = await ctx.db.get(check.submissionId)
+            if (response && response.userId === userId && response.acceptedAt <= openAt) continue
+            checkCloseAt = Math.min(check.closeAt, response?.userId === userId ? response.acceptedAt : check.closeAt)
+          } else checkCloseAt = check.closeAt
+          checkOpenAt = check.openAt
+        }
+      }
+      const plan = await ctx.db.get(session.studyPlanRevisionId)
+      const root = plan && await ctx.db.get(plan.studyPlanId)
+      const blueprint = plan?.blueprintRevisionId && await ctx.db.get(plan.blueprintRevisionId)
+      const objective = await ctx.db.get(session.primaryObjectiveId)
+      const voidRow = plan && await ctx.db.get(plan.learningVoidId)
+      const folder = voidRow && await getLiveFolder(ctx, userId, voidRow.folderId)
+      const currentPlan = plan && root && await readLearnSessionPlanAuthority(ctx, userId, session, plan, root)
+      if (!plan || !root || !blueprint || !objective || !voidRow || !folder || plan.userId !== userId || root.userId !== userId
+        || blueprint.userId !== userId || objective.userId !== userId || voidRow.userId !== userId || folder.userId !== userId
+        || !currentPlan || blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision
+        || objective.blueprintRevisionId !== blueprint._id) continue
+      const inPilot = hasStoredPilotScope(voidRow)
+      if (inPilot && (!marker || marker.retirement || marker.folderId !== voidRow.folderId)) continue
+      try { await requireActiveBlueprint(ctx, userId, voidRow, blueprint._id) }
+      catch (error) {
+        if (!(error instanceof LearnBlueprintAuthorityError)) throw error
+        continue
+      }
+      if (inPilot) {
+        const content = await currentTodayContent(ctx, userId, session, plan, blueprint)
+        if (!content) continue
+      }
+      const rawRecord = (await getScopedMasteryRecord(ctx, userId, blueprint._id, objective._id)).record
+      const record = rawRecord && rawRecord.updatedAt !== undefined && rawRecord.updatedAt >= cutoff ? null : rawRecord
+      const start = Math.max(openAt, session._creationTime, checkOpenAt ?? openAt)
+      const end = Math.min(cutoff, checkCloseAt ?? cutoff)
+      if (start >= end) continue
+      const instants = new Set<number>([start, end - 1])
+      for (const candidateTime of [
+        session.scheduledStartAt,
+        session.scheduledEndAt,
+        record?.nextReviewAt,
+        pilotSession.scheduledStartAt - 1,
+        pilotRecord?.nextReviewAt !== undefined ? pilotRecord.nextReviewAt - 1 : undefined,
+      ]) {
+        if (candidateTime !== undefined && candidateTime >= start && candidateTime < end) instants.add(candidateTime)
+      }
+      const tz = session.timezone ?? plan.timezone ?? 'UTC'
+      const treatInProgress = live && session.status === 'in_progress'
+      for (const at of instants) {
+        if (!isTodayCandidateSelectableAt(session, tz, at, treatInProgress, true)) continue
+        if (compareTodayCandidates(session, record, pilotSession, pilotRecord, at, true) < 0) return 'lost'
+      }
+    }
+    return 'covered'
+  } catch (error) {
+    if (isLearnReadIncomplete(error)) return 'incomplete'
+    throw error
+  }
 }
 
 async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveTodayAdmissions = [], hasMeasurementHistory = true) {

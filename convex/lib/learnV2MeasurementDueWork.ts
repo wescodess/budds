@@ -574,7 +574,7 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
       ...(today ? { todayAdmission: 'queued' as const, operationalEligibility: 'pending' as const }
         : pilotCanvas ? { contextPins: delayedContextPins(assignment, original.contextPins),
           operationalEligibility: 'pending' as const, eligibleAt: undefined, pilotDeliveryWitness: undefined, pilotDeliverySessionId: undefined,
-          pilotDeliveryDeniedAt: undefined, pilotSurfaceLostAt: undefined }
+          pilotDeliveryDeniedAt: undefined, pilotSurfaceLostAt: undefined, pilotDeliveryInterruptedAt: undefined }
         : { operationalEligibility: 'eligible' as const, eligibleAt: Date.now() }),
       reasonCode: undefined, replacesOpportunityId: original._id, replacementReason: input.reason, originalSlot: false, checkSequence: 0 })
     const replacementBinding = LEARN_MEASUREMENT_CAPABILITIES.responses ? { assessmentOpportunityId: id, itemPinsDigest: await privacyDigest(parsed.data) } : undefined

@@ -68,7 +68,8 @@ import { assertMeasurementScoringContract } from '../server/utils/learn-v2-measu
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits';
 import { readLearnDelayedCheckBinding } from './lib/learnV2DelayedDelivery';
 import { hasLearnSessionReflowAuthority, requireLearnActiveWorkPlan } from './lib/learnV2FixedChecks';
-import { recordPilotDeliveryWitness } from './lib/learnV2PilotDeliveryWindow';
+import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space';
+import { observePilotTodayRouteLoss, recordPilotDeliveryWitness, recordPilotSessionCapabilityDenial } from './lib/learnV2PilotDeliveryWindow';
 
 const TYPE = "session_content_generation";
 const LEASE_MS = 5 * 60_000;
@@ -1060,6 +1061,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       status: "ready",
       revision: input.session.revision + 1,
     });
+    if (!packScope) await observePilotTodayRouteLoss(ctx, args.tokenIdentifier);
     if (packScope) {
       const bounded = createArtifactLineageReadContext(ctx).ctx;
       const content = requireSeparation(await bounded.db.get(contentId));
@@ -1697,6 +1699,7 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
       startedSessionContentId: content._id,
       startedSessionContentRevision: content.revision,
     });
+    if (!inPilot) await observePilotTodayRouteLoss(ctx, userId);
     if (!inPilot || resolved?.kind === 'teach') await bindSessionApplication(ctx, userId, (await getLearnSession(ctx, session._id))!, content);
     const meaningfulAdaptive = adaptive?.activity.status === "eligible"
       && await isAuthoritativeReadyAdaptiveSessionActivity(ctx, userId, adaptive.activity, content) ? adaptive : null;
@@ -1767,6 +1770,11 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
     return response;
   },
 }, { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const }, async (ctx, args, result, error) => {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && error instanceof ConvexError
+    && typeof error.data === 'object' && error.data !== null && 'code' in error.data && error.data.code === PILOT_GENERATION_OFF) {
+    const userId = (await ctx.auth.getUserIdentity())?.tokenIdentifier;
+    if (userId && await recordPilotSessionCapabilityDenial(ctx, userId, args.studySessionId)) return true;
+  }
   const refused = todayDeliveryAccessDenied(error) || error instanceof LearnSessionContentInputError
     && ['Assessment delivery is unavailable', 'Learn assessment delivery authority changed', 'Study session is not ready',
       'Study session is not current', 'Active Blueprint pointer is unavailable'].includes(error.message)
@@ -1987,6 +1995,11 @@ const studyDelivery = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFun
   },
 }, { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied' as const, reasonCode: 'unavailable' as const }, value: null },
 async (ctx, args, result, error) => {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && error instanceof ConvexError
+    && typeof error.data === 'object' && error.data !== null && 'code' in error.data && error.data.code === PILOT_GENERATION_OFF) {
+    const userId = (await ctx.auth.getUserIdentity())?.tokenIdentifier;
+    if (userId && await recordPilotSessionCapabilityDenial(ctx, userId, args.studySessionId)) return true;
+  }
   const accessDenied = todayDeliveryAccessDenied(error);
   const refused = accessDenied || result && (!result.value
     || 'delivered' in result.value && result.value.delivered?.status !== 'delivered');

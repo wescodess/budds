@@ -1,7 +1,7 @@
 import { makeFunctionReference, type DefaultFunctionArgs } from 'convex/server'
 import { pilotInternalMutation as internalMutation, pilotQuery as query, pilotMutation as mutation, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import { v } from 'convex/values'
-import type { Id } from './_generated/dataModel'
+import type { Doc, Id } from './_generated/dataModel'
 import { requireAuth } from './lib/auth'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { budgetLearnMutation, withLearnReadBudget } from './lib/learnV2AuthorityReads'
@@ -17,6 +17,7 @@ import { readPostSealTeachingForOwner } from './lib/learnV2PostSealTeaching'
 import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentForOwner, readLearnAssessmentStateForOwner } from './lib/learnV2AssessmentDelivery'
 import { isTodayDeliveryRefusal, queueTodayDeliveryInterruption, requireTodayDeliveryMutation, todayDeliveryAccessDenied } from './lib/learnV2TodayAdmission'
 import { LEARN_HELP_ADMISSION_VERSION, helpAdmissionValidator } from './lib/learnV2HelpContract'
+import { recordPilotDeliveryInterruption } from './lib/learnV2PilotCheckDisposition'
 
 export const getFeatureReadiness = query({
   args: {}, returns: featureReadinessValidator,
@@ -34,11 +35,12 @@ export const getFeatureReadiness = query({
 
 const assessmentUnavailable = { version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable' as const, reasonCodes: ['assessment_unavailable'] }
 type GrantRequest = { version: typeof LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, expectedRevision: number, idempotencyKey: string }
-async function grantTodayAssessment(ctx: MutationCtx, args: GrantRequest, onOpenAdmission?: () => void) {
+async function grantTodayAssessment(ctx: MutationCtx, args: GrantRequest, onOpenAdmission?: () => void,
+  onPilotTarget?: (row: Doc<'learnAssessmentOpportunities'>) => void) {
   const userId = await requireAuth(ctx)
   const request = parsePublicLearnRequest(grantAssessmentDeliverySchema, args)
   return await grantLearnAssessmentDeliveryForOwner(ctx, userId, { assessmentOpportunityId: request.assessmentOpportunityId,
-    expectedRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey, flow: 'today' }, onOpenAdmission)
+    expectedRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey, flow: 'today' }, onOpenAdmission, onPilotTarget)
 }
 
 async function observeGrantRefusal(ctx: MutationCtx, args: GrantRequest, result?: LearnV2DeliveryGrant, error?: unknown) {
@@ -56,11 +58,13 @@ export const grantAssessmentDelivery = mutation({ ...grantAssessment.public, ret
   handler: async (ctx, args) => {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) return await grantAssessment.public.handler(ctx, args)
     let hasOpenAdmission = false
+    let pilotTarget: Doc<'learnAssessmentOpportunities'> | undefined
     try {
-      const result = await grantTodayAssessment(ctx, args, () => { hasOpenAdmission = true })
+      const result = await grantTodayAssessment(ctx, args, () => { hasOpenAdmission = true }, row => { pilotTarget = row })
       if (hasOpenAdmission) await observeGrantRefusal(ctx, args, result)
       return result
     } catch (error) {
+      if (pilotTarget && todayDeliveryAccessDenied(error)) await recordPilotDeliveryInterruption(ctx, pilotTarget)
       if (hasOpenAdmission && await observeGrantRefusal(ctx, args, undefined, error)) return assessmentUnavailable
       throw error
     }
@@ -73,29 +77,32 @@ const assessmentReadRefused = (value: LearnV2AssessmentDelivery | LearnV2Assessm
 const unavailableDelivery = { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied' as const, reasonCode: 'unavailable' as const }, value: null }
 
 function todayAssessmentRead<Result extends LearnV2AssessmentDelivery | LearnV2AssessmentState>(
-  dispatch: (ctx: MutationCtx, args: DefaultFunctionArgs) => Promise<unknown>, read: (ctx: QueryCtx | MutationCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: 'today', onOpenAdmission: () => void) => Promise<Result>,
+  dispatch: (ctx: MutationCtx, args: DefaultFunctionArgs) => Promise<unknown>, read: (ctx: QueryCtx | MutationCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: 'today', onOpenAdmission: () => void, onPilotTarget?: (row: Doc<'learnAssessmentOpportunities'>) => void) => Promise<Result>,
 ) {
   const args = assessmentReferenceArgs
-  const readForOwner = async (ctx: QueryCtx | MutationCtx, input: { version: typeof LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: Id<'learnAssessmentOpportunities'> }, onOpenAdmission: () => void) => {
+  const readForOwner = async (ctx: QueryCtx | MutationCtx, input: { version: typeof LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: Id<'learnAssessmentOpportunities'> }, onOpenAdmission: () => void, onPilotTarget?: (row: Doc<'learnAssessmentOpportunities'>) => void) => {
     const userId = await requireAuth(ctx)
     const request = parsePublicLearnRequest(assessmentReferenceSchema, input)
-    return await read(ctx, userId, request.assessmentOpportunityId, 'today', onOpenAdmission)
+    return await read(ctx, userId, request.assessmentOpportunityId, 'today', onOpenAdmission, onPilotTarget)
   }
   const delivery = budgetLearnMutation(dispatch, {
     args: { ...args, idempotencyKey: v.string() },
     handler: async (ctx, { idempotencyKey, ...input }) => {
       if (!idempotencyKey.trim() || idempotencyKey.length > 128) return unavailableDelivery
       let hasOpenAdmission = false
+      let pilotTarget: Doc<'learnAssessmentOpportunities'> | undefined
       const target = addressedReadTarget(input.assessmentOpportunityId)
       let value: Result
-      try { value = await readForOwner(ctx, input, () => { hasOpenAdmission = true }) }
+      try { value = await readForOwner(ctx, input, () => { hasOpenAdmission = true }, row => { pilotTarget = row }) }
       catch (error) {
         if (todayDeliveryAccessDenied(error)) {
+          if (pilotTarget) await recordPilotDeliveryInterruption(ctx, pilotTarget)
           if (hasOpenAdmission && await queueTodayDeliveryInterruption(ctx, target, error)) return unavailableDelivery
           if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailableDelivery
         }
         throw error
       }
+      if (pilotTarget && value.status === 'disabled') await recordPilotDeliveryInterruption(ctx, pilotTarget)
       if (hasOpenAdmission && assessmentReadRefused(value)) await queueTodayDeliveryInterruption(ctx, target)
       return { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }, value }
     },

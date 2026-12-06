@@ -34,7 +34,7 @@ import { withPilotMembership } from './lib/learnV2PilotBoundary'
 import { recordPilotDeliveryDenial } from './lib/learnV2PilotCheckDisposition'
 import { localDateAt } from '../shared/learn-v2-mastery'
 import { freezeFirstIndependentClaimForOwner } from './lib/learnV2Measurement'
-import { transitionScopedMasteryRecord } from './lib/learnV2MasteryScope'
+import { masteryScopeKey, transitionScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { readLearnReportInventory } from './lib/learnV2MeasurementReportSource'
 import { buildLearningMeasurementReport, fingerprintLearnReportInput, LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION,
   LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION, type LearnReportInputSnapshot } from '../shared/learn-v2-measurement-report'
@@ -45,11 +45,11 @@ import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import devGolden from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
 import schema from './schema'
 
-const policy = vi.hoisted(() => ({ enabled: true, pointers: false, protocol: null as unknown, scorer: null as unknown }))
+const policy = vi.hoisted(() => ({ enabled: true, responses: undefined as boolean | undefined, pointers: false, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const actual = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return { ...actual, LEARN_MEASUREMENT_CAPABILITIES: { ...actual.LEARN_MEASUREMENT_CAPABILITIES,
-    get responses() { return policy.enabled }, get delivery() { return policy.enabled },
+    get responses() { return policy.responses ?? policy.enabled }, get delivery() { return policy.enabled },
     get scoring() { return policy.enabled }, get enrollment() { return policy.enabled }, get todayCanvasChecks() { return policy.pointers } } }
 })
 vi.mock('./lib/learnV2MeasurementAssignment', async original => ({
@@ -69,6 +69,7 @@ const numericBinding = { kind: 'deterministic', engineVersion: 'equal-groups.exa
 
 beforeEach(() => {
   policy.enabled = true
+  policy.responses = undefined
   policy.pointers = false
   policy.protocol = null
   policy.scorer = null
@@ -1140,6 +1141,217 @@ test('a pilot check displaced by the ordinary Today session at opening is a syst
   await materializePilotDueWork(f)
   expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
 })
+
+test.each([
+  'operator pause',
+  'coverage observer',
+  'grant refusal',
+  'delivery read refusal',
+  'submission refusal',
+  'session start refusal',
+] as const)('Today expiry treats an in-window response capability rollback (%s) as evidence_unavailable', async path => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  const cold = await enrollTodayCold(f)
+  expect(cold.pilotDeliveryWitness).toEqual({ surface: 'today', openAt: cold.openAt, closeAt: cold.closeAt, effectiveAt: cold.openAt, discoveredAtOpening: true })
+
+  vi.setSystemTime(cold.openAt + 60_000)
+  if (path === 'operator pause') {
+    expect(await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: false })).toEqual({ enabled: false })
+    policy.enabled = false
+  } else if (path === 'coverage observer') {
+    policy.responses = false
+  } else {
+    policy.enabled = false
+  }
+
+  await expect(f.owner.query(api.learnV2Assessments.getAssessment, {
+    version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: cold._id,
+  })).resolves.toMatchObject({ status: 'disabled' })
+
+  if (path === 'coverage observer') {
+    await f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
+  } else if (path === 'grant refusal') {
+    await expect(f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, {
+      version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: cold._id, expectedRevision: cold.revision,
+      idempotencyKey: 'today_rollback_grant_refusal_12345',
+    })).resolves.toMatchObject({ status: 'disabled' })
+  } else if (path === 'delivery read refusal') {
+    await expect(f.owner.mutation(api.learnV2Assessments.getAssessmentDelivery, {
+      version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: cold._id, idempotencyKey: 'today_rollback_read_refusal_12345',
+    })).resolves.toMatchObject({ value: { status: 'disabled' } })
+  } else if (path === 'submission refusal') {
+    await expect(f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'today_rollback_submit_refusal_12345',
+        response: { target: { assessmentOpportunityId: cold._id }, expectedRevision: cold.revision, payload: { kind: 'numeric', value: 26, unit: 'items' } },
+      },
+    })).resolves.toMatchObject({ kind: 'rejected', reasonCode: 'disabled' })
+  } else if (path === 'session start refusal') {
+    await expect(f.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
+      entryPoint: 'today', idempotencyKey: 'today_rollback_session_start_12345',
+    })).resolves.toMatchObject({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+  }
+
+  vi.setSystemTime(cold.closeAt - 60_000)
+  policy.enabled = true
+  policy.responses = undefined
+  if (path === 'operator pause') {
+    expect(await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: true })).toEqual({ enabled: true })
+  }
+
+  vi.setSystemTime(cold.closeAt)
+  await materializePilotDueWork(f)
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
+  const day7 = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+    q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
+  vi.setSystemTime(day7.closeAt)
+  await materializePilotDueWork(f)
+  await expectCheckClosureReport(f, cold.assignmentId!, 'evidence_unavailable', 'evidence_unavailable', null)
+}, 30_000)
+
+const todayCapabilityCutoffCases = (['operator pause', 'coverage observer', 'grant refusal'] as const)
+  .flatMap(path => ([-1, 0, 1] as const).map(offset => ({ path, offset })))
+
+test.each(todayCapabilityCutoffCases)('Today capability rollback via $path at close plus $offset ms respects the exclusive closeAt cutoff', async ({ path, offset }) => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  const cold = await enrollTodayCold(f)
+  expect(cold.pilotDeliveryWitness).toEqual({ surface: 'today', openAt: cold.openAt, closeAt: cold.closeAt, effectiveAt: cold.openAt, discoveredAtOpening: true })
+
+  vi.setSystemTime(cold.closeAt + offset)
+  if (path === 'operator pause') {
+    expect(await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: false })).toEqual({ enabled: false })
+    policy.enabled = false
+  } else if (path === 'coverage observer') {
+    policy.responses = false
+    await f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
+  } else {
+    policy.enabled = false
+    await expect(f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, {
+      version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: cold._id, expectedRevision: cold.revision,
+      idempotencyKey: `today_cutoff_grant_${offset}_12345`,
+    })).resolves.toMatchObject({ status: 'disabled' })
+  }
+
+  vi.setSystemTime(cold.closeAt + 2)
+  policy.enabled = true
+  policy.responses = undefined
+  if (path === 'operator pause') {
+    expect(await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: true })).toEqual({ enabled: true })
+  }
+  await materializePilotDueWork(f)
+  const expected = offset < 0
+    ? { phase: 'cancelled', reasonCode: 'evidence_unavailable' }
+    : { phase: 'abandoned', reasonCode: 'missing_cold' }
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject(expected)
+}, 30_000)
+
+test.each([
+  'remains due through close',
+  'slot expires before close',
+  'folder deleted before close',
+  'started before close',
+] as const)('Today expiry settles as evidence_unavailable when an ordinary retained review displaces the route (%s)', async mode => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  const ordinary = await prepareMeasurementFamilyFixture(numericBinding, { identity, test: f.t, fixtureKey: `today-route-loss-${mode}`, adapters: false })
+  await publishDeliveryTeaching(ordinary)
+  const retainedSessionId = ordinary.graph.studySessionId
+  const dueAt = now + 60_000
+  if (mode === 'started before close') {
+    await f.t.run(async ctx => {
+      await ctx.db.patch(retainedSessionId, { scheduledStartAt: dueAt, scheduledEndAt: undefined })
+      await ctx.db.insert('masteryRecords', {
+        userId, blueprintRevisionId: ordinary.graph.blueprintRevisionId, objectiveId: ordinary.graph.objectiveId,
+        scopeKey: await masteryScopeKey(userId, ordinary.graph.blueprintRevisionId, ordinary.graph.objectiveId),
+        state: 'independent', nextReviewAt: dueAt, updatedAt: now,
+      })
+    })
+  } else {
+    await f.t.run(ctx => ctx.db.patch(retainedSessionId, {
+      placementKind: 'retained_review',
+      scheduledStartAt: dueAt,
+      scheduledEndAt: mode === 'slot expires before close' ? dueAt + 60_000 : undefined,
+    }))
+  }
+
+  const cold = await enrollTodayCold(f)
+  expect(cold.pilotDeliveryWitness).toEqual({ surface: 'today', openAt: cold.openAt, closeAt: cold.closeAt, effectiveAt: cold.openAt, discoveredAtOpening: true })
+  await expect(f.owner.query(api.learnV2Today.getToday, {})).resolves.toMatchObject({
+    status: 'ready', sessionId: f.graph.studySessionId, assessment: { kind: 'check', state: { assessmentOpportunityId: cold._id } },
+  })
+
+  vi.setSystemTime(dueAt)
+  await expect(f.owner.query(api.learnV2Today.getToday, {})).resolves.toMatchObject({ sessionId: retainedSessionId })
+  await expect(f.owner.query(api.learnV2Today.getCheckPointers, {})).resolves.toMatchObject({ checks: [] })
+
+  if (mode === 'folder deleted before close') {
+    vi.setSystemTime(dueAt + 30_000)
+    const ordinaryVoid = (await f.t.run(ctx => ctx.db.get(ordinary.graph.learningVoidId)))!
+    await f.owner.mutation(api.folders.deleteFolder, { id: ordinaryVoid.folderId })
+    expect((await f.t.run(ctx => ctx.db.get(cold._id)))?.pilotDeliveryInterruptedAt).toBe(dueAt + 30_000)
+    await expect(f.owner.query(api.learnV2Today.getToday, {})).resolves.toMatchObject({
+      status: 'ready', sessionId: f.graph.studySessionId, assessment: { kind: 'check', state: { assessmentOpportunityId: cold._id } },
+    })
+  } else if (mode === 'started before close') {
+    vi.setSystemTime(dueAt + 30_000)
+    await f.t.run(ctx => ctx.db.patch(ordinary.graph.catalogId, { measurementCapability: { enabled: false } }))
+    await expect(f.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: retainedSessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
+      entryPoint: 'today', idempotencyKey: 'start_displacing_retained_review_12345',
+    })).resolves.toMatchObject({ status: 'in_progress' })
+    await f.t.run(ctx => ctx.db.patch(ordinary.graph.catalogId, { measurementCapability: { enabled: true } }))
+    expect((await f.t.run(ctx => ctx.db.get(cold._id)))?.pilotDeliveryInterruptedAt).toBe(dueAt + 30_000)
+  }
+
+  vi.setSystemTime(cold.closeAt)
+  await materializePilotDueWork(f)
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
+  const day7 = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+    q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
+  vi.setSystemTime(day7.closeAt)
+  await materializePilotDueWork(f)
+  await expectCheckClosureReport(f, cold.assignmentId!, 'evidence_unavailable', 'evidence_unavailable', null)
+}, 30_000)
+
+test.each([-1, 0, 1] as const)('Today route displacement by an ordinary retained review at close plus %i ms respects the exclusive closeAt cutoff', async offset => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  const ordinary = await prepareMeasurementFamilyFixture(numericBinding, { identity, test: f.t, fixtureKey: `today-route-cutoff-${offset}`, adapters: false })
+  await publishDeliveryTeaching(ordinary)
+  const retainedSessionId = ordinary.graph.studySessionId
+  await f.t.run(ctx => ctx.db.patch(retainedSessionId, {
+    placementKind: 'retained_review',
+    scheduledStartAt: now + 3_600_000,
+    scheduledEndAt: undefined,
+  }))
+
+  const cold = await enrollTodayCold(f)
+  expect(cold.pilotDeliveryWitness).toEqual({ surface: 'today', openAt: cold.openAt, closeAt: cold.closeAt, effectiveAt: cold.openAt, discoveredAtOpening: true })
+  const dueAt = cold.closeAt + offset
+  await f.t.run(ctx => ctx.db.patch(retainedSessionId, { scheduledStartAt: dueAt }))
+
+  vi.setSystemTime(cold.openAt + 60_000)
+  await expect(f.owner.query(api.learnV2Today.getToday, {})).resolves.toMatchObject({
+    status: 'ready', sessionId: f.graph.studySessionId, assessment: { kind: 'check', state: { assessmentOpportunityId: cold._id } },
+  })
+
+  vi.setSystemTime(dueAt)
+  await expect(f.owner.query(api.learnV2Today.getToday, {})).resolves.toMatchObject({ sessionId: retainedSessionId })
+
+  vi.setSystemTime(cold.closeAt + 2)
+  await materializePilotDueWork(f)
+  const expected = offset < 0
+    ? { phase: 'cancelled', reasonCode: 'evidence_unavailable' }
+    : { phase: 'abandoned', reasonCode: 'missing_cold' }
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject(expected)
+}, 30_000)
 
 test('Today delivers the lesson after accepting cancellation and settles the check at close', async () => {
   const f = await pilot()
