@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import type { Value } from 'convex/values'
 import { expect, TestRunner } from 'vitest'
 import type { QueryCtx } from '../../convex/_generated/server'
-import { ORDINARY_PARITY_DEV, ORDINARY_PARITY_RECORD_MODE, type ParityCost, type ParityEvidence } from './ordinary-parity-contract'
+import { assertOrdinaryParityCost, ORDINARY_PARITY_DEV, ORDINARY_PARITY_RECORD_MODE, type ParityCost, type ParityEvidence } from './ordinary-parity-contract'
 
 export const recordingOrdinaryParity = process.env[ORDINARY_PARITY_RECORD_MODE] === ORDINARY_PARITY_DEV
 
@@ -14,8 +14,29 @@ export function recordOrdinaryParityCase(id: string, observation: unknown = true
   cases[id] = observation
 }
 
-export function expectWorkerParity(id: string, measured: unknown, golden: unknown, idlePilot = false) {
-  if (!recordingOrdinaryParity) expect(measured, id).toEqual(golden)
+export function expectWorkerParity(
+  id: string,
+  measured: unknown,
+  golden: unknown,
+  idlePilot = false,
+  compactLookup: 0 | 1 = 0,
+) {
+  if (!recordingOrdinaryParity) {
+    if (compactLookup > 0 && measured && golden && typeof measured === 'object' && typeof golden === 'object'
+      && 'ranges' in measured && 'rows' in measured && 'writes' in measured
+      && 'ranges' in golden && 'rows' in golden && 'writes' in golden) {
+      const { ranges: actualRanges, rows: actualRows, writes: actualWrites, ...actualRest } = measured as Record<string, unknown> & ParityCost
+      const { ranges: expectedRanges, rows: expectedRows, writes: expectedWrites, ...expectedRest } = golden as Record<string, unknown> & ParityCost
+      expect(actualRest, id).toEqual(expectedRest)
+      assertOrdinaryParityCost(
+        id,
+        { ranges: actualRanges, rows: actualRows, writes: actualWrites },
+        { ranges: expectedRanges, rows: expectedRows, writes: expectedWrites },
+        compactLookup,
+      )
+    }
+    else expect(measured, id).toEqual(golden)
+  }
   recordOrdinaryParityCase(`${idlePilot ? 'worker-idle' : 'worker'}:${id}`, recordingOrdinaryParity ? measured : true)
 }
 

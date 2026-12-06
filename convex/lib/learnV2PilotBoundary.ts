@@ -550,6 +550,7 @@ export type PersonalArchiveAuthority = {
   pilotPartition?: true
   ordinaryCourseId?: Id<'courses'>
   folderScopeVerified?: true
+  courseScopeVerified?: true
   excludesFolder?: (folderId: string) => Promise<boolean>
 }
 
@@ -559,14 +560,22 @@ export async function personalArchiveRows<T extends ScopeRow>(ctx: ReadCtx, user
   if (collection === 'courses' || collection === 'documents') {
     const candidates = owned.filter(row => !hasStoredPilotScope(row))
     const { excludesFolder } = authority
-    if (!excludesFolder) return candidates
-    const excluded = await Promise.all(candidates.map(row =>
-      'folderId' in row && typeof row.folderId === 'string' && excludesFolder(row.folderId)))
+    if (excludesFolder) {
+      const excluded = await Promise.all(candidates.map(row =>
+        'folderId' in row && typeof row.folderId === 'string' && excludesFolder(row.folderId)))
+      return candidates.filter((_, index) => !excluded[index])
+    }
+    if (authority.folderScopeVerified) return candidates
+    const excluded = await Promise.all(candidates.map(async row => {
+      const folderId = 'folderId' in row && typeof row.folderId === 'string' ? ctx.db.normalizeId('folders', row.folderId) : null
+      return folderId !== null && !!await pilotMarkerForOwner(ctx, userId, { folderId })
+    }))
     return candidates.filter((_, index) => !excluded[index])
   }
   if (collection === 'courseSections') {
     const { ordinaryCourseId } = authority
-    if (authority.folderScopeVerified && !authority.excludesFolder) return owned.filter(row => !hasStoredPilotScope(row))
+    if (authority.courseScopeVerified || authority.folderScopeVerified && !authority.excludesFolder)
+      return owned.filter(row => !hasStoredPilotScope(row))
     const mayBeLegacy = owned.filter(row => !hasStoredPilotScope(row)
       && !('courseId' in row && row.courseId === ordinaryCourseId))
     const visible = new Set((await outsidePilotSpace(ctx, collection, mayBeLegacy, false, userId)).map(row => row._id))

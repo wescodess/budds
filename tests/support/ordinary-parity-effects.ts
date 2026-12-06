@@ -60,8 +60,9 @@ export function verifyPilotArchiveReceipt(before: State, after: State): State {
     && row.policyVersion === 'learn-v2.personal-export.v1' && row.provenanceVersion === row.policyVersion
     && row.status === 'granted' && row.assessmentOpportunityId === undefined)
   expect(receipts).toHaveLength(1)
-  const [id, { archivePilotPartition, ...ordinaryFields }] = receipts[0]!
+  const [id, { archiveExcludedFolderDigest, archivePilotPartition, ...ordinaryFields }] = receipts[0]!
   expect(archivePilotPartition).toBe(true)
+  if (archiveExcludedFolderDigest !== undefined) expect(archiveExcludedFolderDigest).toMatch(/^sha256:[a-f0-9]{64}$/u)
   return new Map(after).set(id, ordinaryFields)
 }
 
