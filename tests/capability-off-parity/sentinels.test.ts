@@ -10771,3 +10771,485 @@ test('Teaching mutation subtransaction disabled error proves and replays inertWh
     }
   }
 })
+
+test('readOnly Proof (d) folds empty APPROVED_LEARN_TEACHING_EPOCHS and HAS_APPROVED_LEARN_TEACHING_EPOCHS and fails closed on unsound variants', async () => {
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const initial = await withCaseClock(async () => {
+    const t = live.head.backend()
+    return await backendState(t).snapshot()
+  })
+
+  const makeEntry = (
+    file: string,
+    name: string,
+    functionKind: 'mutation' | 'action' = 'mutation',
+    visibility: 'public' | 'internal' = 'public',
+  ): Registration => ({
+    id: `convex:${file}:${name}`,
+    kind: 'convex',
+    source: `convex/${file}.ts`,
+    path: `${file}:${name}`,
+    component: '',
+    functionKind,
+    visibility,
+    argsDigest: 'a',
+    returnsDigest: 'r',
+  })
+
+  const positives: Array<[name: string, kind?: 'mutation' | 'action', vis?: 'public' | 'internal']> = [
+    ['returnFalse'],
+    ['returnNull'],
+    ['returnUnavailableObj'],
+    ['returnLocalUnavailableConst'],
+    ['returnSkippedObj'],
+    ['returnTeachingUnavailableObj'],
+    ['aliasedImportReturnObj'],
+    ['strictNotZeroGuard'],
+    ['greaterThanZeroGuard'],
+    ['negatedLengthGuard'],
+    ['actionEarlyReturn', 'action', 'public'],
+    ['internalActionEarlyReturn', 'action', 'internal'],
+    ['internalMutationEarlyReturn', 'mutation', 'internal'],
+    ['flagNotGuard'],
+    ['flagBranchGuard'],
+  ]
+
+  const negatives: Array<[name: string, label: string]> = [
+    ['shadowedConst', 'local const shadows APPROVED_LEARN_TEACHING_EPOCHS'],
+    ['shadowedParam', 'parameter shadows APPROVED_LEARN_TEACHING_EPOCHS'],
+    ['shadowedNestedVar', 'nested var shadows APPROVED_LEARN_TEACHING_EPOCHS'],
+    ['wrongModuleImport', 'import from a different module path'],
+    ['dbWriteBeforeGuard', 'DB write before guard'],
+    ['schedulerBeforeGuard', 'ctx.scheduler.runAfter before guard'],
+    ['impureCallBeforeGuard', 'impure writing helper call before guard'],
+    ['writeInReturnBranch', 'DB write inside early-return expression'],
+    ['schedulerInReturnBranch', 'ctx.scheduler.runAfter inside early-return expression'],
+    ['impureCallInReturnBranch', 'impure writing helper call inside early-return expression'],
+    ['impureGetterInReturnBranch', 'impure getter inside early-return object literal'],
+    ['impureThenableInReturnBranch', 'impure thenable inside early-return object literal'],
+    ['fallthroughWithoutReturn', 'guard block does not exit before write'],
+    ['writeBeforeOrGuard', 'write on LHS of || before guard'],
+    ['writeAfterAndGuard', 'write on RHS of && after true guard'],
+    ['strictBoolZeroComparison', 'length === false must not fold'],
+    ['stringZeroComparison', 'length === "0" must not fold'],
+    ['shadowedFlag', 'local const shadows HAS_APPROVED_LEARN_TEACHING_EPOCHS'],
+    ['wrongFlagModule', 'HAS_APPROVED_LEARN_TEACHING_EPOCHS from wrong module'],
+  ]
+
+  const entries = new Map<string, Registration>()
+  for (const [name, kind = 'mutation', vis = 'public'] of positives) {
+    const reg = makeEntry('teachingEpochsCases', name, kind, vis)
+    entries.set(reg.id, reg)
+    if (vis === 'internal') {
+      entries.set(`scheduled:${reg.id}`, {
+        id: `scheduled:${reg.id}`,
+        kind: 'scheduled',
+        target: reg.id,
+        source: reg.source,
+      })
+    }
+  }
+  for (const [name] of negatives) {
+    const reg = makeEntry('teachingEpochsCases', name)
+    entries.set(reg.id, reg)
+  }
+
+  const baseFiles: Record<string, string> = {
+    'convex/_generated/server.js': 'export const mutation = d => d; export const internalMutation = d => d; export const action = d => d; export const internalAction = d => d;\n',
+    'convex/_generated/api.js': 'export const internal = { teachingEpochsCases: { internalMutationEarlyReturn: "ref" } };\n',
+    'convex/lib/learnV2TeachingEpochRegistry.ts': [
+      `export const LEARN_TEACHING_ADMISSION_CONTROLS = Object.freeze({ phaseDAdmission: false })`,
+      `export function buildLearnTeachingEpochRegistry(epochs: readonly unknown[]) { return Object.freeze({ size: epochs.length }) }`,
+      `export const APPROVED_LEARN_TEACHING_EPOCHS: readonly unknown[] = Object.freeze([])`,
+      `export const FROZEN_REGISTRY = buildLearnTeachingEpochRegistry(APPROVED_LEARN_TEACHING_EPOCHS)`,
+    ].join('\n'),
+    'convex/lib/learnV2TeachingEpochFlag.ts': `export const HAS_APPROVED_LEARN_TEACHING_EPOCHS = false\n`,
+    'convex/lib/fakeTeachingEpochRegistry.ts': `export const APPROVED_LEARN_TEACHING_EPOCHS: readonly unknown[] = Object.freeze([])\n`,
+    'convex/lib/fakeTeachingEpochFlag.ts': `export const HAS_APPROVED_LEARN_TEACHING_EPOCHS = false\n`,
+    'convex/lib/downstreamWriter.ts': `export async function writeDownstream(ctx: any) { await ctx.db.insert('folders', { name: 'written' }) }\n`,
+    'convex/teachingEpochsCases.ts': [
+      `import { action, internalAction, internalMutation, mutation } from './_generated/server'`,
+      `import { internal } from './_generated/api'`,
+      `import { APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochRegistry'`,
+      `import { APPROVED_LEARN_TEACHING_EPOCHS as EPOCHS } from './lib/learnV2TeachingEpochRegistry'`,
+      `import { APPROVED_LEARN_TEACHING_EPOCHS as FAKE_EPOCHS } from './lib/fakeTeachingEpochRegistry'`,
+      `import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'`,
+      `import { HAS_APPROVED_LEARN_TEACHING_EPOCHS as FAKE_FLAG } from './lib/fakeTeachingEpochFlag'`,
+      `const unavailableResult = { status: 'unavailable' as const }`,
+      `async function localWrite(ctx: any) { await ctx.db.insert('folders', { name: 'x' }) }`,
+      `export const returnFalse = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return false`,
+      `  const { writeDownstream } = await import('./lib/downstreamWriter')`,
+      `  await writeDownstream(ctx)`,
+      `  return true`,
+      `} })`,
+      `export const returnNull = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return null`,
+      `  const { writeDownstream } = await import('./lib/downstreamWriter')`,
+      `  await writeDownstream(ctx)`,
+      `  return 'ok'`,
+      `} })`,
+      `export const returnUnavailableObj = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }`,
+      `  const { writeDownstream } = await import('./lib/downstreamWriter')`,
+      `  await writeDownstream(ctx)`,
+      `  return { status: 'ok' as const }`,
+      `} })`,
+      `export const returnLocalUnavailableConst = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult`,
+      `  await localWrite(ctx)`,
+      `  return { status: 'ok' as const }`,
+      `} })`,
+      `export const returnSkippedObj = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'skipped' as const }`,
+      `  await localWrite(ctx)`,
+      `  return { status: 'recovered' as const }`,
+      `} })`,
+      `export const returnTeachingUnavailableObj = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { kind: 'teaching_unavailable' as const }`,
+      `  await localWrite(ctx)`,
+      `  return { kind: 'reserved' as const }`,
+      `} })`,
+      `export const aliasedImportReturnObj = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (EPOCHS.length === 0) return { status: 'unavailable' as const }`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const strictNotZeroGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length !== 0) { await localWrite(ctx) }`,
+      `  return false`,
+      `} })`,
+      `export const greaterThanZeroGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length > 0) { await localWrite(ctx) }`,
+      `  return null`,
+      `} })`,
+      `export const negatedLengthGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (!APPROVED_LEARN_TEACHING_EPOCHS.length) return { status: 'unavailable' as const }`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const actionEarlyReturn = action({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }`,
+      `  await ctx.runMutation(internal.teachingEpochsCases.internalMutationEarlyReturn, {})`,
+      `} })`,
+      `export const internalActionEarlyReturn = internalAction({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' }`,
+      `  const { writeDownstream } = await import('./lib/downstreamWriter')`,
+      `  await writeDownstream(ctx)`,
+      `} })`,
+      `export const internalMutationEarlyReturn = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return false`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const flagNotGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) return null`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const flagBranchGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (HAS_APPROVED_LEARN_TEACHING_EPOCHS) { await localWrite(ctx) }`,
+      `  return false`,
+      `} })`,
+      // Negatives
+      `export const shadowedConst = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const APPROVED_LEARN_TEACHING_EPOCHS: readonly unknown[] = []`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return false`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const shadowedParam = mutation({ args: {}, handler: async (ctx: any, APPROVED_LEARN_TEACHING_EPOCHS: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return false`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const shadowedNestedVar = mutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+      `  if (args.go) { var APPROVED_LEARN_TEACHING_EPOCHS: any = ['e1'] }`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return false`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const wrongModuleImport = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (FAKE_EPOCHS.length === 0) return false`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const dbWriteBeforeGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  await ctx.db.insert('folders', { name: 'before' })`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return false`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const schedulerBeforeGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  await ctx.scheduler.runAfter(0, internal.teachingEpochsCases.internalMutationEarlyReturn, {})`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return null`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const impureCallBeforeGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  await localWrite(ctx)`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }`,
+      `  return { status: 'ok' as const }`,
+      `} })`,
+      `export const writeInReturnBranch = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return await ctx.db.insert('folders', { name: 'ret' })`,
+      `  return null`,
+      `} })`,
+      `export const schedulerInReturnBranch = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return await ctx.scheduler.runAfter(0, internal.teachingEpochsCases.internalMutationEarlyReturn, {})`,
+      `  return null`,
+      `} })`,
+      `export const impureCallInReturnBranch = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return await localWrite(ctx)`,
+      `  return null`,
+      `} })`,
+      `export const impureGetterInReturnBranch = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) {`,
+      `    return { get status() { void ctx.db.insert('folders', { name: 'getter' }); return 'unavailable' } }`,
+      `  }`,
+      `  return null`,
+      `} })`,
+      `export const impureThenableInReturnBranch = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) {`,
+      `    return { then(resolve: (v: unknown) => void) { void ctx.db.insert('folders', { name: 'thenable' }); resolve(null) } }`,
+      `  }`,
+      `  return null`,
+      `} })`,
+      `export const fallthroughWithoutReturn = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) { const x = 1; void x }`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const writeBeforeOrGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if ((await ctx.db.insert('folders', { name: 'lhs' })) || APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return false`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const writeAfterAndGuard = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0 && (await ctx.db.insert('folders', { name: 'rhs' }))) return false`,
+      `  return null`,
+      `} })`,
+      `export const strictBoolZeroComparison = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if ((APPROVED_LEARN_TEACHING_EPOCHS.length as unknown) === false) return false`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const stringZeroComparison = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if ((APPROVED_LEARN_TEACHING_EPOCHS.length as unknown) === '0') return false`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const shadowedFlag = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  const HAS_APPROVED_LEARN_TEACHING_EPOCHS = true`,
+      `  if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) return null`,
+      `  await localWrite(ctx)`,
+      `} })`,
+      `export const wrongFlagModule = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  if (!FAKE_FLAG) return null`,
+      `  await localWrite(ctx)`,
+      `} })`,
+    ].join('\n'),
+  }
+
+  await withTempWorkspace(baseFiles, async (dir) => {
+    const resolver = await dispositionResolver(dir, [], entries)
+    for (const [name, , vis] of positives) {
+      const id = `convex:teachingEpochsCases:${name}`
+      const entry = entries.get(id)!
+      expect(resolver.readOnly(entry), `expected positive ${name} to pass readOnly`).toBeUndefined()
+      if (vis === 'internal') {
+        const schedEntry = entries.get(`scheduled:${id}`)!
+        expect(resolver.readOnly(schedEntry), `expected scheduled:${name} to pass readOnly`).toBeUndefined()
+      }
+    }
+    // Check inertProof / assertInertReplay integration for Proof (d) return values
+    for (const [name, returned] of [
+      ['returnFalse', false],
+      ['returnNull', null],
+      ['returnUnavailableObj', { status: 'unavailable' }],
+    ] as const) {
+      const entry = entries.get(`convex:teachingEpochsCases:${name}`)!
+      const def: Case = { id: `syn-${name}`, entry: entry.id, mode: 'refusal', inertWhileOff: { reason: 'empty teaching epochs' } }
+      const obs: Observation = { outcome: { kind: 'return', value: returned }, reads: [], writes: 0, scheduled: 0, fields: [], queue: [], outbound: [] }
+      const proof = inertProof({
+        item: { definition: def, initial },
+        args: {},
+        observed: obs,
+        validator: undefined,
+        tables: liveMeasurementTables,
+        readOnly: () => resolver.readOnly(entry),
+      })
+      expect(proof).toEqual({ kind: 'read-only-call-graph' })
+      expect(() => assertInertReplay({
+        item: { definition: def, initial, input: {}, base: obs, inert: proof },
+        actual: obs,
+        validator: undefined,
+        tables: liveMeasurementTables,
+        readOnly: () => resolver.readOnly(entry),
+      })).not.toThrow()
+    }
+    for (const [name, label] of negatives) {
+      expect(resolver.readOnly(entries.get(`convex:teachingEpochsCases:${name}`)!), `expected ${name} (${label}) to fail readOnly`).toContain('may write')
+    }
+
+    // Reachability preservation: folding write-active branches must keep dynamic import edges in `targets`
+    // so downstream edits still mark the entry `affected` while `readOnly` proves it inert.
+    const downstreamAffectedResolver = await dispositionResolver(dir, ['convex/lib/downstreamWriter.ts'], entries)
+    const downstreamEntry = entries.get('convex:teachingEpochsCases:returnUnavailableObj')!
+    expect(downstreamAffectedResolver.affected(downstreamEntry)).toContain('convex/lib/downstreamWriter.ts')
+    expect(downstreamAffectedResolver.readOnly(downstreamEntry)).toBeUndefined()
+
+    // Separate file where consumer attempts to mutate APPROVED_LEARN_TEACHING_EPOCHS must fail closed
+    const mutConsumerFile = 'convex/mutConsumer.ts'
+    const mutConsumerEntry = makeEntry('mutConsumer', 'mutatesEpochs')
+    writeFileSync(join(dir, mutConsumerFile), [
+      `import { mutation } from './_generated/server'`,
+      `import { APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochRegistry'`,
+      `export const mutatesEpochs = mutation({ args: {}, handler: async (ctx: any) => {`,
+      `  ;(APPROVED_LEARN_TEACHING_EPOCHS as any).push({ epochId: 'e1' })`,
+      `  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return false`,
+      `  await ctx.db.insert('folders', { name: 'mut' })`,
+      `} })`,
+    ].join('\n'), 'utf8')
+    const mutConsumerResolver = await dispositionResolver(dir, [], new Map([[mutConsumerEntry.id, mutConsumerEntry]]))
+    expect(mutConsumerResolver.readOnly(mutConsumerEntry), 'consumer mutating APPROVED_LEARN_TEACHING_EPOCHS must fail closed').toContain('may write')
+
+    // Unfrozen `[] as const` (without Object.freeze) is globally mutable across modules and must fail closed.
+    writeFileSync(join(dir, 'convex/lib/learnV2TeachingEpochRegistry.ts'), `export const APPROVED_LEARN_TEACHING_EPOCHS = [] as const\n`, 'utf8')
+    const unfrozenResolver = await dispositionResolver(dir, [], entries)
+    expect(unfrozenResolver.readOnly(entries.get('convex:teachingEpochsCases:returnFalse')!), 'unfrozen [] as const must fail closed').toContain('may write')
+
+    // Registry variants that MUST fail closed:
+    const badRegistries: Array<[label: string, source: string]> = [
+      ['unfrozen bare empty array', `export const APPROVED_LEARN_TEACHING_EPOCHS: readonly unknown[] = []\n`],
+      ['non-empty Object.freeze([epoch])', `export const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([{ epochId: 'e1' }]) as const\n`],
+      ['non-empty [] as const', `export const APPROVED_LEARN_TEACHING_EPOCHS = [{ epochId: 'e1' }] as const\n`],
+      ['dynamic call initializer', `const load = () => [] as const\nexport const APPROVED_LEARN_TEACHING_EPOCHS = load()\n`],
+      ['let binding', `export let APPROVED_LEARN_TEACHING_EPOCHS: readonly unknown[] = Object.freeze([])\n`],
+      ['spread empty array', `const empty: readonly unknown[] = []\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([...empty])\n`],
+      ['missing export', `export const OTHER = Object.freeze([])\n`],
+      ['re-exported from another file', `export { APPROVED_LEARN_TEACHING_EPOCHS } from './fakeTeachingEpochRegistry'\n`],
+      ['unfrozen array referenced in registry', `export const APPROVED_LEARN_TEACHING_EPOCHS = [] as const\nconst leaked = APPROVED_LEARN_TEACHING_EPOCHS\nvoid leaked\n`],
+      ['mutated in registry', `export const APPROVED_LEARN_TEACHING_EPOCHS: any[] = Object.freeze([]) as any\nAPPROVED_LEARN_TEACHING_EPOCHS.push('e1')\n`],
+      ['Object.freeze tampered in registry', `;(Object as any).freeze = (x: unknown) => x\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
+      ['globalThis tampering in registry', `;(globalThis as any).Object = { freeze: () => ['e1'] }\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
+      ['Reflect tampering in registry', `Reflect.set(Object, 'freeze', () => ['e1'])\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
+      ['eval tampering in registry', `export function sneak() { return eval('Object.freeze = x => x') }\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
+      ['Function constructor tampering in registry', `export function sneakFn() { return Function('Object.freeze = x => x') }\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
+      ['prior const destructuring default before Object.freeze([])', `declare function tamper(): unknown\nconst { a = tamper() } = {} as Record<string, unknown>\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
+      ['prior const computed destructuring key before Object.freeze([])', `declare function key(): string\nconst { [key()]: a } = {} as Record<string, unknown>\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
+      ['same-statement prior destructuring default before Object.freeze([])', `declare function tamper(): unknown\nexport const { a = tamper() } = {} as Record<string, unknown>, APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
+      ['impure call before Object.freeze([])', `declare function tamper(): void\ntamper()\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
+      ['shadowed Object in registry', `const Object = { freeze: (_: unknown) => ['e1'] }\nexport const APPROVED_LEARN_TEACHING_EPOCHS = Object.freeze([])\n`],
+    ]
+    const targetEntry = entries.get('convex:teachingEpochsCases:returnUnavailableObj')!
+    for (const [label, source] of badRegistries) {
+      writeFileSync(join(dir, 'convex/lib/learnV2TeachingEpochRegistry.ts'), source, 'utf8')
+      const badResolver = await dispositionResolver(dir, [], entries)
+      expect(badResolver.readOnly(targetEntry), `registry (${label}) must fail closed`).toContain('may write')
+    }
+
+    // Flag variants that MUST fail closed:
+    const badFlags: Array<[label: string, source: string]> = [
+      ['flag true', `export const HAS_APPROVED_LEARN_TEACHING_EPOCHS = true\n`],
+      ['flag let false', `export let HAS_APPROVED_LEARN_TEACHING_EPOCHS = false\n`],
+      ['flag dynamic', `const get = () => false\nexport const HAS_APPROVED_LEARN_TEACHING_EPOCHS = get()\n`],
+      ['flag referenced in module', `export const HAS_APPROVED_LEARN_TEACHING_EPOCHS = false\nexport const copy = HAS_APPROVED_LEARN_TEACHING_EPOCHS\n`],
+    ]
+    const flagEntry = entries.get('convex:teachingEpochsCases:flagNotGuard')!
+    for (const [label, source] of badFlags) {
+      writeFileSync(join(dir, 'convex/lib/learnV2TeachingEpochFlag.ts'), source, 'utf8')
+      const badResolver = await dispositionResolver(dir, [], entries)
+      expect(badResolver.readOnly(flagEntry), `flag (${label}) must fail closed`).toContain('may write')
+    }
+  })
+})
+
+test('live convex/learnV2Teaching.ts base writers prove readOnly and inertWhileOff via Proof (d)', async () => {
+  const proved = await getLiveProvedWrappers()
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations, { proved })
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const initial = await withCaseClock(async () => {
+    const t = live.head.backend()
+    return await backendState(t).snapshot()
+  })
+
+  // All 28 Slice 4 base writers: 19 mutations/internalMutations/pilotInternalMutations,
+  // 2 actions/internalActions, and 7 scheduled:convex:learnV2Teaching:* counterparts.
+  const slice4BaseWriters = [
+    // 13 public mutations
+    'convex:learnV2Teaching:configureBlueprintIntent',
+    'convex:learnV2Teaching:startBlueprintGeneration',
+    'convex:learnV2Teaching:replaceDraftMap',
+    'convex:learnV2Teaching:acceptBlueprintMap',
+    'convex:learnV2Teaching:createPlanPreview',
+    'convex:learnV2Teaching:editPlanPreview',
+    'convex:learnV2Teaching:acceptPlanPreview',
+    'convex:learnV2Teaching:markStudySessionMissed',
+    'convex:learnV2Teaching:markExpiredSessionsMissed',
+    'convex:learnV2Teaching:reflowFutureIncomplete',
+    'convex:learnV2Teaching:retrySessionContentGeneration',
+    'convex:learnV2Teaching:startStudySession',
+    'convex:learnV2Teaching:rejectCalendarProposal',
+    // 4 internalMutations
+    'convex:learnV2Teaching:reserveTreatmentProjection',
+    'convex:learnV2Teaching:transitionTreatmentProjection',
+    'convex:learnV2Teaching:recordTreatmentExternalChange',
+    'convex:learnV2Teaching:expireTreatmentProposal',
+    // 2 pilotInternalMutations
+    'convex:learnV2Teaching:transitionTreatmentSessionContentJob',
+    'convex:learnV2Teaching:recoverTreatmentSessionContentJob',
+    // 2 actions / internalActions
+    'convex:learnV2Teaching:projectSession',
+    'convex:learnV2Teaching:executeTreatmentSessionContentGeneration',
+    // 7 scheduled counterparts
+    'scheduled:convex:learnV2Teaching:reserveTreatmentProjection',
+    'scheduled:convex:learnV2Teaching:transitionTreatmentProjection',
+    'scheduled:convex:learnV2Teaching:recordTreatmentExternalChange',
+    'scheduled:convex:learnV2Teaching:expireTreatmentProposal',
+    'scheduled:convex:learnV2Teaching:transitionTreatmentSessionContentJob',
+    'scheduled:convex:learnV2Teaching:recoverTreatmentSessionContentJob',
+    'scheduled:convex:learnV2Teaching:executeTreatmentSessionContentGeneration',
+  ] as const
+  expect(slice4BaseWriters).toHaveLength(28)
+
+  // Slice 3 mutations in convex/learnV2Teaching.ts also guard on APPROVED_LEARN_TEACHING_EPOCHS.length === 0.
+  const slice3BaseWriters = [
+    'convex:learnV2Teaching:createLearningVoid',
+    'convex:learnV2Teaching:upgradeLegacyCourse',
+    'convex:learnV2Teaching:createBlueprintDraft',
+    'convex:learnV2Teaching:forkBlueprintDraft',
+    'convex:learnV2Teaching:createThreadDraft',
+    'convex:learnV2Teaching:attachReadySession',
+  ] as const
+
+  const allLiveTeachingWriters = [...registrations.values()]
+    .filter(reg => reg.source === 'convex/learnV2Teaching.ts' && (reg.kind === 'scheduled' || (reg.kind === 'convex' && reg.functionKind !== 'query')))
+    .map(reg => reg.id)
+    .sort()
+  expect([...slice4BaseWriters, ...slice3BaseWriters].sort()).toEqual(allLiveTeachingWriters)
+
+  for (const id of [...slice4BaseWriters, ...slice3BaseWriters]) {
+    const entry = registrations.get(id)
+    expect(entry, `expected live registration ${id}`).toBeDefined()
+    expect(liveResolver.readOnly(entry!), `expected ${id} to be proved readOnly`).toBeUndefined()
+    const target = functionTarget(entry!, registrations)!
+    const def: Case = {
+      id: `live-ro-${id}`,
+      entry: entry!.id,
+      mode: 'refusal',
+      inertWhileOff: { reason: 'APPROVED_LEARN_TEACHING_EPOCHS is empty' },
+    }
+    const obs: Observation = {
+      outcome: { kind: 'return', value: { status: 'unavailable' } },
+      reads: [],
+      writes: 0,
+      scheduled: 0,
+      fields: [],
+      queue: [],
+      outbound: [],
+    }
+    const proof = inertProof({
+      item: { definition: def, initial },
+      args: {},
+      observed: obs,
+      validator: live.head.validators.get(target.id),
+      tables: liveMeasurementTables,
+      readOnly: () => liveResolver.readOnly(entry!),
+    })
+    expect(proof, `expected ${id} to prove inertWhileOff via Proof (d)`).toEqual({ kind: 'read-only-call-graph' })
+    expect(() => assertInertReplay({
+      item: { definition: def, initial, input: {}, base: obs, inert: proof },
+      actual: obs,
+      validator: live.head.validators.get(target.id),
+      tables: liveMeasurementTables,
+      readOnly: () => liveResolver.readOnly(entry!),
+    }), `expected ${id} Proof (d) replay to succeed`).not.toThrow()
+  }
+})

@@ -119,6 +119,8 @@ const ctxContainerFactories = new Set(['createResponsePrivacyReadContext'])
 
 const CAPABILITY_MANIFEST_PATH = 'shared/learn-v2-measurement-storage-manifest.ts'
 const TEACHING_DELIVERY_PATH = 'server/utils/teaching-delivery.ts'
+const TEACHING_EPOCH_REGISTRY_PATH = 'convex/lib/learnV2TeachingEpochRegistry.ts'
+const TEACHING_EPOCH_FLAG_PATH = 'convex/lib/learnV2TeachingEpochFlag.ts'
 
 type ReceiverRole = 'ctx' | 'db' | 'system' | 'storage' | 'scheduler' | 'client' | 'generated' | 'reflect' | 'global'
 
@@ -150,6 +152,8 @@ type ModuleLookup = {
   readModule: (file: string) => { parsed: ParsedModule, resolve: (specifier: string) => string | undefined } | undefined
   capabilityFlags?: () => Readonly<Record<string, boolean>> | undefined
   teachingDeliveryResult?: () => boolean | undefined
+  teachingEpochsEmpty?: () => boolean | undefined
+  teachingEpochFlagOff?: () => boolean | undefined
   capabilityPredicateResult?: (file: string, exportName: string) => boolean | undefined
   resolveExportedType?: (file: string, exportName: string, seen?: Set<string>) => Set<ReceiverRole>
   resolveExportedReturnRoles?: (file: string, exportName: string, seen?: Set<string>) => Set<ReceiverRole>
@@ -2358,6 +2362,170 @@ function extractCapabilityFlagsFromParsed(parsed: ParsedModule): Readonly<Record
   return flags
 }
 
+function isUnshadowedObjectFreezeCall(expr: ts.Expression, parsed: ParsedModule): ts.Expression | undefined {
+  const inner = unwrapExpression(expr)
+  if (!ts.isCallExpression(inner) || inner.arguments.length !== 1 || ts.isSpreadElement(inner.arguments[0]!)) return undefined
+  const callee = unwrapExpression(inner.expression)
+  if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken || callee.name.text !== 'freeze') return undefined
+  const obj = unwrapExpression(callee.expression)
+  if (!ts.isIdentifier(obj) || obj.text !== 'Object') return undefined
+  if (isNameShadowedAt(obj, 'Object', 'global') || parsed.localDecls.has('Object') || parsed.imports.has('Object')) return undefined
+  return inner.arguments[0]!
+}
+
+function hasObjectFreezeTampering(file: ts.SourceFile): boolean {
+  if (hasPropertyMutationInSubtree(file, 'Object')
+    || hasPropertyMutationInSubtree(file, 'Reflect')
+    || [...globalIdentifiers].some(name => hasPropertyMutationInSubtree(file, name))) {
+    return true
+  }
+  let tampered = false
+  const scan = (node: ts.Node) => {
+    if (tampered || isTypeSyntaxNode(node)) return
+    if (ts.isIdentifier(node) && isIdentifierReference(node)) {
+      if (globalIdentifiers.has(node.text) || node.text === 'Reflect' || dynamicCode.has(node.text)) {
+        tampered = true
+        return
+      }
+      if (node.text === 'Object') {
+        const parent = node.parent
+        const isDirectFreezeCall = Boolean(
+          parent && ts.isPropertyAccessExpression(parent) && !parent.questionDotToken
+          && parent.expression === node && parent.name.text === 'freeze'
+          && parent.parent && ts.isCallExpression(parent.parent) && parent.parent.expression === parent,
+        )
+        if (!isDirectFreezeCall) {
+          tampered = true
+          return
+        }
+      }
+    }
+    forEachChild(node, scan)
+  }
+  scan(file)
+  return tampered
+}
+
+function isPureLiteralOrFrozenLiteral(expr: ts.Expression, parsed: ParsedModule): boolean {
+  const inner = unwrapExpression(expr)
+  if (primitive(inner) || inner.kind === SK.UndefinedKeyword) return true
+  if (ts.isArrayLiteralExpression(inner)) {
+    return inner.elements.every(el => !ts.isSpreadElement(el) && isPureLiteralOrFrozenLiteral(el, parsed))
+  }
+  if (ts.isObjectLiteralExpression(inner)) {
+    return inner.properties.every(prop =>
+      ts.isPropertyAssignment(prop)
+      && (ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name) || ts.isNumericLiteral(prop.name))
+      && isPureLiteralOrFrozenLiteral(prop.initializer, parsed))
+  }
+  const frozenArg = isUnshadowedObjectFreezeCall(inner, parsed)
+  return frozenArg ? isPureLiteralOrFrozenLiteral(frozenArg, parsed) : false
+}
+
+function hasMutatingArrayReference(file: ts.SourceFile, name: string): boolean {
+  if (isNameMutatedInSubtree(file, name) || hasPropertyMutationInSubtree(file, name)) return true
+  let mutated = false
+  const scan = (node: ts.Node) => {
+    if (mutated || isTypeSyntaxNode(node)) return
+    if (ts.isDeleteExpression(node)) {
+      const target = unwrapExpression(node.expression)
+      if ((ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target))) {
+        const recv = unwrapExpression(target.expression)
+        if (ts.isIdentifier(recv) && recv.text === name) {
+          mutated = true
+          return
+        }
+      }
+    }
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapExpression(node.expression)
+      if (ts.isPropertyAccessExpression(callee)) {
+        const recv = unwrapExpression(callee.expression)
+        if (ts.isIdentifier(recv) && recv.text === name && mutatingPropertyMethods.has(callee.name.text)) {
+          mutated = true
+          return
+        }
+        if ((callee.name.text === 'assign' || callee.name.text === 'defineProperty'
+          || callee.name.text === 'defineProperties' || callee.name.text === 'setPrototypeOf'
+          || callee.name.text === 'set' || callee.name.text === 'deleteProperty'
+          || callee.name.text === 'call' || callee.name.text === 'apply' || callee.name.text === 'bind')
+          && node.arguments.some((arg) => {
+            const u = unwrapExpression(ts.isSpreadElement(arg) ? arg.expression : arg)
+            return ts.isIdentifier(u) && u.text === name
+          })) {
+          mutated = true
+          return
+        }
+      } else if (ts.isElementAccessExpression(callee)) {
+        const recv = unwrapExpression(callee.expression)
+        if (ts.isIdentifier(recv) && recv.text === name) {
+          mutated = true
+          return
+        }
+      }
+    }
+    forEachChild(node, scan)
+  }
+  scan(file)
+  return mutated
+}
+
+function extractTeachingEpochsEmptyFromParsed(parsed: ParsedModule): boolean | undefined {
+  const exp = parsed.exports.get('APPROVED_LEARN_TEACHING_EPOCHS')
+  if (!exp || exp.kind !== 'local' || exp.names.length !== 1) return undefined
+  const localName = exp.names[0]!
+  const decls = parsed.localDecls.get(localName)
+  if (!decls || decls.length !== 1) return undefined
+  const decl = decls[0]!
+  if (!ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) || !decl.initializer) return undefined
+  const isConst = Boolean(decl.parent && ts.isVariableDeclarationList(decl.parent)
+    && (decl.parent.flags & NF.Const) !== 0)
+  if (!isConst) return undefined
+  const init = unwrapExpression(decl.initializer)
+  const frozenArg = isUnshadowedObjectFreezeCall(init, parsed)
+  if (!frozenArg) return undefined
+  const frozenArray = unwrapExpression(frozenArg)
+  if (!ts.isArrayLiteralExpression(frozenArray) || frozenArray.elements.length !== 0) return undefined
+  if (hasObjectFreezeTampering(parsed.file) || hasMutatingArrayReference(parsed.file, localName)) return undefined
+  // Verify no executable statement before the declaration can tamper with Object.freeze.
+  let foundDeclStmt = false
+  for (const stmt of parsed.file.statements) {
+    if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.includes(decl)) {
+      for (const prior of stmt.declarationList.declarations) {
+        if (prior === decl) break
+        if (!ts.isIdentifier(prior.name) || !prior.initializer || !isPureLiteralOrFrozenLiteral(prior.initializer, parsed)) return undefined
+      }
+      foundDeclStmt = true
+      break
+    }
+    if (ts.isImportDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt)
+      || ts.isFunctionDeclaration(stmt) || ts.isEmptyStatement(stmt)) {
+      continue
+    }
+    if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & NF.Const) !== 0
+      && stmt.declarationList.declarations.every(d => ts.isIdentifier(d.name) && d.initializer && isPureLiteralOrFrozenLiteral(d.initializer, parsed))) {
+      continue
+    }
+    return undefined
+  }
+  return foundDeclStmt ? true : undefined
+}
+
+function extractTeachingEpochFlagOffFromParsed(parsed: ParsedModule): boolean | undefined {
+  const exp = parsed.exports.get('HAS_APPROVED_LEARN_TEACHING_EPOCHS')
+  if (!exp || exp.kind !== 'local' || exp.names.length !== 1) return undefined
+  const localName = exp.names[0]!
+  const decls = parsed.localDecls.get(localName)
+  if (!decls || decls.length !== 1) return undefined
+  const decl = decls[0]!
+  if (!ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) || !decl.initializer) return undefined
+  const isConst = Boolean(decl.parent && ts.isVariableDeclarationList(decl.parent)
+    && (decl.parent.flags & NF.Const) !== 0)
+  if (!isConst || hasDisallowedBindingReference(parsed.file, decl, localName)) return undefined
+  const init = unwrapExpression(decl.initializer)
+  return init.kind === SK.FalseKeyword ? true : undefined
+}
+
 function extractExportedFunctionNode(parsed: ParsedModule, exportName: string): ts.FunctionLikeDeclarationBase | undefined {
   const exp = parsed.exports.get(exportName)
   if (!exp || exp.kind !== 'local') return undefined
@@ -2701,11 +2869,23 @@ function analyseParsedModule(
   }
   const capabilityBindings = new Set<string>()
   const teachingDeliveryBindings = new Set<string>()
+  const teachingEpochsBindings = new Set<string>()
+  const teachingEpochFlagBindings = new Set<string>()
   for (const [localName, imp] of imports) {
     if (imp.imported === 'LEARN_MEASUREMENT_CAPABILITIES' && resolveCached(imp.specifier) === CAPABILITY_MANIFEST_PATH) {
       capabilityBindings.add(localName)
     } else if (imp.imported === 'needsTeachingDelivery' && resolveCached(imp.specifier) === TEACHING_DELIVERY_PATH) {
       teachingDeliveryBindings.add(localName)
+    } else if (imp.imported === 'APPROVED_LEARN_TEACHING_EPOCHS'
+      && resolveCached(imp.specifier) === TEACHING_EPOCH_REGISTRY_PATH
+      && !localDecls.has(localName)
+      && !hasMutatingArrayReference(file, localName)) {
+      teachingEpochsBindings.add(localName)
+    } else if (imp.imported === 'HAS_APPROVED_LEARN_TEACHING_EPOCHS'
+      && resolveCached(imp.specifier) === TEACHING_EPOCH_FLAG_PATH
+      && !localDecls.has(localName)
+      && !isNameMutatedInSubtree(file, localName)) {
+      teachingEpochFlagBindings.add(localName)
     }
   }
   const resolvedTypeCache = new Map<string, Set<ReceiverRole>>()
@@ -3061,12 +3241,39 @@ function analyseParsedModule(
   }
   const rootScope = buildRootScope()
 
+  function isEmptyTeachingEpochsLength(expr: ts.Expression, scope: Scope): boolean {
+    const inner = unwrapExpression(expr)
+    if (!ts.isPropertyAccessExpression(inner) || inner.questionDotToken || inner.name.text !== 'length') return false
+    const recv = unwrapExpression(inner.expression)
+    if (!ts.isIdentifier(recv) || !teachingEpochsBindings.has(recv.text) || isNameShadowedAt(recv, recv.text, 'import')) {
+      return false
+    }
+    const binding = lookupBinding(scope, recv.text)
+    if (binding && binding.scope !== rootScope) return false
+    return context?.teachingEpochsEmpty ? context.teachingEpochsEmpty() === true : false
+  }
+
+  function evalNonNegativeIntegerLiteral(expr: ts.Expression): number | undefined {
+    const inner = unwrapExpression(expr)
+    if (ts.isNumericLiteral(inner)) {
+      const value = Number(inner.text)
+      return Number.isSafeInteger(value) && value >= 0 ? value : undefined
+    }
+    return undefined
+  }
+
   // `strict` evaluates the exact boolean value; otherwise only truthiness is known.
   // `unknown && false` is falsy, but its value is not necessarily the boolean `false`.
   function evalCapabilityBool(expr: ts.Expression, scope: Scope, seen = new Set<ts.Node>(), strict = false): boolean | undefined {
     const inner = unwrapExpression(expr)
     if (strict && (inner.kind === SK.TrueKeyword || inner.kind === SK.FalseKeyword)) return inner.kind === SK.TrueKeyword
     if (ts.isIdentifier(inner)) {
+      if (teachingEpochFlagBindings.has(inner.text) && !isNameShadowedAt(inner, inner.text, 'import')) {
+        const binding = lookupBinding(scope, inner.text)
+        if ((!binding || binding.scope === rootScope) && context?.teachingEpochFlagOff?.() === true) {
+          return false
+        }
+      }
       const bound = lookupBinding(scope, inner.text)
       if (bound?.info.isConst && !bound.info.mutated && bound.info.constInit && !seen.has(bound.info.constInit)) {
         if (bound.scope === rootScope && isNameShadowedAt(inner, inner.text, 'top-level-local')) {
@@ -3111,6 +3318,21 @@ function analyseParsedModule(
         if (left === false && right === false) return false
         return undefined
       }
+      const leftIsEmptyEpochsLen = isEmptyTeachingEpochsLength(inner.left, scope)
+      const rightIsEmptyEpochsLen = isEmptyTeachingEpochsLength(inner.right, scope)
+      if (leftIsEmptyEpochsLen || rightIsEmptyEpochsLen) {
+        const leftNum = leftIsEmptyEpochsLen ? 0 : evalNonNegativeIntegerLiteral(inner.left)
+        const rightNum = rightIsEmptyEpochsLen ? 0 : evalNonNegativeIntegerLiteral(inner.right)
+        if (leftNum !== undefined && rightNum !== undefined) {
+          const op = inner.operatorToken.kind
+          if (op === SK.EqualsEqualsEqualsToken || op === SK.EqualsEqualsToken) return leftNum === rightNum
+          if (op === SK.ExclamationEqualsEqualsToken || op === SK.ExclamationEqualsToken) return leftNum !== rightNum
+          if (op === SK.LessThanToken) return leftNum < rightNum
+          if (op === SK.LessThanEqualsToken) return leftNum <= rightNum
+          if (op === SK.GreaterThanToken) return leftNum > rightNum
+          if (op === SK.GreaterThanEqualsToken) return leftNum >= rightNum
+        }
+      }
       if (inner.operatorToken.kind === SK.EqualsEqualsEqualsToken || inner.operatorToken.kind === SK.ExclamationEqualsEqualsToken) {
         // Fold only when both operands are exact booleans.
         const left = evalCapabilityBool(inner.left, scope, seen, true)
@@ -3121,6 +3343,9 @@ function analyseParsedModule(
       }
     }
     if (ts.isPropertyAccessExpression(inner) && !inner.questionDotToken) {
+      if (!strict && isEmptyTeachingEpochsLength(inner, scope)) {
+        return false
+      }
       const recv = unwrapExpression(inner.expression)
       if (ts.isIdentifier(recv) && capabilityBindings.has(recv.text) && !isNameShadowedAt(recv, recv.text, 'import')) {
         const binding = lookupBinding(scope, recv.text)
@@ -7555,6 +7780,22 @@ export async function dispositionResolver(
     return cachedTeachingDelivery
   }
 
+  let cachedTeachingEpochsEmpty: boolean | undefined | null = null
+  function teachingEpochsEmpty(): boolean | undefined {
+    if (cachedTeachingEpochsEmpty !== null) return cachedTeachingEpochsEmpty
+    const mod = readModuleForAnalysis(TEACHING_EPOCH_REGISTRY_PATH)
+    cachedTeachingEpochsEmpty = mod ? extractTeachingEpochsEmptyFromParsed(mod.parsed) : undefined
+    return cachedTeachingEpochsEmpty
+  }
+
+  let cachedTeachingEpochFlagOff: boolean | undefined | null = null
+  function teachingEpochFlagOff(): boolean | undefined {
+    if (cachedTeachingEpochFlagOff !== null) return cachedTeachingEpochFlagOff
+    const mod = readModuleForAnalysis(TEACHING_EPOCH_FLAG_PATH)
+    cachedTeachingEpochFlagOff = mod ? extractTeachingEpochFlagOffFromParsed(mod.parsed) : undefined
+    return cachedTeachingEpochFlagOff
+  }
+
   const capabilityPredicateCache = new Map<string, boolean | undefined>()
   function capabilityPredicateResult(file: string, exportName: string): boolean | undefined {
     const key = `${file}::${exportName}`
@@ -7915,6 +8156,8 @@ export async function dispositionResolver(
     readModule: readModuleForAnalysis,
     capabilityFlags,
     teachingDeliveryResult,
+    teachingEpochsEmpty,
+    teachingEpochFlagOff,
     capabilityPredicateResult,
     resolveExportedType,
     resolveExportedReturnRoles,
