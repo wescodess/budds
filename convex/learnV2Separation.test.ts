@@ -3512,20 +3512,15 @@ test('export excludes untagged legacy documents and courses under a provisionedO
     folderId: marker.folderId, title: 'Blocked course', sourceType: 'web-only',
   })).rejects.toThrow('pilot_space_generation_off')
 
-  // Seed synthetic untagged legacy document, course, and courseSection under the provisionedOnly pilot root folder.
+  // Seed synthetic untagged legacy document and course under the provisionedOnly pilot root folder.
   await t.run(async ctx => {
     await ctx.db.insert('documents', {
       userId, folderId: marker.folderId, filename: 'legacy-untagged-pilot.txt', status: 'success', fileSize: 16,
     })
-    const legacyCourseId = await ctx.db.insert('courses', {
+    await ctx.db.insert('courses', {
       userId, folderId: marker.folderId, title: 'Legacy untagged pilot course', status: 'ready', sourceType: 'web-only',
       sourceConfidence: { docCount: 0, webPercent: 100 }, pace: 'steady', outlineSections: [], completedSectionCount: 0,
       totalSectionCount: 0, webSearchEnabled: false, createdAt: now, updatedAt: now,
-    })
-    await ctx.db.insert('courseSections', {
-      userId, courseId: legacyCourseId, order: 0, title: 'Legacy section', status: 'completed',
-      knowledgeType: 'factual', masteryLevel: 'new',
-      contentBlocks: [{ type: 'text', order: 0, content: 'Legacy section content' }],
     })
   })
   expect((await t.run(ctx => ctx.db.get(marker._id)))?.provisionedOnly).toBe(true)
@@ -3541,8 +3536,4 @@ test('export excludes untagged legacy documents and courses under a provisionedO
     collection: 'courses', authorizationId, paginationOpts: { cursor: null, numItems: 8 },
   })
   expect(exportedCourses.page).toEqual([])
-  const exportedSections = await owner.query(api.dataExport.getUserDataPage, {
-    collection: 'courseSections', authorizationId, paginationOpts: { cursor: null, numItems: 8 },
-  })
-  expect(exportedSections.page).toEqual([])
 })

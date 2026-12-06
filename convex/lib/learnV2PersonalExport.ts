@@ -74,7 +74,7 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
     const pilot = await ownerPilotMarker(ctx, userId)
     const archiveExcludedFolderDigest = pilot && !args.documentId && inventory.hasFolderContent
       ? await archiveFolderDigest(pilot.folderId) : undefined
-    const archivePilotPartition = pilot && archiveExcludedFolderDigest === undefined ? true as const : undefined
+    const archivePilotPartition = pilot && (pilot.provisionedOnly || archiveExcludedFolderDigest === undefined) ? true as const : undefined
     const previous = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', completeReceiptHash)).order('desc').take(8)
     const reusable = previous.find(row => row.policyVersion === PERSONAL_EXPORT_POLICY && row.provenanceVersion === PERSONAL_EXPORT_POLICY
       && row.status === 'granted' && row.projectionDigest === inventory.digest
@@ -140,11 +140,12 @@ export async function requirePersonalExportAuthorization(ctx: QueryCtx, userId: 
   if (authorization.projectionDigest !== full.digest && (!documentId || authorization.projectionDigest !== (await inventoryDigest(ctx, userId, documentId)).digest)) {
     throw new ConvexError({ code: 'personal_export_inventory_changed', message: 'Export authorization unavailable' })
   }
-  const { archiveExcludedFolderDigest } = authorization
+  const { archiveExcludedFolderDigest, archivePilotPartition } = authorization
   return {
     pilotPartition: archiveUsesPilotPartition(authorization),
     ordinaryCourseId: full.ordinaryCourseId,
     folderScopeVerified: true,
+    courseScopeVerified: archiveExcludedFolderDigest === undefined || archivePilotPartition === true ? true : undefined,
     excludesFolder: archiveExcludedFolderDigest === undefined ? undefined
       : async folderId => await archiveFolderDigest(folderId) === archiveExcludedFolderDigest,
   }
