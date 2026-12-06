@@ -86,7 +86,7 @@ test.each(pilotSetups)(`${ORDINARY_PARITY_TEST} stale audio reconciliation match
   const before = hasPilot ? null : await captureOrdinaryState(t)
   const measured = await t.mutation(ctx => measure(ctx, () => ctx.runMutation(internal.audioOverviewJobs.reconcileStale, {})))
   if (before) expectOrdinaryEffects('worker:ordinaryStaleAudioReconciliation', before, await captureOrdinaryState(t))
-  expectWorkerParity('ordinaryStaleAudioReconciliation', measured, devGolden.ordinaryStaleAudioReconciliation, hasPilot)
+  expectWorkerParity('ordinaryStaleAudioReconciliation', measured, devGolden.ordinaryStaleAudioReconciliation, hasPilot, 1)
   expect(await t.run(ctx => ctx.db.get(jobId))).toMatchObject({ status: 'failed', stage: 'failed' })
   expect(await t.run(ctx => ctx.db.get(taskId))).toMatchObject({ status: 'failed' })
 })
@@ -99,7 +99,7 @@ test.each(pilotSetups)(`${ORDINARY_PARITY_TEST} multiple stale audio jobs match 
   const before = hasPilot ? null : await captureOrdinaryState(t)
   const measured = await t.mutation(ctx => measure(ctx, () => ctx.runMutation(internal.audioOverviewJobs.reconcileStale, {})))
   if (before) expectOrdinaryEffects('worker:ordinaryStaleAudioBatch', before, await captureOrdinaryState(t))
-  expectWorkerParity('ordinaryStaleAudioBatch', measured, devGolden.ordinaryStaleAudioBatch, hasPilot)
+  expectWorkerParity('ordinaryStaleAudioBatch', measured, devGolden.ordinaryStaleAudioBatch, hasPilot, 1)
   for (const { jobId, taskId } of [first, second]) {
     expect(await t.run(ctx => ctx.db.get(jobId))).toMatchObject({ status: 'failed', stage: 'failed' })
     expect(await t.run(ctx => ctx.db.get(taskId))).toMatchObject({ status: 'failed' })
@@ -136,8 +136,22 @@ test('stale audio reconciliation shares one retirement range across legacy rows'
     await owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: pilotId! })
   }
   const measured = await t.mutation(ctx => measure(ctx, () => ctx.runMutation(internal.audioOverviewJobs.reconcileStale, {})))
-  expect(measured).toMatchObject({ ranges: devGolden.ordinaryStaleAudioBatch.ranges + 1, writes: 2, result: { failed: 2 } })
+  expect(measured).toMatchObject({ ranges: devGolden.ordinaryStaleAudioBatch.ranges + 2, writes: 2, result: { failed: 2 } })
   for (const { taskId } of [first, second]) expect(await t.run(ctx => ctx.db.get(taskId))).toMatchObject({ status: 'pending' })
+})
+
+test('stale audio reconciliation leaves a pre-existing untagged retiring membership untouched', async () => {
+  const { t, owner, pilotId, jobId, taskId } = await staleAudioJob(true)
+  await t.run(async ctx => {
+    const marker = (await ctx.db.query('learnPilotFolderTombstones').withIndex('by_learningVoidId', q => q.eq('learningVoidId', pilotId!)).unique())!
+    await ctx.db.insert('learnPilotRetirementRows', { markerId: marker._id, table: 'audioOverviewJobs', rowId: jobId, deleted: false })
+  })
+  await owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: pilotId! })
+  expect(await t.mutation(internal.audioOverviewJobs.reconcileStale, {})).toEqual({ failed: 0 })
+  const job = await t.run(ctx => ctx.db.get(jobId))
+  expect(job).toMatchObject({ status: 'accepted' })
+  expect(job?.pilotScoped).toBeUndefined()
+  expect(await t.run(ctx => ctx.db.get(taskId))).toMatchObject({ status: 'pending' })
 })
 
 test.each(pilotSetups)(`${ORDINARY_PARITY_TEST} registered ordinary assignment work matches pinned dev cost with pilot=%s`, async hasPilot => {
