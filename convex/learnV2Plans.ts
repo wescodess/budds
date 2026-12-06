@@ -38,6 +38,7 @@ const MAX_SESSIONS = 600
 const MAX_AVAILABILITY_WINDOWS = 28
 const MAX_BLACKOUT_DATES = 90
 const MAX_REVIEW_INTERVALS = 4
+const INITIAL_SESSION_GENERATION_FALLBACK_MS = 5 * 60_000
 const schedulingReceipt = v.object({
   _id: v.optional(v.union(v.id('studyPlanRevisions'), v.id('studySessions'))), status: v.optional(disclosureLiterals(['draft', 'accepted', 'missed', 'unavailable'])),
   reasonCode: v.optional(disclosureLiterals(['evidence_unavailable', 'live_measurement_work'])),
@@ -73,6 +74,82 @@ async function supportedSourceIds(ctx: MutationCtx, userId: string, objectiveId:
   }
   const unique = [...new Map(sourceIds.map(id => [String(id), id])).values()].sort((a, b) => String(a).localeCompare(String(b)))
   return unique
+}
+
+async function scheduleOrderedSessionContentJobs(
+  ctx: MutationCtx,
+  params: {
+    userId: string
+    learningVoidId: Id<'learningVoids'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    studyPlanRevisionId: Id<'studyPlanRevisions'>
+    expectedVoidRevision: number
+    expectedBlueprintRecordRevision: number | undefined
+    now: number
+    sessions: Array<{
+      id: Id<'studySessions'>
+      objectiveId: Id<'learnObjectives'>
+      revision: number
+      idempotencyKey: string
+    }>
+  },
+) {
+  const created: Id<'learnJobs'>[] = []
+  for (const session of params.sessions) {
+    const supportIds = await supportedSourceIds(ctx, params.userId, session.objectiveId)
+    const inputDigest = await digest({
+      planRevisionId: String(params.studyPlanRevisionId),
+      sessionId: String(session.id),
+      sessionRevision: session.revision,
+      objectiveId: String(session.objectiveId),
+      sourceIds: supportIds.map(String).sort(),
+    })
+    const jobId = await ctx.db.insert('learnJobs', {
+      userId: params.userId,
+      learningVoidId: params.learningVoidId,
+      blueprintRevisionId: params.blueprintRevisionId,
+      studyPlanRevisionId: params.studyPlanRevisionId,
+      studySessionId: session.id,
+      type: 'session_content_generation',
+      status: 'queued',
+      revision: 1,
+      idempotencyKey: session.idempotencyKey,
+      requestFingerprint: inputDigest,
+      inputDigest,
+      expectedVoidRevision: params.expectedVoidRevision,
+      expectedBlueprintRecordRevision: params.expectedBlueprintRecordRevision,
+      expectedSessionRevision: session.revision,
+      attempts: 0,
+      dispatchSupportingSourceSnapshotIds: supportIds,
+      providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true',
+      providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined,
+      providerPolicyVersion: 'learn-v2.session-content-provider.v1',
+      createdAt: params.now,
+      updatedAt: params.now,
+    })
+    created.push(jobId)
+  }
+  const [firstJobId, secondJobId] = created
+  if (!firstJobId) return
+  await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, {
+    tokenIdentifier: params.userId,
+    jobId: firstJobId,
+    expectedRevision: 1,
+  })
+  if (secondJobId) {
+    const fallbackScheduledId = await ctx.scheduler.runAfter(
+      INITIAL_SESSION_GENERATION_FALLBACK_MS,
+      internal.learnV2SessionContent.executeSessionContentGeneration,
+      {
+        tokenIdentifier: params.userId,
+        jobId: secondJobId,
+        expectedRevision: 1,
+        fallback: true,
+      },
+    )
+    await ctx.db.patch(firstJobId, { followUpJobId: secondJobId })
+    await ctx.db.patch(secondJobId, { fallbackScheduledId })
+  }
 }
 
 const schedulingInputValidator = v.object({
@@ -251,14 +328,22 @@ export const acceptPlanPreview = mutation({
     for (const placement of result.placements) initialSessionIds.push(await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: planRevision._id, primaryObjectiveId: placement.objectiveId as Id<'learnObjectives'>, placementId: placement.id, status: 'planned', revision: 1, scheduledStartAt: placement.startUtcMs, scheduledEndAt: placement.endUtcMs, timezone: planRevision.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind, schedulingPriority: placement.priority, schedulerVersion: planRevision.schedulerVersion }))
     await observePilotTodayRouteLoss(ctx, userId)
     const firstTwo = initialSessionIds.map((id, index) => ({ id, at: result.placements[index]!.startUtcMs })).sort((a, b) => a.at - b.at || String(a.id).localeCompare(String(b.id))).slice(0, 2)
+    const initialSessions: Array<{ id: Id<'studySessions'>, objectiveId: Id<'learnObjectives'>, revision: number, idempotencyKey: string }> = []
     for (const [index, item] of firstTwo.entries()) {
       const session = await ctx.db.get(item.id)
       if (!session) throw new Error('Session shell disappeared')
-      const supportIds = await supportedSourceIds(ctx, userId, session.primaryObjectiveId)
-      const inputDigest = await digest({ planRevisionId: String(planRevision._id), sessionId: String(session._id), sessionRevision: session.revision, objectiveId: String(session.primaryObjectiveId), sourceIds: supportIds.map(String).sort() })
-      const jobId = await ctx.db.insert('learnJobs', { userId, learningVoidId: learningVoid._id, blueprintRevisionId: blueprint._id, studyPlanRevisionId: planRevision._id, studySessionId: session._id, type: 'session_content_generation', status: 'queued', revision: 1, idempotencyKey: `session-content:${planRevision._id}:${index}`, requestFingerprint: inputDigest, inputDigest, expectedVoidRevision: learningVoid.revision + 1, expectedBlueprintRecordRevision: blueprint.recordRevision, expectedSessionRevision: 1, attempts: 0, dispatchSupportingSourceSnapshotIds: supportIds, providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true', providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.session-content-provider.v1', createdAt: now, updatedAt: now })
-      await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, { tokenIdentifier: userId, jobId, expectedRevision: 1 })
+      initialSessions.push({ id: session._id, objectiveId: session.primaryObjectiveId, revision: session.revision, idempotencyKey: `session-content:${planRevision._id}:${index}` })
     }
+    await scheduleOrderedSessionContentJobs(ctx, {
+      userId,
+      learningVoidId: learningVoid._id,
+      blueprintRevisionId: blueprint._id,
+      studyPlanRevisionId: planRevision._id,
+      expectedVoidRevision: learningVoid.revision + 1,
+      expectedBlueprintRecordRevision: blueprint.recordRevision,
+      now,
+      sessions: initialSessions,
+    })
     const response = { _id: planRevision._id, status: 'accepted' as const, voidStatus: 'scheduled' as const, sessionCount: result.placements.length, recordRevision: (planRevision.recordRevision ?? 0) + 1 }
     await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: planRevision._id, reasonCode: 'preview_accepted', details: { blueprintRevisionId: planRevision.blueprintRevisionId, schedulerVersion: planRevision.schedulerVersion, timezone: planRevision.timezone }, nowUtcMs: now })
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'acceptPlanPreview', requestFingerprint, response, nowUtcMs: now })
@@ -669,12 +754,22 @@ const reflow = {
       if (session.status === 'ready' || session.status === 'planned') generationCandidates.push({ id: successorSessionId, objectiveId: session.primaryObjectiveId, revision: session.status === 'ready' ? 1 : session.revision, scheduledStartAt: session.scheduledStartAt })
     }
     if (plan.blueprintRevisionId) {
-      for (const session of generationCandidates.sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || String(a.id).localeCompare(String(b.id))).slice(0, 2)) {
-        const sourceIds = await supportedSourceIds(ctx, userId, session.objectiveId)
-        const inputDigest = await digest({ planRevisionId: String(successorId), sessionId: String(session.id), sessionRevision: session.revision, objectiveId: String(session.objectiveId), sourceIds: sourceIds.map(String).sort() })
-        const jobId = await ctx.db.insert('learnJobs', { userId, learningVoidId: learningVoid._id, blueprintRevisionId: plan.blueprintRevisionId, studyPlanRevisionId: successorId, studySessionId: session.id, type: 'session_content_generation', status: 'queued', revision: 1, idempotencyKey: `session-content:${successorId}:${session.id}`, requestFingerprint: inputDigest, inputDigest, expectedVoidRevision: learningVoid.revision, expectedBlueprintRecordRevision: plan.blueprintRecordRevision, expectedSessionRevision: session.revision, attempts: 0, dispatchSupportingSourceSnapshotIds: sourceIds, providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true', providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.session-content-provider.v1', createdAt: now, updatedAt: now })
-        await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, { tokenIdentifier: userId, jobId, expectedRevision: 1 })
-      }
+      const ordered = generationCandidates.sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || String(a.id).localeCompare(String(b.id))).slice(0, 2)
+      await scheduleOrderedSessionContentJobs(ctx, {
+        userId,
+        learningVoidId: learningVoid._id,
+        blueprintRevisionId: plan.blueprintRevisionId,
+        studyPlanRevisionId: successorId,
+        expectedVoidRevision: learningVoid.revision,
+        expectedBlueprintRecordRevision: plan.blueprintRecordRevision,
+        now,
+        sessions: ordered.map(session => ({
+          id: session.id,
+          objectiveId: session.objectiveId,
+          revision: session.revision,
+          idempotencyKey: `session-content:${successorId}:${session.id}`,
+        })),
+      })
     }
     await ctx.db.patch(plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
     await ctx.db.patch(planRoot._id, { activeRevisionId: successorId,

@@ -1,0 +1,50 @@
+{
+  "effects": {
+    "acceptPlanPreview": {
+      "issue": "#656",
+      "decision": "#644 item A2 (2026-12-03)",
+      "reason": "Ordinary plan acceptance chains lesson 2 behind lesson 1 with one bounded 5-minute fallback (patches followUpJobId on job 1 and fallbackScheduledId on job 2; schedules job 1 immediately and job 2 fallback at +300000ms).",
+      "expected": {
+        "documents": "4c127c260bbe0160aa7f7eb7ef520d2209b5c39b74f8497a7d99e93e506ec448",
+        "scheduled": "d6d512afb6efb240d56b79e03731e03f8f915f55c41b21a71df20e422b602202"
+      }
+    },
+    "initialSessionGenerationWorkflow": {
+      "issue": "#656",
+      "decision": "#644 item A2 (2026-12-03)",
+      "reason": "Completing lesson 1 cancels the pending 5-minute fallback and chains lesson 2 immediately in the same commit transaction; final persisted document field payloads match dev verbatim while convex-test sequential ID allocation shifts because both jobs are inserted before scheduling, and _scheduled_functions records the cancelled fallback plus chained dispatch.",
+      "expected": {
+        "documents": "4d28545b56059aac2cb7cf4e079b7b8720731fdbc9a8d44b53869733b8e8d6a6",
+        "scheduled": "7d0fc0a33372ac0b661bc2a3dce75093bbfac78fa722df954c23eafa4987d66b"
+      }
+    }
+  },
+  "workers": {
+    "initialSessionGenerationWorkflow": {
+      "issue": "#656",
+      "decision": "#644 item A2 (2026-12-03)",
+      "reason": "Acceptance adds +2 bounded link/fallback patches (+2 documents, +2 writes); lesson 1 completion reads the follow-up job and pending fallback (+2 ranges, +3 documents) and clears fallbackScheduledId while cancelling the pending fallback (+1 write) to chain lesson 2 immediately; 3 scheduled entries total (job 1 immediate, cancelled 5-minute fallback, job 2 chained immediate).",
+      "expected": {
+        "acceptance": {
+          "documents": 21,
+          "ranges": 17,
+          "writes": 13
+        },
+        "firstLesson": {
+          "documents": 61,
+          "ranges": 60,
+          "writes": 21,
+          "transactions": 7
+        },
+        "secondLesson": {
+          "documents": 58,
+          "ranges": 58,
+          "writes": 20,
+          "transactions": 7
+        },
+        "deadline": null,
+        "scheduled": 3
+      }
+    }
+  }
+}

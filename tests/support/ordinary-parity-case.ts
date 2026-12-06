@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import type { Value } from 'convex/values'
 import { expect, TestRunner } from 'vitest'
 import type { QueryCtx } from '../../convex/_generated/server'
+import reviewedChanges from '../fixtures/learn-v2-pilot-cost/ordinary-parity-reviewed-changes.json'
 import { assertOrdinaryParityCost, ORDINARY_PARITY_DEV, ORDINARY_PARITY_RECORD_MODE, type ParityCost, type ParityEvidence } from './ordinary-parity-contract'
 
 export const recordingOrdinaryParity = process.env[ORDINARY_PARITY_RECORD_MODE] === ORDINARY_PARITY_DEV
@@ -22,7 +23,14 @@ export function expectWorkerParity(
   compactLookup: 0 | 1 = 0,
 ) {
   if (!recordingOrdinaryParity) {
-    if (compactLookup > 0 && measured && golden && typeof measured === 'object' && typeof golden === 'object'
+    const reviewed = !idlePilot
+      ? (reviewedChanges.workers as Record<string, { reason: string, expected: unknown }>)[id]
+      : undefined
+    if (reviewed) {
+      expect(reviewed.reason.trim(), `${id} reviewed change reason`).not.toBe('')
+      expect(measured, id).toEqual(reviewed.expected)
+    }
+    else if (compactLookup > 0 && measured && golden && typeof measured === 'object' && typeof golden === 'object'
       && 'ranges' in measured && 'rows' in measured && 'writes' in measured
       && 'ranges' in golden && 'rows' in golden && 'writes' in golden) {
       const { ranges: actualRanges, rows: actualRows, writes: actualWrites, ...actualRest } = measured as Record<string, unknown> & ParityCost

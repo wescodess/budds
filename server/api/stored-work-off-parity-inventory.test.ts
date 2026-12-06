@@ -157,6 +157,56 @@ function withFolderLivenessDelta(name: string, expected: Sample): Sample {
   }
 }
 
+// Exact reviewed #656 delta for `learnV2Plans:reflowFutureIncomplete` when two
+// initial session-content jobs are scheduled: both jobs are inserted before
+// scheduling, job 1 links `followUpJobId` to job 2, job 2 stores its bounded
+// 5-minute `fallbackScheduledId` (`fallback: true`), and those two learnJobs
+// patches add +2 documentsRead (+2,012 bytesRead) and +2 writes with zero
+// extra index ranges or scheduled jobs. Every other field, table row, and
+// registration keeps exact equality against pinned 89c4fee7.
+function withReviewed656ReflowChainingDelta(name: string, expected: Sample): Sample {
+  if (name !== 'learnV2Plans:reflowFutureIncomplete') return expected
+  const firstJobId = '00000000000000000010069learnJobs'
+  const priorSecondJobId = '00000000000000000010071learnJobs'
+  const chainedSecondJobId = '00000000000000000010070learnJobs'
+  const priorFirstScheduledId = '000000010070_scheduled_functions'
+  const chainedFirstScheduledId = '000000010071_scheduled_functions'
+  const fallbackScheduledId = '000000010072_scheduled_functions'
+  return {
+    ...expected,
+    cost: {
+      ...expected.cost,
+      bytes: expected.cost.bytes + 2_012,
+      documents: expected.cost.documents + 2,
+      writes: expected.cost.writes + 2,
+    },
+    documents: expected.documents.map(doc => {
+      if (doc.table === 'learnJobs' && doc.id === firstJobId && 'inserted' in doc) {
+        return { ...doc, inserted: { ...doc.inserted, followUpJobId: chainedSecondJobId } }
+      }
+      if (doc.table === 'learnJobs' && doc.id === priorSecondJobId && 'inserted' in doc) {
+        return { ...doc, id: chainedSecondJobId, inserted: { ...doc.inserted, fallbackScheduledId } }
+      }
+      return doc
+    }),
+    jobs: expected.jobs.map(job => {
+      if (job.id === priorFirstScheduledId) return { ...job, id: chainedFirstScheduledId }
+      if (job.id === fallbackScheduledId && 'inserted' in job) {
+        const inserted = job.inserted as { args: [Record<string, unknown>], scheduledTime: number } & Record<string, unknown>
+        return {
+          ...job,
+          inserted: {
+            ...inserted,
+            args: [{ ...inserted.args[0], jobId: chainedSecondJobId, fallback: true }],
+            scheduledTime: inserted.scheduledTime + 5 * 60_000,
+          },
+        }
+      }
+      return job
+    }),
+  }
+}
+
 function loadGolden() {
   return JSON.parse(readFileSync(new URL('../../tests/fixtures/c4-off-parity/c5-registration-dev-89c4fee7.json', import.meta.url), 'utf8')) as Golden
 }
@@ -232,7 +282,10 @@ test('every affected registration replays pinned capability-off evidence', { tim
       expect(sample.cost.bytes, name).toBeLessThanOrEqual(4096)
     } else {
       if (!hasDevPeer) assertDisabled(name, sample)
-      assertExactParity(name, sample, hasDevPeer ? withFolderLivenessDelta(name, expected!) : expected!, hasDevPeer ? parityAllowance(name) : undefined)
+      const expectedSample = hasDevPeer
+        ? withReviewed656ReflowChainingDelta(name, withFolderLivenessDelta(name, expected!))
+        : expected!
+      assertExactParity(name, sample, expectedSample, hasDevPeer ? parityAllowance(name) : undefined)
     }
     executed.add(name)
   }

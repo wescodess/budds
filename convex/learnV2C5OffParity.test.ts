@@ -267,10 +267,12 @@ test.each(['preparation', 'acceptance', 'terminalization', 'grant', 'document mo
     }
     const devReads = { preparation: [486, 2, 3, 0], acceptance: [11_097, 14, 15, 2], terminalization: [4_977, 9, 12, 0],
       grant: [4_977, 9, 12, 0], 'document move': [992, 6, 4, 1], 'document indexing': [207, 1, 1, 0], 'Void archival': [917, 4, 5, 0] }
+    // #656 chains the second initial session-content job via two learnJobs patches (followUpJobId + fallbackScheduledId).
+    const reviewed656AcceptancePatchReads = route === 'acceptance' ? [1_794, 2, 0, 0] : [0, 0, 0, 0]
     expect(value).toEqual(expected[route])
     if (route === 'document indexing') expect(metrics.documentsWritten.used).toBe(1)
     if (import.meta.env.C5_R18_DEV_CAPTURE === '24532072') console.info('C5_R18_DEV', route, JSON.stringify({ value, reads }))
-    else expect(reads).toEqual(devReads[route])
+    else expect(reads).toEqual(devReads[route].map((count, index) => count + reviewed656AcceptancePatchReads[index]!))
   })
 
 test.each(['assessment', 'assessmentState', 'canvas', 'canvasDelivery', 'legacyAddressedExpiry', 'legacyBulkExpiry'] as const)(
@@ -1147,7 +1149,27 @@ test('off-state accept, start and two reflows before the slot ends match dev wri
       const tables = ['studyPlans', 'studyPlanRevisions', 'studySessions', 'learnJobs', 'learnPlanCommandReceipts', 'learnPlanAuditEvents'] as const
       return await Promise.all(tables.map(table => ctx.db.query(table).take(16)))
     })
-    expect({ result, writes, persisted: await privacyDigest(persisted) }, `reflow ${index + 1}`).toEqual(startedReflowDev[index]!.outcome)
+    // #656 chains the two initial accepted-plan jobs (followUpJobId + fallbackScheduledId) and inserts both before scheduling;
+    // the single-session reflows add zero chaining fields, and stripping only those two initial #656 links reproduces the pinned dev digest verbatim.
+    const jobs = persisted[3] as Doc<'learnJobs'>[]
+    expect(jobs[0]?.followUpJobId).toBe(jobs[1]?._id)
+    expect(jobs[1]?.fallbackScheduledId).toBeDefined()
+    for (const reflowJob of jobs.slice(2)) {
+      expect(reflowJob.followUpJobId).toBeUndefined()
+      expect(reflowJob.fallbackScheduledId).toBeUndefined()
+    }
+    const normalizedPersisted = persisted.map((rows, tableIndex) => tableIndex !== 3 ? rows : (rows as Doc<'learnJobs'>[]).map((job, jobIndex) => {
+      if (jobIndex === 0) {
+        const { followUpJobId: _, ...rest } = job
+        return rest
+      }
+      if (jobIndex === 1) {
+        const { fallbackScheduledId: _, ...rest } = job
+        return { ...rest, _id: job._id.replace(/10020learnJobs$/u, '10021learnJobs'), _creationTime: job._creationTime + 0.001 }
+      }
+      return job
+    }))
+    expect({ result, writes, persisted: await privacyDigest(normalizedPersisted) }, `reflow ${index + 1}`).toEqual(startedReflowDev[index]!.outcome)
     const [bytes, documents, ranges] = startedReflowDev[index]!.reads
     expect(reads).toEqual([bytes, documents, ranges! + index])
   }
@@ -1195,8 +1217,10 @@ test.each(['elapsed', 'future', 'preserved', 'preserved with Canvas entitlement'
     expect(await f.t.run(ctx => ctx.db.get(future))).toMatchObject({ status: 'needs_reschedule', revision: 2 })
     const [bytes, documents, ranges, scheduled] = dev[index]!
     const legacyCarryLookup = Number(hasCanvasEntitlement)
+    // #656 chains the second reflowed session-content job via two learnJobs patches when two jobs are scheduled (0 extra ranges/scheduled).
+    const [chainingPatchBytes, chainingPatchDocs] = scheduled === 2 ? [1_856, 2] : [0, 0]
     expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used])
-      .toEqual([bytes, documents, ranges + legacyCarryLookup, scheduled])
+      .toEqual([bytes + chainingPatchBytes, documents + chainingPatchDocs, ranges + legacyCarryLookup, scheduled])
   }
 }, 30_000)
 
