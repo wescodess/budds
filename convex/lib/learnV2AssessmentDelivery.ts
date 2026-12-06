@@ -35,6 +35,7 @@ import { learnAssessmentPinsSchema, learnMeasurementItemPinsSchema, learnScorerB
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, projectDeliveredAssessment } from '../../shared/learn-v2-assessment-disclosure'
 import { invalidateTodayAuthority, readTodayAdmission, transitionTodayAdmission, usesTodayAdmission } from './learnV2TodayAdmission'
+import { relevantOpenLearnCheck } from './learnV2HelpAdmission'
 import { requireAuth } from './auth'
 
 type ReadCtx = QueryCtx | MutationCtx
@@ -116,9 +117,20 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
         || !cold.submissionId || !cold.deliveryGrantId
         || ['cancelled', 'abandoned', 'invalid'].includes(cold.phase)
         || cold.evidenceStatus !== 'available' || cold.invalidatedAt !== undefined) return deny('evidence_unavailable')
+      if (hasStoredPilotScope(row) !== hasStoredPilotScope(cold)) return deny('pins_mismatch')
+      const coldResponse = await ctx.db.get(cold.submissionId)
+      const coldResponseRequired = hasStoredPilotScope(cold) || cold.phase === 'reconciliation_required' || !cold.authoritativeAttemptId
+      if (coldResponse
+        ? coldResponse.userId !== userId || coldResponse.scopeKind !== 'v2'
+          || !('assessmentOpportunityId' in coldResponse) || coldResponse.assessmentOpportunityId !== cold._id
+          || coldResponse.deliveryGrantId !== cold.deliveryGrantId
+          || coldResponse.evidenceStatus !== 'available' || coldResponse.invalidatedAt !== undefined
+        : coldResponseRequired) return deny('evidence_unavailable')
       const coldGrant = await ctx.db.get(cold.deliveryGrantId)
       if (!coldGrant || coldGrant.userId !== userId || coldGrant.assessmentOpportunityId !== cold._id
         || !['granted', 'acknowledged'].includes(coldGrant.status)) return deny('disclosure_unknown')
+      const openCheck = await relevantOpenLearnCheck(ctx, userId, cold, row._id, true)
+      if (openCheck !== 'no') return deny(openCheck === 'yes' ? 'test_open' : 'disclosure_unknown')
       if (hasStoredPilotScope(cold)) {
         const coldSeparation = await pilotCheckSeparationStatus(ctx, userId, cold)
         if (coldSeparation === 'incomplete') return deny(SEPARATION_VERIFICATION_INCOMPLETE)
@@ -135,7 +147,8 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
         const bound = lineage && lineage.userId === userId && lineage.evidenceStatus === 'available' && lineage.invalidatedAt === undefined
           ? await resolveArtifactLineageForOwner(ctx, userId, { reference: {
             artifact: { kind: 'session_block', id: applications[0]!._id }, key: lineage.key, revision: lineage.revision, payloadDigest: lineage.payloadDigest } },
-          cold.workPlanPinId ? contentId : undefined)
+          cold.workPlanPinId && cold.contextPins.kind === 'session'
+            && cold.contextPins.studyPlanRevisionId === row.contextPins.studyPlanRevisionId ? contentId : undefined)
           : null
         if (blocks.length > 16 || applications.length !== 1 || !bound || bound.status !== 'bound'
           || bound.classification !== 'teaching' || !bound.instructionalRegistered) return deny('disclosure_unknown')

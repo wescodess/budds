@@ -366,16 +366,18 @@ export async function hasOpenLearnHelp(ctx: ReadCtx, userId: string, pilotScoped
 }
 
 export async function relevantOpenLearnCheck(ctx: ReadCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>,
-  ignoreOpportunityId?: Id<'learnAssessmentOpportunities'>): Promise<'yes' | 'no' | 'unknown'> {
+  ignoreOpportunityId?: Id<'learnAssessmentOpportunities'>, excludeIndependentApplications = false): Promise<'yes' | 'no' | 'unknown'> {
   const resolver = scopeResolver(ctx, userId)
   const scope = emptyScope()
-  const collected = await collectOpenChecks(ctx, userId, Date.now(), null, hasStoredPilotScope(opportunity) ? 'all' : 'ordinary')
+  const collected = await collectOpenChecks(ctx, userId, Date.now(), null, hasStoredPilotScope(opportunity) ? 'all' : 'ordinary', undefined, false, ignoreOpportunityId, excludeIndependentApplications)
   if (collected.kind !== 'rows') return 'unknown'
+  const candidates = collected.open.filter(row => row._id !== opportunity._id && row._id !== ignoreOpportunityId
+    && !(excludeIndependentApplications && row.purpose.kind === 'independent_application'))
+  if (!candidates.length) return 'no'
   try {
     await resolver.learningVoid(scope, opportunity.learningVoidId)
     if (opportunity.contextPins.kind === 'session' && opportunity.contextPins.canvas) await resolver.thread(scope, opportunity.contextPins.canvas.threadId)
-    for (const row of collected.open) {
-      if (row._id === opportunity._id || row._id === ignoreOpportunityId) continue
+    for (const row of candidates) {
       if (await matchesOpenCheck(ctx, userId, resolver, scope, row, opportunity.assignmentId)) return 'yes'
     }
     return 'no'
@@ -404,7 +406,8 @@ type OpenChecks = { kind: 'incomplete' | 'capacity' | 'rows', open: Doc<'learnAs
 
 export async function collectNonLedgerOpenChecks(ctx: ReadCtx, userId: string, now: number,
   baselineSessionContent: Id<'sessionContent'> | null, scope: 'all' | 'ordinary' = 'ordinary',
-  legacyPilotVoid?: Id<'learningVoids'>): Promise<OpenChecks> {
+  legacyPilotVoid?: Id<'learningVoids'>, ignoreOpportunityId?: Id<'learnAssessmentOpportunities'>,
+  excludeIndependentApplications = false): Promise<OpenChecks> {
   ctx = learnReadContext(ctx)
   const open: Doc<'learnAssessmentOpportunities'>[] = []
   const future: Doc<'learnAssessmentOpportunities'>[] = []
@@ -413,7 +416,8 @@ export async function collectNonLedgerOpenChecks(ctx: ReadCtx, userId: string, n
     const nativeCanvas = admitted && await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_flow_and_entryPoint_and_status', q =>
       q.eq('userId', userId).eq('flow', 'v2_canvas').eq('entryPoint', 'canvas').eq('status', 'admitted')).first()
     for (const phase of LEARN_HELP_OPEN_PHASES) {
-      const limit = LEARN_HELP_LIMITS.openOpportunities + FUTURE_OPPORTUNITY_LIMIT + 1 - open.length - future.length + Number(baselineSessionContent !== null)
+      const limit = LEARN_HELP_LIMITS.openOpportunities + FUTURE_OPPORTUNITY_LIMIT + 1 - open.length - future.length
+        + Number(baselineSessionContent !== null) + Number(ignoreOpportunityId !== undefined)
       let rows: Doc<'learnAssessmentOpportunities'>[]
       let complete = true
       if (!admitted) {
@@ -424,7 +428,8 @@ export async function collectNonLedgerOpenChecks(ctx: ReadCtx, userId: string, n
         complete = result.complete
       } else {
         rows = []
-        const purposes = ['calibration', 'independent_application', 'measurement_cold', 'retained_transfer', ...(nativeCanvas ? ['measurement_delayed' as const] : [])] as const
+        const purposes = ['calibration', ...(excludeIndependentApplications ? [] : ['independent_application' as const]),
+          'measurement_cold', 'retained_transfer', ...(nativeCanvas ? ['measurement_delayed' as const] : [])] as const
         for (const purpose of purposes) {
           const range = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_todayAdmission_phase_purpose_kind_closeAt', q =>
             q.eq('userId', userId).eq('todayAdmission', undefined).eq('phase', phase).eq('purpose.kind', purpose).gt('closeAt', now))
@@ -444,6 +449,8 @@ export async function collectNonLedgerOpenChecks(ctx: ReadCtx, userId: string, n
       }
       const limited = !complete || rows.length === limit
       for (const row of rows) {
+        if (ignoreOpportunityId && row._id === ignoreOpportunityId
+          || excludeIndependentApplications && row.purpose.kind === 'independent_application') continue
         if (baselineSessionContent && row.purpose.kind === 'independent_application' && row.contextPins.kind === 'session'
           && row.contextPins.sessionContentId === baselineSessionContent) continue
         if (!Number.isFinite(row.openAt) || !Number.isFinite(row.closeAt)) return { kind: 'incomplete', open, future }
@@ -466,8 +473,9 @@ export async function collectNonLedgerOpenChecks(ctx: ReadCtx, userId: string, n
 }
 
 async function collectOpenChecks(ctx: ReadCtx, userId: string, now: number, baselineSessionContent: Id<'sessionContent'> | null,
-  scope: 'all' | 'ordinary' = 'ordinary', legacyPilotVoid?: Id<'learningVoids'>, includeInWindowPending = false): Promise<OpenChecks> {
-  const other = await collectNonLedgerOpenChecks(ctx, userId, now, baselineSessionContent, scope, legacyPilotVoid)
+  scope: 'all' | 'ordinary' = 'ordinary', legacyPilotVoid?: Id<'learningVoids'>, includeInWindowPending = false,
+  ignoreOpportunityId?: Id<'learnAssessmentOpportunities'>, excludeIndependentApplications = false): Promise<OpenChecks> {
+  const other = await collectNonLedgerOpenChecks(ctx, userId, now, baselineSessionContent, scope, legacyPilotVoid, ignoreOpportunityId, excludeIndependentApplications)
   const { live, limited } = await readTodayAdmissionInventory(ctx, userId)
   const open = [...live.map(({ row }) => row), ...other.open]
   if (limited || other.kind === 'incomplete') return { ...other, open, kind: 'incomplete' }

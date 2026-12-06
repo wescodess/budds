@@ -16,6 +16,7 @@ import { pilotCheckSeparationStatus, readPilotSessionProofs } from './lib/learnV
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { assertPilotGenerationAllowed, hasObservedPilotCanvasChecks, hasStoredPilotScope, isRetiringPilot, withPilotMembership, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
 import { hasUnresolvedPilotDeliveryLoss } from './lib/learnV2CheckActionability'
+import { relevantOpenLearnCheck } from './lib/learnV2HelpAdmission'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { ConvexError, v, type Infer } from 'convex/values'
@@ -347,6 +348,15 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
         || !cold.submissionId || !cold.deliveryGrantId
         || ['cancelled', 'abandoned', 'invalid'].includes(cold.phase)
         || cold.evidenceStatus !== 'available' || cold.invalidatedAt !== undefined) return canvasUnavailable('session_unavailable')
+      if (pilotTeaching !== hasStoredPilotScope(cold) || hasStoredPilotScope(scope.opportunity) !== hasStoredPilotScope(cold)) return canvasUnavailable('pins_mismatch')
+      const coldResponse = await ctx.db.get(cold.submissionId)
+      const coldResponseRequired = pilotTeaching || hasStoredPilotScope(cold) || cold.phase === 'reconciliation_required' || !cold.authoritativeAttemptId
+      if (coldResponse
+        ? coldResponse.userId !== userId || coldResponse.scopeKind !== 'v2'
+          || !('assessmentOpportunityId' in coldResponse) || coldResponse.assessmentOpportunityId !== cold._id
+          || coldResponse.deliveryGrantId !== cold.deliveryGrantId
+          || coldResponse.evidenceStatus !== 'available' || coldResponse.invalidatedAt !== undefined
+        : coldResponseRequired) return canvasUnavailable('evidence_unavailable')
       const coldGrant = await ctx.db.get(cold.deliveryGrantId)
       if (!coldGrant || coldGrant.userId !== userId || coldGrant.assessmentOpportunityId !== cold._id
         || !['granted', 'acknowledged'].includes(coldGrant.status)) return canvasUnavailable('disclosure_unknown')
@@ -354,6 +364,9 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
         const reason = await postSealApplicationAdmissionForOwner(ctx, userId, cold._id, scope.content._id,
           { replay: true, applicationOpportunityId: scope.opportunity._id })
         if (reason) return canvasUnavailable(reason)
+      } else {
+        const openCheck = await relevantOpenLearnCheck(ctx, userId, cold, scope.opportunity._id, true)
+        if (openCheck !== 'no') return canvasUnavailable(openCheck === 'yes' ? 'test_open' : 'disclosure_unknown')
       }
       return { kind: 'attached' as const, threadId: scope.thread._id, activityId: scope.activity.activityId, replayed: true }
     }
@@ -379,7 +392,6 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
     if (!cold || cold.purpose.kind !== 'measurement_cold' || cold.contextPins.kind !== 'session' || !cold.contextPins.canvas
       || cold.contextPins.studySessionId === session._id || !checkContent
       || !await canvasInstructionMatches(ctx, userId, cold, checkContent, session, content)) return canvasUnavailable('pins_mismatch')
-    if (['cancelled', 'abandoned', 'invalid'].includes(cold.phase)) return canvasUnavailable('disclosure_unknown')
     if (cold.contextPins.studyPlanRevisionId === session.studyPlanRevisionId && cold.phase !== 'reconciliation_required' && !pilotTeaching) {
       const teaching = await readPostSealTeachingForOwner(ctx, userId, cold._id)
       if (teaching.status !== 'available') return canvasUnavailable(teaching.reasonCode)
@@ -387,6 +399,7 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
       const reason = await postSealApplicationAdmissionForOwner(ctx, userId, cold._id, content._id)
       if (reason) return canvasUnavailable(reason)
     }
+    if (['cancelled', 'abandoned', 'invalid'].includes(cold.phase)) return canvasUnavailable('disclosure_unknown')
     await patchLearnSession(ctx, session._id, { status: 'in_progress', revision: session.revision + 1,
       startedSessionContentId: content._id, startedSessionContentRevision: content.revision, canvasColdCheckId: cold._id })
     const applicationId = await bindSessionApplication(ctx, userId, (await getLearnSession(ctx, session._id))!, content, 'canvas')

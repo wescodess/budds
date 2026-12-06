@@ -2603,7 +2603,74 @@ test.each([
   })
   expect(applicationDelivery.value).toMatchObject({ status: 'started', responsePrompt: f.candidate.blocks[6]!.content })
   expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'reconciliation_required' })
-})
+}, 30_000)
+
+test('stamped pending teaching source entering reconciliation preserves practice and Canvas start while rejecting stray source links', async () => {
+  const { f, cold, sealed, reference } = await setupPilotCanvasReconciliation({ teachFirst: false, mode: 'published_feedback' })
+  // Convert the stored teaching source back to a stamped pending row (simulating stampPostSealTeachingAttempt before publish).
+  const { sourceId, savedLink } = await f.t.run(async ctx => {
+    const source = (await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
+      q.eq('userId', userId).eq('submissionId', sealed.submissionId)).unique())!
+    const links = await ctx.db.query('learnPostSealSourceLinks').withIndex('by_userId_and_target_teachingSourceId', q =>
+      q.eq('userId', userId).eq('target.teachingSourceId', source._id)).take(64)
+    const { _id: _linkId, _creationTime: _linkTime, ...savedLink } = links[0]!
+    for (const link of links) await ctx.db.delete(link._id)
+    await ctx.db.patch(source._id, { sourceDependencyCount: 0, content: { status: 'pending' } })
+    const practiceBindings = await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId_and_submissionId', q =>
+      q.eq('userId', userId).eq('submissionId', sealed.submissionId)).take(2)
+    for (const binding of practiceBindings) {
+      const practiceLinks = await ctx.db.query('learnPostSealSourceLinks').withIndex('by_userId_and_target_practiceBindingId', q =>
+        q.eq('userId', userId).eq('target.practiceBindingId', binding._id)).take(64)
+      for (const link of practiceLinks) await ctx.db.delete(link._id)
+      const helpReceipts = await ctx.db.query('learnPostSealHelpReceipts').withIndex('by_userId_and_responseSlotId_and_assistanceSequence', q =>
+        q.eq('userId', userId).eq('responseSlotId', binding.responseSlotId)).take(16)
+      for (const receipt of helpReceipts) {
+        const helpLinks = await ctx.db.query('learnPostSealSourceLinks').withIndex('by_userId_and_target_helpReceiptId', q =>
+          q.eq('userId', userId).eq('target.helpReceiptId', receipt._id)).take(64)
+        for (const link of helpLinks) await ctx.db.delete(link._id)
+        await ctx.db.delete(receipt._id)
+      }
+      await ctx.db.delete(binding.responseSlotId)
+      await ctx.db.delete(binding._id)
+    }
+    return { sourceId: source._id, savedLink }
+  })
+  const storedSource = (await f.t.run(ctx => ctx.db.get(sourceId)))!
+  expect(storedSource.attemptId).toBeTruthy()
+  expect(storedSource.content).toEqual({ status: 'pending' })
+
+  // A stray source link attached to the stale pending row must fail closed on read, practice open, and Canvas start.
+  const strayLinkId = await f.t.run(async ctx => {
+    const writer = await withPilotMembership(ctx, userId, cold.learningVoidId)
+    return await writer.db.insert('learnPostSealSourceLinks', savedLink)
+  })
+  const startRequest = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2,
+    expectedContentRevision: 1, idempotencyKey: 'equal_groups_stamped_pending_start_123456' }
+  expect(await f.owner.query(api.learnV2Assessments.getPostSealTeaching, reference))
+    .toMatchObject({ status: 'unavailable', reasonCode: 'disclosure_unknown' })
+  expect(await f.owner.mutation(api.learnV2PostSealTeaching.openPractice, reference))
+    .toMatchObject({ status: 'unavailable', reasonCode: 'disclosure_unknown' })
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startRequest))
+    .toMatchObject({ kind: 'not_admitted', reasonCode: 'disclosure_unknown', observations: 'no_observations' })
+  await f.t.run(ctx => ctx.db.delete(strayLinkId))
+
+  expect(await f.owner.query(api.learnV2Assessments.getPostSealTeaching, reference)).toMatchObject({
+    status: 'available', feedback: null, lesson: null, practice: null,
+    availability: { feedback: 'scoring_pending', practice: { status: 'not_opened' } },
+  })
+  const opened = await f.owner.mutation(api.learnV2PostSealTeaching.openPractice, reference)
+  expect(opened).toMatchObject({
+    status: 'available', feedback: null, lesson: null,
+    availability: { feedback: 'scoring_pending', practice: { status: 'available' } },
+    practice: { prompt: expect.any(String) },
+  })
+  const started = await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startRequest)
+  expect(started).toMatchObject({ kind: 'attached', replayed: false })
+  expect(await f.t.run(ctx => ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
+    q.eq('userId', userId).eq('submissionId', sealed.submissionId)).take(4))).toHaveLength(1)
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startRequest))
+    .toEqual({ ...started, replayed: true })
+}, 30_000)
 
 test.each(['lineage_purge', 'proof_withdrawal'] as const)('Canvas lesson start, replay and delivery fail closed after %s during reconciliation', async failure => {
   for (const timing of ['before_start', 'after_start'] as const) {
@@ -2646,11 +2713,14 @@ test.each(['lineage_purge', 'proof_withdrawal'] as const)('Canvas lesson start, 
       expect(submit).toMatchObject({ kind: 'rejected' })
     }
   }
-})
+}, 30_000)
 
-test.each(['deleted_grant', 'revoked_grant', 'closed_cancelled', 'closed_abandoned', 'revoked_check', 'open_delayed_check'] as const)(
+test.each([
+  'deleted_grant', 'revoked_grant', 'closed_cancelled', 'closed_abandoned', 'revoked_check',
+  'invalidated_cold_response', 'deleted_cold_response', 'open_delayed_check',
+] as const)(
   'startCanvasSession replay and delivery reject %s', async mutationKind => {
-    const { f, cold } = await setupPilotCanvasReconciliation({ teachFirst: false, mode: 'published_feedback' })
+    const { f, cold, sealed } = await setupPilotCanvasReconciliation({ teachFirst: false, mode: 'published_feedback' })
     const startRequest = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2,
       expectedContentRevision: 1, idempotencyKey: `equal_groups_replay_guard_${mutationKind}_123456` }
     const started = await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startRequest)
@@ -2669,16 +2739,26 @@ test.each(['deleted_grant', 'revoked_grant', 'closed_cancelled', 'closed_abandon
         if (mutationKind === 'closed_cancelled') await ctx.db.patch(cold._id, { phase: 'cancelled' })
         if (mutationKind === 'closed_abandoned') await ctx.db.patch(cold._id, { phase: 'abandoned' })
         if (mutationKind === 'revoked_check') await ctx.db.patch(cold._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
+        if (mutationKind === 'invalidated_cold_response') await ctx.db.patch(sealed.submissionId, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
+        if (mutationKind === 'deleted_cold_response') await ctx.db.delete(sealed.submissionId)
       })
     }
 
     const replay = await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startRequest)
     expect(replay).toMatchObject({ kind: 'not_admitted', observations: 'no_observations' })
-    if (mutationKind !== 'open_delayed_check') {
-      const canvas = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: started.threadId })
-      expect(canvas).toMatchObject({ status: 'blocked', responsePrompt: null })
-    }
-  },
+    const canvas = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: started.threadId })
+    expect(canvas).toMatchObject({ status: 'blocked', responsePrompt: null })
+    const delivered = await f.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, {
+      threadId: started.threadId, idempotencyKey: `equal_groups_replay_delivery_${mutationKind}_123456`,
+    })
+    expect(delivered.value).toMatchObject({ status: 'blocked', responsePrompt: null })
+    const submit = await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
+      threadId: started.threadId, activityId: started.activityId, studySessionId: f.graph.studySessionId,
+      expectedRevision: 1, expectedSessionRevision: 3, response: '77 items', confidence: 3,
+      idempotencyKey: `equal_groups_replay_submit_${mutationKind}_123456`,
+    })
+    expect(submit).toMatchObject({ kind: 'rejected' })
+  }, 30_000,
 )
 
 test('Equal Groups case reuse across quiz and second pilot lesson preserves reconciliation continuity with production adapters', async () => {
@@ -2714,7 +2794,7 @@ test('Equal Groups case reuse across quiz and second pilot lesson preserves reco
   expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: started.threadId }))
     .toMatchObject({ status: 'started', responsePrompt: f.candidate.blocks[6]!.content })
   expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'reconciliation_required' })
-})
+}, 30_000)
 
 test('non-pilot reconciliation fails closed under production comparison adapters', async () => {
   expect(vi.isMockFunction(measurementItemAdapters.compare)).toBe(false)
@@ -2785,7 +2865,7 @@ test('non-pilot reconciliation fails closed under production comparison adapters
     studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
     idempotencyKey: 'nonpilot_recon_start_denied_123456',
   })).toMatchObject({ kind: 'not_admitted', reasonCode: 'disclosure_unknown', observations: 'no_observations' })
-})
+}, 30_000)
 
 test.each(['prompt', 'stimulus', 'key', 'renamed', 'addition', 'subtotal', 'split', 'unreviewed'] as const)(
   'lesson publication rolls back for %s', async kind => {

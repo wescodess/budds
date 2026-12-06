@@ -176,7 +176,7 @@ async function checkAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAssessm
   disclosure.evidenceAvailable &&= !response || response.evidenceStatus === 'available' && response.invalidatedAt === undefined
   const scoreValid = await validScore(ctx, row, response)
   const context: LearnPostSealTeachingContext = { disclosure, validScore: scoreValid, publicationAllowed: true,
-    relevantOpenCheck: await relevantOpenLearnCheck(ctx, userId, row, ignoreOpenCheckId), practiceBinding: null,
+    relevantOpenCheck: await relevantOpenLearnCheck(ctx, userId, row, ignoreOpenCheckId, ignoreOpenCheckId !== undefined), practiceBinding: null,
     capabilities: resolveLearnAssessmentCapabilities({ lifecycle: disclosure.lifecycle, enabled: true, authorized: true,
       evidenceAvailable: disclosure.evidenceAvailable, pinsMatch: disclosure.pinsMatch, validScore: scoreValid }) }
   const reason = learnPostSealTeachingDenial(context)
@@ -514,7 +514,8 @@ type TeachingPayload = Extract<Doc<'learnPostSealTeachingSources'>['content'], {
 function currentTeachingSource(source: Doc<'learnPostSealTeachingSources'>, row: Authority['row']) {
   if (source.learningVoidId !== row.learningVoidId || source.assessmentOpportunityId !== row._id) deny()
   if (source.attemptId === (row.authoritativeAttemptId ?? null)) return source
-  if (row.phase === 'reconciliation_required' && row.authoritativeAttemptId === undefined && source.content.status === 'available') return undefined
+  if (row.phase === 'reconciliation_required' && row.authoritativeAttemptId === undefined
+    && (source.content.status === 'available' || source.content.status === 'pending')) return undefined
   deny()
 }
 async function readCurrentTeachingSource(ctx: ReadCtx, userId: string, authority: Authority) {
@@ -525,9 +526,8 @@ async function readCurrentTeachingSource(ctx: ReadCtx, userId: string, authority
   if (!stored) return undefined
   parseLearnContract(learnPostSealTeachingSourceStorageSchema, postSealApplicationFields(stored))
   if (stored.content.status === 'purged') deny('evidence_unavailable')
-  const source = currentTeachingSource(stored, authority.row)
-  if (source?.content.status === 'pending' && (await sourceLinks(ctx, userId, { teachingSourceId: source._id })).length) deny()
-  return source
+  if (stored.content.status === 'pending' && (await sourceLinks(ctx, userId, { teachingSourceId: stored._id })).length) deny()
+  return currentTeachingSource(stored, authority.row)
 }
 async function instructionalSourceRefs(dependencies: Dependency[]) {
   const ids = [...new Set(dependencies.flatMap(dependency => dependency.kind === 'snapshot' || dependency.kind === 'excerpt' ? [dependency.sourceSnapshotId] : []))]
@@ -593,8 +593,8 @@ export async function preparePostSealPracticeForOwner(ctx: MutationCtx, userId: 
     if (sources[0]) {
       parseLearnContract(learnPostSealTeachingSourceStorageSchema, postSealApplicationFields(sources[0]))
       if (sources[0].content.status === 'purged') deny('evidence_unavailable')
-      const current = currentTeachingSource(sources[0], authority.row)
-      if (current?.content.status === 'pending' && (await sourceLinks(ctx, userId, { teachingSourceId: current._id })).length) deny()
+      if (sources[0].content.status === 'pending' && (await sourceLinks(ctx, userId, { teachingSourceId: sources[0]._id })).length) deny()
+      currentTeachingSource(sources[0], authority.row)
     }
     const row = authority.row
     writing = true
