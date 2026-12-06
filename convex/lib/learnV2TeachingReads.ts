@@ -261,6 +261,7 @@ export function defineTeachingMutation<Args extends PropertyValidators, Result>(
     if (!(TEACHING_MUTATION_NAMES as readonly string[]).includes(definition.name)) throw new Error('Teaching mutation subtransaction is unavailable')
     const command = definition.name as TeachingMutationName
     const userId = await requireAuth(ctx)
+    const argsDigest = await privacyDigest(convexToJson(args as Value))
     let value: Result
     try {
       value = await definition.handler(ctx, args)
@@ -270,7 +271,6 @@ export function defineTeachingMutation<Args extends PropertyValidators, Result>(
     }
     const hasContent = options.hasContent ? options.hasContent(value) : value !== null && value !== undefined
     if (!hasContent) return value
-    const argsDigest = await privacyDigest(convexToJson(args as Value))
     let current: ReadScope
     try {
       current = await definition.scope(ctx, userId, args).catch(unavailableScope)
