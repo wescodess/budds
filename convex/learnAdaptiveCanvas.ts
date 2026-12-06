@@ -349,9 +349,11 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
       if (!cold || cold.userId !== userId || cold.purpose.kind !== 'measurement_cold'
         || !cold.submissionId || !cold.deliveryGrantId
         || ['cancelled', 'abandoned', 'invalid'].includes(cold.phase)
-        || cold.evidenceStatus !== 'available' || cold.invalidatedAt !== undefined) return canvasUnavailable('session_unavailable')
+        || cold.evidenceStatus !== 'available' || cold.invalidatedAt !== undefined
+        || (HAS_APPROVED_LEARN_TEACHING_EPOCHS && !isLegacyTeachingAllowed([cold.teachingExecutionRef], { surface: 'canvas' }))) return canvasUnavailable('session_unavailable')
       if (pilotTeaching !== hasStoredPilotScope(cold) || hasStoredPilotScope(scope.opportunity) !== hasStoredPilotScope(cold)) return canvasUnavailable('pins_mismatch')
       const coldResponse = await ctx.db.get(cold.submissionId)
+      if (HAS_APPROVED_LEARN_TEACHING_EPOCHS && coldResponse && !isLegacyTeachingAllowed([coldResponse.teachingExecutionRef], { surface: 'canvas' })) return canvasUnavailable('session_unavailable')
       const coldResponseRequired = pilotTeaching || hasStoredPilotScope(cold) || cold.phase === 'reconciliation_required' || !cold.authoritativeAttemptId
       if (coldResponse
         ? coldResponse.userId !== userId || coldResponse.scopeKind !== 'v2'
@@ -394,6 +396,7 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
     const checkContent = cold?.contextPins.kind === 'session' ? await ctx.db.get(cold.contextPins.sessionContentId) : null
     if (!cold || cold.purpose.kind !== 'measurement_cold' || cold.contextPins.kind !== 'session' || !cold.contextPins.canvas
       || cold.contextPins.studySessionId === session._id || !checkContent
+      || (HAS_APPROVED_LEARN_TEACHING_EPOCHS && !isLegacyTeachingAllowed([cold.teachingExecutionRef, checkContent.teachingExecutionRef], { surface: 'canvas' }))
       || !await canvasInstructionMatches(ctx, userId, cold, checkContent, session, content)) return canvasUnavailable('pins_mismatch')
     if (cold.contextPins.studyPlanRevisionId === session.studyPlanRevisionId && cold.phase !== 'reconciliation_required' && !pilotTeaching) {
       const teaching = await readPostSealTeachingForOwner(ctx, userId, cold._id)

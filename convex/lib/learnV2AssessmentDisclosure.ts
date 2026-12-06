@@ -147,7 +147,7 @@ export async function canReadSourceEvidence(ctx: ReadCtx, source: Doc<'learnSour
   return await sourceEvidenceAvailableToOwner(ctx, await requireAuth(ctx), source)
 }
 
-async function sourceEvidenceAvailableToOwner(ctx: ReadCtx, userId: string, source: Doc<'learnSourceSnapshots'>) {
+export async function sourceEvidenceAvailableToOwner(ctx: ReadCtx, userId: string, source: Doc<'learnSourceSnapshots'>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return source.userId === userId
   if (source.userId !== userId || source.evidencePurgedAt !== undefined || (source.effectiveStatus ?? source.status) === 'unavailable') return false
   const voidRow = await ctx.db.get(source.learningVoidId)

@@ -14,6 +14,13 @@ export { LEARN_V2_POST_SEAL_STORAGE_VERSION } from './learn-v2-measurement-stora
 export { learnPracticeSlotAssistanceStorageSchema } from './learn-v2-responses'
 export const LEARN_V2_PRACTICE_HELP_FINGERPRINT_VERSION = 'learn-v2.practice-help-fingerprint.v1' as const
 
+const teachingExecutionRefSchema = z.strictObject({
+  version: z.literal('learn-v2.teaching-execution.v1'),
+  kind: z.literal('treatment'),
+  epochId: learnVersionSchema,
+  digest: learnDigestSchema,
+}).optional()
+
 const base = {
   userId: z.string().min(1).max(500), storageVersion: learnVersionSchema, createdAt: learnTimestampSchema,
   postSealStorageVersion: learnVersionSchema, learningVoidId: learnIdSchema<'learningVoids'>(),
@@ -46,7 +53,7 @@ function boundedRow<T extends z.ZodType>(schema: T) {
 
 const teachingPayload = z.strictObject({ feedback: learnPostSealFeedbackSchema.nullable(), lesson: learnPostSealLessonSchema.nullable() })
   .refine(value => value.feedback !== null || value.lesson !== null, 'Published teaching requires content')
-const teachingBase = { ...base, ...check }
+const teachingBase = { ...base, ...check, teachingExecutionRef: teachingExecutionRefSchema }
 export const learnPostSealTeachingSourceStorageSchema = boundedRow(z.union([
   z.strictObject({ ...teachingBase, sourceDependencyCount: z.literal(0), evidenceStatus: z.literal('available'), attemptId: learnIdSchema<'masteryAttempts'>().nullable(), content: pendingContent }),
   z.strictObject({ ...teachingBase, sourceDependencyCount, evidenceStatus: z.literal('available'), attemptId: learnIdSchema<'masteryAttempts'>(),
@@ -62,6 +69,7 @@ export const learnPostSealPracticeBindingStorageSchema = boundedRow(z.strictObje
   caseValidationDigest: learnDigestSchema, catalogRevision: learnRevisionSchema, sourceDependencyCount,
   content: z.discriminatedUnion('status', [purgedContent, z.strictObject({ status: z.literal('available'),
     payload: z.strictObject({ tier: z.enum(['T0', 'T2']), prompt: learnTextSchema() }), publication })]),
+  teachingExecutionRef: teachingExecutionRefSchema,
 }).refine(row => row.checkCaseId !== row.practiceCaseId, 'Practice must use a different case')
   .refine(row => row.content.status === 'available'
     ? row.evidenceStatus === 'available' && row.invalidatedAt === undefined
@@ -75,6 +83,7 @@ export const learnPostSealHelpReceiptStorageSchema = boundedRow(z.strictObject({
   authorizationId: learnIdSchema<'learnAssessmentExposures'>(), deliveredAt: learnTimestampSchema,
   assistanceSequence: learnRevisionSchema, sourceDependencyCount,
   content: z.discriminatedUnion('status', [purgedContent, z.strictObject({ status: z.literal('available'), payload: learnPracticeAssistanceContentSchema, publication })]),
+  teachingExecutionRef: teachingExecutionRefSchema,
 }).refine(row => row.content.status !== 'available' || row.content.payload.kind === row.kind, 'Help kind disagrees with content')
   .refine(row => row.deliveredAt === row.createdAt, 'Receipt time is server delivery time')
   .refine(row => row.content.status === 'available'

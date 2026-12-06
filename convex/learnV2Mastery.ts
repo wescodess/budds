@@ -1159,7 +1159,10 @@ export const finishMasteryScoringFailure = internalMutation({
     await ctx.db.patch(job._id, { status: 'queued', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, terminalReason: definitive ? 'provider_definitive_failure' : 'provider_not_dispatched', revision: job.revision + 1, updatedAt: now })
     if (job.adaptiveActivityId && job.adaptiveThreadId) {
       const [activity, thread] = await Promise.all([ctx.db.get(job.adaptiveActivityId), ctx.db.get(job.adaptiveThreadId)])
-      if (activity && thread && activity.userId === job.userId && activity.threadId === thread._id && thread.userId === job.userId) await writeLearnActivityEvent(ctx, {
+      if (activity && thread && activity.userId === job.userId && activity.threadId === thread._id && thread.userId === job.userId
+        && (!HAS_APPROVED_LEARN_TEACHING_EPOCHS
+          || (sameStoredTeachingRef(job.teachingExecutionRef, activity.teachingExecutionRef)
+            && sameStoredTeachingRef(job.teachingExecutionRef, thread.teachingExecutionRef)))) await writeLearnActivityEvent(ctx, {
         userId: job.userId,
         threadId: thread._id,
         activityId: activity._id,
@@ -2795,6 +2798,7 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
     await ctx.db.patch(execution._id, { authoritativeAttemptId: attemptId, committedAt: now })
     await ctx.db.patch(job._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, revision: job.revision + 1, updatedAt: now })
     await ctx.db.patch(opportunity._id, { authoritativeAttemptId: attemptId, phase: scorePercent >= 80 ? 'scored_pass' : 'scored_fail', revision: opportunity.revision + 1 })
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) await stampPostSealTeachingAttempt(ctx, opportunity, attemptId, teachingRef)
     let followUp: { sessionId: Id<'studySessions'>, scheduledStartAt: number } | null = null
     if (outcome && kind !== 'calibration' && pins.kind !== 'calibration') {
       const plan = await ctx.db.get(pins.studyPlanRevisionId)

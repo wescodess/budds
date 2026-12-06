@@ -1,6 +1,12 @@
 import { v } from 'convex/values'
 import { artifactSourceDependencyValidator } from './learnV2ArtifactLineageContract'
 
+export const teachingExecutionRefField = v.optional(v.object({
+  version: v.literal('learn-v2.teaching-execution.v1'),
+  kind: v.literal('treatment'),
+  epochId: v.string(),
+  digest: v.string(),
+}))
 const base = {
   userId: v.string(), storageVersion: v.string(), createdAt: v.number(), postSealStorageVersion: v.string(),
   learningVoidId: v.id('learningVoids'),
@@ -19,7 +25,7 @@ const teachingPayload = v.object({
   feedback: v.union(v.object({ tier: sourcedTier, text: v.string(), citations }), v.null()),
   lesson: v.union(v.object({ tier: sourcedTier, paragraphs: v.array(v.string()), citations }), v.null()),
 })
-const teachingBase = { ...base, ...check, sourceDependencyCount: v.number() }
+const teachingBase = { ...base, ...check, sourceDependencyCount: v.number(), teachingExecutionRef: teachingExecutionRefField }
 export const postSealTeachingSourceValidator = v.union(
   v.object({ ...teachingBase, sourceDependencyCount: v.literal(0), evidenceStatus: v.literal('available'), attemptId: v.union(v.id('masteryAttempts'), v.null()), content: v.object({ status: v.literal('pending') }) }),
   v.object({ ...teachingBase, attemptId: v.id('masteryAttempts'), evidenceStatus: v.literal('available'),
@@ -33,6 +39,7 @@ export const postSealPracticeBindingFields = {
   caseRelation: v.literal('separate_case'), reservedCase: v.literal('no'), identityPolicyVersion: v.string(),
   caseValidationDigest: v.string(), catalogRevision: v.number(), sourceDependencyCount: v.number(),
   content: v.union(purged, v.object({ status: v.literal('available'), payload: v.object({ tier: practiceTier, prompt: v.string() }), publication })),
+  teachingExecutionRef: teachingExecutionRefField,
 }
 export const practiceSlotAssistanceValidator = v.object({
   policyVersion: v.string(), revision: v.number(), deliveryCount: v.number(), hintCount: v.number(), workedExampleCount: v.number(),
@@ -47,6 +54,7 @@ export const postSealHelpReceiptFields = {
     v.object({ kind: v.literal('hint'), tier: v.literal('T0'), text: v.string() }),
     v.object({ kind: v.literal('worked_example'), tier: practiceTier, text: v.string() }),
   ) })),
+  teachingExecutionRef: teachingExecutionRefField,
 }
 export const postSealSourceLinkFields = {
   ...base, ...evidence, target: v.union(

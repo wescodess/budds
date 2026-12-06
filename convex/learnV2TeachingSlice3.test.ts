@@ -318,12 +318,8 @@ describe('D1 Slice 3 schema & default-off invariants', () => {
         ? Boolean((json.value as Record<string, { optional: boolean }>)[meta.field]?.optional)
         : Array.isArray(json.value) && json.value.every(branch => Boolean(branch.value[meta.field]?.optional))
 
-      if (meta.slice >= 2 && meta.slice <= 5) {
-        expect(hasField, `${table}.${meta.field} (slice ${meta.slice}) must be optional in schema`).toBe(true)
-      }
-      else {
-        expect(hasField, `${table}.${meta.field} (slice ${meta.slice}) must not be added early`).toBe(false)
-      }
+      expect(meta.slice >= 2 && meta.slice <= 6, `${table}.${meta.field} slice must be in 2..6`).toBe(true)
+      expect(hasField, `${table}.${meta.field} (slice ${meta.slice}) must be optional in schema`).toBe(true)
     }
 
     const slice3Tables = Object.entries(LEARN_TEACHING_FIELD_CLASSIFICATION)

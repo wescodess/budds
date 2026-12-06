@@ -346,12 +346,8 @@ describe('D1 Slice 4: schema classification and default-off controls', () => {
         ? Boolean((json.value as Record<string, { optional: boolean }>)[meta.field]?.optional)
         : Array.isArray(json.value) && json.value.every(branch => Boolean(branch.value[meta.field]?.optional))
 
-      if (meta.slice <= 5) {
-        expect(hasOptionalField, `${table}.${meta.field} (slice ${meta.slice}) must be optional`).toBe(true)
-      }
-      else {
-        expect(hasOptionalField, `${table}.${meta.field} (slice ${meta.slice}) must not be added early`).toBe(false)
-      }
+      expect(meta.slice <= 6, `${table}.${meta.field} slice must be <= 6`).toBe(true)
+      expect(hasOptionalField, `${table}.${meta.field} (slice ${meta.slice}) must be optional`).toBe(true)
     }
     expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(APPROVED_LEARN_TEACHING_EPOCHS.length > 0)
   })

@@ -79,7 +79,9 @@ export const grantAssessmentDelivery = mutation({ ...grantAssessment.public, ret
       if (hasOpenAdmission) await observeGrantRefusal(ctx, args, result)
       return result
     } catch (error) {
-      if (pilotTarget && todayDeliveryAccessDenied(error) && await recordPilotDeliveryInterruption(ctx, pilotTarget)) return assessmentUnavailable
+      if (pilotTarget && todayDeliveryAccessDenied(error)
+        && (!HAS_APPROVED_LEARN_TEACHING_EPOCHS || await isLegacyOpportunityChainAllowed(ctx, pilotTarget))
+        && await recordPilotDeliveryInterruption(ctx, pilotTarget)) return assessmentUnavailable
       if (hasOpenAdmission && await observeGrantRefusal(ctx, args, undefined, error)) return assessmentUnavailable
       throw error
     }
@@ -111,13 +113,16 @@ function todayAssessmentRead<Result extends LearnV2AssessmentDelivery | LearnV2A
       try { value = await readForOwner(ctx, input, () => { hasOpenAdmission = true }, row => { pilotTarget = row }) }
       catch (error) {
         if (todayDeliveryAccessDenied(error)) {
-          if (pilotTarget && await recordPilotDeliveryInterruption(ctx, pilotTarget)) return unavailableDelivery
+          if (pilotTarget
+            && (!HAS_APPROVED_LEARN_TEACHING_EPOCHS || await isLegacyOpportunityChainAllowed(ctx, pilotTarget))
+            && await recordPilotDeliveryInterruption(ctx, pilotTarget)) return unavailableDelivery
           if (hasOpenAdmission && await queueTodayDeliveryInterruption(ctx, target, error)) return unavailableDelivery
           if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailableDelivery
         }
         throw error
       }
-      if (pilotTarget && value.status === 'disabled') await recordPilotDeliveryInterruption(ctx, pilotTarget)
+      if (pilotTarget && value.status === 'disabled'
+        && (!HAS_APPROVED_LEARN_TEACHING_EPOCHS || await isLegacyOpportunityChainAllowed(ctx, pilotTarget))) await recordPilotDeliveryInterruption(ctx, pilotTarget)
       if (hasOpenAdmission && assessmentReadRefused(value)) await queueTodayDeliveryInterruption(ctx, target)
       return { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }, value }
     },

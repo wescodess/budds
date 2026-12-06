@@ -490,6 +490,11 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnV2Teaching.authorizePostSealPractice",
+    "functionType": "mutation",
+    "handling": "post_seal_practice_authorization"
+  },
+  {
     "path": "learnV2Teaching.getAssessment",
     "handling": "assessment_or_own_response"
   },
@@ -518,6 +523,14 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnV2Teaching.getPostSealCitationSource",
+    "handling": "post_seal_citation_source"
+  },
+  {
+    "path": "learnV2Teaching.getPostSealTeaching",
+    "handling": "post_seal_teaching"
+  },
+  {
     "path": "learnV2Teaching.getResponseState",
     "handling": "assessment_or_own_response"
   },
@@ -536,6 +549,16 @@
   {
     "path": "learnV2Teaching.listCalendarProposals",
     "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnV2Teaching.openPostSealPractice",
+    "functionType": "mutation",
+    "handling": "post_seal_practice_preparation"
+  },
+  {
+    "path": "learnV2Teaching.publishPostSealFeedback",
+    "functionType": "mutation",
+    "handling": "post_seal_feedback_publication"
   },
   {
     "path": "learnV2Today.getCheckPointers",
