@@ -12,11 +12,13 @@ export type ReportAccessStatus = Doc<'learnMeasurementReportAccessAudits'>['stat
 export function deniedReportAccess() {
   console.info({ status: 'denied' })
 }
+export const REPORT_CURSOR_RESTART_MESSAGE = 'Report continuation must restart'
 const REPORT_REFUSALS = {
   'Learn access denied': 'report_access_denied',
   'Unauthenticated': 'report_unauthenticated',
   'Account deletion is in progress': 'report_account_deletion',
   'Invalid Learn request': 'report_invalid_request',
+  [REPORT_CURSOR_RESTART_MESSAGE]: 'report_cursor_restart',
 } as const
 export type ReportErrorCode = typeof REPORT_REFUSALS[keyof typeof REPORT_REFUSALS] | 'report_operational_failure'
 export type ReportErrorData = { code: ReportErrorCode, message: string }

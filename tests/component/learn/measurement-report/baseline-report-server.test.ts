@@ -133,12 +133,14 @@ beforeEach(() => {
   useState('learn-report-denied-account').value = null
   useState('learn-report-refused-account').value = null
   LEARN_REPORT_APPROVALS.splice(0)
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-report-cursor-secret')
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(REPORT_NOW)
   showError.mockClear()
 })
 afterEach(() => {
   for (const wrapper of mounted.splice(0)) wrapper.unmount()
+  vi.unstubAllEnvs()
   vi.useRealTimers()
   LEARN_REPORT_APPROVALS.splice(0)
   document.body.innerHTML = ''

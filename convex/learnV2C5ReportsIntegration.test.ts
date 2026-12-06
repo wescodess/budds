@@ -31,7 +31,7 @@ const START = Date.parse('2027-03-07T15:00:00Z')
 const viewerIdentity = { tokenIdentifier: 'https://report.example|c5-integration-owner', subject: 'c5-integration-owner' }
 const userId = deliveryIdentity.tokenIdentifier
 const due = makeFunctionReference<'mutation', { userId: string, through?: number }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility')
-beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(START); policy.protocol = syntheticDeliveryProtocol(); policy.responses = true; LEARN_REPORT_APPROVALS.splice(0) })
+beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(START); vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-report-cursor-secret'); policy.protocol = syntheticDeliveryProtocol(); policy.responses = true; LEARN_REPORT_APPROVALS.splice(0) })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.useRealTimers(); LEARN_REPORT_APPROVALS.splice(0) })
 
 async function journey(reserve: boolean, shared?: Awaited<ReturnType<typeof assessmentDeliveryFixture>>['t'], identity = deliveryIdentity, capacity = false) {

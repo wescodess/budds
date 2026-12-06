@@ -2458,3 +2458,72 @@ describe('Baseline report: authority, credentials and clocks', () => {
     expect(reports().status.value).toBe('auth_failed')
   })
 })
+
+describe('Baseline report: continuation cursor restarts from page 1 cleanly', () => {
+  it('restarts view pagination from readReportView once when readReportCells rejects a stale continuation', async () => {
+    const cells = SCENARIOS.threePopulations()
+    expect(cells.length).toBeGreaterThan(16)
+    const { wrapper, api } = await mount(sealedSpec(seal('run_sealed', cells)), {
+      setup: (mock) => {
+        const original = mock.readCells.getMockImplementation()!
+        mock.readCells
+          .mockImplementationOnce(async () => { throw refused('report_cursor_restart') })
+          .mockImplementation(original)
+      },
+    })
+    expect(status(wrapper)).toBe('active')
+    expect(api.view).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+  })
+
+  it('bounds view cursor restarts to one retry and settles cleanly on repeated rejection', async () => {
+    const cells = SCENARIOS.threePopulations()
+    expect(cells.length).toBeGreaterThan(16)
+    const { wrapper, api } = await mount(sealedSpec(seal('run_sealed', cells)), {
+      setup: (mock) => {
+        mock.readCells.mockImplementation(async () => { throw refused('report_cursor_restart') })
+      },
+    })
+    expect(api.view).toHaveBeenCalledTimes(2)
+    expect(api.readCells).toHaveBeenCalledTimes(2)
+    expect(status(wrapper)).toBe('failed')
+  })
+
+  it('restarts export pagination from cursor null once when downloadReportPage rejects a continuation on page 2', async () => {
+    const { created } = exportSpies()
+    const cells = SCENARIOS.threePopulations()
+    expect(cells.length).toBeGreaterThan(16)
+    const { wrapper, api } = await mount(sealedSpec(seal('run_sealed', cells)))
+    const original = api.download.getMockImplementation()!
+    let rejectedOnce = false
+    api.download.mockImplementation(async (id, cursor) => {
+      if (cursor !== null && !rejectedOnce) {
+        rejectedOnce = true
+        throw refused('report_cursor_restart')
+      }
+      return original(id, cursor)
+    })
+    await startExport(wrapper)
+    expect(rejectedOnce).toBe(true)
+    expect(api.download.mock.calls.filter(([, cursor]) => cursor === null)).toHaveLength(2)
+    expect(created).toHaveLength(1)
+    const exported = JSON.parse(await created[0]!.text())
+    expect(exported.pages.flatMap((page: { cells: unknown[] }) => page.cells)).toHaveLength(cells.length)
+  })
+
+  it('bounds export cursor restarts and downloads nothing when page 2 is rejected repeatedly', async () => {
+    const { created } = exportSpies()
+    const cells = SCENARIOS.threePopulations()
+    expect(cells.length).toBeGreaterThan(16)
+    const { wrapper, api } = await mount(sealedSpec(seal('run_sealed', cells)))
+    const original = api.download.getMockImplementation()!
+    api.download.mockImplementation(async (id, cursor) => {
+      if (cursor !== null) throw refused('report_cursor_restart')
+      return original(id, cursor)
+    })
+    await startExport(wrapper)
+    expect(api.download.mock.calls.filter(([, cursor]) => cursor === null)).toHaveLength(2)
+    expect(created).toHaveLength(0)
+    expect(wrapper.get('[data-testid="baseline-banner-notice"]').text()).toContain('Export failed')
+  })
+})

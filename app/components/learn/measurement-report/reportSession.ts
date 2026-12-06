@@ -49,6 +49,9 @@ export function refusalOf(error: unknown): 'denied' | 'unauthorized' | null {
   const code = (error as { data?: { code?: unknown } } | null)?.data?.code
   return typeof code === 'string' && Object.hasOwn(REFUSALS, code) ? REFUSALS[code as ReportErrorCode]! : null
 }
+export function isCursorRestart(error: unknown): boolean {
+  return (error as { data?: { code?: unknown } } | null)?.data?.code === 'report_cursor_restart'
+}
 export const credentialOf = (authority: ReportAuthority) => `${authority.principal}|${authority.expiresAt}|${authority.issuedAt ?? ''}`
 
 class Superseded extends Error {}
@@ -184,13 +187,19 @@ export function createReportSession(deps: ReportSessionDeps) {
     openingTimer = at(current.refresh.opensAt, () => { void load() })
   }
 
-  async function readRest(report: NonNullable<ReadyView['report']>, order: number): Promise<ReportCell[] | 'refused'> {
+  async function readRest(report: NonNullable<ReadyView['report']>, order: number): Promise<ReportCell[] | 'refused' | 'restart'> {
     const cells = [...report.cells]
     let cursor = report.cursor
     for (let page = 0; cursor !== null; page++) {
       if (order !== issued) throw new Superseded()
       if (page >= reportPageLimit()) throw new Error('Report pages did not finish')
-      const next = await bounded(guarded(deps.transport!.readCells(report.manifest.reportRunId, cursor), { seal: report.manifest.reportRunId }))
+      let next: Awaited<ReturnType<ReportTransport['readCells']>>
+      try {
+        next = await bounded(guarded(deps.transport!.readCells(report.manifest.reportRunId, cursor), { seal: report.manifest.reportRunId }))
+      } catch (error) {
+        if (isCursorRestart(error)) return 'restart'
+        throw error
+      }
       if ('status' in next) return 'refused'
       cells.push(...next.cells)
       cursor = next.isDone ? null : next.cursor
@@ -199,7 +208,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
 
   type Fetched = { value: ReadyView | null, cells: ReportCell[] | null, grantExpiresAt: number | null, received: number, queried: RunId | null }
-  async function fetchView(order: number): Promise<Fetched | 'no_grant'> {
+  async function fetchView(order: number, cursorRestarted = false): Promise<Fetched | 'no_grant'> {
     if (!deps.transport) {
       const found = await bounded(guarded(deps.discover(), { discovery: true }))
       const received = performance.now()
@@ -221,7 +230,11 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (order !== issued) throw new Superseded()
       if (rest === 'refused') {
         if (!firstRefusal(value.report.manifest.reportRunId)) throw new Error('Report page refused again')
-        return fetchView(order)
+        return fetchView(order, cursorRestarted)
+      }
+      if (rest === 'restart') {
+        if (cursorRestarted) throw new Error('Report continuation rejected again')
+        return fetchView(order, true)
       }
       cells = rest
     }
@@ -456,26 +469,40 @@ export function createReportSession(deps: ReportSessionDeps) {
       return finish('export', outcome, active)
     }
     try {
-      const pages = []
-      let manifest = null
-      let cursor: string | null = null
-      let complete = false
-      for (let index = 0; index < reportPageLimit() && !complete; index++) {
-        if (!live()) return null
-        const page: Awaited<ReturnType<ReportTransport['download']>> = await bounded(guarded(deps.transport.download(seal.reportRunId, cursor)))
-        if (page.status !== 'aggregate_page') {
-          if (!active()) return null
-          await done({ notice: { tone: 'warning', title: 'Export stopped', body: `${reasonText(page.reasonCodes[0] ?? page.status)}.`, recovery: 'refresh' } })
-          if (active()) void load()
-          return null
+      const readExportPages = async () => {
+        const pages = []
+        let manifest = null
+        let cursor: string | null = null
+        let complete = false
+        for (let index = 0; index < reportPageLimit() && !complete; index++) {
+          if (!live()) return { kind: 'cancelled' as const }
+          let page: Awaited<ReturnType<ReportTransport['download']>>
+          try {
+            page = await bounded(guarded(deps.transport!.download(seal.reportRunId, cursor)))
+          } catch (error) {
+            if (cursor !== null && isCursorRestart(error)) return { kind: 'restart' as const, error }
+            throw error
+          }
+          if (page.status !== 'aggregate_page') {
+            if (!active()) return { kind: 'cancelled' as const }
+            await done({ notice: { tone: 'warning', title: 'Export stopped', body: `${reasonText(page.reasonCodes[0] ?? page.status)}.`, recovery: 'refresh' } })
+            if (active()) void load()
+            return { kind: 'cancelled' as const }
+          }
+          if (!live()) return { kind: 'cancelled' as const }
+          manifest = page.manifest
+          pages.push(page.page)
+          complete = page.page.isDone
+          cursor = page.page.cursor
         }
-        if (!live()) return null
-        manifest = page.manifest
-        pages.push(page.page)
-        complete = page.page.isDone
-        cursor = page.page.cursor
+        if (!complete) throw new Error('Export pages did not finish')
+        return { kind: 'complete' as const, manifest, pages }
       }
-      if (!complete) throw new Error('Export pages did not finish')
+      let collected = await readExportPages()
+      if (collected.kind === 'restart') collected = await readExportPages()
+      if (collected.kind === 'restart') throw collected.error
+      if (collected.kind === 'cancelled') return null
+      const { manifest, pages } = collected
       pending = false
       return {
         filename: `baseline-report-${seal.reportRunId}.json`,
