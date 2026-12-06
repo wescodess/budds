@@ -2,11 +2,13 @@ import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { getLearnSession } from './lib/learnV2SessionStates'
 import { v } from 'convex/values'
 import { isDedicatedLearnCheck } from './lib/learnV2FixedChecks'
-import { internalAction, internalMutation, internalQuery, mutation, query } from './lib/pilotSpaceFunctions'
+import { internalAction, internalMutation, internalQuery, mutation, query, type QueryCtx } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import type { Doc } from './_generated/dataModel'
 import { hasLearnV2Access, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { getCalendarAccessToken } from './lib/calendarTokenRuntime'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 
 const GOOGLE_EVENTS = 'https://www.googleapis.com/calendar/v3/calendars/primary/events'
 const GOOGLE_WATCH = `${GOOGLE_EVENTS}/watch`
@@ -26,22 +28,41 @@ function required(connection: Doc<'calendarConnections'>) {
     && connection.grantedScopes?.includes('https://www.googleapis.com/auth/calendar.events.freebusy')
 }
 
+async function isLegacyCalendarProposal(ctx: QueryCtx, row: Doc<'calendarReconciliationProposals'>) {
+  const projection = await ctx.db.get(row.projectionId)
+  if (!projection || projection.userId !== row.userId) return false
+  const session = await getLearnSession(ctx, projection.studySessionId)
+  const plan = projection.studyPlanRevisionId ? await ctx.db.get(projection.studyPlanRevisionId) : null
+  return Boolean(
+    session && session.userId === row.userId
+    && (!projection.studyPlanRevisionId || (plan && plan.userId === row.userId))
+    && isLegacyTeachingAllowed([session.teachingExecutionRef, plan?.teachingExecutionRef]),
+  )
+}
+
 export const listProposals = query({ args: {}, handler: async ctx => {
   const userId = await requireLearnV2QueryAccess(ctx)
   if (!enabled()) return []
   const rows = await ctx.db.query('calendarReconciliationProposals').withIndex('by_userId_and_status_and_expiresAt', q => q.eq('userId', userId).eq('status', 'open').gt('expiresAt', Date.now())).take(50)
   const visible = await outsidePilotSpace(ctx, 'calendarReconciliationProposals', rows)
-  return visible.map(row => ({ _id: row._id, kind: row.kind, proposedStartAt: row.proposedStartAt, proposedEndAt: row.proposedEndAt, expiresAt: row.expiresAt, createdAt: row.createdAt }))
+  const legacyRows = !HAS_APPROVED_LEARN_TEACHING_EPOCHS
+    ? visible
+    : (await Promise.all(visible.map(async row => (await isLegacyCalendarProposal(ctx, row)) ? row : null)))
+        .filter((row): row is Doc<'calendarReconciliationProposals'> => row !== null)
+  return legacyRows.map(row => ({ _id: row._id, kind: row.kind, proposedStartAt: row.proposedStartAt, proposedEndAt: row.proposedEndAt, expiresAt: row.expiresAt, createdAt: row.createdAt }))
 } })
 
 export const rejectProposal = mutation({ args: { proposalId: v.id('calendarReconciliationProposals') }, handler: async (ctx, args) => {
   const userId = await requireLearnV2MutationAccess(ctx)
   const row = await ctx.db.get(args.proposalId)
   if (!row || row.userId !== userId || row.status !== 'open') throw new Error('Calendar reconciliation proposal not found')
-  if (row.expiresAt <= Date.now()) throw new Error('Calendar proposal is expired; review the current Budds plan')
   const projection = await ctx.db.get(row.projectionId)
   const session = projection ? await getLearnSession(ctx, projection.studySessionId) : null
   const plan = projection?.studyPlanRevisionId ? await ctx.db.get(projection.studyPlanRevisionId) : null
+  if (!isLegacyTeachingAllowed([session?.teachingExecutionRef, plan?.teachingExecutionRef])) {
+    throw new Error('Calendar reconciliation proposal not found')
+  }
+  if (row.expiresAt <= Date.now()) throw new Error('Calendar proposal is expired; review the current Budds plan')
   if (!projection || !session || !plan || projection.userId !== userId || session.revision !== row.expectedSessionRevision || (plan.recordRevision ?? 1) !== row.expectedPlanRecordRevision) throw new Error('Calendar proposal is stale; review the current Budds plan')
   // Rejecting a provider suggestion does not recreate the Google event. Keep
   // the projection visibly needing reconciliation while Budds remains intact.
@@ -165,6 +186,15 @@ export const recordExternalChange = internalMutation({ args: { calendarConnectio
   const session = await getLearnSession(ctx, projection.studySessionId)
   if (!session || session.userId !== connection.userId || session.pilotScoped) return null
   if (isDedicatedLearnCheck(session)) return null
+  const preloadedPlan = HAS_APPROVED_LEARN_TEACHING_EPOCHS && projection.studyPlanRevisionId
+    ? await ctx.db.get(projection.studyPlanRevisionId)
+    : undefined
+  if (!isLegacyTeachingAllowed([session.teachingExecutionRef, preloadedPlan?.teachingExecutionRef])) {
+    if (HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+      await ctx.scheduler.runAfter(0, internal.learnV2Teaching.recordTreatmentExternalChange, args)
+    }
+    return null
+  }
   if (args.kind === 'moved' && (args.proposedStartAt === undefined || args.proposedEndAt === undefined || args.proposedEndAt <= args.proposedStartAt)) return null
   const authoritativeEnd = session.scheduledEndAt ?? session.scheduledStartAt + 30 * 60_000
   if (args.kind === 'moved' && args.proposedStartAt === session.scheduledStartAt && args.proposedEndAt === authoritativeEnd) {
@@ -182,8 +212,16 @@ export const recordExternalChange = internalMutation({ args: { calendarConnectio
     await ctx.db.patch(projection._id, { status: 'reconciliation_needed', lastProviderUpdatedAt: providerUpdatedAt, updatedAt: Date.now() })
     return existing._id
   }
-  const plan = projection.studyPlanRevisionId ? await ctx.db.get(projection.studyPlanRevisionId) : null
+  const plan = preloadedPlan !== undefined
+    ? preloadedPlan
+    : projection.studyPlanRevisionId ? await ctx.db.get(projection.studyPlanRevisionId) : null
   if (!plan) return null
+  if (!isLegacyTeachingAllowed([plan.teachingExecutionRef])) {
+    if (HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+      await ctx.scheduler.runAfter(0, internal.learnV2Teaching.recordTreatmentExternalChange, args)
+    }
+    return null
+  }
   const now = Date.now()
   await ctx.db.patch(projection._id, { status: 'reconciliation_needed', updatedAt: now, lastProviderUpdatedAt: providerUpdatedAt })
   return await ctx.db.insert('calendarReconciliationProposals', { userId: connection.userId, calendarConnectionId: connection._id, projectionId: projection._id, kind: args.kind, status: 'open', expectedPlanRecordRevision: plan.recordRevision ?? 1, expectedSessionRevision: projection.pinnedSessionRevision ?? 1, providerUpdatedAt, ...(args.kind === 'moved' ? { proposedStartAt: args.proposedStartAt, proposedEndAt: args.proposedEndAt } : {}), expiresAt: now + PROPOSAL_TTL_MS, createdAt: now, updatedAt: now })
@@ -286,9 +324,31 @@ export const renewWatch = internalAction({ args: { userId: v.string(), calendarC
 } })
 
 export const expireProposals = internalMutation({ args: {}, handler: async ctx => {
-  const rows = await ctx.db.query('calendarReconciliationProposals').withIndex('by_status_and_expiresAt', q => q.eq('status', 'open').lt('expiresAt', Date.now())).take(100)
-  for (const row of rows) await ctx.db.patch(row._id, { status: 'expired', resolvedAt: Date.now(), updatedAt: Date.now() })
-  return rows.length
+  const now = Date.now()
+  if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+    const rows = await ctx.db.query('calendarReconciliationProposals').withIndex('by_status_and_expiresAt', q => q.eq('status', 'open').lt('expiresAt', now)).take(100)
+    for (const row of rows) await ctx.db.patch(row._id, { status: 'expired', resolvedAt: Date.now(), updatedAt: Date.now() })
+    return rows.length
+  }
+  let expired = 0
+  let scanned = 0
+  const maxScan = 100 * 4
+  for await (const row of ctx.db.query('calendarReconciliationProposals')
+    .withIndex('by_status_and_expiresAt', q => q.eq('status', 'open').lt('expiresAt', now))) {
+    scanned += 1
+    const projection = await ctx.db.get(row.projectionId)
+    const session = projection ? await getLearnSession(ctx, projection.studySessionId) : null
+    const plan = projection?.studyPlanRevisionId ? await ctx.db.get(projection.studyPlanRevisionId) : null
+    if (!isLegacyTeachingAllowed([session?.teachingExecutionRef, plan?.teachingExecutionRef])) {
+      await ctx.scheduler.runAfter(0, internal.learnV2Teaching.expireTreatmentProposal, { userId: row.userId, proposalId: row._id })
+      if (scanned >= maxScan) break
+      continue
+    }
+    await ctx.db.patch(row._id, { status: 'expired', resolvedAt: Date.now(), updatedAt: Date.now() })
+    expired += 1
+    if (expired >= 100 || scanned >= maxScan) break
+  }
+  return expired
 } })
 
 export const purgeWebhookReceipts = internalMutation({ args: {}, handler: async ctx => {

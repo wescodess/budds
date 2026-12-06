@@ -25,6 +25,7 @@ import type { Doc, Id } from './_generated/dataModel'
 import { hasAdaptiveExperienceAccess, requireAdaptiveMutationAccess, requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
 import { requireAdaptiveRootAccess, type AdaptiveRootAccess } from './lib/learnV2TeachingRootAccess'
 import { agreeingTeachingRef, isLegacyTeachingAllowed, LEGACY_TEACHING_REGISTRATION, resolveExistingTeaching, resolveRootTeaching, sameTeachingExecutionRef, toStoredLearnTeachingExecutionRef, type LearnTeachingRegistrationMode } from './lib/learnV2TeachingExecution'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
 import { observedTodayAdmission } from './lib/learnV2Access'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { findCurrentAdaptiveActivityForSessionContent, hasLearnActivityEvent, writeLearnActivityEvent } from './lib/learnAdaptiveEvents'
@@ -132,8 +133,8 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
   const frozen = getFrozenLearnMeasurementProtocol()
   if (!frozen) return canvasUnavailable('protocol_not_frozen')
   const protocol = learnMeasurementProtocolSchema.parse(frozen)
-  const { session, revision, learningVoid, objective, blueprint } = await requireMeasurementSession(ctx, userId, { studySessionId: args.studySessionId, entryPoint: 'canvas' })
-  if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef], { surface: 'canvas' })) return canvasUnavailable('unavailable')
+  const { session, revision, plan, learningVoid, objective, blueprint } = await requireMeasurementSession(ctx, userId, { studySessionId: args.studySessionId, entryPoint: 'canvas' })
+  if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef, plan.teachingExecutionRef, revision.teachingExecutionRef, session.teachingExecutionRef], { surface: 'canvas' })) return canvasUnavailable('unavailable')
   const pilotTeaching = hasStoredPilotScope(learningVoid)
   if (pilotTeaching) {
     if (await isRetiringPilot(ctx, { learningVoidId: learningVoid._id }, userId)) return canvasUnavailable('evidence_unavailable')
@@ -158,6 +159,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
   if (session.scheduledStartAt > now && localDateAt(session.scheduledStartAt, timezone) !== localDateAt(now, timezone)
     || session.scheduledEndAt !== undefined && session.scheduledEndAt < now) return canvasUnavailable('outside_window')
   const content = await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id)).order('desc').first()
+  if (content && !isLegacyTeachingAllowed([content.teachingExecutionRef], { surface: 'canvas' })) return canvasUnavailable('unavailable')
   if (!content || content.status !== 'published' || content.studyPlanRevisionId !== revision._id || content.blueprintRevisionId !== blueprint._id
     || content.objectiveId !== objective._id || !content.inputDigest || !content.generatorVersion
     || !await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id)) return canvasUnavailable('evidence_unavailable')
@@ -326,8 +328,8 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
     if (prior && !isLegacyTeachingAllowed([prior.teachingExecutionRef], { surface: 'canvas' })) return canvasUnavailable('unavailable')
     if (prior && (prior.commandName !== 'startCanvasSession' || prior.requestFingerprint !== prepared.requestFingerprint)) throw new Error('Idempotency key was already used for a different request')
     if (!prior && resolveRootTeaching({ operation: 'start_canvas_thread', owner: access.owner, registration: LEGACY_TEACHING_REGISTRATION }).kind !== 'dev') return canvasUnavailable('unavailable')
-    const { session, revision, learningVoid, objective, blueprint } = await requireMeasurementSession(ctx, userId, { studySessionId: args.studySessionId, entryPoint: 'canvas' })
-    if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef], { surface: 'canvas' })) return canvasUnavailable('unavailable')
+    const { session, revision, plan, learningVoid, objective, blueprint } = await requireMeasurementSession(ctx, userId, { studySessionId: args.studySessionId, entryPoint: 'canvas' })
+    if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef, plan.teachingExecutionRef, revision.teachingExecutionRef, session.teachingExecutionRef], { surface: 'canvas' })) return canvasUnavailable('unavailable')
     const pilotTeaching = hasStoredPilotScope(learningVoid)
     if (pilotTeaching) {
       if (await isRetiringPilot(ctx, { learningVoidId: learningVoid._id }, userId)) return canvasUnavailable('evidence_unavailable')
@@ -377,6 +379,7 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
       || session.scheduledEndAt !== undefined && session.scheduledEndAt < now) return canvasUnavailable('outside_window')
     const content = await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q =>
       q.eq('userId', userId).eq('studySessionId', session._id)).order('desc').first()
+    if (content && !isLegacyTeachingAllowed([content.teachingExecutionRef], { surface: 'canvas' })) return canvasUnavailable('unavailable')
     if (!content || content.status !== 'published' || content.revision !== args.expectedContentRevision || content.assessmentPurpose || content.assessmentOpportunityId
       || content.studyPlanRevisionId !== revision._id || content.blueprintRevisionId !== blueprint._id || content.objectiveId !== objective._id
       || !content.inputDigest || !content.generatorVersion || !await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id)) return canvasUnavailable('evidence_unavailable')
@@ -656,7 +659,7 @@ function assessmentContentBound(session: Doc<'studySessions'>, content: Doc<'ses
 async function canvasAssessmentAttachmentScope(ctx: QueryCtx | MutationCtx, userId: string, studySessionId: Id<'studySessions'>) {
   const denied = (reasonCode: string) => ({ ok: false as const, reasonCode })
   const session = await getLearnSession(ctx, studySessionId)
-  if (!session || session.userId !== userId) return denied('unavailable')
+  if (!session || session.userId !== userId || !isLegacyTeachingAllowed([session.teachingExecutionRef], { surface: 'canvas' })) return denied('unavailable')
   const opportunity = session.assessmentOpportunityId ? await ctx.db.get(session.assessmentOpportunityId) : null
   if (!opportunity || opportunity.userId !== userId || opportunity.contextPins.kind === 'calibration') return denied('assessment_unavailable')
   let admittedThreadId: Id<'learningThreads'> | undefined
@@ -670,7 +673,9 @@ async function canvasAssessmentAttachmentScope(ctx: QueryCtx | MutationCtx, user
   const content = session.startedSessionContentId ? await ctx.db.get(session.startedSessionContentId)
     : await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id)).order('desc').first()
   const [learningVoid, blueprint] = await Promise.all([ctx.db.get(opportunity.learningVoidId), ctx.db.get(opportunity.blueprintRevisionId)])
-  if ((learningVoid?.userId === userId && !isLegacyTeachingAllowed([learningVoid.teachingExecutionRef], { surface: 'canvas' }))
+  if ((plan?.userId === userId && !isLegacyTeachingAllowed([plan.teachingExecutionRef], { surface: 'canvas' }))
+    || (content?.userId === userId && !isLegacyTeachingAllowed([content.teachingExecutionRef], { surface: 'canvas' }))
+    || (learningVoid?.userId === userId && !isLegacyTeachingAllowed([learningVoid.teachingExecutionRef], { surface: 'canvas' }))
     || (blueprint?.userId === userId && !isLegacyTeachingAllowed([blueprint.teachingExecutionRef], { surface: 'canvas' }))) return denied('unavailable')
   if (!plan || !content || !learningVoid || [plan, content, learningVoid].some(row => row.userId !== userId)
     || content.studySessionId !== session._id || content.studyPlanRevisionId !== plan._id
@@ -914,7 +919,7 @@ export async function attachReadySessionLegacyInTx(
     if (registration.kind === 'versioned' && (session.assessmentOpportunityId !== undefined || isTestOnlyMeasurementSession(session))) return null
     const replayDecision = resolveExistingTeaching({
       surface: 'canvas',
-      rawRefs: [prior.teachingExecutionRef, thread.teachingExecutionRef, activity.teachingExecutionRef, learningVoid.teachingExecutionRef],
+      rawRefs: [prior.teachingExecutionRef, thread.teachingExecutionRef, activity.teachingExecutionRef, learningVoid.teachingExecutionRef, plan.teachingExecutionRef, session.teachingExecutionRef, content.teachingExecutionRef],
       registration,
       pilotAllows: !hasStoredPilotScope(thread) && !hasStoredPilotScope(learningVoid),
     })
@@ -942,33 +947,92 @@ export async function attachReadySessionLegacyInTx(
   }
 
   const session = await getLearnSession(ctx, args.studySessionId)
-  if (!session || session.userId !== userId || !['ready', 'in_progress'].includes(session.status) || session.revision !== args.expectedSessionRevision) throw new Error('Ready study session is unavailable')
+  if (!session || session.userId !== userId) {
+    if (registration.kind === 'versioned') return null
+    throw new Error('Ready study session is unavailable')
+  }
+  if (registration.kind === 'legacy') {
+    if (!isLegacyTeachingAllowed([session.teachingExecutionRef], { surface: 'canvas' })) {
+      return canvasUnavailable('unavailable')
+    }
+  }
+  else if (rootDecision.kind === 'treatment') {
+    const sessionRef = agreeingTeachingRef([session.teachingExecutionRef])
+    if (sessionRef.kind !== 'present' || !sameTeachingExecutionRef(sessionRef.ref, rootDecision.ref) || hasStoredPilotScope(session)) {
+      return null
+    }
+  }
   if (registration.kind === 'versioned' && (session.assessmentOpportunityId !== undefined || isTestOnlyMeasurementSession(session))) return null
+  let preLoaded: {
+    plan: Doc<'studyPlanRevisions'> | null
+    stablePlan: Doc<'studyPlans'> | null
+    learningVoid: Doc<'learningVoids'> | null
+    blueprint: Doc<'learnBlueprintRevisions'> | null
+    folder?: Doc<'folders'> | null
+  } | undefined
+  if (HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+    const prePlan = await ctx.db.get(session.studyPlanRevisionId)
+    const preStablePlan = prePlan ? await ctx.db.get(prePlan.studyPlanId) : null
+    const preLearningVoid = prePlan ? await ctx.db.get(prePlan.learningVoidId) : null
+    const preBlueprint = prePlan?.blueprintRevisionId ? await ctx.db.get(prePlan.blueprintRevisionId) : null
+    let preFolder: Doc<'folders'> | null | undefined
+    if (registration.kind === 'legacy') {
+      if (!isLegacyTeachingAllowed([preLearningVoid?.teachingExecutionRef, preBlueprint?.teachingExecutionRef, preStablePlan?.teachingExecutionRef, prePlan?.teachingExecutionRef, session.teachingExecutionRef], { surface: 'canvas' })) {
+        return canvasUnavailable('unavailable')
+      }
+    }
+    else if (rootDecision.kind === 'treatment') {
+      if (!prePlan || !preStablePlan || !preLearningVoid || !preBlueprint
+        || prePlan.userId !== userId || preStablePlan.userId !== userId || preLearningVoid.userId !== userId || preBlueprint.userId !== userId) {
+        return null
+      }
+      preFolder = await getLiveFolder(ctx, userId, preLearningVoid.folderId)
+      if (!preFolder || hasStoredPilotScope(preFolder)) return null
+      const parent = agreeingTeachingRef([preLearningVoid.teachingExecutionRef, preBlueprint.teachingExecutionRef, preStablePlan.teachingExecutionRef, prePlan.teachingExecutionRef, session.teachingExecutionRef])
+      if (parent.kind !== 'present' || !sameTeachingExecutionRef(parent.ref, rootDecision.ref)
+        || hasStoredPilotScope(preLearningVoid) || hasStoredPilotScope(preBlueprint)
+        || hasStoredPilotScope(preStablePlan) || hasStoredPilotScope(prePlan) || hasStoredPilotScope(session)) {
+        return null
+      }
+    }
+    preLoaded = { plan: prePlan, stablePlan: preStablePlan, learningVoid: preLearningVoid, blueprint: preBlueprint, folder: preFolder }
+  }
+  if (!['ready', 'in_progress'].includes(session.status) || session.revision !== args.expectedSessionRevision) throw new Error('Ready study session is unavailable')
   if (await storedCanvasDuringRollback(ctx, session)) return canvasUnavailable('disabled')
-  const plan = await ctx.db.get(session.studyPlanRevisionId)
-  const stablePlan = plan && await ctx.db.get(plan.studyPlanId)
-  const learningVoid = plan && await ctx.db.get(plan.learningVoidId)
-  const blueprint = plan?.blueprintRevisionId && await ctx.db.get(plan.blueprintRevisionId)
+  const plan = preLoaded ? preLoaded.plan : await ctx.db.get(session.studyPlanRevisionId)
+  const stablePlan = preLoaded ? preLoaded.stablePlan : (plan ? await ctx.db.get(plan.studyPlanId) : null)
+  const learningVoid = preLoaded ? preLoaded.learningVoid : (plan ? await ctx.db.get(plan.learningVoidId) : null)
+  const blueprint = preLoaded ? preLoaded.blueprint : (plan?.blueprintRevisionId ? await ctx.db.get(plan.blueprintRevisionId) : null)
   const objective = await ctx.db.get(session.primaryObjectiveId)
+  let preCheckedFolder = preLoaded?.folder
+  if (!preLoaded) {
+    if (registration.kind === 'legacy') {
+      if (!isLegacyTeachingAllowed([learningVoid?.teachingExecutionRef, blueprint?.teachingExecutionRef, stablePlan?.teachingExecutionRef, plan?.teachingExecutionRef, session.teachingExecutionRef], { surface: 'canvas' })) {
+        return canvasUnavailable('unavailable')
+      }
+    }
+    else if (rootDecision.kind === 'treatment') {
+      if (!plan || !stablePlan || !learningVoid || !blueprint
+        || plan.userId !== userId || stablePlan.userId !== userId || learningVoid.userId !== userId || blueprint.userId !== userId) {
+        return null
+      }
+      preCheckedFolder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+      if (!preCheckedFolder || hasStoredPilotScope(preCheckedFolder)) return null
+      const parent = agreeingTeachingRef([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef, stablePlan.teachingExecutionRef, plan.teachingExecutionRef, session.teachingExecutionRef])
+      if (parent.kind !== 'present' || !sameTeachingExecutionRef(parent.ref, rootDecision.ref)
+        || hasStoredPilotScope(learningVoid) || hasStoredPilotScope(blueprint)
+        || hasStoredPilotScope(stablePlan) || hasStoredPilotScope(plan) || hasStoredPilotScope(session)) {
+        return null
+      }
+    }
+  }
   const currentPlan = plan && stablePlan && (stablePlan.activeRevisionId === plan._id && plan.status === 'accepted'
     || await hasLearnSessionReflowAuthority(ctx, userId, session, plan))
   if (!plan || !stablePlan || !learningVoid || !blueprint || !objective
     || plan.userId !== userId || learningVoid.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
     || !currentPlan || blueprint.status !== 'accepted'
     || plan.blueprintRecordRevision !== blueprint.recordRevision || objective.blueprintRevisionId !== blueprint._id) throw new Error('Ready study session is not current')
-  if (registration.kind === 'legacy') {
-    if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef], { surface: 'canvas' })) {
-      return canvasUnavailable('unavailable')
-    }
-  }
-  else if (rootDecision.kind === 'treatment') {
-    const parent = agreeingTeachingRef([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef])
-    if (parent.kind !== 'present' || !sameTeachingExecutionRef(parent.ref, rootDecision.ref)
-      || hasStoredPilotScope(learningVoid) || hasStoredPilotScope(blueprint)) {
-      return null
-    }
-  }
-  const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+  const folder = preCheckedFolder !== undefined ? preCheckedFolder : await getLiveFolder(ctx, userId, learningVoid.folderId)
   if (!folder || typeof objective.assessmentContract !== 'object') throw new Error('Ready study session is not current')
   await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id)
   const now = Date.now()
@@ -982,6 +1046,17 @@ export async function attachReadySessionLegacyInTx(
     || content.blueprintRevisionId !== blueprint._id || content.objectiveId !== objective._id
     || !content.inputDigest || !content.generatorVersion
     || (session.status === 'in_progress' && (session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision))) throw new Error('Published study content is unavailable')
+  if (registration.kind === 'legacy') {
+    if (!isLegacyTeachingAllowed([content.teachingExecutionRef], { surface: 'canvas' })) {
+      return canvasUnavailable('unavailable')
+    }
+  }
+  else if (rootDecision.kind === 'treatment') {
+    const contentRef = agreeingTeachingRef([content.teachingExecutionRef])
+    if (contentRef.kind !== 'present' || !sameTeachingExecutionRef(contentRef.ref, rootDecision.ref) || hasStoredPilotScope(content)) {
+      return null
+    }
+  }
   if (!(await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id))) throw new Error('Ready Canvas evidence is unavailable')
   const linked = await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id)
   if (linked) {
@@ -1160,7 +1235,7 @@ async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string
     const blueprint = activity.blueprintRevisionId && await ctx.db.get(activity.blueprintRevisionId)
     const objective = activity.objectiveId && await ctx.db.get(activity.objectiveId)
     if (!plan || !stablePlan || !blueprint || !objective || plan.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
-      || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef, learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef], { surface: 'canvas' })) return null
+      || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef, learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef, stablePlan.teachingExecutionRef, plan.teachingExecutionRef, session.teachingExecutionRef, content.teachingExecutionRef], { surface: 'canvas' })) return null
     const replay = await replayAdaptiveActivityPlan({
       planVersion: activity.planVersion, replayVersion: activity.replayVersion, contractVersion: activity.contractVersion,
       rendererVersion: activity.rendererVersion, validationVersion: activity.validationVersion,
@@ -1952,7 +2027,7 @@ export const submitCanvasResponse = pilotMutation({
           || thread.authorityKind !== 'v2_mission' || thread.learningVoidId !== learningVoid._id
           || activity.learningVoidId !== learningVoid._id
           || plan.userId !== userId || learningVoid.userId !== userId || blueprint.userId !== userId
-          || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef, learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef], { surface: 'canvas' })
+          || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef, learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef, stablePlan.teachingExecutionRef, plan.teachingExecutionRef, session.teachingExecutionRef, content.teachingExecutionRef], { surface: 'canvas' })
           || (stablePlan.activeRevisionId !== plan._id || plan.status !== 'accepted')
             && !await hasLearnSessionReflowAuthority(commandCtx, userId, session, plan)
           || blueprint.status !== 'accepted'

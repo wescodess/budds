@@ -785,6 +785,7 @@ async function currentTodayContent(ctx: QueryCtx, userId: string, session: Doc<'
     ? await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id).eq('revision', session.startedSessionContentRevision!)).unique()
     : await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id)).order('desc').first()
   if (!content || content.status !== 'published'
+    || !isLegacyTeachingAllowed([content.teachingExecutionRef])
     || session.status === 'in_progress' && (session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision)
     || content.studyPlanRevisionId !== plan._id || content.blueprintRevisionId !== blueprint._id || content.objectiveId !== session.primaryObjectiveId) return null
   return content
@@ -874,7 +875,7 @@ async function selectTodayLesson(ctx: QueryCtx, userId: string, options: {
       const voidRow = plan && await ctx.db.get(plan.learningVoidId); const folder = voidRow && await getLiveFolder(ctx, userId, voidRow.folderId)
       const currentPlan = plan && root && await readLearnSessionPlanAuthority(ctx, userId, session, plan, root)
       if (!plan || !root || !blueprint || !objective || !voidRow || !folder || plan.userId !== userId || root.userId !== userId || blueprint.userId !== userId || objective.userId !== userId || voidRow.userId !== userId || folder.userId !== userId || !currentPlan || blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision || objective.blueprintRevisionId !== blueprint._id) continue
-      if (!isLegacyTeachingAllowed([voidRow.teachingExecutionRef, blueprint.teachingExecutionRef])) continue
+      if (!isLegacyTeachingAllowed([voidRow.teachingExecutionRef, blueprint.teachingExecutionRef, root.teachingExecutionRef, plan.teachingExecutionRef, session.teachingExecutionRef])) continue
       const inPilot = hasStoredPilotScope(voidRow)
       if (inPilot && (pilotHidden || marker?.folderId !== voidRow.folderId)) continue
       try { await requireActiveBlueprint(ctx, userId, voidRow, blueprint._id) }

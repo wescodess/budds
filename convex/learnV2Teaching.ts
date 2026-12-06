@@ -1,6 +1,7 @@
-import { v } from 'convex/values'
-import type { MutationCtx, QueryCtx } from './_generated/server'
-import { mutation, query } from './lib/pilotSpaceFunctions'
+import { v, type Infer } from 'convex/values'
+import { action, internalAction, type MutationCtx, type QueryCtx } from './_generated/server'
+import { internal } from './_generated/api'
+import { internalMutation, internalQuery, mutation, pilotInternalMutation, pilotInternalQuery, query } from './lib/pilotSpaceFunctions'
 import {
   readScopedLearnV2Access,
   readSingleReadScopedAdaptiveAccess,
@@ -9,12 +10,37 @@ import {
 } from './lib/learnV2TeachingRootAccess'
 import { getLiveFolder } from './lib/folderAncestry'
 import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
-import { adaptiveDraftSummary, blueprintSummary, projectFields, voidSummary } from './lib/learnV2AssessmentDisclosure'
+import { adaptiveDraftSummary, blueprintSummary, mapSummary, planSummary, projectFields, voidSummary } from './lib/learnV2AssessmentDisclosure'
 import { needFirstDraftArgsValidator, type NeedFirstDraftInput } from '../shared/learn-adaptive-draft'
 import { createBlueprintDraftInTx, createLearningVoidInTx, forkBlueprintDraftInTx } from './learnV2Lifecycle'
 import { upgradeLegacyCourseInTx } from './learnV2Upgrade'
 import { createThreadDraftInTx, projectAdaptiveThreadDraft } from './learnAdaptiveDrafts'
 import { attachReadySessionLegacyInTx } from './learnAdaptiveCanvas'
+import {
+  blueprintDepthValidator,
+  blueprintIntentOutcomeValidator,
+  blueprintJobViewValidator,
+  blueprintModeValidator,
+  blueprintSessionMinutesValidator,
+  blueprintSourcePolicyValidator,
+  calendarProjectionSummaryValidator,
+  calendarProposalSummaryValidator,
+  GOOGLE_CALENDAR_EVENTS_URL,
+  GOOGLE_CALENDAR_FREE_BUSY_URL,
+  mapEditCandidateValidator,
+  planChangeReasonValidator,
+  projectSessionOutcomeValidator,
+  rejectCalendarProposalResultValidator,
+  retrySessionContentResultValidator,
+  schedulingInputValidator,
+  schedulingReceiptValidator,
+  sessionContentSummaryValidator,
+  startStudySessionResultValidator,
+  treatmentProjectionInputValidator,
+  treatmentProjectionReservationValidator,
+  treatmentSessionContentInputValidator,
+  treatmentSessionContentTransitionResultValidator,
+} from './lib/learnV2TeachingSlice4Validators'
 import { APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochRegistry'
 import {
   hasApprovedTreatmentAccount,
@@ -291,5 +317,879 @@ export const getThreadDraft = query({
     })
     if (decision.kind !== 'treatment') return unavailableResult
     return { status: 'available' as const, contract, thread: projectAdaptiveThreadDraft(thread) }
+  },
+})
+
+export const configureBlueprintIntent = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    expectedBlueprintRecordRevision: v.number(),
+    desiredOutcome: v.string(),
+    mode: blueprintModeValidator,
+    desiredDepth: blueprintDepthValidator,
+    sourcePolicy: blueprintSourcePolicyValidator,
+    targetLocalDate: v.union(v.string(), v.null()),
+    sessionMinutes: blueprintSessionMinutesValidator,
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('ok'), contract: learnTeachingContractValidator, outcome: blueprintIntentOutcomeValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const { configureBlueprintIntentInTx } = await import('./learnV2Blueprints')
+    const outcome = await configureBlueprintIntentInTx(ctx, rest, access.userId, { kind: 'versioned', contract })
+    return outcome ? { status: 'ok' as const, contract, outcome } : { status: 'unavailable' as const }
+  },
+})
+
+export const startBlueprintGeneration = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    learningVoidId: v.id('learningVoids'),
+    blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    expectedVoidRevision: v.number(),
+    expectedBlueprintRecordRevision: v.number(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('ok'), contract: learnTeachingContractValidator, job: blueprintJobViewValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const { startBlueprintGenerationInTx } = await import('./learnV2Blueprints')
+    const job = await startBlueprintGenerationInTx(ctx, rest, access, { kind: 'versioned', contract })
+    return job ? { status: 'ok' as const, contract, job } : { status: 'unavailable' as const }
+  },
+})
+
+export const getBlueprintGenerationJob = query({
+  args: {
+    contract: learnTeachingContractValidator,
+    jobId: v.id('learnJobs'),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('available'), contract: learnTeachingContractValidator, job: blueprintJobViewValidator }),
+  ),
+  handler: async (ctx, { contract, jobId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const { getBlueprintGenerationJobInTx } = await import('./learnV2Blueprints')
+    const job = await getBlueprintGenerationJobInTx(ctx, jobId, access.userId, { kind: 'versioned', contract })
+    return job ? { status: 'available' as const, contract, job } : { status: 'unavailable' as const }
+  },
+})
+
+export const getBlueprintMap = query({
+  args: {
+    contract: learnTeachingContractValidator,
+    blueprintRevisionId: v.id('learnBlueprintRevisions'),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('available'), contract: learnTeachingContractValidator, map: mapSummary }),
+  ),
+  handler: async (ctx, { contract, blueprintRevisionId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const { getBlueprintMapInTx } = await import('./learnV2Blueprints')
+    const map = await getBlueprintMapInTx(ctx, blueprintRevisionId, access.userId, { kind: 'versioned', contract })
+    return map ? { status: 'available' as const, contract, map } : { status: 'unavailable' as const }
+  },
+})
+
+export const replaceDraftMap = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    expectedRecordRevision: v.number(),
+    expectedVoidRevision: v.number(),
+    idempotencyKey: v.string(),
+    candidate: mapEditCandidateValidator,
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('ok'), contract: learnTeachingContractValidator, blueprintRevision: blueprintRevisionOutcomeValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const [{ replaceDraftMapInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnV2MapCalibration'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const blueprintRevision = await replaceDraftMapInTx(ctx, rest, access.userId, createVersionedTeachingTxGuard(contract))
+    return blueprintRevision ? { status: 'ok' as const, contract, blueprintRevision } : { status: 'unavailable' as const }
+  },
+})
+
+export const acceptBlueprintMap = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    expectedRecordRevision: v.number(),
+    expectedVoidRevision: v.number(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('ok'), contract: learnTeachingContractValidator, blueprintRevision: blueprintRevisionOutcomeValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const [{ acceptBlueprintMapInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnV2MapCalibration'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const blueprintRevision = await acceptBlueprintMapInTx(ctx, rest, access.userId, createVersionedTeachingTxGuard(contract))
+    return blueprintRevision ? { status: 'ok' as const, contract, blueprintRevision } : { status: 'unavailable' as const }
+  },
+})
+
+export const createPlanPreview = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    learningVoidId: v.id('learningVoids'),
+    blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    expectedVoidRevision: v.number(),
+    expectedBlueprintRecordRevision: v.number(),
+    idempotencyKey: v.string(),
+    schedulingInput: schedulingInputValidator,
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('ok'), contract: learnTeachingContractValidator, receipt: schedulingReceiptValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const [{ createPlanPreviewInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnV2Plans'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const receipt = await createPlanPreviewInTx(ctx, rest, access.userId, createVersionedTeachingTxGuard(contract))
+    return receipt ? { status: 'ok' as const, contract, receipt } : { status: 'unavailable' as const }
+  },
+})
+
+export const editPlanPreview = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    studyPlanRevisionId: v.id('studyPlanRevisions'),
+    expectedPlanRecordRevision: v.number(),
+    expectedVoidRevision: v.number(),
+    expectedBlueprintRecordRevision: v.number(),
+    changeReason: planChangeReasonValidator,
+    idempotencyKey: v.string(),
+    schedulingInput: schedulingInputValidator,
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('ok'), contract: learnTeachingContractValidator, receipt: schedulingReceiptValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const [{ editPlanPreviewInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnV2Plans'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const receipt = await editPlanPreviewInTx(ctx, rest, access.userId, createVersionedTeachingTxGuard(contract))
+    return receipt ? { status: 'ok' as const, contract, receipt } : { status: 'unavailable' as const }
+  },
+})
+
+export const acceptPlanPreview = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    studyPlanRevisionId: v.id('studyPlanRevisions'),
+    expectedVoidRevision: v.number(),
+    expectedPlanRecordRevision: v.number(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('ok'), contract: learnTeachingContractValidator, receipt: schedulingReceiptValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const [{ acceptPlanPreviewInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnV2Plans'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const receipt = await acceptPlanPreviewInTx(ctx, rest, access.userId, createVersionedTeachingTxGuard(contract))
+    return receipt ? { status: 'ok' as const, contract, receipt } : { status: 'unavailable' as const }
+  },
+})
+
+export const markStudySessionMissed = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    studySessionId: v.id('studySessions'),
+    expectedSessionRevision: v.number(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('ok'), contract: learnTeachingContractValidator, receipt: schedulingReceiptValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const [{ markStudySessionMissedInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnV2Plans'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const receipt = await markStudySessionMissedInTx(ctx, rest, access.userId, createVersionedTeachingTxGuard(contract))
+    return receipt ? { status: 'ok' as const, contract, receipt } : { status: 'unavailable' as const }
+  },
+})
+
+export const markExpiredSessionsMissed = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    learningVoidId: v.id('learningVoids'),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('ok'), contract: learnTeachingContractValidator, receipt: schedulingReceiptValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const [{ markExpiredSessionsMissedInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnV2Plans'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const receipt = await markExpiredSessionsMissedInTx(ctx, rest, access.userId, createVersionedTeachingTxGuard(contract))
+    return receipt ? { status: 'ok' as const, contract, receipt } : { status: 'unavailable' as const }
+  },
+})
+
+export const reflowFutureIncomplete = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    studyPlanRevisionId: v.id('studyPlanRevisions'),
+    expectedPlanRecordRevision: v.number(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('ok'), contract: learnTeachingContractValidator, receipt: schedulingReceiptValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const [{ reflowFutureIncompleteInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnV2Plans'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const receipt = await reflowFutureIncompleteInTx(ctx, rest, access.userId, createVersionedTeachingTxGuard(contract))
+    return receipt ? { status: 'ok' as const, contract, receipt } : { status: 'unavailable' as const }
+  },
+})
+
+export const getPlanPreview = query({
+  args: {
+    contract: learnTeachingContractValidator,
+    studyPlanRevisionId: v.id('studyPlanRevisions'),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('available'), contract: learnTeachingContractValidator, plan: planSummary }),
+  ),
+  handler: async (ctx, { contract, studyPlanRevisionId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const [{ getPlanPreviewInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnV2Plans'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const plan = await getPlanPreviewInTx(ctx, studyPlanRevisionId, access.userId, createVersionedTeachingTxGuard(contract))
+    return plan ? { status: 'available' as const, contract, plan } : { status: 'unavailable' as const }
+  },
+})
+
+export const retrySessionContentGeneration = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    studySessionId: v.id('studySessions'),
+    expectedSessionRevision: v.number(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('ok'), contract: learnTeachingContractValidator, result: retrySessionContentResultValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const [{ retrySessionContentGenerationInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnV2SessionContent'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const result = await retrySessionContentGenerationInTx(ctx, rest, access.userId, createVersionedTeachingTxGuard(contract))
+    return result ? { status: 'ok' as const, contract, result } : { status: 'unavailable' as const }
+  },
+})
+
+export const startStudySession = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    studySessionId: v.id('studySessions'),
+    expectedSessionRevision: v.number(),
+    expectedContentRevision: v.number(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('ok'), contract: learnTeachingContractValidator, result: startStudySessionResultValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const [{ startStudySessionInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnV2SessionContent'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const result = await startStudySessionInTx(ctx, rest, access.userId, createVersionedTeachingTxGuard(contract))
+    return result ? { status: 'ok' as const, contract, result } : { status: 'unavailable' as const }
+  },
+})
+
+export const getSessionContent = query({
+  args: {
+    contract: learnTeachingContractValidator,
+    studySessionId: v.id('studySessions'),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('available'), contract: learnTeachingContractValidator, content: sessionContentSummaryValidator }),
+  ),
+  handler: async (ctx, { contract, studySessionId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const [{ getSessionContentInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnV2SessionContent'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const content = await getSessionContentInTx(ctx, studySessionId, access.userId, createVersionedTeachingTxGuard(contract))
+    return content ? { status: 'available' as const, contract, content } : { status: 'unavailable' as const }
+  },
+})
+
+export const listCalendarProjections = query({
+  args: {
+    contract: learnTeachingContractValidator,
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('available'),
+      contract: learnTeachingContractValidator,
+      projections: v.array(calendarProjectionSummaryValidator),
+    }),
+  ),
+  handler: async (ctx, { contract }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return { status: 'unavailable' as const }
+    const { listTreatmentCalendarProjectionsInTx } = await import('./lib/learnV2TeachingCalendar')
+    const projections = await listTreatmentCalendarProjectionsInTx(ctx, access.userId, { kind: 'versioned', contract })
+    return { status: 'available' as const, contract, projections }
+  },
+})
+
+export const listCalendarProposals = query({
+  args: {
+    contract: learnTeachingContractValidator,
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('available'),
+      contract: learnTeachingContractValidator,
+      proposals: v.array(calendarProposalSummaryValidator),
+    }),
+  ),
+  handler: async (ctx, { contract }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return { status: 'unavailable' as const }
+    const { listTreatmentCalendarProposalsInTx } = await import('./lib/learnV2TeachingCalendar')
+    const proposals = await listTreatmentCalendarProposalsInTx(ctx, access.userId, { kind: 'versioned', contract })
+    return { status: 'available' as const, contract, proposals }
+  },
+})
+
+export const rejectCalendarProposal = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    proposalId: v.id('calendarReconciliationProposals'),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('ok'),
+      contract: learnTeachingContractValidator,
+      result: rejectCalendarProposalResultValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, proposalId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access) return { status: 'unavailable' as const }
+    const { rejectTreatmentCalendarProposalInTx } = await import('./lib/learnV2TeachingCalendar')
+    const result = await rejectTreatmentCalendarProposalInTx(ctx, proposalId, access.userId, { kind: 'versioned', contract })
+    return result ? { status: 'ok' as const, contract, result } : { status: 'unavailable' as const }
+  },
+})
+
+export const getTreatmentProjectionInput = internalQuery({
+  args: {
+    contract: learnTeachingContractValidator,
+    userId: v.string(),
+    studySessionId: v.id('studySessions'),
+  },
+  returns: treatmentProjectionInputValidator,
+  handler: async (ctx, { contract, userId, studySessionId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { kind: 'teaching_unavailable' as const }
+    const { getTreatmentProjectionInputInTx } = await import('./lib/learnV2TeachingCalendar')
+    return await getTreatmentProjectionInputInTx(ctx, { userId, studySessionId }, { kind: 'versioned', contract })
+  },
+})
+
+export const reserveTreatmentProjection = internalMutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    userId: v.string(),
+    studySessionId: v.id('studySessions'),
+    externalEventId: v.string(),
+  },
+  returns: treatmentProjectionReservationValidator,
+  handler: async (ctx, { contract, userId, studySessionId, externalEventId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { kind: 'teaching_unavailable' as const }
+    const { reserveTreatmentProjectionInTx } = await import('./lib/learnV2TeachingCalendar')
+    return await reserveTreatmentProjectionInTx(ctx, { userId, studySessionId, externalEventId }, { kind: 'versioned', contract })
+  },
+})
+
+export const transitionTreatmentProjection = internalMutation({
+  args: {
+    projectionId: v.id('calendarProjections'),
+    userId: v.string(),
+    action: v.union(
+      v.literal('claim'),
+      v.literal('commit'),
+      v.literal('fail'),
+      v.literal('ambiguous'),
+      v.literal('conflict'),
+    ),
+    leaseToken: v.optional(v.string()),
+    providerEtag: v.optional(v.string()),
+    providerVersion: v.optional(v.string()),
+  },
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return false
+    const { transitionTreatmentProjectionInTx } = await import('./lib/learnV2TeachingCalendar')
+    return await transitionTreatmentProjectionInTx(ctx, args)
+  },
+})
+
+export const recordTreatmentExternalChange = internalMutation({
+  args: {
+    calendarConnectionId: v.id('calendarConnections'),
+    externalEventId: v.string(),
+    kind: v.union(v.literal('moved'), v.literal('deleted'), v.literal('conflict')),
+    providerUpdatedAt: v.optional(v.number()),
+    proposedStartAt: v.optional(v.number()),
+    proposedEndAt: v.optional(v.number()),
+  },
+  returns: v.union(v.id('calendarReconciliationProposals'), v.null()),
+  handler: async (ctx, args) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return null
+    const { recordTreatmentExternalChangeInTx } = await import('./lib/learnV2TeachingCalendar')
+    return await recordTreatmentExternalChangeInTx(ctx, args)
+  },
+})
+
+export const expireTreatmentProposal = internalMutation({
+  args: {
+    userId: v.string(),
+    proposalId: v.id('calendarReconciliationProposals'),
+  },
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return false
+    const { expireTreatmentProposalInTx } = await import('./lib/learnV2TeachingCalendar')
+    return await expireTreatmentProposalInTx(ctx, args.userId, args.proposalId)
+  },
+})
+
+export const projectSession = action({
+  args: {
+    contract: learnTeachingContractValidator,
+    studySessionId: v.id('studySessions'),
+  },
+  returns: projectSessionOutcomeValidator,
+  handler: async (ctx, { contract, studySessionId }): Promise<Infer<typeof projectSessionOutcomeValidator>> => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return { status: 'unavailable' as const }
+    const userId = identity.tokenIdentifier
+    const input: Infer<typeof treatmentProjectionInputValidator> = await ctx.runQuery(
+      internal.learnV2Teaching.getTreatmentProjectionInput,
+      { contract, userId, studySessionId },
+    )
+    if (input.kind === 'teaching_unavailable') return { status: 'unavailable' as const }
+    if (input.kind === 'unavailable') {
+      return { status: 'ok', contract, projection: { kind: input.kind, reasonCode: input.reasonCode, studySessionId } }
+    }
+    if (input.existing?.status === 'projected') {
+      return { status: 'ok', contract, projection: { kind: 'already_projected', studySessionId } }
+    }
+    if (input.existing?.status === 'reconciliation_needed') {
+      return { status: 'ok', contract, projection: { kind: 'conflict', studySessionId } }
+    }
+    if ((input.existing?.status === 'reserving'
+      && (input.existing.updatedAt ?? input.existing._creationTime) > Date.now() - 30_000)
+      || (input.existing?.status === 'creating'
+        && ((input.existing.providerCreateLeaseExpiresAt ?? 0) > Date.now()
+          || (input.existing.providerCreateSettleAfter ?? 0) > Date.now()))) {
+      return { status: 'ok', contract, projection: { kind: 'busy', studySessionId } }
+    }
+    const { getCalendarAccessToken } = await import('./lib/calendarTokenRuntime')
+    let accessToken: string
+    try {
+      accessToken = await getCalendarAccessToken(ctx, userId, input.connection)
+    }
+    catch (error) {
+      await ctx.runMutation(internal.learnV2CalendarReconciliation.markAttention, {
+        calendarConnectionId: input.connection._id,
+        reason: 'token_expired',
+      })
+      throw error
+    }
+    const start = input.session.scheduledStartAt
+    const end = input.session.scheduledEndAt ?? start + 30 * 60_000
+    const busy = await fetch(GOOGLE_CALENDAR_FREE_BUSY_URL, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        timeMin: new Date(start).toISOString(),
+        timeMax: new Date(end).toISOString(),
+        items: [{ id: 'primary' }],
+      }),
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!busy.ok) {
+      if (busy.status === 401 || busy.status === 403) {
+        await ctx.runMutation(internal.learnV2CalendarReconciliation.markAttention, {
+          calendarConnectionId: input.connection._id,
+          reason: busy.status === 401 ? 'token_expired' : 'scope_lost',
+        })
+      }
+      throw new Error(`Google Calendar FreeBusy failed with status ${busy.status}`)
+    }
+    const busyBody = await busy.json() as { calendars?: { primary?: { busy?: unknown[], errors?: unknown[] } } }
+    if ((busyBody.calendars?.primary?.errors?.length ?? 0) > 0) {
+      throw new Error('Google Calendar FreeBusy returned a calendar error')
+    }
+    if ((busyBody.calendars?.primary?.busy?.length ?? 0) > 0) {
+      return { status: 'ok', contract, projection: { kind: 'busy', studySessionId } }
+    }
+    const { deterministicGoogleProjectionId } = await import('./learnV2Calendar')
+    const externalEventId = await deterministicGoogleProjectionId(
+      `${input.connection._id}:${input.session._id}:${input.plan.revision}:${input.session.revision}`,
+    )
+    const reservation: Infer<typeof treatmentProjectionReservationValidator> = await ctx.runMutation(
+      internal.learnV2Teaching.reserveTreatmentProjection,
+      { contract, userId, studySessionId, externalEventId },
+    )
+    if (reservation.kind === 'teaching_unavailable') return { status: 'unavailable' as const }
+    if (reservation.kind === 'unavailable') {
+      return { status: 'ok', contract, projection: { kind: reservation.kind, reasonCode: reservation.reasonCode, studySessionId } }
+    }
+    if (reservation.kind !== 'reserved') {
+      return { status: 'ok', contract, projection: { kind: reservation.kind, studySessionId } }
+    }
+    const projection = reservation.projection
+    const createLeaseToken = crypto.randomUUID()
+    if (!await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentProjection, {
+      projectionId: projection._id,
+      userId,
+      action: 'claim',
+      leaseToken: createLeaseToken,
+    })) {
+      return { status: 'ok', contract, projection: { kind: 'busy', studySessionId } }
+    }
+    const siteUrl = process.env.SITE_URL || process.env.NUXT_PUBLIC_SITE_URL || ''
+    let response: Response
+    try {
+      response = await fetch(GOOGLE_CALENDAR_EVENTS_URL, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: projection.externalEventId,
+          summary: 'Budds study session',
+          description: siteUrl ? `${siteUrl}/app/learn/today` : 'Budds study session',
+          start: { dateTime: new Date(start).toISOString(), timeZone: input.connection.timezone },
+          end: { dateTime: new Date(end).toISOString(), timeZone: input.connection.timezone },
+          reminders: { useDefault: false, overrides: [{ method: 'popup', minutes: 5 }] },
+          extendedProperties: { private: { buddsProjection: projection.privateMetadata } },
+        }),
+        signal: AbortSignal.timeout(30_000),
+      })
+    }
+    catch (error) {
+      await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentProjection, {
+        projectionId: projection._id,
+        userId,
+        action: 'ambiguous',
+        leaseToken: createLeaseToken,
+      })
+      throw error
+    }
+    if (response.status === 409) {
+      await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentProjection, {
+        projectionId: projection._id,
+        userId,
+        action: 'conflict',
+      })
+      return { status: 'ok', contract, projection: { kind: 'conflict', studySessionId } }
+    }
+    if (!response.ok) {
+      await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentProjection, {
+        projectionId: projection._id,
+        userId,
+        action: 'fail',
+        leaseToken: createLeaseToken,
+      })
+      if (response.status === 401 || response.status === 403) {
+        await ctx.runMutation(internal.learnV2CalendarReconciliation.markAttention, {
+          calendarConnectionId: input.connection._id,
+          reason: response.status === 401 ? 'token_expired' : 'scope_lost',
+        })
+      }
+      throw new Error(`Google Calendar create failed with status ${response.status}`)
+    }
+    const created = await response.json() as { etag?: string, updated?: string }
+    const committed = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentProjection, {
+      projectionId: projection._id,
+      userId,
+      action: 'commit',
+      leaseToken: createLeaseToken,
+      providerEtag: created.etag,
+      providerVersion: created.updated,
+    })
+    if (!committed) {
+      await fetch(`${GOOGLE_CALENDAR_EVENTS_URL}/${encodeURIComponent(projection.externalEventId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(15_000),
+      }).catch(() => undefined)
+      throw new Error('Google Calendar projection could not be committed')
+    }
+    return {
+      status: 'ok',
+      contract,
+      projection: { kind: 'projected', studySessionId, scheduledStartAt: start, scheduledEndAt: end },
+    }
+  },
+})
+
+export const getTreatmentSessionContentInput = pilotInternalQuery({
+  args: {
+    tokenIdentifier: v.string(),
+    jobId: v.id('learnJobs'),
+    leaseToken: v.string(),
+    expectedRevision: v.number(),
+  },
+  returns: treatmentSessionContentInputValidator,
+  handler: async (ctx, args) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return null
+    const [{ getSessionContentGenerationInputInTx }, { createInternalTeachingContinuationGuard }] = await Promise.all([
+      import('./learnV2SessionContent'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const input = await getSessionContentGenerationInputInTx(ctx, args, createInternalTeachingContinuationGuard())
+    if ('kind' in input && input.kind === 'validated_item') return { kind: 'validated_item' as const }
+    return {
+      kind: 'provider' as const,
+      providerEnabled: input.providerEnabled,
+      model: input.model,
+      objective: {
+        title: input.objective.title,
+        capability: input.objective.capability,
+        assessmentRubric: input.objective.assessmentRubric!,
+      },
+      sources: input.sources,
+    }
+  },
+})
+
+export const transitionTreatmentSessionContentJob = pilotInternalMutation({
+  allowTreatmentSessionJobs: true,
+  args: {
+    action: v.union(
+      v.literal('lease'),
+      v.literal('begin'),
+      v.literal('mark_dispatch'),
+      v.literal('record_response'),
+      v.literal('mark_verifier_dispatch'),
+      v.literal('commit'),
+      v.literal('terminalize'),
+    ),
+    tokenIdentifier: v.string(),
+    jobId: v.id('learnJobs'),
+    expectedRevision: v.number(),
+    fallback: v.optional(v.boolean()),
+    leaseToken: v.optional(v.string()),
+    providerResponseId: v.optional(v.string()),
+    providerResponseModel: v.optional(v.string()),
+    candidateJson: v.optional(v.string()),
+    verifierDecisionsJson: v.optional(v.string()),
+    reason: v.optional(v.string()),
+    sessionStatus: v.optional(v.union(v.literal('blocked'), v.literal('generation_failed'))),
+  },
+  returns: treatmentSessionContentTransitionResultValidator,
+  handler: async (ctx, args) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { kind: 'unavailable' as const }
+    const [sc, { createInternalTeachingContinuationGuard }] = await Promise.all([
+      import('./learnV2SessionContent'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const guard = createInternalTeachingContinuationGuard()
+    if (args.action === 'lease') {
+      return await sc.leaseSessionContentGenerationInTx(ctx, {
+        tokenIdentifier: args.tokenIdentifier,
+        jobId: args.jobId,
+        expectedRevision: args.expectedRevision,
+        ...(args.fallback !== undefined ? { fallback: args.fallback } : {}),
+      }, guard)
+    }
+    if (!args.leaseToken) return { kind: 'unavailable' as const }
+    if (args.action === 'begin') {
+      const res = await sc.beginSessionContentGenerationInTx(ctx, {
+        tokenIdentifier: args.tokenIdentifier,
+        jobId: args.jobId,
+        leaseToken: args.leaseToken,
+        expectedRevision: args.expectedRevision,
+      }, guard)
+      return res.status === 'running'
+        ? { kind: 'running' as const, revision: res.revision }
+        : { kind: 'blocked' as const, revision: res.revision }
+    }
+    if (args.action === 'mark_dispatch') {
+      await sc.markSessionContentDispatchStartedInTx(ctx, {
+        tokenIdentifier: args.tokenIdentifier,
+        jobId: args.jobId,
+        leaseToken: args.leaseToken,
+        expectedRevision: args.expectedRevision,
+      }, guard)
+      return { kind: 'ok' as const }
+    }
+    if (args.action === 'mark_verifier_dispatch') {
+      await sc.markSessionContentVerifierDispatchStartedInTx(ctx, {
+        tokenIdentifier: args.tokenIdentifier,
+        jobId: args.jobId,
+        leaseToken: args.leaseToken,
+        expectedRevision: args.expectedRevision,
+      }, guard)
+      return { kind: 'ok' as const }
+    }
+    if (args.action === 'record_response') {
+      await sc.recordSessionContentProviderResponseInTx(ctx, {
+        tokenIdentifier: args.tokenIdentifier,
+        jobId: args.jobId,
+        leaseToken: args.leaseToken,
+        expectedRevision: args.expectedRevision,
+        providerResponseId: args.providerResponseId ?? '',
+        providerResponseModel: args.providerResponseModel ?? '',
+      }, guard)
+      return { kind: 'ok' as const }
+    }
+    if (args.action === 'commit') {
+      const res = await sc.commitTreatmentSessionContentCandidateInTx(ctx, {
+        tokenIdentifier: args.tokenIdentifier,
+        jobId: args.jobId,
+        leaseToken: args.leaseToken,
+        expectedRevision: args.expectedRevision,
+        candidateJson: args.candidateJson ?? '',
+        verifierDecisionsJson: args.verifierDecisionsJson ?? '',
+      }, guard)
+      return res.status === 'ready'
+        ? { kind: 'ready' as const, sessionContentId: res.sessionContentId }
+        : { kind: res.status }
+    }
+    await sc.terminalizeSessionContentGenerationInTx(ctx, {
+      tokenIdentifier: args.tokenIdentifier,
+      jobId: args.jobId,
+      leaseToken: args.leaseToken,
+      expectedRevision: args.expectedRevision,
+      reason: args.reason ?? 'provider_unavailable',
+      sessionStatus: args.sessionStatus ?? 'generation_failed',
+    }, guard)
+    return { kind: 'ok' as const }
+  },
+})
+
+export const recoverTreatmentSessionContentJob = pilotInternalMutation({
+  allowTreatmentSessionJobs: true,
+  args: {
+    userId: v.string(),
+    jobId: v.id('learnJobs'),
+  },
+  returns: v.object({
+    status: v.union(v.literal('recovered'), v.literal('blocked'), v.literal('skipped')),
+  }),
+  handler: async (ctx, args) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'skipped' as const }
+    const [{ recoverTreatmentSessionContentJobInTx }, { createInternalTeachingContinuationGuard }] = await Promise.all([
+      import('./learnV2SessionContent'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    return await recoverTreatmentSessionContentJobInTx(ctx, args, createInternalTeachingContinuationGuard())
+  },
+})
+
+export const executeTreatmentSessionContentGeneration = internalAction({
+  args: {
+    tokenIdentifier: v.string(),
+    jobId: v.id('learnJobs'),
+    expectedRevision: v.number(),
+    fallback: v.optional(v.boolean()),
+  },
+  returns: v.object({ status: v.string() }),
+  handler: async (ctx, args): Promise<{ status: string }> => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' }
+    const { runTreatmentSessionContentGeneration } = await import('./lib/learnV2TeachingSessionContentAction')
+    return await runTreatmentSessionContentGeneration(ctx, args)
   },
 })

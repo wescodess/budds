@@ -490,6 +490,14 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnV2Teaching.getBlueprintGenerationJob",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnV2Teaching.getBlueprintMap",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnV2Teaching.getBlueprintRevision",
     "handling": "summary_or_own_work"
   },
@@ -498,7 +506,23 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnV2Teaching.getPlanPreview",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnV2Teaching.getSessionContent",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnV2Teaching.getThreadDraft",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnV2Teaching.listCalendarProjections",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnV2Teaching.listCalendarProposals",
     "handling": "summary_or_own_work"
   },
   {

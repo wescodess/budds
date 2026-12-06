@@ -2,6 +2,8 @@ import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForMember, withStoredP
 import { patchLearnCheckProgress } from './lib/learnV2PilotCheckDisposition'
 import { observePilotTodayRouteLoss } from './lib/learnV2PilotDeliveryWindow'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
 import { makeFunctionReference } from 'convex/server'
 import { getLiveFolder } from './lib/folderAncestry'
 import { advanceLearnSessionBinding, getLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
@@ -267,7 +269,7 @@ function feedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProjection
 
 async function sessionScope(ctx: MutationCtx | QueryCtx, userId: string, target: Id<'studySessions'> | Doc<'studySessions'> | null) {
   const session = typeof target === 'string' ? await getLearnSession(ctx, target) : target
-  if (!session || session.userId !== userId) throw new Error('Study session not found')
+  if (!session || session.userId !== userId || !isLegacyTeachingAllowed([session.teachingExecutionRef])) throw new Error('Study session not found')
   const plan = await ctx.db.get(session.studyPlanRevisionId)
   const root = plan && await ctx.db.get(plan.studyPlanId)
   const content = session.startedSessionContentId && await ctx.db.get(session.startedSessionContentId)
@@ -276,6 +278,7 @@ async function sessionScope(ctx: MutationCtx | QueryCtx, userId: string, target:
   const voidRow = plan && await ctx.db.get(plan.learningVoidId)
   const folder = voidRow && await getLiveFolder(ctx, userId, voidRow.folderId)
   if (!plan || !root || !content || !blueprint || !objective || !voidRow || !folder || plan.userId !== userId || root.userId !== userId || content.userId !== userId || blueprint.userId !== userId || objective.userId !== userId || voidRow.userId !== userId || folder.userId !== userId) throw new Error('Started session pin is unavailable')
+  if (!isLegacyTeachingAllowed([session.teachingExecutionRef, plan.teachingExecutionRef, root.teachingExecutionRef, content.teachingExecutionRef, blueprint.teachingExecutionRef, voidRow.teachingExecutionRef])) throw new Error('Study session not found')
   await requireActiveBlueprint(ctx, userId, voidRow, blueprint._id)
   const authority = await readLearnSessionPlanAuthority(ctx, userId, session, plan, root)
   if (!authority
@@ -751,6 +754,7 @@ export const beginMasteryScoring = internalMutation({
     let adaptiveActivity: Doc<'learningThreadActivities'> | undefined
     const attempt = await ctx.db.query('masteryAttempts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', args.idempotencyKey)).unique()
     const existing = await ctx.db.query('learnJobs').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', args.idempotencyKey)).unique()
+    if (existing && !isLegacyTeachingAllowed([existing.teachingExecutionRef])) throw new Error('Study session not found')
     if (attempt) {
       if (!await fingerprintMatches(attempt.requestFingerprint, fingerprints)) throw new Error('Idempotency key was already used for a different request')
       if (args.adaptiveAdmission) {
@@ -838,7 +842,7 @@ export const markMasteryScoringDispatched = internalMutation({
   args: { tokenIdentifier: v.string(), jobId: v.id('learnJobs'), leaseToken: v.string(), adaptiveAdmission: v.optional(v.object({ threadId: v.id('learningThreads'), activityId: v.string(), manifestVersion: v.string() })) },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
-    if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE || job.status !== 'leased' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Mastery scoring lease unavailable')
+    if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE || !isLegacyTeachingAllowed([job.teachingExecutionRef]) || job.status !== 'leased' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Mastery scoring lease unavailable')
     if (!job.studySessionId || !job.blueprintRevisionId) throw new Error('Mastery scoring authority is unavailable')
     const scope = await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId)
     if (scope.blueprint._id !== job.blueprintRevisionId) throw new Error('Active Blueprint pointer is unavailable')
@@ -890,7 +894,7 @@ export const authorizeMasteryScoringIo = internalMutation({
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
-    if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE || job.status !== 'leased' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Mastery scoring lease unavailable')
+    if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE || !isLegacyTeachingAllowed([job.teachingExecutionRef]) || job.status !== 'leased' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Mastery scoring lease unavailable')
     if (!args.adaptiveAdmission) return { kind: 'allowed' as const }
     if (!job.studySessionId || job.providerPilotManifestVersion !== args.adaptiveAdmission.manifestVersion) return { kind: 'denied' as const, code: 'adaptive_activity_authority_unavailable', retryable: false }
     const scope = await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId)
@@ -908,7 +912,7 @@ export const recordMasteryScoringPayload = internalMutation({
   args: { tokenIdentifier: v.string(), jobId: v.id('learnJobs'), leaseToken: v.string(), requestDigest: v.string(), requestBytes: v.number() },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
-    if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE || job.status !== 'leased' || job.leaseToken !== args.leaseToken) throw new Error('Mastery scoring lease unavailable')
+    if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE || !isLegacyTeachingAllowed([job.teachingExecutionRef]) || job.status !== 'leased' || job.leaseToken !== args.leaseToken) throw new Error('Mastery scoring lease unavailable')
     if (!/^sha256:[a-f0-9]{64}$/.test(args.requestDigest) || !Number.isSafeInteger(args.requestBytes) || args.requestBytes < 1 || args.requestBytes > (job.providerMaxRequestBytes ?? 0)) throw new Error('Mastery scoring payload is invalid')
     await ctx.db.patch(job._id, { providerRequestDigest: args.requestDigest, providerRequestBytes: args.requestBytes, checkpoint: 'payload_recorded', revision: job.revision + 1, updatedAt: Date.now() })
     return { kind: 'recorded' as const }
@@ -926,18 +930,48 @@ export const recoverExpiredMasteryScoringJobs = internalMutation({
     let recovered = 0
     let blocked = 0
     for (const status of ['leased', 'running'] as const) {
-      const jobs = await ctx.db.query('learnJobs')
-        .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', SCORING_JOB_TYPE).eq('status', status).lte('leaseExpiresAt', now))
-        .take(SCORING_RECOVERY_BATCH - recovered - blocked)
-      for (const job of jobs) {
-        if (hasStoredPilotScope(job) && await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue
-        if (status === 'running') {
-          blocked += 1
-          await blockAmbiguousMasteryJob(ctx, job, now)
+      const remaining = SCORING_RECOVERY_BATCH - recovered - blocked
+      if (remaining <= 0) break
+      if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+        const jobs = await ctx.db.query('learnJobs')
+          .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', SCORING_JOB_TYPE).eq('status', status).lte('leaseExpiresAt', now))
+          .take(remaining)
+        for (const job of jobs) {
+          if (!isLegacyTeachingAllowed([job.teachingExecutionRef])) continue
+          if (hasStoredPilotScope(job) && await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue
+          if (status === 'running') {
+            blocked += 1
+            await blockAmbiguousMasteryJob(ctx, job, now)
+          }
+          else {
+            recovered += 1
+            await ctx.db.patch(job._id, { status: 'queued', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, terminalReason: 'provider_not_dispatched', revision: job.revision + 1, updatedAt: now })
+          }
         }
-        else {
-          recovered += 1
-          await ctx.db.patch(job._id, { status: 'queued', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, terminalReason: 'provider_not_dispatched', revision: job.revision + 1, updatedAt: now })
+      }
+      else {
+        let scanned = 0
+        const maxScan = SCORING_RECOVERY_BATCH * 4
+        for await (const job of ctx.db.query('learnJobs')
+          .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', SCORING_JOB_TYPE).eq('status', status).lte('leaseExpiresAt', now))) {
+          scanned += 1
+          if (!isLegacyTeachingAllowed([job.teachingExecutionRef])) {
+            if (scanned >= maxScan) break
+            continue
+          }
+          if (hasStoredPilotScope(job) && await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) {
+            if (scanned >= maxScan) break
+            continue
+          }
+          if (status === 'running') {
+            blocked += 1
+            await blockAmbiguousMasteryJob(ctx, job, now)
+          }
+          else {
+            recovered += 1
+            await ctx.db.patch(job._id, { status: 'queued', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, terminalReason: 'provider_not_dispatched', revision: job.revision + 1, updatedAt: now })
+          }
+          if (recovered + blocked >= SCORING_RECOVERY_BATCH || scanned >= maxScan) break
         }
       }
       if (recovered + blocked >= SCORING_RECOVERY_BATCH) break
@@ -968,7 +1002,7 @@ export const finishMasteryScoringFailure = internalMutation({
   args: { tokenIdentifier: v.string(), jobId: v.id('learnJobs'), leaseToken: v.string(), outcome: v.union(v.literal('not_dispatched'), v.literal('definitive_failure'), v.literal('ambiguous')) },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
-    if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE || job.leaseToken !== args.leaseToken || (job.status !== 'leased' && job.status !== 'running')) return
+    if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE || !isLegacyTeachingAllowed([job.teachingExecutionRef]) || job.leaseToken !== args.leaseToken || (job.status !== 'leased' && job.status !== 'running')) return
     if (args.outcome === 'ambiguous') {
       await blockAmbiguousMasteryJob(ctx, job, Date.now())
       return
@@ -1666,7 +1700,7 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
     const requestFingerprintValue = await requestFingerprints(args)
     if ((args.scoringJobId === undefined) !== (args.scoringLeaseToken === undefined)) throw new Error('Mastery scoring command is invalid')
     const scoringJob = args.scoringJobId && await ctx.db.get(args.scoringJobId)
-    if (args.scoringJobId && (!scoringJob || scoringJob.userId !== args.tokenIdentifier || scoringJob.type !== SCORING_JOB_TYPE || scoringJob.status !== 'running' || scoringJob.leaseToken !== args.scoringLeaseToken || !await fingerprintMatches(scoringJob.requestFingerprint, requestFingerprintValue))) throw new Error('Mastery scoring command is invalid')
+    if (args.scoringJobId && (!scoringJob || scoringJob.userId !== args.tokenIdentifier || scoringJob.type !== SCORING_JOB_TYPE || !isLegacyTeachingAllowed([scoringJob.teachingExecutionRef]) || scoringJob.status !== 'running' || scoringJob.leaseToken !== args.scoringLeaseToken || !await fingerprintMatches(scoringJob.requestFingerprint, requestFingerprintValue))) throw new Error('Mastery scoring command is invalid')
     if (scoringJob && (!args.scoredSourceSnapshotIds?.length || !args.scoredContentRevisionPins?.length)) throw new Error('Mastery scoring evidence pins are unavailable')
     const prior = await ctx.db.query('masteryAttempts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', args.idempotencyKey)).unique()
     if (prior) {

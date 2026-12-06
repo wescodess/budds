@@ -17,7 +17,8 @@ import {
   type LearnTeachingEpochSnapshotInput,
 } from './lib/learnV2TeachingEpochContract'
 import { resolveLearnTeachingDispatch } from './lib/learnV2TeachingDispatch'
-import { buildLearnTeachingEpochRegistry } from './lib/learnV2TeachingEpochRegistry'
+import { APPROVED_LEARN_TEACHING_EPOCHS, buildLearnTeachingEpochRegistry } from './lib/learnV2TeachingEpochRegistry'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
 import { LEARN_TEACHING_FIELD_CLASSIFICATION } from './lib/learnV2TeachingFieldClassification'
 import { PERSONAL_EXPORT_COLLECTIONS } from './lib/learnV2PersonalExportCollections'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
@@ -831,12 +832,12 @@ describe('D1 slice 2 retention, deletion, export withholding, and classification
       const fields = extractTableFields(definition.validator)
       expect(fields.size, table).toBeGreaterThan(0)
       const fieldMeta = fields.get(spec.field)
-      if (spec.slice <= 3) {
+      if (spec.slice <= 4) {
         expect(fieldMeta, `${table}.${spec.field} must exist in slice ${spec.slice}`).toBeDefined()
         expect(fieldMeta?.optional, `${table}.${spec.field} must be optional`).toBe(true)
       }
       else {
-        expect(fieldMeta, `${table}.${spec.field} belongs to slice ${spec.slice}, not slices 2-3`).toBeUndefined()
+        expect(fieldMeta, `${table}.${spec.field} belongs to slice ${spec.slice}, not slices 2-4`).toBeUndefined()
       }
     }
 
@@ -849,5 +850,6 @@ describe('D1 slice 2 retention, deletion, export withholding, and classification
         }
       }
     }
+    expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(APPROVED_LEARN_TEACHING_EPOCHS.length > 0)
   })
 })

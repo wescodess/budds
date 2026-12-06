@@ -1,0 +1,2163 @@
+/// <reference types="vite/client" />
+import { convexTest, type TestConvex } from 'convex-test'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { api, internal } from './_generated/api'
+import type { Id } from './_generated/dataModel'
+import type { ActionCtx } from './_generated/server'
+import schema from './schema'
+import {
+  computeLearnTeachingEpochDigest,
+  LEARN_TEACHING_CONTRACTS,
+  LEARN_TEACHING_EXECUTION_REF_VERSION,
+  LEARN_TEACHING_MEMBERSHIP_VERSION,
+  learnTeachingEpochSchema,
+  type LearnTeachingEpoch,
+  type LearnTeachingEpochSnapshotInput,
+} from './lib/learnV2TeachingEpochContract'
+import {
+  APPROVED_LEARN_TEACHING_EPOCHS,
+  buildLearnTeachingEpochRegistry,
+  LEARN_TEACHING_ADMISSION_CONTROLS,
+} from './lib/learnV2TeachingEpochRegistry'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
+import {
+  LEARN_TEACHING_CONVEX_ADAPTER_VERSION,
+  type StoredLearnTeachingExecutionRef,
+} from './lib/learnV2TeachingExecution'
+import { LEARN_TEACHING_FIELD_CLASSIFICATION } from './lib/learnV2TeachingFieldClassification'
+import { patchLearnSession, promoteLearnSession } from './lib/learnV2SessionStates'
+import { runTreatmentSessionContentGeneration } from './lib/learnV2TeachingSessionContentAction'
+import { LEARN_V2_MASTERY_LOOP_BLOCKS } from '../shared/learn-v2-session-content'
+import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+
+const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
+
+const registryControl = vi.hoisted(() => ({
+  lookup: vi.fn<(epochId: string, digest: string) => unknown>(),
+  approvedEpochs: [] as unknown[],
+  controls: undefined as { phaseDAdmission?: boolean, phaseDCanvasAdmission?: boolean } | undefined,
+}))
+
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({
+  get HAS_APPROVED_LEARN_TEACHING_EPOCHS() {
+    return registryControl.approvedEpochs.length > 0
+  },
+}))
+
+vi.mock('./lib/learnV2TeachingEpochRegistry', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./lib/learnV2TeachingEpochRegistry')>()
+  return {
+    ...actual,
+    APPROVED_LEARN_TEACHING_EPOCHS: registryControl.approvedEpochs,
+    getFrozenLearnTeachingEpoch: (epochId: string, digest: string) =>
+      registryControl.lookup.getMockImplementation()
+        ? registryControl.lookup(epochId, digest)
+        : actual.getFrozenLearnTeachingEpoch(epochId, digest),
+    LEARN_TEACHING_ADMISSION_CONTROLS: {
+      get phaseDAdmission() {
+        return (registryControl.controls ?? actual.LEARN_TEACHING_ADMISSION_CONTROLS).phaseDAdmission
+      },
+      get phaseDCanvasAdmission() {
+        return (registryControl.controls ?? actual.LEARN_TEACHING_ADMISSION_CONTROLS).phaseDCanvasAdmission
+      },
+    },
+  }
+})
+
+const [CONTRACT] = LEARN_TEACHING_CONTRACTS
+const BASE_NOW = Date.UTC(2026, 11, 7, 14, 0, 0) // Monday 2026-12-07 14:00:00Z
+const LEARNER = {
+  tokenIdentifier: 'https://auth.example.com|d1-slice4-learner',
+  name: 'Slice Four Learner',
+  email: 'slice4-learner@example.com',
+}
+const BASELINE_LEARNER = {
+  tokenIdentifier: 'https://auth.example.com|d1-slice4-baseline',
+  name: 'Slice Four Baseline',
+  email: 'slice4-baseline@example.com',
+}
+
+const basePolicies: LearnTeachingEpochSnapshotInput['policies'] = {
+  prerequisite: 'prerequisite.fixture.v1',
+  calibration: 'calibration.fixture.v1',
+  learnerBrief: 'learner-brief.fixture.v1',
+  practiceExposure: 'practice-exposure.fixture.v1',
+  candidateCoverage: 'candidate-coverage.fixture.v1',
+  generator: 'generator.v1',
+  verifier: 'verifier.v1',
+  content: 'content.v1',
+  sourceLineage: 'source-lineage.v1',
+  help: 'help.v1',
+  scheduling: 'scheduling.v1',
+  reflow: 'reflow.v1',
+  replacement: 'replacement.v1',
+  transition: 'transition.v1',
+  scorer: 'scorer.v1',
+  renderer: 'renderer.v1',
+}
+
+function makeEpoch(overrides: {
+  epochId: string
+  arm: 'baseline' | 'treatment'
+  generatorPolicy?: string
+}): LearnTeachingEpoch {
+  const snapshot: LearnTeachingEpochSnapshotInput = {
+    epochId: overrides.epochId,
+    arm: overrides.arm,
+    supportedContracts: overrides.arm === 'treatment' ? [CONTRACT] : [],
+    convexAdapterVersion: LEARN_TEACHING_CONVEX_ADAPTER_VERSION,
+    policies: overrides.generatorPolicy
+      ? { ...basePolicies, generator: overrides.generatorPolicy }
+      : basePolicies,
+    measurementProtocol: null,
+  }
+  return learnTeachingEpochSchema.parse({
+    ...snapshot,
+    digest: computeLearnTeachingEpochDigest(snapshot),
+  })
+}
+
+const treatmentEpochA = makeEpoch({
+  epochId: 'd1.slice4.treat.a.v1',
+  arm: 'treatment',
+  generatorPolicy: 'generator.v1',
+})
+const treatmentEpochB = makeEpoch({
+  epochId: 'd1.slice4.treat.b.v1',
+  arm: 'treatment',
+  generatorPolicy: 'generator.v2',
+})
+const baselineEpoch = makeEpoch({
+  epochId: 'd1.slice4.base.v1',
+  arm: 'baseline',
+})
+
+function refFor(epoch: LearnTeachingEpoch): StoredLearnTeachingExecutionRef {
+  return {
+    version: LEARN_TEACHING_EXECUTION_REF_VERSION,
+    kind: 'treatment',
+    epochId: epoch.epochId,
+    digest: epoch.digest,
+  }
+}
+
+function useMockRegistry(epochs: readonly LearnTeachingEpoch[]) {
+  const registry = buildLearnTeachingEpochRegistry(epochs)
+  registryControl.approvedEpochs.splice(0, registryControl.approvedEpochs.length, ...epochs)
+  registryControl.lookup.mockImplementation((epochId, digest) => registry.lookup(epochId, digest))
+}
+
+function resetRegistry() {
+  registryControl.approvedEpochs.splice(0, registryControl.approvedEpochs.length)
+  registryControl.lookup.mockReset()
+  registryControl.controls = undefined
+}
+
+async function setupUser(
+  t: TestConvex<typeof schema>,
+  identity: typeof LEARNER,
+  membership?: LearnTeachingEpoch,
+) {
+  const client = t.withIdentity(identity)
+  await client.mutation(api.users.upsertUser, {})
+  await t.mutation(internal.learnV2Access.setCohortEntitlement, {
+    tokenIdentifier: identity.tokenIdentifier,
+    enabled: true,
+  })
+  await client.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+  if (membership) {
+    await t.run(async (ctx) => {
+      const user = (await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', identity.tokenIdentifier))
+        .unique())!
+      await ctx.db.patch(user._id, {
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: membership.arm,
+          epochId: membership.epochId,
+          digest: membership.digest,
+          boundAt: BASE_NOW,
+        },
+      })
+    })
+  }
+  return client
+}
+
+function validBlueprintCandidate(sourceSnapshotId: Id<'learnSourceSnapshots'>) {
+  return {
+    version: 'learn-v2.blueprint-candidate.v1' as const,
+    generatorVersion: 'slice4-generator.v1',
+    milestones: [
+      { key: 'foundations', order: 0, title: 'Foundations' },
+      { key: 'practice', order: 1, title: 'Practice' },
+      { key: 'transfer', order: 2, title: 'Transfer' },
+    ],
+    objectives: Array.from({ length: 6 }, (_, index) => ({
+      key: `objective-${index + 1}`,
+      milestoneKey: index < 2 ? 'foundations' : index < 4 ? 'practice' : 'transfer',
+      order: index,
+      title: `Objective ${index + 1}`,
+      capability: `Apply capability ${index + 1}`,
+      estimatedMinutes: 25,
+      coverage: 'strong' as const,
+      sourceSnapshotIds: [sourceSnapshotId],
+      gapSourceSnapshotIds: [] as Id<'learnSourceSnapshots'>[],
+      prerequisiteObjectiveKeys: index === 0 ? [] : [`objective-${index}`],
+      assessmentContract: {
+        version: 'learn-v2.assessment.v1' as const,
+        kind: 'bounded_rubric' as const,
+        responseFormat: 'short_text' as const,
+        instructions: `Apply capability ${index + 1} accurately.`,
+        passingScorePercent: 80 as const,
+        criteria: [
+          { key: 'accuracy', description: 'Grounded in evidence.', weightPercent: 60 },
+          { key: 'application', description: 'Applies reasoning.', weightPercent: 40 },
+        ],
+      },
+    })),
+  }
+}
+
+function validMapEditCandidate(sourceSnapshotId: Id<'learnSourceSnapshots'>) {
+  const base = validBlueprintCandidate(sourceSnapshotId)
+  return {
+    version: 'learn-v2.blueprint-candidate.v1' as const,
+    generatorVersion: 'slice4-generator.v1',
+    milestones: base.milestones,
+    objectives: base.objectives.map(obj => ({
+      key: obj.key,
+      milestoneKey: obj.milestoneKey,
+      order: obj.order,
+      title: `${obj.title} Edited`,
+      capability: obj.capability,
+      estimatedMinutes: obj.estimatedMinutes,
+      coverage: obj.coverage,
+      sourceSnapshotIds: obj.sourceSnapshotIds,
+      prerequisiteObjectiveKeys: obj.prerequisiteObjectiveKeys,
+    })),
+  }
+}
+
+function validSessionContentCandidate(sourceSnapshotId: Id<'learnSourceSnapshots'>, assessmentRubric: unknown) {
+  return {
+    version: 'learn-v2.session-content.v1' as const,
+    generatorVersion: 'learn-v2.session-content.v1',
+    assessmentRubric,
+    blocks: LEARN_V2_MASTERY_LOOP_BLOCKS.map((kind, order) => ({
+      order,
+      kind,
+      content: `${kind}: Energy is conserved in closed systems.`,
+      claimOrders: [0],
+    })),
+    claims: [
+      { order: 0, claim: 'Energy is conserved in closed systems.', supportSourceSnapshotIds: [String(sourceSnapshotId)] },
+    ],
+  }
+}
+
+function validVerifierDecisions(sourceSnapshotId: Id<'learnSourceSnapshots'>, sourceExcerptId: Id<'learnSourceExcerpts'>) {
+  return JSON.stringify({
+    version: 'learn-v2.entailment.v2',
+    decisions: [
+      {
+        claimOrder: 0,
+        sourceSnapshotId: String(sourceSnapshotId),
+        sourceExcerptId: String(sourceExcerptId),
+        decision: 'entailed',
+        verifierVersion: 'learn-v2.entailment.v2',
+        confidence: 0.96,
+      },
+    ],
+  })
+}
+
+function defaultSchedulingInput() {
+  return {
+    version: 'learn-v2.schedule-input.v1' as const,
+    timezone: 'UTC',
+    startLocalDate: '2026-12-07',
+    targetLocalDate: '2026-12-28',
+    sessionMinutes: 25,
+    minRestMinutes: 10,
+    availability: [
+      { weekday: 1, start: '15:00', end: '18:00' },
+      { weekday: 2, start: '15:00', end: '18:00' },
+      { weekday: 3, start: '15:00', end: '18:00' },
+      { weekday: 4, start: '15:00', end: '18:00' },
+      { weekday: 5, start: '15:00', end: '18:00' },
+    ],
+    blackoutDates: [],
+    reviewIntervalsDays: [1, 3],
+  }
+}
+
+beforeEach(() => {
+  resetRegistry()
+  vi.useFakeTimers()
+  vi.setSystemTime(BASE_NOW)
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  vi.stubEnv('LEARN_V2_CALENDAR_ENABLED', 'true')
+  vi.stubEnv('CALENDAR_TOKEN_ENCRYPTION_KEY', btoa('0123456789abcdef0123456789abcdef'))
+  vi.stubEnv('SITE_URL', 'https://budds.test')
+})
+
+afterEach(() => {
+  resetRegistry()
+  vi.useRealTimers()
+  vi.unstubAllEnvs()
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+describe('D1 Slice 4: schema classification and default-off controls', () => {
+  test('adds optional teachingExecutionRef to the exact 7 Slice 4 tables and keeps controls default-off', () => {
+    expect(APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
+    expect(LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
+      phaseDAdmission: false,
+      phaseDCanvasAdmission: false,
+    })
+
+    const slice4Tables = Object.entries(LEARN_TEACHING_FIELD_CLASSIFICATION)
+      .filter(([, meta]) => meta.slice === 4)
+      .map(([table]) => table)
+      .sort()
+    expect(slice4Tables).toEqual([
+      'learnJobs',
+      'learnPlanCommandReceipts',
+      'learnSessionStates',
+      'sessionContent',
+      'studyPlanRevisions',
+      'studyPlans',
+      'studySessions',
+    ])
+
+    for (const [table, meta] of Object.entries(LEARN_TEACHING_FIELD_CLASSIFICATION)) {
+      const def = schema.tables[table as keyof typeof schema.tables]
+      expect(def, table).toBeDefined()
+      const json = (def.validator as unknown as {
+        json: {
+          type: string
+          value: Record<string, { optional: boolean }> | Array<{ value: Record<string, { optional: boolean }> }>
+        }
+      }).json
+      const hasOptionalField = json.type === 'object'
+        ? Boolean((json.value as Record<string, { optional: boolean }>)[meta.field]?.optional)
+        : Array.isArray(json.value) && json.value.every(branch => Boolean(branch.value[meta.field]?.optional))
+
+      if (meta.slice <= 4) {
+        expect(hasOptionalField, `${table}.${meta.field} (slice ${meta.slice}) must be optional`).toBe(true)
+      }
+      else {
+        expect(hasOptionalField, `${table}.${meta.field} (slice ${meta.slice}) must not be added early`).toBe(false)
+      }
+    }
+    expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(APPROVED_LEARN_TEACHING_EPOCHS.length > 0)
+  })
+})
+
+describe('D1 Slice 4: end-to-end treatment propagation, rollback continuation, and no rebinding', () => {
+  test('propagates teachingExecutionRef across blueprint, map, plan, sessions, content, follow-ups, reflow, retry, recovery, and calendar handoffs without root re-observation', async () => {
+    useMockRegistry([treatmentEpochA, treatmentEpochB])
+    registryControl.controls = { phaseDAdmission: true, phaseDCanvasAdmission: false }
+    const stampA = refFor(treatmentEpochA)
+
+    const t = convexTest(schema, modules)
+    const owner = await setupUser(t, LEARNER, treatmentEpochA)
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Slice 4 Physics' })
+
+    // 1. Admit treatment root Void and Blueprint draft via Slice 3 endpoints.
+    const voidRes = await owner.mutation(api.learnV2Teaching.createLearningVoid, {
+      contract: CONTRACT,
+      folderId,
+      title: 'Thermodynamics S4',
+      idempotencyKey: 's4_void_01',
+    })
+    expect(voidRes.status).toBe('ok')
+    if (voidRes.status !== 'ok') throw new Error('Expected treatment void')
+    const learningVoidId = voidRes.learningVoid._id
+
+    const bpRes = await owner.mutation(api.learnV2Teaching.createBlueprintDraft, {
+      contract: CONTRACT,
+      learningVoidId,
+      expectedVoidRevision: 1,
+      idempotencyKey: 's4_bp_01',
+    })
+    expect(bpRes.status).toBe('ok')
+    if (bpRes.status !== 'ok') throw new Error('Expected treatment blueprint')
+    const blueprintRevisionId = bpRes.blueprintRevision._id
+
+    // 2. Configure Blueprint intent + replay (while admission is open).
+    const intentArgs = {
+      contract: CONTRACT,
+      blueprintRevisionId,
+      expectedBlueprintRecordRevision: 1,
+      desiredOutcome: 'Master the first law of thermodynamics',
+      mode: 'understand' as const,
+      desiredDepth: 'working' as const,
+      sourcePolicy: 'web_only' as const,
+      targetLocalDate: '2026-12-28',
+      sessionMinutes: 25 as const,
+      idempotencyKey: 's4_intent_01',
+    }
+    const intentRes = await owner.mutation(api.learnV2Teaching.configureBlueprintIntent, intentArgs)
+    expect(intentRes).toMatchObject({ status: 'ok', contract: CONTRACT, outcome: { blueprintRevisionId, recordRevision: 2, replayed: false } })
+    const intentReplay = await owner.mutation(api.learnV2Teaching.configureBlueprintIntent, intentArgs)
+    expect(intentReplay).toMatchObject({ status: 'ok', contract: CONTRACT, outcome: { blueprintRevisionId, recordRevision: 2, replayed: true } })
+
+    // Seed accepted source snapshot + excerpt and move Void/Blueprint to source_review.
+    const { sourceSnapshotId, sourceExcerptId } = await t.run(async (ctx) => {
+      await ctx.db.patch(learningVoidId, { status: 'source_review', revision: 3, updatedAt: BASE_NOW })
+      await ctx.db.patch(blueprintRevisionId, { status: 'source_review', recordRevision: 3, updatedAt: BASE_NOW })
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: LEARNER.tokenIdentifier,
+        learningVoidId,
+        origin: 'user_url',
+        externalKey: 's4-thermo-src',
+        publicLocator: 'https://physics.example/thermo',
+        title: 'First Law Notes',
+      })
+      const snapshotId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: LEARNER.tokenIdentifier,
+        sourceIdentityId,
+        learningVoidId,
+        blueprintRevisionId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        conflictStatus: 'clear',
+        publicLocator: 'https://physics.example/thermo',
+        createdAt: BASE_NOW,
+      })
+      const excerptId = await ctx.db.insert('learnSourceExcerpts', {
+        userId: LEARNER.tokenIdentifier,
+        sourceSnapshotId: snapshotId,
+        locator: 'p:1',
+        excerpt: 'Energy is conserved in closed systems.',
+        rightsStatus: 'permitted',
+      })
+      return { sourceSnapshotId: snapshotId, sourceExcerptId: excerptId }
+    })
+
+    // 3. Start Blueprint generation while admission is open -> stamps learnJobs with Epoch A.
+    const startBpArgs = {
+      contract: CONTRACT,
+      learningVoidId,
+      blueprintRevisionId,
+      expectedVoidRevision: 3,
+      expectedBlueprintRecordRevision: 3,
+      idempotencyKey: 's4_bp_gen_01',
+    }
+    const bpJobRes = await owner.mutation(api.learnV2Teaching.startBlueprintGeneration, startBpArgs)
+    expect(bpJobRes.status).toBe('ok')
+    if (bpJobRes.status !== 'ok') throw new Error('Expected blueprint job')
+    const bpJobId = bpJobRes.job._id
+
+    // Simulate rollback AND rebind account membership to Epoch B:
+    // New root/child-root admissions close, while replay and all downstream child work
+    // MUST continue under pinned Epoch A without root re-observation or rebinding!
+    registryControl.controls = { phaseDAdmission: false, phaseDCanvasAdmission: false }
+    await t.run(async (ctx) => {
+      const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', LEARNER.tokenIdentifier)).unique())!
+      await ctx.db.patch(user._id, {
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'treatment',
+          epochId: treatmentEpochB.epochId,
+          digest: treatmentEpochB.digest,
+          boundAt: BASE_NOW,
+        },
+      })
+    })
+
+    // New root admission AND new startBlueprintGeneration are closed under rollback,
+    // while replay of the already-created Epoch A job still succeeds!
+    expect(await owner.mutation(api.learnV2Teaching.createLearningVoid, {
+      contract: CONTRACT,
+      folderId,
+      title: 'Blocked New Void',
+      idempotencyKey: 's4_void_blocked',
+    })).toEqual({ status: 'unavailable' })
+    expect(await owner.mutation(api.learnV2Teaching.startBlueprintGeneration, {
+      ...startBpArgs,
+      idempotencyKey: 's4_bp_gen_blocked_under_rollback',
+    })).toEqual({ status: 'unavailable' })
+    expect(await owner.mutation(api.learnV2Teaching.startBlueprintGeneration, startBpArgs)).toEqual(bpJobRes)
+    expect(await t.run(ctx => ctx.db.get(bpJobId))).toMatchObject({ teachingExecutionRef: stampA })
+    expect(await owner.query(api.learnV2Teaching.getBlueprintGenerationJob, { contract: CONTRACT, jobId: bpJobId }))
+      .toMatchObject({ status: 'available', job: { _id: bpJobId, status: 'queued' } })
+
+    // 4. Internal Blueprint worker lifecycle: lease -> expire recovery -> lease -> begin -> input -> dispatch -> commit.
+    const leased1 = await t.mutation(internal.learnV2Blueprints.leaseBlueprintGeneration, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: bpJobId,
+      expectedRevision: 1,
+    })
+    expect(leased1.kind).toBe('leased')
+    if (leased1.kind !== 'leased') throw new Error('Expected leased blueprint job')
+
+    // Expire lease and recover via cron mutation: must keep Epoch A stamp without rebinding!
+    await t.run(ctx => ctx.db.patch(bpJobId, { leaseExpiresAt: BASE_NOW - 1_000 }))
+    const recoveredBp = await t.mutation(internal.learnV2Blueprints.recoverExpiredBlueprintJobs, {})
+    expect(recoveredBp.processed).toBe(1)
+    const recoveredJob = (await t.run(ctx => ctx.db.get(bpJobId)))!
+    expect(recoveredJob.status).toBe('queued')
+    expect(recoveredJob.teachingExecutionRef).toEqual(stampA)
+
+    const leased2 = await t.mutation(internal.learnV2Blueprints.leaseBlueprintGeneration, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: bpJobId,
+      expectedRevision: recoveredJob.revision,
+    })
+    if (leased2.kind !== 'leased') throw new Error('Expected second blueprint lease')
+    const begunBp = await t.mutation(internal.learnV2Blueprints.beginBlueprintGeneration, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: bpJobId,
+      leaseToken: leased2.leaseToken,
+      expectedRevision: leased2.revision,
+    })
+    expect(begunBp.status).toBe('running')
+    const bpInput = await t.query(internal.learnV2Blueprints.getBlueprintGenerationInput, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: bpJobId,
+      leaseToken: leased2.leaseToken,
+      expectedRevision: begunBp.revision,
+    })
+    expect(bpInput.intent.desiredOutcome).toBe('Master the first law of thermodynamics')
+    expect(bpInput.sources).toHaveLength(1)
+    await t.mutation(internal.learnV2Blueprints.markBlueprintProviderDispatchStarted, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: bpJobId,
+      leaseToken: leased2.leaseToken,
+      expectedRevision: begunBp.revision,
+      supportingSourceSnapshotIds: [sourceSnapshotId],
+    })
+    const committedBp = await t.mutation(internal.learnV2Blueprints.commitBlueprintCandidate, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: bpJobId,
+      leaseToken: leased2.leaseToken,
+      expectedJobRevision: begunBp.revision,
+      candidate: validBlueprintCandidate(sourceSnapshotId),
+    })
+    expect(committedBp).toMatchObject({ status: 'map_review', blueprintRevisionId })
+
+    // 5. Read Blueprint map, edit draft map, and accept Blueprint map.
+    const mapRes = await owner.query(api.learnV2Teaching.getBlueprintMap, {
+      contract: CONTRACT,
+      blueprintRevisionId,
+    })
+    expect(mapRes.status).toBe('available')
+    if (mapRes.status !== 'available') throw new Error('Expected blueprint map')
+    expect(mapRes.map.objectives).toHaveLength(6)
+
+    const voidAfterCommit = (await t.run(ctx => ctx.db.get(learningVoidId)))!
+    const bpAfterCommit = (await t.run(ctx => ctx.db.get(blueprintRevisionId)))!
+    const editedMap = await owner.mutation(api.learnV2Teaching.replaceDraftMap, {
+      contract: CONTRACT,
+      blueprintRevisionId,
+      expectedRecordRevision: bpAfterCommit.recordRevision,
+      expectedVoidRevision: voidAfterCommit.revision,
+      idempotencyKey: 's4_map_edit_01',
+      candidate: validMapEditCandidate(sourceSnapshotId),
+    })
+    expect(editedMap).toMatchObject({ status: 'ok', blueprintRevision: { _id: blueprintRevisionId, status: 'map_review' } })
+    if (editedMap.status !== 'ok') throw new Error('Expected edited map')
+
+    const acceptedMap = await owner.mutation(api.learnV2Teaching.acceptBlueprintMap, {
+      contract: CONTRACT,
+      blueprintRevisionId,
+      expectedRecordRevision: editedMap.blueprintRevision.recordRevision,
+      expectedVoidRevision: voidAfterCommit.revision + 1,
+      idempotencyKey: 's4_map_accept_01',
+    })
+    expect(acceptedMap).toMatchObject({ status: 'ok', blueprintRevision: { _id: blueprintRevisionId, status: 'accepted' } })
+    if (acceptedMap.status !== 'ok') throw new Error('Expected accepted map')
+
+    // Move void from calibration to plan_review for Slice 4 plan tests.
+    await t.run(ctx => ctx.db.patch(learningVoidId, { status: 'plan_review' }))
+    const voidForPlan = (await t.run(ctx => ctx.db.get(learningVoidId)))!
+
+    // 6. Plan preview -> getPlanPreview -> editPlanPreview -> acceptPlanPreview.
+    const previewRes = await owner.mutation(api.learnV2Teaching.createPlanPreview, {
+      contract: CONTRACT,
+      learningVoidId,
+      blueprintRevisionId,
+      expectedVoidRevision: voidForPlan.revision,
+      expectedBlueprintRecordRevision: acceptedMap.blueprintRevision.recordRevision,
+      idempotencyKey: 's4_plan_preview_01',
+      schedulingInput: defaultSchedulingInput(),
+    })
+    expect(previewRes).toMatchObject({ status: 'ok', receipt: { status: 'draft', feasibility: 'feasible' } })
+    if (previewRes.status !== 'ok' || !previewRes.receipt._id) throw new Error('Expected plan preview')
+    const draftPlanRev1 = previewRes.receipt._id as Id<'studyPlanRevisions'>
+
+    const planRead = await owner.query(api.learnV2Teaching.getPlanPreview, {
+      contract: CONTRACT,
+      studyPlanRevisionId: draftPlanRev1,
+    })
+    expect(planRead).toMatchObject({ status: 'available', plan: { _id: draftPlanRev1, status: 'draft' } })
+
+    const editedPlanRes = await owner.mutation(api.learnV2Teaching.editPlanPreview, {
+      contract: CONTRACT,
+      studyPlanRevisionId: draftPlanRev1,
+      expectedPlanRecordRevision: 1,
+      expectedVoidRevision: voidForPlan.revision,
+      expectedBlueprintRecordRevision: acceptedMap.blueprintRevision.recordRevision,
+      changeReason: 'availability_changed',
+      idempotencyKey: 's4_plan_edit_01',
+      schedulingInput: defaultSchedulingInput(),
+    })
+    expect(editedPlanRes).toMatchObject({ status: 'ok', receipt: { status: 'draft', revision: 2 } })
+    if (editedPlanRes.status !== 'ok' || !editedPlanRes.receipt._id) throw new Error('Expected edited plan preview')
+    const draftPlanRev2 = editedPlanRes.receipt._id as Id<'studyPlanRevisions'>
+
+    const acceptedPlanRes = await owner.mutation(api.learnV2Teaching.acceptPlanPreview, {
+      contract: CONTRACT,
+      studyPlanRevisionId: draftPlanRev2,
+      expectedVoidRevision: voidForPlan.revision,
+      expectedPlanRecordRevision: 1,
+      idempotencyKey: 's4_plan_accept_01',
+    })
+    expect(acceptedPlanRes).toMatchObject({ status: 'ok', receipt: { status: 'accepted', voidStatus: 'scheduled' } })
+    // Verify idempotency replay preserves exact receipt.
+    expect(await owner.mutation(api.learnV2Teaching.acceptPlanPreview, {
+      contract: CONTRACT,
+      studyPlanRevisionId: draftPlanRev2,
+      expectedVoidRevision: voidForPlan.revision,
+      expectedPlanRecordRevision: 1,
+      idempotencyKey: 's4_plan_accept_01',
+    })).toEqual(acceptedPlanRes)
+
+    // Verify ALL created studyPlans, studyPlanRevisions, studySessions, learnJobs, and learnPlanCommandReceipts carry stampA!
+    const afterAccept = await t.run(async (ctx) => {
+      const plans = await ctx.db.query('studyPlans').withIndex('by_userId', q => q.eq('userId', LEARNER.tokenIdentifier)).collect()
+      const planRevs = await ctx.db.query('studyPlanRevisions').withIndex('by_userId', q => q.eq('userId', LEARNER.tokenIdentifier)).collect()
+      const sessions = await ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', LEARNER.tokenIdentifier)).collect()
+      const jobs = await ctx.db.query('learnJobs').withIndex('by_userId', q => q.eq('userId', LEARNER.tokenIdentifier)).collect()
+      const receipts = await ctx.db.query('learnPlanCommandReceipts').withIndex('by_userId', q => q.eq('userId', LEARNER.tokenIdentifier)).collect()
+      return { plans, planRevs, sessions, jobs, receipts }
+    })
+    expect(afterAccept.plans).toHaveLength(1)
+    expect(afterAccept.plans[0]!.teachingExecutionRef).toEqual(stampA)
+    for (const r of afterAccept.planRevs) expect(r.teachingExecutionRef).toEqual(stampA)
+    expect(afterAccept.sessions.length).toBeGreaterThanOrEqual(2)
+    for (const s of afterAccept.sessions) expect(s.teachingExecutionRef).toEqual(stampA)
+    expect(afterAccept.receipts.length).toBe(3)
+    for (const r of afterAccept.receipts) expect(r.teachingExecutionRef).toEqual(stampA)
+
+    const contentJobs = afterAccept.jobs
+      .filter(job => job.type === 'session_content_generation')
+      .sort((a, b) => (a.followUpJobId ? -1 : b.followUpJobId ? 1 : 0))
+    expect(contentJobs).toHaveLength(2)
+    const [firstContentJob, secondContentJob] = contentJobs as [typeof contentJobs[0], typeof contentJobs[0]]
+    expect(firstContentJob.teachingExecutionRef).toEqual(stampA)
+    expect(secondContentJob.teachingExecutionRef).toEqual(stampA)
+    expect(firstContentJob.followUpJobId).toBe(secondContentJob._id)
+    expect(secondContentJob.fallbackScheduledId).toBeDefined()
+
+    // 7. Legacy session content worker refuses D-stamped job; treatment worker runs lease -> begin -> input -> commit (stamps sessionContent + chains follow-up job 2!).
+    await expect(t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: firstContentJob._id,
+      expectedRevision: 1,
+    })).rejects.toThrow('Session-content job not found')
+
+    const leasedContent = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+      action: 'lease',
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: firstContentJob._id,
+      expectedRevision: 1,
+    })
+    expect(leasedContent.kind).toBe('leased')
+    if (leasedContent.kind !== 'leased') throw new Error('Expected leased session content job')
+
+    const begunContent = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+      action: 'begin',
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: firstContentJob._id,
+      leaseToken: leasedContent.leaseToken,
+      expectedRevision: leasedContent.revision,
+    })
+    expect(begunContent.kind).toBe('running')
+    if (begunContent.kind !== 'running') throw new Error('Expected running session content job')
+
+    const contentInput = await t.query(internal.learnV2Teaching.getTreatmentSessionContentInput, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: firstContentJob._id,
+      leaseToken: leasedContent.leaseToken,
+      expectedRevision: begunContent.revision,
+    })
+    expect(contentInput?.kind).toBe('provider')
+    if (!contentInput || contentInput.kind !== 'provider') throw new Error('Expected provider input')
+    expect(contentInput.objective.title).toContain('Objective')
+    expect(contentInput.sources).toHaveLength(1)
+
+    // Legacy session content worker callbacks must also refuse a running D-stamped job with zero writes.
+    const candidatePayload = JSON.stringify(validSessionContentCandidate(sourceSnapshotId, contentInput.objective.assessmentRubric))
+    const verifierPayload = validVerifierDecisions(sourceSnapshotId, sourceExcerptId)
+    await expect(t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: firstContentJob._id,
+      leaseToken: leasedContent.leaseToken,
+      expectedRevision: begunContent.revision,
+    })).rejects.toThrow('Session-content lease unavailable')
+    await expect(t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: firstContentJob._id,
+      leaseToken: leasedContent.leaseToken,
+      expectedRevision: begunContent.revision,
+      candidateJson: candidatePayload,
+      verifierDecisionsJson: verifierPayload,
+    })).rejects.toThrow('Session-content lease unavailable')
+    expect((await t.run(ctx => ctx.db.get(firstContentJob._id)))?.status).toBe('running')
+
+    const commitContent = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+      action: 'commit',
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: firstContentJob._id,
+      leaseToken: leasedContent.leaseToken,
+      expectedRevision: begunContent.revision,
+      candidateJson: candidatePayload,
+      verifierDecisionsJson: verifierPayload,
+    })
+    expect(commitContent).toMatchObject({ kind: 'ready' })
+    if (commitContent.kind !== 'ready') throw new Error('Expected published session content')
+
+    const contentDoc = (await t.run(ctx => ctx.db.get(commitContent.sessionContentId)))!
+    expect(contentDoc.teachingExecutionRef).toEqual(stampA)
+
+    // Verify follow-up job 2 was dispatched (fallbackScheduledId cleared by dispatchFollowUpSessionContentJob).
+    const job2AfterChain = (await t.run(ctx => ctx.db.get(secondContentJob._id)))!
+    expect(job2AfterChain.fallbackScheduledId).toBeUndefined()
+    expect(job2AfterChain.teachingExecutionRef).toEqual(stampA)
+
+    // 8. Read session content & start study session via learnV2Teaching!
+    const session1Id = firstContentJob.studySessionId!
+    const readContent = await owner.query(api.learnV2Teaching.getSessionContent, {
+      contract: CONTRACT,
+      studySessionId: session1Id,
+    })
+    expect(readContent).toMatchObject({ status: 'available', content: { _id: commitContent.sessionContentId, status: 'published' } })
+
+    const startedSession = await owner.mutation(api.learnV2Teaching.startStudySession, {
+      contract: CONTRACT,
+      studySessionId: session1Id,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 's4_start_session_01',
+    })
+    expect(startedSession).toMatchObject({
+      status: 'ok',
+      result: { status: 'in_progress', sessionContentId: commitContent.sessionContentId, sessionContentRevision: 1 },
+    })
+    // Idempotency replay on startStudySession.
+    expect(await owner.mutation(api.learnV2Teaching.startStudySession, {
+      contract: CONTRACT,
+      studySessionId: session1Id,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 's4_start_session_01',
+    })).toEqual(startedSession)
+
+    // Verify learnSessionStates compact projection preserves stampA across promote + patch AND forbids rebinding!
+    const compactStateCheck = await t.run(async (ctx) => {
+      const sessionRow = (await ctx.db.get(session1Id))!
+      await promoteLearnSession(ctx, sessionRow)
+      await patchLearnSession(ctx, session1Id, { auditReasonCode: 'compact_check' })
+      const state = await ctx.db.query('learnSessionStates')
+        .withIndex('by_sessionId', q => q.eq('sessionId', session1Id))
+        .unique()
+      const rebindError = await patchLearnSession(
+        ctx,
+        session1Id,
+        { teachingExecutionRef: refFor(treatmentEpochB) } as unknown as Parameters<typeof patchLearnSession>[2],
+      ).then(() => null, (err: unknown) => (err as Error).message)
+      return { state, rebindError }
+    })
+    expect(compactStateCheck.state?.teachingExecutionRef).toEqual(stampA)
+    expect(compactStateCheck.rebindError).toContain('Cannot rebind teachingExecutionRef')
+
+    // 9. Calendar projection handoff, external reconciliation sync, proposal list & reject!
+    const session2Id = secondContentJob.studySessionId!
+    await owner.mutation(api.calendarConnections.upsertConnection, {
+      provider: 'google',
+      accessToken: btoa('s4-access-token'),
+      refreshToken: btoa('s4-refresh-token'),
+      expiresAt: BASE_NOW + 3_600_000,
+      timezone: 'UTC',
+      grantedScopes: [
+        'https://www.googleapis.com/auth/calendar.events.owned',
+        'https://www.googleapis.com/auth/calendar.events.freebusy',
+      ],
+      learnV2ConsentVersion: 1,
+    })
+
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      const target = String(url)
+      if (target.includes('/freeBusy')) {
+        return new Response(JSON.stringify({ calendars: { primary: { busy: [] } } }), { status: 200 })
+      }
+      if (target.includes('/events')) {
+        return new Response(JSON.stringify({ etag: '"s4-etag-1"', updated: new Date(BASE_NOW).toISOString() }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const projected = await owner.action(api.learnV2Teaching.projectSession, {
+      contract: CONTRACT,
+      studySessionId: session2Id,
+    })
+    expect(projected).toMatchObject({ status: 'ok', projection: { kind: 'projected', studySessionId: session2Id } })
+
+    // Treatment projections appear in learnV2Teaching.listCalendarProjections and NOT in legacy learnV2Calendar.listProjections!
+    const treatProjections = await owner.query(api.learnV2Teaching.listCalendarProjections, { contract: CONTRACT })
+    expect(treatProjections).toMatchObject({ status: 'available', projections: [{ studySessionId: session2Id, status: 'projected' }] })
+    expect(await owner.query(api.learnV2Calendar.listProjections, {})).toEqual([])
+
+    // Record external move -> legacy reconciliation hands off stamped row via scheduler without legacy mutation.
+    const { connectionId, externalEventId } = await t.run(async (ctx) => {
+      const proj = (await ctx.db.query('calendarProjections')
+        .withIndex('by_userId_and_studySessionId', q => q.eq('userId', LEARNER.tokenIdentifier).eq('studySessionId', session2Id))
+        .unique())!
+      return { connectionId: proj.calendarConnectionId!, externalEventId: proj.externalEventId! }
+    })
+    const externalChangeArgs = {
+      calendarConnectionId: connectionId,
+      externalEventId,
+      kind: 'moved' as const,
+      providerUpdatedAt: BASE_NOW + 60_000,
+      proposedStartAt: BASE_NOW + 4 * 3_600_000,
+      proposedEndAt: BASE_NOW + 4 * 3_600_000 + 25 * 60_000,
+    }
+    expect(await t.mutation(internal.learnV2CalendarReconciliation.recordExternalChange, externalChangeArgs)).toBeNull()
+    const scheduledHandoff = await t.run(async (ctx) => {
+      const jobs = await ctx.db.system.query('_scheduled_functions').collect()
+      return jobs.filter(job => job.name.includes('recordTreatmentExternalChange'))
+    })
+    expect(scheduledHandoff.length).toBeGreaterThanOrEqual(1)
+    const proposalId = await t.mutation(internal.learnV2Teaching.recordTreatmentExternalChange, externalChangeArgs)
+    expect(proposalId).not.toBeNull()
+
+    // Visible in learnV2Teaching.listCalendarProposals, hidden from legacy learnV2CalendarReconciliation.listProposals!
+    const treatProposals = await owner.query(api.learnV2Teaching.listCalendarProposals, { contract: CONTRACT })
+    expect(treatProposals).toMatchObject({ status: 'available', proposals: [{ _id: proposalId, kind: 'moved' }] })
+    expect(await owner.query(api.learnV2CalendarReconciliation.listProposals, {})).toEqual([])
+
+    const rejected = await owner.mutation(api.learnV2Teaching.rejectCalendarProposal, {
+      contract: CONTRACT,
+      proposalId: proposalId!,
+    })
+    expect(rejected).toEqual({ status: 'ok', contract: CONTRACT, result: { resolved: 'rejected' } })
+
+    // 10. Retry failed session content generation without rebinding to Epoch B.
+    const leased2Content = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+      action: 'lease',
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: secondContentJob._id,
+      expectedRevision: 1,
+    })
+    if (leased2Content.kind !== 'leased') throw new Error('Expected job 2 lease')
+    // Legacy recoverExpiredSessionContentJobs hands off stamped job via scheduler without mutating it directly!
+    await t.run(ctx => ctx.db.patch(secondContentJob._id, { leaseExpiresAt: BASE_NOW - 1_000 }))
+    const legacyRecover = await t.mutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+    expect(legacyRecover.recovered).toBe(0)
+    expect((await t.run(ctx => ctx.db.get(secondContentJob._id)))?.status).toBe('leased')
+    // Treatment recovery recovers job 2 and preserves Epoch A stamp.
+    const recoveredContent = await t.mutation(internal.learnV2Teaching.recoverTreatmentSessionContentJob, {
+      userId: LEARNER.tokenIdentifier,
+      jobId: secondContentJob._id,
+    })
+    expect(recoveredContent).toEqual({ status: 'recovered' })
+    const job2AfterRecovery = (await t.run(ctx => ctx.db.get(secondContentJob._id)))!
+    expect(job2AfterRecovery.status).toBe('queued')
+    expect(job2AfterRecovery.teachingExecutionRef).toEqual(stampA)
+
+    // Lease & terminalize job 2 to generation_failed so retrySessionContentGeneration can retry it.
+    const leased2Again = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+      action: 'lease',
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: secondContentJob._id,
+      expectedRevision: job2AfterRecovery.revision,
+    })
+    if (leased2Again.kind !== 'leased') throw new Error('Expected second job 2 lease')
+    await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+      action: 'terminalize',
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: secondContentJob._id,
+      leaseToken: leased2Again.leaseToken,
+      expectedRevision: leased2Again.revision,
+      reason: 'provider_unavailable',
+      sessionStatus: 'generation_failed',
+    })
+    const session2AfterFail = (await t.run(ctx => ctx.db.get(session2Id)))!
+    const retryRes = await owner.mutation(api.learnV2Teaching.retrySessionContentGeneration, {
+      contract: CONTRACT,
+      studySessionId: session2Id,
+      expectedSessionRevision: session2AfterFail.revision,
+      idempotencyKey: 's4_retry_session_01',
+    })
+    expect(retryRes).toMatchObject({ status: 'ok', result: { status: 'pending' } })
+    if (retryRes.status !== 'ok') throw new Error('Expected retry job')
+    expect((await t.run(ctx => ctx.db.get(retryRes.result.jobId)))?.teachingExecutionRef).toEqual(stampA)
+
+    // 11. Mark expired session missed + reflow future incomplete (must preserve Epoch A across all successor rows, never rebinding!).
+    const session2ForMiss = (await t.run(ctx => ctx.db.get(session2Id)))!
+    // Advance clock past session 2 end so markStudySessionMissed succeeds.
+    vi.setSystemTime((session2ForMiss.scheduledEndAt ?? session2ForMiss.scheduledStartAt) + 60_000)
+    const missedRes = await owner.mutation(api.learnV2Teaching.markStudySessionMissed, {
+      contract: CONTRACT,
+      studySessionId: session2Id,
+      expectedSessionRevision: session2ForMiss.revision,
+      idempotencyKey: 's4_miss_single_01',
+    })
+    expect(missedRes).toMatchObject({ status: 'ok', receipt: { _id: session2Id, status: 'missed' } })
+
+    const bulkMissedRes = await owner.mutation(api.learnV2Teaching.markExpiredSessionsMissed, {
+      contract: CONTRACT,
+      learningVoidId,
+      idempotencyKey: 's4_miss_bulk_01',
+    })
+    expect(bulkMissedRes).toMatchObject({ status: 'ok', receipt: { missedSessionIds: expect.any(Array) } })
+
+    const reflowRes = await owner.mutation(api.learnV2Teaching.reflowFutureIncomplete, {
+      contract: CONTRACT,
+      studyPlanRevisionId: draftPlanRev2,
+      expectedPlanRecordRevision: 2,
+      idempotencyKey: 's4_reflow_01',
+    })
+    expect(reflowRes).toMatchObject({ status: 'ok', receipt: { successorPlanRevisionId: expect.any(String), recordRevision: 1 } })
+    if (reflowRes.status !== 'ok' || !reflowRes.receipt.successorPlanRevisionId) throw new Error('Expected reflow successor')
+    const successorPlanRevId = reflowRes.receipt.successorPlanRevisionId
+
+    const afterReflow = await t.run(async (ctx) => {
+      const successorRev = (await ctx.db.get(successorPlanRevId))!
+      const successorSessions = (await ctx.db.query('studySessions')
+        .withIndex('by_userId', q => q.eq('userId', LEARNER.tokenIdentifier))
+        .collect()).filter(s => s.studyPlanRevisionId === successorPlanRevId)
+      const successorJobs = await ctx.db.query('learnJobs')
+        .withIndex('by_userId', q => q.eq('userId', LEARNER.tokenIdentifier))
+        .collect()
+      const receipts = await ctx.db.query('learnPlanCommandReceipts')
+        .withIndex('by_userId', q => q.eq('userId', LEARNER.tokenIdentifier))
+        .collect()
+      return { successorRev, successorSessions, successorJobs, receipts }
+    })
+    expect(afterReflow.successorRev.teachingExecutionRef).toEqual(stampA)
+    expect(afterReflow.successorSessions.length).toBeGreaterThan(0)
+    for (const s of afterReflow.successorSessions) expect(s.teachingExecutionRef).toEqual(stampA)
+    for (const j of afterReflow.successorJobs) expect(j.teachingExecutionRef).toEqual(stampA)
+    for (const r of afterReflow.receipts) expect(r.teachingExecutionRef).toEqual(stampA)
+  }, 60_000)
+})
+
+describe('D1 Slice 4: legacy guards, pre-conflict ordering, parent mismatch, and cross-arm isolation', () => {
+  test('legacy Slice 4 endpoints refuse D-stamped targets BEFORE idempotency fingerprint or revision conflict errors, while baseline works cleanly', async () => {
+    useMockRegistry([treatmentEpochA, treatmentEpochB, baselineEpoch])
+    registryControl.controls = { phaseDAdmission: true, phaseDCanvasAdmission: false }
+    const stampA = refFor(treatmentEpochA)
+    const stampB = refFor(treatmentEpochB)
+
+    const t = convexTest(schema, modules)
+    const owner = await setupUser(t, LEARNER, treatmentEpochA)
+    const baseline = await setupUser(t, BASELINE_LEARNER, baselineEpoch)
+
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Legacy Guard Folder' })
+    const baseFolderId = await baseline.mutation(api.folders.createFolder, { name: 'Baseline Folder' })
+
+    // Verify baseline learner operates cleanly on legacy endpoints on the SAME D-capable backend.
+    const baseVoid = await baseline.mutation(api.learnV2Lifecycle.createLearningVoid, {
+      folderId: baseFolderId,
+      title: 'Baseline Void',
+      idempotencyKey: 's4_base_void_01',
+    })
+    const baseBp = await baseline.mutation(api.learnV2Lifecycle.createBlueprintDraft, {
+      learningVoidId: baseVoid._id,
+      expectedVoidRevision: 1,
+      idempotencyKey: 's4_base_bp_01',
+    })
+    const baseIntent = await baseline.mutation(api.learnV2Blueprints.configureBlueprintIntent, {
+      blueprintRevisionId: baseBp._id,
+      expectedBlueprintRecordRevision: 1,
+      desiredOutcome: 'Baseline outcome',
+      mode: 'understand',
+      desiredDepth: 'working',
+      sourcePolicy: 'web_only',
+      targetLocalDate: null,
+      sessionMinutes: 25,
+      idempotencyKey: 's4_base_intent_01',
+    })
+    expect(baseIntent.blueprintRevisionId).toBe(baseBp._id)
+
+    // Seed a complete D-stamped graph for LEARNER to hammer EVERY legacy Slice 4 endpoint.
+    const seeded = await t.run(async (ctx) => {
+      const learningVoidId = await ctx.db.insert('learningVoids', {
+        userId: LEARNER.tokenIdentifier, folderId, title: 'Guarded Void', status: 'plan_review', revision: 5,
+        teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const blueprintId = await ctx.db.insert('learnBlueprints', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, revision: 1, createdAt: BASE_NOW,
+      })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: LEARNER.tokenIdentifier, blueprintId, learningVoidId, revision: 1, recordRevision: 5, status: 'accepted',
+        teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
+      const objectiveId = await ctx.db.insert('learnObjectives', {
+        userId: LEARNER.tokenIdentifier, blueprintRevisionId, order: 0, title: 'Guarded Objective',
+      })
+      const studyPlanId = await ctx.db.insert('studyPlans', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+        userId: LEARNER.tokenIdentifier, studyPlanId, learningVoidId, blueprintRevisionId, blueprintRecordRevision: 5,
+        revision: 1, recordRevision: 5, status: 'accepted', timezone: 'UTC', teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
+      const studySessionId = await ctx.db.insert('studySessions', {
+        userId: LEARNER.tokenIdentifier, studyPlanRevisionId, primaryObjectiveId: objectiveId,
+        status: 'ready', revision: 5, scheduledStartAt: BASE_NOW + 60_000, scheduledEndAt: BASE_NOW + 1_560_000,
+        timezone: 'UTC', teachingExecutionRef: stampA,
+      })
+      const sessionContentId = await ctx.db.insert('sessionContent', {
+        userId: LEARNER.tokenIdentifier, studySessionId, studyPlanRevisionId, blueprintRevisionId, objectiveId,
+        revision: 1, status: 'published', teachingExecutionRef: stampA, createdAt: BASE_NOW, publishedAt: BASE_NOW,
+      })
+      const bpJobId = await ctx.db.insert('learnJobs', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, blueprintRevisionId, type: 'blueprint_generation',
+        status: 'queued', revision: 1, idempotencyKey: 's4_stamped_bp_job_key', requestFingerprint: 'orig-fp',
+        attempts: 0, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.insert('learnLifecycleReceipts', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, idempotencyKey: 's4_stamped_lifecycle_key',
+        command: 'configureBlueprintIntent', requestFingerprint: 'orig-lifecycle-fp', revision: 5,
+        status: 'map_review', blueprintRevisionId, blueprintRevisionOrdinal: 1, blueprintRecordRevision: 5,
+        teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      await ctx.db.insert('learnPlanCommandReceipts', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, idempotencyKey: 's4_stamped_plan_key',
+        command: 'createPlanPreview', requestFingerprint: 'orig-plan-fp', response: '{}',
+        teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const connectionId = await ctx.db.insert('calendarConnections', {
+        userId: LEARNER.tokenIdentifier, provider: 'google', accessToken: btoa('a'), refreshToken: btoa('r'),
+        expiresAt: BASE_NOW + 3_600_000, timezone: 'UTC', status: 'connected', connectedAt: BASE_NOW,
+        grantedScopes: ['https://www.googleapis.com/auth/calendar.events.owned', 'https://www.googleapis.com/auth/calendar.events.freebusy'],
+        learnV2ConsentVersion: 1,
+      })
+      const projectionId = await ctx.db.insert('calendarProjections', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connectionId, studySessionId, studyPlanRevisionId,
+        pinnedPlanRevision: 1, pinnedSessionRevision: 5, provider: 'google', externalEventId: 'b00000000000000000009',
+        status: 'projected', createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      // Intentionally stale expectedSessionRevision (1 vs 5) to verify teachingExecutionRef is checked BEFORE stale error!
+      const proposalId = await ctx.db.insert('calendarReconciliationProposals', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connectionId, projectionId, kind: 'moved', status: 'open',
+        expectedPlanRecordRevision: 1, expectedSessionRevision: 1, expiresAt: BASE_NOW + 3_600_000,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      return { learningVoidId, blueprintRevisionId, studyPlanId, studyPlanRevisionId, studySessionId, sessionContentId, bpJobId, connectionId, projectionId, proposalId }
+    })
+
+    // Pre-conflict ordering checks (mismatched idempotency payload + stale revisions must NOT leak conflict errors!):
+    await expect(owner.mutation(api.learnV2Blueprints.configureBlueprintIntent, {
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      expectedBlueprintRecordRevision: 99,
+      desiredOutcome: 'Different payload',
+      mode: 'apply',
+      desiredDepth: 'deep',
+      sourcePolicy: 'web_only',
+      targetLocalDate: null,
+      sessionMinutes: 25,
+      idempotencyKey: 's4_stamped_lifecycle_key',
+    })).rejects.toThrow('Blueprint revision is unavailable')
+
+    await expect(owner.mutation(api.learnV2Blueprints.startBlueprintGeneration, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      expectedVoidRevision: 99,
+      expectedBlueprintRecordRevision: 99,
+      idempotencyKey: 's4_stamped_bp_job_key',
+    })).rejects.toThrow('Blueprint generation is unavailable')
+
+    await expect(owner.mutation(api.learnV2MapCalibration.replaceDraftMap, {
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      expectedRecordRevision: 99,
+      expectedVoidRevision: 99,
+      idempotencyKey: 's4_stamped_lifecycle_key',
+      candidate: { version: 'learn-v2.blueprint-candidate.v1', generatorVersion: 'fixture.v1', milestones: [], objectives: [] },
+    })).rejects.toThrow('Blueprint revision not found')
+
+    await expect(owner.mutation(api.learnV2MapCalibration.acceptBlueprintMap, {
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      expectedRecordRevision: 99,
+      expectedVoidRevision: 99,
+      idempotencyKey: 's4_stamped_lifecycle_key',
+    })).rejects.toThrow('Blueprint revision not found')
+
+    await expect(owner.mutation(api.learnV2MapCalibration.completeCalibration, {
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      expectedBlueprintRecordRevision: 99,
+      expectedVoidRevision: 99,
+      idempotencyKey: 's4_stamped_lifecycle_key',
+    })).rejects.toThrow('Blueprint revision not found')
+
+    expect(await owner.query(api.learnV2Blueprints.getBlueprintGenerationJob, { jobId: seeded.bpJobId })).toBeNull()
+    expect(await owner.query(api.learnV2Blueprints.getBlueprintMap, { blueprintRevisionId: seeded.blueprintRevisionId })).toBeNull()
+    expect(await owner.query(api.learnV2Plans.getPlanPreview, { studyPlanRevisionId: seeded.studyPlanRevisionId })).toBeNull()
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: seeded.studySessionId })).toBeNull()
+
+    // Legacy plan endpoints check teachingExecutionRef BEFORE mismatched idempotency fingerprint AND stale revision!
+    await expect(owner.mutation(api.learnV2Plans.createPlanPreview, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      expectedVoidRevision: 99,
+      expectedBlueprintRecordRevision: 99,
+      idempotencyKey: 's4_stamped_plan_key',
+      schedulingInput: defaultSchedulingInput(),
+    })).rejects.toThrow('Learning Void not found')
+
+    await expect(owner.mutation(api.learnV2Plans.editPlanPreview, {
+      studyPlanRevisionId: seeded.studyPlanRevisionId,
+      expectedPlanRecordRevision: 99,
+      expectedVoidRevision: 99,
+      expectedBlueprintRecordRevision: 99,
+      changeReason: 'availability_changed',
+      idempotencyKey: 's4_stamped_plan_key',
+      schedulingInput: defaultSchedulingInput(),
+    })).rejects.toThrow('Study-plan preview not found')
+
+    await expect(owner.mutation(api.learnV2Plans.acceptPlanPreview, {
+      studyPlanRevisionId: seeded.studyPlanRevisionId,
+      expectedVoidRevision: 99,
+      expectedPlanRecordRevision: 99,
+      idempotencyKey: 's4_stamped_plan_key',
+    })).rejects.toThrow('Study-plan preview not found')
+
+    await expect(owner.mutation(api.learnV2Plans.markStudySessionMissed, {
+      studySessionId: seeded.studySessionId,
+      expectedSessionRevision: 99,
+      idempotencyKey: 's4_stamped_plan_key',
+    })).rejects.toThrow('Study Session not found')
+
+    await expect(owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, {
+      learningVoidId: seeded.learningVoidId,
+      idempotencyKey: 's4_stamped_plan_key',
+    })).rejects.toThrow('Learning Void not found')
+
+    await expect(owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+      studyPlanRevisionId: seeded.studyPlanRevisionId,
+      expectedPlanRecordRevision: 99,
+      idempotencyKey: 's4_stamped_plan_key',
+    })).rejects.toThrow('Study-plan revision not found')
+
+    // Legacy session content endpoints check teachingExecutionRef BEFORE fingerprint/revision errors!
+    await expect(owner.mutation(api.learnV2SessionContent.retrySessionContentGeneration, {
+      studySessionId: seeded.studySessionId,
+      expectedSessionRevision: 99,
+      idempotencyKey: 's4_stamped_plan_key',
+    })).rejects.toThrow('Study session is not retryable')
+
+    expect(await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: seeded.studySessionId,
+      expectedSessionRevision: 99,
+      expectedContentRevision: 99,
+      idempotencyKey: 's4_stamped_plan_key',
+    })).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+
+    await expect(owner.mutation(api.learnV2SessionContent.recordMeaningfulActivityStarted, {
+      studySessionId: seeded.studySessionId,
+      expectedContentRevision: 99,
+    })).rejects.toThrow('Study session is not in progress')
+
+    // Legacy calendar endpoints refuse D-stamped session/proposal BEFORE stale-revision errors!
+    await expect(owner.action(api.learnV2Calendar.projectSession, {
+      studySessionId: seeded.studySessionId,
+    })).rejects.toThrow('Study session not found')
+
+    await expect(owner.mutation(api.learnV2CalendarReconciliation.rejectProposal, {
+      proposalId: seeded.proposalId,
+    })).rejects.toThrow('Calendar reconciliation proposal not found')
+
+    // Split-stamp / parent disagreement fail-closed: patch studyPlanRevisionId to Epoch B while Void is Epoch A.
+    await t.run(ctx => ctx.db.patch(seeded.studyPlanRevisionId, { teachingExecutionRef: stampB }))
+    expect(await owner.query(api.learnV2Teaching.getPlanPreview, {
+      contract: CONTRACT,
+      studyPlanRevisionId: seeded.studyPlanRevisionId,
+    })).toEqual({ status: 'unavailable' })
+    expect(await owner.mutation(api.learnV2Teaching.reflowFutureIncomplete, {
+      contract: CONTRACT,
+      studyPlanRevisionId: seeded.studyPlanRevisionId,
+      expectedPlanRecordRevision: 5,
+      idempotencyKey: 's4_split_reflow_01',
+    })).toEqual({ status: 'unavailable' })
+    expect(await owner.action(api.learnV2Teaching.projectSession, {
+      contract: CONTRACT,
+      studySessionId: seeded.studySessionId,
+    })).toEqual({ status: 'unavailable' })
+    expect(await t.mutation(internal.learnV2CalendarReconciliation.recordExternalChange, {
+      calendarConnectionId: seeded.connectionId,
+      externalEventId: 'b00000000000000000009',
+      kind: 'moved',
+      providerUpdatedAt: BASE_NOW + 60_000,
+      proposedStartAt: BASE_NOW + 3_600_000,
+      proposedEndAt: BASE_NOW + 5_400_000,
+    })).toBeNull()
+
+    // Background workers MUST NOT corrupt/mutate unsupported or mismatched D-stamped rows!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.bpJobId, {
+        status: 'leased',
+        leaseToken: 'expired-split-lease',
+        leaseExpiresAt: BASE_NOW - 5_000,
+        teachingExecutionRef: stampB, // disagrees with Void/Blueprint Epoch A!
+      })
+      await ctx.db.patch(seeded.proposalId, { expiresAt: BASE_NOW - 1_000 })
+    })
+    const bpRecover = await t.mutation(internal.learnV2Blueprints.recoverExpiredBlueprintJobs, {})
+    expect(bpRecover).toEqual({ processed: 0 })
+    expect((await t.run(ctx => ctx.db.get(seeded.bpJobId)))?.status).toBe('leased')
+
+    // expireProposals skips split-stamped proposal without mutating it!
+    const expiredProposals = await t.mutation(internal.learnV2CalendarReconciliation.expireProposals, {})
+    expect(expiredProposals).toBe(0)
+    expect((await t.run(ctx => ctx.db.get(seeded.proposalId)))?.status).toBe('open')
+
+    // Cross-arm follow-up chaining refusal: unstamped baseline job pointing to D-stamped follow-up job MUST NOT dispatch it!
+    const crossArmIds = await t.run(async (ctx) => {
+      const followUpId = await ctx.db.insert('learnJobs', {
+        userId: LEARNER.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        studyPlanRevisionId: seeded.studyPlanRevisionId,
+        studySessionId: seeded.studySessionId,
+        type: 'session_content_generation',
+        status: 'queued',
+        revision: 1,
+        idempotencyKey: 's4_cross_arm_followup',
+        attempts: 0,
+        teachingExecutionRef: stampA,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      const baseJobId = await ctx.db.insert('learnJobs', {
+        userId: BASELINE_LEARNER.tokenIdentifier,
+        learningVoidId: baseVoid._id,
+        blueprintRevisionId: baseBp._id,
+        type: 'session_content_generation',
+        status: 'running',
+        revision: 2,
+        leaseToken: 's4-cross-arm-lease',
+        idempotencyKey: 's4_cross_arm_primary',
+        attempts: 1,
+        followUpJobId: followUpId,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      return { baseJobId, followUpId }
+    })
+    // Terminalizing the baseline job must NOT touch or schedule the foreign/D-stamped follow-up job.
+    await t.mutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+      tokenIdentifier: BASELINE_LEARNER.tokenIdentifier,
+      jobId: crossArmIds.baseJobId,
+      leaseToken: 's4-cross-arm-lease',
+      expectedRevision: 2,
+      reason: 'provider_unavailable',
+      sessionStatus: 'generation_failed',
+    })
+    const followUpAfter = (await t.run(ctx => ctx.db.get(crossArmIds.followUpId)))!
+    expect(followUpAfter.status).toBe('queued')
+    expect(followUpAfter.teachingExecutionRef).toEqual(stampA)
+  })
+})
+
+describe('D1 Slice 4: export withholding, void retention, and account deletion', () => {
+  test('personal export withholds teachingExecutionRef across all 7 Slice 4 tables (including learnSessionStates), and retention + account deletion clean them up', async () => {
+    const stampA = refFor(treatmentEpochA)
+    const t = convexTest(schema, modules)
+    const owner = await setupUser(t, LEARNER, treatmentEpochA)
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Export Retention Folder' })
+
+    const seeded = await t.run(async (ctx) => {
+      const learningVoidId = await ctx.db.insert('learningVoids', {
+        userId: LEARNER.tokenIdentifier, folderId, title: 'Export Void', status: 'active', revision: 1,
+        teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const blueprintId = await ctx.db.insert('learnBlueprints', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, revision: 1, createdAt: BASE_NOW,
+      })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: LEARNER.tokenIdentifier, blueprintId, learningVoidId, revision: 1, recordRevision: 1, status: 'accepted',
+        teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const objectiveId = await ctx.db.insert('learnObjectives', {
+        userId: LEARNER.tokenIdentifier, blueprintRevisionId, order: 0, title: 'Export Objective',
+      })
+      const studyPlanId = await ctx.db.insert('studyPlans', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+        userId: LEARNER.tokenIdentifier, studyPlanId, learningVoidId, blueprintRevisionId, blueprintRecordRevision: 1,
+        revision: 1, recordRevision: 1, status: 'accepted', teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const studySessionId = await ctx.db.insert('studySessions', {
+        userId: LEARNER.tokenIdentifier, studyPlanRevisionId, primaryObjectiveId: objectiveId,
+        status: 'ready', revision: 2, scheduledStartAt: BASE_NOW, hasCompactState: true, teachingExecutionRef: stampA,
+      })
+      const sessionStateId = await ctx.db.insert('learnSessionStates', {
+        userId: LEARNER.tokenIdentifier, sessionId: studySessionId, sessionCreatedAt: BASE_NOW, fixed: false,
+        studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'ready', revision: 2,
+        scheduledStartAt: BASE_NOW, teachingExecutionRef: stampA,
+      })
+      const sessionContentId = await ctx.db.insert('sessionContent', {
+        userId: LEARNER.tokenIdentifier, studySessionId, studyPlanRevisionId, blueprintRevisionId, objectiveId,
+        revision: 1, status: 'published', teachingExecutionRef: stampA, createdAt: BASE_NOW, publishedAt: BASE_NOW,
+      })
+      const planReceiptId = await ctx.db.insert('learnPlanCommandReceipts', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, idempotencyKey: 's4_export_receipt',
+        command: 'createPlanPreview', requestFingerprint: 'fp', response: '{}',
+        teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const jobId = await ctx.db.insert('learnJobs', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, blueprintRevisionId, studyPlanRevisionId, studySessionId,
+        type: 'session_content_generation', status: 'succeeded', revision: 2, idempotencyKey: 's4_export_job',
+        attempts: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      return { learningVoidId, studyPlanId, studyPlanRevisionId, studySessionId, sessionStateId, sessionContentId, planReceiptId, jobId }
+    })
+
+    // 1. Export withholding across all Slice 4 collections (including learnSessionStates merged via studySessions).
+    const authId = await authorizeExport(owner)
+    const slice4Collections = ['studyPlans', 'studyPlanRevisions', 'studySessions', 'sessionContent', 'learnPlanCommandReceipts', 'learnJobs'] as const
+    const exportedPages: string[] = []
+    for (const collection of slice4Collections) {
+      const page = await owner.query(api.dataExport.getUserDataPage, {
+        authorizationId: authId,
+        collection,
+        paginationOpts: { cursor: null, numItems: 8 },
+      })
+      expect(page.page.length, `${collection} should export 1 row`).toBe(1)
+      exportedPages.push(JSON.stringify(page))
+    }
+    const joined = exportedPages.join('\n')
+    for (const withheld of ['teachingExecutionRef', LEARN_TEACHING_EXECUTION_REF_VERSION, treatmentEpochA.epochId, treatmentEpochA.digest]) {
+      expect(joined, `Export must withhold ${withheld}`).not.toContain(withheld)
+    }
+
+    // 2. Retention deletion (deleteFolderFoundation) cleanly deletes all 7 D-stamped Slice 4 rows in bounded batches.
+    let hasMore = true
+    for (let step = 0; step < 40 && hasMore; step++) {
+      const res = await t.mutation(internal.learnV2Retention.deleteFolderFoundation, {
+        userId: LEARNER.tokenIdentifier,
+        folderId,
+      })
+      hasMore = res.hasMore
+    }
+    expect(hasMore).toBe(false)
+    const afterRetention = await t.run(async ctx => ({
+      studyPlan: await ctx.db.get(seeded.studyPlanId),
+      studyPlanRev: await ctx.db.get(seeded.studyPlanRevisionId),
+      studySession: await ctx.db.get(seeded.studySessionId),
+      sessionState: await ctx.db.get(seeded.sessionStateId),
+      sessionContent: await ctx.db.get(seeded.sessionContentId),
+      planReceipt: await ctx.db.get(seeded.planReceiptId),
+      job: await ctx.db.get(seeded.jobId),
+    }))
+    expect(afterRetention).toEqual({
+      studyPlan: null,
+      studyPlanRev: null,
+      studySession: null,
+      sessionState: null,
+      sessionContent: null,
+      planReceipt: null,
+      job: null,
+    })
+
+    // 3. Account deletion cleanly deletes all 7 D-stamped Slice 4 tables in bounded batches.
+    const accountSeeded = await t.run(async (ctx) => {
+      const learningVoidId = await ctx.db.insert('learningVoids', {
+        userId: LEARNER.tokenIdentifier, folderId, title: 'Delete Account Void', status: 'active', revision: 1,
+        teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const blueprintId = await ctx.db.insert('learnBlueprints', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, revision: 1, createdAt: BASE_NOW,
+      })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: LEARNER.tokenIdentifier, blueprintId, learningVoidId, revision: 1, recordRevision: 1, status: 'accepted',
+        teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const objectiveId = await ctx.db.insert('learnObjectives', {
+        userId: LEARNER.tokenIdentifier, blueprintRevisionId, order: 0, title: 'Delete Account Objective',
+      })
+      const studyPlanId = await ctx.db.insert('studyPlans', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+        userId: LEARNER.tokenIdentifier, studyPlanId, learningVoidId, blueprintRevisionId, blueprintRecordRevision: 1,
+        revision: 1, recordRevision: 1, status: 'accepted', teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const studySessionId = await ctx.db.insert('studySessions', {
+        userId: LEARNER.tokenIdentifier, studyPlanRevisionId, primaryObjectiveId: objectiveId,
+        status: 'ready', revision: 2, scheduledStartAt: BASE_NOW, hasCompactState: true, teachingExecutionRef: stampA,
+      })
+      const sessionStateId = await ctx.db.insert('learnSessionStates', {
+        userId: LEARNER.tokenIdentifier, sessionId: studySessionId, sessionCreatedAt: BASE_NOW, fixed: false,
+        studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'ready', revision: 2,
+        scheduledStartAt: BASE_NOW, teachingExecutionRef: stampA,
+      })
+      const sessionContentId = await ctx.db.insert('sessionContent', {
+        userId: LEARNER.tokenIdentifier, studySessionId, studyPlanRevisionId, blueprintRevisionId, objectiveId,
+        revision: 1, status: 'published', teachingExecutionRef: stampA, createdAt: BASE_NOW, publishedAt: BASE_NOW,
+      })
+      const planReceiptId = await ctx.db.insert('learnPlanCommandReceipts', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, idempotencyKey: 's4_acct_del_receipt',
+        command: 'createPlanPreview', requestFingerprint: 'fp-del', response: '{}',
+        teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const jobId = await ctx.db.insert('learnJobs', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, blueprintRevisionId, studyPlanRevisionId, studySessionId,
+        type: 'session_content_generation', status: 'succeeded', revision: 2, idempotencyKey: 's4_acct_del_job',
+        attempts: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      return { studyPlanId, studyPlanRevisionId, studySessionId, sessionStateId, sessionContentId, planReceiptId, jobId }
+    })
+
+    await t.mutation(internal.accountDeletion.deleteAccountCascade, {
+      userId: LEARNER.tokenIdentifier,
+    })
+    let deletionDone = false
+    for (let step = 0; step < 250; step++) {
+      const state = await t.query(internal.accountDeletion.getDeletionTombstone, { userId: LEARNER.tokenIdentifier })
+      if (!state || state.phase === 'waitingExternal' || state.phase === 'complete') {
+        deletionDone = true
+        break
+      }
+      await t.mutation(internal.accountDeletion.runDeletionBatch, { userId: LEARNER.tokenIdentifier })
+    }
+    expect(deletionDone).toBe(true)
+
+    const afterAccountDeletion = await t.run(async ctx => ({
+      studyPlan: await ctx.db.get(accountSeeded.studyPlanId),
+      studyPlanRev: await ctx.db.get(accountSeeded.studyPlanRevisionId),
+      studySession: await ctx.db.get(accountSeeded.studySessionId),
+      sessionState: await ctx.db.get(accountSeeded.sessionStateId),
+      sessionContent: await ctx.db.get(accountSeeded.sessionContentId),
+      planReceipt: await ctx.db.get(accountSeeded.planReceiptId),
+      job: await ctx.db.get(accountSeeded.jobId),
+    }))
+    expect(afterAccountDeletion).toEqual({
+      studyPlan: null,
+      studyPlanRev: null,
+      studySession: null,
+      sessionState: null,
+      sessionContent: null,
+      planReceipt: null,
+      job: null,
+    })
+  })
+})
+
+describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-1..P2-3)', () => {
+  test('P0-1: legacy learnV2Mastery and acceptCalibrationSubmission refuse D-stamped rows before conflict checks', async () => {
+    useMockRegistry([treatmentEpochA])
+    registryControl.controls = { phaseDAdmission: true, phaseDCanvasAdmission: false }
+    const stampA = refFor(treatmentEpochA)
+    const t = convexTest(schema, modules)
+    const owner = await setupUser(t, LEARNER, treatmentEpochA)
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Mastery Guard Folder' })
+
+    const seeded = await t.run(async (ctx) => {
+      const learningVoidId = await ctx.db.insert('learningVoids', {
+        userId: LEARNER.tokenIdentifier, folderId, title: 'Stamped Mastery Void', status: 'active', revision: 4,
+        teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const blueprintId = await ctx.db.insert('learnBlueprints', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, revision: 1, createdAt: BASE_NOW,
+      })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: LEARNER.tokenIdentifier, blueprintId, learningVoidId, revision: 1, recordRevision: 4, status: 'accepted',
+        teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
+      const objectiveId = await ctx.db.insert('learnObjectives', {
+        userId: LEARNER.tokenIdentifier, blueprintRevisionId, order: 0, title: 'Stamped Objective',
+      })
+      const studyPlanId = await ctx.db.insert('studyPlans', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+        userId: LEARNER.tokenIdentifier, studyPlanId, learningVoidId, blueprintRevisionId, blueprintRecordRevision: 4,
+        revision: 1, recordRevision: 4, status: 'accepted', timezone: 'UTC', teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
+      const studySessionId = await ctx.db.insert('studySessions', {
+        userId: LEARNER.tokenIdentifier, studyPlanRevisionId, primaryObjectiveId: objectiveId,
+        status: 'in_progress', revision: 3, scheduledStartAt: BASE_NOW, scheduledEndAt: BASE_NOW + 1_800_000,
+        timezone: 'UTC', startedSessionContentRevision: 1, teachingExecutionRef: stampA,
+      })
+      const sessionContentId = await ctx.db.insert('sessionContent', {
+        userId: LEARNER.tokenIdentifier, studySessionId, studyPlanRevisionId, blueprintRevisionId, objectiveId,
+        revision: 1, status: 'published', teachingExecutionRef: stampA, createdAt: BASE_NOW, publishedAt: BASE_NOW,
+      })
+      await ctx.db.patch(studySessionId, { startedSessionContentId: sessionContentId })
+      const scoringJobId = await ctx.db.insert('learnJobs', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, blueprintRevisionId, studyPlanRevisionId, studySessionId,
+        type: 'mastery_scoring', status: 'leased', revision: 1, idempotencyKey: 's4_stamped_scoring_key',
+        requestFingerprint: 'orig-scoring-fp', leaseToken: 'lease-tok-1', leaseExpiresAt: BASE_NOW + 60_000,
+        providerMaxRequestBytes: 16_384, attempts: 0, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const expiredScoringJobId = await ctx.db.insert('learnJobs', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, blueprintRevisionId, studyPlanRevisionId, studySessionId,
+        type: 'mastery_scoring', status: 'leased', revision: 1, idempotencyKey: 's4_stamped_scoring_expired',
+        requestFingerprint: 'orig-expired-fp', leaseToken: 'lease-tok-exp', leaseExpiresAt: BASE_NOW - 10_000,
+        attempts: 0, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      return { learningVoidId, blueprintRevisionId, objectiveId, studySessionId, scoringJobId, expiredScoringJobId }
+    })
+
+    // acceptCalibrationSubmission refuses D-stamped blueprint/void BEFORE revision conflict error (stale 99 vs 4)!
+    await expect(owner.mutation(internal.learnV2MapCalibration.acceptCalibrationSubmission, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objectiveId,
+      expectedBlueprintRecordRevision: 99,
+      expectedVoidRevision: 99,
+      response: 'Thermodynamics answer',
+      confidence: 3,
+      idempotencyKey: 's4_cal_refuse_01',
+    })).rejects.toThrow('Blueprint revision not found')
+
+    // Legacy learnV2Mastery scoring mutations refuse D-stamped jobs/sessions with zero writes!
+    await expect(t.mutation(internal.learnV2Mastery.beginMasteryScoring, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      studySessionId: seeded.studySessionId,
+      expectedSessionRevision: 99,
+      expectedContentRevision: 99,
+      expectedPlanRecordRevision: 99,
+      expectedBlueprintRecordRevision: 99,
+      response: 'Different payload to test pre-fingerprint ordering',
+      confidence: 3,
+      idempotencyKey: 's4_stamped_scoring_key',
+    })).rejects.toThrow('Study session not found')
+
+    await expect(t.mutation(internal.learnV2Mastery.beginMasteryScoring, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      studySessionId: seeded.studySessionId,
+      expectedSessionRevision: 3,
+      expectedContentRevision: 1,
+      expectedPlanRecordRevision: 4,
+      expectedBlueprintRecordRevision: 4,
+      response: 'Fresh key against stamped session',
+      confidence: 3,
+      idempotencyKey: 's4_stamped_scoring_fresh',
+    })).rejects.toThrow('Study session not found')
+
+    await expect(t.mutation(internal.learnV2Mastery.markMasteryScoringDispatched, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: seeded.scoringJobId,
+      leaseToken: 'lease-tok-1',
+    })).rejects.toThrow('Mastery scoring lease unavailable')
+
+    await expect(t.mutation(internal.learnV2Mastery.authorizeMasteryScoringIo, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: seeded.scoringJobId,
+      leaseToken: 'lease-tok-1',
+      stage: 'provider_dispatch',
+    })).rejects.toThrow('Mastery scoring lease unavailable')
+
+    await expect(t.mutation(internal.learnV2Mastery.recordMasteryScoringPayload, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: seeded.scoringJobId,
+      leaseToken: 'lease-tok-1',
+      requestDigest: `sha256:${'a'.repeat(64)}`,
+      requestBytes: 128,
+    })).rejects.toThrow('Mastery scoring lease unavailable')
+
+    await t.mutation(internal.learnV2Mastery.finishMasteryScoringFailure, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: seeded.scoringJobId,
+      leaseToken: 'lease-tok-1',
+      outcome: 'not_dispatched',
+    })
+    expect((await t.run(ctx => ctx.db.get(seeded.scoringJobId)))?.status).toBe('leased')
+
+    const recovered = await t.mutation(internal.learnV2Mastery.recoverExpiredMasteryScoringJobs, {})
+    expect(recovered).toEqual({ recovered: 0, blocked: 0 })
+    expect((await t.run(ctx => ctx.db.get(seeded.expiredScoringJobId)))?.status).toBe('leased')
+  })
+
+  test('P0-2: retention purge routes matching D-stamped follow-ups to treatment worker, blocks mismatches, and recoverExpiredSessionContentJobs checks session stamp', async () => {
+    useMockRegistry([treatmentEpochA, treatmentEpochB])
+    registryControl.controls = { phaseDAdmission: false, phaseDCanvasAdmission: false }
+    const stampA = refFor(treatmentEpochA)
+    const stampB = refFor(treatmentEpochB)
+    const t = convexTest(schema, modules)
+    const owner = await setupUser(t, LEARNER, treatmentEpochA)
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Retention Followup Folder' })
+
+    const ids = await t.run(async (ctx) => {
+      const learningVoidId = await ctx.db.insert('learningVoids', {
+        userId: LEARNER.tokenIdentifier, folderId, title: 'Retention Void', status: 'scheduled', revision: 2,
+        teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const blueprintId = await ctx.db.insert('learnBlueprints', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, revision: 1, createdAt: BASE_NOW,
+      })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: LEARNER.tokenIdentifier, blueprintId, learningVoidId, revision: 1, recordRevision: 2, status: 'accepted',
+        teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
+      const objectiveId = await ctx.db.insert('learnObjectives', {
+        userId: LEARNER.tokenIdentifier, blueprintRevisionId, order: 0, title: 'Ret Objective',
+      })
+      const studyPlanId = await ctx.db.insert('studyPlans', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+        userId: LEARNER.tokenIdentifier, studyPlanId, learningVoidId, blueprintRevisionId, blueprintRecordRevision: 2,
+        revision: 1, recordRevision: 2, status: 'accepted', timezone: 'UTC', teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, origin: 'user_url', externalKey: 'ret-src',
+        publicLocator: 'https://example.test/ret', title: 'Ret Source',
+      })
+      const purgedSourceId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: LEARNER.tokenIdentifier, sourceIdentityId, learningVoidId, blueprintRevisionId,
+        revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: BASE_NOW,
+      })
+      const keptSourceId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: LEARNER.tokenIdentifier, sourceIdentityId, learningVoidId, blueprintRevisionId,
+        revision: 2, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: BASE_NOW,
+      })
+      const s1 = await ctx.db.insert('studySessions', {
+        userId: LEARNER.tokenIdentifier, studyPlanRevisionId, primaryObjectiveId: objectiveId,
+        status: 'planned', revision: 1, scheduledStartAt: BASE_NOW + 60_000, scheduledEndAt: BASE_NOW + 1_560_000,
+        timezone: 'UTC', teachingExecutionRef: stampA,
+      })
+      const s2 = await ctx.db.insert('studySessions', {
+        userId: LEARNER.tokenIdentifier, studyPlanRevisionId, primaryObjectiveId: objectiveId,
+        status: 'planned', revision: 1, scheduledStartAt: BASE_NOW + 3_600_000, scheduledEndAt: BASE_NOW + 5_100_000,
+        timezone: 'UTC', teachingExecutionRef: stampA,
+      })
+      const s3 = await ctx.db.insert('studySessions', {
+        userId: LEARNER.tokenIdentifier, studyPlanRevisionId, primaryObjectiveId: objectiveId,
+        status: 'planned', revision: 1, scheduledStartAt: BASE_NOW + 7_200_000, scheduledEndAt: BASE_NOW + 8_700_000,
+        timezone: 'UTC', teachingExecutionRef: stampA,
+      })
+      const matchingFollowUpId = await ctx.db.insert('learnJobs', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, blueprintRevisionId, studyPlanRevisionId, studySessionId: s2,
+        type: 'session_content_generation', status: 'queued', revision: 1, idempotencyKey: 'ret_match_followup',
+        dispatchSupportingSourceSnapshotIds: [keptSourceId], attempts: 0, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const primaryMatchId = await ctx.db.insert('learnJobs', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, blueprintRevisionId, studyPlanRevisionId, studySessionId: s1,
+        type: 'session_content_generation', status: 'queued', revision: 1, expectedSessionRevision: 1, idempotencyKey: 'ret_match_primary',
+        dispatchSupportingSourceSnapshotIds: [purgedSourceId], followUpJobId: matchingFollowUpId, attempts: 0, teachingExecutionRef: stampA,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const mismatchedFollowUpId = await ctx.db.insert('learnJobs', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, blueprintRevisionId, studyPlanRevisionId, studySessionId: s3,
+        type: 'session_content_generation', status: 'queued', revision: 1, idempotencyKey: 'ret_mismatch_followup',
+        dispatchSupportingSourceSnapshotIds: [keptSourceId], attempts: 0, teachingExecutionRef: stampB, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const primaryMismatchId = await ctx.db.insert('learnJobs', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, blueprintRevisionId, studyPlanRevisionId, studySessionId: s1,
+        type: 'session_content_generation', status: 'queued', revision: 1, expectedSessionRevision: 1, idempotencyKey: 'ret_mismatch_primary',
+        dispatchSupportingSourceSnapshotIds: [purgedSourceId], followUpJobId: mismatchedFollowUpId, attempts: 0, teachingExecutionRef: stampA,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      // Unstamped job pointing to a D-stamped session in leased state -> recoverExpiredSessionContentJobs must NOT requeue to legacy!
+      const splitSessionLeasedJobId = await ctx.db.insert('learnJobs', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, blueprintRevisionId, studyPlanRevisionId, studySessionId: s2,
+        type: 'session_content_generation', status: 'leased', revision: 2, leaseToken: 'split-lease', leaseExpiresAt: BASE_NOW - 1_000,
+        idempotencyKey: 'ret_split_leased', attempts: 1, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      return { purgedSourceId, primaryMatchId, matchingFollowUpId, primaryMismatchId, mismatchedFollowUpId, splitSessionLeasedJobId }
+    })
+
+    await t.mutation(internal.learnV2Retention.purgeLegacySourceCopies, {
+      userId: LEARNER.tokenIdentifier,
+      sourceSnapshotId: ids.purgedSourceId,
+      phase: 'jobs',
+    })
+
+    const scheduled = await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
+    const treatmentExec = scheduled.filter(fn => fn.name.includes('executeTreatmentSessionContentGeneration'))
+    const legacyExec = scheduled.filter(fn => fn.name.includes('learnV2SessionContent:executeSessionContentGeneration'))
+    expect(treatmentExec).toHaveLength(1)
+    expect(legacyExec).toHaveLength(0)
+
+    // Split-stamped leased job (unstamped job, D-stamped session) must NOT be mutated/requeued to legacy worker.
+    const rec = await t.mutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+    expect(rec).toEqual({ recovered: 0, blocked: 0 })
+    expect((await t.run(ctx => ctx.db.get(ids.splitSessionLeasedJobId)))?.status).toBe('leased')
+  })
+
+  test('P1-1, P1-3, P1-4, P1-5, P2-1..P2-3: split-stamped blueprints, calendar guards, carried session content, Canvas start transition, and unavailable non-treatment responses', async () => {
+    useMockRegistry([treatmentEpochA, treatmentEpochB, baselineEpoch])
+    registryControl.controls = { phaseDAdmission: true, phaseDCanvasAdmission: true }
+    const stampA = refFor(treatmentEpochA)
+    const t = convexTest(schema, modules)
+    const owner = await setupUser(t, LEARNER, treatmentEpochA)
+    const baseline = await setupUser(t, BASELINE_LEARNER, baselineEpoch)
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Hardening Folder' })
+    const baseFolderId = await baseline.mutation(api.folders.createFolder, { name: 'Base Hardening Folder' })
+
+    // P1-3: baseline account gets status:'unavailable' from listCalendarProjections & listCalendarProposals (never status:'available')!
+    expect(await baseline.query(api.learnV2Teaching.listCalendarProjections, { contract: CONTRACT })).toEqual({ status: 'unavailable' })
+    expect(await baseline.query(api.learnV2Teaching.listCalendarProposals, { contract: CONTRACT })).toEqual({ status: 'unavailable' })
+
+    // Seed baseline void/blueprint + treatment graph for P1-1, P1-3, P1-4, P1-5, P2-1, P2-2 checks.
+    const baseVoid = await baseline.mutation(api.learnV2Lifecycle.createLearningVoid, {
+      folderId: baseFolderId, title: 'Baseline Unstamped Void', idempotencyKey: 'r1_base_void',
+    })
+    const baseBp = await baseline.mutation(api.learnV2Lifecycle.createBlueprintDraft, {
+      learningVoidId: baseVoid._id, expectedVoidRevision: 1, idempotencyKey: 'r1_base_bp',
+    })
+
+    // P2-1: versioned handlers return { status: 'unavailable' } (not raw throws!) on non-treatment/missing/deleted-folder targets.
+    expect(await baseline.mutation(api.learnV2Teaching.configureBlueprintIntent, {
+      contract: CONTRACT, blueprintRevisionId: baseBp._id, expectedBlueprintRecordRevision: 1,
+      desiredOutcome: 'Test', mode: 'understand', desiredDepth: 'working', sourcePolicy: 'web_only',
+      targetLocalDate: null, sessionMinutes: 25, idempotencyKey: 'r1_non_treat_intent',
+    })).toEqual({ status: 'unavailable' })
+    expect(await baseline.mutation(api.learnV2Teaching.acceptBlueprintMap, {
+      contract: CONTRACT, blueprintRevisionId: baseBp._id, expectedRecordRevision: 1,
+      expectedVoidRevision: 1, idempotencyKey: 'r1_non_treat_accept_map',
+    })).toEqual({ status: 'unavailable' })
+    expect(await baseline.mutation(api.learnV2Teaching.createPlanPreview, {
+      contract: CONTRACT, learningVoidId: baseVoid._id, blueprintRevisionId: baseBp._id,
+      expectedVoidRevision: 1, expectedBlueprintRecordRevision: 1, idempotencyKey: 'r1_non_treat_plan',
+      schedulingInput: defaultSchedulingInput(),
+    })).toEqual({ status: 'unavailable' })
+
+    const fixtures = await t.run(async (ctx) => {
+      const learningVoidId = await ctx.db.insert('learningVoids', {
+        userId: LEARNER.tokenIdentifier, folderId, title: 'Split & Reflow Void', status: 'scheduled', revision: 2,
+        teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const blueprintId = await ctx.db.insert('learnBlueprints', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, revision: 1, createdAt: BASE_NOW,
+      })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: LEARNER.tokenIdentifier, blueprintId, learningVoidId, revision: 1, recordRevision: 2, status: 'accepted',
+        teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
+      const objectiveId = await ctx.db.insert('learnObjectives', {
+        userId: LEARNER.tokenIdentifier, blueprintRevisionId, order: 0, title: 'Hardening Obj',
+        capability: 'Apply energy conservation',
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'bounded_rubric',
+          responseFormat: 'short_text',
+          instructions: 'Explain energy conservation.',
+          passingScorePercent: 80,
+          criteria: [
+            { key: 'accuracy', description: 'Accurate statement', weightPercent: 60 },
+            { key: 'application', description: 'Applies rule', weightPercent: 40 },
+          ],
+        },
+      })
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, origin: 'user_url', externalKey: 'r1-src-key',
+        publicLocator: 'https://physics.example/r1', title: 'R1 Notes',
+      })
+      const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: LEARNER.tokenIdentifier, sourceIdentityId, learningVoidId, blueprintRevisionId,
+        revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted', conflictStatus: 'clear', publicLocator: 'https://physics.example/r1',
+        createdAt: BASE_NOW,
+      })
+      const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', {
+        userId: LEARNER.tokenIdentifier, sourceSnapshotId, locator: 'p:1',
+        excerpt: 'Energy is conserved in closed systems.', rightsStatus: 'permitted',
+      })
+      // P1-1: Unstamped learnJobs pointing to D-stamped learningVoid + blueprint!
+      const splitBpJobId = await ctx.db.insert('learnJobs', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, blueprintRevisionId, type: 'blueprint_generation',
+        status: 'leased', revision: 2, leaseToken: 'split-bp-lease', leaseExpiresAt: BASE_NOW - 5_000,
+        idempotencyKey: 'r1_split_bp_job', attempts: 0, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const studyPlanId = await ctx.db.insert('studyPlans', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const oldPlanRevId = await ctx.db.insert('studyPlanRevisions', {
+        userId: LEARNER.tokenIdentifier, studyPlanId, learningVoidId, blueprintRevisionId, blueprintRecordRevision: 2,
+        revision: 1, recordRevision: 2, status: 'superseded', timezone: 'UTC', teachingExecutionRef: stampA,
+        acceptedAt: BASE_NOW, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const activePlanRevId = await ctx.db.insert('studyPlanRevisions', {
+        userId: LEARNER.tokenIdentifier, studyPlanId, learningVoidId, blueprintRevisionId, blueprintRecordRevision: 2,
+        revision: 2, recordRevision: 1, status: 'accepted', parentRevisionId: oldPlanRevId, timezone: 'UTC', teachingExecutionRef: stampA,
+        acceptedAt: BASE_NOW, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(studyPlanId, {
+        activeRevisionId: activePlanRevId,
+        reflowAuthority: {
+          headRevisionId: activePlanRevId,
+          blueprintRevisionId,
+          blueprintRecordRevision: 2,
+          ancestors: [{ id: oldPlanRevId, revision: 1, acceptedRecordRevision: 2 }],
+        },
+      })
+      // P1-4: carried session on superseded oldPlanRevId with a live learnPlanWorkPins row!
+      const carriedSessionId = await ctx.db.insert('studySessions', {
+        userId: LEARNER.tokenIdentifier, studyPlanRevisionId: oldPlanRevId, primaryObjectiveId: objectiveId,
+        status: 'ready', revision: 2, scheduledStartAt: BASE_NOW, scheduledEndAt: BASE_NOW + 1_800_000,
+        timezone: 'UTC', carriedPlanRevisionId: activePlanRevId, teachingExecutionRef: stampA,
+      })
+      const workPlanPinId = await ctx.db.insert('learnPlanWorkPins', {
+        userId: LEARNER.tokenIdentifier, learningVoidId, studyPlanId,
+        studyPlanRevisionId: oldPlanRevId, planRevision: 1, planRecordRevision: 1,
+        studySessionId: carriedSessionId,
+      })
+      await ctx.db.patch(carriedSessionId, { workPlanPinId })
+      const carriedContentId = await ctx.db.insert('sessionContent', {
+        userId: LEARNER.tokenIdentifier, studySessionId: carriedSessionId, studyPlanRevisionId: oldPlanRevId,
+        blueprintRevisionId, objectiveId, revision: 1, status: 'published', inputDigest: 'sha256:r1-input',
+        generatorVersion: 'learn-v2.session-content.v1', teachingExecutionRef: stampA,
+        createdAt: BASE_NOW, publishedAt: BASE_NOW,
+      })
+      for (const [order, kind] of LEARN_V2_MASTERY_LOOP_BLOCKS.entries()) {
+        await ctx.db.insert('sessionContentBlocks', {
+          userId: LEARNER.tokenIdentifier, sessionContentId: carriedContentId, order, kind,
+          content: `${kind}: Energy is conserved in closed systems.`, claimOrdersJson: '[0]',
+        })
+      }
+      const claimId = await ctx.db.insert('sessionContentClaims', {
+        userId: LEARNER.tokenIdentifier, sessionContentId: carriedContentId, order: 0,
+        claim: 'Energy is conserved in closed systems.', verifierVersion: 'learn-v2.entailment.v2', confidence: 0.96,
+      })
+      await ctx.db.insert('learnClaimSupports', {
+        userId: LEARNER.tokenIdentifier, sessionContentClaimId: claimId, sourceExcerptId, sourceSnapshotId,
+        entailment: 'entailed', verifierVersion: 'learn-v2.entailment.v2', confidence: 0.96,
+        conflictStatus: 'clear', evidenceStatus: 'evidence_available',
+      })
+
+      // P1-3: EXPIRED open proposal on a D-stamped session -> legacy rejectProposal must throw 'not found', NOT 'expired'!
+      const connId = await ctx.db.insert('calendarConnections', {
+        userId: LEARNER.tokenIdentifier, provider: 'google', accessToken: btoa('a'), refreshToken: btoa('r'),
+        expiresAt: BASE_NOW + 3_600_000, timezone: 'UTC', status: 'connected', connectedAt: BASE_NOW,
+        grantedScopes: ['https://www.googleapis.com/auth/calendar.events.owned', 'https://www.googleapis.com/auth/calendar.events.freebusy'],
+        learnV2ConsentVersion: 1,
+      })
+      const projId = await ctx.db.insert('calendarProjections', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connId, studySessionId: carriedSessionId,
+        studyPlanRevisionId: activePlanRevId, pinnedPlanRevision: 2, pinnedSessionRevision: 2, provider: 'google',
+        externalEventId: 'b00000000000000000019', status: 'projected', createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const expiredPropId = await ctx.db.insert('calendarReconciliationProposals', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connId, projectionId: projId, kind: 'moved', status: 'open',
+        expectedPlanRecordRevision: 1, expectedSessionRevision: 2, expiresAt: BASE_NOW - 1_000,
+        createdAt: BASE_NOW - 10_000, updatedAt: BASE_NOW - 10_000,
+      })
+
+      // P1-5: D-stamped planned session to verify attachReadySession refuses BEFORE status/revision throws!
+      const plannedStampedSessionId = await ctx.db.insert('studySessions', {
+        userId: LEARNER.tokenIdentifier, studyPlanRevisionId: activePlanRevId, primaryObjectiveId: objectiveId,
+        status: 'planned', revision: 1, scheduledStartAt: BASE_NOW + 60_000, scheduledEndAt: BASE_NOW + 1_800_000,
+        timezone: 'UTC', teachingExecutionRef: stampA,
+      })
+
+      // P2-3: 18 split-stamped expired blueprint jobs ahead of 1 valid ordinary expired blueprint job
+      // to verify bounded cron scan does not starve ordinary recovery!
+      for (let i = 0; i < 18; i++) {
+        await ctx.db.insert('learnJobs', {
+          userId: LEARNER.tokenIdentifier, learningVoidId, blueprintRevisionId, type: 'blueprint_generation',
+          status: 'leased', revision: 2, leaseToken: `stuck-split-${i}`, leaseExpiresAt: BASE_NOW - 20_000 + i,
+          idempotencyKey: `r1_stuck_split_${i}`, attempts: 0, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+        })
+      }
+      const ordinaryExpiredBpJobId = await ctx.db.insert('learnJobs', {
+        userId: BASELINE_LEARNER.tokenIdentifier, learningVoidId: baseVoid._id, blueprintRevisionId: baseBp._id,
+        type: 'blueprint_generation', status: 'leased', revision: 2, leaseToken: 'ord-bp-lease',
+        leaseExpiresAt: BASE_NOW - 1_000, idempotencyKey: 'r1_ord_bp_job', attempts: 0,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+
+      return { learningVoidId, blueprintRevisionId, splitBpJobId, oldPlanRevId, activePlanRevId, carriedSessionId, carriedContentId, expiredPropId, plannedStampedSessionId, ordinaryExpiredBpJobId }
+    })
+
+    // P1-1 & P2-3: split-stamped blueprint jobs are skipped without mutation AND ordinary job behind them IS recovered!
+    expect(await t.mutation(internal.learnV2Blueprints.recoverExpiredBlueprintJobs, {})).toEqual({ processed: 1 })
+    expect((await t.run(ctx => ctx.db.get(fixtures.splitBpJobId)))?.status).toBe('leased')
+    expect((await t.run(ctx => ctx.db.get(fixtures.ordinaryExpiredBpJobId)))?.status).toBe('queued')
+    expect(await owner.query(api.learnV2Blueprints.getBlueprintGenerationJob, { jobId: fixtures.splitBpJobId })).toBeNull()
+
+    // P1-3: expired D-stamped proposal throws 'Calendar reconciliation proposal not found' BEFORE 'expired'!
+    await expect(owner.mutation(api.learnV2CalendarReconciliation.rejectProposal, {
+      proposalId: fixtures.expiredPropId,
+    })).rejects.toThrow('Calendar reconciliation proposal not found')
+
+    // P1-5: legacy attachReadySession returns not_admitted/unavailable BEFORE status/revision conflict on planned D-stamped session
+    // even when caller is a baseline/dev account (testing session.teachingExecutionRef pre-conflict guard directly)!
+    const baseStampedSessionId = await t.run(async (ctx) => {
+      const spId = await ctx.db.insert('studyPlans', {
+        userId: BASELINE_LEARNER.tokenIdentifier, learningVoidId: baseVoid._id, revision: 1,
+        teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const sprId = await ctx.db.insert('studyPlanRevisions', {
+        userId: BASELINE_LEARNER.tokenIdentifier, studyPlanId: spId, learningVoidId: baseVoid._id,
+        blueprintRevisionId: baseBp._id, blueprintRecordRevision: 1, revision: 1, recordRevision: 1,
+        status: 'draft', timezone: 'UTC', createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const objId = await ctx.db.insert('learnObjectives', {
+        userId: BASELINE_LEARNER.tokenIdentifier, blueprintRevisionId: baseBp._id, order: 0, title: 'Base Split Obj',
+      })
+      const sessId = await ctx.db.insert('studySessions', {
+        userId: BASELINE_LEARNER.tokenIdentifier, studyPlanRevisionId: sprId, primaryObjectiveId: objId,
+        status: 'planned', revision: 1, scheduledStartAt: BASE_NOW + 60_000, scheduledEndAt: BASE_NOW + 1_800_000,
+        timezone: 'UTC', teachingExecutionRef: stampA,
+      })
+      return { spId, sprId, sessId }
+    })
+    expect(await baseline.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+      studySessionId: baseStampedSessionId.sessId,
+      expectedSessionRevision: 99,
+      idempotencyKey: 'r1_canvas_pre_conflict_01',
+    })).toMatchObject({ kind: 'not_admitted', reasonCode: 'unavailable' })
+    // P1-5: legacy getPlanPreview hides unstamped revision whose studyPlan root is D-stamped when epochs exist!
+    expect(await baseline.query(api.learnV2Plans.getPlanPreview, {
+      studyPlanRevisionId: baseStampedSessionId.sprId,
+    })).toBeNull()
+
+    // P1-4: carried session content is readable via learnV2Teaching.getSessionContent,
+    // attaching Canvas via learnV2Teaching.attachReadySession creates an eligible activity,
+    // and startStudySession transitions it to 'started' + emits thread_command_committed & activity_started!
+    const carriedRead = await owner.query(api.learnV2Teaching.getSessionContent, {
+      contract: CONTRACT,
+      studySessionId: fixtures.carriedSessionId,
+    })
+    expect(carriedRead).toMatchObject({ status: 'available', content: { _id: fixtures.carriedContentId } })
+
+    const attached = await owner.mutation(api.learnV2Teaching.attachReadySession, {
+      contract: CONTRACT,
+      studySessionId: fixtures.carriedSessionId,
+      expectedSessionRevision: 2,
+      idempotencyKey: 'r1_attach_carried_01',
+    })
+    expect(attached).toMatchObject({ status: 'ok', attachment: { kind: 'attached' } })
+    if (attached.status !== 'ok') throw new Error('Expected treatment Canvas attachment')
+    const attachedThread = (await t.run(ctx => ctx.db.get(attached.attachment.threadId)))!
+    const activityDocId = attachedThread.currentActivityId!
+    expect((await t.run(ctx => ctx.db.get(activityDocId)))?.status).toBe('eligible')
+
+    const startedCarried = await owner.mutation(api.learnV2Teaching.startStudySession, {
+      contract: CONTRACT,
+      studySessionId: fixtures.carriedSessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 'r1_start_carried_01',
+    })
+    expect(startedCarried).toMatchObject({ status: 'ok', result: { status: 'in_progress', sessionContentId: fixtures.carriedContentId } })
+    expect((await t.run(ctx => ctx.db.get(activityDocId)))?.status).toBe('started')
+    const eventsAfterStart = await t.run(ctx => ctx.db.query('learnActivityEvents')
+      .withIndex('by_userId_and_threadId_and_occurredAt', q => q.eq('userId', LEARNER.tokenIdentifier).eq('threadId', attached.attachment.threadId))
+      .collect())
+    expect(eventsAfterStart.some(ev => ev.activityId === activityDocId && ev.eventType === 'thread_command_committed')).toBe(true)
+    expect(eventsAfterStart.some(ev => ev.activityId === activityDocId && ev.eventType === 'activity_started')).toBe(true)
+
+    // P2-2: reflowFutureIncomplete rejects archived treatment learningVoid!
+    await t.run(ctx => ctx.db.patch(fixtures.learningVoidId, { status: 'archived' }))
+    await expect(owner.mutation(api.learnV2Teaching.reflowFutureIncomplete, {
+      contract: CONTRACT,
+      studyPlanRevisionId: fixtures.activePlanRevId,
+      expectedPlanRecordRevision: 1,
+      idempotencyKey: 'r1_archived_reflow_01',
+    })).rejects.toThrow('Learning Void is archived')
+  })
+
+  test('Stage A Round 2 regressions: calendar proposal/projection lineage, Session-content job unavailable, and deleted-folder attach', async () => {
+    useMockRegistry([treatmentEpochA, treatmentEpochB])
+    registryControl.controls = { phaseDAdmission: true, phaseDCanvasAdmission: true }
+    const stampA = refFor(treatmentEpochA)
+    const stampB = refFor(treatmentEpochB)
+    const t = convexTest(schema, modules)
+    const owner = await setupUser(t, LEARNER, treatmentEpochA)
+
+    const seeded = await t.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId: LEARNER.tokenIdentifier, name: 'R2 Folder', documentCount: 0 })
+      const connId = await ctx.db.insert('calendarConnections', {
+        userId: LEARNER.tokenIdentifier, provider: 'google', accessToken: btoa('a'), refreshToken: btoa('r'),
+        expiresAt: BASE_NOW + 3_600_000, timezone: 'UTC', status: 'connected', connectedAt: BASE_NOW,
+        grantedScopes: ['https://www.googleapis.com/auth/calendar.events.owned', 'https://www.googleapis.com/auth/calendar.events.freebusy'],
+        learnV2ConsentVersion: 1,
+      })
+
+      // 1. Valid same-epoch treatment graph (also used for mismatched projection plan rev & deleted-folder attach).
+      const validVoidId = await ctx.db.insert('learningVoids', {
+        userId: LEARNER.tokenIdentifier, folderId, title: 'R2 Valid Void', status: 'scheduled',
+        revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const validBpRootId = await ctx.db.insert('learnBlueprints', {
+        userId: LEARNER.tokenIdentifier, learningVoidId: validVoidId, revision: 1, createdAt: BASE_NOW,
+      })
+      const validBpId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: LEARNER.tokenIdentifier, blueprintId: validBpRootId, learningVoidId: validVoidId,
+        revision: 1, recordRevision: 1, status: 'accepted', teachingExecutionRef: stampA,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(validVoidId, { activeBlueprintRevisionId: validBpId })
+      const validObjId = await ctx.db.insert('learnObjectives', {
+        userId: LEARNER.tokenIdentifier, blueprintRevisionId: validBpId, order: 0, title: 'R2 Obj',
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'bounded_rubric',
+          responseFormat: 'short_text',
+          instructions: 'Explain from evidence.',
+          passingScorePercent: 80,
+          criteria: [{ key: 'accuracy', description: 'Accurate statement', weightPercent: 100 }],
+        },
+      })
+      const validSpId = await ctx.db.insert('studyPlans', {
+        userId: LEARNER.tokenIdentifier, learningVoidId: validVoidId, revision: 1,
+        teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const validPlanRevId = await ctx.db.insert('studyPlanRevisions', {
+        userId: LEARNER.tokenIdentifier, studyPlanId: validSpId, learningVoidId: validVoidId,
+        blueprintRevisionId: validBpId, blueprintRecordRevision: 1, revision: 1, recordRevision: 1,
+        status: 'accepted', timezone: 'UTC', teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const otherPlanRevId = await ctx.db.insert('studyPlanRevisions', {
+        userId: LEARNER.tokenIdentifier, studyPlanId: validSpId, learningVoidId: validVoidId,
+        blueprintRevisionId: validBpId, blueprintRecordRevision: 1, revision: 2, recordRevision: 1,
+        status: 'draft', timezone: 'UTC', teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(validSpId, { activeRevisionId: validPlanRevId })
+      const validSessionId = await ctx.db.insert('studySessions', {
+        userId: LEARNER.tokenIdentifier, studyPlanRevisionId: validPlanRevId, primaryObjectiveId: validObjId,
+        status: 'ready', revision: 2, scheduledStartAt: BASE_NOW - 1_000, scheduledEndAt: BASE_NOW + 1_800_000,
+        timezone: 'UTC', teachingExecutionRef: stampA,
+      })
+      const validProjId = await ctx.db.insert('calendarProjections', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connId, studySessionId: validSessionId,
+        studyPlanRevisionId: validPlanRevId, pinnedPlanRevision: 1, pinnedSessionRevision: 2, provider: 'google',
+        externalEventId: 'b00000000000000000031', status: 'projected', createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const validPropId = await ctx.db.insert('calendarReconciliationProposals', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connId, projectionId: validProjId, kind: 'moved',
+        status: 'open', expectedPlanRecordRevision: 1, expectedSessionRevision: 2, expiresAt: BASE_NOW + 3_600_000,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      // P1 + P2-2: projection whose studyPlanRevisionId does not match session.studyPlanRevisionId.
+      const mismatchedPlanProjId = await ctx.db.insert('calendarProjections', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connId, studySessionId: validSessionId,
+        studyPlanRevisionId: otherPlanRevId, pinnedPlanRevision: 2, pinnedSessionRevision: 2, provider: 'google',
+        externalEventId: 'b00000000000000000032', status: 'projected', createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const mismatchedPlanPropId = await ctx.db.insert('calendarReconciliationProposals', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connId, projectionId: mismatchedPlanProjId, kind: 'moved',
+        status: 'open', expectedPlanRecordRevision: 1, expectedSessionRevision: 2, expiresAt: BASE_NOW + 3_600_000,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+
+      // 2. P1 + P2-2: split-stamped blueprint (Epoch B on blueprintRevision while void/plan/session carry Epoch A).
+      const splitVoidId = await ctx.db.insert('learningVoids', {
+        userId: LEARNER.tokenIdentifier, folderId, title: 'R2 Split BP Void', status: 'scheduled',
+        revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const splitBpRootId = await ctx.db.insert('learnBlueprints', {
+        userId: LEARNER.tokenIdentifier, learningVoidId: splitVoidId, revision: 1, createdAt: BASE_NOW,
+      })
+      const splitBpId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: LEARNER.tokenIdentifier, blueprintId: splitBpRootId, learningVoidId: splitVoidId,
+        revision: 1, recordRevision: 1, status: 'accepted', teachingExecutionRef: stampB,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(splitVoidId, { activeBlueprintRevisionId: splitBpId })
+      const splitObjId = await ctx.db.insert('learnObjectives', {
+        userId: LEARNER.tokenIdentifier, blueprintRevisionId: splitBpId, order: 0, title: 'R2 Split Obj',
+      })
+      const splitSpId = await ctx.db.insert('studyPlans', {
+        userId: LEARNER.tokenIdentifier, learningVoidId: splitVoidId, revision: 1,
+        teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const splitPlanRevId = await ctx.db.insert('studyPlanRevisions', {
+        userId: LEARNER.tokenIdentifier, studyPlanId: splitSpId, learningVoidId: splitVoidId,
+        blueprintRevisionId: splitBpId, blueprintRecordRevision: 1, revision: 1, recordRevision: 1,
+        status: 'accepted', timezone: 'UTC', teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(splitSpId, { activeRevisionId: splitPlanRevId })
+      const splitSessionId = await ctx.db.insert('studySessions', {
+        userId: LEARNER.tokenIdentifier, studyPlanRevisionId: splitPlanRevId, primaryObjectiveId: splitObjId,
+        status: 'planned', revision: 1, scheduledStartAt: BASE_NOW + 60_000, scheduledEndAt: BASE_NOW + 1_860_000,
+        timezone: 'UTC', teachingExecutionRef: stampA,
+      })
+      const splitProjId = await ctx.db.insert('calendarProjections', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connId, studySessionId: splitSessionId,
+        studyPlanRevisionId: splitPlanRevId, pinnedPlanRevision: 1, pinnedSessionRevision: 1, provider: 'google',
+        externalEventId: 'b00000000000000000033', status: 'projected', createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const splitPropId = await ctx.db.insert('calendarReconciliationProposals', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connId, projectionId: splitProjId, kind: 'moved',
+        status: 'open', expectedPlanRecordRevision: 1, expectedSessionRevision: 1, expiresAt: BASE_NOW + 3_600_000,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+
+      return { folderId, validSessionId, validProjId, validPropId, mismatchedPlanProjId, mismatchedPlanPropId, splitProjId, splitPropId }
+    })
+
+    // P1 & P2-2: Only the valid same-epoch, matching-plan-revision projection & proposal are visible; split-stamped
+    // blueprint and mismatched studyPlanRevisionId rows are filtered out and refused by rejectCalendarProposal.
+    const projectionsRes = await owner.query(api.learnV2Teaching.listCalendarProjections, { contract: CONTRACT })
+    expect(projectionsRes.status).toBe('available')
+    if (projectionsRes.status !== 'available') throw new Error('Expected available projections')
+    expect(projectionsRes.projections.map(p => p._id)).toEqual([seeded.validProjId])
+
+    const proposalsRes = await owner.query(api.learnV2Teaching.listCalendarProposals, { contract: CONTRACT })
+    expect(proposalsRes.status).toBe('available')
+    if (proposalsRes.status !== 'available') throw new Error('Expected available proposals')
+    expect(proposalsRes.proposals.map(p => p._id)).toEqual([seeded.validPropId])
+
+    expect(await owner.mutation(api.learnV2Teaching.rejectCalendarProposal, {
+      contract: CONTRACT,
+      proposalId: seeded.splitPropId,
+    })).toEqual({ status: 'unavailable' })
+    expect(await owner.mutation(api.learnV2Teaching.rejectCalendarProposal, {
+      contract: CONTRACT,
+      proposalId: seeded.mismatchedPlanPropId,
+    })).toEqual({ status: 'unavailable' })
+    expect(await owner.mutation(api.learnV2Teaching.rejectCalendarProposal, {
+      contract: CONTRACT,
+      proposalId: seeded.validPropId,
+    })).toEqual({ status: 'ok', contract: CONTRACT, result: { resolved: 'rejected' } })
+
+    // P2-1: runTreatmentSessionContentGeneration returns unavailable without terminalizing on "Session-content job unavailable".
+    const actionsCalled: string[] = []
+    const fakeActionCtx = {
+      runMutation: vi.fn(async (_fn: unknown, args: { action: string }) => {
+        actionsCalled.push(args.action)
+        if (args.action === 'lease') return { kind: 'leased', leaseToken: 'r2-lease', revision: 2 }
+        if (args.action === 'begin') return { kind: 'running', revision: 3 }
+        return { kind: 'ok' }
+      }),
+      runQuery: vi.fn(async () => {
+        throw new Error('Session-content job unavailable')
+      }),
+    } as unknown as ActionCtx
+    const actionRes = await runTreatmentSessionContentGeneration(fakeActionCtx, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: '10001learnJobs' as Id<'learnJobs'>,
+      expectedRevision: 1,
+    })
+    expect(actionRes).toEqual({ status: 'unavailable' })
+    expect(actionsCalled).toEqual(['lease', 'begin'])
+
+    // P2-3: Deleting the owning folder causes learnV2Teaching.attachReadySession to return { status: 'unavailable' } instead of throwing.
+    await t.run(ctx => ctx.db.delete(seeded.folderId))
+    expect(await owner.mutation(api.learnV2Teaching.attachReadySession, {
+      contract: CONTRACT,
+      studySessionId: seeded.validSessionId,
+      expectedSessionRevision: 2,
+      idempotencyKey: 'r2_attach_deleted_folder_01',
+    })).toEqual({ status: 'unavailable' })
+  })
+})

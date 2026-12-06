@@ -1,4 +1,11 @@
-import { makeFunctionReference } from 'convex/server'
+import {
+  makeFunctionReference,
+  type ArgsArrayForOptionalValidator,
+  type ArgsArrayToObject,
+  type DefaultArgsForOptionalValidator,
+  type RegisteredMutation,
+  type ReturnValueForOptionalValidator,
+} from 'convex/server'
 import { asObjectValidator, type GenericValidator, type PropertyValidators } from 'convex/values'
 import * as server from '../_generated/server'
 import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, assertStoredOrdinaryScope, assertUnloadedPilotRoots, hasStoredPilotScope, pilotMarkerReadContext, pilotTargets, storesPilotScope, type PilotTarget } from './learnV2PilotBoundary'
@@ -12,6 +19,20 @@ type Context = server.QueryCtx | server.MutationCtx | server.ActionCtx
 type Definition = {
   args: PropertyValidators | GenericValidator
   handler: (ctx: Context, args: unknown) => unknown
+  allowTreatmentSessionJobs?: boolean
+}
+type PilotInternalMutationBuilder = typeof server.internalMutation & {
+  <
+    ArgsValidator extends PropertyValidators | GenericValidator,
+    ReturnsValidator extends PropertyValidators | GenericValidator,
+    ReturnValue extends ReturnValueForOptionalValidator<ReturnsValidator> = ReturnValueForOptionalValidator<ReturnsValidator>,
+    OneOrZeroArgs extends ArgsArrayForOptionalValidator<ArgsValidator> = DefaultArgsForOptionalValidator<ArgsValidator>,
+  >(mutation: {
+    args: ArgsValidator
+    returns: ReturnsValidator
+    allowTreatmentSessionJobs: true
+    handler: (ctx: server.MutationCtx, ...args: OneOrZeroArgs) => ReturnValue
+  }): RegisteredMutation<'internal', ArgsArrayToObject<OneOrZeroArgs>, ReturnValue>
 }
 
 async function guardUsingStoredScope(ctx: server.QueryCtx | server.MutationCtx, targets: PilotTarget[], internal: boolean, owner: string | undefined,
@@ -95,11 +116,113 @@ async function guardUsingStoredScope(ctx: server.QueryCtx | server.MutationCtx, 
   return result
 }
 
-function withPilotContext<Builder>(builder: Builder): Builder {
+function protectLegacySessionContentJob<Ctx extends server.QueryCtx | server.MutationCtx>(
+  ctx: Ctx,
+  args: unknown,
+  requireLeaseToken = false,
+): Ctx {
+  if (!args || typeof args !== 'object' || !('jobId' in args) || typeof args.jobId !== 'string') return ctx
+  const hasLeaseToken = 'leaseToken' in args
+  if (requireLeaseToken && !hasLeaseToken) return ctx
+  const primaryJobId = args.jobId
+  let primaryJobType: string | undefined
+  let sawStampedTeaching = false
+  const reject = (): never => {
+    throw new Error(hasLeaseToken ? 'Session-content lease unavailable' : 'Session-content job not found')
+  }
+  const isStamped = (row: unknown) =>
+    Boolean(row && typeof row === 'object' && 'teachingExecutionRef' in row && row.teachingExecutionRef !== undefined)
+  const checkQueriedRow = (row: unknown) => {
+    if (primaryJobType === 'session_content_generation' && isStamped(row)) {
+      sawStampedTeaching = true
+      reject()
+    }
+  }
+  const wrapQuery = (query: object): object => new Proxy(query, {
+    get(target, key) {
+      const method: unknown = Reflect.get(target, key)
+      if (typeof method !== 'function') return method
+      if (key === 'withIndex' || key === 'withSearchIndex' || key === 'order' || key === 'filter')
+        return (...queryArgs: unknown[]) => wrapQuery(Reflect.apply(method, target, queryArgs))
+      if (key === 'take' || key === 'collect' || key === 'paginate' || key === 'first' || key === 'unique') {
+        return async (...queryArgs: unknown[]) => {
+          const result: unknown = await Reflect.apply(method, target, queryArgs)
+          const rows = key === 'paginate' && result && typeof result === 'object' && 'page' in result ? result.page : result
+          if (Array.isArray(rows)) rows.forEach(checkQueriedRow)
+          else checkQueriedRow(rows)
+          return result
+        }
+      }
+      if (key === Symbol.asyncIterator) {
+        return () => {
+          const iterator = Reflect.apply(method, target, []) as AsyncIterator<unknown>
+          return {
+            [Symbol.asyncIterator]() {
+              return this
+            },
+            async next() {
+              const step = await iterator.next()
+              if (!step.done) checkQueriedRow(step.value)
+              return step
+            },
+            ...(iterator.return ? { return: iterator.return.bind(iterator) } : {}),
+            ...(iterator.throw ? { throw: iterator.throw.bind(iterator) } : {}),
+          }
+        }
+      }
+      return method.bind(target)
+    },
+  })
+  const db = new Proxy(ctx.db, {
+    get(target, key) {
+      const method: unknown = Reflect.get(target, key)
+      if (typeof method !== 'function') return method
+      if (key === 'get') {
+        return async (...getArgs: unknown[]) => {
+          const row = await Reflect.apply(method, target, getArgs)
+          const requestedId = getArgs.length >= 2 ? getArgs[1] : getArgs[0]
+          if (requestedId === primaryJobId && row && typeof row === 'object' && 'type' in row && typeof row.type === 'string') {
+            primaryJobType = row.type
+            if (row.type === 'session_content_generation' && isStamped(row)) {
+              sawStampedTeaching = true
+              reject()
+            }
+          } else if (primaryJobType === 'session_content_generation' && isStamped(row)) {
+            if (row && typeof row === 'object' && 'type' in row && row.type === 'session_content_generation') {
+              return null
+            }
+            sawStampedTeaching = true
+            reject()
+          }
+          return row
+        }
+      }
+      if (key === 'query') return (...queryArgs: unknown[]) => wrapQuery(Reflect.apply(method, target, queryArgs))
+      if (key === 'insert' || key === 'patch' || key === 'replace' || key === 'delete') {
+        return (...writeArgs: unknown[]) => {
+          if (sawStampedTeaching) reject()
+          return Reflect.apply(method, target, writeArgs)
+        }
+      }
+      return method.bind(target)
+    },
+  })
+  return new Proxy(ctx, { get: (target, key) => (key === 'db' ? db : Reflect.get(target, key)) })
+}
+
+function withPilotContext<Builder>(builder: Builder, protectJobLeases = false): Builder {
   const register = builder as (definition: Definition) => unknown
-  return ((definition: Definition) => register({ ...definition,
-    handler: (ctx, args) => definition.handler('db' in ctx ? protectLearnCheckWrites(pilotMarkerReadContext(ctx)) : ctx, args),
-  })) as Builder
+  return ((definition: Definition) => {
+    const { allowTreatmentSessionJobs, ...rest } = definition
+    const protectLegacyJob = protectJobLeases && allowTreatmentSessionJobs !== true
+    return register({ ...rest,
+      handler: (ctx, args) => {
+        if (!('db' in ctx)) return definition.handler(ctx, args)
+        const base = protectLearnCheckWrites(pilotMarkerReadContext(ctx))
+        return definition.handler(protectLegacyJob ? protectLegacySessionContentJob(base, args, true) : base, args)
+      },
+    })
+  }) as Builder
 }
 
 function guarded<Builder>(builder: Builder, internal = false): Builder {
@@ -113,17 +236,21 @@ function guarded<Builder>(builder: Builder, internal = false): Builder {
     return register({
       ...definition,
       async handler(ctx, args) {
+        const invoke = (activeCtx: Context) => definition.handler(
+          internal && 'db' in activeCtx ? protectLegacySessionContentJob(activeCtx, args) : activeCtx,
+          args,
+        )
         if (hasScope) {
           const targets = [...pilotTargets(validator, args)]
           const input = args as Record<string, unknown>
           const owner = ownerFields.map(key => input[key]).find(value => typeof value === 'string')
           if ('db' in ctx) {
-            if (targets.length) return await guardUsingStoredScope(ctx, targets, internal, owner, scoped => definition.handler(scoped, args))
+            if (targets.length) return await guardUsingStoredScope(ctx, targets, internal, owner, scoped => invoke(scoped))
           } else {
             if (targets.length) await ctx.runQuery(checkActionTarget, { targets, ...(owner ? { ownerId: owner } : {}), ...(internal ? { internalCall: true } : {}) })
           }
         }
-        return await definition.handler(ctx, args)
+        return await invoke(ctx)
       },
     })
   }) as Builder
@@ -139,4 +266,4 @@ export const internalAction = guarded(server.internalAction, true)
 export const pilotQuery = withPilotContext(server.query)
 export const pilotMutation = withPilotContext(server.mutation)
 export const pilotInternalQuery = withPilotContext(server.internalQuery)
-export const pilotInternalMutation = withPilotContext(server.internalMutation)
+export const pilotInternalMutation: PilotInternalMutationBuilder = withPilotContext(server.internalMutation, true)
