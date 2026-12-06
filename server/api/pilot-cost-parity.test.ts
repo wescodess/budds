@@ -979,9 +979,10 @@ test('GET /api/export/me after pilot publication and rollback reuses verified sc
     expect(published.entries, `${fixture} archive parity`).toEqual(ordinary.entries)
     // Every courseSections page reuses the verified receipt scope with zero extra reads or ranges.
     expect(published.sectionPageCosts, `${fixture} courseSections page costs`).toEqual(ordinary.sectionPageCosts)
-    // Zero extra document reads and zero extra writes over pinned dev; only bounded O(1) authorization scope probes.
+    // Zero extra document reads and zero extra writes over pinned dev; matches ordinary owner ranges (+1 over dev).
     expect(published.cost.rows, `${fixture} document reads vs dev`).toBe(devBaseline.rows)
     expect(published.cost.writes, `${fixture} writes vs dev`).toBe(devBaseline.writes)
-    expect(published.cost.ranges - devBaseline.ranges, `${fixture} extra ranges vs dev`).toBeLessThanOrEqual(3)
+    expect(published.cost.ranges, `${fixture} ranges vs ordinary`).toBe(ordinary.cost.ranges)
+    expect(published.cost.ranges - devBaseline.ranges, `${fixture} extra ranges vs dev`).toBeLessThanOrEqual(1)
   }
 }, 60_000)

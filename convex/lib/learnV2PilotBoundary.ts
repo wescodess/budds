@@ -573,7 +573,7 @@ export async function personalArchiveRows<T extends ScopeRow>(ctx: ReadCtx, user
   }
   if (collection === 'courseSections') {
     const candidates = owned.filter(row => !hasStoredPilotScope(row))
-    if (authority.courseScopeVerified || authority.folderScopeVerified && !authority.excludesFolder)
+    if (authority.courseScopeVerified)
       return candidates
     if (!candidates.length) return []
     const courseChecks = new Map<Id<'courses'>, Promise<boolean>>()

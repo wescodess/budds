@@ -3660,3 +3660,151 @@ test('export reuses verified course scope after pilot publication and invalidate
   expect(mixedSections).toHaveLength(9)
   expect(mixedSections.every(section => section.courseId === ordinaryCourseId)).toBe(true)
 })
+
+test('mid-export course scope stays fail-closed for ordinary pilotScoped patches, multi-course owners, and pilot retirement (#670)', async () => {
+  // 1) P1-1: Ordinary owner (no pilot marker) whose course is patched pilotScoped: true mid-export fails closed.
+  {
+    const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+    const owner = t.withIdentity(identity)
+    await owner.mutation(api.users.upsertUser, {})
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Ordinary single-course folder' })
+    const courseId = await t.run(async ctx => {
+      const id = await ctx.db.insert('courses', {
+        userId, folderId, title: 'Ordinary C1', status: 'ready', sourceType: 'web-only',
+        sourceConfidence: { docCount: 0, webPercent: 100 }, pace: 'steady', outlineSections: [], completedSectionCount: 0,
+        totalSectionCount: 1, webSearchEnabled: false, createdAt: now, updatedAt: now,
+      })
+      await ctx.db.insert('courseSections', {
+        userId, courseId: id, order: 0, title: 'C1 untagged section',
+        knowledgeType: 'factual', status: 'ready', masteryLevel: 'new', contentBlocks: [],
+      })
+      return id
+    })
+    policy.enabled = false
+    const ordinaryAuth = await authorizeExport(owner)
+    await t.run(ctx => ctx.db.patch(courseId, { pilotScoped: true }))
+    await expect(owner.query(api.dataExport.getUserDataPage, {
+      collection: 'courseSections', authorizationId: ordinaryAuth, paginationOpts: { cursor: null, numItems: 8 },
+    })).rejects.toThrow('Export authorization unavailable')
+  }
+
+  // 2) P1-2a: Multi-course owner (older courseA + newer courseB) with published pilot never fails open on mid-export patches to courseA.
+  {
+    const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+    const owner = t.withIdentity(identity)
+    await owner.mutation(api.users.upsertUser, {})
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+    await t.run(ctx => ctx.db.insert('learnAssessmentCatalogs', {
+      userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now,
+      catalogRevision: 1, instrumentationEpoch: 'fixture-epoch', historyCompleteness: 'prospective_complete',
+      historyBasisVersion: 'history.v1', historyCoverageWatermark: 'history-watermark',
+      measurementCapability: { enabled: true },
+    }))
+    const ordinaryFolderId = await owner.mutation(api.folders.createFolder, { name: 'Multi-course folder' })
+    const { courseA, courseB, secB } = await t.run(async ctx => {
+      const baseCourse = {
+        userId, folderId: ordinaryFolderId, status: 'ready' as const, sourceType: 'web-only' as const,
+        sourceConfidence: { docCount: 0, webPercent: 100 }, pace: 'steady' as const, outlineSections: [],
+        completedSectionCount: 0, totalSectionCount: 1, webSearchEnabled: false, createdAt: now, updatedAt: now,
+      }
+      const courseA = await ctx.db.insert('courses', { ...baseCourse, title: 'Older course A' })
+      await ctx.db.insert('courseSections', {
+        userId, courseId: courseA, order: 0, title: 'Section A',
+        knowledgeType: 'factual', status: 'ready', masteryLevel: 'new', contentBlocks: [],
+      })
+      const courseB = await ctx.db.insert('courses', { ...baseCourse, title: 'Newer course B' })
+      const secB = await ctx.db.insert('courseSections', {
+        userId, courseId: courseB, order: 0, title: 'Section B',
+        knowledgeType: 'factual', status: 'ready', masteryLevel: 'new', contentBlocks: [],
+      })
+      return { courseA, courseB, secB }
+    })
+    policy.enabled = true
+    const learningVoidId = (await t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'multi-course-export-670' }))!
+    const marker = (await t.run(ctx => ctx.db.query('learnPilotFolderTombstones')
+      .withIndex('by_learningVoidId', q => q.eq('learningVoidId', learningVoidId)).unique()))!
+    expect(await t.mutation(internal.learnV2PilotSpaces.publishCanvasManifest, { learningVoidId })).toBeTruthy()
+    policy.enabled = false
+
+    const multiAuth = await authorizeExport(owner)
+    const receipt = await t.run(ctx => ctx.db.get(multiAuth))
+    expect(receipt?.archivePilotPartition).toBeUndefined()
+
+    // Patch older courseA into the pilot folder mid-export while newer courseB remains latest.
+    await t.run(ctx => ctx.db.patch(courseA, { folderId: marker.folderId }))
+    const afterFolderMove = await owner.query(api.dataExport.getUserDataPage, {
+      collection: 'courseSections', authorizationId: multiAuth, paginationOpts: { cursor: null, numItems: 8 },
+    })
+    expect((afterFolderMove.page as Array<{ _id: string, courseId?: string }>).map(row => ({ _id: row._id, courseId: row.courseId })))
+      .toEqual([{ _id: secB, courseId: courseB }])
+
+    // Restore courseA folder and patch older courseA to pilotScoped: true mid-export.
+    await t.run(ctx => ctx.db.patch(courseA, { folderId: ordinaryFolderId, pilotScoped: true }))
+    const afterPilotTag = await owner.query(api.dataExport.getUserDataPage, {
+      collection: 'courseSections', authorizationId: multiAuth, paginationOpts: { cursor: null, numItems: 8 },
+    })
+    expect((afterPilotTag.page as Array<{ _id: string, courseId?: string }>).map(row => ({ _id: row._id, courseId: row.courseId })))
+      .toEqual([{ _id: secB, courseId: courseB }])
+  }
+
+  // 3) P1-2b: Mid-export startPilotRetirement invalidates granted verified-course-scope receipts so retiring sections never leak.
+  {
+    const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+    const owner = t.withIdentity(identity)
+    await owner.mutation(api.users.upsertUser, {})
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+    await t.run(ctx => ctx.db.insert('learnAssessmentCatalogs', {
+      userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now,
+      catalogRevision: 1, instrumentationEpoch: 'fixture-epoch', historyCompleteness: 'prospective_complete',
+      historyBasisVersion: 'history.v1', historyCoverageWatermark: 'history-watermark',
+      measurementCapability: { enabled: true },
+    }))
+    policy.enabled = true
+    const learningVoidId = (await t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'retire-mid-export-670' }))!
+    const marker = (await t.run(ctx => ctx.db.query('learnPilotFolderTombstones')
+      .withIndex('by_learningVoidId', q => q.eq('learningVoidId', learningVoidId)).unique()))!
+    expect(await t.mutation(internal.learnV2PilotSpaces.publishCanvasManifest, { learningVoidId })).toBeTruthy()
+    const { childCourseId } = await t.run(async ctx => {
+      const childFolder = await ctx.db.insert('folders', { userId, parentId: marker.folderId, name: 'Pilot child folder', documentCount: 0 })
+      const childCourseId = await ctx.db.insert('courses', {
+        userId, folderId: childFolder, title: 'Legacy child-folder course', status: 'ready', sourceType: 'web-only',
+        sourceConfidence: { docCount: 0, webPercent: 100 }, pace: 'steady', outlineSections: [], completedSectionCount: 0,
+        totalSectionCount: 1, webSearchEnabled: false, createdAt: now, updatedAt: now,
+      })
+      await ctx.db.insert('courseSections', {
+        userId, courseId: childCourseId, order: 0, title: 'Legacy child section',
+        knowledgeType: 'factual', status: 'ready', masteryLevel: 'new', contentBlocks: [],
+      })
+      return { childCourseId }
+    })
+    policy.enabled = false
+
+    const inFlightAuth = await authorizeExport(owner)
+    expect((await t.run(ctx => ctx.db.get(inFlightAuth)))?.archivePilotPartition).toBe(true)
+
+    // Start pilot retirement mid-export; cached receipt immediately drops verified course scope.
+    await owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })
+    expect((await t.run(ctx => ctx.db.get(inFlightAuth)))?.archivePilotPartition).toBeUndefined()
+
+    // Run discovery until the child-folder course is tagged/staged (before deletion).
+    let staged = false
+    for (let step = 0; step < 200; step++) {
+      await t.mutation(internal.learnV2PilotRetirement.runBatch, { markerId: marker._id, userId })
+      const member = await t.run(ctx => ctx.db.query('learnPilotRetirementRows')
+        .withIndex('by_markerId_and_table_and_rowId', q =>
+          q.eq('markerId', marker._id).eq('table', 'courses').eq('rowId', childCourseId))
+        .first())
+      if (member) {
+        staged = true
+        break
+      }
+    }
+    expect(staged).toBe(true)
+    const exportedSections = await owner.query(api.dataExport.getUserDataPage, {
+      collection: 'courseSections', authorizationId: inFlightAuth, paginationOpts: { cursor: null, numItems: 8 },
+    })
+    expect(exportedSections.page).toEqual([])
+  }
+})

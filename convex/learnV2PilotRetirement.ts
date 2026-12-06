@@ -6,6 +6,7 @@ import type { Doc, Id, TableNames } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import schema from './schema'
 import { assertPilotCleanupAuthority, clearPilotReportRetirement, hasStoredPilotScope, pilotMarkerForOwner } from './lib/learnV2PilotBoundary'
+import { invalidatePilotExportCourseScope } from './lib/learnV2PersonalExport'
 import { drainPilotInventoryWalk, startNextAccountPilotRetirement, startPilotRetirement } from './lib/learnV2PilotRetirementStart'
 import { isPilotScopedTable, pendingCleanupReference, retirementReferences, referenceTargets, scopeFields, supportsPilotTag } from './lib/learnV2PilotReferences'
 import { requireAuth } from './lib/auth'
@@ -574,6 +575,7 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
     if (paginated) break
     const page = await owned().paginate({ cursor, numItems: entry.table === 'learnMeasurementReportRows' || entry.table === 'learnAssessmentExposures' ? largeRowBatchSize : batchSize, maximumBytesRead: scanBytes })
     paginated = true
+    let invalidatedCourseScope = false
     for (const candidate of page.page) {
       const row = candidate as Doc<TableNames>
       if (!('userId' in row) || row.userId !== marker.userId) throw new Error('Pilot cleanup ownership mismatch')
@@ -593,16 +595,25 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
         if (exposure.caseId && exposure.status !== 'requested_denied')
           await retainPilotStimulusExposure(ctx, marker.userId, exposure.caseId, exposure.stimulusHash)
       }
+      let tagged = false
       if (supportsPilotTag(entry.table) && !hasStoredPilotScope(row)) {
         const target = ctx.db.normalizeId(entry.table, row._id)
-        if (target) await db.patch(entry.table, target, { pilotScoped: true })
+        if (target) {
+          await db.patch(entry.table, target, { pilotScoped: true })
+          tagged = true
+        }
       }
-      if (await stage(ctx, marker, entry.table, row._id)) {
+      const staged = await stage(ctx, marker, entry.table, row._id)
+      if (staged) {
         members.add(row._id)
         found = true
         if (entry.table === 'learnMeasurementReportRows') {
           await invalidateMeasurementReportRun(ctx, (row as Doc<'learnMeasurementReportRows'>).reportRunId)
         }
+      }
+      if (!invalidatedCourseScope && (tagged || staged) && (entry.table === 'courses' || entry.table === 'courseSections')) {
+        await invalidatePilotExportCourseScope(ctx, marker.userId)
+        invalidatedCourseScope = true
       }
     }
     if (!page.isDone) return { ...state, table, cursor: page.continueCursor, found }
