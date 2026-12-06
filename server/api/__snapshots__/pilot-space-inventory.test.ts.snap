@@ -1217,6 +1217,7 @@ learnJobs [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   dispatchSupportingSourceSnapshotIds -> learnSourceSnapshots
   familyId -> learnMeasurementFamilies
+  followUpJobId -> learnJobs
   itemId -> learnMeasurementItems
   learningVoidId -> learningVoids
   publicationValidationId -> learnMeasurementValidations

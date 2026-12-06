@@ -4,6 +4,7 @@ import type { TestConvex } from 'convex-test'
 import { expect } from 'vitest'
 import schema from '../../convex/schema'
 import goldens from '../fixtures/learn-v2-pilot-cost/dev-640baa23-effects.json'
+import reviewedChanges from '../fixtures/learn-v2-pilot-cost/ordinary-parity-reviewed-changes.json'
 import { recordingOrdinaryParity, recordOrdinaryParityCase } from './ordinary-parity-case'
 
 type Row = { _id: string, _creationTime: number } & Record<string, Value>
@@ -73,8 +74,15 @@ export function expectOrdinaryEffects(id: string, before: State, after: State) {
     : null
   if (recordingOrdinaryParity) recordOrdinaryParityCase(`effects:${id}`, observation)
   else {
-    const expected = (goldens as Record<string, typeof observation>)[id]
-    expect(observation, `Persisted fields and scheduled jobs for ${id}`).toEqual(expected)
+    const reviewed = (reviewedChanges.effects as Record<string, { reason: string, expected: typeof observation }>)[id]
+    if (reviewed) {
+      expect(reviewed.reason.trim(), `Reviewed change reason for ${id}`).not.toBe('')
+      expect(observation, `Persisted fields and scheduled jobs for ${id}`).toEqual(reviewed.expected)
+    }
+    else {
+      const expected = (goldens as Record<string, typeof observation>)[id]
+      expect(observation, `Persisted fields and scheduled jobs for ${id}`).toEqual(expected)
+    }
     recordOrdinaryParityCase(`effects:${id}`)
   }
 }

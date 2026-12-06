@@ -11,7 +11,7 @@ import { deliveryRubric } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { LEARN_V2_MASTERY_LOOP_BLOCKS } from '../shared/learn-v2-session-content'
 import devGolden from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
 import { ORDINARY_PARITY_TEST } from '../tests/support/ordinary-parity-contract'
-import { expectWorkerParity } from '../tests/support/ordinary-parity-case'
+import { expectWorkerParity, recordingOrdinaryParity } from '../tests/support/ordinary-parity-case'
 import { captureOrdinaryState, expectOrdinaryEffects } from '../tests/support/ordinary-parity-effects'
 import { getFunctionName, type FunctionArgs, type FunctionReturnType } from 'convex/server'
 
@@ -82,7 +82,7 @@ async function initialGenerationFixture() {
     sourceExcerptId: excerptId, decision: 'entailed', verifierVersion: 'learn-v2.entailment.v2', confidence: 0.99 }] }
   const scheduledWork = async () => await t.run(async ctx => (await ctx.db.system.query('_scheduled_functions').take(8))
     .filter(row => row.name === 'learnV2SessionContent:executeSessionContentGeneration')
-    .map(row => ({ args: row.args[0] as FunctionArgs<typeof internal.learnV2SessionContent.executeSessionContentGeneration>, at: row.scheduledTime })))
+    .map(row => ({ args: row.args[0] as FunctionArgs<typeof internal.learnV2SessionContent.executeSessionContentGeneration>, at: row.scheduledTime, state: row.state.kind })))
   const stubProvider = (runs: number) => {
     for (const name of ['OPENROUTER_API_KEY', 'CF_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID']) vi.stubEnv(name, 'synthetic-unused')
     const completion = (value: unknown) => new Response(JSON.stringify({ id: 'synthetic-generation', model: 'synthetic/model',
@@ -101,17 +101,117 @@ async function readTransactionCost(ctx: QueryCtx) {
 }
 
 describe('Learn V2 study-plan preview and acceptance', () => {
-  test('dispatches both initial lessons in the acceptance transaction', async () => {
+  test('chains the second initial lesson behind the earliest scheduled lesson with one bounded 5-minute fallback', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(Date.parse('2030-09-16T12:58:30Z'))
     const { t, owner, learningVoid, accept, scheduledWork } = await initialGenerationFixture()
-    await owner.mutation(api.learnV2Plans.acceptPlanPreview, accept)
+    const accepted = await owner.mutation(api.learnV2Plans.acceptPlanPreview, accept)
+    // Idempotent replay must not duplicate jobs or scheduled fallbacks.
+    expect(await owner.mutation(api.learnV2Plans.acceptPlanPreview, accept)).toEqual(accepted)
     const sessions = (await owner.query(api.learnV2Journey.getMission, { learningVoidId: learningVoid._id }))!.plan.sessions
     const work = await scheduledWork()
-    expect(work.map(row => row.at)).toEqual([Date.now(), Date.now()])
+    expect(work).toHaveLength(2)
+    expect(work.map(row => row.at)).toEqual([Date.now(), Date.now() + 5 * 60_000])
     const jobs = await t.run(ctx => Promise.all(work.map(row => ctx.db.get(row.args.jobId))))
     expect(jobs.map(job => job?.studySessionId)).toEqual(sessions.slice(0, 2).map(session => session._id))
-    expect(work.map(row => row.args)).toEqual(jobs.map(job => ({ jobId: job!._id, tokenIdentifier: identity.tokenIdentifier, expectedRevision: 1 })))
+    expect(work[0]!.args).toEqual({ jobId: jobs[0]!._id, tokenIdentifier: identity.tokenIdentifier, expectedRevision: 1 })
+    expect(work[1]!.args).toEqual({ jobId: jobs[1]!._id, tokenIdentifier: identity.tokenIdentifier, expectedRevision: 1, fallback: true })
+    expect(jobs[0]?.followUpJobId).toBe(jobs[1]!._id)
+    expect(jobs[1]?.fallbackScheduledId).toBeDefined()
+  })
+
+  test('chains lesson 2 immediately and cancels the 5-minute fallback when lesson 1 fails or blocks', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(Date.parse('2030-09-16T12:58:30Z'))
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+    const { t, owner, accept, scheduledWork } = await initialGenerationFixture()
+    await owner.mutation(api.learnV2Plans.acceptPlanPreview, accept)
+    const [first, fallback] = await scheduledWork()
+    await expect(t.action(internal.learnV2SessionContent.executeSessionContentGeneration, first!.args))
+      .resolves.toMatchObject({ status: 'generation_failed' })
+    const afterFailure = await scheduledWork()
+    expect(afterFailure).toHaveLength(3)
+    expect(afterFailure[1]!.state).toBe('canceled')
+    expect(afterFailure[2]!).toMatchObject({
+      at: Date.now(),
+      state: 'pending',
+      args: { jobId: fallback!.args.jobId, tokenIdentifier: identity.tokenIdentifier, expectedRevision: 1 },
+    })
+    // Running lesson 2 settles it too; a racing fallback invocation is an idempotent no-op.
+    await expect(t.action(internal.learnV2SessionContent.executeSessionContentGeneration, afterFailure[2]!.args))
+      .resolves.toMatchObject({ status: 'generation_failed' })
+    await expect(t.action(internal.learnV2SessionContent.executeSessionContentGeneration, fallback!.args))
+      .resolves.toEqual({ status: 'skipped' })
+  })
+
+  test('runs lesson 2 via the 5-minute fallback when lesson 1 stalls and avoids duplicate dispatch when lesson 1 later settles', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(Date.parse('2030-09-16T12:58:30Z'))
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', 'synthetic/model')
+    const { t, owner, accept, scheduledWork, stubProvider } = await initialGenerationFixture()
+    const fetch = stubProvider(1)
+    await owner.mutation(api.learnV2Plans.acceptPlanPreview, accept)
+    const [first, fallback] = await scheduledWork()
+    // Simulate lesson 1 stalling mid-dispatch until the 5-minute fallback fires.
+    const lease = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, first!.args)
+    if (lease.kind !== 'leased') throw new Error('Expected lesson 1 to lease')
+    const begun = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      ...first!.args,
+      leaseToken: lease.leaseToken,
+      expectedRevision: lease.revision,
+    })
+    await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      ...first!.args,
+      leaseToken: lease.leaseToken,
+      expectedRevision: begun.revision,
+    })
+    vi.setSystemTime(fallback!.at)
+    await expect(t.action(internal.learnV2SessionContent.executeSessionContentGeneration, fallback!.args))
+      .resolves.toMatchObject({ status: 'ready' })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    // When expired-job recovery later blocks stalled lesson 1, it must not re-schedule lesson 2.
+    expect(await t.mutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {}))
+      .toMatchObject({ recovered: 0, blocked: 1 })
+    expect(await scheduledWork()).toHaveLength(2)
+    // Re-invoking the fallback is also a clean no-op.
+    await expect(t.action(internal.learnV2SessionContent.executeSessionContentGeneration, fallback!.args))
+      .resolves.toEqual({ status: 'skipped' })
+  })
+
+  test('schedules only one immediate job with no fallback for a single-session plan', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(Date.parse('2030-09-16T12:58:30Z'))
+    const setup = await setupPlan()
+    const { t, owner, learningVoid, blueprint, objectiveIds } = setup
+    await t.run(async ctx => {
+      await ctx.db.delete(objectiveIds[1]!)
+      const prereqs = await ctx.db.query('learnObjectivePrerequisites')
+        .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q => q.eq('userId', identity.tokenIdentifier).eq('blueprintRevisionId', blueprint._id).eq('objectiveId', objectiveIds[1]!))
+        .take(4)
+      for (const row of prereqs) await ctx.db.delete(row._id)
+    })
+    const preview = await owner.mutation(api.learnV2Plans.createPlanPreview, {
+      learningVoidId: learningVoid._id,
+      blueprintRevisionId: blueprint._id,
+      expectedVoidRevision: 5,
+      expectedBlueprintRecordRevision: 4,
+      idempotencyKey: 'single-session-preview',
+      schedulingInput: { ...input(), reviewIntervalsDays: [] },
+    })
+    await owner.mutation(api.learnV2Plans.acceptPlanPreview, {
+      studyPlanRevisionId: preview._id as Id<'studyPlanRevisions'>,
+      expectedVoidRevision: 5,
+      expectedPlanRecordRevision: 1,
+      idempotencyKey: 'single-session-accept',
+    })
+    const scheduled = await t.run(async ctx => (await ctx.db.system.query('_scheduled_functions').take(8))
+      .filter(row => row.name === 'learnV2SessionContent:executeSessionContentGeneration'))
+    expect(scheduled).toHaveLength(1)
+    expect(scheduled[0]!.scheduledTime).toBe(Date.now())
+    const job = await t.run(ctx => ctx.db.get((scheduled[0]!.args[0] as { jobId: Id<'learnJobs'> }).jobId))
+    expect(job?.followUpJobId).toBeUndefined()
+    expect(job?.fallbackScheduledId).toBeUndefined()
   })
 
   test(`${ORDINARY_PARITY_TEST} measures accepted-plan generation through both lessons`, async () => {
@@ -147,7 +247,7 @@ describe('Learn V2 study-plan preview and acceptance', () => {
       return await readTransactionCost(ctx)
     })
     expectOrdinaryEffects('acceptPlanPreview', before, await captureOrdinaryState(t))
-    const [first, second] = await scheduledWork()
+    const [first, initialSecond] = await scheduledWork()
     const measure = async (work: NonNullable<typeof first>, status: string) => {
       vi.setSystemTime(work.at)
       await expect(t.action(internal.learnV2SessionContent.executeSessionContentGeneration, work.args)).resolves.toMatchObject({ status })
@@ -157,6 +257,14 @@ describe('Learn V2 study-plan preview and acceptance', () => {
       return { ...cost, transactions: transactions.length }
     }
     const firstLesson = await measure(first!, 'ready')
+    const afterFirst = await scheduledWork()
+    const second = recordingOrdinaryParity
+      ? initialSecond
+      : afterFirst.find(row => row.args.jobId === initialSecond!.args.jobId && row.state === 'pending')
+    if (!recordingOrdinaryParity) {
+      expect(afterFirst[1]!.state).toBe('canceled')
+      expect(second?.at).toBe(first!.at)
+    }
     const secondLesson = await measure(second!, 'ready')
     expect(fetch).toHaveBeenCalledTimes(4)
     expectWorkerParity('initialSessionSecondLease', leases[1], devGolden.initialSessionSecondLease)
@@ -317,7 +425,11 @@ describe('Learn V2 study-plan preview and acceptance', () => {
     })
     expect(successorJobs).toHaveLength(2)
     const expectedPrefetchIds = successorSessions.filter(session => session.status === 'planned').slice(0, 2).map(session => session._id)
-    expect(successorJobs.map(job => job.studySessionId).sort()).toEqual(expectedPrefetchIds.sort())
+    expect(successorJobs.map(job => job.studySessionId).sort()).toEqual([...expectedPrefetchIds].sort())
+    const firstSuccessorJob = successorJobs.find(job => job.studySessionId === expectedPrefetchIds[0])
+    const secondSuccessorJob = successorJobs.find(job => job.studySessionId === expectedPrefetchIds[1])
+    expect(firstSuccessorJob?.followUpJobId).toBe(secondSuccessorJob?._id)
+    expect(secondSuccessorJob?.fallbackScheduledId).toBeDefined()
     expect(await setup.t.run(ctx => ctx.db.query('masteryRecords').withIndex('by_userId_and_blueprintRevisionId', q => q.eq('userId', identity.tokenIdentifier).eq('blueprintRevisionId', setup.blueprint._id)).take(10))).toEqual([])
     await setup.t.run(ctx => ctx.db.patch(rows[3]!._id, { status: 'planned', scheduledStartAt: 1, scheduledEndAt: 1 + 30 * 60_000 }))
     await expect(setup.owner.mutation(api.learnV2Plans.markStudySessionMissed, { studySessionId: rows[3]!._id, expectedSessionRevision: rows[3]!.revision, idempotencyKey: 'stale-history' })).rejects.toThrow(/not current/)
