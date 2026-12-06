@@ -6,6 +6,7 @@ import schema from './schema'
 import { withOrdinaryTeachingSources } from '../tests/fixtures/ordinary-teaching-source'
 import { backoffMs } from './accountDeletion'
 import { tokenIdentifierForAuthUser } from './auth'
+import { LEARN_TEACHING_MEMBERSHIP_VERSION } from './lib/learnV2TeachingEpochContract'
 import { composeAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
 
 const modules = import.meta.glob('./**/*.ts')
@@ -1581,4 +1582,55 @@ describe('accountDeletion.drainPendingCleanup', () => {
     expect(rows.filter(row => row.kind === 'r2')).toHaveLength(8)
     expect(rows.filter(row => row.kind === 'convex-storage')).toHaveLength(8)
   })
+
+  test.each(['baseline', 'treatment'] as const)(
+    'account deletion tombstone blocks access immediately and removes %s learnTeachingMembership with the users row',
+    async (arm) => {
+      const t = withOrdinaryTeachingSources(convexTest(schema, modules))
+      const asUser = t.withIdentity(TEST_IDENTITY)
+      await asUser.mutation(api.users.upsertUser, {})
+      await t.run(async (ctx) => {
+        const user = (await ctx.db
+          .query('users')
+          .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', TEST_IDENTITY.tokenIdentifier))
+          .unique())!
+        await ctx.db.patch(user._id, {
+          learnTeachingMembership: {
+            version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+            arm,
+            epochId: `deletion.${arm}.v1`,
+            digest: `sha256:${'d'.repeat(64)}`,
+            boundAt: Date.now(),
+          },
+        })
+      })
+
+      await t.mutation(internal.accountDeletion.beginAccountDeletionForAuthUser, {
+        userId: TEST_IDENTITY.tokenIdentifier,
+      })
+
+      await expect(asUser.query(api.users.getUser, {})).rejects.toThrow('Account deletion is in progress')
+      await expect(asUser.query(api.dataExport.getExportMetadata, {})).rejects.toThrow('Account deletion is in progress')
+      expect(await t.query(internal.accountDeletion.getDeletionTombstone, {
+        userId: TEST_IDENTITY.tokenIdentifier,
+      })).toMatchObject({ active: true })
+
+      const fetchFn = fetch as unknown as ReturnType<typeof vi.fn>
+      fetchFn.mockImplementation(async () => Response.json({
+        success: true,
+        result: [],
+        result_info: { page: 1, per_page: 50, count: 0, total_count: 0 },
+      }))
+
+      await finishDatabaseDeletion(t, TEST_IDENTITY.tokenIdentifier)
+
+      const remaining = await t.run(ctx =>
+        ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', TEST_IDENTITY.tokenIdentifier)).unique(),
+      )
+      expect(remaining).toBeNull()
+      expect(await t.query(internal.accountDeletion.getDeletionTombstone, {
+        userId: TEST_IDENTITY.tokenIdentifier,
+      })).toMatchObject({ active: false, phase: 'complete' })
+    },
+  )
 })

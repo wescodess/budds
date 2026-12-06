@@ -781,6 +781,9 @@ learnV2Sources
   releaseFetchLease [shared guard]: leaseId -> learnSourceFetchLeases, leaseToken -> identifier or key
   replayOrAcquireFetch [shared guard]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
 
+learnV2TeachingMembership
+  bindAccountTeachingMembership [shared guard]: epochId -> identifier or key
+
 learnV2Today
   getCheckPointers [shared guard]
   getToday [shared guard]
