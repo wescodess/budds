@@ -1056,6 +1056,29 @@ test.each(['canvas', 'today'] as const)('%s cold creation at capacity records sy
   expect(await f.owner.query(api.learnV2Today.getToday, {})).not.toMatchObject({ status: 'blocked' })
 })
 
+test('non-reflow superseded plan returns pins_mismatch instead of throwing during capacity checks', async () => {
+  const f = await canvasTeachingFixture('canvas')
+  const family = (await f.t.run(ctx => ctx.db.query('learnMeasurementFamilies').take(2)))[0]!
+  await f.t.run(async ctx => {
+    const rev1 = (await ctx.db.get(f.graph.studyPlanRevisionId))!
+    const { _id, _creationTime, ...revFields } = rev1
+    const rev2Id = await ctx.db.insert('studyPlanRevisions', {
+      ...revFields, revision: rev1.revision + 1, status: 'accepted', changeReason: 'availability_changed',
+      parentRevisionId: rev1._id, acceptedAt: Date.now(), recordRevision: 1,
+    })
+    await ctx.db.patch(rev1._id, { status: 'superseded' })
+    await ctx.db.patch(f.graph.studyPlanId, { activeRevisionId: rev2Id })
+  })
+  const prepare = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'non_reflow_capacity_prepare_12345' }
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.prepareCanvasSession, prepare))
+    .toMatchObject({ kind: 'not_admitted', reasonCode: 'pins_mismatch' })
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { ...prepare, idempotencyKey: 'non_reflow_capacity_attach_12345' }))
+    .toMatchObject({ kind: 'not_admitted', reasonCode: 'pins_mismatch' })
+  expect(await f.t.run(ctx => ctx.db.query('learnMeasurementAssignments').take(4))).toEqual([])
+  expect(await f.owner.mutation(enrollProspect, { studySessionId: f.graph.studySessionId, familyId: family._id, entryPoint: 'canvas' }))
+    .toMatchObject({ status: 'not_admitted', reasonCodes: expect.arrayContaining(['pins_mismatch']) })
+})
+
 test('delayed creation at capacity records system missing without inserting or marking a learner miss', async () => {
   const f = await canvasColdTeaching('canvas')
   await padCheckCapacity(f, 127, f.row._id)
@@ -1101,10 +1124,15 @@ test('retained creation at capacity records system missing and keeps Independent
   await padCheckCapacity(f, 128, f.row._id)
   const before = await f.t.run(ctx => ctx.db.query('studySessions').take(140))
   expect(await f.score(f.receipt.submissionId)).toMatchObject({ status: 'scored', result: { scorePercent: 100 } })
-  expect(await f.t.run(ctx => ctx.db.query('masteryRecords').take(4))).toEqual(expect.arrayContaining([expect.objectContaining({ state: 'independent' })]))
+  const records = await f.t.run(ctx => ctx.db.query('masteryRecords').take(4))
+  expect(records).toEqual(expect.arrayContaining([expect.objectContaining({ state: 'independent' })]))
+  expect(records.find(row => row.objectiveId === f.graph.objectiveId)?.nextReviewAt).toBeUndefined()
   expect(await f.t.run(ctx => ctx.db.query('studySessions').take(140))).toHaveLength(before.length)
   const delayed = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').take(8))).find(row => row.horizonDays === 7)!
   expect(delayed).toMatchObject({ phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: 'system_check_capacity' })
+  const today = await f.owner.query(api.learnV2Today.getToday, {})
+  expect(today).toMatchObject({ status: 'empty', nextScheduledAt: null })
+  expect(today).not.toHaveProperty('admittedChecks')
 })
 
 test.each(['canvas', 'today'] as const)('%s cold creation admits the last dedicated slot and replays at capacity', async entryPoint => {
@@ -2078,6 +2106,23 @@ test.each(['missing_membership', 'foreign_membership', 'broken_lineage', 'bindin
     expect((await f.t.run(ctx => ctx.db.get(f.row._id)))!.contextPins).toEqual(coldPins)
     expect((await f.t.run(ctx => ctx.db.get(f.response._id)))!).toMatchObject({ contextPins: responsePins })
     expect(await f.t.run(ctx => ctx.db.query('learnResponses').withIndex('by_userId', q => q.eq('userId', deliveryIdentity.tokenIdentifier)).take(8))).toHaveLength(1)
+    const hub = await f.owner.query(api.learnV2Journey.listHub, {})
+    expect(hub.items).toEqual(expect.arrayContaining([expect.objectContaining({ _id: f.graph.learningVoidId })]))
+    const missionDelivery = await f.owner.mutation(api.learnV2Journey.getMissionDelivery, {
+      learningVoidId: f.graph.learningVoidId, idempotencyKey: `canvas_carried_denied_mission_${failure}_12345`,
+    })
+    if (failure === 'missing_membership' || failure === 'foreign_membership') {
+      expect(missionDelivery).toMatchObject({ admission: { status: 'denied' }, value: null })
+    } else {
+      expect(missionDelivery.admission.status).not.toBe('denied')
+      expect(missionDelivery.value).not.toBeNull()
+      expect(missionDelivery.value?.plan.sessions.map(row => row._id)).not.toContain(session._id)
+      const mission = await f.owner.query(api.learnV2Journey.getMission, { learningVoidId: f.graph.learningVoidId })
+      expect(mission).not.toBeNull()
+      expect(mission?.plan.sessions.map(row => row._id)).not.toContain(session._id)
+    }
+    const today = await f.owner.query(api.learnV2Today.getToday, {})
+    expect(today).not.toMatchObject({ sessionId: session._id })
   })
 
 test.each(['unsealed', 'open_check', 'separation_unknown', 'evidence'] as const)('Canvas successor retains the %s gate', async failure => {
@@ -2141,6 +2186,23 @@ test('Canvas continuation preserves the Today treatment and rejects an unsealed 
   expect(await canvas.owner.mutation(learnV2CanvasMeasurementApi.startSession, { ...request, studySessionId: canvas.graph.studySessionId }))
     .toMatchObject({ kind: 'not_admitted', reasonCode: 'not_sealed' })
   expect(await canvas.t.run(ctx => getLearnSession(ctx, canvas.graph.studySessionId))).toEqual(canvas.instructionalSession)
+})
+
+test('Canvas attach returns pins_mismatch rather than flow_already_bound for Today-started applications', async () => {
+  const f = await canvasColdTeaching('today')
+  const started = await f.owner.mutation(api.learnV2SessionContent.startStudySession, {
+    studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
+    entryPoint: 'today', idempotencyKey: 'today_started_app_canvas_attach_start_12345',
+  })
+  expect(started).toMatchObject({ status: 'in_progress', sessionContentId: f.contentId })
+  const session = (await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId)))!
+  expect(session.assessmentOpportunityId).toBeDefined()
+  expect(session.canvasColdCheckId).toBeUndefined()
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+    studySessionId: session._id, expectedSessionRevision: session.revision,
+    idempotencyKey: 'today_started_app_canvas_attach_12345',
+  })).toMatchObject({ kind: 'not_admitted', reasonCode: 'pins_mismatch', observations: 'no_observations' })
+  expect(await f.t.run(ctx => getLearnSession(ctx, session._id))).toEqual(session)
 })
 
 test('Canvas continuation rechecks pins, pilot, evidence and idempotency without starting a second application', async () => {

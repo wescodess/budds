@@ -23,7 +23,7 @@ import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { masteryScopeKey } from './learnV2MasteryScope'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
-import { hasLearnReflowPlanAuthority, hasLearnDedicatedCheckCapacity, isDedicatedLearnCheck, LEARN_DELAYED_DELIVERY_VERSION } from './learnV2FixedChecks'
+import { hasLearnReflowPlanAuthority, readLearnDedicatedCheckCapacity, isDedicatedLearnCheck, LEARN_DELAYED_DELIVERY_VERSION } from './learnV2FixedChecks'
 import { canvasPilotDecision, hasTodayReadRoom, isFrozenTodayMiss, readTodayAdmission, readTodayPreparationRows, TODAY_PLAYABILITY_READ_LIMIT, transitionTodayAdmission, usesTodayAdmission, usesTodayAdmissionClose } from './learnV2TodayAdmission'
 import { isLearnReadIncomplete, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { resolveStoredMeasurementWork } from './learnV2StoredWork'
@@ -268,9 +268,13 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
     const root = source && dependencies ? await ctx.db.get(source.studyPlanId) : null
     const active = root?.activeRevisionId ? await ctx.db.get(root.activeRevisionId) : null
     if (dependencies && !active) return blocked('pins_mismatch')
-    if (source && !await hasLearnDedicatedCheckCapacity(ctx, assignment.userId, source, active ?? undefined)) {
-      await recordCheckCapacityMissing(ctx, assignment, row)
-      return blocked(LEARN_SYSTEM_CHECK_CAPACITY)
+    if (source) {
+      const capacity = await readLearnDedicatedCheckCapacity(ctx, assignment.userId, source, active ?? undefined)
+      if (capacity === 'plan_unavailable') return blocked('pins_mismatch')
+      if (capacity === 'at_capacity') {
+        await recordCheckCapacityMissing(ctx, assignment, row)
+        return blocked(LEARN_SYSTEM_CHECK_CAPACITY)
+      }
     }
   }
   const cold = row.purpose.kind === 'measurement_cold' && assignment.checkSurface?.surface === 'canvas'

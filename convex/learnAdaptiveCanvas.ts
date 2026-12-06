@@ -42,7 +42,7 @@ import { decodeSourceComparisonResponse, encodeSourceComparisonResponse } from '
 import { activityResponseAvailable, canonicalPrivacyJson, privacyDigest, retainedSourceExcerpt } from './lib/learnV2ResponsePrivacy'
 import { messageSigningSecret } from './lib/learnV2MessageProvenance'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { hasLearnReflowPlanAuthority, hasLearnSessionReflowAuthority, readLearnSessionPlanAuthority, hasLearnDedicatedCheckCapacity, LEARN_DELAYED_DELIVERY_VERSION, requireLearnActiveWorkPlan, readLearnOrdinaryPlanSessions } from './lib/learnV2FixedChecks'
+import { hasLearnReflowPlanAuthority, hasLearnSessionReflowAuthority, readLearnSessionPlanAuthority, readLearnDedicatedCheckCapacity, LEARN_DELAYED_DELIVERY_VERSION, requireLearnActiveWorkPlan, readLearnOrdinaryPlanSessions } from './lib/learnV2FixedChecks'
 import { matchesEndedSealedCanvasThread, readLearnSessionAssessment } from './lib/learnV2PlanPins'
 import { resolveStoredMeasurementWork } from './lib/learnV2StoredWork'
 import { carriedLearnCanvasThreadRevision, isLearnCanvasAssessmentPaused, matchesLearnCanvasThreadRevision } from './lib/learnV2CanvasBinding'
@@ -226,7 +226,9 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
     if (!owner.learnTodayCheckSurfaceVersion) await ctx.db.patch(owner._id, { learnTodayCheckSurfaceVersion: LEARN_CHECK_SURFACE_VERSION })
     return await complete(bound.contextPins.canvas.threadId, bound._id, bound.contextPins.sessionContentId)
   }
-  if (!await hasLearnDedicatedCheckCapacity(ctx, userId, revision)) {
+  const capacity = await readLearnDedicatedCheckCapacity(ctx, userId, revision)
+  if (capacity === 'plan_unavailable') return canvasUnavailable('pins_mismatch')
+  if (capacity === 'at_capacity') {
     await enrollLearnMeasurementForOwner(ctx, userId, { studySessionId: session._id, familyId: manifest.familyId,
       entryPoint, exclusionReason: 'system_check_capacity' })
     return canvasUnavailable('system_check_capacity')
@@ -610,10 +612,10 @@ export const listDueChecks = query({
   }, { status: 'unavailable' as const, reasonCode: TODAY_PLAYABILITY_READ_LIMIT, checks: [] }),
 })
 
-function assessmentContentBound(content: Doc<'sessionContent'>, opportunity: Doc<'learnAssessmentOpportunities'>) {
+function assessmentContentBound(session: Doc<'studySessions'>, content: Doc<'sessionContent'>, opportunity: Doc<'learnAssessmentOpportunities'>) {
   if (content.assessmentOpportunityId !== undefined) return content.assessmentOpportunityId === opportunity._id
   const pins = opportunity.contextPins
-  return content.assessmentPurpose === undefined && opportunity.purpose.kind === 'independent_application'
+  return session.canvasColdCheckId !== undefined && content.assessmentPurpose === undefined && opportunity.purpose.kind === 'independent_application'
     && opportunity.assessmentPins.kind === 'session_application' && pins.kind === 'session'
     && pins.studySessionId === content.studySessionId && pins.sessionContentId === content._id
     && pins.contentRevision === content.revision && pins.contentInputDigest === content.inputDigest && pins.generatorVersion === content.generatorVersion
@@ -641,7 +643,7 @@ async function canvasAssessmentAttachmentScope(ctx: QueryCtx | MutationCtx, user
   if (!plan || !content || !learningVoid || [plan, content, learningVoid].some(row => row.userId !== userId)
     || content.studySessionId !== session._id || content.studyPlanRevisionId !== plan._id
     || content.status !== 'published' || session.primaryObjectiveId !== opportunity.objectiveId
-    || !assessmentContentBound(content, opportunity) || content.objectiveId !== opportunity.objectiveId
+    || !assessmentContentBound(session, content, opportunity) || content.objectiveId !== opportunity.objectiveId
     || content.blueprintRevisionId !== opportunity.blueprintRevisionId || plan.learningVoidId !== opportunity.learningVoidId
     || !content.inputDigest || !content.generatorVersion || !admittedThreadId && await measurementScopeReason(ctx, userId, opportunity)) return denied('pins_mismatch')
   const itemPins = opportunity.assessmentPins.kind === 'measurement' ? learnMeasurementItemPinsSchema.parse(opportunity.assessmentPins.itemPins) : null
@@ -1250,7 +1252,7 @@ async function canvasAssessmentScope(ctx: QueryCtx | MutationCtx, userId: string
     || ['ended', 'replaced', 'blocked'].includes(activity.status) || thread.lifecycle === 'rollback' || thread.lifecycle === 'ended' && !endedAfterSeal
     || thread.learningVoidId !== opportunity.learningVoidId || activity.learningVoidId !== opportunity.learningVoidId
     || activity.blueprintRevisionId !== opportunity.blueprintRevisionId || activity.objectiveId !== opportunity.objectiveId
-    || !assessmentContentBound(content, opportunity) || session.assessmentOpportunityId !== opportunity._id
+    || !assessmentContentBound(session, content, opportunity) || session.assessmentOpportunityId !== opportunity._id
     || content.objectiveId !== opportunity.objectiveId || content.blueprintRevisionId !== opportunity.blueprintRevisionId
     || opportunity.contextPins.kind !== 'session' || !await hasAdaptiveExperienceAccess(ctx, userId)) return null
   if ((hasStoredPilotScope(thread) || hasStoredPilotScope(opportunity)) && await isRetiringPilot(ctx, { learningVoidId: opportunity.learningVoidId }, userId)) return null

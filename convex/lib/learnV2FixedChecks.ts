@@ -660,20 +660,23 @@ async function* fixedPlanSessions(ctx: ReadCtx, userId: string, activeId: Plan['
     q.eq('userId', userId).eq('hasCompactState', undefined).eq('studyPlanRevisionId', id).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)), legacy, reserve)
 }
 
-export async function hasLearnDedicatedCheckCapacity(ctx: ReadCtx, userId: string, source: Plan, activePlan?: Plan) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return true
+export type LearnDedicatedCheckCapacity = 'available' | 'at_capacity' | 'plan_unavailable'
+
+export async function readLearnDedicatedCheckCapacity(ctx: ReadCtx, userId: string, source: Plan, activePlan?: Plan): Promise<LearnDedicatedCheckCapacity> {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return 'available'
   ctx = learnReadContext(ctx)
-  const active = activePlan ?? await requireLearnActiveWorkPlan(ctx, userId, source)
+  const active = activePlan ?? await readLearnActiveWorkPlan(ctx, userId, source)
+  if (!active) return 'plan_unavailable'
   const legacy = legacyLearnSessionReads(ctx)
   const incomplete = legacy.incomplete
   const lineage = await fixedPlanLineage(ctx, userId, active)
   if (lineage?.legacyParentRevisionId) throwLearnReadBudgetExceeded()
   let remaining = MAX_LEARN_DEDICATED_CHECKS
   for await (const _ of fixedPlanSessions(ctx, userId, active._id, lineage, legacy)) {
-    if (--remaining === 0) return false
+    if (--remaining === 0) return 'at_capacity'
   }
   if (legacy.incomplete !== incomplete) throwLearnReadBudgetExceeded()
-  return true
+  return 'available'
 }
 
 export async function readLearnFixedPlanChecks(ctx: ReadCtx, userId: string, active: Plan | LearnPlanLineage,

@@ -13,7 +13,7 @@ import { enqueueLearnOpportunityEdges, isRetiringLearnDueWork, learnDueWorkEnabl
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { privacyDigest } from './learnV2ResponsePrivacy'
-import { hasLearnDedicatedCheckCapacity, readLearnOrdinaryPlanSessions } from './learnV2FixedChecks'
+import { readLearnDedicatedCheckCapacity, readLearnOrdinaryPlanSessions } from './learnV2FixedChecks'
 import { getScopedMasteryRecord, masteryScopeKey } from './learnV2MasteryScope'
 import { appendLearnMeasurementFact, nextLearnMeasurementSourceSequence, readEarliestLearnFirstSlot, readLearnFirstSlotInventory, writeLearnMeasurementEnrollmentFact } from './learnV2MeasurementFacts'
 import {
@@ -319,9 +319,13 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
   const pins: LearnMeasurementItemPins[] = []
   const itemSources = new Map<Id<'learnMeasurementItems'>, Id<'learnSourceSnapshots'>[]>()
   const reasons = new Set<string>(request.exclusionReason ? [request.exclusionReason] : [])
-  const capacityBlocked = !historySession && (checkSurface?.surface === 'canvas' || flow === 'v2_canvas') && !await hasLearnDedicatedCheckCapacity(ctx, userId, revision)
-  if (capacityBlocked) reasons.add(LEARN_SYSTEM_CHECK_CAPACITY)
   const scopeReason = await measurementScopeReason(ctx, userId, scope)
+  const capacity = scopeReason || historySession || checkSurface?.surface !== 'canvas' && flow !== 'v2_canvas'
+    ? 'available' as const
+    : await readLearnDedicatedCheckCapacity(ctx, userId, revision)
+  const capacityBlocked = capacity === 'at_capacity'
+  if (capacityBlocked) reasons.add(LEARN_SYSTEM_CHECK_CAPACITY)
+  if (capacity === 'plan_unavailable') reasons.add('pins_mismatch')
   const flowReason = capacityBlocked ? null : checkSurface?.surface === 'canvas' && !await hasAdaptiveExperienceAccess(ctx, userId) ? 'canvas_not_admitted'
     : await measurementFlowReason(ctx, userId, flow, scope, protocol)
   if (checkSurface && checkSurface.measurementFlow !== flow) reasons.add('pins_mismatch')

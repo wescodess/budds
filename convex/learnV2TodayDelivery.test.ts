@@ -2089,3 +2089,69 @@ test('legacy delayed overflow grants neither a Today route nor a lesson lock', a
   })
   expect(JSON.stringify(teaching)).toContain('TEACHING-CANARY-explanation')
 })
+
+test.each(['admitted', 'legacy_open'] as const)('two Voids exceeding 128 total active dedicated checks never record a due v2_today check as missed_window (%s)', async mode => {
+  const f = await fixture()
+  const cold = await f.seal()
+  await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
+    submissionId: cold.accepted.submissionId, idempotencyKey: `two_void_cold_score_${mode}_12345` })
+  const day7 = (await f.opportunities()).find(row => row.horizonDays === 7)!
+  await f.t.run(async ctx => {
+    const void1 = (await ctx.db.get(f.graph.learningVoidId))!
+    const blueprint1 = (await ctx.db.get(f.graph.blueprintRevisionId))!
+    const objective1 = (await ctx.db.get(f.graph.objectiveId))!
+    const planRoot1 = (await ctx.db.get(f.graph.studyPlanId))!
+    const planRev1 = (await ctx.db.get(f.graph.studyPlanRevisionId))!
+    const { _id: _v1, _creationTime: _vc1, ...voidFields } = void1
+    const void2Id = await ctx.db.insert('learningVoids', { ...voidFields, title: 'Second Void', activeBlueprintRevisionId: undefined })
+    const { _id: _b1, _creationTime: _bc1, ...blueprintFields } = blueprint1
+    const blueprint2Id = await ctx.db.insert('learnBlueprintRevisions', { ...blueprintFields, learningVoidId: void2Id })
+    await ctx.db.patch(void2Id, { activeBlueprintRevisionId: blueprint2Id })
+    const { _id: _o1, _creationTime: _oc1, ...objectiveFields } = objective1
+    const objective2Id = await ctx.db.insert('learnObjectives', { ...objectiveFields, blueprintRevisionId: blueprint2Id })
+    const { _id: _p1, _creationTime: _pc1, ...planRootFields } = planRoot1
+    const planRoot2Id = await ctx.db.insert('studyPlans', { ...planRootFields, learningVoidId: void2Id, activeRevisionId: undefined })
+    const { _id: _pr1, _creationTime: _prc1, ...planRevFields } = planRev1
+    const planRev2Id = await ctx.db.insert('studyPlanRevisions', { ...planRevFields, learningVoidId: void2Id, blueprintRevisionId: blueprint2Id, studyPlanId: planRoot2Id })
+    await ctx.db.patch(planRoot2Id, { activeRevisionId: planRev2Id })
+    for (let index = 0; index < 70; index++) {
+      await insertLearnSession(ctx, { userId, studyPlanRevisionId: f.graph.studyPlanRevisionId, primaryObjectiveId: f.graph.objectiveId,
+        status: 'ready', revision: 1, scheduledStartAt: Date.now() + 86_400_000, schedulerVersion: 'learn-v2.delayed-delivery.v1',
+        assessmentPurpose: 'measurement_delayed', placementId: `void1-dedicated-${index}` })
+      await insertLearnSession(ctx, { userId, studyPlanRevisionId: planRev2Id, primaryObjectiveId: objective2Id,
+        status: 'ready', revision: 1, scheduledStartAt: Date.now() + 86_400_000, schedulerVersion: 'learn-v2.delayed-delivery.v1',
+        assessmentPurpose: 'measurement_delayed', placementId: `void2-dedicated-${index}` })
+    }
+  })
+  vi.setSystemTime(day7.openAt + 1000)
+  await f.t.mutation(due, { userId, through: Date.now() })
+  const opened = (await f.t.run(ctx => ctx.db.get(day7._id)))!
+  expect(opened).toMatchObject({ phase: 'ready', operationalEligibility: 'eligible', todayAdmission: 'open' })
+  if (mode === 'admitted') {
+    const today = await f.owner.query(api.learnV2Today.getToday, {})
+    expect(today).toMatchObject({ status: 'ready', assessment: { kind: 'check' },
+      admittedChecks: [expect.objectContaining({ assessmentOpportunityId: day7._id, state: 'ready', primary: true })] })
+  } else {
+    const started = await f.owner.query(api.learnV2Today.getToday, {})
+    if (started.status !== 'ready') throw new Error('Expected admitted day 7 check before legacy conversion')
+    await f.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: started.sessionId,
+      expectedSessionRevision: started.sessionRevision, expectedContentRevision: started.content.revision,
+      idempotencyKey: 'two_void_legacy_open_start_12345' })
+    await f.t.run(async ctx => {
+      const ledger = (await ctx.db.query('learnMeasurementTodayLedgers').withIndex('by_userId', q => q.eq('userId', userId)).unique())!
+      await ctx.db.patch(ledger._id, { entries: [] })
+      const owner = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+      await ctx.db.patch(owner._id, { activeTodayAdmissions: undefined })
+      await ctx.db.patch(day7._id, { todayAdmission: undefined })
+      const events = await ctx.db.query('learnMeasurementTodayWindowEvents').withIndex('by_userId_and_opportunityId_and_eventKey', q =>
+        q.eq('userId', userId).eq('opportunityId', day7._id)).take(16)
+      for (const event of events) await ctx.db.delete(event._id)
+    })
+  }
+  vi.setSystemTime(day7.closeAt + 1)
+  await f.t.mutation(due, { userId, through: Date.now() })
+  const closed = (await f.t.run(ctx => ctx.db.get(day7._id)))!
+  expect(closed.phase).toBe('abandoned')
+  expect(closed.reasonCode).not.toBe('missed_window')
+  expect(closed.todayWindowOutcome?.reasonCode).toBe(mode === 'admitted' ? 'system_today_never_presented_v1' : 'system_today_authority_lost_v1')
+})
