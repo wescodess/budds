@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { flushPromises } from '@vue/test-utils'
 import { getFunctionName } from 'convex/server'
+import { toast } from 'vue-sonner'
 import { resetTeachingReads, teachingClient, teachingRead } from '../support/teaching-reads'
 
 vi.mock('#shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
@@ -274,6 +275,47 @@ describe('quiz teaching-read failures', () => {
     expect(wrapper.find('[data-testid="quiz-submit-button"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="quiz-results-score"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Revoked answer')
+  })
+
+  it('surfaces TeachingMutationDenied on ActiveView startAttempt without entering taking mode', async () => {
+    const toastError = vi.spyOn(toast, 'error').mockImplementation(() => '')
+    teachingData.value = quiz
+    mutate.mockResolvedValueOnce({
+      admission: { version: 'learn-v2.help-admission.v1', status: 'denied', reasonCode: 'test_open' },
+      value: null,
+    })
+    const Component = (await import('~/components/quiz/ActiveView.vue')).default
+    const wrapper = await mountSuspended(Component, { props: { quizId: 'quiz_1' as never, folderId: 'folder_1' as never }, global: { stubs: {
+      QuizOverviewView: { template: `<button data-testid="take" @click="$emit('take-quiz')">Take</button>` },
+      QuizSettingsModal: { props: ['open'], template: `<button v-if="open" data-testid="start" @click="$emit('start', {})">Start</button>` },
+      QuizResumeDialog: true,
+      QuizTakingView: { props: ['questions'], template: '<div data-testid="taking">{{ questions }}</div>' },
+      QuizResultsView: true,
+    } } })
+    mounted.push(wrapper)
+    await wrapper.get('[data-testid="take"]').trigger('click')
+    await wrapper.get('[data-testid="start"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="taking"]').exists()).toBe(false)
+    expect(toastError).toHaveBeenCalledWith('This is paused while you have a check open. Finish the check, then come back.')
+    toastError.mockRestore()
+  })
+
+  it('surfaces TeachingMutationDenied on OverviewView title rename without closing the editor', async () => {
+    const toastError = vi.spyOn(toast, 'error').mockImplementation(() => '')
+    teachingData.value = quiz
+    mutate.mockResolvedValueOnce({
+      admission: { version: 'learn-v2.help-admission.v1', status: 'denied', reasonCode: 'test_open' },
+      value: null,
+    })
+    const wrapper = await mount('OverviewView')
+    await wrapper.findAll('button').find(button => button.text() === 'Cell Biology Quiz')!.trigger('click')
+    await wrapper.get('input').setValue('Renamed Quiz')
+    await wrapper.get('input').trigger('keydown.enter')
+    await flushPromises()
+    expect(wrapper.find('input').exists()).toBe(true)
+    expect(toastError).toHaveBeenCalledWith('This is paused while you have a check open. Finish the check, then come back.')
+    toastError.mockRestore()
   })
 
 })

@@ -8,6 +8,7 @@ import { api } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
 import { composeAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
+import { unwrapTeachingMutationResult } from '../shared/learn-v2-teaching-mutation'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { PERSONAL_EXPORT_COLLECTIONS } from './lib/learnV2PersonalExportCollections'
 import { withholdsMeasurementExport } from './lib/learnV2MeasurementExport'
@@ -763,10 +764,10 @@ describe('dataExport paginated queries', () => {
       .query('quizQuestions')
       .withIndex('by_quizId', q => q.eq('quizId', quiz.quizId))
       .unique())
-    const attempt = await a.asUser.mutation(api.quizzes.submitAttempt, {
+    const attempt = unwrapTeachingMutationResult(await a.asUser.mutation(api.quizzes.submitAttempt, {
       quizId: quiz.quizId,
       answers: [{ questionId: question!._id, response: 'A1' }],
-    })
+    }))
 
     expect(await b.asUser.query(api.dataExport.getAttemptAnswersPage, { authorizationId: await authorizeExport(b.asUser),
       attemptId: attempt.attemptId,
@@ -918,10 +919,10 @@ describe('dataExport paginated queries', () => {
       ctx.db.query('quizQuestions').withIndex('by_quizId', (q) => q.eq('quizId', bQuiz.quizId)).collect(),
     )
 
-    const aAttempt = await a.asUser.mutation(api.quizzes.submitAttempt, {
+    const aAttempt = unwrapTeachingMutationResult(await a.asUser.mutation(api.quizzes.submitAttempt, {
       quizId: aQuiz.quizId,
       answers: [{ questionId: aQs[0]!._id, response: 'A1' }],
-    })
+    }))
     await b.asUser.mutation(api.quizzes.submitAttempt, {
       quizId: bQuiz.quizId,
       answers: [{ questionId: bQs[0]!._id, response: 'A1' }],

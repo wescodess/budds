@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import schema from './schema'
 import { withOrdinaryTeachingSources } from '../tests/fixtures/ordinary-teaching-source'
+import { unwrapTeachingMutationResult } from '../shared/learn-v2-teaching-mutation'
 
 const policy = vi.hoisted(() => ({ responses: false }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
@@ -283,8 +284,8 @@ describe('quizzes.startAttempt', () => {
       }
     })
     const settings = { shuffleQuestions: false, showAllQuestions: false, immediateFeedback: true }
-    const started = await asUser.mutation(api.quizzes.startAttempt, { quizId, settings })
-    const resumed = await asUser.mutation(api.quizzes.startAttempt, { quizId, settings })
+    const started = unwrapTeachingMutationResult(await asUser.mutation(api.quizzes.startAttempt, { quizId, settings }))
+    const resumed = unwrapTeachingMutationResult(await asUser.mutation(api.quizzes.startAttempt, { quizId, settings }))
 
     expect(resumed.status).toBe('resumed')
     expect(resumed.attemptId).toBe(started.attemptId)
@@ -380,13 +381,13 @@ describe('quizzes.submitAttempt', () => {
     const mcQ = questions.find((q) => q.type === 'multiple-choice')!
     const frQ = questions.find((q) => q.type === 'free-response')!
 
-    const result = await asA.mutation(api.quizzes.submitAttempt, {
+    const result = unwrapTeachingMutationResult(await asA.mutation(api.quizzes.submitAttempt, {
       quizId,
       answers: [
         { questionId: mcQ._id, response: 'Energy currency' },
         { questionId: frQ._id, response: '  CELL  Division into two identical daughter cells.  ' },
       ],
-    })
+    }))
 
     expect(result.correctCount).toBe(2)
     expect(result.total).toBe(2)
@@ -442,7 +443,7 @@ describe('quizzes.submitAttempt', () => {
     const questions = await t.run(ctx => ctx.db
       .query('quizQuestions').withIndex('by_quizId', q => q.eq('quizId', quizId)).collect())
 
-    const result = await asA.mutation(api.quizzes.submitAttempt, {
+    const result = unwrapTeachingMutationResult(await asA.mutation(api.quizzes.submitAttempt, {
       quizId,
       answers: [
         { questionId: questions[0]!._id, response: 'culture and opportunities' },
@@ -462,7 +463,7 @@ describe('quizzes.submitAttempt', () => {
         { questionId: questions[14]!._id, response: 'culture and opportunities' },
         { questionId: questions[15]!._id, response: 'culture and annual' },
       ],
-    })
+    }))
 
     expect(result.correctCount).toBe(3)
     expect(result.results.map(answer => answer.isCorrect)).toEqual([
@@ -759,10 +760,10 @@ describe('quizzes incremental and bulk submission convergence', () => {
       language: 'en',
       questions: sampleQuestions(),
     })
-    const started = await asUser.mutation(api.quizzes.startAttempt, {
+    const started = unwrapTeachingMutationResult(await asUser.mutation(api.quizzes.startAttempt, {
       quizId,
       settings: { shuffleQuestions: false, showAllQuestions: false, immediateFeedback: true },
-    })
+    }))
     const mc = started.questions.find(question => question.type === 'multiple-choice')!
     const freeResponse = started.questions.find(question => question.type === 'free-response')!
     await asUser.mutation(api.quizzes.submitAnswer, {
@@ -788,9 +789,9 @@ describe('quizzes incremental and bulk submission convergence', () => {
     const asUser = t.withIdentity(USER_A)
     const folderId = await asUser.mutation(api.folders.createFolder, { name: 'Changing quiz' })
     const { quizId } = await asUser.mutation(api.quizzes.createWithQuestions, { folderId, title: 'Changing', questions: sampleQuestions() })
-    const started = await asUser.mutation(api.quizzes.startAttempt, {
+    const started = unwrapTeachingMutationResult(await asUser.mutation(api.quizzes.startAttempt, {
       quizId, settings: { shuffleQuestions: false, showAllQuestions: false, immediateFeedback: true },
-    })
+    }))
     const first = started.questions[0]!
     const remaining = started.questions[1]!
     await asUser.mutation(api.quizzes.submitAnswer, { attemptId: started.attemptId, questionId: first._id, userAnswer: first.correctAnswer })
@@ -808,9 +809,9 @@ describe('quizzes incremental and bulk submission convergence', () => {
     const asUser = t.withIdentity(USER_A)
     const folderId = await asUser.mutation(api.folders.createFolder, { name: 'Deleting' })
     const { quizId } = await asUser.mutation(api.quizzes.createWithQuestions, { folderId, title: 'Deleting', questions: sampleQuestions() })
-    const started = await asUser.mutation(api.quizzes.startAttempt, {
+    const started = unwrapTeachingMutationResult(await asUser.mutation(api.quizzes.startAttempt, {
       quizId, settings: { shuffleQuestions: false, showAllQuestions: false, immediateFeedback: true },
-    })
+    }))
     const questionId = started.questions[0]!._id
     await t.run(ctx => ctx.db.patch(quizId, { deletedAt: Date.now() }))
 
@@ -964,13 +965,13 @@ describe('quizzes.deleteQuiz', () => {
     const questionsA = await t.run(async (ctx) =>
       ctx.db.query('quizQuestions').withIndex('by_quizId', (q) => q.eq('quizId', quizA)).collect(),
     )
-    const aAttempt = await asA.mutation(api.quizzes.submitAttempt, {
+    const aAttempt = unwrapTeachingMutationResult(await asA.mutation(api.quizzes.submitAttempt, {
       quizId: quizA,
       answers: [
         { questionId: questionsA[0]!._id, response: 'Energy currency' },
         { questionId: questionsA[1]!._id, response: 'something' },
       ],
-    })
+    }))
 
     const { quizId: quizB } = await asB.mutation(api.quizzes.createWithQuestions, {
       folderId: folderB,
@@ -980,13 +981,13 @@ describe('quizzes.deleteQuiz', () => {
     const questionsB = await t.run(async (ctx) =>
       ctx.db.query('quizQuestions').withIndex('by_quizId', (q) => q.eq('quizId', quizB)).collect(),
     )
-    const bAttempt = await asB.mutation(api.quizzes.submitAttempt, {
+    const bAttempt = unwrapTeachingMutationResult(await asB.mutation(api.quizzes.submitAttempt, {
       quizId: quizB,
       answers: [
         { questionId: questionsB[0]!._id, response: 'Energy currency' },
         { questionId: questionsB[1]!._id, response: 'bob answer' },
       ],
-    })
+    }))
     const { aAssessmentId, bAssessmentId } = await t.run(async (ctx) => {
       const aAnswerId = await ctx.db.insert('attemptAnswers', { attemptId: aAttempt.attemptId, questionId: questionsA[1]!._id, userAnswer: 'something', isCorrect: false, answeredAt: Date.now() })
       const bAnswerId = await ctx.db.insert('attemptAnswers', { attemptId: bAttempt.attemptId, questionId: questionsB[1]!._id, userAnswer: 'bob answer', isCorrect: false, answeredAt: Date.now() })

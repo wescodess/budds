@@ -1,4 +1,5 @@
 import { api } from '#convex/api'
+import { unwrapTeachingMutationResult } from '#shared/learn-v2-teaching-mutation'
 import type { Id } from '../../convex/_generated/dataModel'
 import { createSsrMutationStub } from '~/utils/convexSsrMutation'
 
@@ -60,19 +61,12 @@ export function useQuizAttempt(quizId: Ref<Id<'quizzes'> | null>) {
     if (!quizId.value) return null
     submitting.value = true
     try {
-      const result = await startAttemptMutation.mutate({
+      const result = unwrapTeachingMutationResult(await startAttemptMutation.mutate({
         quizId: quizId.value,
         settings: attemptSettings,
         restart,
-      }) as {
-        status: 'started' | 'resumed'
-        attemptId: Id<'quizAttempts'>
-        settings: AttemptSettings
-        currentQuestionIndex: number
-        questions: AttemptQuestion[]
-        answeredQuestionIds: string[]
-        answers: Array<{ questionId: Id<'quizQuestions'>; userAnswer: string; isCorrect: boolean }>
-      }
+      }))
+      if (!result) return null
 
       attemptId.value = result.attemptId
       settings.value = result.settings
@@ -92,11 +86,12 @@ export function useQuizAttempt(quizId: Ref<Id<'quizzes'> | null>) {
     if (!attemptId.value) return null
     submitting.value = true
     try {
-      const result = await submitAnswerMutation.mutate({
+      const result = unwrapTeachingMutationResult(await submitAnswerMutation.mutate({
         attemptId: attemptId.value,
         questionId,
         userAnswer,
-      }) as AnswerFeedback
+      }))
+      if (!result) return null
 
       answeredQuestionIds.value = new Set([...answeredQuestionIds.value, questionId as string])
       currentQuestionIndex.value = Math.min(currentQuestionIndex.value + 1, questions.value.length)
@@ -112,10 +107,10 @@ export function useQuizAttempt(quizId: Ref<Id<'quizzes'> | null>) {
     if (!attemptId.value) return null
     submitting.value = true
     try {
-      return await submitAllMutation.mutate({
+      return unwrapTeachingMutationResult(await submitAllMutation.mutate({
         attemptId: attemptId.value,
         answers,
-      }) as { score: number; total: number; percentage: number; results: Array<{ questionId: Id<'quizQuestions'>; isCorrect: boolean; correctAnswer: string; explanation?: string; userAnswer: string }>; gradingPending?: boolean }
+      })) ?? null
     }
     finally {
       submitting.value = false

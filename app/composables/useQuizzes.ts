@@ -1,4 +1,5 @@
 import { getErrorMessage } from '~~/shared/errors'
+import { unwrapTeachingMutationResult } from '#shared/learn-v2-teaching-mutation'
 import { api } from '#convex/api'
 import type { Id } from '../../convex/_generated/dataModel'
 import { createSsrMutationStub } from '~/utils/convexSsrMutation'
@@ -73,7 +74,7 @@ export function useQuizzes(folderId: Ref<Id<'folders'>> | Id<'folders'>) {
   }
 
   async function updateQuiz(quizId: Id<'quizzes'>, patch: { title?: string; description?: string; difficulty?: string }) {
-    await updateQuizMutation.mutate({ quizId, ...patch })
+    unwrapTeachingMutationResult(await updateQuizMutation.mutate({ quizId, ...patch }))
   }
 
   async function deleteQuiz(quizId: Id<'quizzes'>) {

@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { flushPromises } from '@vue/test-utils'
+import { toast } from 'vue-sonner'
 
 const submitAnswer = vi.hoisted(() => vi.fn())
 const submitAll = vi.hoisted(() => vi.fn())
@@ -205,6 +206,37 @@ describe('QuizTakingView completion', () => {
     await submitButton(wrapper).trigger('click')
     await flushPromises()
     expect(document.activeElement).toBe(quit.element)
+    wrapper.unmount()
+  })
+
+  it('surfaces TeachingMutationDenied on submitAnswer without completing or marking the question answered', async () => {
+    const toastError = vi.spyOn(toast, 'error').mockImplementation(() => '')
+    submitAnswer.mockResolvedValueOnce({
+      admission: { version: 'learn-v2.help-admission.v1', status: 'denied', reasonCode: 'test_open' },
+      value: null,
+    })
+    const wrapper = await mountTaking({ immediateFeedback: false })
+    await type(wrapper)
+    await press(submitButton(wrapper))
+    expect(completeAttempt).not.toHaveBeenCalled()
+    expect(wrapper.emitted('complete')).toBeUndefined()
+    expect(toastError).toHaveBeenCalledWith('This is paused while you have a check open. Finish the check, then come back.')
+    toastError.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('surfaces TeachingMutationDenied on submitAllAnswers without completing the attempt', async () => {
+    const toastError = vi.spyOn(toast, 'error').mockImplementation(() => '')
+    submitAll.mockResolvedValueOnce({
+      admission: { version: 'learn-v2.help-admission.v1', status: 'denied', reasonCode: 'unavailable' },
+      value: null,
+    })
+    const wrapper = await mountTaking({ showAllQuestions: true })
+    await type(wrapper)
+    await press(submitButton(wrapper))
+    expect(wrapper.emitted('complete')).toBeUndefined()
+    expect(toastError).toHaveBeenCalledWith('Teaching content is unavailable.')
+    toastError.mockRestore()
     wrapper.unmount()
   })
 })

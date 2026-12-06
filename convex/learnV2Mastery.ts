@@ -618,6 +618,23 @@ async function createFollowUp(ctx: MutationCtx, input: { userId: string, scope: 
 
 const assistanceDenied = (revision: number) => ({ status: 'denied' as const, revision, reasonCode: 'unavailable' as const })
 
+const recordAssistanceUseResultValidator = v.union(
+  v.object({
+    status: v.literal('recorded'),
+    revision: v.number(),
+    replayed: v.boolean(),
+    assistance: v.object({
+      kind: v.union(v.literal('substantive_hint'), v.literal('answer_reveal')),
+      content: v.string(),
+    }),
+  }),
+  v.object({
+    status: v.literal('denied'),
+    revision: v.number(),
+    reasonCode: v.literal('unavailable'),
+  }),
+)
+
 async function rollbackAssistanceUnavailable(ctx: MutationCtx, work: StoredMeasurementWork | null, revision: number) {
   if (!work?.today || !work.session) return false
   try { return await recordTodayDeliveryInterruption(ctx, { sessionId: work.session._id, sessionRevision: revision, opportunityId: work.assessment._id }, true) }
@@ -627,8 +644,15 @@ async function rollbackAssistanceUnavailable(ctx: MutationCtx, work: StoredMeasu
   }
 }
 
-const recordAssistanceUseTeaching = defineTeachingMutation({name:'learnV2Mastery.recordAssistanceUse',scope:async(ctx,userId,args)=>await teachingReadScope(ctx,userId,[{kind:'session',id:args.studySessionId}],true),
+const recordAssistanceUseTeaching = defineTeachingMutation({
+  name: 'learnV2Mastery.recordAssistanceUse',
+  scope: async (ctx, userId, args) => await teachingReadScope(ctx, userId, [{ kind: 'session', id: args.studySessionId }], true),
   args: { studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), kind: v.union(v.literal('substantive_hint'), v.literal('answer_reveal')) },
+  returns: recordAssistanceUseResultValidator,
+  subtransaction: async (ctx, args) => await ctx.runMutation(
+    makeFunctionReference<'mutation', typeof args, Infer<typeof recordAssistanceUseResultValidator>>('learnV2Mastery:recordAssistanceUseTeachingSubtransaction'),
+    args,
+  ),
   handler: async (ctx, args) => {
     const userId = await requireLearnV2MutationAccess(ctx)
     const session = await getLearnSession(ctx, args.studySessionId)
@@ -679,13 +703,15 @@ const recordAssistanceUseTeaching = defineTeachingMutation({name:'learnV2Mastery
     return { status: 'recorded' as const, revision, replayed: false, assistance }
   },
 })
+export const recordAssistanceUseTeachingSubtransaction = pilotInternalMutation(recordAssistanceUseTeaching.internal)
 export const recordAssistanceUse = pilotMutation({
   args: { ...recordAssistanceUseTeaching.args, assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')) },
+  returns: recordAssistanceUseTeaching.returns,
   handler: async (ctx, { assessmentOpportunityId, ...args }) => {
     const target = { sessionId: args.studySessionId, sessionRevision: args.expectedSessionRevision, opportunityId: assessmentOpportunityId }
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && assessmentOpportunityId && await queueTodayDeliveryInterruption(ctx, target, undefined, true))
       return assistanceDenied(args.expectedSessionRevision)
-    try { return await recordAssistanceUseTeaching.handler(ctx, args) }
+    try { return await recordAssistanceUseTeaching.public.handler(ctx, args) }
     catch (error) {
       if (todayDeliveryAccessDenied(error) && await queueTodayDeliveryInterruption(ctx, target, error, true))
         return assistanceDenied(args.expectedSessionRevision)

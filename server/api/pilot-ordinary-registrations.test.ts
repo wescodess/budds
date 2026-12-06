@@ -27,6 +27,7 @@ import { assertUnchangedDisposition, ordinaryReachability } from '../../tests/su
 import { ordinaryParitySuites, verifyPinnedParityObservations, workerParityRegistrations } from '../../tests/support/ordinary-parity-inventory'
 import { interjectionUtteranceVerificationId } from '../../shared/audio-overview-grounding'
 import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../../shared/audio-overview-profile'
+import { unwrapTeachingMutationResult } from '../../shared/learn-v2-teaching-mutation'
 import { deriveAudioOverviewJobCapability } from '../utils/audio-overview-job-auth'
 import registrations from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-registrations.json'
 import golden from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-registrations.json'
@@ -254,8 +255,8 @@ async function assessmentArguments(t: Test, owner: Owner, ids: Record<string, st
   vi.stubEnv('QUIZ_GRADING_MODE', '')
   const evaluatorSecret = 'ordinary-parity-quiz-assessment-fixture'
   vi.stubEnv('QUIZ_ASSESSMENT_WRITE_SECRET', evaluatorSecret)
-  const { attemptId } = await owner.mutation(api.quizzes.submitAttempt, { quizId: ids.quizzes as Id<'quizzes'>,
-    answers: [{ questionId: ids.quizQuestions as Id<'quizQuestions'>, response: 'A different answer' }] })
+  const { attemptId } = unwrapTeachingMutationResult(await owner.mutation(api.quizzes.submitAttempt, { quizId: ids.quizzes as Id<'quizzes'>,
+    answers: [{ questionId: ids.quizQuestions as Id<'quizQuestions'>, response: 'A different answer' }] }))
   if (name.startsWith('listPending')) return { attemptId }
   const assessment = (await t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique()))!
   expect(assessment.status).toBe('pending')

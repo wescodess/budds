@@ -10,6 +10,8 @@ import type { Infer } from 'convex/values'
 import type { todayCheckPointersValidator } from '~~/convex/lib/learnV2PublicContract'
 import { api } from '#convex/api'
 import { getErrorMessage } from '~~/shared/errors'
+import { unwrapTeachingMutationResult } from '#shared/learn-v2-teaching-mutation'
+import { createSsrMutationStub } from '~/utils/convexSsrMutation'
 import { useOnlineStatus } from '~/composables/useOnlineStatus'
 import { isVerificationIncomplete, useVerificationRetry } from '~/composables/useVerificationRetry'
 import type { LearnTodayPlanNotice } from '~/utils/learn-today-plan'
@@ -54,7 +56,7 @@ const { isOnline } = useOnlineStatus()
 
 const startMutation = import.meta.client ? useConvexMutation(api.learnV2SessionContent.startStudySession) : { mutate: async () => ({}) }
 const meaningfulStartMutation = import.meta.client ? useConvexMutation(api.learnV2SessionContent.recordMeaningfulActivityStarted) : { mutate: async () => ({}) }
-const assistanceMutation = import.meta.client ? useConvexMutation(api.learnV2Mastery.recordAssistanceUse) : { mutate: async () => ({}) }
+const assistanceMutation = import.meta.client ? useConvexMutation(api.learnV2Mastery.recordAssistanceUse) : createSsrMutationStub<typeof api.learnV2Mastery.recordAssistanceUse>()
 const submitMutation = import.meta.client ? useConvexAction(api.learnV2Mastery.submitMasteryAttempt) : { mutate: async () => ({}) }
 
 const started = ref(false)
@@ -251,7 +253,10 @@ async function assistance(kind: 'substantive_hint' | 'answer_reveal') {
   busy.value = true; error.value = null
   const generation = contentGeneration
   try {
-    const result = await assistanceMutation.mutate(studySessionAssistanceArgs(candidate.studySessionId, sessionRevision.value, kind, assessmentOpportunityId.value)) as { revision: number, assistance: { content: string } }
+    const result = unwrapTeachingMutationResult(await assistanceMutation.mutate(studySessionAssistanceArgs(candidate.studySessionId, sessionRevision.value, kind, assessmentOpportunityId.value)))
+    if (!result || ('status' in result && result.status === 'denied')) {
+      throw new Error('Could not load that support. Try again.')
+    }
     sessionRevision.value = result.revision
     if (generation !== contentGeneration || contentRevoked.value) return
     if (kind === 'substantive_hint') hint.value = result.assistance.content

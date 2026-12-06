@@ -180,4 +180,23 @@ describe('QuizEditor', () => {
 
     expect(wrapper.get('[data-testid="quiz-editor"]').attributes('data-gesture-owner')).toBeUndefined()
   })
+
+  it('[P0] surfaces TeachingMutationDenied when saving a question and keeps the editor open', async () => {
+    const Editor = await import(editorPath)
+    mockQuizData.value = sampleQuiz()
+    mockUpdateQuestion.mockResolvedValueOnce({
+      admission: { version: 'learn-v2.help-admission.v1', status: 'denied', reasonCode: 'test_open' },
+      value: null,
+    })
+    const wrapper = await mountSuspended(Editor.default, {
+      props: { quizId: 'quiz_1' },
+    })
+    await wrapper.findAll('[data-testid="quiz-editor-question-edit"]')[0]!.trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="quiz-editor-question-save"]').trigger('click')
+    await flushPromises()
+    expect(mockUpdateQuestion).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="quiz-editor-question-save"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('This is paused while you have a check open. Finish the check, then come back.')
+  })
 })

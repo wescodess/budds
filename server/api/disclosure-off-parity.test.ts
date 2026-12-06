@@ -19,6 +19,7 @@ import { buildQuizPrompt, parseQuizResponse } from '../utils/quiz-prompt'
 import { buildFlashcardPrompt, parseFlashcardResponse } from '../utils/flashcard-prompt'
 import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../../shared/audio-overview-profile'
 import { signMessageProvenance } from '../../shared/learn-v2-message-provenance'
+import { unwrapTeachingMutationResult } from '../../shared/learn-v2-teaching-mutation'
 import { CLAIM_ENTAILMENT_VERSION, type SpokenUtteranceEntailmentInput } from '../utils/audio-overview-grounding'
 
 const { mutation, query, fetchMedia, evaluateTypedDecision } = vi.hoisted(() => ({ mutation: vi.fn(), query: vi.fn(), fetchMedia: vi.fn(), evaluateTypedDecision: vi.fn() }))
@@ -664,9 +665,9 @@ async function pendingQuizAssessment() {
     sourceDocumentId: s.f.documentId, sourceChunkContent: 'ATP transfers energy between reactions.',
   }] })
   const detail = await s.owner.query(api.quizzes.getWithQuestions, { id: quizId })
-  const { attemptId } = await s.owner.mutation(api.quizzes.submitAttempt, { quizId, answers: [{
+  const { attemptId } = unwrapTeachingMutationResult(await s.owner.mutation(api.quizzes.submitAttempt, { quizId, answers: [{
     questionId: detail!.questions[0]!._id, response: 'It carries energy between reactions.',
-  }] })
+  }] }))
   const assessment = () => s.t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique())
   expect(await assessment()).toMatchObject({ status: 'pending' })
   return { quizId, attemptId, assessment }

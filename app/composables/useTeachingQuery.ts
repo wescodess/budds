@@ -1,6 +1,7 @@
 import { getFunctionName, makeFunctionReference, type FunctionArgs, type FunctionReference, type FunctionReturnType } from 'convex/server'
 import type { MaybeRefOrGetter, Ref } from 'vue'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
+import { isTeachingMutationDeniedError } from '#shared/learn-v2-teaching-mutation'
 import type { LearnHelpAdmission } from '../../convex/lib/learnV2HelpContract'
 
 type Query = FunctionReference<'query'>
@@ -22,7 +23,7 @@ export class TeachingReadDeniedError extends Error {
 }
 
 export function teachingReadDenial(cause: unknown): TeachingReadDenial | null {
-  if (cause instanceof TeachingReadDeniedError) return cause.reason
+  if (cause instanceof TeachingReadDeniedError || isTeachingMutationDeniedError(cause)) return cause.reason
   type DenialData = { admission?: { status?: unknown, reasonCode?: unknown } }
   const data = (cause as { data?: DenialData & { data?: DenialData } } | null | undefined)?.data
   const admission = data?.admission ?? data?.data?.admission
