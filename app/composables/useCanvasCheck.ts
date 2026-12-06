@@ -13,31 +13,12 @@ import {
 
 const MAX_ANSWER_LENGTH = 12_000
 
-function checkAliases(binding: CanvasCheckBinding) {
-  const postSeal = binding.receipt?.postSealReference?.assessmentOpportunityId
-  return [
-    binding.assessmentOpportunityId && `check:${binding.assessmentOpportunityId}`,
-    postSeal && `check:${postSeal}`,
-    binding.receipt && `reference:${binding.receipt.reference}`,
-    binding.submissionId && `submission:${binding.submissionId}`,
-  ].filter((alias): alias is string => Boolean(alias))
-}
-
 export function useStableCheckIdentity(binding: () => CanvasCheckBinding | null | undefined) {
-  let current: { key: string, aliases: Set<string> } | null = null
   return computed(() => {
     const value = binding()
-    if (!value) {
-      current = null
-      return null
-    }
-    const aliases = checkAliases(value)
-    if (current && aliases.some(alias => current!.aliases.has(alias))) {
-      for (const alias of aliases) current.aliases.add(alias)
-      return current.key
-    }
-    current = { key: aliases[0] ?? 'check', aliases: new Set(aliases) }
-    return current.key
+    if (!value) return null
+    const reference = value.checkReference ?? value.receipt?.reference
+    return reference ? `reference:${reference}` : 'check'
   })
 }
 export type CanvasCheckHelpKind = 'hint' | 'worked_example'

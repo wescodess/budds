@@ -227,6 +227,27 @@ The field carries no timing, content or authority and grants no delivery,
 scoring or post-seal access. Existing envelope versions and C4 goldens remain
 unchanged.
 
+Every measurement Canvas `assessment` block (live, awaiting-start, and saved,
+whenever `assessment` is present) from `getCanvas` and `getCanvasDelivery` also
+carries the optional additive field:
+
+```ts
+checkReference?: string
+```
+
+It copies `opportunity.delayedCheckId` only for the three measurement purposes
+(`measurement_cold`, `measurement_delayed`, `retained_transfer`) whenever
+responses are enabled, independently of `todayCanvasChecks`, and is retained on
+stored sealed/scored rollback projections. It is the same opaque reference Today
+pointers already carry and equals `checkReceipt.reference`.
+`independent_application`, `calibration`, and every other purpose omit the
+field; responses off omits it on ordinary and unsubmitted projections and
+preserves the existing off-state shape and read/write cost. The field carries
+check identity only — no item identity, timing, content, phase, or authority —
+so the Canvas check client can key component identity on `checkReference` alone
+across live, awaiting-start, saved, and receipt-only (`result_unconfirmed` /
+`closed`, with or without `postSealReference`) projections without remounting.
+
 Before a Canvas check starts, its `assessment` returns `reasonCode: 'awaiting_start'`
 and omits `observations` only when the shared Canvas attachment predicate would
 allow a fresh delivery grant: responses and delivery are on, the pilot admits the

@@ -497,12 +497,14 @@ test('Canvas purpose survives frozen-cohort rollback while timing and post-seal 
   const opened = await attach(f, row)
   const { checkTiming: _timing, ...legacyAssessment } = opened.canvas.assessment!
   expect(legacyAssessment.assessmentPurpose).toBe('measurement_cold')
+  expect(legacyAssessment.checkReference).toBe(row.delayedCheckId)
   policy.pointers = false
   expect((await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: opened.attached.threadId }))?.assessment).toEqual(legacyAssessment)
   policy.responses = false
   const unsubmittedOff = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: opened.attached.threadId })
   expect(unsubmittedOff?.checkReceipt).toBeUndefined()
   expect(unsubmittedOff?.assessment).not.toHaveProperty('assessmentPurpose')
+  expect(unsubmittedOff?.assessment).not.toHaveProperty('checkReference')
   policy.responses = true
   policy.pointers = true
   await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, opened.stage)
@@ -516,6 +518,8 @@ test('Canvas purpose survives frozen-cohort rollback while timing and post-seal 
   expect(JSON.stringify(disabled?.checkReceipt)).toBe(JSON.stringify(legacyReceipt))
   expect(disabled?.assessment).not.toHaveProperty('checkTiming')
   expect(disabled?.assessment?.assessmentPurpose).toBe('measurement_cold')
+  expect(disabled?.assessment?.checkReference).toBe(row.delayedCheckId)
+  expect(disabled?.assessment?.checkReference).toBe(disabled?.checkReceipt?.reference)
   const delivery = await f.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { threadId: opened.attached.threadId,
     checkReference: row.delayedCheckId, idempotencyKey: 'purpose_rollback_receipt_1234567890' })
   expect(delivery.value?.checkReceipt).toEqual(disabled?.checkReceipt)
@@ -530,6 +534,7 @@ test('Canvas purpose survives frozen-cohort rollback while timing and post-seal 
   const scored = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: opened.attached.threadId, checkReference: row.delayedCheckId })
   expect(scored?.checkReceipt).toMatchObject({ state: 'result_ready', assessmentPurpose: 'measurement_cold' })
   expect(scored?.assessment?.assessmentPurpose).toBe('measurement_cold')
+  expect(scored?.assessment?.checkReference).toBe(row.delayedCheckId)
   const scoredWithoutBody = await f.owner.query(ctx => loadReadyCanvas(ctx, userId, opened.attached.threadId,
     { checkReference: row.delayedCheckId, includeSavedResponse: false }))
   expect(scoredWithoutBody?.checkReceipt).toMatchObject({ state: 'result_ready', assessmentPurpose: 'measurement_cold', body: { bodyAvailability: 'unavailable' } })

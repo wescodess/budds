@@ -2148,11 +2148,64 @@ describe('Canvas check', () => {
       await vi.waitFor(() => expect(document.activeElement?.textContent).toBe(title))
       expect(wrapper.get('p.sr-only[aria-live="polite"]').text()).toBe(title)
       await vi.waitFor(() => expect(sessionStorage.getItem(DRAFT_KEY)).toBeNull())
-      if (postSeal) expect(wrapper.get('[data-testid="learn-canvas-check"]').element).toBe(check)
-      else {
-        expect(getFunctionName(oneShotQuery.mock.calls[0]![0])).toBe('learnV2Responses:getResponseState')
-        expect(oneShotQuery).toHaveBeenCalledWith(expect.anything(), { version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: OPPORTUNITY } })
+      expect(wrapper.get('[data-testid="learn-canvas-check"]').element).toBe(check)
+      expect(oneShotQuery).not.toHaveBeenCalled()
+    })
+
+    it('keys check identity on checkReference alone across live, awaiting-start, saved, legacy receipt-only, and replacement transitions', async () => {
+      const [{ useStableCheckIdentity }, { bindCanvasCheckProjection }] = await Promise.all([
+        import('~/composables/useCanvasCheck'),
+        import('~/utils/learn-canvas-check'),
+      ])
+      const current = shallowRef<ReturnType<typeof bindCanvasCheckProjection>>(
+        bindCanvasCheckProjection(serverAssessmentCanvas({ opportunityId: OPPORTUNITY, checkReference: 'check_ref_1', phase: 'ready', awaitingStart: true })),
+      )
+      let identity!: ReturnType<typeof useStableCheckIdentity>
+      const probe = await mountSuspended(defineComponent({ setup() {
+        identity = useStableCheckIdentity(() => current.value)
+        return () => h('div')
+      } }))
+      wrappers.push(probe)
+      const initial = identity.value
+      expect(initial).toBe('reference:check_ref_1')
+
+      current.value = bindCanvasCheckProjection(serverAssessmentCanvas({ opportunityId: OPPORTUNITY, checkReference: 'check_ref_1', phase: 'test_open' }))
+      expect(identity.value).toBe(initial)
+
+      current.value = bindCanvasCheckProjection(savedProjection('saved_scoring', { postSeal: null, reference: 'check_ref_1' }))
+      expect(identity.value).toBe(initial)
+
+      for (const state of ['result_unconfirmed', 'closed'] as const) {
+        current.value = bindCanvasCheckProjection(serverAssessmentCanvas({ opportunityId: OPPORTUNITY, checkReference: 'check_ref_1', phase: 'test_open' }))
+        expect(identity.value).toBe(initial)
+        const legacyReceiptOnly = savedProjection(state, { postSeal: null, reference: 'check_ref_1' })
+        expect(legacyReceiptOnly).not.toHaveProperty('assessment')
+        expect(legacyReceiptOnly.checkReceipt).not.toHaveProperty('postSealReference')
+        current.value = bindCanvasCheckProjection(legacyReceiptOnly)
+        expect(identity.value).toBe(initial)
       }
+
+      current.value = bindCanvasCheckProjection(savedProjection('result_unconfirmed', { postSeal: null, opportunityId: 'opportunity_2', reference: 'check_ref_2', submissionId: 'submission_2' }))
+      expect(identity.value).toBe('reference:check_ref_2')
+      expect(identity.value).not.toBe(initial)
+
+      current.value = null
+      expect(identity.value).toBeNull()
+    })
+
+    it('clears the prior check draft on remount when a replacement check arrives after server acceptance', async () => {
+      const wrapper = await mountCheck()
+      const check = wrapper.get('[data-testid="learn-canvas-check"]').element
+      await wrapper.get('[data-testid="learn-canvas-check-answer"]').setValue('Half an answer')
+      await nextTick()
+      expect(sessionStorage.getItem(DRAFT_KEY)).not.toBeNull()
+      oneShotQuery.mockResolvedValue(workState({ body: { bodyAvailability: 'unavailable', reasonCode: 'evidence_unavailable' }, validity: { policyVersion: 'p', status: 'excluded', measurementEligible: false, masteryEligible: false, exclusionReasons: ['evidence_unavailable'] }, eligibility: 'excluded' }))
+      await wrapper.setProps({ canvas: savedProjection('result_unconfirmed', { postSeal: null, opportunityId: 'opportunity_2', reference: 'check_ref_2', submissionId: 'submission_2' }) })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="learn-canvas-check"]').element).not.toBe(check)
+      await vi.waitFor(() => expect(sessionStorage.getItem(DRAFT_KEY)).toBeNull())
+      expect(getFunctionName(oneShotQuery.mock.calls[0]![0])).toBe('learnV2Responses:getResponseState')
+      expect(oneShotQuery).toHaveBeenCalledWith(expect.anything(), { version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: OPPORTUNITY } })
     })
 
     it('keeps an unsubmitted draft when a remount finds the check still open on the server', async () => {
