@@ -27,6 +27,7 @@ export type CanvasCheckSubmit = { studySessionId: string, expectedSessionRevisio
 export type CanvasCheckBinding = {
   threadId: string
   activityId: string
+  checkReference: string | null
   assessmentOpportunityId: string | null
   assessmentSubmissionId: string | null
   submissionId: string | null
@@ -48,7 +49,7 @@ export type CanvasCheckProjection = {
   responseSpec?: { kind: string } | null
   assessment?: {
     assessmentOpportunityId: string, phase: string, submissionId?: string | null, currentEligibility?: string,
-    checkTiming?: unknown, assessmentPurpose?: unknown, reasonCode?: string | null, observations?: unknown
+    checkReference?: string | null, checkTiming?: unknown, assessmentPurpose?: unknown, reasonCode?: string | null, observations?: unknown
   } | null
   checkReceipt?: unknown
 } | null | undefined
@@ -109,9 +110,13 @@ export function bindCanvasCheckProjection(canvas: CanvasCheckProjection): Canvas
   const question = !receipt && phase === 'test_open' && canvas.status !== 'blocked' && canvas.responseSpec?.kind === 'bounded_rubric' && canvas.responsePrompt?.trim()
     ? [canvas.declaredStimulus, canvas.responsePrompt].filter(Boolean).join('\n\n') : null
   const assessmentSubmissionId = assessment?.submissionId ?? null
+  const assessmentCheckReference = typeof assessment?.checkReference === 'string'
+    && assessment.checkReference.length > 0 && assessment.checkReference.length <= 256
+    ? assessment.checkReference : null
   return {
     threadId: canvas.thread.id,
     activityId: canvas.activity.id,
+    checkReference: receipt?.reference ?? assessmentCheckReference,
     assessmentOpportunityId,
     assessmentSubmissionId,
     submissionId: receipt?.submissionId ?? assessmentSubmissionId,

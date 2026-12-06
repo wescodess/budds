@@ -11,6 +11,11 @@ function purposeField(purpose: CheckPurpose | null) {
   return purpose ? { assessmentPurpose: purpose } : {}
 }
 
+function defaultCheckReference(opportunityId: string) {
+  const suffix = /^opportunity_(.+)$/.exec(opportunityId)?.[1] ?? opportunityId
+  return `check_ref_${suffix}`
+}
+
 function timingField(timing: CheckTiming | null) {
   return timing ? { checkTiming: learnCanvasCheckTimingSchema.parse({ version: LEARN_CANVAS_CHECK_TIMING_VERSION, timing }) } : {}
 }
@@ -43,6 +48,7 @@ export function serverAssessmentCanvas(input: {
   thread?: Thread
   activityId?: string
   opportunityId: string
+  checkReference?: string | null
   phase: LearnAssessmentPhase
   revision?: number
   submissionId?: string | null
@@ -59,6 +65,8 @@ export function serverAssessmentCanvas(input: {
   const awaitingStart = input.awaitingStart === true
   const delivered = !awaitingStart && (input.delivered ?? true)
   const submissionId = input.submissionId ?? null
+  const checkPurpose = input.purpose === undefined ? 'measurement_cold' : input.purpose
+  const checkReference = input.checkReference === undefined ? (checkPurpose ? defaultCheckReference(input.opportunityId) : null) : input.checkReference
   const status = !delivered ? 'blocked'
     : input.phase === 'test_open' ? 'started'
       : input.phase === 'scored_pass' || input.phase === 'scored_fail' ? 'feedback'
@@ -79,7 +87,8 @@ export function serverAssessmentCanvas(input: {
     assessment: {
       assessmentOpportunityId: input.opportunityId, phase: input.phase, revision: input.revision ?? 2,
       ...timingField(input.timing === undefined ? 'this_session' : input.timing),
-      ...purposeField(input.purpose === undefined ? 'measurement_cold' : input.purpose), submissionId,
+      ...purposeField(checkPurpose),
+      ...(checkReference ? { checkReference } : {}), submissionId,
       bodyAvailability: input.bodyAvailability ?? 'unavailable', currentEligibility: input.currentEligibility ?? 'unknown',
       reasonCode: awaitingStart ? 'awaiting_start' : delivered ? null : 'not_admitted',
       ...(delivered || awaitingStart ? {} : { observations: 'no_observations' as const }),
@@ -136,6 +145,7 @@ export function serverSavedCheckCanvas(input: {
     savedResponse: receipt.confidence !== undefined && payload?.kind === 'text' ? { response: payload.text, confidence: receipt.confidence } : null,
     ...(!recoverable ? { assessment: { assessmentOpportunityId: input.opportunityId, phase: input.phase, revision: 3,
       submissionId: receipt.submissionId, bodyAvailability: receipt.body.bodyAvailability, currentEligibility: 'eligible', reasonCode: null,
-      ...(receipt.checkTiming ? { checkTiming: receipt.checkTiming } : {}), ...purposeField(receipt.assessmentPurpose ?? null) } } : {}),
+      ...(receipt.checkTiming ? { checkTiming: receipt.checkTiming } : {}), ...purposeField(receipt.assessmentPurpose ?? null),
+      ...(receipt.assessmentPurpose ? { checkReference: receipt.reference } : {}) } } : {}),
   }
 }

@@ -554,6 +554,8 @@ test.each([true, false])('Canvas-native saved receipts survive Today capability 
     expect(canvas?.checkReceipt).toMatchObject({ state: 'result_ready', reference: opportunity.delayedCheckId,
       submissionId: accepted.submissionId, assessmentPurpose: 'measurement_cold', result: scored.result })
     expect(canvas?.assessment?.phase).toBe(awarded ? 'scored_pass' : 'scored_fail')
+    expect(canvas?.assessment?.checkReference).toBe(opportunity.delayedCheckId)
+    expect(canvas?.assessment?.checkReference).toBe(canvas?.checkReceipt?.reference)
     expect(canvas?.checkReceipt).not.toHaveProperty('checkTiming')
     expect(canvas?.checkReceipt?.postSealReference).toEqual(postSealReference)
     expect(canvas?.assessment).not.toHaveProperty('checkTiming')
@@ -951,6 +953,7 @@ test.each([
   ['measurement_delayed', 'earlier'], ['retained_transfer', 'retained'],
 ] as const)('Canvas purpose and timing are limited to measurement purposes: %s', async (kind, timing) => {
   const s = await purposeFixture(kind)
+  const opportunity = (await s.t.run(ctx => ctx.db.get(s.prepared.opportunityId)))!
   policy.todayCanvasChecks = true
   const args = { threadId: s.stage.threadId }
   const canvas = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
@@ -959,16 +962,26 @@ test.each([
     : { status: 'started', responsePrompt: s.prompt, assessment: { phase: 'test_open' } })
   if (timing === null) expect(canvas?.assessment).not.toHaveProperty('checkTiming')
   else expect(canvas?.assessment?.checkTiming).toEqual({ version: LEARN_CANVAS_CHECK_TIMING_VERSION, timing })
-  if (timing === null) expect(canvas?.assessment).not.toHaveProperty('assessmentPurpose')
-  else expect(canvas?.assessment?.assessmentPurpose).toBe(kind)
+  if (timing === null) {
+    expect(canvas?.assessment).not.toHaveProperty('assessmentPurpose')
+    expect(canvas?.assessment).not.toHaveProperty('checkReference')
+  } else {
+    expect(canvas?.assessment?.assessmentPurpose).toBe(kind)
+    expect(canvas?.assessment?.checkReference).toBe(opportunity.delayedCheckId)
+  }
   const delivered = await s.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...args, idempotencyKey: 'canvas_purpose_timing_1234567890' })
   expect(delivered.value?.assessment).toEqual(canvas?.assessment)
   policy.todayCanvasChecks = false
   const off = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
   expect(off?.assessment).toMatchObject({ phase: 'test_open' })
   expect(off?.assessment).not.toHaveProperty('checkTiming')
-  if (timing === null) expect(off?.assessment).not.toHaveProperty('assessmentPurpose')
-  else expect(off?.assessment?.assessmentPurpose).toBe(kind)
+  if (timing === null) {
+    expect(off?.assessment).not.toHaveProperty('assessmentPurpose')
+    expect(off?.assessment).not.toHaveProperty('checkReference')
+  } else {
+    expect(off?.assessment?.assessmentPurpose).toBe(kind)
+    expect(off?.assessment?.checkReference).toBe(opportunity.delayedCheckId)
+  }
   const offDelivery = await s.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...args, idempotencyKey: 'canvas_purpose_off_1234567890' })
   expect(offDelivery.value?.assessment).toEqual(off?.assessment)
   policy.responses = false
@@ -977,6 +990,7 @@ test.each([
     const disabled = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
     expect(disabled?.assessment).toMatchObject({ phase: 'test_open' })
     expect(disabled?.assessment).not.toHaveProperty('assessmentPurpose')
+    expect(disabled?.assessment).not.toHaveProperty('checkReference')
     expect(disabled?.checkReceipt).toBeUndefined()
     const disabledDelivery = await s.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...args, idempotencyKey: `canvas_purpose_disabled_${todayCanvasChecks}_1234567890` })
     expect(disabledDelivery.value).toEqual(disabled)
@@ -1289,13 +1303,14 @@ async function readAwaitingCanvas(s: Awaited<ReturnType<typeof awaitingStartFixt
 function canvasSnapshot(s: Awaited<ReturnType<typeof awaitingStartFixture>>, canvas: Awaited<ReturnType<typeof readAwaitingCanvas>>, canonical = false) {
   expect(canvas.thread.id).toBe(s.threadId)
   expect(canvas.assessment?.assessmentOpportunityId).toBe(s.opportunity._id)
+  if (canvas.assessment?.checkReference) expect(canvas.assessment.checkReference).toBe(s.opportunity.delayedCheckId)
   if (canvas.checkReceipt) expect(canvas.checkReceipt.reference).toBe(s.opportunity.delayedCheckId)
   const projection = canonical ? measurementCanonical(canvas) : JSON.stringify(canvas)
   const identities = [
     [s.threadId, '00000000000010096learningThreads'],
     [s.opportunity._id, '10103learnAssessmentOpportunities'],
     [canvas.assessment?.submissionId, '<submission-id>'],
-    [canvas.checkReceipt?.reference, 'sha256:72a7fb29d7e128d0adef343f1c2813fa16741376788ee9a7e85b75b7399d6b7d'],
+    [canvas.checkReceipt?.reference ?? canvas.assessment?.checkReference, 'sha256:72a7fb29d7e128d0adef343f1c2813fa16741376788ee9a7e85b75b7399d6b7d'],
   ] as const
   return identities.reduce((json, [actual, pinned]) => actual ? json.replaceAll(actual, pinned) : json, projection)
 }
@@ -1345,7 +1360,7 @@ test.each(['inside', 'opens_now', 'closes_next'] as const)('C7 awaiting-start: r
   if (window === 'closes_next') await s.t.run(ctx => ctx.db.patch(s.opportunity._id, { closeAt: NOW + 1 }))
   const canvas = await readAwaitingCanvas(s)
   expect(canvas).toMatchObject({ status: 'blocked', responsePrompt: null, responseSpec: null, declaredStimulus: null,
-    savedResponse: null, activity: { primitive: null }, assessment: { phase: 'ready', reasonCode: 'awaiting_start' } })
+    savedResponse: null, activity: { primitive: null }, assessment: { phase: 'ready', reasonCode: 'awaiting_start', checkReference: s.opportunity.delayedCheckId } })
   expect(canvas.assessment).not.toHaveProperty('observations')
   expectSafeCanvas(canvas, s)
   expect(canvasSnapshot(s, { ...canvas, assessment: { ...canvas.assessment!, reasonCode: 'not_admitted', observations: 'no_observations' } }, true))
@@ -1359,7 +1374,7 @@ test.each(['inside', 'opens_now', 'closes_next'] as const)('C7 awaiting-start: r
     idempotencyKey: 'awaiting_start_entry_card_1234567890',
   })).toMatchObject({ kind: 'attached', threadId: s.threadId, replayed: false })
   expect(await s.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: s.threadId }))
-    .toMatchObject({ status: 'started', responsePrompt: s.prompt, assessment: { phase: 'test_open', reasonCode: null } })
+    .toMatchObject({ status: 'started', responsePrompt: s.prompt, assessment: { phase: 'test_open', reasonCode: null, checkReference: s.opportunity.delayedCheckId } })
   expect(await s.t.run(ctx => getLearnSession(ctx, session._id))).toMatchObject({ status: 'in_progress', revision: session.revision + 1 })
   expect(await s.t.run(ctx => ctx.db.query('learnAssessmentExposures').take(8))).toHaveLength(1)
 })
@@ -1368,7 +1383,7 @@ test('C7 awaiting-start: delivered bytes remain stable and saved checks carry re
   const s = await awaitingStartFixture()
   expect(await s.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, s.attach)).toMatchObject({ kind: 'attached' })
   const canvas = await readAwaitingCanvas(s)
-  expect(canvas).toMatchObject({ status: 'started', responsePrompt: s.prompt, assessment: { phase: 'test_open', reasonCode: null } })
+  expect(canvas).toMatchObject({ status: 'started', responsePrompt: s.prompt, assessment: { phase: 'test_open', reasonCode: null, checkReference: s.opportunity.delayedCheckId } })
   expect(canvas.assessment).not.toHaveProperty('observations')
   expect(canvasSnapshot(s, canvas)).toMatchSnapshot('dev delivered projection')
   const activity = (await s.t.run(ctx => ctx.db.get(s.activityId)))!
@@ -1378,7 +1393,9 @@ test('C7 awaiting-start: delivered bytes remain stable and saved checks carry re
   if (acceptance.kind !== 'accepted') throw new Error('Expected an acceptance receipt')
   const saved = await readAwaitingCanvas(s)
   expect(saved.assessment?.submissionId).toBe(acceptance.submissionId)
+  expect(saved.assessment?.checkReference).toBe(s.opportunity.delayedCheckId)
   expect(saved.checkReceipt?.submissionId).toBe(acceptance.submissionId)
+  expect(saved.assessment?.checkReference).toBe(saved.checkReceipt?.reference)
   expect(canvasSnapshot(s, saved)).toMatchSnapshot('Canvas-native saved receipt projection')
 })
 
@@ -1436,6 +1453,7 @@ test.each([false, true])('C7 awaiting-start: responses off retains dev bytes aft
     policy.todayCanvasChecks = todayCanvasChecks
     const canvas = await readAwaitingCanvas(s)
     expect(canvas.assessment).toMatchObject({ reasonCode: 'not_admitted', observations: 'no_observations' })
+    expect(canvas.assessment).not.toHaveProperty('checkReference')
     expect(canvasSnapshot(s, canvas)).toMatchSnapshot(`dev responses off ${todayCanvasChecks}`)
   }
 })

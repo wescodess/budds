@@ -1338,6 +1338,13 @@ function canvasAssessmentPurpose(opportunity: Doc<'learnAssessmentOpportunities'
   return {}
 }
 
+function canvasAssessmentReference(opportunity: Doc<'learnAssessmentOpportunities'>, stored = false) {
+  if ((stored || LEARN_MEASUREMENT_CAPABILITIES.responses) && isLearnCanvasAssessmentPurpose(opportunity.purpose.kind)) {
+    return { checkReference: opportunity.delayedCheckId }
+  }
+  return {}
+}
+
 async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>,
   surface: 'canvas' | 'today_pointer') {
   if (opportunity.userId !== userId || !opportunity.submissionId
@@ -1576,7 +1583,7 @@ type CanvasProjection = Omit<LegacyCanvasProjection, 'session' | 'status'> & {
   assessment?: { assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, phase: Doc<'learnAssessmentOpportunities'>['phase'], revision: number,
     submissionId: Id<'learnResponses'> | null, bodyAvailability: string, currentEligibility: string,
     reasonCode: string | null, observations?: 'no_observations', checkTiming?: LearnCanvasCheckTiming,
-    assessmentPurpose?: LearnCanvasCheckReceipt['assessmentPurpose'] },
+    assessmentPurpose?: LearnCanvasCheckReceipt['assessmentPurpose'], checkReference?: string },
 }
 
 function assessmentPrimitive(prompt: string | undefined) {
@@ -1638,7 +1645,7 @@ async function loadSavedCheckCanvas(ctx: QueryCtx | MutationCtx, userId: string,
     savedResponse: receipt.confidence !== undefined && (payload?.kind === 'text' || payload?.kind === 'source_comparison')
       ? { response: payload.kind === 'text' ? payload.text : encodeSourceComparisonResponse(payload.sourceRef, payload.comparison), confidence: receipt.confidence } : null,
     ...(!recoverable ? { assessment: { assessmentOpportunityId: opportunity._id, phase: opportunity.phase, revision: opportunity.revision,
-      submissionId: response._id, bodyAvailability: receipt.body.bodyAvailability, currentEligibility: response.currentEligibility, reasonCode: null, ...timing, ...assessmentPurpose } } : {}),
+      submissionId: response._id, bodyAvailability: receipt.body.bodyAvailability, currentEligibility: response.currentEligibility, reasonCode: null, ...timing, ...assessmentPurpose, ...canvasAssessmentReference(opportunity, true) } } : {}),
   }
 }
 
@@ -1695,6 +1702,7 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
       ? { response: payload.kind === 'text' ? payload.text : encodeSourceComparisonResponse(payload.sourceRef, payload.comparison), confidence: work.confidence } : null,
     assessment: { assessmentOpportunityId: opportunity._id, phase: opportunity.phase, revision: opportunity.revision,
       ...canvasAssessmentPurpose(opportunity),
+      ...canvasAssessmentReference(opportunity),
       ...await canvasCheckTiming(ctx, userId, opportunity),
       submissionId: opportunity.submissionId ?? null, bodyAvailability: work?.body.bodyAvailability ?? 'unavailable',
       currentEligibility: work?.currentEligibility ?? 'unknown',
