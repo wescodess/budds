@@ -201,7 +201,7 @@ export function validateIgnoredAdvisoryMetadata(ignoredByGhsa, metadata, metadat
     }
 
     const entry = metadata[ghsaId]
-    if (!isPlainObject(entry) || !Array.isArray(entry.manifests)) continue
+    if (!isPlainObject(entry) || !Array.isArray(entry.manifests) || !entry.manifests.every(isNonEmptyString)) continue
 
     const documentedManifests = [...new Set(entry.manifests.map(normalizePosixPath))].sort()
     const missingFromMetadata = actualManifests.filter(item => !documentedManifests.includes(item))
@@ -344,31 +344,36 @@ export async function fetchAdvisory(ghsaId, {
 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
-  let response
   try {
-    response = await fetchImpl(url, { headers, signal: controller.signal })
-  }
-  catch (error) {
-    const reason = error?.name === 'AbortError' ? `timed out after ${timeoutMs}ms` : error.message
-    throw new Error(`Failed to fetch ${ghsaId} from ${url}: ${reason}`, { cause: error })
+    let response
+    try {
+      response = await fetchImpl(url, { headers, signal: controller.signal })
+    }
+    catch (error) {
+      const reason = error?.name === 'AbortError' ? `timed out after ${timeoutMs}ms` : error.message
+      throw new Error(`Failed to fetch ${ghsaId} from ${url}: ${reason}`, { cause: error })
+    }
+
+    if (!response.ok) {
+      const remaining = response.headers?.get?.('x-ratelimit-remaining')
+      const rateLimitHint = (response.status === 403 || response.status === 429) && remaining === '0'
+        ? ' (GitHub API rate limit exhausted; set GITHUB_TOKEN)'
+        : ''
+      throw new Error(`GitHub Advisory API returned HTTP ${response.status} ${response.statusText || ''}`.trim() + ` for ${ghsaId}${rateLimitHint}.`)
+    }
+
+    try {
+      return await response.json()
+    }
+    catch (error) {
+      if (error?.name === 'AbortError') {
+        throw new Error(`Failed to read response body for ${ghsaId} from ${url}: timed out after ${timeoutMs}ms`, { cause: error })
+      }
+      throw new Error(`GitHub Advisory API returned invalid JSON for ${ghsaId}: ${error.message}`, { cause: error })
+    }
   }
   finally {
     clearTimeout(timer)
-  }
-
-  if (!response.ok) {
-    const remaining = response.headers?.get?.('x-ratelimit-remaining')
-    const rateLimitHint = (response.status === 403 || response.status === 429) && remaining === '0'
-      ? ' (GitHub API rate limit exhausted; set GITHUB_TOKEN)'
-      : ''
-    throw new Error(`GitHub Advisory API returned HTTP ${response.status} ${response.statusText || ''}`.trim() + ` for ${ghsaId}${rateLimitHint}.`)
-  }
-
-  try {
-    return await response.json()
-  }
-  catch (error) {
-    throw new Error(`GitHub Advisory API returned invalid JSON for ${ghsaId}: ${error.message}`, { cause: error })
   }
 }
 
@@ -394,7 +399,7 @@ function buildPackagePatterns(pkgName) {
   return {
     sourceMapPath: new RegExp(`(?:^|/)(?:node_modules/(?:\\.pnpm/[^/]+/node_modules/)?)?${escaped}(?:/|$)`, 'i'),
     codeSpecifier: new RegExp(
-      `(?:node_modules[/\\\\](?:\\.pnpm[/\\\\][^/\\\\"'\\s]+[/\\\\]node_modules[/\\\\])?${escaped}(?:[/\\\\]|["'\\s])|(?:\\b(?:from|import)\\s+|\\brequire\\s*\\(\\s*|\\bimport\\s*\\(\\s*)["']${escaped}(?:\\/|["']))`,
+      `(?:node_modules[/\\\\](?:\\.pnpm[/\\\\][^/\\\\"'\\s]+[/\\\\]node_modules[/\\\\])?${escaped}(?:[/\\\\]|["'\\s])|(?:\\b(?:from|import)\\s*|\\brequire\\s*\\(\\s*|\\bimport\\s*\\(\\s*)["']${escaped}(?:\\/|["']))`,
       'i',
     ),
   }
@@ -511,7 +516,11 @@ export function parseArgs(args) {
       if (!isNonEmptyString(next) || next.startsWith('--')) {
         throw new Error('--manifest requires a relative package.json path.')
       }
-      manifestFilter = normalizePosixPath(next)
+      const normalized = path.posix.normalize(normalizePosixPath(next.trim()))
+      if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../') || path.posix.isAbsolute(normalized)) {
+        throw new Error(`--manifest must be a relative path inside the repository (received "${next}").`)
+      }
+      manifestFilter = normalized
       i++
     }
     else {
@@ -554,6 +563,13 @@ export async function run(root, args = [], deps = {}) {
   }
 
   if (bundleDir) {
+    if (manifestFilter && !discoveredManifests.includes(manifestFilter)) {
+      stderr.write(
+        `[audit-advisory-guard] Unknown --manifest "${manifestFilter}". Discovered manifests: ${discoveredManifests.join(', ')}.\n`,
+      )
+      return 1
+    }
+
     const activeChecks = entries
       .filter(entry => !manifestFilter || entry.manifests.includes(manifestFilter))
       .filter(entry => (entry.metadata.disallowedBundlePackages?.length ?? 0) > 0 || (entry.metadata.disallowedBundleMarkers?.length ?? 0) > 0)
@@ -580,8 +596,10 @@ export async function run(root, args = [], deps = {}) {
       return 1
     }
 
-    const checkedPackages = [...new Set(activeChecks.flatMap(check => check.packages))].join(', ')
-    stdout.write(`[audit-advisory-guard] Bundle reachability check passed (${checkedFiles} files in ${bundleDir}; none contained ${checkedPackages}).\n`)
+    const checkedLabels = [...new Set(activeChecks.flatMap(check => (
+      check.packages.length > 0 ? check.packages : [check.advisoryPackage]
+    )))].join(', ')
+    stdout.write(`[audit-advisory-guard] Bundle reachability check passed (${checkedFiles} files in ${bundleDir}; none contained ${checkedLabels}).\n`)
     return 0
   }
 

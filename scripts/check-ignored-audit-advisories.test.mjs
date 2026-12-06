@@ -97,18 +97,21 @@ describe('parseArgs', () => {
     expect(parseArgs([])).toEqual({ metadataOnly: false, bundleDir: null, manifestFilter: null })
     expect(parseArgs(['--metadata-only'])).toEqual({ metadataOnly: true, bundleDir: null, manifestFilter: null })
     expect(parseArgs(['--offline'])).toEqual({ metadataOnly: true, bundleDir: null, manifestFilter: null })
-    expect(parseArgs(['--check-bundle', 'dist/_worker.js', '--manifest', 'package.json'])).toEqual({
+    expect(parseArgs(['--check-bundle', 'dist/_worker.js', '--manifest', './package.json'])).toEqual({
       metadataOnly: false,
       bundleDir: 'dist/_worker.js',
       manifestFilter: 'package.json',
     })
   })
 
-  it('rejects invalid flag combinations and unknown flags', () => {
+  it('rejects invalid flag combinations, path traversal, and unknown flags', () => {
     expect(() => parseArgs(['--unknown'])).toThrow(/Unknown argument/)
     expect(() => parseArgs(['--check-bundle'])).toThrow(/requires a directory path/)
     expect(() => parseArgs(['--manifest', 'package.json'])).toThrow(/together with --check-bundle/)
     expect(() => parseArgs(['--metadata-only', '--check-bundle', 'dist'])).toThrow(/cannot be combined/)
+    expect(() => parseArgs(['--check-bundle', 'dist', '--manifest', '../package.json'])).toThrow(/relative path inside the repository/)
+    expect(() => parseArgs(['--check-bundle', 'dist', '--manifest', '.'])).toThrow(/relative path inside the repository/)
+    expect(() => parseArgs(['--check-bundle', 'dist', '--manifest', '/etc/package.json'])).toThrow(/relative path inside the repository/)
   })
 })
 
@@ -203,6 +206,23 @@ describe('validateIgnoredAdvisoryMetadata', () => {
     const { errors } = validateIgnoredAdvisoryMetadata(ignored, metadata)
     expect(errors).toEqual([
       expect.stringContaining('must document a non-empty "upstreamBlocker"'),
+    ])
+  })
+
+  it('reports a validation error instead of throwing when entry.manifests contains non-string elements', () => {
+    const ignored = new Map([['GHSA-aaaa-bbbb-cccc', ['package.json']]])
+    const metadata = {
+      'GHSA-aaaa-bbbb-cccc': {
+        package: 'picomatch',
+        tracking: '#555',
+        manifests: [null, 42],
+        reason: 'Malformed manifests list.',
+      },
+    }
+
+    const { errors } = validateIgnoredAdvisoryMetadata(ignored, metadata)
+    expect(errors).toEqual([
+      expect.stringContaining('must list at least one manifest path in "manifests"'),
     ])
   })
 })
@@ -393,6 +413,23 @@ describe('fetchAdvisory', () => {
     await expect(
       fetchAdvisory('GHSA-aaaa-bbbb-cccc', { fetchImpl: abortingFetch, token: '', timeoutMs: 10 }),
     ).rejects.toThrow(/timed out after 10ms/)
+
+    const stalledBodyFetch = vi.fn(async (_url, init) => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: { get: () => null },
+      json: () => new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => {
+          const error = new Error('The operation was aborted')
+          error.name = 'AbortError'
+          reject(error)
+        })
+      }),
+    }))
+    await expect(
+      fetchAdvisory('GHSA-aaaa-bbbb-cccc', { fetchImpl: stalledBodyFetch, token: '', timeoutMs: 15 }),
+    ).rejects.toThrow(/Failed to read response body.*timed out after 15ms/)
   })
 })
 
@@ -598,5 +635,87 @@ describe('bundle reachability check', () => {
     })
     expect(code).toBe(0)
     expect(streams.getOut()).toContain('Bundle reachability check skipped')
+  })
+
+  it('normalizes ./-prefixed --manifest and fails closed on unknown manifests', async () => {
+    const root = await createFixtureRepo({
+      rootIgnore: ['GHSA-fc5q-39xc-vjpf'],
+      metadata: {
+        'GHSA-fc5q-39xc-vjpf': {
+          package: 'picomatch',
+          tracking: '#555',
+          manifests: ['package.json'],
+          reason: 'Unreachable in runtime bundle.',
+          disallowedBundlePackages: ['picomatch'],
+        },
+      },
+    })
+
+    const cleanDir = path.join(root, 'dist-clean')
+    await mkdir(cleanDir, { recursive: true })
+    await writeFile(path.join(cleanDir, 'index.mjs'), 'export default {}\n')
+
+    const dotSlashStreams = createBufferStreams()
+    const dotSlashCode = await run(root, ['--check-bundle', 'dist-clean', '--manifest', './package.json'], {
+      stdout: dotSlashStreams.stdout,
+      stderr: dotSlashStreams.stderr,
+    })
+    expect(dotSlashCode).toBe(0)
+    expect(dotSlashStreams.getOut()).toContain('Bundle reachability check passed')
+
+    const unknownStreams = createBufferStreams()
+    const unknownCode = await run(root, ['--check-bundle', 'dist-clean', '--manifest', 'workers/nonexistent/package.json'], {
+      stdout: unknownStreams.stdout,
+      stderr: unknownStreams.stderr,
+    })
+    expect(unknownCode).toBe(1)
+    expect(unknownStreams.getErr()).toContain('Unknown --manifest "workers/nonexistent/package.json"')
+    expect(unknownStreams.getErr()).toContain('package.json')
+  })
+
+  it('detects minified ESM imports and re-exports without whitespace', async () => {
+    const bundleDir = await mkdtemp(path.join(os.tmpdir(), 'budds-minified-bundle-'))
+    tempDirs.push(bundleDir)
+
+    await writeFile(path.join(bundleDir, 'a.mjs'), 'import{isMatch}from"picomatch";export default isMatch\n')
+    await writeFile(path.join(bundleDir, 'b.mjs'), 'export*from"picomatch"\n')
+    await writeFile(path.join(bundleDir, 'c.mjs'), 'import"picomatch"\n')
+
+    const { findings } = await scanBundleDirectory(bundleDir, [{
+      ghsaId: 'GHSA-fc5q-39xc-vjpf',
+      tracking: '#555',
+      advisoryPackage: 'picomatch',
+      packages: ['picomatch'],
+      markers: [],
+    }])
+
+    expect(findings.map(finding => finding.file)).toEqual(['a.mjs', 'b.mjs', 'c.mjs'])
+  })
+
+  it('uses advisoryPackage as fallback label when only disallowedBundleMarkers are configured', async () => {
+    const root = await createFixtureRepo({
+      rootIgnore: ['GHSA-fc5q-39xc-vjpf'],
+      metadata: {
+        'GHSA-fc5q-39xc-vjpf': {
+          package: 'picomatch',
+          tracking: '#555',
+          manifests: ['package.json'],
+          reason: 'Marker-only check.',
+          disallowedBundleMarkers: ['analyzeRepeatedExtglob'],
+        },
+      },
+    })
+
+    const cleanDir = path.join(root, 'dist-marker-only')
+    await mkdir(cleanDir, { recursive: true })
+    await writeFile(path.join(cleanDir, 'index.mjs'), 'export default {}\n')
+
+    const streams = createBufferStreams()
+    const code = await run(root, ['--check-bundle', 'dist-marker-only', '--manifest', 'package.json'], {
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+    })
+    expect(code).toBe(0)
+    expect(streams.getOut()).toContain('none contained picomatch')
   })
 })
