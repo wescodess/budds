@@ -70,6 +70,7 @@ const alternateAuthority = {
   learnV2Retention: ['invalidateReportRows', 'deleteVoidReportRows', 'purgeResponseCopies', 'purgeLegacyObjectiveCopies', 'purgeLegacySourceCopies', 'purgeContentCopies', 'purgeScopedActivityCopies', 'purgeAdaptiveCopies', 'purgeExpiredResponseRejections', 'deleteFolderFoundation', 'purgeSourceEvidence', 'purgeFolderDocumentSources', 'purgeFolderDocumentManifestHeaders', 'purgeFolderManifestFolder'],
   learnV2SessionContent: ['commitSessionContentCandidate', 'deliverStudyWithinBudget', 'publishPilotLesson', 'startStudySession', 'startStudyWithinBudget', 'recordMeaningfulActivityStarted', 'getSessionContent', 'getSessionContentDelivery', 'executeSessionContentGeneration'],
   learnV2SourceActions: ['fetchSource', 'fetchAndPrepareSourceForReview'],
+  learnV2Teaching: ['projectSession', 'getTreatmentSessionContentInput', 'transitionTreatmentSessionContentJob', 'recoverTreatmentSessionContentJob', 'executeTreatmentSessionContentGeneration'],
   learnV2Today: ['recordPresentationWithinBudget'],
   quizAnswerAssessments: ['listPendingForAttempt', 'listPendingForShadowAttempt', 'claimBatch', 'recordAvailable', 'recordUnavailable',
     'claimShadowBatch', 'recordShadowAvailable', 'recordShadowUnavailable'],
@@ -1621,7 +1622,7 @@ test('all registered Convex generators and reads use the shared boundary or a re
   }
   expect(secondaryProbes).toBeGreaterThan(100)
   expect(raw.sort()).toEqual(expected.sort())
-  expect(sessionContentWriters.sort()).toEqual(['learnAdaptiveCanvas', 'learnV2SessionContent', 'learnV2SessionContent', 'lib/learnV2DelayedDelivery'])
+  expect(sessionContentWriters.sort()).toEqual(['learnAdaptiveCanvas', 'learnV2SessionContent', 'learnV2SessionContent', 'learnV2SessionContent', 'learnV2SessionContent', 'lib/learnV2DelayedDelivery'])
   expect(guardedRegistrations.sort().join('\n\n')).toMatchSnapshot()
 })
 

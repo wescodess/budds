@@ -23,7 +23,7 @@ import { z } from 'zod'
 import { learnIdSchema } from '../shared/learn-v2-responses'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
-import { mutation, pilotInternalMutation, pilotMutation, query, type MutationCtx } from './lib/pilotSpaceFunctions'
+import { mutation, pilotInternalMutation, pilotMutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { LEARN_V2_SCHEDULER_VERSION, rescheduleStudySessions, scheduleStudyPlan, type SchedulingPriority, type StudyPlanSchedulingInput } from '../shared/learn-v2-scheduling'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
@@ -31,6 +31,9 @@ import { getScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { matchesLegacyFingerprint } from './lib/learnV2ResponsePrivacy'
 import { sourceSupportsGeneration } from './lib/learnV2BackingSource'
 import { disclosureLiterals, planSummary, projectFields, projectPlan } from './lib/learnV2AssessmentDisclosure'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
+import type { StoredLearnTeachingExecutionRef } from './lib/learnV2TeachingExecution'
+import type { VersionedTeachingTxGuard } from './lib/learnV2TeachingSlice4Guards'
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128
 const MAX_OBJECTIVES = 15
@@ -86,6 +89,7 @@ async function scheduleOrderedSessionContentJobs(
     expectedVoidRevision: number
     expectedBlueprintRecordRevision: number | undefined
     now: number
+    teachingExecutionRef?: StoredLearnTeachingExecutionRef
     sessions: Array<{
       id: Id<'studySessions'>
       objectiveId: Id<'learnObjectives'>
@@ -124,6 +128,7 @@ async function scheduleOrderedSessionContentJobs(
       providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true',
       providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined,
       providerPolicyVersion: 'learn-v2.session-content-provider.v1',
+      ...(params.teachingExecutionRef ? { teachingExecutionRef: params.teachingExecutionRef } : {}),
       createdAt: params.now,
       updatedAt: params.now,
     })
@@ -131,7 +136,10 @@ async function scheduleOrderedSessionContentJobs(
   }
   const [firstJobId, secondJobId] = created
   if (!firstJobId) return
-  await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, {
+  const targetAction = params.teachingExecutionRef
+    ? internal.learnV2Teaching.executeTreatmentSessionContentGeneration
+    : internal.learnV2SessionContent.executeSessionContentGeneration
+  await ctx.scheduler.runAfter(0, targetAction, {
     tokenIdentifier: params.userId,
     jobId: firstJobId,
     expectedRevision: 1,
@@ -139,7 +147,7 @@ async function scheduleOrderedSessionContentJobs(
   if (secondJobId) {
     const fallbackScheduledId = await ctx.scheduler.runAfter(
       INITIAL_SESSION_GENERATION_FALLBACK_MS,
-      internal.learnV2SessionContent.executeSessionContentGeneration,
+      targetAction,
       {
         tokenIdentifier: params.userId,
         jobId: secondJobId,
@@ -184,27 +192,58 @@ async function requireLiveVoid(ctx: MutationCtx, userId: string, id: Id<'learnin
   if (!folder) throw new Error('Learning Void folder not found')
   return row
 }
-async function replay(ctx: MutationCtx, userId: string, key: string, requestFingerprint: string) {
+type ReplayOutcome =
+  | { unavailable: true }
+  | { unavailable: false, value: Infer<typeof schedulingReceipt> }
+
+async function replay(
+  ctx: MutationCtx,
+  userId: string,
+  key: string,
+  requestFingerprint: string,
+  guard?: VersionedTeachingTxGuard,
+): Promise<ReplayOutcome | null> {
   const row = await ctx.db.query('learnPlanCommandReceipts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', userId).eq('idempotencyKey', key)).unique()
   if (!row) return null
+  if (!guard) {
+    if (!isLegacyTeachingAllowed([row.teachingExecutionRef])) return { unavailable: true }
+  }
+  else {
+    const priorDecision = guard.resolveContinue({
+      rawRefs: [row.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(row),
+    })
+    if (!priorDecision.allowed) return { unavailable: true }
+  }
   if (!await matchesLegacyFingerprint(row.requestFingerprint, requestFingerprint)) throw new Error('Idempotency key was already used for a different request')
   const scope = await readOwnedVoidScope(ctx, userId, row.learningVoidId)
   if (!scope.folder && !(scope.row.hasTodayAuthorities && ['markExpiredSessionsMissed', 'markStudySessionMissed'].includes(row.command)))
     throw new Error('Learning Void folder not found')
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return projectFields(schedulingReceipt.fields, JSON.parse(row.response))
+  if (!guard) {
+    if (!isLegacyTeachingAllowed([scope.row.teachingExecutionRef])) return { unavailable: true }
+  }
+  else {
+    const replayDecision = guard.resolveContinue({
+      rawRefs: [row.teachingExecutionRef, scope.row.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(row) && !hasStoredPilotScope(scope.row)
+        && (!scope.folder || !hasStoredPilotScope(scope.folder)),
+    })
+    if (!replayDecision.allowed) return { unavailable: true }
+  }
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { unavailable: false, value: projectFields(schedulingReceipt.fields, JSON.parse(row.response)) }
   if (row.response.length > 128_000) throw new Error('Scheduling receipt is unavailable')
   try {
     const result = schedulingReceiptSchema.safeParse(JSON.parse(row.response))
     if (!result.success) throw new Error('Scheduling receipt is unavailable')
-    return projectFields(schedulingReceipt.fields, result.data)
+    return { unavailable: false, value: projectFields(schedulingReceipt.fields, result.data) }
   }
   catch (error) {
     if (!(error instanceof SyntaxError)) throw error
     throw new Error('Scheduling receipt is unavailable', { cause: error })
   }
 }
-async function receipt(ctx: MutationCtx, data: { userId: string, learningVoidId: Id<'learningVoids'>, idempotencyKey: string, command: string, requestFingerprint: string, response: Record<string, unknown>, nowUtcMs: number }) {
-  await ctx.db.insert('learnPlanCommandReceipts', { userId: data.userId, learningVoidId: data.learningVoidId, idempotencyKey: data.idempotencyKey, command: data.command, requestFingerprint: data.requestFingerprint, response: JSON.stringify(data.response), createdAt: data.nowUtcMs })
+async function receipt(ctx: MutationCtx, data: { userId: string, learningVoidId: Id<'learningVoids'>, idempotencyKey: string, command: string, requestFingerprint: string, response: Record<string, unknown>, nowUtcMs: number, teachingExecutionRef?: StoredLearnTeachingExecutionRef }) {
+  await ctx.db.insert('learnPlanCommandReceipts', { userId: data.userId, learningVoidId: data.learningVoidId, idempotencyKey: data.idempotencyKey, command: data.command, requestFingerprint: data.requestFingerprint, response: JSON.stringify(data.response), ...(data.teachingExecutionRef ? { teachingExecutionRef: data.teachingExecutionRef } : {}), createdAt: data.nowUtcMs })
 }
 async function audit(ctx: MutationCtx, data: { userId: string, learningVoidId: Id<'learningVoids'>, studyPlanRevisionId?: Id<'studyPlanRevisions'>, studySessionId?: Id<'studySessions'>, reasonCode: string, details: Record<string, unknown>, nowUtcMs: number }) {
   await ctx.db.insert('learnPlanAuditEvents', { userId: data.userId, learningVoidId: data.learningVoidId, studyPlanRevisionId: data.studyPlanRevisionId, studySessionId: data.studySessionId, reasonCode: data.reasonCode, details: JSON.stringify(data.details), createdAt: data.nowUtcMs })
@@ -216,10 +255,10 @@ async function currentBlueprint(ctx: MutationCtx, userId: string, blueprintRevis
   if (!learningVoid || learningVoid.userId !== userId) throw new Error('Learning Void not found')
   return await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id)
 }
-async function planForVoid(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>, now: number) {
+async function planForVoid(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>, now: number, teachingExecutionRef?: StoredLearnTeachingExecutionRef) {
   const existing = await ctx.db.query('studyPlans').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(2)
   if (existing.length > 1) throw new Error('Study plan identity is ambiguous')
-  return existing[0] ?? { _id: await ctx.db.insert('studyPlans', { userId, learningVoidId, revision: 1, createdAt: now }) }
+  return existing[0] ?? { _id: await ctx.db.insert('studyPlans', { userId, learningVoidId, revision: 1, ...(teachingExecutionRef ? { teachingExecutionRef } : {}), createdAt: now }) }
 }
 async function buildSchedulingInput(ctx: MutationCtx, userId: string, blueprint: Doc<'learnBlueprintRevisions'>, input: Omit<StudyPlanSchedulingInput, 'objectives'>): Promise<StudyPlanSchedulingInput> {
   const objectives = await ctx.db.query('learnObjectives').withIndex('by_userId_and_blueprintRevisionId_and_order', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id)).take(MAX_OBJECTIVES + 1)
@@ -249,16 +288,23 @@ export const createPlanPreview = mutation({
   handler: async (ctx, args) => {
     assertPositiveInteger(args.expectedVoidRevision, 'Expected Learning Void revision'); assertPositiveInteger(args.expectedBlueprintRecordRevision, 'Expected Blueprint record revision'); assertIdempotencyKey(args.idempotencyKey)
     const userId = await requireLearnV2MutationAccess(ctx); const requestFingerprint = fingerprint('createPlanPreview', args)
-    const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
+    const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint)
+    if (prior) {
+      if (prior.unavailable) throw new Error('Learning Void not found')
+      return prior.value
+    }
     const learningVoid = await requireLiveVoid(ctx, userId, args.learningVoidId)
+    if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) throw new Error('Learning Void not found')
     if (learningVoid.status !== 'plan_review' || learningVoid.revision !== args.expectedVoidRevision) throw new Error('Learning Void is not ready for plan preview')
     const blueprint = await currentBlueprint(ctx, userId, args.blueprintRevisionId, learningVoid._id)
+    if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef])) throw new Error('Accepted Blueprint revision not found')
     if (blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Blueprint revision conflict')
     const now = Date.now()
     assertSchedulingPreferences(args.schedulingInput)
     const schedulingInput = await buildSchedulingInput(ctx, userId, blueprint, { ...args.schedulingInput, nowUtcMs: now, retainedReviews: [] })
     const result = scheduleStudyPlan(schedulingInput)
     const existingPlans = await ctx.db.query('studyPlans').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoid._id)).take(2)
+    if (existingPlans.some(row => !isLegacyTeachingAllowed([row.teachingExecutionRef]))) throw new Error('Learning Void not found')
     if (existingPlans.length > 0) throw new Error('Initial plan preview already exists; use editPlanPreview')
     const plan = await planForVoid(ctx, userId, learningVoid._id, now)
     const latest = await ctx.db.query('studyPlanRevisions').withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', plan._id)).order('desc').first()
@@ -277,14 +323,20 @@ export const editPlanPreview = mutation({
   handler: async (ctx, args) => {
     assertPositiveInteger(args.expectedPlanRecordRevision, 'Expected plan record revision'); assertPositiveInteger(args.expectedVoidRevision, 'Expected Learning Void revision'); assertPositiveInteger(args.expectedBlueprintRecordRevision, 'Expected Blueprint record revision'); assertIdempotencyKey(args.idempotencyKey)
     const userId = await requireLearnV2MutationAccess(ctx); const requestFingerprint = fingerprint('editPlanPreview', args)
-    const source = await ctx.db.get(args.studyPlanRevisionId); if (!source || source.userId !== userId) throw new Error('Study-plan preview not found')
-    const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
+    const source = await ctx.db.get(args.studyPlanRevisionId); if (!source || source.userId !== userId || !isLegacyTeachingAllowed([source.teachingExecutionRef])) throw new Error('Study-plan preview not found')
+    const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint)
+    if (prior) {
+      if (prior.unavailable) throw new Error('Study-plan preview not found')
+      return prior.value
+    }
     const learningVoid = await requireLiveVoid(ctx, userId, source.learningVoidId)
+    if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) throw new Error('Study-plan preview not found')
     if (learningVoid.status !== 'plan_review' || learningVoid.revision !== args.expectedVoidRevision || source.status !== 'draft' || source.recordRevision !== args.expectedPlanRecordRevision) throw new Error('Plan preview is not ready for editing')
     const latest = await ctx.db.query('studyPlanRevisions').withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', source.studyPlanId)).order('desc').first()
-    if (!latest || latest._id !== source._id) throw new Error('Plan preview is not the latest draft')
+    if (!latest || !isLegacyTeachingAllowed([latest.teachingExecutionRef]) || latest._id !== source._id) throw new Error('Plan preview is not the latest draft')
     if (!source.blueprintRevisionId) throw new Error('Plan preview is missing its Blueprint pin')
     const blueprint = await currentBlueprint(ctx, userId, source.blueprintRevisionId, learningVoid._id)
+    if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef])) throw new Error('Study-plan preview not found')
     if (blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Blueprint revision conflict')
     assertSchedulingPreferences(args.schedulingInput)
     const now = Date.now(); const schedulingInput = await buildSchedulingInput(ctx, userId, blueprint, { ...args.schedulingInput, nowUtcMs: now, retainedReviews: [] }); const result = scheduleStudyPlan(schedulingInput)
@@ -304,14 +356,20 @@ export const acceptPlanPreview = mutation({
     assertPositiveInteger(args.expectedVoidRevision, 'Expected Learning Void revision'); assertPositiveInteger(args.expectedPlanRecordRevision, 'Expected plan record revision'); assertIdempotencyKey(args.idempotencyKey)
     const userId = await requireLearnV2MutationAccess(ctx); const requestFingerprint = fingerprint('acceptPlanPreview', args)
     const planRevision = await ctx.db.get(args.studyPlanRevisionId)
-    if (!planRevision || planRevision.userId !== userId) throw new Error('Study-plan preview not found')
-    const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
+    if (!planRevision || planRevision.userId !== userId || !isLegacyTeachingAllowed([planRevision.teachingExecutionRef])) throw new Error('Study-plan preview not found')
+    const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint)
+    if (prior) {
+      if (prior.unavailable) throw new Error('Study-plan preview not found')
+      return prior.value
+    }
     const learningVoid = await requireLiveVoid(ctx, userId, planRevision.learningVoidId)
+    if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) throw new Error('Study-plan preview not found')
     if (learningVoid.status !== 'plan_review' || learningVoid.revision !== args.expectedVoidRevision || planRevision.status !== 'draft' || planRevision.feasibility !== 'feasible' || planRevision.recordRevision !== args.expectedPlanRecordRevision) throw new Error('Plan preview is not ready for acceptance')
     const latest = await ctx.db.query('studyPlanRevisions').withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', planRevision.studyPlanId)).order('desc').first()
-    if (!latest || latest._id !== planRevision._id) throw new Error('Plan preview is not the latest plan revision')
+    if (!latest || !isLegacyTeachingAllowed([latest.teachingExecutionRef]) || latest._id !== planRevision._id) throw new Error('Plan preview is not the latest plan revision')
     if (!planRevision.blueprintRevisionId) throw new Error('Plan preview is missing its Blueprint pin')
     const blueprint = await currentBlueprint(ctx, userId, planRevision.blueprintRevisionId, learningVoid._id)
+    if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef])) throw new Error('Study-plan preview not found')
     if (blueprint.recordRevision !== planRevision.blueprintRecordRevision) throw new Error('Blueprint revision conflict')
     const pinnedInput = JSON.parse(planRevision.inputSnapshot ?? '{}') as StudyPlanSchedulingInput
     const currentObjectives = await ctx.db.query('learnObjectives').withIndex('by_userId_and_blueprintRevisionId_and_order', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id)).take(MAX_OBJECTIVES + 1)
@@ -391,7 +449,11 @@ const bulkExpiryOperation = {
     const now = Date.now()
     const userId = await requireLearnV2MutationAccess(ctx); const requestFingerprint = fingerprint('markExpiredSessionsMissed', args)
     await assertUnloadedPilotRoots(ctx, userId, [{ table: 'learningVoids', id: args.learningVoidId }])
-    const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
+    const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint)
+    if (prior) {
+      if (prior.unavailable) throw new Error('Learning Void not found')
+      return prior.value
+    }
     let learningVoid: Doc<'learningVoids'>
     let folder: Doc<'folders'> | null
     try {
@@ -402,6 +464,7 @@ const bulkExpiryOperation = {
       throw error
     }
     assertStoredOrdinaryScope(learningVoid)
+    if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) throw new Error('Learning Void not found')
     if (!folder && !learningVoid.hasTodayAuthorities) throw new Error('Learning Void folder not found')
     if (!bounded && (learningVoid.hasTodayAuthorities || learningVoid.hasWorkPlanPins)) {
       try { return await ctx.runMutation(internal.learnV2Plans.markExpiredWithinBudget, args) }
@@ -417,10 +480,10 @@ const bulkExpiryOperation = {
     }
     const plans = await ctx.db.query('studyPlans').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoid._id)).take(2)
     const activeRevisionId = plans.length === 1 ? plans[0]!.activeRevisionId : undefined
-    if (!activeRevisionId) throw new Error('Current active Study Plan revision not found')
+    if (!activeRevisionId || !isLegacyTeachingAllowed([plans[0]!.teachingExecutionRef])) throw new Error('Current active Study Plan revision not found')
     const missedSessionIds: Id<'studySessions'>[] = []
     const revision = await ctx.db.get(activeRevisionId)
-    if (!revision || revision.userId !== userId || revision.studyPlanId !== plans[0]!._id) throw new Error('Current active Study Plan revision not found')
+    if (!revision || revision.userId !== userId || revision.studyPlanId !== plans[0]!._id || !isLegacyTeachingAllowed([revision.teachingExecutionRef])) throw new Error('Current active Study Plan revision not found')
     const hasPins = learningVoid.hasWorkPlanPins === true || plans[0]!.hasWorkPlanPins === true
     if (!bounded && (hasPins || plans[0]!.hasCarriedApplications)) {
       try { return await ctx.runMutation(internal.learnV2Plans.markExpiredWithinBudget, args) }
@@ -450,7 +513,7 @@ const bulkExpiryOperation = {
     const carriedIds = new Set(carries.sessions.map(row => row._id))
     const sessions = [...new Map([...currentSessions, ...fixed.checks, ...carries.sessions].map(row => [row._id, row])).values()]
     for (const session of sessions) {
-      if (pinnedSessions.has(session._id)) continue
+      if (pinnedSessions.has(session._id) || !isLegacyTeachingAllowed([session.teachingExecutionRef])) continue
       if (carriedIds.has(session._id)) {
         await expireCarriedSession(ctx, userId, learningVoid._id, session, now)
         continue
@@ -540,6 +603,7 @@ const sessionExpiryOperation = {
       await assertPilotGenerationAllowed(ctx, [{ table: 'studySessions', id: args.studySessionId }], userId)
       throw new Error('Study Session not found')
     }
+    if (!isLegacyTeachingAllowed([session.teachingExecutionRef])) throw new Error('Study Session not found')
     const storedFixed = (LEARN_MEASUREMENT_CAPABILITIES.responses || session.hasCompactState) && isStoredDedicatedLearnCheck(session)
     const addressedCheck = shouldResolveFixedExpiry(session)
     if (addressedCheck && !bounded) {
@@ -552,7 +616,11 @@ const sessionExpiryOperation = {
     const opportunity = addressedCheck ? await ctx.db.get(session.assessmentOpportunityId!) : null
     const work = await resolveStoredMeasurementWork(ctx, { userId, session, assessment: opportunity })
     if (work?.fixed) {
-      const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
+      const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint)
+      if (prior) {
+        if (prior.unavailable) throw new Error('Study Session not found')
+        return prior.value
+      }
       if (session.revision !== args.expectedSessionRevision) throw new Error('Study Session revision conflict')
       const now = Date.now()
       if (now < work.assessment.closeAt) throw new Error('Future Study Session cannot be marked missed')
@@ -562,14 +630,18 @@ const sessionExpiryOperation = {
       return response
     }
     if (addressedCheck && (opportunity?.todayAdmission !== undefined || session.assessmentPurpose === 'measurement_cold')) return schedulingUnavailable
-    const plan = await ctx.db.get(session.studyPlanRevisionId); if (!plan || plan.userId !== userId) throw new Error('Study-plan revision not found')
+    const plan = await ctx.db.get(session.studyPlanRevisionId); if (!plan || plan.userId !== userId || !isLegacyTeachingAllowed([plan.teachingExecutionRef])) throw new Error('Study-plan revision not found')
     const fixed = storedFixed && LEARN_MEASUREMENT_CAPABILITIES.responses
     const legacy = !LEARN_MEASUREMENT_CAPABILITIES.responses && !fixed
     if (!legacy) {
-      const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
+      const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint)
+      if (prior) {
+        if (prior.unavailable) throw new Error('Study Session not found')
+        return prior.value
+      }
     }
     const planRoot = await ctx.db.get(plan.studyPlanId)
-    if (!planRoot || planRoot.userId !== userId) throw new Error('Study-plan revision is not current')
+    if (!planRoot || planRoot.userId !== userId || !isLegacyTeachingAllowed([planRoot.teachingExecutionRef])) throw new Error('Study-plan revision is not current')
     const now = Date.now()
     const pinnedAssessment = opportunity ?? (planRoot.hasWorkPlanPins && session.assessmentOpportunityId ? await ctx.db.get(session.assessmentOpportunityId) : null)
     const pin = pinnedAssessment?.userId === userId
@@ -583,7 +655,11 @@ const sessionExpiryOperation = {
           return schedulingUnavailable
         }
       }
-      const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
+      const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint)
+      if (prior) {
+        if (prior.unavailable) throw new Error('Study Session not found')
+        return prior.value
+      }
       if (session.revision !== args.expectedSessionRevision) throw new Error('Study Session revision conflict')
       if (pinnedAssessment ? now < pinnedAssessment.closeAt : now <= (session.scheduledEndAt ?? session.scheduledStartAt))
         throw new Error('Future Study Session cannot be marked missed')
@@ -605,9 +681,14 @@ const sessionExpiryOperation = {
     if (inactivePlan && !carried && !ended && !(fixed && (opportunity && await readLearnSessionPlanPin(ctx, session, plan)
       || await hasLearnReflowPlanAuthority(ctx, userId, plan)))) throw new Error('Study-plan revision is not current')
     if (legacy) {
-      const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
+      const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint)
+      if (prior) {
+        if (prior.unavailable) throw new Error('Study Session not found')
+        return prior.value
+      }
     }
     const learningVoid = await requireLiveVoid(ctx, userId, plan.learningVoidId)
+    if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) throw new Error('Learning Void not found')
     const assignment = fixed && opportunity?.userId === userId && opportunity.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
     const unavailable = async () => {
       const response = { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const }
@@ -667,12 +748,18 @@ const reflow = {
       await assertPilotGenerationAllowed(ctx, [{ table: 'studyPlanRevisions', id: args.studyPlanRevisionId }], userId)
       throw new Error('Study-plan revision not found')
     }
-    const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
+    if (!isLegacyTeachingAllowed([plan.teachingExecutionRef])) throw new Error('Study-plan revision not found')
+    const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint)
+    if (prior) {
+      if (prior.unavailable) throw new Error('Study-plan revision not found')
+      return prior.value
+    }
     const learningVoid = await requireLiveVoid(ctx, userId, plan.learningVoidId)
+    if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) throw new Error('Learning Void not found')
     if (plan.recordRevision !== args.expectedPlanRecordRevision || !['accepted', 'active'].includes(plan.status)) throw new Error('Study-plan revision conflict')
     const planRoot = await ctx.db.get(plan.studyPlanId)
     if (!planRoot || planRoot.userId !== userId || planRoot.learningVoidId !== learningVoid._id
-      || planRoot.activeRevisionId !== plan._id) throw new Error('Study-plan revision is not current')
+      || planRoot.activeRevisionId !== plan._id || !isLegacyTeachingAllowed([planRoot.teachingExecutionRef])) throw new Error('Study-plan revision is not current')
     const hasPins = learningVoid.hasWorkPlanPins === true || planRoot.hasWorkPlanPins === true
     const resumingConversion = !planRoot.legacyCarriesConverted && planRoot.legacyCarryConversion?.headRevisionId === plan._id
     if (learningVoid.status === 'archived' && (LEARN_MEASUREMENT_CAPABILITIES.responses || hasPins || learningVoid.hasTodayAuthorities))
@@ -710,6 +797,7 @@ const reflow = {
       return schedulingUnavailable
     }
     inventory ??= await readInventory()
+    if (inventory.some(session => !isLegacyTeachingAllowed([session.teachingExecutionRef]))) throw new Error('Study-plan revision not found')
     // Verified live work defers reflow before scheduling.
     const sessions = inventory.filter(session => !isStoredDedicatedLearnCheck(session)
       && (session.status === 'completed' || !session.assessmentOpportunityId && !session.workPlanPinId))
@@ -810,8 +898,458 @@ export const getPlanPreview = query({
   returns: v.union(planSummary, v.null()),
   handler: async (ctx, args) => {
     const userId = await requireLearnV2QueryAccess(ctx); const row = await ctx.db.get(args.studyPlanRevisionId)
-    if (!row || row.userId !== userId) return null
+    if (!row || row.userId !== userId || !isLegacyTeachingAllowed([row.teachingExecutionRef])) return null
     const voidRow = await ctx.db.get(row.learningVoidId); const folder = voidRow && await getLiveFolder(ctx, userId, voidRow.folderId)
-    return voidRow?.userId === userId && folder ? projectPlan(row) : null
+    if (!voidRow || voidRow.userId !== userId || !folder || !isLegacyTeachingAllowed([voidRow.teachingExecutionRef])) return null
+    return projectPlan(row)
   },
 })
+
+export async function createPlanPreviewInTx(
+  ctx: MutationCtx,
+  args: {
+    learningVoidId: Id<'learningVoids'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    expectedVoidRevision: number
+    expectedBlueprintRecordRevision: number
+    idempotencyKey: string
+    schedulingInput: Infer<typeof schedulingInputValidator>
+  },
+  userId: string,
+  guard: VersionedTeachingTxGuard,
+): Promise<Infer<typeof schedulingReceipt> | null> {
+  assertPositiveInteger(args.expectedVoidRevision, 'Expected Learning Void revision')
+  assertPositiveInteger(args.expectedBlueprintRecordRevision, 'Expected Blueprint record revision')
+  assertIdempotencyKey(args.idempotencyKey)
+  const requestFingerprint = fingerprint('createPlanPreview', args)
+  const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint, guard)
+  if (prior) return prior.unavailable ? null : prior.value
+  const { row: learningVoid, folder } = await readOwnedVoidScope(ctx, userId, args.learningVoidId)
+  if (!folder) return null
+  const blueprint = await ctx.db.get(args.blueprintRevisionId)
+  if (!blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id || blueprint.status !== 'accepted') {
+    throw new Error('Accepted Blueprint revision not found')
+  }
+  const decision = guard.resolveContinue({
+    rawRefs: [learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef],
+    pilotAllows: !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(folder),
+  })
+  if (!decision.allowed || !('teachingExecutionRef' in decision.patch)) return null
+  const teachingExecutionRef = decision.patch.teachingExecutionRef
+  await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id)
+  if (learningVoid.status !== 'plan_review' || learningVoid.revision !== args.expectedVoidRevision) throw new Error('Learning Void is not ready for plan preview')
+  if (blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Blueprint revision conflict')
+  const now = Date.now()
+  assertSchedulingPreferences(args.schedulingInput)
+  const schedulingInput = await buildSchedulingInput(ctx, userId, blueprint, { ...args.schedulingInput, nowUtcMs: now, retainedReviews: [] })
+  const result = scheduleStudyPlan(schedulingInput)
+  const existingPlans = await ctx.db.query('studyPlans').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoid._id)).take(2)
+  if (existingPlans.length > 0) throw new Error('Initial plan preview already exists; use editPlanPreview')
+  const plan = await planForVoid(ctx, userId, learningVoid._id, now, teachingExecutionRef)
+  const latest = await ctx.db.query('studyPlanRevisions').withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', plan._id)).order('desc').first()
+  const revision = (latest?.revision ?? 0) + 1
+  const id = await ctx.db.insert('studyPlanRevisions', {
+    userId, studyPlanId: plan._id, learningVoidId: learningVoid._id, revision, recordRevision: 1, status: 'draft',
+    blueprintRevisionId: blueprint._id, blueprintRecordRevision: blueprint.recordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION,
+    timezone: schedulingInput.timezone, inputSnapshot: JSON.stringify(schedulingInput), resultSnapshot: JSON.stringify(result),
+    feasibility: result.status, teachingExecutionRef, createdAt: now, updatedAt: now,
+  })
+  const response = { _id: id, status: 'draft' as const, revision, recordRevision: 1, feasibility: result.status, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, reasonCodes: result.reasonCodes }
+  await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: id, reasonCode: result.status === 'feasible' ? 'preview_feasible' : 'preview_infeasible', details: { schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: schedulingInput.timezone, offsetPolicy: 'placement_pinned', reasonCodes: result.reasonCodes }, nowUtcMs: now })
+  await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'createPlanPreview', requestFingerprint, response, nowUtcMs: now, teachingExecutionRef })
+  return response
+}
+
+export async function editPlanPreviewInTx(
+  ctx: MutationCtx,
+  args: {
+    studyPlanRevisionId: Id<'studyPlanRevisions'>
+    expectedPlanRecordRevision: number
+    expectedVoidRevision: number
+    expectedBlueprintRecordRevision: number
+    changeReason: 'availability_changed' | 'deadline_changed' | 'session_length_changed'
+    idempotencyKey: string
+    schedulingInput: Infer<typeof schedulingInputValidator>
+  },
+  userId: string,
+  guard: VersionedTeachingTxGuard,
+): Promise<Infer<typeof schedulingReceipt> | null> {
+  assertPositiveInteger(args.expectedPlanRecordRevision, 'Expected plan record revision')
+  assertPositiveInteger(args.expectedVoidRevision, 'Expected Learning Void revision')
+  assertPositiveInteger(args.expectedBlueprintRecordRevision, 'Expected Blueprint record revision')
+  assertIdempotencyKey(args.idempotencyKey)
+  const requestFingerprint = fingerprint('editPlanPreview', args)
+  const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint, guard)
+  if (prior) return prior.unavailable ? null : prior.value
+  const source = await ctx.db.get(args.studyPlanRevisionId)
+  if (!source || source.userId !== userId || !source.blueprintRevisionId) return null
+  const studyPlan = await ctx.db.get(source.studyPlanId)
+  const { row: learningVoid, folder } = await readOwnedVoidScope(ctx, userId, source.learningVoidId)
+  const blueprint = await ctx.db.get(source.blueprintRevisionId)
+  if (!studyPlan || studyPlan.userId !== userId || !folder || !blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id) return null
+  const decision = guard.resolveContinue({
+    rawRefs: [source.teachingExecutionRef, studyPlan.teachingExecutionRef, learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef],
+    pilotAllows: !hasStoredPilotScope(source) && !hasStoredPilotScope(studyPlan)
+      && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(folder),
+  })
+  if (!decision.allowed || !('teachingExecutionRef' in decision.patch)) return null
+  const teachingExecutionRef = decision.patch.teachingExecutionRef
+  if (learningVoid.status !== 'plan_review' || learningVoid.revision !== args.expectedVoidRevision || source.status !== 'draft' || source.recordRevision !== args.expectedPlanRecordRevision) {
+    throw new Error('Plan preview is not ready for editing')
+  }
+  const latest = await ctx.db.query('studyPlanRevisions').withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', source.studyPlanId)).order('desc').first()
+  if (!latest || latest._id !== source._id) throw new Error('Plan preview is not the latest draft')
+  if (blueprint.status !== 'accepted') throw new Error('Accepted Blueprint revision not found')
+  await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id)
+  if (blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Blueprint revision conflict')
+  assertSchedulingPreferences(args.schedulingInput)
+  const now = Date.now()
+  const schedulingInput = await buildSchedulingInput(ctx, userId, blueprint, { ...args.schedulingInput, nowUtcMs: now, retainedReviews: [] })
+  const result = scheduleStudyPlan(schedulingInput)
+  await ctx.db.patch(source._id, { status: 'superseded', recordRevision: (source.recordRevision ?? 0) + 1, updatedAt: now })
+  const id = await ctx.db.insert('studyPlanRevisions', {
+    userId, studyPlanId: source.studyPlanId, learningVoidId: learningVoid._id, revision: source.revision + 1, recordRevision: 1, status: 'draft',
+    parentRevisionId: source._id, changeReason: args.changeReason, blueprintRevisionId: blueprint._id, blueprintRecordRevision: blueprint.recordRevision,
+    schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: schedulingInput.timezone, inputSnapshot: JSON.stringify(schedulingInput),
+    resultSnapshot: JSON.stringify(result), feasibility: result.status, teachingExecutionRef, createdAt: now, updatedAt: now,
+  })
+  const response = { _id: id, status: 'draft' as const, revision: source.revision + 1, recordRevision: 1, feasibility: result.status, parentRevisionId: source._id }
+  await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: id, reasonCode: 'preview_edited', details: { parentRevisionId: source._id, changeReason: args.changeReason, schedulerVersion: LEARN_V2_SCHEDULER_VERSION }, nowUtcMs: now })
+  await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'editPlanPreview', requestFingerprint, response, nowUtcMs: now, teachingExecutionRef })
+  return response
+}
+
+export async function acceptPlanPreviewInTx(
+  ctx: MutationCtx,
+  args: {
+    studyPlanRevisionId: Id<'studyPlanRevisions'>
+    expectedVoidRevision: number
+    expectedPlanRecordRevision: number
+    idempotencyKey: string
+  },
+  userId: string,
+  guard: VersionedTeachingTxGuard,
+): Promise<Infer<typeof schedulingReceipt> | null> {
+  assertPositiveInteger(args.expectedVoidRevision, 'Expected Learning Void revision')
+  assertPositiveInteger(args.expectedPlanRecordRevision, 'Expected plan record revision')
+  assertIdempotencyKey(args.idempotencyKey)
+  const requestFingerprint = fingerprint('acceptPlanPreview', args)
+  const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint, guard)
+  if (prior) return prior.unavailable ? null : prior.value
+  const planRevision = await ctx.db.get(args.studyPlanRevisionId)
+  if (!planRevision || planRevision.userId !== userId || !planRevision.blueprintRevisionId) return null
+  const studyPlan = await ctx.db.get(planRevision.studyPlanId)
+  const { row: learningVoid, folder } = await readOwnedVoidScope(ctx, userId, planRevision.learningVoidId)
+  const blueprint = await ctx.db.get(planRevision.blueprintRevisionId)
+  if (!studyPlan || studyPlan.userId !== userId || !folder || !blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id) return null
+  const decision = guard.resolveContinue({
+    rawRefs: [planRevision.teachingExecutionRef, studyPlan.teachingExecutionRef, learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef],
+    pilotAllows: !hasStoredPilotScope(planRevision) && !hasStoredPilotScope(studyPlan)
+      && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(folder),
+  })
+  if (!decision.allowed || !('teachingExecutionRef' in decision.patch)) return null
+  const teachingExecutionRef = decision.patch.teachingExecutionRef
+  if (learningVoid.status !== 'plan_review' || learningVoid.revision !== args.expectedVoidRevision || planRevision.status !== 'draft' || planRevision.feasibility !== 'feasible' || planRevision.recordRevision !== args.expectedPlanRecordRevision) {
+    throw new Error('Plan preview is not ready for acceptance')
+  }
+  const latest = await ctx.db.query('studyPlanRevisions').withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', planRevision.studyPlanId)).order('desc').first()
+  if (!latest || latest._id !== planRevision._id) throw new Error('Plan preview is not the latest plan revision')
+  if (blueprint.status !== 'accepted') throw new Error('Accepted Blueprint revision not found')
+  await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id)
+  if (blueprint.recordRevision !== planRevision.blueprintRecordRevision) throw new Error('Blueprint revision conflict')
+  const pinnedInput = JSON.parse(planRevision.inputSnapshot ?? '{}') as StudyPlanSchedulingInput
+  const currentObjectives = await ctx.db.query('learnObjectives').withIndex('by_userId_and_blueprintRevisionId_and_order', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id)).take(MAX_OBJECTIVES + 1)
+  if (currentObjectives.length === 0 || currentObjectives.length > MAX_OBJECTIVES || new Set(pinnedInput.objectives?.map(row => row.id)).size !== currentObjectives.length || currentObjectives.some(row => !pinnedInput.objectives?.some(pinned => pinned.id === String(row._id)))) {
+    throw new Error('Plan preview objective scope conflict')
+  }
+  const result = JSON.parse(planRevision.resultSnapshot ?? '{}') as ReturnType<typeof scheduleStudyPlan>
+  if (result.status !== 'feasible' || !Array.isArray(result.placements) || result.placements.length > MAX_SESSIONS) throw new Error('Plan preview result is invalid')
+  const now = Date.now()
+  if (result.placements.some(placement => placement.startUtcMs <= now)) throw new Error('Plan preview contains a past placement')
+  await ctx.db.patch(planRevision._id, { status: 'accepted', recordRevision: (planRevision.recordRevision ?? 0) + 1, acceptedAt: now, updatedAt: now })
+  await ctx.db.patch(learningVoid._id, { status: 'scheduled', revision: learningVoid.revision + 1, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
+  if (learningVoid.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [planRevision.studyPlanId], now)
+  await ctx.db.patch(planRevision.studyPlanId, { activeRevisionId: planRevision._id, reflowAuthority: undefined, hasCarriedApplications: undefined, updatedAt: now })
+  const initialSessionIds: Id<'studySessions'>[] = []
+  for (const placement of result.placements) {
+    initialSessionIds.push(await ctx.db.insert('studySessions', {
+      userId, studyPlanRevisionId: planRevision._id, primaryObjectiveId: placement.objectiveId as Id<'learnObjectives'>,
+      placementId: placement.id, status: 'planned', revision: 1, scheduledStartAt: placement.startUtcMs, scheduledEndAt: placement.endUtcMs,
+      timezone: planRevision.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind,
+      schedulingPriority: placement.priority, schedulerVersion: planRevision.schedulerVersion, teachingExecutionRef,
+    }))
+  }
+  const firstTwo = initialSessionIds.map((id, index) => ({ id, at: result.placements[index]!.startUtcMs })).sort((a, b) => a.at - b.at || String(a.id).localeCompare(String(b.id))).slice(0, 2)
+  const initialSessions: Array<{ id: Id<'studySessions'>, objectiveId: Id<'learnObjectives'>, revision: number, idempotencyKey: string }> = []
+  for (const [index, item] of firstTwo.entries()) {
+    const session = await ctx.db.get(item.id)
+    if (!session) throw new Error('Session shell disappeared')
+    initialSessions.push({ id: session._id, objectiveId: session.primaryObjectiveId, revision: session.revision, idempotencyKey: `session-content:${planRevision._id}:${index}` })
+  }
+  await scheduleOrderedSessionContentJobs(ctx, {
+    userId,
+    learningVoidId: learningVoid._id,
+    blueprintRevisionId: blueprint._id,
+    studyPlanRevisionId: planRevision._id,
+    expectedVoidRevision: learningVoid.revision + 1,
+    expectedBlueprintRecordRevision: blueprint.recordRevision,
+    now,
+    teachingExecutionRef,
+    sessions: initialSessions,
+  })
+  const response = { _id: planRevision._id, status: 'accepted' as const, voidStatus: 'scheduled' as const, sessionCount: result.placements.length, recordRevision: (planRevision.recordRevision ?? 0) + 1 }
+  await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: planRevision._id, reasonCode: 'preview_accepted', details: { blueprintRevisionId: planRevision.blueprintRevisionId, schedulerVersion: planRevision.schedulerVersion, timezone: planRevision.timezone }, nowUtcMs: now })
+  await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'acceptPlanPreview', requestFingerprint, response, nowUtcMs: now, teachingExecutionRef })
+  return response
+}
+
+export async function markStudySessionMissedInTx(
+  ctx: MutationCtx,
+  args: {
+    studySessionId: Id<'studySessions'>
+    expectedSessionRevision: number
+    idempotencyKey: string
+  },
+  userId: string,
+  guard: VersionedTeachingTxGuard,
+): Promise<Infer<typeof schedulingReceipt> | null> {
+  assertPositiveInteger(args.expectedSessionRevision, 'Expected Study Session revision')
+  assertIdempotencyKey(args.idempotencyKey)
+  const requestFingerprint = fingerprint('markStudySessionMissed', args)
+  const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint, guard)
+  if (prior) return prior.unavailable ? null : prior.value
+  const session = await getLearnSession(ctx, args.studySessionId)
+  if (!session || session.userId !== userId) return null
+  const plan = await ctx.db.get(session.studyPlanRevisionId)
+  if (!plan || plan.userId !== userId) return null
+  const planRoot = await ctx.db.get(plan.studyPlanId)
+  if (!planRoot || planRoot.userId !== userId) return null
+  const { row: learningVoid, folder } = await readOwnedVoidScope(ctx, userId, plan.learningVoidId)
+  if (!folder) return null
+  const decision = guard.resolveContinue({
+    rawRefs: [session.teachingExecutionRef, plan.teachingExecutionRef, planRoot.teachingExecutionRef, learningVoid.teachingExecutionRef],
+    pilotAllows: !hasStoredPilotScope(session) && !hasStoredPilotScope(plan)
+      && !hasStoredPilotScope(planRoot) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder),
+  })
+  if (!decision.allowed || !('teachingExecutionRef' in decision.patch)) return null
+  const teachingExecutionRef = decision.patch.teachingExecutionRef
+  if (planRoot.activeRevisionId !== plan._id) throw new Error('Study-plan revision is not current')
+  if (isStoredDedicatedLearnCheck(session)) return schedulingUnavailable
+  if (session.revision !== args.expectedSessionRevision || !['planned', 'ready'].includes(session.status)) {
+    throw new Error('Study Session revision conflict')
+  }
+  const now = Date.now()
+  if ((session.scheduledEndAt ?? session.scheduledStartAt) >= now) throw new Error('Future Study Session cannot be marked missed')
+  const revision = session.revision + 1
+  await patchLearnSession(ctx, session, { status: 'missed', revision, missedAt: now, auditReasonCode: 'session_expired' })
+  const response = { _id: session._id, status: 'missed' as const, revision }
+  await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: plan._id, studySessionId: session._id, reasonCode: 'session_expired', details: { scheduledEndAt: session.scheduledEndAt ?? session.scheduledStartAt }, nowUtcMs: now })
+  await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'markStudySessionMissed', requestFingerprint, response, nowUtcMs: now, teachingExecutionRef })
+  return response
+}
+
+export async function markExpiredSessionsMissedInTx(
+  ctx: MutationCtx,
+  args: { learningVoidId: Id<'learningVoids'>, idempotencyKey: string },
+  userId: string,
+  guard: VersionedTeachingTxGuard,
+): Promise<Infer<typeof schedulingReceipt> | null> {
+  assertIdempotencyKey(args.idempotencyKey)
+  const now = Date.now()
+  const requestFingerprint = fingerprint('markExpiredSessionsMissed', args)
+  const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint, guard)
+  if (prior) return prior.unavailable ? null : prior.value
+  const { row: learningVoid, folder } = await readOwnedVoidScope(ctx, userId, args.learningVoidId)
+  if (!folder) return null
+  const plans = await ctx.db.query('studyPlans').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoid._id)).take(2)
+  const planRoot = plans.length === 1 ? plans[0]! : null
+  const revision = planRoot?.activeRevisionId ? await ctx.db.get(planRoot.activeRevisionId) : null
+  if (!planRoot || !revision || revision.userId !== userId || revision.studyPlanId !== planRoot._id) return null
+  const decision = guard.resolveContinue({
+    rawRefs: [learningVoid.teachingExecutionRef, planRoot.teachingExecutionRef, revision.teachingExecutionRef],
+    pilotAllows: !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(planRoot)
+      && !hasStoredPilotScope(revision) && !hasStoredPilotScope(folder),
+  })
+  if (!decision.allowed || !('teachingExecutionRef' in decision.patch)) return null
+  const teachingExecutionRef = decision.patch.teachingExecutionRef
+  const currentSessions = await readLearnOrdinaryPlanSessions(ctx, userId, revision._id, MAX_SESSIONS)
+  if (currentSessions.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
+  const sessionDecision = guard.resolveContinue({
+    rawRefs: [revision.teachingExecutionRef, ...currentSessions.map(session => session.teachingExecutionRef)],
+    pilotAllows: currentSessions.every(session => !hasStoredPilotScope(session)),
+  })
+  if (!sessionDecision.allowed) return null
+  const missedSessionIds: Id<'studySessions'>[] = []
+  for (const session of currentSessions) {
+    if (isStoredDedicatedLearnCheck(session)) continue
+    if ((session.status === 'planned' || session.status === 'ready') && (session.scheduledEndAt ?? session.scheduledStartAt) < now) {
+      await patchLearnSession(ctx, session, { status: 'missed', revision: session.revision + 1, missedAt: now, auditReasonCode: 'session_expired' })
+      missedSessionIds.push(session._id)
+      await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: revision._id, studySessionId: session._id, reasonCode: 'session_expired', details: { priorStatus: session.status, scheduledEndAt: session.scheduledEndAt ?? session.scheduledStartAt }, nowUtcMs: now })
+    }
+  }
+  const response = { missedSessionIds }
+  await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'markExpiredSessionsMissed', requestFingerprint, response, nowUtcMs: now, teachingExecutionRef })
+  return response
+}
+
+export async function reflowFutureIncompleteInTx(
+  ctx: MutationCtx,
+  args: {
+    studyPlanRevisionId: Id<'studyPlanRevisions'>
+    expectedPlanRecordRevision: number
+    idempotencyKey: string
+  },
+  userId: string,
+  guard: VersionedTeachingTxGuard,
+): Promise<Infer<typeof schedulingReceipt> | null> {
+  assertPositiveInteger(args.expectedPlanRecordRevision, 'Expected plan record revision')
+  assertIdempotencyKey(args.idempotencyKey)
+  const now = Date.now()
+  const requestFingerprint = fingerprint('reflowFutureIncomplete', args)
+  const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint, guard)
+  if (prior) return prior.unavailable ? null : prior.value
+  const plan = await ctx.db.get(args.studyPlanRevisionId)
+  if (!plan || plan.userId !== userId) return null
+  const planRoot = await ctx.db.get(plan.studyPlanId)
+  if (!planRoot || planRoot.userId !== userId || planRoot.learningVoidId !== plan.learningVoidId) return null
+  const { row: learningVoid, folder } = await readOwnedVoidScope(ctx, userId, plan.learningVoidId)
+  if (!folder) return null
+  const blueprint = plan.blueprintRevisionId ? await ctx.db.get(plan.blueprintRevisionId) : null
+  if (plan.blueprintRevisionId && (!blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id)) return null
+  const decision = guard.resolveContinue({
+    rawRefs: [plan.teachingExecutionRef, planRoot.teachingExecutionRef, learningVoid.teachingExecutionRef, ...(blueprint ? [blueprint.teachingExecutionRef] : [])],
+    pilotAllows: !hasStoredPilotScope(plan) && !hasStoredPilotScope(planRoot)
+      && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder)
+      && (!blueprint || !hasStoredPilotScope(blueprint)),
+  })
+  if (!decision.allowed || !('teachingExecutionRef' in decision.patch)) return null
+  const teachingExecutionRef = decision.patch.teachingExecutionRef
+  if (plan.recordRevision !== args.expectedPlanRecordRevision || !['accepted', 'active'].includes(plan.status)) throw new Error('Study-plan revision conflict')
+  if (planRoot.activeRevisionId !== plan._id) throw new Error('Study-plan revision is not current')
+  const storedInput = readReflowSchedulingSnapshot(plan.inputSnapshot)
+  if (!storedInput) return schedulingUnavailable
+  await requireLearnActiveWorkPlan(ctx, userId, plan)
+  const inventory = await readLearnOrdinaryPlanSessions(ctx, userId, plan._id, MAX_SESSIONS, false)
+  if (inventory.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
+  const sessionDecision = guard.resolveContinue({
+    rawRefs: [plan.teachingExecutionRef, ...inventory.map(session => session.teachingExecutionRef)],
+    pilotAllows: inventory.every(session => !hasStoredPilotScope(session)),
+  })
+  if (!sessionDecision.allowed) return null
+  const sessions = inventory.filter(session => !isStoredDedicatedLearnCheck(session)
+    && (session.status === 'completed' || !session.assessmentOpportunityId && !session.workPlanPinId))
+  const validPriorities = new Set<SchedulingPriority>(['overdue_retained_review', 'prerequisite_remediation', 'due_review', 'new_learning', 'optional_enrichment'])
+  const reflowResult = rescheduleStudySessions({
+    version: 'learn-v2.session-reflow-input.v1',
+    nowUtcMs: now,
+    schedulingInput: storedInput,
+    ...(sessions.length !== inventory.length ? { preserveAcceptedReviewTiming: true } : {}),
+    sessions: sessions.map((session, index) => {
+      if (!session.placementId || !session.scheduledEndAt || !session.placementKind || !session.schedulingPriority || !validPriorities.has(session.schedulingPriority as SchedulingPriority)) {
+        throw new Error('Study Session is missing its scheduling pin')
+      }
+      return { id: String(session._id), placementId: session.placementId, objectiveId: String(session.primaryObjectiveId), objectiveOrder: index, kind: session.placementKind, priority: session.schedulingPriority as SchedulingPriority, status: session.status, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt }
+    }),
+  })
+  for (const sessionId of reflowResult.replacedSessionIds) {
+    const session = sessions.find(row => String(row._id) === sessionId)
+    if (!session) throw new Error('Reflow session disappeared')
+    if (session.status !== 'missed') await patchLearnSession(ctx, session, { status: 'needs_reschedule', revision: session.revision + 1, auditReasonCode: 'future_incomplete_reflow' })
+    await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: plan._id, studySessionId: session._id, reasonCode: session.status === 'missed' ? 'missed_session_replacement' : 'future_incomplete_reflow', details: { priorStatus: session.status, scheduledStartAt: session.scheduledStartAt }, nowUtcMs: now })
+  }
+  const successorId = await ctx.db.insert('studyPlanRevisions', {
+    userId, studyPlanId: plan.studyPlanId, learningVoidId: learningVoid._id, revision: plan.revision + 1, recordRevision: 1,
+    status: 'accepted', parentRevisionId: plan._id, changeReason: 'future_incomplete_reflow',
+    blueprintRevisionId: plan.blueprintRevisionId, blueprintRecordRevision: plan.blueprintRecordRevision,
+    schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: storedInput.timezone,
+    inputSnapshot: JSON.stringify({ ...storedInput, nowUtcMs: now }), resultSnapshot: JSON.stringify(reflowResult),
+    feasibility: 'feasible', teachingExecutionRef, createdAt: now, acceptedAt: now, updatedAt: now,
+  })
+  const generationCandidates: Array<{ id: Id<'studySessions'>, objectiveId: Id<'learnObjectives'>, revision: number, scheduledStartAt: number }> = []
+  for (const sessionId of reflowResult.replacedSessionIds) {
+    const session = sessions.find(row => String(row._id) === sessionId)
+    if (!session) throw new Error('Reflow session disappeared')
+    const placement = reflowResult.replacements.find(row => row.id === session.placementId)
+    if (!placement) throw new Error('Future incomplete session has no replacement placement')
+    const successorSessionId = await ctx.db.insert('studySessions', {
+      userId, studyPlanRevisionId: successorId, primaryObjectiveId: session.primaryObjectiveId, placementId: placement.id,
+      status: 'planned', revision: 1, scheduledStartAt: placement.startUtcMs, scheduledEndAt: placement.endUtcMs,
+      timezone: storedInput.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind,
+      schedulingPriority: placement.priority, schedulerVersion: LEARN_V2_SCHEDULER_VERSION,
+      auditReasonCode: 'future_incomplete_reflow', teachingExecutionRef,
+    })
+    generationCandidates.push({ id: successorSessionId, objectiveId: session.primaryObjectiveId, revision: 1, scheduledStartAt: placement.startUtcMs })
+  }
+  const carriedStatuses = new Set(['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', 'needs_reschedule'])
+  for (const sessionId of reflowResult.preservedSessionIds) {
+    const session = sessions.find(row => String(row._id) === sessionId)
+    if (!session || session.scheduledEndAt === undefined || session.scheduledEndAt <= now || !carriedStatuses.has(session.status)) continue
+    const successorSessionId = await ctx.db.insert('studySessions', {
+      userId, studyPlanRevisionId: successorId, primaryObjectiveId: session.primaryObjectiveId, placementId: session.placementId,
+      status: session.status === 'ready' ? 'planned' : session.status, revision: session.status === 'ready' ? 1 : session.revision,
+      scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt, timezone: session.timezone,
+      offsetMinutes: session.offsetMinutes, placementKind: session.placementKind, schedulingPriority: session.schedulingPriority,
+      schedulerVersion: session.schedulerVersion,
+      auditReasonCode: session.status === 'ready' ? 'ready_content_regeneration_required' : 'preserved_during_reflow',
+      teachingExecutionRef,
+    })
+    if (session.status === 'ready' || session.status === 'planned') {
+      generationCandidates.push({ id: successorSessionId, objectiveId: session.primaryObjectiveId, revision: session.status === 'ready' ? 1 : session.revision, scheduledStartAt: session.scheduledStartAt })
+    }
+  }
+  if (plan.blueprintRevisionId) {
+    const ordered = generationCandidates.sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || String(a.id).localeCompare(String(b.id))).slice(0, 2)
+    await scheduleOrderedSessionContentJobs(ctx, {
+      userId,
+      learningVoidId: learningVoid._id,
+      blueprintRevisionId: plan.blueprintRevisionId,
+      studyPlanRevisionId: successorId,
+      expectedVoidRevision: learningVoid.revision,
+      expectedBlueprintRecordRevision: plan.blueprintRecordRevision,
+      now,
+      teachingExecutionRef,
+      sessions: ordered.map(session => ({
+        id: session.id,
+        objectiveId: session.objectiveId,
+        revision: session.revision,
+        idempotencyKey: `session-content:${successorId}:${session.id}`,
+      })),
+    })
+  }
+  await ctx.db.patch(plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
+  await ctx.db.patch(planRoot._id, {
+    activeRevisionId: successorId,
+    reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId),
+    updatedAt: now,
+  })
+  const response = {
+    successorPlanRevisionId: successorId,
+    changedSessionIds: reflowResult.replacedSessionIds,
+    preservedSessionIds: reflowResult.preservedSessionIds,
+    recordRevision: 1,
+  }
+  await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: successorId, reasonCode: 'future_incomplete_reflow_accepted', details: { ...response, parentRevisionId: plan._id }, nowUtcMs: now })
+  await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'reflowFutureIncomplete', requestFingerprint, response, nowUtcMs: now, teachingExecutionRef })
+  return response
+}
+
+export async function getPlanPreviewInTx(
+  ctx: QueryCtx,
+  studyPlanRevisionId: Id<'studyPlanRevisions'>,
+  userId: string,
+  guard: VersionedTeachingTxGuard,
+) {
+  const row = await ctx.db.get(studyPlanRevisionId)
+  if (!row || row.userId !== userId) return null
+  const studyPlan = await ctx.db.get(row.studyPlanId)
+  const voidRow = await ctx.db.get(row.learningVoidId)
+  const folder = voidRow ? await getLiveFolder(ctx, userId, voidRow.folderId) : null
+  if (!studyPlan || studyPlan.userId !== userId || !voidRow || voidRow.userId !== userId || !folder) return null
+  const decision = guard.resolveContinue({
+    rawRefs: [row.teachingExecutionRef, studyPlan.teachingExecutionRef, voidRow.teachingExecutionRef],
+    pilotAllows: !hasStoredPilotScope(row) && !hasStoredPilotScope(studyPlan)
+      && !hasStoredPilotScope(voidRow) && !hasStoredPilotScope(folder),
+  })
+  return decision.allowed ? projectPlan(row) : null
+}

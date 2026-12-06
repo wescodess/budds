@@ -1,7 +1,7 @@
 import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { getLearnSession } from './lib/learnV2SessionStates'
 import { v } from 'convex/values'
-import { internalMutation, internalQuery, query } from './lib/pilotSpaceFunctions'
+import { internalMutation, internalQuery, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import { action } from './_generated/server'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
@@ -9,6 +9,8 @@ import { requireAuth } from './lib/auth'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { getCalendarAccessToken } from './lib/calendarTokenRuntime'
 import { isDedicatedLearnCheck } from './lib/learnV2FixedChecks'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 
 const GOOGLE_EVENTS = 'https://www.googleapis.com/calendar/v3/calendars/primary/events'
 const GOOGLE_FREE_BUSY = 'https://www.googleapis.com/calendar/v3/freeBusy'
@@ -56,6 +58,16 @@ export const getStatus = query({
   },
 })
 
+async function isLegacyCalendarProjection(ctx: QueryCtx | MutationCtx, projection: Doc<'calendarProjections'>) {
+  const session = await getLearnSession(ctx, projection.studySessionId)
+  const plan = projection.studyPlanRevisionId ? await ctx.db.get(projection.studyPlanRevisionId) : null
+  return Boolean(
+    session && session.userId === projection.userId
+    && (!projection.studyPlanRevisionId || (plan && plan.userId === projection.userId))
+    && isLegacyTeachingAllowed([session.teachingExecutionRef, plan?.teachingExecutionRef]),
+  )
+}
+
 export const listProjections = query({
   args: {},
   handler: async (ctx) => {
@@ -63,7 +75,11 @@ export const listProjections = query({
     if (!v2CalendarEnabled()) return []
     const rows = await ctx.db.query('calendarProjections').withIndex('by_userId', q => q.eq('userId', userId)).take(MAX_PROJECTIONS)
     const visible = await outsidePilotSpace(ctx, 'calendarProjections', rows)
-    return visible.map(row => ({
+    const legacyRows = !HAS_APPROVED_LEARN_TEACHING_EPOCHS
+      ? visible
+      : (await Promise.all(visible.map(async row => (await isLegacyCalendarProjection(ctx, row)) ? row : null)))
+          .filter((row): row is Doc<'calendarProjections'> => row !== null)
+    return legacyRows.map(row => ({
       _id: row._id,
       studySessionId: row.studySessionId,
       status: row.status,
@@ -82,11 +98,11 @@ export const getProjectionInput = internalQuery({
     const connection = await ctx.db.query('calendarConnections').withIndex('by_userId', q => q.eq('userId', args.userId)).first()
     if (!connection || !hasRequiredConsent(connection)) throw new Error('Google Calendar re-consent is required')
     const session = await getLearnSession(ctx, args.studySessionId)
-    if (!session || session.userId !== args.userId) throw new Error('Study session not found')
+    if (!session || session.userId !== args.userId || !isLegacyTeachingAllowed([session.teachingExecutionRef])) throw new Error('Study session not found')
     if (isDedicatedLearnCheck(session)) return { kind: 'unavailable' as const, reasonCode: 'fixed_assessment_window', studySessionId: session._id }
     if (!['planned', 'ready'].includes(session.status) || session.scheduledStartAt <= Date.now()) throw new Error('Study session is not eligible for calendar projection')
     const plan = await ctx.db.get(session.studyPlanRevisionId)
-    if (!plan || plan.userId !== args.userId || !['accepted', 'active'].includes(plan.status)) throw new Error('Accepted Study Plan revision not found')
+    if (!plan || plan.userId !== args.userId || !isLegacyTeachingAllowed([plan.teachingExecutionRef]) || !['accepted', 'active'].includes(plan.status)) throw new Error('Accepted Study Plan revision not found')
     const existing = await ctx.db.query('calendarProjections').withIndex('by_userId_and_studySessionId', q => q.eq('userId', args.userId).eq('studySessionId', session._id)).unique()
     return { connection, session, plan, existing }
   },
@@ -99,11 +115,12 @@ export const reserveProjection = internalMutation({
     const connection = await ctx.db.query('calendarConnections').withIndex('by_userId', q => q.eq('userId', args.userId)).first()
     if (!connection || !hasRequiredConsent(connection)) throw new Error('Google Calendar re-consent is required')
     const session = await getLearnSession(ctx, args.studySessionId)
+    if (session && !isLegacyTeachingAllowed([session.teachingExecutionRef])) throw new Error('Study session not found')
     if (session?.userId === args.userId && isDedicatedLearnCheck(session))
       return { kind: 'unavailable' as const, reasonCode: 'fixed_assessment_window', studySessionId: session._id }
     if (!session || session.userId !== args.userId || !['planned', 'ready'].includes(session.status) || session.scheduledStartAt <= Date.now()) throw new Error('Study session is not eligible for calendar projection')
     const plan = await ctx.db.get(session.studyPlanRevisionId)
-    if (!plan || plan.userId !== args.userId || !['accepted', 'active'].includes(plan.status)) throw new Error('Accepted Study Plan revision not found')
+    if (!plan || plan.userId !== args.userId || !isLegacyTeachingAllowed([plan.teachingExecutionRef]) || !['accepted', 'active'].includes(plan.status)) throw new Error('Accepted Study Plan revision not found')
     if (!/^b[0-9a-v]{20,63}$/.test(args.externalEventId)) throw new Error('Google projection identity is invalid')
     const existing = await ctx.db.query('calendarProjections').withIndex('by_userId_and_studySessionId', q => q.eq('userId', args.userId).eq('studySessionId', session._id)).unique()
     if (existing?.status === 'projected') return { kind: 'already_projected' as const, projection: existing }
@@ -156,6 +173,7 @@ export const claimProviderCreate = internalMutation({
   handler: async (ctx, args) => {
     const projection = await ctx.db.get(args.projectionId)
     if (!projection || projection.userId !== args.userId || projection.status !== 'reserving') return false
+    if (HAS_APPROVED_LEARN_TEACHING_EPOCHS && !(await isLegacyCalendarProjection(ctx, projection))) return false
     const connection = projection.calendarConnectionId
       ? await ctx.db.get(projection.calendarConnectionId)
       : null
@@ -176,6 +194,7 @@ export const commitProjection = internalMutation({
   handler: async (ctx, args) => {
     const row = await ctx.db.get(args.projectionId)
     if (!row || row.userId !== args.userId || row.status !== 'creating' || row.providerCreateLeaseToken !== args.leaseToken) return null
+    if (HAS_APPROVED_LEARN_TEACHING_EPOCHS && !(await isLegacyCalendarProjection(ctx, row))) return null
     const now = Date.now()
     const providerUpdatedAt = args.providerVersion ? Date.parse(args.providerVersion) : NaN
     await ctx.db.patch(row._id, { status: 'projected', projectedAt: now, updatedAt: now, lastProviderUpdatedAt: Number.isFinite(providerUpdatedAt) ? providerUpdatedAt : now, providerCreateLeaseToken: undefined, providerCreateLeaseExpiresAt: undefined, providerCreateSettleAfter: undefined, ...(args.providerEtag ? { providerEtag: args.providerEtag } : {}), ...(args.providerVersion ? { providerVersion: args.providerVersion } : {}) })
@@ -188,6 +207,7 @@ export const markProjectionFailed = internalMutation({
   handler: async (ctx, args) => {
     const row = await ctx.db.get(args.projectionId)
     if (!row || row.userId !== args.userId || row.status !== 'creating' || row.providerCreateLeaseToken !== args.leaseToken) return null
+    if (HAS_APPROVED_LEARN_TEACHING_EPOCHS && !(await isLegacyCalendarProjection(ctx, row))) return null
     await ctx.db.patch(row._id, {
       status: 'failed',
       providerCreateLeaseToken: undefined,
@@ -203,6 +223,7 @@ export const markProviderCreateAmbiguous = internalMutation({
   handler: async (ctx, args) => {
     const row = await ctx.db.get(args.projectionId)
     if (!row || row.userId !== args.userId || row.status !== 'creating' || row.providerCreateLeaseToken !== args.leaseToken) return null
+    if (HAS_APPROVED_LEARN_TEACHING_EPOCHS && !(await isLegacyCalendarProjection(ctx, row))) return null
     await ctx.db.patch(row._id, { providerCreateLeaseToken: undefined, providerCreateLeaseExpiresAt: undefined, providerCreateSettleAfter: Date.now() + PROVIDER_CREATE_SETTLE_GRACE_MS, updatedAt: Date.now() })
     return row._id
   },
@@ -213,6 +234,7 @@ export const markProjectionReconciliationNeeded = internalMutation({
   handler: async (ctx, args) => {
     const row = await ctx.db.get(args.projectionId)
     if (!row || row.userId !== args.userId) return null
+    if (HAS_APPROVED_LEARN_TEACHING_EPOCHS && !(await isLegacyCalendarProjection(ctx, row))) return null
     await ctx.db.patch(row._id, { status: 'reconciliation_needed', providerCreateLeaseToken: undefined, providerCreateLeaseExpiresAt: undefined, updatedAt: Date.now() })
     return row._id
   },

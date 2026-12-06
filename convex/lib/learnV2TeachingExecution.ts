@@ -65,6 +65,14 @@ export function toStoredLearnTeachingExecutionRef(
   }
 }
 
+export function optionalTeachingExecutionRef(
+  decision: LearnTeachingDispatchDecision,
+): { teachingExecutionRef: StoredLearnTeachingExecutionRef } | Record<string, never> {
+  return decision.kind === 'treatment'
+    ? { teachingExecutionRef: toStoredLearnTeachingExecutionRef(decision.ref) }
+    : {}
+}
+
 type RootAccountObservation =
   | { readonly kind: 'unobserved' }
   | { readonly kind: 'observed', readonly membership?: ObservedLearnTeachingMembership }
@@ -207,6 +215,39 @@ export function resolveExistingTeaching(args: {
       ...(agreed.kind === 'present' ? { ref: agreed.ref } : {}),
     },
     registration: toDispatchRegistration(args.registration),
+    pilotAllows: args.pilotAllows ?? true,
+    storedWorkAllows: args.storedWorkAllows ?? true,
+  })
+}
+
+/**
+ * Resolves internal worker / callback / recovery continuation with zero overhead
+ * on unstamped capability-off rows and fail-closed verification on any stamped row.
+ */
+export function resolveInternalTeachingContinuation(args: {
+  readonly rawRefs: readonly unknown[]
+  readonly pilotAllows?: boolean
+  readonly storedWorkAllows?: boolean
+}): LearnTeachingDispatchDecision {
+  if (args.rawRefs.every(raw => raw === undefined)) {
+    if (args.pilotAllows === false || args.storedWorkAllows === false) {
+      return { kind: 'unavailable' }
+    }
+    return { kind: 'dev' }
+  }
+  const agreed = agreeingTeachingRef(args.rawRefs)
+  if (agreed.kind !== 'present') return { kind: 'unavailable' }
+  return resolveLearnTeachingDispatch({
+    target: {
+      kind: 'existing',
+      operation: 'continue',
+      surface: 'other',
+      ref: agreed.ref,
+    },
+    registration: {
+      kind: 'internal',
+      adapterVersion: LEARN_TEACHING_CONVEX_ADAPTER_VERSION,
+    },
     pilotAllows: args.pilotAllows ?? true,
     storedWorkAllows: args.storedWorkAllows ?? true,
   })

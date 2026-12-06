@@ -882,7 +882,7 @@ export async function attachReadySessionLegacyInTx(
     if (registration.kind === 'versioned' && (session.assessmentOpportunityId !== undefined || isTestOnlyMeasurementSession(session))) return null
     const replayDecision = resolveExistingTeaching({
       surface: 'canvas',
-      rawRefs: [prior.teachingExecutionRef, thread.teachingExecutionRef, activity.teachingExecutionRef, learningVoid.teachingExecutionRef],
+      rawRefs: [prior.teachingExecutionRef, thread.teachingExecutionRef, activity.teachingExecutionRef, learningVoid.teachingExecutionRef, plan.teachingExecutionRef, session.teachingExecutionRef, content.teachingExecutionRef],
       registration,
       pilotAllows: !hasStoredPilotScope(thread) && !hasStoredPilotScope(learningVoid),
     })
@@ -925,14 +925,15 @@ export async function attachReadySessionLegacyInTx(
     || !currentPlan || blueprint.status !== 'accepted'
     || plan.blueprintRecordRevision !== blueprint.recordRevision || objective.blueprintRevisionId !== blueprint._id) throw new Error('Ready study session is not current')
   if (registration.kind === 'legacy') {
-    if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef], { surface: 'canvas' })) {
+    if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef, stablePlan.teachingExecutionRef, plan.teachingExecutionRef, session.teachingExecutionRef], { surface: 'canvas' })) {
       return canvasUnavailable('unavailable')
     }
   }
   else if (rootDecision.kind === 'treatment') {
-    const parent = agreeingTeachingRef([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef])
+    const parent = agreeingTeachingRef([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef, stablePlan.teachingExecutionRef, plan.teachingExecutionRef, session.teachingExecutionRef])
     if (parent.kind !== 'present' || !sameTeachingExecutionRef(parent.ref, rootDecision.ref)
-      || hasStoredPilotScope(learningVoid) || hasStoredPilotScope(blueprint)) {
+      || hasStoredPilotScope(learningVoid) || hasStoredPilotScope(blueprint)
+      || hasStoredPilotScope(stablePlan) || hasStoredPilotScope(plan) || hasStoredPilotScope(session)) {
       return null
     }
   }
@@ -950,6 +951,17 @@ export async function attachReadySessionLegacyInTx(
     || content.blueprintRevisionId !== blueprint._id || content.objectiveId !== objective._id
     || !content.inputDigest || !content.generatorVersion
     || (session.status === 'in_progress' && (session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision))) throw new Error('Published study content is unavailable')
+  if (registration.kind === 'legacy') {
+    if (!isLegacyTeachingAllowed([content.teachingExecutionRef], { surface: 'canvas' })) {
+      return canvasUnavailable('unavailable')
+    }
+  }
+  else if (rootDecision.kind === 'treatment') {
+    const contentRef = agreeingTeachingRef([content.teachingExecutionRef])
+    if (contentRef.kind !== 'present' || !sameTeachingExecutionRef(contentRef.ref, rootDecision.ref) || hasStoredPilotScope(content)) {
+      return null
+    }
+  }
   if (!(await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id))) throw new Error('Ready Canvas evidence is unavailable')
   const linked = await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id)
   if (linked) {

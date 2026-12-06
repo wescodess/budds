@@ -156,7 +156,7 @@ async function planProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[
   if (roots.length > 1) throw new Error('Learn V2 study plan identity is ambiguous')
   const root = roots[0]
   const enabled = LEARN_MEASUREMENT_CAPABILITIES.responses
-  if (!root) return { root: null, preview: null, accepted: null, sessions: [], brokenCarries: false, incomplete: undefined, ...(enabled ? { fixedChecks: [] } : {}) }
+  if (!root || !isLegacyTeachingAllowed([root.teachingExecutionRef])) return { root: null, preview: null, accepted: null, sessions: [], brokenCarries: false, incomplete: undefined, ...(enabled ? { fixedChecks: [] } : {}) }
   let preview: Doc<'studyPlanRevisions'> | null = null
   let accepted: Doc<'studyPlanRevisions'> | null = null
   const compact = enabled && summaryOnly ? resolveLearnPlanLineage(root) : null
@@ -175,6 +175,9 @@ async function planProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[
     if (accepted && (accepted.userId !== userId || accepted.studyPlanId !== root._id || accepted.learningVoidId !== voidRow._id))
       throw new Error('Learn V2 plan scope is unavailable')
   }
+  if ((preview && !isLegacyTeachingAllowed([preview.teachingExecutionRef])) || (accepted && !isLegacyTeachingAllowed([accepted.teachingExecutionRef]))) {
+    return { root: null, preview: null, accepted: null, sessions: [], brokenCarries: false, incomplete: undefined, ...(enabled ? { fixedChecks: [] } : {}) }
+  }
   const lineage = compact ?? (enabled && accepted ? await readLearnPlanLineage(ctx, root, accepted) : null)
   const legacy = legacyLearnSessionReads(ctx)
   const activeId = lineage?.activeId ?? accepted?._id
@@ -184,9 +187,9 @@ async function planProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[
   const fixed = complete && lineage ? await readLearnFixedPlanChecks(ctx, userId, lineage, legacy, summaryOnly ? 2 : 0) : { checks: [], complete: true }
   const incomplete = !complete || carried.readLimited || !fixed.complete
   return { root: projectFields(planRootSummary.fields, root), preview: preview ? projectPlan(preview, true) : null,
-    accepted: accepted ? projectPlan(accepted, true) : null, sessions: [...sessions, ...carried.sessions].map(row => projectFields(sessionSummary.fields, row)),
+    accepted: accepted ? projectPlan(accepted, true) : null, sessions: [...sessions, ...carried.sessions].filter(row => isLegacyTeachingAllowed([row.teachingExecutionRef])).map(row => projectFields(sessionSummary.fields, row)),
     brokenCarries: carried.skipped, ...(incomplete ? { incomplete: true as const } : {}),
-    ...(enabled ? { fixedChecks: fixed.checks.map(row => ({ ...projectFields(sessionSummary.fields, row),
+    ...(enabled ? { fixedChecks: fixed.checks.filter(row => isLegacyTeachingAllowed([row.teachingExecutionRef])).map(row => ({ ...projectFields(sessionSummary.fields, row),
       assessmentPurpose: row.assessmentPurpose === 'measurement_cold' ? 'measurement_cold' as const : 'measurement_delayed' as const,
       assessmentOpportunityId: row.assessmentOpportunityId! })) } : {}) }
 }
@@ -197,7 +200,7 @@ async function blueprintGenerationProjection(ctx: Parameters<typeof requireLearn
     .withIndex('by_userId_and_learningVoidId_and_type', q => q.eq('userId', userId).eq('learningVoidId', blueprint.learningVoidId).eq('type', 'blueprint_generation'))
     .take(8)
   const job = jobs
-    .filter(row => row.blueprintRevisionId === blueprint._id)
+    .filter(row => row.blueprintRevisionId === blueprint._id && isLegacyTeachingAllowed([row.teachingExecutionRef]))
     .sort((left, right) => (right.updatedAt ?? right._creationTime) - (left.updatedAt ?? left._creationTime))[0]
   if (!job) return null
   return {
@@ -395,10 +398,10 @@ export const getSessionCandidate = query({
     const owned = await ownedVoid(ctx, userId, args.learningVoidId)
     if (!owned) return null
     const session = await getLearnSession(ctx, args.studySessionId)
-    if (!session || session.userId !== userId) return null
+    if (!session || session.userId !== userId || !isLegacyTeachingAllowed([session.teachingExecutionRef])) return null
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses && isStoredDedicatedLearnCheck(session)) return null
     const plan = await ctx.db.get(session.studyPlanRevisionId)
-    if (!plan || plan.userId !== userId || plan.learningVoidId !== owned.row._id) return null
+    if (!plan || plan.userId !== userId || plan.learningVoidId !== owned.row._id || !isLegacyTeachingAllowed([plan.teachingExecutionRef])) return null
     const authority = await readLearnSessionPlanAuthority(ctx, userId, session, plan)
     if (!authority) return null
     if (!plan.blueprintRevisionId) return null
@@ -417,6 +420,7 @@ export const getSessionCandidate = query({
       ? await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id).eq('revision', session.startedSessionContentRevision!)).unique()
       : await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id)).order('desc').first()
     const contentIsPinned = content?.status === 'published'
+      && isLegacyTeachingAllowed([content.teachingExecutionRef])
       && content.studyPlanRevisionId === plan._id
       && content.blueprintRevisionId === blueprint._id
       && content.objectiveId === objective._id

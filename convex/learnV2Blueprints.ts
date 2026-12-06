@@ -15,7 +15,16 @@ import { internalAction } from './_generated/server'
 import { hasLearnV2Access, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { requireLearnV2RootAccess } from './lib/learnV2TeachingRootAccess'
 import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
-import { isLegacyTeachingAllowed, LEGACY_TEACHING_REGISTRATION, observeRootTeachingAccount, resolveChildRootTeaching } from './lib/learnV2TeachingExecution'
+import {
+  isLegacyTeachingAllowed,
+  LEGACY_TEACHING_REGISTRATION,
+  observeRootTeachingAccount,
+  optionalTeachingExecutionRef,
+  resolveChildRootTeaching,
+  resolveExistingTeaching,
+  resolveInternalTeachingContinuation,
+  type LearnTeachingRegistrationMode,
+} from './lib/learnV2TeachingExecution'
 import {
   LEARN_V2_BLUEPRINT_LIMITS,
   parseLearnV2BlueprintAliasCandidate,
@@ -376,6 +385,138 @@ async function activeJob(
   return null
 }
 
+async function resolveBlueprintJobContinuation(
+  ctx: MutationCtx | QueryCtx,
+  job: Doc<'learnJobs'>,
+  preloaded?: { learningVoid?: Doc<'learningVoids'> | null, blueprint?: Doc<'learnBlueprintRevisions'> | null },
+) {
+  const quickRefs = [
+    job.teachingExecutionRef,
+    ...(preloaded?.learningVoid ? [preloaded.learningVoid.teachingExecutionRef] : []),
+    ...(preloaded?.blueprint ? [preloaded.blueprint.teachingExecutionRef] : []),
+  ]
+  if (isLegacyTeachingAllowed(quickRefs)) return { kind: 'dev' as const }
+  const learningVoid = preloaded?.learningVoid ?? await ctx.db.get(job.learningVoidId)
+  const blueprint = preloaded?.blueprint ?? (job.blueprintRevisionId ? await ctx.db.get(job.blueprintRevisionId) : null)
+  if (!learningVoid || learningVoid.userId !== job.userId
+    || !blueprint || blueprint.userId !== job.userId
+    || blueprint.learningVoidId !== learningVoid._id) {
+    return { kind: 'unavailable' as const }
+  }
+  return resolveInternalTeachingContinuation({
+    rawRefs: [job.teachingExecutionRef, blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
+    pilotAllows: !hasStoredPilotScope(job) && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(learningVoid),
+  })
+}
+
+export async function configureBlueprintIntentInTx(
+  ctx: MutationCtx,
+  args: {
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    expectedBlueprintRecordRevision: number
+    desiredOutcome: string
+    mode: BlueprintIntent['mode']
+    desiredDepth: BlueprintIntent['desiredDepth']
+    sourcePolicy: BlueprintIntent['sourcePolicy']
+    targetLocalDate: string | null
+    sessionMinutes: BlueprintIntent['sessionMinutes']
+    idempotencyKey: string
+  },
+  userId: string,
+  registration: LearnTeachingRegistrationMode = LEGACY_TEACHING_REGISTRATION,
+) {
+  assertPositiveRevision(args.expectedBlueprintRecordRevision, 'Expected Blueprint record revision')
+  assertIdempotencyKey(args.idempotencyKey)
+  const desiredOutcome = boundedIntentText(args.desiredOutcome)
+  const normalizedTargetLocalDate = targetLocalDate(args.targetLocalDate)
+  const requestFingerprint = await digest({ command: 'configureBlueprintIntent', ...args, desiredOutcome })
+  const replay = await ctx.db.query('learnLifecycleReceipts')
+    .withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', userId).eq('idempotencyKey', args.idempotencyKey))
+    .unique()
+  if (replay) {
+    if (registration.kind === 'legacy') {
+      if (!isLegacyTeachingAllowed([replay.teachingExecutionRef])) throw new Error('Blueprint revision is unavailable')
+    }
+    else {
+      const priorDecision = resolveExistingTeaching({
+        operation: 'continue',
+        rawRefs: [replay.teachingExecutionRef],
+        registration,
+        pilotAllows: !hasStoredPilotScope(replay),
+      })
+      if (priorDecision.kind !== 'treatment') return null
+    }
+    if (replay.command !== 'configureBlueprintIntent' || replay.requestFingerprint !== requestFingerprint
+      || replay.blueprintRevisionId !== args.blueprintRevisionId || replay.blueprintRecordRevision === undefined) {
+      throw new Error('Idempotency key reuse')
+    }
+    if (registration.kind === 'versioned') {
+      const replayBlueprint = await ctx.db.get(replay.blueprintRevisionId)
+      const replayVoid = await ctx.db.get(replay.learningVoidId)
+      const replayFolder = replayVoid ? await getLiveFolder(ctx, userId, replayVoid.folderId) : null
+      if (!replayBlueprint || replayBlueprint.userId !== userId || !replayVoid || replayVoid.userId !== userId
+        || replayBlueprint.learningVoidId !== replayVoid._id || !replayFolder) return null
+      const replayDecision = resolveExistingTeaching({
+        operation: 'continue',
+        rawRefs: [replay.teachingExecutionRef, replayBlueprint.teachingExecutionRef, replayVoid.teachingExecutionRef],
+        registration,
+        pilotAllows: !hasStoredPilotScope(replay) && !hasStoredPilotScope(replayBlueprint)
+          && !hasStoredPilotScope(replayVoid) && !hasStoredPilotScope(replayFolder),
+      })
+      if (replayDecision.kind !== 'treatment') return null
+    }
+    return { blueprintRevisionId: replay.blueprintRevisionId, recordRevision: replay.blueprintRecordRevision, intent: { version: BLUEPRINT_INTENT_VERSION, desiredOutcome, mode: args.mode, desiredDepth: args.desiredDepth, sourcePolicy: args.sourcePolicy, targetLocalDate: normalizedTargetLocalDate, sessionMinutes: args.sessionMinutes }, replayed: true }
+  }
+  const blueprint = await requireCurrentBlueprint(ctx, userId, args.blueprintRevisionId)
+  const learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
+  let teachingPatch: ReturnType<typeof optionalTeachingExecutionRef> = {}
+  if (registration.kind === 'legacy') {
+    if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) throw new Error('Blueprint revision is unavailable')
+  }
+  else {
+    const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+    if (!folder) return null
+    const decision = resolveExistingTeaching({
+      operation: 'continue',
+      rawRefs: [blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
+      registration,
+      pilotAllows: !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder),
+    })
+    if (decision.kind !== 'treatment') return null
+    teachingPatch = optionalTeachingExecutionRef(decision)
+  }
+  if (!((learningVoid.status === 'draft' && blueprint.status === 'draft') || (learningVoid.status === 'source_review' && blueprint.status === 'source_review'))) throw new Error('Blueprint intent is not editable')
+  if (blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Blueprint revision conflict')
+  if (await activeJob(ctx, userId, blueprint._id)) throw new Error('Blueprint generation is already in progress')
+  const recordRevision = blueprint.recordRevision + 1
+  await ctx.db.patch(blueprint._id, {
+    intentVersion: BLUEPRINT_INTENT_VERSION,
+    desiredOutcome,
+    mode: args.mode,
+    desiredDepth: args.desiredDepth,
+    sourcePolicy: args.sourcePolicy,
+    targetLocalDate: normalizedTargetLocalDate ?? undefined,
+    sessionMinutes: args.sessionMinutes,
+    recordRevision,
+    updatedAt: Date.now(),
+  })
+  await ctx.db.insert('learnLifecycleReceipts', {
+    userId,
+    learningVoidId: learningVoid._id,
+    idempotencyKey: args.idempotencyKey,
+    command: 'configureBlueprintIntent',
+    requestFingerprint,
+    revision: recordRevision,
+    status: blueprint.status,
+    blueprintRevisionId: blueprint._id,
+    blueprintRevisionOrdinal: blueprint.revision,
+    blueprintRecordRevision: recordRevision,
+    ...teachingPatch,
+    createdAt: Date.now(),
+  })
+  return { blueprintRevisionId: blueprint._id, recordRevision, intent: blueprintIntent({ ...blueprint, intentVersion: BLUEPRINT_INTENT_VERSION, desiredOutcome, mode: args.mode, desiredDepth: args.desiredDepth, sourcePolicy: args.sourcePolicy, targetLocalDate: normalizedTargetLocalDate ?? undefined, sessionMinutes: args.sessionMinutes }), replayed: false }
+}
+
 export const configureBlueprintIntent = mutation({
   args: {
     blueprintRevisionId: v.id('learnBlueprintRevisions'),
@@ -391,55 +532,133 @@ export const configureBlueprintIntent = mutation({
   handler: async (ctx, args) => {
     assertPositiveRevision(args.expectedBlueprintRecordRevision, 'Expected Blueprint record revision')
     assertIdempotencyKey(args.idempotencyKey)
-    const desiredOutcome = boundedIntentText(args.desiredOutcome)
-    const normalizedTargetLocalDate = targetLocalDate(args.targetLocalDate)
+    boundedIntentText(args.desiredOutcome)
+    targetLocalDate(args.targetLocalDate)
     const userId = await requireLearnV2MutationAccess(ctx)
-    const requestFingerprint = await digest({ command: 'configureBlueprintIntent', ...args, desiredOutcome })
-    const replay = await ctx.db.query('learnLifecycleReceipts')
-      .withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', userId).eq('idempotencyKey', args.idempotencyKey))
-      .unique()
-    if (replay) {
-      if (replay.command !== 'configureBlueprintIntent' || replay.requestFingerprint !== requestFingerprint
-        || replay.blueprintRevisionId !== args.blueprintRevisionId || replay.blueprintRecordRevision === undefined) {
-        throw new Error('Idempotency key reuse')
-      }
-      if (!isLegacyTeachingAllowed([replay.teachingExecutionRef])) throw new Error('Blueprint revision is unavailable')
-      return { blueprintRevisionId: replay.blueprintRevisionId, recordRevision: replay.blueprintRecordRevision, intent: { version: BLUEPRINT_INTENT_VERSION, desiredOutcome, mode: args.mode, desiredDepth: args.desiredDepth, sourcePolicy: args.sourcePolicy, targetLocalDate: normalizedTargetLocalDate, sessionMinutes: args.sessionMinutes }, replayed: true }
-    }
-    const blueprint = await requireCurrentBlueprint(ctx, userId, args.blueprintRevisionId)
-    const learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
-    if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) throw new Error('Blueprint revision is unavailable')
-    if (!((learningVoid.status === 'draft' && blueprint.status === 'draft') || (learningVoid.status === 'source_review' && blueprint.status === 'source_review'))) throw new Error('Blueprint intent is not editable')
-    if (blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Blueprint revision conflict')
-    if (await activeJob(ctx, userId, blueprint._id)) throw new Error('Blueprint generation is already in progress')
-    const recordRevision = blueprint.recordRevision + 1
-    await ctx.db.patch(blueprint._id, {
-      intentVersion: BLUEPRINT_INTENT_VERSION,
-      desiredOutcome,
-      mode: args.mode,
-      desiredDepth: args.desiredDepth,
-      sourcePolicy: args.sourcePolicy,
-      targetLocalDate: normalizedTargetLocalDate ?? undefined,
-      sessionMinutes: args.sessionMinutes,
-      recordRevision,
-      updatedAt: Date.now(),
-    })
-    await ctx.db.insert('learnLifecycleReceipts', {
-      userId,
-      learningVoidId: learningVoid._id,
-      idempotencyKey: args.idempotencyKey,
-      command: 'configureBlueprintIntent',
-      requestFingerprint,
-      revision: recordRevision,
-      status: blueprint.status,
-      blueprintRevisionId: blueprint._id,
-      blueprintRevisionOrdinal: blueprint.revision,
-      blueprintRecordRevision: recordRevision,
-      createdAt: Date.now(),
-    })
-    return { blueprintRevisionId: blueprint._id, recordRevision, intent: blueprintIntent({ ...blueprint, intentVersion: BLUEPRINT_INTENT_VERSION, desiredOutcome, mode: args.mode, desiredDepth: args.desiredDepth, sourcePolicy: args.sourcePolicy, targetLocalDate: normalizedTargetLocalDate ?? undefined, sessionMinutes: args.sessionMinutes }), replayed: false }
+    const outcome = await configureBlueprintIntentInTx(ctx, args, userId, LEGACY_TEACHING_REGISTRATION)
+    if (!outcome) throw new Error('Blueprint revision is unavailable')
+    return outcome
   },
 })
+
+export async function startBlueprintGenerationInTx(
+  ctx: MutationCtx,
+  args: {
+    learningVoidId: Id<'learningVoids'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    expectedVoidRevision: number
+    expectedBlueprintRecordRevision: number
+    idempotencyKey: string
+  },
+  userId: string,
+  registration: Extract<LearnTeachingRegistrationMode, { kind: 'versioned' }>,
+) {
+  assertPositiveRevision(args.expectedVoidRevision, 'Expected Learning Void revision')
+  assertPositiveRevision(args.expectedBlueprintRecordRevision, 'Expected Blueprint record revision')
+  assertIdempotencyKey(args.idempotencyKey)
+  const requestFingerprint = await digest({ command: 'startBlueprintGeneration', ...args })
+  const replay = await ctx.db.query('learnJobs')
+    .withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', userId).eq('idempotencyKey', args.idempotencyKey))
+    .unique()
+  if (replay) {
+    const priorDecision = resolveExistingTeaching({
+      operation: 'continue',
+      rawRefs: [replay.teachingExecutionRef],
+      registration,
+      pilotAllows: !hasStoredPilotScope(replay),
+    })
+    if (priorDecision.kind !== 'treatment') return null
+    if (replay.type !== BLUEPRINT_JOB_TYPE || replay.requestFingerprint !== requestFingerprint) throw new Error('Idempotency key reuse')
+    const replayVoid = await ctx.db.get(replay.learningVoidId)
+    const replayBlueprint = replay.blueprintRevisionId ? await ctx.db.get(replay.blueprintRevisionId) : null
+    const replayFolder = replayVoid ? await getLiveFolder(ctx, userId, replayVoid.folderId) : null
+    if (!replayVoid || replayVoid.userId !== userId || !replayBlueprint || replayBlueprint.userId !== userId
+      || replayBlueprint.learningVoidId !== replayVoid._id || !replayFolder) return null
+    const replayDecision = resolveExistingTeaching({
+      operation: 'continue',
+      rawRefs: [replay.teachingExecutionRef, replayBlueprint.teachingExecutionRef, replayVoid.teachingExecutionRef],
+      registration,
+      pilotAllows: !hasStoredPilotScope(replay) && !hasStoredPilotScope(replayBlueprint)
+        && !hasStoredPilotScope(replayVoid) && !hasStoredPilotScope(replayFolder),
+    })
+    if (replayDecision.kind !== 'treatment') return null
+    return jobView(replay)
+  }
+  const learningVoid = await ctx.db.get(args.learningVoidId)
+  if (!learningVoid || learningVoid.userId !== userId) return null
+  const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+  if (!folder) return null
+  const blueprint = await ctx.db.get(args.blueprintRevisionId)
+  if (!blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id) return null
+  const decision = resolveExistingTeaching({
+    operation: 'continue',
+    rawRefs: [blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
+    registration,
+    pilotAllows: !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(folder),
+  })
+  if (decision.kind !== 'treatment') return null
+  await requireCurrentBlueprint(ctx, userId, blueprint._id)
+  if (learningVoid.status !== 'source_review' || blueprint.status !== 'source_review') throw new Error('Blueprint is not ready for generation')
+  if (learningVoid.revision !== args.expectedVoidRevision) throw new Error('Learning Void revision conflict')
+  if (blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Blueprint revision conflict')
+  const map = await existingMap(ctx, userId, blueprint._id)
+  if (map.milestones.length > 0 || map.objectives.length > 0) throw new Error('Blueprint revision already has map content')
+  const existingActive = await activeJob(ctx, userId, blueprint._id)
+  if (existingActive) {
+    const activeDecision = resolveExistingTeaching({
+      operation: 'continue',
+      rawRefs: [existingActive.teachingExecutionRef, blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
+      registration,
+      pilotAllows: !hasStoredPilotScope(existingActive) && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(learningVoid),
+    })
+    if (activeDecision.kind !== 'treatment') return null
+    throw new Error('Blueprint generation is already in progress')
+  }
+  const unresolvedProviderOutcome = await ctx.db.query('learnJobs')
+    .withIndex('by_userId_and_blueprintId_and_type_and_status_and_terminalReason', q => q
+      .eq('userId', userId)
+      .eq('blueprintRevisionId', blueprint._id)
+      .eq('type', BLUEPRINT_JOB_TYPE)
+      .eq('status', 'blocked')
+      .eq('terminalReason', 'provider_outcome_unknown'))
+    .first()
+  if (unresolvedProviderOutcome) throw new Error('Blueprint generation has an unresolved provider outcome')
+  const intent = blueprintIntent(blueprint)
+  const sources = await acceptedSources(ctx, userId, blueprint)
+  const reviewed = await reviewedSources(ctx, userId, blueprint, sources)
+  const inputDigest = await generationInputDigest(ctx, userId, blueprint, intent, sources, reviewed)
+  const providerEnabled = process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED === 'true'
+  const providerModel = providerEnabled ? process.env.LEARN_V2_BLUEPRINT_MODEL?.trim() : undefined
+  const now = Date.now()
+  const jobId = await ctx.db.insert('learnJobs', {
+    userId,
+    learningVoidId: learningVoid._id,
+    blueprintRevisionId: blueprint._id,
+    type: BLUEPRINT_JOB_TYPE,
+    status: 'queued',
+    revision: 1,
+    idempotencyKey: args.idempotencyKey,
+    requestFingerprint,
+    inputDigest,
+    expectedVoidRevision: learningVoid.revision,
+    expectedBlueprintRecordRevision: blueprint.recordRevision,
+    attempts: 0,
+    providerEnabled,
+    providerModel: providerModel || undefined,
+    providerPolicyVersion: BLUEPRINT_PROVIDER_POLICY_VERSION,
+    ...optionalTeachingExecutionRef(decision),
+    createdAt: now,
+    updatedAt: now,
+  })
+  const job = await ctx.db.get(jobId)
+  if (!job) throw new Error('Unable to create Blueprint generation job')
+  await ctx.scheduler.runAfter(0, internal.learnV2Blueprints.executeBlueprintGeneration, {
+    tokenIdentifier: userId,
+    jobId,
+    expectedRevision: 1,
+  })
+  return jobView(job)
+}
 
 export const startBlueprintGeneration = mutation({
   args: {
@@ -460,6 +679,7 @@ export const startBlueprintGeneration = mutation({
       .withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', userId).eq('idempotencyKey', args.idempotencyKey))
       .unique()
     if (replay) {
+      if (!isLegacyTeachingAllowed([replay.teachingExecutionRef])) throw new Error('Blueprint generation is unavailable')
       if (replay.type !== BLUEPRINT_JOB_TYPE || replay.requestFingerprint !== requestFingerprint) throw new Error('Idempotency key reuse')
       const replayVoid = await requireLiveVoid(ctx, userId, replay.learningVoidId)
       if (!isLegacyTeachingAllowed([replayVoid.teachingExecutionRef])) throw new Error('Blueprint generation is unavailable')
@@ -484,7 +704,11 @@ export const startBlueprintGeneration = mutation({
     if (blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Blueprint revision conflict')
     const map = await existingMap(ctx, userId, blueprint._id)
     if (map.milestones.length > 0 || map.objectives.length > 0) throw new Error('Blueprint revision already has map content')
-    if (await activeJob(ctx, userId, blueprint._id)) throw new Error('Blueprint generation is already in progress')
+    const existingActive = await activeJob(ctx, userId, blueprint._id)
+    if (existingActive) {
+      if (!isLegacyTeachingAllowed([existingActive.teachingExecutionRef])) throw new Error('Blueprint generation is unavailable')
+      throw new Error('Blueprint generation is already in progress')
+    }
     const unresolvedProviderOutcome = await ctx.db.query('learnJobs')
       .withIndex('by_userId_and_blueprintId_and_type_and_status_and_terminalReason', q => q
         .eq('userId', userId)
@@ -541,18 +765,25 @@ export const leaseBlueprintGeneration = internalMutation({
     assertPositiveRevision(args.expectedRevision, 'Expected job revision')
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE) throw new Error('Blueprint generation job not found')
+    if (job.teachingExecutionRef !== undefined && (await resolveBlueprintJobContinuation(ctx, job)).kind !== 'treatment') {
+      throw new Error('Blueprint generation job not found')
+    }
     if (job.revision !== args.expectedRevision) throw new Error('Blueprint generation job revision conflict')
     const now = Date.now()
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
       await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'access_revoked', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
       return { kind: 'blocked' as const, reason: 'access_revoked' as const }
     }
+    let learningVoid: Doc<'learningVoids'>
     try {
-      await requireLiveVoid(ctx, args.tokenIdentifier, job.learningVoidId)
+      learningVoid = await requireLiveVoid(ctx, args.tokenIdentifier, job.learningVoidId)
     }
     catch {
       await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'source_input_unavailable', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
       return { kind: 'blocked' as const, reason: 'source_input_unavailable' as const }
+    }
+    if ((await resolveBlueprintJobContinuation(ctx, job, { learningVoid })).kind === 'unavailable') {
+      throw new Error('Blueprint generation job not found')
     }
     if (job.status === 'running' && (job.leaseExpiresAt ?? 0) <= now) {
       await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'provider_outcome_unknown', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
@@ -589,6 +820,9 @@ export const beginBlueprintGeneration = internalMutation({
     assertPositiveRevision(args.expectedRevision, 'Expected job revision')
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE) throw new Error('Blueprint generation job not found')
+    if (job.teachingExecutionRef !== undefined && (await resolveBlueprintJobContinuation(ctx, job)).kind !== 'treatment') {
+      throw new Error('Blueprint generation job not found')
+    }
     if (job.revision !== args.expectedRevision) throw new Error('Blueprint generation job revision conflict')
     if (job.status !== 'leased' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Blueprint generation lease unavailable')
     if (!job.blueprintRevisionId) throw new Error('Blueprint generation job is incomplete')
@@ -605,6 +839,9 @@ export const beginBlueprintGeneration = internalMutation({
     catch {
       await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'source_input_unavailable', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: Date.now() })
       return { jobId: job._id, status: 'blocked' as const, revision: job.revision + 1, reason: 'source_input_unavailable' as const }
+    }
+    if ((await resolveBlueprintJobContinuation(ctx, job, { learningVoid, blueprint })).kind === 'unavailable') {
+      throw new Error('Blueprint generation job not found')
     }
     if (learningVoid.status !== 'source_review' || blueprint.status !== 'source_review'
       || learningVoid.revision !== job.expectedVoidRevision || blueprint.recordRevision !== job.expectedBlueprintRecordRevision) {
@@ -647,6 +884,7 @@ export const blockBlueprintGeneration = internalMutation({
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE) throw new Error('Blueprint generation job not found')
+    if ((await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') throw new Error('Blueprint generation job not found')
     if (job.revision !== args.expectedRevision || !['leased', 'running'].includes(job.status)
       || job.leaseToken !== args.leaseToken) throw new Error('Blueprint generation lease unavailable')
     await ctx.db.patch(job._id, {
@@ -672,8 +910,13 @@ export const markBlueprintProviderDispatchStarted = internalMutation({
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
-    if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE
-      || job.status !== 'running' || job.revision !== args.expectedRevision
+    if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE) {
+      throw new Error('Blueprint generation lease unavailable')
+    }
+    if ((await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') {
+      throw new Error('Blueprint generation lease unavailable')
+    }
+    if (job.status !== 'running' || job.revision !== args.expectedRevision
       || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) {
       throw new Error('Blueprint generation lease unavailable')
     }
@@ -705,6 +948,7 @@ export const terminalizeBlueprintGeneration = internalMutation({
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE) return { status: 'gone' as const }
+    if ((await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') return { status: 'gone' as const }
     if (!['queued', 'leased', 'running'].includes(job.status)) return { status: job.status }
     if (job.revision !== args.expectedRevision) return { status: 'superseded' as const }
     if (args.leaseToken !== undefined && job.leaseToken !== args.leaseToken) return { status: 'superseded' as const }
@@ -730,6 +974,7 @@ export const resolveProviderOutcomeUnknown = internalMutation({
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE) throw new Error('Blueprint generation job not found')
+    if ((await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') throw new Error('Blueprint generation job not found')
     if (job.revision !== args.expectedRevision || job.status !== 'blocked' || job.terminalReason !== 'provider_outcome_unknown') {
       throw new Error('Provider outcome is not awaiting review')
     }
@@ -742,13 +987,16 @@ export const recoverExpiredBlueprintJobs = internalMutation({
   args: {},
   handler: async (ctx) => {
     const now = Date.now()
+    let inspected = 0
     let processed = 0
     for (const status of ['running', 'leased'] as const) {
       const jobs = await ctx.db.query('learnJobs')
         .withIndex('by_type_and_status_and_leaseExpiresAt', q => q
           .eq('type', BLUEPRINT_JOB_TYPE).eq('status', status).lte('leaseExpiresAt', now))
-        .take(BLUEPRINT_RECOVERY_BATCH - processed)
+        .take(BLUEPRINT_RECOVERY_BATCH - inspected)
       for (const job of jobs) {
+        inspected += 1
+        if ((await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') continue
         processed += 1
         if (status === 'running' && job.checkpoint === 'provider_dispatch_started') {
           await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'provider_outcome_unknown', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
@@ -762,9 +1010,9 @@ export const recoverExpiredBlueprintJobs = internalMutation({
           await ctx.scheduler.runAfter(0, internal.learnV2Blueprints.executeBlueprintGeneration, { tokenIdentifier: job.userId, jobId: job._id, expectedRevision: revision })
         }
       }
-      if (processed >= BLUEPRINT_RECOVERY_BATCH) break
+      if (inspected >= BLUEPRINT_RECOVERY_BATCH) break
     }
-    if (processed >= BLUEPRINT_RECOVERY_BATCH) await ctx.scheduler.runAfter(0, internal.learnV2Blueprints.recoverExpiredBlueprintJobs, {})
+    if (processed > 0 && inspected >= BLUEPRINT_RECOVERY_BATCH) await ctx.scheduler.runAfter(0, internal.learnV2Blueprints.recoverExpiredBlueprintJobs, {})
     return { processed }
   },
 })
@@ -836,11 +1084,19 @@ export const getBlueprintGenerationInput = internalQuery({
   handler: async (ctx, args) => {
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) throw new Error('Learn V2 access denied')
     const job = await ctx.db.get(args.jobId)
-    if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE || !job.blueprintRevisionId
-      || job.status !== 'running' || job.revision !== args.expectedRevision || job.leaseToken !== args.leaseToken
+    if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE || !job.blueprintRevisionId) {
+      throw new Error('Blueprint generation job not found')
+    }
+    if (job.teachingExecutionRef !== undefined && (await resolveBlueprintJobContinuation(ctx, job)).kind !== 'treatment') {
+      throw new Error('Blueprint generation job not found')
+    }
+    if (job.status !== 'running' || job.revision !== args.expectedRevision || job.leaseToken !== args.leaseToken
       || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Blueprint generation job not found')
     const learningVoid = await requireLiveVoid(ctx, args.tokenIdentifier, job.learningVoidId)
     const blueprint = await requireCurrentBlueprint(ctx, args.tokenIdentifier, job.blueprintRevisionId)
+    if ((await resolveBlueprintJobContinuation(ctx, job, { learningVoid, blueprint })).kind === 'unavailable') {
+      throw new Error('Blueprint generation job not found')
+    }
     if (blueprint.learningVoidId !== learningVoid._id || learningVoid.status !== 'source_review' || blueprint.status !== 'source_review'
       || learningVoid.revision !== job.expectedVoidRevision || blueprint.recordRevision !== job.expectedBlueprintRecordRevision) {
       throw new Error('Blueprint generation input revision conflict')
@@ -1101,6 +1357,9 @@ export const commitBlueprintCandidate = internalMutation({
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) throw new Error('Learn V2 access denied')
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE || !job.blueprintRevisionId) throw new Error('Blueprint generation job not found')
+    if (job.teachingExecutionRef !== undefined && (await resolveBlueprintJobContinuation(ctx, job)).kind !== 'treatment') {
+      throw new Error('Blueprint generation job not found')
+    }
     const submittedCandidateDigest = await digest(args.candidate)
     if (job.status === 'awaiting_approval') {
       if (!job.candidateDigest || job.candidateDigest !== submittedCandidateDigest) throw new Error('Blueprint commit replay candidate mismatch')
@@ -1110,6 +1369,9 @@ export const commitBlueprintCandidate = internalMutation({
     if (job.status !== 'running' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Blueprint generation lease unavailable')
     const learningVoid = await requireLiveVoid(ctx, args.tokenIdentifier, job.learningVoidId)
     const blueprint = await requireCurrentBlueprint(ctx, args.tokenIdentifier, job.blueprintRevisionId)
+    if ((await resolveBlueprintJobContinuation(ctx, job, { learningVoid, blueprint })).kind === 'unavailable') {
+      throw new Error('Blueprint generation job not found')
+    }
     if (learningVoid.status !== 'source_review' || blueprint.status !== 'source_review') throw new Error('Blueprint is no longer ready for generation')
     if (learningVoid.revision !== job.expectedVoidRevision || blueprint.recordRevision !== job.expectedBlueprintRecordRevision) throw new Error('Blueprint generation input revision conflict')
     const sources = await acceptedSources(ctx, args.tokenIdentifier, blueprint)
@@ -1249,11 +1511,109 @@ export const failBlueprintGeneration = internalMutation({
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) throw new Error('Learn V2 access denied')
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE) throw new Error('Blueprint generation job not found')
+    if ((await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') throw new Error('Blueprint generation job not found')
     if (job.revision !== args.expectedRevision || job.status !== 'running' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Blueprint generation lease unavailable')
     await ctx.db.patch(job._id, { status: 'failed', revision: job.revision + 1, terminalReason: args.reason, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: Date.now() })
     return { jobId: job._id, status: 'failed' as const }
   },
 })
+
+export async function getBlueprintGenerationJobInTx(
+  ctx: QueryCtx,
+  jobId: Id<'learnJobs'>,
+  userId: string,
+  registration: Extract<LearnTeachingRegistrationMode, { kind: 'versioned' }>,
+) {
+  const job = await ctx.db.get(jobId)
+  if (!job || job.userId !== userId || job.type !== BLUEPRINT_JOB_TYPE || !job.blueprintRevisionId) return null
+  const learningVoid = await ctx.db.get(job.learningVoidId)
+  const blueprint = await ctx.db.get(job.blueprintRevisionId)
+  const folder = learningVoid ? await getLiveFolder(ctx, userId, learningVoid.folderId) : null
+  if (!learningVoid || learningVoid.userId !== userId || !blueprint || blueprint.userId !== userId
+    || blueprint.learningVoidId !== learningVoid._id || !folder) return null
+  const decision = resolveExistingTeaching({
+    operation: 'continue',
+    rawRefs: [job.teachingExecutionRef, blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
+    registration,
+    pilotAllows: !hasStoredPilotScope(job) && !hasStoredPilotScope(blueprint)
+      && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder),
+  })
+  return decision.kind === 'treatment' ? jobView(job) : null
+}
+
+async function projectBlueprintMap(
+  ctx: QueryCtx,
+  userId: string,
+  blueprint: Doc<'learnBlueprintRevisions'>,
+) {
+  const { milestones, objectives } = await existingMap(ctx, userId, blueprint._id)
+  if (milestones.length > LEARN_V2_BLUEPRINT_LIMITS.maximumMilestones || objectives.length > LEARN_V2_BLUEPRINT_LIMITS.maximumObjectives) throw new Error('Blueprint map exceeds its bounded contract')
+  const objectiveIds = new Set(objectives.map(objective => String(objective._id)))
+  const generatedSupportingSourceIds = new Set((blueprint.generationSupportingSourceSnapshotIds ?? []).map(String))
+  const objectiveViews = []
+  for (const objective of objectives) {
+    const prerequisites = await ctx.db.query('learnObjectivePrerequisites')
+      .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q => q
+        .eq('userId', userId).eq('blueprintRevisionId', blueprint._id).eq('objectiveId', objective._id))
+      .take(LEARN_V2_BLUEPRINT_LIMITS.maximumObjectives)
+    if (prerequisites.length > LEARN_V2_BLUEPRINT_LIMITS.maximumObjectives - 1) throw new Error('Objective prerequisites exceed their bounded contract')
+    for (const edge of prerequisites) {
+      if (edge.userId !== userId || edge.blueprintRevisionId !== blueprint._id || edge.objectiveId !== objective._id
+        || !objectiveIds.has(String(edge.prerequisiteObjectiveId))) throw new Error('Objective prerequisite scope mismatch')
+    }
+    const sourceLinks = await ctx.db.query('learnObjectiveSources')
+      .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', objective._id))
+      .take(LEARN_V2_BLUEPRINT_LIMITS.maximumSourcesPerObjective + 1)
+    if (sourceLinks.length > LEARN_V2_BLUEPRINT_LIMITS.maximumSourcesPerObjective) throw new Error('Objective source links exceed their bounded contract')
+    const projectedLinks = []
+    for (const link of sourceLinks) {
+      if (link.userId !== userId || link.objectiveId !== objective._id) throw new Error('Objective source link scope mismatch')
+      const source = await ctx.db.get(link.sourceSnapshotId)
+      if (source && (source.userId !== userId || source.blueprintRevisionId !== blueprint._id
+        || source.learningVoidId !== blueprint.learningVoidId)) throw new Error('Objective source scope mismatch')
+      const sourceAvailability = source
+        ? (await sourceGenerationProjection(ctx, userId, blueprint, source)).availability
+        : 'evidence_unavailable'
+      const evidenceStatus = sourceAvailability === 'available'
+        || (sourceAvailability === 'locator_only' && generatedSupportingSourceIds.has(String(link.sourceSnapshotId)))
+        ? 'evidence_available' as const : 'evidence_unavailable' as const
+      projectedLinks.push({ ...projectFields(sourceLinkSummary.fields, link), evidenceStatus })
+    }
+    const supportingLinks = projectedLinks.filter(link => link.coverage !== 'gap')
+    const evidenceUnavailable = objective.coverage !== 'gap'
+      && (supportingLinks.length === 0 || supportingLinks.every(link => link.evidenceStatus === 'evidence_unavailable'))
+    objectiveViews.push({
+      ...projectObjective(objective, blueprint.recordRevision),
+      storedCoverage: objective.coverage,
+      coverage: evidenceUnavailable ? 'gap' as const : objective.coverage,
+      gapReason: evidenceUnavailable ? 'Accepted evidence is no longer available.' : objective.gapReason,
+      prerequisiteObjectiveIds: prerequisites.map(edge => edge.prerequisiteObjectiveId),
+      sourceLinks: projectedLinks,
+    })
+  }
+  return { blueprint: projectFields(blueprintSummary.fields, blueprint), milestones: milestones.map(row => projectFields(milestoneSummary.fields, row)), objectives: objectiveViews }
+}
+
+export async function getBlueprintMapInTx(
+  ctx: QueryCtx,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+  userId: string,
+  registration: Extract<LearnTeachingRegistrationMode, { kind: 'versioned' }>,
+) {
+  const blueprint = await ctx.db.get(blueprintRevisionId)
+  if (!blueprint || blueprint.userId !== userId) return null
+  const learningVoid = await ctx.db.get(blueprint.learningVoidId)
+  const folder = learningVoid ? await getLiveFolder(ctx, userId, learningVoid.folderId) : null
+  if (!learningVoid || learningVoid.userId !== userId || !folder) return null
+  const decision = resolveExistingTeaching({
+    operation: 'continue',
+    rawRefs: [blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
+    registration,
+    pilotAllows: !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder),
+  })
+  if (decision.kind !== 'treatment') return null
+  return await projectBlueprintMap(ctx, userId, blueprint)
+}
 
 export const getBlueprintGenerationJob = query({
   args: { jobId: v.id('learnJobs') },
@@ -1263,6 +1623,7 @@ export const getBlueprintGenerationJob = query({
     const userId = await requireLearnV2QueryAccess(ctx)
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== userId || job.type !== BLUEPRINT_JOB_TYPE) return null
+    if (!isLegacyTeachingAllowed([job.teachingExecutionRef])) return null
     const learningVoid = await requireLiveVoid(ctx, userId, job.learningVoidId)
     if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) return null
     return jobView(job)
@@ -1278,51 +1639,6 @@ export const getBlueprintMap = query({
     if (!blueprint || blueprint.userId !== userId) return null
     const learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
     if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) return null
-    const { milestones, objectives } = await existingMap(ctx, userId, blueprint._id)
-    if (milestones.length > LEARN_V2_BLUEPRINT_LIMITS.maximumMilestones || objectives.length > LEARN_V2_BLUEPRINT_LIMITS.maximumObjectives) throw new Error('Blueprint map exceeds its bounded contract')
-    const objectiveIds = new Set(objectives.map(objective => String(objective._id)))
-    const generatedSupportingSourceIds = new Set((blueprint.generationSupportingSourceSnapshotIds ?? []).map(String))
-    const objectiveViews = []
-    for (const objective of objectives) {
-      const prerequisites = await ctx.db.query('learnObjectivePrerequisites')
-        .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q => q
-          .eq('userId', userId).eq('blueprintRevisionId', blueprint._id).eq('objectiveId', objective._id))
-        .take(LEARN_V2_BLUEPRINT_LIMITS.maximumObjectives)
-      if (prerequisites.length > LEARN_V2_BLUEPRINT_LIMITS.maximumObjectives - 1) throw new Error('Objective prerequisites exceed their bounded contract')
-      for (const edge of prerequisites) {
-        if (edge.userId !== userId || edge.blueprintRevisionId !== blueprint._id || edge.objectiveId !== objective._id
-          || !objectiveIds.has(String(edge.prerequisiteObjectiveId))) throw new Error('Objective prerequisite scope mismatch')
-      }
-      const sourceLinks = await ctx.db.query('learnObjectiveSources')
-        .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', objective._id))
-        .take(LEARN_V2_BLUEPRINT_LIMITS.maximumSourcesPerObjective + 1)
-      if (sourceLinks.length > LEARN_V2_BLUEPRINT_LIMITS.maximumSourcesPerObjective) throw new Error('Objective source links exceed their bounded contract')
-      const projectedLinks = []
-      for (const link of sourceLinks) {
-        if (link.userId !== userId || link.objectiveId !== objective._id) throw new Error('Objective source link scope mismatch')
-        const source = await ctx.db.get(link.sourceSnapshotId)
-        if (source && (source.userId !== userId || source.blueprintRevisionId !== blueprint._id
-          || source.learningVoidId !== blueprint.learningVoidId)) throw new Error('Objective source scope mismatch')
-        const sourceAvailability = source
-          ? (await sourceGenerationProjection(ctx, userId, blueprint, source)).availability
-          : 'evidence_unavailable'
-        const evidenceStatus = sourceAvailability === 'available'
-          || (sourceAvailability === 'locator_only' && generatedSupportingSourceIds.has(String(link.sourceSnapshotId)))
-          ? 'evidence_available' as const : 'evidence_unavailable' as const
-        projectedLinks.push({ ...projectFields(sourceLinkSummary.fields, link), evidenceStatus })
-      }
-      const supportingLinks = projectedLinks.filter(link => link.coverage !== 'gap')
-      const evidenceUnavailable = objective.coverage !== 'gap'
-        && (supportingLinks.length === 0 || supportingLinks.every(link => link.evidenceStatus === 'evidence_unavailable'))
-      objectiveViews.push({
-        ...projectObjective(objective, blueprint.recordRevision),
-        storedCoverage: objective.coverage,
-        coverage: evidenceUnavailable ? 'gap' as const : objective.coverage,
-        gapReason: evidenceUnavailable ? 'Accepted evidence is no longer available.' : objective.gapReason,
-        prerequisiteObjectiveIds: prerequisites.map(edge => edge.prerequisiteObjectiveId),
-        sourceLinks: projectedLinks,
-      })
-    }
-    return { blueprint: projectFields(blueprintSummary.fields, blueprint), milestones: milestones.map(row => projectFields(milestoneSummary.fields, row)), objectives: objectiveViews }
+    return await projectBlueprintMap(ctx, userId, blueprint)
   },
 })

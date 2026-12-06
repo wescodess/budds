@@ -318,7 +318,7 @@ describe('D1 Slice 3 schema & default-off invariants', () => {
         ? Boolean((json.value as Record<string, { optional: boolean }>)[meta.field]?.optional)
         : Array.isArray(json.value) && json.value.every(branch => Boolean(branch.value[meta.field]?.optional))
 
-      if (meta.slice === 2 || meta.slice === 3) {
+      if (meta.slice >= 2 && meta.slice <= 4) {
         expect(hasField, `${table}.${meta.field} (slice ${meta.slice}) must be optional in schema`).toBe(true)
       }
       else {
@@ -593,6 +593,12 @@ describe('D1 Slice 3 treatment stamping, versioned reads, rollback, and legacy s
       await ctx.db.patch(seeded.learningVoidId, { teachingExecutionRef: ref })
       const voidRow = (await ctx.db.get(seeded.learningVoidId))!
       await ctx.db.patch(voidRow.activeBlueprintRevisionId!, { teachingExecutionRef: ref })
+      const session = (await ctx.db.get(seeded.studySessionId))!
+      const planRev = (await ctx.db.get(session.studyPlanRevisionId))!
+      await ctx.db.patch(planRev.studyPlanId, { teachingExecutionRef: ref })
+      await ctx.db.patch(planRev._id, { teachingExecutionRef: ref })
+      await ctx.db.patch(seeded.studySessionId, { teachingExecutionRef: ref })
+      await ctx.db.patch(seeded.sessionContentId, { teachingExecutionRef: ref })
       return { ...seeded, blueprintRevisionId: voidRow.activeBlueprintRevisionId! }
     })
 
@@ -806,6 +812,12 @@ describe('D1 Slice 3 treatment stamping, versioned reads, rollback, and legacy s
       const lv = (await ctx.db.get(canvasSeed.learningVoidId))!
       await ctx.db.patch(canvasSeed.learningVoidId, { teachingExecutionRef: stamp })
       if (lv.activeBlueprintRevisionId) await ctx.db.patch(lv.activeBlueprintRevisionId, { teachingExecutionRef: stamp })
+      const session = (await ctx.db.get(canvasSeed.studySessionId))!
+      const planRev = (await ctx.db.get(session.studyPlanRevisionId))!
+      await ctx.db.patch(planRev.studyPlanId, { teachingExecutionRef: stamp })
+      await ctx.db.patch(planRev._id, { teachingExecutionRef: stamp })
+      await ctx.db.patch(canvasSeed.studySessionId, { teachingExecutionRef: stamp })
+      await ctx.db.patch(canvasSeed.sessionContentId, { teachingExecutionRef: stamp })
     })
     const attached = await owner.mutation(api.learnV2Teaching.attachReadySession, {
       contract: CONTRACT,
@@ -842,7 +854,7 @@ describe('D1 Slice 3 treatment stamping, versioned reads, rollback, and legacy s
       studySessionId: canvasSeed.studySessionId,
       expectedSessionRevision: 2,
       idempotencyKey: 'reg_retry_content_01',
-    })).rejects.toThrow('Study session is not current')
+    })).rejects.toThrow('Study session is not retryable')
     await t.run(async (ctx) => {
       await ctx.db.patch(canvasSeed.studySessionId, { status: 'ready' })
     })
@@ -902,7 +914,12 @@ describe('D1 Slice 3 treatment stamping, versioned reads, rollback, and legacy s
       const lv = (await ctx.db.get(ordinarySeed.learningVoidId))!
       await ctx.db.patch(ordinarySeed.learningVoidId, { teachingExecutionRef: stamp })
       if (lv.activeBlueprintRevisionId) await ctx.db.patch(lv.activeBlueprintRevisionId, { teachingExecutionRef: stamp })
-      await ctx.db.patch(ordinarySeed.studySessionId, { assessmentPurpose: 'measurement_cold' })
+      const session = (await ctx.db.get(ordinarySeed.studySessionId))!
+      const planRev = (await ctx.db.get(session.studyPlanRevisionId))!
+      await ctx.db.patch(planRev.studyPlanId, { teachingExecutionRef: stamp })
+      await ctx.db.patch(planRev._id, { teachingExecutionRef: stamp })
+      await ctx.db.patch(ordinarySeed.studySessionId, { teachingExecutionRef: stamp, assessmentPurpose: 'measurement_cold' })
+      await ctx.db.patch(ordinarySeed.sessionContentId, { teachingExecutionRef: stamp })
     })
     expect(await owner.mutation(api.learnV2Teaching.attachReadySession, {
       contract: CONTRACT,

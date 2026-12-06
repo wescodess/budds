@@ -33,6 +33,7 @@ function stateFields(row: SessionFields, sessionId: Session['_id'], sessionCreat
     assistanceRevision: row.assistanceRevision, missedAt: row.missedAt, placementKind: row.placementKind, offsetMinutes: row.offsetMinutes,
     placementId: bounded(row.placementId, 256), timezone: bounded(row.timezone), schedulingPriority: bounded(row.schedulingPriority),
     schedulerVersion: bounded(row.schedulerVersion), auditReasonCode: bounded(row.auditReasonCode),
+    teachingExecutionRef: row.teachingExecutionRef,
   }
   const definedFields = Object.fromEntries(Object.entries(state).flatMap(([key, value]) => value === undefined ? [] : [[key, value] as const]))
   if (getDocumentSize(definedFields) + 128 > MAX_LEARN_SESSION_STATE_BYTES) throw new Error('Learn session state is outside the bounded contract')
@@ -184,7 +185,8 @@ export async function insertLearnSession(ctx: MutationCtx, fields: SessionFields
 }
 
 export async function patchLearnSession(ctx: MutationCtx, target: Id<'studySessions'> | Pick<Session, '_id' | 'hasCompactState' | 'workPlanPinId' | 'userId'>,
-  patch: Partial<SessionFields>) {
+  patch: Partial<Omit<SessionFields, 'teachingExecutionRef'>>) {
+  if ('teachingExecutionRef' in patch) throw new Error('Cannot rebind teachingExecutionRef on study session')
   const id = typeof target === 'string' ? target : target._id
   const terminal = patch.status === 'completed' || patch.status === 'missed' || patch.status === 'cancelled'
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses && typeof target !== 'string' && !target.hasCompactState) {
@@ -231,7 +233,7 @@ export async function patchLearnSession(ctx: MutationCtx, target: Id<'studySessi
   }
 }
 
-export async function advanceLearnSessionBinding(ctx: MutationCtx, session: Session, patch: Partial<Omit<SessionFields, 'revision'>>,
+export async function advanceLearnSessionBinding(ctx: MutationCtx, session: Session, patch: Partial<Omit<SessionFields, 'revision' | 'teachingExecutionRef'>>,
   assessments: AssessmentBinding[], advanceAssessment = false) {
   const revision = session.revision + 1
   const contentId = patch.startedSessionContentId ?? session.startedSessionContentId

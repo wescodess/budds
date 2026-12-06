@@ -20,6 +20,8 @@ import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { acceptMasterySubmissionForOwner, scoreMasterySubmissionForOwner } from './learnV2Mastery'
 import { requireAuth } from './lib/auth'
 import { observePilotTodayRouteLoss } from './lib/learnV2PilotDeliveryWindow'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
+import type { TeachingTxPatch, VersionedTeachingTxGuard } from './lib/learnV2TeachingSlice4Guards'
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128
 const MIN_CALIBRATION_ITEMS = 3
@@ -102,13 +104,45 @@ async function requireCurrentBlueprint(ctx: MutationCtx | QueryCtx, userId: stri
   return blueprint
 }
 
-async function lifecycleReplay(ctx: MutationCtx, userId: string, idempotencyKey: string, requestFingerprint: string) {
+async function lifecycleReplay(
+  ctx: MutationCtx,
+  userId: string,
+  idempotencyKey: string,
+  requestFingerprint: string,
+  guard?: VersionedTeachingTxGuard,
+): Promise<{ unavailable: true } | { unavailable: false, receipt: Doc<'learnLifecycleReceipts'> } | null> {
   const receipt = await ctx.db.query('learnLifecycleReceipts')
     .withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', userId).eq('idempotencyKey', idempotencyKey)).unique()
   if (!receipt) return null
+  if (!guard) {
+    if (!isLegacyTeachingAllowed([receipt.teachingExecutionRef])) return { unavailable: true }
+  }
+  else {
+    const priorDecision = guard.resolveContinue({
+      rawRefs: [receipt.teachingExecutionRef],
+      pilotAllows: !guard.hasPilotScope(receipt),
+    })
+    if (!priorDecision.allowed) return { unavailable: true }
+  }
   if (!await matchesLegacyFingerprint(receipt.requestFingerprint, requestFingerprint)) throw new Error('Idempotency key was already used for a different request')
-  await requireLiveVoid(ctx, userId, receipt.learningVoidId)
-  return receipt
+  const learningVoid = await requireLiveVoid(ctx, userId, receipt.learningVoidId)
+  if (!guard) {
+    if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) return { unavailable: true }
+  }
+  else {
+    const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+    const replayBlueprint = receipt.blueprintRevisionId ? await ctx.db.get(receipt.blueprintRevisionId) : null
+    if (!folder || (receipt.blueprintRevisionId && (!replayBlueprint || replayBlueprint.userId !== userId || replayBlueprint.learningVoidId !== learningVoid._id))) {
+      return { unavailable: true }
+    }
+    const replayDecision = guard.resolveContinue({
+      rawRefs: [receipt.teachingExecutionRef, learningVoid.teachingExecutionRef, ...(replayBlueprint ? [replayBlueprint.teachingExecutionRef] : [])],
+      pilotAllows: !guard.hasPilotScope(receipt) && !guard.hasPilotScope(learningVoid)
+        && !guard.hasPilotScope(folder) && (!replayBlueprint || !guard.hasPilotScope(replayBlueprint)),
+    })
+    if (!replayDecision.allowed) return { unavailable: true }
+  }
+  return { unavailable: false, receipt }
 }
 
 function blueprintOutcome(receipt: Pick<Doc<'learnLifecycleReceipts'>, 'blueprintRevisionId' | 'status' | 'blueprintRevisionOrdinal' | 'blueprintRecordRevision'>) {
@@ -163,6 +197,76 @@ async function clearMap(ctx: MutationCtx, userId: string, blueprintRevisionId: I
   for (const row of milestones) await ctx.db.delete(row._id)
 }
 
+export async function replaceDraftMapInTx(
+  ctx: MutationCtx,
+  args: {
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    expectedRecordRevision: number
+    expectedVoidRevision: number
+    idempotencyKey: string
+    candidate: Infer<typeof mapEditCandidateValidator>
+  },
+  userId: string,
+  guard?: VersionedTeachingTxGuard,
+) {
+  assertPositiveInteger(args.expectedRecordRevision, 'Expected Blueprint record revision')
+  assertPositiveInteger(args.expectedVoidRevision, 'Expected Learning Void revision')
+  assertIdempotencyKey(args.idempotencyKey)
+  const requestFingerprint = fingerprint('replaceDraftMap', args)
+  const replay = await lifecycleReplay(ctx, userId, args.idempotencyKey, requestFingerprint, guard)
+  if (replay) {
+    if (replay.unavailable) return null
+    return blueprintOutcome(replay.receipt)
+  }
+  const blueprint = await requireCurrentBlueprint(ctx, userId, args.blueprintRevisionId, rejectStaleMapEdit)
+  const learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
+  let teachingPatch: TeachingTxPatch = {}
+  if (!guard) {
+    if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) return null
+  }
+  else {
+    const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+    if (!folder) return null
+    const decision = guard.resolveContinue({
+      rawRefs: [blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
+      pilotAllows: !guard.hasPilotScope(blueprint) && !guard.hasPilotScope(learningVoid) && !guard.hasPilotScope(folder),
+    })
+    if (!decision.allowed) return null
+    teachingPatch = decision.patch
+  }
+  if (!['draft', 'map_review'].includes(blueprint.status) || learningVoid.status !== 'map_review') throw new Error('Blueprint draft is not ready for map editing')
+  if (blueprint.recordRevision !== args.expectedRecordRevision || learningVoid.revision !== args.expectedVoidRevision) rejectStaleMapEdit()
+  const sources = await scopedSources(ctx, userId, blueprint._id)
+  const supportingSourceIds = []
+  for (const source of sources) if (await sourceCanSupport(ctx, userId, blueprint, source)) supportingSourceIds.push(String(source._id))
+  const gapSourceIds = sources.filter(source => source.evidencePurgedAt === undefined && source.status !== 'rejected').map(source => String(source._id))
+  const candidate = await resolveMapEditCandidate(ctx, userId, blueprint._id, args.candidate, supportingSourceIds, gapSourceIds)
+  await clearMap(ctx, userId, blueprint._id)
+  const milestoneIds = new Map<string, Id<'learnMilestones'>>()
+  for (const milestone of candidate.milestones) {
+    milestoneIds.set(milestone.key, await ctx.db.insert('learnMilestones', { userId, blueprintRevisionId: blueprint._id, stableKey: milestone.key, order: milestone.order, title: milestone.title, description: milestone.description }))
+  }
+  const objectiveIds = new Map<string, Id<'learnObjectives'>>()
+  for (const objective of candidate.objectives) {
+    const milestoneId = milestoneIds.get(objective.milestoneKey)
+    if (!milestoneId) throw new Error('Blueprint objective milestone disappeared')
+    const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId: blueprint._id, stableKey: objective.key, milestoneId, order: objective.order, title: objective.title, capability: objective.capability, estimatedMinutes: objective.estimatedMinutes, depth: objective.depth, coverage: objective.coverage, gapReason: objective.gapReason, assessmentContract: objective.assessmentContract })
+    objectiveIds.set(objective.key, objectiveId)
+    for (const sourceSnapshotId of objective.sourceSnapshotIds) await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>, coverage: objective.coverage })
+    for (const sourceSnapshotId of objective.gapSourceSnapshotIds) await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>, coverage: 'gap' })
+  }
+  for (const objective of candidate.objectives) {
+    const objectiveId = objectiveIds.get(objective.key)!
+    for (const key of objective.prerequisiteObjectiveKeys) await ctx.db.insert('learnObjectivePrerequisites', { userId, blueprintRevisionId: blueprint._id, objectiveId, prerequisiteObjectiveId: objectiveIds.get(key)! })
+  }
+  const now = Date.now()
+  const recordRevision = blueprint.recordRevision + 1
+  await ctx.db.patch(blueprint._id, { status: 'map_review', recordRevision, generatorVersion: candidate.generatorVersion, updatedAt: now })
+  await ctx.db.patch(learningVoid._id, { revision: learningVoid.revision + 1, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
+  await ctx.db.insert('learnLifecycleReceipts', { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'replaceDraftMap', requestFingerprint, revision: recordRevision, status: 'map_review', blueprintRevisionId: blueprint._id, blueprintRevisionOrdinal: blueprint.revision, blueprintRecordRevision: recordRevision, ...teachingPatch, createdAt: now })
+  return { _id: blueprint._id, status: 'map_review' as const, revision: blueprint.revision, recordRevision }
+}
+
 export const replaceDraftMap = mutation({
   args: {
     blueprintRevisionId: v.id('learnBlueprintRevisions'),
@@ -176,42 +280,9 @@ export const replaceDraftMap = mutation({
     assertPositiveInteger(args.expectedVoidRevision, 'Expected Learning Void revision')
     assertIdempotencyKey(args.idempotencyKey)
     const userId = await requireLearnV2MutationAccess(ctx)
-    const requestFingerprint = fingerprint('replaceDraftMap', args)
-    const replay = await lifecycleReplay(ctx, userId, args.idempotencyKey, requestFingerprint)
-    if (replay) return blueprintOutcome(replay)
-    const blueprint = await requireCurrentBlueprint(ctx, userId, args.blueprintRevisionId, rejectStaleMapEdit)
-    const learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
-    if (!['draft', 'map_review'].includes(blueprint.status) || learningVoid.status !== 'map_review') throw new Error('Blueprint draft is not ready for map editing')
-    if (blueprint.recordRevision !== args.expectedRecordRevision || learningVoid.revision !== args.expectedVoidRevision) rejectStaleMapEdit()
-    const sources = await scopedSources(ctx, userId, blueprint._id)
-    const supportingSourceIds = []
-    for (const source of sources) if (await sourceCanSupport(ctx, userId, blueprint, source)) supportingSourceIds.push(String(source._id))
-    const gapSourceIds = sources.filter(source => source.evidencePurgedAt === undefined && source.status !== 'rejected').map(source => String(source._id))
-    const candidate = await resolveMapEditCandidate(ctx, userId, blueprint._id, args.candidate, supportingSourceIds, gapSourceIds)
-    await clearMap(ctx, userId, blueprint._id)
-    const milestoneIds = new Map<string, Id<'learnMilestones'>>()
-    for (const milestone of candidate.milestones) {
-      milestoneIds.set(milestone.key, await ctx.db.insert('learnMilestones', { userId, blueprintRevisionId: blueprint._id, stableKey: milestone.key, order: milestone.order, title: milestone.title, description: milestone.description }))
-    }
-    const objectiveIds = new Map<string, Id<'learnObjectives'>>()
-    for (const objective of candidate.objectives) {
-      const milestoneId = milestoneIds.get(objective.milestoneKey)
-      if (!milestoneId) throw new Error('Blueprint objective milestone disappeared')
-      const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId: blueprint._id, stableKey: objective.key, milestoneId, order: objective.order, title: objective.title, capability: objective.capability, estimatedMinutes: objective.estimatedMinutes, depth: objective.depth, coverage: objective.coverage, gapReason: objective.gapReason, assessmentContract: objective.assessmentContract })
-      objectiveIds.set(objective.key, objectiveId)
-      for (const sourceSnapshotId of objective.sourceSnapshotIds) await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>, coverage: objective.coverage })
-      for (const sourceSnapshotId of objective.gapSourceSnapshotIds) await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>, coverage: 'gap' })
-    }
-    for (const objective of candidate.objectives) {
-      const objectiveId = objectiveIds.get(objective.key)!
-      for (const key of objective.prerequisiteObjectiveKeys) await ctx.db.insert('learnObjectivePrerequisites', { userId, blueprintRevisionId: blueprint._id, objectiveId, prerequisiteObjectiveId: objectiveIds.get(key)! })
-    }
-    const now = Date.now()
-    const recordRevision = blueprint.recordRevision + 1
-    await ctx.db.patch(blueprint._id, { status: 'map_review', recordRevision, generatorVersion: candidate.generatorVersion, updatedAt: now })
-    await ctx.db.patch(learningVoid._id, { revision: learningVoid.revision + 1, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
-    await ctx.db.insert('learnLifecycleReceipts', { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'replaceDraftMap', requestFingerprint, revision: recordRevision, status: 'map_review', blueprintRevisionId: blueprint._id, blueprintRevisionOrdinal: blueprint.revision, blueprintRecordRevision: recordRevision, createdAt: now })
-    return { _id: blueprint._id, status: 'map_review' as const, revision: blueprint.revision, recordRevision }
+    const outcome = await replaceDraftMapInTx(ctx, args, userId)
+    if (!outcome) throw new Error('Blueprint revision not found')
+    return outcome
   },
 })
 
@@ -261,6 +332,72 @@ async function validateStoredMap(ctx: MutationCtx, userId: string, blueprint: Do
   for (const id of graph.keys()) visit(id)
 }
 
+export async function acceptBlueprintMapInTx(
+  ctx: MutationCtx,
+  args: { blueprintRevisionId: Id<'learnBlueprintRevisions'>, expectedRecordRevision: number, expectedVoidRevision: number, idempotencyKey: string },
+  userId: string,
+  guard?: VersionedTeachingTxGuard,
+) {
+  assertPositiveInteger(args.expectedRecordRevision, 'Expected Blueprint record revision')
+  assertPositiveInteger(args.expectedVoidRevision, 'Expected Learning Void revision')
+  assertIdempotencyKey(args.idempotencyKey)
+  const requestFingerprint = fingerprint('acceptBlueprintMap', args)
+  const replay = await lifecycleReplay(ctx, userId, args.idempotencyKey, requestFingerprint, guard)
+  if (replay) {
+    if (replay.unavailable) return null
+    return blueprintOutcome(replay.receipt)
+  }
+  const blueprint = await requireCurrentBlueprint(ctx, userId, args.blueprintRevisionId)
+  const learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
+  let teachingPatch: TeachingTxPatch = {}
+  if (!guard) {
+    if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) return null
+  }
+  else {
+    const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+    if (!folder) return null
+    const decision = guard.resolveContinue({
+      rawRefs: [blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
+      pilotAllows: !guard.hasPilotScope(blueprint) && !guard.hasPilotScope(learningVoid) && !guard.hasPilotScope(folder),
+    })
+    if (!decision.allowed) return null
+    teachingPatch = decision.patch
+  }
+  if (blueprint.status !== 'map_review' || learningVoid.status !== 'map_review') throw new Error('Blueprint map is not ready for acceptance')
+  if (blueprint.recordRevision !== args.expectedRecordRevision || learningVoid.revision !== args.expectedVoidRevision) throw new Error('Blueprint revision conflict')
+  await validateStoredMap(ctx, userId, blueprint)
+  const now = Date.now()
+  const recordRevision = blueprint.recordRevision + 1
+  const voidRevision = learningVoid.revision + 1
+  const previousActive = learningVoid.activeBlueprintRevisionId
+    ? await ctx.db.get(learningVoid.activeBlueprintRevisionId)
+    : null
+  if (learningVoid.activeBlueprintRevisionId && (!previousActive || previousActive.userId !== userId || previousActive.learningVoidId !== learningVoid._id)) {
+    throw new Error('Active Blueprint pointer is invalid')
+  }
+  if (previousActive) {
+    if (!guard) {
+      if (!isLegacyTeachingAllowed([previousActive.teachingExecutionRef])) return null
+    }
+    else {
+      const previousDecision = guard.resolveContinue({
+        rawRefs: [blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef, previousActive.teachingExecutionRef],
+        pilotAllows: !guard.hasPilotScope(previousActive),
+      })
+      if (!previousDecision.allowed) return null
+    }
+  }
+  if (previousActive && previousActive._id !== blueprint._id) {
+    if (previousActive.status !== 'accepted' && previousActive.status !== 'active') throw new Error('Active Blueprint pointer is stale')
+    if (learningVoid.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [previousActive._id], now)
+    await ctx.db.patch(previousActive._id, { status: 'superseded', recordRevision: previousActive.recordRevision + 1, updatedAt: now })
+  }
+  await ctx.db.patch(blueprint._id, { status: 'accepted', recordRevision, acceptedAt: now, updatedAt: now })
+  await ctx.db.patch(learningVoid._id, { status: 'calibration', activeBlueprintRevisionId: blueprint._id, revision: voidRevision, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
+  await ctx.db.insert('learnLifecycleReceipts', { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'acceptBlueprintMap', requestFingerprint, revision: voidRevision, status: 'accepted', blueprintRevisionId: blueprint._id, blueprintRevisionOrdinal: blueprint.revision, blueprintRecordRevision: recordRevision, ...teachingPatch, createdAt: now })
+  return { _id: blueprint._id, status: 'accepted' as const, revision: blueprint.revision, recordRevision }
+}
+
 export const acceptBlueprintMap = mutation({
   args: { blueprintRevisionId: v.id('learnBlueprintRevisions'), expectedRecordRevision: v.number(), expectedVoidRevision: v.number(), idempotencyKey: v.string() },
   handler: async (ctx, args) => {
@@ -268,32 +405,9 @@ export const acceptBlueprintMap = mutation({
     assertPositiveInteger(args.expectedVoidRevision, 'Expected Learning Void revision')
     assertIdempotencyKey(args.idempotencyKey)
     const userId = await requireLearnV2MutationAccess(ctx)
-    const requestFingerprint = fingerprint('acceptBlueprintMap', args)
-    const replay = await lifecycleReplay(ctx, userId, args.idempotencyKey, requestFingerprint)
-    if (replay) return blueprintOutcome(replay)
-    const blueprint = await requireCurrentBlueprint(ctx, userId, args.blueprintRevisionId)
-    const learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
-    if (blueprint.status !== 'map_review' || learningVoid.status !== 'map_review') throw new Error('Blueprint map is not ready for acceptance')
-    if (blueprint.recordRevision !== args.expectedRecordRevision || learningVoid.revision !== args.expectedVoidRevision) throw new Error('Blueprint revision conflict')
-    await validateStoredMap(ctx, userId, blueprint)
-    const now = Date.now()
-    const recordRevision = blueprint.recordRevision + 1
-    const voidRevision = learningVoid.revision + 1
-    const previousActive = learningVoid.activeBlueprintRevisionId
-      ? await ctx.db.get(learningVoid.activeBlueprintRevisionId)
-      : null
-    if (learningVoid.activeBlueprintRevisionId && (!previousActive || previousActive.userId !== userId || previousActive.learningVoidId !== learningVoid._id)) {
-      throw new Error('Active Blueprint pointer is invalid')
-    }
-    if (previousActive && previousActive._id !== blueprint._id) {
-      if (previousActive.status !== 'accepted' && previousActive.status !== 'active') throw new Error('Active Blueprint pointer is stale')
-      if (learningVoid.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [previousActive._id], now)
-      await ctx.db.patch(previousActive._id, { status: 'superseded', recordRevision: previousActive.recordRevision + 1, updatedAt: now })
-    }
-    await ctx.db.patch(blueprint._id, { status: 'accepted', recordRevision, acceptedAt: now, updatedAt: now })
-    await ctx.db.patch(learningVoid._id, { status: 'calibration', activeBlueprintRevisionId: blueprint._id, revision: voidRevision, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
-    await ctx.db.insert('learnLifecycleReceipts', { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'acceptBlueprintMap', requestFingerprint, revision: voidRevision, status: 'accepted', blueprintRevisionId: blueprint._id, blueprintRevisionOrdinal: blueprint.revision, blueprintRecordRevision: recordRevision, createdAt: now })
-    return { _id: blueprint._id, status: 'accepted' as const, revision: blueprint.revision, recordRevision }
+    const outcome = await acceptBlueprintMapInTx(ctx, args, userId)
+    if (!outcome) throw new Error('Blueprint revision not found')
+    return outcome
   },
 })
 
@@ -312,6 +426,7 @@ export const reserveCalibrationScoring = internalMutation({
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) throw new Error('Learn V2 access denied')
     await requireLegacyCalibrationScope(ctx, args.tokenIdentifier, args.objectiveId)
     const authority = await requireCurrentBlueprint(ctx, args.tokenIdentifier, args.blueprintRevisionId)
+    if (!isLegacyTeachingAllowed([authority.teachingExecutionRef])) throw new Error('Blueprint revision not found')
     const objective = await ctx.db.get(args.objectiveId)
     if (!objective || objective.userId !== args.tokenIdentifier || objective.blueprintRevisionId !== authority._id) throw new Error('Calibration objective not found')
     await calibrationEvidence(ctx, args.tokenIdentifier, args.objectiveId)
@@ -325,6 +440,7 @@ export const reserveCalibrationScoring = internalMutation({
     const existing = await ctx.db.query('learnJobs').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', args.idempotencyKey)).unique()
     const now = Date.now()
     if (existing) {
+      if (!isLegacyTeachingAllowed([existing.teachingExecutionRef])) throw new Error('Blueprint revision not found')
       if (existing.type !== CALIBRATION_JOB_TYPE || !await matchesCalibrationFingerprint(existing.requestFingerprint, fingerprints)) throw new Error('Idempotency key was already used for a different request')
       if (existing.status === 'blocked') return { kind: 'pending' as const, status: 'blocked' as const }
       if ((existing.status === 'running' || existing.status === 'leased' || existing.status === 'queued') && (existing.leaseExpiresAt ?? 0) > now) return { kind: 'pending' as const, status: 'in_progress' as const }
@@ -338,6 +454,7 @@ export const reserveCalibrationScoring = internalMutation({
     }
     const blueprint = await requireCurrentBlueprint(ctx, args.tokenIdentifier, args.blueprintRevisionId)
     const learningVoid = await requireLiveVoid(ctx, args.tokenIdentifier, blueprint.learningVoidId)
+    if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) throw new Error('Blueprint revision not found')
     const jobId = await ctx.db.insert('learnJobs', { userId: args.tokenIdentifier, learningVoidId: learningVoid._id, blueprintRevisionId: blueprint._id, type: CALIBRATION_JOB_TYPE, status: 'leased', revision: 1, checkpoint: JSON.stringify({ objectiveId: args.objectiveId }), idempotencyKey: args.idempotencyKey, requestFingerprint, expectedVoidRevision: args.expectedVoidRevision, expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision, attempts: 0, providerEnabled: true, providerModel: process.env.LEARN_V2_CALIBRATION_MODEL?.trim() || process.env.LEARN_V2_MASTERY_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.calibration-provider.v1', leaseToken: crypto.randomUUID(), leaseExpiresAt: now + CALIBRATION_LEASE_MS, createdAt: now, updatedAt: now })
     const job = await ctx.db.get(jobId)
     if (!job || !job.leaseToken) throw new Error('Unable to reserve calibration scoring')
@@ -349,10 +466,11 @@ export const markCalibrationScoringDispatched = internalMutation({
   args: { tokenIdentifier: v.string(), jobId: v.id('learnJobs'), leaseToken: v.string(), expectedRevision: v.number() },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
-    if (!job || job.userId !== args.tokenIdentifier || job.type !== CALIBRATION_JOB_TYPE || job.status !== 'leased' || job.revision !== args.expectedRevision || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Calibration scoring lease unavailable')
+    if (!job || job.userId !== args.tokenIdentifier || job.type !== CALIBRATION_JOB_TYPE || !isLegacyTeachingAllowed([job.teachingExecutionRef]) || job.status !== 'leased' || job.revision !== args.expectedRevision || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Calibration scoring lease unavailable')
     if (!job.blueprintRevisionId || job.expectedBlueprintRecordRevision === undefined || job.expectedVoidRevision === undefined) throw new Error('Calibration scoring authority is unavailable')
     const blueprint = await requireCurrentBlueprint(ctx, args.tokenIdentifier, job.blueprintRevisionId)
     const learningVoid = await requireLiveVoid(ctx, args.tokenIdentifier, blueprint.learningVoidId)
+    if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) throw new Error('Calibration scoring lease unavailable')
     if (blueprint.recordRevision !== job.expectedBlueprintRecordRevision || learningVoid.revision !== job.expectedVoidRevision) throw new Error('Calibration revision conflict')
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) throw new Error('Learn V2 access denied')
     const objective = await ctx.db.get(calibrationJobObjective(ctx, job))
@@ -367,7 +485,7 @@ export const finishCalibrationScoringFailure = internalMutation({
   args: { tokenIdentifier: v.string(), jobId: v.id('learnJobs'), leaseToken: v.string(), outcome: v.union(v.literal('not_dispatched'), v.literal('ambiguous')) },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
-    if (!job || job.userId !== args.tokenIdentifier || job.type !== CALIBRATION_JOB_TYPE || job.leaseToken !== args.leaseToken || (job.status !== 'leased' && job.status !== 'running')) return
+    if (!job || job.userId !== args.tokenIdentifier || job.type !== CALIBRATION_JOB_TYPE || !isLegacyTeachingAllowed([job.teachingExecutionRef]) || job.leaseToken !== args.leaseToken || (job.status !== 'leased' && job.status !== 'running')) return
     await ctx.db.patch(job._id, { status: args.outcome === 'not_dispatched' ? 'queued' : 'blocked', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, terminalReason: args.outcome === 'not_dispatched' ? 'provider_not_dispatched' : 'provider_outcome_requires_reconciliation', revision: job.revision + 1, updatedAt: Date.now() })
   },
 })
@@ -437,12 +555,13 @@ export async function recordLegacyCalibrationAttemptForOwner(ctx: MutationCtx, a
     }
     const blueprint = await requireCurrentBlueprint(ctx, args.tokenIdentifier, args.blueprintRevisionId)
     const learningVoid = await requireLiveVoid(ctx, args.tokenIdentifier, blueprint.learningVoidId)
+    if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) throw new Error('Blueprint revision not found')
     if (blueprint.status !== 'accepted' || learningVoid.status !== 'calibration') throw new Error('Blueprint is not in calibration')
     if (blueprint.recordRevision !== args.expectedBlueprintRecordRevision || learningVoid.revision !== args.expectedVoidRevision) throw new Error('Calibration revision conflict')
     const objective = await ctx.db.get(args.objectiveId)
     if (!objective || objective.userId !== args.tokenIdentifier || objective.blueprintRevisionId !== blueprint._id) throw new Error('Calibration objective not found')
     const scoringJob = args.scoringJobId && await ctx.db.get(args.scoringJobId)
-    if (args.scoringJobId && (!scoringJob || scoringJob.userId !== args.tokenIdentifier || scoringJob.type !== CALIBRATION_JOB_TYPE || scoringJob.status !== 'running' || scoringJob.leaseToken !== args.scoringLeaseToken || !await matchesCalibrationFingerprint(scoringJob.requestFingerprint, fingerprints))) throw new Error('Calibration scoring command is invalid')
+    if (args.scoringJobId && (!scoringJob || scoringJob.userId !== args.tokenIdentifier || scoringJob.type !== CALIBRATION_JOB_TYPE || !isLegacyTeachingAllowed([scoringJob.teachingExecutionRef]) || scoringJob.status !== 'running' || scoringJob.leaseToken !== args.scoringLeaseToken || !await matchesCalibrationFingerprint(scoringJob.requestFingerprint, fingerprints))) throw new Error('Calibration scoring command is invalid')
     if (scoringJob && (!args.scoredSourceSnapshotIds?.length || !args.scoredContentRevisionPins?.length || !args.scoredVerifierVersions?.length)) throw new Error('Calibration scoring evidence pins are unavailable')
     const existing = await ctx.db.query('masteryAttempts').withIndex('by_userId_and_blueprintRevisionId_and_kind', q => q.eq('userId', args.tokenIdentifier).eq('blueprintRevisionId', blueprint._id).eq('kind', 'calibration')).take(MAX_CALIBRATION_ITEMS + 1)
     if (existing.length >= MAX_CALIBRATION_ITEMS) throw new Error('Calibration already has seven items')
@@ -495,9 +614,10 @@ export const getCalibrationScoringInput = internalQuery({
     await requireLegacyCalibrationScope(ctx, args.tokenIdentifier, args.objectiveId)
     if (!args.response.trim() || args.response.length > MAX_RESPONSE_LENGTH) throw new Error('Calibration response is invalid')
     const job = await ctx.db.get(args.jobId)
-    if (!job || job.userId !== args.tokenIdentifier || job.type !== CALIBRATION_JOB_TYPE || job.status !== 'running' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Calibration scoring lease unavailable')
+    if (!job || job.userId !== args.tokenIdentifier || job.type !== CALIBRATION_JOB_TYPE || !isLegacyTeachingAllowed([job.teachingExecutionRef]) || job.status !== 'running' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Calibration scoring lease unavailable')
     const blueprint = await requireCurrentBlueprint(ctx, args.tokenIdentifier, args.blueprintRevisionId)
     const learningVoid = await requireLiveVoid(ctx, args.tokenIdentifier, blueprint.learningVoidId)
+    if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) throw new Error('Calibration scoring lease unavailable')
     if (blueprint.status !== 'accepted' || learningVoid.status !== 'calibration') throw new Error('Blueprint is not in calibration')
     const objective = await ctx.db.get(args.objectiveId)
     if (!objective || objective.userId !== args.tokenIdentifier || objective.blueprintRevisionId !== blueprint._id) throw new Error('Calibration objective not found')
@@ -631,9 +751,13 @@ export const completeCalibration = mutation({
     const userId = await requireLearnV2MutationAccess(ctx)
     const requestFingerprint = fingerprint('completeCalibration', args)
     const replay = await lifecycleReplay(ctx, userId, args.idempotencyKey, requestFingerprint)
-    if (replay) return voidOutcome(replay)
+    if (replay) {
+      if (replay.unavailable) throw new Error('Blueprint revision not found')
+      return voidOutcome(replay.receipt)
+    }
     const blueprint = await requireCurrentBlueprint(ctx, userId, args.blueprintRevisionId)
     const learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
+    if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) throw new Error('Blueprint revision not found')
     if (blueprint.status !== 'accepted' || learningVoid.status !== 'calibration') throw new Error('Blueprint is not in calibration')
     if (blueprint.recordRevision !== args.expectedBlueprintRecordRevision || learningVoid.revision !== args.expectedVoidRevision) throw new Error('Calibration revision conflict')
     const attempts = await ctx.db.query('masteryAttempts').withIndex('by_userId_and_blueprintRevisionId_and_kind', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id).eq('kind', 'calibration')).take(MAX_CALIBRATION_ITEMS + 1)

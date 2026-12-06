@@ -359,11 +359,17 @@ export const getUserDataPage = pilotQuery({
       case 'studyPlans': {
         const result = await ordinaryPage('studyPlans')
         return { ...result, page: result.page.map(({ hasCarriedApplications: _carried, hasWorkPlanPins: _pinned,
-          legacyCarriesConverted: _converted, legacyCarryConversion: _conversion, ...plan }) => plan) }
+          legacyCarriesConverted: _converted, legacyCarryConversion: _conversion, teachingExecutionRef: _teachingExecutionRef, ...plan }) => plan) }
       }
-      case 'studyPlanRevisions': return await ordinaryPage('studyPlanRevisions')
+      case 'studyPlanRevisions': {
+        const result = await ordinaryPage('studyPlanRevisions')
+        return { ...result, page: result.page.map(({ teachingExecutionRef: _teachingExecutionRef, ...row }) => row) }
+      }
       case 'studySessionRetrievalObjectives': return await ordinaryPage('studySessionRetrievalObjectives')
-      case 'sessionContent': return await ordinaryPage('sessionContent')
+      case 'sessionContent': {
+        const result = await ordinaryPage('sessionContent')
+        return { ...result, page: result.page.map(({ teachingExecutionRef: _teachingExecutionRef, ...row }) => row) }
+      }
       case 'sessionContentBlocks': return await ordinaryPage('sessionContentBlocks')
       case 'sessionContentClaims': return await ordinaryPage('sessionContentClaims')
       case 'calendarProjections': {
@@ -441,9 +447,9 @@ export const getUserDataPage = pilotQuery({
           })),
         }
       }
-      case 'learnJobs': { const result = await ordinaryPage('learnJobs'); return { ...result, page: result.page.map(({ scoringBinding: _scoringBinding, idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, inputDigest: _inputDigest, candidateDigest: _candidateDigest, providerRequestDigest: _providerRequestDigest, expectedVoidRevision: _expectedVoidRevision, expectedBlueprintRecordRevision: _expectedBlueprintRecordRevision, providerResponseId: _providerResponseId, providerAdmissionCountedAttempt: _providerAdmissionCountedAttempt, providerBudgetDeniedAttempt: _providerBudgetDeniedAttempt, adaptiveThreadId: _adaptiveThreadId, adaptiveActivityId: _adaptiveActivityId, followUpJobId: _followUpJobId, fallbackScheduledId: _fallbackScheduledId, leaseToken: _leaseToken, leaseExpiresAt: _leaseExpiresAt, checkpoint: _checkpoint, terminalReason: _terminalReason, ...row }) => row) } }
-      case 'learnLifecycleReceipts': { const result = await ordinaryPage('learnLifecycleReceipts'); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, ...row }) => row) } }
-      case 'learnPlanCommandReceipts': { const result = await ordinaryPage('learnPlanCommandReceipts'); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, response: _response, ...row }) => row) } }
+      case 'learnJobs': { const result = await ordinaryPage('learnJobs'); return { ...result, page: result.page.map(({ scoringBinding: _scoringBinding, idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, inputDigest: _inputDigest, candidateDigest: _candidateDigest, providerRequestDigest: _providerRequestDigest, expectedVoidRevision: _expectedVoidRevision, expectedBlueprintRecordRevision: _expectedBlueprintRecordRevision, providerResponseId: _providerResponseId, providerAdmissionCountedAttempt: _providerAdmissionCountedAttempt, providerBudgetDeniedAttempt: _providerBudgetDeniedAttempt, adaptiveThreadId: _adaptiveThreadId, adaptiveActivityId: _adaptiveActivityId, followUpJobId: _followUpJobId, fallbackScheduledId: _fallbackScheduledId, leaseToken: _leaseToken, leaseExpiresAt: _leaseExpiresAt, checkpoint: _checkpoint, terminalReason: _terminalReason, teachingExecutionRef: _teachingExecutionRef, ...row }) => row) } }
+      case 'learnLifecycleReceipts': { const result = await ordinaryPage('learnLifecycleReceipts'); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, teachingExecutionRef: _teachingExecutionRef, ...row }) => row) } }
+      case 'learnPlanCommandReceipts': { const result = await ordinaryPage('learnPlanCommandReceipts'); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, response: _response, teachingExecutionRef: _teachingExecutionRef, ...row }) => row) } }
       case 'learnPlanAuditEvents': return await ordinaryPage('learnPlanAuditEvents')
     }
     })()
