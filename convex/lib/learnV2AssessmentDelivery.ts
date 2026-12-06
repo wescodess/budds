@@ -14,7 +14,7 @@ import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { ZodError } from 'zod'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import { requireOwnedResponseTarget, requireResponseTargetForOwner } from './learnV2PublicAccess'
+import { isLegacyOpportunityChainAllowed, requireOwnedResponseTarget, requireResponseTargetForOwner } from './learnV2PublicAccess'
 import {
   disabledLearnV2Result, grantAssessmentDeliverySchema, LEARN_V2_PUBLIC_API_VERSION, parsePublicLearnRequest,
   type LearnV2AssessmentDelivery, type LearnV2AssessmentState, type LearnV2DeliveryGrant,
@@ -57,6 +57,7 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
     if (row?.userId === userId && !isLegacyTeachingAllowed([row.teachingExecutionRef])) throw new Error('Assessment is unavailable')
     if (row?.userId === userId && !row.submissionId && await usesTodayAdmission(ctx, row)) {
       if (!verifiedOwner && await requireAuth(ctx) !== userId) throw new Error('Assessment is unavailable')
+      if (!await isLegacyOpportunityChainAllowed(ctx, row)) throw new Error('Assessment is unavailable')
       if (row.todayAdmission === 'open') onOpenAdmission?.()
       const { entry, reason } = await readTodayAdmission(ctx, userId, row)
       const deny = (reasonCode: string) => ({ row, reasonCode, context: null, assignment: null, studyCase: null })

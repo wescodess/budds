@@ -18,6 +18,8 @@ import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentForOwner, read
 import { isTodayDeliveryRefusal, queueTodayDeliveryInterruption, requireTodayDeliveryMutation, todayDeliveryAccessDenied } from './lib/learnV2TodayAdmission'
 import { LEARN_HELP_ADMISSION_VERSION, helpAdmissionValidator } from './lib/learnV2HelpContract'
 import { recordPilotDeliveryInterruption } from './lib/learnV2PilotCheckDisposition'
+import { isLegacyOpportunityChainAllowed, isTeachingScopeBlockedError } from './lib/learnV2PublicAccess'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
 
 export const getFeatureReadiness = query({
   args: {}, returns: featureReadinessValidator,
@@ -44,12 +46,20 @@ async function grantTodayAssessment(ctx: MutationCtx, args: GrantRequest, onOpen
 }
 
 async function observeGrantRefusal(ctx: MutationCtx, args: GrantRequest, result?: LearnV2DeliveryGrant, error?: unknown) {
+  if (isTeachingScopeBlockedError(error)) return false
   if (!todayDeliveryAccessDenied(error) && result?.status !== 'disabled'
     && !(result?.status === 'unavailable' && result.reasonCodes.some(isTodayDeliveryRefusal))) return false
   if (todayDeliveryAccessDenied(error)) {
     const userId = (await ctx.auth.getUserIdentity())?.tokenIdentifier
     const row = userId ? await ctx.db.get(args.assessmentOpportunityId) : null
-    if (row && row.userId === userId && await recordPilotDeliveryInterruption(ctx, row)) return true
+    if (row && row.userId === userId) {
+      if (HAS_APPROVED_LEARN_TEACHING_EPOCHS && !await isLegacyOpportunityChainAllowed(ctx, row)) return false
+      if (await recordPilotDeliveryInterruption(ctx, row)) return true
+    }
+  } else if (HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+    const userId = (await ctx.auth.getUserIdentity())?.tokenIdentifier
+    const row = userId ? await ctx.db.get(args.assessmentOpportunityId) : null
+    if (row && row.userId === userId && !await isLegacyOpportunityChainAllowed(ctx, row)) return false
   }
   return await queueTodayDeliveryInterruption(ctx, { surface: 'today', opportunityId: args.assessmentOpportunityId,
     opportunityRevision: args.expectedRevision, idempotencyKey: args.idempotencyKey }, error)

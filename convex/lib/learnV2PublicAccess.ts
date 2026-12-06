@@ -9,15 +9,73 @@ import { requireAuth } from './auth'
 import { hasLearnV2Access } from './learnV2Access'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './learnV2TeachingEpochFlag'
 import { LearnTeachingUnavailableError, requireTreatmentTeachingRef } from './learnV2TeachingErrors'
 import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
 import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 
 type ReadContext = QueryCtx | MutationCtx
 type ResponseScope = Doc<'learnAssessmentOpportunities'> | Doc<'learnResponseSlots'> | Doc<'learnResponses'>
-class TeachingScopeBlockedError extends LearnAccessError {
+export class TeachingScopeBlockedError extends LearnAccessError {
+  readonly teachingScopeBlocked = true
   constructor() { super('Learn access denied') }
 }
+
+export function isTeachingScopeBlockedError(error: unknown): boolean {
+  return error instanceof TeachingScopeBlockedError
+    || (typeof error === 'object' && error !== null && 'teachingScopeBlocked' in error && error.teachingScopeBlocked === true)
+}
+
+export async function isLegacyOpportunityChainAllowed(
+  ctx: ReadContext,
+  row: Doc<'learnAssessmentOpportunities'> | null | undefined,
+): Promise<boolean> {
+  if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS || !row) return true
+  if (!isLegacyTeachingAllowed([row.teachingExecutionRef])) return false
+  const [learningVoid, blueprint, exposure, pin] = await Promise.all([
+    ctx.db.get(row.learningVoidId),
+    ctx.db.get(row.blueprintRevisionId),
+    row.deliveryGrantId ? ctx.db.get(row.deliveryGrantId) : null,
+    row.workPlanPinId ? ctx.db.get(row.workPlanPinId) : null,
+  ])
+  if (!isLegacyTeachingAllowed([
+    learningVoid?.teachingExecutionRef,
+    blueprint?.teachingExecutionRef,
+    exposure?.teachingExecutionRef,
+    pin?.teachingExecutionRef,
+  ])) {
+    return false
+  }
+  if (row.contextPins.kind !== 'calibration') {
+    const [plan, revision] = await Promise.all([
+      ctx.db.get(row.contextPins.studyPlanId),
+      ctx.db.get(row.contextPins.studyPlanRevisionId),
+    ])
+    if (!isLegacyTeachingAllowed([plan?.teachingExecutionRef, revision?.teachingExecutionRef])) {
+      return false
+    }
+    if (row.contextPins.kind === 'session') {
+      const [session, content] = await Promise.all([
+        getLearnSession(ctx, row.contextPins.studySessionId),
+        ctx.db.get(row.contextPins.sessionContentId),
+      ])
+      if (!isLegacyTeachingAllowed([session?.teachingExecutionRef, content?.teachingExecutionRef])) {
+        return false
+      }
+      if (row.contextPins.canvas) {
+        const [thread, activity] = await Promise.all([
+          ctx.db.get(row.contextPins.canvas.threadId),
+          ctx.db.get(row.contextPins.canvas.activityId),
+        ])
+        if (!isLegacyTeachingAllowed([thread?.teachingExecutionRef, activity?.teachingExecutionRef], { surface: 'canvas' })) {
+          return false
+        }
+      }
+    }
+  }
+  return true
+}
+
 function deny(): never { throw new LearnAccessError('Learn access denied') }
 
 async function requireResponseScope(
@@ -154,7 +212,7 @@ export async function requireResponseTargetForOwner(ctx: ReadContext, userId: st
     if (teachingGuard) throw new LearnTeachingUnavailableError()
     deny()
   }
-  if (!teachingGuard && !isLegacyTeachingAllowed([row.teachingExecutionRef])) deny()
+  if (!teachingGuard && !isLegacyTeachingAllowed([row.teachingExecutionRef])) throw new TeachingScopeBlockedError()
   try {
     await requireResponseScope(ctx, userId, row, teachingGuard)
   } catch (error) {

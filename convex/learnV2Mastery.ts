@@ -4,7 +4,7 @@ import { observePilotTodayRouteLoss } from './lib/learnV2PilotDeliveryWindow'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
-import { LearnTeachingUnavailableError, requireTreatmentTeachingRef } from './lib/learnV2TeachingErrors'
+import { LearnTeachingUnavailableError, requireTreatmentTeachingRef, sameStoredTeachingRef } from './lib/learnV2TeachingErrors'
 import type { StoredLearnTeachingExecutionRef } from './lib/learnV2TeachingExecution'
 import type { AnyTeachingTxGuard, InternalTeachingContinuationGuard, VersionedTeachingTxGuard } from './lib/learnV2TeachingSlice5Guards'
 import { makeFunctionReference } from 'convex/server'
@@ -388,6 +388,8 @@ async function projectAdaptiveReconciliation(ctx: MutationCtx, job: Doc<'learnJo
   try {
     const [activity, thread] = await Promise.all([ctx.db.get(job.adaptiveActivityId), ctx.db.get(job.adaptiveThreadId)])
     if (!activity || !thread || activity.userId !== job.userId || activity.threadId !== job.adaptiveThreadId || thread.userId !== job.userId
+      || !sameStoredTeachingRef(job.teachingExecutionRef, activity.teachingExecutionRef)
+      || !sameStoredTeachingRef(job.teachingExecutionRef, thread.teachingExecutionRef)
       || thread.currentActivityId !== activity._id || activity.status === 'ended' || activity.status === 'replaced'
       || (activity.scoringJobId && activity.scoringJobId !== job._id)) return
     if (activity.status === 'reconciling' && activity.scoringJobId === job._id && activity.reconciliationReason === 'provider_outcome_requires_reconciliation') return
@@ -421,7 +423,9 @@ async function blockAmbiguousMasteryJob(ctx: MutationCtx, job: Doc<'learnJobs'>,
   if (job.adaptiveActivityId && job.adaptiveThreadId) {
     const activity = await ctx.db.get(job.adaptiveActivityId)
     const thread = await ctx.db.get(job.adaptiveThreadId)
-    if (activity && thread && activity.userId === job.userId && activity.threadId === thread._id && thread.userId === job.userId) {
+    if (activity && thread && activity.userId === job.userId && activity.threadId === thread._id && thread.userId === job.userId
+      && sameStoredTeachingRef(job.teachingExecutionRef, activity.teachingExecutionRef)
+      && sameStoredTeachingRef(job.teachingExecutionRef, thread.teachingExecutionRef)) {
       await writeLearnActivityEvent(ctx, {
         userId: job.userId,
         threadId: thread._id,
@@ -1009,6 +1013,7 @@ export const recoverExpiredMasteryScoringJobs = internalMutation({
     statusIndex: v.optional(v.number()),
     cursor: v.optional(v.string()),
     passes: v.optional(v.number()),
+    order: v.optional(v.union(v.literal('asc'), v.literal('desc'))),
   },
   handler: async (ctx, args) => {
     const now = Date.now()
@@ -1038,7 +1043,7 @@ export const recoverExpiredMasteryScoringJobs = internalMutation({
       if (recovered + blocked >= SCORING_RECOVERY_BATCH) await ctx.scheduler.runAfter(0, internal.learnV2Mastery.recoverExpiredMasteryScoringJobs, {})
       return { recovered, blocked }
     }
-    const MAX_RECOVERY_CONTINUATION_PASSES = 64
+    const MAX_RECOVERY_PASSES_PER_BUCKET = 16
     const scanTargets = [
       { type: SCORING_JOB_TYPE, status: 'leased' as const, legacy: true },
       { type: SCORING_JOB_TYPE, status: 'running' as const, legacy: true },
@@ -1047,23 +1052,39 @@ export const recoverExpiredMasteryScoringJobs = internalMutation({
       { type: 'calibration_scoring' as const, status: 'leased' as const, legacy: false },
       { type: 'calibration_scoring' as const, status: 'running' as const, legacy: false },
     ] as const
-    const startIndex = Math.max(0, Math.min(scanTargets.length, args.statusIndex ?? 0))
-    const passes = args.passes ?? 0
-    let activeIndex = startIndex
-    if (!args.cursor) {
-      while (activeIndex < scanTargets.length) {
-        const probe = scanTargets[activeIndex]!
+    let activeIndex: number
+    let order: 'asc' | 'desc'
+    let passes: number
+    if (args.statusIndex === undefined) {
+      const nonEmpty: number[] = []
+      for (let idx = 0; idx < scanTargets.length; idx++) {
+        const probe = scanTargets[idx]!
         const first = await ctx.db.query('learnJobs')
           .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', probe.type).eq('status', probe.status).lte('leaseExpiresAt', now))
           .first()
-        if (first) break
-        activeIndex += 1
+        if (first) nonEmpty.push(idx)
       }
+      if (nonEmpty.length === 0) return { recovered, blocked }
+      activeIndex = nonEmpty[0]!
+      order = 'desc'
+      passes = 0
+      for (const idx of nonEmpty.slice(1)) {
+        await ctx.scheduler.runAfter(0, internal.learnV2Mastery.recoverExpiredMasteryScoringJobs, {
+          statusIndex: idx,
+          passes: 0,
+          order: 'desc',
+        })
+      }
+    } else {
+      if (args.statusIndex < 0 || args.statusIndex >= scanTargets.length) return { recovered, blocked }
+      activeIndex = args.statusIndex
+      order = args.order ?? 'desc'
+      passes = args.passes ?? 0
     }
-    if (activeIndex >= scanTargets.length) return { recovered, blocked }
     const target = scanTargets[activeIndex]!
     const page = await ctx.db.query('learnJobs')
       .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', target.type).eq('status', target.status).lte('leaseExpiresAt', now))
+      .order(order)
       .paginate({ cursor: args.cursor ?? null, numItems: SCORING_RECOVERY_BATCH })
     for (const job of page.page) {
       const preloadedSession = job.studySessionId ? await getLearnSession(ctx, job.studySessionId) : undefined
@@ -1086,26 +1107,21 @@ export const recoverExpiredMasteryScoringJobs = internalMutation({
         await ctx.db.patch(job._id, { status: 'queued', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, terminalReason: 'provider_not_dispatched', revision: job.revision + 1, updatedAt: now })
       }
     }
-    let nextContinuation: { statusIndex: number, cursor?: string } | null = null
     if (!page.isDone) {
-      nextContinuation = { statusIndex: activeIndex, cursor: page.continueCursor }
-    } else {
-      for (let idx = activeIndex + 1; idx < scanTargets.length; idx++) {
-        const probe = scanTargets[idx]!
-        const first = await ctx.db.query('learnJobs')
-          .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', probe.type).eq('status', probe.status).lte('leaseExpiresAt', now))
-          .first()
-        if (first) {
-          nextContinuation = { statusIndex: idx }
-          break
-        }
+      if (passes < MAX_RECOVERY_PASSES_PER_BUCKET) {
+        await ctx.scheduler.runAfter(0, internal.learnV2Mastery.recoverExpiredMasteryScoringJobs, {
+          statusIndex: activeIndex,
+          cursor: page.continueCursor,
+          passes: passes + 1,
+          order,
+        })
+      } else if (order === 'desc') {
+        await ctx.scheduler.runAfter(0, internal.learnV2Mastery.recoverExpiredMasteryScoringJobs, {
+          statusIndex: activeIndex,
+          passes: 0,
+          order: 'asc',
+        })
       }
-    }
-    if (nextContinuation && passes < MAX_RECOVERY_CONTINUATION_PASSES) {
-      await ctx.scheduler.runAfter(0, internal.learnV2Mastery.recoverExpiredMasteryScoringJobs, {
-        ...nextContinuation,
-        passes: passes + 1,
-      })
     }
     return { recovered, blocked }
   },
@@ -2038,17 +2054,19 @@ export async function beginTreatmentMasteryScoringInTx(
     }
     const now = Date.now()
     if (existing) {
-      requireTreatmentTeachingRef(guard, {
+      const existingRef = requireTreatmentTeachingRef(guard, {
         rawRefs: [parentRef, existing.teachingExecutionRef],
         pilotAllows: !hasStoredPilotScope(existing),
       })
       if (existing.type !== SCORING_JOB_TYPE || !await fingerprintMatches(existing.requestFingerprint, fingerprints)) throw new Error('Idempotency key was already used for a different request')
       if (existing.status === 'blocked') {
+        await validateTreatmentAdaptiveJobRefs(ctx, existing, existingRef, guard)
         await projectAdaptiveReconciliation(ctx, existing)
         return { kind: 'blocked' as const, code: 'provider_outcome_requires_reconciliation', message: 'Scoring needs reconciliation. No mastery change was made.', retryable: false }
       }
       if (existing.status === 'running') {
         if ((existing.leaseExpiresAt ?? 0) > now) return { kind: 'pending' as const, status: 'in_progress' as const }
+        await validateTreatmentAdaptiveJobRefs(ctx, existing, existingRef, guard)
         await blockAmbiguousMasteryJob(ctx, existing, now)
         return { kind: 'blocked' as const, code: 'provider_outcome_requires_reconciliation', message: 'Scoring needs reconciliation. No mastery change was made.', retryable: false }
       }
@@ -2154,13 +2172,14 @@ export async function transitionTreatmentMasteryScoringJobInTx(
       return { kind: 'unavailable' as const }
     }
     const parentRef = await resolveTreatmentSessionParentChain(ctx, args.tokenIdentifier, job.studySessionId, guard)
-    requireTreatmentTeachingRef(guard, {
+    const jobRef = requireTreatmentTeachingRef(guard, {
       rawRefs: [parentRef, job.teachingExecutionRef],
       pilotAllows: !hasStoredPilotScope(job),
     })
     if (args.action === 'fail') {
       if (job.status !== 'leased' && job.status !== 'running') return { kind: 'ok' as const }
       if (args.outcome === 'ambiguous') {
+        await validateTreatmentAdaptiveJobRefs(ctx, job, jobRef, guard)
         await blockAmbiguousMasteryJob(ctx, job, Date.now())
         return { kind: 'ok' as const }
       }
@@ -2315,6 +2334,51 @@ export async function recordTreatmentMasteryAttemptInTx(
   }
 }
 
+const TERMINAL_RECOVERY_OPPORTUNITY_PHASES = new Set<Doc<'learnAssessmentOpportunities'>['phase']>([
+  'invalid',
+  'cancelled',
+  'abandoned',
+  'scored_pass',
+  'scored_fail',
+])
+
+async function hasUncommittedValidatedScoringExecution(
+  ctx: MutationCtx,
+  userId: string,
+  jobId: Id<'learnJobs'>,
+) {
+  const executions = await ctx.db.query('learnScoringExecutions')
+    .withIndex('by_userId_and_jobId_and_dispatchOrdinal', q => q.eq('userId', userId).eq('jobId', jobId))
+    .take(ADAPTIVE_V2_PILOT_MANIFEST.limits.maxDispatchAttemptsPerJob + 1)
+  return executions.some(row => row.outcome === 'validated' && !row.authoritativeAttemptId)
+}
+
+async function validateTreatmentAdaptiveJobRefs(
+  ctx: MutationCtx,
+  job: Doc<'learnJobs'>,
+  expectedRef: StoredLearnTeachingExecutionRef,
+  guard: AnyTeachingTxGuard,
+) {
+  if (!job.adaptiveThreadId && !job.adaptiveActivityId) return
+  const [thread, activity] = await Promise.all([
+    job.adaptiveThreadId ? ctx.db.get(job.adaptiveThreadId) : null,
+    job.adaptiveActivityId ? ctx.db.get(job.adaptiveActivityId) : null,
+  ])
+  if ((job.adaptiveThreadId && (!thread || thread.userId !== job.userId))
+    || (job.adaptiveActivityId && (!activity || activity.userId !== job.userId || (job.adaptiveThreadId && activity.threadId !== job.adaptiveThreadId)))) {
+    throw new LearnTeachingUnavailableError()
+  }
+  requireTreatmentTeachingRef(guard, {
+    rawRefs: [
+      expectedRef,
+      ...(thread ? [thread.teachingExecutionRef] : []),
+      ...(activity ? [activity.teachingExecutionRef] : []),
+    ],
+    pilotAllows: (!thread || !hasStoredPilotScope(thread)) && (!activity || !hasStoredPilotScope(activity)),
+    surface: 'canvas',
+  })
+}
+
 export async function recoverTreatmentMasteryScoringJobInTx(
   ctx: MutationCtx,
   args: { userId: string, jobId: Id<'learnJobs'> },
@@ -2333,12 +2397,16 @@ export async function recoverTreatmentMasteryScoringJobInTx(
   const session = job.studySessionId ? await getLearnSession(ctx, job.studySessionId) : null
   const opportunity = job.assessmentOpportunityId ? await ctx.db.get(job.assessmentOpportunityId) : null
   const response = job.submissionId ? await ctx.db.get(job.submissionId) : null
+  const adaptiveThread = job.adaptiveThreadId ? await ctx.db.get(job.adaptiveThreadId) : null
+  const adaptiveActivity = job.adaptiveActivityId ? await ctx.db.get(job.adaptiveActivityId) : null
   if (!learningVoid || learningVoid.userId !== args.userId || !folder
     || (job.blueprintRevisionId && (!blueprint || blueprint.userId !== args.userId))
     || (job.studyPlanRevisionId && (!plan || plan.userId !== args.userId || !studyPlan || studyPlan.userId !== args.userId))
     || (job.studySessionId && (!session || session.userId !== args.userId))
     || (job.assessmentOpportunityId && (!opportunity || opportunity.userId !== args.userId))
-    || (job.submissionId && (!response || response.userId !== args.userId))) {
+    || (job.submissionId && (!response || response.userId !== args.userId))
+    || (job.adaptiveThreadId && (!adaptiveThread || adaptiveThread.userId !== args.userId))
+    || (job.adaptiveActivityId && (!adaptiveActivity || adaptiveActivity.userId !== args.userId || (job.adaptiveThreadId && adaptiveActivity.threadId !== job.adaptiveThreadId)))) {
     return { status: 'skipped' }
   }
   const rawRefs: unknown[] = [
@@ -2350,6 +2418,8 @@ export async function recoverTreatmentMasteryScoringJobInTx(
     ...(session ? [session.teachingExecutionRef] : []),
     ...(opportunity ? [opportunity.teachingExecutionRef] : []),
     ...(response ? [response.teachingExecutionRef] : []),
+    ...(adaptiveThread ? [adaptiveThread.teachingExecutionRef] : []),
+    ...(adaptiveActivity ? [adaptiveActivity.teachingExecutionRef] : []),
   ]
   const pilotAllows = !hasStoredPilotScope(job) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder)
     && (!blueprint || !hasStoredPilotScope(blueprint))
@@ -2358,11 +2428,16 @@ export async function recoverTreatmentMasteryScoringJobInTx(
     && (!session || !hasStoredPilotScope(session))
     && (!opportunity || !hasStoredPilotScope(opportunity))
     && (!response || !hasStoredPilotScope(response))
+    && (!adaptiveThread || !hasStoredPilotScope(adaptiveThread))
+    && (!adaptiveActivity || !hasStoredPilotScope(adaptiveActivity))
   const decision = guard.resolveInternal({ rawRefs, pilotAllows })
   if (!decision.allowed) return { status: 'skipped' }
+  if (job.type === 'sealed_response_scoring' && await hasUncommittedValidatedScoringExecution(ctx, args.userId, job._id)) {
+    return { status: 'skipped' }
+  }
   if (job.status === 'running') {
     await blockAmbiguousMasteryJob(ctx, job, now)
-    if (job.type === 'sealed_response_scoring' && opportunity && !opportunity.authoritativeAttemptId) {
+    if (job.type === 'sealed_response_scoring' && opportunity && !opportunity.authoritativeAttemptId && !TERMINAL_RECOVERY_OPPORTUNITY_PHASES.has(opportunity.phase)) {
       await patchLearnCheckProgress(ctx, opportunity, { phase: 'reconciliation_required', reasonCode: 'provider_outcome_requires_reconciliation', revision: opportunity.revision + 1 })
     }
     return { status: 'blocked' }
@@ -2371,7 +2446,7 @@ export async function recoverTreatmentMasteryScoringJobInTx(
     status: 'queued', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined,
     terminalReason: 'provider_not_dispatched', revision: job.revision + 1, updatedAt: now,
   })
-  if (job.type === 'sealed_response_scoring' && opportunity && !opportunity.authoritativeAttemptId) {
+  if (job.type === 'sealed_response_scoring' && opportunity && !opportunity.authoritativeAttemptId && !TERMINAL_RECOVERY_OPPORTUNITY_PHASES.has(opportunity.phase)) {
     await patchLearnCheckProgress(ctx, opportunity, { phase: 'retryable_failure', reasonCode: 'provider_not_dispatched', revision: opportunity.revision + 1 })
   }
   return { status: 'recovered' }
@@ -2577,6 +2652,9 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId, undefined, guard)
       const { job, opportunity } = input
       if (job.leaseToken !== args.leaseToken || !['leased', 'running'].includes(job.status)) return { kind: 'failed' as const }
+      if (await hasUncommittedValidatedScoringExecution(ctx, args.tokenIdentifier, job._id)) {
+        return { kind: 'failed' as const }
+      }
       const dispatched = job.status === 'running'
       await settleAdaptiveProductReservation(ctx, job, dispatched, Date.now())
       await ctx.db.patch(job._id, {
@@ -2584,11 +2662,13 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
         terminalReason: dispatched ? 'provider_outcome_requires_reconciliation' : 'scorer_unavailable',
         revision: job.revision + 1, updatedAt: Date.now(),
       })
-      await patchLearnCheckProgress(ctx, opportunity, {
-        phase: dispatched ? 'reconciliation_required' : 'retryable_failure',
-        reasonCode: dispatched ? 'provider_outcome_requires_reconciliation' : 'scorer_unavailable',
-        revision: opportunity.revision + 1,
-      })
+      if (!TERMINAL_RECOVERY_OPPORTUNITY_PHASES.has(opportunity.phase)) {
+        await patchLearnCheckProgress(ctx, opportunity, {
+          phase: dispatched ? 'reconciliation_required' : 'retryable_failure',
+          reasonCode: dispatched ? 'provider_outcome_requires_reconciliation' : 'scorer_unavailable',
+          revision: opportunity.revision + 1,
+        })
+      }
       return { kind: 'failed' as const }
     }
     // action === 'commit'

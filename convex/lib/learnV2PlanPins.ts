@@ -4,6 +4,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } fro
 import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import { hasStoredPilotScope, withPilotMembership, withStoredPilotMembership } from './learnV2PilotBoundary'
 import { sameStoredTeachingRef } from './learnV2TeachingErrors'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './learnV2TeachingEpochFlag'
 
 type ReadCtx = MutationCtx | QueryCtx
 type Plan = Doc<'studyPlanRevisions'>
@@ -232,7 +233,7 @@ async function ownedPin(ctx: ReadCtx, id: Id<'learnPlanWorkPins'> | undefined, u
   if (!matches) return null
   if ('teachingExecutionRef' in owner) {
     if (!sameStoredTeachingRef(owner.teachingExecutionRef, pin.teachingExecutionRef)) return null
-  } else if (pin.teachingExecutionRef !== undefined) {
+  } else if (HAS_APPROVED_LEARN_TEACHING_EPOCHS || pin.teachingExecutionRef !== undefined) {
     const ownerDoc = 'assessmentOpportunityId' in owner
       ? await ctx.db.get(owner.assessmentOpportunityId)
       : 'threadId' in owner

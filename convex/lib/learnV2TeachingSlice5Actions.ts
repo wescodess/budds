@@ -561,7 +561,6 @@ export async function runTreatmentScoreMasterySubmission(
             { action: 'commit', tokenIdentifier, submissionId: args.submissionId, executionId: registered.executionId },
           )
           if (committed.kind === 'unavailable') {
-            await releaseLease()
             return { status: 'unavailable' as const }
           }
         } else {
@@ -589,7 +588,6 @@ export async function runTreatmentScoreMasterySubmission(
               { action: 'commit', tokenIdentifier, submissionId: args.submissionId, executionId: registered.executionId },
             )
             if (committed.kind === 'unavailable') {
-              await releaseLease()
               return { status: 'unavailable' as const }
             }
           }
