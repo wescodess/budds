@@ -18,6 +18,7 @@ export type LearnReportApproval = {
   frozenAt: number
   owners: readonly string[]
   replacementPolicy: z.infer<typeof learnReportReplacementPolicySchema>
+  evidenceClass?: 'live' | 'synthetic'
 }
 
 // Server configuration only. No principal or collection scope is provisioned here.
@@ -38,7 +39,11 @@ export const reportControlSchema = z.strictObject({
   episodeCount: z.number().int().min(0).max(10_000), claimCount: z.number().int().min(0).max(10_000),
   ownerIndex: z.number().int().min(0).max(10_000), afterSequence: z.number().int().nonnegative(),
   scannedBytes: z.number().int().nonnegative(), emittedBytes: z.number().int().nonnegative(),
-  publicationSummary: z.strictObject({ populationAdmission: learnReportPopulationAdmissionSchema }).optional(),
+  syntheticEvidence: z.boolean().optional(),
+  publicationSummary: z.strictObject({
+    populationAdmission: learnReportPopulationAdmissionSchema,
+    syntheticEvidence: z.boolean().optional(),
+  }).optional(),
 })
 export type ReportControl = z.infer<typeof reportControlSchema>
 export function reportControl(run: Doc<'learnMeasurementReportRuns'>) {

@@ -167,7 +167,7 @@ export function cellPages(reportRunId: string, cells: LearnPublishedReportMetric
   return pages
 }
 
-export function sealedManifest(reportRunId: string, extra: { populationAdmission?: LearnReportPopulationAdmission, cutoff?: number } = {}): LearnV2Report {
+export function sealedManifest(reportRunId: string, extra: { populationAdmission?: LearnReportPopulationAdmission, syntheticEvidence?: boolean, cutoff?: number } = {}): LearnV2Report {
   const cutoff = extra.cutoff ?? FIXTURE_CUTOFF
   return learnPublishedMeasurementReportSchema.parse({
     version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'sealed', reportRunId,
@@ -178,6 +178,7 @@ export function sealedManifest(reportRunId: string, extra: { populationAdmission
       cutoff, extractionStartedAt: cutoff, extractionEndedAt: cutoff + 9 * 60_000, sourceCoverage: 'complete', episodeCount: null, inputBytes: null,
       bootstrapSeed: digest('aa31'), bootstrapReplicates: 10_000, publicationPolicyVersion: LEARN_REPORT_PUBLICATION_POLICY_VERSION },
     ...(extra.populationAdmission ? { populationAdmission: extra.populationAdmission } : {}),
+    ...(extra.syntheticEvidence !== undefined ? { syntheticEvidence: extra.syntheticEvidence } : {}),
   }) as LearnV2Report
 }
 
@@ -188,9 +189,11 @@ export function unavailableManifest(status: 'disabled' | 'unavailable' | 'buildi
 
 export function aggregatePage(manifest: LearnV2Report, page: Exclude<LearnV2ReportCells, { status: string }>): LearnV2AggregateExport {
   if (manifest.status !== 'sealed') return manifest
-  const { reportRunId, query, provenance, populationAdmission } = manifest
+  const { reportRunId, query, provenance, populationAdmission, syntheticEvidence } = manifest
   return { version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'aggregate_page', page,
-    manifest: { reportRunId, query, provenance, ...(populationAdmission ? { populationAdmission } : {}) } }
+    manifest: { reportRunId, query, provenance,
+      ...(populationAdmission ? { populationAdmission } : {}),
+      ...(syntheticEvidence !== undefined ? { syntheticEvidence } : {}) } }
 }
 
 export type RunRef = { reportRunId: string, cutoff?: number }

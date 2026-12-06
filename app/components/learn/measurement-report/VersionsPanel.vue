@@ -29,6 +29,7 @@ const rows = computed(() => {
       ['Bootstrap seed', `${shortDigest(provenance.bootstrapSeed)}, ${provenance.bootstrapReplicates.toLocaleString('en-GB')} replicates`, provenance.bootstrapSeed],
       ['Extraction', formatTimeRange(provenance.extractionStartedAt, provenance.extractionEndedAt)],
       ['Source coverage', provenance.sourceCoverage],
+      ['Evidence provenance', manifest?.syntheticEvidence === true ? 'synthetic' : manifest?.syntheticEvidence === false ? 'live' : 'unknown'],
     ] : []),
   ] as [string, string, string?][]
 })

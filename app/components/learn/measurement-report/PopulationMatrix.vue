@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { METRICS, PLACEHOLDER_TILE, POPULATIONS, ROWS, type MeasureView, type MetricKey, type PlaceholderKind, type PopulationColumn, type PopulationKey } from './model'
 
-const { columns, measures, placeholder = null, selected = null } = defineProps<{
+const { columns, measures, placeholder = null, selected = null, synthetic = false } = defineProps<{
   columns: PopulationColumn[]
   measures: Map<string, MeasureView>
   placeholder?: PlaceholderKind | null
   selected?: string | null
+  synthetic?: boolean
 }>()
 const emit = defineEmits<{ open: [id: string, element: HTMLElement] }>()
 const tab = defineModel<PopulationKey>('tab', { default: 'today' })
@@ -49,6 +50,7 @@ const rowLabel = (metric: MetricKey, horizon: number) => ({ name: METRICS[metric
               v-if="measures.get(tileId(population.key, metric, horizon))"
               :measure="measures.get(tileId(population.key, metric, horizon))!"
               :selected="selected === tileId(population.key, metric, horizon)"
+              :synthetic="synthetic"
               @open="emit('open', tileId(population.key, metric, horizon), $event)"
             />
             <div v-else class="flex h-full min-h-28 rounded-xl border border-dashed border-border p-4 text-sm text-muted-foreground">No cell published for this measure.</div>
@@ -75,6 +77,7 @@ const rowLabel = (metric: MetricKey, horizon: number) => ({ name: METRICS[metric
               v-else-if="measures.get(tileId(population.key, metric, horizon))"
               :measure="measures.get(tileId(population.key, metric, horizon))!"
               :selected="selected === tileId(population.key, metric, horizon)"
+              :synthetic="synthetic"
               @open="emit('open', tileId(population.key, metric, horizon), $event)"
             />
             <div v-else class="rounded-xl border border-dashed border-border p-4 text-sm text-muted-foreground">No cell published for this measure.</div>

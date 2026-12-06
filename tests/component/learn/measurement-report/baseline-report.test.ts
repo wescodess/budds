@@ -1612,6 +1612,32 @@ describe('Baseline report: matrix, drawer and provenance rendering', () => {
     expect(wrapper.find('[role="status"][data-testid="baseline-provenance-note"]').exists()).toBe(false)
     expect(wrapper.find('.border-dashed [data-testid="baseline-synthetic-chip"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="baseline-tile-canvas-fm-30"]').text()).toContain('No eligible population')
+    expect(text(wrapper, 'baseline-versions')).toContain('Evidence provenanceunknown')
+  })
+
+  it('lights the dashed Synthetic chip and warning banner when syntheticEvidence is true and clears provenance-unknown', async () => {
+    const { wrapper } = await mount(sealedSpec(seal('run_sealed', SCENARIOS.complete(), { syntheticEvidence: true })))
+    expect(wrapper.find('[data-testid="baseline-provenance-note"]').exists()).toBe(false)
+    expect(text(wrapper, 'baseline-banner-synthetic')).toContain('Synthetic evidence only')
+    expect(text(wrapper, 'baseline-banner-synthetic')).toContain('fixture-only or offline_contract_only')
+    expect(wrapper.findAll('[data-testid="baseline-matrix"] [data-testid="baseline-synthetic-chip"]')).toHaveLength(4)
+    expect(wrapper.get('[data-testid="baseline-tile-today-vlg-7"] [data-testid="baseline-synthetic-chip"]').text()).toBe('Synthetic')
+    expect(wrapper.get('[data-testid="baseline-tile-today-vlg-7"] [data-testid="baseline-synthetic-chip"]').classes()).toContain('border-dashed')
+    expect(text(wrapper, 'baseline-versions')).toContain('Evidence provenancesynthetic')
+    expect(wrapper.findAll('[data-testid^="baseline-banner-"]').filter(banner => banner.attributes('role'))).toHaveLength(1)
+
+    await wrapper.get('[data-testid="baseline-tile-today-vlg-7"]').trigger('click')
+    await flushPromises()
+    const drawer = document.querySelector('[data-testid="baseline-drawer"]') as HTMLElement
+    expect(drawer.querySelectorAll('[data-testid="baseline-synthetic-chip"]')).toHaveLength(2)
+  })
+
+  it('hides both the provenance-unknown line and Synthetic indicators when syntheticEvidence is false', async () => {
+    const { wrapper } = await mount(sealedSpec(seal('run_sealed', SCENARIOS.complete(), { syntheticEvidence: false })))
+    expect(wrapper.find('[data-testid="baseline-provenance-note"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-synthetic-chip"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-banner-synthetic"]').exists()).toBe(false)
+    expect(text(wrapper, 'baseline-versions')).toContain('Evidence provenancelive')
   })
 
   it('derives the mobile hint from the active population tab', async () => {
