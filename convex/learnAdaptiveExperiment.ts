@@ -1,5 +1,6 @@
 import { v } from 'convex/values'
 import { internalMutation, internalQuery, mutation, query, type MutationCtx } from './lib/pilotSpaceFunctions'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import type { Doc } from './_generated/dataModel'
 import { requireAdaptiveMutationAccess, requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
 import { hasLearnActivityEvent, writeLearnActivityEvent } from './lib/learnAdaptiveEvents'
@@ -244,7 +245,7 @@ export const assignForThread = mutation({
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveMutationAccess(ctx)
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId) throw new Error('Adaptive experiment thread access denied')
+    if (!thread || thread.userId !== userId || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) throw new Error('Adaptive experiment thread access denied')
     if (process.env.ADAPTIVE_ROUTING_EXPERIMENT_ENABLED !== 'true')
       return { kind: 'excluded' as const, reason: 'experiment_disabled' as const, analysisVersion: ANALYSIS_VERSION }
     const plan = await ctx.db.query('learnAdaptiveExperimentPlans')
@@ -293,7 +294,7 @@ export const getMyStatus = query({
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId) throw new Error('Adaptive experiment thread access denied')
+    if (!thread || thread.userId !== userId || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) throw new Error('Adaptive experiment thread access denied')
     const assignment = await ctx.db.query('learnAdaptiveExperimentAssignments')
       .withIndex('by_userId_and_analysisVersion', q => q.eq('userId', userId).eq('analysisVersion', ANALYSIS_VERSION)).unique()
     return { analysisVersion: ANALYSIS_VERSION, exposure: 'off' as const,
@@ -306,7 +307,7 @@ export const getGuardrailStatus = query({
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId) throw new Error('Adaptive experiment thread access denied')
+    if (!thread || thread.userId !== userId || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) throw new Error('Adaptive experiment thread access denied')
     const assignment = await ctx.db.query('learnAdaptiveExperimentAssignments')
       .withIndex('by_userId_and_analysisVersion', q => q.eq('userId', userId).eq('analysisVersion', ANALYSIS_VERSION)).unique()
     if (!assignment) return null

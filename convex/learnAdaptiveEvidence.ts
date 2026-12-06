@@ -12,6 +12,7 @@ import type { AdaptiveEvidenceIntegrityState } from '../shared/adaptive-claim-ad
 import { canReadActivityTeaching, disclosureLiterals } from './lib/learnV2AssessmentDisclosure'
 import { sanitizePublicSourceLocator } from './lib/learnV2SourceSanitization'
 import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 
 const integrity = disclosureLiterals(['accepted', 'insufficient', 'conflicting', 'stale', 'deleted', 'unavailable'])
 const evidenceFields = {
@@ -35,7 +36,8 @@ async function readActivityEvidence(ctx: QueryCtx, userId: string, activityId: s
   if (!expectedThreadId) await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreadActivities', id: activity._id }], activity.userId)
 
   const thread = await ctx.db.get(activity.threadId)
-  if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined) return null
+  if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined
+    || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' })) return null
   const historical = thread.currentActivityId !== activity._id
     || activity.status === 'replaced'
     || activity.status === 'ended'

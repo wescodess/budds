@@ -318,7 +318,7 @@ export const getUserDataPage = pilotQuery({
         const result = await ordinaryPage('learnActivityCommandReceipts')
         return {
           ...result,
-          page: result.page.map(({ idempotencyKeyHash: _keyHash, requestFingerprint: _fingerprint, resultReference: _result, errorReference: _error, ...row }) => row),
+          page: result.page.map(({ idempotencyKeyHash: _keyHash, requestFingerprint: _fingerprint, resultReference: _result, errorReference: _error, teachingExecutionRef: _teachingExecutionRef, ...row }) => row),
         }
       }
       case 'learnAdaptiveThreadDeletionJobs':

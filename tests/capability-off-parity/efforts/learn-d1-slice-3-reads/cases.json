@@ -1,0 +1,367 @@
+[
+  {
+    "id": "teaching-create-learning-void-off",
+    "entry": "convex:learnV2Teaching:createLearningVoid",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": { "kind": "return", "value": { "status": "unavailable" } },
+      "reads": [
+        { "component": "", "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly", "documents": 0, "bytes": 0, "range": true }
+      ]
+    }
+  },
+  {
+    "id": "teaching-upgrade-legacy-course-off",
+    "entry": "convex:learnV2Teaching:upgradeLegacyCourse",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": { "kind": "return", "value": { "status": "unavailable" } },
+      "reads": [
+        { "component": "", "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly", "documents": 0, "bytes": 0, "range": true }
+      ]
+    }
+  },
+  {
+    "id": "teaching-create-blueprint-draft-off",
+    "entry": "convex:learnV2Teaching:createBlueprintDraft",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": { "kind": "return", "value": { "status": "unavailable" } },
+      "reads": [
+        { "component": "", "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly", "documents": 0, "bytes": 0, "range": true }
+      ]
+    }
+  },
+  {
+    "id": "teaching-fork-blueprint-draft-off",
+    "entry": "convex:learnV2Teaching:forkBlueprintDraft",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": { "kind": "return", "value": { "status": "unavailable" } },
+      "reads": [
+        { "component": "", "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly", "documents": 0, "bytes": 0, "range": true }
+      ]
+    }
+  },
+  {
+    "id": "teaching-create-thread-draft-off",
+    "entry": "convex:learnV2Teaching:createThreadDraft",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": { "kind": "return", "value": { "status": "unavailable" } },
+      "reads": []
+    }
+  },
+  {
+    "id": "teaching-attach-ready-session-off",
+    "entry": "convex:learnV2Teaching:attachReadySession",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": { "kind": "return", "value": { "status": "unavailable" } },
+      "reads": [
+        { "component": "", "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly", "documents": 0, "bytes": 0, "range": true }
+      ]
+    }
+  },
+  {
+    "id": "teaching-get-learning-void-off",
+    "entry": "convex:learnV2Teaching:getLearningVoid",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": { "kind": "return", "value": { "status": "unavailable" } },
+      "reads": [
+        { "component": "", "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly", "documents": 0, "bytes": 0, "range": true }
+      ]
+    }
+  },
+  {
+    "id": "teaching-get-blueprint-revision-off",
+    "entry": "convex:learnV2Teaching:getBlueprintRevision",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": { "kind": "return", "value": { "status": "unavailable" } },
+      "reads": [
+        { "component": "", "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly", "documents": 0, "bytes": 0, "range": true }
+      ]
+    }
+  },
+  {
+    "id": "teaching-get-thread-draft-off",
+    "entry": "convex:learnV2Teaching:getThreadDraft",
+    "mode": "disabled",
+    "disabled": {
+      "outcome": { "kind": "return", "value": { "status": "unavailable" } },
+      "reads": [
+        { "component": "", "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly", "documents": 0, "bytes": 0, "range": true }
+      ]
+    }
+  },
+  { "id": "pilot-retirement-clear-frontier", "entry": "convex:learnV2PilotRetirement:clearInventoryFrontier", "mode": "success" },
+  { "id": "scheduled-pilot-retirement-clear-frontier", "entry": "scheduled:convex:learnV2PilotRetirement:clearInventoryFrontier", "mode": "success" },
+  { "id": "pilot-retirement-inventory-page", "entry": "convex:learnV2PilotRetirement:readActivationInventoryPage", "mode": "success" },
+  { "id": "scheduled-pilot-retirement-inventory-page", "entry": "scheduled:convex:learnV2PilotRetirement:readActivationInventoryPage", "mode": "success" },
+  { "id": "pilot-retirement-run-batch", "entry": "convex:learnV2PilotRetirement:runBatch", "mode": "success" },
+  { "id": "scheduled-pilot-retirement-run-batch", "entry": "scheduled:convex:learnV2PilotRetirement:runBatch", "mode": "success" },
+  { "id": "pilot-retirement-resume-stale", "entry": "convex:learnV2PilotRetirement:resumeStale", "mode": "success" },
+  { "id": "scheduled-pilot-retirement-resume-stale", "entry": "scheduled:convex:learnV2PilotRetirement:resumeStale", "mode": "success" },
+  { "id": "cron-pilot-retirement-resume-stale", "entry": "cron:resume stale pilot retirement", "mode": "success" },
+  { "id": "pilot-retirement-delete-void", "entry": "convex:learnV2PilotRetirement:deleteVoid", "mode": "success" },
+  { "id": "data-export-get-user-data-page", "entry": "convex:dataExport:getUserDataPage", "mode": "success" },
+  { "id": "nitro-export-me", "entry": "nitro:GET /api/export/me", "mode": "success" },
+  { "id": "lifecycle-create-void", "entry": "convex:learnV2Lifecycle:createLearningVoid", "mode": "success" },
+  { "id": "lifecycle-update-void-draft", "entry": "convex:learnV2Lifecycle:updateLearningVoidDraft", "mode": "success" },
+  { "id": "lifecycle-transition-void", "entry": "convex:learnV2Lifecycle:transitionLearningVoid", "mode": "success" },
+  { "id": "lifecycle-create-blueprint-draft", "entry": "convex:learnV2Lifecycle:createBlueprintDraft", "mode": "success" },
+  { "id": "lifecycle-fork-blueprint-draft", "entry": "convex:learnV2Lifecycle:forkBlueprintDraft", "mode": "success" },
+  { "id": "lifecycle-transition-blueprint", "entry": "convex:learnV2Lifecycle:transitionBlueprintRevision", "mode": "success" },
+  { "id": "lifecycle-get-void", "entry": "convex:learnV2Lifecycle:getLearningVoid", "mode": "success" },
+  { "id": "lifecycle-list-voids", "entry": "convex:learnV2Lifecycle:listLearningVoids", "mode": "success" },
+  { "id": "lifecycle-get-blueprint", "entry": "convex:learnV2Lifecycle:getBlueprintRevision", "mode": "success" },
+  { "id": "upgrade-legacy-course", "entry": "convex:learnV2Upgrade:upgradeLegacyCourse", "mode": "success" },
+  { "id": "today-get-today", "entry": "convex:learnV2Today:getToday", "mode": "success" },
+  { "id": "today-get-check-pointers", "entry": "convex:learnV2Today:getCheckPointers", "mode": "success" },
+  { "id": "journey-list-hub", "entry": "convex:learnV2Journey:listHub", "mode": "success" },
+  { "id": "journey-get-mission", "entry": "convex:learnV2Journey:getMission", "mode": "success" },
+  { "id": "journey-get-current-mission", "entry": "convex:learnV2Journey:getCurrentMission", "mode": "success" },
+  { "id": "journey-get-session-candidate", "entry": "convex:learnV2Journey:getSessionCandidate", "mode": "success" },
+  {
+    "id": "journey-get-mission-delivery",
+    "entry": "convex:learnV2Journey:getMissionDelivery",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Ordinary teaching delivery returns the ordinary envelope without writing while responses are off" }
+  },
+  {
+    "id": "journey-get-current-mission-delivery",
+    "entry": "convex:learnV2Journey:getCurrentMissionDelivery",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Ordinary teaching delivery returns the ordinary envelope without writing while responses are off" }
+  },
+  {
+    "id": "journey-deliver-mission-within-budget",
+    "entry": "convex:learnV2Journey:deliverMissionWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted delivery internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "scheduled-journey-deliver-mission-within-budget",
+    "entry": "scheduled:convex:learnV2Journey:deliverMissionWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted delivery internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "journey-deliver-current-mission-within-budget",
+    "entry": "convex:learnV2Journey:deliverCurrentMissionWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted delivery internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "scheduled-journey-deliver-current-mission-within-budget",
+    "entry": "scheduled:convex:learnV2Journey:deliverCurrentMissionWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted delivery internal mutation is statically read-only while responses are off" }
+  },
+  { "id": "session-get-content", "entry": "convex:learnV2SessionContent:getSessionContent", "mode": "success" },
+  { "id": "session-start-study", "entry": "convex:learnV2SessionContent:startStudySession", "mode": "success" },
+  { "id": "session-record-meaningful-activity", "entry": "convex:learnV2SessionContent:recordMeaningfulActivityStarted", "mode": "success" },
+  { "id": "session-retry-content-generation", "entry": "convex:learnV2SessionContent:retrySessionContentGeneration", "mode": "success" },
+  {
+    "id": "session-get-content-delivery",
+    "entry": "convex:learnV2SessionContent:getSessionContentDelivery",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Ordinary session content delivery returns the ordinary envelope without writing while responses are off" }
+  },
+  {
+    "id": "session-start-study-within-budget",
+    "entry": "convex:learnV2SessionContent:startStudyWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted study start internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "scheduled-session-start-study-within-budget",
+    "entry": "scheduled:convex:learnV2SessionContent:startStudyWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted study start internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "session-deliver-study-within-budget",
+    "entry": "convex:learnV2SessionContent:deliverStudyWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted study delivery internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "scheduled-session-deliver-study-within-budget",
+    "entry": "scheduled:convex:learnV2SessionContent:deliverStudyWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted study delivery internal mutation is statically read-only while responses are off" }
+  },
+  { "id": "adaptive-create-thread-draft", "entry": "convex:learnAdaptiveDrafts:createThreadDraft", "mode": "success" },
+  { "id": "adaptive-get-thread-draft", "entry": "convex:learnAdaptiveDrafts:getThreadDraft", "mode": "success" },
+  { "id": "adaptive-get-artifact-canvas", "entry": "convex:learnAdaptive:getArtifactCanvas", "mode": "success" },
+  {
+    "id": "adaptive-get-artifact-canvas-delivery",
+    "entry": "convex:learnAdaptive:getArtifactCanvasDelivery",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Ordinary artifact canvas delivery is statically read-only while responses are off" }
+  },
+  { "id": "adaptive-get-memory", "entry": "convex:learnAdaptive:getMemory", "mode": "success" },
+  { "id": "adaptive-get-reflection-canvas", "entry": "convex:learnAdaptive:getReflectionCanvas", "mode": "success" },
+  {
+    "id": "adaptive-get-reflection-canvas-delivery",
+    "entry": "convex:learnAdaptive:getReflectionCanvasDelivery",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Ordinary reflection canvas delivery is statically read-only while responses are off" }
+  },
+  { "id": "adaptive-get-thread", "entry": "convex:learnAdaptive:getThread", "mode": "success" },
+  { "id": "adaptive-list-promotion-proposals", "entry": "convex:learnAdaptive:listPromotionProposals", "mode": "success" },
+  { "id": "adaptive-list-resume-candidates", "entry": "convex:learnAdaptive:listResumeCandidates", "mode": "success" },
+  { "id": "adaptive-list-thread-artifacts", "entry": "convex:learnAdaptive:listThreadArtifacts", "mode": "success" },
+  { "id": "adaptive-list-thread-contributions", "entry": "convex:learnAdaptive:listThreadContributions", "mode": "success" },
+  { "id": "adaptive-list-thread-history", "entry": "convex:learnAdaptive:listThreadHistory", "mode": "success" },
+  { "id": "adaptive-record-contribution", "entry": "convex:learnAdaptive:recordContribution", "mode": "success" },
+  { "id": "adaptive-apply-override", "entry": "convex:learnAdaptive:applyOverride", "mode": "success" },
+  { "id": "adaptive-submit-response", "entry": "convex:learnAdaptive:submitResponse", "mode": "success" },
+  { "id": "adaptive-activities-replay-plan", "entry": "convex:learnAdaptiveActivities:replayActivityPlan", "mode": "success" },
+  { "id": "adaptive-clarifications-get-initial", "entry": "convex:learnAdaptiveClarifications:getInitialDecision", "mode": "success" },
+  { "id": "adaptive-evidence-get-activity", "entry": "convex:learnAdaptiveEvidence:getActivityEvidence", "mode": "success" },
+  { "id": "adaptive-evidence-get-thread-activity", "entry": "convex:learnAdaptiveEvidence:getThreadActivityEvidence", "mode": "success" },
+  {
+    "id": "adaptive-evidence-get-thread-activity-delivery",
+    "entry": "convex:learnAdaptiveEvidence:getThreadActivityEvidenceDelivery",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Ordinary thread activity evidence delivery is statically read-only while responses are off" }
+  },
+  {
+    "id": "adaptive-experiment-assign",
+    "entry": "convex:learnAdaptiveExperiment:assignForThread",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Adaptive routing experiment returns excluded while experiment flag is off" }
+  },
+  { "id": "adaptive-experiment-get-my-status", "entry": "convex:learnAdaptiveExperiment:getMyStatus", "mode": "success" },
+  { "id": "adaptive-experiment-get-guardrail-status", "entry": "convex:learnAdaptiveExperiment:getGuardrailStatus", "mode": "success" },
+  { "id": "adaptive-recovery-get-diagnostic", "entry": "convex:learnAdaptiveRecovery:getDiagnosticCanvas", "mode": "success" },
+  { "id": "adaptive-recovery-record-rendered", "entry": "convex:learnAdaptiveRecovery:recordDiagnosticRendered", "mode": "success" },
+  { "id": "adaptive-routing-decide-next", "entry": "convex:learnAdaptiveRouting:decideNextActivity", "mode": "success" },
+  { "id": "adaptive-routing-replay-decision", "entry": "convex:learnAdaptiveRouting:replayDecision", "mode": "success" },
+  { "id": "canvas-get-canvas", "entry": "convex:learnAdaptiveCanvas:getCanvas", "mode": "success" },
+  { "id": "canvas-list-due-checks", "entry": "convex:learnAdaptiveCanvas:listDueChecks", "mode": "success" },
+  { "id": "canvas-submission-authority-refusal", "entry": "convex:learnAdaptiveCanvas:getCanvasSubmissionAuthority", "mode": "refusal" },
+  { "id": "canvas-attach-ready-session", "entry": "convex:learnAdaptiveCanvas:attachReadySession", "mode": "success" },
+  {
+    "id": "canvas-prepare-session",
+    "entry": "convex:learnAdaptiveCanvas:prepareCanvasSession",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Canvas preparation returns disabled without writing while responses are off" }
+  },
+  {
+    "id": "canvas-start-session",
+    "entry": "convex:learnAdaptiveCanvas:startCanvasSession",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Canvas session start returns disabled without writing while responses are off" }
+  },
+  { "id": "canvas-submit-response", "entry": "convex:learnAdaptiveCanvas:submitCanvasResponse", "mode": "success" },
+  { "id": "canvas-report-render-failure", "entry": "convex:learnAdaptiveCanvas:reportRenderFailure", "mode": "success" },
+  {
+    "id": "canvas-get-delivery",
+    "entry": "convex:learnAdaptiveCanvas:getCanvasDelivery",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Ordinary Canvas delivery returns the ordinary envelope without writing while responses are off" }
+  },
+  {
+    "id": "canvas-attach-within-budget",
+    "entry": "convex:learnAdaptiveCanvas:attachWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted Canvas attach internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "scheduled-canvas-attach-within-budget",
+    "entry": "scheduled:convex:learnAdaptiveCanvas:attachWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted Canvas attach internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "canvas-deliver-within-budget",
+    "entry": "convex:learnAdaptiveCanvas:deliverCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted Canvas delivery internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "scheduled-canvas-deliver-within-budget",
+    "entry": "scheduled:convex:learnAdaptiveCanvas:deliverCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted Canvas delivery internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "canvas-prepare-within-budget",
+    "entry": "convex:learnAdaptiveCanvas:prepareCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted Canvas prepare internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "scheduled-canvas-prepare-within-budget",
+    "entry": "scheduled:convex:learnAdaptiveCanvas:prepareCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted Canvas prepare internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "canvas-start-within-budget",
+    "entry": "convex:learnAdaptiveCanvas:startCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted Canvas start internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "scheduled-canvas-start-within-budget",
+    "entry": "scheduled:convex:learnAdaptiveCanvas:startCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted Canvas start internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "canvas-submit-within-budget",
+    "entry": "convex:learnAdaptiveCanvas:submitCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted Canvas submit internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "scheduled-canvas-submit-within-budget",
+    "entry": "scheduled:convex:learnAdaptiveCanvas:submitCanvasWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted Canvas submit internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "canvas-record-submission-outcome",
+    "entry": "convex:learnAdaptiveCanvas:recordCanvasSubmissionOutcome",
+    "mode": "refusal",
+    "inertWhileOff": { "reason": "Saved Canvas outcome writer requires a measurement learnResponses ID and responses capability" }
+  },
+  {
+    "id": "scheduled-canvas-record-submission-outcome",
+    "entry": "scheduled:convex:learnAdaptiveCanvas:recordCanvasSubmissionOutcome",
+    "mode": "refusal",
+    "inertWhileOff": { "reason": "Saved Canvas outcome writer requires a measurement learnResponses ID and responses capability" }
+  },
+  { "id": "blueprints-configure-intent", "entry": "convex:learnV2Blueprints:configureBlueprintIntent", "mode": "success" },
+  { "id": "blueprints-start-generation", "entry": "convex:learnV2Blueprints:startBlueprintGeneration", "mode": "success" },
+  { "id": "blueprints-lease-generation", "entry": "convex:learnV2Blueprints:leaseBlueprintGeneration", "mode": "success" },
+  { "id": "scheduled-blueprints-lease-generation", "entry": "scheduled:convex:learnV2Blueprints:leaseBlueprintGeneration", "mode": "success" },
+  { "id": "blueprints-begin-generation", "entry": "convex:learnV2Blueprints:beginBlueprintGeneration", "mode": "success" },
+  { "id": "scheduled-blueprints-begin-generation", "entry": "scheduled:convex:learnV2Blueprints:beginBlueprintGeneration", "mode": "success" },
+  { "id": "blueprints-block-generation", "entry": "convex:learnV2Blueprints:blockBlueprintGeneration", "mode": "success" },
+  { "id": "scheduled-blueprints-block-generation", "entry": "scheduled:convex:learnV2Blueprints:blockBlueprintGeneration", "mode": "success" },
+  { "id": "blueprints-mark-dispatch-started", "entry": "convex:learnV2Blueprints:markBlueprintProviderDispatchStarted", "mode": "success" },
+  { "id": "scheduled-blueprints-mark-dispatch-started", "entry": "scheduled:convex:learnV2Blueprints:markBlueprintProviderDispatchStarted", "mode": "success" },
+  { "id": "blueprints-terminalize-generation", "entry": "convex:learnV2Blueprints:terminalizeBlueprintGeneration", "mode": "success" },
+  { "id": "scheduled-blueprints-terminalize-generation", "entry": "scheduled:convex:learnV2Blueprints:terminalizeBlueprintGeneration", "mode": "success" },
+  { "id": "blueprints-resolve-provider-unknown", "entry": "convex:learnV2Blueprints:resolveProviderOutcomeUnknown", "mode": "success" },
+  { "id": "scheduled-blueprints-resolve-provider-unknown", "entry": "scheduled:convex:learnV2Blueprints:resolveProviderOutcomeUnknown", "mode": "success" },
+  { "id": "blueprints-recover-expired-jobs", "entry": "convex:learnV2Blueprints:recoverExpiredBlueprintJobs", "mode": "success" },
+  { "id": "scheduled-blueprints-recover-expired-jobs", "entry": "scheduled:convex:learnV2Blueprints:recoverExpiredBlueprintJobs", "mode": "success" },
+  { "id": "cron-recover-expired-blueprint-jobs", "entry": "cron:recover expired Learn V2 blueprint jobs", "mode": "success" },
+  { "id": "blueprints-get-generation-input", "entry": "convex:learnV2Blueprints:getBlueprintGenerationInput", "mode": "success" },
+  { "id": "blueprints-execute-generation", "entry": "convex:learnV2Blueprints:executeBlueprintGeneration", "mode": "success" },
+  { "id": "scheduled-blueprints-execute-generation", "entry": "scheduled:convex:learnV2Blueprints:executeBlueprintGeneration", "mode": "success" },
+  { "id": "blueprints-commit-candidate", "entry": "convex:learnV2Blueprints:commitBlueprintCandidate", "mode": "success" },
+  { "id": "scheduled-blueprints-commit-candidate", "entry": "scheduled:convex:learnV2Blueprints:commitBlueprintCandidate", "mode": "success" },
+  { "id": "blueprints-fail-generation", "entry": "convex:learnV2Blueprints:failBlueprintGeneration", "mode": "success" },
+  { "id": "scheduled-blueprints-fail-generation", "entry": "scheduled:convex:learnV2Blueprints:failBlueprintGeneration", "mode": "success" },
+  { "id": "blueprints-get-generation-job", "entry": "convex:learnV2Blueprints:getBlueprintGenerationJob", "mode": "success" },
+  { "id": "blueprints-get-map", "entry": "convex:learnV2Blueprints:getBlueprintMap", "mode": "success" }
+]

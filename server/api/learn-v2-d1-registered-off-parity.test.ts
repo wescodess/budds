@@ -9,7 +9,7 @@ import ts from 'typescript'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from '../../convex/_generated/api'
 import schema from '../../convex/schema'
-import { LEARN_TEACHING_MEMBERSHIP_VERSION } from '../../convex/lib/learnV2TeachingEpochContract'
+import { LEARN_TEACHING_CONTRACTS, LEARN_TEACHING_EXECUTION_REF_VERSION, LEARN_TEACHING_MEMBERSHIP_VERSION } from '../../convex/lib/learnV2TeachingEpochContract'
 import { LEARN_TEACHING_FIELD_CLASSIFICATION } from '../../convex/lib/learnV2TeachingFieldClassification'
 import ordinaryRegistrations from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-registrations.json'
 import internalGoldens from '../../tests/fixtures/learn-v2-pilot-cost/dev-640baa23-internal.json'
@@ -26,7 +26,16 @@ const productionModules = import.meta.glob([
 // Seeded from #620's registered inventory (ordinary-registrations, dev-640baa23-internal,
 // and workerParityRegistrations). Every D1 slice adds its own registered functions here
 // and verifies capability-off behavior against the pinned corpus.
-const D1_REGISTERED_FUNCTIONS: Readonly<Record<string, 'slice2_internal_binder'>> = {
+const D1_REGISTERED_FUNCTIONS: Readonly<Record<string, 'slice2_internal_binder' | 'slice3_versioned_teaching'>> = {
+  'learnV2Teaching:attachReadySession': 'slice3_versioned_teaching',
+  'learnV2Teaching:createBlueprintDraft': 'slice3_versioned_teaching',
+  'learnV2Teaching:createLearningVoid': 'slice3_versioned_teaching',
+  'learnV2Teaching:createThreadDraft': 'slice3_versioned_teaching',
+  'learnV2Teaching:forkBlueprintDraft': 'slice3_versioned_teaching',
+  'learnV2Teaching:getBlueprintRevision': 'slice3_versioned_teaching',
+  'learnV2Teaching:getLearningVoid': 'slice3_versioned_teaching',
+  'learnV2Teaching:getThreadDraft': 'slice3_versioned_teaching',
+  'learnV2Teaching:upgradeLegacyCourse': 'slice3_versioned_teaching',
   'learnV2TeachingMembership:bindAccountTeachingMembership': 'slice2_internal_binder',
 }
 
@@ -201,6 +210,235 @@ describe('D1 registered capability-off parity inventory (seeded from #620)', () 
     expect(metrics.functionsScheduled.used).toBe(0)
   })
 
+  test('executes all D1 slice 3 versioned teaching registrations fail-closed with bounded reads and zero writes when capabilities are off', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    const t = convexTest({ schema, modules: convexModules, transactionLimits: true })
+    const userId = 'https://d1-parity.example|slice3-ordinary-owner'
+    const owner = t.withIdentity({ tokenIdentifier: userId, name: 'Ordinary Owner', email: 'ordinary@example.com' })
+    await owner.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+    await owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+    const seeded = await t.run(async (ctx) => {
+      const now = 1_800_000_000_000
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Physics', documentCount: 0 })
+      const courseId = await ctx.db.insert('courses', {
+        userId,
+        folderId,
+        title: 'Legacy Physics',
+        sourceType: 'folder',
+        sourceConfidence: { docCount: 0, webPercent: 0 },
+        pace: 'steady',
+        outlineSections: [{ title: 'Intro', description: 'Basics', knowledgeType: 'factual', order: 1 }],
+        completedSectionCount: 0,
+        totalSectionCount: 1,
+        webSearchEnabled: false,
+        status: 'ready',
+        createdAt: now,
+        updatedAt: now,
+      })
+      const learningVoidId = await ctx.db.insert('learningVoids', {
+        userId,
+        folderId,
+        title: 'Kinematics',
+        status: 'draft',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      const blueprintId = await ctx.db.insert('learnBlueprints', {
+        userId,
+        learningVoidId,
+        revision: 1,
+        createdAt: now,
+      })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId,
+        blueprintId,
+        learningVoidId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'draft',
+        createdAt: now,
+        updatedAt: now,
+      })
+      const objectiveId = await ctx.db.insert('learnObjectives', {
+        userId,
+        blueprintRevisionId,
+        order: 0,
+        title: 'Velocity',
+      })
+      const studyPlanId = await ctx.db.insert('studyPlans', {
+        userId,
+        learningVoidId,
+        revision: 1,
+        createdAt: now,
+      })
+      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+        userId,
+        studyPlanId,
+        learningVoidId,
+        blueprintRevisionId,
+        blueprintRecordRevision: 1,
+        revision: 1,
+        recordRevision: 1,
+        status: 'accepted',
+        createdAt: now,
+      })
+      const studySessionId = await ctx.db.insert('studySessions', {
+        userId,
+        studyPlanRevisionId,
+        primaryObjectiveId: objectiveId,
+        status: 'ready',
+        revision: 1,
+        scheduledStartAt: now,
+      })
+      const threadId = await ctx.db.insert('learningThreads', {
+        userId,
+        authorityKind: 'standalone',
+        originalNeed: 'Explain velocity',
+        outcome: 'Explain velocity',
+        outcomeProvenance: 'need_fallback',
+        intent: 'understand',
+        availableTime: '15',
+        sourceScope: { kind: 'none' },
+        evidenceState: 'none',
+        lifecycle: 'draft',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      return { folderId, courseId, learningVoidId, blueprintRevisionId, studySessionId, threadId }
+    })
+    const [contract] = LEARN_TEACHING_CONTRACTS
+
+    const calls: Array<{ name: string, run: () => Promise<{ result: unknown, metrics: { documentsRead: { used: number }, bytesRead: { used: number }, databaseQueries: { used: number }, documentsWritten: { used: number }, functionsScheduled: { used: number } } }> }> = [
+      {
+        name: 'learnV2Teaching:createLearningVoid',
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.createLearningVoid, {
+            contract,
+            folderId: seeded.folderId,
+            title: 'Off Void',
+            idempotencyKey: 'd1_slice3_off_void',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:upgradeLegacyCourse',
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.upgradeLegacyCourse, {
+            contract,
+            legacyCourseId: seeded.courseId,
+            idempotencyKey: 'd1_slice3_off_upgrade',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:createBlueprintDraft',
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.createBlueprintDraft, {
+            contract,
+            learningVoidId: seeded.learningVoidId,
+            expectedVoidRevision: 1,
+            idempotencyKey: 'd1_slice3_off_bp',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:forkBlueprintDraft',
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.forkBlueprintDraft, {
+            contract,
+            blueprintRevisionId: seeded.blueprintRevisionId,
+            expectedRecordRevision: 1,
+            expectedVoidRevision: 1,
+            idempotencyKey: 'd1_slice3_off_fork',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:createThreadDraft',
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.createThreadDraft, {
+            contract,
+            need: 'Explain velocity',
+            intent: 'understand',
+            availableTime: '15',
+            sourceScope: { kind: 'none' },
+            idempotencyKey: 'd1_slice3_off_thread',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:attachReadySession',
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.attachReadySession, {
+            contract,
+            studySessionId: seeded.studySessionId,
+            expectedSessionRevision: 1,
+            idempotencyKey: 'd1_slice3_off_attach',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:getLearningVoid',
+        run: () => owner.query(async (ctx) => {
+          const result = await ctx.runQuery(api.learnV2Teaching.getLearningVoid, {
+            contract,
+            learningVoidId: seeded.learningVoidId,
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:getBlueprintRevision',
+        run: () => owner.query(async (ctx) => {
+          const result = await ctx.runQuery(api.learnV2Teaching.getBlueprintRevision, {
+            contract,
+            blueprintRevisionId: seeded.blueprintRevisionId,
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:getThreadDraft',
+        run: () => owner.query(async (ctx) => {
+          const result = await ctx.runQuery(api.learnV2Teaching.getThreadDraft, {
+            contract,
+            threadId: seeded.threadId,
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+    ]
+
+    for (const call of calls) {
+      const { result, metrics } = await call.run()
+      expect(result, call.name).toEqual({ status: 'unavailable' })
+      expect(metrics.documentsRead.used, `${call.name} documentsRead`).toBe(0)
+      expect(metrics.bytesRead.used, `${call.name} bytesRead`).toBe(0)
+      expect(metrics.databaseQueries.used, `${call.name} databaseQueries`).toBe(
+        call.name === 'learnV2Teaching:createThreadDraft' ? 0 : 1,
+      )
+      expect(metrics.documentsWritten.used, `${call.name} documentsWritten`).toBe(0)
+      expect(metrics.functionsScheduled.used, `${call.name} functionsScheduled`).toBe(0)
+    }
+    const afterCounts = await t.run(async ctx => ({
+      voids: (await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).collect()).length,
+      revisions: (await ctx.db.query('learnBlueprintRevisions').withIndex('by_userId', q => q.eq('userId', userId)).collect()).length,
+      lifecycleReceipts: (await ctx.db.query('learnLifecycleReceipts').withIndex('by_userId', q => q.eq('userId', userId)).collect()).length,
+      threads: (await ctx.db.query('learningThreads').withIndex('by_userId', q => q.eq('userId', userId)).collect()).length,
+      commandReceipts: (await ctx.db.query('learnActivityCommandReceipts').withIndex('by_userId', q => q.eq('userId', userId)).collect()).length,
+    }))
+    expect(afterCounts).toEqual({ voids: 1, revisions: 1, lifecycleReceipts: 0, threads: 1, commandReceipts: 0 })
+  })
+
   test('carries forward the pinned Slice 1 D1 parent golden manifest and keeps all 26 planned D1 fields withheld', () => {
     const manifestPath = resolve(root, 'tests/fixtures/c4-off-parity/d1-dev-ccb22935.json')
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
@@ -261,6 +499,12 @@ describe('D1 registered capability-off parity inventory (seeded from #620)', () 
       await owner.mutation(api.users.upsertUser, {})
       const epochId = `zip.${mode}.epoch.v1`
       const digest = `sha256:${(mode === 'baseline' ? '3' : '4').repeat(64)}`
+      const executionRef = {
+        version: LEARN_TEACHING_EXECUTION_REF_VERSION,
+        kind: 'treatment' as const,
+        epochId,
+        digest,
+      }
       if (mode !== 'unbound') {
         await t.run(async (ctx) => {
           const user = (await ctx.db
@@ -276,6 +520,149 @@ describe('D1 registered capability-off parity inventory (seeded from #620)', () 
               boundAt: 1_800_000_000_000,
             },
           })
+          if (mode === 'treatment') {
+            const now = 1_800_000_000_000
+            const folderId = await ctx.db.insert('folders', { userId: userIdentity.tokenIdentifier, name: 'Export', documentCount: 0 })
+            const learningVoidId = await ctx.db.insert('learningVoids', {
+              userId: userIdentity.tokenIdentifier,
+              folderId,
+              title: 'Stamped Void',
+              status: 'draft',
+              revision: 1,
+              teachingExecutionRef: executionRef,
+              createdAt: now,
+              updatedAt: now,
+            })
+            const blueprintId = await ctx.db.insert('learnBlueprints', {
+              userId: userIdentity.tokenIdentifier,
+              learningVoidId,
+              revision: 1,
+              createdAt: now,
+            })
+            const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+              userId: userIdentity.tokenIdentifier,
+              blueprintId,
+              learningVoidId,
+              revision: 1,
+              recordRevision: 1,
+              status: 'draft',
+              teachingExecutionRef: executionRef,
+              createdAt: now,
+              updatedAt: now,
+            })
+            await ctx.db.insert('learnLifecycleReceipts', {
+              userId: userIdentity.tokenIdentifier,
+              learningVoidId,
+              idempotencyKey: 'zip-stamped-receipt',
+              command: 'createLearningVoid',
+              requestFingerprint: 'fp',
+              revision: 1,
+              status: 'draft',
+              blueprintRevisionId,
+              teachingExecutionRef: executionRef,
+              createdAt: now,
+            })
+            const threadId = await ctx.db.insert('learningThreads', {
+              userId: userIdentity.tokenIdentifier,
+              authorityKind: 'standalone',
+              originalNeed: 'Stamped thread',
+              outcome: 'Stamped thread',
+              outcomeProvenance: 'need_fallback',
+              intent: 'understand',
+              availableTime: '15',
+              sourceScope: { kind: 'none' },
+              evidenceState: 'none',
+              lifecycle: 'draft',
+              revision: 1,
+              teachingExecutionRef: executionRef,
+              createdAt: now,
+              updatedAt: now,
+            })
+            await ctx.db.insert('learningThreadActivities', {
+              userId: userIdentity.tokenIdentifier,
+              threadId,
+              activityId: 'zip-stamped-activity',
+              boundaryOrdinal: 1,
+              planRevision: 1,
+              activityClass: 'non_factual',
+              status: 'eligible',
+              planVersion: 'learn-adaptive.activity-plan.v1',
+              replayVersion: 'learn-adaptive.activity-replay.v1',
+              contractVersion: 'learn-adaptive.activity-contract.v1',
+              rendererVersion: 'learn-adaptive.renderer.v1',
+              validationVersion: 'learn-adaptive.primitive-validation.v1',
+              sequenceValidationVersion: 'learn-adaptive.primitive-sequence-validation.v1',
+              fallbackVersion: 'learn-adaptive.text-card-fallback.v1',
+              intent: 'understand',
+              objectiveId: null,
+              purpose: 'Check export withholding',
+              reasonCode: 'standalone_diagnostic',
+              primitivePlan: [],
+              requiredAction: { kind: 'continue', label: 'Continue' },
+              evaluationContract: {
+                version: 'learn-adaptive.evaluation.v1',
+                kind: 'acknowledgement',
+                responseFormat: 'none',
+                passingScorePercent: null,
+              },
+              fallback: {
+                version: 'learn-adaptive.text-card-fallback.v1',
+                kind: 'text_card',
+                testId: 'learn-activity-fallback',
+                title: 'Fallback',
+                body: '',
+                primaryAction: { type: 'continue_safe', label: 'Continue' },
+              },
+              accessibilityMetadata: {
+                heading: 'Check',
+                instructions: 'Continue',
+                focusTargetTestId: 'learn-activity-fallback',
+                liveRegionMode: 'polite',
+              },
+              learningVoidId: null,
+              blueprintRevisionId: null,
+              sessionContentId: null,
+              evidenceReferences: [],
+              generationInputs: {
+                sessionContentRevision: null,
+                sessionContentInputDigest: null,
+                generatorVersion: null,
+              },
+              decisionInputs: {
+                intentRevision: 1,
+                routerVersion: 'learn-adaptive.preparing-diagnostic.v1',
+                availableTime: '15',
+                sourceState: 'none',
+                sourceInputs: [],
+                priorActivityId: null,
+                priorAttemptId: null,
+                priorOutcome: null,
+                assistance: 'none',
+                confidence: null,
+              },
+              replacesActivityId: null,
+              canonicalInputSnapshot: '{}',
+              inputDigest: `sha256:${'c'.repeat(64)}`,
+              teachingExecutionRef: executionRef,
+              createdAt: now,
+              updatedAt: now,
+            })
+            await ctx.db.insert('learnActivityCommandReceipts', {
+              userId: userIdentity.tokenIdentifier,
+              threadId,
+              idempotencyKeyHash: 'sha256:' + 'a'.repeat(64),
+              requestFingerprint: 'sha256:' + 'b'.repeat(64),
+              commandName: 'createThreadDraft',
+              targetRevision: 1,
+              resultKind: 'ok',
+              resultReference: null,
+              errorReference: null,
+              teachingExecutionRef: executionRef,
+              createdAt: now,
+              resultExpiresAt: now + 86_400_000,
+              redactionStatus: 'pending',
+            })
+          }
         })
       }
 
@@ -289,7 +676,7 @@ describe('D1 registered capability-off parity inventory (seeded from #620)', () 
       manifests[mode] = { userId: parsedManifest.userId, user: parsedManifest.user }
 
       const allArchiveText = Object.values(entries).map(file => strFromU8(file)).join('\n')
-      for (const withheld of ['learnTeachingMembership', LEARN_TEACHING_MEMBERSHIP_VERSION, epochId, digest]) {
+      for (const withheld of ['learnTeachingMembership', 'teachingExecutionRef', LEARN_TEACHING_MEMBERSHIP_VERSION, LEARN_TEACHING_EXECUTION_REF_VERSION, epochId, digest]) {
         expect(allArchiveText, `${mode} ZIP must withhold ${withheld}`).not.toContain(withheld)
       }
     }

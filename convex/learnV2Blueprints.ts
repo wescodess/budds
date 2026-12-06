@@ -13,6 +13,9 @@ import {
 } from './lib/pilotSpaceFunctions'
 import { internalAction } from './_generated/server'
 import { hasLearnV2Access, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
+import { requireLearnV2RootAccess } from './lib/learnV2TeachingRootAccess'
+import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
+import { isLegacyTeachingAllowed, LEGACY_TEACHING_REGISTRATION, observeRootTeachingAccount, resolveChildRootTeaching } from './lib/learnV2TeachingExecution'
 import {
   LEARN_V2_BLUEPRINT_LIMITS,
   parseLearnV2BlueprintAliasCandidate,
@@ -400,10 +403,12 @@ export const configureBlueprintIntent = mutation({
         || replay.blueprintRevisionId !== args.blueprintRevisionId || replay.blueprintRecordRevision === undefined) {
         throw new Error('Idempotency key reuse')
       }
+      if (!isLegacyTeachingAllowed([replay.teachingExecutionRef])) throw new Error('Blueprint revision is unavailable')
       return { blueprintRevisionId: replay.blueprintRevisionId, recordRevision: replay.blueprintRecordRevision, intent: { version: BLUEPRINT_INTENT_VERSION, desiredOutcome, mode: args.mode, desiredDepth: args.desiredDepth, sourcePolicy: args.sourcePolicy, targetLocalDate: normalizedTargetLocalDate, sessionMinutes: args.sessionMinutes }, replayed: true }
     }
     const blueprint = await requireCurrentBlueprint(ctx, userId, args.blueprintRevisionId)
     const learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
+    if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) throw new Error('Blueprint revision is unavailable')
     if (!((learningVoid.status === 'draft' && blueprint.status === 'draft') || (learningVoid.status === 'source_review' && blueprint.status === 'source_review'))) throw new Error('Blueprint intent is not editable')
     if (blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Blueprint revision conflict')
     if (await activeJob(ctx, userId, blueprint._id)) throw new Error('Blueprint generation is already in progress')
@@ -448,19 +453,31 @@ export const startBlueprintGeneration = mutation({
     assertPositiveRevision(args.expectedVoidRevision, 'Expected Learning Void revision')
     assertPositiveRevision(args.expectedBlueprintRecordRevision, 'Expected Blueprint record revision')
     assertIdempotencyKey(args.idempotencyKey)
-    const userId = await requireLearnV2MutationAccess(ctx)
+    const access = await requireLearnV2RootAccess(ctx)
+    const userId = access.userId
     const requestFingerprint = await digest({ command: 'startBlueprintGeneration', ...args })
     const replay = await ctx.db.query('learnJobs')
       .withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', userId).eq('idempotencyKey', args.idempotencyKey))
       .unique()
     if (replay) {
       if (replay.type !== BLUEPRINT_JOB_TYPE || replay.requestFingerprint !== requestFingerprint) throw new Error('Idempotency key reuse')
-      await requireLiveVoid(ctx, userId, replay.learningVoidId)
+      const replayVoid = await requireLiveVoid(ctx, userId, replay.learningVoidId)
+      if (!isLegacyTeachingAllowed([replayVoid.teachingExecutionRef])) throw new Error('Blueprint generation is unavailable')
       return jobView(replay)
     }
+    const account = observeRootTeachingAccount(access.owner)
+    if (account === 'invalid' || account.kind === 'unobserved') throw new Error('Blueprint generation is unavailable')
 
     const learningVoid = await requireLiveVoid(ctx, userId, args.learningVoidId)
     const blueprint = await requireCurrentBlueprint(ctx, userId, args.blueprintRevisionId)
+    const decision = resolveChildRootTeaching({
+      operation: 'start_blueprint',
+      parentRefs: [blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
+      owner: access.owner,
+      registration: LEGACY_TEACHING_REGISTRATION,
+      pilotAllows: !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(blueprint),
+    })
+    if (decision.kind !== 'dev') throw new Error('Blueprint generation is unavailable')
     if (blueprint.learningVoidId !== learningVoid._id) throw new Error('Blueprint revision not found')
     if (learningVoid.status !== 'source_review' || blueprint.status !== 'source_review') throw new Error('Blueprint is not ready for generation')
     if (learningVoid.revision !== args.expectedVoidRevision) throw new Error('Learning Void revision conflict')
@@ -1246,7 +1263,8 @@ export const getBlueprintGenerationJob = query({
     const userId = await requireLearnV2QueryAccess(ctx)
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== userId || job.type !== BLUEPRINT_JOB_TYPE) return null
-    await requireLiveVoid(ctx, userId, job.learningVoidId)
+    const learningVoid = await requireLiveVoid(ctx, userId, job.learningVoidId)
+    if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) return null
     return jobView(job)
   },
 })
@@ -1258,7 +1276,8 @@ export const getBlueprintMap = query({
     const userId = await requireLearnV2QueryAccess(ctx)
     const blueprint = await ctx.db.get(args.blueprintRevisionId)
     if (!blueprint || blueprint.userId !== userId) return null
-    await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
+    const learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
+    if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) return null
     const { milestones, objectives } = await existingMap(ctx, userId, blueprint._id)
     if (milestones.length > LEARN_V2_BLUEPRINT_LIMITS.maximumMilestones || objectives.length > LEARN_V2_BLUEPRINT_LIMITS.maximumObjectives) throw new Error('Blueprint map exceeds its bounded contract')
     const objectiveIds = new Set(objectives.map(objective => String(objective._id)))

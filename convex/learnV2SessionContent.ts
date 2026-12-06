@@ -9,6 +9,7 @@ import { LearnSessionContentInputError, LearnBlueprintAuthorityError, LearnInput
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { budgetLearnMutation, withLearnReadBudget } from './lib/learnV2AuthorityReads'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { lessonBaselineSessionContent, lessonTeachingScope } from './lib/learnV2LessonDisclosure'
 import { ConvexError, v } from "convex/values";
 import { internal } from "./_generated/api";
@@ -305,6 +306,12 @@ async function todayContentGate(ctx: QueryCtx | MutationCtx, studySessionId: Id<
   const lesson = await resolveTodayLesson(ctx, userId, session);
   const assessment = lesson.assessment;
   if (assessment.kind === 'ordinary') return { kind: 'ordinary', lesson, pilotScoped: session.pilotScoped };
+  const plan = await ctx.db.get(session.studyPlanRevisionId);
+  if (plan) {
+    const learningVoid = await ctx.db.get(plan.learningVoidId);
+    const blueprint = plan.blueprintRevisionId ? await ctx.db.get(plan.blueprintRevisionId) : null;
+    if (!isLegacyTeachingAllowed([learningVoid?.teachingExecutionRef, blueprint?.teachingExecutionRef])) return { kind: 'withheld', value: null };
+  }
   if (assessment.kind !== 'teach') return { kind: 'withheld', value: await todayAssessmentEnvelope(ctx, userId, session, assessment) };
   const content = await todaySessionContentRow(ctx, userId, session);
   const evidence = content && await separateTeachingReady(ctx, userId, content, assessment);
@@ -1564,7 +1571,8 @@ export const retrySessionContentGeneration = mutation({
     const root = plan && await ctx.db.get(plan.studyPlanId);
     const learningVoid = plan && await ctx.db.get(plan.learningVoidId);
     const blueprint = plan?.blueprintRevisionId && await ctx.db.get(plan.blueprintRevisionId);
-    if (!plan || !root || !learningVoid || !blueprint || plan.userId !== userId || root.userId !== userId || learningVoid.userId !== userId || blueprint.userId !== userId || root.activeRevisionId !== plan._id || plan.status !== "accepted" || blueprint.status !== "accepted" || plan.blueprintRecordRevision !== blueprint.recordRevision)
+    if (!plan || !root || !learningVoid || !blueprint || plan.userId !== userId || root.userId !== userId || learningVoid.userId !== userId || blueprint.userId !== userId || root.activeRevisionId !== plan._id || plan.status !== "accepted" || blueprint.status !== "accepted" || plan.blueprintRecordRevision !== blueprint.recordRevision
+      || !isLegacyTeachingAllowed([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef]))
       throw new LearnSessionContentInputError("Study session is not current");
     await requireLearnActiveWorkPlan(ctx, userId, plan);
     await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id);
@@ -1671,6 +1679,8 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
       || blueprint.learningVoidId !== learningVoid._id || blueprint.status !== "accepted"
       || plan.blueprintRecordRevision !== blueprint.recordRevision)
       throw new LearnSessionContentInputError("Active Blueprint pointer is unavailable");
+    if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef]))
+      return { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const };
     await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id);
     const pilotTargets = [{ table: 'learningVoids', id: learningVoid._id }];
     const inPilot = hasStoredPilotScope(learningVoid);
@@ -1801,6 +1811,8 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
     const adaptive = await hasAdaptiveExperienceAccess(ctx, userId)
       ? await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id, new Set(["eligible", "blocked"] as const))
       : null;
+    if (adaptive && !isLegacyTeachingAllowed([adaptive.thread.teachingExecutionRef, adaptive.activity.teachingExecutionRef], { surface: 'canvas' }))
+      return { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const };
     await patchLearnSession(ctx, session, {
       status: "in_progress",
       revision: session.revision + 1,
@@ -1917,6 +1929,7 @@ export const recordMeaningfulActivityStarted = pilotMutation({
     }
     const adaptive = await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id, new Set(["started", "submitted", "scoring", "feedback", "reconciling", "blocked"] as const));
     if (!adaptive || adaptive.activity.boundaryOrdinal !== 1
+      || !isLegacyTeachingAllowed([adaptive.thread.teachingExecutionRef, adaptive.activity.teachingExecutionRef], { surface: 'canvas' })
       || !(await hasLearnActivityEvent(ctx, userId, adaptive.activity._id, "activity_started"))
       || !(await isAuthoritativeReadyAdaptiveSessionActivity(ctx, userId, adaptive.activity, content))) {
       throw new LearnSessionContentInputError("Adaptive activity is not ready");
@@ -1973,6 +1986,7 @@ const getSessionContentRead = defineTeachingRead({
       learningVoid.userId !== userId ||
       !blueprint ||
       blueprint.userId !== userId ||
+      !isLegacyTeachingAllowed([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef]) ||
       blueprint.status !== "accepted" ||
       plan.blueprintRecordRevision !== blueprint.recordRevision ||
       !(await getLiveFolder(ctx, userId, learningVoid.folderId))
@@ -2036,7 +2050,9 @@ const getSessionContentRead = defineTeachingRead({
     const adaptive = !pilot && session.status === "in_progress" && await hasAdaptiveExperienceAccess(ctx, userId)
       ? await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id, new Set(["started", "submitted", "scoring", "feedback", "reconciling", "blocked"] as const))
       : null;
-    const adaptivePrimitive = adaptive?.activity.primitivePlan[0];
+    const adaptivePrimitive = adaptive && isLegacyTeachingAllowed([adaptive.thread.teachingExecutionRef, adaptive.activity.teachingExecutionRef], { surface: 'canvas' })
+      ? adaptive.activity.primitivePlan[0]
+      : undefined;
     const adaptivePresentation = adaptive && adaptivePrimitive?.type === "cited_explanation"
       && await hasLearnActivityEvent(ctx, userId, adaptive.activity._id, "activity_started")
       && await isAuthoritativeReadyAdaptiveSessionActivity(ctx, userId, adaptive.activity, content)

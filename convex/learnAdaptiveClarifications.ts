@@ -3,6 +3,7 @@ import { v } from 'convex/values'
 import { mutation, query, type MutationCtx } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { getLiveFolder } from './lib/folderAncestry'
 import { executeAdaptiveThreadCommand } from './learnAdaptiveCommands'
 import { adaptiveIntent, disclosureLiterals } from './lib/learnV2AssessmentDisclosure'
@@ -153,7 +154,7 @@ export const getInitialDecision = query({
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId || LEARN_MEASUREMENT_CAPABILITIES.responses && thread.deletionStartedAt !== undefined || !thread.initialDecision) return null
+    if (!thread || thread.userId !== userId || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' }) || LEARN_MEASUREMENT_CAPABILITIES.responses && thread.deletionStartedAt !== undefined || !thread.initialDecision) return null
     return {
       ...projectDecision(thread.initialDecision),
       originalNeed: thread.originalNeed,
