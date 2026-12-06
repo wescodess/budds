@@ -25,6 +25,7 @@ import { readLearnAssessmentPlanPin } from './learnV2PlanPins'
 import { measurementDeliveryProviderAvailable, measurementItemReason, measurementScopeReason, todayMeasurementCaseExposed } from './learnV2MeasurementChecks'
 import { LEARN_HELP_ADMISSION_VERSION } from './learnV2HelpContract'
 import { isLearnReadIncomplete, learnReadContext, readLearnAuthorityDocument, requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
+import { isLegacyOpportunityChainAllowed, isTeachingScopeBlockedError } from './learnV2PublicAccess'
 import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 import { enqueueLearnDueWork, learnDueWorkEnabled, retainTodayCloseWork } from './learnV2DueWorkQueue'
 import { appendTodayWindowEvent, appendTodayWindowInterruption, todayCanvasSubjectHash, TODAY_COVERAGE_INTERVAL_MS, TODAY_COVERAGE_TOLERANCE_MS } from './learnV2TodayWindow'
@@ -325,7 +326,8 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
     || !content || content.userId !== row.userId || content.assessmentOpportunityId !== row._id
     || content.studySessionId !== session._id || content.status !== 'published' || content.revision !== pins.contentRevision
     || content.studyPlanRevisionId !== pins.studyPlanRevisionId || content.blueprintRevisionId !== row.blueprintRevisionId || content.objectiveId !== row.objectiveId
-    || content.inputDigest !== pins.contentInputDigest || content.generatorVersion !== pins.generatorVersion) return 'assessment_unavailable'
+    || content.inputDigest !== pins.contentInputDigest || content.generatorVersion !== pins.generatorVersion
+    || !isLegacyTeachingAllowed([root.teachingExecutionRef, session.teachingExecutionRef, content.teachingExecutionRef])) return 'assessment_unavailable'
   if (assignment.windowPolicyDigest !== entry.protocolDigest) {
     const protocol = todayDeliveryProtocol()
     if (!protocol || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest)) return 'assessment_unavailable'
@@ -563,17 +565,19 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
 }
 
 export async function recordTodayResponseRefusal(ctx: MutationCtx, userId: string, row: Opportunity, expectedRevision: number, reasonCode: string) {
+  if (!isLegacyTeachingAllowed([row.teachingExecutionRef])) return false
   if (row.userId !== userId || row.todayAdmission !== 'open' || row.revision !== expectedRevision || row.submissionId
     || !['disabled', 'unavailable', 'pins_mismatch', 'evidence_unavailable', 'disclosure_unknown', 'not_admitted', 'not_delivered',
       'source_scope_too_large', 'item_evidence_limit', 'item_payload_limit', 'item_scoring_request_limit', 'provider_payload_unavailable'].includes(reasonCode)) return false
   const refusedAt = Date.now()
   if (refusedAt < row.openAt || refusedAt >= row.closeAt || row.todayWindowOutcome) return false
+  if (!await isLegacyOpportunityChainAllowed(ctx, row)) return false
   ctx = learnReadContext(ctx)
   const entry = (await readTodayAdmissionLedger(ctx, userId))?.entries.find(value => value.opportunityId === row._id)
   if (!entry || !matchesLiveAdmission(row, entry, userId, refusedAt) || entry.presentedAt !== undefined && entry.presentedAt > refusedAt) return false
   if (entry.grantId === undefined || row.deliveryGrantId !== entry.grantId || row.phase !== 'test_open') {
     const session = await getLearnSession(ctx, entry.studySessionId)
-    if (session?.userId !== userId || session.assessmentOpportunityId !== row._id || session.status !== 'in_progress'
+    if (session?.userId !== userId || !isLegacyTeachingAllowed([session.teachingExecutionRef]) || session.assessmentOpportunityId !== row._id || session.status !== 'in_progress'
       || session.startedSessionContentId !== entry.sessionContentId || session.revision !== entry.sessionRevision + 1) return false
   }
   const assignment = await ctx.db.get(entry.assignmentId)
@@ -598,6 +602,7 @@ type DeliveryAttempt = { opportunityId?: Entry['opportunityId'] } & (
 type TodayInterruption = { entry: Entry, row: Opportunity, userId: string }
 
 export function todayDeliveryAccessDenied(error: unknown) {
+  if (isTeachingScopeBlockedError(error)) return false
   return error instanceof LearnAccessError || error instanceof Error && error.message === 'Learn V2 access denied'
     || error instanceof ConvexError && typeof error.data === 'object' && error.data !== null
       && 'code' in error.data && error.data.code === 'adaptive_access_denied'
@@ -610,7 +615,7 @@ export function isTodayDeliveryRefusal(reason: string) {
 
 const todayDeliveryInterruptionKey = (entry: Entry) => `today-delivery-interruption:${entry.authorityId}`
 function matchesLiveAdmission(row: Opportunity | null, entry: Entry, userId: string, now: number): row is Opportunity {
-  return !!row && row.userId === userId && row.assignmentId === entry.assignmentId && row.contextPins.kind === 'session'
+  return !!row && row.userId === userId && isLegacyTeachingAllowed([row.teachingExecutionRef]) && row.assignmentId === entry.assignmentId && row.contextPins.kind === 'session'
     && row.learningVoidId === entry.learningVoidId && row.objectiveId === entry.objectiveId
     && row.contextPins.studySessionId === entry.studySessionId && row.contextPins.sessionContentId === entry.sessionContentId
     && (row.contextPins.sessionRevision === entry.sessionRevision || entry.grantId !== undefined
@@ -640,6 +645,7 @@ async function readPresentedDeliveryAttempt(ctx: ReadCtx, target: DeliveryAttemp
       || 'threadId' in target && entry.canvasThreadId !== undefined && entry.canvasThreadId !== target.threadId) continue
     const row = await ctx.db.get(entry.opportunityId)
     if (!matchesLiveAdmission(row, entry, userId, now) || row.contextPins.kind !== 'session'
+      || !await isLegacyOpportunityChainAllowed(ctx, row)
       || 'threadId' in target && (row.contextPins.canvas?.threadId !== target.threadId || target.reference !== undefined && row.delayedCheckId !== target.reference
         || target.activity !== undefined && (row.contextPins.canvas.activityId !== target.activity.id
           || row.contextPins.canvas.activityRevision !== target.activity.revision
@@ -678,7 +684,7 @@ export async function readTodayGateInterruptions(ctx: ReadCtx, userId: string, o
   for (const entry of ledger.entries.slice(0, MAX_TODAY_ADMISSIONS)) {
     if (opportunityId !== undefined && entry.opportunityId !== opportunityId || now < entry.openAt || now >= entry.closeAt) continue
     const row = await ctx.db.get(entry.opportunityId)
-    if (matchesLiveAdmission(row, entry, userId, now) && await todayDeliveryGateReason(ctx, row, entry, now, control))
+    if (matchesLiveAdmission(row, entry, userId, now) && await isLegacyOpportunityChainAllowed(ctx, row) && await todayDeliveryGateReason(ctx, row, entry, now, control))
       candidates.push({ row, userId, entry })
   }
   return candidates
@@ -724,7 +730,9 @@ export async function queueTodayDeliveryInterruption(ctx: MutationCtx, target: D
 
 export async function applyTodayDeliveryInterruption(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>) {
   if (!work.todayDeliveryInterrupted || !work.assessmentOpportunityId) return
+  if (!isLegacyTeachingAllowed([work.teachingExecutionRef])) return
   const row = await ctx.db.get(work.assessmentOpportunityId)
+  if (row && (!isLegacyTeachingAllowed([row.teachingExecutionRef]) || !await isLegacyOpportunityChainAllowed(ctx, row))) return
   if (row?.userId === work.userId && row.assignmentId === work.assignmentId && row.todayAdmission === 'open'
     && !row.todayWindowOutcome && !row.submissionId && work.dueAt >= row.openAt && work.dueAt < row.closeAt
     && (row.todayDeliveryInterruptedAt === undefined || row.todayDeliveryInterruptedAt > work.dueAt))

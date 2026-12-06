@@ -28,6 +28,7 @@ import { canvasPilotDecision, hasTodayReadRoom, isFrozenTodayMiss, readTodayAdmi
 import { isLearnReadIncomplete, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { resolveStoredMeasurementWork } from './learnV2StoredWork'
 import { validateAdaptiveActivityPrimitive } from '../../shared/learn-adaptive-activity-registry'
+import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 
 const VERSION = LEARN_DELAYED_DELIVERY_VERSION
 type Binding = { kind: 'ready', sessionId: Id<'studySessions'>, scheduledStartAt: number } | { kind: 'blocked', reasonCode: string }
@@ -84,7 +85,7 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   const now = Date.now()
   const systemLate = row.reasonCode === 'missing_cold' || isLearnSystemMissingReason(row.reasonCode)
   const terminal = isCheckFailurePhase(row.phase)
-  if (terminal) await releaseLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id })
+  if (terminal) await releaseLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id, teachingExecutionRef: row.teachingExecutionRef })
   let observedRouteLoss = false
   if (row.todayAdmission === 'open' && (row.submissionId || terminal)) {
     if (!pilot) {
@@ -137,7 +138,7 @@ export async function deleteLearnCheckBatch(ctx: MutationCtx, userId: string, ro
       await transitionTodayAdmission(ctx, userId,
         { kind: 'release', id: row._id, wake: reasonCode === 'account_deleted' ? false : undefined })
     }
-    await deleteLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id })
+    await deleteLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id, teachingExecutionRef: row.teachingExecutionRef })
     await ctx.db.delete(row._id)
   }
   return rows.length > 0
@@ -369,7 +370,8 @@ export async function resolveLearnRetainedShell(ctx: MutationCtx, userId: string
   const basis = (await ctx.db.get(basisAttemptId))!
   const protocol = getFrozenLearnMeasurementProtocol()
   let reasonCode = 'no_item'
-  if (!protocol) reasonCode = 'protocol_not_frozen'
+  if (!isLegacyTeachingAllowed([basis.teachingExecutionRef, session?.teachingExecutionRef])) reasonCode = 'no_item'
+  else if (!protocol) reasonCode = 'protocol_not_frozen'
   else if (basis.blueprintRevisionId && basis.attemptLocalDate && basis.attemptTimezone && basis.acceptedAt !== undefined) {
     const assignmentKey = await privacyDigest(['learn-v2.measurement-episode.v1', await masteryScopeKey(userId, basis.blueprintRevisionId, basis.objectiveId), protocol.epoch])
     const assignment = await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_assignmentKey', q => q.eq('userId', userId).eq('assignmentKey', assignmentKey)).unique()

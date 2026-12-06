@@ -10,11 +10,12 @@ import {
 import type { LearnResponseReceipt } from '../shared/learn-v2-responses'
 import { acceptLearnResponseForOwner, getLearnResponseStateForOwner, terminalizeLearnResponseForOwner } from './lib/learnV2Responses'
 import { budgetLearnMutation } from './lib/learnV2AuthorityReads'
+import type { AnyTeachingTxGuard } from './lib/learnV2TeachingSlice5Guards'
 
 export async function acceptResponseForOwner(
-  ctx: MutationCtx, tokenIdentifier: string, input: LearnV2AcceptResponseCommand,
+  ctx: MutationCtx, tokenIdentifier: string, input: LearnV2AcceptResponseCommand, teachingGuard?: AnyTeachingTxGuard,
 ): Promise<LearnResponseReceipt> {
-  return await acceptLearnResponseForOwner(ctx, tokenIdentifier, input)
+  return await acceptLearnResponseForOwner(ctx, tokenIdentifier, input, teachingGuard)
 }
 
 const slotResponse = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Responses:acceptResponseWithinBudget'), args), {

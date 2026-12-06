@@ -17,6 +17,8 @@ import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLear
 import { finalizePinnedPlanWork } from './lib/learnV2PlanWorkExpiry'
 import { readLearnPlanPinReleaseTarget, retireLearnPlanPinWork } from './lib/learnV2PlanPins'
 import { resolveStoredMeasurementWork } from './lib/learnV2StoredWork'
+import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
 
 export { LEARN_DUE_WORK_LEASE_MS } from './lib/learnV2DueWorkQueue'
 export const LEARN_DUE_WORK_PAGE_SIZE = 16
@@ -24,7 +26,7 @@ export const LEARN_DUE_WORK_IDLE_PASSES = 8
 const MAX_INCOMPLETE_TODAY_CLOSES = 4
 const TODAY_CLOSE_RETRY_HORIZON_MS = 24 * LEARN_DUE_WORK_HOUR_MS
 const ROLLBACK_WORK_KINDS = new Set<Doc<'learnMeasurementDueWork'>['kind']>(['today_authority', 'today_close', 'today_retry', 'close', 'plan_pin_release'])
-type Chain = { leaseId: string, target: number, idlePasses?: number, queueCursor?: string, authorityOnly?: boolean }
+type Chain = { leaseId: string, target: number, idlePasses?: number, queueCursor?: string, authorityOnly?: boolean, pinReclaimCursor?: string, pinReclaimStart?: boolean }
 type WorkArgs = { userId: string, workId: Id<'learnMeasurementDueWork'>, generation: number, recovering?: boolean, todayWork?: boolean }
 type SweepResult = { status: 'disabled' | 'busy' | 'stale' | 'scheduled' | 'complete', visited: number, scheduledLearners: number, continued: boolean }
 const workArgs = { userId: v.string(), workId: v.id('learnMeasurementDueWork'), generation: v.number(), recovering: v.optional(v.boolean()), todayWork: v.optional(v.boolean()) }
@@ -50,7 +52,10 @@ async function dispatchLegacyClosePage(ctx: MutationCtx, through: number, cursor
       .eq('todayAdmission', undefined).eq('workPlanPinId', undefined).eq('phase', 'test_open').eq('contextPins.kind', 'session')
       .eq('purpose.kind', 'measurement_delayed').lte('closeAt', through))
     .paginate({ cursor, numItems: LEARN_DUE_WORK_PAGE_SIZE, maximumBytesRead: 1024 * 1024 })
-  for (const row of page.page) await ctx.scheduler.runAfter(0, legacyClose, { opportunityId: row._id })
+  for (const row of page.page) {
+    if (!isLegacyTeachingAllowed([row.teachingExecutionRef])) continue
+    await ctx.scheduler.runAfter(0, legacyClose, { opportunityId: row._id })
+  }
   if (!page.isDone) await ctx.scheduler.runAfter(0, legacyClosePage, { through, cursor: page.continueCursor })
   return { visited: page.page.length, continued: !page.isDone }
 }
@@ -65,7 +70,7 @@ export const closeLegacyDelayedCheck = internalMutation({
   handler: async (ctx, { opportunityId }) => {
     ctx = learnReadContext(ctx)
     const row = await ctx.db.get(opportunityId)
-    if (!row || row.phase !== 'test_open' || row.todayAdmission !== undefined || row.workPlanPinId || row.closeAt > Date.now()
+    if (!row || !isLegacyTeachingAllowed([row.teachingExecutionRef]) || row.phase !== 'test_open' || row.todayAdmission !== undefined || row.workPlanPinId || row.closeAt > Date.now()
       || await hasAccountDeletionTombstone(ctx, row.userId)) return
     const work = await resolveStoredMeasurementWork(ctx, { userId: row.userId, assessment: row })
     if (work?.fixed) await finalizeExpiredPinnedCheck(ctx, row.userId, row, false, work)
@@ -89,35 +94,123 @@ async function dispatchDueWork(ctx: MutationCtx, work: Doc<'learnMeasurementDueW
     nextAttemptAt: now + LEARN_DUE_WORK_LEASE_MS, updatedAt: now })
 }
 
-async function reclaimExpiredPlanPinWork(ctx: MutationCtx, now: number) {
-  const expired = await ctx.db.query('learnMeasurementDueWork').withIndex('by_kind_and_inFlight_and_dueAt', q =>
-    q.eq('kind', 'plan_pin_release').eq('inFlight', true).lte('dueAt', now)).take(LEARN_DUE_WORK_PAGE_SIZE)
+async function dispatchTreatmentDueWork(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>) {
+  if (work.kind !== 'plan_pin_release') return false
+  await ctx.scheduler.runAfter(0, internal.learnV2Teaching.recoverTreatmentDueWork, {
+    userId: work.userId,
+    workId: work._id,
+  })
+  return true
+}
+
+async function reclaimExpiredPlanPinWork(
+  ctx: MutationCtx,
+  now: number,
+  cursor: string | null = null,
+  canPaginate = true,
+): Promise<{ reclaimed: number, continueCursor?: string, usedPaginate?: boolean, needsPinReclaim?: boolean }> {
+  if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+    const expired = await ctx.db.query('learnMeasurementDueWork').withIndex('by_kind_and_inFlight_and_dueAt', q =>
+      q.eq('kind', 'plan_pin_release').eq('inFlight', true).lte('dueAt', now)).take(LEARN_DUE_WORK_PAGE_SIZE)
+    let reclaimed = 0
+    for (const work of expired) {
+      if (!isLegacyTeachingAllowed([work.teachingExecutionRef]) || work.updatedAt > now) continue
+      const receipt = work.scheduledFunctionId ? await ctx.db.system.get(work.scheduledFunctionId) : null
+      if (receipt?.state.kind === 'pending' || receipt?.state.kind === 'inProgress' || !receipt && work.updatedAt === now) continue
+      await dispatchDueWork(ctx, work, now)
+      reclaimed++
+    }
+    return { reclaimed }
+  }
+  if (!canPaginate) {
+    const first = await ctx.db.query('learnMeasurementDueWork')
+      .withIndex('by_kind_and_inFlight_and_dueAt', q => q.eq('kind', 'plan_pin_release').eq('inFlight', true).lte('dueAt', now))
+      .first()
+    return first ? { reclaimed: 0, usedPaginate: false, needsPinReclaim: true } : { reclaimed: 0, usedPaginate: false }
+  }
+  if (cursor === null) {
+    const first = await ctx.db.query('learnMeasurementDueWork')
+      .withIndex('by_kind_and_inFlight_and_dueAt', q => q.eq('kind', 'plan_pin_release').eq('inFlight', true).lte('dueAt', now))
+      .first()
+    if (!first) return { reclaimed: 0, usedPaginate: false }
+  }
+  const page = await ctx.db.query('learnMeasurementDueWork')
+    .withIndex('by_kind_and_inFlight_and_dueAt', q => q.eq('kind', 'plan_pin_release').eq('inFlight', true).lte('dueAt', now))
+    .paginate({ cursor, numItems: LEARN_DUE_WORK_PAGE_SIZE })
   let reclaimed = 0
-  for (const work of expired) {
+  for (const work of page.page) {
     if (work.updatedAt > now) continue
     const receipt = work.scheduledFunctionId ? await ctx.db.system.get(work.scheduledFunctionId) : null
     if (receipt?.state.kind === 'pending' || receipt?.state.kind === 'inProgress' || !receipt && work.updatedAt === now) continue
+    if (!isLegacyTeachingAllowed([work.teachingExecutionRef])) {
+      await dispatchTreatmentDueWork(ctx, work)
+      continue
+    }
     await dispatchDueWork(ctx, work, now)
     reclaimed++
   }
-  return reclaimed
+  return { reclaimed, usedPaginate: true, continueCursor: !page.isDone ? page.continueCursor : undefined }
 }
 
-async function runSweepStep(ctx: MutationCtx, chain: Chain, reclaimed = 0): Promise<SweepResult> {
-  const cursor = await readCursor(ctx)
+async function runSweepStep(
+  ctx: MutationCtx,
+  chain: Chain,
+  reclaimed = 0,
+  nextPinReclaimCursor?: string,
+  usedPaginate = false,
+  needsPinReclaim = false,
+  precheckedCursor?: Doc<'learnMeasurementDueWorkCursors'> | null,
+): Promise<SweepResult> {
+  const cursor = precheckedCursor !== undefined ? precheckedCursor : await readCursor(ctx)
   if (!cursor || cursor.leaseId !== chain.leaseId) return idle('stale')
   const rollbackOnly = !learnDueWorkEnabled()
   const limit = LEARN_DUE_WORK_PAGE_SIZE - reclaimed
-  const page = !limit ? { page: [] as Doc<'learnMeasurementDueWork'>[], isDone: true, continueCursor: '' }
-    : rollbackOnly ? { page: await dueRange(ctx, chain.target, rollbackOnly).take(limit), isDone: true, continueCursor: '' }
-      : await dueRange(ctx, chain.target, rollbackOnly).paginate({ cursor: chain.queueCursor ?? null, numItems: limit })
-  const rows = page.page
+  let rows: Doc<'learnMeasurementDueWork'>[] = []
+  let isDone = true
+  let continueCursor = ''
   let skipped = !!chain.queueCursor
   let scheduled = 0
-  for (const work of rows) {
-    if (await isRetiringLearnDueWork(ctx, work)) { skipped = true; continue }
-    await dispatchDueWork(ctx, work, Date.now())
-    scheduled++
+  if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+    const page = !limit ? { page: [] as Doc<'learnMeasurementDueWork'>[], isDone: true, continueCursor: '' }
+      : rollbackOnly ? { page: await dueRange(ctx, chain.target, rollbackOnly).take(limit), isDone: true, continueCursor: '' }
+        : await dueRange(ctx, chain.target, rollbackOnly).paginate({ cursor: chain.queueCursor ?? null, numItems: limit })
+    rows = page.page
+    isDone = page.isDone
+    continueCursor = page.continueCursor
+    for (const work of rows) {
+      if (!isLegacyTeachingAllowed([work.teachingExecutionRef]) || await isRetiringLearnDueWork(ctx, work)) { skipped = true; continue }
+      await dispatchDueWork(ctx, work, Date.now())
+      scheduled++
+    }
+  } else if (usedPaginate || needsPinReclaim) {
+    const leaseId = crypto.randomUUID()
+    const idlePasses = reclaimed ? 0 : (chain.idlePasses ?? 0)
+    await ctx.db.patch(cursor._id, { leaseId, leaseExpiresAt: Date.now() + LEARN_DUE_WORK_LEASE_MS, updatedAt: Date.now() })
+    await ctx.scheduler.runAfter(0, step, {
+      leaseId,
+      target: chain.target,
+      ...(chain.queueCursor ? { queueCursor: chain.queueCursor } : {}),
+      ...(nextPinReclaimCursor ? { pinReclaimCursor: nextPinReclaimCursor } : {}),
+      ...(needsPinReclaim ? { pinReclaimStart: true } : {}),
+      idlePasses,
+      authorityOnly: rollbackOnly,
+    })
+    return { status: reclaimed ? 'scheduled' : 'busy', visited: reclaimed, scheduledLearners: reclaimed, continued: true }
+  } else if (limit > 0) {
+    const page = await dueRange(ctx, chain.target, rollbackOnly).paginate({ cursor: chain.queueCursor ?? null, numItems: limit })
+    rows = page.page
+    isDone = page.isDone
+    continueCursor = page.continueCursor
+    for (const work of rows) {
+      if (!isLegacyTeachingAllowed([work.teachingExecutionRef])) {
+        await dispatchTreatmentDueWork(ctx, work)
+        skipped = true
+        continue
+      }
+      if (await isRetiringLearnDueWork(ctx, work)) { skipped = true; continue }
+      await dispatchDueWork(ctx, work, Date.now())
+      scheduled++
+    }
   }
   const scheduledLearners = reclaimed + scheduled
   const moreDue = (await dueRange(ctx, chain.target, rollbackOnly).first()) !== null
@@ -126,13 +219,14 @@ async function runSweepStep(ctx: MutationCtx, chain: Chain, reclaimed = 0): Prom
     ? await work().withIndex('by_duringRollback_and_inFlight', q => q.eq('duringRollback', true).eq('inFlight', true)).first() !== null
     : await work().withIndex('by_inFlight', q => q.eq('inFlight', true)).first() !== null
   const idlePasses = scheduledLearners ? 0 : (chain.idlePasses ?? 0) + 1
-  const queueCursor = skipped && !page.isDone ? page.continueCursor : undefined
-  const continued = !!queueCursor || !skipped && moreDue || inFlight && idlePasses < LEARN_DUE_WORK_IDLE_PASSES
+  const queueCursor = skipped && !isDone ? continueCursor : undefined
+  const pinReclaimCursor = nextPinReclaimCursor
+  const continued = !!queueCursor || !!pinReclaimCursor || !skipped && moreDue || inFlight && idlePasses < LEARN_DUE_WORK_IDLE_PASSES
   if (continued) {
     const leaseId = crypto.randomUUID()
     await ctx.db.patch(cursor._id, { leaseId, leaseExpiresAt: Date.now() + LEARN_DUE_WORK_LEASE_MS, updatedAt: Date.now() })
-    await ctx.scheduler.runAfter(0, step, queueCursor
-      ? { leaseId, target: chain.target, queueCursor, idlePasses, authorityOnly: rollbackOnly }
+    await ctx.scheduler.runAfter(0, step, queueCursor || pinReclaimCursor
+      ? { leaseId, target: chain.target, ...(queueCursor ? { queueCursor } : {}), ...(pinReclaimCursor ? { pinReclaimCursor } : {}), idlePasses, authorityOnly: rollbackOnly }
       : { leaseId, target: Date.now(), idlePasses, authorityOnly: rollbackOnly })
   } else await ctx.db.patch(cursor._id, { ...(!moreDue ? { through: chain.target } : {}), leaseId: null, leaseExpiresAt: 0, updatedAt: Date.now() })
   return { status: scheduledLearners ? 'scheduled' : continued || moreDue ? 'busy' : 'complete', visited: reclaimed + rows.length, scheduledLearners, continued }
@@ -147,16 +241,34 @@ export const sweepDelayedCheckEligibility = internalMutation({
     const legacyTick = Math.floor(now / 60_000) % 2 === 1
     // Include still-leased work when checking for overdue pin releases.
     const rollbackWork = rollbackOnly && (!allOff || !legacyTick) ? await dueRange(ctx, now + LEARN_DUE_WORK_LEASE_MS, true).first() : null
-    const legacy = rollbackOnly && (!allOff || legacyTick) ? await dispatchLegacyClosePage(ctx, now, null) : { visited: 0, continued: false }
+    const legacyUsedPaginate = rollbackOnly && (!allOff || legacyTick)
+    const legacy = legacyUsedPaginate ? await dispatchLegacyClosePage(ctx, now, null) : { visited: 0, continued: false }
     const rollbackResult = legacy.visited || legacy.continued
       ? { ...legacy, status: 'scheduled' as const, scheduledLearners: legacy.visited } : idle('disabled')
-    const reclaimed = !rollbackOnly || rollbackWork ? await reclaimExpiredPlanPinWork(ctx, now) : 0
-    if (rollbackOnly && !reclaimed && (!rollbackWork || rollbackWork.nextAttemptAt > now)) {
+    const reclaimResult = !rollbackOnly || rollbackWork ? await reclaimExpiredPlanPinWork(ctx, now, null, !legacyUsedPaginate) : { reclaimed: 0 }
+    const reclaimed = reclaimResult.reclaimed
+    if (rollbackOnly && !reclaimed && !reclaimResult.continueCursor && !reclaimResult.needsPinReclaim && (!rollbackWork || rollbackWork.nextAttemptAt > now)) {
       if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return rollbackResult
-      const retry = await ctx.db.query('learnMeasurementDueWork').withIndex('by_kind_and_nextAttemptAt', q =>
-        q.eq('kind', 'today_retry').lte('nextAttemptAt', now)).first()
-      if (!retry) return rollbackResult
-      await ctx.db.patch(retry._id, { duringRollback: true })
+      if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+        const retry = await ctx.db.query('learnMeasurementDueWork').withIndex('by_kind_and_nextAttemptAt', q =>
+          q.eq('kind', 'today_retry').lte('nextAttemptAt', now)).first()
+        if (!retry) return rollbackResult
+        await ctx.db.patch(retry._id, { duringRollback: true })
+      } else {
+        let legacyRetry: Doc<'learnMeasurementDueWork'> | null = null
+        let scanned = 0
+        for await (const candidate of ctx.db.query('learnMeasurementDueWork').withIndex('by_kind_and_nextAttemptAt', q =>
+          q.eq('kind', 'today_retry').lte('nextAttemptAt', now))) {
+          scanned++
+          if (isLegacyTeachingAllowed([candidate.teachingExecutionRef])) {
+            legacyRetry = candidate
+            break
+          }
+          if (scanned >= 4 * LEARN_DUE_WORK_PAGE_SIZE) break
+        }
+        if (!legacyRetry) return rollbackResult
+        await ctx.db.patch(legacyRetry._id, { duringRollback: true })
+      }
     }
     const cursor = await readCursor(ctx)
     if (cursor?.leaseId && cursor.leaseExpiresAt > now) {
@@ -166,15 +278,23 @@ export const sweepDelayedCheckEligibility = internalMutation({
     const lease = { leaseId, leaseExpiresAt: now + LEARN_DUE_WORK_LEASE_MS, updatedAt: now }
     if (cursor) await ctx.db.patch(cursor._id, lease)
     else await ctx.db.insert('learnMeasurementDueWorkCursors', { key: 'delayed_checks', through: null, ...lease })
-    return runSweepStep(ctx, { leaseId, target: now }, reclaimed)
+    return runSweepStep(ctx, { leaseId, target: now }, reclaimed, reclaimResult.continueCursor, Boolean(legacyUsedPaginate || reclaimResult.usedPaginate), Boolean(reclaimResult.needsPinReclaim))
   },
 })
 
 export const continueDelayedCheckSweep = internalMutation({
-  args: { leaseId: v.string(), target: v.number(), idlePasses: v.optional(v.number()), queueCursor: v.optional(v.string()), authorityOnly: v.optional(v.boolean()) }, returns: sweepResult,
+  args: { leaseId: v.string(), target: v.number(), idlePasses: v.optional(v.number()), queueCursor: v.optional(v.string()), authorityOnly: v.optional(v.boolean()), pinReclaimCursor: v.optional(v.string()), pinReclaimStart: v.optional(v.boolean()) }, returns: sweepResult,
   handler: async (ctx, chain): Promise<SweepResult> => {
     if (!learnDueWorkEnabled() && chain.authorityOnly === undefined) return idle('disabled')
-    return runSweepStep(ctx, chain)
+    const needsPinReclaimStep = HAS_APPROVED_LEARN_TEACHING_EPOCHS && Boolean(chain.pinReclaimCursor || chain.pinReclaimStart)
+    const precheckedCursor = needsPinReclaimStep ? await readCursor(ctx) : undefined
+    if (needsPinReclaimStep && (!precheckedCursor || precheckedCursor.leaseId !== chain.leaseId)) {
+      return idle('stale')
+    }
+    const reclaim = needsPinReclaimStep
+      ? await reclaimExpiredPlanPinWork(ctx, Date.now(), chain.pinReclaimCursor ?? null, true)
+      : { reclaimed: 0, usedPaginate: false, needsPinReclaim: false }
+    return runSweepStep(ctx, chain, reclaim.reclaimed, reclaim.continueCursor, Boolean(reclaim.usedPaginate), Boolean(reclaim.needsPinReclaim), precheckedCursor)
   },
 })
 
@@ -203,7 +323,7 @@ export const applyTodayAuthorityChange = internalMutation({
     const work = await ctx.db.get(workId)
     if (work?.kind === 'today_authority' && (work.todayAuthorityChange || work.todayAuthorityId)) {
       if (await hasAccountDeletionTombstone(ctx, work.userId)) await ctx.db.delete(work._id)
-      else await applyTodayAuthorityEvent(ctx, work)
+      else if (isLegacyTeachingAllowed([work.teachingExecutionRef])) await applyTodayAuthorityEvent(ctx, work)
     }
     return null
   },
@@ -312,6 +432,7 @@ export const processDelayedCheckWork = internalMutation({
   handler: async (ctx, input): Promise<null> => {
     const work = await ctx.db.get(input.workId)
     if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
+    if (!isLegacyTeachingAllowed([work.teachingExecutionRef])) return null
     if (await isRetiringLearnDueWork(ctx, work)) return null
     if (!learnDueWorkEnabled() && !ROLLBACK_WORK_KINDS.has(work.kind)) {
       await ctx.db.patch(work._id, { inFlight: false, scheduledFunctionId: undefined, previousScheduledFunctionId: undefined,
@@ -354,7 +475,7 @@ export const processTodayWorkBatch = internalMutation({
     if (items.length > LEARN_DUE_WORK_PAGE_SIZE) throw new Error('Today due work exceeds its batch bound')
     for (const input of items) {
       const work = await ctx.db.get(input.workId)
-      if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) continue
+      if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation || !isLegacyTeachingAllowed([work.teachingExecutionRef])) continue
       const scheduledFunctionId = await ctx.scheduler.runAfter(0, ownerWork, input)
       await ctx.db.patch(work._id, { scheduledFunctionId })
     }
@@ -372,8 +493,10 @@ async function applyDelayedCheckWorkWithinBudget(ctx: MutationCtx, input: WorkAr
     else await ctx.db.delete(work._id)
     return null
   }
+  if (!isLegacyTeachingAllowed([work.teachingExecutionRef])) return null
   if (work.kind === 'plan_pin_release') {
     const pin = await readLearnPlanPinReleaseTarget(ctx, work)
+    if (pin && !isLegacyTeachingAllowed([pin.teachingExecutionRef])) return null
     if (!pin) await ctx.db.delete(work._id)
     else if (await finalizePinnedPlanWork(ctx, pin, Date.now(), { sweep: true, verificationExhausted: work.todayVerificationExhausted })) {
       if (await ctx.db.get(work._id)) await ctx.db.delete(work._id)
@@ -424,6 +547,7 @@ async function applyDelayedCheckWorkWithinBudget(ctx: MutationCtx, input: WorkAr
     if (assignment && assignment.userId !== work.userId) throw new Error('Learn due-work assignment scope conflicts')
     if (assignment?.status === 'admitted') {
       const opportunity = work.assessmentOpportunityId ? await ctx.db.get(work.assessmentOpportunityId) : null
+      if (opportunity && !isLegacyTeachingAllowed([opportunity.teachingExecutionRef])) return null
       if (opportunity && (opportunity.userId !== work.userId || opportunity.assignmentId !== assignment._id)) throw new Error('Learn due-work opportunity scope conflicts')
       const isClose = work.kind === 'today_close' || work.kind === 'close'
       const stored = isClose && opportunity && opportunity.todayAdmission === undefined
@@ -516,7 +640,7 @@ export const listDelayedCheckFaults = internalQuery({
   handler: async (ctx, input) => {
     const rows = await ctx.db.query('learnMeasurementDueWork').withIndex('by_state_and_nextAttemptAt', q => q.eq('state', input.state))
       .take(Math.max(1, Math.min(Math.floor(input.limit ?? OPERATOR_PAGE), OPERATOR_PAGE)))
-    return rows.flatMap(row => row.kind === 'today_dependency' || row.kind === 'plan_pin_release' ? [] : [{ workId: row._id, kind: row.kind, state: input.state, assignmentId: row.assignmentId ?? null,
+    return rows.flatMap(row => row.kind === 'today_dependency' || row.kind === 'plan_pin_release' || !isLegacyTeachingAllowed([row.teachingExecutionRef]) ? [] : [{ workId: row._id, kind: row.kind, state: input.state, assignmentId: row.assignmentId ?? null,
       assessmentOpportunityId: row.assessmentOpportunityId ?? null, attempts: row.attempts, recoveryAttempts: row.recoveryAttempts ?? 0,
       dueAt: row.dueAt, nextAttemptAt: row.nextAttemptAt, windowFaultAt: row.windowFaultAt ?? null, updatedAt: row.updatedAt }])
   },
@@ -530,7 +654,7 @@ export const requeueDelayedCheckWork = internalMutation({
     let requeued = 0
     for (const workId of new Set(input.workIds)) {
       const work = await ctx.db.get(workId)
-      if (!work || !['parked', 'terminal'].includes(work.state) || await isRetiringLearnDueWork(ctx, work)) continue
+      if (!work || !isLegacyTeachingAllowed([work.teachingExecutionRef]) || !['parked', 'terminal'].includes(work.state) || await isRetiringLearnDueWork(ctx, work)) continue
       if (!enabled && work.kind !== 'today_authority' && work.kind !== 'today_close') continue
       await ctx.db.patch(work._id, { state: 'pending', attempts: 0, recoveryAttempts: 0, incompleteChecks: undefined,
         todayVerificationExhausted: undefined, reasonCode: undefined, generation: work.generation + 1,

@@ -490,6 +490,14 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnV2Teaching.getAssessment",
+    "handling": "assessment_or_own_response"
+  },
+  {
+    "path": "learnV2Teaching.getAssessmentState",
+    "handling": "assessment_or_own_response"
+  },
+  {
     "path": "learnV2Teaching.getBlueprintGenerationJob",
     "handling": "summary_or_own_work"
   },
@@ -508,6 +516,10 @@
   {
     "path": "learnV2Teaching.getPlanPreview",
     "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnV2Teaching.getResponseState",
+    "handling": "assessment_or_own_response"
   },
   {
     "path": "learnV2Teaching.getSessionContent",

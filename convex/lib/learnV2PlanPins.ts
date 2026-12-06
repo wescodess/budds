@@ -3,6 +3,8 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import { hasStoredPilotScope, withPilotMembership, withStoredPilotMembership } from './learnV2PilotBoundary'
+import { sameStoredTeachingRef } from './learnV2TeachingErrors'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './learnV2TeachingEpochFlag'
 
 type ReadCtx = MutationCtx | QueryCtx
 type Plan = Doc<'studyPlanRevisions'>
@@ -10,7 +12,7 @@ type Assessment = Doc<'learnAssessmentOpportunities'>
 type Session = Doc<'studySessions'>
 type Pin = Doc<'learnPlanWorkPins'>
 type PlanReference = Pick<Pin, 'studyPlanId' | 'studyPlanRevisionId' | 'planRevision' | 'planRecordRevision'>
-type AssessmentReference = Pick<Assessment, '_id' | 'userId' | 'learningVoidId' | 'contextPins' | 'workPlanPinId' | 'pilotScoped'>
+type AssessmentReference = Pick<Assessment, '_id' | 'userId' | 'learningVoidId' | 'contextPins' | 'workPlanPinId' | 'pilotScoped' | 'teachingExecutionRef'>
 type Catalog = Doc<'learnAssessmentCatalogs'>
 type AssessmentPinOptions = { plan?: Plan, boundSession?: boolean, sourceSnapshotIds?: Id<'learnSourceSnapshots'>[], catalog?: Catalog | null,
   legacyCarry?: NonNullable<Pin['legacyCarry']> }
@@ -38,11 +40,12 @@ function releaseDeadline(row: Pick<Assessment, 'openAt' | 'closeAt'>) {
   return Math.min(end + PLAN_PIN_RELEASE_GRACE_MS, MAX_WINDOW_END)
 }
 
-async function enqueuePlanPinRelease(ctx: MutationCtx, pin: Pick<Pin, '_id' | 'userId' | 'learningVoidId'>, deadline: number, now: number) {
+async function enqueuePlanPinRelease(ctx: MutationCtx, pin: Pick<Pin, '_id' | 'userId' | 'learningVoidId' | 'teachingExecutionRef'>, deadline: number, now: number) {
   await ctx.db.insert('learnMeasurementDueWork', {
     storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, userId: pin.userId, learningVoidId: pin.learningVoidId,
     key: pinReleaseKey(pin._id), kind: 'plan_pin_release', state: 'maintenance', workPlanPinId: pin._id,
     duringRollback: true, dueAt: deadline, nextAttemptAt: now, createdAt: now, updatedAt: now, generation: 0, attempts: 0,
+    ...(pin.teachingExecutionRef ? { teachingExecutionRef: pin.teachingExecutionRef } : {}),
   })
 }
 
@@ -64,8 +67,10 @@ export function matchesLearnAssessmentPlanPin(row: AssessmentReference, pin: Pin
     && pin.studyPlanId === ref.studyPlanId && pin.studyPlanRevisionId === ref.studyPlanRevisionId
     && pin.planRevision === ref.planRevision && pin.planRecordRevision === ref.planRecordRevision
     && (ref.kind !== 'session' || pin.studySessionId === undefined || pin.studySessionId === ref.studySessionId && pin.threadId === ref.canvas?.threadId)
+    && sameStoredTeachingRef(row.teachingExecutionRef, pin.teachingExecutionRef)
     && (includeReleased || pin.releasedAt === undefined)
-    && (!plan || plan.learningVoidId === pin.learningVoidId && matchesLearnPlanReference(plan, row.userId, pin))
+    && (!plan || plan.learningVoidId === pin.learningVoidId && matchesLearnPlanReference(plan, row.userId, pin)
+      && sameStoredTeachingRef(plan.teachingExecutionRef, pin.teachingExecutionRef))
 }
 
 export async function readLearnAssessmentPlanPin(ctx: ReadCtx, row: AssessmentReference, plan?: Plan, includeReleased = false) {
@@ -94,6 +99,8 @@ export async function readLearnSessionPlanPin(ctx: ReadCtx, session: Session, pl
     const pin = await ctx.db.get(session.workPlanPinId)
     if (pin?.studySessionId === session._id && !pin.assessmentOpportunityId && pin.learningVoidId === plan.learningVoidId
       && session.studyPlanRevisionId === pin.studyPlanRevisionId && matchesLearnPlanReference(plan, session.userId, pin)
+      && sameStoredTeachingRef(session.teachingExecutionRef, pin.teachingExecutionRef)
+      && sameStoredTeachingRef(plan.teachingExecutionRef, pin.teachingExecutionRef)
       && (includeReleased || pin.releasedAt === undefined) && (!threadId || pin.threadId === threadId)) return pin
   }
   const row = await readLearnSessionAssessment(ctx, session)
@@ -111,9 +118,17 @@ export async function readLearnSessionAssessment(ctx: ReadCtx, session: Session)
   return { ...row, contextPins: pins }
 }
 
-async function setThreadPlanPin(ctx: MutationCtx, threadId: Id<'learningThreads'>, userId: string, learningVoidId: Id<'learningVoids'>, pinId: Pin['_id']) {
+async function setThreadPlanPin(
+  ctx: MutationCtx,
+  threadId: Id<'learningThreads'>,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  pinId: Pin['_id'],
+  expectedTeachingRef?: Pin['teachingExecutionRef'],
+) {
   const thread = await ctx.db.get(threadId)
-  if (thread?.userId !== userId || thread.learningVoidId !== learningVoidId || thread.deletionStartedAt !== undefined)
+  if (thread?.userId !== userId || thread.learningVoidId !== learningVoidId || thread.deletionStartedAt !== undefined
+    || !sameStoredTeachingRef(thread.teachingExecutionRef, expectedTeachingRef))
     throw new Error('Learn Canvas plan pin scope is unavailable')
   await ctx.db.patch(threadId, { workPlanPinId: pinId })
 }
@@ -121,11 +136,16 @@ async function setThreadPlanPin(ctx: MutationCtx, threadId: Id<'learningThreads'
 async function insertLearnPlanPin(ctx: MutationCtx, fields: Omit<Pin, '_id' | '_creationTime' | 'releaseDeadline'> & { releaseDeadline: number }) {
   const [root, learningVoid] = await Promise.all([ctx.db.get(fields.studyPlanId), ctx.db.get(fields.learningVoidId)])
   if (root?.userId !== fields.userId || root.learningVoidId !== fields.learningVoidId || learningVoid?.userId !== fields.userId) return undefined
+  if (fields.teachingExecutionRef !== undefined || root.teachingExecutionRef !== undefined || learningVoid.teachingExecutionRef !== undefined) {
+    if (!sameStoredTeachingRef(fields.teachingExecutionRef, root.teachingExecutionRef)
+      || !sameStoredTeachingRef(fields.teachingExecutionRef, learningVoid.teachingExecutionRef)
+      || hasStoredPilotScope(root) || hasStoredPilotScope(learningVoid)) return undefined
+  }
   if (hasStoredPilotScope(learningVoid)) ctx = await withPilotMembership(ctx, learningVoid.userId, learningVoid._id)
   const id = await ctx.db.insert('learnPlanWorkPins', fields)
   if (!root.hasWorkPlanPins) await ctx.db.patch(root._id, { hasWorkPlanPins: true })
   if (!learningVoid.hasWorkPlanPins) await ctx.db.patch(learningVoid._id, { hasWorkPlanPins: true })
-  if (fields.threadId) await setThreadPlanPin(ctx, fields.threadId, fields.userId, fields.learningVoidId, id)
+  if (fields.threadId) await setThreadPlanPin(ctx, fields.threadId, fields.userId, fields.learningVoidId, id, fields.teachingExecutionRef)
   if (fields.releasedAt === undefined) await enqueuePlanPinRelease(ctx, { _id: id, ...fields }, fields.releaseDeadline, Date.now())
   return id
 }
@@ -148,7 +168,8 @@ export async function retainLearnAssessmentPlanPin(ctx: MutationCtx, row: Assess
     const prior = await ctx.db.get(row.workPlanPinId)
     if (!prior || prior.assessmentOpportunityId !== row._id || prior.userId !== row.userId || prior.learningVoidId !== row.learningVoidId
       || prior.studyPlanId !== ref.studyPlanId || prior.studyPlanRevisionId !== ref.studyPlanRevisionId
-      || prior.planRevision !== ref.planRevision || prior.planRecordRevision !== ref.planRecordRevision) return undefined
+      || prior.planRevision !== ref.planRevision || prior.planRecordRevision !== ref.planRecordRevision
+      || !sameStoredTeachingRef(prior.teachingExecutionRef, row.teachingExecutionRef)) return undefined
     const activate = prior.releasedAt !== undefined && row.purpose.kind === 'measurement_delayed'
       && !waiting && !row.submissionId && session.studySessionId !== undefined
     if (prior.releasedAt !== undefined && !activate && !waiting) return undefined
@@ -156,7 +177,7 @@ export async function retainLearnAssessmentPlanPin(ctx: MutationCtx, row: Assess
       if (prior.studySessionId && session.studySessionId !== prior.studySessionId || prior.threadId && session.threadId !== prior.threadId)
         throw new Error('Learn work plan pin conflicts with the existing binding')
       await ctx.db.patch(prior._id, session)
-      if (session.threadId) await setThreadPlanPin(ctx, session.threadId, row.userId, row.learningVoidId, prior._id)
+      if (session.threadId) await setThreadPlanPin(ctx, session.threadId, row.userId, row.learningVoidId, prior._id, prior.teachingExecutionRef)
     }
     const enqueue = activate || prior.releaseDeadline === undefined && prior.releasedAt === undefined
     const addSources = prior.sourceSnapshotIds === undefined && sourceSnapshotIds?.length
@@ -168,13 +189,15 @@ export async function retainLearnAssessmentPlanPin(ctx: MutationCtx, row: Assess
     return prior._id
   }
   const accepted = plan ?? await ctx.db.get(ref.studyPlanRevisionId)
-  if (!accepted || accepted.learningVoidId !== row.learningVoidId || !matchesLearnPlanReference(accepted, row.userId, ref)) return undefined
+  if (!accepted || accepted.learningVoidId !== row.learningVoidId || !matchesLearnPlanReference(accepted, row.userId, ref)
+    || !sameStoredTeachingRef(accepted.teachingExecutionRef, row.teachingExecutionRef)) return undefined
   const id = await insertLearnPlanPin(ctx, {
     userId: row.userId, learningVoidId: row.learningVoidId, studyPlanId: ref.studyPlanId, studyPlanRevisionId: ref.studyPlanRevisionId,
     planRevision: ref.planRevision, planRecordRevision: ref.planRecordRevision, assessmentOpportunityId: row._id, releaseDeadline: releaseDeadline(row), ...session,
     ...(sourceSnapshotIds?.length ? { sourceSnapshotIds } : {}),
     ...(legacyCarry ? { legacyCarry } : {}),
     ...(waiting ? { releasedAt: now } : {}),
+    ...(row.teachingExecutionRef ? { teachingExecutionRef: row.teachingExecutionRef } : {}),
   })
   if (id) await ctx.db.patch(row._id, { workPlanPinId: id })
   return id
@@ -195,8 +218,10 @@ export async function insertLearnPinnedAssessment(ctx: MutationCtx, fields: Omit
   return id
 }
 
-type PinOwner = { assessmentOpportunityId: Id<'learnAssessmentOpportunities'> } | { studySessionId: Id<'studySessions'> }
-  | { threadId: Id<'learningThreads'>, sessionOnly?: true }
+type PinOwner =
+  | { assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, teachingExecutionRef?: Pin['teachingExecutionRef'] }
+  | { studySessionId: Id<'studySessions'>, teachingExecutionRef?: Pin['teachingExecutionRef'] }
+  | { threadId: Id<'learningThreads'>, sessionOnly?: true, teachingExecutionRef?: Pin['teachingExecutionRef'] }
 
 async function ownedPin(ctx: ReadCtx, id: Id<'learnPlanWorkPins'> | undefined, userId: string, owner: PinOwner) {
   if (!id) return null
@@ -205,7 +230,18 @@ async function ownedPin(ctx: ReadCtx, id: Id<'learnPlanWorkPins'> | undefined, u
   const matches = 'assessmentOpportunityId' in owner ? pin.assessmentOpportunityId === owner.assessmentOpportunityId
     : 'threadId' in owner ? pin.threadId === owner.threadId && (!owner.sessionOnly || !pin.assessmentOpportunityId)
       : !pin.assessmentOpportunityId && pin.studySessionId === owner.studySessionId
-  return matches ? pin : null
+  if (!matches) return null
+  if ('teachingExecutionRef' in owner) {
+    if (!sameStoredTeachingRef(owner.teachingExecutionRef, pin.teachingExecutionRef)) return null
+  } else if (HAS_APPROVED_LEARN_TEACHING_EPOCHS || pin.teachingExecutionRef !== undefined) {
+    const ownerDoc = 'assessmentOpportunityId' in owner
+      ? await ctx.db.get(owner.assessmentOpportunityId)
+      : 'threadId' in owner
+        ? await ctx.db.get(owner.threadId)
+        : await ctx.db.get(owner.studySessionId)
+    if (!ownerDoc || ownerDoc.userId !== userId || !sameStoredTeachingRef(ownerDoc.teachingExecutionRef, pin.teachingExecutionRef)) return null
+  }
+  return pin
 }
 
 export async function releaseLearnPlanPin(ctx: MutationCtx, id: Id<'learnPlanWorkPins'> | undefined, userId: string, owner: PinOwner) {
@@ -216,6 +252,7 @@ export async function releaseLearnPlanPin(ctx: MutationCtx, id: Id<'learnPlanWor
 function matchesPlanPinReleaseWork(pin: Pin, work: DueWork) {
   return work.kind === 'plan_pin_release' && work.userId === pin.userId && work.learningVoidId === pin.learningVoidId
     && work.workPlanPinId === pin._id && work.key === pinReleaseKey(pin._id) && work.dueAt === pin.releaseDeadline
+    && sameStoredTeachingRef(pin.teachingExecutionRef, work.teachingExecutionRef)
 }
 
 async function removePlanPinRelease(ctx: MutationCtx, pin: Pin, work?: DueWork) {
@@ -251,11 +288,11 @@ export async function deleteLearnPlanPin(ctx: MutationCtx, id: Id<'learnPlanWork
   }
 }
 
-export async function patchLearnAssessment(ctx: MutationCtx, row: Pick<Assessment, '_id' | 'userId' | 'workPlanPinId'>,
+export async function patchLearnAssessment(ctx: MutationCtx, row: Pick<Assessment, '_id' | 'userId' | 'workPlanPinId'> & { teachingExecutionRef?: Assessment['teachingExecutionRef'] },
   patch: Partial<Omit<Assessment, '_id' | '_creationTime'>>) {
   await ctx.db.patch(row._id, patch)
   if (patch.phase === 'invalid' || patch.phase === 'cancelled' || patch.phase === 'abandoned')
-    await releaseLearnPlanPin(ctx, row.workPlanPinId, row.userId, { assessmentOpportunityId: row._id })
+    await releaseLearnPlanPin(ctx, row.workPlanPinId, row.userId, { assessmentOpportunityId: row._id, teachingExecutionRef: row.teachingExecutionRef })
 }
 
 export function activeLearnVoidPlanPins(ctx: ReadCtx, userId: string, learningVoidId: Id<'learningVoids'>) {

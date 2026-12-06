@@ -243,12 +243,14 @@ async function journey(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], use
     nextAction: nextAction(voidRow, blueprint, sources, plan), sources, plan }
   if (metadataOnly) return { ...metadata, map: null, calibration: { attempts: [], items: [], completed: false }, mastery: [] }
   const map = await mapProjection(ctx, userId, blueprint)
-  const calibrationAttempts = blueprint ? await ctx.db.query('masteryAttempts').withIndex('by_userId_and_blueprintRevisionId_and_kind', q =>
-    q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id).eq('kind', 'calibration')).take(8) : []
+  const calibrationAttempts = (blueprint ? await ctx.db.query('masteryAttempts').withIndex('by_userId_and_blueprintRevisionId_and_kind', q =>
+    q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id).eq('kind', 'calibration')).take(8) : [])
+    .filter(row => isLegacyTeachingAllowed([row.teachingExecutionRef]))
   const mastery = []
   for (const objective of map?.objectives ?? []) {
     const record = (await getScopedMasteryRecord(ctx, userId, blueprint!._id, objective._id)).record
-    const attempts = await ctx.db.query('masteryAttempts').withIndex('by_userId_blueprintRevisionId_objectiveId_attemptedAt', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint!._id).eq('objectiveId', objective._id)).order('desc').take(MAX_ATTEMPTS_PER_OBJECTIVE)
+    const attempts = (await ctx.db.query('masteryAttempts').withIndex('by_userId_blueprintRevisionId_objectiveId_attemptedAt', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint!._id).eq('objectiveId', objective._id)).order('desc').take(MAX_ATTEMPTS_PER_OBJECTIVE))
+      .filter(row => isLegacyTeachingAllowed([row.teachingExecutionRef]))
     mastery.push({ objectiveId: objective._id, record: record ? projectFields(masterySummary.fields, record) : null, attempts })
   }
   const discloseBody = voidRow.status !== 'archived'

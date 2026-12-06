@@ -3340,12 +3340,37 @@ export async function startStudySessionInTx(
     });
     if (!adaptiveDecision.allowed) return null;
   }
+  if (session.workPlanPinId) {
+    const existingPin = await ctx.db.get(session.workPlanPinId);
+    if (existingPin) {
+      const pinDecision = guard.resolveContinue({
+        rawRefs: [session.teachingExecutionRef, existingPin.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(existingPin),
+      });
+      if (!pinDecision.allowed) return null;
+    }
+  }
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses && LEARN_MEASUREMENT_CAPABILITIES.delivery && LEARN_MEASUREMENT_CAPABILITIES.enrollment) {
+    const existingOpportunities = await ctx.db.query("learnAssessmentOpportunities")
+      .withIndex("by_userId_and_contextPins_studySessionId", (q) => q.eq("userId", userId).eq("contextPins.studySessionId", session._id))
+      .take(2);
+    if (existingOpportunities.length > 0) {
+      const existingDecision = guard.resolveContinue({
+        rawRefs: [session.teachingExecutionRef, content.teachingExecutionRef, ...existingOpportunities.map((row) => row.teachingExecutionRef)],
+        pilotAllows: !hasStoredPilotScope(session) && !hasStoredPilotScope(content) && existingOpportunities.every((row) => !hasStoredPilotScope(row)),
+      });
+      if (!existingDecision.allowed) return null;
+    }
+  }
   await patchLearnSession(ctx, session, {
     status: "in_progress",
     revision: session.revision + 1,
     startedSessionContentId: content._id,
     startedSessionContentRevision: content.revision,
   });
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses && LEARN_MEASUREMENT_CAPABILITIES.delivery && LEARN_MEASUREMENT_CAPABILITIES.enrollment) {
+    await bindSessionApplication(ctx, userId, (await getLearnSession(ctx, session._id))!, content, "today", guard);
+  }
   const meaningfulAdaptive = adaptive?.activity.status === "eligible"
     && await isAuthoritativeReadyAdaptiveSessionActivity(ctx, userId, adaptive.activity, content) ? adaptive : null;
   if (adaptive?.activity.boundaryOrdinal === 1) {

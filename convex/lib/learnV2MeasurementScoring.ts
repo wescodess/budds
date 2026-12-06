@@ -25,23 +25,57 @@ import { learnSafeAssessmentResultSchema } from '../../shared/learn-v2-assessmen
 import { assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, withStoredPilotMembership } from './learnV2PilotBoundary'
 import { settlePilotCheck } from './learnV2MeasurementDueWork'
 import { patchLearnCheckProgress, patchOrdinaryLearnCheckClosure } from './learnV2PilotCheckDisposition'
+import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
+import { LearnTeachingUnavailableError, requireTreatmentTeachingRef } from './learnV2TeachingErrors'
+import { verifyTreatmentResponseScope } from './learnV2PublicAccess'
+import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
+import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 
 type ReadCtx = QueryCtx | MutationCtx
 type OwnedSubmission = Awaited<ReturnType<typeof requireOwnedSubmission>>
 const limits = ADAPTIVE_V2_PILOT_MANIFEST.limits
 
-export async function requireSavedLearnScoringInput(ctx: ReadCtx, userId: string, submissionId: Id<'learnResponses'>, owned?: OwnedSubmission) {
+export async function requireSavedLearnScoringInput(
+  ctx: ReadCtx,
+  userId: string,
+  submissionId: Id<'learnResponses'>,
+  owned?: OwnedSubmission,
+  teachingGuard?: AnyTeachingTxGuard,
+) {
   ctx = measurementReadContext(ctx, userId)
-  if (!owned && (await requireAuth(ctx) !== userId || !await hasLearnV2Access(ctx, userId))) throw new LearnScoringInputError('Learn scoring access denied')
+  if (!owned && !teachingGuard && (await requireAuth(ctx) !== userId || !await hasLearnV2Access(ctx, userId))) throw new LearnScoringInputError('Learn scoring access denied')
+  if (teachingGuard && !await hasLearnV2Access(ctx, userId)) throw new LearnTeachingUnavailableError()
   const response = owned?.submission ?? await ctx.db.get(submissionId)
-  if (!response || response._id !== submissionId || response.userId !== userId || response.scopeKind !== 'v2' || !('assessmentOpportunityId' in response)) throw new LearnScoringInputError('Learn scoring submission unavailable')
+  if (!response || response._id !== submissionId || response.userId !== userId || response.scopeKind !== 'v2' || !('assessmentOpportunityId' in response)) {
+    if (teachingGuard) throw new LearnTeachingUnavailableError()
+    throw new LearnScoringInputError('Learn scoring submission unavailable')
+  }
+  if (!teachingGuard && !isLegacyTeachingAllowed([response.teachingExecutionRef])) throw new LearnScoringInputError('Learn scoring submission unavailable')
   if (hasStoredPilotScope(response) && await isRetiringPilot(ctx, { learningVoidId: response.learningVoidId }, userId)) throw new LearnScoringInputError('Learn scoring evidence unavailable')
   if (response.scoringBinding.kind === 'model' && process.env.NODE_ENV !== 'test')
     assertStoredOrdinaryScope(response)
-  if (!response.masteryAtAcceptance) throw new LearnScoringInputError('Learn acceptance-time mastery snapshot unavailable')
+  if (!teachingGuard && !response.masteryAtAcceptance) throw new LearnScoringInputError('Learn acceptance-time mastery snapshot unavailable')
   const opportunity = owned?.opportunity ?? await ctx.db.get(response.assessmentOpportunityId)
-  const work = await resolveStoredMeasurementWork(ctx, { userId, assessment: opportunity, response })
   const job = opportunity?.scoringJobId ? await ctx.db.get(opportunity.scoringJobId) : null
+  if (!teachingGuard) {
+    if ((opportunity && !isLegacyTeachingAllowed([opportunity.teachingExecutionRef]))
+      || (job && !isLegacyTeachingAllowed([job.teachingExecutionRef]))) {
+      throw new LearnScoringInputError('Learn scoring submission unavailable')
+    }
+  }
+  let teachingRef: StoredLearnTeachingExecutionRef | undefined
+  if (teachingGuard) {
+    if (!opportunity || !job) throw new LearnTeachingUnavailableError()
+    const responseRef = await verifyTreatmentResponseScope(ctx, userId, response, teachingGuard)
+    const opportunityRef = await verifyTreatmentResponseScope(ctx, userId, opportunity, teachingGuard)
+    teachingRef = requireTreatmentTeachingRef(teachingGuard, {
+      rawRefs: [responseRef, opportunityRef, response.teachingExecutionRef, opportunity.teachingExecutionRef, job.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(response) && !hasStoredPilotScope(opportunity) && !hasStoredPilotScope(job),
+      surface: response.contextPins.kind === 'session' && response.contextPins.canvas ? 'canvas' : 'other',
+    })
+    if (!response.masteryAtAcceptance) throw new LearnTeachingUnavailableError()
+  }
+  const work = await resolveStoredMeasurementWork(ctx, { userId, assessment: opportunity, response })
   if (!work || !opportunity
     || !job || job.userId !== userId || job.submissionId !== response._id || job.assessmentOpportunityId !== opportunity._id
     || job.type !== 'sealed_response_scoring' || job.requestFingerprint !== response.payloadDigest
@@ -52,11 +86,11 @@ export async function requireSavedLearnScoringInput(ctx: ReadCtx, userId: string
     || opportunity.blueprintRevisionId !== response.blueprintRevisionId || opportunity.blueprintRecordRevision !== response.blueprintRecordRevision
     || scorerCanonicalJson(opportunity.scoringBinding) !== scorerCanonicalJson(response.scoringBinding)
     || scorerCanonicalJson(opportunity.assessmentPins) !== scorerCanonicalJson(response.assessmentPins)) throw new LearnScoringInputError('Learn scoring pins mismatch')
-  const state = await getLearnResponseStateForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id }, response._id)
+  const state = await getLearnResponseStateForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id }, response._id, teachingGuard)
   if (state.status !== 'available' || state.work?.body.bodyAvailability !== 'available'
     || response.currentEligibility === 'unknown' || response.invalidatedAt !== undefined || opportunity.invalidatedAt !== undefined) throw new LearnScoringInputError('Learn scoring evidence unavailable')
   const pinned = opportunity.assessmentPins.kind === 'measurement' ? opportunity : { ...opportunity, contextPins: response.contextPins }
-  const { scoringInput, scoringSpec, rubricSnapshot, calibrationSnapshot } = await readLearnAssessmentScoringInput(ctx, userId, pinned, 'recovery', measurementLearnerResponse(state.work.body.payload))
+  const { scoringInput, scoringSpec, rubricSnapshot, calibrationSnapshot } = await readLearnAssessmentScoringInput(ctx, userId, pinned, 'recovery', measurementLearnerResponse(state.work.body.payload), teachingGuard)
   if (response.contextPins.kind === 'session' && response.contextPins.canvas) {
     const canvas = response.contextPins.canvas
     const thread = await ctx.db.get(canvas.threadId)
@@ -69,16 +103,30 @@ export async function requireSavedLearnScoringInput(ctx: ReadCtx, userId: string
         now: Date.now(), activityContractVersion: activity.contractVersion, evaluationContractVersion: activity.evaluationContract.version,
         learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]) }).allowed) throw new LearnScoringInputError('Adaptive scoring admission unavailable')
   }
-  return { response, opportunity, job, payload: state.work.body.payload, scoringSpec, scoringInput, rubricSnapshot, calibrationSnapshot }
+  return { response, opportunity, job, payload: state.work.body.payload, scoringSpec, scoringInput, rubricSnapshot, calibrationSnapshot, teachingRef }
 }
 export type SavedLearnScoringInput = Awaited<ReturnType<typeof requireSavedLearnScoringInput>>
 
-export async function readSavedLearnScoringState(ctx: ReadCtx, userId: string, submissionId: Id<'learnResponses'>, owned?: OwnedSubmission): Promise<LearnV2SubmissionScore> {
-  const input = await requireSavedLearnScoringInput(ctx, userId, submissionId, owned)
-  const { opportunity, response } = input
+export async function readSavedLearnScoringState(
+  ctx: ReadCtx,
+  userId: string,
+  submissionId: Id<'learnResponses'>,
+  owned?: OwnedSubmission,
+  teachingGuard?: AnyTeachingTxGuard,
+): Promise<LearnV2SubmissionScore> {
+  const input = await requireSavedLearnScoringInput(ctx, userId, submissionId, owned, teachingGuard)
+  const { opportunity, response, teachingRef } = input
   if (opportunity.authoritativeAttemptId) {
     const attempt = await ctx.db.get(opportunity.authoritativeAttemptId)
     if (!attempt || attempt.userId !== userId || attempt.submissionId !== submissionId) throw new LearnScoringInputError('Learn scored result unavailable')
+    if (!teachingGuard) {
+      if (!isLegacyTeachingAllowed([attempt.teachingExecutionRef])) throw new LearnScoringInputError('Learn scored result unavailable')
+    } else {
+      requireTreatmentTeachingRef(teachingGuard, {
+        rawRefs: [teachingRef, attempt.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(attempt),
+      })
+    }
     return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'scored', submissionId,
       result: learnSafeAssessmentResultSchema.parse({ attemptId: attempt._id, scorePercent: attempt.serverScorePercent, thresholdPercent: 80,
         scoreCommittedAt: attempt.scoreCommittedAt, feedbackCodes: [response.validitySnapshot.status !== 'valid' || response.currentEligibility !== 'eligible' ? 'excluded_result'
@@ -127,19 +175,38 @@ export async function deterministicLearnScoringReceipt(input: SavedLearnScoringI
     observedIdentity: { status: 'deterministic', engineVersion: binding.engineVersion }, outcome: 'validated', verdict, usage: null, integrityResult: 'verified' })
 }
 
-export async function reserveSavedLearnScoring(ctx: MutationCtx, userId: string, submissionId: Id<'learnResponses'>) {
+export async function reserveSavedLearnScoring(
+  ctx: MutationCtx,
+  userId: string,
+  submissionId: Id<'learnResponses'>,
+  teachingGuard?: AnyTeachingTxGuard,
+) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.scoring) return { kind: 'disabled' as const }
-  const input = await requireSavedLearnScoringInput(ctx, userId, submissionId)
-  const { job, opportunity, response } = input
+  const input = await requireSavedLearnScoringInput(ctx, userId, submissionId, undefined, teachingGuard)
+  const { job, opportunity, response, teachingRef } = input
   if (opportunity.authoritativeAttemptId) return { kind: 'completed' as const }
   if (opportunity.workPlanPinId && response.validitySnapshot.masteryEligible && opportunity.purpose.kind !== 'measurement_cold'
     && response.contextPins.kind === 'session') {
     const source = await ctx.db.get(response.contextPins.studyPlanRevisionId)
     if (!source) throw new LearnScoringInputError('Learn follow-up active plan unavailable')
-    await requireLearnActiveWorkPlan(ctx, userId, source, opportunity)
+    const activePlan = await requireLearnActiveWorkPlan(ctx, userId, source, opportunity)
+    if (teachingGuard) {
+      requireTreatmentTeachingRef(teachingGuard, {
+        rawRefs: [teachingRef, source.teachingExecutionRef, activePlan.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(source) && !hasStoredPilotScope(activePlan),
+      })
+    }
   }
   const executions = await ctx.db.query('learnScoringExecutions').withIndex('by_userId_and_jobId_and_dispatchOrdinal', q => q.eq('userId', userId).eq('jobId', job._id)).take(limits.maxDispatchAttemptsPerJob + 1)
   if (executions.length > limits.maxDispatchAttemptsPerJob) throw new LearnScoringInputError('Learn execution inventory exceeds its bound')
+  if (!teachingGuard) {
+    if (executions.some(row => !isLegacyTeachingAllowed([row.teachingExecutionRef]))) throw new LearnScoringInputError('Learn scoring submission unavailable')
+  } else if (executions.length > 0) {
+    requireTreatmentTeachingRef(teachingGuard, {
+      rawRefs: [teachingRef, ...executions.map(row => row.teachingExecutionRef)],
+      pilotAllows: executions.every(row => !hasStoredPilotScope(row)),
+    })
+  }
   const verified = executions.find(row => row.outcome === 'validated' && !row.authoritativeAttemptId)
   if (verified) return { kind: 'receipt' as const, executionId: verified._id }
   if (job.status === 'blocked' || opportunity.phase === 'invalid') return { kind: 'blocked' as const }
@@ -187,7 +254,8 @@ export async function saveLearnScoringExecution(ctx: MutationCtx, userId: string
   const executionId = await ctx.db.insert('learnScoringExecutions', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: Date.now(),
     evidenceStatus: 'available', learningVoidId: capability.learningVoidId, blueprintRevisionId: capability.blueprintRevisionId,
     objectiveId: capability.objectiveId, blueprintRecordRevision: capability.blueprintRecordRevision,
-    assessmentContractVersion: capability.assessmentContractVersion, assessmentContractDigest: capability.assessmentContractDigest, depth: capability.depth, ...receipt })
+    assessmentContractVersion: capability.assessmentContractVersion, assessmentContractDigest: capability.assessmentContractDigest, depth: capability.depth, ...receipt,
+    ...(input.teachingRef ? { teachingExecutionRef: input.teachingRef } : {}) })
   if (response.scoringBinding.kind === 'model') await ctx.db.insert('learnMasteryScoringRateEvents', { userId, jobId: job._id,
     createdAt: Date.now(), expiresAt: Date.now() + limits.dailyQuotaWindowMs })
   await ctx.db.patch(job._id, { status: 'running', attempts: receipt.dispatchOrdinal, revision: job.revision + 1, updatedAt: Date.now() })
@@ -195,10 +263,26 @@ export async function saveLearnScoringExecution(ctx: MutationCtx, userId: string
   return executionId
 }
 
-export async function saveLearnModelScoringResult(ctx: MutationCtx, userId: string, executionId: Id<'learnScoringExecutions'>, result: LearnScoringExecutionResult) {
+export async function saveLearnModelScoringResult(
+  ctx: MutationCtx,
+  userId: string,
+  executionId: Id<'learnScoringExecutions'>,
+  result: LearnScoringExecutionResult,
+  teachingGuard?: AnyTeachingTxGuard,
+) {
   const execution = await ctx.db.get(executionId)
-  if (!execution || execution.userId !== userId || execution.outcome !== 'pending') throw new LearnScoringInputError('Learn scoring receipt unavailable')
-  const input = await requireSavedLearnScoringInput(ctx, userId, execution.submissionId)
+  if (!execution || execution.userId !== userId || execution.outcome !== 'pending') {
+    if (teachingGuard) throw new LearnTeachingUnavailableError()
+    throw new LearnScoringInputError('Learn scoring receipt unavailable')
+  }
+  if (!teachingGuard && !isLegacyTeachingAllowed([execution.teachingExecutionRef])) throw new LearnScoringInputError('Learn scoring receipt unavailable')
+  const input = await requireSavedLearnScoringInput(ctx, userId, execution.submissionId, undefined, teachingGuard)
+  if (teachingGuard) {
+    requireTreatmentTeachingRef(teachingGuard, {
+      rawRefs: [input.teachingRef, execution.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(execution),
+    })
+  }
   const { job, opportunity } = input
   if (job.status !== 'running' || !job.leaseToken || execution.leaseIdentityHash !== await privacyDigest(job.leaseToken)) throw new LearnScoringInputError('Learn scoring receipt conflicts')
   const { service, prepared } = await prepareSavedLearnModelScoring(input, execution)
@@ -221,6 +305,7 @@ export async function saveLearnModelScoringResult(ctx: MutationCtx, userId: stri
 export function receiptFields(row: Doc<'learnScoringExecutions'>) {
   const { _id: _id, _creationTime: _time, userId: _user, storageVersion: _version, createdAt: _created,
     evidenceStatus: _evidence, invalidatedAt: _invalidated, pilotScoped: _pilotScoped,
+    teachingExecutionRef: _teachingExecutionRef,
     learningVoidId: _void, blueprintRevisionId: _blueprint, objectiveId: _objective, blueprintRecordRevision: _revision,
     assessmentContractVersion: _contract, assessmentContractDigest: _digest, depth: _depth, ...receipt } = row
   return learnScoringExecutionReceiptSchema.parse(receipt)

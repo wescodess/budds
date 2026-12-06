@@ -18,6 +18,17 @@ import { isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded }
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, admitHelpSchema, helpReference,
   type LearnHelpAdmission, type LearnHelpRequest, type LearnHelpReference, type ScopedHelpAdmission } from './learnV2HelpContract'
 import { observedLearnHelpDenialSchema, type DeniedHelpAdmission, type ObservedLearnHelpDenial } from './learnV2TeachingMutationContract'
+import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
+import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
+import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
+
+function resolveRowTeachingRef(guard: AnyTeachingTxGuard, row: Doc<'learnAssessmentOpportunities'>): StoredLearnTeachingExecutionRef | null {
+  if (row.teachingExecutionRef === undefined) return null
+  const surface = row.contextPins.kind === 'session' && row.contextPins.canvas ? 'canvas' as const : 'other' as const
+  const input = { rawRefs: [row.teachingExecutionRef], pilotAllows: !hasStoredPilotScope(row), surface }
+  const decision = 'resolveContinue' in guard ? guard.resolveContinue(input) : guard.resolveInternal(input)
+  return decision.allowed ? decision.patch.teachingExecutionRef : null
+}
 
 type Scope = { voids: Set<string>, threads: Set<string>, folders: Set<string>, ancestors: Set<string>, sources: Set<string> }
 type ReadCtx = MutationCtx | QueryCtx
@@ -237,7 +248,8 @@ async function insertDenialExposure(ctx: MutationCtx, userId: string, row: Doc<'
       ...(row.contextPins.canvas ? { threadId: row.contextPins.canvas.threadId, activityId: row.contextPins.canvas.activityId } : {}) } : {}),
     purpose: 'assistance_requested_denied', status: 'requested_denied', projectionDigest: scopeDigest,
     deliveryReceiptHash: receiptHash, serverTime: observedAt, policyVersion: LEARN_V2_ASSISTANCE_POLICY_VERSION,
-    provenanceVersion: LEARN_HELP_ADMISSION_VERSION })
+    provenanceVersion: LEARN_HELP_ADMISSION_VERSION,
+    ...(row.teachingExecutionRef ? { teachingExecutionRef: row.teachingExecutionRef } : {}) })
 }
 
 async function recordDenial(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
@@ -263,8 +275,17 @@ function futureUnopened(row: Doc<'learnAssessmentOpportunities'>, now: number) {
   return row.phase !== 'test_open' && row.openAt > now
 }
 
-async function recordInterveningLearning(ctx: MutationCtx, userId: string, rows: Doc<'learnAssessmentOpportunities'>[], scopeDigest: string, now: number) {
+async function recordInterveningLearning(ctx: MutationCtx, userId: string, rows: Doc<'learnAssessmentOpportunities'>[], scopeDigest: string, now: number,
+  teachingGuard?: AnyTeachingTxGuard) {
   for (const row of rows) {
+    let teachingRef: StoredLearnTeachingExecutionRef | undefined
+    if (teachingGuard) {
+      const resolved = resolveRowTeachingRef(teachingGuard, row)
+      if (!resolved) continue
+      teachingRef = resolved
+    } else if (!isLegacyTeachingAllowed([row.teachingExecutionRef])) {
+      continue
+    }
     const hash = await privacyDigest([row.todayAdmission !== undefined && now >= row.openAt
       ? 'learn-v2.intervening-learning.window.v1' : 'learn-v2.intervening-learning.v1', row._id])
     const prior = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', hash)).unique()
@@ -275,20 +296,22 @@ async function recordInterveningLearning(ctx: MutationCtx, userId: string, rows:
       learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,
       ...(row.assignmentId ? { assignmentId: row.assignmentId } : {}), purpose: 'practice', status: 'known',
       projectionDigest: scopeDigest, deliveryReceiptHash: hash, serverTime: now, policyVersion: LEARN_V2_ASSISTANCE_POLICY_VERSION,
-      provenanceVersion: 'learn-v2.intervening-learning.v1' })
+      provenanceVersion: 'learn-v2.intervening-learning.v1',
+      ...(teachingRef ? { teachingExecutionRef: teachingRef } : {}) })
   }
 }
 
-export async function admitLearnHelpForOwner(ctx: MutationCtx, userId: string, input: LearnHelpRequest, delivery = false, baselineSessionContent: Id<'sessionContent'> | null = null): Promise<LearnHelpAdmission> {
+export async function admitLearnHelpForOwner(ctx: MutationCtx, userId: string, input: LearnHelpRequest, delivery = false, baselineSessionContent: Id<'sessionContent'> | null = null,
+  teachingGuard?: AnyTeachingTxGuard): Promise<LearnHelpAdmission> {
   if (await requireAuth(ctx) !== userId) throw new Error('Learn access denied')
-  return admitOwnedLearnHelp(ctx, userId, input, delivery, baselineSessionContent)
+  return admitOwnedLearnHelp(ctx, userId, input, delivery, baselineSessionContent, undefined, undefined, undefined, teachingGuard)
 }
 
 export async function admitLearnHelpWithObservedDenialsForOwner(ctx: MutationCtx, userId: string, input: LearnHelpRequest, delivery = false,
-  baselineSessionContent: Id<'sessionContent'> | null = null): Promise<{ admission: LearnHelpAdmission, denials: ObservedLearnHelpDenial[] }> {
+  baselineSessionContent: Id<'sessionContent'> | null = null, teachingGuard?: AnyTeachingTxGuard): Promise<{ admission: LearnHelpAdmission, denials: ObservedLearnHelpDenial[] }> {
   if (await requireAuth(ctx) !== userId) throw new Error('Learn access denied')
   const denials: ObservedLearnHelpDenial[] = []
-  const admission = await admitOwnedLearnHelp(ctx, userId, input, delivery, baselineSessionContent, undefined, undefined, denials)
+  const admission = await admitOwnedLearnHelp(ctx, userId, input, delivery, baselineSessionContent, undefined, undefined, denials, teachingGuard)
   return { admission, denials: admission.status === 'denied' ? denials : [] }
 }
 
@@ -351,7 +374,8 @@ export async function admitLearnHelpForCurrentUser(ctx: MutationCtx, input: Lear
 
 async function admitOwnedLearnHelp(ctx: MutationCtx, userId: string, input: LearnHelpRequest, delivery: boolean,
   baselineSessionContent: Id<'sessionContent'> | null, ordinarySecondary?: LearnHelpReference[],
-  documents?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>, observedDenials?: ObservedLearnHelpDenial[]): Promise<LearnHelpAdmission> {
+  documents?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>, observedDenials?: ObservedLearnHelpDenial[],
+  teachingGuard?: AnyTeachingTxGuard): Promise<LearnHelpAdmission> {
   if (input.scope) {
     try {
       const hasTodayAdmissions = LEARN_MEASUREMENT_CAPABILITIES.responses || await learnReadContext(ctx).db.query('users')
@@ -397,7 +421,7 @@ async function admitOwnedLearnHelp(ctx: MutationCtx, userId: string, input: Lear
       if (!(error instanceof ScopeUnknown || error instanceof ScopeUnavailable)) throw error
     }
   }
-  return await admitLearnHelp(ctx, userId, input, delivery, false, baselineSessionContent, ordinarySecondary, documents, observedDenials)
+  return await admitLearnHelp(ctx, userId, input, delivery, false, baselineSessionContent, ordinarySecondary, documents, observedDenials, teachingGuard)
 }
 
 export async function admitScopedLearnHelp(ctx: MutationCtx, args: LearnHelpRequest & { pilotTarget?: LearnHelpReference, pilotReferences?: LearnHelpReference[] },
@@ -637,7 +661,7 @@ export async function readTeachingDisclosureChecks(ctx: ReadCtx, userId: string,
 
 async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequest, delivery = false, readOnly = false,
   baselineSessionContent: Id<'sessionContent'> | null = null, ordinarySecondary?: LearnHelpReference[], documents?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>,
-  observedDenials?: ObservedLearnHelpDenial[]): Promise<LearnHelpAdmission> {
+  observedDenials?: ObservedLearnHelpDenial[], teachingGuard?: AnyTeachingTxGuard): Promise<LearnHelpAdmission> {
   const ordinary: LearnHelpAdmission = { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' }
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !ordinarySecondary) return ordinary
   const verified = documents ? new Set<string>([...documents.values()].flatMap(row => [row._id, row.folderId])) : null
@@ -731,19 +755,31 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
   }
   if (!isMutationContext(ctx)) throw new Error('Help admission unavailable')
   const key = `help_${(await privacyDigest([request.idempotencyKey, request.kind])).slice(7)}`
-  const preparations = []
+  const preparations: Array<Awaited<ReturnType<typeof prepareLearnResponseAssistanceForOwner>> | null> = []
+  let crossCohortTestOpen = false
   for (const row of matches) {
+    const isTestOnlyOpen = !row.submissionId && row.phase === 'test_open' && isLearnAssessmentTestOnly(row.purpose)
+    if (!teachingGuard && !isLegacyTeachingAllowed([row.teachingExecutionRef])) {
+      if (isTestOnlyOpen) crossCohortTestOpen = true
+      else preparations.push(null)
+      continue
+    }
+    if (teachingGuard && !resolveRowTeachingRef(teachingGuard, row)) {
+      if (isTestOnlyOpen) crossCohortTestOpen = true
+      else preparations.push(null)
+      continue
+    }
     try {
       preparations.push(await prepareLearnResponseAssistanceForOwner(ctx, userId, { version: LEARN_V2_PUBLIC_API_VERSION,
-        kind: request.kind, idempotencyKey: key, assessmentOpportunityId: row._id }))
+        kind: request.kind, idempotencyKey: key, assessmentOpportunityId: row._id }, undefined, teachingGuard))
     } catch (error) {
       if (isLearnReadIncomplete(error)) return deny('disclosure_unknown')
-      if (!(error instanceof LearnAccessError)) throw error
+      if (!(error instanceof LearnAccessError) && !(error instanceof Error && error.name === 'LearnTeachingUnavailableError')) throw error
       preparations.push(null)
     }
   }
   const unavailable = preparations.some(value => !value || 'status' in value)
-  const testOnly = preparations.some(value => value && !('status' in value) && value.denied)
+  const testOnly = crossCohortTestOpen || preparations.some(value => value && !('status' in value) && value.denied)
   if (unavailable || testOnly) {
     const reason = unavailable ? 'unavailable' : 'test_open'
     for (const row of matches) await record(row, reason, scopeDigest)
@@ -758,6 +794,6 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
     if (result.status !== 'authorized') throw new Error('Help admission unavailable')
     authorizations.push({ assessmentOpportunityId: prepared.row._id, authorizationId: result.authorizationId })
   }
-  await recordInterveningLearning(ctx, userId, later, scopeDigest, now)
+  await recordInterveningLearning(ctx, userId, later, scopeDigest, now, teachingGuard)
   return { version: LEARN_HELP_ADMISSION_VERSION, status: 'authorized', authorizations }
 }
