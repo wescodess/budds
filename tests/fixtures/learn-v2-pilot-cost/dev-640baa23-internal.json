@@ -1415,6 +1415,7 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2Mastery:recordAssistanceUseTeachingSubtransaction": null,
   "learnV2Mastery:recordMasteryAttempt": {
     "status": "error",
     "sha256": "58f33b34055bdc17df8800e71450bbeed21aaa7121b6aaf115f42e3c6e70ce1d",
@@ -2162,6 +2163,12 @@
     "rows": 1,
     "writes": 0
   },
+  "quizzes:startAttemptTeachingSubtransaction": null,
+  "quizzes:submitAllAnswersTeachingSubtransaction": null,
+  "quizzes:submitAnswerTeachingSubtransaction": null,
+  "quizzes:submitAttemptTeachingSubtransaction": null,
+  "quizzes:updateQuestionTeachingSubtransaction": null,
+  "quizzes:updateQuizTeachingSubtransaction": null,
   "rateLimits:cleanupExpired": {
     "status": "ok",
     "sha256": "fc980bd8a73df29b1fbb94d6a841e50833dee498eda83c6b714d353dba9cb90c",

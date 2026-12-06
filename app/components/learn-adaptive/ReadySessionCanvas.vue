@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { api } from '#convex/api'
 import { getErrorMessage } from '~~/shared/errors'
+import { isTeachingMutationDeniedError, unwrapTeachingMutationResult } from '#shared/learn-v2-teaching-mutation'
+import { createSsrMutationStub } from '~/utils/convexSsrMutation'
 import { useAdaptiveResponseDraft } from '~/composables/useAdaptiveResponseDraft'
 import { useAdaptiveComparisonDraft } from '~/composables/useAdaptiveComparisonDraft'
 import { useStableCheckIdentity, type CanvasCheckCitationRequest } from '~/composables/useCanvasCheck'
@@ -63,7 +65,7 @@ const checkIdentity = useStableCheckIdentity(() => checkBinding.value)
 const checkReplaced = ref(false)
 watch(checkIdentity, (next, previous) => { if (next && previous && next !== previous) checkReplaced.value = true })
 const startMutation = import.meta.client ? useConvexMutation(api.learnV2SessionContent.startStudySession) : { mutate: async () => ({}) }
-const assistanceMutation = import.meta.client ? useConvexMutation(api.learnV2Mastery.recordAssistanceUse) : { mutate: async () => ({}) }
+const assistanceMutation = import.meta.client ? useConvexMutation(api.learnV2Mastery.recordAssistanceUse) : createSsrMutationStub<typeof api.learnV2Mastery.recordAssistanceUse>()
 const stageMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveCanvas.submitCanvasResponse) : { mutate: async () => ({}) }
 const meaningfulStartMutation = import.meta.client ? useConvexMutation(api.learnV2SessionContent.recordMeaningfulActivityStarted) : { mutate: async () => ({}) }
 const reportRenderFailureMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveCanvas.reportRenderFailure) : { mutate: async () => ({}) }
@@ -256,15 +258,20 @@ async function recordWorkedExampleGuidance() {
   exampleRevealPending.value = true
   error.value = null
   try {
-    const result = await assistanceMutation.mutate(studySessionAssistanceArgs(props.canvas.session.studySessionId, sessionRevision.value,
-      'answer_reveal', props.canvas.assessment?.assessmentOpportunityId)) as { revision: number }
+    const result = unwrapTeachingMutationResult(await assistanceMutation.mutate(studySessionAssistanceArgs(props.canvas.session.studySessionId, sessionRevision.value,
+      'answer_reveal', props.canvas.assessment?.assessmentOpportunityId)))
+    if (!result || ('status' in result && result.status === 'denied')) {
+      throw new Error('Could not record guided support. The worked steps remain hidden; try again.')
+    }
     sessionRevision.value = Math.max(sessionRevision.value, result.revision)
     exampleRevealed.value = true
     notice.value = 'Worked example revealed and recorded as guided support, not an independent attempt.'
     return true
   }
-  catch {
-    error.value = 'Could not record guided support. The worked steps remain hidden; try again.'
+  catch (cause) {
+    error.value = isTeachingMutationDeniedError(cause)
+      ? getErrorMessage(cause, 'Could not record guided support. The worked steps remain hidden; try again.')
+      : 'Could not record guided support. The worked steps remain hidden; try again.'
     return false
   }
   finally { exampleRevealPending.value = false }
@@ -372,8 +379,11 @@ async function assistance(kind: 'substantive_hint' | 'answer_reveal') {
   if (!isOnline.value || busy.value || !started.value || staged.value) return
   busy.value = true; error.value = null
   try {
-    const result = await assistanceMutation.mutate(studySessionAssistanceArgs(props.canvas.session.studySessionId, sessionRevision.value,
-      kind, props.canvas.assessment?.assessmentOpportunityId)) as { revision: number, assistance: { content: string } }
+    const result = unwrapTeachingMutationResult(await assistanceMutation.mutate(studySessionAssistanceArgs(props.canvas.session.studySessionId, sessionRevision.value,
+      kind, props.canvas.assessment?.assessmentOpportunityId)))
+    if (!result || ('status' in result && result.status === 'denied')) {
+      throw new Error('Could not load support. Try again.')
+    }
     sessionRevision.value = Math.max(sessionRevision.value, result.revision)
     assistanceText.value = result.assistance.content
     notice.value = kind === 'substantive_hint' ? 'Hint added.' : 'Worked example revealed.'

@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { ArrowLeft } from '@lucide/vue'
+import { toast } from 'vue-sonner'
+import { getErrorMessage } from '~~/shared/errors'
+import { isTeachingMutationDeniedError, unwrapTeachingMutationResult } from '#shared/learn-v2-teaching-mutation'
 import { api } from '#convex/api'
 import type { Id } from '../../../convex/_generated/dataModel'
-import type { AttemptSettings, AttemptQuestion, AnswerFeedback } from '~/composables/useQuizAttempt'
+import type { AttemptSettings, AttemptQuestion } from '~/composables/useQuizAttempt'
 import QuizSequentialMode from './SequentialMode.vue'
 import { createSsrMutationStub } from '~/utils/convexSsrMutation'
 
@@ -42,11 +45,11 @@ async function handleAnswer(questionId: string, value: string) {
   submitting.value = true
   submitFailed.value = false
   try {
-    const feedback = await submitAnswerMutation.mutate({
+    const feedback = unwrapTeachingMutationResult(await submitAnswerMutation.mutate({
       attemptId: props.attemptId,
       questionId: questionId as Id<'quizQuestions'>,
       userAnswer: value,
-    }) as AnswerFeedback | null
+    }))
 
     if (feedback && props.settings.immediateFeedback && sequentialRef.value) {
       sequentialRef.value.receiveFeedback(questionId, feedback)
@@ -59,6 +62,14 @@ async function handleAnswer(questionId: string, value: string) {
         await handleComplete()
       }
     }
+  }
+  catch (cause) {
+    if (isTeachingMutationDeniedError(cause)) {
+      submitFailed.value = true
+      toast.error(getErrorMessage(cause, 'Could not submit your answer.'))
+      return
+    }
+    throw cause
   }
   finally {
     submitting.value = false
@@ -81,6 +92,11 @@ async function finishAttempt(submit: () => Promise<unknown>) {
     }
     submitFailed.value = true
   }
+  catch (cause) {
+    if (!isTeachingMutationDeniedError(cause)) throw cause
+    submitFailed.value = true
+    toast.error(getErrorMessage(cause, 'Could not submit your quiz.'))
+  }
   finally {
     submitting.value = false
   }
@@ -95,13 +111,13 @@ function handleComplete() {
 }
 
 function handleSubmitAll(answers: Array<{ questionId: string; userAnswer: string }>) {
-  return finishAttempt(() => submitAllMutation.mutate({
+  return finishAttempt(async () => unwrapTeachingMutationResult(await submitAllMutation.mutate({
     attemptId: props.attemptId,
     answers: answers.map(a => ({
       questionId: a.questionId as Id<'quizQuestions'>,
       userAnswer: a.userAnswer,
     })),
-  }))
+  })))
 }
 
 function handleQuit() {

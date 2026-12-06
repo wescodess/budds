@@ -15,6 +15,7 @@ import { invokePrivacyQuery, tracePrivacyReads } from '../tests/fixtures/learn-v
 import { ASSESSMENT_DISCLOSURE_OTHER_OWNERS } from './lib/learnV2AssessmentDisclosure'
 import producerGuide from '../docs/plans/learn-v2-c1-public-api-contract.md?raw'
 import { signMessageProvenance } from '../shared/learn-v2-message-provenance'
+import { unwrapTeachingMutationResult } from '../shared/learn-v2-teaching-mutation'
 
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs() })
 
@@ -67,7 +68,7 @@ async function fixture(enrolled = true) {
     ...Array.from({ length: 4 }, (_, order) => ({ artifact: { kind: 'section_block' as const, id: extra.sectionId }, key: `block.${order}`, sources: [], origins: [] })),
   ] }))
   const share = await owner.mutation(api.audioOverviews.publishOverview, { id: extra.overviewId })
-  const attempt = await owner.mutation(api.quizzes.startAttempt, { quizId, settings })
+  const attempt = unwrapTeachingMutationResult(await owner.mutation(api.quizzes.startAttempt, { quizId, settings }))
   await owner.mutation(api.quizzes.submitAnswer, { attemptId: attempt.attemptId, questionId: question._id, userAnswer: 'My retained answer.' })
   await owner.mutation(api.quizzes.completeAttempt, { attemptId: attempt.attemptId })
   if (!enrolled) await t.run(ctx => ctx.db.patch(ids.catalogId, { measurementCapability: { enabled: false } }))

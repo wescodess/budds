@@ -8,7 +8,7 @@ import { privacyDigest } from './learnV2ResponsePrivacy'
 import { prepareLearnResponseAssistanceForOwner } from './learnV2Responses'
 import { LEARN_V2_PUBLIC_API_VERSION, parsePublicLearnRequest } from './learnV2PublicContract'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
-import { LEARN_V2_ASSISTANCE_POLICY_VERSION } from '../../shared/learn-v2-responses'
+import { LEARN_V2_ASSISTANCE_POLICY_VERSION, learnResponseIdempotencyKeySchema } from '../../shared/learn-v2-responses'
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
 import { hasTodayReadRoom, readInterruptedTodayTeachingScope, readTodayAdmissionInventory, readTodayGateInterruptions, readTodayPreparationRows,
   readTodayTeachingScope, recordTodayGateInterruptions, todayAdmissionEnabled, usesTodayAdmission } from './learnV2TodayAdmission'
@@ -17,6 +17,7 @@ import { readLearnCheckActionability } from './learnV2CheckActionability'
 import { isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, admitHelpSchema, helpReference,
   type LearnHelpAdmission, type LearnHelpRequest, type LearnHelpReference, type ScopedHelpAdmission } from './learnV2HelpContract'
+import { observedLearnHelpDenialSchema, type DeniedHelpAdmission, type ObservedLearnHelpDenial } from './learnV2TeachingMutationContract'
 
 type Scope = { voids: Set<string>, threads: Set<string>, folders: Set<string>, ancestors: Set<string>, sources: Set<string> }
 type ReadCtx = MutationCtx | QueryCtx
@@ -220,20 +221,40 @@ async function todayScopeDigests(scope: Scope) {
   return await Promise.all([...scope.sources].map(value => privacyDigest(['today-teaching-source.v1', value])))
 }
 
-async function recordDenial(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
-  request: LearnHelpRequest, reason: string, scopeDigest: string) {
-  const receiptHash = await privacyDigest(['help-denied', request.idempotencyKey, request.kind, scopeDigest, row._id, row.revision, reason])
+async function denialReceiptHash(request: Pick<LearnHelpRequest, 'idempotencyKey' | 'kind'>, scopeDigest: string,
+  opportunityId: Id<'learnAssessmentOpportunities'>, opportunityRevision: number, reason: string) {
+  return await privacyDigest(['help-denied', request.idempotencyKey, request.kind, scopeDigest, opportunityId, opportunityRevision, reason])
+}
+
+async function insertDenialExposure(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
+  scopeDigest: string, receiptHash: string, observedAt: number) {
   const existing = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', receiptHash)).unique()
   if (existing) return
-  const now = Date.now()
   ctx = await withStoredPilotMembership(ctx, row)
-  await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
+  await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: observedAt,
     learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId, assessmentOpportunityId: row._id,
     ...(row.contextPins.kind === 'session' ? { studySessionId: row.contextPins.studySessionId,
       ...(row.contextPins.canvas ? { threadId: row.contextPins.canvas.threadId, activityId: row.contextPins.canvas.activityId } : {}) } : {}),
     purpose: 'assistance_requested_denied', status: 'requested_denied', projectionDigest: scopeDigest,
-    deliveryReceiptHash: receiptHash, serverTime: now, policyVersion: LEARN_V2_ASSISTANCE_POLICY_VERSION,
+    deliveryReceiptHash: receiptHash, serverTime: observedAt, policyVersion: LEARN_V2_ASSISTANCE_POLICY_VERSION,
     provenanceVersion: LEARN_HELP_ADMISSION_VERSION })
+}
+
+async function recordDenial(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
+  request: LearnHelpRequest, reason: string, scopeDigest: string, observedDenials?: ObservedLearnHelpDenial[]) {
+  const receiptHash = await denialReceiptHash(request, scopeDigest, row._id, row.revision, reason)
+  const now = Date.now()
+  if (observedDenials && observedDenials.length < LEARN_HELP_LIMITS.openOpportunities
+    && !observedDenials.some(item => item.assessmentOpportunityId === row._id)) {
+    observedDenials.push({
+      assessmentOpportunityId: row._id,
+      opportunityRevision: row.revision,
+      scopeDigest,
+      deliveryReceiptHash: receiptHash,
+      observedAt: now,
+    })
+  }
+  await insertDenialExposure(ctx, userId, row, scopeDigest, receiptHash, now)
 }
 
 const FUTURE_OPPORTUNITY_LIMIT = 64
@@ -263,6 +284,64 @@ export async function admitLearnHelpForOwner(ctx: MutationCtx, userId: string, i
   return admitOwnedLearnHelp(ctx, userId, input, delivery, baselineSessionContent)
 }
 
+export async function admitLearnHelpWithObservedDenialsForOwner(ctx: MutationCtx, userId: string, input: LearnHelpRequest, delivery = false,
+  baselineSessionContent: Id<'sessionContent'> | null = null): Promise<{ admission: LearnHelpAdmission, denials: ObservedLearnHelpDenial[] }> {
+  if (await requireAuth(ctx) !== userId) throw new Error('Learn access denied')
+  const denials: ObservedLearnHelpDenial[] = []
+  const admission = await admitOwnedLearnHelp(ctx, userId, input, delivery, baselineSessionContent, undefined, undefined, denials)
+  return { admission, denials: admission.status === 'denied' ? denials : [] }
+}
+
+export async function recordObservedLearnHelpDenialsForOwner(
+  ctx: MutationCtx,
+  userId: string,
+  input: {
+    idempotencyKey: string
+    kind: LearnHelpRequest['kind']
+    reasonCode: DeniedHelpAdmission['reasonCode']
+    denials: readonly ObservedLearnHelpDenial[]
+  },
+): Promise<void> {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
+  if (await requireAuth(ctx) !== userId) throw new Error('Learn access denied')
+  const idempotencyKey = parsePublicLearnRequest(learnResponseIdempotencyKeySchema, input.idempotencyKey)
+  if (!['chat', 'search', 'source', 'audio', 'replay'].includes(input.kind)
+    || !['test_open', 'disclosure_unknown', 'unavailable'].includes(input.reasonCode)
+    || !Array.isArray(input.denials)
+    || input.denials.length > LEARN_HELP_LIMITS.openOpportunities) {
+    throw new Error('Help denial proof is invalid')
+  }
+  const seen = new Set<string>()
+  const validated: Array<{ row: Doc<'learnAssessmentOpportunities'>, denial: ObservedLearnHelpDenial }> = []
+  for (const raw of input.denials) {
+    const parsed = observedLearnHelpDenialSchema.safeParse(raw)
+    if (!parsed.success) throw new Error('Help denial proof is invalid')
+    const denial = parsed.data
+    const opportunityId = ctx.db.normalizeId('learnAssessmentOpportunities', denial.assessmentOpportunityId)
+    if (!opportunityId || seen.has(opportunityId)) throw new Error('Help denial proof is invalid')
+    seen.add(opportunityId)
+    const expectedReceiptHash = await denialReceiptHash(
+      { idempotencyKey, kind: input.kind },
+      denial.scopeDigest,
+      opportunityId,
+      denial.opportunityRevision,
+      input.reasonCode,
+    )
+    if (denial.deliveryReceiptHash !== expectedReceiptHash) throw new Error('Help denial proof is invalid')
+    const row = await ctx.db.get(opportunityId)
+    if (!row || row.userId !== userId || row.submissionId !== undefined || row.pilotLearnerCancelledAt !== undefined
+      || !(LEARN_HELP_OPEN_PHASES as readonly string[]).includes(row.phase)
+      || denial.opportunityRevision < row.revision) {
+      throw new Error('Help denial proof is invalid')
+    }
+    validated.push({ row, denial })
+  }
+  const now = Date.now()
+  for (const { row, denial } of validated) {
+    await insertDenialExposure(ctx, userId, row, denial.scopeDigest, denial.deliveryReceiptHash, Math.min(denial.observedAt, now))
+  }
+}
+
 export async function admitLearnHelpForCurrentUser(ctx: MutationCtx, input: LearnHelpRequest, delivery = false): Promise<LearnHelpAdmission> {
   const userId = await requireAuth(ctx)
   // The scoped rollback marker check uses the redundant authentication range.
@@ -272,7 +351,7 @@ export async function admitLearnHelpForCurrentUser(ctx: MutationCtx, input: Lear
 
 async function admitOwnedLearnHelp(ctx: MutationCtx, userId: string, input: LearnHelpRequest, delivery: boolean,
   baselineSessionContent: Id<'sessionContent'> | null, ordinarySecondary?: LearnHelpReference[],
-  documents?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>): Promise<LearnHelpAdmission> {
+  documents?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>, observedDenials?: ObservedLearnHelpDenial[]): Promise<LearnHelpAdmission> {
   if (input.scope) {
     try {
       const hasTodayAdmissions = LEARN_MEASUREMENT_CAPABILITIES.responses || await learnReadContext(ctx).db.query('users')
@@ -318,7 +397,7 @@ async function admitOwnedLearnHelp(ctx: MutationCtx, userId: string, input: Lear
       if (!(error instanceof ScopeUnknown || error instanceof ScopeUnavailable)) throw error
     }
   }
-  return await admitLearnHelp(ctx, userId, input, delivery, false, baselineSessionContent, ordinarySecondary, documents)
+  return await admitLearnHelp(ctx, userId, input, delivery, false, baselineSessionContent, ordinarySecondary, documents, observedDenials)
 }
 
 export async function admitScopedLearnHelp(ctx: MutationCtx, args: LearnHelpRequest & { pilotTarget?: LearnHelpReference, pilotReferences?: LearnHelpReference[] },
@@ -365,16 +444,19 @@ export async function hasOpenLearnHelp(ctx: ReadCtx, userId: string, pilotScoped
   return checks.kind !== 'rows' || checks.open.length > 0 || checks.future.length > 0
 }
 
-export async function relevantOpenLearnCheck(ctx: ReadCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>): Promise<'yes' | 'no' | 'unknown'> {
+export async function relevantOpenLearnCheck(ctx: ReadCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>,
+  ignoreOpportunityId?: Id<'learnAssessmentOpportunities'>, excludeIndependentApplications = false): Promise<'yes' | 'no' | 'unknown'> {
   const resolver = scopeResolver(ctx, userId)
   const scope = emptyScope()
-  const collected = await collectOpenChecks(ctx, userId, Date.now(), null, hasStoredPilotScope(opportunity) ? 'all' : 'ordinary')
+  const collected = await collectOpenChecks(ctx, userId, Date.now(), null, hasStoredPilotScope(opportunity) ? 'all' : 'ordinary', undefined, false, ignoreOpportunityId, excludeIndependentApplications)
   if (collected.kind !== 'rows') return 'unknown'
+  const candidates = collected.open.filter(row => row._id !== opportunity._id && row._id !== ignoreOpportunityId
+    && !(excludeIndependentApplications && row.purpose.kind === 'independent_application'))
+  if (excludeIndependentApplications && !candidates.length) return 'no'
   try {
     await resolver.learningVoid(scope, opportunity.learningVoidId)
     if (opportunity.contextPins.kind === 'session' && opportunity.contextPins.canvas) await resolver.thread(scope, opportunity.contextPins.canvas.threadId)
-    for (const row of collected.open) {
-      if (row._id === opportunity._id) continue
+    for (const row of candidates) {
       if (await matchesOpenCheck(ctx, userId, resolver, scope, row, opportunity.assignmentId)) return 'yes'
     }
     return 'no'
@@ -403,7 +485,8 @@ type OpenChecks = { kind: 'incomplete' | 'capacity' | 'rows', open: Doc<'learnAs
 
 export async function collectNonLedgerOpenChecks(ctx: ReadCtx, userId: string, now: number,
   baselineSessionContent: Id<'sessionContent'> | null, scope: 'all' | 'ordinary' = 'ordinary',
-  legacyPilotVoid?: Id<'learningVoids'>): Promise<OpenChecks> {
+  legacyPilotVoid?: Id<'learningVoids'>, ignoreOpportunityId?: Id<'learnAssessmentOpportunities'>,
+  excludeIndependentApplications = false): Promise<OpenChecks> {
   ctx = learnReadContext(ctx)
   const open: Doc<'learnAssessmentOpportunities'>[] = []
   const future: Doc<'learnAssessmentOpportunities'>[] = []
@@ -412,7 +495,8 @@ export async function collectNonLedgerOpenChecks(ctx: ReadCtx, userId: string, n
     const nativeCanvas = admitted && await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_flow_and_entryPoint_and_status', q =>
       q.eq('userId', userId).eq('flow', 'v2_canvas').eq('entryPoint', 'canvas').eq('status', 'admitted')).first()
     for (const phase of LEARN_HELP_OPEN_PHASES) {
-      const limit = LEARN_HELP_LIMITS.openOpportunities + FUTURE_OPPORTUNITY_LIMIT + 1 - open.length - future.length + Number(baselineSessionContent !== null)
+      const limit = LEARN_HELP_LIMITS.openOpportunities + FUTURE_OPPORTUNITY_LIMIT + 1 - open.length - future.length
+        + Number(baselineSessionContent !== null) + Number(ignoreOpportunityId !== undefined)
       let rows: Doc<'learnAssessmentOpportunities'>[]
       let complete = true
       if (!admitted) {
@@ -423,7 +507,8 @@ export async function collectNonLedgerOpenChecks(ctx: ReadCtx, userId: string, n
         complete = result.complete
       } else {
         rows = []
-        const purposes = ['calibration', 'independent_application', 'measurement_cold', 'retained_transfer', ...(nativeCanvas ? ['measurement_delayed' as const] : [])] as const
+        const purposes = ['calibration', ...(excludeIndependentApplications ? [] : ['independent_application' as const]),
+          'measurement_cold', 'retained_transfer', ...(nativeCanvas ? ['measurement_delayed' as const] : [])] as const
         for (const purpose of purposes) {
           const range = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_todayAdmission_phase_purpose_kind_closeAt', q =>
             q.eq('userId', userId).eq('todayAdmission', undefined).eq('phase', phase).eq('purpose.kind', purpose).gt('closeAt', now))
@@ -443,6 +528,8 @@ export async function collectNonLedgerOpenChecks(ctx: ReadCtx, userId: string, n
       }
       const limited = !complete || rows.length === limit
       for (const row of rows) {
+        if (ignoreOpportunityId && row._id === ignoreOpportunityId
+          || excludeIndependentApplications && row.purpose.kind === 'independent_application') continue
         if (baselineSessionContent && row.purpose.kind === 'independent_application' && row.contextPins.kind === 'session'
           && row.contextPins.sessionContentId === baselineSessionContent) continue
         if (!Number.isFinite(row.openAt) || !Number.isFinite(row.closeAt)) return { kind: 'incomplete', open, future }
@@ -465,8 +552,9 @@ export async function collectNonLedgerOpenChecks(ctx: ReadCtx, userId: string, n
 }
 
 async function collectOpenChecks(ctx: ReadCtx, userId: string, now: number, baselineSessionContent: Id<'sessionContent'> | null,
-  scope: 'all' | 'ordinary' = 'ordinary', legacyPilotVoid?: Id<'learningVoids'>, includeInWindowPending = false): Promise<OpenChecks> {
-  const other = await collectNonLedgerOpenChecks(ctx, userId, now, baselineSessionContent, scope, legacyPilotVoid)
+  scope: 'all' | 'ordinary' = 'ordinary', legacyPilotVoid?: Id<'learningVoids'>, includeInWindowPending = false,
+  ignoreOpportunityId?: Id<'learnAssessmentOpportunities'>, excludeIndependentApplications = false): Promise<OpenChecks> {
+  const other = await collectNonLedgerOpenChecks(ctx, userId, now, baselineSessionContent, scope, legacyPilotVoid, ignoreOpportunityId, excludeIndependentApplications)
   const { live, limited } = await readTodayAdmissionInventory(ctx, userId)
   const open = [...live.map(({ row }) => row), ...other.open]
   if (limited || other.kind === 'incomplete') return { ...other, open, kind: 'incomplete' }
@@ -548,7 +636,8 @@ export async function readTeachingDisclosureChecks(ctx: ReadCtx, userId: string,
 }
 
 async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequest, delivery = false, readOnly = false,
-  baselineSessionContent: Id<'sessionContent'> | null = null, ordinarySecondary?: LearnHelpReference[], documents?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>): Promise<LearnHelpAdmission> {
+  baselineSessionContent: Id<'sessionContent'> | null = null, ordinarySecondary?: LearnHelpReference[], documents?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>,
+  observedDenials?: ObservedLearnHelpDenial[]): Promise<LearnHelpAdmission> {
   const ordinary: LearnHelpAdmission = { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' }
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !ordinarySecondary) return ordinary
   const verified = documents ? new Set<string>([...documents.values()].flatMap(row => [row._id, row.folderId])) : null
@@ -569,7 +658,7 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
   const request = parsePublicLearnRequest(admitHelpSchema, input)
   const deny = (reasonCode: 'test_open' | 'disclosure_unknown' | 'unavailable'): LearnHelpAdmission => ({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode })
   const record = async (row: Doc<'learnAssessmentOpportunities'>, reason: string, scopeDigest: string) => {
-    if (!readOnly && isMutationContext(ctx)) await recordDenial(ctx, userId, row, request, reason, scopeDigest)
+    if (!readOnly && isMutationContext(ctx)) await recordDenial(ctx, userId, row, request, reason, scopeDigest, observedDenials)
   }
   const pilotVoid = pilot?.learningVoidId
   const includePilot = !ordinarySecondary && pilot && pilotVoid && await matchesPilotTargets(ctx, pilot, scopeTargets)

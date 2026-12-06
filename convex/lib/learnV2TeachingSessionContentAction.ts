@@ -146,6 +146,7 @@ function isTeachingUnavailableError(error: unknown): boolean {
   if (!(error instanceof Error)) return false
   return error.message.includes('Session-content lease unavailable')
     || error.message.includes('Session-content job not found')
+    || error.message.includes('Session-content job unavailable')
     || error.message.includes('teaching_execution_unavailable')
 }
 

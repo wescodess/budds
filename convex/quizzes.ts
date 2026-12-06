@@ -3,7 +3,8 @@ import { defineTeachingRead, defineTeachingMutation } from './lib/learnV2Teachin
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { assertPilotGenerationAllowed, assertStoredOrdinaryScope } from './lib/learnV2PilotBoundary'
 import { teachingSourcePinsValidator, admitTeachingSourcePins, assertTeachingInputs, assertQuizTeaching, teachingDocuments, publishTeaching, publishContainingSections } from './lib/learnV2AssessmentLineage'
-import { v } from 'convex/values'
+import { makeFunctionReference } from 'convex/server'
+import { v, type Infer } from 'convex/values'
 import { mutation, query, internalMutation, pilotInternalMutation } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
@@ -44,6 +45,107 @@ const settingsValidator = v.object({
   shuffleQuestions: v.boolean(),
   showAllQuestions: v.boolean(),
   immediateFeedback: v.boolean(),
+})
+
+const quizDocValidator = v.object({
+  _id: v.id('quizzes'),
+  _creationTime: v.number(),
+  userId: v.string(),
+  pilotScoped: v.optional(v.literal(true)),
+  folderId: v.id('folders'),
+  title: v.string(),
+  status: v.union(v.literal('generating'), v.literal('ready'), v.literal('failed')),
+  failureReason: v.optional(v.string()),
+  model: v.optional(v.string()),
+  score: v.optional(v.number()),
+  completedAt: v.optional(v.number()),
+  description: v.optional(v.string()),
+  creationMethod: v.optional(v.union(v.literal('manual'), v.literal('auto_generated'))),
+  difficulty: v.optional(v.string()),
+  language: v.optional(v.string()),
+  questionCount: v.optional(v.number()),
+  latestAttemptStatus: v.optional(v.union(v.literal('in_progress'), v.literal('completed'), v.literal('abandoned'))),
+  courseScoped: v.optional(v.boolean()),
+  courseId: v.optional(v.id('courses')),
+  deletedAt: v.optional(v.number()),
+})
+
+const updateQuizResultValidator = v.union(quizDocValidator, v.null())
+
+const learnerQuizQuestionValidator = v.object({
+  _id: v.id('quizQuestions'),
+  _creationTime: v.number(),
+  quizId: v.id('quizzes'),
+  userId: v.string(),
+  order: v.number(),
+  question: v.string(),
+  type: questionTypeValidator,
+  options: v.optional(v.array(v.string())),
+  correctAnswer: v.string(),
+  explanation: v.optional(v.string()),
+  sourceDocumentId: v.optional(v.id('documents')),
+  sourceChunkContent: v.optional(v.string()),
+  sourceFilename: v.optional(v.string()),
+  flagged: v.optional(v.boolean()),
+  correctedAnswer: v.optional(v.string()),
+  correctedExplanation: v.optional(v.string()),
+  flaggedAt: v.optional(v.number()),
+})
+
+const attemptAnswerDocValidator = v.object({
+  _id: v.id('attemptAnswers'),
+  _creationTime: v.number(),
+  attemptId: v.id('quizAttempts'),
+  questionId: v.id('quizQuestions'),
+  userAnswer: v.string(),
+  isCorrect: v.boolean(),
+  feedback: v.optional(v.string()),
+  answeredAt: v.number(),
+})
+
+const startAttemptResultValidator = v.object({
+  status: v.union(v.literal('started'), v.literal('resumed')),
+  attemptId: v.id('quizAttempts'),
+  settings: settingsValidator,
+  currentQuestionIndex: v.number(),
+  questions: v.array(learnerQuizQuestionValidator),
+  answeredQuestionIds: v.array(v.string()),
+  answers: v.array(attemptAnswerDocValidator),
+})
+
+const submitAnswerResultValidator = v.object({
+  isCorrect: v.boolean(),
+  correctAnswer: v.string(),
+  explanation: v.optional(v.string()),
+  alreadyAnswered: v.boolean(),
+  gradingPending: v.optional(v.boolean()),
+})
+
+const submitAllAnswersResultValidator = v.object({
+  score: v.number(),
+  total: v.number(),
+  percentage: v.number(),
+  results: v.array(v.object({
+    questionId: v.id('quizQuestions'),
+    isCorrect: v.boolean(),
+    correctAnswer: v.string(),
+    explanation: v.optional(v.string()),
+    userAnswer: v.string(),
+  })),
+  gradingPending: v.optional(v.boolean()),
+})
+
+const submitAttemptResultValidator = v.object({
+  attemptId: v.id('quizAttempts'),
+  score: v.number(),
+  total: v.number(),
+  correctCount: v.number(),
+  results: v.array(v.object({
+    questionId: v.id('quizQuestions'),
+    isCorrect: v.boolean(),
+    correctAnswer: v.string(),
+    userResponse: v.string(),
+  })),
 })
 
 async function requireOwnedQuiz(ctx: QueryCtx | MutationCtx, quizId: Id<'quizzes'>, userId: string) {
@@ -396,7 +498,9 @@ const getWithQuestionsRead = defineTeachingRead({
 export const getWithQuestions = query(getWithQuestionsRead.query)
 export const getWithQuestionsDelivery = mutation(getWithQuestionsRead.delivery)
 
-const updateQuizTeaching = defineTeachingMutation({name:'quizzes.updateQuiz',scope:async(ctx,userId,args)=>await teachingReadScope(ctx,userId,[{kind:'quiz',id:args.quizId}]),
+const updateQuizTeaching = defineTeachingMutation({
+  name: 'quizzes.updateQuiz',
+  scope: async (ctx, userId, args) => await teachingReadScope(ctx, userId, [{ kind: 'quiz', id: args.quizId }]),
   args: {
     quizId: v.id('quizzes'),
     title: v.optional(v.string()),
@@ -404,6 +508,11 @@ const updateQuizTeaching = defineTeachingMutation({name:'quizzes.updateQuiz',sco
     difficulty: v.optional(v.string()),
     language: v.optional(v.string()),
   },
+  returns: updateQuizResultValidator,
+  subtransaction: async (ctx, args) => await ctx.runMutation(
+    makeFunctionReference<'mutation', typeof args, Infer<typeof updateQuizResultValidator>>('quizzes:updateQuizTeachingSubtransaction'),
+    args,
+  ),
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
     await requireOwnedQuiz(ctx, args.quizId, userId)
@@ -423,8 +532,9 @@ const updateQuizTeaching = defineTeachingMutation({name:'quizzes.updateQuiz',sco
 
     return await ctx.db.get(args.quizId)
   },
-}, {hasContent:value=>Boolean(value?.description)})
-export const updateQuiz = mutation(updateQuizTeaching)
+}, { hasContent: value => Boolean(value?.description) })
+export const updateQuizTeachingSubtransaction = internalMutation(updateQuizTeaching.internal)
+export const updateQuiz = mutation(updateQuizTeaching.public)
 
 export const addQuestion = mutation({
   args: {
@@ -481,7 +591,12 @@ export const addQuestion = mutation({
   },
 })
 
-const updateQuestionTeaching = defineTeachingMutation({name:'quizzes.updateQuestion',scope:async(ctx,userId,args)=>{const row=await ctx.db.get(args.questionId);return row?.userId===userId?await teachingReadScope(ctx,userId,[{kind:'quiz',id:row.quizId}]):null},
+const updateQuestionTeaching = defineTeachingMutation({
+  name: 'quizzes.updateQuestion',
+  scope: async (ctx, userId, args) => {
+    const row = await ctx.db.get(args.questionId)
+    return row?.userId === userId ? await teachingReadScope(ctx, userId, [{ kind: 'quiz', id: row.quizId }]) : null
+  },
   args: {
     questionId: v.id('quizQuestions'),
     question: v.optional(v.string()),
@@ -490,6 +605,11 @@ const updateQuestionTeaching = defineTeachingMutation({name:'quizzes.updateQuest
     correctAnswer: v.optional(v.string()),
     explanation: v.optional(v.string()),
   },
+  returns: learnerQuizQuestionValidator,
+  subtransaction: async (ctx, args) => await ctx.runMutation(
+    makeFunctionReference<'mutation', typeof args, Infer<typeof learnerQuizQuestionValidator>>('quizzes:updateQuestionTeachingSubtransaction'),
+    args,
+  ),
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
 
@@ -545,7 +665,8 @@ const updateQuestionTeaching = defineTeachingMutation({name:'quizzes.updateQuest
     return projectLearnerQuizQuestion((await ctx.db.get(args.questionId))!)
   },
 })
-export const updateQuestion = mutation(updateQuestionTeaching)
+export const updateQuestionTeachingSubtransaction = internalMutation(updateQuestionTeaching.internal)
+export const updateQuestion = mutation(updateQuestionTeaching.public)
 
 export const deleteQuestion = mutation({
   args: { questionId: v.id('quizQuestions') },
@@ -576,12 +697,19 @@ export const deleteQuestion = mutation({
   },
 })
 
-const startAttemptTeaching = defineTeachingMutation({name:'quizzes.startAttempt',scope:async(ctx,userId,args)=>await teachingReadScope(ctx,userId,[{kind:'quiz',id:args.quizId}]),
+const startAttemptTeaching = defineTeachingMutation({
+  name: 'quizzes.startAttempt',
+  scope: async (ctx, userId, args) => await teachingReadScope(ctx, userId, [{ kind: 'quiz', id: args.quizId }]),
   args: {
     quizId: v.id('quizzes'),
     settings: settingsValidator,
     restart: v.optional(v.boolean()),
   },
+  returns: startAttemptResultValidator,
+  subtransaction: async (ctx, args) => await ctx.runMutation(
+    makeFunctionReference<'mutation', typeof args, Infer<typeof startAttemptResultValidator>>('quizzes:startAttemptTeachingSubtransaction'),
+    args,
+  ),
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
     await requireQuiz(ctx, args.quizId, userId)
@@ -664,14 +792,22 @@ const startAttemptTeaching = defineTeachingMutation({name:'quizzes.startAttempt'
     }
   },
 })
-export const startAttempt = mutation(startAttemptTeaching)
+export const startAttemptTeachingSubtransaction = internalMutation(startAttemptTeaching.internal)
+export const startAttempt = mutation(startAttemptTeaching.public)
 
-const submitAnswerTeaching = defineTeachingMutation({name:'quizzes.submitAnswer',scope:async(ctx,userId,args)=>await teachingReadScope(ctx,userId,[{kind:'question',id:args.questionId}]),
+const submitAnswerTeaching = defineTeachingMutation({
+  name: 'quizzes.submitAnswer',
+  scope: async (ctx, userId, args) => await teachingReadScope(ctx, userId, [{ kind: 'question', id: args.questionId }]),
   args: {
     attemptId: v.id('quizAttempts'),
     questionId: v.id('quizQuestions'),
     userAnswer: v.string(),
   },
+  returns: submitAnswerResultValidator,
+  subtransaction: async (ctx, args) => await ctx.runMutation(
+    makeFunctionReference<'mutation', typeof args, Infer<typeof submitAnswerResultValidator>>('quizzes:submitAnswerTeachingSubtransaction'),
+    args,
+  ),
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
 
@@ -736,9 +872,15 @@ const submitAnswerTeaching = defineTeachingMutation({name:'quizzes.submitAnswer'
     }
   },
 })
-export const submitAnswer = mutation(submitAnswerTeaching)
+export const submitAnswerTeachingSubtransaction = internalMutation(submitAnswerTeaching.internal)
+export const submitAnswer = mutation(submitAnswerTeaching.public)
 
-const submitAllAnswersTeaching = defineTeachingMutation({name:'quizzes.submitAllAnswers',scope:async(ctx,userId,args)=>{const row=await ctx.db.get(args.attemptId);return row?.userId===userId?await teachingReadScope(ctx,userId,[{kind:'quiz',id:row.quizId}]):null},
+const submitAllAnswersTeaching = defineTeachingMutation({
+  name: 'quizzes.submitAllAnswers',
+  scope: async (ctx, userId, args) => {
+    const row = await ctx.db.get(args.attemptId)
+    return row?.userId === userId ? await teachingReadScope(ctx, userId, [{ kind: 'quiz', id: row.quizId }]) : null
+  },
   args: {
     attemptId: v.id('quizAttempts'),
     answers: v.array(v.object({
@@ -746,6 +888,11 @@ const submitAllAnswersTeaching = defineTeachingMutation({name:'quizzes.submitAll
       userAnswer: v.string(),
     })),
   },
+  returns: submitAllAnswersResultValidator,
+  subtransaction: async (ctx, args) => await ctx.runMutation(
+    makeFunctionReference<'mutation', typeof args, Infer<typeof submitAllAnswersResultValidator>>('quizzes:submitAllAnswersTeachingSubtransaction'),
+    args,
+  ),
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
 
@@ -824,8 +971,9 @@ const submitAllAnswersTeaching = defineTeachingMutation({name:'quizzes.submitAll
     if (gradingState?.gradingStatus === 'grading') await scheduleQuizGrading(ctx, args.attemptId)
     return { score: correctCount, total, percentage, results, ...(gradingState ? { gradingPending: gradingState.gradingStatus === 'grading' } : {}) }
   },
-}, {hasContent:value=>value.results.length>0})
-export const submitAllAnswers = mutation(submitAllAnswersTeaching)
+}, { hasContent: value => value.results.length > 0 })
+export const submitAllAnswersTeachingSubtransaction = internalMutation(submitAllAnswersTeaching.internal)
+export const submitAllAnswers = mutation(submitAllAnswersTeaching.public)
 
 export const completeAttempt = mutation({
   args: { attemptId: v.id('quizAttempts') },
@@ -1054,7 +1202,9 @@ export const getQuizHistory = query({
   },
 })
 
-const submitAttemptTeaching = defineTeachingMutation({name:'quizzes.submitAttempt',scope:async(ctx,userId,args)=>await teachingReadScope(ctx,userId,[{kind:'quiz',id:args.quizId}]),
+const submitAttemptTeaching = defineTeachingMutation({
+  name: 'quizzes.submitAttempt',
+  scope: async (ctx, userId, args) => await teachingReadScope(ctx, userId, [{ kind: 'quiz', id: args.quizId }]),
   args: {
     quizId: v.id('quizzes'),
     answers: v.array(
@@ -1064,6 +1214,11 @@ const submitAttemptTeaching = defineTeachingMutation({name:'quizzes.submitAttemp
       }),
     ),
   },
+  returns: submitAttemptResultValidator,
+  subtransaction: async (ctx, args) => await ctx.runMutation(
+    makeFunctionReference<'mutation', typeof args, Infer<typeof submitAttemptResultValidator>>('quizzes:submitAttemptTeachingSubtransaction'),
+    args,
+  ),
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
     await requireQuizForSubmission(ctx, args.quizId, userId)
@@ -1149,8 +1304,9 @@ const submitAttemptTeaching = defineTeachingMutation({name:'quizzes.submitAttemp
     if (gradingState?.gradingStatus === 'grading') await scheduleQuizGrading(ctx, attemptId)
     return { attemptId, score: correctCount, total, correctCount, results }
   },
-}, {hasContent:value=>value.results.length>0})
-export const submitAttempt = mutation(submitAttemptTeaching)
+}, { hasContent: value => value.results.length > 0 })
+export const submitAttemptTeachingSubtransaction = internalMutation(submitAttemptTeaching.internal)
+export const submitAttempt = mutation(submitAttemptTeaching.public)
 
 export const listAttempts = query({
   args: { quizId: v.id('quizzes') },

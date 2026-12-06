@@ -1,0 +1,71 @@
+[
+  { "id": "quizzes-update-quiz", "entry": "convex:quizzes:updateQuiz", "mode": "success" },
+  { "id": "quizzes-update-question", "entry": "convex:quizzes:updateQuestion", "mode": "success" },
+  { "id": "quizzes-start-attempt", "entry": "convex:quizzes:startAttempt", "mode": "success" },
+  { "id": "quizzes-submit-answer", "entry": "convex:quizzes:submitAnswer", "mode": "success" },
+  { "id": "quizzes-submit-all-answers", "entry": "convex:quizzes:submitAllAnswers", "mode": "success" },
+  { "id": "quizzes-submit-attempt", "entry": "convex:quizzes:submitAttempt", "mode": "success" },
+  { "id": "mastery-record-assistance-use", "entry": "convex:learnV2Mastery:recordAssistanceUse", "mode": "success" },
+
+  { "id": "quizzes-update-quiz-subtx-disabled", "entry": "convex:quizzes:updateQuizTeachingSubtransaction", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Teaching mutation subtransaction is unavailable" }, "reads": [
+      { "component": "", "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly", "documents": 0, "bytes": 0, "range": true }
+    ] } },
+  { "id": "scheduled-quizzes-update-quiz-subtx-disabled", "entry": "scheduled:convex:quizzes:updateQuizTeachingSubtransaction", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Teaching mutation subtransaction is unavailable" }, "reads": [
+      { "component": "", "source": "learnPilotRetirementRows.by_rowId", "documents": 0, "bytes": 0, "range": true }
+    ] } },
+
+  { "id": "quizzes-update-question-subtx-disabled", "entry": "convex:quizzes:updateQuestionTeachingSubtransaction", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Teaching mutation subtransaction is unavailable" }, "reads": [
+      { "component": "", "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly", "documents": 0, "bytes": 0, "range": true }
+    ] } },
+  { "id": "scheduled-quizzes-update-question-subtx-disabled", "entry": "scheduled:convex:quizzes:updateQuestionTeachingSubtransaction", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Teaching mutation subtransaction is unavailable" }, "reads": [
+      { "component": "", "source": "learnPilotRetirementRows.by_rowId", "documents": 0, "bytes": 0, "range": true }
+    ] } },
+
+  { "id": "quizzes-start-attempt-subtx-disabled", "entry": "convex:quizzes:startAttemptTeachingSubtransaction", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Teaching mutation subtransaction is unavailable" }, "reads": [
+      { "component": "", "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly", "documents": 0, "bytes": 0, "range": true }
+    ] } },
+  { "id": "scheduled-quizzes-start-attempt-subtx-disabled", "entry": "scheduled:convex:quizzes:startAttemptTeachingSubtransaction", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Teaching mutation subtransaction is unavailable" }, "reads": [
+      { "component": "", "source": "learnPilotRetirementRows.by_rowId", "documents": 0, "bytes": 0, "range": true }
+    ] } },
+
+  { "id": "quizzes-submit-answer-subtx-disabled", "entry": "convex:quizzes:submitAnswerTeachingSubtransaction", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Teaching mutation subtransaction is unavailable" }, "reads": [
+      { "component": "", "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly", "documents": 0, "bytes": 0, "range": true }
+    ] } },
+  { "id": "scheduled-quizzes-submit-answer-subtx-disabled", "entry": "scheduled:convex:quizzes:submitAnswerTeachingSubtransaction", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Teaching mutation subtransaction is unavailable" }, "reads": [
+      { "component": "", "source": "learnPilotRetirementRows.by_rowId", "documents": 0, "bytes": 0, "range": true },
+      { "component": "", "source": "learnPilotRetirementRows.by_rowId", "documents": 0, "bytes": 0, "range": true }
+    ] } },
+
+  { "id": "quizzes-submit-all-answers-subtx-disabled", "entry": "convex:quizzes:submitAllAnswersTeachingSubtransaction", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Teaching mutation subtransaction is unavailable" }, "reads": [
+      { "component": "", "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly", "documents": 0, "bytes": 0, "range": true }
+    ] } },
+  { "id": "scheduled-quizzes-submit-all-answers-subtx-disabled", "entry": "scheduled:convex:quizzes:submitAllAnswersTeachingSubtransaction", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Teaching mutation subtransaction is unavailable" }, "reads": [
+      { "component": "", "source": "learnPilotRetirementRows.by_rowId", "documents": 0, "bytes": 0, "range": true },
+      { "component": "", "source": "learnPilotRetirementRows.by_rowId", "documents": 0, "bytes": 0, "range": true }
+    ] } },
+
+  { "id": "quizzes-submit-attempt-subtx-disabled", "entry": "convex:quizzes:submitAttemptTeachingSubtransaction", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Teaching mutation subtransaction is unavailable" }, "reads": [
+      { "component": "", "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly", "documents": 0, "bytes": 0, "range": true }
+    ] } },
+  { "id": "scheduled-quizzes-submit-attempt-subtx-disabled", "entry": "scheduled:convex:quizzes:submitAttemptTeachingSubtransaction", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Teaching mutation subtransaction is unavailable" }, "reads": [
+      { "component": "", "source": "learnPilotRetirementRows.by_rowId", "documents": 0, "bytes": 0, "range": true },
+      { "component": "", "source": "learnPilotRetirementRows.by_rowId", "documents": 0, "bytes": 0, "range": true }
+    ] } },
+
+  { "id": "mastery-record-assistance-subtx-disabled", "entry": "convex:learnV2Mastery:recordAssistanceUseTeachingSubtransaction", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Teaching mutation subtransaction is unavailable" }, "reads": [] } },
+  { "id": "scheduled-mastery-record-assistance-subtx-disabled", "entry": "scheduled:convex:learnV2Mastery:recordAssistanceUseTeachingSubtransaction", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Teaching mutation subtransaction is unavailable" }, "reads": [] } }
+]

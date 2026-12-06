@@ -3,6 +3,7 @@ import { convexTest, type TestConvex } from 'convex-test'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
+import type { ActionCtx } from './_generated/server'
 import schema from './schema'
 import {
   computeLearnTeachingEpochDigest,
@@ -25,6 +26,7 @@ import {
 } from './lib/learnV2TeachingExecution'
 import { LEARN_TEACHING_FIELD_CLASSIFICATION } from './lib/learnV2TeachingFieldClassification'
 import { patchLearnSession, promoteLearnSession } from './lib/learnV2SessionStates'
+import { runTreatmentSessionContentGeneration } from './lib/learnV2TeachingSessionContentAction'
 import { LEARN_V2_MASTERY_LOOP_BLOCKS } from '../shared/learn-v2-session-content'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 
@@ -1971,5 +1973,191 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
       expectedPlanRecordRevision: 1,
       idempotencyKey: 'r1_archived_reflow_01',
     })).rejects.toThrow('Learning Void is archived')
+  })
+
+  test('Stage A Round 2 regressions: calendar proposal/projection lineage, Session-content job unavailable, and deleted-folder attach', async () => {
+    useMockRegistry([treatmentEpochA, treatmentEpochB])
+    registryControl.controls = { phaseDAdmission: true, phaseDCanvasAdmission: true }
+    const stampA = refFor(treatmentEpochA)
+    const stampB = refFor(treatmentEpochB)
+    const t = convexTest(schema, modules)
+    const owner = await setupUser(t, LEARNER, treatmentEpochA)
+
+    const seeded = await t.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId: LEARNER.tokenIdentifier, name: 'R2 Folder', documentCount: 0 })
+      const connId = await ctx.db.insert('calendarConnections', {
+        userId: LEARNER.tokenIdentifier, provider: 'google', accessToken: btoa('a'), refreshToken: btoa('r'),
+        expiresAt: BASE_NOW + 3_600_000, timezone: 'UTC', status: 'connected', connectedAt: BASE_NOW,
+        grantedScopes: ['https://www.googleapis.com/auth/calendar.events.owned', 'https://www.googleapis.com/auth/calendar.events.freebusy'],
+        learnV2ConsentVersion: 1,
+      })
+
+      // 1. Valid same-epoch treatment graph (also used for mismatched projection plan rev & deleted-folder attach).
+      const validVoidId = await ctx.db.insert('learningVoids', {
+        userId: LEARNER.tokenIdentifier, folderId, title: 'R2 Valid Void', status: 'scheduled',
+        revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const validBpRootId = await ctx.db.insert('learnBlueprints', {
+        userId: LEARNER.tokenIdentifier, learningVoidId: validVoidId, revision: 1, createdAt: BASE_NOW,
+      })
+      const validBpId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: LEARNER.tokenIdentifier, blueprintId: validBpRootId, learningVoidId: validVoidId,
+        revision: 1, recordRevision: 1, status: 'accepted', teachingExecutionRef: stampA,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(validVoidId, { activeBlueprintRevisionId: validBpId })
+      const validObjId = await ctx.db.insert('learnObjectives', {
+        userId: LEARNER.tokenIdentifier, blueprintRevisionId: validBpId, order: 0, title: 'R2 Obj',
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'bounded_rubric',
+          responseFormat: 'short_text',
+          instructions: 'Explain from evidence.',
+          passingScorePercent: 80,
+          criteria: [{ key: 'accuracy', description: 'Accurate statement', weightPercent: 100 }],
+        },
+      })
+      const validSpId = await ctx.db.insert('studyPlans', {
+        userId: LEARNER.tokenIdentifier, learningVoidId: validVoidId, revision: 1,
+        teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const validPlanRevId = await ctx.db.insert('studyPlanRevisions', {
+        userId: LEARNER.tokenIdentifier, studyPlanId: validSpId, learningVoidId: validVoidId,
+        blueprintRevisionId: validBpId, blueprintRecordRevision: 1, revision: 1, recordRevision: 1,
+        status: 'accepted', timezone: 'UTC', teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const otherPlanRevId = await ctx.db.insert('studyPlanRevisions', {
+        userId: LEARNER.tokenIdentifier, studyPlanId: validSpId, learningVoidId: validVoidId,
+        blueprintRevisionId: validBpId, blueprintRecordRevision: 1, revision: 2, recordRevision: 1,
+        status: 'draft', timezone: 'UTC', teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(validSpId, { activeRevisionId: validPlanRevId })
+      const validSessionId = await ctx.db.insert('studySessions', {
+        userId: LEARNER.tokenIdentifier, studyPlanRevisionId: validPlanRevId, primaryObjectiveId: validObjId,
+        status: 'ready', revision: 2, scheduledStartAt: BASE_NOW - 1_000, scheduledEndAt: BASE_NOW + 1_800_000,
+        timezone: 'UTC', teachingExecutionRef: stampA,
+      })
+      const validProjId = await ctx.db.insert('calendarProjections', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connId, studySessionId: validSessionId,
+        studyPlanRevisionId: validPlanRevId, pinnedPlanRevision: 1, pinnedSessionRevision: 2, provider: 'google',
+        externalEventId: 'b00000000000000000031', status: 'projected', createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const validPropId = await ctx.db.insert('calendarReconciliationProposals', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connId, projectionId: validProjId, kind: 'moved',
+        status: 'open', expectedPlanRecordRevision: 1, expectedSessionRevision: 2, expiresAt: BASE_NOW + 3_600_000,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      // P1 + P2-2: projection whose studyPlanRevisionId does not match session.studyPlanRevisionId.
+      const mismatchedPlanProjId = await ctx.db.insert('calendarProjections', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connId, studySessionId: validSessionId,
+        studyPlanRevisionId: otherPlanRevId, pinnedPlanRevision: 2, pinnedSessionRevision: 2, provider: 'google',
+        externalEventId: 'b00000000000000000032', status: 'projected', createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const mismatchedPlanPropId = await ctx.db.insert('calendarReconciliationProposals', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connId, projectionId: mismatchedPlanProjId, kind: 'moved',
+        status: 'open', expectedPlanRecordRevision: 1, expectedSessionRevision: 2, expiresAt: BASE_NOW + 3_600_000,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+
+      // 2. P1 + P2-2: split-stamped blueprint (Epoch B on blueprintRevision while void/plan/session carry Epoch A).
+      const splitVoidId = await ctx.db.insert('learningVoids', {
+        userId: LEARNER.tokenIdentifier, folderId, title: 'R2 Split BP Void', status: 'scheduled',
+        revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const splitBpRootId = await ctx.db.insert('learnBlueprints', {
+        userId: LEARNER.tokenIdentifier, learningVoidId: splitVoidId, revision: 1, createdAt: BASE_NOW,
+      })
+      const splitBpId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: LEARNER.tokenIdentifier, blueprintId: splitBpRootId, learningVoidId: splitVoidId,
+        revision: 1, recordRevision: 1, status: 'accepted', teachingExecutionRef: stampB,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(splitVoidId, { activeBlueprintRevisionId: splitBpId })
+      const splitObjId = await ctx.db.insert('learnObjectives', {
+        userId: LEARNER.tokenIdentifier, blueprintRevisionId: splitBpId, order: 0, title: 'R2 Split Obj',
+      })
+      const splitSpId = await ctx.db.insert('studyPlans', {
+        userId: LEARNER.tokenIdentifier, learningVoidId: splitVoidId, revision: 1,
+        teachingExecutionRef: stampA, createdAt: BASE_NOW,
+      })
+      const splitPlanRevId = await ctx.db.insert('studyPlanRevisions', {
+        userId: LEARNER.tokenIdentifier, studyPlanId: splitSpId, learningVoidId: splitVoidId,
+        blueprintRevisionId: splitBpId, blueprintRecordRevision: 1, revision: 1, recordRevision: 1,
+        status: 'accepted', timezone: 'UTC', teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(splitSpId, { activeRevisionId: splitPlanRevId })
+      const splitSessionId = await ctx.db.insert('studySessions', {
+        userId: LEARNER.tokenIdentifier, studyPlanRevisionId: splitPlanRevId, primaryObjectiveId: splitObjId,
+        status: 'planned', revision: 1, scheduledStartAt: BASE_NOW + 60_000, scheduledEndAt: BASE_NOW + 1_860_000,
+        timezone: 'UTC', teachingExecutionRef: stampA,
+      })
+      const splitProjId = await ctx.db.insert('calendarProjections', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connId, studySessionId: splitSessionId,
+        studyPlanRevisionId: splitPlanRevId, pinnedPlanRevision: 1, pinnedSessionRevision: 1, provider: 'google',
+        externalEventId: 'b00000000000000000033', status: 'projected', createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+      const splitPropId = await ctx.db.insert('calendarReconciliationProposals', {
+        userId: LEARNER.tokenIdentifier, calendarConnectionId: connId, projectionId: splitProjId, kind: 'moved',
+        status: 'open', expectedPlanRecordRevision: 1, expectedSessionRevision: 1, expiresAt: BASE_NOW + 3_600_000,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+
+      return { folderId, validSessionId, validProjId, validPropId, mismatchedPlanProjId, mismatchedPlanPropId, splitProjId, splitPropId }
+    })
+
+    // P1 & P2-2: Only the valid same-epoch, matching-plan-revision projection & proposal are visible; split-stamped
+    // blueprint and mismatched studyPlanRevisionId rows are filtered out and refused by rejectCalendarProposal.
+    const projectionsRes = await owner.query(api.learnV2Teaching.listCalendarProjections, { contract: CONTRACT })
+    expect(projectionsRes.status).toBe('available')
+    if (projectionsRes.status !== 'available') throw new Error('Expected available projections')
+    expect(projectionsRes.projections.map(p => p._id)).toEqual([seeded.validProjId])
+
+    const proposalsRes = await owner.query(api.learnV2Teaching.listCalendarProposals, { contract: CONTRACT })
+    expect(proposalsRes.status).toBe('available')
+    if (proposalsRes.status !== 'available') throw new Error('Expected available proposals')
+    expect(proposalsRes.proposals.map(p => p._id)).toEqual([seeded.validPropId])
+
+    expect(await owner.mutation(api.learnV2Teaching.rejectCalendarProposal, {
+      contract: CONTRACT,
+      proposalId: seeded.splitPropId,
+    })).toEqual({ status: 'unavailable' })
+    expect(await owner.mutation(api.learnV2Teaching.rejectCalendarProposal, {
+      contract: CONTRACT,
+      proposalId: seeded.mismatchedPlanPropId,
+    })).toEqual({ status: 'unavailable' })
+    expect(await owner.mutation(api.learnV2Teaching.rejectCalendarProposal, {
+      contract: CONTRACT,
+      proposalId: seeded.validPropId,
+    })).toEqual({ status: 'ok', contract: CONTRACT, result: { resolved: 'rejected' } })
+
+    // P2-1: runTreatmentSessionContentGeneration returns unavailable without terminalizing on "Session-content job unavailable".
+    const actionsCalled: string[] = []
+    const fakeActionCtx = {
+      runMutation: vi.fn(async (_fn: unknown, args: { action: string }) => {
+        actionsCalled.push(args.action)
+        if (args.action === 'lease') return { kind: 'leased', leaseToken: 'r2-lease', revision: 2 }
+        if (args.action === 'begin') return { kind: 'running', revision: 3 }
+        return { kind: 'ok' }
+      }),
+      runQuery: vi.fn(async () => {
+        throw new Error('Session-content job unavailable')
+      }),
+    } as unknown as ActionCtx
+    const actionRes = await runTreatmentSessionContentGeneration(fakeActionCtx, {
+      tokenIdentifier: LEARNER.tokenIdentifier,
+      jobId: '10001learnJobs' as Id<'learnJobs'>,
+      expectedRevision: 1,
+    })
+    expect(actionRes).toEqual({ status: 'unavailable' })
+    expect(actionsCalled).toEqual(['lease', 'begin'])
+
+    // P2-3: Deleting the owning folder causes learnV2Teaching.attachReadySession to return { status: 'unavailable' } instead of throwing.
+    await t.run(ctx => ctx.db.delete(seeded.folderId))
+    expect(await owner.mutation(api.learnV2Teaching.attachReadySession, {
+      contract: CONTRACT,
+      studySessionId: seeded.validSessionId,
+      expectedSessionRevision: 2,
+      idempotencyKey: 'r2_attach_deleted_folder_01',
+    })).toEqual({ status: 'unavailable' })
   })
 })

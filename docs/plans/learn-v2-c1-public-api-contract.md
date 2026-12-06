@@ -85,6 +85,8 @@ The #579 opt-in v2 fixtures originally recorded the following measurements befor
 
 Canvas-entered cold checks also use a dedicated check session. After sealing, `learnAdaptiveCanvas.startCanvasSession` takes the original instructional session ID, expected session/content revisions and an idempotency key. It authorizes the exact sealed Canvas cold check and the current post-seal/open-check gate, starts the original session's canonical independent application, and returns only Canvas attachment references. Its application grant and response surface are `canvas`; its instruction receipt records `learn-v2.instructional-flow.v2_canvas.v1`. It never calls the Today instruction recorder. Replay rechecks current Canvas, pilot, evidence and publication pins without a second application or teaching exposure. Today-treatment assignments cannot use this entry. Original instructional content remains immutable; the ordinary application binds its exact publication through opportunity/session pins. No migration repairs older Canvas layouts that converted the instructional session itself. The capability remains off, and the Canvas cold writer and this continuation both return before any write unless enrollment, delivery and responses are enabled.
 
+Provider loss can put a sealed check into reconciliation before the score commits. Canvas can start and replay the planned session after rechecking the accepted cold check, live cold delivery grant, relevant open checks, and the application's current registered lineage and separation proof. Closed or revoked checks, deleted or revoked cold grants, purged application lineage, withdrawn separation proofs, or unavailable dependencies deny start, replay, and delivery. The saved check receipt remains `result_unconfirmed`.
+
 With responses enabled, dedicated cold and delayed checks have a separate creation allowance of 128 across the bounded C5 plan lineage. Every dedicated writer checks it in the same transaction before inserting or converting a session. Capacity loss records `system_check_capacity` as system missing, without a learner miss; a retained placeholder is removed instead of becoming a blocked lesson. Hub and Mission retain 32 ordinary sessions, scheduling retains 600, and Today retains 128 ordinary candidates. Indexed scheduler-version ranges exclude dedicated reservations from ordinary reads, including historical overflow and stranded reservations. Fixed-check lists show at most 128 rows; Today omits its dedicated candidates if their active allowance overflows and still selects ordinary work. Enrollment history and Canvas origin lookup read ordinary rows independently. Capability-off reads retain their original indexes, bounds and output; immutable check pins and teaching admission are unchanged.
 
 After `future_incomplete_reflow`, preparation and continuation also accept the authorized active successor's regenerated instructional session. They use C5's `hasLearnReflowPlanAuthority` and `requireLearnActiveWorkPlan` checks, retaining the same owner, plan root, Void, Blueprint revision/record and objective. The successor must retain the original session's placement identity; the bounded original-plan lookup must find exactly one instructional origin whose publication matches the cold wrapper's frozen digest. The lookup uses the existing 600-session plan bound. Unrelated placements, roots, objectives, broken/ambiguous ancestry and overflow remain denied. The successor application needs current T0 evidence, registered instructional lineage and complete exact-check separation, plus the existing sealed-check and relevant-open-check gate. It records Canvas teaching without changing the cold check's frozen pins or saved response. C4 continues to withhold teaching payloads tied to the retired publication; continuation authorizes the successor application without reopening those payloads.
@@ -196,9 +198,12 @@ content, phase, score or capability claim. An unconfirmed/closed receipt still
 omits `assessment` and cannot infer pass/fail or authorize a scoring retry.
 The endpoints reauthorize the authenticated owner and the complete post-seal
 contract on each read, opening and help replay. An accepted cancellation may
-retain separate-case practice, while evidence loss, relevant open checks,
-revocation or failed separation deny content. Lessons and hints still require a
-valid scored failure; worked examples retain the separate-practice gate.
+retain separate-case practice. During reconciliation, practice may open or
+continue under its own evidence and separation checks while any retained
+feedback publication, citations, score-driven lesson and score-driven hints
+remain withheld. Evidence loss, relevant open checks, revocation or failed
+separation deny content. Score-driven lessons and hints still require a valid
+scored failure; worked examples retain the separate-practice gate.
 
 With responses enabled, `getCanvas` and `getCanvasDelivery` include
 `postSealReference` on an owned saved Canvas-native check receipt even when
@@ -259,8 +264,11 @@ window, with all current attachment and delivery authority intact. Start calls
 `session.revision` as `studySessionId` and `expectedSessionRevision`; a successful
 attach grants delivery and the next Canvas read returns the delivered check. This adds no
 prompt, response specification, answer content or timing authority. It changes
-neither `assessmentPurpose` nor `checkTiming`. True not-admitted and closed checks
-retain `reasonCode: 'not_admitted'` and `observations: 'no_observations'`.
+neither `assessmentPurpose` nor `checkTiming`. Unanswered checks that are closed
+or otherwise not admitted retain `reasonCode: 'not_admitted'` and
+`observations: 'no_observations'` when `assessment` is projected. For closed
+saved checks, `assessment` is omitted and consumers should inspect
+`checkReceipt.state`.
 Responses-off and delivered projections retain their previous shapes. With
 responses enabled, saved Canvas-native checks use the saved-check projection
 even when `todayCanvasChecks` is off, with the receipt, blocked activity and
@@ -680,6 +688,28 @@ C2's `prepareLearnResponseAssistanceForOwner` performs the existing scope/eviden
 This contract enables no capability, enrollment, UI or producer. C4.2 #430 installs its consumers and executable HTTP/replay tests. The parent orchestrator retains the final C4 review gate.
 
 `admitHelp` checks permission before retrieval and dispatch. Its authorized result has an empty `authorizations` array and records no delivered exposure. `deliverHelp` accepts the same closed input, rechecks current admission, and commits exposure IDs immediately before substantive content is returned or enqueued. Consumers use the same idempotency key for both calls and commit delivery once. A failure before delivery creates no assistance fact; a partial delivery retains its fact after a later failure. Denied requests still record only requested-denied facts. No storage or capability is added. Only delivery invokes the C2 commit closure; permission checks do not.
+
+#### #560 Wrapped teaching mutation denial receipts and subtransaction rollback
+
+The seven wrapped teaching mutations (`quizzes.updateQuiz`, `quizzes.updateQuestion`, `quizzes.startAttempt`, `quizzes.submitAnswer`, `quizzes.submitAllAnswers`, `quizzes.submitAttempt`, and `learnV2Mastery.recordAssistanceUse`) retain their exact public argument validators and direct responses-off paths when `LEARN_MEASUREMENT_CAPABILITIES.responses` is off: responses-off runs the original handler directly with zero nested RPCs, zero extra reads or writes, zero new authorization, and unchanged return values and errors.
+
+With `responses` enabled, each wrapped public mutation's explicit return validator is the union of its original success payload and the closed refusal receipt `TeachingMutationDenied`:
+
+```ts
+{
+  admission: {
+    version: 'learn-v2.help-admission.v1',
+    status: 'denied',
+    reasonCode: 'test_open' | 'disclosure_unknown' | 'unavailable',
+  },
+  value: null,
+}
+```
+
+- **Entry denial:** When pre-handler help admission denies (`test_open`, `disclosure_unknown`, or `unavailable`), the public mutation returns `TeachingMutationDenied` without running the substantive handler so its idempotent `requested_denied` exposure facts commit instead of rolling back.
+- **Post-handler denial via registered internal subtransaction:** When entry admission permits execution, the public mutation invokes its dedicated registered internal subtransaction (`quizzes:updateQuizTeachingSubtransaction`, `quizzes:updateQuestionTeachingSubtransaction`, `quizzes:startAttemptTeachingSubtransaction`, `quizzes:submitAnswerTeachingSubtransaction`, `quizzes:submitAllAnswersTeachingSubtransaction`, `quizzes:submitAttemptTeachingSubtransaction`, or `learnV2Mastery:recordAssistanceUseTeachingSubtransaction`). Inside that subtransaction, the handler executes, current post-handler scope is re-verified, and delivery admission commits delivered exposure facts atomically with the handler's writes.
+- **Atomic rollback and idempotent denial persistence:** If post-handler current-scope verification or delivery admission denies inside the subtransaction, the subtransaction throws a closed server-generated internal failure proof (`learn-v2.teaching-mutation-failure.v1`) naming the command, canonical server-computed argument digest, denial stage (`current_scope` or `delivery`), denied admission, and exact observed denial bindings (bounded by `LEARN_HELP_LIMITS.openOpportunities`). Throwing rolls back all handler writes, scheduled jobs, and child exposure writes atomically. The public parent mutation catches only a valid proof matching its command and argument digest, persists the exact observed `requested_denied` facts idempotently via `recordObservedLearnHelpDenialsForOwner` (never fabricating facts for unknown/unbound or `current_scope` failures), and returns `TeachingMutationDenied`. Unexpected handler, validation, or authority errors continue to throw and roll back cleanly. Each internal subtransaction fails closed when `responses` is off with zero writes and zero scheduled work.
+- **Typed consumers:** Production frontend and test callers narrow `TeachingMutationDenied` explicitly via `shared/learn-v2-teaching-mutation.ts` before applying saved, started, submitted, or revealed state.
 
 #### #540 Interjection publication and reads
 

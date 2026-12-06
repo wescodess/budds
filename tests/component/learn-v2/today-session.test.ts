@@ -416,6 +416,28 @@ describe('LearnV2TodaySession', () => {
     await vi.waitFor(() => expect(recordMeaningfulStart).toHaveBeenCalledTimes(1))
   })
 
+  it('surfaces a structured TeachingMutationDenied refusal without revealing assistance or advancing revision', async () => {
+    assist.mockResolvedValueOnce({
+      admission: { version: 'learn-v2.help-admission.v1', status: 'denied', reasonCode: 'test_open' },
+      value: null,
+    })
+    const wrapper = await mount()
+    await startSession(wrapper)
+    await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
+    await wrapper.find('textarea[aria-label="Your prediction"]').setValue('prediction')
+    await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
+    await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
+    await wrapper.get('[data-testid="learn-v2-hint"]').trigger('click')
+    await vi.waitFor(() => expect(assist).toHaveBeenCalledTimes(1))
+    expect(wrapper.get('[role="alert"]').text()).toContain('This is paused while you have a check open. Finish the check, then come back.')
+    expect(wrapper.find('[data-testid="learn-v2-hint-content"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Server assistance')
+    // Retry still sends the un-advanced revision (2, set by startStudySession).
+    await wrapper.get('[data-testid="learn-v2-hint"]').trigger('click')
+    await vi.waitFor(() => expect(assist).toHaveBeenCalledTimes(2))
+    expect(assist).toHaveBeenLastCalledWith(expect.objectContaining({ expectedSessionRevision: 2 }))
+  })
+
 })
 
 

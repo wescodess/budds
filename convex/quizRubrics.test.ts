@@ -4,6 +4,7 @@ import { describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import schema from './schema'
 import { withOrdinaryTeachingSources } from '../tests/fixtures/ordinary-teaching-source'
+import { unwrapTeachingMutationResult } from '../shared/learn-v2-teaching-mutation'
 
 const modules = import.meta.glob('./**/*.ts')
 const identity = { tokenIdentifier: 'https://auth.example.com|rubrics' }
@@ -124,7 +125,7 @@ describe('question rubric staleness and privacy', () => {
   test('learner quiz, attempt, update, and results responses omit criteria', async () => {
     const { user, quizId, questionId } = await seed()
     const quiz = await user.query(api.quizzes.getWithQuestions, { id: quizId })
-    const attempt = await user.mutation(api.quizzes.startAttempt, { quizId, settings })
+    const attempt = unwrapTeachingMutationResult(await user.mutation(api.quizzes.startAttempt, { quizId, settings }))
     const resumed = await user.mutation(api.quizzes.startAttempt, { quizId, settings })
     const updated = await user.mutation(api.quizzes.updateQuestion, { questionId, explanation: 'Explanation.' })
     await user.mutation(api.quizzes.submitAllAnswers, { attemptId: attempt.attemptId, answers: [{ questionId, userAnswer: 'Light becomes stored energy.' }] })
@@ -139,7 +140,7 @@ describe('question rubric staleness and privacy', () => {
     vi.stubEnv('QUIZ_GRADING_MODE', 'graded')
     try {
       const { t, user, quizId, questionId } = await seed()
-      const { attemptId } = await user.mutation(api.quizzes.startAttempt, { quizId, settings })
+      const { attemptId } = unwrapTeachingMutationResult(await user.mutation(api.quizzes.startAttempt, { quizId, settings }))
       await user.mutation(api.quizzes.submitAnswer, { attemptId, questionId, userAnswer: 'Light is stored as chemical energy.' })
       const before = await t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique())
       expect(before?.criteriaSnapshot).toEqual(criteria)

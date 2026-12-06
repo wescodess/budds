@@ -9,6 +9,7 @@ import schema from './schema'
 import { withOrdinaryTeachingSources } from '../tests/fixtures/ordinary-teaching-source'
 import manifest from '../workers/laya-evaluator/learningDecisionManifest.json'
 import { QUIZ_RUBRIC_GRADE_VERSION, defaultQuizGradingCriteria } from '../shared/quiz-grading'
+import { unwrapTeachingMutationResult, type TeachingMutationDenied } from '../shared/learn-v2-teaching-mutation'
 
 const modules = import.meta.glob('./**/*.ts')
 const USER = { tokenIdentifier: 'https://auth.example.com|quiz_grading', name: 'Alice' }
@@ -65,23 +66,23 @@ async function finish(fixture: Awaited<ReturnType<typeof createQuiz>>, path: typ
   const { user, quizId, questions } = fixture
   const responses = ['  TWO identical\n daughter cells ', ' \n\t', settled ? 'DNA is copied' : 'The genetic material is duplicated', 'A', 'True']
   const answers = questions.map((question, index) => ({ questionId: question._id, userAnswer: responses[index]! }))
-  const submissions = new Map<string, FunctionReturnType<typeof api.quizzes.submitAnswer>>()
-  let bulk: FunctionReturnType<typeof api.quizzes.submitAllAnswers> | undefined
+  const submissions = new Map<string, Exclude<FunctionReturnType<typeof api.quizzes.submitAnswer>, TeachingMutationDenied>>()
+  let bulk: Exclude<FunctionReturnType<typeof api.quizzes.submitAllAnswers>, TeachingMutationDenied> | undefined
   if (path === 'submitAttempt') {
-    const { attemptId } = await user.mutation(api.quizzes.submitAttempt, {
+    const { attemptId } = unwrapTeachingMutationResult(await user.mutation(api.quizzes.submitAttempt, {
       quizId, answers: answers.map(answer => ({ questionId: answer.questionId, response: answer.userAnswer })),
-    })
+    }))
     return { attemptId, submissions, bulk }
   }
-  const { attemptId } = await user.mutation(api.quizzes.startAttempt, { quizId, settings })
+  const { attemptId } = unwrapTeachingMutationResult(await user.mutation(api.quizzes.startAttempt, { quizId, settings }))
   if (path === 'completeAttempt') {
-    for (const answer of answers) submissions.set(answer.questionId, await user.mutation(api.quizzes.submitAnswer, { attemptId, ...answer }))
+    for (const answer of answers) submissions.set(answer.questionId, unwrapTeachingMutationResult(await user.mutation(api.quizzes.submitAnswer, { attemptId, ...answer })))
     await user.mutation(api.quizzes.completeAttempt, { attemptId })
   }
   else {
     const existing = answers[2]!
-    submissions.set(existing.questionId, await user.mutation(api.quizzes.submitAnswer, { attemptId, ...existing }))
-    bulk = await user.mutation(api.quizzes.submitAllAnswers, { attemptId, answers })
+    submissions.set(existing.questionId, unwrapTeachingMutationResult(await user.mutation(api.quizzes.submitAnswer, { attemptId, ...existing })))
+    bulk = unwrapTeachingMutationResult(await user.mutation(api.quizzes.submitAllAnswers, { attemptId, answers }))
   }
   return { attemptId, submissions, bulk }
 }
@@ -143,8 +144,8 @@ describe('flag-off compatibility', () => {
   test.each([undefined, '', 'off', 'shadow', 'true', 'Graded', 'graded '])('only the exact graded flag enables grading: %s', async (mode) => {
     vi.stubEnv('QUIZ_GRADING_MODE', mode)
     const { t, user, quizId, questions } = await createQuiz()
-    const { attemptId } = await user.mutation(api.quizzes.startAttempt, { quizId, settings })
-    const result = await user.mutation(api.quizzes.submitAnswer, { attemptId, questionId: questions[0]!._id, userAnswer: questions[0]!.correctAnswer })
+    const { attemptId } = unwrapTeachingMutationResult(await user.mutation(api.quizzes.startAttempt, { quizId, settings }))
+    const result = unwrapTeachingMutationResult(await user.mutation(api.quizzes.submitAnswer, { attemptId, questionId: questions[0]!._id, userAnswer: questions[0]!.correctAnswer }))
     const row = await t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique())
     expect(row).toMatchObject({ rubricVersion: 'quiz.free_response_assessment.v1', status: 'pending' })
     expect(result).not.toHaveProperty('gradingPending')
@@ -205,13 +206,13 @@ describe('rubric assessment creation and completion', () => {
     vi.stubEnv('QUIZ_GRADING_MODE', 'graded')
     const { t, user, quizId, questions } = await createQuiz()
     const question = (await t.run(ctx => ctx.db.get(questions[0]!._id)))!
-    const { attemptId } = await user.mutation(api.quizzes.startAttempt, { quizId, settings })
+    const { attemptId } = unwrapTeachingMutationResult(await user.mutation(api.quizzes.startAttempt, { quizId, settings }))
     const input = { attemptId, questionId: question._id, userAnswer: 'A pair of matching cells' }
-    expect((await user.mutation(api.quizzes.submitAnswer, input)).gradingPending).toBe(true)
+    expect(unwrapTeachingMutationResult(await user.mutation(api.quizzes.submitAnswer, input)).gradingPending).toBe(true)
     const original = (await t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique()))!
     vi.stubEnv('QUIZ_GRADING_MODE', 'off')
     await t.run(ctx => ctx.db.patch(question._id, { gradingCriteria: [{ key: 'replacement', description: 'Changed rubric', weightPercent: 100 }], correctAnswer: 'Changed answer' }))
-    const duplicate = await user.mutation(api.quizzes.submitAnswer, { ...input, userAnswer: 'Changed answer' })
+    const duplicate = unwrapTeachingMutationResult(await user.mutation(api.quizzes.submitAnswer, { ...input, userAnswer: 'Changed answer' }))
     expect(duplicate).toMatchObject({ alreadyAnswered: true, gradingPending: true, isCorrect: false })
     expect(await t.run(ctx => createPendingAnswerAssessment(ctx, {
       userId: USER.tokenIdentifier, attemptId, attemptAnswerId: original.attemptAnswerId, question,
@@ -232,8 +233,8 @@ describe('rubric assessment creation and completion', () => {
     await t.run(ctx => ctx.db.patch(questionId, { question: 'Name two influences.', correctAnswer: 'cultures and opportunities' }))
     for (const mode of ['off', 'graded']) {
       vi.stubEnv('QUIZ_GRADING_MODE', mode)
-      const { attemptId } = await user.mutation(api.quizzes.startAttempt, { quizId, settings, restart: true })
-      const result = await user.mutation(api.quizzes.submitAnswer, { attemptId, questionId, userAnswer: 'opportunities & cultures' })
+      const { attemptId } = unwrapTeachingMutationResult(await user.mutation(api.quizzes.startAttempt, { quizId, settings, restart: true }))
+      const result = unwrapTeachingMutationResult(await user.mutation(api.quizzes.submitAnswer, { attemptId, questionId, userAnswer: 'opportunities & cultures' }))
       expect(result.isCorrect).toBe(true)
       if (mode === 'graded') {
         expect(result.gradingPending).toBe(false)
@@ -301,10 +302,10 @@ test.each(['off', 'graded'])('keeps criteria internal in question and study resp
   const { t, user, quizId, questions } = await createQuiz()
   const questionId = questions[0]!._id
   expectNoRubricData(await user.query(api.quizzes.getWithQuestions, { id: quizId }))
-  const started = await user.mutation(api.quizzes.startAttempt, { quizId, settings })
+  const started = unwrapTeachingMutationResult(await user.mutation(api.quizzes.startAttempt, { quizId, settings }))
   expectNoRubricData(started)
   expectNoRubricData(await user.mutation(api.quizzes.updateQuestion, { questionId, explanation: 'Updated explanation' }))
-  const submission = await user.mutation(api.quizzes.submitAnswer, { attemptId: started.attemptId, questionId, userAnswer: 'A paraphrase' })
+  const submission = unwrapTeachingMutationResult(await user.mutation(api.quizzes.submitAnswer, { attemptId: started.attemptId, questionId, userAnswer: 'A paraphrase' }))
   expectNoRubricData(submission)
   expectNoRubricData(await user.mutation(api.quizzes.startAttempt, { quizId, settings }))
   expectNoRubricData(await user.mutation(api.quizzes.submitAllAnswers, { attemptId: started.attemptId, answers: [] }))
@@ -317,7 +318,7 @@ test('exports complete question criteria, assessment snapshots and criterion ver
   vi.stubEnv('QUIZ_GRADING_MODE', 'graded')
   const { t, user, quizId, questions } = await createQuiz()
   const questionId = questions[0]!._id
-  const { attemptId } = await user.mutation(api.quizzes.startAttempt, { quizId, settings })
+  const { attemptId } = unwrapTeachingMutationResult(await user.mutation(api.quizzes.startAttempt, { quizId, settings }))
   await user.mutation(api.quizzes.submitAnswer, { attemptId, questionId, userAnswer: questions[0]!.correctAnswer })
   const question = await t.run(ctx => ctx.db.get(questionId))
   const row = (await t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique()))!
@@ -338,7 +339,7 @@ test('exports complete question criteria, assessment snapshots and criterion ver
 test('stores verdicts without per-criterion feedback', async () => {
   vi.stubEnv('QUIZ_GRADING_MODE', 'graded')
   const { t, user, quizId, questions } = await createQuiz()
-  const { attemptId } = await user.mutation(api.quizzes.startAttempt, { quizId, settings })
+  const { attemptId } = unwrapTeachingMutationResult(await user.mutation(api.quizzes.startAttempt, { quizId, settings }))
   await user.mutation(api.quizzes.submitAnswer, { attemptId, questionId: questions[0]!._id, userAnswer: questions[0]!.correctAnswer })
   const row = (await t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique()))!
   const criterion = { key: rubric[0]!.key, verdict: 'met' as const, feedback: 'Per-criterion feedback is not part of the contract.' }
@@ -347,7 +348,7 @@ test('stores verdicts without per-criterion feedback', async () => {
 
 test('enabling grading preserves legacy assessment rows and embedded historical answers', async () => {
   const { t, user, quizId, questions } = await createQuiz()
-  const { attemptId } = await user.mutation(api.quizzes.startAttempt, { quizId, settings })
+  const { attemptId } = unwrapTeachingMutationResult(await user.mutation(api.quizzes.startAttempt, { quizId, settings }))
   await user.mutation(api.quizzes.submitAnswer, { attemptId, questionId: questions[0]!._id, userAnswer: 'A paraphrase' })
   const original = (await t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique()))!
   const historicalId = await t.run(ctx => ctx.db.insert('quizAttempts', {
@@ -370,7 +371,7 @@ test('Laya and shadow never list, claim or record rubric rows, even in mixed bat
   vi.stubEnv('QUIZ_GRADING_MODE', 'graded')
   vi.stubEnv('QUIZ_ASSESSMENT_WRITE_SECRET', 'test-assessment-write-secret-long-enough')
   const { t, user, quizId, questions } = await createQuiz()
-  const { attemptId } = await user.mutation(api.quizzes.startAttempt, { quizId, settings })
+  const { attemptId } = unwrapTeachingMutationResult(await user.mutation(api.quizzes.startAttempt, { quizId, settings }))
   await user.mutation(api.quizzes.submitAnswer, { attemptId, questionId: questions[2]!._id, userAnswer: 'A paraphrase' })
   vi.stubEnv('QUIZ_GRADING_MODE', 'off')
   await user.mutation(api.quizzes.submitAnswer, { attemptId, questionId: questions[0]!._id, userAnswer: 'Another paraphrase' })

@@ -819,9 +819,20 @@ test('test-only assistance is gated before an old help replay returns its conten
     await ctx.db.patch(row._id, { contextPins: { ...row.contextPins, sessionRevision: 2 }, purpose: { kind: 'retained_transfer', basisAttemptId,
       clock: measurementClock(syntheticProtocol(), { at: NOW, eventId: basisAttemptId }, 'America/Toronto', 7) } })
   })
-  await expect(f.owner.mutation(api.learnV2Mastery.recordAssistanceUse, { studySessionId: f.f.studySessionId,
-    expectedSessionRevision: 2, kind: 'substantive_hint' })).rejects.toThrow(/test_open|before sealing/)
+  expect(await f.owner.mutation(api.learnV2Mastery.recordAssistanceUse, { studySessionId: f.f.studySessionId,
+    expectedSessionRevision: 2, kind: 'substantive_hint' })).toEqual({
+    admission: { version: 'learn-v2.help-admission.v1', status: 'denied', reasonCode: 'test_open' },
+    value: null,
+  })
   expect(await f.t.run(ctx => ctx.db.get(f.f.studySessionId))).toMatchObject({ substantiveHintUsedAt: NOW, revision: 2 })
+  const deniedExposures = await f.t.run(ctx => ctx.db.query('learnAssessmentExposures')
+    .withIndex('by_userId_and_assessmentOpportunityId_and_status', q => q
+      .eq('userId', OWNER.tokenIdentifier)
+      .eq('assessmentOpportunityId', f.opportunityId)
+      .eq('status', 'requested_denied'))
+    .collect())
+  expect(deniedExposures).toHaveLength(1)
+  expect(deniedExposures[0]).toMatchObject({ status: 'requested_denied', purpose: 'assistance_requested_denied', assessmentOpportunityId: f.opportunityId })
 })
 
 test.each(['numeric', 'ordered'] as const)('sealed %s checks use their private deterministic key without a provider', async kind => {

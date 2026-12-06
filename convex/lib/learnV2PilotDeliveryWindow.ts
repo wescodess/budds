@@ -29,7 +29,7 @@ export async function recordPilotDeliveryWitness(ctx: MutationCtx, row: Opportun
   verifiedGrant?: { surface: DeliverySurface, effectiveAt: number }) {
   const { userId, contextPins: pins, openAt, closeAt } = row
   const now = Date.now()
-  if (!hasStoredPilotScope(row)) return true
+  if (!hasStoredPilotScope(row) || row.assessmentPins.kind !== 'measurement') return true
   const witnessedSurface = verifiedGrant?.surface ?? row.pilotDeliveryWitness?.surface
   if (witnessedSurface && hasPilotDeliveryWitness(row, witnessedSurface)) return true
   if (now >= closeAt || row.pilotLearnerCancelledAt !== undefined || row.submissionId

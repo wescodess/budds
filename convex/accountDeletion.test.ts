@@ -8,6 +8,7 @@ import { backoffMs } from './accountDeletion'
 import { tokenIdentifierForAuthUser } from './auth'
 import { LEARN_TEACHING_MEMBERSHIP_VERSION } from './lib/learnV2TeachingEpochContract'
 import { composeAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
+import { unwrapTeachingMutationResult } from '../shared/learn-v2-teaching-mutation'
 
 const modules = import.meta.glob('./**/*.ts')
 
@@ -734,14 +735,14 @@ describe('accountDeletion.deleteAccountCascade', () => {
       ctx.db.query('quizQuestions').withIndex('by_quizId', (q) => q.eq('quizId', bQuiz.quizId)).collect(),
     )
 
-    const aAttempt = await asUserA.mutation(api.quizzes.submitAttempt, {
+    const aAttempt = unwrapTeachingMutationResult(await asUserA.mutation(api.quizzes.submitAttempt, {
       quizId: aQuiz.quizId,
       answers: [{ questionId: aQuestions[0]!._id, response: 'A' }],
-    })
-    const bAttempt = await asUserB.mutation(api.quizzes.submitAttempt, {
+    }))
+    const bAttempt = unwrapTeachingMutationResult(await asUserB.mutation(api.quizzes.submitAttempt, {
       quizId: bQuiz.quizId,
       answers: [{ questionId: bQuestions[0]!._id, response: 'A' }],
-    })
+    }))
     const { aAnswerId, bAnswerId } = await t.run(async (ctx) => ({
       aAnswerId: await ctx.db.insert('attemptAnswers', {
         attemptId: aAttempt.attemptId,

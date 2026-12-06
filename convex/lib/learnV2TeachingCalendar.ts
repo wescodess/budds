@@ -299,8 +299,9 @@ export async function listTreatmentCalendarProjectionsInTx(
   const visible = await outsidePilotSpace(ctx, 'calendarProjections', rows)
   const out = []
   for (const row of visible) {
+    if (!row.studyPlanRevisionId) continue
     const verified = await verifyTreatmentCalendarSession(ctx, userId, row.studySessionId, registration)
-    if (!verified) continue
+    if (!verified || row.studyPlanRevisionId !== verified.plan._id) continue
     out.push({
       _id: row._id,
       studySessionId: row.studySessionId,
@@ -321,23 +322,10 @@ async function verifyTreatmentProposal(
   registration: VersionedCalendarRegistration,
 ) {
   const projection = await ctx.db.get(row.projectionId)
-  if (!projection || projection.userId !== userId) return null
-  const session = await getLearnSession(ctx, projection.studySessionId)
-  const plan = projection.studyPlanRevisionId ? await ctx.db.get(projection.studyPlanRevisionId) : null
-  if (!session || session.userId !== userId || !plan || plan.userId !== userId) return null
-  const studyPlan = await ctx.db.get(plan.studyPlanId)
-  const learningVoid = await ctx.db.get(plan.learningVoidId)
-  const folder = learningVoid ? await getLiveFolder(ctx, userId, learningVoid.folderId) : null
-  if (!studyPlan || studyPlan.userId !== userId || !learningVoid || learningVoid.userId !== userId || !folder) return null
-  const decision = resolveExistingTeaching({
-    operation: 'continue',
-    rawRefs: [session.teachingExecutionRef, plan.teachingExecutionRef, studyPlan.teachingExecutionRef, learningVoid.teachingExecutionRef],
-    registration,
-    pilotAllows: !hasStoredPilotScope(session) && !hasStoredPilotScope(plan)
-      && !hasStoredPilotScope(studyPlan) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder),
-  })
-  if (decision.kind !== 'treatment') return null
-  return { projection, session, plan }
+  if (!projection || projection.userId !== userId || !projection.studyPlanRevisionId) return null
+  const verified = await verifyTreatmentCalendarSession(ctx, userId, projection.studySessionId, registration)
+  if (!verified || projection.studyPlanRevisionId !== verified.plan._id) return null
+  return { projection, session: verified.session, plan: verified.plan }
 }
 
 export async function listTreatmentCalendarProposalsInTx(
