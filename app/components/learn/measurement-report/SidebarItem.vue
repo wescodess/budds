@@ -15,7 +15,7 @@ const active = computed(() => route.meta.navActive === 'baseline-report')
     <UiSidebarGroupContent>
       <UiSidebarMenu>
         <UiSidebarMenuItem>
-          <UiSidebarMenuButton as-child tooltip="Baseline report" :is-active="active" class="h-auto py-2 data-active:rounded-none data-active:border-l-2 data-active:border-primary data-active:bg-sidebar-accent data-active:font-medium">
+          <UiSidebarMenuButton as-child tooltip="Baseline report" :is-active="active" class="h-auto py-2">
             <NuxtLink :to="to" data-testid="sidebar-baseline-report" :aria-current="active ? 'page' : undefined">
               <ChartColumn class="size-4 text-primary" aria-hidden="true" />
               <span>Baseline report</span>
