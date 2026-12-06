@@ -215,6 +215,7 @@ describe('bounded real-table report snapshots', () => {
     const enrollmentEndAt = await f.t.run(async ctx => {
       for (const source of f.sources.slice(0, 5)) {
         await ctx.db.patch(source.rows.learnMeasurementValidations, { reasonCode: 'validated_inventory' })
+        await ctx.db.patch(source.rows.learnMeasurementFamilies, { reasonCode: 'validated_inventory' })
       }
       const assignment = (await ctx.db.get(f.sources[5]!.rows.learnMeasurementAssignments))!
       if (assignment.status !== 'admitted') throw new Error('Expected an admitted fixture')
@@ -235,6 +236,72 @@ describe('bounded real-table report snapshots', () => {
         expect(exported).toMatchObject({ status: 'aggregate_page', manifest: { syntheticEvidence: true } })
       }
     }
+  }, 30_000)
+
+  test('out-of-range admitted assignment with missing family and validation classifies synthetic on both ranges', async () => {
+    const f = await fixture(6)
+    const enrollmentEndAt = await f.t.run(async ctx => {
+      for (const source of f.sources.slice(0, 5)) {
+        await ctx.db.patch(source.rows.learnMeasurementValidations, { reasonCode: 'validated_inventory' })
+        await ctx.db.patch(source.rows.learnMeasurementFamilies, { reasonCode: 'validated_inventory' })
+      }
+      const outOfRange = f.sources[5]!
+      await ctx.db.delete(outOfRange.rows.learnMeasurementValidations)
+      await ctx.db.delete(outOfRange.rows.learnMeasurementFamilies)
+      const assignment = (await ctx.db.get(outOfRange.rows.learnMeasurementAssignments))!
+      if (assignment.status !== 'admitted') throw new Error('Expected an admitted fixture')
+      const enrollmentAt = assignment.enrollmentAt + 1
+      await ctx.db.patch(assignment._id, { enrollmentAt })
+      await writeLearnMeasurementEnrollmentFact(ctx, assignment.userId, (await ctx.db.get(assignment._id))!)
+      return enrollmentAt
+    })
+    const shorter = await f.begin({ enrollmentEndAt, idempotencyKey: 'report-missing-family-shorter' })
+    const longer = await f.begin({ idempotencyKey: 'report-missing-family-longer' })
+    for (const reportRunId of [shorter, longer]) {
+      expect(await f.complete(reportRunId)).toMatchObject({ status: 'sealed', syntheticEvidence: true })
+    }
+  }, 30_000)
+
+  test('treats family reasonCode fixture as synthetic even when validation is validated_inventory', async () => {
+    const f = await fixture(5)
+    await f.t.run(async ctx => {
+      for (const source of f.sources) {
+        await ctx.db.patch(source.rows.learnMeasurementValidations, { reasonCode: 'validated_inventory' })
+        await ctx.db.patch(source.rows.learnMeasurementFamilies, { reasonCode: 'validated_inventory' })
+      }
+      await ctx.db.patch(f.sources[0]!.rows.learnMeasurementFamilies, { reasonCode: 'fixture' })
+    })
+    expect(await f.complete(await f.begin())).toMatchObject({ status: 'sealed', syntheticEvidence: true })
+  }, 30_000)
+
+  test('fails closed on an in-flight pre-#627 build whose control.syntheticEvidence is undefined', async () => {
+    const f = await fixture(5)
+    await f.t.run(async ctx => {
+      for (const source of f.sources) {
+        await ctx.db.patch(source.rows.learnMeasurementValidations, { reasonCode: 'validated_inventory' })
+        await ctx.db.patch(source.rows.learnMeasurementFamilies, { reasonCode: 'validated_inventory' })
+      }
+    })
+    const runId = await f.begin()
+    await f.extract(runId)
+    await f.t.run(async ctx => {
+      const run = (await ctx.db.get(runId))!
+      const { syntheticEvidence: _omitted, ...legacyInFlight } = reportControl(run)
+      await ctx.db.patch(runId, { cursor: JSON.stringify(legacyInFlight) })
+    })
+    await f.t.action(internal.learnV2MeasurementReports.finalizeReport, { reportRunId: runId })
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId })).toEqual(failedReceipt)
+    expect(await f.t.run(ctx => ctx.db.get(runId))).toMatchObject({ status: 'failed', reasonCode: 'incomplete_report_manifest' })
+
+    const batchRunId = await f.begin({ idempotencyKey: 'report-in-flight-batch-0001' })
+    await f.t.mutation(internal.learnV2MeasurementReports.pinReportOwners, { reportRunId: batchRunId })
+    await f.t.run(async ctx => {
+      const run = (await ctx.db.get(batchRunId))!
+      const { syntheticEvidence: _omitted, ...legacyInFlight } = reportControl(run)
+      await ctx.db.patch(batchRunId, { cursor: JSON.stringify(legacyInFlight) })
+    })
+    await f.t.action(internal.learnV2MeasurementReports.buildReportBatch, { reportRunId: batchRunId })
+    expect(await f.t.run(ctx => ctx.db.get(batchRunId))).toMatchObject({ status: 'failed', reasonCode: 'incomplete_report_manifest' })
   }, 30_000)
 
   test('marks live-validated cohorts with syntheticEvidence false and honors cohort approval evidenceClass', async () => {
@@ -1669,7 +1736,7 @@ test('changing a normalized source row without its manifest cannot seal', async 
   expect(await f.t.run(ctx => ctx.db.get(runId))).toMatchObject({ status: 'failed', reasonCode: 'source_manifest_mismatch' })
 })
 
-test.each(['digest', 'cell_count', 'empty_cells', 'source_count', 'phase', 'synthetic'] as const)('sealing rejects an incomplete %s clause', async clause => {
+test.each(['digest', 'cell_count', 'empty_cells', 'source_count', 'phase', 'synthetic', 'unscanned_synthetic'] as const)('sealing rejects an incomplete %s clause', async clause => {
   const f = await fixture()
   const runId = await f.begin()
   await f.complete(runId)
@@ -1679,6 +1746,7 @@ test.each(['digest', 'cell_count', 'empty_cells', 'source_count', 'phase', 'synt
   control.phase = clause === 'phase' ? 'extracting' : 'computing'
   if (clause === 'source_count') control.sourcePages.pop()
   if (clause === 'empty_cells') control.cellPages = []
+  if (clause === 'unscanned_synthetic') delete control.syntheticEvidence
   await f.t.run(ctx => ctx.db.patch(runId, { status: 'building', cursor: JSON.stringify(control) }))
   const publicationSummary = clause === 'synthetic'
     ? { ...control.publicationSummary!, syntheticEvidence: !control.publicationSummary!.syntheticEvidence }

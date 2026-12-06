@@ -484,6 +484,7 @@ export const commitBuildBatch = internalMutation({
     }
     if (control.phase !== 'extracting' || args.rows.length > 8 || (!args.isDone && args.next <= args.after)) throw new Error('stuck_source_cursor')
     if (args.rows.some(row => row.userId !== [...approval.owners].sort()[args.ownerIndex])) throw new Error('invalid_source_owner')
+    if (control.syntheticEvidence === undefined) throw new Error('incomplete_report_manifest')
     if (args.syntheticEvidence) control.syntheticEvidence = true
     control.scannedBytes += args.bytes
     control.emittedBytes += args.rows.reduce((sum, row) => sum + learnSerializedBytes(row.snapshot, limits.maxReportPageBytes), 0)
@@ -591,11 +592,13 @@ export const sealReport = internalMutation({
     if (run.status !== 'building') return null
     const control = reportControl(run)
     const empty = args.emptyReason !== undefined
-    const expectedSynthetic = control.syntheticEvidence === true || approval.evidenceClass === 'synthetic'
+    const expectedSynthetic = control.syntheticEvidence === undefined
+      ? undefined
+      : control.syntheticEvidence || approval.evidenceClass === 'synthetic'
     if (control.phase !== 'computing' || run.inputDigest !== args.inputDigest
       || empty !== (args.cellCount === 0)
       || (empty && args.publicationSummary.populationAdmission.some(entry => entry.status === 'published'))
-      || (!empty && args.publicationSummary.syntheticEvidence !== expectedSynthetic)
+      || (!empty && (expectedSynthetic === undefined || args.publicationSummary.syntheticEvidence !== expectedSynthetic))
       || control.cellPages.reduce((sum, page) => sum + page.count, 0) !== args.cellCount
       || control.sourcePages.reduce((sum, page) => sum + page.count, 0) !== run.rowCount) throw new Error('incomplete_report_manifest')
     const reason = await reportRevocationReason(ctx, run, approval)
@@ -643,7 +646,8 @@ export const finalizeReport = internalAction({
       await ctx.runMutation(internal.learnV2MeasurementReports.prepareComputedReport, { ...args, ...fingerprint, sourceCoverage: covered ? 'complete' : 'unknown' })
       run = await ctx.runQuery(internal.learnV2MeasurementReports.readBuildState, args)
       if (run.status !== 'building') return null
-      const syntheticEvidence = reportControl(run).syntheticEvidence === true
+      const syntheticEvidence = reportControl(run).syntheticEvidence
+      if (syntheticEvidence === undefined) throw new Error('incomplete_report_manifest')
       const result = await buildPublishedLearningMeasurementReport(
         { reportRunId: run._id, query: runQueryValue(run), provenance: provenance(run), roster, rows },
         { excludedPopulations: protocolExcludedPopulations(run), syntheticEvidence },

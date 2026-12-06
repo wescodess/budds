@@ -59,7 +59,7 @@ const alternateAuthority = {
   learnV2MeasurementReports: ['beginReportSnapshot', 'buildReportBatch', 'commitBuildBatch', 'dailyRefresh', 'discoverReports',
     'downloadReportPage', 'exportAggregateReport', 'exportReportPage', 'failReport', 'finalizeReport', 'getReport', 'getReportCells',
     'pinReportOwners', 'prepareComputedReport', 'purgeExpiredAccessAudits', 'readBuildState', 'readEvidenceLinkPage', 'readInventoryPage',
-    'readInventoryRecord', 'readReportCells', 'readReportManifest', 'readReportView', 'readSourcePage', 'requestReport', 'saveCellPage', 'saveSourcePage',
+    'readInventoryRecord', 'readInventorySynthetic', 'readReportCells', 'readReportManifest', 'readReportView', 'readSourcePage', 'requestReport', 'saveCellPage', 'saveSourcePage',
     'sealReport', 'validateEvidenceBatch'],
   learnV2PilotRetirement: ['clearInventoryFrontier', 'deleteVoid', 'readActivationInventoryPage', 'resumeStale', 'runBatch'],
   learnV2PilotSpaces: ['assertActionTarget', 'assertRouteTarget', 'closeWithdrawnChecks', 'create', 'get', 'publishCanvasManifest', 'resumeStaleWithdrawals', 'withdrawProof'],

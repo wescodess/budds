@@ -224,7 +224,7 @@ function pilotDispositionFromFacts(scope: { pilot: boolean, withdrawnAt: number 
   return disposition?.kind === 'closed' ? disposition : null
 }
 
-const SYNTHETIC_FAMILY_REASONS = new Set(['offline_contract_only', 'fixture_only'])
+const SYNTHETIC_FAMILY_REASONS = new Set(['offline_contract_only', 'fixture_only', 'fixture'])
 
 async function familyHasSyntheticEvidence(
   ctx: QueryCtx,
@@ -249,12 +249,12 @@ async function familyHasSyntheticEvidence(
   return false
 }
 
-async function assignmentHasSyntheticEvidence(ctx: QueryCtx, userId: string, assignment: Doc<'learnMeasurementAssignments'>, inRange: boolean) {
+async function assignmentHasSyntheticEvidence(ctx: QueryCtx, userId: string, assignment: Doc<'learnMeasurementAssignments'>) {
   if (assignment.status === 'admitted') {
     const slots = assignment.allocation.kind === 'three_case'
       ? [assignment.allocation.cold, assignment.allocation.day7, assignment.allocation.day30]
       : [assignment.allocation.cold, assignment.allocation.delayed]
-    return familyHasSyntheticEvidence(ctx, userId, assignment.familyId, slots.map(slot => slot.publicationValidationId), inRange)
+    return familyHasSyntheticEvidence(ctx, userId, assignment.familyId, slots.map(slot => slot.publicationValidationId), true)
   }
   return assignment.familyId ? familyHasSyntheticEvidence(ctx, userId, assignment.familyId, [], false) : false
 }
@@ -264,13 +264,12 @@ async function opportunityHasSyntheticEvidence(
   userId: string,
   opportunity: Doc<'learnAssessmentOpportunities'> | null,
   familyId: Id<'learnMeasurementFamilies'> | null,
-  strict: boolean,
 ) {
   if (opportunity && opportunity.userId === userId && opportunity.assessmentPins.kind === 'measurement') {
     const { itemPins } = opportunity.assessmentPins
-    return familyHasSyntheticEvidence(ctx, userId, itemPins.familyId, [itemPins.publicationValidationId], strict)
+    return familyHasSyntheticEvidence(ctx, userId, itemPins.familyId, [itemPins.publicationValidationId], true)
   }
-  return familyId ? familyHasSyntheticEvidence(ctx, userId, familyId, [], strict) : false
+  return familyId ? familyHasSyntheticEvidence(ctx, userId, familyId, [], true) : false
 }
 
 async function claimHasSyntheticEvidence(
@@ -278,22 +277,24 @@ async function claimHasSyntheticEvidence(
   userId: string,
   fact: Extract<LearnReportSourceFact['fact'], { kind: 'independent_claim' | 'independent_claim_v2' }>,
   through: number,
-  strict: boolean,
 ) {
   if (fact.kind === 'independent_claim') {
     const opportunity = await ctx.db.get(fact.firstCheckOpportunityId)
-    return opportunityHasSyntheticEvidence(ctx, userId, opportunity, fact.stratum.familyId, strict)
+    return opportunityHasSyntheticEvidence(ctx, userId, opportunity, fact.stratum.familyId)
   }
   if (fact.firstSlot.kind === 'linked') {
     const opportunity = await ctx.db.get(fact.firstSlot.firstCheckOpportunityId)
-    return opportunityHasSyntheticEvidence(ctx, userId, opportunity, fact.firstSlot.stratum.familyId, strict)
+    return opportunityHasSyntheticEvidence(ctx, userId, opportunity, fact.firstSlot.stratum.familyId)
   }
   const history = await ctx.db.query('learnMeasurementReportFacts')
     .withIndex('by_userId_and_fact_claimKey_and_fact_claimSequence', q => q.eq('userId', userId).eq('fact.claimKey', fact.claimKey).eq('fact.claimSequence', fact.claimSequence)).take(3)
-  const link = history.find(row => row.fact.kind === 'first_slot_link' && row.sequence <= through)?.fact
+  if (history.length === 3) incomplete('claim_history_overflow')
+  const links = history.filter(row => row.fact.kind === 'first_slot_link' && row.sequence <= through)
+  if (links.length > 1) incomplete('conflicting_first_slot')
+  const link = links[0]?.fact
   if (link?.kind !== 'first_slot_link') return false
   const opportunity = await ctx.db.get(link.slot.firstCheckOpportunityId)
-  return opportunityHasSyntheticEvidence(ctx, userId, opportunity, link.slot.stratum.familyId, strict)
+  return opportunityHasSyntheticEvidence(ctx, userId, opportunity, link.slot.stratum.familyId)
 }
 
 export async function readLearnReportInventorySynthetic(ctx: QueryCtx, run: Doc<'learnMeasurementReportRuns'>,
@@ -309,14 +310,11 @@ export async function readLearnReportInventorySynthetic(ctx: QueryCtx, run: Doc<
     if (pinned?._id !== stored._id) return false
     const assignment = await ctx.db.get(fact.assignmentId)
     if (!assignment || assignment.userId !== userId || assignment.epoch !== run.epoch || assignment.cohortVersion !== run.cohortVersion) incomplete('source_invalidated')
-    const enrollmentAt = fact.snapshot.enrollmentAt ?? assignment.createdAt
-    const inRange = enrollmentAt >= run.enrollmentStartAt && enrollmentAt < run.enrollmentEndAt
-    return assignmentHasSyntheticEvidence(ctx, userId, assignment, inRange)
+    return assignmentHasSyntheticEvidence(ctx, userId, assignment)
   }
   if (fact.kind !== 'independent_claim' && fact.kind !== 'independent_claim_v2') return false
   if (fact.stratum.cohortVersion !== run.cohortVersion) return false
-  const inRange = fact.firstIndependentAt >= run.enrollmentStartAt && fact.firstIndependentAt < run.enrollmentEndAt && stored.occurredAt <= run.cutoff
-  return claimHasSyntheticEvidence(ctx, userId, fact, through, inRange)
+  return claimHasSyntheticEvidence(ctx, userId, fact, through)
 }
 
 export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMeasurementReportRuns'>, approval: LearnReportApproval,

@@ -655,6 +655,7 @@ learnV2MeasurementReports
   readEvidenceLinkPage [specific authority]: submissionId -> learnResponses
   readInventoryPage [specific authority]
   readInventoryRecord [specific authority]: factId -> learnMeasurementReportFacts
+  readInventorySynthetic [specific authority]: factId -> learnMeasurementReportFacts
   readReportCells [specific authority]
   readReportManifest [specific authority]
   readReportView [specific authority]
