@@ -123,6 +123,7 @@ export const environment: Readonly<Record<string, string | null>> = Object.freez
   AUDIO_OVERVIEW_WORKER_TOKEN: 'ci-only-worker-token-0000000000000000',
   NUXT_QUIZ_ASSESSMENT_WRITE_SECRET: 'ci-only-quiz-assessment-write-secret-0000',
   QUIZ_ASSESSMENT_WRITE_SECRET: 'ci-only-quiz-assessment-write-secret-0000',
+  QUIZ_GRADING_MODE: null,
   NUXT_DIA_SERVER_URL: null,
   DIA_SERVER_URL: null,
   NUXT_DIA_START_FUNCTION_URL: null,

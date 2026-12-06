@@ -1,5 +1,5 @@
 {
-  "base": "440b41ed111c8b55a774efd72a051b5a1e4d80aa",
+  "base": "b078afcde9bb5e732c8a85f5b4f14e0b48b1eee8",
   "cases": [
     {
       "base": {
@@ -1104,7 +1104,7 @@
       "input": {}
     }
   ],
-  "environment": "d80440549532466cb46b801eb26f8218dd0dcd9193b337415a0d7f5df3eac037",
+  "environment": "c7f420bc698b4b6d9a256d5d9300358762fd65e0039f72013dafdd76a7f96647",
   "proved": [
     {
       "base": {
@@ -1487,6 +1487,3306 @@
     },
     {
       "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": 1
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 155,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "userId": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": {
+            "type": "number"
+          }
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "query",
+        "id": "query-indexed-read",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "bootstrap-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "userId": "https://fixture.invalid|learner"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "probe-error:query"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "query",
+        "id": "query-handler-error",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Validator error: Expected `number`, got `not-a-number`"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "count": {
+                "fieldType": {
+                  "type": "number"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "query",
+        "id": "query-arg-rejection",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "count": "not-a-number"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "Proved ordinary folder"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 155,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_id"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "folderId": {
+                "fieldType": {
+                  "tableName": "folders",
+                  "type": "id"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "query",
+        "id": "query-scoped-loaded",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "bootstrap-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "folderId": "0000000000000000000010001folders"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": null
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folders.by_id"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "folderId": {
+                "fieldType": {
+                  "tableName": "folders",
+                  "type": "id"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "query",
+        "id": "query-scoped-missing",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "folderId": "19999folders"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [
+          {
+            "after": {
+              "_creationTime": 1790856000000.002,
+              "_id": "0000000000000000000010002folders",
+              "documentCount": 0,
+              "name": "Added folder",
+              "userId": "https://fixture.invalid|learner"
+            },
+            "at": [
+              "",
+              "folders",
+              "0000000000000000000010002folders"
+            ]
+          }
+        ],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": 2
+        },
+        "queue": [
+          {
+            "after": {
+              "_creationTime": 1790856000000.003,
+              "_id": "000000010003_scheduled_functions",
+              "args": [
+                {}
+              ],
+              "name": "rateLimits:cleanupExpired",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010003_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "rateLimits:cleanupExpired"
+            },
+            "at": [
+              "destination",
+              ":000000010003_scheduled_functions"
+            ]
+          }
+        ],
+        "reads": [
+          {
+            "bytes": 155,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_userId"
+          }
+        ],
+        "scheduled": 1,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "name": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              },
+              "userId": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": {
+            "type": "number"
+          }
+        },
+        "writes": 2
+      },
+      "case": {
+        "export": "mutation",
+        "id": "mutation-read-write-schedule",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "bootstrap-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "name": "Added folder",
+          "userId": "https://fixture.invalid|learner"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "probe-error:mutation"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "mutation",
+        "id": "mutation-handler-error",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Validator error: Expected `number`, got `not-a-number`"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "count": {
+                "fieldType": {
+                  "type": "number"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "mutation",
+        "id": "mutation-arg-rejection",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "count": "not-a-number"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [
+          {
+            "after": "Renamed ordinary folder",
+            "at": [
+              "",
+              "folders",
+              "0000000000000000000010001folders",
+              "name"
+            ],
+            "before": "Proved ordinary folder"
+          }
+        ],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": true
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 155,
+            "component": "",
+            "documents": 1,
+            "range": false,
+            "source": "folders.read_for_write"
+          },
+          {
+            "bytes": 155,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_id"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "folderId": {
+                "fieldType": {
+                  "tableName": "folders",
+                  "type": "id"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 1
+      },
+      "case": {
+        "export": "mutation",
+        "id": "mutation-scoped-load-before-write",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "bootstrap-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "folderId": "0000000000000000000010001folders"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [
+          {
+            "after": {
+              "_creationTime": 1790856000000,
+              "_id": "0000000000000000000010000folders",
+              "documentCount": 0,
+              "name": "19999messages",
+              "userId": "https://fixture.invalid|learner"
+            },
+            "at": [
+              "",
+              "folders",
+              "0000000000000000000010000folders"
+            ]
+          }
+        ],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": true
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "messageId": {
+                "fieldType": {
+                  "tableName": "messages",
+                  "type": "id"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 1
+      },
+      "case": {
+        "export": "mutation",
+        "id": "mutation-scoped-unloaded-child",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "messageId": "19999messages"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "ok:ordinary-action"
+        },
+        "queue": [
+          {
+            "after": {
+              "_creationTime": 1790856000000,
+              "_id": "000000010000_scheduled_functions",
+              "args": [
+                {}
+              ],
+              "name": "rateLimits:cleanupExpired",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010000_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "rateLimits:cleanupExpired"
+            },
+            "at": [
+              "destination",
+              ":000000010000_scheduled_functions"
+            ]
+          }
+        ],
+        "reads": [],
+        "scheduled": 1,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "label": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": {
+            "type": "string"
+          }
+        },
+        "writes": 1
+      },
+      "case": {
+        "export": "action",
+        "id": "action-return-and-schedule",
+        "kind": "action"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "label": "ordinary-action"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "0000000000000000000010001folders"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "folderId": {
+                "fieldType": {
+                  "tableName": "folders",
+                  "type": "id"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "action",
+        "id": "action-scoped-folder",
+        "kind": "action"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "bootstrap-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "folderId": "0000000000000000000010001folders"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "probe-error:action"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "action",
+        "id": "action-handler-error",
+        "kind": "action"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Validator error: Expected `number`, got `not-a-number`"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "count": {
+                "fieldType": {
+                  "type": "number"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "action",
+        "id": "action-arg-rejection",
+        "kind": "action"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "count": "not-a-number"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": 1
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 155,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "userId": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": {
+            "type": "number"
+          }
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "internalQuery",
+        "id": "internal-query-indexed-read",
+        "kind": "internalQuery"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "bootstrap-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "userId": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "probe-error:internalQuery"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "internalQuery",
+        "id": "internal-query-handler-error",
+        "kind": "internalQuery"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Validator error: Expected `number`, got `not-a-number`"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "count": {
+                "fieldType": {
+                  "type": "number"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "internalQuery",
+        "id": "internal-query-arg-rejection",
+        "kind": "internalQuery"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "count": "not-a-number"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "Proved ordinary folder"
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 155,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_id"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "folderId": {
+                "fieldType": {
+                  "tableName": "folders",
+                  "type": "id"
+                },
+                "optional": false
+              },
+              "userId": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "internalQuery",
+        "id": "internal-query-scoped-loaded",
+        "kind": "internalQuery"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "bootstrap-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "folderId": "0000000000000000000010001folders",
+          "userId": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": null
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "folders.by_id"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "folderId": {
+                "fieldType": {
+                  "tableName": "folders",
+                  "type": "id"
+                },
+                "optional": false
+              },
+              "userId": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "internalQuery",
+        "id": "internal-query-scoped-missing",
+        "kind": "internalQuery"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "folderId": "19999folders",
+          "userId": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [
+          {
+            "after": {
+              "_creationTime": 1790856000000.002,
+              "_id": "0000000000000000000010002folders",
+              "documentCount": 0,
+              "name": "Added folder",
+              "userId": "https://fixture.invalid|learner"
+            },
+            "at": [
+              "",
+              "folders",
+              "0000000000000000000010002folders"
+            ]
+          }
+        ],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": 2
+        },
+        "queue": [
+          {
+            "after": {
+              "_creationTime": 1790856000000.003,
+              "_id": "000000010003_scheduled_functions",
+              "args": [
+                {}
+              ],
+              "name": "rateLimits:cleanupExpired",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010003_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "rateLimits:cleanupExpired"
+            },
+            "at": [
+              "destination",
+              ":000000010003_scheduled_functions"
+            ]
+          }
+        ],
+        "reads": [
+          {
+            "bytes": 155,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_userId"
+          }
+        ],
+        "scheduled": 1,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "name": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              },
+              "userId": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": {
+            "type": "number"
+          }
+        },
+        "writes": 2
+      },
+      "case": {
+        "export": "internalMutation",
+        "id": "internal-mutation-read-write-schedule",
+        "kind": "internalMutation"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "bootstrap-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "name": "Added folder",
+          "userId": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "probe-error:internalMutation"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "internalMutation",
+        "id": "internal-mutation-handler-error",
+        "kind": "internalMutation"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Validator error: Expected `number`, got `not-a-number`"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "count": {
+                "fieldType": {
+                  "type": "number"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "internalMutation",
+        "id": "internal-mutation-arg-rejection",
+        "kind": "internalMutation"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "count": "not-a-number"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [
+          {
+            "after": "Renamed ordinary folder",
+            "at": [
+              "",
+              "folders",
+              "0000000000000000000010001folders",
+              "name"
+            ],
+            "before": "Proved ordinary folder"
+          }
+        ],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": true
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 155,
+            "component": "",
+            "documents": 1,
+            "range": false,
+            "source": "folders.read_for_write"
+          },
+          {
+            "bytes": 155,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_id"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "folderId": {
+                "fieldType": {
+                  "tableName": "folders",
+                  "type": "id"
+                },
+                "optional": false
+              },
+              "userId": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 1
+      },
+      "case": {
+        "export": "internalMutation",
+        "id": "internal-mutation-scoped-load-before-write",
+        "kind": "internalMutation"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "bootstrap-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "folderId": "0000000000000000000010001folders",
+          "userId": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [
+          {
+            "after": {
+              "_creationTime": 1790856000000,
+              "_id": "0000000000000000000010000folders",
+              "documentCount": 0,
+              "name": "19999messages",
+              "userId": "https://fixture.invalid|learner"
+            },
+            "at": [
+              "",
+              "folders",
+              "0000000000000000000010000folders"
+            ]
+          }
+        ],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": true
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "messageId": {
+                "fieldType": {
+                  "tableName": "messages",
+                  "type": "id"
+                },
+                "optional": false
+              },
+              "userId": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 1
+      },
+      "case": {
+        "export": "internalMutation",
+        "id": "internal-mutation-scoped-unloaded-child",
+        "kind": "internalMutation"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "messageId": "19999messages",
+          "userId": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "ok:ordinary-action"
+        },
+        "queue": [
+          {
+            "after": {
+              "_creationTime": 1790856000000,
+              "_id": "000000010000_scheduled_functions",
+              "args": [
+                {}
+              ],
+              "name": "rateLimits:cleanupExpired",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010000_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "rateLimits:cleanupExpired"
+            },
+            "at": [
+              "destination",
+              ":000000010000_scheduled_functions"
+            ]
+          }
+        ],
+        "reads": [],
+        "scheduled": 1,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "label": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": {
+            "type": "string"
+          }
+        },
+        "writes": 1
+      },
+      "case": {
+        "export": "internalAction",
+        "id": "internal-action-return-and-schedule",
+        "kind": "internalAction"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "label": "ordinary-action"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": "0000000000000000000010001folders"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "folderId": {
+                "fieldType": {
+                  "tableName": "folders",
+                  "type": "id"
+                },
+                "optional": false
+              },
+              "userId": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "internalAction",
+        "id": "internal-action-scoped-folder",
+        "kind": "internalAction"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "bootstrap-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "folderId": "0000000000000000000010001folders",
+          "userId": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "probe-error:internalAction"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "internalAction",
+        "id": "internal-action-handler-error",
+        "kind": "internalAction"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Validator error: Expected `number`, got `not-a-number`"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "count": {
+                "fieldType": {
+                  "type": "number"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "internalAction",
+        "id": "internal-action-arg-rejection",
+        "kind": "internalAction"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "count": "not-a-number"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": 1
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 155,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "userId": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": {
+            "type": "number"
+          }
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "pilotQuery",
+        "id": "pilot-query-indexed-read",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "bootstrap-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "userId": "https://fixture.invalid|learner"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "probe-error:pilotQuery"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "pilotQuery",
+        "id": "pilot-query-handler-error",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Validator error: Expected `number`, got `not-a-number`"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "count": {
+                "fieldType": {
+                  "type": "number"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "pilotQuery",
+        "id": "pilot-query-arg-rejection",
+        "kind": "query"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "count": "not-a-number"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [
+          {
+            "after": {
+              "_creationTime": 1790856000000.002,
+              "_id": "0000000000000000000010002folders",
+              "documentCount": 0,
+              "name": "Added folder",
+              "userId": "https://fixture.invalid|learner"
+            },
+            "at": [
+              "",
+              "folders",
+              "0000000000000000000010002folders"
+            ]
+          }
+        ],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": 2
+        },
+        "queue": [
+          {
+            "after": {
+              "_creationTime": 1790856000000.003,
+              "_id": "000000010003_scheduled_functions",
+              "args": [
+                {}
+              ],
+              "name": "rateLimits:cleanupExpired",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010003_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "rateLimits:cleanupExpired"
+            },
+            "at": [
+              "destination",
+              ":000000010003_scheduled_functions"
+            ]
+          }
+        ],
+        "reads": [
+          {
+            "bytes": 155,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_userId"
+          }
+        ],
+        "scheduled": 1,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "name": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              },
+              "userId": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": {
+            "type": "number"
+          }
+        },
+        "writes": 2
+      },
+      "case": {
+        "export": "pilotMutation",
+        "id": "pilot-mutation-read-write-schedule",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "bootstrap-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "name": "Added folder",
+          "userId": "https://fixture.invalid|learner"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "probe-error:pilotMutation"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "pilotMutation",
+        "id": "pilot-mutation-handler-error",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Validator error: Expected `number`, got `not-a-number`"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "count": {
+                "fieldType": {
+                  "type": "number"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "pilotMutation",
+        "id": "pilot-mutation-arg-rejection",
+        "kind": "mutation"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "count": "not-a-number"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": 1
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 155,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_userId"
+          }
+        ],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "userId": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": {
+            "type": "number"
+          }
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "pilotInternalQuery",
+        "id": "pilot-internal-query-indexed-read",
+        "kind": "internalQuery"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "bootstrap-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "userId": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "probe-error:pilotInternalQuery"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "pilotInternalQuery",
+        "id": "pilot-internal-query-handler-error",
+        "kind": "internalQuery"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Validator error: Expected `number`, got `not-a-number`"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "count": {
+                "fieldType": {
+                  "type": "number"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "pilotInternalQuery",
+        "id": "pilot-internal-query-arg-rejection",
+        "kind": "internalQuery"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "count": "not-a-number"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [
+          {
+            "after": {
+              "_creationTime": 1790856000000.002,
+              "_id": "0000000000000000000010002folders",
+              "documentCount": 0,
+              "name": "Added folder",
+              "userId": "https://fixture.invalid|learner"
+            },
+            "at": [
+              "",
+              "folders",
+              "0000000000000000000010002folders"
+            ]
+          }
+        ],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": 2
+        },
+        "queue": [
+          {
+            "after": {
+              "_creationTime": 1790856000000.003,
+              "_id": "000000010003_scheduled_functions",
+              "args": [
+                {}
+              ],
+              "name": "rateLimits:cleanupExpired",
+              "scheduledTime": 1790856000000,
+              "state": {
+                "kind": "pending"
+              }
+            },
+            "at": [
+              "",
+              "_scheduled_functions",
+              "000000010003_scheduled_functions"
+            ]
+          },
+          {
+            "after": {
+              "componentPath": "",
+              "udfPath": "rateLimits:cleanupExpired"
+            },
+            "at": [
+              "destination",
+              ":000000010003_scheduled_functions"
+            ]
+          }
+        ],
+        "reads": [
+          {
+            "bytes": 155,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_userId"
+          }
+        ],
+        "scheduled": 1,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "name": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              },
+              "userId": {
+                "fieldType": {
+                  "type": "string"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": {
+            "type": "number"
+          }
+        },
+        "writes": 2
+      },
+      "case": {
+        "export": "pilotInternalMutation",
+        "id": "pilot-internal-mutation-read-write-schedule",
+        "kind": "internalMutation"
+      },
+      "initial": {
+        "commitTime": "1790856000000000000",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.001,
+            "nextDocId": 10002,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Proved ordinary folder",
+                  "userId": "https://fixture.invalid|learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "email": "bootstrap-proved@fixture.invalid",
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "name": "Added folder",
+          "userId": "https://fixture.invalid|learner"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "probe-error:pilotInternalMutation"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {}
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "pilotInternalMutation",
+        "id": "pilot-internal-mutation-handler-error",
+        "kind": "internalMutation"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": false,
+        "entered": false,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "Validator error: Expected `number`, got `not-a-number`"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "validators": {
+          "args": {
+            "type": "object",
+            "value": {
+              "count": {
+                "fieldType": {
+                  "type": "number"
+                },
+                "optional": false
+              }
+            }
+          },
+          "returns": null
+        },
+        "writes": 0
+      },
+      "case": {
+        "export": "pilotInternalMutation",
+        "id": "pilot-internal-mutation-arg-rejection",
+        "kind": "internalMutation"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "count": "not-a-number"
+        }
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "ok": true,
+            "status": "ordinary"
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "definePilotRoute",
+        "id": "define-pilot-route-return"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "server/utils/pilot-space-route.ts"
+    },
+    {
+      "base": {
+        "called": true,
+        "entered": true,
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "error",
+          "name": "Error",
+          "value": "probe-route-error"
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "case": {
+        "export": "definePilotRoute",
+        "id": "define-pilot-route-error"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {},
+      "module": "server/utils/pilot-space-route.ts"
+    },
+    {
+      "base": {
         "called": false,
         "entered": false,
         "fields": [],
@@ -1570,6 +4870,243 @@
         }
       ],
       "module": "convex/lib/auth.ts"
+    },
+    {
+      "builders": {
+        "action": "action",
+        "internalAction": "internalAction",
+        "internalMutation": "internalMutation",
+        "internalQuery": "internalQuery",
+        "mutation": "mutation",
+        "pilotInternalMutation": "internalMutation",
+        "pilotInternalQuery": "internalQuery",
+        "pilotMutation": "mutation",
+        "pilotQuery": "query",
+        "query": "query"
+      },
+      "cases": [
+        {
+          "export": "query",
+          "id": "query-indexed-read",
+          "kind": "query"
+        },
+        {
+          "export": "query",
+          "id": "query-handler-error",
+          "kind": "query"
+        },
+        {
+          "export": "query",
+          "id": "query-arg-rejection",
+          "kind": "query"
+        },
+        {
+          "export": "query",
+          "id": "query-scoped-loaded",
+          "kind": "query"
+        },
+        {
+          "export": "query",
+          "id": "query-scoped-missing",
+          "kind": "query"
+        },
+        {
+          "export": "mutation",
+          "id": "mutation-read-write-schedule",
+          "kind": "mutation"
+        },
+        {
+          "export": "mutation",
+          "id": "mutation-handler-error",
+          "kind": "mutation"
+        },
+        {
+          "export": "mutation",
+          "id": "mutation-arg-rejection",
+          "kind": "mutation"
+        },
+        {
+          "export": "mutation",
+          "id": "mutation-scoped-load-before-write",
+          "kind": "mutation"
+        },
+        {
+          "export": "mutation",
+          "id": "mutation-scoped-unloaded-child",
+          "kind": "mutation"
+        },
+        {
+          "export": "action",
+          "id": "action-return-and-schedule",
+          "kind": "action"
+        },
+        {
+          "export": "action",
+          "id": "action-scoped-folder",
+          "kind": "action"
+        },
+        {
+          "export": "action",
+          "id": "action-handler-error",
+          "kind": "action"
+        },
+        {
+          "export": "action",
+          "id": "action-arg-rejection",
+          "kind": "action"
+        },
+        {
+          "export": "internalQuery",
+          "id": "internal-query-indexed-read",
+          "kind": "internalQuery"
+        },
+        {
+          "export": "internalQuery",
+          "id": "internal-query-handler-error",
+          "kind": "internalQuery"
+        },
+        {
+          "export": "internalQuery",
+          "id": "internal-query-arg-rejection",
+          "kind": "internalQuery"
+        },
+        {
+          "export": "internalQuery",
+          "id": "internal-query-scoped-loaded",
+          "kind": "internalQuery"
+        },
+        {
+          "export": "internalQuery",
+          "id": "internal-query-scoped-missing",
+          "kind": "internalQuery"
+        },
+        {
+          "export": "internalMutation",
+          "id": "internal-mutation-read-write-schedule",
+          "kind": "internalMutation"
+        },
+        {
+          "export": "internalMutation",
+          "id": "internal-mutation-handler-error",
+          "kind": "internalMutation"
+        },
+        {
+          "export": "internalMutation",
+          "id": "internal-mutation-arg-rejection",
+          "kind": "internalMutation"
+        },
+        {
+          "export": "internalMutation",
+          "id": "internal-mutation-scoped-load-before-write",
+          "kind": "internalMutation"
+        },
+        {
+          "export": "internalMutation",
+          "id": "internal-mutation-scoped-unloaded-child",
+          "kind": "internalMutation"
+        },
+        {
+          "export": "internalAction",
+          "id": "internal-action-return-and-schedule",
+          "kind": "internalAction"
+        },
+        {
+          "export": "internalAction",
+          "id": "internal-action-scoped-folder",
+          "kind": "internalAction"
+        },
+        {
+          "export": "internalAction",
+          "id": "internal-action-handler-error",
+          "kind": "internalAction"
+        },
+        {
+          "export": "internalAction",
+          "id": "internal-action-arg-rejection",
+          "kind": "internalAction"
+        },
+        {
+          "export": "pilotQuery",
+          "id": "pilot-query-indexed-read",
+          "kind": "query"
+        },
+        {
+          "export": "pilotQuery",
+          "id": "pilot-query-handler-error",
+          "kind": "query"
+        },
+        {
+          "export": "pilotQuery",
+          "id": "pilot-query-arg-rejection",
+          "kind": "query"
+        },
+        {
+          "export": "pilotMutation",
+          "id": "pilot-mutation-read-write-schedule",
+          "kind": "mutation"
+        },
+        {
+          "export": "pilotMutation",
+          "id": "pilot-mutation-handler-error",
+          "kind": "mutation"
+        },
+        {
+          "export": "pilotMutation",
+          "id": "pilot-mutation-arg-rejection",
+          "kind": "mutation"
+        },
+        {
+          "export": "pilotInternalQuery",
+          "id": "pilot-internal-query-indexed-read",
+          "kind": "internalQuery"
+        },
+        {
+          "export": "pilotInternalQuery",
+          "id": "pilot-internal-query-handler-error",
+          "kind": "internalQuery"
+        },
+        {
+          "export": "pilotInternalQuery",
+          "id": "pilot-internal-query-arg-rejection",
+          "kind": "internalQuery"
+        },
+        {
+          "export": "pilotInternalMutation",
+          "id": "pilot-internal-mutation-read-write-schedule",
+          "kind": "internalMutation"
+        },
+        {
+          "export": "pilotInternalMutation",
+          "id": "pilot-internal-mutation-handler-error",
+          "kind": "internalMutation"
+        },
+        {
+          "export": "pilotInternalMutation",
+          "id": "pilot-internal-mutation-arg-rejection",
+          "kind": "internalMutation"
+        }
+      ],
+      "extraRead": {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      "module": "convex/lib/pilotSpaceFunctions.ts"
+    },
+    {
+      "cases": [
+        {
+          "export": "definePilotRoute",
+          "id": "define-pilot-route-return"
+        },
+        {
+          "export": "definePilotRoute",
+          "id": "define-pilot-route-error"
+        }
+      ],
+      "module": "server/utils/pilot-space-route.ts",
+      "routeWrappers": [
+        "definePilotRoute"
+      ]
     },
     {
       "cases": [
@@ -2359,7 +5896,7 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "980fd05aa84af6134f035dd5b63ce2e38b3d6c5393344f89388d5b16a8efe30e",
+      "argsDigest": "d2ae6f92daabe96992d81b9ad6787e6340882fabae10a59742812390f8e8aeba",
       "component": "",
       "functionKind": "query",
       "id": "convex:audioOverviewJobs:getStepContext",
@@ -2425,7 +5962,7 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "6e82e8b7edc846663597dea6137f0c9de91483c046d673d88fe34f6a980c66f8",
+      "argsDigest": "50b049c831af9ee90eda188e1449ef58e70c400891ab3ef0d90bad8013723589",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:audioOverviewJobs:request",
@@ -3910,7 +7447,7 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "38bdf286ed27a9604eae82389242a548d1469e89bf51c5ead7f9eb1ff4406edc",
+      "argsDigest": "5968eee8283f9ba82968aab60a571a3e3cffb2ed293e1a50c0c476a620477464",
       "component": "",
       "functionKind": "query",
       "id": "convex:courseSections:getOfflineCachePayload",
@@ -3921,7 +7458,7 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "8fa56a390cceb5eafe0b7f82897670f2ebcadd875eccee93c2c79870b15647b8",
+      "argsDigest": "813c9c557f06a12eb426fe29823f3a0fc16071d96242c2866c48182c852ad0fa",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:courseSections:getOfflineCachePayloadDelivery",
@@ -4306,7 +7843,7 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "03788e9f3f20398a0a78f7bc083365dbd9c8a07f0746097a369cca1337f99bf2",
+      "argsDigest": "a5de226ed14bb65cf8817930de8adbf35e0b15b14ebf7d092517d7d484ac05ff",
       "component": "",
       "functionKind": "query",
       "id": "convex:dataExport:getUserDataPage",
@@ -4345,6 +7882,17 @@
       "id": "convex:documentActions:performCleanupAttempt",
       "kind": "convex",
       "path": "documentActions:performCleanupAttempt",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/documentActions.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "5156e6f1493ffd4fa88b1e484b8ba7e2d2f343f9f757d2e0cc98fc16f6064a3b",
+      "component": "",
+      "functionKind": "action",
+      "id": "convex:documentActions:performPilotCleanupAttempt",
+      "kind": "convex",
+      "path": "documentActions:performPilotCleanupAttempt",
       "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
       "source": "convex/documentActions.ts",
       "visibility": "internal"
@@ -4400,6 +7948,17 @@
       "id": "convex:documents:assignDocumentIndexJob",
       "kind": "convex",
       "path": "documents:assignDocumentIndexJob",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/documents.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "f7becbddd90fade4dd6bd6c4230606d58c48d1656d72c1edd47e0e38180c1162",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:documents:commitIngestionFailure",
+      "kind": "convex",
+      "path": "documents:commitIngestionFailure",
       "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
       "source": "convex/documents.ts",
       "visibility": "internal"
@@ -4570,7 +8129,7 @@
       "visibility": "internal"
     },
     {
-      "argsDigest": "54b95bc491c0ac5349e5ea99b06fbb5f4aa4e57567b22230d7d7f2a124e295b8",
+      "argsDigest": "ada050db260d7d03e98a50dfeefccccecec77ed94470b2f9a9f1555813185ff1",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:documents:updateDocumentStatus",
@@ -4889,7 +8448,7 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "6f90cb0b6c50ae8af999c7718d541be8d16984fb96312abfaeef9cee25534d72",
+      "argsDigest": "dbfe4707e04244f51821172560aaf6558da94ee8af18e1dd6c37d45efceae30f",
       "component": "",
       "functionKind": "query",
       "id": "convex:folders:resolveScope",
@@ -4898,6 +8457,28 @@
       "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
       "source": "convex/folders.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "002b148dd9be573eea99ad31b8f58c0ed0091270ea27ac68e1cc80e71f4a0f6f",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:folders:resumeStaleFolderDeletionJobs",
+      "kind": "convex",
+      "path": "folders:resumeStaleFolderDeletionJobs",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/folders.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "2cff2d5dc0038969a95f9de7c7f9604685e65f26519757d7231b74fa2fc35289",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:folders:runFolderDeletionBatch",
+      "kind": "convex",
+      "path": "folders:runFolderDeletionBatch",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/folders.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "734d56d172606de49ba9c326e74ecf4f83f43539b5131dbb949a1698ec59ff0b",
@@ -5230,7 +8811,7 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "64fb0d3f2b2d2554f28f8612028c6e04348fc6cb1d9951966810cde60714b9ef",
+      "argsDigest": "e01cb8416cb9638b0071e408de69f4de4669a57605ff038b4b699571574acbad",
       "component": "",
       "functionKind": "action",
       "id": "convex:learnAdaptive:submitResponse",
@@ -5296,7 +8877,7 @@
       "visibility": "internal"
     },
     {
-      "argsDigest": "ce915ad7f3bd85081cd47de4805893eeb839f4772adfb97fa981c68027a517d4",
+      "argsDigest": "8d86e869fb35c24254e9c3614adc9fe42e0af1399c53bb8666a7a2afc3f624fc",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnAdaptiveCanvas:attachReadySession",
@@ -5307,7 +8888,29 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "bda3bfb69f5f4a39ac39222c3c8d34d98a4695291af8eb1a48edd28a25272371",
+      "argsDigest": "8d86e869fb35c24254e9c3614adc9fe42e0af1399c53bb8666a7a2afc3f624fc",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnAdaptiveCanvas:attachWithinBudget",
+      "kind": "convex",
+      "path": "learnAdaptiveCanvas:attachWithinBudget",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnAdaptiveCanvas.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "f52b62849c0f917e99dd6b4c34e852e0ed00842305123033f989c2dd4f41b755",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnAdaptiveCanvas:deliverCanvasWithinBudget",
+      "kind": "convex",
+      "path": "learnAdaptiveCanvas:deliverCanvasWithinBudget",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnAdaptiveCanvas.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "fd65cebdb0236185b802b12315ee1519c276477279510bb43a6af8b088909801",
       "component": "",
       "functionKind": "query",
       "id": "convex:learnAdaptiveCanvas:getCanvas",
@@ -5318,7 +8921,7 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "eb483c0c215febb2d471c34fb4b1497ab6765ee291b507e670b4aee5e169d192",
+      "argsDigest": "f52b62849c0f917e99dd6b4c34e852e0ed00842305123033f989c2dd4f41b755",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnAdaptiveCanvas:getCanvasDelivery",
@@ -5340,18 +8943,18 @@
       "visibility": "internal"
     },
     {
-      "argsDigest": "002b148dd9be573eea99ad31b8f58c0ed0091270ea27ac68e1cc80e71f4a0f6f",
+      "argsDigest": "22da042fcecfacdc2596b7008636e00d2dea553a0c4e578694a6200eea557daf",
       "component": "",
       "functionKind": "query",
       "id": "convex:learnAdaptiveCanvas:listDueChecks",
       "kind": "convex",
       "path": "learnAdaptiveCanvas:listDueChecks",
-      "returnsDigest": "67bce13266e2b4213b9b31dc8331f8c3ab972eb8d7e1cbff0d93a2030654988c",
+      "returnsDigest": "d324409be16ab2fc0c7c2bc72ce5e8c2fcbed2fba93de20e9846b1c3953c24d2",
       "source": "convex/learnAdaptiveCanvas.ts",
       "visibility": "public"
     },
     {
-      "argsDigest": "ce915ad7f3bd85081cd47de4805893eeb839f4772adfb97fa981c68027a517d4",
+      "argsDigest": "8d86e869fb35c24254e9c3614adc9fe42e0af1399c53bb8666a7a2afc3f624fc",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnAdaptiveCanvas:prepareCanvasSession",
@@ -5360,6 +8963,17 @@
       "returnsDigest": "f6a1bd69ca7baee033130703c48f689322d7b2a450c3e92fbbfec8acadb62705",
       "source": "convex/learnAdaptiveCanvas.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "8d86e869fb35c24254e9c3614adc9fe42e0af1399c53bb8666a7a2afc3f624fc",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnAdaptiveCanvas:prepareCanvasWithinBudget",
+      "kind": "convex",
+      "path": "learnAdaptiveCanvas:prepareCanvasWithinBudget",
+      "returnsDigest": "f6a1bd69ca7baee033130703c48f689322d7b2a450c3e92fbbfec8acadb62705",
+      "source": "convex/learnAdaptiveCanvas.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "62d4f33e8f52b58d61af061c221c6dccf7ca0cee2b18e111f7a19866c7c54a6f",
@@ -5395,7 +9009,18 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "a858f08c619d5a781ea5b6e2c735ac41f11abe50ca118ee5eb5b87733e3cf10c",
+      "argsDigest": "967672ffa738fbbcd8574f9e9c28453769e1269194477838cd1a9042efeebd95",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnAdaptiveCanvas:startCanvasWithinBudget",
+      "kind": "convex",
+      "path": "learnAdaptiveCanvas:startCanvasWithinBudget",
+      "returnsDigest": "ca6899582b90275168ed5a102d6b5902131c9ae21a7ebe1ced6eb690fcb5daea",
+      "source": "convex/learnAdaptiveCanvas.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "e631f7b498ae888c9ada2e22dd96bb8f9eb7f54756e158494cae6562d14b8c58",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnAdaptiveCanvas:submitCanvasResponse",
@@ -5404,6 +9029,17 @@
       "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
       "source": "convex/learnAdaptiveCanvas.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "e631f7b498ae888c9ada2e22dd96bb8f9eb7f54756e158494cae6562d14b8c58",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnAdaptiveCanvas:submitCanvasWithinBudget",
+      "kind": "convex",
+      "path": "learnAdaptiveCanvas:submitCanvasWithinBudget",
+      "returnsDigest": "18e12bece5e74ee8a13851bb3434e0aef1ab8017e575d83351ebc05b2e04ff54",
+      "source": "convex/learnAdaptiveCanvas.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "a4cf9ada88deb8781b4fb4f3224e7323ed9e794319dbe79101dfcae0284a36e1",
@@ -5714,6 +9350,17 @@
       "visibility": "public"
     },
     {
+      "argsDigest": "002b148dd9be573eea99ad31b8f58c0ed0091270ea27ac68e1cc80e71f4a0f6f",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Access:recordTodayDeliveryCoverage",
+      "kind": "convex",
+      "path": "learnV2Access:recordTodayDeliveryCoverage",
+      "returnsDigest": "75efe9fd54813dbdccc24c7ebc3b863d6cab83b96fcd14117837f8c762986ad3",
+      "source": "convex/learnV2Access.ts",
+      "visibility": "internal"
+    },
+    {
       "argsDigest": "667ad3fea1f6e6c08d8379b4344e307b5d109199d34eae3d373995510db739b3",
       "component": "",
       "functionKind": "mutation",
@@ -5721,6 +9368,17 @@
       "kind": "convex",
       "path": "learnV2Access:setCohortEntitlement",
       "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2Access.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "110fb084f1a8c68068707bc6b3dc5638b9bb7f90ab2219eff6bda5acd7ef42cf",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Access:setTodayDeliveryAvailability",
+      "kind": "convex",
+      "path": "learnV2Access:setTodayDeliveryAvailability",
+      "returnsDigest": "110fb084f1a8c68068707bc6b3dc5638b9bb7f90ab2219eff6bda5acd7ef42cf",
       "source": "convex/learnV2Access.ts",
       "visibility": "internal"
     },
@@ -5758,6 +9416,28 @@
       "visibility": "internal"
     },
     {
+      "argsDigest": "9ceb73ebe993b700a73ce087420f8b72307fd0cca87f6539e6fb888a59b00670",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Assessments:deliverAssessmentStateWithinBudget",
+      "kind": "convex",
+      "path": "learnV2Assessments:deliverAssessmentStateWithinBudget",
+      "returnsDigest": "415a150cd43823ba7c391230b5a2e981bdee56bdc2714a20b84134bd5b51f194",
+      "source": "convex/learnV2Assessments.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "9ceb73ebe993b700a73ce087420f8b72307fd0cca87f6539e6fb888a59b00670",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Assessments:deliverAssessmentWithinBudget",
+      "kind": "convex",
+      "path": "learnV2Assessments:deliverAssessmentWithinBudget",
+      "returnsDigest": "59a5b3aee75cf2f91016a865915d67d58be9ef24320d1121c02785b5df92c8ea",
+      "source": "convex/learnV2Assessments.ts",
+      "visibility": "internal"
+    },
+    {
       "argsDigest": "5ecb57bc2339a7191b8811a00626bcc672e65e294b5f2e888e479a2d786d487b",
       "component": "",
       "functionKind": "query",
@@ -5769,6 +9449,17 @@
       "visibility": "public"
     },
     {
+      "argsDigest": "9ceb73ebe993b700a73ce087420f8b72307fd0cca87f6539e6fb888a59b00670",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Assessments:getAssessmentDelivery",
+      "kind": "convex",
+      "path": "learnV2Assessments:getAssessmentDelivery",
+      "returnsDigest": "59a5b3aee75cf2f91016a865915d67d58be9ef24320d1121c02785b5df92c8ea",
+      "source": "convex/learnV2Assessments.ts",
+      "visibility": "public"
+    },
+    {
       "argsDigest": "5ecb57bc2339a7191b8811a00626bcc672e65e294b5f2e888e479a2d786d487b",
       "component": "",
       "functionKind": "query",
@@ -5776,6 +9467,17 @@
       "kind": "convex",
       "path": "learnV2Assessments:getAssessmentState",
       "returnsDigest": "30da0b3523e65ae46af870d06c41a0f3a5bf85360617c744f92b999fedbc09b5",
+      "source": "convex/learnV2Assessments.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "9ceb73ebe993b700a73ce087420f8b72307fd0cca87f6539e6fb888a59b00670",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Assessments:getAssessmentStateDelivery",
+      "kind": "convex",
+      "path": "learnV2Assessments:getAssessmentStateDelivery",
+      "returnsDigest": "415a150cd43823ba7c391230b5a2e981bdee56bdc2714a20b84134bd5b51f194",
       "source": "convex/learnV2Assessments.ts",
       "visibility": "public"
     },
@@ -5797,7 +9499,7 @@
       "id": "convex:learnV2Assessments:getPostSealTeaching",
       "kind": "convex",
       "path": "learnV2Assessments:getPostSealTeaching",
-      "returnsDigest": "2a36559a9ad01298fa028eb42aab15a8c66151773ce662d3de611f6229d57cc9",
+      "returnsDigest": "397a87e1ba9db77a4063c70a5c593971ec5b4328ecb9196bed8fc50ebdb6868c",
       "source": "convex/learnV2Assessments.ts",
       "visibility": "public"
     },
@@ -5813,13 +9515,24 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "d85f71451c7cf80d8b36b231f30cffca474707c1a84a9bc3a9af61cbe6c7340b",
+      "argsDigest": "e03c87bb7942a32a33d6abcdd99655625140c054d38dc04bb6a564b1a1636540",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Assessments:grantWithinBudget",
+      "kind": "convex",
+      "path": "learnV2Assessments:grantWithinBudget",
+      "returnsDigest": "97021cf411dc2739f4af5e590619d614a79e84628169ea40a2314830bd473bc1",
+      "source": "convex/learnV2Assessments.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "8d5d2178b2d48cdbeb3a7152781c14883bb635270949c1eeddd43b40e90d7d4d",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2Assistance:admitHelp",
       "kind": "convex",
       "path": "learnV2Assistance:admitHelp",
-      "returnsDigest": "534a42336c9296796ef24d8cee23f741a49a11777970e65aaca57087d99de861",
+      "returnsDigest": "73c66fc44b3d82a8c7b7981d2d87c5cff740f761290a6fc5e92d6d4ec5590694",
       "source": "convex/learnV2Assistance.ts",
       "visibility": "public"
     },
@@ -5835,24 +9548,35 @@
       "visibility": "public"
     },
     {
+      "argsDigest": "40ac4b185916de3b0071cf6d3304e3f937f65ca622e9218d26fb66edf67f9922",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Assistance:authorizeFileChat",
+      "kind": "convex",
+      "path": "learnV2Assistance:authorizeFileChat",
+      "returnsDigest": "5b262a911ffbde7f65b9bb7d76f18e59191e4283223b01ecdfcb20ce66c8c101",
+      "source": "convex/learnV2Assistance.ts",
+      "visibility": "public"
+    },
+    {
       "argsDigest": "cbd98a1eafb517b23b7656107e50947bb81844cfdff7341c86cf8e309473cc66",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2Assistance:authorizePracticeAssistance",
       "kind": "convex",
       "path": "learnV2Assistance:authorizePracticeAssistance",
-      "returnsDigest": "13daf70f42795503a61ac24d25b88021631bb072a0f9f96fc7e57e2bdc6ee24f",
+      "returnsDigest": "7e66a3f65ec104af1a4d58bdf379e78c40413586418b8c73fc6de8d5da45b9dd",
       "source": "convex/learnV2Assistance.ts",
       "visibility": "public"
     },
     {
-      "argsDigest": "d85f71451c7cf80d8b36b231f30cffca474707c1a84a9bc3a9af61cbe6c7340b",
+      "argsDigest": "dc4b6492b824bc29180023fc1daa425f14f4a89d6eecf4fa9ee4122973525d02",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2Assistance:deliverHelp",
       "kind": "convex",
       "path": "learnV2Assistance:deliverHelp",
-      "returnsDigest": "534a42336c9296796ef24d8cee23f741a49a11777970e65aaca57087d99de861",
+      "returnsDigest": "73c66fc44b3d82a8c7b7981d2d87c5cff740f761290a6fc5e92d6d4ec5590694",
       "source": "convex/learnV2Assistance.ts",
       "visibility": "public"
     },
@@ -6440,13 +10164,35 @@
       "visibility": "public"
     },
     {
+      "argsDigest": "6201fd1e6cea5402fa18aff79c72859f0277c6fe337b6fd78feaa67bca1f843d",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Journey:deliverCurrentMissionWithinBudget",
+      "kind": "convex",
+      "path": "learnV2Journey:deliverCurrentMissionWithinBudget",
+      "returnsDigest": "e29e35955538b43759ffab001275783a8c2db549366e08bca4d42423ae678f23",
+      "source": "convex/learnV2Journey.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "ed1f53a4927c0b42f71e573ef08f6e286d167af4c4df885096ac5be757f10003",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Journey:deliverMissionWithinBudget",
+      "kind": "convex",
+      "path": "learnV2Journey:deliverMissionWithinBudget",
+      "returnsDigest": "e29e35955538b43759ffab001275783a8c2db549366e08bca4d42423ae678f23",
+      "source": "convex/learnV2Journey.ts",
+      "visibility": "internal"
+    },
+    {
       "argsDigest": "002b148dd9be573eea99ad31b8f58c0ed0091270ea27ac68e1cc80e71f4a0f6f",
       "component": "",
       "functionKind": "query",
       "id": "convex:learnV2Journey:getCurrentMission",
       "kind": "convex",
       "path": "learnV2Journey:getCurrentMission",
-      "returnsDigest": "48b726fcc2930885f398c4771733d3d1b9fa9c3f92b12d8e8117b2170a069d92",
+      "returnsDigest": "19bc7146a325817c71d220f4878b1e9171c8745940199ce5de1eb952cff905e0",
       "source": "convex/learnV2Journey.ts",
       "visibility": "public"
     },
@@ -6457,7 +10203,7 @@
       "id": "convex:learnV2Journey:getCurrentMissionDelivery",
       "kind": "convex",
       "path": "learnV2Journey:getCurrentMissionDelivery",
-      "returnsDigest": "abe69bc86b16d15423302c5bd9626f252c8c255b2f8e4bc62e49efff3efd85af",
+      "returnsDigest": "e29e35955538b43759ffab001275783a8c2db549366e08bca4d42423ae678f23",
       "source": "convex/learnV2Journey.ts",
       "visibility": "public"
     },
@@ -6468,7 +10214,7 @@
       "id": "convex:learnV2Journey:getMission",
       "kind": "convex",
       "path": "learnV2Journey:getMission",
-      "returnsDigest": "48b726fcc2930885f398c4771733d3d1b9fa9c3f92b12d8e8117b2170a069d92",
+      "returnsDigest": "19bc7146a325817c71d220f4878b1e9171c8745940199ce5de1eb952cff905e0",
       "source": "convex/learnV2Journey.ts",
       "visibility": "public"
     },
@@ -6479,7 +10225,7 @@
       "id": "convex:learnV2Journey:getMissionDelivery",
       "kind": "convex",
       "path": "learnV2Journey:getMissionDelivery",
-      "returnsDigest": "abe69bc86b16d15423302c5bd9626f252c8c255b2f8e4bc62e49efff3efd85af",
+      "returnsDigest": "e29e35955538b43759ffab001275783a8c2db549366e08bca4d42423ae678f23",
       "source": "convex/learnV2Journey.ts",
       "visibility": "public"
     },
@@ -6490,7 +10236,7 @@
       "id": "convex:learnV2Journey:getSessionCandidate",
       "kind": "convex",
       "path": "learnV2Journey:getSessionCandidate",
-      "returnsDigest": "f65e27569589d53370e03a2f028d030a975f950e012efe4b179699add1bdd443",
+      "returnsDigest": "4476ac4e495690a5dd5a355e9283b3c42089f43298bbda255311a6cd7c7dcf9b",
       "source": "convex/learnV2Journey.ts",
       "visibility": "public"
     },
@@ -6501,7 +10247,7 @@
       "id": "convex:learnV2Journey:listHub",
       "kind": "convex",
       "path": "learnV2Journey:listHub",
-      "returnsDigest": "b0369015eb9e5de58e2ab91f6258e8b18fd7d6bc8a6634ac23c2162cc123127d",
+      "returnsDigest": "b45848a8b954d6013984b5425197cbb7c3bb2107f0ed7cab1be3ac9ddeb4d782",
       "source": "convex/learnV2Journey.ts",
       "visibility": "public"
     },
@@ -6726,15 +10472,59 @@
       "visibility": "internal"
     },
     {
+      "argsDigest": "cfbd57366f856761f0b7eca675112797692bca59a1b421e618640978d7a90a26",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Mastery:acceptCompatibilityWithinBudget",
+      "kind": "convex",
+      "path": "learnV2Mastery:acceptCompatibilityWithinBudget",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2Mastery.ts",
+      "visibility": "internal"
+    },
+    {
       "argsDigest": "fb44ccd6d3cdb79af7c30599824df8e72c9bf93bebbfc5d1d938aefe2beaee16",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2Mastery:acceptMasterySubmission",
       "kind": "convex",
       "path": "learnV2Mastery:acceptMasterySubmission",
-      "returnsDigest": "e4b3786d88b95e742dac279e5ec95b8fcb259b93c9c392c68b7622f59f531cc7",
+      "returnsDigest": "18e12bece5e74ee8a13851bb3434e0aef1ab8017e575d83351ebc05b2e04ff54",
       "source": "convex/learnV2Mastery.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "8f45c9a76b9bd4487aed76c996087d9a9c2d54f2b3273f1b5ffe526d8b4a3828",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Mastery:acceptMasteryWithinBudget",
+      "kind": "convex",
+      "path": "learnV2Mastery:acceptMasteryWithinBudget",
+      "returnsDigest": "18e12bece5e74ee8a13851bb3434e0aef1ab8017e575d83351ebc05b2e04ff54",
+      "source": "convex/learnV2Mastery.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "81bed690f2214d7989989f4634386f47fb88a0d09b6f0dbebe9e011f1b986fcd",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Mastery:acceptStoredTodayMasterySubmission",
+      "kind": "convex",
+      "path": "learnV2Mastery:acceptStoredTodayMasterySubmission",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2Mastery.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "81bed690f2214d7989989f4634386f47fb88a0d09b6f0dbebe9e011f1b986fcd",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Mastery:acceptStoredTodayWithinBudget",
+      "kind": "convex",
+      "path": "learnV2Mastery:acceptStoredTodayWithinBudget",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2Mastery.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "ee67a2c29edb710d9f79469510998246f58010424b23f02d8d300159650bee3f",
@@ -6869,7 +10659,7 @@
       "visibility": "internal"
     },
     {
-      "argsDigest": "74cdaa380eeb40df10905bba3e47be08caf8c0d4d1386f02cfee73526b7d45b7",
+      "argsDigest": "45c07886203b0730216a1048ee4f500bfebcf80a57afa215744a0b3f6b5d0acb",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2Mastery:recordAssistanceUse",
@@ -6946,7 +10736,7 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "dbe2430f29b8aa1795929a93cfce7a4af6b9c1653afa1ff23cec960232560bfb",
+      "argsDigest": "b1621918a3db8206f1c41909304a4ddaf6f94ffcea48cf5ab96da4bae334279e",
       "component": "",
       "functionKind": "action",
       "id": "convex:learnV2Mastery:submitMasteryAttempt",
@@ -6968,7 +10758,7 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "12a69f31ff9e9c5a90eb667a5fea6789b30ee730f00a0d4b17c569be68f12e9e",
+      "argsDigest": "282f624396dfbbdaefafdecabebeef56aa6a004b298792eb3a39e1a29ea8ab66",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2MeasurementDueWork:applyDelayedCheckWork",
@@ -6979,7 +10769,40 @@
       "visibility": "internal"
     },
     {
-      "argsDigest": "6f8152eaccfe8a397f0fc041193938de8550d9ed17db5aeb1a5374c100d48ab8",
+      "argsDigest": "a154622e3326e97ffba79a576f1c7dc58c5b99e2c90d2029b3bdae245f1ad191",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2MeasurementDueWork:applyTodayAuthorityChange",
+      "kind": "convex",
+      "path": "learnV2MeasurementDueWork:applyTodayAuthorityChange",
+      "returnsDigest": "75efe9fd54813dbdccc24c7ebc3b863d6cab83b96fcd14117837f8c762986ad3",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "e0ae063a93048f9641a3775e8cda5f581919ff9530fb73a27ab8609230f0da62",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2MeasurementDueWork:closeInvalidatedTodayAdmission",
+      "kind": "convex",
+      "path": "learnV2MeasurementDueWork:closeInvalidatedTodayAdmission",
+      "returnsDigest": "75efe9fd54813dbdccc24c7ebc3b863d6cab83b96fcd14117837f8c762986ad3",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "95b66f5b5366b1e38fd6f7f6e0b5ffc262fe60706a153e60c4ea0d8f83ef4d7a",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2MeasurementDueWork:closeLegacyDelayedCheck",
+      "kind": "convex",
+      "path": "learnV2MeasurementDueWork:closeLegacyDelayedCheck",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "e17ecac115943971a6908a6773809868251d8a05cdb76fed42a74780d14ef829",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2MeasurementDueWork:continueDelayedCheckSweep",
@@ -6990,13 +10813,24 @@
       "visibility": "internal"
     },
     {
+      "argsDigest": "7d1b85ac476c3f6e0317ec0153069ad869fcba0b3fb68ee320ffd187b16657ef",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep",
+      "kind": "convex",
+      "path": "learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "visibility": "internal"
+    },
+    {
       "argsDigest": "a9299804e8533d26b12530ee6766f4a2cbc8fde4189d4efea10db2cc6885160f",
       "component": "",
       "functionKind": "query",
       "id": "convex:learnV2MeasurementDueWork:listDelayedCheckFaults",
       "kind": "convex",
       "path": "learnV2MeasurementDueWork:listDelayedCheckFaults",
-      "returnsDigest": "c719baf391c4586b60603751744c7d8894a4346b2803de60e9c23690e7f9c160",
+      "returnsDigest": "dbb0d662231f7087467a53649c988111596994672e80a6451bc9c337f47728c9",
       "source": "convex/learnV2MeasurementDueWork.ts",
       "visibility": "internal"
     },
@@ -7012,12 +10846,34 @@
       "visibility": "internal"
     },
     {
-      "argsDigest": "12a69f31ff9e9c5a90eb667a5fea6789b30ee730f00a0d4b17c569be68f12e9e",
+      "argsDigest": "60e62405e6619ff333d77361efce52dc1915c1b32cda42687d9edcf1bcce5060",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2MeasurementDueWork:materializeEligibilityWithinBudget",
+      "kind": "convex",
+      "path": "learnV2MeasurementDueWork:materializeEligibilityWithinBudget",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "282f624396dfbbdaefafdecabebeef56aa6a004b298792eb3a39e1a29ea8ab66",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2MeasurementDueWork:processDelayedCheckWork",
       "kind": "convex",
       "path": "learnV2MeasurementDueWork:processDelayedCheckWork",
+      "returnsDigest": "75efe9fd54813dbdccc24c7ebc3b863d6cab83b96fcd14117837f8c762986ad3",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "86ddad68c4b880e159b3e2056cdc5a81407548b7a152bdc365eb25f6b19f153b",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2MeasurementDueWork:processTodayWorkBatch",
+      "kind": "convex",
+      "path": "learnV2MeasurementDueWork:processTodayWorkBatch",
       "returnsDigest": "75efe9fd54813dbdccc24c7ebc3b863d6cab83b96fcd14117837f8c762986ad3",
       "source": "convex/learnV2MeasurementDueWork.ts",
       "visibility": "internal"
@@ -7034,6 +10890,39 @@
       "visibility": "internal"
     },
     {
+      "argsDigest": "e4a62c1485d063a45b915167152292483ab11aedde82cab0a20b3ebefd0d93fb",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2MeasurementDueWork:retireVoidCheckWork",
+      "kind": "convex",
+      "path": "learnV2MeasurementDueWork:retireVoidCheckWork",
+      "returnsDigest": "75efe9fd54813dbdccc24c7ebc3b863d6cab83b96fcd14117837f8c762986ad3",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "e99b89463d07d02ae75a02f5e849bdb331d44bd34c8d9c0dbe2f1f01986913ab",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2MeasurementDueWork:retryAdmissionWithinBudget",
+      "kind": "convex",
+      "path": "learnV2MeasurementDueWork:retryAdmissionWithinBudget",
+      "returnsDigest": "75efe9fd54813dbdccc24c7ebc3b863d6cab83b96fcd14117837f8c762986ad3",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "e99b89463d07d02ae75a02f5e849bdb331d44bd34c8d9c0dbe2f1f01986913ab",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2MeasurementDueWork:retryTodayCheckAdmission",
+      "kind": "convex",
+      "path": "learnV2MeasurementDueWork:retryTodayCheckAdmission",
+      "returnsDigest": "75efe9fd54813dbdccc24c7ebc3b863d6cab83b96fcd14117837f8c762986ad3",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "visibility": "internal"
+    },
+    {
       "argsDigest": "002b148dd9be573eea99ad31b8f58c0ed0091270ea27ac68e1cc80e71f4a0f6f",
       "component": "",
       "functionKind": "mutation",
@@ -7045,7 +10934,7 @@
       "visibility": "internal"
     },
     {
-      "argsDigest": "87fbd380ac9cd87b30130736e56bfbe44db7b5c624400ca570830c84578cefcf",
+      "argsDigest": "5e968ad865ea3bf6e01a6b41aab36a69f0498640066a2180e7440bbaeae061db",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2MeasurementItems:beginFamilyGeneration",
@@ -7144,7 +11033,7 @@
       "visibility": "internal"
     },
     {
-      "argsDigest": "cecf70eb484ba76ab86f737b07b040a90604b529ef00e110418e1b8a2bd282be",
+      "argsDigest": "f8aa1fb1592aae386acb2f6e0f4a821e844fde9d599391be9e0a9f7b23c08f43",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2MeasurementReports:commitBuildBatch",
@@ -7183,7 +11072,7 @@
       "id": "convex:learnV2MeasurementReports:downloadReportPage",
       "kind": "convex",
       "path": "learnV2MeasurementReports:downloadReportPage",
-      "returnsDigest": "0d611fe197785acde468697a0b72895535644613a4fef21b76734a3b0823bbd0",
+      "returnsDigest": "438c7c02557a1511b74ce6723865af074dca76f8e487c27dc358f9f0b6443521",
       "source": "convex/learnV2MeasurementReports.ts",
       "visibility": "public"
     },
@@ -7194,7 +11083,7 @@
       "id": "convex:learnV2MeasurementReports:exportAggregateReport",
       "kind": "convex",
       "path": "learnV2MeasurementReports:exportAggregateReport",
-      "returnsDigest": "0d611fe197785acde468697a0b72895535644613a4fef21b76734a3b0823bbd0",
+      "returnsDigest": "438c7c02557a1511b74ce6723865af074dca76f8e487c27dc358f9f0b6443521",
       "source": "convex/learnV2MeasurementReports.ts",
       "visibility": "public"
     },
@@ -7205,7 +11094,7 @@
       "id": "convex:learnV2MeasurementReports:exportReportPage",
       "kind": "convex",
       "path": "learnV2MeasurementReports:exportReportPage",
-      "returnsDigest": "0d611fe197785acde468697a0b72895535644613a4fef21b76734a3b0823bbd0",
+      "returnsDigest": "438c7c02557a1511b74ce6723865af074dca76f8e487c27dc358f9f0b6443521",
       "source": "convex/learnV2MeasurementReports.ts",
       "visibility": "public"
     },
@@ -7238,7 +11127,7 @@
       "id": "convex:learnV2MeasurementReports:getReport",
       "kind": "convex",
       "path": "learnV2MeasurementReports:getReport",
-      "returnsDigest": "f6429dacbe44a0e4d62b384acae28eafc2290455044837c04f7bcc2f2d5a5bbd",
+      "returnsDigest": "e32c50ff09eb3c391312556926e13409fb699508cda1a794dec21c19eb45de7d",
       "source": "convex/learnV2MeasurementReports.ts",
       "visibility": "public"
     },
@@ -7249,7 +11138,7 @@
       "id": "convex:learnV2MeasurementReports:getReportCells",
       "kind": "convex",
       "path": "learnV2MeasurementReports:getReportCells",
-      "returnsDigest": "6604406aa9b4c19a199db7e56ffaf0dceaf7d4a77defc8e46f59a2f4cea041ad",
+      "returnsDigest": "3955fa5bf6a52044d8ddaad8c3d1750de4c5b5f34a52d7cdb6bed137df4bd378",
       "source": "convex/learnV2MeasurementReports.ts",
       "visibility": "public"
     },
@@ -7293,7 +11182,7 @@
       "id": "convex:learnV2MeasurementReports:readBuildState",
       "kind": "convex",
       "path": "learnV2MeasurementReports:readBuildState",
-      "returnsDigest": "fa55e07880063ceb3f60236eb2fd8a4a41cf2984d4d8042b53b150ab85b5c192",
+      "returnsDigest": "3eba2a51e9848357198f53d31cf06761313b06977b50d2b3159178fcb825f011",
       "source": "convex/learnV2MeasurementReports.ts",
       "visibility": "internal"
     },
@@ -7326,7 +11215,18 @@
       "id": "convex:learnV2MeasurementReports:readInventoryRecord",
       "kind": "convex",
       "path": "learnV2MeasurementReports:readInventoryRecord",
-      "returnsDigest": "3da052d6e2077c28a1999d4833e15b95580588ec61dda4108b201e134e2230b0",
+      "returnsDigest": "7e9fa309f5cf985e26c850452e8f1cdcc801007130ab97d20d3d75f25ba2d0d9",
+      "source": "convex/learnV2MeasurementReports.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "257293254a9f49479261bd5552240f34f1ae33f29425ec2c2783aefa1e189c61",
+      "component": "",
+      "functionKind": "query",
+      "id": "convex:learnV2MeasurementReports:readInventorySynthetic",
+      "kind": "convex",
+      "path": "learnV2MeasurementReports:readInventorySynthetic",
+      "returnsDigest": "60bfa5aa8de1a914a6853e7d480b7463fce205e9116c6b7c7b1956cc8da01bcb",
       "source": "convex/learnV2MeasurementReports.ts",
       "visibility": "internal"
     },
@@ -7337,7 +11237,7 @@
       "id": "convex:learnV2MeasurementReports:readReportCells",
       "kind": "convex",
       "path": "learnV2MeasurementReports:readReportCells",
-      "returnsDigest": "6604406aa9b4c19a199db7e56ffaf0dceaf7d4a77defc8e46f59a2f4cea041ad",
+      "returnsDigest": "3955fa5bf6a52044d8ddaad8c3d1750de4c5b5f34a52d7cdb6bed137df4bd378",
       "source": "convex/learnV2MeasurementReports.ts",
       "visibility": "public"
     },
@@ -7348,7 +11248,7 @@
       "id": "convex:learnV2MeasurementReports:readReportManifest",
       "kind": "convex",
       "path": "learnV2MeasurementReports:readReportManifest",
-      "returnsDigest": "f6429dacbe44a0e4d62b384acae28eafc2290455044837c04f7bcc2f2d5a5bbd",
+      "returnsDigest": "e32c50ff09eb3c391312556926e13409fb699508cda1a794dec21c19eb45de7d",
       "source": "convex/learnV2MeasurementReports.ts",
       "visibility": "public"
     },
@@ -7359,7 +11259,7 @@
       "id": "convex:learnV2MeasurementReports:readReportView",
       "kind": "convex",
       "path": "learnV2MeasurementReports:readReportView",
-      "returnsDigest": "601b96e1c6c8cb707ca9b7c3791780732dba4f198ae4c7c52a82495934f9aac4",
+      "returnsDigest": "c640be8b2b8e4cb3cfc656438a5993ae10516c7b88bf6fc35d882ebe57f8f6e8",
       "source": "convex/learnV2MeasurementReports.ts",
       "visibility": "public"
     },
@@ -7370,7 +11270,7 @@
       "id": "convex:learnV2MeasurementReports:readSourcePage",
       "kind": "convex",
       "path": "learnV2MeasurementReports:readSourcePage",
-      "returnsDigest": "5b25a34dbfdbc8344e147dbc0ac071179cdeb36d36e264e04e64dd8f278358a9",
+      "returnsDigest": "0fb949001ab943c1f96eff790a35390e9447f51ab704d4989c996bea9c32eaf1",
       "source": "convex/learnV2MeasurementReports.ts",
       "visibility": "internal"
     },
@@ -7386,7 +11286,7 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "e0beaa70ccfd7e8229220be4fd107370b3226a01bde1a5e6d20fc237be718448",
+      "argsDigest": "08c4c800f959561485137b1faf7132cabd0b7a0271c446bcfc0003362c337d73",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2MeasurementReports:saveCellPage",
@@ -7397,7 +11297,7 @@
       "visibility": "internal"
     },
     {
-      "argsDigest": "5e48ee57583cb41a669d06f0aaffaaf855c76d229d309b032af0b2a14c566692",
+      "argsDigest": "72f2c1cddb4eaa483d19a405754feaceed5c33b8db410ec780544678110be17c",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2MeasurementReports:saveSourcePage",
@@ -7408,7 +11308,7 @@
       "visibility": "internal"
     },
     {
-      "argsDigest": "6255cc27bc159b7231ba20a65aa2514d5d4dbcc5d7d5c4ccb42497d7b97b5971",
+      "argsDigest": "47b2ed910e82cb99bef36f2efb4c28b23e49b517b3dfda92102211e19da2face",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2MeasurementReports:sealReport",
@@ -7430,13 +11330,156 @@
       "visibility": "internal"
     },
     {
+      "argsDigest": "c134cd3dad164914fe530c14692514f3700e81726a562f4e5d020513a92be367",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2PilotRetirement:clearInventoryFrontier",
+      "kind": "convex",
+      "path": "learnV2PilotRetirement:clearInventoryFrontier",
+      "returnsDigest": "75efe9fd54813dbdccc24c7ebc3b863d6cab83b96fcd14117837f8c762986ad3",
+      "source": "convex/learnV2PilotRetirement.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "bca11f54d97721ba2b8fb486be848e2a9758c94d5f0b26f11b60ee37974c113b",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2PilotRetirement:deleteVoid",
+      "kind": "convex",
+      "path": "learnV2PilotRetirement:deleteVoid",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2PilotRetirement.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "45b924c0a3e50d69a2885e4d1663d0256cd52fca9abe387eb09ccd538f4bade6",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2PilotRetirement:readActivationInventoryPage",
+      "kind": "convex",
+      "path": "learnV2PilotRetirement:readActivationInventoryPage",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2PilotRetirement.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "002b148dd9be573eea99ad31b8f58c0ed0091270ea27ac68e1cc80e71f4a0f6f",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2PilotRetirement:resumeStale",
+      "kind": "convex",
+      "path": "learnV2PilotRetirement:resumeStale",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2PilotRetirement.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "39227d2b5b238d2ffee75db4d8f491bc7a5d3c5b88860d458c6004f1f4b17927",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2PilotRetirement:runBatch",
+      "kind": "convex",
+      "path": "learnV2PilotRetirement:runBatch",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2PilotRetirement.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "c884c3e4a77f5b0a1ba3d9bd083ac04826d41088c62e351c7b07506518a96269",
+      "component": "",
+      "functionKind": "query",
+      "id": "convex:learnV2PilotSpaces:assertActionTarget",
+      "kind": "convex",
+      "path": "learnV2PilotSpaces:assertActionTarget",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2PilotSpaces.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "9a07ba0e61ae4316df8176dae9563542c3d968636dbd1c4c115b38f8c561d981",
+      "component": "",
+      "functionKind": "query",
+      "id": "convex:learnV2PilotSpaces:assertRouteTarget",
+      "kind": "convex",
+      "path": "learnV2PilotSpaces:assertRouteTarget",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2PilotSpaces.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "bf591a2e4c865f4838460f351f7aef945494be1f0ba4da81ea9b5e0c9bae56a6",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2PilotSpaces:closeWithdrawnChecks",
+      "kind": "convex",
+      "path": "learnV2PilotSpaces:closeWithdrawnChecks",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2PilotSpaces.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "982a038e51b9bf525e1fe6485b20a873091c5caf85603f6d2feaceb87adcf1d9",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2PilotSpaces:create",
+      "kind": "convex",
+      "path": "learnV2PilotSpaces:create",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2PilotSpaces.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "bca11f54d97721ba2b8fb486be848e2a9758c94d5f0b26f11b60ee37974c113b",
+      "component": "",
+      "functionKind": "query",
+      "id": "convex:learnV2PilotSpaces:get",
+      "kind": "convex",
+      "path": "learnV2PilotSpaces:get",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2PilotSpaces.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "bca11f54d97721ba2b8fb486be848e2a9758c94d5f0b26f11b60ee37974c113b",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2PilotSpaces:publishCanvasManifest",
+      "kind": "convex",
+      "path": "learnV2PilotSpaces:publishCanvasManifest",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2PilotSpaces.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "002b148dd9be573eea99ad31b8f58c0ed0091270ea27ac68e1cc80e71f4a0f6f",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2PilotSpaces:resumeStaleWithdrawals",
+      "kind": "convex",
+      "path": "learnV2PilotSpaces:resumeStaleWithdrawals",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2PilotSpaces.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "c79269f42989566af4c0377bed89985584e873a26f4de0a29a60af98a570f75a",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2PilotSpaces:withdrawProof",
+      "kind": "convex",
+      "path": "learnV2PilotSpaces:withdrawProof",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2PilotSpaces.ts",
+      "visibility": "internal"
+    },
+    {
       "argsDigest": "c87b7c15a5f777eb0cf003a610aacdeb47d2ad7e68f3d863614e323d1926d416",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2Plans:acceptPlanPreview",
       "kind": "convex",
       "path": "learnV2Plans:acceptPlanPreview",
-      "returnsDigest": "74fe4054094ae82c5df71d0f4a86192058f2289c8d7d784fc9467d71cc428be7",
+      "returnsDigest": "b984ff2292f7170cb322bfe0f2569d027cee6452d569ec070f206fdd127b47f1",
       "source": "convex/learnV2Plans.ts",
       "visibility": "public"
     },
@@ -7447,7 +11490,7 @@
       "id": "convex:learnV2Plans:createPlanPreview",
       "kind": "convex",
       "path": "learnV2Plans:createPlanPreview",
-      "returnsDigest": "74fe4054094ae82c5df71d0f4a86192058f2289c8d7d784fc9467d71cc428be7",
+      "returnsDigest": "b984ff2292f7170cb322bfe0f2569d027cee6452d569ec070f206fdd127b47f1",
       "source": "convex/learnV2Plans.ts",
       "visibility": "public"
     },
@@ -7458,7 +11501,7 @@
       "id": "convex:learnV2Plans:editPlanPreview",
       "kind": "convex",
       "path": "learnV2Plans:editPlanPreview",
-      "returnsDigest": "74fe4054094ae82c5df71d0f4a86192058f2289c8d7d784fc9467d71cc428be7",
+      "returnsDigest": "b984ff2292f7170cb322bfe0f2569d027cee6452d569ec070f206fdd127b47f1",
       "source": "convex/learnV2Plans.ts",
       "visibility": "public"
     },
@@ -7480,9 +11523,31 @@
       "id": "convex:learnV2Plans:markExpiredSessionsMissed",
       "kind": "convex",
       "path": "learnV2Plans:markExpiredSessionsMissed",
-      "returnsDigest": "74fe4054094ae82c5df71d0f4a86192058f2289c8d7d784fc9467d71cc428be7",
+      "returnsDigest": "b984ff2292f7170cb322bfe0f2569d027cee6452d569ec070f206fdd127b47f1",
       "source": "convex/learnV2Plans.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "4c358350441f5673e75dcbc2190833a35dfb141ae8a8ef386e18d848f6e0584e",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Plans:markExpiredWithinBudget",
+      "kind": "convex",
+      "path": "learnV2Plans:markExpiredWithinBudget",
+      "returnsDigest": "b984ff2292f7170cb322bfe0f2569d027cee6452d569ec070f206fdd127b47f1",
+      "source": "convex/learnV2Plans.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "ce915ad7f3bd85081cd47de4805893eeb839f4772adfb97fa981c68027a517d4",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Plans:markSessionMissedWithinBudget",
+      "kind": "convex",
+      "path": "learnV2Plans:markSessionMissedWithinBudget",
+      "returnsDigest": "b984ff2292f7170cb322bfe0f2569d027cee6452d569ec070f206fdd127b47f1",
+      "source": "convex/learnV2Plans.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "ce915ad7f3bd85081cd47de4805893eeb839f4772adfb97fa981c68027a517d4",
@@ -7491,7 +11556,7 @@
       "id": "convex:learnV2Plans:markStudySessionMissed",
       "kind": "convex",
       "path": "learnV2Plans:markStudySessionMissed",
-      "returnsDigest": "74fe4054094ae82c5df71d0f4a86192058f2289c8d7d784fc9467d71cc428be7",
+      "returnsDigest": "b984ff2292f7170cb322bfe0f2569d027cee6452d569ec070f206fdd127b47f1",
       "source": "convex/learnV2Plans.ts",
       "visibility": "public"
     },
@@ -7502,9 +11567,20 @@
       "id": "convex:learnV2Plans:reflowFutureIncomplete",
       "kind": "convex",
       "path": "learnV2Plans:reflowFutureIncomplete",
-      "returnsDigest": "74fe4054094ae82c5df71d0f4a86192058f2289c8d7d784fc9467d71cc428be7",
+      "returnsDigest": "b984ff2292f7170cb322bfe0f2569d027cee6452d569ec070f206fdd127b47f1",
       "source": "convex/learnV2Plans.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "997f77a2df8891e98bcd748d15318ac331cd4bbad5d0ffd0a25c7aad1b50e828",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Plans:reflowWithinBudget",
+      "kind": "convex",
+      "path": "learnV2Plans:reflowWithinBudget",
+      "returnsDigest": "b984ff2292f7170cb322bfe0f2569d027cee6452d569ec070f206fdd127b47f1",
+      "source": "convex/learnV2Plans.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "0ed6adddaf6211824b2881d4de52b598dae9fa18cf8fd9dc7204a6c712915d3b",
@@ -7513,7 +11589,7 @@
       "id": "convex:learnV2PostSealTeaching:getPostSealCitationSource",
       "kind": "convex",
       "path": "learnV2PostSealTeaching:getPostSealCitationSource",
-      "returnsDigest": "2c4e2228034c787625c01228e9fa1aaac9dc94909eeb9c2f53a28d366f0fec44",
+      "returnsDigest": "16ed9511dbfe09d26239e5b5ed9847d866601f6117ca273352b8c5a12aa3fea8",
       "source": "convex/learnV2PostSealTeaching.ts",
       "visibility": "public"
     },
@@ -7524,7 +11600,7 @@
       "id": "convex:learnV2PostSealTeaching:openPractice",
       "kind": "convex",
       "path": "learnV2PostSealTeaching:openPractice",
-      "returnsDigest": "2a36559a9ad01298fa028eb42aab15a8c66151773ce662d3de611f6229d57cc9",
+      "returnsDigest": "397a87e1ba9db77a4063c70a5c593971ec5b4328ecb9196bed8fc50ebdb6868c",
       "source": "convex/learnV2PostSealTeaching.ts",
       "visibility": "public"
     },
@@ -7535,7 +11611,7 @@
       "id": "convex:learnV2PostSealTeaching:publishFeedback",
       "kind": "convex",
       "path": "learnV2PostSealTeaching:publishFeedback",
-      "returnsDigest": "2a36559a9ad01298fa028eb42aab15a8c66151773ce662d3de611f6229d57cc9",
+      "returnsDigest": "397a87e1ba9db77a4063c70a5c593971ec5b4328ecb9196bed8fc50ebdb6868c",
       "source": "convex/learnV2PostSealTeaching.ts",
       "visibility": "public"
     },
@@ -7568,9 +11644,20 @@
       "id": "convex:learnV2Responses:acceptResponse",
       "kind": "convex",
       "path": "learnV2Responses:acceptResponse",
-      "returnsDigest": "e4b3786d88b95e742dac279e5ec95b8fcb259b93c9c392c68b7622f59f531cc7",
+      "returnsDigest": "18e12bece5e74ee8a13851bb3434e0aef1ab8017e575d83351ebc05b2e04ff54",
       "source": "convex/learnV2Responses.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "0edc903bad79e18c26829d3060c687ad5b4643edcd0c7924f7658d49cc1c31c7",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Responses:acceptResponseWithinBudget",
+      "kind": "convex",
+      "path": "learnV2Responses:acceptResponseWithinBudget",
+      "returnsDigest": "18e12bece5e74ee8a13851bb3434e0aef1ab8017e575d83351ebc05b2e04ff54",
+      "source": "convex/learnV2Responses.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "01dd3b1d4bf03148c1dfe92c1b6f52d62e14472fee2482014db82f6f4b55f858",
@@ -7593,6 +11680,17 @@
       "returnsDigest": "8e0ec0435c97846d91dc67e2813e911648ec92b5e4c788e3c2c41fe2a62cf65c",
       "source": "convex/learnV2Responses.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "6f10c01b36ba99b32fe885f6089919d06b5ca4b98949ffc8661c4bfbe10ae353",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Responses:terminalizeResponseWithinBudget",
+      "kind": "convex",
+      "path": "learnV2Responses:terminalizeResponseWithinBudget",
+      "returnsDigest": "8e0ec0435c97846d91dc67e2813e911648ec92b5e4c788e3c2c41fe2a62cf65c",
+      "source": "convex/learnV2Responses.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "8ec4e2829addfd5fc7a2981ffa5882c10118c3080c5a9acfa0d42bcdc32b5ab8",
@@ -7903,7 +12001,18 @@
       "visibility": "internal"
     },
     {
-      "argsDigest": "d6413a5dd5261088b4792e7d48c1f5824315ba78d160f121fcae8a35c48ee312",
+      "argsDigest": "25619594573c754a3c4987e486303fdd0fed165e3b27b15bce6454062af8845a",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2SessionContent:deliverStudyWithinBudget",
+      "kind": "convex",
+      "path": "learnV2SessionContent:deliverStudyWithinBudget",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2SessionContent.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "c2aac6aa265bdb70c407a8657b1556322d031f99fd1aeda1c598d82d63311266",
       "component": "",
       "functionKind": "action",
       "id": "convex:learnV2SessionContent:executeSessionContentGeneration",
@@ -7914,7 +12023,7 @@
       "visibility": "internal"
     },
     {
-      "argsDigest": "a1926d1cb06e2928cd9b9a4c6833a3ea8e540ae6c623025894becdeb51a22226",
+      "argsDigest": "bc92d03d879265319ec31c4eb54742e0718a548be23f844a8ffb61498079be69",
       "component": "",
       "functionKind": "query",
       "id": "convex:learnV2SessionContent:getSessionContent",
@@ -7925,7 +12034,7 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "be0d678aa3756934d8505e01c53549fdd2e0ffa7c6b6c5a177f9fa2bc6db71fc",
+      "argsDigest": "25619594573c754a3c4987e486303fdd0fed165e3b27b15bce6454062af8845a",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2SessionContent:getSessionContentDelivery",
@@ -7947,7 +12056,7 @@
       "visibility": "internal"
     },
     {
-      "argsDigest": "d6413a5dd5261088b4792e7d48c1f5824315ba78d160f121fcae8a35c48ee312",
+      "argsDigest": "c2aac6aa265bdb70c407a8657b1556322d031f99fd1aeda1c598d82d63311266",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2SessionContent:leaseSessionContentGeneration",
@@ -7975,6 +12084,17 @@
       "id": "convex:learnV2SessionContent:markSessionContentVerifierDispatchStarted",
       "kind": "convex",
       "path": "learnV2SessionContent:markSessionContentVerifierDispatchStarted",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2SessionContent.ts",
+      "visibility": "internal"
+    },
+    {
+      "argsDigest": "cde834517596a06fb620b9d229d615abcddb22383f101f659103762d46a1eb91",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2SessionContent:publishPilotLesson",
+      "kind": "convex",
+      "path": "learnV2SessionContent:publishPilotLesson",
       "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
       "source": "convex/learnV2SessionContent.ts",
       "visibility": "internal"
@@ -8024,7 +12144,7 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "e72071e7e2c430cfbc8e7e9b1335e85cbf1df8acd8f1cc70f21f71cd998ec7f6",
+      "argsDigest": "bb479de45ea94b1029d125dacf5e5262b279e88f2a4afcad4774ef1f8640b5f1",
       "component": "",
       "functionKind": "mutation",
       "id": "convex:learnV2SessionContent:startStudySession",
@@ -8033,6 +12153,17 @@
       "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
       "source": "convex/learnV2SessionContent.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "bb479de45ea94b1029d125dacf5e5262b279e88f2a4afcad4774ef1f8640b5f1",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2SessionContent:startStudyWithinBudget",
+      "kind": "convex",
+      "path": "learnV2SessionContent:startStudyWithinBudget",
+      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
+      "source": "convex/learnV2SessionContent.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "71761abf79cc56aa5d81866b8e2a1a0d704937c4a83572bf1ea988b2f31abafb",
@@ -8233,6 +12364,116 @@
       "visibility": "internal"
     },
     {
+      "argsDigest": "698fbfa7c4763c71547ec43a53ebc4f277ab988c5093644ad74437835f413f2f",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Teaching:attachReadySession",
+      "kind": "convex",
+      "path": "learnV2Teaching:attachReadySession",
+      "returnsDigest": "4adc0674f45d4fba8d5b31f92d6429054ae21bde7332f9ab4262a7f8a044a129",
+      "source": "convex/learnV2Teaching.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "883cdee2f51ccd10dd887dbc44c13af0aa8404a813a6014e7b5a9359bb51b440",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Teaching:createBlueprintDraft",
+      "kind": "convex",
+      "path": "learnV2Teaching:createBlueprintDraft",
+      "returnsDigest": "4962f1c193aefb4fcf42083495a2b26efd9cd8838b3c200a2396837b9558db98",
+      "source": "convex/learnV2Teaching.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "8732dd8d77a24c185f3a41fb560eae3b42186a6e6a921517eda7b7b5a17b8b98",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Teaching:createLearningVoid",
+      "kind": "convex",
+      "path": "learnV2Teaching:createLearningVoid",
+      "returnsDigest": "6955bce6aea2279a73ab42b6fd2a9703e59da3d60257859fac2b9578e7a9a41f",
+      "source": "convex/learnV2Teaching.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "5d9c90f793f5fc474d5c9aefe48aa3c4deaee84bb9bd57830b346ef1e2a02ff5",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Teaching:createThreadDraft",
+      "kind": "convex",
+      "path": "learnV2Teaching:createThreadDraft",
+      "returnsDigest": "b8f3161b42a2f16f6701feb07f4be2a6436f83d99ea7252f9f6b5bf74754fa4e",
+      "source": "convex/learnV2Teaching.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "59647f1e24915d0b592f8ca420a1af31f34b6db6cd4575ba9785517b502dcaea",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Teaching:forkBlueprintDraft",
+      "kind": "convex",
+      "path": "learnV2Teaching:forkBlueprintDraft",
+      "returnsDigest": "4962f1c193aefb4fcf42083495a2b26efd9cd8838b3c200a2396837b9558db98",
+      "source": "convex/learnV2Teaching.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "95db7119ba7c480cda35519213abf2e1e74765abba7c6afb5e02da70a6ba024c",
+      "component": "",
+      "functionKind": "query",
+      "id": "convex:learnV2Teaching:getBlueprintRevision",
+      "kind": "convex",
+      "path": "learnV2Teaching:getBlueprintRevision",
+      "returnsDigest": "5a199053a371e03e8322c16c2a2050e0a79c0550c4ee366b4bcdd6cd1a9ea105",
+      "source": "convex/learnV2Teaching.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "c6ec3ef63c578b200402d5e10cf7f5d6118d424deeec7771413865b39df743a7",
+      "component": "",
+      "functionKind": "query",
+      "id": "convex:learnV2Teaching:getLearningVoid",
+      "kind": "convex",
+      "path": "learnV2Teaching:getLearningVoid",
+      "returnsDigest": "d189254231fdab37eeb499380b1b2f9f89976a0f17279254af30f6612d5fb450",
+      "source": "convex/learnV2Teaching.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "fc21dbacd2fe64c9131da19624f4aec39163714aa92a7ec4eeea723ae571f1e7",
+      "component": "",
+      "functionKind": "query",
+      "id": "convex:learnV2Teaching:getThreadDraft",
+      "kind": "convex",
+      "path": "learnV2Teaching:getThreadDraft",
+      "returnsDigest": "ece66b26127b00088bd30e1f3da481febb874d608a2411629af5e1c27c115b3c",
+      "source": "convex/learnV2Teaching.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "56eda3885e20b5e7adf49fc6873eefbe7064461fad4c1f93ea87fd4e5fb63a05",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Teaching:upgradeLegacyCourse",
+      "kind": "convex",
+      "path": "learnV2Teaching:upgradeLegacyCourse",
+      "returnsDigest": "ed2d6dacb5b51c6669bdecc8eeabbc53e8f9484435a2b50c17ce9d8eda6328f7",
+      "source": "convex/learnV2Teaching.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "7734fdc835109a9eb2079e6a3c2d598c436f48f99378be066bd38388552e0f4d",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2TeachingMembership:bindAccountTeachingMembership",
+      "kind": "convex",
+      "path": "learnV2TeachingMembership:bindAccountTeachingMembership",
+      "returnsDigest": "089d72e4f277b14a7bae9088ea121ffbf9b1cf48eb726ecaa66dfdaf8f757121",
+      "source": "convex/learnV2TeachingMembership.ts",
+      "visibility": "internal"
+    },
+    {
       "argsDigest": "21da13347eb82fcea7e88505182049b1cffc421ae8b9f6f96b81d5e061bfff2a",
       "component": "",
       "functionKind": "query",
@@ -8244,7 +12485,7 @@
       "visibility": "public"
     },
     {
-      "argsDigest": "c636daf5e714211a94f77da1ed613ca5ec5142ff90fe53a828a7c7598d2afbe4",
+      "argsDigest": "bedf5922a96f2a295de70c75f356dcd839801f7799c866235fb57b8910f48f11",
       "component": "",
       "functionKind": "query",
       "id": "convex:learnV2Today:getToday",
@@ -8253,6 +12494,28 @@
       "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
       "source": "convex/learnV2Today.ts",
       "visibility": "public"
+    },
+    {
+      "argsDigest": "5bd39cd648d17b5728469b44f5aee99fea8d7779f3f73a30da4586e952c9a73c",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Today:recordCheckPresentation",
+      "kind": "convex",
+      "path": "learnV2Today:recordCheckPresentation",
+      "returnsDigest": "c46ca63831a7e344b3dcfdcd0c985c729861382e0a2ebbdf0b73725468fcc677",
+      "source": "convex/learnV2Today.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "5bd39cd648d17b5728469b44f5aee99fea8d7779f3f73a30da4586e952c9a73c",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2Today:recordPresentationWithinBudget",
+      "kind": "convex",
+      "path": "learnV2Today:recordPresentationWithinBudget",
+      "returnsDigest": "c46ca63831a7e344b3dcfdcd0c985c729861382e0a2ebbdf0b73725468fcc677",
+      "source": "convex/learnV2Today.ts",
+      "visibility": "internal"
     },
     {
       "argsDigest": "38a5ebe2b0586d71a35e69c6fa069c841cec1d628df65c4286d17329645438d7",
@@ -9328,6 +13591,19 @@
       "args": [
         {}
       ],
+      "id": "cron:record Learn V2 delivery coverage",
+      "kind": "cron",
+      "schedule": {
+        "minutes": 1,
+        "type": "interval"
+      },
+      "source": "convex/crons.ts",
+      "target": "convex:learnV2Access:recordTodayDeliveryCoverage"
+    },
+    {
+      "args": [
+        {}
+      ],
       "id": "cron:recover expired Learn V2 blueprint jobs",
       "kind": "cron",
       "schedule": {
@@ -9414,6 +13690,45 @@
       },
       "source": "convex/crons.ts",
       "target": "convex:courseDeletion:resumeStale"
+    },
+    {
+      "args": [
+        {}
+      ],
+      "id": "cron:resume stale folder deletion jobs",
+      "kind": "cron",
+      "schedule": {
+        "minutes": 15,
+        "type": "interval"
+      },
+      "source": "convex/crons.ts",
+      "target": "convex:folders:resumeStaleFolderDeletionJobs"
+    },
+    {
+      "args": [
+        {}
+      ],
+      "id": "cron:resume stale pilot proof withdrawals",
+      "kind": "cron",
+      "schedule": {
+        "minutes": 5,
+        "type": "interval"
+      },
+      "source": "convex/crons.ts",
+      "target": "convex:learnV2PilotSpaces:resumeStaleWithdrawals"
+    },
+    {
+      "args": [
+        {}
+      ],
+      "id": "cron:resume stale pilot retirement",
+      "kind": "cron",
+      "schedule": {
+        "minutes": 5,
+        "type": "interval"
+      },
+      "source": "convex/crons.ts",
+      "target": "convex:learnV2PilotRetirement:resumeStale"
     },
     {
       "id": "middleware:/:server/middleware/0.learn-thread-redirect.ts",
@@ -10149,6 +14464,12 @@
       "target": "convex:documentActions:performCleanupAttempt"
     },
     {
+      "id": "scheduled:convex:documentActions:performPilotCleanupAttempt",
+      "kind": "scheduled",
+      "source": "convex/documentActions.ts",
+      "target": "convex:documentActions:performPilotCleanupAttempt"
+    },
+    {
       "id": "scheduled:convex:documentActions:pollIndexingStatus",
       "kind": "scheduled",
       "source": "convex/documentActions.ts",
@@ -10171,6 +14492,12 @@
       "kind": "scheduled",
       "source": "convex/documents.ts",
       "target": "convex:documents:assignDocumentIndexJob"
+    },
+    {
+      "id": "scheduled:convex:documents:commitIngestionFailure",
+      "kind": "scheduled",
+      "source": "convex/documents.ts",
+      "target": "convex:documents:commitIngestionFailure"
     },
     {
       "id": "scheduled:convex:documents:enqueueFailedDocumentCleanup",
@@ -10215,6 +14542,18 @@
       "target": "convex:folders:backfillFolderDefaults"
     },
     {
+      "id": "scheduled:convex:folders:resumeStaleFolderDeletionJobs",
+      "kind": "scheduled",
+      "source": "convex/folders.ts",
+      "target": "convex:folders:resumeStaleFolderDeletionJobs"
+    },
+    {
+      "id": "scheduled:convex:folders:runFolderDeletionBatch",
+      "kind": "scheduled",
+      "source": "convex/folders.ts",
+      "target": "convex:folders:runFolderDeletionBatch"
+    },
+    {
       "id": "scheduled:convex:learnActivityEventRetention:purgeExpiredLearnActivityEvents",
       "kind": "scheduled",
       "source": "convex/learnActivityEventRetention.ts",
@@ -10233,10 +14572,40 @@
       "target": "convex:learnAdaptiveActivities:commitActivityPlan"
     },
     {
+      "id": "scheduled:convex:learnAdaptiveCanvas:attachWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnAdaptiveCanvas.ts",
+      "target": "convex:learnAdaptiveCanvas:attachWithinBudget"
+    },
+    {
+      "id": "scheduled:convex:learnAdaptiveCanvas:deliverCanvasWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnAdaptiveCanvas.ts",
+      "target": "convex:learnAdaptiveCanvas:deliverCanvasWithinBudget"
+    },
+    {
+      "id": "scheduled:convex:learnAdaptiveCanvas:prepareCanvasWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnAdaptiveCanvas.ts",
+      "target": "convex:learnAdaptiveCanvas:prepareCanvasWithinBudget"
+    },
+    {
       "id": "scheduled:convex:learnAdaptiveCanvas:recordCanvasSubmissionOutcome",
       "kind": "scheduled",
       "source": "convex/learnAdaptiveCanvas.ts",
       "target": "convex:learnAdaptiveCanvas:recordCanvasSubmissionOutcome"
+    },
+    {
+      "id": "scheduled:convex:learnAdaptiveCanvas:startCanvasWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnAdaptiveCanvas.ts",
+      "target": "convex:learnAdaptiveCanvas:startCanvasWithinBudget"
+    },
+    {
+      "id": "scheduled:convex:learnAdaptiveCanvas:submitCanvasWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnAdaptiveCanvas.ts",
+      "target": "convex:learnAdaptiveCanvas:submitCanvasWithinBudget"
     },
     {
       "id": "scheduled:convex:learnAdaptiveCommands:detachV2CanvasHistory",
@@ -10281,10 +14650,40 @@
       "target": "convex:learnAdaptiveExperiment:recordApproval"
     },
     {
+      "id": "scheduled:convex:learnV2Access:recordTodayDeliveryCoverage",
+      "kind": "scheduled",
+      "source": "convex/learnV2Access.ts",
+      "target": "convex:learnV2Access:recordTodayDeliveryCoverage"
+    },
+    {
       "id": "scheduled:convex:learnV2Access:setCohortEntitlement",
       "kind": "scheduled",
       "source": "convex/learnV2Access.ts",
       "target": "convex:learnV2Access:setCohortEntitlement"
+    },
+    {
+      "id": "scheduled:convex:learnV2Access:setTodayDeliveryAvailability",
+      "kind": "scheduled",
+      "source": "convex/learnV2Access.ts",
+      "target": "convex:learnV2Access:setTodayDeliveryAvailability"
+    },
+    {
+      "id": "scheduled:convex:learnV2Assessments:deliverAssessmentStateWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2Assessments.ts",
+      "target": "convex:learnV2Assessments:deliverAssessmentStateWithinBudget"
+    },
+    {
+      "id": "scheduled:convex:learnV2Assessments:deliverAssessmentWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2Assessments.ts",
+      "target": "convex:learnV2Assessments:deliverAssessmentWithinBudget"
+    },
+    {
+      "id": "scheduled:convex:learnV2Assessments:grantWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2Assessments.ts",
+      "target": "convex:learnV2Assessments:grantWithinBudget"
     },
     {
       "id": "scheduled:convex:learnV2Blueprints:beginBlueprintGeneration",
@@ -10491,6 +14890,18 @@
       "target": "convex:learnV2FolderManifests:continueCapture"
     },
     {
+      "id": "scheduled:convex:learnV2Journey:deliverCurrentMissionWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2Journey.ts",
+      "target": "convex:learnV2Journey:deliverCurrentMissionWithinBudget"
+    },
+    {
+      "id": "scheduled:convex:learnV2Journey:deliverMissionWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2Journey.ts",
+      "target": "convex:learnV2Journey:deliverMissionWithinBudget"
+    },
+    {
       "id": "scheduled:convex:learnV2MapCalibration:acceptCalibrationSubmission",
       "kind": "scheduled",
       "source": "convex/learnV2MapCalibration.ts",
@@ -10525,6 +14936,30 @@
       "kind": "scheduled",
       "source": "convex/learnV2Mastery.ts",
       "target": "convex:learnV2Mastery:acceptCompatibilityMasterySubmission"
+    },
+    {
+      "id": "scheduled:convex:learnV2Mastery:acceptCompatibilityWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2Mastery.ts",
+      "target": "convex:learnV2Mastery:acceptCompatibilityWithinBudget"
+    },
+    {
+      "id": "scheduled:convex:learnV2Mastery:acceptMasteryWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2Mastery.ts",
+      "target": "convex:learnV2Mastery:acceptMasteryWithinBudget"
+    },
+    {
+      "id": "scheduled:convex:learnV2Mastery:acceptStoredTodayMasterySubmission",
+      "kind": "scheduled",
+      "source": "convex/learnV2Mastery.ts",
+      "target": "convex:learnV2Mastery:acceptStoredTodayMasterySubmission"
+    },
+    {
+      "id": "scheduled:convex:learnV2Mastery:acceptStoredTodayWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2Mastery.ts",
+      "target": "convex:learnV2Mastery:acceptStoredTodayWithinBudget"
     },
     {
       "id": "scheduled:convex:learnV2Mastery:authorizeMasteryScoringIo",
@@ -10611,10 +15046,34 @@
       "target": "convex:learnV2MeasurementDueWork:applyDelayedCheckWork"
     },
     {
+      "id": "scheduled:convex:learnV2MeasurementDueWork:applyTodayAuthorityChange",
+      "kind": "scheduled",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "target": "convex:learnV2MeasurementDueWork:applyTodayAuthorityChange"
+    },
+    {
+      "id": "scheduled:convex:learnV2MeasurementDueWork:closeInvalidatedTodayAdmission",
+      "kind": "scheduled",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "target": "convex:learnV2MeasurementDueWork:closeInvalidatedTodayAdmission"
+    },
+    {
+      "id": "scheduled:convex:learnV2MeasurementDueWork:closeLegacyDelayedCheck",
+      "kind": "scheduled",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "target": "convex:learnV2MeasurementDueWork:closeLegacyDelayedCheck"
+    },
+    {
       "id": "scheduled:convex:learnV2MeasurementDueWork:continueDelayedCheckSweep",
       "kind": "scheduled",
       "source": "convex/learnV2MeasurementDueWork.ts",
       "target": "convex:learnV2MeasurementDueWork:continueDelayedCheckSweep"
+    },
+    {
+      "id": "scheduled:convex:learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep",
+      "kind": "scheduled",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "target": "convex:learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep"
     },
     {
       "id": "scheduled:convex:learnV2MeasurementDueWork:materializeDelayedCheckEligibility",
@@ -10623,16 +15082,46 @@
       "target": "convex:learnV2MeasurementDueWork:materializeDelayedCheckEligibility"
     },
     {
+      "id": "scheduled:convex:learnV2MeasurementDueWork:materializeEligibilityWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "target": "convex:learnV2MeasurementDueWork:materializeEligibilityWithinBudget"
+    },
+    {
       "id": "scheduled:convex:learnV2MeasurementDueWork:processDelayedCheckWork",
       "kind": "scheduled",
       "source": "convex/learnV2MeasurementDueWork.ts",
       "target": "convex:learnV2MeasurementDueWork:processDelayedCheckWork"
     },
     {
+      "id": "scheduled:convex:learnV2MeasurementDueWork:processTodayWorkBatch",
+      "kind": "scheduled",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "target": "convex:learnV2MeasurementDueWork:processTodayWorkBatch"
+    },
+    {
       "id": "scheduled:convex:learnV2MeasurementDueWork:requeueDelayedCheckWork",
       "kind": "scheduled",
       "source": "convex/learnV2MeasurementDueWork.ts",
       "target": "convex:learnV2MeasurementDueWork:requeueDelayedCheckWork"
+    },
+    {
+      "id": "scheduled:convex:learnV2MeasurementDueWork:retireVoidCheckWork",
+      "kind": "scheduled",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "target": "convex:learnV2MeasurementDueWork:retireVoidCheckWork"
+    },
+    {
+      "id": "scheduled:convex:learnV2MeasurementDueWork:retryAdmissionWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "target": "convex:learnV2MeasurementDueWork:retryAdmissionWithinBudget"
+    },
+    {
+      "id": "scheduled:convex:learnV2MeasurementDueWork:retryTodayCheckAdmission",
+      "kind": "scheduled",
+      "source": "convex/learnV2MeasurementDueWork.ts",
+      "target": "convex:learnV2MeasurementDueWork:retryTodayCheckAdmission"
     },
     {
       "id": "scheduled:convex:learnV2MeasurementDueWork:sweepDelayedCheckEligibility",
@@ -10743,6 +15232,78 @@
       "target": "convex:learnV2MeasurementReports:sealReport"
     },
     {
+      "id": "scheduled:convex:learnV2PilotRetirement:clearInventoryFrontier",
+      "kind": "scheduled",
+      "source": "convex/learnV2PilotRetirement.ts",
+      "target": "convex:learnV2PilotRetirement:clearInventoryFrontier"
+    },
+    {
+      "id": "scheduled:convex:learnV2PilotRetirement:readActivationInventoryPage",
+      "kind": "scheduled",
+      "source": "convex/learnV2PilotRetirement.ts",
+      "target": "convex:learnV2PilotRetirement:readActivationInventoryPage"
+    },
+    {
+      "id": "scheduled:convex:learnV2PilotRetirement:resumeStale",
+      "kind": "scheduled",
+      "source": "convex/learnV2PilotRetirement.ts",
+      "target": "convex:learnV2PilotRetirement:resumeStale"
+    },
+    {
+      "id": "scheduled:convex:learnV2PilotRetirement:runBatch",
+      "kind": "scheduled",
+      "source": "convex/learnV2PilotRetirement.ts",
+      "target": "convex:learnV2PilotRetirement:runBatch"
+    },
+    {
+      "id": "scheduled:convex:learnV2PilotSpaces:closeWithdrawnChecks",
+      "kind": "scheduled",
+      "source": "convex/learnV2PilotSpaces.ts",
+      "target": "convex:learnV2PilotSpaces:closeWithdrawnChecks"
+    },
+    {
+      "id": "scheduled:convex:learnV2PilotSpaces:create",
+      "kind": "scheduled",
+      "source": "convex/learnV2PilotSpaces.ts",
+      "target": "convex:learnV2PilotSpaces:create"
+    },
+    {
+      "id": "scheduled:convex:learnV2PilotSpaces:publishCanvasManifest",
+      "kind": "scheduled",
+      "source": "convex/learnV2PilotSpaces.ts",
+      "target": "convex:learnV2PilotSpaces:publishCanvasManifest"
+    },
+    {
+      "id": "scheduled:convex:learnV2PilotSpaces:resumeStaleWithdrawals",
+      "kind": "scheduled",
+      "source": "convex/learnV2PilotSpaces.ts",
+      "target": "convex:learnV2PilotSpaces:resumeStaleWithdrawals"
+    },
+    {
+      "id": "scheduled:convex:learnV2PilotSpaces:withdrawProof",
+      "kind": "scheduled",
+      "source": "convex/learnV2PilotSpaces.ts",
+      "target": "convex:learnV2PilotSpaces:withdrawProof"
+    },
+    {
+      "id": "scheduled:convex:learnV2Plans:markExpiredWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2Plans.ts",
+      "target": "convex:learnV2Plans:markExpiredWithinBudget"
+    },
+    {
+      "id": "scheduled:convex:learnV2Plans:markSessionMissedWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2Plans.ts",
+      "target": "convex:learnV2Plans:markSessionMissedWithinBudget"
+    },
+    {
+      "id": "scheduled:convex:learnV2Plans:reflowWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2Plans.ts",
+      "target": "convex:learnV2Plans:reflowWithinBudget"
+    },
+    {
       "id": "scheduled:convex:learnV2PostSealTeaching:publishTeaching",
       "kind": "scheduled",
       "source": "convex/learnV2PostSealTeaching.ts",
@@ -10753,6 +15314,18 @@
       "kind": "scheduled",
       "source": "convex/learnV2PostSealTeaching.ts",
       "target": "convex:learnV2PostSealTeaching:purgeAccess"
+    },
+    {
+      "id": "scheduled:convex:learnV2Responses:acceptResponseWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2Responses.ts",
+      "target": "convex:learnV2Responses:acceptResponseWithinBudget"
+    },
+    {
+      "id": "scheduled:convex:learnV2Responses:terminalizeResponseWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2Responses.ts",
+      "target": "convex:learnV2Responses:terminalizeResponseWithinBudget"
     },
     {
       "id": "scheduled:convex:learnV2Retention:deleteFolderFoundation",
@@ -10911,6 +15484,12 @@
       "target": "convex:learnV2SessionContent:commitSessionContentCandidate"
     },
     {
+      "id": "scheduled:convex:learnV2SessionContent:deliverStudyWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2SessionContent.ts",
+      "target": "convex:learnV2SessionContent:deliverStudyWithinBudget"
+    },
+    {
       "id": "scheduled:convex:learnV2SessionContent:executeSessionContentGeneration",
       "kind": "scheduled",
       "source": "convex/learnV2SessionContent.ts",
@@ -10935,6 +15514,12 @@
       "target": "convex:learnV2SessionContent:markSessionContentVerifierDispatchStarted"
     },
     {
+      "id": "scheduled:convex:learnV2SessionContent:publishPilotLesson",
+      "kind": "scheduled",
+      "source": "convex/learnV2SessionContent.ts",
+      "target": "convex:learnV2SessionContent:publishPilotLesson"
+    },
+    {
       "id": "scheduled:convex:learnV2SessionContent:recordSessionContentProviderResponse",
       "kind": "scheduled",
       "source": "convex/learnV2SessionContent.ts",
@@ -10945,6 +15530,12 @@
       "kind": "scheduled",
       "source": "convex/learnV2SessionContent.ts",
       "target": "convex:learnV2SessionContent:recoverExpiredSessionContentJobs"
+    },
+    {
+      "id": "scheduled:convex:learnV2SessionContent:startStudyWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2SessionContent.ts",
+      "target": "convex:learnV2SessionContent:startStudyWithinBudget"
     },
     {
       "id": "scheduled:convex:learnV2SessionContent:terminalizeSessionContentGeneration",
@@ -10981,6 +15572,18 @@
       "kind": "scheduled",
       "source": "convex/learnV2Sources.ts",
       "target": "convex:learnV2Sources:replayOrAcquireFetch"
+    },
+    {
+      "id": "scheduled:convex:learnV2TeachingMembership:bindAccountTeachingMembership",
+      "kind": "scheduled",
+      "source": "convex/learnV2TeachingMembership.ts",
+      "target": "convex:learnV2TeachingMembership:bindAccountTeachingMembership"
+    },
+    {
+      "id": "scheduled:convex:learnV2Today:recordPresentationWithinBudget",
+      "kind": "scheduled",
+      "source": "convex/learnV2Today.ts",
+      "target": "convex:learnV2Today:recordPresentationWithinBudget"
     },
     {
       "id": "scheduled:convex:migrations:migrateLegacyFlashcards",
@@ -11085,6 +15688,6 @@
       "target": "convex:tasks:updateProgress"
     }
   ],
-  "schemaDigest": "a77fccda64d11e938a431edd03d8ea73dfe530741a3cb1f7aebbfeb20f725e4f",
+  "schemaDigest": "d7318f9807ab71d692e0daf07003144d208a80c6763aa1f24391ac2594ea7874",
   "version": 1
 }
