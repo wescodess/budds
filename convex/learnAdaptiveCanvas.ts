@@ -327,6 +327,11 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
     if (!prior && resolveRootTeaching({ operation: 'start_canvas_thread', owner: access.owner, registration: LEGACY_TEACHING_REGISTRATION }).kind !== 'dev') return canvasUnavailable('unavailable')
     const { session, revision, learningVoid, objective, blueprint } = await requireMeasurementSession(ctx, userId, { studySessionId: args.studySessionId, entryPoint: 'canvas' })
     if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef], { surface: 'canvas' })) return canvasUnavailable('unavailable')
+    const pilotTeaching = hasStoredPilotScope(learningVoid)
+    if (pilotTeaching) {
+      if (await isRetiringPilot(ctx, { learningVoidId: learningVoid._id }, userId)) return canvasUnavailable('evidence_unavailable')
+      ctx = await withPilotMembership(ctx, userId, learningVoid._id)
+    }
     if (prior) {
       const scope = await canvasAssessmentScope(ctx, userId, prior.threadId)
       if (!prior.resultReference || prior.resultRedactedAt !== undefined || Date.now() >= prior.resultExpiresAt
@@ -337,6 +342,19 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
         || !(await replayAdaptiveActivityPlan(storedPlan(scope.activity))).ok) return canvasUnavailable('session_unavailable')
       const saved = JSON.parse(prior.resultReference) as { threadId: string, activityId: string }
       if (saved.threadId !== scope.thread._id || saved.activityId !== scope.activity.activityId) return canvasUnavailable('receipt_conflict')
+      const cold = session.canvasColdCheckId ? await ctx.db.get(session.canvasColdCheckId) : null
+      if (!cold || cold.userId !== userId || cold.purpose.kind !== 'measurement_cold'
+        || !cold.submissionId || !cold.deliveryGrantId
+        || ['cancelled', 'abandoned', 'invalid'].includes(cold.phase)
+        || cold.evidenceStatus !== 'available' || cold.invalidatedAt !== undefined) return canvasUnavailable('session_unavailable')
+      const coldGrant = await ctx.db.get(cold.deliveryGrantId)
+      if (!coldGrant || coldGrant.userId !== userId || coldGrant.assessmentOpportunityId !== cold._id
+        || !['granted', 'acknowledged'].includes(coldGrant.status)) return canvasUnavailable('disclosure_unknown')
+      if (pilotTeaching || hasStoredPilotScope(cold) || cold.phase === 'reconciliation_required') {
+        const reason = await postSealApplicationAdmissionForOwner(ctx, userId, cold._id, scope.content._id,
+          { replay: true, applicationOpportunityId: scope.opportunity._id })
+        if (reason) return canvasUnavailable(reason)
+      }
       return { kind: 'attached' as const, threadId: scope.thread._id, activityId: scope.activity.activityId, replayed: true }
     }
     if (session.status !== 'ready' || session.revision !== args.expectedSessionRevision || session.assessmentPurpose || session.assessmentOpportunityId) return canvasUnavailable('session_unavailable')
@@ -361,7 +379,8 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
     if (!cold || cold.purpose.kind !== 'measurement_cold' || cold.contextPins.kind !== 'session' || !cold.contextPins.canvas
       || cold.contextPins.studySessionId === session._id || !checkContent
       || !await canvasInstructionMatches(ctx, userId, cold, checkContent, session, content)) return canvasUnavailable('pins_mismatch')
-    if (cold.contextPins.studyPlanRevisionId === session.studyPlanRevisionId) {
+    if (['cancelled', 'abandoned', 'invalid'].includes(cold.phase)) return canvasUnavailable('disclosure_unknown')
+    if (cold.contextPins.studyPlanRevisionId === session.studyPlanRevisionId && cold.phase !== 'reconciliation_required' && !pilotTeaching) {
       const teaching = await readPostSealTeachingForOwner(ctx, userId, cold._id)
       if (teaching.status !== 'available') return canvasUnavailable(teaching.reasonCode)
     } else {
@@ -389,7 +408,7 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
 const startCanvasResult = v.union(canvasNotAdmitted,
   v.object({ kind: v.literal('attached'), threadId: v.id('learningThreads'), activityId: v.string(), replayed: v.boolean() }))
 export const startCanvasWithinBudget = pilotInternalMutation({ ...startCanvas.internal, returns: startCanvasResult })
-export const startCanvasSession = mutation({ ...startCanvas.public, returns: startCanvasResult })
+export const startCanvasSession = pilotMutation({ ...startCanvas.public, returns: startCanvasResult })
 
 const canvasDuePhases = ['ready', 'test_open'] as const
 const CANVAS_DUE_CURSOR_VERSION = 'learn-v2.canvas-due-cursor.v1' as const

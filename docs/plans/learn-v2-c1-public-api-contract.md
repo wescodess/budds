@@ -85,6 +85,8 @@ The #579 opt-in v2 fixtures originally recorded the following measurements befor
 
 Canvas-entered cold checks also use a dedicated check session. After sealing, `learnAdaptiveCanvas.startCanvasSession` takes the original instructional session ID, expected session/content revisions and an idempotency key. It authorizes the exact sealed Canvas cold check and the current post-seal/open-check gate, starts the original session's canonical independent application, and returns only Canvas attachment references. Its application grant and response surface are `canvas`; its instruction receipt records `learn-v2.instructional-flow.v2_canvas.v1`. It never calls the Today instruction recorder. Replay rechecks current Canvas, pilot, evidence and publication pins without a second application or teaching exposure. Today-treatment assignments cannot use this entry. Original instructional content remains immutable; the ordinary application binds its exact publication through opportunity/session pins. No migration repairs older Canvas layouts that converted the instructional session itself. The capability remains off, and the Canvas cold writer and this continuation both return before any write unless enrollment, delivery and responses are enabled.
 
+Provider loss can put a sealed check into reconciliation before the score commits. Canvas can start and replay the planned session after rechecking the accepted cold check, live cold delivery grant, relevant open checks, and the application's current registered lineage and separation proof. Closed or revoked checks, deleted or revoked cold grants, purged application lineage, withdrawn separation proofs, or unavailable dependencies deny start, replay, and delivery. The saved check receipt remains `result_unconfirmed`.
+
 With responses enabled, dedicated cold and delayed checks have a separate creation allowance of 128 across the bounded C5 plan lineage. Every dedicated writer checks it in the same transaction before inserting or converting a session. Capacity loss records `system_check_capacity` as system missing, without a learner miss; a retained placeholder is removed instead of becoming a blocked lesson. Hub and Mission retain 32 ordinary sessions, scheduling retains 600, and Today retains 128 ordinary candidates. Indexed scheduler-version ranges exclude dedicated reservations from ordinary reads, including historical overflow and stranded reservations. Fixed-check lists show at most 128 rows; Today omits its dedicated candidates if their active allowance overflows and still selects ordinary work. Enrollment history and Canvas origin lookup read ordinary rows independently. Capability-off reads retain their original indexes, bounds and output; immutable check pins and teaching admission are unchanged.
 
 After `future_incomplete_reflow`, preparation and continuation also accept the authorized active successor's regenerated instructional session. They use C5's `hasLearnReflowPlanAuthority` and `requireLearnActiveWorkPlan` checks, retaining the same owner, plan root, Void, Blueprint revision/record and objective. The successor must retain the original session's placement identity; the bounded original-plan lookup must find exactly one instructional origin whose publication matches the cold wrapper's frozen digest. The lookup uses the existing 600-session plan bound. Unrelated placements, roots, objectives, broken/ambiguous ancestry and overflow remain denied. The successor application needs current T0 evidence, registered instructional lineage and complete exact-check separation, plus the existing sealed-check and relevant-open-check gate. It records Canvas teaching without changing the cold check's frozen pins or saved response. C4 continues to withhold teaching payloads tied to the retired publication; continuation authorizes the successor application without reopening those payloads.
@@ -196,9 +198,12 @@ content, phase, score or capability claim. An unconfirmed/closed receipt still
 omits `assessment` and cannot infer pass/fail or authorize a scoring retry.
 The endpoints reauthorize the authenticated owner and the complete post-seal
 contract on each read, opening and help replay. An accepted cancellation may
-retain separate-case practice, while evidence loss, relevant open checks,
-revocation or failed separation deny content. Lessons and hints still require a
-valid scored failure; worked examples retain the separate-practice gate.
+retain separate-case practice. During reconciliation, practice may open or
+continue under its own evidence and separation checks while any retained
+feedback publication, citations, score-driven lesson and score-driven hints
+remain withheld. Evidence loss, relevant open checks, revocation or failed
+separation deny content. Score-driven lessons and hints still require a valid
+scored failure; worked examples retain the separate-practice gate.
 
 With responses enabled, `getCanvas` and `getCanvasDelivery` include
 `postSealReference` on an owned saved Canvas-native check receipt even when
@@ -259,8 +264,11 @@ window, with all current attachment and delivery authority intact. Start calls
 `session.revision` as `studySessionId` and `expectedSessionRevision`; a successful
 attach grants delivery and the next Canvas read returns the delivered check. This adds no
 prompt, response specification, answer content or timing authority. It changes
-neither `assessmentPurpose` nor `checkTiming`. True not-admitted and closed checks
-retain `reasonCode: 'not_admitted'` and `observations: 'no_observations'`.
+neither `assessmentPurpose` nor `checkTiming`. Unanswered checks that are closed
+or otherwise not admitted retain `reasonCode: 'not_admitted'` and
+`observations: 'no_observations'` when `assessment` is projected. For closed
+saved checks, `assessment` is omitted and consumers should inspect
+`checkReceipt.state`.
 Responses-off and delivered projections retain their previous shapes. With
 responses enabled, saved Canvas-native checks use the saved-check projection
 even when `todayCanvasChecks` is off, with the receipt, blocked activity and

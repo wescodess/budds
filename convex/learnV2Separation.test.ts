@@ -86,7 +86,7 @@ afterEach(() => {
 })
 
 async function pilot(lossFixture = false, labels = 'ABC', teachFirst = false,
-  options: Pick<Parameters<typeof prepareMeasurementFamilyFixture>[1], 'test' | 'fixtureKey'> = {}) {
+  options: Pick<Parameters<typeof prepareMeasurementFamilyFixture>[1], 'test' | 'fixtureKey'> & { legacyBaseline?: boolean } = {}) {
   let scoringBinding: LearnScorerBinding = numericBinding
   if (lossFixture) {
     const definition = { configurationId: 'separation.synthetic.v1', configurationVersion: 'separation.synthetic.v1',
@@ -94,8 +94,11 @@ async function pilot(lossFixture = false, labels = 'ABC', teachFirst = false,
       identity: { mappingVersion: 'synthetic.identity.v1', canonicalModel: 'synthetic/model',
         family: 'synthetic', snapshotAssurance: 'unknown' as const, verifiedReturnedModels: [] } }
     const saved = await sealLearnScorerConfiguration(definition)
+    const baseline = { ...definition, configurationId: 'separation.baseline.v1', kind: 'legacy_baseline' as const }
+    const legacy = options.legacyBaseline ? await sealLearnScorerConfiguration(baseline) : null
     const registry = await createLearnScorerRegistry({ epoch: 'synthetic.epoch.v1',
-      configurations: [{ definition, expectedDigest: saved.binding.configurationDigest }], legacyAllowlist: [], prospectiveConfigurationId: null })
+      configurations: [{ definition, expectedDigest: saved.binding.configurationDigest }, ...(legacy ? [{ definition: baseline, expectedDigest: legacy.binding.configurationDigest }] : [])],
+      legacyAllowlist: legacy ? [baseline.configurationId] : [], prospectiveConfigurationId: null })
     policy.scorer = { registry, saved }
     scoringBinding = saved.binding
     vi.stubEnv('LEARN_ADAPTIVE_V2_PILOT_MANIFEST', ADAPTIVE_V2_PILOT_MANIFEST.version)
@@ -1022,8 +1025,9 @@ test('teach first receives exact proof at the reservation commit and can open pr
   expect(fetch).not.toHaveBeenCalled()
 })
 
-async function preparePilotCanvas(test?: Pilot['t'], entryPoint: 'canvas' | 'today' | 'session_deep_link' = 'canvas', manifestDuration?: number) {
-  const f = await pilot(true, 'ABC', false, { test })
+async function preparePilotCanvas(test?: Pilot['t'], entryPoint: 'canvas' | 'today' | 'session_deep_link' = 'canvas', manifestDuration?: number,
+  options: { teachFirst?: boolean, legacyBaseline?: boolean } = {}) {
+  const f = await pilot(true, 'ABC', options.teachFirst ?? false, { test, legacyBaseline: options.legacyBaseline })
   if (manifestDuration !== undefined) Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, { endsAt: new Date(Date.now() + manifestDuration).toISOString() })
   await f.t.run(async ctx => {
     const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
@@ -1048,8 +1052,8 @@ async function preparePilotCanvas(test?: Pilot['t'], entryPoint: 'canvas' | 'tod
   return { f, prepared, request }
 }
 
-async function attachPilotCanvas(test?: Pilot['t']) {
-  const { f, request } = await preparePilotCanvas(test)
+async function attachPilotCanvas(test?: Pilot['t'], options: { teachFirst?: boolean, legacyBaseline?: boolean } = {}) {
+  const { f, request } = await preparePilotCanvas(test, 'canvas', undefined, options)
   const attached = await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { ...request, idempotencyKey: 'equal_groups_attach_canvas_123456' })
   if (attached.kind !== 'attached') throw new Error(JSON.stringify(attached))
   return { f, attached }
@@ -2491,6 +2495,296 @@ test('Canvas can open its first practice after a lost scoring response before at
   expect(await f.owner.mutation(api.learnV2PostSealTeaching.openPractice, reference)).toEqual(result)
   expect(await f.practiceBindings()).toHaveLength(1)
   expect(fetch).toHaveBeenCalledTimes(1)
+})
+
+function equalGroupsScoreReply(awarded: boolean) {
+  return new Response(JSON.stringify({
+    id: 'equal-groups-score-execution', model: 'synthetic/model',
+    choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({
+      criterionResults: [{ key: 'accuracy', awarded }], misconceptionTags: [],
+    }) } }],
+    usage: { prompt_tokens: 2, completion_tokens: 2, total_tokens: 4 },
+    openrouter_metadata: { requested: 'synthetic/model', strategy: 'direct', attempt: 1,
+      endpoints: { available: [{ provider: 'Synthetic Provider', model: 'synthetic/model', selected: true }] }, pipeline: [] },
+  }))
+}
+
+async function setupPilotCanvasReconciliation(options: { teachFirst: boolean, mode: 'unpublished' | 'published_feedback' }) {
+  expect(vi.isMockFunction(measurementItemAdapters.compare)).toBe(false)
+  expect(vi.isMockFunction(instructionalReservationSemanticAdapter.compare)).toBe(false)
+  const { f, attached } = await attachPilotCanvas(undefined, { teachFirst: options.teachFirst, legacyBaseline: true })
+  const thread = { threadId: attached.threadId, activityId: attached.activityId }
+  const cold = await f.t.run(async ctx => (await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).take(4))
+    .find(row => row.purpose.kind === 'measurement_cold'))
+  if (cold?.contextPins.kind !== 'session') throw new Error('Expected Canvas-bound cold check')
+  const sealed = await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { ...thread, studySessionId: cold.contextPins.studySessionId,
+    expectedRevision: 1, expectedSessionRevision: 3, response: '26 items', confidence: 3, idempotencyKey: 'equal_groups_recon_seal_123456' })
+  if (sealed.kind !== 'accepted') throw new Error(JSON.stringify(sealed))
+  const reference = { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, assessmentOpportunityId: cold._id }
+  let sourceRef: string | null = null
+  let priorHintKey: string | null = null
+  let openedPractice: { responseSlotId: Id<'learnResponseSlots'>, revision: number, prompt: string }
+  if (options.mode === 'unpublished') {
+    const opened = await f.owner.mutation(api.learnV2PostSealTeaching.openPractice, reference)
+    if (opened.status !== 'available' || !opened.practice) throw new Error(JSON.stringify(opened))
+    openedPractice = opened.practice
+    const score = { ...thread, submissionId: sealed.submissionId, idempotencyKey: 'equal_groups_recon_lost_123456' }
+    expect(await f.owner.action(api.learnAdaptive.submitResponse, score)).toMatchObject({ kind: 'blocked', code: 'reconciliation_required', retryable: false })
+    expect(fetch).toHaveBeenCalledTimes(1)
+  } else {
+    vi.stubGlobal('fetch', vi.fn(async () => equalGroupsScoreReply(false)))
+    const score = { ...thread, submissionId: sealed.submissionId, idempotencyKey: 'equal_groups_recon_scored_123456' }
+    expect(await f.owner.action(api.learnAdaptive.submitResponse, score)).toMatchObject({ kind: 'accepted', status: 'completed' })
+    const opened = await f.owner.mutation(api.learnV2PostSealTeaching.openPractice, reference)
+    if (opened.status !== 'available' || !opened.feedback || !opened.lesson || !opened.practice) throw new Error(JSON.stringify(opened))
+    openedPractice = opened.practice
+    sourceRef = opened.feedback.citations[0]!.sourceRef
+    expect(await f.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, { postSealReference: reference, sourceRef }))
+      .toMatchObject({ status: 'available' })
+    priorHintKey = 'equal_groups_recon_prior_hint_123456'
+    expect(await f.owner.mutation(api.learnV2Assistance.authorizePracticeAssistance, {
+      ...reference, target: { responseSlotId: openedPractice.responseSlotId }, expectedRevision: openedPractice.revision,
+      kind: 'hint', idempotencyKey: priorHintKey,
+    })).toMatchObject({ status: 'authorized', content: { kind: 'hint' } })
+    await f.t.run(ctx => ctx.db.patch(cold._id, { phase: 'reconciliation_required', authoritativeAttemptId: undefined }))
+  }
+  expect(vi.isMockFunction(measurementItemAdapters.compare)).toBe(false)
+  expect(vi.isMockFunction(instructionalReservationSemanticAdapter.compare)).toBe(false)
+  return { f, thread, cold, sealed, reference, openedPractice, sourceRef, priorHintKey }
+}
+
+test.each([
+  { teachFirst: false, mode: 'unpublished' as const },
+  { teachFirst: true, mode: 'unpublished' as const },
+  { teachFirst: false, mode: 'published_feedback' as const },
+  { teachFirst: true, mode: 'published_feedback' as const },
+])('production adapters preserve practice and planned Canvas lesson start during $mode reconciliation (teachFirst=$teachFirst)', async ({ teachFirst, mode }) => {
+  const { f, thread, cold, reference, openedPractice, sourceRef, priorHintKey } = await setupPilotCanvasReconciliation({ teachFirst, mode })
+  const read = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: thread.threadId })
+  const delivery = await f.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, {
+    threadId: thread.threadId, idempotencyKey: 'equal_groups_recon_canvas_delivery_123456',
+  })
+  expect(read?.checkReceipt).toMatchObject({ state: 'result_unconfirmed', postSealReference: reference })
+  expect(read?.assessment).toBeUndefined()
+  expect(delivery.value?.checkReceipt).toEqual(read?.checkReceipt)
+  expect(delivery.value?.assessment).toBeUndefined()
+
+  const teaching = await f.owner.query(api.learnV2Assessments.getPostSealTeaching, reference)
+  expect(teaching).toMatchObject({
+    status: 'available', feedback: null, lesson: null,
+    availability: { feedback: 'scoring_pending', practice: { status: 'available' },
+      help: { hint: { status: 'unavailable', reasonCode: 'unavailable' }, worked_example: { status: 'available' } } },
+    practice: openedPractice,
+  })
+  if (sourceRef) {
+    expect(await f.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, { postSealReference: reference, sourceRef }))
+      .toEqual({ version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'unavailable', reasonCode: 'unavailable' })
+  }
+  expect(await f.owner.mutation(api.learnV2Assistance.authorizePracticeAssistance, {
+    ...reference, target: { responseSlotId: openedPractice.responseSlotId }, expectedRevision: openedPractice.revision,
+    kind: 'hint', idempotencyKey: priorHintKey ?? 'equal_groups_recon_hint_denied_123456',
+  })).toEqual({ version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'denied', reasonCode: 'unavailable' })
+  expect(await f.owner.mutation(api.learnV2Assistance.authorizePracticeAssistance, {
+    ...reference, target: { responseSlotId: openedPractice.responseSlotId }, expectedRevision: openedPractice.revision,
+    kind: 'worked_example', idempotencyKey: 'equal_groups_recon_worked_example_123456',
+  })).toMatchObject({ status: 'authorized', content: { kind: 'worked_example' } })
+
+  const startRequest = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2,
+    expectedContentRevision: 1, idempotencyKey: 'equal_groups_recon_canvas_start_123456' }
+  const started = await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startRequest)
+  expect(started).toMatchObject({ kind: 'attached', replayed: false })
+  if (started.kind !== 'attached') throw new Error(JSON.stringify(started))
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startRequest))
+    .toEqual({ ...started, replayed: true })
+  const applicationCanvas = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: started.threadId })
+  expect(applicationCanvas).toMatchObject({ status: 'started', responsePrompt: f.candidate.blocks[6]!.content })
+  const applicationDelivery = await f.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, {
+    threadId: started.threadId, idempotencyKey: 'equal_groups_recon_app_delivery_123456',
+  })
+  expect(applicationDelivery.value).toMatchObject({ status: 'started', responsePrompt: f.candidate.blocks[6]!.content })
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'reconciliation_required' })
+})
+
+test.each(['lineage_purge', 'proof_withdrawal'] as const)('Canvas lesson start, replay and delivery fail closed after %s during reconciliation', async failure => {
+  for (const timing of ['before_start', 'after_start'] as const) {
+    const { f } = await setupPilotCanvasReconciliation({ teachFirst: false, mode: 'published_feedback' })
+    const startRequest = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2,
+      expectedContentRevision: 1, idempotencyKey: `equal_groups_fail_closed_${failure}_${timing}_123456` }
+    let started: { kind: 'attached', threadId: Id<'learningThreads'>, activityId: string, replayed: boolean } | null = null
+    if (timing === 'after_start') {
+      const result = await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startRequest)
+      if (result.kind !== 'attached') throw new Error(JSON.stringify(result))
+      started = result
+    }
+    if (failure === 'lineage_purge') {
+      await f.t.run(async ctx => {
+        const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', userId)).take(16)
+        const applicationBlock = blocks.find(block => block.kind === 'independent_application')!
+        const lineages = await ctx.db.query('learnArtifactLineages').withIndex('by_artifact_kind_and_artifact_id_and_nextId', q =>
+          q.eq('artifact.kind', 'session_block').eq('artifact.id', applicationBlock._id).eq('nextId', undefined)).take(2)
+        await ctx.db.delete(lineages[0]!._id)
+      })
+    } else {
+      const proofId = (await f.proofs())[0]!._id
+      await f.t.mutation(internal.learnV2PilotSpaces.withdrawProof, { proofId })
+    }
+    const denied = await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startRequest)
+    expect(denied).toMatchObject({ kind: 'not_admitted', observations: 'no_observations' })
+    if (started) {
+      const canvas = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: started.threadId })
+      expect(canvas).toMatchObject({ status: 'blocked', responsePrompt: null })
+      const delivered = await f.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, {
+        threadId: started.threadId, idempotencyKey: `equal_groups_denied_delivery_${failure}_123456`,
+      })
+      expect(delivered.value).toMatchObject({ status: 'blocked', responsePrompt: null })
+      const submit = await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
+        threadId: started.threadId, activityId: started.activityId, studySessionId: f.graph.studySessionId,
+        expectedRevision: 1, expectedSessionRevision: 3, response: '77 items', confidence: 3,
+        idempotencyKey: `equal_groups_denied_submit_${failure}_123456`,
+      })
+      expect(submit).toMatchObject({ kind: 'rejected' })
+    }
+  }
+})
+
+test.each(['deleted_grant', 'revoked_grant', 'closed_cancelled', 'closed_abandoned', 'revoked_check', 'open_delayed_check'] as const)(
+  'startCanvasSession replay and delivery reject %s', async mutationKind => {
+    const { f, cold } = await setupPilotCanvasReconciliation({ teachFirst: false, mode: 'published_feedback' })
+    const startRequest = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2,
+      expectedContentRevision: 1, idempotencyKey: `equal_groups_replay_guard_${mutationKind}_123456` }
+    const started = await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startRequest)
+    if (started.kind !== 'attached') throw new Error(JSON.stringify(started))
+
+    if (mutationKind === 'open_delayed_check') {
+      await materializePilotDueWork(f)
+      const day7 = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+        q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
+      vi.setSystemTime(day7.openAt + 1)
+      await materializePilotDueWork(f)
+    } else {
+      await f.t.run(async ctx => {
+        if (mutationKind === 'deleted_grant') await ctx.db.delete(cold.deliveryGrantId!)
+        if (mutationKind === 'revoked_grant') await ctx.db.patch(cold.deliveryGrantId!, { status: 'unknown' })
+        if (mutationKind === 'closed_cancelled') await ctx.db.patch(cold._id, { phase: 'cancelled' })
+        if (mutationKind === 'closed_abandoned') await ctx.db.patch(cold._id, { phase: 'abandoned' })
+        if (mutationKind === 'revoked_check') await ctx.db.patch(cold._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
+      })
+    }
+
+    const replay = await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startRequest)
+    expect(replay).toMatchObject({ kind: 'not_admitted', observations: 'no_observations' })
+    if (mutationKind !== 'open_delayed_check') {
+      const canvas = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: started.threadId })
+      expect(canvas).toMatchObject({ status: 'blocked', responsePrompt: null })
+    }
+  },
+)
+
+test('Equal Groups case reuse across quiz and second pilot lesson preserves reconciliation continuity with production adapters', async () => {
+  const { f, cold } = await setupPilotCanvasReconciliation({ teachFirst: false, mode: 'published_feedback' })
+  // Publish an ordinary quiz with the same Equal Groups application question so case reuse across scopes is also exercised.
+  const folderId = await f.owner.mutation(api.folders.createFolder, { name: 'Reconciliation case reuse' })
+  const { title, ...question } = renderEqualGroupsQuiz()
+  await f.owner.mutation(api.quizzes.createWithQuestions, { folderId, title, questions: [question] })
+  // Publish a second planned lesson on the active pilot plan that reuses the Equal Groups instructional cases.
+  const secondSessionId = await f.t.run(async ctx => {
+    const writer = await withPilotMembership(ctx, userId, f.graph.learningVoidId)
+    const origin = (await writer.db.get(f.graph.studySessionId))!
+    return await writer.db.insert('studySessions', {
+      userId, studyPlanRevisionId: origin.studyPlanRevisionId, primaryObjectiveId: origin.primaryObjectiveId,
+      placementId: 'second-equal-groups-lesson', status: 'planned', revision: 1,
+      scheduledStartAt: origin.scheduledStartAt + 86_400_000, scheduledEndAt: origin.scheduledStartAt + 86_400_000 + 30 * 60_000,
+      timezone: origin.timezone, placementKind: 'learning', schedulingPriority: 'new_learning',
+      schedulerVersion: origin.schedulerVersion,
+    })
+  })
+  expect(await f.publish(undefined, secondSessionId)).toBeTruthy()
+  expect(vi.isMockFunction(measurementItemAdapters.compare)).toBe(false)
+  expect(vi.isMockFunction(instructionalReservationSemanticAdapter.compare)).toBe(false)
+  expect(await f.proofs()).toHaveLength(60)
+
+  const startRequest = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2,
+    expectedContentRevision: 1, idempotencyKey: 'equal_groups_recon_case_reuse_start_123456' }
+  const started = await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startRequest)
+  expect(started).toMatchObject({ kind: 'attached', replayed: false })
+  if (started.kind !== 'attached') throw new Error(JSON.stringify(started))
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startRequest))
+    .toEqual({ ...started, replayed: true })
+  expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: started.threadId }))
+    .toMatchObject({ status: 'started', responsePrompt: f.candidate.blocks[6]!.content })
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'reconciliation_required' })
+})
+
+test('non-pilot reconciliation fails closed under production comparison adapters', async () => {
+  expect(vi.isMockFunction(measurementItemAdapters.compare)).toBe(false)
+  expect(vi.isMockFunction(instructionalReservationSemanticAdapter.compare)).toBe(false)
+  const definition = { configurationId: 'nonpilot.synthetic.v1', configurationVersion: 'nonpilot.synthetic.v1',
+    kind: 'measurement_rubric' as const, requestedModel: 'synthetic/model', endpoint: null,
+    identity: { mappingVersion: 'synthetic.identity.v1', canonicalModel: 'synthetic/model',
+      family: 'synthetic', snapshotAssurance: 'unknown' as const, verifiedReturnedModels: [] } }
+  const saved = await sealLearnScorerConfiguration(definition)
+  const baseline = { ...definition, configurationId: 'nonpilot.baseline.v1', kind: 'legacy_baseline' as const }
+  const legacy = await sealLearnScorerConfiguration(baseline)
+  const registry = await createLearnScorerRegistry({ epoch: 'synthetic.epoch.v1',
+    configurations: [{ definition, expectedDigest: saved.binding.configurationDigest }, { definition: baseline, expectedDigest: legacy.binding.configurationDigest }],
+    legacyAllowlist: [baseline.configurationId], prospectiveConfigurationId: null })
+  policy.scorer = { registry, saved }
+  policy.protocol = learnMeasurementProtocolSchema.parse({ ...syntheticDeliveryProtocol(now, true), scoringBinding: saved.binding })
+  vi.stubEnv('LEARN_ADAPTIVE_V2_PILOT_MANIFEST', ADAPTIVE_V2_PILOT_MANIFEST.version)
+  for (const name of ['OPENROUTER_API_KEY', 'CF_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID']) vi.stubEnv(name, 'synthetic-unused')
+  Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, { pilotApproved: true,
+    startsAt: new Date(now - 86_400_000).toISOString(), endsAt: new Date(now + 40 * 86_400_000).toISOString(),
+    cohort: { ...manifest.cohort, subjectHashes: [await measurementDigest(['adaptive-v2-pilot-cohort.v1', userId])] },
+    modelPolicies: [{ model: 'synthetic/model', inputUsdPerMillionTokens: 0.1, outputUsdPerMillionTokens: 0.1 }],
+    productControls: { ...manifest.productControls, maxDispatchesPerHour: 4, maxDispatchesPerDay: 8, maxConcurrent: 2, maxReservedMicroUsdPerDay: 100_000 },
+    rollback: { ...manifest.rollback, ownerSubjectHash: await measurementDigest(['adaptive-v2-rollback-owner.tokenIdentifier-sha256.v1', userId]) } })
+
+  const f = await prepareMeasurementFamilyFixture(saved.binding, { identity, adapters: true, rubric: true })
+  await f.t.run(async ctx => {
+    const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+    await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: now } })
+  })
+  const { args } = await f.begin()
+  const staged = await f.t.mutation(commands.generateFamilyCandidates, args)
+  if (!('revision' in staged)) throw new Error(JSON.stringify(staged))
+  const validated = await f.t.mutation(commands.validateFamily, { ...args, expectedRevision: staged.revision })
+  if (validated.status !== 'validated') throw new Error(JSON.stringify(validated))
+  expect(await f.t.mutation(commands.publishFamily, { ...args, expectedRevision: validated.revision })).toMatchObject({ status: 'published' })
+  await publishDeliveryTeaching(f)
+  const prepared = await f.owner.mutation(api.learnAdaptiveCanvas.prepareCanvasSession, {
+    studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'nonpilot_recon_prepare_123456',
+  })
+  if (prepared.kind !== 'prepared') throw new Error(JSON.stringify(prepared))
+  const attached = await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+    studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'nonpilot_recon_attach_123456',
+  })
+  if (attached.kind !== 'attached') throw new Error(JSON.stringify(attached))
+  const cold = (await f.t.run(ctx => ctx.db.get(prepared.assessmentOpportunityId)))!
+  if (cold.contextPins.kind !== 'session') throw new Error('Expected session check')
+  const sealed = await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
+    threadId: attached.threadId, activityId: attached.activityId, studySessionId: cold.contextPins.studySessionId,
+    expectedRevision: 1, expectedSessionRevision: 3, response: 'Unsupported subject answer.', confidence: 3,
+    idempotencyKey: 'nonpilot_recon_seal_123456',
+  })
+  if (sealed.kind !== 'accepted') throw new Error(JSON.stringify(sealed))
+  expect(await f.owner.action(api.learnAdaptive.submitResponse, {
+    threadId: attached.threadId, activityId: attached.activityId, submissionId: sealed.submissionId,
+    idempotencyKey: 'nonpilot_recon_lost_123456',
+  })).toMatchObject({ kind: 'blocked', code: 'reconciliation_required', retryable: false })
+
+  // Restore both comparison adapters to production fail-closed behavior.
+  vi.restoreAllMocks()
+  expect(vi.isMockFunction(measurementItemAdapters.compare)).toBe(false)
+  expect(vi.isMockFunction(instructionalReservationSemanticAdapter.compare)).toBe(false)
+  const reference = { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, assessmentOpportunityId: cold._id }
+  expect(await f.owner.mutation(api.learnV2PostSealTeaching.openPractice, reference)).toMatchObject({
+    status: 'available', practice: null, availability: { practice: { status: 'unavailable', reasonCode: 'disclosure_unknown' } },
+  })
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, {
+    studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
+    idempotencyKey: 'nonpilot_recon_start_denied_123456',
+  })).toMatchObject({ kind: 'not_admitted', reasonCode: 'disclosure_unknown', observations: 'no_observations' })
 })
 
 test.each(['prompt', 'stimulus', 'key', 'renamed', 'addition', 'subtotal', 'split', 'unreviewed'] as const)(

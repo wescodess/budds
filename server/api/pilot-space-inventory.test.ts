@@ -46,7 +46,7 @@ const alternateAuthority = {
   folders: ['deleteFolder', 'resolveScope', 'setReferenceScope'],
   learnAdaptive: ['requestThreadDeletion', 'submitResponse'],
   learnAdaptiveCommands: ['detachV2CanvasHistory', 'runThreadDeletionJob'],
-  learnAdaptiveCanvas: ['attachReadySession', 'attachWithinBudget', 'deliverCanvasWithinBudget', 'prepareCanvasSession', 'prepareCanvasWithinBudget', 'startCanvasWithinBudget', 'submitCanvasResponse', 'submitCanvasWithinBudget', 'getCanvas', 'getCanvasDelivery', 'getCanvasSubmissionAuthority', 'recordCanvasSubmissionOutcome'],
+  learnAdaptiveCanvas: ['attachReadySession', 'attachWithinBudget', 'deliverCanvasWithinBudget', 'prepareCanvasSession', 'prepareCanvasWithinBudget', 'startCanvasSession', 'startCanvasWithinBudget', 'submitCanvasResponse', 'submitCanvasWithinBudget', 'getCanvas', 'getCanvasDelivery', 'getCanvasSubmissionAuthority', 'recordCanvasSubmissionOutcome'],
   learnV2Assessments: ['deliverAssessmentStateWithinBudget', 'deliverAssessmentWithinBudget', 'getFeatureReadiness', 'grantAssessmentDelivery', 'grantWithinBudget', 'getAssessment', 'getAssessmentDelivery', 'getAssessmentState', 'getAssessmentStateDelivery', 'getPostSealTeaching'],
   learnV2Assistance: ['admitHelp', 'authorizeFileChat', 'deliverHelp', 'authorizePracticeAssistance'],
   learnV2Blueprints: ['executeBlueprintGeneration'],

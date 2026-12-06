@@ -873,7 +873,6 @@ test.each(['capability off', 'Learn shutdown', 'historical marker', 'released pi
       const pilotBoundaryRange = condition === 'Learn shutdown' && [
         'learnV2Journey:getMission',
         'learnV2Journey:getSessionCandidate',
-        'learnAdaptiveCanvas:startCanvasSession',
         'learnAdaptiveCanvas:reportRenderFailure',
         'learnV2SessionContent:retrySessionContentGeneration',
         'learnV2Journey:getMissionDelivery',

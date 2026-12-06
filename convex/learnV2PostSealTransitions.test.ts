@@ -1384,6 +1384,41 @@ test.each([0, 1, 2])('Canvas cold original-session control delivers teaching and
   expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, continuation)).toEqual({ ...attached, replayed: true })
 })
 
+test.each([0, 1])('published-feedback reconciliation authorizes Canvas lesson start after %s reflows and blocks after lineage purge', async reflows => {
+  let f = await canvasColdTeaching('canvas')
+  const opened = await f.open()
+  if (opened.status !== 'available' || !opened.feedback || !opened.lesson || !opened.practice) throw new Error(JSON.stringify(opened))
+  if (reflows) f = await reflowCanvasTeaching(f)
+  await f.t.run(ctx => ctx.db.patch(f.row._id, { phase: 'reconciliation_required', authoritativeAttemptId: undefined }))
+  expect(await f.read()).toMatchObject({
+    status: 'available', feedback: null, lesson: null,
+    availability: { feedback: 'scoring_pending', practice: { status: 'available' } },
+    practice: opened.practice,
+  })
+  const session = (await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId)))!
+  const continuation = { studySessionId: session._id, expectedSessionRevision: session.revision,
+    expectedContentRevision: 1, idempotencyKey: `canvas_recon_reflow_${reflows}_12345` }
+  const attached = await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, continuation)
+  expect(attached).toMatchObject({ kind: 'attached', replayed: false })
+  if (attached.kind !== 'attached') throw new Error(JSON.stringify(attached))
+  expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, continuation)).toEqual({ ...attached, replayed: true })
+  expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }))
+    .toMatchObject({ status: 'started', responsePrompt: expect.any(String) })
+
+  await f.t.run(async ctx => {
+    const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
+      q.eq('userId', deliveryIdentity.tokenIdentifier).eq('sessionContentId', f.contentId)).take(16)
+    const applicationBlock = blocks.find(block => block.kind === 'independent_application')!
+    const lineages = await ctx.db.query('learnArtifactLineages').withIndex('by_artifact_kind_and_artifact_id_and_nextId', q =>
+      q.eq('artifact.kind', 'session_block').eq('artifact.id', applicationBlock._id).eq('nextId', undefined)).take(2)
+    await ctx.db.delete(lineages[0]!._id)
+  })
+  expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, continuation))
+    .toMatchObject({ kind: 'not_admitted', reasonCode: 'disclosure_unknown', observations: 'no_observations' })
+  expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }))
+    .toMatchObject({ status: 'blocked', responsePrompt: null })
+})
+
 async function canvasContinuationWrites(f: Awaited<ReturnType<typeof canvasColdTeaching>>) {
   return await f.t.run(async ctx => ({ session: await getLearnSession(ctx, f.graph.studySessionId),
     opportunities: await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', deliveryIdentity.tokenIdentifier)).take(16),

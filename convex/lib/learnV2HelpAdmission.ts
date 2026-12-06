@@ -365,7 +365,8 @@ export async function hasOpenLearnHelp(ctx: ReadCtx, userId: string, pilotScoped
   return checks.kind !== 'rows' || checks.open.length > 0 || checks.future.length > 0
 }
 
-export async function relevantOpenLearnCheck(ctx: ReadCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>): Promise<'yes' | 'no' | 'unknown'> {
+export async function relevantOpenLearnCheck(ctx: ReadCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>,
+  ignoreOpportunityId?: Id<'learnAssessmentOpportunities'>): Promise<'yes' | 'no' | 'unknown'> {
   const resolver = scopeResolver(ctx, userId)
   const scope = emptyScope()
   const collected = await collectOpenChecks(ctx, userId, Date.now(), null, hasStoredPilotScope(opportunity) ? 'all' : 'ordinary')
@@ -374,7 +375,7 @@ export async function relevantOpenLearnCheck(ctx: ReadCtx, userId: string, oppor
     await resolver.learningVoid(scope, opportunity.learningVoidId)
     if (opportunity.contextPins.kind === 'session' && opportunity.contextPins.canvas) await resolver.thread(scope, opportunity.contextPins.canvas.threadId)
     for (const row of collected.open) {
-      if (row._id === opportunity._id) continue
+      if (row._id === opportunity._id || row._id === ignoreOpportunityId) continue
       if (await matchesOpenCheck(ctx, userId, resolver, scope, row, opportunity.assignmentId)) return 'yes'
     }
     return 'no'

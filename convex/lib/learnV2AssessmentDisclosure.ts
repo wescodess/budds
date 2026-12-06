@@ -26,7 +26,7 @@ import { adaptiveActivityFallbackForReason } from '../../shared/learn-adaptive-a
 import { adaptiveFixedNextPlanValidator, adaptiveOverrideOptionValidator } from '../../shared/learn-adaptive-controls'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
-import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
+import { EQUAL_GROUPS_RENDERER, isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
 import { hasStoredPilotScope, pilotMarkerForOwner, readPilotSpace } from './learnV2PilotBoundary'
 import { projectSchedulingSnapshot } from './learnV2SchedulingProjection'
 
@@ -338,7 +338,17 @@ export async function resolveAssessmentDisclosureContextForOwner(ctx: ReadCtx, u
     identity = { kind: 'measurement', itemId: p.itemId, itemRevision: p.itemRevision, promptDigest: p.promptDigest }
   }
   else {
-    if (inPilot) pinsMatch = false
+    if (inPilot) {
+      const pilot = await readPilotSpace(ctx, userId, row.learningVoidId)
+      const appContent = contextPins.kind === 'session' ? await ctx.db.get(contextPins.sessionContentId) : null
+      const appCase = row.assessmentPins.kind === 'session_application' ? await ctx.db.get(row.assessmentPins.caseId) : null
+      pinsMatch &&= Boolean(pilot && pilot.objectiveId === row.objectiveId
+        && row.purpose.kind === 'independent_application' && row.assessmentPins.kind === 'session_application'
+        && appContent?.userId === userId && appContent.pilotSpaceId === pilot.space._id
+        && appContent.generatorVersion === EQUAL_GROUPS_RENDERER
+        && appCase?.userId === userId && appCase.pilotSpaceId === pilot.space._id
+        && appCase.usageClass === 'instructional' && appCase.reservedAt === undefined)
+    }
     const expectedKind = row.purpose.kind === 'calibration' ? 'calibration' : 'session_application'
     pinsMatch &&= row.assessmentPins.kind === expectedKind
     const links = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', row.objectiveId)).take(65)
