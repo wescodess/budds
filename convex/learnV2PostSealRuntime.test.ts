@@ -35,10 +35,20 @@ beforeEach(() => {
 })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers() })
 
-async function fixture(options: { prepare?: boolean, score?: boolean, pass?: boolean, citationSource?: boolean, measurementOnlySource?: boolean } = {}) {
+async function fixture(options: { prepare?: boolean, score?: boolean, pass?: boolean, citationSource?: boolean, measurementOnlySource?: boolean,
+  test?: Awaited<ReturnType<typeof assessmentDeliveryFixture>>['t'], fixtureKey?: string } = {}) {
+  const key = options.fixtureKey ?? ''
   const f = await assessmentDeliveryFixture({ transactionLimits: true,
+    ...(options.test ? { test: options.test } : {}),
+    ...(options.fixtureKey ? { fixtureKey: options.fixtureKey } : {}),
     ...(options.measurementOnlySource ? { inventory: { claims: 3, supports: 2, sources: 2 } } : {}) })
-  const contentId = await publishDeliveryTeaching(f)
+  const contentId = await publishDeliveryTeaching(f, options.fixtureKey ? {
+    claims: 1, supports: 1,
+    blockContents: {
+      faded_example: `TEACHING-CANARY-faded_example (${key}): A garden has five beds with nine plants each. Calculate the plant count.`,
+      independent_application: `TEACHING-CANARY-independent_application (${key}): Eight crates contain thirteen tiles apiece. Determine the tile count.`,
+    },
+  } : undefined)
   const blocks = await f.t.run(ctx => ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
     q.eq('userId', deliveryIdentity.tokenIdentifier).eq('sessionContentId', contentId)).take(16))
   const practiceBlock = blocks.find(block => block.kind === 'faded_example')!
@@ -47,7 +57,7 @@ async function fixture(options: { prepare?: boolean, score?: boolean, pass?: boo
   const citationSource = options.citationSource ? await f.t.run(async ctx => {
     const source = (await ctx.db.get(f.graph.sourceSnapshotId))!
     const identity = (await ctx.db.get(source.sourceIdentityId))!
-    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { ...postSealApplicationFields(identity), externalKey: 'citation-only-source' })
+    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { ...postSealApplicationFields(identity), externalKey: `citation-only-source${key}` })
     const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { ...postSealApplicationFields(source), sourceIdentityId })
     const excerpt = (await ctx.db.get(f.graph.sourceExcerptId))!
     const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', { ...postSealApplicationFields(excerpt), sourceSnapshotId })
@@ -59,9 +69,10 @@ async function fixture(options: { prepare?: boolean, score?: boolean, pass?: boo
       revision: 1, recordRevision: 1, contentHash: f.graph.support.sourceContentHash }, ...(citationSource && block.kind !== 'faded_example' ? [citationSource] : [])],
   })) }))
   const start = await f.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: f.graph.studySessionId,
-    expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'post_seal_start_12345', entryPoint: 'today' })
+    expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: `post_seal_start_12345${key}`, entryPoint: 'today' })
   expect(start).toMatchObject({ status: 'assessment' })
-  const opportunity = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').take(8))).find(row => row.purpose.kind === 'measurement_cold')!
+  const opportunity = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').take(16)))
+    .find(row => row.purpose.kind === 'measurement_cold' && row.learningVoidId === f.graph.learningVoidId)!
   const correct = await f.t.run(async ctx => {
     if (opportunity.assessmentPins.kind !== 'measurement') throw new Error('Expected measurement')
     const spec = await ctx.db.get(opportunity.assessmentPins.itemPins.scoringSpecId)
@@ -69,20 +80,22 @@ async function fixture(options: { prepare?: boolean, score?: boolean, pass?: boo
     return spec.payload.expected
   })
   const accepted = await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
-    version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'post_seal_accept_12345',
+    version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: `post_seal_accept_12345${key}`,
     response: { target: { assessmentOpportunityId: opportunity._id }, expectedRevision: opportunity.revision,
       payload: { kind: 'numeric', value: options.pass ? correct : 0, unit: 'members' } } } })
   if (accepted.kind !== 'accepted') throw new Error(`Expected acceptance: ${JSON.stringify(accepted)}`)
   const reference = { version, assessmentOpportunityId: opportunity._id }
   const prepare = () => f.owner.mutation(api.learnV2PostSealTeaching.openPractice, reference)
   const score = () => f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
-    submissionId: accepted.submissionId, idempotencyKey: 'post_seal_score_12345' })
+    submissionId: accepted.submissionId, idempotencyKey: `post_seal_score_12345${key}` })
   if (options.score) expect(await score()).toMatchObject({ status: 'scored' })
   if (options.prepare !== false) expect(await prepare()).toMatchObject({ status: 'available', practice: { revision: 1 } })
   const read = () => f.owner.query(api.learnV2Assessments.getPostSealTeaching, reference)
   const publish = () => f.owner.mutation(internal.learnV2PostSealTeaching.publishTeaching, { submissionId: accepted.submissionId })
-  const binding = async () => (await f.t.run(ctx => ctx.db.query('learnPostSealPracticeBindings').take(2)))[0]!
-  const source = async () => (await f.t.run(ctx => ctx.db.query('learnPostSealTeachingSources').take(2)))[0]!
+  const binding = async () => (await f.t.run(ctx => ctx.db.query('learnPostSealPracticeBindings').take(16)))
+    .find(row => row.assessmentOpportunityId === opportunity._id)!
+  const source = async () => (await f.t.run(ctx => ctx.db.query('learnPostSealTeachingSources').take(16)))
+    .find(row => row.assessmentOpportunityId === opportunity._id)!
   const request = async (key = 'practice_help_runtime_123', kind: 'hint' | 'worked_example' = 'worked_example') => ({ ...reference,
     target: { responseSlotId: (await binding()).responseSlotId }, expectedRevision: 1, kind, idempotencyKey: key })
   const help = async (key?: string, kind?: 'hint' | 'worked_example') => f.owner.mutation(api.learnV2Assistance.authorizePracticeAssistance, await request(key, kind))
@@ -883,16 +896,36 @@ test('citation resolver returns disabled with responses off even for missing or 
   })).toEqual({ version, status: 'unavailable', reasonCode: 'disabled' })
 })
 
-test('citation resolver binds a source to the addressed receipt rather than another receipt', async () => {
+test('citation resolver binds a source to the addressed receipt rather than another receipt in the same account', async () => {
   const first = await fixture({ score: true, citationSource: true })
   vi.restoreAllMocks()
   vi.spyOn(instructionalReservationSemanticAdapter, 'compare').mockResolvedValue({ decision: 'pass', coverage: 'complete' })
-  const second = await fixture({ score: true })
-  const teaching = await first.read()
-  if (teaching.status !== 'available' || !teaching.feedback) throw new Error('Expected feedback')
-  const sourceRef = teaching.feedback.citations[1]!.sourceRef
-  expect(await first.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, { postSealReference: first.reference, sourceRef })).toMatchObject({ status: 'available' })
-  expect(await second.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, { postSealReference: second.reference, sourceRef })).toEqual({ version, status: 'unavailable', reasonCode: 'unavailable' })
+  const second = await fixture({ test: first.t, fixtureKey: '_second_2', score: true })
+  expect(second.t).toBe(first.t)
+  expect(second.opportunity._id).not.toBe(first.opportunity._id)
+  const firstTeaching = await first.read()
+  const secondTeaching = await second.read()
+  if (firstTeaching.status !== 'available' || !firstTeaching.feedback) throw new Error('Expected first feedback')
+  if (secondTeaching.status !== 'available' || !secondTeaching.feedback) throw new Error('Expected second feedback')
+  const firstOwnRef = firstTeaching.feedback.citations[0]!.sourceRef
+  const firstExclusiveRef = firstTeaching.feedback.citations[1]!.sourceRef
+  const secondOwnRef = secondTeaching.feedback.citations[0]!.sourceRef
+  expect(firstExclusiveRef).not.toBe(secondOwnRef)
+  expect(await first.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, {
+    postSealReference: first.reference, sourceRef: firstOwnRef,
+  })).toMatchObject({ status: 'available', evidence: { claims: [{ source: { sourceSnapshotId: first.graph.sourceSnapshotId } }] } })
+  expect(await first.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, {
+    postSealReference: first.reference, sourceRef: firstExclusiveRef,
+  })).toMatchObject({ status: 'available', evidence: { claims: [{ source: { sourceSnapshotId: first.citationSource!.sourceSnapshotId } }] } })
+  expect(await first.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, {
+    postSealReference: second.reference, sourceRef: secondOwnRef,
+  })).toMatchObject({ status: 'available', evidence: { claims: [{ source: { sourceSnapshotId: second.graph.sourceSnapshotId } }] } })
+  expect(await first.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, {
+    postSealReference: second.reference, sourceRef: firstExclusiveRef,
+  })).toEqual({ version, status: 'unavailable', reasonCode: 'unavailable' })
+  expect(await first.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, {
+    postSealReference: first.reference, sourceRef: secondOwnRef,
+  })).toEqual({ version, status: 'unavailable', reasonCode: 'unavailable' })
 })
 
 test.each(['https://example.com/private/path?token=secret', 'file:///private/source'])(
@@ -1026,11 +1059,36 @@ test('citation resolver filters measurement-only citations from existing publica
 })
 
 
-test('citation resolver denies a legacy measurement-only source with a valid published digest', async () => {
+test('citation resolver denies a legacy measurement-only source with a valid published digest while preserving practice', async () => {
   const f = await fixture({ score: true, measurementOnlySource: true })
   const { sourceRef } = await measurementOnlyCitation(f)
   await replacePublishedCitations(f, [sourceRef])
   expect(await f.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, { postSealReference: f.reference, sourceRef })).toEqual({ version, status: 'unavailable', reasonCode: 'unavailable' })
+  expect(await f.read()).toMatchObject({
+    status: 'available',
+    feedback: null,
+    lesson: null,
+    practice: { revision: 1 },
+    availability: {
+      feedback: 'unavailable',
+      practice: { status: 'available' },
+      help: { remaining: 8, hint: { status: 'available' }, worked_example: { status: 'available' } },
+    },
+  })
+  const hint = await f.help('legacy_citation_loss_hint_12345', 'hint')
+  expect(hint).toMatchObject({ status: 'authorized', content: { kind: 'hint', text: f.explanation.content } })
+  expect(await f.help('legacy_citation_loss_hint_12345', 'hint')).toEqual(hint)
+  expect(await f.help('legacy_citation_loss_hint_replay_12345', 'hint')).toEqual(hint)
+  vi.setSystemTime(Date.now() + 1000)
+  const example = await f.help('legacy_citation_loss_example_12345', 'worked_example')
+  expect(example).toMatchObject({ status: 'authorized', content: { kind: 'worked_example', text: f.example.content } })
+  expect(await f.help('legacy_citation_loss_example_12345', 'worked_example')).toEqual(example)
+  expect(await f.help('legacy_citation_loss_example_replay_12345', 'worked_example')).toEqual(example)
+  expect(await f.helpState()).toEqual({ remaining: 6, hint: { status: 'delivered' }, worked_example: { status: 'delivered' } })
+  const accepted = await f.acceptPractice('legacy_citation_loss_accept_12345')
+  expect(accepted).toMatchObject({ kind: 'accepted' })
+  expect(await f.acceptPractice('legacy_citation_loss_accept_12345')).toEqual(accepted)
+  expect(await f.read()).toMatchObject({ status: 'available', feedback: null, lesson: null, availability: { feedback: 'unavailable' } })
 })
 
 test('ordinary delivery and post-seal practice exposures never persist stimulusHash when responses are enabled (#669)', async () => {
