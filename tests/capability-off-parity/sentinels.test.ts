@@ -11213,9 +11213,13 @@ test('live convex/learnV2Teaching.ts base writers prove readOnly and inertWhileO
     .filter(reg => reg.source === 'convex/learnV2Teaching.ts' && (reg.kind === 'scheduled' || (reg.kind === 'convex' && reg.functionKind !== 'query')))
     .map(reg => reg.id)
     .sort()
-  expect([...slice4BaseWriters, ...slice3BaseWriters].sort()).toEqual(allLiveTeachingWriters)
-
+  // Every Slice 3/4 base writer must remain registered, while later slices may add new writers
+  // that are all proved below under Proof (d).
   for (const id of [...slice4BaseWriters, ...slice3BaseWriters]) {
+    expect(allLiveTeachingWriters, `expected ${id} in live convex/learnV2Teaching.ts writers`).toContain(id)
+  }
+
+  for (const id of allLiveTeachingWriters) {
     const entry = registrations.get(id)
     expect(entry, `expected live registration ${id}`).toBeDefined()
     expect(liveResolver.readOnly(entry!), `expected ${id} to be proved readOnly`).toBeUndefined()
