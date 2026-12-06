@@ -41,17 +41,29 @@ async function verifyTreatmentCalendarSession(
   const session = await getLearnSession(ctx, studySessionId)
   if (!session || session.userId !== userId) return null
   const plan = await ctx.db.get(session.studyPlanRevisionId)
-  if (!plan || plan.userId !== userId) return null
+  if (!plan || plan.userId !== userId || session.studyPlanRevisionId !== plan._id) return null
   const studyPlan = await ctx.db.get(plan.studyPlanId)
   const learningVoid = await ctx.db.get(plan.learningVoidId)
   const folder = learningVoid ? await getLiveFolder(ctx, userId, learningVoid.folderId) : null
-  if (!studyPlan || studyPlan.userId !== userId || !learningVoid || learningVoid.userId !== userId || !folder) return null
+  const blueprint = plan.blueprintRevisionId ? await ctx.db.get(plan.blueprintRevisionId) : null
+  if (!studyPlan || studyPlan.userId !== userId || studyPlan.learningVoidId !== plan.learningVoidId
+    || !learningVoid || learningVoid.userId !== userId || !folder
+    || (plan.blueprintRevisionId && (!blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id))) {
+    return null
+  }
   const decision = resolveExistingTeaching({
     operation: 'continue',
-    rawRefs: [session.teachingExecutionRef, plan.teachingExecutionRef, studyPlan.teachingExecutionRef, learningVoid.teachingExecutionRef],
+    rawRefs: [
+      session.teachingExecutionRef,
+      plan.teachingExecutionRef,
+      studyPlan.teachingExecutionRef,
+      learningVoid.teachingExecutionRef,
+      ...(blueprint ? [blueprint.teachingExecutionRef] : []),
+    ],
     registration,
     pilotAllows: !hasStoredPilotScope(session) && !hasStoredPilotScope(plan)
-      && !hasStoredPilotScope(studyPlan) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder),
+      && !hasStoredPilotScope(studyPlan) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder)
+      && (!blueprint || !hasStoredPilotScope(blueprint)),
   })
   if (decision.kind !== 'treatment') return null
   return { session, plan, studyPlan, learningVoid }
@@ -63,14 +75,28 @@ async function resolveTreatmentProjectionContinuation(
 ) {
   const session = await getLearnSession(ctx, projection.studySessionId)
   const plan = projection.studyPlanRevisionId ? await ctx.db.get(projection.studyPlanRevisionId) : null
-  if (!session || session.userId !== projection.userId || !plan || plan.userId !== projection.userId) return null
+  if (!session || session.userId !== projection.userId || !plan || plan.userId !== projection.userId
+    || session.studyPlanRevisionId !== plan._id) return null
   const studyPlan = await ctx.db.get(plan.studyPlanId)
   const learningVoid = await ctx.db.get(plan.learningVoidId)
-  if (!studyPlan || studyPlan.userId !== projection.userId || !learningVoid || learningVoid.userId !== projection.userId) return null
+  const folder = learningVoid ? await getLiveFolder(ctx, projection.userId, learningVoid.folderId) : null
+  const blueprint = plan.blueprintRevisionId ? await ctx.db.get(plan.blueprintRevisionId) : null
+  if (!studyPlan || studyPlan.userId !== projection.userId || studyPlan.learningVoidId !== plan.learningVoidId
+    || !learningVoid || learningVoid.userId !== projection.userId || !folder
+    || (plan.blueprintRevisionId && (!blueprint || blueprint.userId !== projection.userId || blueprint.learningVoidId !== learningVoid._id))) {
+    return null
+  }
   const decision = resolveInternalTeachingContinuation({
-    rawRefs: [session.teachingExecutionRef, plan.teachingExecutionRef, studyPlan.teachingExecutionRef, learningVoid.teachingExecutionRef],
+    rawRefs: [
+      session.teachingExecutionRef,
+      plan.teachingExecutionRef,
+      studyPlan.teachingExecutionRef,
+      learningVoid.teachingExecutionRef,
+      ...(blueprint ? [blueprint.teachingExecutionRef] : []),
+    ],
     pilotAllows: !hasStoredPilotScope(session) && !hasStoredPilotScope(plan)
-      && !hasStoredPilotScope(studyPlan) && !hasStoredPilotScope(learningVoid),
+      && !hasStoredPilotScope(studyPlan) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder)
+      && (!blueprint || !hasStoredPilotScope(blueprint)),
   })
   if (decision.kind !== 'treatment') return null
   return { session, plan, studyPlan, learningVoid }

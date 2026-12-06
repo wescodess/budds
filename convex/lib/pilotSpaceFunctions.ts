@@ -1,4 +1,11 @@
-import { makeFunctionReference } from 'convex/server'
+import {
+  makeFunctionReference,
+  type ArgsArrayForOptionalValidator,
+  type ArgsArrayToObject,
+  type DefaultArgsForOptionalValidator,
+  type RegisteredMutation,
+  type ReturnValueForOptionalValidator,
+} from 'convex/server'
 import { asObjectValidator, type GenericValidator, type PropertyValidators } from 'convex/values'
 import * as server from '../_generated/server'
 import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, assertStoredOrdinaryScope, assertUnloadedPilotRoots, hasStoredPilotScope, pilotMarkerReadContext, pilotTargets, storesPilotScope, type PilotTarget } from './learnV2PilotBoundary'
@@ -12,6 +19,20 @@ type Context = server.QueryCtx | server.MutationCtx | server.ActionCtx
 type Definition = {
   args: PropertyValidators | GenericValidator
   handler: (ctx: Context, args: unknown) => unknown
+  allowTreatmentSessionJobs?: boolean
+}
+type PilotInternalMutationBuilder = typeof server.internalMutation & {
+  <
+    ArgsValidator extends PropertyValidators | GenericValidator,
+    ReturnsValidator extends PropertyValidators | GenericValidator,
+    ReturnValue extends ReturnValueForOptionalValidator<ReturnsValidator> = ReturnValueForOptionalValidator<ReturnsValidator>,
+    OneOrZeroArgs extends ArgsArrayForOptionalValidator<ArgsValidator> = DefaultArgsForOptionalValidator<ArgsValidator>,
+  >(mutation: {
+    args: ArgsValidator
+    returns: ReturnsValidator
+    allowTreatmentSessionJobs: true
+    handler: (ctx: server.MutationCtx, ...args: OneOrZeroArgs) => ReturnValue
+  }): RegisteredMutation<'internal', ArgsArrayToObject<OneOrZeroArgs>, ReturnValue>
 }
 
 async function guardUsingStoredScope(ctx: server.QueryCtx | server.MutationCtx, targets: PilotTarget[], internal: boolean, owner: string | undefined,
@@ -101,7 +122,6 @@ function protectLegacySessionContentJob<Ctx extends server.QueryCtx | server.Mut
   requireLeaseToken = false,
 ): Ctx {
   if (!args || typeof args !== 'object' || !('jobId' in args) || typeof args.jobId !== 'string') return ctx
-  if ('action' in args) return ctx
   const hasLeaseToken = 'leaseToken' in args
   if (requireLeaseToken && !hasLeaseToken) return ctx
   const primaryJobId = args.jobId
@@ -133,6 +153,23 @@ function protectLegacySessionContentJob<Ctx extends server.QueryCtx | server.Mut
           return result
         }
       }
+      if (key === Symbol.asyncIterator) {
+        return () => {
+          const iterator = Reflect.apply(method, target, []) as AsyncIterator<unknown>
+          return {
+            [Symbol.asyncIterator]() {
+              return this
+            },
+            async next() {
+              const step = await iterator.next()
+              if (!step.done) checkQueriedRow(step.value)
+              return step
+            },
+            ...(iterator.return ? { return: iterator.return.bind(iterator) } : {}),
+            ...(iterator.throw ? { throw: iterator.throw.bind(iterator) } : {}),
+          }
+        }
+      }
       return method.bind(target)
     },
   })
@@ -143,7 +180,8 @@ function protectLegacySessionContentJob<Ctx extends server.QueryCtx | server.Mut
       if (key === 'get') {
         return async (...getArgs: unknown[]) => {
           const row = await Reflect.apply(method, target, getArgs)
-          if (getArgs[0] === primaryJobId && row && typeof row === 'object' && 'type' in row && typeof row.type === 'string') {
+          const requestedId = getArgs.length >= 2 ? getArgs[1] : getArgs[0]
+          if (requestedId === primaryJobId && row && typeof row === 'object' && 'type' in row && typeof row.type === 'string') {
             primaryJobType = row.type
             if (row.type === 'session_content_generation' && isStamped(row)) {
               sawStampedTeaching = true
@@ -174,13 +212,17 @@ function protectLegacySessionContentJob<Ctx extends server.QueryCtx | server.Mut
 
 function withPilotContext<Builder>(builder: Builder, protectJobLeases = false): Builder {
   const register = builder as (definition: Definition) => unknown
-  return ((definition: Definition) => register({ ...definition,
-    handler: (ctx, args) => {
-      if (!('db' in ctx)) return definition.handler(ctx, args)
-      const base = protectLearnCheckWrites(pilotMarkerReadContext(ctx))
-      return definition.handler(protectJobLeases ? protectLegacySessionContentJob(base, args, true) : base, args)
-    },
-  })) as Builder
+  return ((definition: Definition) => {
+    const { allowTreatmentSessionJobs, ...rest } = definition
+    const protectLegacyJob = protectJobLeases && allowTreatmentSessionJobs !== true
+    return register({ ...rest,
+      handler: (ctx, args) => {
+        if (!('db' in ctx)) return definition.handler(ctx, args)
+        const base = protectLearnCheckWrites(pilotMarkerReadContext(ctx))
+        return definition.handler(protectLegacyJob ? protectLegacySessionContentJob(base, args, true) : base, args)
+      },
+    })
+  }) as Builder
 }
 
 function guarded<Builder>(builder: Builder, internal = false): Builder {
@@ -224,4 +266,4 @@ export const internalAction = guarded(server.internalAction, true)
 export const pilotQuery = withPilotContext(server.query)
 export const pilotMutation = withPilotContext(server.mutation)
 export const pilotInternalQuery = withPilotContext(server.internalQuery)
-export const pilotInternalMutation = withPilotContext(server.internalMutation, true)
+export const pilotInternalMutation: PilotInternalMutationBuilder = withPilotContext(server.internalMutation, true)

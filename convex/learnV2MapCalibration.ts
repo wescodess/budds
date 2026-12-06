@@ -92,9 +92,10 @@ async function requireLiveVoid(ctx: MutationCtx | QueryCtx, userId: string, lear
 
 async function requireCurrentBlueprint(ctx: MutationCtx | QueryCtx, userId: string, blueprintRevisionId: Id<'learnBlueprintRevisions'>, rejectConflict = (): never => { throw new Error('Blueprint revision conflict') }) {
   const blueprint = await ctx.db.get(blueprintRevisionId)
-  if (!blueprint || blueprint.userId !== userId) throw new Error('Blueprint revision not found')
+  if (!blueprint || blueprint.userId !== userId || !isLegacyTeachingAllowed([blueprint.teachingExecutionRef])) throw new Error('Blueprint revision not found')
   if (blueprint.status === 'accepted' || blueprint.status === 'active') {
     const learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
+    if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) throw new Error('Blueprint revision not found')
     return await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id)
   }
   const latest = await ctx.db.query('learnBlueprintRevisions')
@@ -125,14 +126,16 @@ async function lifecycleReplay(
     if (!priorDecision.allowed) return { unavailable: true }
   }
   if (!await matchesLegacyFingerprint(receipt.requestFingerprint, requestFingerprint)) throw new Error('Idempotency key was already used for a different request')
-  const learningVoid = await requireLiveVoid(ctx, userId, receipt.learningVoidId)
   if (!guard) {
+    const learningVoid = await requireLiveVoid(ctx, userId, receipt.learningVoidId)
     if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) return { unavailable: true }
   }
   else {
-    const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+    const learningVoid = await ctx.db.get(receipt.learningVoidId)
+    const folder = learningVoid && learningVoid.userId === userId ? await getLiveFolder(ctx, userId, learningVoid.folderId) : null
     const replayBlueprint = receipt.blueprintRevisionId ? await ctx.db.get(receipt.blueprintRevisionId) : null
-    if (!folder || (receipt.blueprintRevisionId && (!replayBlueprint || replayBlueprint.userId !== userId || replayBlueprint.learningVoidId !== learningVoid._id))) {
+    if (!learningVoid || learningVoid.userId !== userId || !folder
+      || (receipt.blueprintRevisionId && (!replayBlueprint || replayBlueprint.userId !== userId || replayBlueprint.learningVoidId !== learningVoid._id))) {
       return { unavailable: true }
     }
     const replayDecision = guard.resolveContinue({
@@ -218,21 +221,38 @@ export async function replaceDraftMapInTx(
     if (replay.unavailable) return null
     return blueprintOutcome(replay.receipt)
   }
-  const blueprint = await requireCurrentBlueprint(ctx, userId, args.blueprintRevisionId, rejectStaleMapEdit)
-  const learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
+  let blueprint: Doc<'learnBlueprintRevisions'>
+  let learningVoid: Doc<'learningVoids'>
   let teachingPatch: TeachingTxPatch = {}
   if (!guard) {
+    blueprint = await requireCurrentBlueprint(ctx, userId, args.blueprintRevisionId, rejectStaleMapEdit)
+    learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
     if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) return null
   }
   else {
-    const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+    const rawBlueprint = await ctx.db.get(args.blueprintRevisionId)
+    if (!rawBlueprint || rawBlueprint.userId !== userId) return null
+    const rawVoid = await ctx.db.get(rawBlueprint.learningVoidId)
+    if (!rawVoid || rawVoid.userId !== userId) return null
+    const folder = await getLiveFolder(ctx, userId, rawVoid.folderId)
     if (!folder) return null
     const decision = guard.resolveContinue({
-      rawRefs: [blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
-      pilotAllows: !guard.hasPilotScope(blueprint) && !guard.hasPilotScope(learningVoid) && !guard.hasPilotScope(folder),
+      rawRefs: [rawBlueprint.teachingExecutionRef, rawVoid.teachingExecutionRef],
+      pilotAllows: !guard.hasPilotScope(rawBlueprint) && !guard.hasPilotScope(rawVoid) && !guard.hasPilotScope(folder),
     })
     if (!decision.allowed) return null
     teachingPatch = decision.patch
+    if (rawBlueprint.status === 'accepted' || rawBlueprint.status === 'active') {
+      await requireActiveBlueprint(ctx, userId, rawVoid, rawBlueprint._id)
+    }
+    else {
+      const latest = await ctx.db.query('learnBlueprintRevisions')
+        .withIndex('by_userId_and_blueprintId_and_revision', q => q.eq('userId', userId).eq('blueprintId', rawBlueprint.blueprintId))
+        .order('desc').first()
+      if (!latest || latest._id !== rawBlueprint._id) rejectStaleMapEdit()
+    }
+    blueprint = rawBlueprint
+    learningVoid = rawVoid
   }
   if (!['draft', 'map_review'].includes(blueprint.status) || learningVoid.status !== 'map_review') throw new Error('Blueprint draft is not ready for map editing')
   if (blueprint.recordRevision !== args.expectedRecordRevision || learningVoid.revision !== args.expectedVoidRevision) rejectStaleMapEdit()
@@ -347,21 +367,38 @@ export async function acceptBlueprintMapInTx(
     if (replay.unavailable) return null
     return blueprintOutcome(replay.receipt)
   }
-  const blueprint = await requireCurrentBlueprint(ctx, userId, args.blueprintRevisionId)
-  const learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
+  let blueprint: Doc<'learnBlueprintRevisions'>
+  let learningVoid: Doc<'learningVoids'>
   let teachingPatch: TeachingTxPatch = {}
   if (!guard) {
+    blueprint = await requireCurrentBlueprint(ctx, userId, args.blueprintRevisionId)
+    learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
     if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) return null
   }
   else {
-    const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+    const rawBlueprint = await ctx.db.get(args.blueprintRevisionId)
+    if (!rawBlueprint || rawBlueprint.userId !== userId) return null
+    const rawVoid = await ctx.db.get(rawBlueprint.learningVoidId)
+    if (!rawVoid || rawVoid.userId !== userId) return null
+    const folder = await getLiveFolder(ctx, userId, rawVoid.folderId)
     if (!folder) return null
     const decision = guard.resolveContinue({
-      rawRefs: [blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
-      pilotAllows: !guard.hasPilotScope(blueprint) && !guard.hasPilotScope(learningVoid) && !guard.hasPilotScope(folder),
+      rawRefs: [rawBlueprint.teachingExecutionRef, rawVoid.teachingExecutionRef],
+      pilotAllows: !guard.hasPilotScope(rawBlueprint) && !guard.hasPilotScope(rawVoid) && !guard.hasPilotScope(folder),
     })
     if (!decision.allowed) return null
     teachingPatch = decision.patch
+    if (rawBlueprint.status === 'accepted' || rawBlueprint.status === 'active') {
+      await requireActiveBlueprint(ctx, userId, rawVoid, rawBlueprint._id)
+    }
+    else {
+      const latest = await ctx.db.query('learnBlueprintRevisions')
+        .withIndex('by_userId_and_blueprintId_and_revision', q => q.eq('userId', userId).eq('blueprintId', rawBlueprint.blueprintId))
+        .order('desc').first()
+      if (!latest || latest._id !== rawBlueprint._id) throw new Error('Blueprint revision conflict')
+    }
+    blueprint = rawBlueprint
+    learningVoid = rawVoid
   }
   if (blueprint.status !== 'map_review' || learningVoid.status !== 'map_review') throw new Error('Blueprint map is not ready for acceptance')
   if (blueprint.recordRevision !== args.expectedRecordRevision || learningVoid.revision !== args.expectedVoidRevision) throw new Error('Blueprint revision conflict')
@@ -778,6 +815,7 @@ export const acceptCalibrationSubmission = internalMutation({
     if (await requireAuth(ctx) !== args.tokenIdentifier) throw new Error('Learn access denied')
     const blueprint = await requireCurrentBlueprint(ctx, args.tokenIdentifier, args.blueprintRevisionId)
     const learningVoid = await requireLiveVoid(ctx, args.tokenIdentifier, blueprint.learningVoidId)
+    if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) throw new Error('Calibration opportunity unavailable')
     if (blueprint.recordRevision !== args.expectedBlueprintRecordRevision || learningVoid.revision !== args.expectedVoidRevision) throw new Error('Calibration revision conflict')
     const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', q =>
       q.eq('userId', args.tokenIdentifier).eq('objectiveId', args.objectiveId)).take(3)

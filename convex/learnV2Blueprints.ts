@@ -13,9 +13,11 @@ import {
 } from './lib/pilotSpaceFunctions'
 import { internalAction } from './_generated/server'
 import { hasLearnV2Access, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
-import { requireLearnV2RootAccess } from './lib/learnV2TeachingRootAccess'
+import { requireLearnV2RootAccess, type LearnV2RootAccess } from './lib/learnV2TeachingRootAccess'
 import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
 import {
+  canAdmitTreatmentOnSurface,
   isLegacyTeachingAllowed,
   LEGACY_TEACHING_REGISTRATION,
   observeRootTeachingAccount,
@@ -395,17 +397,28 @@ async function resolveBlueprintJobContinuation(
     ...(preloaded?.learningVoid ? [preloaded.learningVoid.teachingExecutionRef] : []),
     ...(preloaded?.blueprint ? [preloaded.blueprint.teachingExecutionRef] : []),
   ]
-  if (isLegacyTeachingAllowed(quickRefs)) return { kind: 'dev' as const }
+  if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS && isLegacyTeachingAllowed(quickRefs)) return { kind: 'dev' as const }
   const learningVoid = preloaded?.learningVoid ?? await ctx.db.get(job.learningVoidId)
   const blueprint = preloaded?.blueprint ?? (job.blueprintRevisionId ? await ctx.db.get(job.blueprintRevisionId) : null)
+  const allUnstamped = isLegacyTeachingAllowed([
+    job.teachingExecutionRef,
+    learningVoid?.teachingExecutionRef,
+    blueprint?.teachingExecutionRef,
+  ])
+  if (allUnstamped) {
+    return { kind: 'dev' as const }
+  }
   if (!learningVoid || learningVoid.userId !== job.userId
     || !blueprint || blueprint.userId !== job.userId
     || blueprint.learningVoidId !== learningVoid._id) {
     return { kind: 'unavailable' as const }
   }
+  const folder = await getLiveFolder(ctx, job.userId, learningVoid.folderId)
+  if (!folder) return { kind: 'unavailable' as const }
   return resolveInternalTeachingContinuation({
     rawRefs: [job.teachingExecutionRef, blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
-    pilotAllows: !hasStoredPilotScope(job) && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(learningVoid),
+    pilotAllows: !hasStoredPilotScope(job) && !hasStoredPilotScope(blueprint)
+      && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder),
   })
 }
 
@@ -467,22 +480,36 @@ export async function configureBlueprintIntentInTx(
     }
     return { blueprintRevisionId: replay.blueprintRevisionId, recordRevision: replay.blueprintRecordRevision, intent: { version: BLUEPRINT_INTENT_VERSION, desiredOutcome, mode: args.mode, desiredDepth: args.desiredDepth, sourcePolicy: args.sourcePolicy, targetLocalDate: normalizedTargetLocalDate, sessionMinutes: args.sessionMinutes }, replayed: true }
   }
-  const blueprint = await requireCurrentBlueprint(ctx, userId, args.blueprintRevisionId)
-  const learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
+  let blueprint: Doc<'learnBlueprintRevisions'>
+  let learningVoid: Doc<'learningVoids'>
   let teachingPatch: ReturnType<typeof optionalTeachingExecutionRef> = {}
   if (registration.kind === 'legacy') {
+    blueprint = await requireCurrentBlueprint(ctx, userId, args.blueprintRevisionId)
+    learningVoid = await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
     if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) throw new Error('Blueprint revision is unavailable')
   }
   else {
-    const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+    const rawBlueprint = await ctx.db.get(args.blueprintRevisionId)
+    if (!rawBlueprint || rawBlueprint.userId !== userId) return null
+    const rawVoid = await ctx.db.get(rawBlueprint.learningVoidId)
+    if (!rawVoid || rawVoid.userId !== userId || rawVoid.status === 'archived') return null
+    const folder = await getLiveFolder(ctx, userId, rawVoid.folderId)
     if (!folder) return null
     const decision = resolveExistingTeaching({
       operation: 'continue',
-      rawRefs: [blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
+      rawRefs: [rawBlueprint.teachingExecutionRef, rawVoid.teachingExecutionRef],
       registration,
-      pilotAllows: !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder),
+      pilotAllows: !hasStoredPilotScope(rawBlueprint) && !hasStoredPilotScope(rawVoid) && !hasStoredPilotScope(folder),
     })
     if (decision.kind !== 'treatment') return null
+    const newest = await ctx.db.query('learnBlueprintRevisions')
+      .withIndex('by_userId_and_blueprintId_and_revision', q => q
+        .eq('userId', userId).eq('blueprintId', rawBlueprint.blueprintId))
+      .order('desc')
+      .first()
+    if (!newest || newest._id !== rawBlueprint._id) throw new Error('Blueprint revision is superseded')
+    blueprint = rawBlueprint
+    learningVoid = rawVoid
     teachingPatch = optionalTeachingExecutionRef(decision)
   }
   if (!((learningVoid.status === 'draft' && blueprint.status === 'draft') || (learningVoid.status === 'source_review' && blueprint.status === 'source_review'))) throw new Error('Blueprint intent is not editable')
@@ -550,12 +577,13 @@ export async function startBlueprintGenerationInTx(
     expectedBlueprintRecordRevision: number
     idempotencyKey: string
   },
-  userId: string,
+  access: LearnV2RootAccess,
   registration: Extract<LearnTeachingRegistrationMode, { kind: 'versioned' }>,
 ) {
   assertPositiveRevision(args.expectedVoidRevision, 'Expected Learning Void revision')
   assertPositiveRevision(args.expectedBlueprintRecordRevision, 'Expected Blueprint record revision')
   assertIdempotencyKey(args.idempotencyKey)
+  const userId = access.userId
   const requestFingerprint = await digest({ command: 'startBlueprintGeneration', ...args })
   const replay = await ctx.db.query('learnJobs')
     .withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', userId).eq('idempotencyKey', args.idempotencyKey))
@@ -584,15 +612,17 @@ export async function startBlueprintGenerationInTx(
     if (replayDecision.kind !== 'treatment') return null
     return jobView(replay)
   }
+  if (!canAdmitTreatmentOnSurface(access.owner, 'other')) return null
   const learningVoid = await ctx.db.get(args.learningVoidId)
-  if (!learningVoid || learningVoid.userId !== userId) return null
+  if (!learningVoid || learningVoid.userId !== userId || learningVoid.status === 'archived') return null
   const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
   if (!folder) return null
   const blueprint = await ctx.db.get(args.blueprintRevisionId)
   if (!blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id) return null
-  const decision = resolveExistingTeaching({
-    operation: 'continue',
-    rawRefs: [blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
+  const decision = resolveChildRootTeaching({
+    operation: 'start_blueprint',
+    parentRefs: [blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
+    owner: access.owner,
     registration,
     pilotAllows: !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(folder),
   })
@@ -622,7 +652,16 @@ export async function startBlueprintGenerationInTx(
       .eq('status', 'blocked')
       .eq('terminalReason', 'provider_outcome_unknown'))
     .first()
-  if (unresolvedProviderOutcome) throw new Error('Blueprint generation has an unresolved provider outcome')
+  if (unresolvedProviderOutcome) {
+    const unresolvedDecision = resolveExistingTeaching({
+      operation: 'continue',
+      rawRefs: [unresolvedProviderOutcome.teachingExecutionRef, blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
+      registration,
+      pilotAllows: !hasStoredPilotScope(unresolvedProviderOutcome) && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(learningVoid),
+    })
+    if (unresolvedDecision.kind !== 'treatment') return null
+    throw new Error('Blueprint generation has an unresolved provider outcome')
+  }
   const intent = blueprintIntent(blueprint)
   const sources = await acceptedSources(ctx, userId, blueprint)
   const reviewed = await reviewedSources(ctx, userId, blueprint, sources)
@@ -683,6 +722,10 @@ export const startBlueprintGeneration = mutation({
       if (replay.type !== BLUEPRINT_JOB_TYPE || replay.requestFingerprint !== requestFingerprint) throw new Error('Idempotency key reuse')
       const replayVoid = await requireLiveVoid(ctx, userId, replay.learningVoidId)
       if (!isLegacyTeachingAllowed([replayVoid.teachingExecutionRef])) throw new Error('Blueprint generation is unavailable')
+      if (HAS_APPROVED_LEARN_TEACHING_EPOCHS && replay.blueprintRevisionId) {
+        const replayBlueprint = await ctx.db.get(replay.blueprintRevisionId)
+        if (replayBlueprint && !isLegacyTeachingAllowed([replayBlueprint.teachingExecutionRef])) throw new Error('Blueprint generation is unavailable')
+      }
       return jobView(replay)
     }
     const account = observeRootTeachingAccount(access.owner)
@@ -717,7 +760,10 @@ export const startBlueprintGeneration = mutation({
         .eq('status', 'blocked')
         .eq('terminalReason', 'provider_outcome_unknown'))
       .first()
-    if (unresolvedProviderOutcome) throw new Error('Blueprint generation has an unresolved provider outcome')
+    if (unresolvedProviderOutcome) {
+      if (!isLegacyTeachingAllowed([unresolvedProviderOutcome.teachingExecutionRef])) throw new Error('Blueprint generation is unavailable')
+      throw new Error('Blueprint generation has an unresolved provider outcome')
+    }
     const intent = blueprintIntent(blueprint)
     const sources = await acceptedSources(ctx, userId, blueprint)
     const reviewed = await reviewedSources(ctx, userId, blueprint, sources)
@@ -765,7 +811,8 @@ export const leaseBlueprintGeneration = internalMutation({
     assertPositiveRevision(args.expectedRevision, 'Expected job revision')
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE) throw new Error('Blueprint generation job not found')
-    if (job.teachingExecutionRef !== undefined && (await resolveBlueprintJobContinuation(ctx, job)).kind !== 'treatment') {
+    if ((HAS_APPROVED_LEARN_TEACHING_EPOCHS || job.teachingExecutionRef !== undefined)
+      && (await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') {
       throw new Error('Blueprint generation job not found')
     }
     if (job.revision !== args.expectedRevision) throw new Error('Blueprint generation job revision conflict')
@@ -820,7 +867,8 @@ export const beginBlueprintGeneration = internalMutation({
     assertPositiveRevision(args.expectedRevision, 'Expected job revision')
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE) throw new Error('Blueprint generation job not found')
-    if (job.teachingExecutionRef !== undefined && (await resolveBlueprintJobContinuation(ctx, job)).kind !== 'treatment') {
+    if ((HAS_APPROVED_LEARN_TEACHING_EPOCHS || job.teachingExecutionRef !== undefined)
+      && (await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') {
       throw new Error('Blueprint generation job not found')
     }
     if (job.revision !== args.expectedRevision) throw new Error('Blueprint generation job revision conflict')
@@ -989,30 +1037,50 @@ export const recoverExpiredBlueprintJobs = internalMutation({
     const now = Date.now()
     let inspected = 0
     let processed = 0
-    for (const status of ['running', 'leased'] as const) {
-      const jobs = await ctx.db.query('learnJobs')
-        .withIndex('by_type_and_status_and_leaseExpiresAt', q => q
-          .eq('type', BLUEPRINT_JOB_TYPE).eq('status', status).lte('leaseExpiresAt', now))
-        .take(BLUEPRINT_RECOVERY_BATCH - inspected)
-      for (const job of jobs) {
-        inspected += 1
-        if ((await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') continue
-        processed += 1
-        if (status === 'running' && job.checkpoint === 'provider_dispatch_started') {
-          await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'provider_outcome_unknown', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
-        }
-        else if ((job.attempts ?? 0) >= BLUEPRINT_JOB_MAX_ATTEMPTS) {
-          await ctx.db.patch(job._id, { status: 'failed', terminalReason: 'attempt_limit_exhausted', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
-        }
-        else {
-          const revision = job.revision + 1
-          await ctx.db.patch(job._id, { status: 'queued', revision, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now })
-          await ctx.scheduler.runAfter(0, internal.learnV2Blueprints.executeBlueprintGeneration, { tokenIdentifier: job.userId, jobId: job._id, expectedRevision: revision })
-        }
+    const recoverJob = async (status: 'running' | 'leased', job: Doc<'learnJobs'>) => {
+      if ((await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') return
+      processed += 1
+      if (status === 'running' && job.checkpoint === 'provider_dispatch_started') {
+        await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'provider_outcome_unknown', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
       }
-      if (inspected >= BLUEPRINT_RECOVERY_BATCH) break
+      else if ((job.attempts ?? 0) >= BLUEPRINT_JOB_MAX_ATTEMPTS) {
+        await ctx.db.patch(job._id, { status: 'failed', terminalReason: 'attempt_limit_exhausted', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
+      }
+      else {
+        const revision = job.revision + 1
+        await ctx.db.patch(job._id, { status: 'queued', revision, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now })
+        await ctx.scheduler.runAfter(0, internal.learnV2Blueprints.executeBlueprintGeneration, { tokenIdentifier: job.userId, jobId: job._id, expectedRevision: revision })
+      }
     }
-    if (processed > 0 && inspected >= BLUEPRINT_RECOVERY_BATCH) await ctx.scheduler.runAfter(0, internal.learnV2Blueprints.recoverExpiredBlueprintJobs, {})
+    for (const status of ['running', 'leased'] as const) {
+      if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+        const jobs = await ctx.db.query('learnJobs')
+          .withIndex('by_type_and_status_and_leaseExpiresAt', q => q
+            .eq('type', BLUEPRINT_JOB_TYPE).eq('status', status).lte('leaseExpiresAt', now))
+          .take(BLUEPRINT_RECOVERY_BATCH - inspected)
+        for (const job of jobs) {
+          inspected += 1
+          await recoverJob(status, job)
+        }
+        if (inspected >= BLUEPRINT_RECOVERY_BATCH) break
+      }
+      else {
+        let scanned = 0
+        const maxScan = BLUEPRINT_RECOVERY_BATCH * 4
+        for await (const job of ctx.db.query('learnJobs')
+          .withIndex('by_type_and_status_and_leaseExpiresAt', q => q
+            .eq('type', BLUEPRINT_JOB_TYPE).eq('status', status).lte('leaseExpiresAt', now))) {
+          scanned += 1
+          inspected += 1
+          await recoverJob(status, job)
+          if (processed >= BLUEPRINT_RECOVERY_BATCH || scanned >= maxScan) break
+        }
+        if (processed >= BLUEPRINT_RECOVERY_BATCH) break
+      }
+    }
+    if (processed > 0 && (HAS_APPROVED_LEARN_TEACHING_EPOCHS ? processed >= BLUEPRINT_RECOVERY_BATCH : inspected >= BLUEPRINT_RECOVERY_BATCH)) {
+      await ctx.scheduler.runAfter(0, internal.learnV2Blueprints.recoverExpiredBlueprintJobs, {})
+    }
     return { processed }
   },
 })
@@ -1087,7 +1155,8 @@ export const getBlueprintGenerationInput = internalQuery({
     if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE || !job.blueprintRevisionId) {
       throw new Error('Blueprint generation job not found')
     }
-    if (job.teachingExecutionRef !== undefined && (await resolveBlueprintJobContinuation(ctx, job)).kind !== 'treatment') {
+    if ((HAS_APPROVED_LEARN_TEACHING_EPOCHS || job.teachingExecutionRef !== undefined)
+      && (await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') {
       throw new Error('Blueprint generation job not found')
     }
     if (job.status !== 'running' || job.revision !== args.expectedRevision || job.leaseToken !== args.leaseToken
@@ -1357,7 +1426,8 @@ export const commitBlueprintCandidate = internalMutation({
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) throw new Error('Learn V2 access denied')
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE || !job.blueprintRevisionId) throw new Error('Blueprint generation job not found')
-    if (job.teachingExecutionRef !== undefined && (await resolveBlueprintJobContinuation(ctx, job)).kind !== 'treatment') {
+    if ((HAS_APPROVED_LEARN_TEACHING_EPOCHS || job.teachingExecutionRef !== undefined)
+      && (await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') {
       throw new Error('Blueprint generation job not found')
     }
     const submittedCandidateDigest = await digest(args.candidate)
@@ -1626,6 +1696,10 @@ export const getBlueprintGenerationJob = query({
     if (!isLegacyTeachingAllowed([job.teachingExecutionRef])) return null
     const learningVoid = await requireLiveVoid(ctx, userId, job.learningVoidId)
     if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) return null
+    if (HAS_APPROVED_LEARN_TEACHING_EPOCHS && job.blueprintRevisionId) {
+      const blueprint = await ctx.db.get(job.blueprintRevisionId)
+      if (blueprint && !isLegacyTeachingAllowed([blueprint.teachingExecutionRef])) return null
+    }
     return jobView(job)
   },
 })

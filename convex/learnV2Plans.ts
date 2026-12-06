@@ -32,6 +32,7 @@ import { matchesLegacyFingerprint } from './lib/learnV2ResponsePrivacy'
 import { sourceSupportsGeneration } from './lib/learnV2BackingSource'
 import { disclosureLiterals, planSummary, projectFields, projectPlan } from './lib/learnV2AssessmentDisclosure'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
 import type { StoredLearnTeachingExecutionRef } from './lib/learnV2TeachingExecution'
 import type { VersionedTeachingTxGuard } from './lib/learnV2TeachingSlice4Guards'
 
@@ -216,17 +217,23 @@ async function replay(
     if (!priorDecision.allowed) return { unavailable: true }
   }
   if (!await matchesLegacyFingerprint(row.requestFingerprint, requestFingerprint)) throw new Error('Idempotency key was already used for a different request')
-  const scope = await readOwnedVoidScope(ctx, userId, row.learningVoidId)
-  if (!scope.folder && !(scope.row.hasTodayAuthorities && ['markExpiredSessionsMissed', 'markStudySessionMissed'].includes(row.command)))
-    throw new Error('Learning Void folder not found')
   if (!guard) {
+    const scope = await readOwnedVoidScope(ctx, userId, row.learningVoidId)
+    if (!scope.folder && !(scope.row.hasTodayAuthorities && ['markExpiredSessionsMissed', 'markStudySessionMissed'].includes(row.command)))
+      throw new Error('Learning Void folder not found')
     if (!isLegacyTeachingAllowed([scope.row.teachingExecutionRef])) return { unavailable: true }
   }
   else {
+    const voidRow = await ctx.db.get(row.learningVoidId)
+    const folder = voidRow && voidRow.userId === userId ? await getLiveFolder(ctx, userId, voidRow.folderId) : null
+    if (!voidRow || voidRow.userId !== userId
+      || (!folder && !(voidRow.hasTodayAuthorities && ['markExpiredSessionsMissed', 'markStudySessionMissed'].includes(row.command)))) {
+      return { unavailable: true }
+    }
     const replayDecision = guard.resolveContinue({
-      rawRefs: [row.teachingExecutionRef, scope.row.teachingExecutionRef],
-      pilotAllows: !hasStoredPilotScope(row) && !hasStoredPilotScope(scope.row)
-        && (!scope.folder || !hasStoredPilotScope(scope.folder)),
+      rawRefs: [row.teachingExecutionRef, voidRow.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(row) && !hasStoredPilotScope(voidRow)
+        && (!folder || !hasStoredPilotScope(folder)),
     })
     if (!replayDecision.allowed) return { unavailable: true }
   }
@@ -331,6 +338,10 @@ export const editPlanPreview = mutation({
     }
     const learningVoid = await requireLiveVoid(ctx, userId, source.learningVoidId)
     if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) throw new Error('Study-plan preview not found')
+    if (HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+      const studyPlan = await ctx.db.get(source.studyPlanId)
+      if (studyPlan && !isLegacyTeachingAllowed([studyPlan.teachingExecutionRef])) throw new Error('Study-plan preview not found')
+    }
     if (learningVoid.status !== 'plan_review' || learningVoid.revision !== args.expectedVoidRevision || source.status !== 'draft' || source.recordRevision !== args.expectedPlanRecordRevision) throw new Error('Plan preview is not ready for editing')
     const latest = await ctx.db.query('studyPlanRevisions').withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', source.studyPlanId)).order('desc').first()
     if (!latest || !isLegacyTeachingAllowed([latest.teachingExecutionRef]) || latest._id !== source._id) throw new Error('Plan preview is not the latest draft')
@@ -364,6 +375,10 @@ export const acceptPlanPreview = mutation({
     }
     const learningVoid = await requireLiveVoid(ctx, userId, planRevision.learningVoidId)
     if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) throw new Error('Study-plan preview not found')
+    if (HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+      const studyPlan = await ctx.db.get(planRevision.studyPlanId)
+      if (studyPlan && !isLegacyTeachingAllowed([studyPlan.teachingExecutionRef])) throw new Error('Study-plan preview not found')
+    }
     if (learningVoid.status !== 'plan_review' || learningVoid.revision !== args.expectedVoidRevision || planRevision.status !== 'draft' || planRevision.feasibility !== 'feasible' || planRevision.recordRevision !== args.expectedPlanRecordRevision) throw new Error('Plan preview is not ready for acceptance')
     const latest = await ctx.db.query('studyPlanRevisions').withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', planRevision.studyPlanId)).order('desc').first()
     if (!latest || !isLegacyTeachingAllowed([latest.teachingExecutionRef]) || latest._id !== planRevision._id) throw new Error('Plan preview is not the latest plan revision')
@@ -901,6 +916,11 @@ export const getPlanPreview = query({
     if (!row || row.userId !== userId || !isLegacyTeachingAllowed([row.teachingExecutionRef])) return null
     const voidRow = await ctx.db.get(row.learningVoidId); const folder = voidRow && await getLiveFolder(ctx, userId, voidRow.folderId)
     if (!voidRow || voidRow.userId !== userId || !folder || !isLegacyTeachingAllowed([voidRow.teachingExecutionRef])) return null
+    if (HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+      const studyPlan = await ctx.db.get(row.studyPlanId)
+      const blueprint = row.blueprintRevisionId ? await ctx.db.get(row.blueprintRevisionId) : null
+      if (!isLegacyTeachingAllowed([studyPlan?.teachingExecutionRef, blueprint?.teachingExecutionRef])) return null
+    }
     return projectPlan(row)
   },
 })
@@ -924,11 +944,11 @@ export async function createPlanPreviewInTx(
   const requestFingerprint = fingerprint('createPlanPreview', args)
   const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint, guard)
   if (prior) return prior.unavailable ? null : prior.value
-  const { row: learningVoid, folder } = await readOwnedVoidScope(ctx, userId, args.learningVoidId)
-  if (!folder) return null
+  const learningVoid = await ctx.db.get(args.learningVoidId)
+  const folder = learningVoid && learningVoid.userId === userId ? await getLiveFolder(ctx, userId, learningVoid.folderId) : null
   const blueprint = await ctx.db.get(args.blueprintRevisionId)
-  if (!blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id || blueprint.status !== 'accepted') {
-    throw new Error('Accepted Blueprint revision not found')
+  if (!learningVoid || learningVoid.userId !== userId || !folder || !blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id) {
+    return null
   }
   const decision = guard.resolveContinue({
     rawRefs: [learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef],
@@ -936,6 +956,7 @@ export async function createPlanPreviewInTx(
   })
   if (!decision.allowed || !('teachingExecutionRef' in decision.patch)) return null
   const teachingExecutionRef = decision.patch.teachingExecutionRef
+  if (blueprint.status !== 'accepted') throw new Error('Accepted Blueprint revision not found')
   await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id)
   if (learningVoid.status !== 'plan_review' || learningVoid.revision !== args.expectedVoidRevision) throw new Error('Learning Void is not ready for plan preview')
   if (blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Blueprint revision conflict')
@@ -984,9 +1005,12 @@ export async function editPlanPreviewInTx(
   const source = await ctx.db.get(args.studyPlanRevisionId)
   if (!source || source.userId !== userId || !source.blueprintRevisionId) return null
   const studyPlan = await ctx.db.get(source.studyPlanId)
-  const { row: learningVoid, folder } = await readOwnedVoidScope(ctx, userId, source.learningVoidId)
+  const learningVoid = await ctx.db.get(source.learningVoidId)
+  const folder = learningVoid && learningVoid.userId === userId ? await getLiveFolder(ctx, userId, learningVoid.folderId) : null
   const blueprint = await ctx.db.get(source.blueprintRevisionId)
-  if (!studyPlan || studyPlan.userId !== userId || !folder || !blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id) return null
+  if (!studyPlan || studyPlan.userId !== userId || !learningVoid || learningVoid.userId !== userId
+    || studyPlan.learningVoidId !== learningVoid._id || !folder
+    || !blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id) return null
   const decision = guard.resolveContinue({
     rawRefs: [source.teachingExecutionRef, studyPlan.teachingExecutionRef, learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef],
     pilotAllows: !hasStoredPilotScope(source) && !hasStoredPilotScope(studyPlan)
@@ -1039,9 +1063,12 @@ export async function acceptPlanPreviewInTx(
   const planRevision = await ctx.db.get(args.studyPlanRevisionId)
   if (!planRevision || planRevision.userId !== userId || !planRevision.blueprintRevisionId) return null
   const studyPlan = await ctx.db.get(planRevision.studyPlanId)
-  const { row: learningVoid, folder } = await readOwnedVoidScope(ctx, userId, planRevision.learningVoidId)
+  const learningVoid = await ctx.db.get(planRevision.learningVoidId)
+  const folder = learningVoid && learningVoid.userId === userId ? await getLiveFolder(ctx, userId, learningVoid.folderId) : null
   const blueprint = await ctx.db.get(planRevision.blueprintRevisionId)
-  if (!studyPlan || studyPlan.userId !== userId || !folder || !blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id) return null
+  if (!studyPlan || studyPlan.userId !== userId || !learningVoid || learningVoid.userId !== userId
+    || studyPlan.learningVoidId !== learningVoid._id || !folder
+    || !blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id) return null
   const decision = guard.resolveContinue({
     rawRefs: [planRevision.teachingExecutionRef, studyPlan.teachingExecutionRef, learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef],
     pilotAllows: !hasStoredPilotScope(planRevision) && !hasStoredPilotScope(studyPlan)
@@ -1123,13 +1150,17 @@ export async function markStudySessionMissedInTx(
   const plan = await ctx.db.get(session.studyPlanRevisionId)
   if (!plan || plan.userId !== userId) return null
   const planRoot = await ctx.db.get(plan.studyPlanId)
-  if (!planRoot || planRoot.userId !== userId) return null
-  const { row: learningVoid, folder } = await readOwnedVoidScope(ctx, userId, plan.learningVoidId)
-  if (!folder) return null
+  const learningVoid = await ctx.db.get(plan.learningVoidId)
+  const folder = learningVoid && learningVoid.userId === userId ? await getLiveFolder(ctx, userId, learningVoid.folderId) : null
+  const blueprint = plan.blueprintRevisionId ? await ctx.db.get(plan.blueprintRevisionId) : null
+  if (!planRoot || planRoot.userId !== userId || !learningVoid || learningVoid.userId !== userId
+    || planRoot.learningVoidId !== learningVoid._id || !folder
+    || (plan.blueprintRevisionId && (!blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id))) return null
   const decision = guard.resolveContinue({
-    rawRefs: [session.teachingExecutionRef, plan.teachingExecutionRef, planRoot.teachingExecutionRef, learningVoid.teachingExecutionRef],
+    rawRefs: [session.teachingExecutionRef, plan.teachingExecutionRef, planRoot.teachingExecutionRef, learningVoid.teachingExecutionRef, ...(blueprint ? [blueprint.teachingExecutionRef] : [])],
     pilotAllows: !hasStoredPilotScope(session) && !hasStoredPilotScope(plan)
-      && !hasStoredPilotScope(planRoot) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder),
+      && !hasStoredPilotScope(planRoot) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder)
+      && (!blueprint || !hasStoredPilotScope(blueprint)),
   })
   if (!decision.allowed || !('teachingExecutionRef' in decision.patch)) return null
   const teachingExecutionRef = decision.patch.teachingExecutionRef
@@ -1159,16 +1190,21 @@ export async function markExpiredSessionsMissedInTx(
   const requestFingerprint = fingerprint('markExpiredSessionsMissed', args)
   const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint, guard)
   if (prior) return prior.unavailable ? null : prior.value
-  const { row: learningVoid, folder } = await readOwnedVoidScope(ctx, userId, args.learningVoidId)
-  if (!folder) return null
+  const learningVoid = await ctx.db.get(args.learningVoidId)
+  const folder = learningVoid && learningVoid.userId === userId ? await getLiveFolder(ctx, userId, learningVoid.folderId) : null
+  if (!learningVoid || learningVoid.userId !== userId || !folder) return null
   const plans = await ctx.db.query('studyPlans').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoid._id)).take(2)
   const planRoot = plans.length === 1 ? plans[0]! : null
   const revision = planRoot?.activeRevisionId ? await ctx.db.get(planRoot.activeRevisionId) : null
-  if (!planRoot || !revision || revision.userId !== userId || revision.studyPlanId !== planRoot._id) return null
+  const blueprint = revision?.blueprintRevisionId ? await ctx.db.get(revision.blueprintRevisionId) : null
+  if (!planRoot || planRoot.learningVoidId !== learningVoid._id
+    || !revision || revision.userId !== userId || revision.studyPlanId !== planRoot._id || revision.learningVoidId !== learningVoid._id
+    || (revision.blueprintRevisionId && (!blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id))) return null
   const decision = guard.resolveContinue({
-    rawRefs: [learningVoid.teachingExecutionRef, planRoot.teachingExecutionRef, revision.teachingExecutionRef],
+    rawRefs: [learningVoid.teachingExecutionRef, planRoot.teachingExecutionRef, revision.teachingExecutionRef, ...(blueprint ? [blueprint.teachingExecutionRef] : [])],
     pilotAllows: !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(planRoot)
-      && !hasStoredPilotScope(revision) && !hasStoredPilotScope(folder),
+      && !hasStoredPilotScope(revision) && !hasStoredPilotScope(folder)
+      && (!blueprint || !hasStoredPilotScope(blueprint)),
   })
   if (!decision.allowed || !('teachingExecutionRef' in decision.patch)) return null
   const teachingExecutionRef = decision.patch.teachingExecutionRef
@@ -1212,11 +1248,12 @@ export async function reflowFutureIncompleteInTx(
   const plan = await ctx.db.get(args.studyPlanRevisionId)
   if (!plan || plan.userId !== userId) return null
   const planRoot = await ctx.db.get(plan.studyPlanId)
-  if (!planRoot || planRoot.userId !== userId || planRoot.learningVoidId !== plan.learningVoidId) return null
-  const { row: learningVoid, folder } = await readOwnedVoidScope(ctx, userId, plan.learningVoidId)
-  if (!folder) return null
+  const learningVoid = await ctx.db.get(plan.learningVoidId)
+  const folder = learningVoid && learningVoid.userId === userId ? await getLiveFolder(ctx, userId, learningVoid.folderId) : null
   const blueprint = plan.blueprintRevisionId ? await ctx.db.get(plan.blueprintRevisionId) : null
-  if (plan.blueprintRevisionId && (!blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id)) return null
+  if (!planRoot || planRoot.userId !== userId || !learningVoid || learningVoid.userId !== userId
+    || planRoot.learningVoidId !== learningVoid._id || !folder
+    || (plan.blueprintRevisionId && (!blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id))) return null
   const decision = guard.resolveContinue({
     rawRefs: [plan.teachingExecutionRef, planRoot.teachingExecutionRef, learningVoid.teachingExecutionRef, ...(blueprint ? [blueprint.teachingExecutionRef] : [])],
     pilotAllows: !hasStoredPilotScope(plan) && !hasStoredPilotScope(planRoot)
@@ -1225,6 +1262,7 @@ export async function reflowFutureIncompleteInTx(
   })
   if (!decision.allowed || !('teachingExecutionRef' in decision.patch)) return null
   const teachingExecutionRef = decision.patch.teachingExecutionRef
+  if (learningVoid.status === 'archived') throw new Error('Learning Void is archived')
   if (plan.recordRevision !== args.expectedPlanRecordRevision || !['accepted', 'active'].includes(plan.status)) throw new Error('Study-plan revision conflict')
   if (planRoot.activeRevisionId !== plan._id) throw new Error('Study-plan revision is not current')
   const storedInput = readReflowSchedulingSnapshot(plan.inputSnapshot)
@@ -1345,11 +1383,15 @@ export async function getPlanPreviewInTx(
   const studyPlan = await ctx.db.get(row.studyPlanId)
   const voidRow = await ctx.db.get(row.learningVoidId)
   const folder = voidRow ? await getLiveFolder(ctx, userId, voidRow.folderId) : null
-  if (!studyPlan || studyPlan.userId !== userId || !voidRow || voidRow.userId !== userId || !folder) return null
+  const blueprint = row.blueprintRevisionId ? await ctx.db.get(row.blueprintRevisionId) : null
+  if (!studyPlan || studyPlan.userId !== userId || !voidRow || voidRow.userId !== userId
+    || studyPlan.learningVoidId !== voidRow._id || !folder
+    || (row.blueprintRevisionId && (!blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== voidRow._id))) return null
   const decision = guard.resolveContinue({
-    rawRefs: [row.teachingExecutionRef, studyPlan.teachingExecutionRef, voidRow.teachingExecutionRef],
+    rawRefs: [row.teachingExecutionRef, studyPlan.teachingExecutionRef, voidRow.teachingExecutionRef, ...(blueprint ? [blueprint.teachingExecutionRef] : [])],
     pilotAllows: !hasStoredPilotScope(row) && !hasStoredPilotScope(studyPlan)
-      && !hasStoredPilotScope(voidRow) && !hasStoredPilotScope(folder),
+      && !hasStoredPilotScope(voidRow) && !hasStoredPilotScope(folder)
+      && (!blueprint || !hasStoredPilotScope(blueprint)),
   })
   return decision.allowed ? projectPlan(row) : null
 }

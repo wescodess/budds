@@ -142,6 +142,13 @@ const entailmentVerifierSchema = {
   },
 } as const
 
+function isTeachingUnavailableError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  return error.message.includes('Session-content lease unavailable')
+    || error.message.includes('Session-content job not found')
+    || error.message.includes('teaching_execution_unavailable')
+}
+
 export async function runTreatmentSessionContentGeneration(
   ctx: ActionCtx,
   args: {
@@ -191,19 +198,12 @@ export async function runTreatmentSessionContentGeneration(
     })
     if (!generationInput) return { status: 'unavailable' }
     if ('kind' in generationInput && generationInput.kind === 'validated_item') {
-      const committed = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
-        action: 'commit',
-        ...workArgs,
-        leaseToken: lease.leaseToken,
-        expectedRevision: begun.revision,
-        candidateJson: '',
-        verifierDecisionsJson: '',
-      })
-      return { status: committed.kind }
+      return { status: 'unavailable' }
     }
     input = generationInput as TreatmentProviderInput
   }
   catch (error) {
+    if (isTeachingUnavailableError(error)) return { status: 'unavailable' }
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnSessionContentInputError || error instanceof LearnBlueprintAuthorityError)) throw error
     await terminalize('evidence_unavailable', 'blocked')
     return { status: 'blocked' }
@@ -388,6 +388,7 @@ export async function runTreatmentSessionContentGeneration(
     return { status: committed.kind }
   }
   catch (error) {
+    if (isTeachingUnavailableError(error)) return { status: 'unavailable' }
     await terminalize('session_content_commit_failed', 'generation_failed')
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) throw error
     return { status: 'generation_failed' }

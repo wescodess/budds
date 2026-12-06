@@ -579,14 +579,99 @@ export async function seedStartedMasteryFixture(t: Backend) {
   return { ...scope, baseArgs }
 }
 
-export async function seedLeasedMasteryFixture(t: Backend) {
+export async function seedLeasedMasteryFixture(t: Backend, dispatch = true) {
   const scope = await seedStartedMasteryFixture(t)
   const begun = await t.mutation(internal.learnV2Mastery.beginMasteryScoring, { tokenIdentifier: userId, ...scope.baseArgs })
   if (begun.kind !== 'acquired') throw new Error(`Expected acquired mastery scoring job, got ${begun.kind}`)
-  await t.mutation(internal.learnV2Mastery.markMasteryScoringDispatched, {
-    tokenIdentifier: userId, jobId: begun.jobId, leaseToken: begun.leaseToken,
-  })
+  if (dispatch) {
+    await t.mutation(internal.learnV2Mastery.markMasteryScoringDispatched, {
+      tokenIdentifier: userId, jobId: begun.jobId, leaseToken: begun.leaseToken,
+    })
+  }
   return { ...scope, jobId: begun.jobId, leaseToken: begun.leaseToken }
+}
+
+export async function seedSourceFixture(t: Backend, status: 'evaluated' | 'user_accepted' = 'evaluated') {
+  await seedEntitledUser(t)
+  const owner = t.withIdentity(learner)
+  const folderId = await owner.mutation(api.folders.createFolder, { name: 'Slice 4 source review' })
+  const ids = await t.run(async (ctx) => {
+    const learningVoidId = await ctx.db.insert('learningVoids', {
+      userId, folderId, title: 'Source review void', status: 'source_review', revision: 2, createdAt: CLOCK, updatedAt: CLOCK,
+    })
+    const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: CLOCK })
+    const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+      userId, blueprintId, learningVoidId, revision: 1, recordRevision: 1, status: 'source_review', createdAt: CLOCK, updatedAt: CLOCK,
+    })
+    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
+      userId, learningVoidId, origin: 'user_url', externalKey: 's4-source-key',
+      canonicalUrl: 'https://example.invalid/s4-source', publicLocator: 'https://example.invalid/s4-source', title: 'Slice 4 source',
+    })
+    const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+      userId, sourceIdentityId, learningVoidId, blueprintRevisionId, revision: 1, recordRevision: 1,
+      status, effectiveStatus: status, rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: CLOCK, updatedAt: CLOCK,
+    })
+    await ctx.db.insert('learnSourceExcerpts', {
+      userId, sourceSnapshotId, locator: 'p:1', excerpt: 'Gravity attracts masses.', rightsStatus: 'permitted',
+    })
+    return { folderId, learningVoidId, blueprintRevisionId, sourceIdentityId, sourceSnapshotId }
+  })
+  return { owner, ...ids }
+}
+
+export async function seedRetentionDocContributionFixture(t: Backend) {
+  const scope = await seedAttachedCanvas(t)
+  return await t.run(async (ctx) => {
+    const documentId = await ctx.db.insert('documents', {
+      userId, folderId: scope.folderId, filename: 's4-contrib.pdf', fileSize: 1024, status: 'success',
+    })
+    await ctx.db.insert('learningThreadContributions', {
+      userId, threadId: scope.threadId, sourceFeature: 'documents', sourceIdentity: String(documentId),
+      sourceRevision: 'rev-1', contributionKind: 'source', provenanceVersion: 'learn-adaptive.contribution.v1',
+      provenanceKey: 's4-contrib-1', classification: 'non_factual', metadata: {}, sourceStatus: 'available',
+      idempotencyKeyHash: `sha256:${'1'.repeat(64)}`, requestFingerprint: `sha256:${'2'.repeat(64)}`, createdAt: CLOCK,
+    })
+    return { documentId }
+  })
+}
+
+export async function seedDocFixture(t: Backend, status: 'processing' | 'indexing' | 'success' | 'failed') {
+  await seedEntitledUser(t)
+  const folderId = await t.withIdentity(learner).mutation(api.folders.createFolder, { name: 'Slice 4 doc folder' })
+  const r2Key = `s4-parity/${folderId}/notes.md`
+  const documentId = await t.run(async (ctx) => {
+    const id = await ctx.db.insert('documents', {
+      userId, folderId, filename: 'notes.md', fileSize: 256, status,
+      r2Key: status === 'processing' ? undefined : r2Key,
+      contentHash: status === 'success' ? 'a'.repeat(64) : undefined,
+      sourceRevision: status === 'success' ? `sha256:${'a'.repeat(64)}` : undefined,
+    })
+    await ctx.db.patch(folderId, { documentCount: 1 })
+    return id
+  })
+  return { folderId, documentId, r2Key }
+}
+
+export async function seedActiveFolderDeletionJob(t: Backend, updatedAt = CLOCK) {
+  await seedEntitledUser(t)
+  const folderId = await t.withIdentity(learner).mutation(api.folders.createFolder, { name: 'Slice 4 deleting folder' })
+  const jobId = await t.run(async (ctx) => {
+    return await ctx.db.insert('folderDeletionJobs', {
+      userId, rootFolderId: folderId, status: 'active', generation: 1, anyCleanupEnqueued: false,
+      deletedFolders: 0, deletedDocuments: 0, createdAt: updatedAt, updatedAt,
+    })
+  })
+  return { folderId, jobId }
+}
+
+export const ingestTextR2Put = {
+  method: 'PUT',
+  urlPrefix: 'https://ci-only-r2-bucket.r2.parity.invalid/fixture.invalid_d1-slice-4-learner/',
+  bodyIncludes: 'Gravity attracts masses toward each other.',
+  once: true,
+  status: 200,
+  headers: { etag: '"s4-r2-etag"' },
+  body: '',
 }
 
 export async function seedConnectedCalendarFixture(

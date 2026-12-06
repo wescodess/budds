@@ -365,7 +365,7 @@ export const startBlueprintGeneration = mutation({
     const access = await learnV2Root(ctx)
     if (!access) return { status: 'unavailable' as const }
     const { startBlueprintGenerationInTx } = await import('./learnV2Blueprints')
-    const job = await startBlueprintGenerationInTx(ctx, rest, access.userId, { kind: 'versioned', contract })
+    const job = await startBlueprintGenerationInTx(ctx, rest, access, { kind: 'versioned', contract })
     return job ? { status: 'ok' as const, contract, job } : { status: 'unavailable' as const }
   },
 })
@@ -718,7 +718,7 @@ export const listCalendarProjections = query({
   handler: async (ctx, { contract }) => {
     if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
     const access = await learnV2Root(ctx)
-    if (!access) return { status: 'unavailable' as const }
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return { status: 'unavailable' as const }
     const { listTreatmentCalendarProjectionsInTx } = await import('./lib/learnV2TeachingCalendar')
     const projections = await listTreatmentCalendarProjectionsInTx(ctx, access.userId, { kind: 'versioned', contract })
     return { status: 'available' as const, contract, projections }
@@ -740,7 +740,7 @@ export const listCalendarProposals = query({
   handler: async (ctx, { contract }) => {
     if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
     const access = await learnV2Root(ctx)
-    if (!access) return { status: 'unavailable' as const }
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return { status: 'unavailable' as const }
     const { listTreatmentCalendarProposalsInTx } = await import('./lib/learnV2TeachingCalendar')
     const proposals = await listTreatmentCalendarProposalsInTx(ctx, access.userId, { kind: 'versioned', contract })
     return { status: 'available' as const, contract, proposals }
@@ -1055,6 +1055,7 @@ export const getTreatmentSessionContentInput = pilotInternalQuery({
 })
 
 export const transitionTreatmentSessionContentJob = pilotInternalMutation({
+  allowTreatmentSessionJobs: true,
   args: {
     action: v.union(
       v.literal('lease'),
@@ -1160,6 +1161,7 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
 })
 
 export const recoverTreatmentSessionContentJob = pilotInternalMutation({
+  allowTreatmentSessionJobs: true,
   args: {
     userId: v.string(),
     jobId: v.id('learnJobs'),

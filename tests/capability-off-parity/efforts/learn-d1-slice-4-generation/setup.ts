@@ -7,15 +7,18 @@ import type { Backend } from '../../convex-test-adapter'
 import { CLOCK, SITE } from '../../environment'
 import type { Input } from '../../model'
 import {
+  ingestTextR2Put,
   learner,
   missingId,
   openRouterMasteryOutbound,
   planSchedulingInput,
   seedAcceptedPlan,
+  seedActiveFolderDeletionJob,
   seedAttachedCanvas,
   seedBlueprintSourceReview,
   seedCalibrationFixture,
   seedConnectedCalendarFixture,
+  seedDocFixture,
   seedEntitledUser,
   seedLeasedBlueprintJob,
   seedLeasedMasteryFixture,
@@ -26,9 +29,11 @@ import {
   seedPlanBlueprint,
   seedPlanPreview,
   seedQueuedBlueprintJob,
+  seedRetentionDocContributionFixture,
   seedRunningBlueprintJob,
   seedRunningSessionContentJob,
   seedSlice4Graph,
+  seedSourceFixture,
   seedStandaloneDiagnostic,
   seedStartedCanvas,
   seedStartedMasteryFixture,
@@ -41,14 +46,43 @@ import {
 
 const [CONTRACT] = LEARN_TEACHING_CONTRACTS
 const publicApiVersion = 'learn-v2.public-api.v1'
+const responseContractVersion = 'learn-v2.responses.v1'
 const scorerVersion = 'learn-v2.mastery-scorer.v1'
 
 const missingSession = missingId('studySessions') as Id<'studySessions'>
 const missingThread = missingId('learningThreads') as Id<'learningThreads'>
 const missingVoid = missingId('learningVoids') as Id<'learningVoids'>
+const missingBlueprintRevision = missingId('learnBlueprintRevisions') as Id<'learnBlueprintRevisions'>
+const missingObjective = missingId('learnObjectives') as Id<'learnObjectives'>
 const missingPlanRevision = missingId('studyPlanRevisions') as Id<'studyPlanRevisions'>
 const missingResponse = missingId('learnResponses') as Id<'learnResponses'>
 const missingExecution = missingId('learnScoringExecutions') as Id<'learnScoringExecutions'>
+const missingOpportunity = missingId('learnAssessmentOpportunities') as Id<'learnAssessmentOpportunities'>
+
+const masteryAcceptArgs = {
+  tokenIdentifier: userId,
+  submission: {
+    version: responseContractVersion,
+    idempotencyKey: 's4-mastery-accept',
+    response: {
+      target: { assessmentOpportunityId: missingOpportunity },
+      expectedRevision: 1,
+      payload: { kind: 'text', text: 'Gravity attracts masses.' },
+    },
+  },
+}
+const masteryCompatArgs = {
+  tokenIdentifier: userId,
+  studySessionId: missingSession,
+  expectedSessionRevision: 1,
+  expectedContentRevision: 1,
+  expectedPlanRecordRevision: 1,
+  expectedBlueprintRecordRevision: 1,
+  response: 'Gravity attracts masses.',
+  confidence: 3,
+  idempotencyKey: 's4-mastery-compat',
+}
+const masteryStoredTodayArgs = { ...masteryCompatArgs, assessmentOpportunityId: missingOpportunity }
 
 const offSchedulingInput = {
   version: 'learn-v2.schedule-input.v1' as const,
@@ -347,6 +381,121 @@ async function masteryRecordAttemptArgs(t: Backend): Promise<Input> {
       scoredContentRevisionPins: scoringInput.contentRevisionPins,
     },
   }
+}
+
+async function masteryBeginScoringArgs(t: Backend): Promise<Input> {
+  const scope = await seedStartedMasteryFixture(t)
+  return { args: { tokenIdentifier: userId, ...scope.baseArgs } }
+}
+
+async function masteryMarkDispatchedArgs(t: Backend): Promise<Input> {
+  const scope = await seedLeasedMasteryFixture(t, false)
+  return { args: { tokenIdentifier: userId, jobId: scope.jobId, leaseToken: scope.leaseToken } }
+}
+
+async function masteryAuthorizeIoArgs(t: Backend): Promise<Input> {
+  const scope = await seedStartedCanvas(t)
+  const begun = await t.mutation(internal.learnV2Mastery.beginMasteryScoring, {
+    tokenIdentifier: userId,
+    studySessionId: scope.studySessionId,
+    expectedSessionRevision: 3,
+    expectedContentRevision: 1,
+    expectedPlanRecordRevision: 5,
+    expectedBlueprintRecordRevision: 3,
+    response: 'Earth attracts the apple due to gravity.',
+    confidence: 4,
+    idempotencyKey: 's4-auth-io-0001',
+  })
+  if (begun.kind !== 'acquired') throw new Error(`Expected acquired mastery job, got ${begun.kind}`)
+  await t.run(async (ctx) => {
+    await ctx.db.patch(begun.jobId, { providerPilotManifestVersion: 'adaptive-v2-pilot.v1' })
+    const activity = await ctx.db.query('learningThreadActivities')
+      .withIndex('by_userId_and_activityId', q => q.eq('userId', userId).eq('activityId', scope.activityId))
+      .unique()
+    if (!activity) throw new Error('Expected adaptive activity row')
+    await ctx.db.patch(activity._id, { status: 'submitted' })
+  })
+  return {
+    args: {
+      tokenIdentifier: userId,
+      jobId: begun.jobId,
+      leaseToken: begun.leaseToken,
+      stage: 'provider_dispatch' as const,
+      adaptiveAdmission: {
+        threadId: scope.threadId,
+        activityId: scope.activityId,
+        manifestVersion: 'adaptive-v2-pilot.v1',
+      },
+    },
+  }
+}
+
+async function masteryRecordPayloadArgs(t: Backend): Promise<Input> {
+  const scope = await seedLeasedMasteryFixture(t, false)
+  await t.run(ctx => ctx.db.patch(scope.jobId, { providerMaxRequestBytes: 48_000 }))
+  return {
+    args: {
+      tokenIdentifier: userId, jobId: scope.jobId, leaseToken: scope.leaseToken,
+      requestDigest: `sha256:${'a'.repeat(64)}`, requestBytes: 128,
+    },
+  }
+}
+
+async function masteryRecoverExpiredArgs(t: Backend): Promise<Input> {
+  const scope = await seedLeasedMasteryFixture(t, false)
+  await t.run(ctx => ctx.db.patch(scope.jobId, { leaseExpiresAt: CLOCK - 10_000 }))
+  return { args: {} }
+}
+
+async function masteryFinishFailureArgs(t: Backend): Promise<Input> {
+  const scope = await seedLeasedMasteryFixture(t, false)
+  return { args: { tokenIdentifier: userId, jobId: scope.jobId, leaseToken: scope.leaseToken, outcome: 'not_dispatched' as const } }
+}
+
+async function retentionPurgeLegacySourceArgs(t: Backend): Promise<Input> {
+  const scope = await seedSourceFixture(t, 'user_accepted')
+  return { args: { userId, sourceSnapshotId: scope.sourceSnapshotId } }
+}
+
+async function retentionPurgeSourceEvidenceArgs(t: Backend): Promise<Input> {
+  const scope = await seedSourceFixture(t, 'user_accepted')
+  return { args: { userId, sourceIdentityId: scope.sourceIdentityId, reason: 'source_deleted' as const } }
+}
+
+async function retentionPurgeFolderDocSourcesArgs(t: Backend): Promise<Input> {
+  const scope = await seedRetentionDocContributionFixture(t)
+  return { args: { userId, documentId: scope.documentId } }
+}
+
+async function docsRemoveFailedArgs(t: Backend): Promise<Input> {
+  const scope = await seedDocFixture(t, 'failed')
+  return { args: { id: scope.documentId } }
+}
+
+async function docActionsIngestDocArgs(t: Backend): Promise<Input> {
+  const scope = await seedDocFixture(t, 'processing')
+  return { args: { documentId: scope.documentId, userId, folderId: scope.folderId, filename: 'notes.md', sourceType: 'file' } }
+}
+
+async function docActionsIngestTextArgs(t: Backend): Promise<Input> {
+  const scope = await seedDocFixture(t, 'processing')
+  return {
+    args: {
+      documentId: scope.documentId, userId, folderId: scope.folderId, filename: 'notes.md',
+      text: 'Gravity attracts masses toward each other.',
+    },
+    outbound: [ingestTextR2Put],
+  }
+}
+
+async function foldersRunDeletionBatchArgs(t: Backend): Promise<Input> {
+  const scope = await seedActiveFolderDeletionJob(t, CLOCK)
+  return { args: { jobId: scope.jobId, generation: 1 } }
+}
+
+async function foldersResumeStaleArgs(t: Backend): Promise<Input> {
+  await seedActiveFolderDeletionJob(t, CLOCK - 20 * 60_000)
+  return { args: {} }
 }
 
 export const setup = {
@@ -942,6 +1091,24 @@ export const setup = {
   'scheduled-cal-finish-failure': calFinishFailureArgs,
   'cal-record-attempt': calRecordAttemptArgs,
   'scheduled-cal-record-attempt': calRecordAttemptArgs,
+  'cal-accept-submission-inert': async (t: Backend): Promise<Input> => {
+    const scope = await seedCalibrationFixture(t)
+    return {
+      identity: learner,
+      args: {
+        tokenIdentifier: userId, blueprintRevisionId: scope.blueprintRevisionId, objectiveId: scope.objectiveId,
+        expectedBlueprintRecordRevision: 3, expectedVoidRevision: 3,
+        response: 'Gravity attracts masses proportionally.', confidence: 4, idempotencyKey: 's4-cal-accept-sub',
+      },
+    }
+  },
+  'scheduled-cal-accept-submission-inert': async (): Promise<Input> => ({
+    args: {
+      tokenIdentifier: userId, blueprintRevisionId: missingBlueprintRevision, objectiveId: missingObjective,
+      expectedBlueprintRecordRevision: 3, expectedVoidRevision: 3,
+      response: 'Gravity attracts masses proportionally.', confidence: 4, idempotencyKey: 's4-cal-accept-sub',
+    },
+  }),
 
   // Session content.
   'session-get-content': async (t: Backend): Promise<Input> => {
@@ -1086,6 +1253,133 @@ export const setup = {
   'mastery-submit-attempt': async (t: Backend): Promise<Input> => {
     const scope = await seedStartedMasteryFixture(t)
     return { identity: learner, args: scope.baseArgs, outbound: openRouterMasteryOutbound }
+  },
+  'mastery-record-assistance': async (t: Backend): Promise<Input> => {
+    const scope = await seedStartedMasteryFixture(t)
+    return { identity: learner, args: { studySessionId: scope.studySessionId, expectedSessionRevision: 3, kind: 'substantive_hint' } }
+  },
+  'mastery-begin-scoring': masteryBeginScoringArgs,
+  'scheduled-mastery-begin-scoring': masteryBeginScoringArgs,
+  'mastery-mark-dispatched': masteryMarkDispatchedArgs,
+  'scheduled-mastery-mark-dispatched': masteryMarkDispatchedArgs,
+  'mastery-authorize-io-inert': masteryAuthorizeIoArgs,
+  'scheduled-mastery-authorize-io-inert': masteryAuthorizeIoArgs,
+  'mastery-record-payload': masteryRecordPayloadArgs,
+  'scheduled-mastery-record-payload': masteryRecordPayloadArgs,
+  'mastery-recover-expired': masteryRecoverExpiredArgs,
+  'scheduled-mastery-recover-expired': masteryRecoverExpiredArgs,
+  'cron-mastery-recover-expired': async (t: Backend): Promise<Input> => {
+    const scope = await seedLeasedMasteryFixture(t, false)
+    await t.run(ctx => ctx.db.patch(scope.jobId, { leaseExpiresAt: CLOCK - 10_000 }))
+    return {}
+  },
+  'mastery-finish-failure': masteryFinishFailureArgs,
+  'scheduled-mastery-finish-failure': masteryFinishFailureArgs,
+  'mastery-get-scoring-input': async (t: Backend): Promise<Input> => {
+    const scope = await seedStartedMasteryFixture(t)
+    return { args: { tokenIdentifier: userId, ...scope.baseArgs } }
+  },
+  'mastery-accept-within-budget': async (t: Backend): Promise<Input> => {
+    await seedEntitledUser(t)
+    return { identity: learner, args: masteryAcceptArgs }
+  },
+  'scheduled-mastery-accept-within-budget': async (): Promise<Input> => ({ args: masteryAcceptArgs }),
+  'mastery-accept-inert': async (t: Backend): Promise<Input> => {
+    await seedEntitledUser(t)
+    return { identity: learner, args: { submission: masteryAcceptArgs.submission } }
+  },
+  'mastery-register-sealed-inert': async (): Promise<Input> => ({
+    args: { tokenIdentifier: userId, submissionId: missingResponse, receiptJson: '{}' },
+  }),
+  'scheduled-mastery-register-sealed-inert': async (): Promise<Input> => ({
+    args: { tokenIdentifier: userId, submissionId: missingResponse, receiptJson: '{}' },
+  }),
+  'mastery-compat-within-budget': async (t: Backend): Promise<Input> => {
+    await seedEntitledUser(t)
+    return { identity: learner, args: masteryCompatArgs }
+  },
+  'scheduled-mastery-compat-within-budget': async (): Promise<Input> => ({ args: masteryCompatArgs }),
+  'mastery-accept-compat-inert': async (t: Backend): Promise<Input> => {
+    await seedEntitledUser(t)
+    return { identity: learner, args: masteryCompatArgs }
+  },
+  'scheduled-mastery-accept-compat-inert': async (): Promise<Input> => ({ args: masteryCompatArgs }),
+  'mastery-stored-today-within-budget': async (t: Backend): Promise<Input> => {
+    await seedEntitledUser(t)
+    return { identity: learner, args: masteryStoredTodayArgs }
+  },
+  'scheduled-mastery-stored-today-within-budget': async (): Promise<Input> => ({ args: masteryStoredTodayArgs }),
+  'mastery-stored-today-inert': async (t: Backend): Promise<Input> => {
+    await seedEntitledUser(t)
+    return { identity: learner, args: masteryStoredTodayArgs }
+  },
+  'scheduled-mastery-stored-today-inert': async (): Promise<Input> => ({ args: masteryStoredTodayArgs }),
+
+  // Retention, sources, documents, document actions/imports, and folders (affected via purgeDependentJob).
+  'retention-purge-legacy-source': retentionPurgeLegacySourceArgs,
+  'scheduled-retention-purge-legacy-source': retentionPurgeLegacySourceArgs,
+  'retention-purge-source-evidence': retentionPurgeSourceEvidenceArgs,
+  'scheduled-retention-purge-source-evidence': retentionPurgeSourceEvidenceArgs,
+  'retention-purge-folder-doc-sources': retentionPurgeFolderDocSourcesArgs,
+  'scheduled-retention-purge-folder-doc-sources': retentionPurgeFolderDocSourcesArgs,
+  'sources-accept': async (t: Backend): Promise<Input> => {
+    const scope = await seedSourceFixture(t, 'evaluated')
+    return { identity: learner, args: { sourceSnapshotId: scope.sourceSnapshotId, expectedRevision: 1, idempotencyKey: 's4-accept-source' } }
+  },
+  'sources-reject': async (t: Backend): Promise<Input> => {
+    const scope = await seedSourceFixture(t, 'evaluated')
+    return { identity: learner, args: { sourceSnapshotId: scope.sourceSnapshotId, expectedRevision: 1, idempotencyKey: 's4-reject-source' } }
+  },
+  'sources-mark-unavailable': async (t: Backend): Promise<Input> => {
+    const scope = await seedSourceFixture(t, 'user_accepted')
+    return {
+      identity: learner,
+      args: { sourceSnapshotId: scope.sourceSnapshotId, expectedRevision: 1, idempotencyKey: 's4-unavailable-source', reason: 'source_deleted' },
+    }
+  },
+  'docs-create': async (t: Backend): Promise<Input> => {
+    await seedEntitledUser(t)
+    const folderId = await t.withIdentity(learner).mutation(api.folders.createFolder, { name: 'Slice 4 docs create' })
+    const fileId = await t.run(ctx => ctx.storage.store(new Blob(['hello parity'], { type: 'text/plain' })))
+    return { identity: learner, args: { folderId, filename: 'notes.txt', fileId, fileSize: 12 } }
+  },
+  'docs-create-source': async (t: Backend): Promise<Input> => {
+    await seedEntitledUser(t)
+    const folderId = await t.withIdentity(learner).mutation(api.folders.createFolder, { name: 'Slice 4 docs source' })
+    return { identity: learner, args: { folderId, filename: 'video', sourceType: 'youtube', sourceUrl: 'https://youtu.be/dQw4w9WgXcQ' } }
+  },
+  'docs-create-text': async (t: Backend): Promise<Input> => {
+    await seedEntitledUser(t)
+    const folderId = await t.withIdentity(learner).mutation(api.folders.createFolder, { name: 'Slice 4 docs text' })
+    return { identity: learner, args: { folderId, filename: 'notes.md', text: 'Gravity attracts masses.' } }
+  },
+  'docs-delete': async (t: Backend): Promise<Input> => {
+    const scope = await seedDocFixture(t, 'success')
+    return { identity: learner, args: { id: scope.documentId } }
+  },
+  'docs-remove-failed': docsRemoveFailedArgs,
+  'scheduled-docs-remove-failed': docsRemoveFailedArgs,
+  'doc-actions-ingest-doc': docActionsIngestDocArgs,
+  'scheduled-doc-actions-ingest-doc': docActionsIngestDocArgs,
+  'doc-actions-ingest-text': docActionsIngestTextArgs,
+  'scheduled-doc-actions-ingest-text': docActionsIngestTextArgs,
+  'doc-imports-youtube': async (t: Backend): Promise<Input> => {
+    await seedEntitledUser(t)
+    const folderId = await t.withIdentity(learner).mutation(api.folders.createFolder, { name: 'Slice 4 import folder' })
+    return { identity: learner, args: { folderId, url: 'https://youtu.be/dQw4w9WgXcQ' } }
+  },
+  'folders-delete': async (t: Backend): Promise<Input> => {
+    await seedEntitledUser(t)
+    const folderId = await t.withIdentity(learner).mutation(api.folders.createFolder, { name: 'Slice 4 delete folder' })
+    return { identity: learner, args: { id: folderId } }
+  },
+  'folders-run-deletion-batch': foldersRunDeletionBatchArgs,
+  'scheduled-folders-run-deletion-batch': foldersRunDeletionBatchArgs,
+  'folders-resume-stale-deletion': foldersResumeStaleArgs,
+  'scheduled-folders-resume-stale-deletion': foldersResumeStaleArgs,
+  'cron-folders-resume-stale-deletion': async (t: Backend): Promise<Input> => {
+    await seedActiveFolderDeletionJob(t, CLOCK - 20 * 60_000)
+    return {}
   },
 
   // Convex HTTP (affected via learnV2CalendarReconciliation:syncConnection).

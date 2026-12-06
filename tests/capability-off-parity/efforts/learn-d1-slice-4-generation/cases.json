@@ -600,6 +600,18 @@
   { "id": "scheduled-cal-finish-failure", "entry": "scheduled:convex:learnV2MapCalibration:finishCalibrationScoringFailure", "mode": "success" },
   { "id": "cal-record-attempt", "entry": "convex:learnV2MapCalibration:recordCalibrationAttempt", "mode": "success" },
   { "id": "scheduled-cal-record-attempt", "entry": "scheduled:convex:learnV2MapCalibration:recordCalibrationAttempt", "mode": "success" },
+  {
+    "id": "cal-accept-submission-inert",
+    "entry": "convex:learnV2MapCalibration:acceptCalibrationSubmission",
+    "mode": "refusal",
+    "inertWhileOff": { "reason": "Throws allowlisted Calibration opportunity unavailable on empty measurement table" }
+  },
+  {
+    "id": "scheduled-cal-accept-submission-inert",
+    "entry": "scheduled:convex:learnV2MapCalibration:acceptCalibrationSubmission",
+    "mode": "refusal",
+    "inertWhileOff": { "reason": "Requires authenticated user identity before any read or write" }
+  },
   { "id": "session-get-content", "entry": "convex:learnV2SessionContent:getSessionContent", "mode": "success" },
   { "id": "session-start-study", "entry": "convex:learnV2SessionContent:startStudySession", "mode": "success" },
   { "id": "session-record-meaningful-activity", "entry": "convex:learnV2SessionContent:recordMeaningfulActivityStarted", "mode": "success" },
@@ -703,6 +715,135 @@
     "inertWhileOff": { "reason": "Sealed mastery scoring requires measurement response capability" }
   },
   { "id": "mastery-submit-attempt", "entry": "convex:learnV2Mastery:submitMasteryAttempt", "mode": "success" },
+  { "id": "mastery-record-assistance", "entry": "convex:learnV2Mastery:recordAssistanceUse", "mode": "success" },
+  { "id": "mastery-begin-scoring", "entry": "convex:learnV2Mastery:beginMasteryScoring", "mode": "success" },
+  { "id": "scheduled-mastery-begin-scoring", "entry": "scheduled:convex:learnV2Mastery:beginMasteryScoring", "mode": "success" },
+  { "id": "mastery-mark-dispatched", "entry": "convex:learnV2Mastery:markMasteryScoringDispatched", "mode": "success" },
+  { "id": "scheduled-mastery-mark-dispatched", "entry": "scheduled:convex:learnV2Mastery:markMasteryScoringDispatched", "mode": "success" },
+  {
+    "id": "mastery-authorize-io-inert",
+    "entry": "convex:learnV2Mastery:authorizeMasteryScoringIo",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Adaptive scoring admission blocked while pilot manifest is not approved" }
+  },
+  {
+    "id": "scheduled-mastery-authorize-io-inert",
+    "entry": "scheduled:convex:learnV2Mastery:authorizeMasteryScoringIo",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Adaptive scoring admission blocked while pilot manifest is not approved" }
+  },
+  { "id": "mastery-record-payload", "entry": "convex:learnV2Mastery:recordMasteryScoringPayload", "mode": "success" },
+  { "id": "scheduled-mastery-record-payload", "entry": "scheduled:convex:learnV2Mastery:recordMasteryScoringPayload", "mode": "success" },
+  { "id": "mastery-recover-expired", "entry": "convex:learnV2Mastery:recoverExpiredMasteryScoringJobs", "mode": "success" },
+  { "id": "scheduled-mastery-recover-expired", "entry": "scheduled:convex:learnV2Mastery:recoverExpiredMasteryScoringJobs", "mode": "success" },
+  { "id": "cron-mastery-recover-expired", "entry": "cron:recover expired Learn V2 mastery scoring jobs", "mode": "success" },
+  { "id": "mastery-finish-failure", "entry": "convex:learnV2Mastery:finishMasteryScoringFailure", "mode": "success" },
+  { "id": "scheduled-mastery-finish-failure", "entry": "scheduled:convex:learnV2Mastery:finishMasteryScoringFailure", "mode": "success" },
+  { "id": "mastery-get-scoring-input", "entry": "convex:learnV2Mastery:getMasteryScoringInput", "mode": "success" },
+  {
+    "id": "mastery-accept-within-budget",
+    "entry": "convex:learnV2Mastery:acceptMasteryWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted mastery submission internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "scheduled-mastery-accept-within-budget",
+    "entry": "scheduled:convex:learnV2Mastery:acceptMasteryWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted mastery submission internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "mastery-accept-inert",
+    "entry": "convex:learnV2Mastery:acceptMasterySubmission",
+    "mode": "refusal",
+    "inertWhileOff": { "reason": "Requires absent assessment opportunity id" }
+  },
+  {
+    "id": "mastery-register-sealed-inert",
+    "entry": "convex:learnV2Mastery:registerSealedMasteryScoring",
+    "mode": "refusal",
+    "inertWhileOff": { "reason": "Requires absent learnResponses submission id" }
+  },
+  {
+    "id": "scheduled-mastery-register-sealed-inert",
+    "entry": "scheduled:convex:learnV2Mastery:registerSealedMasteryScoring",
+    "mode": "refusal",
+    "inertWhileOff": { "reason": "Requires absent learnResponses submission id" }
+  },
+  {
+    "id": "mastery-compat-within-budget",
+    "entry": "convex:learnV2Mastery:acceptCompatibilityWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted compatibility mastery submission internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "scheduled-mastery-compat-within-budget",
+    "entry": "scheduled:convex:learnV2Mastery:acceptCompatibilityWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted compatibility mastery submission internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "mastery-accept-compat-inert",
+    "entry": "convex:learnV2Mastery:acceptCompatibilityMasterySubmission",
+    "mode": "refusal",
+    "inertWhileOff": { "reason": "Throws allowlisted Learn assessment opportunity unavailable on empty measurement table" }
+  },
+  {
+    "id": "scheduled-mastery-accept-compat-inert",
+    "entry": "scheduled:convex:learnV2Mastery:acceptCompatibilityMasterySubmission",
+    "mode": "refusal",
+    "inertWhileOff": { "reason": "Requires authenticated user identity before any read or write" }
+  },
+  {
+    "id": "mastery-stored-today-within-budget",
+    "entry": "convex:learnV2Mastery:acceptStoredTodayWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted stored-today mastery submission internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "scheduled-mastery-stored-today-within-budget",
+    "entry": "scheduled:convex:learnV2Mastery:acceptStoredTodayWithinBudget",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Budgeted stored-today mastery submission internal mutation is statically read-only while responses are off" }
+  },
+  {
+    "id": "mastery-stored-today-inert",
+    "entry": "convex:learnV2Mastery:acceptStoredTodayMasterySubmission",
+    "mode": "success",
+    "inertWhileOff": { "reason": "Requires absent learnAssessmentOpportunities id while measurement is off" }
+  },
+  {
+    "id": "scheduled-mastery-stored-today-inert",
+    "entry": "scheduled:convex:learnV2Mastery:acceptStoredTodayMasterySubmission",
+    "mode": "refusal",
+    "inertWhileOff": { "reason": "Requires authenticated user identity before any read or write" }
+  },
+  { "id": "retention-purge-legacy-source", "entry": "convex:learnV2Retention:purgeLegacySourceCopies", "mode": "success" },
+  { "id": "scheduled-retention-purge-legacy-source", "entry": "scheduled:convex:learnV2Retention:purgeLegacySourceCopies", "mode": "success" },
+  { "id": "retention-purge-source-evidence", "entry": "convex:learnV2Retention:purgeSourceEvidence", "mode": "success" },
+  { "id": "scheduled-retention-purge-source-evidence", "entry": "scheduled:convex:learnV2Retention:purgeSourceEvidence", "mode": "success" },
+  { "id": "retention-purge-folder-doc-sources", "entry": "convex:learnV2Retention:purgeFolderDocumentSources", "mode": "success" },
+  { "id": "scheduled-retention-purge-folder-doc-sources", "entry": "scheduled:convex:learnV2Retention:purgeFolderDocumentSources", "mode": "success" },
+  { "id": "sources-accept", "entry": "convex:learnV2Sources:acceptSource", "mode": "success" },
+  { "id": "sources-reject", "entry": "convex:learnV2Sources:rejectSource", "mode": "success" },
+  { "id": "sources-mark-unavailable", "entry": "convex:learnV2Sources:markUnavailable", "mode": "success" },
+  { "id": "docs-create", "entry": "convex:documents:createDocument", "mode": "success" },
+  { "id": "docs-create-source", "entry": "convex:documents:createDocumentFromSource", "mode": "success" },
+  { "id": "docs-create-text", "entry": "convex:documents:createDocumentFromText", "mode": "success" },
+  { "id": "docs-delete", "entry": "convex:documents:deleteDocument", "mode": "success" },
+  { "id": "docs-remove-failed", "entry": "convex:documents:removeFailedDocument", "mode": "success" },
+  { "id": "scheduled-docs-remove-failed", "entry": "scheduled:convex:documents:removeFailedDocument", "mode": "success" },
+  { "id": "doc-actions-ingest-doc", "entry": "convex:documentActions:ingestDocument", "mode": "success" },
+  { "id": "scheduled-doc-actions-ingest-doc", "entry": "scheduled:convex:documentActions:ingestDocument", "mode": "success" },
+  { "id": "doc-actions-ingest-text", "entry": "convex:documentActions:ingestText", "mode": "success" },
+  { "id": "scheduled-doc-actions-ingest-text", "entry": "scheduled:convex:documentActions:ingestText", "mode": "success" },
+  { "id": "doc-imports-youtube", "entry": "convex:documentImports:importDocumentFromUrl", "mode": "success" },
+  { "id": "folders-delete", "entry": "convex:folders:deleteFolder", "mode": "success" },
+  { "id": "folders-run-deletion-batch", "entry": "convex:folders:runFolderDeletionBatch", "mode": "success" },
+  { "id": "scheduled-folders-run-deletion-batch", "entry": "scheduled:convex:folders:runFolderDeletionBatch", "mode": "success" },
+  { "id": "folders-resume-stale-deletion", "entry": "convex:folders:resumeStaleFolderDeletionJobs", "mode": "success" },
+  { "id": "scheduled-folders-resume-stale-deletion", "entry": "scheduled:convex:folders:resumeStaleFolderDeletionJobs", "mode": "success" },
+  { "id": "cron-folders-resume-stale-deletion", "entry": "cron:resume stale folder deletion jobs", "mode": "success" },
   { "id": "http-openid-config", "entry": "convex-http:GET /.well-known/openid-configuration", "mode": "success" },
   { "id": "http-auth-get", "entry": "convex-http:GET /api/auth/*", "mode": "success" },
   { "id": "http-auth-post", "entry": "convex-http:POST /api/auth/*", "mode": "success" },

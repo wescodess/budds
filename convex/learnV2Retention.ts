@@ -12,7 +12,7 @@ import {
   tombstonedSourceExternalKey,
 } from './lib/learnV2SourceSanitization'
 import { releaseSearchReservationClaims } from './learnV2Search'
-import { cancelPendingSessionContentFallback, dispatchFollowUpSessionContentJob } from './learnV2SessionContent'
+import { cancelPendingSessionContentFallback, dispatchRetentionFollowUpSessionContentJob } from './learnV2SessionContent'
 import { writeLearnActivityEvent } from './lib/learnAdaptiveEvents'
 import { initiateAdaptiveThreadDeletion } from './learnAdaptiveCommands'
 import { retainsSafeAdaptiveRejection } from './lib/learnAdaptiveReceiptPrivacy'
@@ -240,7 +240,7 @@ async function purgeDependentJob(ctx: MutationCtx, job: Doc<'learnJobs'>, source
   if (stopsGeneration && job.followUpJobId) {
     const followUp = await ctx.db.get(job.followUpJobId)
     if (followUp && !await jobDependsOnSource(ctx, followUp, sourceSnapshotId)) {
-      await dispatchFollowUpSessionContentJob(ctx, job)
+      await dispatchRetentionFollowUpSessionContentJob(ctx, job, followUp)
     }
   }
 }

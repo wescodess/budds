@@ -1622,7 +1622,7 @@ test('all registered Convex generators and reads use the shared boundary or a re
   }
   expect(secondaryProbes).toBeGreaterThan(100)
   expect(raw.sort()).toEqual(expected.sort())
-  expect(sessionContentWriters.sort()).toEqual(['learnAdaptiveCanvas', 'learnV2SessionContent', 'learnV2SessionContent', 'learnV2SessionContent', 'learnV2SessionContent', 'lib/learnV2DelayedDelivery'])
+  expect(sessionContentWriters.sort()).toEqual(['learnAdaptiveCanvas', 'learnV2SessionContent', 'learnV2SessionContent', 'learnV2SessionContent', 'lib/learnV2DelayedDelivery'])
   expect(guardedRegistrations.sort().join('\n\n')).toMatchSnapshot()
 })
 
