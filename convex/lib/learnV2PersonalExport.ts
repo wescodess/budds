@@ -176,13 +176,14 @@ export async function requirePersonalExportAuthorization(ctx: QueryCtx, userId: 
   if (!authorization || authorization.userId !== userId || authorization.policyVersion !== PERSONAL_EXPORT_POLICY
     || authorization.provenanceVersion !== PERSONAL_EXPORT_POLICY || authorization.status !== 'granted') throw new Error('Export authorization unavailable')
   const full = await inventoryDigest(ctx, userId)
-  if (authorization.projectionDigest !== full.digest && (!documentId || authorization.projectionDigest !== (await inventoryDigest(ctx, userId, documentId)).digest)) {
+  const documentScoped = authorization.projectionDigest !== full.digest
+  if (documentScoped && (!documentId || authorization.projectionDigest !== (await inventoryDigest(ctx, userId, documentId)).digest)) {
     throw new ConvexError({ code: 'personal_export_inventory_changed', message: 'Export authorization unavailable' })
   }
   const { archiveExcludedFolderDigest, archivePilotPartition } = authorization
   const excludesFolder = archiveExcludedFolderDigest === undefined ? undefined
     : async (folderId: string) => await archiveFolderDigest(folderId) === archiveExcludedFolderDigest
-  const latestCoursePilot = full.hasCourseSections && !!full.latestCourse && (
+  const latestCoursePilot = !documentScoped && full.hasCourseSections && !!full.latestCourse && (
     hasStoredPilotScope(full.latestCourse)
     || archivePilotPartition === true && excludesFolder !== undefined && await excludesFolder(full.latestCourse.folderId)
   )
@@ -192,7 +193,7 @@ export async function requirePersonalExportAuthorization(ctx: QueryCtx, userId: 
   return {
     pilotPartition: archiveUsesPilotPartition(authorization),
     folderScopeVerified: true,
-    courseScopeVerified: !latestCoursePilot && (archiveExcludedFolderDigest === undefined || archivePilotPartition === true)
+    courseScopeVerified: !documentScoped && !latestCoursePilot && (archiveExcludedFolderDigest === undefined || archivePilotPartition === true)
       ? true : undefined,
     excludesFolder,
   }

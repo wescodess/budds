@@ -3807,4 +3807,50 @@ test('mid-export course scope stays fail-closed for ordinary pilotScoped patches
     })
     expect(exportedSections.page).toEqual([])
   }
+
+  // 4) Document-scoped export authorization succeeds for ordinary downloads even with an ordinary section and newer pilotScoped course.
+  {
+    const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+    const owner = t.withIdentity(identity)
+    await owner.mutation(api.users.upsertUser, {})
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+    await t.run(ctx => ctx.db.insert('learnAssessmentCatalogs', {
+      userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now,
+      catalogRevision: 1, instrumentationEpoch: 'fixture-epoch', historyCompleteness: 'prospective_complete',
+      historyBasisVersion: 'history.v1', historyCoverageWatermark: 'history-watermark',
+      measurementCapability: { enabled: true },
+    }))
+    const ordinaryFolderId = await owner.mutation(api.folders.createFolder, { name: 'Document export folder' })
+    const { documentId } = await t.run(async ctx => {
+      const fileId = await ctx.storage.store(new Blob(['ordinary document bytes']))
+      const documentId = await ctx.db.insert('documents', {
+        userId, folderId: ordinaryFolderId, filename: 'ordinary-notes.txt', status: 'success', fileSize: 23, fileId,
+      })
+      const baseCourse = {
+        userId, folderId: ordinaryFolderId, status: 'ready' as const, sourceType: 'web-only' as const,
+        sourceConfidence: { docCount: 0, webPercent: 100 }, pace: 'steady' as const, outlineSections: [],
+        completedSectionCount: 0, totalSectionCount: 1, webSearchEnabled: false, createdAt: now, updatedAt: now,
+      }
+      const ordinaryCourse = await ctx.db.insert('courses', { ...baseCourse, title: 'Ordinary course' })
+      await ctx.db.insert('courseSections', {
+        userId, courseId: ordinaryCourse, order: 0, title: 'Ordinary section',
+        knowledgeType: 'factual', status: 'ready', masteryLevel: 'new', contentBlocks: [],
+      })
+      await ctx.db.insert('courses', { ...baseCourse, title: 'Newer pilot course', pilotScoped: true })
+      return { documentId }
+    })
+    policy.enabled = true
+    const learningVoidId = (await t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'doc-scoped-export-670' }))!
+    expect(await t.mutation(internal.learnV2PilotSpaces.publishCanvasManifest, { learningVoidId })).toBeTruthy()
+    policy.enabled = false
+
+    const auth = await owner.mutation(api.dataExport.authorizePersonalExport, { documentId })
+    expect(auth.done).toBe(true)
+    const download = await owner.query(api.dataExport.getDocumentDownloadUrl, { documentId, authorizationId: auth.authorizationId })
+    expect(download).toMatchObject({ filename: 'ordinary-notes.txt', url: expect.any(String) })
+    await expect(owner.query(api.dataExport.getUserDataPage, {
+      collection: 'courseSections', authorizationId: auth.authorizationId, paginationOpts: { cursor: null, numItems: 8 },
+    })).rejects.toThrow('Export authorization unavailable')
+  }
 })
