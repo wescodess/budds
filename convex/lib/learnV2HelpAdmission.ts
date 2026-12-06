@@ -373,7 +373,7 @@ export async function relevantOpenLearnCheck(ctx: ReadCtx, userId: string, oppor
   if (collected.kind !== 'rows') return 'unknown'
   const candidates = collected.open.filter(row => row._id !== opportunity._id && row._id !== ignoreOpportunityId
     && !(excludeIndependentApplications && row.purpose.kind === 'independent_application'))
-  if (!candidates.length) return 'no'
+  if (excludeIndependentApplications && !candidates.length) return 'no'
   try {
     await resolver.learningVoid(scope, opportunity.learningVoidId)
     if (opportunity.contextPins.kind === 'session' && opportunity.contextPins.canvas) await resolver.thread(scope, opportunity.contextPins.canvas.threadId)
