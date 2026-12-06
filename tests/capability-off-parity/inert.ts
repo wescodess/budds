@@ -39,6 +39,7 @@ export const DISABLED_ERRORS: ReadonlyArray<{
   { message: 'measurement_disabled', requireEmptyMeasurementRead: true },
   { message: 'Learn assessment opportunity unavailable', requireEmptyMeasurementRead: true },
   { message: 'Calibration opportunity unavailable', requireEmptyMeasurementRead: true, allowOrdinaryPreReads: true },
+  { message: 'Teaching mutation subtransaction is unavailable', requireEmptyMeasurementRead: false },
 ])
 
 const extraMeasurementPlaneTables = new Set([
