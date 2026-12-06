@@ -70,7 +70,12 @@ const alternateAuthority = {
   learnV2Retention: ['invalidateReportRows', 'deleteVoidReportRows', 'purgeResponseCopies', 'purgeLegacyObjectiveCopies', 'purgeLegacySourceCopies', 'purgeContentCopies', 'purgeScopedActivityCopies', 'purgeAdaptiveCopies', 'purgeExpiredResponseRejections', 'deleteFolderFoundation', 'purgeSourceEvidence', 'purgeFolderDocumentSources', 'purgeFolderDocumentManifestHeaders', 'purgeFolderManifestFolder'],
   learnV2SessionContent: ['commitSessionContentCandidate', 'deliverStudyWithinBudget', 'publishPilotLesson', 'startStudySession', 'startStudyWithinBudget', 'recordMeaningfulActivityStarted', 'getSessionContent', 'getSessionContentDelivery', 'executeSessionContentGeneration'],
   learnV2SourceActions: ['fetchSource', 'fetchAndPrepareSourceForReview'],
-  learnV2Teaching: ['projectSession', 'getTreatmentSessionContentInput', 'transitionTreatmentSessionContentJob', 'recoverTreatmentSessionContentJob', 'executeTreatmentSessionContentGeneration'],
+  learnV2Teaching: [
+    'projectSession', 'getTreatmentSessionContentInput', 'transitionTreatmentSessionContentJob', 'recoverTreatmentSessionContentJob', 'executeTreatmentSessionContentGeneration',
+    'submitMasteryAttempt', 'beginTreatmentMasteryScoring', 'getTreatmentMasteryScoringInput', 'transitionTreatmentMasteryScoringJob', 'recordTreatmentMasteryAttempt', 'recoverTreatmentMasteryScoringJob',
+    'submitCalibrationAttempt', 'transitionTreatmentCalibrationScoring', 'getTreatmentCalibrationScoringInput',
+    'scoreMasterySubmission', 'transitionTreatmentSealedMasteryScoring', 'getTreatmentSealedMasteryScoringInput', 'getTreatmentMasterySubmissionScoringState', 'recoverTreatmentDueWork',
+  ],
   learnV2Today: ['recordPresentationWithinBudget'],
   quizAnswerAssessments: ['listPendingForAttempt', 'listPendingForShadowAttempt', 'claimBatch', 'recordAvailable', 'recordUnavailable',
     'claimShadowBatch', 'recordShadowAvailable', 'recordShadowUnavailable'],

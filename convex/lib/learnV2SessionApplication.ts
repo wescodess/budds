@@ -14,16 +14,69 @@ import { grantLearnAssessmentDeliveryForOwner } from './learnV2AssessmentDeliver
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
 import { insertLearnPinnedAssessment, readLearnPlanPinCatalog, releaseLearnPlanPin } from './learnV2PlanPins'
+import { getLiveFolder } from './folderAncestry'
+import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
+import { LearnTeachingUnavailableError, requireTreatmentTeachingRef } from './learnV2TeachingErrors'
+import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
+import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 
-export async function bindSessionApplication(ctx: MutationCtx, userId: string, session: Doc<'studySessions'>, content: Doc<'sessionContent'>, surface: 'today' | 'canvas' = 'today') {
+export async function bindSessionApplication(
+  ctx: MutationCtx,
+  userId: string,
+  session: Doc<'studySessions'>,
+  content: Doc<'sessionContent'>,
+  surface: 'today' | 'canvas' = 'today',
+  teachingGuard?: AnyTeachingTxGuard,
+) {
   const catalog = await readLearnPlanPinCatalog(ctx, userId)
   if (!catalog) return
   const historyKnown = catalog.historyCompleteness === 'prospective_complete' && !!catalog.historyBasisVersion
     && !!catalog.historyCoverageWatermark && !!catalog.instrumentationEpoch && session._creationTime >= catalog.createdAt
   const existing = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q =>
     q.eq('userId', userId).eq('contextPins.studySessionId', session._id)).take(2)
-  if (existing.length) throw new Error('Learn application is already bound')
+  if (existing.length) {
+    if (!teachingGuard && existing.some(row => !isLegacyTeachingAllowed([row.teachingExecutionRef]))) {
+      throw new Error('Learn application evidence unavailable')
+    }
+    if (teachingGuard) {
+      requireTreatmentTeachingRef(teachingGuard, {
+        rawRefs: [session.teachingExecutionRef, content.teachingExecutionRef, ...existing.map(row => row.teachingExecutionRef)],
+        pilotAllows: !hasStoredPilotScope(session) && !hasStoredPilotScope(content) && existing.every(row => !hasStoredPilotScope(row)),
+        surface: surface === 'canvas' ? 'canvas' : 'other',
+      })
+    }
+    throw new Error('Learn application is already bound')
+  }
   const { scope, plan, learningVoid } = await sessionMeasurementScope(ctx, userId, session)
+  let teachingRef: StoredLearnTeachingExecutionRef | undefined
+  if (!teachingGuard) {
+    if (!isLegacyTeachingAllowed([session.teachingExecutionRef, content.teachingExecutionRef, plan.teachingExecutionRef, learningVoid.teachingExecutionRef])) {
+      throw new Error('Learn application evidence unavailable')
+    }
+  } else {
+    const [studyPlan, blueprint, folder] = await Promise.all([
+      ctx.db.get(plan.studyPlanId),
+      ctx.db.get(scope.blueprintRevisionId),
+      getLiveFolder(ctx, userId, learningVoid.folderId),
+    ])
+    if (!studyPlan || studyPlan.userId !== userId || !blueprint || blueprint.userId !== userId || !folder) {
+      throw new LearnTeachingUnavailableError()
+    }
+    teachingRef = requireTreatmentTeachingRef(teachingGuard, {
+      rawRefs: [
+        session.teachingExecutionRef,
+        content.teachingExecutionRef,
+        plan.teachingExecutionRef,
+        studyPlan.teachingExecutionRef,
+        blueprint.teachingExecutionRef,
+        learningVoid.teachingExecutionRef,
+      ],
+      pilotAllows: !hasStoredPilotScope(session) && !hasStoredPilotScope(content)
+        && !hasStoredPilotScope(plan) && !hasStoredPilotScope(studyPlan)
+        && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder),
+      surface: surface === 'canvas' ? 'canvas' : 'other',
+    })
+  }
   const pilotSpaceId = hasStoredPilotScope(learningVoid) ? learningVoid._id : undefined
   if (content.pilotSpaceId !== pilotSpaceId) throw new Error('Learn application evidence unavailable')
   const sourceIds = await readLearnV2ContentEvidenceSources(ctx, userId, content, scope.learningVoidId)
@@ -59,7 +112,8 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
       rubricVersion: rubric.version, rubricDigest: await privacyDigest(rubric), supportManifestDigest: await privacyDigest(supports) },
     scoringBinding: binding, phase: 'ready', revision: 1, eligibilityPolicyVersion: 'learn-v2.session-application.v1', operationalEligibility: 'eligible',
     openAt: now, closeAt: Math.min(session.scheduledEndAt === undefined ? 8_640_000_000_000_000 : session.scheduledEndAt + 1, 8_640_000_000_000_000),
-    checkSequence: 0, originalSlot: true, deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true } },
+    checkSequence: 0, originalSlot: true, deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true },
+    ...(teachingRef ? { teachingExecutionRef: teachingRef } : {}) },
   { plan, boundSession: surface !== 'canvas', sourceSnapshotIds: [...sourceIds], catalog })
   await releaseLearnPlanPin(ctx, session.workPlanPinId, userId, { studySessionId: session._id })
   await patchLearnSession(ctx, session._id, { assessmentPurpose: 'independent_application', assessmentOpportunityId: id,
@@ -69,7 +123,7 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
     return id
   }
   const grant = await grantLearnAssessmentDeliveryForOwner(ctx, userId, { assessmentOpportunityId: id, expectedRevision: 1,
-    idempotencyKey: (await privacyDigest(['learn-v2.session-application.v1', session._id])).slice(7), flow: 'today' })
+    idempotencyKey: (await privacyDigest(['learn-v2.session-application.v1', session._id])).slice(7), flow: 'today' }, undefined, undefined, teachingGuard)
   if (grant.status !== 'granted') throw new Error(`Learn application delivery unavailable: ${grant.status === 'unavailable' ? grant.reasonCodes.join(',') : 'disabled'}`)
   return id
 }

@@ -29,6 +29,7 @@ import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-polic
 import { EQUAL_GROUPS_RENDERER, isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
 import { hasStoredPilotScope, pilotMarkerForOwner, readPilotSpace } from './learnV2PilotBoundary'
 import { projectSchedulingSnapshot } from './learnV2SchedulingProjection'
+import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 
 type ReadCtx = QueryCtx | MutationCtx
 export const disclosureLiterals = <const T extends string>(values: readonly T[]) => v.union(...values.map(value => v.literal(value)))
@@ -391,11 +392,12 @@ export async function resolveAssessmentDisclosureContextForOwner(ctx: ReadCtx, u
 export async function canReadAssessmentTeaching(ctx: ReadCtx, learningVoidId: Id<'learningVoids'>): Promise<boolean> {
   const userId = await requireAuth(ctx)
   const voidRow = await ctx.db.get(learningVoidId)
-  if (!voidRow || voidRow.userId !== userId || !(await getLiveFolder(ctx, userId, voidRow.folderId))) return false
+  if (!voidRow || voidRow.userId !== userId || !isLegacyTeachingAllowed([voidRow.teachingExecutionRef]) || !(await getLiveFolder(ctx, userId, voidRow.folderId))) return false
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return true
   const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(9)
   if (rows.length > 8) return false
   for (const row of rows) {
+    if (!isLegacyTeachingAllowed([row.teachingExecutionRef])) return false
     const context = await resolveAssessmentDisclosureContext(ctx, row._id)
     if (!context || !context.pinsMatch || !context.accessAvailable || !context.evidenceAvailable) return false
     if (['retained_transfer', 'measurement_cold', 'measurement_delayed'].includes(context.lifecycle.purpose.kind)
@@ -421,7 +423,7 @@ export function projectUnavailableAttempt(row: Doc<'masteryAttempts'>) {
 
 export async function projectAttempt(ctx: ReadCtx, row: Doc<'masteryAttempts'>, discloseBody = true) {
   const userId = await requireAuth(ctx)
-  if (row.userId !== userId) throw new Error('Assessment history is unavailable')
+  if (row.userId !== userId || !isLegacyTeachingAllowed([row.teachingExecutionRef])) throw new Error('Assessment history is unavailable')
   const safe = projectFields(attemptSummary.fields, row)
   delete safe.response
   delete safe.work
@@ -435,6 +437,7 @@ export async function projectAttempt(ctx: ReadCtx, row: Doc<'masteryAttempts'>, 
   if (!discloseBody) return { ...safe, bodyAvailability: 'unavailable' as const, bodyUnavailableReason: 'evidence_unavailable' as const }
   if (row.submissionId) {
     const submission = await ctx.db.get(row.submissionId)
+    if (submission && !isLegacyTeachingAllowed([submission.teachingExecutionRef])) return { ...safe, bodyAvailability: 'unavailable' as const, bodyUnavailableReason: 'evidence_unavailable' as const }
     const context = row.assessmentOpportunityId ? await resolveAssessmentDisclosureContext(ctx, row.assessmentOpportunityId) : null
     if (!row.assessmentOpportunityId && submission?.userId === userId && submission.scopeKind === 'v2'
       && submission.objectiveId === row.objectiveId && submission.blueprintRevisionId === row.blueprintRevisionId) {
@@ -477,7 +480,7 @@ export async function projectCalibrationDelivery(ctx: ReadCtx, objective: Doc<'l
   const userId = await requireAuth(ctx)
   const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(9)
   if (rows.length > 8) return null
-  const candidates = rows.filter(row => row.objectiveId === objective._id && row.blueprintRevisionId === objective.blueprintRevisionId && row.purpose.kind === 'calibration' && row.deliveryGrantId)
+  const candidates = rows.filter(row => row.objectiveId === objective._id && row.blueprintRevisionId === objective.blueprintRevisionId && row.purpose.kind === 'calibration' && row.deliveryGrantId && isLegacyTeachingAllowed([row.teachingExecutionRef]))
   if (candidates.length !== 1) return null
   const context = await resolveAssessmentDisclosureContext(ctx, candidates[0]!._id)
   const contract = objective.assessmentContract
@@ -540,12 +543,14 @@ export function projectNonFactualPayload(activity: Doc<'learningThreadActivities
 
 export async function canReadActivityTeaching(ctx: ReadCtx, thread: Doc<'learningThreads'>, activity: Doc<'learningThreadActivities'>) {
   const userId = await requireAuth(ctx)
-  if (thread.userId !== userId || activity.userId !== userId || activity.threadId !== thread._id || LEARN_MEASUREMENT_CAPABILITIES.responses && thread.deletionStartedAt !== undefined) return false
+  if (thread.userId !== userId || activity.userId !== userId || activity.threadId !== thread._id
+    || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' })
+    || LEARN_MEASUREMENT_CAPABILITIES.responses && thread.deletionStartedAt !== undefined) return false
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
     const content = activity.sessionContentId ? await ctx.db.get(activity.sessionContentId) : null
-    if (content?.userId === userId && content.assessmentPurpose && content.assessmentPurpose !== 'independent_application') return false
+    if (content?.userId === userId && (!isLegacyTeachingAllowed([content.teachingExecutionRef], { surface: 'canvas' }) || content.assessmentPurpose && content.assessmentPurpose !== 'independent_application')) return false
     const opportunity = content?.assessmentOpportunityId ? await ctx.db.get(content.assessmentOpportunityId) : null
-    return !opportunity || opportunity.userId === userId && opportunity.purpose.kind === 'independent_application'
+    return !opportunity || opportunity.userId === userId && isLegacyTeachingAllowed([opportunity.teachingExecutionRef], { surface: 'canvas' }) && opportunity.purpose.kind === 'independent_application'
   }
   if (activity.learningVoidId && activity.learningVoidId !== thread.learningVoidId) return false
   if (activity.sessionContentId) {

@@ -4,6 +4,9 @@ import { observePilotTodayRouteLoss } from './lib/learnV2PilotDeliveryWindow'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
+import { LearnTeachingUnavailableError, requireTreatmentTeachingRef } from './lib/learnV2TeachingErrors'
+import type { StoredLearnTeachingExecutionRef } from './lib/learnV2TeachingExecution'
+import type { AnyTeachingTxGuard, InternalTeachingContinuationGuard, VersionedTeachingTxGuard } from './lib/learnV2TeachingSlice5Guards'
 import { makeFunctionReference } from 'convex/server'
 import { getLiveFolder } from './lib/folderAncestry'
 import { advanceLearnSessionBinding, getLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
@@ -267,9 +270,18 @@ function feedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProjection
   return projectControlledFeedback({ criteria: [], outcomes: [], misconceptionTags: safeTags })
 }
 
-async function sessionScope(ctx: MutationCtx | QueryCtx, userId: string, target: Id<'studySessions'> | Doc<'studySessions'> | null) {
+async function sessionScope(
+  ctx: MutationCtx | QueryCtx,
+  userId: string,
+  target: Id<'studySessions'> | Doc<'studySessions'> | null,
+  teachingGuard?: AnyTeachingTxGuard,
+) {
   const session = typeof target === 'string' ? await getLearnSession(ctx, target) : target
-  if (!session || session.userId !== userId || !isLegacyTeachingAllowed([session.teachingExecutionRef])) throw new Error('Study session not found')
+  if (!session || session.userId !== userId) {
+    if (teachingGuard) throw new LearnTeachingUnavailableError()
+    throw new Error('Study session not found')
+  }
+  if (!teachingGuard && !isLegacyTeachingAllowed([session.teachingExecutionRef])) throw new Error('Study session not found')
   const plan = await ctx.db.get(session.studyPlanRevisionId)
   const root = plan && await ctx.db.get(plan.studyPlanId)
   const content = session.startedSessionContentId && await ctx.db.get(session.startedSessionContentId)
@@ -277,8 +289,21 @@ async function sessionScope(ctx: MutationCtx | QueryCtx, userId: string, target:
   const objective = await ctx.db.get(session.primaryObjectiveId)
   const voidRow = plan && await ctx.db.get(plan.learningVoidId)
   const folder = voidRow && await getLiveFolder(ctx, userId, voidRow.folderId)
-  if (!plan || !root || !content || !blueprint || !objective || !voidRow || !folder || plan.userId !== userId || root.userId !== userId || content.userId !== userId || blueprint.userId !== userId || objective.userId !== userId || voidRow.userId !== userId || folder.userId !== userId) throw new Error('Started session pin is unavailable')
-  if (!isLegacyTeachingAllowed([session.teachingExecutionRef, plan.teachingExecutionRef, root.teachingExecutionRef, content.teachingExecutionRef, blueprint.teachingExecutionRef, voidRow.teachingExecutionRef])) throw new Error('Study session not found')
+  if (!plan || !root || !content || !blueprint || !objective || !voidRow || !folder || plan.userId !== userId || root.userId !== userId || content.userId !== userId || blueprint.userId !== userId || objective.userId !== userId || voidRow.userId !== userId || folder.userId !== userId) {
+    if (teachingGuard) throw new LearnTeachingUnavailableError()
+    throw new Error('Started session pin is unavailable')
+  }
+  const rawRefs = [session.teachingExecutionRef, plan.teachingExecutionRef, root.teachingExecutionRef, content.teachingExecutionRef, blueprint.teachingExecutionRef, voidRow.teachingExecutionRef]
+  let teachingRef: StoredLearnTeachingExecutionRef | undefined
+  if (!teachingGuard) {
+    if (!isLegacyTeachingAllowed(rawRefs)) throw new Error('Study session not found')
+  } else {
+    teachingRef = requireTreatmentTeachingRef(teachingGuard, {
+      rawRefs,
+      pilotAllows: !hasStoredPilotScope(session) && !hasStoredPilotScope(plan) && !hasStoredPilotScope(root)
+        && !hasStoredPilotScope(content) && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(voidRow) && !hasStoredPilotScope(folder),
+    })
+  }
   await requireActiveBlueprint(ctx, userId, voidRow, blueprint._id)
   const authority = await readLearnSessionPlanAuthority(ctx, userId, session, plan, root)
   if (!authority
@@ -286,11 +311,16 @@ async function sessionScope(ctx: MutationCtx | QueryCtx, userId: string, target:
     || content.status !== 'published' || content.studySessionId !== session._id || content.blueprintRevisionId !== blueprint._id || content.objectiveId !== objective._id || content.studyPlanRevisionId !== plan._id
     || session.startedSessionContentRevision !== content.revision) throw new Error('Started session pin is no longer current')
   return { session, plan, root, content, blueprint, objective, voidRow,
-    planRecordRevision: authority.recordRevision }
+    planRecordRevision: authority.recordRevision, teachingRef }
 }
 
-async function legacyScoringScope(ctx: MutationCtx | QueryCtx, userId: string, target: Id<'studySessions'> | Doc<'studySessions'> | null) {
-  const scope = await sessionScope(ctx, userId, target)
+async function legacyScoringScope(
+  ctx: MutationCtx | QueryCtx,
+  userId: string,
+  target: Id<'studySessions'> | Doc<'studySessions'> | null,
+  teachingGuard?: AnyTeachingTxGuard,
+) {
+  const scope = await sessionScope(ctx, userId, target, teachingGuard)
   const work = await resolveStoredMeasurementWork(ctx, { userId, session: scope.session })
   if (work)
     throw new Error('Saved submission and verified execution receipt required')
@@ -600,10 +630,20 @@ function localDayAtNineUtcMs(localDate: string, timezone: string) {
 }
 
 async function createFollowUp(ctx: MutationCtx, input: { userId: string, scope: Pick<Awaited<ReturnType<typeof sessionScope>>, 'plan' | 'objective' | 'voidRow' | 'blueprint'>,
-  work?: Doc<'studySessions'> | Doc<'learnAssessmentOpportunities'>, testOnly?: boolean, attemptId: Id<'masteryAttempts'>, outcome: { state: string, remediation: boolean, setFirstIndependent: boolean }, now: number, timezone: string, firstIndependentLocalDate?: string, sourceIds: Id<'learnSourceSnapshots'>[] }) {
+  work?: Doc<'studySessions'> | Doc<'learnAssessmentOpportunities'>, testOnly?: boolean, attemptId: Id<'masteryAttempts'>, outcome: { state: string, remediation: boolean, setFirstIndependent: boolean }, now: number, timezone: string, firstIndependentLocalDate?: string, sourceIds: Id<'learnSourceSnapshots'>[],
+  teachingRef?: StoredLearnTeachingExecutionRef, teachingGuard?: AnyTeachingTxGuard }) {
   const kind = input.outcome.remediation ? 'review' as const : input.outcome.state === 'guided' ? 'review' as const : input.outcome.setFirstIndependent ? 'retained_review' as const : null
   if (!kind) return null
   const plan = await requireLearnActiveWorkPlan(ctx, input.userId, input.scope.plan, input.work)
+  if (input.teachingGuard || input.teachingRef) {
+    if (!input.teachingGuard || !input.teachingRef) throw new LearnTeachingUnavailableError()
+    requireTreatmentTeachingRef(input.teachingGuard, {
+      rawRefs: [input.teachingRef, plan.teachingExecutionRef, input.scope.plan.teachingExecutionRef, input.scope.blueprint.teachingExecutionRef, input.scope.voidRow.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(plan) && !hasStoredPilotScope(input.scope.plan)
+        && !hasStoredPilotScope(input.scope.blueprint) && !hasStoredPilotScope(input.scope.voidRow),
+    })
+  }
+  const teachingPatch = input.teachingRef ? { teachingExecutionRef: input.teachingRef } : {}
   const priority = input.outcome.remediation ? 'prerequisite_remediation' : input.outcome.state === 'guided' ? 'due_review' : 'overdue_retained_review'
   const date = kind === 'retained_review' && input.firstIndependentLocalDate ? addCalendarDays(input.firstIndependentLocalDate, 7) : undefined
   const scheduledStartAt = date ? Math.max(input.now, localDayAtNineUtcMs(date, input.timezone)) : input.now
@@ -611,11 +651,17 @@ async function createFollowUp(ctx: MutationCtx, input: { userId: string, scope: 
   if (kind === 'retained_review' && input.testOnly && await readLearnDedicatedCheckCapacity(ctx, input.userId, plan, plan) !== 'available')
     return await resolveLearnRetainedShell(ctx, input.userId, null, input.attemptId)
   const sessionId = await ctx.db.insert('studySessions', { userId: input.userId, studyPlanRevisionId: plan._id, primaryObjectiveId: input.scope.objective._id, status: 'planned', revision: 1, scheduledStartAt, scheduledEndAt: scheduledStartAt + durationMinutes * 60_000, timezone: input.timezone, placementKind: kind, schedulingPriority: priority, schedulerVersion: 'learn-v2.mastery-followup.v1', auditReasonCode: `mastery_followup:${input.attemptId}`,
-    ...(LEARN_MEASUREMENT_CAPABILITIES.responses ? { placementId: `mastery-followup:${input.attemptId}` } : {}) })
+    ...(LEARN_MEASUREMENT_CAPABILITIES.responses ? { placementId: `mastery-followup:${input.attemptId}` } : {}), ...teachingPatch })
   if (kind === 'retained_review' && input.testOnly) return await resolveLearnRetainedShell(ctx, input.userId, sessionId, input.attemptId)
   const inputDigest = await digest({ attemptId: String(input.attemptId), planRevisionId: String(plan._id), sessionId: String(sessionId), objectiveId: String(input.scope.objective._id), sourceIds: input.sourceIds.map(String).sort() })
-  const jobId = await ctx.db.insert('learnJobs', { userId: input.userId, learningVoidId: input.scope.voidRow._id, blueprintRevisionId: input.scope.blueprint._id, studyPlanRevisionId: plan._id, studySessionId: sessionId, type: FOLLOW_UP_JOB_TYPE, status: 'queued', revision: 1, idempotencyKey: `mastery-followup:${input.attemptId}`, requestFingerprint: inputDigest, inputDigest, expectedVoidRevision: input.scope.voidRow.revision, expectedBlueprintRecordRevision: input.scope.blueprint.recordRevision, expectedSessionRevision: 1, attempts: 0, dispatchSupportingSourceSnapshotIds: input.sourceIds, providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true', providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.session-content-provider.v1', createdAt: input.now, updatedAt: input.now })
-  await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, { tokenIdentifier: input.userId, jobId, expectedRevision: 1 })
+  const jobId = await ctx.db.insert('learnJobs', { userId: input.userId, learningVoidId: input.scope.voidRow._id, blueprintRevisionId: input.scope.blueprint._id, studyPlanRevisionId: plan._id, studySessionId: sessionId, type: FOLLOW_UP_JOB_TYPE, status: 'queued', revision: 1, idempotencyKey: `mastery-followup:${input.attemptId}`, requestFingerprint: inputDigest, inputDigest, expectedVoidRevision: input.scope.voidRow.revision, expectedBlueprintRecordRevision: input.scope.blueprint.recordRevision, expectedSessionRevision: 1, attempts: 0, dispatchSupportingSourceSnapshotIds: input.sourceIds, providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true', providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.session-content-provider.v1', createdAt: input.now, updatedAt: input.now, ...teachingPatch })
+  await ctx.scheduler.runAfter(
+    0,
+    input.teachingRef
+      ? internal.learnV2Teaching.executeTreatmentSessionContentGeneration
+      : internal.learnV2SessionContent.executeSessionContentGeneration,
+    { tokenIdentifier: input.userId, jobId, expectedRevision: 1 },
+  )
   return { sessionId, scheduledStartAt }
 }
 
@@ -667,6 +713,8 @@ const recordAssistanceUseTeaching = defineTeachingMutation({
       ? await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q =>
         q.eq('userId', userId).eq('contextPins.studySessionId', scope.session._id)).take(3)
       : work ? [work.assessment] : scope.session.assessmentOpportunityId ? [await ctx.db.get(scope.session.assessmentOpportunityId)] : []
+    if (assessments.some(row => row && !isLegacyTeachingAllowed([row.teachingExecutionRef])))
+      throw new Error('Study session not found')
     if (assessments.length > 2 || assessments.some(row => row?.userId !== userId
       || !row.submissionId && ['retained_transfer', 'measurement_cold', 'measurement_delayed'].includes(row.purpose.kind)))
       throw new Error('Assessment assistance is unavailable before sealing')
@@ -739,10 +787,14 @@ export const beginMasteryScoring = internalMutation({
       throw new Error('Learn V2 access denied')
     }
     validateAttemptRequest(args)
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses && await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q => q.eq('userId', args.tokenIdentifier).eq('contextPins.studySessionId', args.studySessionId)).first()) {
-      const refused = await reserveStoredTodayMastery(ctx, args, today())
-      if (refused) return refused
-      throw new Error('Saved submission and verified execution receipt required')
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      const boundOpportunity = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q => q.eq('userId', args.tokenIdentifier).eq('contextPins.studySessionId', args.studySessionId)).first()
+      if (boundOpportunity) {
+        if (!isLegacyTeachingAllowed([boundOpportunity.teachingExecutionRef])) throw new Error('Study session not found')
+        const refused = await reserveStoredTodayMastery(ctx, args, today())
+        if (refused) return refused
+        throw new Error('Saved submission and verified execution receipt required')
+      }
     }
     const fingerprints = await requestFingerprints(args)
     const readReservationScope = async () => {
@@ -754,6 +806,7 @@ export const beginMasteryScoring = internalMutation({
     let adaptiveActivity: Doc<'learningThreadActivities'> | undefined
     const attempt = await ctx.db.query('masteryAttempts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', args.idempotencyKey)).unique()
     const existing = await ctx.db.query('learnJobs').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', args.idempotencyKey)).unique()
+    if (attempt && !isLegacyTeachingAllowed([attempt.teachingExecutionRef])) throw new Error('Study session not found')
     if (existing && !isLegacyTeachingAllowed([existing.teachingExecutionRef])) throw new Error('Study session not found')
     if (attempt) {
       if (!await fingerprintMatches(attempt.requestFingerprint, fingerprints)) throw new Error('Idempotency key was already used for a different request')
@@ -955,7 +1008,12 @@ export const recoverExpiredMasteryScoringJobs = internalMutation({
         for await (const job of ctx.db.query('learnJobs')
           .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', SCORING_JOB_TYPE).eq('status', status).lte('leaseExpiresAt', now))) {
           scanned += 1
-          if (!isLegacyTeachingAllowed([job.teachingExecutionRef])) {
+          const preloadedSession = job.studySessionId ? await getLearnSession(ctx, job.studySessionId) : undefined
+          if (!isLegacyTeachingAllowed([job.teachingExecutionRef, preloadedSession?.teachingExecutionRef])) {
+            await ctx.scheduler.runAfter(0, internal.learnV2Teaching.recoverTreatmentMasteryScoringJob, {
+              userId: job.userId,
+              jobId: job._id,
+            })
             if (scanned >= maxScan) break
             continue
           }
@@ -1039,10 +1097,17 @@ export const getMasteryScoringInput = internalQuery({
   handler: async (ctx, args) => {
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) throw new Error('Learn V2 access denied')
     validateAttemptRequest(args)
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses && await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q => q.eq('userId', args.tokenIdentifier).eq('contextPins.studySessionId', args.studySessionId)).first()) throw new Error('Saved submission and verified execution receipt required')
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      const boundOpportunity = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q => q.eq('userId', args.tokenIdentifier).eq('contextPins.studySessionId', args.studySessionId)).first()
+      if (boundOpportunity) {
+        if (!isLegacyTeachingAllowed([boundOpportunity.teachingExecutionRef])) throw new Error('Study session not found')
+        throw new Error('Saved submission and verified execution receipt required')
+      }
+    }
     const fingerprints = await requestFingerprints(args)
     const prior = await ctx.db.query('masteryAttempts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', args.idempotencyKey)).unique()
     if (prior) {
+      if (!isLegacyTeachingAllowed([prior.teachingExecutionRef])) throw new Error('Study session not found')
       if (!await fingerprintMatches(prior.requestFingerprint, fingerprints)) throw new Error('Idempotency key was already used for a different request')
       const record = prior.blueprintRevisionId ? (await getScopedMasteryRecord(ctx, args.tokenIdentifier, prior.blueprintRevisionId, prior.objectiveId)).record : null
       return { kind: 'replay' as const, attemptId: prior._id, scorePercent: prior.serverScorePercent, state: prior.result, nextReviewAt: record?.lastAttemptId === prior._id ? record.nextReviewAt ?? null : null, feedback: feedback(prior) }
@@ -1418,7 +1483,7 @@ export const getSealedMasteryAttemptOutcome = pilotInternalQuery({
   handler: async (ctx, args) => {
     if (await requireAuth(ctx) !== args.tokenIdentifier || !await hasLearnV2Access(ctx, args.tokenIdentifier)) throw new Error('Learn access denied')
     const attempt = await ctx.db.get(args.attemptId)
-    if (!attempt || attempt.userId !== args.tokenIdentifier) throw new Error('Learn attempt unavailable')
+    if (!attempt || attempt.userId !== args.tokenIdentifier || !isLegacyTeachingAllowed([attempt.teachingExecutionRef])) throw new Error('Learn attempt unavailable')
     if (hasStoredPilotScope(attempt)) {
       const marker = await pilotMarkerForMember(ctx, attempt.userId, { table: 'masteryAttempts', id: attempt._id })
       if (!marker || marker.retirement) throw new Error('Learn attempt unavailable')
@@ -1432,6 +1497,7 @@ const compatibilityMasteryArgs = { tokenIdentifier: v.string(), ...masteryAttemp
 
 async function acceptCompatibilityResponse(ctx: MutationCtx, args: MasteryAttemptRequest & { tokenIdentifier: string, adaptiveAdmission?: AdaptiveAdmissionContext },
   opportunity: Doc<'learnAssessmentOpportunities'>) {
+  if (!isLegacyTeachingAllowed([opportunity.teachingExecutionRef])) throw new Error('Learn assessment opportunity unavailable')
   const pins = opportunity.contextPins
   if (pins.kind !== 'session' || pins.studySessionId !== args.studySessionId || pins.sessionRevision !== args.expectedSessionRevision
     || pins.contentRevision !== args.expectedContentRevision || pins.planRecordRevision !== args.expectedPlanRecordRevision
@@ -1493,7 +1559,7 @@ const storedTodayMasterySubmission = budgetLearnMutation((ctx, args) => ctx.runM
     if (await requireAuth(ctx) !== args.tokenIdentifier) throw new Error('Learn access denied')
     ctx = learnReadContext(ctx)
     const opportunity = await ctx.db.get(args.assessmentOpportunityId)
-    if (!opportunity || !await resolveStoredMeasurementWork(ctx, { userId: args.tokenIdentifier, assessment: opportunity })) return null
+    if (!opportunity || !isLegacyTeachingAllowed([opportunity.teachingExecutionRef]) || !await resolveStoredMeasurementWork(ctx, { userId: args.tokenIdentifier, assessment: opportunity })) return null
     validateAttemptRequest(args)
     return await acceptCompatibilityResponse(ctx, args, opportunity)
   },
@@ -1521,7 +1587,7 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
     const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId)
     const { response, opportunity, job } = input
     const execution = await ctx.db.get(args.executionId)
-    if (!execution || execution.userId !== args.tokenIdentifier || execution.submissionId !== response._id
+    if (!execution || execution.userId !== args.tokenIdentifier || !isLegacyTeachingAllowed([execution.teachingExecutionRef]) || execution.submissionId !== response._id
       || execution.assessmentOpportunityId !== opportunity._id || execution.jobId !== job._id
       || execution.responseDigest !== response.payloadDigest || execution.invalidatedAt !== undefined || execution.evidenceStatus !== 'available'
       || scorerCanonicalJson(execution.assessmentPins) !== scorerCanonicalJson(response.assessmentPins)
@@ -1704,6 +1770,7 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
     if (scoringJob && (!args.scoredSourceSnapshotIds?.length || !args.scoredContentRevisionPins?.length)) throw new Error('Mastery scoring evidence pins are unavailable')
     const prior = await ctx.db.query('masteryAttempts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', args.idempotencyKey)).unique()
     if (prior) {
+      if (!isLegacyTeachingAllowed([prior.teachingExecutionRef])) throw new Error('Study session not found')
       if (!await fingerprintMatches(prior.requestFingerprint, requestFingerprintValue)) throw new Error('Idempotency key was already used for a different request')
       const currentRecord = prior.blueprintRevisionId ? (await getScopedMasteryRecord(ctx, args.tokenIdentifier, prior.blueprintRevisionId, prior.objectiveId)).record : null
       return { attemptId: prior._id, scorePercent: prior.serverScorePercent, state: prior.result, nextReviewAt: currentRecord?.lastAttemptId === prior._id ? currentRecord.nextReviewAt ?? null : null, feedback: feedback(prior), replayed: true }
@@ -1770,3 +1837,801 @@ export const recordMasteryAttempt = internalMutation({
     return await recordLegacyMasteryAttemptForOwner(ctx, args)
   },
 })
+
+export async function recordAssistanceUseInTx(
+  ctx: MutationCtx,
+  userId: string,
+  args: {
+    studySessionId: Id<'studySessions'>
+    expectedSessionRevision: number
+    kind: 'substantive_hint' | 'answer_reveal'
+  },
+  guard: VersionedTeachingTxGuard,
+): Promise<Infer<typeof recordAssistanceUseResultValidator> | null> {
+  if (!await hasLearnV2Access(ctx, userId)) return null
+  try {
+    const scope = await sessionScope(ctx, userId, args.studySessionId, guard)
+    const teachingRef = scope.teachingRef
+    if (!teachingRef) return null
+    const assessments = LEARN_MEASUREMENT_CAPABILITIES.responses
+      ? await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q =>
+          q.eq('userId', userId).eq('contextPins.studySessionId', scope.session._id)).take(3)
+      : scope.session.assessmentOpportunityId ? [await ctx.db.get(scope.session.assessmentOpportunityId)] : []
+    for (const row of assessments) {
+      if (!row) continue
+      requireTreatmentTeachingRef(guard, {
+        rawRefs: [teachingRef, row.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(row),
+      })
+    }
+    if (assessments.length > 2 || assessments.some(row => row?.userId !== userId
+      || !row.submissionId && ['retained_transfer', 'measurement_cold', 'measurement_delayed'].includes(row.purpose.kind))) {
+      throw new Error('Assessment assistance is unavailable before sealing')
+    }
+    const blockKind = args.kind === 'substantive_hint' ? 'faded_example' : 'worked_example'
+    const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', scope.content._id)).take(16)
+    const matches = blocks.filter(block => block.kind === blockKind && block.content?.trim())
+    if (matches.length !== 1) throw new Error('Requested assistance is unavailable')
+    const assistance = { kind: args.kind, content: matches[0]!.content! }
+    const already = args.kind === 'substantive_hint' ? scope.session.substantiveHintUsedAt !== undefined : scope.session.answerRevealedAt !== undefined
+    if (already) return { status: 'recorded' as const, revision: scope.session.revision, replayed: true, assistance }
+    if (assessments.some(row => row?.submissionId && isLiveLearnPlanWork(row))) return assistanceDenied(scope.session.revision)
+    if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision) throw new Error('Study session revision conflict')
+    const now = Date.now()
+    const applications = assessments.filter((row): row is Doc<'learnAssessmentOpportunities'> =>
+      !!row && !row.submissionId && row.purpose.kind === 'independent_application' && isLiveLearnPlanWork(row))
+    const revision = await advanceLearnSessionBinding(ctx, scope.session, {
+      ...(args.kind === 'substantive_hint' ? { substantiveHintUsedAt: now } : { answerRevealedAt: now }),
+      assistanceRevision: (scope.session.assistanceRevision ?? 0) + 1,
+    }, applications, true)
+    const adaptive = await hasAdaptiveExperienceAccess(ctx, userId)
+      ? await linkedAdaptiveActivityForSession(ctx, userId, scope.content._id)
+      : null
+    if (adaptive) {
+      requireTreatmentTeachingRef(guard, {
+        rawRefs: [teachingRef, adaptive.thread.teachingExecutionRef, adaptive.activity.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(adaptive.thread) && !hasStoredPilotScope(adaptive.activity),
+        surface: 'canvas',
+      })
+      await writeLearnActivityEvent(ctx, {
+        userId,
+        threadId: adaptive.thread._id,
+        activityId: adaptive.activity._id,
+        eventType: 'assistance',
+        eventVersion: 'assistance.v1',
+        sourceVersion: 'learn-v2.assistance.v1',
+        contractVersion: adaptive.activity.contractVersion,
+        semanticKey: `session:${String(scope.session._id)}:assistance:${args.kind}`,
+        occurredAt: now,
+        reasonCode: args.kind,
+        outcomeCode: 'recorded',
+        metadata: { activityClass: adaptive.activity.activityClass, boundaryOrdinal: adaptive.activity.boundaryOrdinal, planRevision: adaptive.activity.planRevision, assistanceLevel: args.kind === 'answer_reveal' ? 'reveal' : 'hint' },
+      })
+    }
+    return { status: 'recorded' as const, revision, replayed: false, assistance }
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) return null
+    throw error
+  }
+}
+
+async function resolveTreatmentSessionParentChain(
+  ctx: MutationCtx | QueryCtx,
+  userId: string,
+  studySessionId: Id<'studySessions'>,
+  guard: AnyTeachingTxGuard,
+): Promise<StoredLearnTeachingExecutionRef> {
+  const session = await getLearnSession(ctx, studySessionId)
+  if (!session || session.userId !== userId) throw new LearnTeachingUnavailableError()
+  const plan = await ctx.db.get(session.studyPlanRevisionId)
+  const root = plan && await ctx.db.get(plan.studyPlanId)
+  const blueprint = plan?.blueprintRevisionId && await ctx.db.get(plan.blueprintRevisionId)
+  const voidRow = plan && await ctx.db.get(plan.learningVoidId)
+  const folder = voidRow && await getLiveFolder(ctx, userId, voidRow.folderId)
+  const content = session.startedSessionContentId && await ctx.db.get(session.startedSessionContentId)
+  if (!plan || !root || !blueprint || !voidRow || !folder || !content
+    || plan.userId !== userId || root.userId !== userId || blueprint.userId !== userId
+    || voidRow.userId !== userId || folder.userId !== userId || content.userId !== userId) {
+    throw new LearnTeachingUnavailableError()
+  }
+  return requireTreatmentTeachingRef(guard, {
+    rawRefs: [session.teachingExecutionRef, plan.teachingExecutionRef, root.teachingExecutionRef, content.teachingExecutionRef, blueprint.teachingExecutionRef, voidRow.teachingExecutionRef],
+    pilotAllows: !hasStoredPilotScope(session) && !hasStoredPilotScope(plan) && !hasStoredPilotScope(root)
+      && !hasStoredPilotScope(content) && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(voidRow) && !hasStoredPilotScope(folder),
+  })
+}
+
+export async function beginTreatmentMasteryScoringInTx(
+  ctx: MutationCtx,
+  args: MasteryAttemptRequest & { tokenIdentifier: string },
+  guard: VersionedTeachingTxGuard,
+) {
+  if (!await hasLearnV2Access(ctx, args.tokenIdentifier)) return { kind: 'unavailable' as const }
+  try {
+    validateAttemptRequest(args)
+    const fingerprints = await requestFingerprints(args)
+    const attempt = await ctx.db.query('masteryAttempts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', args.idempotencyKey)).unique()
+    const existing = await ctx.db.query('learnJobs').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', args.idempotencyKey)).unique()
+    const parentRef = await resolveTreatmentSessionParentChain(ctx, args.tokenIdentifier, args.studySessionId, guard)
+    if (attempt) {
+      requireTreatmentTeachingRef(guard, {
+        rawRefs: [parentRef, attempt.teachingExecutionRef, ...(existing ? [existing.teachingExecutionRef] : [])],
+        pilotAllows: !hasStoredPilotScope(attempt) && (!existing || !hasStoredPilotScope(existing)),
+      })
+      if (!await fingerprintMatches(attempt.requestFingerprint, fingerprints)) throw new Error('Idempotency key was already used for a different request')
+      const record = attempt.blueprintRevisionId ? (await getScopedMasteryRecord(ctx, args.tokenIdentifier, attempt.blueprintRevisionId, attempt.objectiveId)).record : null
+      return { kind: 'replay' as const, attemptId: attempt._id, scorePercent: attempt.serverScorePercent, state: attempt.result, nextReviewAt: record?.lastAttemptId === attempt._id ? record.nextReviewAt ?? null : null, feedback: feedback(attempt) }
+    }
+    const now = Date.now()
+    if (existing) {
+      requireTreatmentTeachingRef(guard, {
+        rawRefs: [parentRef, existing.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(existing),
+      })
+      if (existing.type !== SCORING_JOB_TYPE || !await fingerprintMatches(existing.requestFingerprint, fingerprints)) throw new Error('Idempotency key was already used for a different request')
+      if (existing.status === 'blocked') {
+        await projectAdaptiveReconciliation(ctx, existing)
+        return { kind: 'blocked' as const, code: 'provider_outcome_requires_reconciliation', message: 'Scoring needs reconciliation. No mastery change was made.', retryable: false }
+      }
+      if (existing.status === 'running') {
+        if ((existing.leaseExpiresAt ?? 0) > now) return { kind: 'pending' as const, status: 'in_progress' as const }
+        await blockAmbiguousMasteryJob(ctx, existing, now)
+        return { kind: 'blocked' as const, code: 'provider_outcome_requires_reconciliation', message: 'Scoring needs reconciliation. No mastery change was made.', retryable: false }
+      }
+      if ((existing.status === 'leased' || existing.status === 'queued') && (existing.leaseExpiresAt ?? 0) > now) return { kind: 'pending' as const, status: 'in_progress' as const }
+      const scope = await legacyScoringScope(ctx, args.tokenIdentifier, args.studySessionId, guard)
+      if (!scope.teachingRef) return { kind: 'unavailable' as const }
+      requireTreatmentTeachingRef(guard, {
+        rawRefs: [scope.teachingRef, existing.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(existing),
+      })
+      if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+      const leaseToken = crypto.randomUUID()
+      await ctx.db.patch(existing._id, { ...await masteryScoringLedger(args), requestFingerprint: fingerprints.digest, status: 'leased', leaseToken, leaseExpiresAt: now + SCORING_LEASE_MS, checkpoint: 'reserved', terminalReason: undefined, revision: existing.revision + 1, updatedAt: now })
+      return { kind: 'acquired' as const, jobId: existing._id, leaseToken }
+    }
+    const scope = await legacyScoringScope(ctx, args.tokenIdentifier, args.studySessionId, guard)
+    const teachingRef = scope.teachingRef
+    if (!teachingRef) return { kind: 'unavailable' as const }
+    if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+    const leaseToken = crypto.randomUUID()
+    const jobId = await ctx.db.insert('learnJobs', {
+      userId: args.tokenIdentifier, learningVoidId: scope.voidRow._id, blueprintRevisionId: scope.blueprint._id,
+      studyPlanRevisionId: scope.plan._id, studySessionId: scope.session._id, type: SCORING_JOB_TYPE, status: 'leased',
+      revision: 1, idempotencyKey: args.idempotencyKey, requestFingerprint: fingerprints.digest,
+      ...await masteryScoringLedger(args), expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision,
+      expectedSessionRevision: args.expectedSessionRevision, attempts: 0, providerModel: scope.content.providerModel,
+      leaseToken, leaseExpiresAt: now + SCORING_LEASE_MS, checkpoint: 'reserved',
+      teachingExecutionRef: teachingRef, createdAt: now, updatedAt: now,
+    })
+    return { kind: 'acquired' as const, jobId, leaseToken }
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) return { kind: 'unavailable' as const }
+    throw error
+  }
+}
+
+export async function getTreatmentMasteryScoringInputInTx(
+  ctx: QueryCtx,
+  args: MasteryAttemptRequest & { tokenIdentifier: string, jobId: Id<'learnJobs'>, leaseToken: string },
+  guard: InternalTeachingContinuationGuard,
+) {
+  if (!await hasLearnV2Access(ctx, args.tokenIdentifier)) return { kind: 'unavailable' as const }
+  try {
+    validateAttemptRequest(args)
+    const job = await ctx.db.get(args.jobId)
+    if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE || job.leaseToken !== args.leaseToken || job.status !== 'leased' || (job.leaseExpiresAt ?? 0) <= Date.now()) {
+      return { kind: 'unavailable' as const }
+    }
+    const fingerprints = await requestFingerprints(args)
+    const prior = await ctx.db.query('masteryAttempts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', args.idempotencyKey)).unique()
+    const parentRef = await resolveTreatmentSessionParentChain(ctx, args.tokenIdentifier, args.studySessionId, guard)
+    requireTreatmentTeachingRef(guard, {
+      rawRefs: [parentRef, job.teachingExecutionRef, ...(prior ? [prior.teachingExecutionRef] : [])],
+      pilotAllows: !hasStoredPilotScope(job) && (!prior || !hasStoredPilotScope(prior)),
+    })
+    if (prior) {
+      if (!await fingerprintMatches(prior.requestFingerprint, fingerprints)) throw new Error('Idempotency key was already used for a different request')
+      const record = prior.blueprintRevisionId ? (await getScopedMasteryRecord(ctx, args.tokenIdentifier, prior.blueprintRevisionId, prior.objectiveId)).record : null
+      return { kind: 'replay' as const, attemptId: prior._id, scorePercent: prior.serverScorePercent, state: prior.result, nextReviewAt: record?.lastAttemptId === prior._id ? record.nextReviewAt ?? null : null, feedback: feedback(prior) }
+    }
+    const scope = await legacyScoringScope(ctx, args.tokenIdentifier, args.studySessionId, guard)
+    if (!scope.teachingRef) return { kind: 'unavailable' as const }
+    requireTreatmentTeachingRef(guard, {
+      rawRefs: [scope.teachingRef, job.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(job),
+    })
+    if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+    const rubric = JSON.parse(scope.content.assessmentRubricSnapshot ?? 'null') as { version: string, criteria: Array<{ key: string, description?: string, weightPercent: number }> } | null
+    if (!rubric || rubric.version !== 'learn-v2.assessment.v1' || canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is unavailable')
+    const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.tokenIdentifier).eq('sessionContentId', scope.content._id)).take(16)
+    const challenges = blocks.filter(block => block.kind === 'independent_application' && block.content?.trim())
+    if (challenges.length !== 1) throw new Error('Independent application is unavailable')
+    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content)
+    if (!scope.content.providerModel?.trim()) throw new Error('Mastery scorer is unavailable')
+    return { kind: 'score' as const, model: scope.content.providerModel, rubric, challenge: challenges[0]!.content!, evidence: evidence.items, sourceSnapshotIds: evidence.sourceSnapshotIds, contentRevisionPins: evidence.contentRevisionPins, verifierVersions: evidence.verifierVersions }
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) return { kind: 'unavailable' as const }
+    throw error
+  }
+}
+
+export async function transitionTreatmentMasteryScoringJobInTx(
+  ctx: MutationCtx,
+  args: {
+    action: 'authorize' | 'record_payload' | 'mark_dispatched' | 'fail'
+    tokenIdentifier: string
+    jobId: Id<'learnJobs'>
+    leaseToken: string
+    stage?: 'evidence_retrieval' | 'provider_dispatch'
+    requestDigest?: string
+    requestBytes?: number
+    outcome?: 'not_dispatched' | 'definitive_failure' | 'ambiguous'
+  },
+  guard: InternalTeachingContinuationGuard,
+) {
+  try {
+    const job = await ctx.db.get(args.jobId)
+    if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE || job.leaseToken !== args.leaseToken || !job.studySessionId) {
+      return { kind: 'unavailable' as const }
+    }
+    const parentRef = await resolveTreatmentSessionParentChain(ctx, args.tokenIdentifier, job.studySessionId, guard)
+    requireTreatmentTeachingRef(guard, {
+      rawRefs: [parentRef, job.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(job),
+    })
+    if (args.action === 'fail') {
+      if (job.status !== 'leased' && job.status !== 'running') return { kind: 'ok' as const }
+      if (args.outcome === 'ambiguous') {
+        await blockAmbiguousMasteryJob(ctx, job, Date.now())
+        return { kind: 'ok' as const }
+      }
+      const now = Date.now()
+      const definitive = args.outcome === 'definitive_failure'
+      await settleAdaptiveProductReservation(ctx, job, false, now)
+      await ctx.db.patch(job._id, { status: 'queued', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, terminalReason: definitive ? 'provider_definitive_failure' : 'provider_not_dispatched', revision: job.revision + 1, updatedAt: now })
+      return { kind: 'ok' as const }
+    }
+    if (job.status !== 'leased' || (job.leaseExpiresAt ?? 0) <= Date.now()) return { kind: 'unavailable' as const }
+    if (args.action === 'authorize') {
+      return { kind: 'allowed' as const }
+    }
+    if (args.action === 'record_payload') {
+      if (!args.requestDigest || args.requestBytes === undefined
+        || !/^sha256:[a-f0-9]{64}$/.test(args.requestDigest) || !Number.isSafeInteger(args.requestBytes)
+        || args.requestBytes < 1 || args.requestBytes > (job.providerMaxRequestBytes ?? 0)) {
+        throw new Error('Mastery scoring payload is invalid')
+      }
+      await ctx.db.patch(job._id, { providerRequestDigest: args.requestDigest, providerRequestBytes: args.requestBytes, checkpoint: 'payload_recorded', revision: job.revision + 1, updatedAt: Date.now() })
+      return { kind: 'recorded' as const }
+    }
+    const scope = await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId, guard)
+    if (scope.blueprint._id !== job.blueprintRevisionId) throw new Error('Active Blueprint pointer is unavailable')
+    if (!job.providerRequestDigest || !job.providerRequestBytes || !job.providerRequestVersion || !job.providerPolicyVersion || !job.providerJobVersion
+      || !job.providerPayloadPolicyVersion || !job.providerLogPolicyVersion || !job.providerRetentionPolicyVersion || !job.providerDeletionPolicyVersion
+      || !job.providerTimeoutPolicyVersion || !job.providerQuotaPolicyVersion || !job.providerMaxRequestBytes || !job.providerMaxResponseBytes
+      || !job.providerMaxOutputTokens || !job.providerTimeoutMs || !job.providerCostCeilingUsd) {
+      throw new Error('Mastery scoring request ledger is unavailable')
+    }
+    if ((job.attempts ?? 0) >= ADAPTIVE_V2_PILOT_MANIFEST.limits.maxDispatchAttemptsPerJob) {
+      throw new Error('Mastery scoring dispatch attempt cap reached')
+    }
+    const now = Date.now()
+    const windowStart = now - LEARN_V2_MASTERY_SCORING_ADMISSION.windowMs
+    const recent = await ctx.db.query('learnMasteryScoringRateEvents')
+      .withIndex('by_userId_and_createdAt', q => q.eq('userId', args.tokenIdentifier).gt('createdAt', windowStart))
+      .take(LEARN_V2_MASTERY_SCORING_ADMISSION.maxProviderDispatches + 1)
+    if (recent.length >= LEARN_V2_MASTERY_SCORING_ADMISSION.maxProviderDispatches) {
+      const retryAfter = Math.max(1, recent[0]!.createdAt + LEARN_V2_MASTERY_SCORING_ADMISSION.windowMs - now)
+      throw new Error(`Mastery scoring quota reached; retry after ${Math.ceil(retryAfter / 1000)} seconds`)
+    }
+    await ctx.db.insert('learnMasteryScoringRateEvents', { userId: args.tokenIdentifier, jobId: job._id, createdAt: now, expiresAt: now + SCORING_RATE_EVENT_RETENTION_MS })
+    await ctx.db.patch(job._id, { status: 'running', checkpoint: 'provider_dispatched', attempts: (job.attempts ?? 0) + 1, revision: job.revision + 1, updatedAt: now })
+    return { kind: 'ok' as const }
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) return { kind: 'unavailable' as const }
+    throw error
+  }
+}
+
+export async function recordTreatmentMasteryAttemptInTx(
+  ctx: MutationCtx,
+  args: Infer<typeof legacyMasteryAttemptValidator>,
+  guard: InternalTeachingContinuationGuard,
+) {
+  if (!await hasLearnV2Access(ctx, args.tokenIdentifier)) return { kind: 'unavailable' as const }
+  try {
+    validateAttemptRequest(args)
+    if (args.scorerVerdict.scorerVersion !== LEARN_V2_MASTERY_SCORER_VERSION || args.scorerVerdict.misconceptionTags.length > MAX_MISCONCEPTIONS || args.scorerVerdict.verifierVersions.length > MAX_SOURCES) throw new Error('Server scorer verdict is invalid')
+    if (args.scorerVerdict.criterionResults.length < 1 || args.scorerVerdict.criterionResults.length > 8
+      || args.scorerVerdict.criterionResults.some(row => !row.key.trim() || row.key.length > 64)
+      || args.scorerVerdict.misconceptionTags.some(tag => !ADAPTIVE_MISCONCEPTION_TAGS.includes(tag as never))
+      || new Set(args.scorerVerdict.misconceptionTags).size !== args.scorerVerdict.misconceptionTags.length
+      || args.scorerVerdict.verifierVersions.some(version => !version.trim() || version.length > 200)
+      || new Set(args.scorerVerdict.verifierVersions).size !== args.scorerVerdict.verifierVersions.length) throw new Error('Server scorer verdict is invalid')
+    if (!args.scoringJobId || !args.scoringLeaseToken) return { kind: 'unavailable' as const }
+    const requestFingerprintValue = await requestFingerprints(args)
+    const scoringJob = await ctx.db.get(args.scoringJobId)
+    if (!scoringJob || scoringJob.userId !== args.tokenIdentifier || scoringJob.type !== SCORING_JOB_TYPE || scoringJob.status !== 'running' || scoringJob.leaseToken !== args.scoringLeaseToken || !await fingerprintMatches(scoringJob.requestFingerprint, requestFingerprintValue)) {
+      return { kind: 'unavailable' as const }
+    }
+    if (!args.scoredSourceSnapshotIds?.length || !args.scoredContentRevisionPins?.length) throw new Error('Mastery scoring evidence pins are unavailable')
+    const prior = await ctx.db.query('masteryAttempts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', args.idempotencyKey)).unique()
+    const parentRef = await resolveTreatmentSessionParentChain(ctx, args.tokenIdentifier, args.studySessionId, guard)
+    const teachingRef = requireTreatmentTeachingRef(guard, {
+      rawRefs: [parentRef, scoringJob.teachingExecutionRef, ...(prior ? [prior.teachingExecutionRef] : [])],
+      pilotAllows: !hasStoredPilotScope(scoringJob) && (!prior || !hasStoredPilotScope(prior)),
+    })
+    if (prior) {
+      if (!await fingerprintMatches(prior.requestFingerprint, requestFingerprintValue)) throw new Error('Idempotency key was already used for a different request')
+      const currentRecord = prior.blueprintRevisionId ? (await getScopedMasteryRecord(ctx, args.tokenIdentifier, prior.blueprintRevisionId, prior.objectiveId)).record : null
+      return { kind: 'recorded' as const, attemptId: prior._id, scorePercent: prior.serverScorePercent, state: prior.result, nextReviewAt: currentRecord?.lastAttemptId === prior._id ? currentRecord.nextReviewAt ?? null : null, feedback: feedback(prior), replayed: true }
+    }
+    const scope = await legacyScoringScope(ctx, args.tokenIdentifier, args.studySessionId, guard)
+    if (!scope.teachingRef) return { kind: 'unavailable' as const }
+    requireTreatmentTeachingRef(guard, {
+      rawRefs: [teachingRef, scope.teachingRef],
+      pilotAllows: true,
+    })
+    if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.session.startedSessionContentRevision !== scope.content.revision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+    const rubric = JSON.parse(scope.content.assessmentRubricSnapshot ?? 'null') as { version: string, criteria: Array<{ key: string, description?: string, weightPercent: number }> } | null
+    if (!rubric || rubric.version !== 'learn-v2.assessment.v1') throw new Error('Started session rubric is unavailable')
+    if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is no longer pinned to the objective')
+    const scorePercent = scoreCriteria(rubric.criteria, args.scorerVerdict.criterionResults)
+    const controlledFeedback = projectControlledFeedback({
+      criteria: LEARN_MEASUREMENT_CAPABILITIES.responses ? [] : rubric.criteria.map(row => ({ key: row.key, label: row.description?.trim() || row.key })),
+      outcomes: LEARN_MEASUREMENT_CAPABILITIES.responses ? [] : args.scorerVerdict.criterionResults,
+      misconceptionTags: args.scorerVerdict.misconceptionTags,
+    })
+    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content)
+    if (canonicalJson([...args.scorerVerdict.verifierVersions].sort()) !== canonicalJson(evidence.verifierVersions)) throw new Error('Server scorer verifier pins do not match the published content')
+    const scoredSourceSnapshotIds = args.scoredSourceSnapshotIds
+    const scoredContentRevisionPins = args.scoredContentRevisionPins
+    if (canonicalJson(scoredSourceSnapshotIds.map(String).sort()) !== canonicalJson(evidence.sourceIds)
+      || canonicalJson(scoredContentRevisionPins) !== canonicalJson(evidence.contentRevisionPins)) throw new Error('Mastery scoring evidence pins do not match the published content')
+    const sessionTimezone = scope.session.timezone ?? scope.plan.timezone
+    if (!sessionTimezone) throw new Error('Started session timezone pin is unavailable')
+    const record = (await getScopedMasteryRecord(ctx, args.tokenIdentifier, scope.blueprint._id, scope.objective._id)).record
+    const kind = scope.session.placementKind === 'retained_review' ? 'retained_transfer' as const : 'independent_application' as const
+    const assisted = scope.session.substantiveHintUsedAt !== undefined || scope.session.answerRevealedAt !== undefined
+    const attemptTimezone = kind === 'retained_transfer' && record?.firstIndependentTimezone ? record.firstIndependentTimezone : sessionTimezone
+    const { attemptedAt: now, localDate: attemptLocalDate } = masteryAttemptTime(attemptTimezone)
+    const outcome = deriveMastery({ scorePercent, assisted, kind, previousState: record?.state, firstIndependentLocalDate: record?.firstIndependentLocalDate, attemptLocalDate })
+    const masteryRecordRevision = (record?.recordRevision ?? 0) + 1
+    const attemptId = await ctx.db.insert('masteryAttempts', {
+      userId: args.tokenIdentifier, blueprintRevisionId: scope.blueprint._id, objectiveId: scope.objective._id,
+      studySessionId: scope.session._id, sessionContentId: scope.content._id, studyPlanRevisionId: scope.plan._id, kind,
+      activityContractVersion: 'learn-v2.mastery-attempt.v1', providerVersion: 'openrouter-via-cloudflare-ai-gateway.v1',
+      attemptedAt: now, attemptLocalDate, attemptTimezone, idempotencyKey: args.idempotencyKey,
+      requestFingerprint: requestFingerprintValue.digest, serverScorePercent: scorePercent, response: args.response,
+      criterionResultsJson: JSON.stringify(args.scorerVerdict.criterionResults), misconceptionTagsJson: JSON.stringify(args.scorerVerdict.misconceptionTags),
+      feedbackTemplateVersion: ADAPTIVE_FEEDBACK_TEMPLATE_VERSION, misconceptionTaxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION,
+      feedbackProjectionJson: JSON.stringify(controlledFeedback), usedHint: scope.session.substantiveHintUsedAt !== undefined,
+      usedReveal: scope.session.answerRevealedAt !== undefined, confidence: args.confidence, rubricVersion: rubric.version,
+      rubricSnapshot: scope.content.assessmentRubricSnapshot, scorerVersion: args.scorerVerdict.scorerVersion,
+      scorerModel: scope.content.providerModel, verifierVersionsJson: JSON.stringify(evidence.verifierVersions),
+      sourceSnapshotIdsJson: JSON.stringify(scoredSourceSnapshotIds.map(String).sort()),
+      contentRevisionPinsJson: JSON.stringify(scoredContentRevisionPins), sessionRevision: scope.session.revision,
+      contentRevision: scope.content.revision, planRevision: scope.plan.revision, planRecordRevision: scope.planRecordRevision,
+      blueprintRecordRevision: scope.blueprint.recordRevision, masteryStateBefore: outcome.previousState,
+      masteryStateAfter: outcome.state, masteryTransitionReason: outcome.reason, masteryTransitionVersion: outcome.transitionVersion,
+      masteryRecordRevision, result: outcome.state, teachingExecutionRef: teachingRef,
+    })
+    const followUp = await createFollowUp(ctx, {
+      userId: args.tokenIdentifier, scope, work: scope.session, attemptId, outcome, now, timezone: attemptTimezone,
+      firstIndependentLocalDate: outcome.setFirstIndependent ? attemptLocalDate : record?.firstIndependentLocalDate,
+      sourceIds: evidence.sourceSnapshotIds, teachingRef, teachingGuard: guard,
+    })
+    const patch = { state: outcome.state, schedulingPriority: outcome.remediation ? 'remediation' as const : 'standard' as const, recordRevision: masteryRecordRevision, lastAttemptAt: now, lastAttemptId: attemptId, nextReviewAt: followUp?.scheduledStartAt, remediationAttemptId: outcome.remediation ? attemptId : undefined, ...(outcome.setFirstIndependent ? { firstIndependentPassAt: now, firstIndependentLocalDate: attemptLocalDate, firstIndependentTimezone: attemptTimezone } : {}), updatedAt: now }
+    await transitionScopedMasteryRecord(ctx, { userId: args.tokenIdentifier, blueprintRevisionId: scope.blueprint._id, objectiveId: scope.objective._id, historyAttemptId: attemptId, transition: patch })
+    await settleAdaptiveProductReservation(ctx, scoringJob, false, now)
+    await ctx.db.patch(scoringJob._id, { status: 'succeeded', providerResponseId: args.providerResponseId, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: `attempt:${String(attemptId)}`, terminalReason: undefined, revision: scoringJob.revision + 1, updatedAt: now })
+    await patchLearnSession(ctx, scope.session, { status: 'completed', revision: scope.session.revision + 1, auditReasonCode: 'mastery_attempt_recorded' })
+    await ctx.db.insert('learnPlanAuditEvents', { userId: args.tokenIdentifier, learningVoidId: scope.voidRow._id, studyPlanRevisionId: scope.plan._id, studySessionId: scope.session._id, reasonCode: 'mastery_attempt_recorded', details: JSON.stringify({ attemptId, kind, scorePercent, state: outcome.state, assisted }), createdAt: now })
+    return { kind: 'recorded' as const, attemptId, scorePercent, state: outcome.state, nextReviewAt: followUp?.scheduledStartAt ?? null, feedback: controlledFeedback, replayed: false }
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) return { kind: 'unavailable' as const }
+    throw error
+  }
+}
+
+export async function recoverTreatmentMasteryScoringJobInTx(
+  ctx: MutationCtx,
+  args: { userId: string, jobId: Id<'learnJobs'> },
+  guard: InternalTeachingContinuationGuard,
+): Promise<{ status: 'recovered' | 'blocked' | 'skipped' }> {
+  const now = Date.now()
+  const job = await ctx.db.get(args.jobId)
+  if (!job || job.userId !== args.userId || (job.leaseExpiresAt ?? Infinity) > now) return { status: 'skipped' }
+  if (job.type !== SCORING_JOB_TYPE && job.type !== 'sealed_response_scoring' && job.type !== 'calibration_scoring') return { status: 'skipped' }
+  if (job.status !== 'leased' && job.status !== 'running') return { status: 'skipped' }
+  const learningVoid = job.learningVoidId ? await ctx.db.get(job.learningVoidId) : null
+  const folder = learningVoid ? await getLiveFolder(ctx, args.userId, learningVoid.folderId) : null
+  const blueprint = job.blueprintRevisionId ? await ctx.db.get(job.blueprintRevisionId) : null
+  const plan = job.studyPlanRevisionId ? await ctx.db.get(job.studyPlanRevisionId) : null
+  const studyPlan = plan ? await ctx.db.get(plan.studyPlanId) : null
+  const session = job.studySessionId ? await getLearnSession(ctx, job.studySessionId) : null
+  const opportunity = job.assessmentOpportunityId ? await ctx.db.get(job.assessmentOpportunityId) : null
+  const response = job.submissionId ? await ctx.db.get(job.submissionId) : null
+  if (!learningVoid || learningVoid.userId !== args.userId || !folder
+    || (job.blueprintRevisionId && (!blueprint || blueprint.userId !== args.userId))
+    || (job.studyPlanRevisionId && (!plan || plan.userId !== args.userId || !studyPlan || studyPlan.userId !== args.userId))
+    || (job.studySessionId && (!session || session.userId !== args.userId))
+    || (job.assessmentOpportunityId && (!opportunity || opportunity.userId !== args.userId))
+    || (job.submissionId && (!response || response.userId !== args.userId))) {
+    return { status: 'skipped' }
+  }
+  const rawRefs: unknown[] = [
+    job.teachingExecutionRef,
+    learningVoid.teachingExecutionRef,
+    ...(blueprint ? [blueprint.teachingExecutionRef] : []),
+    ...(plan ? [plan.teachingExecutionRef] : []),
+    ...(studyPlan ? [studyPlan.teachingExecutionRef] : []),
+    ...(session ? [session.teachingExecutionRef] : []),
+    ...(opportunity ? [opportunity.teachingExecutionRef] : []),
+    ...(response ? [response.teachingExecutionRef] : []),
+  ]
+  const pilotAllows = !hasStoredPilotScope(job) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder)
+    && (!blueprint || !hasStoredPilotScope(blueprint))
+    && (!plan || !hasStoredPilotScope(plan))
+    && (!studyPlan || !hasStoredPilotScope(studyPlan))
+    && (!session || !hasStoredPilotScope(session))
+    && (!opportunity || !hasStoredPilotScope(opportunity))
+    && (!response || !hasStoredPilotScope(response))
+  const decision = guard.resolveInternal({ rawRefs, pilotAllows })
+  if (!decision.allowed) return { status: 'skipped' }
+  if (job.status === 'running') {
+    await blockAmbiguousMasteryJob(ctx, job, now)
+    if (job.type === 'sealed_response_scoring' && opportunity && !opportunity.authoritativeAttemptId) {
+      await patchLearnCheckProgress(ctx, opportunity, { phase: 'reconciliation_required', reasonCode: 'provider_outcome_requires_reconciliation', revision: opportunity.revision + 1 })
+    }
+    return { status: 'blocked' }
+  }
+  await ctx.db.patch(job._id, {
+    status: 'queued', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined,
+    terminalReason: 'provider_not_dispatched', revision: job.revision + 1, updatedAt: now,
+  })
+  if (job.type === 'sealed_response_scoring' && opportunity && !opportunity.authoritativeAttemptId) {
+    await patchLearnCheckProgress(ctx, opportunity, { phase: 'retryable_failure', reasonCode: 'provider_not_dispatched', revision: opportunity.revision + 1 })
+  }
+  return { status: 'recovered' }
+}
+
+export async function acceptTreatmentMasterySubmissionInTx(
+  ctx: MutationCtx,
+  userId: string,
+  input: LearnV2AcceptMasterySubmission,
+  guard: VersionedTeachingTxGuard,
+): Promise<LearnResponseReceipt | null> {
+  try {
+    const request = parsePublicLearnRequest(acceptMasterySubmissionSchema, input)
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      return await acceptResponseForOwner(learnReadContext(ctx), userId, request.submission, guard)
+    }
+    ctx = measurementReadContext(ctx, userId)
+    const entry = 'response' in request.submission ? request.submission.response : request.submission.application
+    const target = 'assessmentOpportunityId' in entry.target ? await ctx.db.get(entry.target.assessmentOpportunityId) : null
+    const existed = target?.submissionId !== undefined
+    const receipt = await acceptResponseForOwner(ctx, userId, request.submission, guard)
+    if (receipt.kind !== 'accepted') return receipt
+    const response = await ctx.db.get(receipt.submissionId)
+    if (!response || response.scopeKind !== 'v2' || !('assessmentOpportunityId' in response)) return null
+    const opportunity = await ctx.db.get(response.assessmentOpportunityId)
+    if (!opportunity) return null
+    requireTreatmentTeachingRef(guard, {
+      rawRefs: [response.teachingExecutionRef, opportunity.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(response) && !hasStoredPilotScope(opportunity),
+    })
+    if (existed && !response.masteryAtAcceptance) return receipt
+    if (!response.masteryAtAcceptance) {
+      const { record } = await getScopedMasteryRecord(ctx, userId, response.blueprintRevisionId, response.objectiveId)
+      const session = response.contextPins.kind === 'session' ? await getLearnSession(ctx, response.contextPins.studySessionId) : null
+      const revision = response.contextPins.kind !== 'calibration' ? await ctx.db.get(response.contextPins.studyPlanRevisionId) : null
+      const performanceTimezone = learnTimezoneSchema.parse('clock' in opportunity.purpose
+        ? record?.firstIndependentTimezone ?? opportunity.purpose.clock.timezone : session?.timezone ?? revision?.timezone ?? 'UTC')
+      await ctx.db.patch(response._id, {
+        masteryAtAcceptance: {
+          performanceTimezone,
+          opportunityRevision: ('response' in request.submission ? request.submission.response : request.submission.application).expectedRevision,
+          state: record?.state ?? 'unseen',
+          recordRevision: record?.recordRevision ?? 0,
+          firstIndependentLocalDate: record?.firstIndependentLocalDate ?? null,
+          firstIndependentTimezone: record?.firstIndependentTimezone ?? null,
+        },
+      })
+    }
+    return receipt
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) return null
+    throw error
+  }
+}
+
+export async function getTreatmentSealedMasteryScoringInputInTx(
+  ctx: QueryCtx,
+  args: { tokenIdentifier: string, submissionId: Id<'learnResponses'> },
+  guard: InternalTeachingContinuationGuard,
+) {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.scoring) return { kind: 'unavailable' as const }
+  try {
+    const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId, undefined, guard)
+    return { kind: 'ready' as const, payloadJson: JSON.stringify(input) }
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) return { kind: 'unavailable' as const }
+    throw error
+  }
+}
+
+export async function getTreatmentMasterySubmissionScoringStateInTx(
+  ctx: QueryCtx,
+  args: { tokenIdentifier: string, submissionId: Id<'learnResponses'> },
+  guard: InternalTeachingContinuationGuard,
+) {
+  try {
+    const response = await ctx.db.get(args.submissionId)
+    if (!response || response.userId !== args.tokenIdentifier || !('assessmentOpportunityId' in response)) {
+      return { kind: 'unavailable' as const }
+    }
+    const opportunity = await ctx.db.get(response.assessmentOpportunityId)
+    if (!opportunity || opportunity.userId !== args.tokenIdentifier || opportunity.submissionId !== response._id) {
+      return { kind: 'unavailable' as const }
+    }
+    if (!LEARN_MEASUREMENT_CAPABILITIES.scoring && !opportunity.authoritativeAttemptId) {
+      requireTreatmentTeachingRef(guard, {
+        rawRefs: [response.teachingExecutionRef, opportunity.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(response) && !hasStoredPilotScope(opportunity),
+      })
+      return { kind: 'ok' as const, scoring: disabledLearnV2Result() }
+    }
+    const scoring = await readSavedLearnScoringState(ctx, args.tokenIdentifier, args.submissionId, undefined, guard)
+    return { kind: 'ok' as const, scoring }
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) return { kind: 'unavailable' as const }
+    throw error
+  }
+}
+
+export async function transitionTreatmentSealedMasteryScoringInTx(
+  ctx: MutationCtx,
+  args: {
+    action: 'begin' | 'register' | 'record_receipt' | 'commit' | 'fail'
+    tokenIdentifier: string
+    submissionId?: Id<'learnResponses'>
+    executionId?: Id<'learnScoringExecutions'>
+    receiptJson?: string
+    resultJson?: string
+    leaseToken?: string
+  },
+  guard: InternalTeachingContinuationGuard,
+) {
+  try {
+    if (args.action === 'begin') {
+      if (!args.submissionId) return { kind: 'unavailable' as const }
+      const result = await reserveSavedLearnScoring(ctx, args.tokenIdentifier, args.submissionId, guard)
+      if (result.kind === 'disabled') return { kind: 'unavailable' as const }
+      if (result.kind === 'completed') {
+        const response = await ctx.db.get(args.submissionId)
+        const opportunity = response && 'assessmentOpportunityId' in response ? await ctx.db.get(response.assessmentOpportunityId) : null
+        if (!opportunity?.authoritativeAttemptId) return { kind: 'unavailable' as const }
+        return { kind: 'scored' as const, attemptId: opportunity.authoritativeAttemptId }
+      }
+      if (result.kind === 'receipt') return { kind: 'receipt' as const, executionId: result.executionId }
+      if (result.kind === 'pending') return { kind: 'pending' as const }
+      if (result.kind === 'blocked') {
+        const response = await ctx.db.get(args.submissionId)
+        const opportunity = response && 'assessmentOpportunityId' in response ? await ctx.db.get(response.assessmentOpportunityId) : null
+        const job = opportunity?.scoringJobId ? await ctx.db.get(opportunity.scoringJobId) : null
+        if (job?.terminalReason === 'provider_outcome_requires_reconciliation') await settleAdaptiveProductReservation(ctx, job, true, Date.now())
+        return { kind: 'blocked' as const, reasonCode: opportunity?.reasonCode ?? 'blocked' }
+      }
+      const response = await ctx.db.get(args.submissionId)
+      const opportunity = response && 'assessmentOpportunityId' in response ? await ctx.db.get(response.assessmentOpportunityId) : null
+      if (!opportunity?.scoringJobId) return { kind: 'unavailable' as const }
+      return { kind: 'acquired' as const, leaseToken: result.leaseToken, jobId: opportunity.scoringJobId }
+    }
+    if (args.action === 'register') {
+      if (!LEARN_MEASUREMENT_CAPABILITIES.scoring || !args.submissionId || !args.receiptJson || args.receiptJson.length > 128_000) {
+        return { kind: 'unavailable' as const }
+      }
+      const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId, undefined, guard)
+      const executionId = await saveLearnScoringExecution(ctx, args.tokenIdentifier, input, JSON.parse(args.receiptJson))
+      return { kind: 'registered' as const, executionId }
+    }
+    if (args.action === 'record_receipt') {
+      if (!LEARN_MEASUREMENT_CAPABILITIES.scoring || !args.executionId || !args.resultJson || args.resultJson.length > 128_000) {
+        return { kind: 'unavailable' as const }
+      }
+      const verified = await saveLearnModelScoringResult(ctx, args.tokenIdentifier, args.executionId, JSON.parse(args.resultJson) as LearnScoringExecutionResult, guard)
+      if (!verified) {
+        const execution = (await ctx.db.get(args.executionId))!
+        const job = (await ctx.db.get(execution.jobId))!
+        await settleAdaptiveProductReservation(ctx, job, job.status === 'blocked', Date.now())
+      }
+      return { kind: 'recorded' as const, verified }
+    }
+    if (args.action === 'fail') {
+      if (!args.submissionId || !args.leaseToken) return { kind: 'unavailable' as const }
+      const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId, undefined, guard)
+      const { job, opportunity } = input
+      if (job.leaseToken !== args.leaseToken || !['leased', 'running'].includes(job.status)) return { kind: 'failed' as const }
+      const dispatched = job.status === 'running'
+      await settleAdaptiveProductReservation(ctx, job, dispatched, Date.now())
+      await ctx.db.patch(job._id, {
+        status: dispatched ? 'blocked' : 'queued', leaseToken: undefined, leaseExpiresAt: undefined,
+        terminalReason: dispatched ? 'provider_outcome_requires_reconciliation' : 'scorer_unavailable',
+        revision: job.revision + 1, updatedAt: Date.now(),
+      })
+      await patchLearnCheckProgress(ctx, opportunity, {
+        phase: dispatched ? 'reconciliation_required' : 'retryable_failure',
+        reasonCode: dispatched ? 'provider_outcome_requires_reconciliation' : 'scorer_unavailable',
+        revision: opportunity.revision + 1,
+      })
+      return { kind: 'failed' as const }
+    }
+    // action === 'commit'
+    if (!LEARN_MEASUREMENT_CAPABILITIES.scoring || !args.submissionId || !args.executionId) {
+      return { kind: 'unavailable' as const }
+    }
+    const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId, undefined, guard)
+    const { response, opportunity, job, teachingRef } = input
+    if (!teachingRef) return { kind: 'unavailable' as const }
+    const execution = await ctx.db.get(args.executionId)
+    if (!execution || execution.userId !== args.tokenIdentifier) return { kind: 'unavailable' as const }
+    requireTreatmentTeachingRef(guard, {
+      rawRefs: [teachingRef, execution.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(execution),
+    })
+    if (execution.submissionId !== response._id
+      || execution.assessmentOpportunityId !== opportunity._id || execution.jobId !== job._id
+      || execution.responseDigest !== response.payloadDigest || execution.invalidatedAt !== undefined || execution.evidenceStatus !== 'available'
+      || scorerCanonicalJson(execution.assessmentPins) !== scorerCanonicalJson(response.assessmentPins)
+      || scorerCanonicalJson(execution.scoringBinding) !== scorerCanonicalJson(response.scoringBinding)) {
+      throw new Error('Learn execution receipt mismatch')
+    }
+    if (opportunity.authoritativeAttemptId) {
+      const existingAttempt = await ctx.db.get(opportunity.authoritativeAttemptId)
+      if (!existingAttempt) return { kind: 'unavailable' as const }
+      requireTreatmentTeachingRef(guard, {
+        rawRefs: [teachingRef, existingAttempt.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(existingAttempt),
+      })
+      if (execution.authoritativeAttemptId !== opportunity.authoritativeAttemptId) throw new Error('Learn receipt already consumed')
+      return { kind: 'committed' as const, attemptId: opportunity.authoritativeAttemptId }
+    }
+    const policy = response.scoringBinding.kind === 'model' ? (await getLearnMeasurementScorer(response.scoringBinding)).registry.identityPolicy
+      : { version: LEARN_V2_SCORER_IDENTITY_POLICY_VERSION, verifiedModelAliases: [] }
+    const receipt = receiptFields(execution)
+    if (!isLearnScoringReceiptCommittable(receipt, policy) || !receipt.verdict || job.status !== 'running'
+      || !job.leaseToken || receipt.leaseIdentityHash !== await privacyDigest(job.leaseToken)) throw new Error('Learn verified receipt required')
+    const scorePercent = receipt.verdict.scorePercent
+    if (response.scoringBinding.kind === 'deterministic') {
+      const expected = await deterministicLearnScoringReceipt(input, receipt)
+      if (scorerCanonicalJson(expected.verdict) !== scorerCanonicalJson(receipt.verdict)) throw new Error('Learn deterministic receipt mismatch')
+    } else if (scoreCriteria(input.scoringInput.rubric.criteria, receipt.verdict.criterionResults) !== scorePercent) throw new Error('Learn rubric receipt mismatch')
+    const { record } = await getScopedMasteryRecord(ctx, args.tokenIdentifier, response.blueprintRevisionId, response.objectiveId)
+    const previousState = record?.state ?? 'unseen'
+    const kind = opportunity.purpose.kind
+    if (kind === 'calibration') {
+      const learningVoid = await ctx.db.get(response.learningVoidId)
+      if (learningVoid?.status !== 'calibration') throw new Error('Blueprint is not in calibration')
+      const attempts = await ctx.db.query('masteryAttempts').withIndex('by_userId_and_blueprintRevisionId_and_kind', q =>
+        q.eq('userId', args.tokenIdentifier).eq('blueprintRevisionId', response.blueprintRevisionId).eq('kind', 'calibration')).take(8)
+      if (attempts.length >= 7 || attempts.some(row => row.objectiveId === response.objectiveId)) throw new Error('Calibration objective already attempted or inventory exhausted')
+    }
+    const measured = kind === 'measurement_cold' || kind === 'measurement_delayed'
+    const delayed = kind === 'measurement_delayed' || kind === 'retained_transfer'
+    const attemptTimezone = response.masteryAtAcceptance!.performanceTimezone
+    const attemptLocalDate = localDateAt(response.acceptedAt, attemptTimezone)
+    const clean = response.validitySnapshot.status === 'valid' && response.currentEligibility === 'eligible'
+    const retainedEligible = !delayed || response.masteryAtAcceptance !== undefined && isLearnRetainedPromotionTimeEligible({
+      previousState: response.masteryAtAcceptance.state, acceptedAt: response.acceptedAt,
+      firstIndependentLocalDate: response.masteryAtAcceptance.firstIndependentLocalDate,
+      firstIndependentTimezone: response.masteryAtAcceptance.firstIndependentTimezone })
+      && isLearnRetainedPromotionTimeEligible({ previousState, acceptedAt: response.acceptedAt,
+        firstIndependentLocalDate: record?.firstIndependentLocalDate ?? null, firstIndependentTimezone: record?.firstIndependentTimezone ?? null })
+    const masteryEligible = clean && response.validitySnapshot.masteryEligible && retainedEligible
+    const outcome = measured ? deriveEligibleMeasurementMastery({ kind, scorePercent, previousState,
+      measurementEligible: clean && response.validitySnapshot.measurementEligible, masteryEligible,
+      firstIndependentLocalDate: record?.firstIndependentLocalDate, attemptLocalDate })
+      : masteryEligible ? deriveMastery({ kind, scorePercent, previousState,
+        assisted: response.assistanceSnapshot.state !== 'unassisted', firstIndependentLocalDate: record?.firstIndependentLocalDate, attemptLocalDate }) : null
+    const now = Date.now()
+    const masteryRecordRevision = outcome ? (record?.recordRevision ?? 0) + 1 : record?.recordRevision ?? 0
+    const pins = response.contextPins
+    const identity = receipt.observedIdentity
+    const common = {
+      userId: args.tokenIdentifier, blueprintRevisionId: response.blueprintRevisionId, objectiveId: response.objectiveId,
+      attemptedAt: response.acceptedAt, acceptedAt: response.acceptedAt, scoreCommittedAt: now, attemptLocalDate, attemptTimezone,
+      idempotencyKey: `submission:${response._id}`, requestFingerprint: response.payloadDigest, serverScorePercent: scorePercent,
+      submissionId: response._id, assessmentOpportunityId: opportunity._id, scoringExecutionId: execution._id,
+      scoringBinding: response.scoringBinding, assessmentPins: response.assessmentPins, assistanceSnapshot: response.assistanceSnapshot,
+      validitySnapshot: response.validitySnapshot, usedHint: response.assistanceSnapshot.substantiveHintUsedAt !== null,
+      usedReveal: response.assistanceSnapshot.answerRevealedAt !== null, confidence: response.confidence,
+      requestedScorerModel: response.scoringBinding.kind === 'model' ? response.scoringBinding.requestedModel : null,
+      returnedScorerModel: identity.status === 'deterministic' ? null : identity.returnedScorerModel,
+      scorerVersion: response.scoringBinding.kind === 'model' ? response.scoringBinding.scorerVersion : response.scoringBinding.engineVersion,
+      criterionResultsJson: JSON.stringify(receipt.verdict.criterionResults), misconceptionTagsJson: JSON.stringify(receipt.verdict.misconceptionTags),
+      masteryStateBefore: previousState, masteryStateAfter: outcome?.state ?? previousState,
+      masteryTransitionVersion: 'learn-v2.mastery-transition.v1' as const, masteryTransitionReason: outcome?.reason,
+      masteryRecordRevision, result: outcome?.state ?? previousState, teachingExecutionRef: teachingRef,
+      ...(pins.kind === 'session' ? { studySessionId: pins.studySessionId, sessionContentId: pins.sessionContentId, studyPlanRevisionId: pins.studyPlanRevisionId } : {}),
+    }
+    let attemptId: Id<'masteryAttempts'>
+    if (measured && response.assessmentPins.kind === 'measurement') {
+      attemptId = await ctx.db.insert('masteryAttempts', {
+        ...common,
+        ...(kind === 'measurement_delayed' ? { kind, horizonDays: opportunity.horizonDays! } : { kind }),
+        measurementStorage: {
+          version: 'learn-v2.measurement-storage.v1',
+          scope: {
+            scopeKind: 'v2', learningVoidId: response.learningVoidId, blueprintRevisionId: response.blueprintRevisionId,
+            objectiveId: response.objectiveId, blueprintRecordRevision: response.blueprintRecordRevision,
+            assessmentContractVersion: response.assessmentContractVersion, assessmentContractDigest: response.assessmentContractDigest,
+            depth: response.depth, contextPins: pins,
+          },
+          assessmentOpportunityId: opportunity._id, submissionId: response._id, executionId: execution._id,
+          itemPins: response.assessmentPins.itemPins, scoringBinding: response.scoringBinding,
+          assistanceSnapshot: response.assistanceSnapshot, validitySnapshot: response.validitySnapshot,
+          acceptedAt: response.acceptedAt, scoreCommittedAt: now, requestedScorerModel: common.requestedScorerModel,
+          returnedScorerModel: common.returnedScorerModel,
+          ...(opportunity.firstCheckClaim ? { firstCheckClaim: opportunity.firstCheckClaim, checkSequence: opportunity.checkSequence } : {}),
+        },
+      })
+    } else if (!measured) {
+      attemptId = await ctx.db.insert('masteryAttempts', { ...common, kind })
+    } else {
+      throw new Error('Learn measurement pins unavailable')
+    }
+    await settleAdaptiveProductReservation(ctx, job, false, now)
+    await ctx.db.patch(execution._id, { authoritativeAttemptId: attemptId, committedAt: now })
+    await ctx.db.patch(job._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, revision: job.revision + 1, updatedAt: now })
+    await ctx.db.patch(opportunity._id, { authoritativeAttemptId: attemptId, phase: scorePercent >= 80 ? 'scored_pass' : 'scored_fail', revision: opportunity.revision + 1 })
+    let followUp: { sessionId: Id<'studySessions'>, scheduledStartAt: number } | null = null
+    if (outcome && kind !== 'calibration' && pins.kind !== 'calibration') {
+      const plan = await ctx.db.get(pins.studyPlanRevisionId)
+      const objective = await ctx.db.get(response.objectiveId)
+      const blueprint = await ctx.db.get(response.blueprintRevisionId)
+      const voidRow = await ctx.db.get(response.learningVoidId)
+      const links = await ctx.db.query('learnResponseEvidenceLinks').withIndex('by_userId_and_submissionId', q => q.eq('userId', args.tokenIdentifier).eq('submissionId', response._id)).take(65)
+      if (!plan || !objective || !blueprint || !voidRow || links.length > 64) throw new Error('Learn follow-up scope unavailable')
+      followUp = await createFollowUp(ctx, {
+        userId: args.tokenIdentifier, scope: { plan, objective, blueprint, voidRow }, work: opportunity, testOnly: true,
+        attemptId, outcome, now, timezone: attemptTimezone,
+        firstIndependentLocalDate: outcome.setFirstIndependent ? attemptLocalDate : record?.firstIndependentLocalDate,
+        sourceIds: links.flatMap(row => row.dependency.kind === 'snapshot' ? [row.dependency.sourceSnapshotId] : []),
+        teachingRef, teachingGuard: guard,
+      })
+    }
+    if (outcome) {
+      await transitionScopedMasteryRecord(ctx, {
+        userId: args.tokenIdentifier, blueprintRevisionId: response.blueprintRevisionId,
+        objectiveId: response.objectiveId, historyAttemptId: attemptId,
+        transition: {
+          state: outcome.state, recordRevision: masteryRecordRevision,
+          schedulingPriority: outcome.remediation ? 'remediation' : 'standard',
+          nextReviewAt: followUp?.scheduledStartAt, remediationAttemptId: outcome.remediation ? attemptId : undefined,
+          lastAttemptAt: response.acceptedAt, lastAttemptId: attemptId,
+          ...(outcome.setFirstIndependent ? { firstIndependentPassAt: response.acceptedAt, firstIndependentLocalDate: attemptLocalDate, firstIndependentTimezone: attemptTimezone } : {}),
+          updatedAt: now,
+        },
+      })
+      if (!measured && kind !== 'calibration' && pins.kind === 'session') {
+        const session = await getLearnSession(ctx, pins.studySessionId)
+        if (session) await patchLearnSession(ctx, session._id, { status: 'completed', revision: session.revision + 1 })
+      }
+    }
+    return { kind: 'committed' as const, attemptId }
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) return { kind: 'unavailable' as const }
+    throw error
+  }
+}

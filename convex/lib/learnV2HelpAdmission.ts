@@ -18,6 +18,7 @@ import { isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded }
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, admitHelpSchema, helpReference,
   type LearnHelpAdmission, type LearnHelpRequest, type LearnHelpReference, type ScopedHelpAdmission } from './learnV2HelpContract'
 import { observedLearnHelpDenialSchema, type DeniedHelpAdmission, type ObservedLearnHelpDenial } from './learnV2TeachingMutationContract'
+import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 
 type Scope = { voids: Set<string>, threads: Set<string>, folders: Set<string>, ancestors: Set<string>, sources: Set<string> }
 type ReadCtx = MutationCtx | QueryCtx
@@ -237,7 +238,8 @@ async function insertDenialExposure(ctx: MutationCtx, userId: string, row: Doc<'
       ...(row.contextPins.canvas ? { threadId: row.contextPins.canvas.threadId, activityId: row.contextPins.canvas.activityId } : {}) } : {}),
     purpose: 'assistance_requested_denied', status: 'requested_denied', projectionDigest: scopeDigest,
     deliveryReceiptHash: receiptHash, serverTime: observedAt, policyVersion: LEARN_V2_ASSISTANCE_POLICY_VERSION,
-    provenanceVersion: LEARN_HELP_ADMISSION_VERSION })
+    provenanceVersion: LEARN_HELP_ADMISSION_VERSION,
+    ...(row.teachingExecutionRef ? { teachingExecutionRef: row.teachingExecutionRef } : {}) })
 }
 
 async function recordDenial(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
@@ -435,6 +437,7 @@ export async function hasOpenLearnHelp(ctx: ReadCtx, userId: string, pilotScoped
       const rows = await uncancelledLearnCheckPhase(ctx, userId, phase, true, now).take(limit)
       if (rows.length === limit) return true
       for (const row of rows) {
+        if (!isLegacyTeachingAllowed([row.teachingExecutionRef])) continue
         if (futureUnopened(row, now) || (await readLearnCheckActionability(ctx, row, now)) !== 'inactive') return true
       }
     }
@@ -528,6 +531,7 @@ export async function collectNonLedgerOpenChecks(ctx: ReadCtx, userId: string, n
       }
       const limited = !complete || rows.length === limit
       for (const row of rows) {
+        if (!isLegacyTeachingAllowed([row.teachingExecutionRef])) continue
         if (ignoreOpportunityId && row._id === ignoreOpportunityId
           || excludeIndependentApplications && row.purpose.kind === 'independent_application') continue
         if (baselineSessionContent && row.purpose.kind === 'independent_application' && row.contextPins.kind === 'session'

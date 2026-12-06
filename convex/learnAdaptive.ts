@@ -543,6 +543,7 @@ export const getMemory = query({
       const completion = await representativeCompletion(ctx, userId, row)
       const storedAttempt = completion && row.masteryAttemptId ? await ctx.db.get(row.masteryAttemptId) : null
       const attempt = storedAttempt && storedAttempt.userId === userId && storedAttempt.objectiveId === row.objectiveId
+        && isLegacyTeachingAllowed([thread.teachingExecutionRef, storedAttempt.teachingExecutionRef], { surface: 'canvas' })
         && typeof storedAttempt.serverScorePercent === 'number' && Number.isFinite(storedAttempt.serverScorePercent)
         ? { id: storedAttempt._id, scorePercent: storedAttempt.serverScorePercent,
             masteryStateAfter: storedAttempt.masteryStateAfter ?? null } : null

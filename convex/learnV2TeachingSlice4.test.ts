@@ -346,7 +346,7 @@ describe('D1 Slice 4: schema classification and default-off controls', () => {
         ? Boolean((json.value as Record<string, { optional: boolean }>)[meta.field]?.optional)
         : Array.isArray(json.value) && json.value.every(branch => Boolean(branch.value[meta.field]?.optional))
 
-      if (meta.slice <= 4) {
+      if (meta.slice <= 5) {
         expect(hasOptionalField, `${table}.${meta.field} (slice ${meta.slice}) must be optional`).toBe(true)
       }
       else {

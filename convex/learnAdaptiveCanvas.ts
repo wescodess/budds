@@ -581,7 +581,7 @@ export const listDueChecks = query({
     }
     let blocker: string | undefined
     const project = async (row: Doc<'learnAssessmentOpportunities'>) => {
-      if (hasStoredPilotScope(row) || row.pilotLearnerCancelledAt !== undefined
+      if (hasStoredPilotScope(row) || !isLegacyTeachingAllowed([row.teachingExecutionRef], { surface: 'canvas' }) || row.pilotLearnerCancelledAt !== undefined
         || row.purpose.kind !== 'measurement_delayed' || row.submissionId || !Number.isFinite(row.openAt) || now < row.openAt || now >= row.closeAt
         || row.contextPins.kind !== 'session' || !row.contextPins.canvas) return
       let withheld = false
@@ -1456,14 +1456,14 @@ function canvasAssessmentReference(opportunity: Doc<'learnAssessmentOpportunitie
 
 async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>,
   surface: 'canvas' | 'today_pointer') {
-  if (opportunity.userId !== userId || !opportunity.submissionId
+  if (opportunity.userId !== userId || !isLegacyTeachingAllowed([opportunity.teachingExecutionRef], { surface: 'canvas' }) || !opportunity.submissionId
     || opportunity.contextPins.kind !== 'session' || !opportunity.contextPins.canvas
     || !isLearnCanvasAssessmentPurpose(opportunity.purpose.kind)) return null
   ctx = measurementReadContext(ctx, userId)
   return await privacyRead(ctx, userId, ['saved-canvas-check', opportunity._id, opportunity.revision, surface], null, async ctx => {
     if (hasStoredPilotScope(opportunity) && await isRetiringPilot(ctx, { learningVoidId: opportunity.learningVoidId }, userId)) return null
     const response = await ctx.db.get(opportunity.submissionId!)
-    if (!response || response.userId !== userId || response.scopeKind !== 'v2' || !('assessmentOpportunityId' in response)
+    if (!response || response.userId !== userId || !isLegacyTeachingAllowed([response.teachingExecutionRef], { surface: 'canvas' }) || response.scopeKind !== 'v2' || !('assessmentOpportunityId' in response)
       || response.assessmentOpportunityId !== opportunity._id || response.flow !== 'canvas'
       || response.contextPins.kind !== 'session' || !response.contextPins.canvas
       || opportunity.contextPins.kind !== 'session' || response.contextPins.canvas.threadId !== opportunity.contextPins.canvas?.threadId) return null
@@ -1504,6 +1504,7 @@ async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: str
       const claimedResult = !!opportunity.authoritativeAttemptId || ['scored_pass', 'scored_fail'].includes(opportunity.phase)
       const attempt = opportunity.authoritativeAttemptId ? await ctx.db.get(opportunity.authoritativeAttemptId) : null
       const committed = attempt?.userId === userId && attempt.submissionId === response._id
+        && isLegacyTeachingAllowed([attempt.teachingExecutionRef], { surface: 'canvas' })
         && typeof attempt.scoreCommittedAt === 'number' && Number.isFinite(attempt.scoreCommittedAt) && attempt.scoreCommittedAt >= 0
         && typeof attempt.serverScorePercent === 'number' && Number.isFinite(attempt.serverScorePercent)
         && attempt.serverScorePercent >= 0 && attempt.serverScorePercent <= 100
@@ -1550,7 +1551,8 @@ async function savedCanvasCheckForThread(ctx: QueryCtx | MutationCtx, userId: st
   if (reference !== undefined) {
     const opportunity = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q =>
       q.eq('userId', userId).eq('delayedCheckId', reference)).unique()
-    if (opportunity?.contextPins.kind !== 'session' || opportunity.contextPins.canvas?.threadId !== threadId) return null
+    if (!opportunity || !isLegacyTeachingAllowed([opportunity.teachingExecutionRef], { surface: 'canvas' })
+      || opportunity.contextPins.kind !== 'session' || opportunity.contextPins.canvas?.threadId !== threadId) return null
     const refActivity = await ctx.db.get(opportunity.contextPins.canvas.activityId)
     if (refActivity?.userId === userId && !isLegacyTeachingAllowed([thread.teachingExecutionRef, refActivity.teachingExecutionRef], { surface: 'canvas' })) return null
     return await savedCanvasCheckForOwner(ctx, userId, opportunity, 'canvas')
@@ -1563,7 +1565,7 @@ async function savedCanvasCheckForThread(ctx: QueryCtx | MutationCtx, userId: st
   const responses = await ctx.db.query('learnResponses').withIndex('by_userId_and_contextPins_canvas_threadId_and_acceptedAt', q =>
     q.eq('userId', userId).eq('contextPins.canvas.threadId', threadId)).order('desc').take(4)
   for (const response of responses) {
-    if (!('assessmentOpportunityId' in response)) continue
+    if (!('assessmentOpportunityId' in response) || !isLegacyTeachingAllowed([response.teachingExecutionRef], { surface: 'canvas' })) continue
     const previous = await ctx.db.get(response.assessmentOpportunityId)
     const saved = previous && await savedCanvasCheckForOwner(ctx, userId, previous, 'canvas')
     if (saved) return saved
@@ -1587,7 +1589,7 @@ export async function projectVerifiedTodayCanvasCheckPointer(ctx: QueryCtx | Mut
 export async function readCanvasCheckPointerForOwner(ctx: QueryCtx | MutationCtx, userId: string,
   opportunity: Doc<'learnAssessmentOpportunities'>,
   pointerVersion: typeof LEARN_TODAY_CHECK_POINTER_VERSION | typeof LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION = LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION): Promise<LearnTodayCheckPointer | null> {
-  if (opportunity.pilotLearnerCancelledAt !== undefined || opportunity.userId !== userId || opportunity.contextPins.kind !== 'session'
+  if (opportunity.pilotLearnerCancelledAt !== undefined || opportunity.userId !== userId || !isLegacyTeachingAllowed([opportunity.teachingExecutionRef], { surface: 'canvas' }) || opportunity.contextPins.kind !== 'session'
     || !opportunity.contextPins.canvas || !isLearnCanvasAssessmentPurpose(opportunity.purpose.kind)) return null
   ctx = measurementReadContext(ctx, userId)
   if (opportunity.submissionId) {
@@ -1978,6 +1980,9 @@ export const submitCanvasResponse = pilotMutation({
         if (resolved?.userId !== userId || session === undefined && resolved.assessmentOpportunityId !== reference) return null
         const opportunity = await readLearnSessionAssessment(scoped, resolved)
         if (!opportunity || opportunity.contextPins.canvas?.threadId !== args.threadId) return null
+        if (!isLegacyTeachingAllowed([opportunity.teachingExecutionRef, resolved.teachingExecutionRef], { surface: 'canvas' })) {
+          return disabledResponseReceipt()
+        }
         const work = await resolveStoredMeasurementWork(scoped, { userId, assessment: opportunity, session: resolved })
         if (!work) return null
         if (await hasAccountDeletionTombstone(scoped, userId)) return disabledResponseReceipt()
@@ -2094,7 +2099,7 @@ async function recordCanvasResponseRefusal(ctx: MutationCtx, userId: string, arg
   const session = current ?? await getLearnSession(ctx, args.studySessionId)
   if (session?.userId !== userId || session.revision !== args.expectedSessionRevision || !session.assessmentOpportunityId) return false
   const opportunity = knownOpportunity ?? await readLearnSessionAssessment(ctx, session)
-  if (opportunity?.userId !== userId || opportunity.contextPins.kind !== 'session' || opportunity.contextPins.studySessionId !== args.studySessionId
+  if (opportunity?.userId !== userId || !isLegacyTeachingAllowed([session.teachingExecutionRef, opportunity.teachingExecutionRef], { surface: 'canvas' }) || opportunity.contextPins.kind !== 'session' || opportunity.contextPins.studySessionId !== args.studySessionId
     || opportunity.contextPins.canvas?.threadId !== args.threadId) return false
   const canvas = opportunity.contextPins.canvas
   const thread = await ctx.db.get(args.threadId)
@@ -2216,8 +2221,9 @@ export const recordCanvasSubmissionOutcome = pilotInternalMutation({
     if (!scope || scope.activity.activityId !== args.activityId || scope.opportunity.submissionId !== args.submissionId
       || !await canvasPilotAllowed(ctx, userId, scope)) throw new Error('Canvas submission is unavailable')
     const { opportunity, activity } = scope
+    if (!isLegacyTeachingAllowed([opportunity.teachingExecutionRef], { surface: 'canvas' })) throw new Error('Canvas submission is unavailable')
     const attempt = opportunity.authoritativeAttemptId ? await ctx.db.get(opportunity.authoritativeAttemptId) : null
-    if (attempt && (attempt.userId !== userId || attempt.submissionId !== args.submissionId
+    if (attempt && (attempt.userId !== userId || !isLegacyTeachingAllowed([attempt.teachingExecutionRef], { surface: 'canvas' }) || attempt.submissionId !== args.submissionId
       || attempt.assessmentOpportunityId !== opportunity._id || attempt.studySessionId !== scope.session._id
       || attempt.sessionContentId !== scope.content._id)) throw new Error('Canvas result is unavailable')
     // Ordinary score commit completes the session once. Preserve the sealed

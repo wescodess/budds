@@ -18,10 +18,20 @@ import { documentMatchesSnapshot } from './learnV2BackingSource'
 import { hasTodayReadRoom, readLearnAuthorityRows, readTodayPreparationRows, requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import type { MeasurementScope } from './learnV2Measurement'
 import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
+import { requireTreatmentTeachingRef } from './learnV2TeachingErrors'
+import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
+import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 
 type ReadCtx = QueryCtx | MutationCtx
 
-export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope: MeasurementScope, dependencies?: Set<string>, storedTodayAdmission = false) {
+export async function measurementScopeReason(
+  ctx: ReadCtx,
+  userId: string,
+  scope: MeasurementScope & { teachingExecutionRef?: StoredLearnTeachingExecutionRef },
+  dependencies?: Set<string>,
+  storedTodayAdmission = false,
+  teachingGuard?: AnyTeachingTxGuard,
+) {
   if (dependencies && !await hasTodayReadRoom(ctx, 8)) throwLearnReadBudgetExceeded()
   const [learningVoid, blueprint, objective] = await Promise.all([
     ctx.db.get(scope.learningVoidId), ctx.db.get(scope.blueprintRevisionId), ctx.db.get(scope.objectiveId),
@@ -30,10 +40,16 @@ export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope
   if (!learningVoid || !blueprint || !objective || !folder
     || [learningVoid, blueprint, objective, folder].some(row => row.userId !== userId)
     || learningVoid.status === 'archived'
-    || !isLegacyTeachingAllowed([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef])
+    || (!teachingGuard && !isLegacyTeachingAllowed([learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef]))
     || hasStoredPilotScope(learningVoid) && await isRetiringPilot(ctx, { learningVoidId: scope.learningVoidId }, userId)
     || blueprint.learningVoidId !== learningVoid._id
     || objective.blueprintRevisionId !== blueprint._id) return 'pins_mismatch'
+  if (teachingGuard) {
+    requireTreatmentTeachingRef(teachingGuard, {
+      rawRefs: [learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef, scope.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(folder),
+    })
+  }
   if (learningVoid.activeBlueprintRevisionId !== blueprint._id || !['accepted', 'active'].includes(blueprint.status)
     || blueprint.acceptedAt === undefined || blueprint.recordRevision !== scope.blueprintRecordRevision
     || objective.depth !== scope.depth || !objective.assessmentContract || typeof objective.assessmentContract === 'string'
@@ -51,11 +67,18 @@ export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope
     && await hasLearnReflowPlanAuthority(ctx, userId, revision, pins.planRecordRevision, dependencies, storedTodayAdmission)
     || carriedSession && await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, revision, pins.planRecordRevision))
   if (!plan || !revision || plan.userId !== userId || revision.userId !== userId
+    || (!teachingGuard && !isLegacyTeachingAllowed([plan.teachingExecutionRef, revision.teachingExecutionRef]))
     || plan.learningVoidId !== learningVoid._id || revision.learningVoidId !== learningVoid._id
     || revision.studyPlanId !== plan._id || !frozenPlan && (hasWorkPin || plan.activeRevisionId !== revision._id
       || !['accepted', 'active'].includes(revision.status) || revision.recordRevision !== pins.planRecordRevision) || revision.acceptedAt === undefined
     || revision.blueprintRevisionId !== blueprint._id || revision.blueprintRecordRevision !== blueprint.recordRevision
     || revision.revision !== pins.planRevision) return 'pins_mismatch'
+  if (teachingGuard) {
+    requireTreatmentTeachingRef(teachingGuard, {
+      rawRefs: [learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef, plan.teachingExecutionRef, revision.teachingExecutionRef, scope.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(plan) && !hasStoredPilotScope(revision),
+    })
+  }
   if (hasWorkPin && !scope.submissionId && plan.activeRevisionId !== revision._id
     && scope.purpose?.kind === 'independent_application' && pins.kind === 'session') {
     const session = await getLearnSession(ctx, pins.studySessionId)

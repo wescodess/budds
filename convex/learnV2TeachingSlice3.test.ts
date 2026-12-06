@@ -318,7 +318,7 @@ describe('D1 Slice 3 schema & default-off invariants', () => {
         ? Boolean((json.value as Record<string, { optional: boolean }>)[meta.field]?.optional)
         : Array.isArray(json.value) && json.value.every(branch => Boolean(branch.value[meta.field]?.optional))
 
-      if (meta.slice >= 2 && meta.slice <= 4) {
+      if (meta.slice >= 2 && meta.slice <= 5) {
         expect(hasField, `${table}.${meta.field} (slice ${meta.slice}) must be optional in schema`).toBe(true)
       }
       else {

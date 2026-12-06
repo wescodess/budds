@@ -26,43 +26,67 @@ const productionModules = import.meta.glob([
 // Seeded from #620's registered inventory (ordinary-registrations, dev-640baa23-internal,
 // and workerParityRegistrations). Every D1 slice adds its own registered functions here
 // and verifies capability-off behavior against the pinned corpus.
-const D1_REGISTERED_FUNCTIONS: Readonly<Record<string, 'slice2_internal_binder' | 'slice3_versioned_teaching' | 'slice4_versioned_teaching'>> = {
+const D1_REGISTERED_FUNCTIONS: Readonly<Record<string, 'slice2_internal_binder' | 'slice3_versioned_teaching' | 'slice4_versioned_teaching' | 'slice5_versioned_teaching'>> = {
   'learnV2Teaching:acceptBlueprintMap': 'slice4_versioned_teaching',
+  'learnV2Teaching:acceptMasterySubmission': 'slice5_versioned_teaching',
   'learnV2Teaching:acceptPlanPreview': 'slice4_versioned_teaching',
+  'learnV2Teaching:acceptResponse': 'slice5_versioned_teaching',
   'learnV2Teaching:attachReadySession': 'slice3_versioned_teaching',
+  'learnV2Teaching:beginTreatmentMasteryScoring': 'slice5_versioned_teaching',
+  'learnV2Teaching:completeCalibration': 'slice5_versioned_teaching',
   'learnV2Teaching:configureBlueprintIntent': 'slice4_versioned_teaching',
   'learnV2Teaching:createBlueprintDraft': 'slice3_versioned_teaching',
   'learnV2Teaching:createLearningVoid': 'slice3_versioned_teaching',
   'learnV2Teaching:createPlanPreview': 'slice4_versioned_teaching',
   'learnV2Teaching:createThreadDraft': 'slice3_versioned_teaching',
   'learnV2Teaching:editPlanPreview': 'slice4_versioned_teaching',
+  'learnV2Teaching:enrollMeasurementProspect': 'slice5_versioned_teaching',
   'learnV2Teaching:executeTreatmentSessionContentGeneration': 'slice4_versioned_teaching',
   'learnV2Teaching:expireTreatmentProposal': 'slice4_versioned_teaching',
   'learnV2Teaching:forkBlueprintDraft': 'slice3_versioned_teaching',
+  'learnV2Teaching:getAssessment': 'slice5_versioned_teaching',
+  'learnV2Teaching:getAssessmentState': 'slice5_versioned_teaching',
   'learnV2Teaching:getBlueprintGenerationJob': 'slice4_versioned_teaching',
   'learnV2Teaching:getBlueprintMap': 'slice4_versioned_teaching',
   'learnV2Teaching:getBlueprintRevision': 'slice3_versioned_teaching',
   'learnV2Teaching:getLearningVoid': 'slice3_versioned_teaching',
   'learnV2Teaching:getPlanPreview': 'slice4_versioned_teaching',
+  'learnV2Teaching:getResponseState': 'slice5_versioned_teaching',
   'learnV2Teaching:getSessionContent': 'slice4_versioned_teaching',
   'learnV2Teaching:getThreadDraft': 'slice3_versioned_teaching',
+  'learnV2Teaching:getTreatmentCalibrationScoringInput': 'slice5_versioned_teaching',
+  'learnV2Teaching:getTreatmentMasteryScoringInput': 'slice5_versioned_teaching',
+  'learnV2Teaching:getTreatmentMasterySubmissionScoringState': 'slice5_versioned_teaching',
   'learnV2Teaching:getTreatmentProjectionInput': 'slice4_versioned_teaching',
+  'learnV2Teaching:getTreatmentSealedMasteryScoringInput': 'slice5_versioned_teaching',
   'learnV2Teaching:getTreatmentSessionContentInput': 'slice4_versioned_teaching',
+  'learnV2Teaching:grantAssessmentDelivery': 'slice5_versioned_teaching',
   'learnV2Teaching:listCalendarProjections': 'slice4_versioned_teaching',
   'learnV2Teaching:listCalendarProposals': 'slice4_versioned_teaching',
   'learnV2Teaching:markExpiredSessionsMissed': 'slice4_versioned_teaching',
   'learnV2Teaching:markStudySessionMissed': 'slice4_versioned_teaching',
   'learnV2Teaching:projectSession': 'slice4_versioned_teaching',
+  'learnV2Teaching:recordAssistanceUse': 'slice5_versioned_teaching',
   'learnV2Teaching:recordTreatmentExternalChange': 'slice4_versioned_teaching',
+  'learnV2Teaching:recordTreatmentMasteryAttempt': 'slice5_versioned_teaching',
+  'learnV2Teaching:recoverTreatmentDueWork': 'slice5_versioned_teaching',
+  'learnV2Teaching:recoverTreatmentMasteryScoringJob': 'slice5_versioned_teaching',
   'learnV2Teaching:recoverTreatmentSessionContentJob': 'slice4_versioned_teaching',
   'learnV2Teaching:reflowFutureIncomplete': 'slice4_versioned_teaching',
   'learnV2Teaching:rejectCalendarProposal': 'slice4_versioned_teaching',
   'learnV2Teaching:replaceDraftMap': 'slice4_versioned_teaching',
   'learnV2Teaching:reserveTreatmentProjection': 'slice4_versioned_teaching',
   'learnV2Teaching:retrySessionContentGeneration': 'slice4_versioned_teaching',
+  'learnV2Teaching:scoreMasterySubmission': 'slice5_versioned_teaching',
   'learnV2Teaching:startBlueprintGeneration': 'slice4_versioned_teaching',
   'learnV2Teaching:startStudySession': 'slice4_versioned_teaching',
+  'learnV2Teaching:submitCalibrationAttempt': 'slice5_versioned_teaching',
+  'learnV2Teaching:submitMasteryAttempt': 'slice5_versioned_teaching',
+  'learnV2Teaching:terminalizeResponse': 'slice5_versioned_teaching',
+  'learnV2Teaching:transitionTreatmentCalibrationScoring': 'slice5_versioned_teaching',
+  'learnV2Teaching:transitionTreatmentMasteryScoringJob': 'slice5_versioned_teaching',
   'learnV2Teaching:transitionTreatmentProjection': 'slice4_versioned_teaching',
+  'learnV2Teaching:transitionTreatmentSealedMasteryScoring': 'slice5_versioned_teaching',
   'learnV2Teaching:transitionTreatmentSessionContentJob': 'slice4_versioned_teaching',
   'learnV2Teaching:upgradeLegacyCourse': 'slice3_versioned_teaching',
   'learnV2TeachingMembership:bindAccountTeachingMembership': 'slice2_internal_binder',
@@ -874,6 +898,541 @@ describe('D1 registered capability-off parity inventory (seeded from #620)', () 
       expectedRevision: 1,
     })
     expect(contentActionResult).toEqual({ status: 'unavailable' })
+  })
+
+  test('executes all D1 slice 5 versioned teaching registrations fail-closed with bounded reads and zero writes when capabilities are off', { timeout: 30_000 }, async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    const t = convexTest({ schema, modules: convexModules, transactionLimits: true })
+    const userId = 'https://d1-parity.example|slice5-ordinary-owner'
+    const owner = t.withIdentity({ tokenIdentifier: userId, name: 'Ordinary Owner', email: 'ordinary-s5@example.com' })
+    await owner.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+    await owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+    const seeded = await t.run(async (ctx) => {
+      const now = 1_800_000_000_000
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Physics S5', documentCount: 0 })
+      const learningVoidId = await ctx.db.insert('learningVoids', {
+        userId, folderId, title: 'Kinematics S5', status: 'active', revision: 1, createdAt: now, updatedAt: now,
+      })
+      const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId, blueprintId, learningVoidId, revision: 1, recordRevision: 1, status: 'accepted', createdAt: now, updatedAt: now,
+      })
+      const objectiveId = await ctx.db.insert('learnObjectives', {
+        userId, blueprintRevisionId, order: 0, title: 'Velocity S5',
+      })
+      const studyPlanId = await ctx.db.insert('studyPlans', { userId, learningVoidId, revision: 1, createdAt: now })
+      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+        userId, studyPlanId, learningVoidId, blueprintRevisionId, blueprintRecordRevision: 1,
+        revision: 1, recordRevision: 1, status: 'accepted', createdAt: now,
+      })
+      const studySessionId = await ctx.db.insert('studySessions', {
+        userId, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'in_progress', revision: 1, scheduledStartAt: now,
+      })
+      const sessionContentId = await ctx.db.insert('sessionContent', {
+        userId, studySessionId, studyPlanRevisionId, blueprintRevisionId, objectiveId, revision: 1, status: 'published',
+        createdAt: now, publishedAt: now,
+      })
+      const jobId = await ctx.db.insert('learnJobs', {
+        userId, learningVoidId, blueprintRevisionId, studySessionId, type: 'mastery_scoring', status: 'queued',
+        revision: 1, idempotencyKey: 'd1-slice5-seed-job-01', attempts: 0, createdAt: now, updatedAt: now,
+      })
+      const caseId = await ctx.db.insert('learnAssessmentCases', {
+        userId,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        caseKey: 'd1-slice5-seed-case-01',
+        scenarioFingerprint: `sha256:${'1'.repeat(64)}`,
+        solutionFingerprint: `sha256:${'2'.repeat(64)}`,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+      })
+      const sessionContextPins = {
+        kind: 'session' as const,
+        studyPlanId,
+        studyPlanRevisionId,
+        planRevision: 1,
+        planRecordRevision: 1,
+        studySessionId,
+        sessionRevision: 1,
+        sessionContentId,
+        contentRevision: 1,
+        contentInputDigest: `sha256:${'b'.repeat(64)}`,
+        generatorVersion: 'learn-v2.session-content.v1',
+      }
+      const sessionAssessmentPins = {
+        kind: 'session_application' as const,
+        caseId,
+        promptDigest: `sha256:${'c'.repeat(64)}`,
+        rubricVersion: 'learn-v2.assessment.v1',
+        rubricDigest: `sha256:${'3'.repeat(64)}`,
+        supportManifestDigest: `sha256:${'4'.repeat(64)}`,
+      }
+      const deterministicScoringBinding = {
+        kind: 'deterministic' as const,
+        engineVersion: 'learn-v2.det.v1',
+        thresholdVersion: 'learn-v2.mastery-threshold.v1',
+        thresholdPercent: 80 as const,
+        transitionVersion: 'learn-v2.mastery-transition.v1' as const,
+      }
+      const opportunityId = await ctx.db.insert('learnAssessmentOpportunities', {
+        userId,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        scopeKind: 'v2',
+        learningVoidId,
+        blueprintRevisionId,
+        objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: `sha256:${'a'.repeat(64)}`,
+        depth: 'working',
+        contextPins: sessionContextPins,
+        evidenceStatus: 'available',
+        delayedCheckId: 'd1-slice5-seed-opp-01',
+        purpose: { kind: 'independent_application' },
+        assessmentPins: sessionAssessmentPins,
+        scoringBinding: deterministicScoringBinding,
+        phase: 'ready',
+        revision: 1,
+        eligibilityPolicyVersion: 'learn-v2.eligibility.v1',
+        operationalEligibility: 'eligible',
+        openAt: now,
+        closeAt: now + 3_600_000,
+        checkSequence: 0,
+        originalSlot: false,
+      })
+      const deliveryGrantId = await ctx.db.insert('learnAssessmentExposures', {
+        userId,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        learningVoidId,
+        blueprintRevisionId,
+        objectiveId,
+        studySessionId,
+        assessmentOpportunityId: opportunityId,
+        purpose: 'practice',
+        status: 'granted',
+        projectionDigest: `sha256:${'d'.repeat(64)}`,
+        deliveryReceiptHash: `sha256:${'e'.repeat(64)}`,
+        serverTime: now,
+        policyVersion: 'learn-v2.assessment-disclosure.v1',
+        provenanceVersion: 'learn-v2.assessment-delivery.today.v1',
+      })
+      const responseSlotId = await ctx.db.insert('learnResponseSlots', {
+        userId,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        scopeKind: 'v2',
+        learningVoidId,
+        blueprintRevisionId,
+        objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: `sha256:${'a'.repeat(64)}`,
+        depth: 'working',
+        contextPins: sessionContextPins,
+        evidenceStatus: 'available',
+        slotKey: 'd1-slice5-seed-slot-01',
+        blockId: 'practice-1',
+        promptDigest: `sha256:${'7'.repeat(64)}`,
+        promptRevision: 1,
+        responseFormatVersion: 'learn-v2.response-format.v1',
+        deliveryExposureId: deliveryGrantId,
+        stage: 'practice',
+        revision: 1,
+        status: 'open',
+        confidenceRequested: false,
+      })
+      const receiptId = await ctx.db.insert('learnResponseCommandReceipts', {
+        userId,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        learningVoidId,
+        idempotencyKeyHash: `sha256:${'5'.repeat(64)}`,
+        requestDigest: `sha256:${'6'.repeat(64)}`,
+        commandVersion: 'learn-v2.responses.v1',
+        target: { assessmentOpportunityId: opportunityId },
+        result: { kind: 'rejected', reasonCode: 'unavailable' },
+        expiresAt: now + 3_600_000,
+      })
+      const submissionId = await ctx.db.insert('learnResponses', {
+        userId,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        scopeKind: 'v2',
+        learningVoidId,
+        blueprintRevisionId,
+        objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: `sha256:${'a'.repeat(64)}`,
+        depth: 'working',
+        contextPins: sessionContextPins,
+        evidenceStatus: 'available',
+        assessmentOpportunityId: opportunityId,
+        assessmentPins: sessionAssessmentPins,
+        scoringBinding: deterministicScoringBinding,
+        deliveryGrantId,
+        receiptId,
+        acceptedAt: now,
+        payloadDigest: `sha256:${'f'.repeat(64)}`,
+        responseContractVersion: 'learn-v2.responses.v1',
+        responseContextVersion: 'learn-v2.response-context.v1',
+        flow: 'today',
+        measurementContext: { status: 'not_enrolled' },
+        disclosurePolicyVersion: 'learn-v2.assessment-disclosure.v1',
+        assistanceSnapshot: {
+          policyVersion: 'learn-v2.assistance.v1',
+          state: 'unassisted',
+          substantiveHintUsedAt: null,
+          answerRevealedAt: null,
+          assistanceRevision: 0,
+          priorExposure: 'prospectively_unexposed',
+          outsideHelp: 'not_reported',
+          pasteObserved: 'unknown',
+          focusLossObserved: 'unknown',
+          instrumentationVersion: 'learn-v2.instrumentation.v1',
+          instrumentationProvenance: 'server_default',
+        },
+        validitySnapshot: {
+          policyVersion: 'learn-v2.validity.v1',
+          status: 'valid',
+          measurementEligible: false,
+          masteryEligible: true,
+          exclusionReasons: [],
+        },
+        bodyAvailability: 'available',
+        currentEligibility: 'eligible',
+      })
+      const workId = await ctx.db.insert('learnMeasurementDueWork', {
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        userId,
+        learningVoidId,
+        key: 'd1-slice5-seed-due-01',
+        kind: 'plan_pin_release',
+        state: 'maintenance',
+        duringRollback: true,
+        dueAt: now,
+        nextAttemptAt: now,
+        createdAt: now,
+        updatedAt: now,
+        generation: 0,
+        attempts: 0,
+      })
+      return { learningVoidId, blueprintRevisionId, objectiveId, studySessionId, jobId, opportunityId, responseSlotId, submissionId, workId }
+    })
+    const [contract] = LEARN_TEACHING_CONTRACTS
+
+    type Metrics = {
+      documentsRead: { used: number }
+      bytesRead: { used: number }
+      databaseQueries: { used: number }
+      documentsWritten: { used: number }
+      functionsScheduled: { used: number }
+    }
+    const calls: Array<{ name: string, expectedResult: unknown, maxQueries: number, run: () => Promise<{ result: unknown, metrics: Metrics }> }> = [
+      {
+        name: 'learnV2Teaching:recordAssistanceUse',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.recordAssistanceUse, {
+            contract, studySessionId: seeded.studySessionId, expectedSessionRevision: 1,
+            kind: 'substantive_hint',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:completeCalibration',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.completeCalibration, {
+            contract, blueprintRevisionId: seeded.blueprintRevisionId, expectedVoidRevision: 1,
+            expectedBlueprintRecordRevision: 1, idempotencyKey: 'd1-slice5-off-02',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:enrollMeasurementProspect',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.enrollMeasurementProspect, {
+            contract, target: { kind: 'session', studySessionId: seeded.studySessionId },
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:grantAssessmentDelivery',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.grantAssessmentDelivery, {
+            contract, version: 'learn-v2.public-api.v1', assessmentOpportunityId: seeded.opportunityId,
+            expectedRevision: 1, idempotencyKey: 'd1-slice5-off-03', flow: 'today',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:getAssessment',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.query(async (ctx) => {
+          const result = await ctx.runQuery(api.learnV2Teaching.getAssessment, {
+            contract, version: 'learn-v2.public-api.v1', assessmentOpportunityId: seeded.opportunityId, flow: 'today',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:getAssessmentState',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.query(async (ctx) => {
+          const result = await ctx.runQuery(api.learnV2Teaching.getAssessmentState, {
+            contract, version: 'learn-v2.public-api.v1', assessmentOpportunityId: seeded.opportunityId, flow: 'today',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:acceptResponse',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.acceptResponse, {
+            contract,
+            submission: {
+              version: 'learn-v2.responses.v1',
+              idempotencyKey: 'd1-slice5-off-04',
+              response: {
+                target: { responseSlotId: seeded.responseSlotId },
+                expectedRevision: 1,
+                payload: { kind: 'text', text: 'Gravity attracts masses.' },
+              },
+            },
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:getResponseState',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.query(async (ctx) => {
+          const result = await ctx.runQuery(api.learnV2Teaching.getResponseState, {
+            contract, target: { assessmentOpportunityId: seeded.opportunityId },
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:terminalizeResponse',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.terminalizeResponse, {
+            contract, version: 'learn-v2.public-api.v1', target: { responseSlotId: seeded.responseSlotId },
+            expectedRevision: 1, reason: 'abandoned', idempotencyKey: 'd1-slice5-off-05',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:acceptMasterySubmission',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.acceptMasterySubmission, {
+            contract,
+            submission: {
+              version: 'learn-v2.responses.v1',
+              idempotencyKey: 'd1-slice5-off-06',
+              response: {
+                target: { assessmentOpportunityId: seeded.opportunityId },
+                expectedRevision: 1,
+                payload: { kind: 'text', text: 'Gravity attracts masses.' },
+              },
+            },
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:beginTreatmentMasteryScoring',
+        expectedResult: { kind: 'unavailable' },
+        maxQueries: 1,
+        run: () => t.mutation(async (ctx) => {
+          const result = await ctx.runMutation(internal.learnV2Teaching.beginTreatmentMasteryScoring, {
+            contract, tokenIdentifier: userId, studySessionId: seeded.studySessionId,
+            expectedSessionRevision: 1, expectedContentRevision: 1, expectedPlanRecordRevision: 1,
+            expectedBlueprintRecordRevision: 1, response: 'Gravity attracts masses.', confidence: 3,
+            idempotencyKey: 'd1-slice5-off-07',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:getTreatmentMasteryScoringInput',
+        expectedResult: { kind: 'unavailable' },
+        maxQueries: 1,
+        run: () => t.query(async (ctx) => {
+          const result = await ctx.runQuery(internal.learnV2Teaching.getTreatmentMasteryScoringInput, {
+            tokenIdentifier: userId, jobId: seeded.jobId, leaseToken: 'lease-off-01',
+            studySessionId: seeded.studySessionId, expectedSessionRevision: 1, expectedContentRevision: 1,
+            expectedPlanRecordRevision: 1, expectedBlueprintRecordRevision: 1,
+            response: 'Gravity attracts masses.', confidence: 3, idempotencyKey: 'd1-slice5-off-08',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:transitionTreatmentMasteryScoringJob',
+        expectedResult: { kind: 'unavailable' },
+        maxQueries: 1,
+        run: () => t.mutation(async (ctx) => {
+          const result = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentMasteryScoringJob, {
+            action: 'authorize', tokenIdentifier: userId, jobId: seeded.jobId,
+            leaseToken: 'lease-off-01', stage: 'provider_dispatch',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:recordTreatmentMasteryAttempt',
+        expectedResult: { kind: 'unavailable' },
+        maxQueries: 1,
+        run: () => t.mutation(async (ctx) => {
+          const result = await ctx.runMutation(internal.learnV2Teaching.recordTreatmentMasteryAttempt, {
+            tokenIdentifier: userId, studySessionId: seeded.studySessionId,
+            expectedSessionRevision: 1, expectedContentRevision: 1, expectedPlanRecordRevision: 1,
+            expectedBlueprintRecordRevision: 1, response: 'Gravity attracts masses.', confidence: 3,
+            idempotencyKey: 'd1-slice5-off-09',
+            scorerVerdict: { scorerVersion: 'learn-v2.mastery-scorer.v1', criterionResults: [{ key: 'accuracy', awarded: true }], misconceptionTags: [], verifierVersions: [] },
+            scoringJobId: seeded.jobId, scoringLeaseToken: 'lease-off-01',
+            scoredSourceSnapshotIds: [], scoredContentRevisionPins: [],
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:recoverTreatmentMasteryScoringJob',
+        expectedResult: { status: 'skipped' },
+        maxQueries: 1,
+        run: () => t.mutation(async (ctx) => {
+          const result = await ctx.runMutation(internal.learnV2Teaching.recoverTreatmentMasteryScoringJob, {
+            userId, jobId: seeded.jobId,
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:transitionTreatmentCalibrationScoring',
+        expectedResult: { kind: 'unavailable' },
+        maxQueries: 1,
+        run: () => t.mutation(async (ctx) => {
+          const result = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentCalibrationScoring, {
+            action: 'reserve', contract, tokenIdentifier: userId,
+            blueprintRevisionId: seeded.blueprintRevisionId, objectiveId: seeded.objectiveId,
+            expectedVoidRevision: 1, expectedBlueprintRecordRevision: 1,
+            response: 'Velocity is displacement over time.', confidence: 3, idempotencyKey: 'd1-slice5-off-10',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:getTreatmentCalibrationScoringInput',
+        expectedResult: { kind: 'unavailable' },
+        maxQueries: 1,
+        run: () => t.query(async (ctx) => {
+          const result = await ctx.runQuery(internal.learnV2Teaching.getTreatmentCalibrationScoringInput, {
+            tokenIdentifier: userId, jobId: seeded.jobId, leaseToken: 'lease-off-01',
+            blueprintRevisionId: seeded.blueprintRevisionId, objectiveId: seeded.objectiveId,
+            response: 'Velocity is displacement over time.',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:transitionTreatmentSealedMasteryScoring',
+        expectedResult: { kind: 'unavailable' },
+        maxQueries: 1,
+        run: () => t.mutation(async (ctx) => {
+          const result = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSealedMasteryScoring, {
+            action: 'begin', tokenIdentifier: userId, submissionId: seeded.submissionId,
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:getTreatmentSealedMasteryScoringInput',
+        expectedResult: { kind: 'unavailable' },
+        maxQueries: 1,
+        run: () => t.query(async (ctx) => {
+          const result = await ctx.runQuery(internal.learnV2Teaching.getTreatmentSealedMasteryScoringInput, {
+            tokenIdentifier: userId, submissionId: seeded.submissionId,
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:getTreatmentMasterySubmissionScoringState',
+        expectedResult: { kind: 'unavailable' },
+        maxQueries: 1,
+        run: () => t.query(async (ctx) => {
+          const result = await ctx.runQuery(internal.learnV2Teaching.getTreatmentMasterySubmissionScoringState, {
+            tokenIdentifier: userId, submissionId: seeded.submissionId,
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:recoverTreatmentDueWork',
+        expectedResult: { status: 'skipped' },
+        maxQueries: 1,
+        run: () => t.mutation(async (ctx) => {
+          const result = await ctx.runMutation(internal.learnV2Teaching.recoverTreatmentDueWork, {
+            userId, workId: seeded.workId,
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+    ]
+
+    for (const call of calls) {
+      const { result, metrics } = await call.run()
+      expect(result, call.name).toEqual(call.expectedResult)
+      expect(metrics.documentsRead.used, `${call.name} documentsRead`).toBe(0)
+      expect(metrics.bytesRead.used, `${call.name} bytesRead`).toBe(0)
+      expect(metrics.databaseQueries.used, `${call.name} databaseQueries`).toBeLessThanOrEqual(call.maxQueries)
+      expect(metrics.documentsWritten.used, `${call.name} documentsWritten`).toBe(0)
+      expect(metrics.functionsScheduled.used, `${call.name} functionsScheduled`).toBe(0)
+    }
+
+    const masteryActionResult = await owner.action(api.learnV2Teaching.submitMasteryAttempt, {
+      contract, studySessionId: seeded.studySessionId, expectedSessionRevision: 1,
+      expectedContentRevision: 1, expectedPlanRecordRevision: 1, expectedBlueprintRecordRevision: 1,
+      response: 'Gravity attracts masses.', confidence: 3, idempotencyKey: 'd1-slice5-off-action-01',
+    })
+    expect(masteryActionResult).toEqual({ status: 'unavailable' })
+
+    const calibrationActionResult = await owner.action(api.learnV2Teaching.submitCalibrationAttempt, {
+      contract, blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objectiveId, expectedVoidRevision: 1, expectedBlueprintRecordRevision: 1,
+      response: 'Velocity is displacement over time.', confidence: 3, idempotencyKey: 'd1-slice5-off-action-02',
+    })
+    expect(calibrationActionResult).toEqual({ status: 'unavailable' })
+
+    const sealedActionResult = await owner.action(api.learnV2Teaching.scoreMasterySubmission, {
+      contract, version: 'learn-v2.public-api.v1', submissionId: seeded.submissionId, idempotencyKey: 'd1-slice5-off-action-03',
+    })
+    expect(sealedActionResult).toEqual({ status: 'unavailable' })
   })
 
   test('carries forward the pinned Slice 1 D1 parent golden manifest and keeps all 26 planned D1 fields withheld', () => {

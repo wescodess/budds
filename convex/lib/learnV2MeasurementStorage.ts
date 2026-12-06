@@ -15,6 +15,12 @@ export { postSealTeachingSourceValidator, postSealPracticeBindingFields, postSea
 // supplied by the following serial contracts; no current player writes these.
 const base = { userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number(),
   pilotScoped: v.optional(v.literal(true)) }
+const teachingExecutionRefField = v.optional(v.object({
+  version: v.literal('learn-v2.teaching-execution.v1'),
+  kind: v.literal('treatment'),
+  epochId: v.string(),
+  digest: v.string(),
+}))
 const evidenceState = {
   evidenceStatus: v.union(v.literal('available'), v.literal('evidence_unavailable')),
   invalidatedAt: v.optional(v.number()),
@@ -259,6 +265,7 @@ export const assessmentOpportunityFields = {
   firstCheckClaim: v.optional(firstCheckClaim), checkSequence: v.number(), originalSlot: v.boolean(),
   firstSlotEpoch: v.optional(v.string()),
   deliveryPins: v.optional(v.object({ version: v.literal(LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION), confidenceRequested: v.boolean() })),
+  teachingExecutionRef: teachingExecutionRefField,
 }
 
 export const todayAdmissionLedgerFields = {
@@ -307,20 +314,24 @@ export const todayWindowEventValidator = v.union(
   v.object({ ...todayWindowEventFields, kind: v.literal('interrupted'), cause: v.union(v.literal('authority'), v.literal('delivery'), v.literal('indexing'), v.literal('binding')) }),
   v.object({ ...todayWindowEventFields, kind: v.literal('refused') }),
 )
-export const assessmentExposureFields = {
+const practiceExposureFields = {
   ...base, caseId: v.optional(v.id('learnAssessmentCases')), itemId: v.optional(v.id('learnMeasurementItems')),
   stimulusHash: v.optional(v.string()),
   itemRevision: v.optional(v.number()), familyId: v.optional(v.id('learnMeasurementFamilies')), formLabel: v.optional(v.string()),
   learningVoidId: v.optional(v.id('learningVoids')), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')),
   objectiveId: v.optional(v.id('learnObjectives')), studySessionId: v.optional(v.id('studySessions')),
   threadId: v.optional(v.id('learningThreads')), activityId: v.optional(v.id('learningThreadActivities')),
-  assignmentId: v.optional(v.id('learnMeasurementAssignments')), assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),
+  assignmentId: v.optional(v.id('learnMeasurementAssignments')),
   purpose: v.union(v.literal('teaching'), v.literal('practice'), v.literal('calibration'), v.literal('cold_measurement'), v.literal('delayed_measurement'), v.literal('retained_check'), v.literal('feedback'), v.literal('imported'), v.literal('assistance_requested_denied')),
   status: v.union(v.literal('granted'), v.literal('acknowledged'), v.literal('known'), v.literal('possible'), v.literal('unknown'), v.literal('requested_denied')),
   projectionDigest: v.string(), deliveryReceiptHash: v.string(), serverTime: v.number(), observedAt: v.optional(v.number()),
   policyVersion: v.string(), provenanceVersion: v.string(),
+  teachingExecutionRef: teachingExecutionRefField,
 }
-const { assessmentOpportunityId: _assessmentOpportunityId, ...practiceExposureFields } = assessmentExposureFields
+export const assessmentExposureFields = {
+  ...practiceExposureFields,
+  assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),
+}
 const legacyExposureValidator = v.object({
   ...assessmentExposureFields,
   archiveExcludedFolderDigest: v.optional(v.string()),
@@ -340,6 +351,7 @@ const slotBase = {
   status: v.union(v.literal('open'), v.literal('accepted'), v.literal('terminal')),
   confidenceRequested: v.optional(v.boolean()),
   terminalReason: v.optional(v.string()), submissionId: v.optional(v.id('learnResponses')),
+  teachingExecutionRef: teachingExecutionRefField,
 }
 export const responseSlotValidator = v.union(
   v.object({ ...slotBase, ...v2Scope, stage: v.union(v.literal('retrieval'), v.literal('prediction'), v.literal('teach_back'), v.literal('diagnostic')) }),
@@ -352,6 +364,7 @@ const responseBase = {
   ...base, ...evidenceState, acceptedAt: v.number(), payloadDigest: v.string(), confidence: v.optional(v.number()),
   assistanceSnapshot, validitySnapshot, ...currentResponseState,
   responseContractVersion: v.string(), disclosurePolicyVersion: v.string(), receiptId: v.id('learnResponseCommandReceipts'),
+  teachingExecutionRef: teachingExecutionRefField,
 }
 const assessmentResponseFields = {
   ...responseBase, ...v2Scope, assessmentOpportunityId: v.id('learnAssessmentOpportunities'), assessmentPins, scoringBinding, deliveryGrantId: v.id('learnAssessmentExposures'),
@@ -396,6 +409,7 @@ export const responseIntegrityFields = {
 const receiptBase = {
   ...base, learningVoidId: v.optional(v.id('learningVoids')), threadId: v.optional(v.id('learningThreads')),
   idempotencyKeyHash: v.string(), requestDigest: v.string(), commandVersion: v.string(), target: v.optional(target),
+  teachingExecutionRef: teachingExecutionRefField,
 }
 const terminalizedResult = v.object({ kind: v.literal('terminalized'), target, revision: v.number(),
   reasonCode: v.union(v.literal('cancelled'), v.literal('abandoned')), terminalizedAt: v.number() })
@@ -423,6 +437,7 @@ export const scoringExecutionFields = {
   verdict: v.optional(v.object({ criterionResults: v.array(v.object({ key: v.string(), awarded: v.boolean() })), misconceptionTags: v.array(v.string()), scorePercent: v.number(), verdictDigest: v.string(), responseDigest: v.string() })),
   usage: v.union(v.object({ inputTokens: v.number(), outputTokens: v.number(), costMicroUsd: v.union(v.number(), v.null()) }), v.null()),
   authoritativeAttemptId: v.optional(v.id('masteryAttempts')), committedAt: v.optional(v.number()), integrityResult: v.string(),
+  teachingExecutionRef: teachingExecutionRefField,
 }
 
 const linkedFirstSlot = v.object({

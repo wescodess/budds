@@ -1,5 +1,6 @@
 import { hasStoredPilotScope, isRetiringPilot } from './learnV2PilotBoundary'
 import { getLearnSession } from './learnV2SessionStates'
+import { getLiveFolder } from './folderAncestry'
 import { LearnAccessError } from '../../shared/learn-v2-errors'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx, MutationCtx } from '../_generated/server'
@@ -7,20 +8,44 @@ import type { LearnResponseTarget } from '../../shared/learn-v2-responses'
 import { requireAuth } from './auth'
 import { hasLearnV2Access } from './learnV2Access'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
+import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
+import { LearnTeachingUnavailableError, requireTreatmentTeachingRef } from './learnV2TeachingErrors'
+import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
+import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 
 type ReadContext = QueryCtx | MutationCtx
 type ResponseScope = Doc<'learnAssessmentOpportunities'> | Doc<'learnResponseSlots'> | Doc<'learnResponses'>
 function deny(): never { throw new LearnAccessError('Learn access denied') }
 
-async function requireResponseScope(ctx: ReadContext, userId: string, row: ResponseScope) {
-  if (row.userId !== userId) deny()
+async function requireResponseScope(
+  ctx: ReadContext,
+  userId: string,
+  row: ResponseScope,
+  teachingGuard?: AnyTeachingTxGuard,
+): Promise<StoredLearnTeachingExecutionRef | undefined> {
+  if (row.userId !== userId) {
+    if (teachingGuard) throw new LearnTeachingUnavailableError()
+    deny()
+  }
   if (row.scopeKind === 'standalone') {
     const [thread, activity] = await Promise.all([ctx.db.get(row.threadId), ctx.db.get(row.activityId)])
     if (!thread || thread.userId !== userId || thread.authorityKind !== 'standalone'
       || hasStoredPilotScope(thread) || hasStoredPilotScope(activity)
       || !activity || activity.userId !== userId || activity.threadId !== thread._id
-      || !(await hasAdaptiveExperienceAccess(ctx, userId))) deny()
-    return
+      || !(await hasAdaptiveExperienceAccess(ctx, userId))) {
+      if (teachingGuard) throw new LearnTeachingUnavailableError()
+      deny()
+    }
+    const rawRefs = [row.teachingExecutionRef, thread.teachingExecutionRef, activity.teachingExecutionRef]
+    if (!teachingGuard) {
+      if (!isLegacyTeachingAllowed(rawRefs, { surface: 'canvas' })) deny()
+      return undefined
+    }
+    return requireTreatmentTeachingRef(teachingGuard, {
+      rawRefs,
+      pilotAllows: !hasStoredPilotScope(row) && !hasStoredPilotScope(thread) && !hasStoredPilotScope(activity),
+      surface: 'canvas',
+    })
   }
   const [learningVoid, blueprint, objective] = await Promise.all([
     ctx.db.get(row.learningVoidId), ctx.db.get(row.blueprintRevisionId), ctx.db.get(row.objectiveId),
@@ -28,50 +53,118 @@ async function requireResponseScope(ctx: ReadContext, userId: string, row: Respo
   if (!learningVoid || learningVoid.userId !== userId || !blueprint || blueprint.userId !== userId
     || hasStoredPilotScope(learningVoid) && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, userId)
     || blueprint.learningVoidId !== learningVoid._id || !objective || objective.userId !== userId
-    || objective.blueprintRevisionId !== blueprint._id || !(await hasLearnV2Access(ctx, userId))) deny()
+    || objective.blueprintRevisionId !== blueprint._id || !(await hasLearnV2Access(ctx, userId))) {
+    if (teachingGuard) throw new LearnTeachingUnavailableError()
+    deny()
+  }
+  const rawRefs: unknown[] = [row.teachingExecutionRef, learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef]
+  let pilotAllows = !hasStoredPilotScope(row) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(blueprint)
+  let surface: 'canvas' | 'other' = 'other'
+  if (teachingGuard) {
+    const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+    if (!folder) throw new LearnTeachingUnavailableError()
+    pilotAllows &&= !hasStoredPilotScope(folder)
+  }
   if (row.contextPins.kind !== 'calibration') {
     const pins = row.contextPins
     const [plan, revision] = await Promise.all([ctx.db.get(pins.studyPlanId), ctx.db.get(pins.studyPlanRevisionId)])
     if (!plan || plan.userId !== userId || plan.learningVoidId !== learningVoid._id
-      || !revision || revision.userId !== userId || revision.studyPlanId !== plan._id || revision.learningVoidId !== learningVoid._id) deny()
+      || !revision || revision.userId !== userId || revision.studyPlanId !== plan._id || revision.learningVoidId !== learningVoid._id) {
+      if (teachingGuard) throw new LearnTeachingUnavailableError()
+      deny()
+    }
+    rawRefs.push(plan.teachingExecutionRef, revision.teachingExecutionRef)
+    pilotAllows &&= !hasStoredPilotScope(plan) && !hasStoredPilotScope(revision)
     if (pins.kind === 'session') {
       const [session, content] = await Promise.all([getLearnSession(ctx, pins.studySessionId), ctx.db.get(pins.sessionContentId)])
       if (!session || session.userId !== userId || session.studyPlanRevisionId !== revision._id
         || !content || content.userId !== userId || content.studySessionId !== session._id
-        || content.blueprintRevisionId !== blueprint._id) deny()
+        || content.blueprintRevisionId !== blueprint._id) {
+        if (teachingGuard) throw new LearnTeachingUnavailableError()
+        deny()
+      }
+      rawRefs.push(session.teachingExecutionRef, content.teachingExecutionRef)
+      pilotAllows &&= !hasStoredPilotScope(session) && !hasStoredPilotScope(content)
       if (pins.canvas) {
         const [thread, activity] = await Promise.all([ctx.db.get(pins.canvas.threadId), ctx.db.get(pins.canvas.activityId)])
         if (!thread || thread.userId !== userId || thread.authorityKind !== 'v2_mission' || thread.learningVoidId !== learningVoid._id
           || !activity || activity.userId !== userId || activity.threadId !== thread._id || activity.sessionContentId !== content._id
-          || !(await hasAdaptiveExperienceAccess(ctx, userId))) deny()
+          || !(await hasAdaptiveExperienceAccess(ctx, userId))) {
+          if (teachingGuard) throw new LearnTeachingUnavailableError()
+          deny()
+        }
+        rawRefs.push(thread.teachingExecutionRef, activity.teachingExecutionRef)
+        pilotAllows &&= !hasStoredPilotScope(thread) && !hasStoredPilotScope(activity)
+        surface = 'canvas'
       }
     }
   }
+  if (!teachingGuard) {
+    if (!isLegacyTeachingAllowed(rawRefs, { surface })) deny()
+    return undefined
+  }
+  return requireTreatmentTeachingRef(teachingGuard, { rawRefs, pilotAllows, surface })
+}
+
+export async function verifyTreatmentResponseScope(
+  ctx: ReadContext,
+  userId: string,
+  row: ResponseScope,
+  teachingGuard: AnyTeachingTxGuard,
+): Promise<StoredLearnTeachingExecutionRef> {
+  const ref = await requireResponseScope(ctx, userId, row, teachingGuard)
+  if (!ref) throw new LearnTeachingUnavailableError()
+  return ref
 }
 
 export async function requireOwnedResponseTarget(ctx: ReadContext, userId: string, target: LearnResponseTarget,
-  onOwnedTarget?: (row: Doc<'learnAssessmentOpportunities'> | Doc<'learnResponseSlots'>) => void) {
-  if (await requireAuth(ctx) !== userId) deny()
-  return await requireResponseTargetForOwner(ctx, userId, target, onOwnedTarget)
+  onOwnedTarget?: (row: Doc<'learnAssessmentOpportunities'> | Doc<'learnResponseSlots'>) => void,
+  teachingGuard?: AnyTeachingTxGuard) {
+  if (await requireAuth(ctx) !== userId) {
+    if (teachingGuard) throw new LearnTeachingUnavailableError()
+    deny()
+  }
+  return await requireResponseTargetForOwner(ctx, userId, target, onOwnedTarget, teachingGuard)
 }
 
 export async function requireResponseTargetForOwner(ctx: ReadContext, userId: string, target: LearnResponseTarget,
-  onOwnedTarget?: (row: Doc<'learnAssessmentOpportunities'> | Doc<'learnResponseSlots'>) => void) {
+  onOwnedTarget?: (row: Doc<'learnAssessmentOpportunities'> | Doc<'learnResponseSlots'>) => void,
+  teachingGuard?: AnyTeachingTxGuard) {
   const row = 'assessmentOpportunityId' in target
     ? await ctx.db.get(target.assessmentOpportunityId) : await ctx.db.get(target.responseSlotId)
-  if (!row || row.userId !== userId) deny()
+  if (!row || row.userId !== userId) {
+    if (teachingGuard) throw new LearnTeachingUnavailableError()
+    deny()
+  }
+  if (!teachingGuard && !isLegacyTeachingAllowed([row.teachingExecutionRef])) deny()
   onOwnedTarget?.(row)
-  await requireResponseScope(ctx, userId, row)
+  await requireResponseScope(ctx, userId, row, teachingGuard)
   return row
 }
 
-export async function requireOwnedSubmission(ctx: ReadContext, submissionId: Id<'learnResponses'>) {
+export async function requireOwnedSubmission(
+  ctx: ReadContext,
+  submissionId: Id<'learnResponses'>,
+  teachingGuard?: AnyTeachingTxGuard,
+) {
   const userId = await requireAuth(ctx)
   const submission = await ctx.db.get(submissionId)
-  if (!submission || submission.userId !== userId || !('assessmentOpportunityId' in submission)) deny()
-  await requireResponseScope(ctx, userId, submission)
-  const target = await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: submission.assessmentOpportunityId })
-  if ('stage' in target || target.submissionId !== submission._id) deny()
+  if (!submission || submission.userId !== userId || !('assessmentOpportunityId' in submission)) {
+    if (teachingGuard) throw new LearnTeachingUnavailableError()
+    deny()
+  }
+  const submissionRef = await requireResponseScope(ctx, userId, submission, teachingGuard)
+  const target = await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: submission.assessmentOpportunityId }, undefined, teachingGuard)
+  if ('stage' in target || target.submissionId !== submission._id) {
+    if (teachingGuard) throw new LearnTeachingUnavailableError()
+    deny()
+  }
+  if (teachingGuard) {
+    requireTreatmentTeachingRef(teachingGuard, {
+      rawRefs: [submissionRef, submission.teachingExecutionRef, target.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(submission) && !hasStoredPilotScope(target),
+    })
+  }
   return { userId, submission, opportunity: target }
 }
 

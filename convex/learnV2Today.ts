@@ -627,7 +627,7 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
     for (const row of candidates) {
       if (checks.length === pageLimit || visited === POINTER_CANDIDATE_LIMIT
         || visited > 0 && remainingPrivacyReadBudget(ctx) < POINTER_READ_RESERVE || !await hasTodayReadRoom(ctx, 2)) break
-      const pointer = emitted.has(row.delayedCheckId) || row.todayAdmission !== undefined || !row.submissionId && await usesTodayAdmission(ctx, row) ? null
+      const pointer = emitted.has(row.delayedCheckId) || !isLegacyTeachingAllowed([row.teachingExecutionRef]) || row.todayAdmission !== undefined || !row.submissionId && await usesTodayAdmission(ctx, row) ? null
         : await readCanvasCheckPointerForOwner(ctx, userId, row, pointerVersion)
       if (pointer) checks.push(pointer)
       last = { closeAt: row.closeAt, delayedCheckId: row.delayedCheckId, learningVoidId: row.learningVoidId }
@@ -653,7 +653,7 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
         const row = pendingRows.get(reference) ?? await findCheck(reference)
         if (!pilotOnly || hasStoredPilotScope(row)) {
           const response = row?.submissionId ? await ctx.db.get(row.submissionId) : null
-          if (row && response?.userId === userId && response.acceptedAt >= since && !checks.some(check => check.reference === reference)) {
+          if (row && isLegacyTeachingAllowed([row.teachingExecutionRef, response?.teachingExecutionRef]) && response?.userId === userId && response.acceptedAt >= since && !checks.some(check => check.reference === reference)) {
             const pointer = await readCanvasCheckPointerForOwner(ctx, userId, row, pointerVersion)
             if (pointer) checks.push(pointer)
           }
@@ -675,10 +675,10 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
       if (!page) return restartPointers('cursor_invalid')
       const pageReferences: string[] = []
       for (const response of page.page) {
-        if (!('assessmentOpportunityId' in response) || retiringVoidId && response.learningVoidId === retiringVoidId) continue
+        if (!('assessmentOpportunityId' in response) || !isLegacyTeachingAllowed([response.teachingExecutionRef]) || retiringVoidId && response.learningVoidId === retiringVoidId) continue
         if (!await hasTodayReadRoom(ctx, 1)) return await historyUnavailable()
         const row = await ctx.db.get(response.assessmentOpportunityId)
-        if (!row || row.userId !== userId || row.submissionId !== response._id || row.contextPins.kind !== 'session' || !row.contextPins.canvas
+        if (!row || row.userId !== userId || !isLegacyTeachingAllowed([row.teachingExecutionRef]) || row.submissionId !== response._id || row.contextPins.kind !== 'session' || !row.contextPins.canvas
           || retiringVoidId && row.learningVoidId === retiringVoidId
           || !isLearnCanvasAssessmentPurpose(row.purpose.kind)) continue
         if (!savedOnly && row.todayAdmission === undefined && POINTER_PHASES.some(phase => phase === row.phase)) continue
@@ -742,7 +742,7 @@ export const getCheckPointers = query({
 
 type LiveTodayAdmissions = Awaited<ReturnType<typeof readTodayAdmissionInventory>>['live']
 async function readTodayCanvasAdmissions(ctx: QueryCtx, userId: string, admissions: LiveTodayAdmissions, pointerVersion?: typeof LEARN_TODAY_CHECK_POINTER_VERSION) {
-  return await Promise.all(admissions.filter(({ entry, paused }) => entry.surface === 'canvas' && !paused).map(({ row }) =>
+  return await Promise.all(admissions.filter(({ entry, paused, row }) => entry.surface === 'canvas' && !paused && isLegacyTeachingAllowed([row.teachingExecutionRef])).map(({ row }) =>
     projectVerifiedTodayCanvasCheckPointer(ctx, userId, row, pointerVersion)))
 }
 
@@ -766,7 +766,7 @@ const checkPresentation = budgetLearnMutation((ctx, args) => ctx.runMutation(mak
     ctx = measurementReadContext(ctx, userId)
     const { live, limited } = await readTodayAdmissionInventory(ctx, userId, { afterRevision, throughRevision: args.ledgerRevision })
     if (limited) throwLearnReadBudgetExceeded()
-    if (!live.some(({ row, entry, paused }) => !paused && row._id === args.assessmentOpportunityId && entry.revision === args.ledgerRevision))
+    if (!live.some(({ row, entry, paused }) => !paused && row._id === args.assessmentOpportunityId && entry.revision === args.ledgerRevision && isLegacyTeachingAllowed([row.teachingExecutionRef])))
       return { status: 'unavailable' as const }
     return { status: await transitionTodayAdmission(ctx, userId, { kind: 'present', id: args.assessmentOpportunityId, revision: args.ledgerRevision, afterRevision })
       ? 'recorded' as const : 'unavailable' as const }

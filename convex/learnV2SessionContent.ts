@@ -3346,6 +3346,9 @@ export async function startStudySessionInTx(
     startedSessionContentId: content._id,
     startedSessionContentRevision: content.revision,
   });
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses && LEARN_MEASUREMENT_CAPABILITIES.delivery && LEARN_MEASUREMENT_CAPABILITIES.enrollment) {
+    await bindSessionApplication(ctx, userId, (await getLearnSession(ctx, session._id))!, content, "today", guard);
+  }
   const meaningfulAdaptive = adaptive?.activity.status === "eligible"
     && await isAuthoritativeReadyAdaptiveSessionActivity(ctx, userId, adaptive.activity, content) ? adaptive : null;
   if (adaptive?.activity.boundaryOrdinal === 1) {

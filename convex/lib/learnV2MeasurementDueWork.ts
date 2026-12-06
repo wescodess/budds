@@ -33,6 +33,7 @@ import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { enqueueLearnDueWork, enqueueLearnOpportunityEdges, hasUnresolvedLearnDueWork, LEARN_DUE_WORK_LEASE_MS, learnDueWorkEnabled, learnOpportunityFaultedInWindow, retainTodayCloseWork, retireLearnAssignmentFault, retireLearnOwnerFault } from './learnV2DueWorkQueue'
 import { captureTodayTeachingScope, collectNonLedgerOpenChecks } from './learnV2HelpAdmission'
 import { LEARN_HELP_LIMITS } from './learnV2HelpContract'
+import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 import { TODAY_WRITE_HEADROOM, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayAdmission, readTodayAdmissionLedger,
   isFrozenTodayMiss, readTodayCloseKind, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayCapacityAuthorityDigest, transitionTodayAdmission, usesTodayAdmission, usesTodayAdmissionClose,
@@ -522,7 +523,7 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
   const original = await ctx.db.get(input.assessmentOpportunityId)
   const assignment = original?.assignmentId ? await ctx.db.get(original.assignmentId) : null
   const protocol = getFrozenLearnMeasurementProtocol()
-  if (!original || original.userId !== userId || !assignment || assignment.userId !== userId || assignment.status !== 'admitted') throw new Error('Learn replacement scope unavailable')
+  if (!original || original.userId !== userId || !isLegacyTeachingAllowed([original.teachingExecutionRef]) || !assignment || assignment.userId !== userId || assignment.status !== 'admitted') throw new Error('Learn replacement scope unavailable')
   if (!protocol || !LEARN_MEASUREMENT_CAPABILITIES.enrollment || protocol.version !== assignment.protocolVersion
     || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest)) return { status: 'protocol_not_frozen' as const }
   const delayedCheckId = await privacyDigest([original._id, 'reserve'])
@@ -599,7 +600,7 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
   ctx = measurementReadContext(ctx, assignment.userId)
   if (hasStoredPilotScope(assignment) && await isRetiringPilot(ctx, { learningVoidId: assignment.learningVoidId }, assignment.userId)) return 'pilot_retiring'
   const cold = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q => q.eq('userId', assignment.userId).eq('assignmentId', assignment._id).eq('horizonDays', undefined)).unique()
-  if (!cold || cold.purpose.kind !== 'measurement_cold') return 'missing_cold_opportunity'
+  if (!cold || !isLegacyTeachingAllowed([cold.teachingExecutionRef]) || cold.purpose.kind !== 'measurement_cold') return 'missing_cold_opportunity'
   if (!await liveResponseAggregate(ctx, assignment.userId, cold)) return 'aggregate_unavailable'
   if (assignment.protocolVersion !== protocol.version || assignment.epoch !== protocol.epoch
     || assignment.baselineSha !== protocol.baselineSha || assignment.cohortVersion !== protocol.cohortVersion
@@ -660,6 +661,7 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
       await enqueueLearnOpportunityEdges(ctx, row)
       await writeMeasurementOpportunityFact(ctx, assignment, row)
     }
+    if (row && !isLegacyTeachingAllowed([row.teachingExecutionRef])) return 'aggregate_unavailable'
     if (row.assignmentId !== assignment._id || row.assessmentPins.kind !== 'measurement'
       || row.assessmentPins.itemPins.itemId !== slot.pins.itemId || row.horizonDays !== slot.horizonDays || !row.originalSlot) throw new Error('Learn original opportunity identity conflicts')
     await registerLearnFirstSlotForOwner(ctx, row, assignment.epoch, false)
@@ -667,7 +669,7 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
       return SEPARATION_VERIFICATION_INCOMPLETE
     const replacementKey = await privacyDigest([row._id, 'reserve'])
     const replacement = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q => q.eq('userId', assignment.userId).eq('delayedCheckId', replacementKey)).unique()
-    if (replacement && await processLearnMeasurementDueOpportunity(ctx, assignment, protocol, replacement, through) === SEPARATION_VERIFICATION_INCOMPLETE)
+    if (replacement && isLegacyTeachingAllowed([replacement.teachingExecutionRef]) && await processLearnMeasurementDueOpportunity(ctx, assignment, protocol, replacement, through) === SEPARATION_VERIFICATION_INCOMPLETE)
       return SEPARATION_VERIFICATION_INCOMPLETE
   }
   await linkFirstIndependentClaimForOwner(ctx, assignment.userId, assignment.blueprintRevisionId, assignment.objectiveId, assignment.epoch)

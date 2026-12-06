@@ -832,12 +832,12 @@ describe('D1 slice 2 retention, deletion, export withholding, and classification
       const fields = extractTableFields(definition.validator)
       expect(fields.size, table).toBeGreaterThan(0)
       const fieldMeta = fields.get(spec.field)
-      if (spec.slice <= 4) {
+      if (spec.slice <= 5) {
         expect(fieldMeta, `${table}.${spec.field} must exist in slice ${spec.slice}`).toBeDefined()
         expect(fieldMeta?.optional, `${table}.${spec.field} must be optional`).toBe(true)
       }
       else {
-        expect(fieldMeta, `${table}.${spec.field} belongs to slice ${spec.slice}, not slices 2-4`).toBeUndefined()
+        expect(fieldMeta, `${table}.${spec.field} belongs to slice ${spec.slice}, not slices 2-5`).toBeUndefined()
       }
     }
 

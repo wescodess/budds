@@ -40,6 +40,7 @@ import { PILOT_STIMULUS_VERIFICATION_GRACE_MS, pilotStimulusExposureStatus } fro
 import { pilotCanvasManifestAllows } from './learnV2PilotCanvasManifest'
 import { usesTodayAdmissionClose } from './learnV2TodayAdmission'
 import { measurementItemReason, measurementScopeReason } from './learnV2MeasurementChecks'
+import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 
 export { measurementItemReason, measurementPromptMatches, measurementScopeReason, todayMeasurementCaseExposed } from './learnV2MeasurementChecks'
 
@@ -72,6 +73,7 @@ async function readMeasurementSession(ctx: ReadCtx, userId: string, target: Id<'
   const folder = learningVoid && await getLiveFolder(ctx, userId, learningVoid.folderId)
   if (!session || !revision || !plan || !learningVoid || !objective || !blueprint || !folder
     || [session, revision, plan, learningVoid, objective, blueprint, folder].some(row => row.userId !== userId)
+    || !isLegacyTeachingAllowed([session.teachingExecutionRef, revision.teachingExecutionRef, plan.teachingExecutionRef, learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef])
     || revision.learningVoidId !== learningVoid._id || blueprint.learningVoidId !== learningVoid._id) return null
   return { session, revision, plan, learningVoid, objective, blueprint }
 }
@@ -82,6 +84,7 @@ async function withMeasurementCanvasScope(ctx: ReadCtx, userId: string, scope: M
   const thread = activity && await ctx.db.get(activity.threadId)
   const content = activity?.sessionContentId ? await ctx.db.get(activity.sessionContentId) : null
   if (!activity || !thread || !content || activity.userId !== userId || thread.userId !== userId || content.userId !== userId
+    || !isLegacyTeachingAllowed([activity.teachingExecutionRef, thread.teachingExecutionRef, content.teachingExecutionRef], { surface: 'canvas' })
     || content.studySessionId !== session._id) throw new Error('Learn measurement Canvas scope unavailable')
   return { ...scope, contextPins: { ...scope.contextPins, kind: 'session' as const, studySessionId: session._id,
     sessionRevision: session.revision, sessionContentId: content._id, contentRevision: content.revision,
@@ -258,7 +261,8 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
   const authority = await requireMeasurementSession(ctx, userId, request)
   const historyBasis = historySession ?? authority.session
   if (historyBasis.userId !== userId || historyBasis.studyPlanRevisionId !== authority.session.studyPlanRevisionId
-    || historyBasis.primaryObjectiveId !== authority.session.primaryObjectiveId) throw new Error('Learn measurement history scope conflicts')
+    || historyBasis.primaryObjectiveId !== authority.session.primaryObjectiveId
+    || !isLegacyTeachingAllowed([historyBasis.teachingExecutionRef])) throw new Error('Learn measurement history scope conflicts')
   const supplied = getFrozenLearnMeasurementProtocol()
   if (!supplied) return { status: 'protocol_not_frozen' as const, assignmentId: null, reasonCodes: ['protocol_not_frozen'] }
   const protocol = parseLearnContract(learnMeasurementProtocolSchema, supplied)
@@ -281,7 +285,7 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
       return { status: 'not_admitted' as const, assignmentId: existing._id, reasonCodes: ['flow_mismatch'] }
     if (existing.status === 'admitted' && (existing.flow === 'v2_canvas' || request.entryPoint === 'canvas' || request.canvasActivityId)) {
       const cold = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q => q.eq('userId', userId).eq('assignmentId', existing._id).eq('horizonDays', undefined)).unique()
-      if (!cold || await measurementFlowReason(ctx, userId, 'v2_canvas', cold, protocol)) return { status: 'not_admitted' as const, assignmentId: existing._id, reasonCodes: ['canvas_not_admitted'] }
+      if (!cold || !isLegacyTeachingAllowed([cold.teachingExecutionRef], { surface: 'canvas' }) || await measurementFlowReason(ctx, userId, 'v2_canvas', cold, protocol)) return { status: 'not_admitted' as const, assignmentId: existing._id, reasonCodes: ['canvas_not_admitted'] }
     }
     return { status: existing.status, assignmentId: existing._id, reasonCodes: existing.exclusionReasons }
   }
@@ -426,12 +430,13 @@ async function instructionAdmission(ctx: ReadCtx, userId: string, assignment: Ad
     session = authority.session
   } else {
     session = target
-    if (session.userId !== userId || session.primaryObjectiveId !== assignment.objectiveId) return blocked('pins_mismatch')
+    if (session.userId !== userId || session.primaryObjectiveId !== assignment.objectiveId
+      || !isLegacyTeachingAllowed([session.teachingExecutionRef])) return blocked('pins_mismatch')
   }
   const protocol = getFrozenLearnMeasurementProtocol()
   const cold = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q => q.eq('userId', userId).eq('assignmentId', assignment._id).eq('horizonDays', undefined)).unique()
   if (!protocol || protocol.version !== assignment.protocolVersion || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest)) return blocked('protocol_not_frozen')
-  if (!cold) return blocked('assessment_unavailable')
+  if (!cold || !isLegacyTeachingAllowed([cold.teachingExecutionRef])) return blocked('assessment_unavailable')
   const assigned = await measurementFlowReason(ctx, userId, assignment.flow, cold, protocol)
   if (assigned) return blocked(assigned)
   const delivered = await measurementFlowReason(ctx, userId, flow, await withMeasurementCanvasScope(ctx, userId, cold, session, canvasActivityId), protocol)
@@ -454,6 +459,7 @@ export async function recordLearnMeasurementInstructionForOwner(ctx: MutationCtx
   const { cold } = admission
   const previous = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', input.deliveryReceiptHash)).unique()
   if (previous) {
+    if (!isLegacyTeachingAllowed([previous.teachingExecutionRef])) throw new Error('Learn measurement assignment unavailable')
     if (previous.assignmentId !== assignment._id || previous.projectionDigest !== input.projectionDigest
       || previous.provenanceVersion !== `learn-v2.instructional-flow.${input.flow}.v1`) throw new Error('Learn instruction delivery receipt conflicts')
     return previous._id
@@ -479,7 +485,7 @@ export async function freezeFirstIndependentClaimForOwner(ctx: MutationCtx, user
 }) {
   let assignment = input.assignmentId ? await ctx.db.get(input.assignmentId) : null
   const basis = await ctx.db.get(input.basisAttemptId)
-  if (!basis || basis.userId !== userId || !basis.blueprintRevisionId
+  if (!basis || basis.userId !== userId || !isLegacyTeachingAllowed([basis.teachingExecutionRef]) || !basis.blueprintRevisionId
     || input.assignmentId && (!assignment || assignment.userId !== userId || assignment.status !== 'admitted'
       || basis.blueprintRevisionId !== assignment.blueprintRevisionId || basis.objectiveId !== assignment.objectiveId)) throw new Error('Learn claim scope unavailable')
   const protocol = getFrozenLearnMeasurementProtocol()
@@ -489,7 +495,7 @@ export async function freezeFirstIndependentClaimForOwner(ctx: MutationCtx, user
   const blueprintRevisionId = basis.blueprintRevisionId
   const objectiveId = basis.objectiveId
   const blueprint = await ctx.db.get(blueprintRevisionId)
-  if (!blueprint || blueprint.userId !== userId) throw new Error('Learn claim scope unavailable')
+  if (!blueprint || blueprint.userId !== userId || !isLegacyTeachingAllowed([blueprint.teachingExecutionRef])) throw new Error('Learn claim scope unavailable')
   if (!assignment) {
     const assignmentKey = await privacyDigest(['learn-v2.measurement-episode.v1', await masteryScopeKey(userId, blueprintRevisionId, objectiveId), protocol.epoch])
     const candidate = await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_assignmentKey', q => q.eq('userId', userId).eq('assignmentKey', assignmentKey)).unique()
@@ -516,6 +522,7 @@ export async function freezeFirstIndependentClaimForOwner(ctx: MutationCtx, user
   const { sequence } = sourceSequence
   const objective = await ctx.db.get(objectiveId)
   const basisResponse = basis.submissionId ? await ctx.db.get(basis.submissionId) : null
+  if (basisResponse && !isLegacyTeachingAllowed([basisResponse.teachingExecutionRef])) throw new Error('Learn claim scope unavailable')
   const claim = parseLearnContract(learnReportIndependentClaimV2Schema, {
     kind: 'independent_claim_v2', version: LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION,
     claimKey, claimSequence: 1, basisAttemptId: basis._id, masteryRecordRevision: basis.masteryRecordRevision,
@@ -539,7 +546,7 @@ export async function freezeFirstIndependentClaimForOwner(ctx: MutationCtx, user
 
 async function fixFirstSlotProjection(ctx: MutationCtx, userId: string, claim: LearnReportIndependentClaimV2, id: Id<'learnAssessmentOpportunities'>) {
   const row = await ctx.db.get(id)
-  if (!row || row.userId !== userId) throw new Error('Learn first slot unavailable')
+  if (!row || row.userId !== userId || !isLegacyTeachingAllowed([row.teachingExecutionRef])) throw new Error('Learn first slot unavailable')
   const basis = parseLearnContract(learnFirstCheckClaimSchema, {
     claimKey: claim.claimKey, claimSequence: claim.claimSequence, basisAttemptId: claim.basisAttemptId,
     masteryRecordRevision: claim.masteryRecordRevision, firstIndependentAt: claim.firstIndependentAt,

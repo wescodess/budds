@@ -15,9 +15,11 @@ import { readMeasurementScoringInput } from './learnV2MeasurementItemContract'
 import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { privacyDigest } from './learnV2ResponsePrivacy'
+import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 
 export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCtx, userId: string,
-  opportunity: Doc<'learnAssessmentOpportunities'>, mode: 'publication' | 'acceptance' | 'recovery', learnerResponse: string) {
+  opportunity: Doc<'learnAssessmentOpportunities'>, mode: 'publication' | 'acceptance' | 'recovery', learnerResponse: string,
+  teachingGuard?: AnyTeachingTxGuard) {
   if (opportunity.userId !== userId) throw new LearnScoringInputError('Learn scoring access denied')
   const objective = await ctx.db.get(opportunity.objectiveId)
   if (!objective || objective.userId !== userId || !objective.assessmentContract || typeof objective.assessmentContract === 'string'
@@ -29,7 +31,7 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
   if (opportunity.assessmentPins.kind === 'measurement') {
     const pins = opportunity.assessmentPins.itemPins
     if (mode === 'recovery') {
-      const reason = await measurementScopeReason(ctx, userId, opportunity)
+      const reason = await measurementScopeReason(ctx, userId, opportunity, undefined, false, teachingGuard)
         ?? await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(pins), opportunity, opportunity.scoringBinding)
       if (reason) throw new LearnScoringInputError('Learn scoring evidence unavailable')
       const separation = await pilotCheckSeparationStatus(ctx, userId, opportunity)
