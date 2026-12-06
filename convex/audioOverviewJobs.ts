@@ -804,17 +804,78 @@ export const reconcileStale = internalMutation({
   args: {},
   handler: async (ctx) => {
     const cutoff = Date.now() - STALE_JOB_MS
-    let retiringOwners: Promise<Set<string> | null> | undefined
-    const loadRetiringOwners = async () => {
+    type RetiringState = {
+      owners: Set<string>
+      foldersByOwner: Map<string, Set<Id<'folders'>>>
+      markerIds: Set<Id<'learnPilotFolderTombstones'>>
+    }
+    let retiringState: Promise<RetiringState | null> | undefined
+    const loadRetiring = async (): Promise<RetiringState | null> => {
       const markers = await ctx.db.query('learnPilotFolderTombstones').withIndex('by_retirementUpdatedAt', q =>
         q.gt('retirementUpdatedAt', undefined)).take(PILOT_SCOPE_READ_LIMIT + 1)
       if (markers.length > PILOT_SCOPE_READ_LIMIT) return null
-      return new Set(markers.flatMap(marker => marker.retirement && marker.userId ? [marker.userId] : []))
+      const owners = new Set<string>()
+      const foldersByOwner = new Map<string, Set<Id<'folders'>>>()
+      const markerIds = new Set<Id<'learnPilotFolderTombstones'>>()
+      for (const marker of markers) {
+        if (!marker.retirement || !marker.userId) continue
+        owners.add(marker.userId)
+        markerIds.add(marker._id)
+        const folders = foldersByOwner.get(marker.userId) ?? new Set<Id<'folders'>>()
+        folders.add(marker.folderId)
+        foldersByOwner.set(marker.userId, folders)
+      }
+      return { owners, foldersByOwner, markerIds }
     }
-    const retirementOwns = async (row: Doc<'audioOverviewJobs'> | Doc<'tasks'>) => {
-      if (!hasStoredPilotScope(row)) return false
-      const owners = await (retiringOwners ??= loadRetiringOwners())
-      return owners === null || owners.has(row.userId)
+    const untaggedMembers = new Map<'audioOverviewJobs' | 'tasks', Promise<Set<string> | null>>()
+    const loadUntaggedMembers = (table: 'audioOverviewJobs' | 'tasks', markerIds: ReadonlySet<Id<'learnPilotFolderTombstones'>>) => {
+      let pending = untaggedMembers.get(table)
+      if (!pending) {
+        pending = (async () => {
+          const rows = await ctx.db.query('learnPilotRetirementRows')
+            .withIndex('by_table', q => q.eq('table', table))
+            .take(PILOT_SCOPE_READ_LIMIT + 1)
+          if (rows.length > PILOT_SCOPE_READ_LIMIT) return null
+          return new Set(rows.flatMap(entry => markerIds.has(entry.markerId) ? [entry.rowId] : []))
+        })()
+        untaggedMembers.set(table, pending)
+      }
+      return pending
+    }
+    const rowInRetiringMembership = async (
+      table: 'audioOverviewJobs' | 'tasks',
+      row: Doc<'audioOverviewJobs'> | Doc<'tasks'>,
+      retiring: RetiringState | null,
+    ) => {
+      if (retiring) {
+        const members = await loadUntaggedMembers(table, retiring.markerIds)
+        if (members !== null) return members.has(row._id)
+      }
+      const entries = await ctx.db.query('learnPilotRetirementRows')
+        .withIndex('by_rowId', q => q.eq('rowId', row._id))
+        .take(4)
+      for (const member of entries) {
+        if (member.table !== table) continue
+        if (retiring) {
+          if (retiring.markerIds.has(member.markerId)) return true
+          continue
+        }
+        const marker = await ctx.db.get(member.markerId)
+        if (marker?.retirement && marker.userId === row.userId) return true
+      }
+      return entries.length === 4
+    }
+    const retirementOwns = async (table: 'audioOverviewJobs' | 'tasks', row: Doc<'audioOverviewJobs'> | Doc<'tasks'>) => {
+      const retiring = await (retiringState ??= loadRetiring())
+      if (retiring === null) {
+        return hasStoredPilotScope(row)
+          || (row.folderId !== undefined && await isRetiringPilot(ctx, { folderId: row.folderId }, row.userId))
+          || await rowInRetiringMembership(table, row, null)
+      }
+      if (!retiring.owners.has(row.userId)) return false
+      if (hasStoredPilotScope(row)) return true
+      if (row.folderId !== undefined && retiring.foldersByOwner.get(row.userId)?.has(row.folderId)) return true
+      return await rowInRetiringMembership(table, row, retiring)
     }
     let failed = 0
     let shouldContinue = false
@@ -825,7 +886,7 @@ export const reconcileStale = internalMutation({
         .take(JOB_CLEANUP_BATCH_SIZE)
       let advanced = false
       for (const job of jobs) {
-        if (await retirementOwns(job)) continue
+        if (await retirementOwns('audioOverviewJobs', job)) continue
         advanced = true
         const task = await ctx.db.get(job.taskId)
         const now = Date.now()
@@ -837,7 +898,7 @@ export const reconcileStale = internalMutation({
         const error = 'Audio overview generation expired before completion'
         await ctx.db.patch(job._id, { status: 'failed', stage: 'failed', error, completedAt: now, updatedAt: now })
         if (task && (task.status === 'pending' || task.status === 'running')
-          && !await retirementOwns(task)) {
+          && !await retirementOwns('tasks', task)) {
           await ctx.db.patch(task._id, { status: 'failed', error, completedAt: now, updatedAt: now })
         }
         await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.cleanupStagedMedia, { jobId: job._id })

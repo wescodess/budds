@@ -72,7 +72,7 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
   if (!authorizationId) {
     if (args.cursor !== undefined) throw new Error('Export authorization unavailable')
     const pilot = await ownerPilotMarker(ctx, userId)
-    const archiveExcludedFolderDigest = pilot && !pilot.provisionedOnly && !args.documentId && inventory.hasFolderContent
+    const archiveExcludedFolderDigest = pilot && !args.documentId && inventory.hasFolderContent
       ? await archiveFolderDigest(pilot.folderId) : undefined
     const archivePilotPartition = pilot && archiveExcludedFolderDigest === undefined ? true as const : undefined
     const previous = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', completeReceiptHash)).order('desc').take(8)

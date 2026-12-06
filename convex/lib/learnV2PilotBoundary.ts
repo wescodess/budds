@@ -559,17 +559,35 @@ export async function personalArchiveRows<T extends ScopeRow>(ctx: ReadCtx, user
   if (collection === 'courses' || collection === 'documents') {
     const candidates = owned.filter(row => !hasStoredPilotScope(row))
     const { excludesFolder } = authority
-    if (!excludesFolder) return candidates
-    const excluded = await Promise.all(candidates.map(row =>
-      'folderId' in row && typeof row.folderId === 'string' && excludesFolder(row.folderId)))
+    if (excludesFolder) {
+      const excluded = await Promise.all(candidates.map(row =>
+        'folderId' in row && typeof row.folderId === 'string' && excludesFolder(row.folderId)))
+      return candidates.filter((_, index) => !excluded[index])
+    }
+    if (authority.folderScopeVerified) return candidates
+    const excluded = await Promise.all(candidates.map(async row => {
+      const folderId = 'folderId' in row && typeof row.folderId === 'string' ? ctx.db.normalizeId('folders', row.folderId) : null
+      return folderId !== null && !!await pilotMarkerForOwner(ctx, userId, { folderId })
+    }))
     return candidates.filter((_, index) => !excluded[index])
   }
   if (collection === 'courseSections') {
-    const { ordinaryCourseId } = authority
-    if (authority.folderScopeVerified && !authority.excludesFolder) return owned.filter(row => !hasStoredPilotScope(row))
+    const { ordinaryCourseId, excludesFolder } = authority
+    if (authority.folderScopeVerified && !excludesFolder) return owned.filter(row => !hasStoredPilotScope(row))
     const mayBeLegacy = owned.filter(row => !hasStoredPilotScope(row)
       && !('courseId' in row && row.courseId === ordinaryCourseId))
     const visible = new Set((await outsidePilotSpace(ctx, collection, mayBeLegacy, false, userId)).map(row => row._id))
+    if (excludesFolder && visible.size) {
+      const courseIds = new Set(mayBeLegacy.flatMap(row =>
+        visible.has(row._id) && 'courseId' in row && typeof row.courseId === 'string' ? [row.courseId] : []))
+      for (const rawId of courseIds) {
+        const courseId = ctx.db.normalizeId('courses', rawId)
+        const course = courseId ? await ctx.db.get(courseId) : null
+        if (course && await excludesFolder(course.folderId)) {
+          for (const row of mayBeLegacy) if ('courseId' in row && row.courseId === rawId) visible.delete(row._id)
+        }
+      }
+    }
     return owned.filter(row => !hasStoredPilotScope(row) && (visible.has(row._id) || 'courseId' in row && row.courseId === ordinaryCourseId))
   }
   if (collection === 'sessionContent') {

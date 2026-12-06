@@ -1,13 +1,13 @@
 import { v, type Infer } from 'convex/values'
-import type { GenericDatabaseReader, GenericDataModel } from 'convex/server'
+import type { GenericDatabaseWriter, GenericDataModel } from 'convex/server'
 import { pilotInternalMutation as internalMutation, pilotMutation as mutation } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import type { Doc, Id, TableNames } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import schema from './schema'
-import { assertPilotCleanupAuthority, clearPilotReportRetirement, hasStoredPilotScope, pilotMarkerForOwner, taggableLegacyPilotTables } from './lib/learnV2PilotBoundary'
+import { assertPilotCleanupAuthority, clearPilotReportRetirement, hasStoredPilotScope, pilotMarkerForOwner } from './lib/learnV2PilotBoundary'
 import { drainPilotInventoryWalk, startNextAccountPilotRetirement, startPilotRetirement } from './lib/learnV2PilotRetirementStart'
-import { isPilotScopedTable, pendingCleanupReference, retirementReferences, referenceTargets, scopeFields } from './lib/learnV2PilotReferences'
+import { isPilotScopedTable, pendingCleanupReference, retirementReferences, referenceTargets, scopeFields, supportsPilotTag } from './lib/learnV2PilotReferences'
 import { requireAuth } from './lib/auth'
 import { privateAdaptiveArtifactR2Key } from './lib/learnAdaptiveArtifacts'
 import { interjectionAudioObjectKey } from './lib/audioOverviewPolicy'
@@ -566,7 +566,7 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
   const members = new Set([marker.folderId, marker.learningVoidId, marker.objectiveId,
     ...membership.slice(0, membershipBatchSize).flatMap(entry => membershipTarget(ctx, entry) ?? [])])
   let paginated = false
-  const db = ctx.db as GenericDatabaseReader<GenericDataModel>
+  const db = ctx.db as GenericDatabaseWriter<GenericDataModel>
   for (let checked = 0; checked < 24 && table < tables.length; checked++) {
     const entry = tables[table]!
     const owned = () => db.query(entry.table).withIndex(entry.index, q => q.eq('userId', marker.userId))
@@ -593,9 +593,11 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
         if (exposure.caseId && exposure.status !== 'requested_denied')
           await retainPilotStimulusExposure(ctx, marker.userId, exposure.caseId, exposure.stimulusHash)
       }
+      if (supportsPilotTag(entry.table) && !hasStoredPilotScope(row)) {
+        const target = ctx.db.normalizeId(entry.table, row._id)
+        if (target) await db.patch(entry.table, target, { pilotScoped: true })
+      }
       if (await stage(ctx, marker, entry.table, row._id)) {
-        const taggedTable = taggableLegacyPilotTables.find(table => table === entry.table)
-        if (taggedTable && !hasStoredPilotScope(row)) await ctx.db.patch(taggedTable, row._id as Id<typeof taggedTable>, { pilotScoped: true })
         members.add(row._id)
         found = true
         if (entry.table === 'learnMeasurementReportRows') {

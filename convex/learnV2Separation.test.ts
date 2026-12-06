@@ -3389,3 +3389,160 @@ test('pinned pilot fixed check settles on post-closeAt authority loss and defers
     })
   }
 }, 30_000)
+
+test('stale audio reconciliation leaves a retiring untagged pilot audio job untouched during discovery and fallback (#655)', async () => {
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  const owner = t.withIdentity(identity)
+  await owner.mutation(api.users.upsertUser, {})
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+  const catalogId = await t.run(ctx => ctx.db.insert('learnAssessmentCatalogs', {
+    userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now,
+    catalogRevision: 1, instrumentationEpoch: 'fixture-epoch', historyCompleteness: 'prospective_complete',
+    historyBasisVersion: 'history.v1', historyCoverageWatermark: 'history-watermark',
+    measurementCapability: { enabled: true },
+  }))
+  expect(catalogId).toBeTruthy()
+  const learningVoidId = (await t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'retirement-audio-655' }))!
+  const marker = (await t.run(ctx => ctx.db.query('learnPilotFolderTombstones')
+    .withIndex('by_learningVoidId', q => q.eq('learningVoidId', learningVoidId)).unique()))!
+  const staleAt = now - 3 * 60 * 60_000
+  const ordinaryFolderId = await owner.mutation(api.folders.createFolder, { name: 'Ordinary audio folder' })
+  const seeded = await t.run(async ctx => {
+    const pilotTaskId = await ctx.db.insert('tasks', {
+      userId, folderId: marker.folderId, type: 'audio-overview-generation', status: 'pending',
+      title: 'Stale pilot audio task', createdAt: staleAt, updatedAt: staleAt,
+    })
+    const discoveredJobId = await ctx.db.insert('audioOverviewJobs', {
+      userId, taskId: pilotTaskId, folderId: marker.folderId, idempotencyKey: 'stale-pilot-discovered-655',
+      capabilityHash: await hashAudioOverviewJobCapability('fixture-cap-discovered'),
+      status: 'accepted', stage: 'accepted', completedTurns: 0, createdAt: staleAt, updatedAt: staleAt,
+    })
+    const fallbackTaskId = await ctx.db.insert('tasks', {
+      userId, folderId: ordinaryFolderId, type: 'audio-overview-generation', status: 'pending',
+      title: 'Pre-existing untagged fallback task', createdAt: staleAt, updatedAt: staleAt,
+    })
+    const fallbackJobId = await ctx.db.insert('audioOverviewJobs', {
+      userId, taskId: fallbackTaskId, folderId: ordinaryFolderId, idempotencyKey: 'stale-pilot-fallback-655',
+      capabilityHash: await hashAudioOverviewJobCapability('fixture-cap-fallback'),
+      status: 'running', stage: 'preparing', completedTurns: 0, createdAt: staleAt, updatedAt: staleAt,
+    })
+    await ctx.db.insert('learnPilotRetirementRows', {
+      markerId: marker._id, table: 'audioOverviewJobs', rowId: fallbackJobId, deleted: false,
+    })
+    return { pilotTaskId, discoveredJobId, fallbackTaskId, fallbackJobId }
+  })
+
+  await owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })
+
+  // Pre-existing untagged membership and pilot-folder job are both protected even before discovery completes.
+  expect(await t.mutation(internal.audioOverviewJobs.reconcileStale, {})).toEqual({ failed: 0 })
+  expect(await t.run(ctx => ctx.db.get(seeded.discoveredJobId))).toMatchObject({ status: 'accepted', stage: 'accepted' })
+  const fallbackBefore = await t.run(ctx => ctx.db.get(seeded.fallbackJobId))
+  expect(fallbackBefore).toMatchObject({ status: 'running', stage: 'preparing' })
+  expect(fallbackBefore?.pilotScoped).toBeUndefined()
+
+  // Run registered retirement discovery until the pilot-folder job's membership is recorded (before delete phase).
+  let recorded = false
+  for (let step = 0; step < 300; step++) {
+    const current = await t.run(ctx => ctx.db.get(marker._id))
+    expect(current?.retirement?.phase).not.toBe('delete')
+    await t.mutation(internal.learnV2PilotRetirement.runBatch, { markerId: marker._id, userId })
+    const membership = await t.run(ctx => ctx.db.query('learnPilotRetirementRows')
+      .withIndex('by_markerId_and_table_and_rowId', q =>
+        q.eq('markerId', marker._id).eq('table', 'audioOverviewJobs').eq('rowId', seeded.discoveredJobId))
+      .first())
+    if (membership) {
+      recorded = true
+      break
+    }
+  }
+  expect(recorded).toBe(true)
+  expect(await t.run(ctx => ctx.db.get(seeded.discoveredJobId))).toMatchObject({ status: 'accepted', pilotScoped: true })
+
+  // Reconciling stale jobs before the delete phase leaves both retiring jobs untouched.
+  expect(await t.mutation(internal.audioOverviewJobs.reconcileStale, {})).toEqual({ failed: 0 })
+  expect(await t.run(ctx => ctx.db.get(seeded.discoveredJobId))).toMatchObject({ status: 'accepted', stage: 'accepted', pilotScoped: true })
+  expect(await t.run(ctx => ctx.db.get(seeded.fallbackJobId))).toMatchObject({ status: 'running', stage: 'preparing' })
+  expect(await t.run(ctx => ctx.db.get(seeded.pilotTaskId))).toMatchObject({ status: 'pending' })
+  expect(await t.run(ctx => ctx.db.get(seeded.fallbackTaskId))).toMatchObject({ status: 'pending' })
+})
+
+test('export excludes untagged legacy documents and courses under a provisionedOnly pilot root (#655)', async () => {
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  const owner = t.withIdentity(identity)
+  await owner.mutation(api.users.upsertUser, {})
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+  await t.run(ctx => ctx.db.insert('learnAssessmentCatalogs', {
+    userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now,
+    catalogRevision: 1, instrumentationEpoch: 'fixture-epoch', historyCompleteness: 'prospective_complete',
+    historyBasisVersion: 'history.v1', historyCoverageWatermark: 'history-watermark',
+    measurementCapability: { enabled: true },
+  }))
+
+  const ordinaryFolderId = await owner.mutation(api.folders.createFolder, { name: 'Ordinary export root' })
+  const ordinaryDocId = await t.run(ctx => ctx.db.insert('documents', {
+    userId, folderId: ordinaryFolderId, filename: 'ordinary-doc.txt', status: 'success', fileSize: 16,
+  }))
+  const readDocuments = async () => {
+    const authorizationId = await authorizeExport(owner)
+    return await owner.query(async ctx => {
+      const result = await ctx.runQuery(api.dataExport.getUserDataPage, {
+        collection: 'documents', authorizationId, paginationOpts: { cursor: null, numItems: 8 },
+      })
+      const cost = await ctx.meta.getTransactionMetrics()
+      return { page: result.page, isDone: result.isDone, ranges: cost.databaseQueries.used, rows: cost.documentsRead.used }
+    })
+  }
+  const baseline = await readDocuments()
+  expect(baseline.page.map(doc => doc._id)).toEqual([ordinaryDocId])
+
+  // Provision a pilot space without writing non-root pilot members so provisionedOnly stays true.
+  const learningVoidId = (await t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'provisioned-export-655' }))!
+  const marker = (await t.run(ctx => ctx.db.query('learnPilotFolderTombstones')
+    .withIndex('by_learningVoidId', q => q.eq('learningVoidId', learningVoidId)).unique()))!
+  expect(marker.provisionedOnly).toBe(true)
+
+  // Registered document and course mutations refuse the provisioned pilot folder (legacy untagged rows are unreachable via registered functions).
+  await expect(owner.mutation(api.documents.createDocumentFromText, {
+    folderId: marker.folderId, filename: 'blocked.txt', text: 'Should not create under pilot root',
+  })).rejects.toThrow('pilot_space_generation_off')
+  await expect(owner.mutation(api.courses.create, {
+    folderId: marker.folderId, title: 'Blocked course', sourceType: 'web-only',
+  })).rejects.toThrow('pilot_space_generation_off')
+
+  // Seed synthetic untagged legacy document, course, and courseSection under the provisionedOnly pilot root folder.
+  await t.run(async ctx => {
+    await ctx.db.insert('documents', {
+      userId, folderId: marker.folderId, filename: 'legacy-untagged-pilot.txt', status: 'success', fileSize: 16,
+    })
+    const legacyCourseId = await ctx.db.insert('courses', {
+      userId, folderId: marker.folderId, title: 'Legacy untagged pilot course', status: 'ready', sourceType: 'web-only',
+      sourceConfidence: { docCount: 0, webPercent: 100 }, pace: 'steady', outlineSections: [], completedSectionCount: 0,
+      totalSectionCount: 0, webSearchEnabled: false, createdAt: now, updatedAt: now,
+    })
+    await ctx.db.insert('courseSections', {
+      userId, courseId: legacyCourseId, order: 0, title: 'Legacy section', status: 'completed',
+      knowledgeType: 'factual', masteryLevel: 'new',
+      contentBlocks: [{ type: 'text', order: 0, content: 'Legacy section content' }],
+    })
+  })
+  expect((await t.run(ctx => ctx.db.get(marker._id)))?.provisionedOnly).toBe(true)
+
+  // Ordinary documents export with exact baseline ranges; untagged legacy pilot rows under the provisioned root are excluded.
+  const exportedDocs = await readDocuments()
+  expect(exportedDocs.page).toEqual(baseline.page)
+  expect(exportedDocs.isDone).toBe(true)
+  expect(exportedDocs.ranges).toBe(baseline.ranges)
+
+  const authorizationId = await authorizeExport(owner)
+  const exportedCourses = await owner.query(api.dataExport.getUserDataPage, {
+    collection: 'courses', authorizationId, paginationOpts: { cursor: null, numItems: 8 },
+  })
+  expect(exportedCourses.page).toEqual([])
+  const exportedSections = await owner.query(api.dataExport.getUserDataPage, {
+    collection: 'courseSections', authorizationId, paginationOpts: { cursor: null, numItems: 8 },
+  })
+  expect(exportedSections.page).toEqual([])
+})
