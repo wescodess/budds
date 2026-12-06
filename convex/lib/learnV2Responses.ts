@@ -581,7 +581,8 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
         if ('assessmentPins' in target && hasStoredPilotScope(target)) storedPilot = target
       })
     } catch (error) {
-      if (error instanceof LearnAccessError && storedPilot) await recordPilotDeliveryInterruption(ctx, storedPilot)
+      if (error instanceof LearnAccessError && 'response' in request && storedPilot
+        && await recordPilotDeliveryInterruption(ctx, storedPilot)) return rejected('unavailable')
       if (!(error instanceof LearnAccessError) || !('response' in request) || !storedAdmission
         || !await recordTodayResponseRefusal(ctx, userId, storedAdmission, entry.expectedRevision, 'unavailable')) throw error
       return rejected('unavailable')
@@ -773,7 +774,8 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
       if ('assessmentPins' in target && hasStoredPilotScope(target)) storedPilot = target
     })
   } catch (error) {
-    if (error instanceof LearnAccessError && storedPilot) await recordPilotDeliveryInterruption(ctx, storedPilot)
+    if (error instanceof LearnAccessError && storedPilot
+      && await recordPilotDeliveryInterruption(ctx, storedPilot)) return disabledLearnV2Result()
     if (await observe(error)) return disabledLearnV2Result()
     throw error
   }

@@ -14,7 +14,7 @@ import { recordPilotDeliveryInterruption, type PilotCheckFact } from './learnV2P
 import { hasUnresolvedPilotDeliveryLoss } from './learnV2CheckActionability'
 import { PrivacyReadBudgetExceeded } from './learnV2PrivacyReadContext'
 import { pilotCanvasManifestCoverage } from './learnV2PilotCanvasManifest'
-import { readTodayOffSample } from './learnV2TodayWindow'
+import { readTodayOffSample, TODAY_COVERAGE_INTERVAL_MS } from './learnV2TodayWindow'
 
 type Opportunity = Doc<'learnAssessmentOpportunities'>
 type DeliverySurface = NonNullable<Opportunity['pilotDeliveryWitness']>['surface']
@@ -103,6 +103,12 @@ async function pilotHadDeliveryCapability(ctx: MutationCtx, openAt: number, clos
     if (!covering || covering.startedAt > openAt) return false
   }
   if (await readTodayOffSample(ctx, openAt, closeAt, undefined)) return false
+  const sample = await ctx.db.query('learnMeasurementTodayCoverage')
+    .withIndex('by_surface_and_canvasSubject_and_endsAt', q =>
+      q.eq('surface', undefined).eq('canvasSubject', undefined).lt('endsAt', closeAt))
+    .order('desc').first()
+  if (sample && (!sample.allGatesOn || sample.startedAt > openAt || sample.endsAt < closeAt - TODAY_COVERAGE_INTERVAL_MS))
+    return false
   return true
 }
 
@@ -115,16 +121,20 @@ export async function observePilotTodayRouteLoss(ctx: MutationCtx, userId: strin
   for (const phase of ['ready', 'test_open'] as const) {
     const rows = await ctx.db.query('learnAssessmentOpportunities')
       .withIndex('by_owner_pilot_phase_closeAt', q =>
-        q.eq('userId', userId).eq('pilotScoped', true).eq('phase', phase).gt('closeAt', now))
+        q.eq('userId', userId).eq('pilotScoped', true).eq('phase', phase))
+      .order('desc')
       .take(8)
     checks.push(...rows)
   }
   for (const row of checks) {
-    if (row.submissionId || row.pilotLearnerCancelledAt !== undefined || row.openAt > now || now >= row.closeAt
+    if (row.submissionId || row.pilotLearnerCancelledAt !== undefined || row.openAt > now
       || row.pilotDeliveryWitness?.surface !== 'today'
       || row.pilotDeliveryInterruptedAt !== undefined && row.pilotDeliveryInterruptedAt >= row.openAt && row.pilotDeliveryInterruptedAt < row.closeAt) continue
-    const route = await pilotTodayRouteCoverage(ctx, row, now + 1, true)
-    if (route === 'lost') await recordPilotDeliveryInterruption(ctx, row, now)
+    const cutoff = Math.min(now + 1, row.closeAt)
+    const route = await pilotTodayRouteCoverage(ctx, row, cutoff, now < row.closeAt)
+    if (route === 'lost' || route === 'incomplete') {
+      await recordPilotDeliveryInterruption(ctx, row, Math.min(now, row.closeAt - 1), marker.learningVoidId === row.learningVoidId)
+    }
   }
 }
 

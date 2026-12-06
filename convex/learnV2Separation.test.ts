@@ -16,7 +16,7 @@ import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../shared/learn-v2-assessme
 import type { LearnScorerBinding } from '../shared/learn-v2-measurement'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
 import { learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment'
-import { recordPilotCheckDenial, settlePilotCheck } from './lib/learnV2MeasurementDueWork'
+import { materializeLearnMeasurementAssignment, recordPilotCheckDenial, settlePilotCheck } from './lib/learnV2MeasurementDueWork'
 import { finalizePinnedPlanWork } from './lib/learnV2PlanWorkExpiry'
 import { recordPilotDeliveryWitness } from './lib/learnV2PilotDeliveryWindow'
 import { MEASUREMENT_HARNESS_VERSION, equalGroupsFamilyRenderer, measurementDigest, measurementItemAdapters } from './lib/learnV2MeasurementItems'
@@ -1351,6 +1351,190 @@ test.each([-1, 0, 1] as const)('Today route displacement by an ordinary retained
     ? { phase: 'cancelled', reasonCode: 'evidence_unavailable' }
     : { phase: 'abandoned', reasonCode: 'missing_cold' }
   expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject(expected)
+}, 30_000)
+
+test.each([
+  'post-close before sweep',
+  'bounded folder deletion',
+  'same-ms report revocation',
+] as const)('Today route loss latches across %s before competing state is removed', async mode => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  const ordinary = await prepareMeasurementFamilyFixture(numericBinding, { identity, test: f.t, fixtureKey: `today-route-loss-edge-${mode}`, adapters: false })
+  await publishDeliveryTeaching(ordinary)
+  const retainedSessionId = ordinary.graph.studySessionId
+  const dueAt = now + 60_000
+  const ordinaryVoid = (await f.t.run(ctx => ctx.db.get(ordinary.graph.learningVoidId)))!
+  await f.t.run(async ctx => {
+    await ctx.db.patch(retainedSessionId, { placementKind: 'retained_review', scheduledStartAt: dueAt, scheduledEndAt: undefined })
+    if (mode === 'bounded folder deletion') {
+      for (let index = 0; index < 6; index++) {
+        await ctx.db.insert('documents', { userId, folderId: ordinaryVoid.folderId, filename: `doc-${index}.txt`, status: 'success', fileSize: 16 })
+      }
+    }
+  })
+
+  const cold = await enrollTodayCold(f)
+  expect(cold.pilotDeliveryWitness).toEqual({ surface: 'today', openAt: cold.openAt, closeAt: cold.closeAt, effectiveAt: cold.openAt, discoveredAtOpening: true })
+
+  vi.setSystemTime(dueAt)
+  await expect(f.owner.query(api.learnV2Today.getToday, {})).resolves.toMatchObject({ sessionId: retainedSessionId })
+
+  const deleteAt = mode === 'post-close before sweep' ? cold.closeAt + 30_000 : dueAt + 30_000
+  vi.setSystemTime(deleteAt)
+  if (mode === 'same-ms report revocation') {
+    await f.t.run(async ctx => {
+      const watermark = (await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).unique())!
+      await ctx.db.patch(watermark._id, { reportRevokedAt: deleteAt })
+    })
+  }
+  const deleted = await f.owner.mutation(api.folders.deleteFolder, { id: ordinaryVoid.folderId })
+  if (mode === 'bounded folder deletion') expect(deleted).toMatchObject({ pending: true })
+  expect((await f.t.run(ctx => ctx.db.get(cold._id)))?.pilotDeliveryInterruptedAt).toBe(Math.min(deleteAt, cold.closeAt - 1))
+
+  vi.setSystemTime(Math.max(cold.closeAt, deleteAt + 1))
+  await materializePilotDueWork(f)
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
+}, 30_000)
+
+test('Today expiry treats a competing non-pilot Today-admitted check that opens and closes before closeAt as evidence_unavailable', async () => {
+  const f = await pilot()
+  policy.protocol = { ...policy.protocol!, enrollmentEndAt: now + 30 * 86_400_000 }
+  await f.reserve()
+  await f.publish()
+  const ordinary = await prepareMeasurementFamilyFixture(numericBinding, { identity, test: f.t, fixtureKey: 'today-competing-native-check', adapters: false })
+  const begun = await f.t.mutation(commands.beginFamilyGeneration, {
+    tokenIdentifier: userId, studySessionId: ordinary.graph.studySessionId, expectedSessionRevision: 1,
+    familyKey: 'synthetic.family.v1.today-competing-native-check', revision: 1, coreFormCount: 3, equivalenceVersion: 'equivalence.v1',
+    equivalenceDescriptorJson: JSON.stringify({ ...ordinary.descriptor, thresholdVersion: numericBinding.thresholdVersion }),
+    idempotencyKey: 'today-competing-native-family',
+  })
+  const ordinaryArgs = { tokenIdentifier: userId, jobId: begun.jobId, leaseToken: begun.leaseToken!, expectedRevision: begun.revision }
+  const compare = measurementItemAdapters.compare
+  vi.spyOn(measurementItemAdapters, 'compare').mockImplementation(async input =>
+    input.separation ? await compare(input) : { decision: 'pass', coverage: 'complete' })
+  vi.spyOn(measurementItemAdapters, 'generate').mockResolvedValue({
+    generatorVersion: ordinary.generated.generatorVersion,
+    members: ordinary.generated.members.map(member => ({ ...member, scoringBinding: numericBinding })),
+  })
+  const staged = await f.t.mutation(commands.generateFamilyCandidates, ordinaryArgs)
+  if (!('revision' in staged)) throw new Error(JSON.stringify(staged))
+  const validated = await f.t.mutation(commands.validateFamily, { ...ordinaryArgs, expectedRevision: staged.revision })
+  if (validated.status !== 'validated') throw new Error(JSON.stringify(validated))
+  expect(await f.t.mutation(commands.publishFamily, { ...ordinaryArgs, expectedRevision: validated.revision })).toMatchObject({ status: 'published' })
+  await publishDeliveryTeaching(ordinary)
+
+  // Enroll an ordinary episode first, materialize its day-7 Today check, and complete its ordinary lesson.
+  const enrolled = await f.owner.mutation(measurement.enrollProspect, {
+    studySessionId: ordinary.graph.studySessionId, entryPoint: 'today', familyId: begun.familyId,
+  })
+  expect(enrolled).toMatchObject({ status: 'admitted' })
+  const delayedOpenAt = await f.t.run(async ctx => {
+    const assignment = (await ctx.db.get(enrolled.assignmentId!))!
+    if (assignment.status !== 'admitted') throw new Error('Expected admitted ordinary assignment')
+    if (assignment.anchorAt === null) await ctx.db.patch(assignment._id, { anchorAt: now, anchorEventId: 'ordinary-anchor' })
+    const anchored = (await ctx.db.get(assignment._id))!
+    if (anchored.status !== 'admitted') throw new Error('Expected admitted ordinary assignment')
+    await materializeLearnMeasurementAssignment(ctx, anchored, learnMeasurementProtocolSchema.parse(policy.protocol), now)
+    const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+      q.eq('userId', userId).eq('assignmentId', enrolled.assignmentId!)).take(4)
+    const ordinaryCold = rows.find(row => row.purpose.kind === 'measurement_cold')!
+    const ordinaryDelayed = rows.find(row => row.purpose.kind === 'measurement_delayed')!
+    await ctx.db.patch(ordinaryCold._id, { phase: 'scored_pass', revision: ordinaryCold.revision + 1 })
+    await ctx.db.patch(ordinary.graph.studySessionId, { status: 'completed', revision: 3 })
+    await ctx.db.patch(f.graph.studySessionId, { scheduledStartAt: ordinaryDelayed.openAt - 60_000, scheduledEndAt: undefined })
+    return ordinaryDelayed.openAt
+  })
+
+  // Open the pilot cold check 1 minute before the ordinary delayed Today check becomes due.
+  vi.setSystemTime(delayedOpenAt - 60_000)
+  const cold = await enrollTodayCold(f)
+  expect(cold.pilotDeliveryWitness).toEqual({ surface: 'today', openAt: cold.openAt, closeAt: cold.closeAt, effectiveAt: cold.openAt, discoveredAtOpening: true })
+
+  // At delayedOpenAt, the ordinary Today check opens (displacing the pilot check on Today) and latches route loss.
+  const drainDueWork = async () => {
+    for (let cursor: string | null = null; ;) {
+      const batch: { cursor: string | null } = await f.t.mutation(makeFunctionReference<'mutation', { userId: string, cursor?: string | null }, { cursor: string | null }>(
+        'learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId, cursor })
+      if (!batch.cursor) break
+      cursor = batch.cursor
+    }
+  }
+  vi.setSystemTime(delayedOpenAt)
+  await drainDueWork()
+  const ordinaryDelayed = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('by_userId', q => q.eq('userId', userId)).take(16)))
+    .find(row => !row.pilotScoped && row.purpose.kind === 'measurement_delayed')!
+  expect(ordinaryDelayed.todayAdmission).toBe('open')
+  expect((await f.t.run(ctx => ctx.db.get(cold._id)))?.pilotDeliveryInterruptedAt).toBe(delayedOpenAt)
+
+  // Close the competing ordinary Today check before the pilot cold check's closeAt.
+  vi.setSystemTime(delayedOpenAt + 60_000)
+  await expect(f.owner.mutation(api.learnV2Responses.terminalizeResponse, {
+    version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: ordinaryDelayed._id },
+    expectedRevision: ordinaryDelayed.revision, reason: 'cancelled', idempotencyKey: 'cancel_competing_today_delayed_12345',
+  })).resolves.toMatchObject({ status: 'terminal', reason: 'cancelled' })
+
+  vi.setSystemTime(cold.closeAt)
+  await drainDueWork()
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
+}, 30_000)
+
+test('Today expiry detects a full-capability rollback coverage gap without off-samples and treats delivery-read rollback and cancelled pilot session as evidence_unavailable', async () => {
+  // 1) Full-capability rollback (all gates false, no off-sample written, cron resumes before closeAt with startedAt > openAt)
+  {
+    const f = await pilot()
+    await f.reserve()
+    await f.publish()
+    const cold = await enrollTodayCold(f)
+    await f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
+
+    vi.setSystemTime(cold.openAt + 60_000)
+    policy.enabled = false
+    await f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
+
+    vi.setSystemTime(cold.openAt + 240_000)
+    policy.enabled = true
+    await f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
+
+    vi.setSystemTime(cold.closeAt)
+    await materializePilotDueWork(f)
+    expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
+  }
+
+  // 2) getSessionContentDelivery refusal during response rollback commits the interruption latch
+  {
+    const f = await pilot()
+    await f.reserve()
+    await f.publish()
+    const cold = await enrollTodayCold(f)
+
+    vi.setSystemTime(cold.openAt + 60_000)
+    policy.enabled = false
+    await expect(f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
+      studySessionId: f.graph.studySessionId, idempotencyKey: 'today_rollback_content_delivery_12345',
+    })).resolves.toMatchObject({ value: null })
+    expect((await f.t.run(ctx => ctx.db.get(cold._id)))?.pilotDeliveryInterruptedAt).toBe(cold.openAt + 60_000)
+
+    policy.enabled = true
+    vi.setSystemTime(cold.closeAt)
+    await materializePilotDueWork(f)
+    expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
+  }
+
+  // 3) Pilot session cancelled before closeAt without learner cancellation settles as evidence_unavailable
+  {
+    const f = await pilot()
+    await f.reserve()
+    await f.publish()
+    const cold = await enrollTodayCold(f)
+    await f.t.run(ctx => ctx.db.patch(f.graph.studySessionId, { status: 'cancelled' }))
+
+    vi.setSystemTime(cold.closeAt)
+    await materializePilotDueWork(f)
+    expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
+  }
 }, 30_000)
 
 test('Today delivers the lesson after accepting cancellation and settles the check at close', async () => {

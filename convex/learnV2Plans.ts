@@ -278,6 +278,7 @@ async function expireCarriedSession(ctx: MutationCtx, userId: string, learningVo
   if (!session.hasCompactState) await promoteLearnSession(ctx, session)
   const status = opportunity?.userId === userId && opportunity.contextPins.kind === 'session'
     && opportunity.contextPins.studySessionId === session._id && opportunity.submissionId ? 'completed' : 'cancelled'
+  await observePilotTodayRouteLoss(ctx, userId)
   await patchLearnSession(ctx, session._id, { status, revision: session.revision + 1, carriedPlanRevisionId: undefined, auditReasonCode: 'session_expired' })
   await audit(ctx, { userId, learningVoidId, studyPlanRevisionId: session.studyPlanRevisionId, studySessionId: session._id, reasonCode: 'session_expired',
     details: { priorStatus: session.status, scheduledEndAt: session.scheduledEndAt }, nowUtcMs: now })
@@ -638,7 +639,7 @@ const reflow = {
         return { id: String(session._id), placementId: session.placementId, objectiveId: String(session.primaryObjectiveId), objectiveOrder: index, kind: session.placementKind, priority: session.schedulingPriority as SchedulingPriority, status: session.status, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt }
       }),
     })
-    if (reflow.replacedSessionIds.length) await observePilotTodayRouteLoss(ctx, userId)
+    await observePilotTodayRouteLoss(ctx, userId)
     for (const sessionId of reflow.replacedSessionIds) {
       const session = sessions.find(row => String(row._id) === sessionId)
       if (!session) throw new Error('Reflow session disappeared')
@@ -647,7 +648,6 @@ const reflow = {
     }
     const successorId = await ctx.db.insert('studyPlanRevisions', { userId, studyPlanId: plan.studyPlanId, learningVoidId: learningVoid._id, revision: plan.revision + 1, recordRevision: 1, status: 'accepted', parentRevisionId: plan._id, changeReason: 'future_incomplete_reflow', blueprintRevisionId: plan.blueprintRevisionId, blueprintRecordRevision: plan.blueprintRecordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: storedInput.timezone, inputSnapshot: JSON.stringify({ ...storedInput, nowUtcMs: now }), resultSnapshot: JSON.stringify(reflow), feasibility: 'feasible', createdAt: now, acceptedAt: now, updatedAt: now })
     const generationCandidates: Array<{ id: Id<'studySessions'>, objectiveId: Id<'learnObjectives'>, revision: number, scheduledStartAt: number }> = []
-    if (reflow.replacedSessionIds.length) await observePilotTodayRouteLoss(ctx, userId)
     for (const sessionId of reflow.replacedSessionIds) {
       const session = sessions.find(row => String(row._id) === sessionId)
       if (!session) throw new Error('Reflow session disappeared')

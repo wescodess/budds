@@ -212,9 +212,11 @@ export async function revokeMeasurementReports(
   userId: string,
   changedTodayDependencies?: readonly string[],
   scope: MeasurementReportRevocationScope = { kind: 'unbounded' },
+  onWatermark?: () => Promise<void>,
 ) {
   const revokedAt = Date.now()
   const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).first()
+  if (watermark) await onWatermark?.()
   if (watermark?.todayLedgerId && changedTodayDependencies?.length)
     await invalidateOpenTodayAdmissions(ctx, userId, changedTodayDependencies, revokedAt, watermark.todayLedgerId)
   if (!watermark || (watermark.reportRevokedAt !== undefined && watermark.reportRevokedAt >= revokedAt)) return null

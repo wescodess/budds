@@ -931,8 +931,7 @@ export async function pilotTodayRouteCoverage(ctx: QueryCtx | MutationCtx, row: 
   try {
     const legacy = legacyLearnSessionReads(ctx)
     const pilotSession = await getLearnSession(ctx, pilotSessionId, legacy)
-    if (!pilotSession || pilotSession.userId !== userId) return live ? 'lost' : 'covered'
-    if (live && !['ready', 'in_progress'].includes(pilotSession.status)) return 'lost'
+    if (!pilotSession || pilotSession.userId !== userId || !['ready', 'in_progress'].includes(pilotSession.status)) return 'lost'
     if (pilotSession.status !== 'in_progress' && pilotSession.scheduledEndAt !== undefined && pilotSession.scheduledEndAt < cutoff - 1) return 'lost'
     const pilotPlan = await ctx.db.get(pilotSession.studyPlanRevisionId)
     const pilotBlueprintId = pilotPlan?.blueprintRevisionId ?? row.blueprintRevisionId

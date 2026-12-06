@@ -1549,7 +1549,10 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
     const session = await getLearnSession(ctx, args.studySessionId);
     if (!session || session.userId !== userId)
       throw new LearnSessionContentInputError("Study session is not ready");
-    if (!LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(session)) throw new LearnSessionContentInputError("Assessment delivery is unavailable");
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(session)) {
+      if (hasStoredPilotScope(session)) await assertPilotGenerationAllowed(ctx, [{ table: 'studySessions', id: session._id }], userId);
+      throw new LearnSessionContentInputError("Assessment delivery is unavailable");
+    }
     const plan = await ctx.db.get(session.studyPlanRevisionId);
     if (!plan || plan.userId !== userId)
       throw new LearnSessionContentInputError("Study session is not ready");
@@ -1832,6 +1835,8 @@ export const recordMeaningfulActivityStarted = pilotMutation({
   },
 });
 
+const pilotDeliveryRefusals = new WeakMap<QueryCtx['meta'], string>();
+
 const getSessionContentRead = defineTeachingRead({
   name: 'learnV2SessionContent.getSessionContent',
   scope: async (ctx, userId, args) => await lessonTeachingScope(ctx, userId, args.studySessionId),
@@ -1842,7 +1847,10 @@ const getSessionContentRead = defineTeachingRead({
     const userId = await requireLearnV2QueryAccess(ctx);
     const session = await getLearnSession(ctx, args.studySessionId);
     if (!session || session.userId !== userId) return null;
-    if (isTestOnlyMeasurementSession(session)) return null;
+    if (isTestOnlyMeasurementSession(session)) {
+      if (!LEARN_MEASUREMENT_CAPABILITIES.responses && hasStoredPilotScope(session)) pilotDeliveryRefusals.set(ctx.meta, userId);
+      return null;
+    }
     if (session.status !== "ready" && session.status !== "in_progress") return null;
     const plan = await ctx.db.get(session.studyPlanRevisionId);
     if (!plan || plan.userId !== userId) return null;
@@ -1871,7 +1879,10 @@ const getSessionContentRead = defineTeachingRead({
       return null;
     }
     const pilot = hasStoredPilotScope(learningVoid);
-    if (pilot && !LEARN_MEASUREMENT_CAPABILITIES.responses) return null;
+    if (pilot && !LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      pilotDeliveryRefusals.set(ctx.meta, userId);
+      return null;
+    }
     const content = session.status === "in_progress"
       ? await ctx.db.query("sessionContent").withIndex("by_userId_and_studySessionId_and_revision", (q) => q.eq("userId", userId).eq("studySessionId", session._id).eq("revision", session.startedSessionContentRevision!)).unique()
       : await ctx.db.query("sessionContent").withIndex("by_userId_and_studySessionId_and_revision", (q) => q.eq("userId", userId).eq("studySessionId", session._id)).order("desc").first();
@@ -1995,15 +2006,18 @@ const studyDelivery = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFun
   },
 }, { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied' as const, reasonCode: 'unavailable' as const }, value: null },
 async (ctx, args, result, error) => {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && error instanceof ConvexError
-    && typeof error.data === 'object' && error.data !== null && 'code' in error.data && error.data.code === PILOT_GENERATION_OFF) {
-    const userId = (await ctx.auth.getUserIdentity())?.tokenIdentifier;
-    if (userId && await recordPilotSessionCapabilityDenial(ctx, userId, args.studySessionId)) return true;
-  }
   const accessDenied = todayDeliveryAccessDenied(error);
   const refused = accessDenied || result && (!result.value
     || 'delivered' in result.value && result.value.delivered?.status !== 'delivered');
   if (!refused) return false;
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && result && !result.value) {
+    const pilotUserId = pilotDeliveryRefusals.get(ctx.meta);
+    if (pilotUserId) {
+      pilotDeliveryRefusals.delete(ctx.meta);
+      await recordPilotSessionCapabilityDenial(ctx, pilotUserId, args.studySessionId);
+      return false;
+    }
+  }
   const state = await readPreviouslyLoadedLearnSessionState(ctx, args.studySessionId);
   return await queueTodayDeliveryInterruption(ctx, { surface: 'today', sessionId: args.studySessionId,
     opportunityId: args.assessmentOpportunityId ?? (state?.assessmentPurpose === 'measurement_delayed' ? state.assessmentOpportunityId : undefined) }, error);

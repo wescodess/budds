@@ -434,7 +434,13 @@ async function startBoundedFolderDeletion(
   rootFolderId: Id<'folders'>,
 ) {
   const now = Date.now()
-  const reportRevokedAt = await revokeMeasurementReports(ctx, userId, [rootFolderId], { kind: 'unbounded' })
+  const reportRevokedAt = await revokeMeasurementReports(
+    ctx,
+    userId,
+    [rootFolderId],
+    { kind: 'unbounded' },
+    LEARN_MEASUREMENT_CAPABILITIES.responses ? () => observePilotTodayRouteLoss(ctx, userId) : undefined,
+  )
   await ctx.db.delete(rootFolderId)
   await cancelActiveAudioOverviewTasksWithDeadFolders(ctx, userId)
 
@@ -539,10 +545,8 @@ export const deleteFolder = pilotMutation({
       userId,
       documentIds.length ? [...folderIds, ...documentIds] : folderIds,
       { kind: 'folders', folderIds, documentIds },
+      LEARN_MEASUREMENT_CAPABILITIES.responses ? () => observePilotTodayRouteLoss(ctx, userId) : undefined,
     )
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses && reportRevokedAt !== null) {
-      await observePilotTodayRouteLoss(ctx, userId)
-    }
 
     await cancelActiveAudioOverviewTasksForFolders(
       ctx,

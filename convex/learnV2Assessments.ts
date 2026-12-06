@@ -46,6 +46,11 @@ async function grantTodayAssessment(ctx: MutationCtx, args: GrantRequest, onOpen
 async function observeGrantRefusal(ctx: MutationCtx, args: GrantRequest, result?: LearnV2DeliveryGrant, error?: unknown) {
   if (!todayDeliveryAccessDenied(error) && result?.status !== 'disabled'
     && !(result?.status === 'unavailable' && result.reasonCodes.some(isTodayDeliveryRefusal))) return false
+  if (todayDeliveryAccessDenied(error)) {
+    const userId = (await ctx.auth.getUserIdentity())?.tokenIdentifier
+    const row = userId ? await ctx.db.get(args.assessmentOpportunityId) : null
+    if (row && row.userId === userId && await recordPilotDeliveryInterruption(ctx, row)) return true
+  }
   return await queueTodayDeliveryInterruption(ctx, { surface: 'today', opportunityId: args.assessmentOpportunityId,
     opportunityRevision: args.expectedRevision, idempotencyKey: args.idempotencyKey }, error)
 }
@@ -64,7 +69,7 @@ export const grantAssessmentDelivery = mutation({ ...grantAssessment.public, ret
       if (hasOpenAdmission) await observeGrantRefusal(ctx, args, result)
       return result
     } catch (error) {
-      if (pilotTarget && todayDeliveryAccessDenied(error)) await recordPilotDeliveryInterruption(ctx, pilotTarget)
+      if (pilotTarget && todayDeliveryAccessDenied(error) && await recordPilotDeliveryInterruption(ctx, pilotTarget)) return assessmentUnavailable
       if (hasOpenAdmission && await observeGrantRefusal(ctx, args, undefined, error)) return assessmentUnavailable
       throw error
     }
@@ -96,7 +101,7 @@ function todayAssessmentRead<Result extends LearnV2AssessmentDelivery | LearnV2A
       try { value = await readForOwner(ctx, input, () => { hasOpenAdmission = true }, row => { pilotTarget = row }) }
       catch (error) {
         if (todayDeliveryAccessDenied(error)) {
-          if (pilotTarget) await recordPilotDeliveryInterruption(ctx, pilotTarget)
+          if (pilotTarget && await recordPilotDeliveryInterruption(ctx, pilotTarget)) return unavailableDelivery
           if (hasOpenAdmission && await queueTodayDeliveryInterruption(ctx, target, error)) return unavailableDelivery
           if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailableDelivery
         }

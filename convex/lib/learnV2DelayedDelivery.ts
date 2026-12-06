@@ -18,7 +18,7 @@ import { measurementCanvasReason, measurementCaseExposed, measurementFlowAccessR
 import { finalizeExpiredTodayAdmission, materializeLearnMeasurementAssignment, recordPilotCheckDenial, settlePilotCheck } from './learnV2MeasurementDueWork'
 import { isCheckFailurePhase, patchOrdinaryLearnCheckClosure, pilotCheckDisposition } from './learnV2PilotCheckDisposition'
 import { readPilotCheckDisposition } from './learnV2PilotStimulusExposure'
-import { recordPilotDeliveryWitness } from './learnV2PilotDeliveryWindow'
+import { observePilotTodayRouteLoss, recordPilotDeliveryWitness } from './learnV2PilotDeliveryWindow'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { masteryScopeKey } from './learnV2MasteryScope'
 import { privacyDigest } from './learnV2ResponsePrivacy'
@@ -85,7 +85,12 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   const systemLate = row.reasonCode === 'missing_cold' || isLearnSystemMissingReason(row.reasonCode)
   const terminal = isCheckFailurePhase(row.phase)
   if (terminal) await releaseLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id })
+  let observedRouteLoss = false
   if (row.todayAdmission === 'open' && (row.submissionId || terminal)) {
+    if (!pilot) {
+      await observePilotTodayRouteLoss(ctx, userId)
+      observedRouteLoss = true
+    }
     await transitionTodayAdmission(ctx, userId, { kind: 'release', id: row._id })
     await ctx.db.patch(row._id, { todayAdmission: 'closed' })
   }
@@ -103,6 +108,7 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   if (!binding || !['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(correctMiss ? ['missed'] : [])].includes(binding.session.status)) return null
   const { session } = binding
   if (isDedicatedLearnCheck(session) && !session.hasCompactState) await promoteLearnSession(ctx, session)
+  if (!pilot && !observedRouteLoss) await observePilotTodayRouteLoss(ctx, userId)
   // Operational closure keeps the accepted content and assistance revision pinned.
   await patchLearnSession(ctx, session._id, { status, ...(status === 'missed' ? { missedAt: storedToday ? row.closeAt : now, auditReasonCode: 'session_expired' }
     : status === 'cancelled' ? { auditReasonCode: row.reasonCode ?? 'assessment_unavailable', ...(correctMiss ? { missedAt: undefined } : {}) } : {}) })
@@ -126,8 +132,11 @@ export async function deleteLearnCheckBatch(ctx: MutationCtx, userId: string, ro
         break
       }
     }
-    if (admitted) await transitionTodayAdmission(ctx, userId,
-      { kind: 'release', id: row._id, wake: reasonCode === 'account_deleted' ? false : undefined })
+    if (admitted) {
+      if (!hasStoredPilotScope(row)) await observePilotTodayRouteLoss(ctx, userId)
+      await transitionTodayAdmission(ctx, userId,
+        { kind: 'release', id: row._id, wake: reasonCode === 'account_deleted' ? false : undefined })
+    }
     await deleteLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id })
     await ctx.db.delete(row._id)
   }
@@ -347,6 +356,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   await recordPilotDeliveryWitness(ctx, bound)
   await retainLearnAssessmentPlanPin(ctx, { ...row, contextPins: boundPins }, { sourceSnapshotIds: [...sourceSnapshotIds] })
   await writeMeasurementOpportunityFact(ctx, assignment, bound)
+  if (!hasStoredPilotScope(bound) && !canvasSurface) await observePilotTodayRouteLoss(ctx, userId)
   return { kind: 'ready', sessionId, scheduledStartAt: row.openAt }
 }
 
