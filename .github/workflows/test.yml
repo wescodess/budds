@@ -233,6 +233,8 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm build
+      - name: Check production server bundle for ignored advisories
+        run: node scripts/check-ignored-audit-advisories.mjs --check-bundle dist/_worker.js --manifest package.json
       - name: Smoke render production Pages output
         timeout-minutes: 5
         run: node scripts/smoke-production.mjs
