@@ -411,7 +411,13 @@ async function deleteLearnV2Table<TableName extends LearnV2Table>(ctx: MutationC
   if (table === 'learnMeasurementReportRuns') return await deleteMeasurementReportRunsBatch(ctx, userId)
   if (table === 'learnJobs') {
     const jobs = await ctx.db.query('learnJobs').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
-    for (const row of jobs) await preserveAdaptiveProductReservationOnDeletion(ctx, row)
+    for (const row of jobs) {
+      await preserveAdaptiveProductReservationOnDeletion(ctx, row)
+      if (row.fallbackScheduledId) {
+        const scheduled = await ctx.db.system.get(row.fallbackScheduledId)
+        if (scheduled?.state.kind === 'pending') await ctx.scheduler.cancel(row.fallbackScheduledId)
+      }
+    }
     return await deleteRows(ctx, jobs)
   }
   // The schema guarantees this shared owner index for every listed V2 table;

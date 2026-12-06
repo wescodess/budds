@@ -12,7 +12,7 @@
     "initialSessionGenerationWorkflow": {
       "issue": "#656",
       "decision": "#644 item A2 (2026-12-03)",
-      "reason": "Completing lesson 1 cancels the pending 5-minute fallback and chains lesson 2 immediately in the same commit transaction; final persisted documents match dev verbatim while _scheduled_functions records the cancelled fallback plus chained dispatch.",
+      "reason": "Completing lesson 1 cancels the pending 5-minute fallback and chains lesson 2 immediately in the same commit transaction; final persisted document field payloads match dev verbatim while convex-test sequential ID allocation shifts because both jobs are inserted before scheduling, and _scheduled_functions records the cancelled fallback plus chained dispatch.",
       "expected": {
         "documents": "4d28545b56059aac2cb7cf4e079b7b8720731fdbc9a8d44b53869733b8e8d6a6",
         "scheduled": "7d0fc0a33372ac0b661bc2a3dce75093bbfac78fa722df954c23eafa4987d66b"

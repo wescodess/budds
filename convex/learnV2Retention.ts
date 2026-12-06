@@ -12,6 +12,7 @@ import {
   tombstonedSourceExternalKey,
 } from './lib/learnV2SourceSanitization'
 import { releaseSearchReservationClaims } from './learnV2Search'
+import { cancelPendingSessionContentFallback, dispatchFollowUpSessionContentJob } from './learnV2SessionContent'
 import { writeLearnActivityEvent } from './lib/learnAdaptiveEvents'
 import { initiateAdaptiveThreadDeletion } from './learnAdaptiveCommands'
 import { retainsSafeAdaptiveRejection } from './lib/learnAdaptiveReceiptPrivacy'
@@ -222,12 +223,26 @@ async function purgeDependentJob(ctx: MutationCtx, job: Doc<'learnJobs'>, source
       await patchLearnSession(ctx, session._id, { status: 'blocked', revision: session.revision + 1, auditReasonCode: 'evidence_unavailable' })
     }
   }
+  if (stopsGeneration && job.fallbackScheduledId) {
+    await cancelPendingSessionContentFallback(ctx, job.fallbackScheduledId)
+  }
   await ctx.db.patch(job._id, {
     ...(job.requestFingerprint ? { requestFingerprint: await digestLegacyFingerprint(job.requestFingerprint) } : {}),
     ...(scoringContinues ? {} : { checkpoint: undefined }),
     ...(terminal || scoringContinues ? {} : { status: 'blocked' as const, leaseToken: undefined, leaseExpiresAt: undefined, terminalReason: 'evidence_unavailable' }),
-    ...(stopsGeneration ? { revision: job.revision + 1, updatedAt: Date.now() } : {}),
+    ...(stopsGeneration ? {
+      revision: job.revision + 1,
+      updatedAt: Date.now(),
+      ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
+      ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
+    } : {}),
   })
+  if (stopsGeneration && job.followUpJobId) {
+    const followUp = await ctx.db.get(job.followUpJobId)
+    if (followUp && !await jobDependsOnSource(ctx, followUp, sourceSnapshotId)) {
+      await dispatchFollowUpSessionContentJob(ctx, job)
+    }
+  }
 }
 
 export const purgeLegacySourceCopies = internalMutation({

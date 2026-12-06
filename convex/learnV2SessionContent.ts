@@ -315,7 +315,21 @@ async function todayContentGate(ctx: QueryCtx | MutationCtx, studySessionId: Id<
   return { kind: 'teach', userId, content, assessment, lesson, pilotScoped: session.pilotScoped };
 }
 
-async function dispatchFollowUpSessionContentJob(ctx: MutationCtx, job: Doc<"learnJobs">) {
+export async function cancelPendingSessionContentFallback(
+  ctx: MutationCtx,
+  scheduledId: Id<"_scheduled_functions"> | undefined,
+): Promise<"canceled" | "in_progress" | "none"> {
+  if (!scheduledId) return "none";
+  const scheduled = await ctx.db.system.get(scheduledId);
+  if (scheduled?.state.kind === "inProgress") return "in_progress";
+  if (scheduled?.state.kind === "pending") {
+    await ctx.scheduler.cancel(scheduledId);
+    return "canceled";
+  }
+  return "none";
+}
+
+export async function dispatchFollowUpSessionContentJob(ctx: MutationCtx, job: Doc<"learnJobs">) {
   if (!job.followUpJobId || hasStoredPilotScope(job)) return;
   const followUp = await ctx.db.get(job.followUpJobId);
   if (
@@ -330,9 +344,11 @@ async function dispatchFollowUpSessionContentJob(ctx: MutationCtx, job: Doc<"lea
   )
     return;
   if (followUp.fallbackScheduledId) {
-    const scheduled = await ctx.db.system.get(followUp.fallbackScheduledId);
-    if (scheduled?.state.kind === "pending")
-      await ctx.scheduler.cancel(followUp.fallbackScheduledId);
+    const fallbackState = await cancelPendingSessionContentFallback(
+      ctx,
+      followUp.fallbackScheduledId,
+    );
+    if (fallbackState === "in_progress") return;
     await ctx.db.patch(followUp._id, { fallbackScheduledId: undefined });
   }
   await ctx.scheduler.runAfter(
