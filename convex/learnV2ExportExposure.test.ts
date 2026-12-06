@@ -10,6 +10,8 @@ import { PERSONAL_EXPORT_CONTENT_CASES, measurementExportFixture, seedExportCont
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { LINEAGE_EXPORT_FIELDS, seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { LEARN_MEASUREMENT_COLLECTIONS, LEARN_MEASUREMENT_STORAGE_MANIFEST } from '../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_TEACHING_FIELD_CLASSIFICATION } from './lib/learnV2TeachingFieldClassification'
+import { LEARN_TEACHING_MEMBERSHIP_VERSION } from './lib/learnV2TeachingEpochContract'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
@@ -219,3 +221,62 @@ test('a newly saved diagnostic invalidates the reusable inventory authorization 
   expect(refreshed).not.toBe(authorizationId)
   expect(JSON.stringify(await fixture.owner.query(api.dataExport.getUserDataPage, { ...page, authorizationId: refreshed }))).toContain(content.canary)
 })
+
+test.each(['baseline', 'treatment'] as const)(
+  'personal export withholds %s learnTeachingMembership, arm, epochId, and digest on metadata and collection pages',
+  async (arm) => {
+    expect(Object.keys(LEARN_TEACHING_FIELD_CLASSIFICATION)).toHaveLength(26)
+    for (const entry of Object.values(LEARN_TEACHING_FIELD_CLASSIFICATION)) {
+      expect(entry.export).toBe('withheld')
+    }
+    expect(PERSONAL_EXPORT_COLLECTIONS).not.toContain('users')
+
+    const t = convexTest(schema, modules)
+    const userIdentity = { ...identity, name: 'Export Learner', email: 'learner@example.com' }
+    const owner = t.withIdentity(userIdentity)
+    await owner.mutation(api.users.upsertUser, {})
+    const epochId = `withheld.${arm}.epoch.v1`
+    const digest = `sha256:${(arm === 'baseline' ? '1' : '2').repeat(64)}`
+    await t.run(async (ctx) => {
+      const user = (await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userIdentity.tokenIdentifier))
+        .unique())!
+      await ctx.db.patch(user._id, {
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm,
+          epochId,
+          digest,
+          boundAt: Date.now(),
+        },
+      })
+    })
+
+    const metadata = await owner.query(api.dataExport.getExportMetadata, {})
+    expect(metadata).toEqual({
+      userId: userIdentity.tokenIdentifier,
+      user: {
+        name: userIdentity.name,
+        email: userIdentity.email,
+      },
+    })
+    expect(Object.keys(metadata.user ?? {}).sort()).toEqual(['email', 'name'])
+
+    const authorizationId = await authorizeExport(owner)
+    const serializedPages: string[] = [JSON.stringify(metadata)]
+    for (const collection of PERSONAL_EXPORT_COLLECTIONS) {
+      const args = { authorizationId, paginationOpts: { cursor: null, numItems: 1 } }
+      const result = collection === 'learnResponseCommandReceipts'
+        ? await owner.mutation(api.dataExport.getResponseReceiptPage, args)
+        : await owner.query(api.dataExport.getUserDataPage, { ...args, collection })
+      serializedPages.push(JSON.stringify(result))
+    }
+
+    const joined = serializedPages.join('\n')
+    for (const withheld of ['learnTeachingMembership', LEARN_TEACHING_MEMBERSHIP_VERSION, epochId, digest]) {
+      expect(joined).not.toContain(withheld)
+    }
+  },
+  30_000,
+)

@@ -77,6 +77,7 @@ import type * as learnV2SearchActions from "../learnV2SearchActions.js";
 import type * as learnV2SessionContent from "../learnV2SessionContent.js";
 import type * as learnV2SourceActions from "../learnV2SourceActions.js";
 import type * as learnV2Sources from "../learnV2Sources.js";
+import type * as learnV2TeachingMembership from "../learnV2TeachingMembership.js";
 import type * as learnV2Today from "../learnV2Today.js";
 import type * as learnV2Upgrade from "../learnV2Upgrade.js";
 import type * as lib_accountDeletionTombstone from "../lib/accountDeletionTombstone.js";
@@ -188,6 +189,7 @@ declare const fullApi: ApiFromModules<{
   learnV2SessionContent: typeof learnV2SessionContent;
   learnV2SourceActions: typeof learnV2SourceActions;
   learnV2Sources: typeof learnV2Sources;
+  learnV2TeachingMembership: typeof learnV2TeachingMembership;
   learnV2Today: typeof learnV2Today;
   learnV2Upgrade: typeof learnV2Upgrade;
   "lib/accountDeletionTombstone": typeof lib_accountDeletionTombstone;
