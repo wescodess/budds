@@ -10369,3 +10369,302 @@ test('pins QUIZ_GRADING_MODE to null so quiz submission parity runs with rubric 
   })
   expect(observed).toEqual({ raw: undefined, enabled: false })
 })
+
+test('inertCharges preserves base-present proved builder extraRead for inertProof and assertInertReplay while failing closed', async () => {
+  const alreadyWrapped = fixtureEntry('baseBuilderInert', 'run', 'mutation')
+  const helperOnly = fixtureEntry('baseBuilderInert', 'helperOnly', 'mutation')
+  const entries = new Map<string, Registration>([[alreadyWrapped.id, alreadyWrapped], [helperOnly.id, helperOnly]])
+  const wrapperCode = [
+    `import { mutation as baseMutation } from './_generated/server'`,
+    `export const mutation = (def: any) => baseMutation(def)`,
+    `export const helper = () => 'ok'`,
+  ].join('\n')
+  const baseFiles: Record<string, string> = {
+    'convex/_generated/server.js': `${generatedFixture}export const mutation = d => d\n`,
+    [wrapperModule]: wrapperCode,
+    'convex/baseBuilderInert.ts': [
+      `import { mutation as baseMutation } from './_generated/server'`,
+      `import { mutation, helper } from './lib/capabilityWrapper'`,
+      `export const run = mutation({ args: {}, handler: async () => 'ok' })`,
+      `export const helperOnly = baseMutation({ args: {}, handler: async () => helper() })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(baseFiles, async (dir) => {
+    const proved = provedStatus(wrapperModule, ['mutation', 'helper'], { builders: { mutation: 'mutation' }, extraRead: wrapperRead })
+    const resolver = await dispositionResolver(dir, [], entries, {
+      baseRegistrations: entries,
+      proved,
+      baseSource: file => baseFiles[file],
+    })
+    // Base-present proved builder: delta charges() is empty (compareObservation requires exact parity),
+    // while inertCharges() retains the proved builder's zero-doc extraRead for single-observation inert checks.
+    expect(resolver.charges(alreadyWrapped)).toEqual([])
+    expect(resolver.inertCharges(alreadyWrapped)).toEqual([wrapperRead])
+    // Crossing only a non-builder export of a proved builder module does not grant the builder extraRead.
+    expect(resolver.inertCharges(helperOnly)).toEqual([])
+    // Unproved module grants no inertCharges.
+    const unprovedResolver = await dispositionResolver(dir, [], entries, {
+      baseRegistrations: entries,
+      proved: provedStatus(wrapperModule, [], { builders: { mutation: 'mutation' }, extraRead: wrapperRead }),
+      baseSource: file => baseFiles[file],
+    })
+    expect(unprovedResolver.inertCharges(alreadyWrapped)).toEqual([])
+  })
+
+  // Unit fail-closed checks on inertProof with zero-doc charges (disabled-error + scheduled-requires-auth)
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const reports = captured('report-discovery-disabled')
+  const chargedSource: ExtraRead = { component: '', source: 'learnPilotFolderTombstones.by_userId_and_provisionedOnly' }
+  const chargedZeroRead = { ...chargedSource, range: true, documents: 0, bytes: 0 }
+  const unchargedZeroRead = { component: '', source: 'learnPilotRetirementRows.by_rowId', range: true, documents: 0, bytes: 0 }
+  const emptyTombstoneRead = { component: '', source: 'accountDeletionJobs.by_userId', range: true, documents: 0, bytes: 0 }
+  const emptyOppRead = { component: '', source: 'learnAssessmentOpportunities.by_userId_and_contextPins_studySessionId', range: true, documents: 0, bytes: 0 }
+
+  const compatCase: Case = { id: 'compat-base-charged', entry: 'convex:learnV2Mastery:acceptCompatibilityMasterySubmission', mode: 'refusal', inertWhileOff: { reason: 'empty opportunity' } }
+  const compatObs: Observation = {
+    outcome: { kind: 'error', name: 'Error', value: 'Learn assessment opportunity unavailable' },
+    reads: [emptyTombstoneRead, emptyOppRead, chargedZeroRead],
+    outbound: [],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  }
+  const compatProof = inertProof({
+    item: { definition: compatCase, initial: reports.initial },
+    args: {},
+    observed: compatObs,
+    validator: undefined,
+    tables: liveMeasurementTables,
+    charges: [chargedSource],
+  })
+  expect(compatProof).toEqual({ kind: 'disabled-error', message: 'Learn assessment opportunity unavailable' })
+  for (const [label, reads, charges] of [
+    ['uncharged', [emptyTombstoneRead, emptyOppRead, chargedZeroRead], []],
+    ['non-zero docs', [emptyTombstoneRead, emptyOppRead, { ...chargedZeroRead, documents: 1 }], [chargedSource]],
+    ['non-zero bytes', [emptyTombstoneRead, emptyOppRead, { ...chargedZeroRead, bytes: 32 }], [chargedSource]],
+    ['non-range', [emptyTombstoneRead, emptyOppRead, { ...chargedZeroRead, range: false }], [chargedSource]],
+    ['over charge budget', [emptyTombstoneRead, emptyOppRead, chargedZeroRead, chargedZeroRead], [chargedSource]],
+    ['different uncharged table/index', [emptyTombstoneRead, emptyOppRead, unchargedZeroRead], [chargedSource]],
+    ['disallowed by_id charge', [emptyTombstoneRead, emptyOppRead, { component: '', source: 'learnPilotFolderTombstones.by_id', range: true, documents: 0, bytes: 0 }], [{ component: '', source: 'learnPilotFolderTombstones.by_id' }]],
+  ] as const) {
+    expect(() => inertProof({
+      item: { definition: compatCase, initial: reports.initial },
+      args: {},
+      observed: { ...compatObs, reads: [...reads] },
+      validator: undefined,
+      tables: liveMeasurementTables,
+      charges: [...charges],
+    }), `expected inertProof disabled-error to reject ${label}`).toThrow('inertWhileOff needs')
+  }
+
+  const schedCase: Case = { id: 'sched-base-charged', entry: 'scheduled:convex:learnV2Mastery:acceptCompatibilityMasterySubmission', mode: 'refusal', inertWhileOff: { reason: 'scheduled requires auth' } }
+  const schedObs: Observation = {
+    outcome: { kind: 'error', name: 'Error', value: 'Unauthenticated' },
+    reads: [chargedZeroRead],
+    outbound: [],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  }
+  const schedProof = inertProof({
+    item: { definition: schedCase, initial: reports.initial },
+    args: {},
+    observed: schedObs,
+    validator: undefined,
+    tables: liveMeasurementTables,
+    charges: [chargedSource],
+    scheduledRequiresAuth: () => undefined,
+  })
+  expect(schedProof).toEqual({ kind: 'scheduled-requires-auth' })
+  for (const [label, reads, charges] of [
+    ['uncharged', [chargedZeroRead], []],
+    ['non-zero docs', [{ ...chargedZeroRead, documents: 1 }], [chargedSource]],
+    ['non-zero bytes', [{ ...chargedZeroRead, bytes: 16 }], [chargedSource]],
+    ['non-range', [{ ...chargedZeroRead, range: false }], [chargedSource]],
+    ['over charge budget', [chargedZeroRead, chargedZeroRead], [chargedSource]],
+    ['different uncharged table/index', [unchargedZeroRead], [chargedSource]],
+    ['disallowed by_id charge', [{ component: '', source: 'learnPilotFolderTombstones.by_id', range: true, documents: 0, bytes: 0 }], [{ component: '', source: 'learnPilotFolderTombstones.by_id' }]],
+  ] as const) {
+    expect(() => inertProof({
+      item: { definition: schedCase, initial: reports.initial },
+      args: {},
+      observed: { ...schedObs, reads: [...reads] },
+      validator: undefined,
+      tables: liveMeasurementTables,
+      charges: [...charges],
+      scheduledRequiresAuth: () => undefined,
+    }), `expected inertProof scheduled-requires-auth to reject ${label}`).toThrow('inertWhileOff needs')
+  }
+})
+
+test('live pilotSpaceFunctions-wrapped mutations prove and replay inertWhileOff with base-present builder charges and fail closed on uncharged reads', async () => {
+  const unimport = await serverUnimportPromise
+  const proved = await getLiveProvedWrappers()
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const expectedCharge: ExtraRead = { component: '', source: 'learnPilotFolderTombstones.by_userId_and_provisionedOnly' }
+
+  // Capture-style graph (no baseSource) and check-style resolver (baseSource sees pilotSpaceFunctions already on dev)
+  const captureGraph = await dispositionResolver(repoRoot, [], registrations, { unimport, nitroRuntime, proved })
+  const checkResolver = await dispositionResolver(repoRoot, [], registrations, {
+    unimport,
+    nitroRuntime,
+    baseRegistrations: registrations,
+    proved,
+    baseSource: (file) => {
+      try { return readFileSync(join(repoRoot, file), 'utf8') }
+      catch { return undefined }
+    },
+  })
+
+  const identity = { name: 'Ordinary learner', tokenIdentifier: 'https://fixture.invalid|learner' }
+  const initial = await withCaseClock(async () => {
+    const t = live.head.backend()
+    return await backendState(t).snapshot()
+  })
+
+  const compatArgs: Record<string, JSONValue> = {
+    tokenIdentifier: identity.tokenIdentifier,
+    studySessionId: '19999studySessions',
+    expectedSessionRevision: 1,
+    expectedContentRevision: 1,
+    expectedPlanRecordRevision: 1,
+    expectedBlueprintRecordRevision: 1,
+    response: 'ordinary response',
+    confidence: 3,
+    idempotencyKey: 'compat-sentinel-key',
+  }
+  const calibArgs: Record<string, JSONValue> = {
+    tokenIdentifier: identity.tokenIdentifier,
+    blueprintRevisionId: '19999learnBlueprintRevisions',
+    objectiveId: '19999learnObjectives',
+    expectedBlueprintRecordRevision: 1,
+    expectedVoidRevision: 1,
+    response: 'ordinary response',
+    confidence: 3,
+    idempotencyKey: 'calib-sentinel-key',
+  }
+
+  // 1. Authenticated convex:learnV2Mastery:acceptCompatibilityMasterySubmission (disabled-error)
+  const compatEntry = registrations.get('convex:learnV2Mastery:acceptCompatibilityMasterySubmission')!
+  expect(checkResolver.charges(compatEntry)).toEqual([])
+  expect(captureGraph.inertCharges(compatEntry)).toEqual([expectedCharge])
+  expect(checkResolver.inertCharges(compatEntry)).toEqual([expectedCharge])
+  const compatDef: Case = {
+    id: 'live-compat-auth',
+    entry: compatEntry.id,
+    mode: 'refusal',
+    inertWhileOff: { reason: 'empty measurement opportunity on ordinary state' },
+  }
+  const compatObs = await executeFromSnapshot(live.head, compatDef, initial, { identity, args: compatArgs })
+  expect(compatObs.reads.some(r => r.source === expectedCharge.source && r.range && r.documents === 0 && r.bytes === 0)).toBe(true)
+  expect(() => inertProof({
+    item: { definition: compatDef, initial },
+    args: compatArgs,
+    observed: compatObs,
+    validator: live.head.validators.get(compatEntry.id),
+    tables: liveMeasurementTables,
+  })).toThrow('inertWhileOff needs')
+  const compatInert = inertProof({
+    item: { definition: compatDef, initial },
+    args: compatArgs,
+    observed: compatObs,
+    validator: live.head.validators.get(compatEntry.id),
+    tables: liveMeasurementTables,
+    charges: captureGraph.inertCharges(compatEntry),
+  })
+  expect(compatInert).toEqual({ kind: 'disabled-error', message: 'Learn assessment opportunity unavailable' })
+  const compatItem: CapturedCase = { definition: compatDef, initial, input: { identity, args: compatArgs }, base: compatObs, inert: compatInert }
+  expect(() => assertInertReplay({
+    item: compatItem,
+    actual: compatObs,
+    validator: live.head.validators.get(compatEntry.id),
+    tables: liveMeasurementTables,
+    charges: checkResolver.inertCharges(compatEntry),
+  })).not.toThrow()
+  expect(() => assertInertReplay({
+    item: compatItem,
+    actual: compatObs,
+    validator: live.head.validators.get(compatEntry.id),
+    tables: liveMeasurementTables,
+    charges: checkResolver.charges(compatEntry),
+  })).toThrow('disabled error changed')
+
+  // 2. Scheduled unauthenticated calls: both acceptCompatibilityMasterySubmission and acceptCalibrationSubmission
+  for (const [id, entryId, args] of [
+    ['live-compat-sched', 'scheduled:convex:learnV2Mastery:acceptCompatibilityMasterySubmission', compatArgs],
+    ['live-calib-sched', 'scheduled:convex:learnV2MapCalibration:acceptCalibrationSubmission', calibArgs],
+  ] as const) {
+    const entry = registrations.get(entryId)!
+    const target = functionTarget(entry, registrations)!
+    expect(checkResolver.charges(entry)).toEqual([])
+    expect(captureGraph.inertCharges(entry)).toEqual([expectedCharge])
+    expect(checkResolver.inertCharges(entry)).toEqual([expectedCharge])
+    const def: Case = { id, entry: entry.id, mode: 'refusal', inertWhileOff: { reason: 'scheduled call requires auth' } }
+    const obs = await executeFromSnapshot(live.head, def, initial, { args })
+    expect(obs.outcome).toEqual({ kind: 'error', name: 'Error', value: 'Unauthenticated' })
+    expect(obs.reads).toEqual([{ ...expectedCharge, range: true, documents: 0, bytes: 0 }])
+    expect(() => inertProof({
+      item: { definition: def, initial },
+      args,
+      observed: obs,
+      validator: live.head.validators.get(target.id),
+      tables: liveMeasurementTables,
+      scheduledRequiresAuth: () => captureGraph.scheduledRequiresAuth(entry),
+    })).toThrow('inertWhileOff needs')
+    const proof = inertProof({
+      item: { definition: def, initial },
+      args,
+      observed: obs,
+      validator: live.head.validators.get(target.id),
+      tables: liveMeasurementTables,
+      charges: captureGraph.inertCharges(entry),
+      scheduledRequiresAuth: () => captureGraph.scheduledRequiresAuth(entry),
+    })
+    expect(proof).toEqual({ kind: 'scheduled-requires-auth' })
+    const item: CapturedCase = { definition: def, initial, input: { args }, base: obs, inert: proof }
+    expect(() => assertInertReplay({
+      item,
+      actual: obs,
+      validator: live.head.validators.get(target.id),
+      tables: liveMeasurementTables,
+      charges: checkResolver.inertCharges(entry),
+      scheduledRequiresAuth: () => checkResolver.scheduledRequiresAuth(entry),
+    })).not.toThrow()
+    expect(() => assertInertReplay({
+      item,
+      actual: obs,
+      validator: live.head.validators.get(target.id),
+      tables: liveMeasurementTables,
+      charges: checkResolver.charges(entry),
+      scheduledRequiresAuth: () => checkResolver.scheduledRequiresAuth(entry),
+    })).toThrow('scheduled auth guard changed')
+  }
+
+  // 3. Fail-closed live check: empty tokenIdentifier triggers uncharged learnPilotRetirementRows.by_rowId read,
+  // which must be rejected by both inertProof and assertInertReplay.
+  const schedCompatEntry = registrations.get('scheduled:convex:learnV2Mastery:acceptCompatibilityMasterySubmission')!
+  const schedCompatTarget = functionTarget(schedCompatEntry, registrations)!
+  const emptyTokenArgs: Record<string, JSONValue> = { ...compatArgs, tokenIdentifier: '' }
+  const emptyTokenDef: Case = { id: 'live-compat-sched-empty-token', entry: schedCompatEntry.id, mode: 'refusal', inertWhileOff: { reason: 'scheduled requires auth' } }
+  const emptyTokenObs = await executeFromSnapshot(live.head, emptyTokenDef, initial, { args: emptyTokenArgs })
+  expect(emptyTokenObs.reads.some(r => r.source === 'learnPilotRetirementRows.by_rowId')).toBe(true)
+  expect(() => inertProof({
+    item: { definition: emptyTokenDef, initial },
+    args: emptyTokenArgs,
+    observed: emptyTokenObs,
+    validator: live.head.validators.get(schedCompatTarget.id),
+    tables: liveMeasurementTables,
+    charges: captureGraph.inertCharges(schedCompatEntry),
+    scheduledRequiresAuth: () => captureGraph.scheduledRequiresAuth(schedCompatEntry),
+  })).toThrow('inertWhileOff needs')
+  expect(() => assertInertReplay({
+    item: { definition: emptyTokenDef, initial, input: { args: emptyTokenArgs }, base: emptyTokenObs, inert: { kind: 'scheduled-requires-auth' } },
+    actual: emptyTokenObs,
+    validator: live.head.validators.get(schedCompatTarget.id),
+    tables: liveMeasurementTables,
+    charges: checkResolver.inertCharges(schedCompatEntry),
+    scheduledRequiresAuth: () => checkResolver.scheduledRequiresAuth(schedCompatEntry),
+  })).toThrow('scheduled auth guard changed')
+})
