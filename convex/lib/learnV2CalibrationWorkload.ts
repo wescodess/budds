@@ -45,6 +45,7 @@ import type {
   FollowUpWorkloadCapacityHook,
 } from './learnV2ApplicationAuthority'
 import { documentHasCurrentRevision, documentMatchesSnapshot } from './learnV2BackingSource'
+import { readLearnDedicatedCheckCapacity } from './learnV2FixedChecks'
 import {
   getScopedMasteryRecord,
   readScopedCalibrationRevocationState,
@@ -261,6 +262,16 @@ function matchesExpectedScope(
   return sameStoredTeachingRef(doc.teachingExecutionRef, targetRef)
 }
 
+function matchesExpectedObligationScope(
+  doc: Pick<Doc<'learnEarnedObligations'>, 'teachingEpochPin'> & { pilotScoped?: true },
+  learningVoid: Pick<Doc<'learningVoids'>, 'pilotScoped' | 'teachingExecutionRef'>,
+  expectedTeachingRef?: LearnTeachingExecutionRef,
+): boolean {
+  if (!samePilotScope(doc, learningVoid)) return false
+  const targetRef = expectedTeachingRef ?? learningVoid.teachingExecutionRef
+  return sameStoredTeachingRef(doc.teachingEpochPin, targetRef)
+}
+
 type EvidenceMemo = {
   sources: Map<Id<'learnSourceSnapshots'>, { available: boolean, source: Doc<'learnSourceSnapshots'> | null }>
   documents: Map<Id<'documents'>, Doc<'documents'> | null>
@@ -388,10 +399,11 @@ async function verifyCalibrationEvidenceLinksCurrent(
   ctx: DatabaseCtx,
   memo: EvidenceMemo,
   userId: string,
-  learningVoidId: Id<'learningVoids'>,
+  learningVoid: Pick<Doc<'learningVoids'>, '_id' | 'pilotScoped'>,
   responseId: Id<'learnResponses'>,
   attempt: Doc<'masteryAttempts'>,
 ): Promise<boolean> {
+  const learningVoidId = learningVoid._id
   const links = await ctx.db.query('learnResponseEvidenceLinks')
     .withIndex('by_userId_and_submissionId', q =>
       q.eq('userId', userId).eq('submissionId', responseId))
@@ -405,6 +417,7 @@ async function verifyCalibrationEvidenceLinksCurrent(
     if (
       link.userId !== userId
       || link.learningVoidId !== learningVoidId
+      || !samePilotScope(link, learningVoid)
       || link.evidenceStatus !== 'available'
       || link.invalidatedAt !== undefined
     ) {
@@ -470,12 +483,18 @@ async function verifyCalibrationEvidenceLinksCurrent(
   return verified
 }
 
+function isMeasurementCheckSession(session: Pick<Doc<'studySessions'>, 'assessmentPurpose'>): boolean {
+  return session.assessmentPurpose === 'measurement_cold' || session.assessmentPurpose === 'measurement_delayed'
+}
+
 async function readCompletedAndStartedLearningForObjective(
   ctx: DatabaseCtx,
   userId: string,
+  learningVoid: Pick<Doc<'learningVoids'>, 'pilotScoped' | 'teachingExecutionRef'>,
   blueprintRevisionId: Id<'learnBlueprintRevisions'>,
   objectiveId: Id<'learnObjectives'>,
   planRevisionCache: Map<Id<'studyPlanRevisions'>, Doc<'studyPlanRevisions'> | null>,
+  expectedTeachingExecutionRef?: LearnTeachingExecutionRef,
   excludeStudySessionId?: Id<'studySessions'>,
 ): Promise<{
   completedLearningMinutesInBlueprint: number
@@ -503,17 +522,24 @@ async function readCompletedAndStartedLearningForObjective(
     const session = await readLearnSessionFromOriginal(ctx, raw)
     if (!session || session.userId !== userId || session.primaryObjectiveId !== objectiveId) continue
     if (excludeStudySessionId !== undefined && session._id === excludeStudySessionId) continue
+    if (!matchesExpectedScope(session, learningVoid, expectedTeachingExecutionRef)) continue
+    if (isMeasurementCheckSession(session)) continue
 
     let planRev = planRevisionCache.get(session.studyPlanRevisionId)
     if (planRev === undefined) {
       planRev = await ctx.db.get(session.studyPlanRevisionId)
       planRevisionCache.set(session.studyPlanRevisionId, planRev)
     }
-    if (!planRev || planRev.userId !== userId || planRev.blueprintRevisionId !== blueprintRevisionId) {
+    if (
+      !planRev
+      || planRev.userId !== userId
+      || planRev.blueprintRevisionId !== blueprintRevisionId
+      || !matchesExpectedScope(planRev, learningVoid, expectedTeachingExecutionRef)
+    ) {
       continue
     }
 
-    // Count only learning placements in this blueprint, excluding reviews and calibration.
+    // Count only learning placements in this blueprint, excluding reviews, retained checks, and measurement checks.
     const isLearningPlacement = session.placementKind === undefined || session.placementKind === 'learning'
     if (!isLearningPlacement) continue
 
@@ -531,6 +557,117 @@ async function readCompletedAndStartedLearningForObjective(
   }
 
   return { completedLearningMinutesInBlueprint, hasStartedOrdinaryLearning }
+}
+
+export type BlueprintCompletedSessionCoverage = {
+  completedLearningByObjective: Array<{
+    objectiveId: string
+    completedMinutes: number
+    latestEndUtcMs: number
+  }>
+  completedReviewKeys: string[]
+  completedRetainedObjectiveIds: string[]
+}
+
+/**
+ * Bounded blueprint-scoped completed session coverage across prior plan revisions
+ * (excluding excludePlanRevisionId to avoid double counting with the active plan's
+ * existingSessions during reflow). Enforces symmetric pilot and teaching-epoch scope.
+ */
+export async function readBlueprintCompletedSessionCoverageForOwner(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: {
+    learningVoid: Doc<'learningVoids'>
+    blueprint: Doc<'learnBlueprintRevisions'>
+    objectiveIds: readonly Id<'learnObjectives'>[]
+    excludePlanRevisionId?: Id<'studyPlanRevisions'>
+    expectedTeachingExecutionRef?: LearnTeachingExecutionRef
+  },
+): Promise<BlueprintCompletedSessionCoverage> {
+  const { learningVoid, blueprint, objectiveIds, excludePlanRevisionId, expectedTeachingExecutionRef } = args
+  if (
+    learningVoid.userId !== userId
+    || blueprint.userId !== userId
+    || blueprint.learningVoidId !== learningVoid._id
+    || objectiveIds.length > LEARN_V2_PREREQUISITE_LIMITS.maximumObjectives
+  ) {
+    throw new Error('Completed session coverage scope is invalid')
+  }
+
+  const planRevisionCache = new Map<Id<'studyPlanRevisions'>, Doc<'studyPlanRevisions'> | null>()
+  const learningMinutesByObj = new Map<string, number>()
+  const learningLatestEndByObj = new Map<string, number>()
+  const completedReviewKeys = new Set<string>()
+  const completedRetainedObjectiveIds = new Set<string>()
+
+  for (const objectiveId of objectiveIds) {
+    const completedRaw = await ctx.db.query('studySessions')
+      .withIndex('by_userId_and_status_and_primaryObjectiveId', q =>
+        q.eq('userId', userId).eq('status', 'completed').eq('primaryObjectiveId', objectiveId))
+      .take(MAX_OBJECTIVE_SESSIONS_SCAN)
+
+    for (const raw of completedRaw) {
+      const session = await readLearnSessionFromOriginal(ctx, raw)
+      if (!session || session.userId !== userId || session.primaryObjectiveId !== objectiveId) continue
+      if (session.status !== 'completed') continue
+      if (excludePlanRevisionId !== undefined && session.studyPlanRevisionId === excludePlanRevisionId) continue
+      if (!matchesExpectedScope(session, learningVoid, expectedTeachingExecutionRef)) continue
+      if (isMeasurementCheckSession(session)) continue
+
+      let planRev = planRevisionCache.get(session.studyPlanRevisionId)
+      if (planRev === undefined) {
+        planRev = await ctx.db.get(session.studyPlanRevisionId)
+        planRevisionCache.set(session.studyPlanRevisionId, planRev)
+      }
+      if (
+        !planRev
+        || planRev.userId !== userId
+        || planRev.blueprintRevisionId !== blueprint._id
+        || !matchesExpectedScope(planRev, learningVoid, expectedTeachingExecutionRef)
+      ) {
+        continue
+      }
+
+      const objKey = String(objectiveId)
+      if (session.placementKind === undefined || session.placementKind === 'learning') {
+        const duration = typeof session.effectiveDurationMinutes === 'number' && Number.isSafeInteger(session.effectiveDurationMinutes)
+          ? Math.max(15, session.effectiveDurationMinutes)
+          : session.scheduledEndAt !== undefined
+            ? Math.max(15, Math.round((session.scheduledEndAt - session.scheduledStartAt) / 60_000))
+            : 15
+        const endAt = session.scheduledEndAt ?? (session.scheduledStartAt + duration * 60_000)
+        learningMinutesByObj.set(objKey, (learningMinutesByObj.get(objKey) ?? 0) + duration)
+        const prevEnd = learningLatestEndByObj.get(objKey) ?? Number.NEGATIVE_INFINITY
+        if (endAt > prevEnd) {
+          learningLatestEndByObj.set(objKey, endAt)
+        }
+      }
+      else if (session.placementKind === 'review' && session.placementId) {
+        const match = /:(\d+)$/.exec(session.placementId)
+        if (match) {
+          completedReviewKeys.add(`${objKey}:${match[1]}`)
+        }
+      }
+      else if (session.placementKind === 'retained_review') {
+        completedRetainedObjectiveIds.add(objKey)
+      }
+    }
+  }
+
+  const completedLearningByObjective = [...learningMinutesByObj.entries()]
+    .sort(([a], [b]) => binaryIdCompare(a, b))
+    .map(([objectiveId, completedMinutes]) => ({
+      objectiveId,
+      completedMinutes: Math.min(4800, completedMinutes),
+      latestEndUtcMs: learningLatestEndByObj.get(objectiveId)!,
+    }))
+
+  return {
+    completedLearningByObjective,
+    completedReviewKeys: [...completedReviewKeys].sort(),
+    completedRetainedObjectiveIds: [...completedRetainedObjectiveIds].sort(),
+  }
 }
 
 /**
@@ -572,6 +709,7 @@ export async function deriveCalibrationWorkloadForOwner(
     && !retiringPilot
     && learningVoid.status !== 'archived'
     && learningVoid.status !== 'failed'
+    && learningVoid.activeBlueprintRevisionId === blueprint._id
     && (blueprint.status === 'accepted' || blueprint.status === 'active')
     && matchesExpectedScope(blueprint, learningVoid, args.expectedTeachingExecutionRef),
   )
@@ -598,6 +736,9 @@ export async function deriveCalibrationWorkloadForOwner(
   if (rawObjectives.length === 0 || rawObjectives.length > LEARN_V2_PREREQUISITE_LIMITS.maximumObjectives) {
     throw new Error('Blueprint objectives are outside the bounded plan contract')
   }
+  if (unmaterializedObligations.length > 64 || materializedObligations.length > 64) {
+    throw new Error('Earned obligation tracking exceeds bounded contract')
+  }
 
   // Filter calibration attempts symmetrically by pilot & teaching epoch scope.
   const scopedCalAttempts = rawCalibrationAttempts.filter(attempt =>
@@ -617,13 +758,15 @@ export async function deriveCalibrationWorkloadForOwner(
     calAttemptsByObjective.set(key, list)
   }
 
-  // Active earned retained_check obligations indexed by objectiveId (real firstIndependentLocalDate only).
+  // Active earned retained_check obligations indexed by objectiveId (real firstIndependentLocalDate only),
+  // enforcing symmetric pilot and teaching-epoch scope.
   const retainedObligationByObjective = new Map<string, Doc<'learnEarnedObligations'>>()
   for (const obligation of [...unmaterializedObligations, ...materializedObligations]) {
     if (
       obligation.learningVoidId !== learningVoid._id
       || obligation.obligationKind !== 'retained_check'
       || !obligation.firstIndependentLocalDate
+      || !matchesExpectedObligationScope(obligation, learningVoid, args.expectedTeachingExecutionRef)
     ) {
       continue
     }
@@ -655,9 +798,11 @@ export async function deriveCalibrationWorkloadForOwner(
       readCompletedAndStartedLearningForObjective(
         ctx,
         userId,
+        learningVoid,
         blueprint._id,
         objective._id,
         planRevisionCache,
+        args.expectedTeachingExecutionRef,
         args.excludeStudySessionId,
       ),
     ])
@@ -732,24 +877,34 @@ export async function deriveCalibrationWorkloadForOwner(
         : null
       const hasAuthoritativeResponse = response !== null
 
-      let opportunityValid = true
-      if (response && latestCalAttempt.assessmentOpportunityId !== undefined) {
-        const opp = await ctx.db.get(latestCalAttempt.assessmentOpportunityId)
-        opportunityValid = Boolean(
-          opp
-          && opp.userId === userId
-          && opp.learningVoidId === learningVoid._id
-          && opp.blueprintRevisionId === blueprint._id
-          && opp.objectiveId === objective._id
-          && opp.purpose.kind === 'calibration'
-          && opp.submissionId === response._id
-          && opp.evidenceStatus === 'available'
-          && opp.invalidatedAt === undefined
-          && opp.phase !== 'invalid'
-          && opp.phase !== 'cancelled'
-          && opp.phase !== 'abandoned'
-          && matchesExpectedScope(opp, learningVoid, args.expectedTeachingExecutionRef),
-        )
+      let opportunityValid = false
+      if (response) {
+        const attemptOppId = latestCalAttempt.assessmentOpportunityId
+        const responseOppId = response.assessmentOpportunityId
+        if (attemptOppId !== undefined && responseOppId !== undefined && attemptOppId !== responseOppId) {
+          opportunityValid = false
+        }
+        else {
+          const oppId = attemptOppId ?? responseOppId
+          if (oppId !== undefined) {
+            const opp = await ctx.db.get(oppId)
+            opportunityValid = Boolean(
+              opp
+              && opp.userId === userId
+              && opp.learningVoidId === learningVoid._id
+              && opp.blueprintRevisionId === blueprint._id
+              && opp.objectiveId === objective._id
+              && opp.purpose.kind === 'calibration'
+              && opp.submissionId === response._id
+              && opp.evidenceStatus === 'available'
+              && opp.invalidatedAt === undefined
+              && opp.phase !== 'invalid'
+              && opp.phase !== 'cancelled'
+              && opp.phase !== 'abandoned'
+              && matchesExpectedScope(opp, learningVoid, args.expectedTeachingExecutionRef),
+            )
+          }
+        }
       }
 
       let executionValid = true
@@ -760,6 +915,9 @@ export async function deriveCalibrationWorkloadForOwner(
           && execution.userId === userId
           && execution.submissionId === response._id
           && execution.authoritativeAttemptId === latestCalAttempt._id
+          && execution.outcome === 'validated'
+          && execution.evidenceStatus === 'available'
+          && execution.invalidatedAt === undefined
           && matchesExpectedScope(execution, learningVoid, args.expectedTeachingExecutionRef),
         )
       }
@@ -853,7 +1011,7 @@ export async function deriveCalibrationWorkloadForOwner(
           ctx,
           evidenceMemo,
           userId,
-          learningVoid._id,
+          learningVoid,
           response._id,
           latestCalAttempt,
         )
@@ -1160,6 +1318,7 @@ export async function assertCalibrationWorkloadCurrent(
       '_id' | 'status' | 'placementKind' | 'scheduledStartAt' | 'scheduledEndAt' | 'effectiveDurationMinutes' | 'originalEstimatedMinutes' | 'workloadTreatment' | 'workloadProofAttemptId' | 'workloadExpiresAt'
     >
     pinnedWorkloadPin?: ObjectiveWorkloadPinV2
+    checkScheduledStartExpiry?: boolean
   },
 ): Promise<CalibrationWorkloadCurrentResult> {
   const derivation = await deriveCalibrationWorkloadForOwner(ctx, userId, {
@@ -1240,6 +1399,9 @@ export async function assertCalibrationWorkloadCurrent(
         if (args.asOfUtcMs >= sess.workloadExpiresAt) {
           reasons.push('calibration_credit_expired')
         }
+        if ((args.checkScheduledStartExpiry ?? true) && sess.scheduledStartAt >= sess.workloadExpiresAt) {
+          reasons.push('calibration_credit_expired')
+        }
         if (live.workload.expiresAtUtcMs !== null && sess.workloadExpiresAt !== live.workload.expiresAtUtcMs) {
           reasons.push('calibration_proof_mismatch')
         }
@@ -1262,22 +1424,44 @@ export async function assertCalibrationWorkloadCurrent(
     }
   }
 
-  const effectiveDurationMinutes = live.workload.treatment === 'calibration_compact'
+  const scheduledDuration = args.pinnedSession?.scheduledEndAt !== undefined
+    && args.pinnedSession.scheduledEndAt > args.pinnedSession.scheduledStartAt
+    ? Math.max(15, Math.round((args.pinnedSession.scheduledEndAt - args.pinnedSession.scheduledStartAt) / 60_000))
+    : null
+  const sessionPinnedStandard = args.pinnedSession !== undefined && (
+    args.pinnedSession.workloadTreatment === 'standard'
+    || (
+      live.workload.treatment === 'calibration_compact'
+      && live.workload.expiresAtUtcMs !== null
+      && args.pinnedSession.scheduledStartAt >= live.workload.expiresAtUtcMs
+    )
+    || (
+      args.pinnedSession.workloadTreatment === undefined
+      && args.pinnedSession.workloadProofAttemptId === undefined
+      && args.pinnedSession.workloadExpiresAt === undefined
+      && scheduledDuration !== null
+      && scheduledDuration !== LEARN_V2_CALIBRATION_COMPACT_MINUTES
+    )
+  )
+  const effectiveTreatment: LearnWorkloadTreatment = sessionPinnedStandard
+    ? 'standard'
+    : live.workload.treatment
+
+  const effectiveDurationMinutes = effectiveTreatment === 'calibration_compact'
     ? LEARN_V2_CALIBRATION_COMPACT_MINUTES
     : (args.pinnedSession?.effectiveDurationMinutes
-      ?? (args.pinnedSession?.scheduledEndAt !== undefined
-        ? Math.max(15, Math.round((args.pinnedSession.scheduledEndAt - args.pinnedSession.scheduledStartAt) / 60_000))
-        : Math.max(15, live.workload.effectiveMinutes)))
+      ?? scheduledDuration
+      ?? Math.max(15, live.workload.originalEstimatedMinutes))
 
   return {
     status: 'current',
     objectiveId: args.objectiveId,
-    treatment: live.workload.treatment,
+    treatment: effectiveTreatment,
     effectiveDurationMinutes,
     originalEstimatedMinutes: live.workload.originalEstimatedMinutes,
-    supportingAttemptId: live.supportingAttemptId,
-    proofDigest: live.workload.proofDigest,
-    expiresAtUtcMs: live.workload.expiresAtUtcMs,
+    supportingAttemptId: effectiveTreatment === 'calibration_compact' ? live.supportingAttemptId : null,
+    proofDigest: effectiveTreatment === 'calibration_compact' ? live.workload.proofDigest : null,
+    expiresAtUtcMs: effectiveTreatment === 'calibration_compact' ? live.workload.expiresAtUtcMs : null,
     workload: live.workload,
   }
 }
@@ -1729,6 +1913,16 @@ export function createCalibratedFollowUpCapacityHook(): FollowUpWorkloadCapacity
     ctx: MutationCtx,
     request: FollowUpPlacementCapacityRequest,
   ): Promise<FollowUpPlacementCapacityDecision> => {
+    if (request.plan.feasibility === 'infeasible') {
+      return { feasible: false, reasonCodes: ['plan_infeasible'] }
+    }
+    if (request.kind === 'retained_review') {
+      const dedicated = await readLearnDedicatedCheckCapacity(ctx, request.userId, request.plan, request.plan)
+      if (dedicated !== 'available') {
+        return { feasible: false, reasonCodes: ['retained_review_capacity_unmet'] }
+      }
+    }
+
     const stored = readStoredPlanSchedulingPreferences(request.plan.inputSnapshot)
     if (!stored) {
       return { feasible: false, reasonCodes: ['scheduling_preferences_unavailable'] }
@@ -1737,7 +1931,10 @@ export function createCalibratedFollowUpCapacityHook(): FollowUpWorkloadCapacity
     const activeSessions = await ctx.db.query('studySessions')
       .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
         q.eq('userId', request.userId).eq('studyPlanRevisionId', request.plan._id))
-      .take(MAX_OCCUPIED_SESSIONS_SCAN)
+      .take(MAX_OCCUPIED_SESSIONS_SCAN + 1)
+    if (activeSessions.length > MAX_OCCUPIED_SESSIONS_SCAN) {
+      return { feasible: false, reasonCodes: ['session_capacity_scan_overflow'] }
+    }
 
     const occupiedIntervals: OccupiedIntervalV2[] = []
     for (const raw of activeSessions) {

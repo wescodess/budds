@@ -742,4 +742,166 @@ describe('Phase D7 (#456): Shared calibration workload derivation & v2 obligatio
     expect(v1.status).toBe('feasible')
     expect(v1.placements.filter(p => p.kind === 'learning')).toHaveLength(3)
   })
+
+  test('P2-6 & P1-1: alternatives honor priorCompletedCoverage and run monotonic expiry drop on extend_deadline; priorCompletedCoverage prevents multi-reflow resurrection', () => {
+    // 1. P2-6 Part A: extend_deadline pushes compact objective B past its 30-day expiry ->
+    // monotonic expiry drop must expand B from 15m to 90m BEFORE computing earliestCompletionLocalDate!
+    // Calibration accepted 2030-11-05 14:00Z -> expires 2030-12-05 14:00Z (Thu 09:00 EST).
+    // Give 1 day/week (Thursdays 09:00-11:00 = 120m total, 102m usable after 15% buffer).
+    // Objective A (180m) consumes Nov 28 (90m) + Dec 5 (90m), pushing dependent compact B (90m -> 15m)
+    // to Dec 12 (AFTER Dec 5 expiry!). With tight deadline Dec 5, plan is infeasible.
+    // If extend_deadline did NOT drop B's expired compact credit, B would be 15m on Dec 12 (+3 review Dec 19, contingent Dec 19).
+    // With monotonic expiry drop on extend_deadline, B expands to 90m (3x30m on Dec 12), +1/+3 reviews push to Dec 19 -> Dec 26!
+    const standardA = toPin(deriveObjectiveWorkload({
+      objectiveId: 'obj-a',
+      blueprintRevisionId: BLUEPRINT_ID,
+      storedEstimateMinutes: 180,
+      preferredSessionMinutes: 30,
+      asOfUtcMs: BASE_NOW,
+      masteryState: 'unseen',
+      calibrationProof: null,
+    }), 0)
+    const compactB = toPin(deriveObjectiveWorkload({
+      objectiveId: 'obj-b',
+      blueprintRevisionId: BLUEPRINT_ID,
+      storedEstimateMinutes: 90,
+      preferredSessionMinutes: 30,
+      asOfUtcMs: BASE_NOW,
+      masteryState: 'provisionally_known',
+      calibrationProof: validProof({ objectiveId: 'obj-b', attemptId: 'att-b', acceptedAtUtcMs: BASE_ACCEPTED_AT }),
+    }), 1, ['obj-a'])
+
+    const thursdayOnly = [{ weekday: 4, start: '09:00', end: '11:00' }]
+    const infeasibleWithTightDeadline = scheduleStudyPlanV2(baseV2Input({
+      nowUtcMs: BASE_NOW,
+      startLocalDate: '2030-11-28',
+      targetLocalDate: '2030-12-05',
+      minRestMinutes: 0,
+      availability: thursdayOnly,
+      reviewIntervalsDays: [1, 3],
+      objectives: [standardA, compactB],
+    }))
+    expect(infeasibleWithTightDeadline.status).toBe('infeasible')
+    const extendAlt = infeasibleWithTightDeadline.alternatives.find(a => a.code === 'extend_deadline')
+    expect(extendAlt).toBeDefined()
+
+    // Compare against the true unconstrained schedule where B's expired compact credit is dropped to 90m!
+    const trueUnconstrained = scheduleStudyPlanV2(baseV2Input({
+      nowUtcMs: BASE_NOW,
+      startLocalDate: '2030-11-28',
+      targetLocalDate: null,
+      minRestMinutes: 0,
+      availability: thursdayOnly,
+      reviewIntervalsDays: [1, 3],
+      objectives: [standardA, compactB],
+    }))
+    expect(trueUnconstrained.status).toBe('feasible')
+    expect(trueUnconstrained.droppedExpiredCompactObjectiveIds).toEqual(['obj-b'])
+    expect(extendAlt?.code === 'extend_deadline' ? extendAlt.earliestCompletionLocalDate : null)
+      .toBe(trueUnconstrained.earliestCompletionLocalDate)
+
+    // 2. P1-1 & P2-6 Part B: priorCompletedCoverage prevents resurrecting completed learning/reviews/retained checks
+    // across multi-reflows AND is respected by infeasible alternative probes!
+    const completedA = toPin(deriveObjectiveWorkload({
+      objectiveId: 'obj-a',
+      blueprintRevisionId: BLUEPRINT_ID,
+      storedEstimateMinutes: 30,
+      preferredSessionMinutes: 30,
+      asOfUtcMs: BASE_NOW + 86_400_000,
+      masteryState: 'unseen',
+      hasStartedOrdinaryLearning: true,
+      completedLearningMinutesInBlueprint: 30,
+      calibrationProof: null,
+    }), 0)
+    const remainingB = toPin(deriveObjectiveWorkload({
+      objectiveId: 'obj-b',
+      blueprintRevisionId: BLUEPRINT_ID,
+      storedEstimateMinutes: 30,
+      preferredSessionMinutes: 30,
+      asOfUtcMs: BASE_NOW + 86_400_000,
+      masteryState: 'unseen',
+      calibrationProof: null,
+    }), 1, ['obj-a'])
+
+    const multiReflow = rebuildStudyPlanObligationsV2({
+      version: 'learn-v2.session-reflow-input.v2',
+      nowUtcMs: BASE_NOW + 86_400_000,
+      schedulingInput: baseV2Input({
+        nowUtcMs: BASE_NOW + 86_400_000,
+        startLocalDate: '2030-11-07',
+        targetLocalDate: '2030-12-06',
+        objectives: [completedA, remainingB],
+        retainedReviews: [{ objectiveId: 'obj-a', independentLocalDate: '2030-11-06', durationMinutes: 30 }],
+      }),
+      hasUnresolvedProtectedWork: false,
+      existingSessions: [],
+      priorCompletedCoverage: {
+        completedLearningByObjective: [{
+          objectiveId: 'obj-a',
+          completedMinutes: 30,
+          latestEndUtcMs: BASE_NOW + 12 * 3_600_000,
+        }],
+        completedReviewKeys: ['obj-a:1'],
+        completedRetainedObjectiveIds: ['obj-a'],
+      },
+    })
+    expect(multiReflow.status).toBe('feasible')
+    if (multiReflow.status !== 'feasible') throw new Error('Expected feasible multi-reflow')
+    expect(multiReflow.schedule.placements.filter(p => p.objectiveId === 'obj-a' && p.kind === 'learning')).toHaveLength(0)
+    expect(multiReflow.schedule.placements.filter(p => p.id === 'review:obj-a:1')).toHaveLength(0)
+    expect(multiReflow.schedule.placements.filter(p => p.objectiveId === 'obj-a' && p.kind === 'retained_review')).toHaveLength(0)
+    expect(multiReflow.schedule.placements.filter(p => p.id === 'review:obj-a:3')).toHaveLength(1)
+    expect(multiReflow.schedule.placements.filter(p => p.objectiveId === 'obj-b' && p.kind === 'learning')).toHaveLength(1)
+
+    // Infeasible alternative probe with priorCompletedCoverage computes exact completion date without scheduling completedA!
+    // Each Thursday 09:00-09:40 has 34m usable after 15% buffer (fits one 30m session or one 15m review per week).
+    const infeasiblePrior = rebuildStudyPlanObligationsV2({
+      version: 'learn-v2.session-reflow-input.v2',
+      nowUtcMs: BASE_NOW + 86_400_000,
+      schedulingInput: baseV2Input({
+        nowUtcMs: BASE_NOW + 86_400_000,
+        startLocalDate: '2030-11-07',
+        targetLocalDate: '2030-11-07',
+        availability: [{ weekday: 4, start: '09:00', end: '09:40' }],
+        reviewIntervalsDays: [1],
+        objectives: [completedA, remainingB],
+      }),
+      hasUnresolvedProtectedWork: false,
+      existingSessions: [],
+      priorCompletedCoverage: {
+        completedLearningByObjective: [{
+          objectiveId: 'obj-a',
+          completedMinutes: 30,
+          latestEndUtcMs: BASE_NOW + 12 * 3_600_000,
+        }],
+        completedReviewKeys: ['obj-a:1'],
+        completedRetainedObjectiveIds: ['obj-a'],
+      },
+    })
+    expect(infeasiblePrior.status).toBe('infeasible')
+    if (infeasiblePrior.status !== 'infeasible') throw new Error('Expected infeasible with priorCompletedCoverage')
+    // Without completedA, only remainingB (30m on Thu Nov 7 + 15m review on Thu Nov 14) needs scheduling!
+    const priorExtend = infeasiblePrior.alternatives.find(a => a.code === 'extend_deadline')
+    expect(priorExtend?.code === 'extend_deadline' ? priorExtend.earliestCompletionLocalDate : null).toBe('2030-11-14')
+
+    // Contrast without priorCompletedCoverage: scheduling completedA + remainingB pushes earliestCompletionLocalDate later!
+    const infeasibleWithoutPrior = rebuildStudyPlanObligationsV2({
+      version: 'learn-v2.session-reflow-input.v2',
+      nowUtcMs: BASE_NOW + 86_400_000,
+      schedulingInput: baseV2Input({
+        nowUtcMs: BASE_NOW + 86_400_000,
+        startLocalDate: '2030-11-07',
+        targetLocalDate: '2030-11-07',
+        availability: [{ weekday: 4, start: '09:00', end: '09:40' }],
+        reviewIntervalsDays: [1],
+        objectives: [completedA, remainingB],
+      }),
+      hasUnresolvedProtectedWork: false,
+      existingSessions: [],
+    })
+    expect(infeasibleWithoutPrior.status).toBe('infeasible')
+    if (infeasibleWithoutPrior.status !== 'infeasible') throw new Error('Expected infeasible without prior coverage')
+    const withoutPriorExtend = infeasibleWithoutPrior.alternatives.find(a => a.code === 'extend_deadline')
+    expect(withoutPriorExtend?.code === 'extend_deadline' ? withoutPriorExtend.earliestCompletionLocalDate : null).toBe('2030-11-28')
+  })
 })

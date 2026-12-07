@@ -77,6 +77,7 @@ import {
   isV2CalibratedPlanRevision,
   parseStoredV2ScheduleResult,
   projectSafeV2PlanSnapshot,
+  readBlueprintCompletedSessionCoverageForOwner,
   readStoredPlanSchedulingPreferences,
   resolveAuthoritativeSessionWorkloadForOwner,
   validatePinnedCompactWorkloadAgainstLive,
@@ -208,7 +209,7 @@ function buildV2MaterializedSessionFields(params: {
   const followUpReason: LearnV2FollowUpReason = !isLearning
     ? 'scheduled_review'
     : isRemediation
-      ? 'prerequisite_remediation'
+      ? (derived?.hasRevokingOutcome ? 'scored_remediation' : 'prerequisite_remediation')
       : teachingPurpose === 'continuing_lesson'
         ? 'continuation'
         : 'initial_sequence'
@@ -801,9 +802,13 @@ async function computeV2PlanDraft(
     || v2Result.droppedExpiredCompactObjectiveIds.length > 0
   const progressionChangeReason = params.inheritedProgressionChangeReason
     ?? (hasWorkloadChange ? 'calibration_workload_changed' as const : undefined)
+  const persistedV2Input = {
+    ...v2Input,
+    objectives: v2Result.workloadPins,
+  }
   return {
     derivation,
-    v2Input,
+    v2Input: persistedV2Input,
     v2Result,
     workloadProofDigest,
     compactObjectiveCount,
@@ -1057,6 +1062,15 @@ async function executeV2ReflowPlan(
     expectedTeachingExecutionRef: params.teachingExecutionRef,
   })
 
+  const priorCompletedCoverage = await readBlueprintCompletedSessionCoverageForOwner(ctx, userId, {
+    learningVoid,
+    blueprint,
+    objectiveIds: liveDerivation.objectives.map(entry => entry.objective._id),
+    excludePlanRevisionId: plan._id,
+    expectedTeachingExecutionRef: params.teachingExecutionRef,
+  })
+  const priorCompletedRetainedSet = new Set(priorCompletedCoverage.completedRetainedObjectiveIds)
+
   const extraRetainedReviews: Array<{ objectiveId: string, independentLocalDate: string, durationMinutes?: number }> = []
   for (const obligation of activeObligations) {
     if (obligation.obligationKind === 'retained_check' && obligation.firstIndependentLocalDate) {
@@ -1066,14 +1080,26 @@ async function executeV2ReflowPlan(
       })
     }
   }
-  for (const storedRetained of storedPrefs.rawV2?.retainedReviews ?? storedPrefs.rawV1?.retainedReviews ?? []) {
-    extraRetainedReviews.push({
-      objectiveId: storedRetained.objectiveId,
-      independentLocalDate: storedRetained.independentLocalDate,
-      ...('durationMinutes' in storedRetained && storedRetained.durationMinutes !== undefined
-        ? { durationMinutes: storedRetained.durationMinutes }
-        : {}),
-    })
+  // Never re-inject settled v2 retainedReviews from stale inputSnapshot; only carry forward
+  // legacy v1 retainedReviews when the objective is still active and unsettled.
+  if (storedPrefs.version === 'v1') {
+    for (const storedRetained of storedPrefs.rawV1?.retainedReviews ?? []) {
+      const derivedObj = liveDerivation.byObjectiveId.get(storedRetained.objectiveId)
+      const masteryState = derivedObj?.masteryRecord?.state
+      if (
+        !derivedObj
+        || masteryState === 'retained'
+        || masteryState === 'needs_review'
+        || derivedObj.hasRevokingOutcome
+        || priorCompletedRetainedSet.has(storedRetained.objectiveId)
+      ) {
+        continue
+      }
+      extraRetainedReviews.push({
+        objectiveId: storedRetained.objectiveId,
+        independentLocalDate: storedRetained.independentLocalDate,
+      })
+    }
   }
 
   const baseV2Input = buildV2SchedulingInputFromDerivation(
@@ -1165,6 +1191,7 @@ async function executeV2ReflowPlan(
     })),
     affectedObjectiveIds: [...affectedObjectiveIds].sort(),
     occupiedIntervals,
+    priorCompletedCoverage,
   })
 
   if (rebuild.status === 'deferred') {
@@ -1232,7 +1259,11 @@ async function executeV2ReflowPlan(
     blueprintRecordRevision: plan.blueprintRecordRevision,
     schedulerVersion: LEARN_V2_SCHEDULER_V2_VERSION,
     timezone: v2Input.timezone,
-    inputSnapshot: JSON.stringify(v2Input),
+    inputSnapshot: JSON.stringify({
+      ...v2Input,
+      objectives: rebuild.workloadPins,
+      contingentDelayedObligations: baseV2Input.contingentDelayedObligations,
+    }),
     resultSnapshot: JSON.stringify(rebuild),
     feasibility: 'feasible',
     ...(params.teachingExecutionRef ? { teachingExecutionRef: params.teachingExecutionRef } : {}),
@@ -1270,6 +1301,7 @@ async function executeV2ReflowPlan(
   }> = []
   const sessionIdRemap = new Map<Id<'studySessions'>, Id<'studySessions'>>()
   const remappedSessionWindows = new Map<Id<'studySessions'>, { startAt: number, endAt: number }>()
+  const newRetainedByObjective = new Map<string, { sessionId: Id<'studySessions'>, startAt: number, endAt: number }>()
   const changedSessionIds: string[] = []
   const preservedSessionIds: string[] = []
   const changedSessionIdSet = new Set<string>()
@@ -1342,6 +1374,14 @@ async function executeV2ReflowPlan(
       ...(params.teachingExecutionRef ? { teachingExecutionRef: params.teachingExecutionRef } : {}),
     })
 
+    if (placement.kind === 'retained_review' && !newRetainedByObjective.has(placement.objectiveId)) {
+      newRetainedByObjective.set(placement.objectiveId, {
+        sessionId: successorSessionId,
+        startAt: placement.startUtcMs,
+        endAt: placement.endUtcMs,
+      })
+    }
+
     if (matchingOld) {
       sessionIdRemap.set(matchingOld._id, successorSessionId)
       remappedSessionWindows.set(successorSessionId, { startAt: placement.startUtcMs, endAt: placement.endUtcMs })
@@ -1356,12 +1396,36 @@ async function executeV2ReflowPlan(
     }
 
     if (status === 'planned') {
+      let effectiveWorkloadBinding: SessionWorkloadQueueBinding = derivedFields.workloadBinding
+      if (preserveStoredProgression && matchingOld) {
+        const preservedPurpose = matchingOld.teachingPurpose ?? derivedFields.workloadBinding.purpose
+        const preservedFollowUp = matchingOld.followUpReason ?? derivedFields.workloadBinding.followUpReason
+        const rawTreatment = matchingOld.workloadTreatment ?? derivedFields.workloadBinding.workloadTreatment
+        const hasValidCompactProof = matchingOld.workloadProofAttemptId !== undefined
+          && matchingOld.workloadExpiresAt !== undefined
+        const preservedTreatment: 'standard' | 'calibration_compact' = (
+          preservedPurpose === 'remediation' || !hasValidCompactProof
+        ) && rawTreatment === 'calibration_compact'
+          ? 'standard'
+          : rawTreatment
+        effectiveWorkloadBinding = {
+          purpose: preservedPurpose,
+          followUpReason: preservedFollowUp,
+          workloadTreatment: preservedTreatment,
+          effectiveDurationMinutes: matchingOld.effectiveDurationMinutes ?? derivedFields.workloadBinding.effectiveDurationMinutes,
+          originalEstimatedMinutes: matchingOld.originalEstimatedMinutes ?? derivedFields.workloadBinding.originalEstimatedMinutes,
+          workloadProofAttemptId: preservedTreatment === 'calibration_compact' ? (matchingOld.workloadProofAttemptId ?? null) : null,
+          workloadProofDigest: preservedTreatment === 'calibration_compact' ? derivedFields.workloadBinding.workloadProofDigest : null,
+          workloadExpiresAt: preservedTreatment === 'calibration_compact' ? (matchingOld.workloadExpiresAt ?? null) : null,
+          basisAttemptId: matchingOld.basisAttemptId ?? null,
+        }
+      }
       generationCandidates.push({
         id: successorSessionId,
         objectiveId,
         revision,
         scheduledStartAt: placement.startUtcMs,
-        workloadBinding: derivedFields.workloadBinding,
+        workloadBinding: effectiveWorkloadBinding,
       })
     }
   }
@@ -1431,6 +1495,24 @@ async function executeV2ReflowPlan(
     })
     const pilotCtx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
     for (const obligation of activeObligations) {
+      if (obligation.status === 'earned_unmaterialized' && obligation.obligationKind === 'retained_check') {
+        const newRetained = newRetainedByObjective.get(String(obligation.objectiveId))
+        if (!newRetained) continue
+        assertRemappedObligationWindow({
+          learningVoidId: learningVoid._id,
+          expectedGuardRevision,
+          obligation,
+          window: { startAt: newRetained.startAt, endAt: newRetained.endAt },
+        })
+        const rebound = await materializeEarnedObligation(pilotCtx, {
+          userId,
+          obligationId: obligation._id,
+          studySessionId: newRetained.sessionId,
+          now,
+        })
+        expectedGuardRevision = rebound.guardRevision
+        continue
+      }
       if (obligation.status !== 'materialized' || !obligation.studySessionId) continue
       const remappedSessionId = sessionIdRemap.get(obligation.studySessionId)
       if (!remappedSessionId) {

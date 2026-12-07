@@ -1265,7 +1265,11 @@ function runSingleSchedulePassV2(
       throw new Error('Contingent delayed obligation identities must be unique')
     }
     seenContingentObjectiveIds.add(contingent.objectiveId)
-    if (retainedObjectiveIds.has(contingent.objectiveId) || (objective.supersededByMastery && objective.effectiveMinutes === 0)) {
+    if (
+      retainedObjectiveIds.has(contingent.objectiveId)
+      || completedRetainedObjectiveIds.has(contingent.objectiveId)
+      || (objective.supersededByMastery && objective.effectiveMinutes === 0)
+    ) {
       reconciledContingentObjectiveIds.push(contingent.objectiveId)
       continue
     }
@@ -1557,8 +1561,18 @@ function runSingleSchedulePassV2(
         ...(droppedExpiredCompactObjectiveIds.length > 0 ? ['expired_compact_credit_dropped'] : []),
       ]
 
+  const alternativePassOptions: SchedulePassOptionsV2 = {
+    occupiedIntervals,
+    completedLearningByObjective,
+    completedReviewKeys,
+    completedRetainedObjectiveIds,
+  }
   const extension = includeAlternatives && targetDate && !feasible
-    ? runSingleSchedulePassV2({ ...parsed, targetLocalDate: null }, activeObjectives, false, droppedExpiredCompactObjectiveIds, { occupiedIntervals })
+    ? scheduleStudyPlanV2Internal(
+        { ...parsed, objectives: [...activeObjectives], targetLocalDate: null },
+        alternativePassOptions,
+        false,
+      )
     : null
   const fallbackCompletionDate = extension?.status === 'feasible' && extension.earliestCompletionLocalDate
     ? extension.earliestCompletionLocalDate
@@ -1576,7 +1590,11 @@ function runSingleSchedulePassV2(
         if (!end) break
         const availability = parsed.availability.map((candidate, index) => index === windowIndex ? { ...candidate, end } : candidate)
         try {
-          const probe = runSingleSchedulePassV2({ ...parsed, availability }, activeObjectives, false, droppedExpiredCompactObjectiveIds, { occupiedIntervals })
+          const probe = scheduleStudyPlanV2Internal(
+            { ...parsed, availability, objectives: [...activeObjectives] },
+            alternativePassOptions,
+            false,
+          )
           if (probe.status !== 'feasible') continue
           const candidate = {
             code: 'add_availability' as const,
@@ -1604,12 +1622,16 @@ function runSingleSchedulePassV2(
     if (bestAvailability) alternatives.push(bestAvailability)
     if (
       parsed.sessionMinutes > MIN_SESSION_MINUTES
-      && runSingleSchedulePassV2({ ...parsed, sessionMinutes: MIN_SESSION_MINUTES }, activeObjectives, false, droppedExpiredCompactObjectiveIds, { occupiedIntervals }).status === 'feasible'
+      && scheduleStudyPlanV2Internal(
+        { ...parsed, sessionMinutes: MIN_SESSION_MINUTES, objectives: [...activeObjectives] },
+        alternativePassOptions,
+        false,
+      ).status === 'feasible'
     ) {
       alternatives.push({ code: 'shorten_sessions_increase_cadence', sessionMinutes: MIN_SESSION_MINUTES })
     }
     const optional = activeObjectives
-      .filter(row => row.priority === 'optional_enrichment')
+      .filter(row => row.priority === 'optional_enrichment' && !completedLearningByObjective.has(row.id))
       .sort((a, b) => b.effectiveMinutes - a.effectiveMinutes || b.order - a.order || a.id.localeCompare(b.id))
     const removedIds: string[] = []
     for (const objective of optional) {
@@ -1620,12 +1642,10 @@ function runSingleSchedulePassV2(
       const remainingContingent = parsed.contingentDelayedObligations.filter(row => !removedIds.includes(row.objectiveId))
       if (
         remainingObjectives.length > 0
-        && runSingleSchedulePassV2(
-          { ...parsed, contingentDelayedObligations: remainingContingent },
-          remainingObjectives,
+        && scheduleStudyPlanV2Internal(
+          { ...parsed, objectives: remainingObjectives, contingentDelayedObligations: remainingContingent },
+          alternativePassOptions,
           false,
-          droppedExpiredCompactObjectiveIds,
-          { occupiedIntervals },
         ).status === 'feasible'
       ) {
         alternatives.push({ code: 'remove_lower_priority_objectives', objectiveIds: [...removedIds].sort() })
@@ -1633,7 +1653,11 @@ function runSingleSchedulePassV2(
       }
     }
     const reducibleTotal = activeObjectives.reduce(
-      (sum, row) => sum + (row.supersededByMastery ? 0 : Math.max(0, row.effectiveMinutes - MIN_SESSION_MINUTES)),
+      (sum, row) => sum + (
+        row.supersededByMastery || row.treatment === 'calibration_compact' || completedLearningByObjective.has(row.id)
+          ? 0
+          : Math.max(0, row.effectiveMinutes - MIN_SESSION_MINUTES)
+      ),
       0,
     )
     const missing = Math.max(MIN_SESSION_MINUTES, parsed.sessionMinutes, requiredMinutes - netUsableMinutes)
@@ -1642,14 +1666,18 @@ function runSingleSchedulePassV2(
       const reducedObjectives = [...activeObjectives]
         .sort((a, b) => b.order - a.order || b.id.localeCompare(a.id))
         .map((objective) => {
-          if (objective.supersededByMastery || objective.treatment === 'calibration_compact') return objective
+          if (objective.supersededByMastery || objective.treatment === 'calibration_compact' || completedLearningByObjective.has(objective.id)) return objective
           const reduction = Math.min(remaining, Math.max(0, objective.effectiveMinutes - MIN_SESSION_MINUTES))
           remaining -= reduction
           return { ...objective, effectiveMinutes: objective.effectiveMinutes - reduction }
         })
       if (
         remaining === 0
-        && runSingleSchedulePassV2(parsed, reducedObjectives, false, droppedExpiredCompactObjectiveIds, { occupiedIntervals }).status === 'feasible'
+        && scheduleStudyPlanV2Internal(
+          { ...parsed, objectives: reducedObjectives },
+          alternativePassOptions,
+          false,
+        ).status === 'feasible'
       ) {
         alternatives.push({ code: 'reduce_depth', minutesToRemove: removed })
         break
@@ -1678,6 +1706,7 @@ function runSingleSchedulePassV2(
 function scheduleStudyPlanV2Internal(
   parsed: z.output<typeof studyPlanSchedulingInputV2Schema>,
   options: SchedulePassOptionsV2 = {},
+  includeAlternatives = true,
 ): StudyPlanScheduleResultV2 {
   for (const objective of parsed.objectives) assertObjectiveSchedulePinV2(objective)
   let activeObjectives = parsed.objectives.map(objective => ({ ...objective }))
@@ -1703,7 +1732,7 @@ function scheduleStudyPlanV2Internal(
     }
 
     if (expiredIds.size === 0) {
-      if (result.status === 'feasible') return result
+      if (result.status === 'feasible' || !includeAlternatives) return result
       return runSingleSchedulePassV2(parsed, activeObjectives, true, droppedExpiredCompactObjectiveIds, activeOptions)
     }
 
@@ -1727,12 +1756,16 @@ function scheduleStudyPlanV2Internal(
         ...activeOptions,
         pinnedPlacements: activeOptions.pinnedPlacements.filter(p => !expiredIds.has(p.objectiveId)),
         pinnedLearningObjectiveIds: new Set([...(activeOptions.pinnedLearningObjectiveIds ?? [])].filter(id => !expiredIds.has(id))),
-        pinnedReviewKeys: new Set([...(activeOptions.pinnedReviewKeys ?? [])].filter(key => !expiredIds.has(key.split(':')[0] ?? ''))),
+        pinnedReviewKeys: new Set([...(activeOptions.pinnedReviewKeys ?? [])].filter((key) => {
+          const sep = key.lastIndexOf(':')
+          const objId = sep >= 0 ? key.slice(0, sep) : key
+          return !expiredIds.has(objId)
+        })),
       }
     }
   }
 
-  return runSingleSchedulePassV2(parsed, activeObjectives, true, droppedExpiredCompactObjectiveIds, activeOptions)
+  return runSingleSchedulePassV2(parsed, activeObjectives, includeAlternatives, droppedExpiredCompactObjectiveIds, activeOptions)
 }
 
 export function scheduleStudyPlanV2(input: StudyPlanSchedulingInputV2): StudyPlanScheduleResultV2 {
@@ -1776,6 +1809,15 @@ export const studySessionReflowInputV2Schema = z.strictObject({
     startUtcMs: schedulingTimestampSchema,
     endUtcMs: schedulingTimestampSchema,
   })).max(128).optional(),
+  priorCompletedCoverage: z.strictObject({
+    completedLearningByObjective: z.array(z.strictObject({
+      objectiveId: schedulingIdSchema,
+      completedMinutes: z.number().int().min(1).max(4800),
+      latestEndUtcMs: schedulingTimestampSchema,
+    })).max(15).default([]),
+    completedReviewKeys: z.array(z.string().min(3).max(160)).max(240).default([]),
+    completedRetainedObjectiveIds: z.array(schedulingIdSchema).max(15).default([]),
+  }).optional(),
 })
 
 export type StudySessionReflowInputV2 = z.input<typeof studySessionReflowInputV2Schema>
@@ -1812,6 +1854,8 @@ function buildUnaffectedRetentionCandidate(
   schedulingInput: z.output<typeof studyPlanSchedulingInputV2Schema>,
   occupiedIntervals: readonly OccupiedIntervalV2[],
   completedLearningByObjective: ReadonlyMap<string, { localDate: string, endUtcMs: number }>,
+  completedReviewKeys: ReadonlySet<string>,
+  completedRetainedObjectiveIds: ReadonlySet<string>,
 ): {
   pinnedPlacements: StudyPlacementV2[]
   pinnedLearningObjectiveIds: Set<string>
@@ -1964,11 +2008,19 @@ function buildUnaffectedRetentionCandidate(
       if (s.kind === 'review') {
         const match = /:(\d+)$/.exec(s.placementId)
         const parsedDays = match ? Number(match[1]) : Number.NaN
-        if (!Number.isSafeInteger(parsedDays) || !uniqueReviewIntervals.includes(parsedDays)) {
+        if (
+          !Number.isSafeInteger(parsedDays)
+          || !uniqueReviewIntervals.includes(parsedDays)
+          || completedReviewKeys.has(`${objective.id}:${parsedDays}`)
+        ) {
           objValid = false
           break
         }
         reviewIntervalDays = parsedDays
+      }
+      if (s.kind === 'retained_review' && completedRetainedObjectiveIds.has(objective.id)) {
+        objValid = false
+        break
       }
       const obligationKind: ObligationKindV2 = s.kind === 'retained_review'
         ? 'earned_retained_review'
@@ -2106,13 +2158,24 @@ export function rebuildStudyPlanObligationsV2(input: StudySessionReflowInputV2):
     .map(session => session.id)
     .sort()
 
-  // Derive completed learning/review/retained coverage from immutable completed sessions
-  // (never skipping remediation objectives that need restored teaching after a failed/assisted outcome).
+  // Derive completed learning/review/retained coverage from prior blueprint plan revisions
+  // AND current immutable completed sessions (never skipping remediation objectives that need
+  // restored teaching after a failed/assisted outcome).
   const completedLearningByObjective = new Map<string, { localDate: string, endUtcMs: number }>()
-  const completedReviewKeys = new Set<string>()
-  const completedRetainedObjectiveIds = new Set<string>()
+  const completedReviewKeys = new Set<string>(parsed.priorCompletedCoverage?.completedReviewKeys ?? [])
+  const completedRetainedObjectiveIds = new Set<string>(parsed.priorCompletedCoverage?.completedRetainedObjectiveIds ?? [])
   const completedLearningMinutesByObj = new Map<string, number>()
   const completedLearningEndByObj = new Map<string, number>()
+  for (const prior of parsed.priorCompletedCoverage?.completedLearningByObjective ?? []) {
+    completedLearningMinutesByObj.set(
+      prior.objectiveId,
+      (completedLearningMinutesByObj.get(prior.objectiveId) ?? 0) + prior.completedMinutes,
+    )
+    const prevEnd = completedLearningEndByObj.get(prior.objectiveId) ?? Number.NEGATIVE_INFINITY
+    if (prior.latestEndUtcMs > prevEnd) {
+      completedLearningEndByObj.set(prior.objectiveId, prior.latestEndUtcMs)
+    }
+  }
   for (const session of parsed.existingSessions) {
     if (session.status !== 'completed') continue
     if (session.kind === 'learning' && session.scheduledStartAt !== undefined && session.scheduledEndAt !== undefined) {
@@ -2153,7 +2216,14 @@ export function rebuildStudyPlanObligationsV2(input: StudySessionReflowInputV2):
   }
 
   // Pass 1: try retaining feasible unaffected future placements at their original timestamps.
-  const retention = buildUnaffectedRetentionCandidate(parsed, schedulingInputV2, occupiedIntervals, completedLearningByObjective)
+  const retention = buildUnaffectedRetentionCandidate(
+    parsed,
+    schedulingInputV2,
+    occupiedIntervals,
+    completedLearningByObjective,
+    completedReviewKeys,
+    completedRetainedObjectiveIds,
+  )
   if (retention.pinnedPlacements.length > 0) {
     const pinnedSchedule = scheduleStudyPlanV2Internal(schedulingInputV2, {
       ...completedOptions,

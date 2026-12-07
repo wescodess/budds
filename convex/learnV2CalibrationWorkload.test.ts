@@ -28,7 +28,7 @@ import {
   verifySessionGenerationQueueBinding,
 } from './lib/learnV2CalibrationWorkload'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
-import { ensureInitialVoidReplacementGuard } from './lib/learnV2RevisionReplacement'
+import { ensureInitialVoidReplacementGuard, registerEarnedObligation } from './lib/learnV2RevisionReplacement'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import {
   computeLearnTeachingEpochDigest,
@@ -1218,7 +1218,7 @@ describe('Phase D7 (#456): Calibrated plans & restoration end-to-end Convex inte
     for (const s of aRestored) {
       expect(s.schedulingPriority).toBe('prerequisite_remediation')
       expect(s.teachingPurpose).toBe('remediation')
-      expect(s.followUpReason).toBe('prerequisite_remediation')
+      expect(s.followUpReason).toBe('scored_remediation')
       expect(s.basisAttemptId).toBe(failedAttemptA)
       expect(s.workloadTreatment).toBe('standard')
       expect(s.workloadProofAttemptId).toBeUndefined()
@@ -1233,6 +1233,7 @@ describe('Phase D7 (#456): Calibrated plans & restoration end-to-end Convex inte
       originalEstimatedMinutes: 15,
       schedulingPriority: 'prerequisite_remediation',
       teachingPurpose: 'remediation',
+      followUpReason: 'scored_remediation',
       basisAttemptId: guidedAttemptD,
       workloadTreatment: 'standard',
     })
@@ -1647,5 +1648,600 @@ describe('Phase D7 (#456): Calibrated plans & restoration end-to-end Convex inte
     expect(checks.authExpired.validAtAsOf).toBe(false)
     expect(checks.authExpired.blockReasonCodes).toContain('calibration_credit_expired')
     expect(checks.followUpSlot.feasible).toBe(true)
+  })
+
+  test('9. P1-1: multi-reflow (plan1 -> plan2 -> plan3) never resurrects completed sessions from prior plans or re-injects settled delayed checks', async () => {
+    enablePhaseD()
+    const fx = await seedCalibrationVoid({ voidStatus: 'plan_review' })
+    await seedCanonicalCalibrationAttempt(fx, 'A', { scorePercent: 92 })
+    await seedCanonicalCalibrationAttempt(fx, 'B', { scorePercent: 55, masteryState: 'learning' })
+    await seedCanonicalCalibrationAttempt(fx, 'C', { scorePercent: 50, masteryState: 'learning' })
+
+    const preview = await fx.owner.mutation(api.learnV2Plans.createPlanPreview, {
+      learningVoidId: fx.learningVoidId,
+      blueprintRevisionId: fx.blueprintRevisionId,
+      expectedVoidRevision: 3,
+      expectedBlueprintRecordRevision: 2,
+      idempotencyKey: 'd7-p1-1-preview',
+      schedulingInput: baseSchedulingInput(),
+    })
+    const plan1Id = preview._id as Id<'studyPlanRevisions'>
+    await fx.owner.mutation(api.learnV2Plans.acceptPlanPreview, {
+      studyPlanRevisionId: plan1Id,
+      expectedVoidRevision: 3,
+      expectedPlanRecordRevision: 1,
+      idempotencyKey: 'd7-p1-1-accept',
+    })
+
+    // On plan1:
+    // - Complete C's 30m learning + C's +1 review (without Independent mastery yet!)
+    // - Complete A + earn real Independent pass on Nov 6 -> plan2 schedules A's retained_review
+    const passAt = Date.UTC(2030, 10, 6, 15, 0, 0)
+    vi.setSystemTime(passAt + 60_000)
+    await fx.t.run(async (ctx) => {
+      const s1 = await ctx.db.query('studySessions')
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', plan1Id))
+        .take(50)
+      const cLearn = s1.find(s => s.primaryObjectiveId === fx.objectives.C && s.placementKind === 'learning')!
+      const cRev1 = s1.find(s => s.primaryObjectiveId === fx.objectives.C && s.placementKind === 'review' && s.placementId?.endsWith(':1'))!
+      const aLearn = s1.find(s => s.primaryObjectiveId === fx.objectives.A && s.placementKind === 'learning')!
+      await ctx.db.patch(cLearn._id, { status: 'completed', revision: 2 })
+      await ctx.db.patch(cRev1._id, { status: 'completed', revision: 2 })
+      await ctx.db.patch(aLearn._id, { status: 'completed', revision: 2 })
+
+      const passId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: fx.blueprintRevisionId,
+        objectiveId: fx.objectives.A!,
+        studySessionId: aLearn._id,
+        kind: 'independent_application',
+        attemptedAt: passAt,
+        idempotencyKey: 'd7-p1-1-pass-a',
+        serverScorePercent: 90,
+        usedHint: false,
+        usedReveal: false,
+        confidence: 4,
+        rubricVersion: ASSESSMENT_CONTRACT.version,
+        blueprintRecordRevision: 2,
+        masteryStateBefore: 'provisionally_known',
+        masteryStateAfter: 'independent',
+        masteryTransitionVersion: LEARN_V2_MASTERY_TRANSITION_VERSION,
+        result: 'independent',
+      })
+      const scopeA = await masteryScopeKey(OWNER.tokenIdentifier, fx.blueprintRevisionId, fx.objectives.A!)
+      const recA = (await ctx.db.query('masteryRecords').withIndex('by_userId_and_scopeKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('scopeKey', scopeA)).unique())!
+      await ctx.db.patch(recA._id, {
+        state: 'independent',
+        firstIndependentPassAt: passAt,
+        firstIndependentLocalDate: '2030-11-06',
+        firstIndependentTimezone: TIMEZONE,
+        readinessAttemptId: passId,
+        lastAttemptId: passId,
+        recordRevision: (recA.recordRevision ?? 1) + 1,
+        updatedAt: passAt,
+      })
+    })
+
+    // First reflow: plan1 -> plan2
+    const reflow1 = await fx.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+      studyPlanRevisionId: plan1Id,
+      expectedPlanRecordRevision: 2,
+      idempotencyKey: 'd7-p1-1-reflow-1',
+    })
+    const plan2Id = reflow1.successorPlanRevisionId!
+    const plan2Sessions = await fx.t.run(ctx =>
+      ctx.db.query('studySessions')
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', plan2Id))
+        .take(50))
+    expect(plan2Sessions.filter(s => s.primaryObjectiveId === fx.objectives.C && s.placementKind === 'learning')).toHaveLength(0)
+    expect(plan2Sessions.filter(s => s.primaryObjectiveId === fx.objectives.C && s.placementKind === 'review' && s.placementId?.endsWith(':1'))).toHaveLength(0)
+    expect(plan2Sessions.filter(s => s.primaryObjectiveId === fx.objectives.C && s.placementKind === 'review' && s.placementId?.endsWith(':3'))).toHaveLength(1)
+    const aRetainedOnPlan2 = plan2Sessions.find(s => s.primaryObjectiveId === fx.objectives.A && s.placementKind === 'retained_review')!
+    expect(aRetainedOnPlan2).toBeDefined()
+
+    // Now settle A's delayed check on plan2 (pass -> state: 'retained') and mark B missed to trigger plan2 -> plan3!
+    await fx.t.run(async (ctx) => {
+      await ctx.db.patch(aRetainedOnPlan2._id, { status: 'completed', revision: 2 })
+      const bLearn = plan2Sessions.find(s => s.primaryObjectiveId === fx.objectives.B && s.placementKind === 'learning')!
+      await ctx.db.patch(bLearn._id, { status: 'missed', revision: 2, missedAt: passAt + 120_000 })
+
+      const retainedId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: fx.blueprintRevisionId,
+        objectiveId: fx.objectives.A!,
+        studySessionId: aRetainedOnPlan2._id,
+        kind: 'retained_transfer',
+        attemptedAt: passAt + 120_000,
+        idempotencyKey: 'd7-p1-1-retained-a',
+        serverScorePercent: 95,
+        usedHint: false,
+        usedReveal: false,
+        confidence: 5,
+        rubricVersion: ASSESSMENT_CONTRACT.version,
+        blueprintRecordRevision: 2,
+        masteryStateBefore: 'independent',
+        masteryStateAfter: 'retained',
+        masteryTransitionVersion: LEARN_V2_MASTERY_TRANSITION_VERSION,
+        result: 'retained',
+      })
+      const scopeA = await masteryScopeKey(OWNER.tokenIdentifier, fx.blueprintRevisionId, fx.objectives.A!)
+      const recA = (await ctx.db.query('masteryRecords').withIndex('by_userId_and_scopeKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('scopeKey', scopeA)).unique())!
+      await ctx.db.patch(recA._id, {
+        state: 'retained',
+        readinessAttemptId: retainedId,
+        lastAttemptId: retainedId,
+        recordRevision: (recA.recordRevision ?? 2) + 1,
+        updatedAt: passAt + 120_000,
+      })
+    })
+
+    // Second reflow: plan2 -> plan3 MUST NOT resurrect C's completed learning/:1 review or A's settled retained_review!
+    const reflow2 = await fx.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+      studyPlanRevisionId: plan2Id,
+      expectedPlanRecordRevision: 1,
+      idempotencyKey: 'd7-p1-1-reflow-2',
+    })
+    const plan3Id = reflow2.successorPlanRevisionId!
+    const plan3Sessions = await fx.t.run(ctx =>
+      ctx.db.query('studySessions')
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', plan3Id))
+        .take(50))
+    expect(plan3Sessions.filter(s => s.primaryObjectiveId === fx.objectives.C && s.placementKind === 'learning')).toHaveLength(0)
+    expect(plan3Sessions.filter(s => s.primaryObjectiveId === fx.objectives.C && s.placementKind === 'review' && s.placementId?.endsWith(':1'))).toHaveLength(0)
+    expect(plan3Sessions.filter(s => s.primaryObjectiveId === fx.objectives.C && s.placementKind === 'review' && s.placementId?.endsWith(':3'))).toHaveLength(1)
+    expect(plan3Sessions.filter(s => s.primaryObjectiveId === fx.objectives.A && s.placementKind === 'retained_review')).toHaveLength(0)
+  })
+
+  test('10. P1-2 & P3-7: post-expiry dropped standard session stays standard on Day 1, inputSnapshot persists post-drop pins, and compact start >= expiresAt fails closed', async () => {
+    enablePhaseD()
+    const fx = await seedCalibrationVoid({ voidStatus: 'plan_review' })
+    const calA = await seedCanonicalCalibrationAttempt(fx, 'A', { scorePercent: 92, acceptedAt: BASE_ACCEPTED_AT })
+    await seedCanonicalCalibrationAttempt(fx, 'B', { scorePercent: 55, masteryState: 'learning' })
+    await seedCanonicalCalibrationAttempt(fx, 'C', { scorePercent: 50, masteryState: 'learning' })
+
+    // Create preview on Day 1 (BASE_NOW = Nov 5) whose startLocalDate is Dec 6 (Day 31, AFTER Dec 5 expiry!).
+    // Scheduler monotonically drops A's compact credit to standard (3x30m) AND persists post-drop pins in inputSnapshot (P3-7)!
+    const preview = await fx.owner.mutation(api.learnV2Plans.createPlanPreview, {
+      learningVoidId: fx.learningVoidId,
+      blueprintRevisionId: fx.blueprintRevisionId,
+      expectedVoidRevision: 3,
+      expectedBlueprintRecordRevision: 2,
+      idempotencyKey: 'd7-p1-2-preview',
+      schedulingInput: baseSchedulingInput({
+        startLocalDate: '2030-12-06',
+        targetLocalDate: '2031-01-15',
+      }),
+    })
+    const planId = preview._id as Id<'studyPlanRevisions'>
+    const storedDraft = (await fx.t.run(ctx => ctx.db.get(planId)))!
+    const storedInput = JSON.parse(storedDraft.inputSnapshot!) as { objectives: Array<{ id: string, treatment: string, effectiveMinutes: number }> }
+    const storedResult = parseStoredV2ScheduleResult(storedDraft.resultSnapshot)!
+    expect(storedResult.droppedExpiredCompactObjectiveIds).toEqual([String(fx.objectives.A)])
+    // P3-7: persisted inputSnapshot reflects post-drop standard pin matching resultSnapshot!
+    expect(storedInput.objectives.find(o => o.id === String(fx.objectives.A))).toMatchObject({
+      treatment: 'standard',
+      effectiveMinutes: 90,
+    })
+
+    await fx.owner.mutation(api.learnV2Plans.acceptPlanPreview, {
+      studyPlanRevisionId: planId,
+      expectedVoidRevision: 3,
+      expectedPlanRecordRevision: 1,
+      idempotencyKey: 'd7-p1-2-accept',
+    })
+
+    const seamChecks = await fx.t.run(async (ctx) => {
+      const learningVoid = (await ctx.db.get(fx.learningVoidId))!
+      const blueprint = (await ctx.db.get(fx.blueprintRevisionId))!
+      const plan = (await ctx.db.get(planId))!
+      const objA = (await ctx.db.get(fx.objectives.A!))!
+      const sessions = await ctx.db.query('studySessions')
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', planId))
+        .take(50)
+      const stdSessionA = sessions.find(s => s.primaryObjectiveId === fx.objectives.A && s.placementKind === 'learning')!
+
+      // Part 1: Calling D5/D11 seams on Day 1 (asOfUtcMs < expiresAtUtcMs) MUST NOT misclassify stdSessionA as compact!
+      const currentStd = await assertCalibrationWorkloadCurrent(ctx, OWNER.tokenIdentifier, {
+        learningVoid,
+        blueprint,
+        objectiveId: objA._id,
+        preferredSessionMinutes: 30,
+        timezone: TIMEZONE,
+        asOfUtcMs: BASE_NOW,
+        pinnedSession: stdSessionA,
+      })
+      const authStd = await resolveAuthoritativeSessionWorkloadForOwner(ctx, OWNER.tokenIdentifier, {
+        learningVoid,
+        blueprintRevision: blueprint,
+        studyPlanRevision: plan,
+        studySession: stdSessionA,
+        primaryObjective: objA,
+        asOfUtcMs: BASE_NOW,
+      })
+
+      // Part 2: Compact-tagged session whose scheduledStartAt >= workloadExpiresAt MUST fail closed even on Day 1!
+      const expiredStartCompactSession = {
+        ...stdSessionA,
+        workloadTreatment: 'calibration_compact' as const,
+        effectiveDurationMinutes: 15,
+        workloadProofAttemptId: calA.attemptId,
+        workloadExpiresAt: BASE_ACCEPTED_AT + LEARN_V2_CALIBRATION_CREDIT_TTL_MS,
+        scheduledStartAt: BASE_ACCEPTED_AT + LEARN_V2_CALIBRATION_CREDIT_TTL_MS,
+        scheduledEndAt: BASE_ACCEPTED_AT + LEARN_V2_CALIBRATION_CREDIT_TTL_MS + 15 * 60_000,
+      }
+      const currentExpiredStart = await assertCalibrationWorkloadCurrent(ctx, OWNER.tokenIdentifier, {
+        learningVoid,
+        blueprint,
+        objectiveId: objA._id,
+        preferredSessionMinutes: 30,
+        timezone: TIMEZONE,
+        asOfUtcMs: BASE_NOW,
+        pinnedSession: expiredStartCompactSession,
+      })
+
+      return { currentStd, authStd, currentExpiredStart }
+    })
+
+    expect(seamChecks.currentStd).toMatchObject({
+      status: 'current',
+      treatment: 'standard',
+      effectiveDurationMinutes: 30,
+      supportingAttemptId: null,
+      expiresAtUtcMs: null,
+    })
+    expect(seamChecks.authStd).toMatchObject({
+      treatment: 'standard',
+      effectiveDurationMinutes: 30,
+      supportingAttemptId: null,
+      expiresAtUtcMs: null,
+      validAtAsOf: true,
+    })
+    expect(seamChecks.currentExpiredStart).toMatchObject({
+      status: 'invalid',
+      code: 'compact_workload_invalid',
+      reasonCodes: expect.arrayContaining(['calibration_credit_expired']),
+    })
+  })
+
+  test('11. P1-3 & P1-4: reflow binds earned_unmaterialized retained_check with window check AND aligns learnJobs commandIntentDigest with preserved progression fields', async () => {
+    enablePhaseD()
+    const fx = await seedCalibrationVoid({ voidStatus: 'plan_review' })
+    await seedCanonicalCalibrationAttempt(fx, 'A', { scorePercent: 55, masteryState: 'learning' })
+    await seedCanonicalCalibrationAttempt(fx, 'B', { scorePercent: 55, masteryState: 'learning' })
+    await seedCanonicalCalibrationAttempt(fx, 'C', { scorePercent: 50, masteryState: 'learning' })
+
+    const preview = await fx.owner.mutation(api.learnV2Plans.createPlanPreview, {
+      learningVoidId: fx.learningVoidId,
+      blueprintRevisionId: fx.blueprintRevisionId,
+      expectedVoidRevision: 3,
+      expectedBlueprintRecordRevision: 2,
+      idempotencyKey: 'd7-p1-3-preview',
+      schedulingInput: baseSchedulingInput(),
+    })
+    const plan1Id = preview._id as Id<'studyPlanRevisions'>
+    await fx.owner.mutation(api.learnV2Plans.acceptPlanPreview, {
+      studyPlanRevisionId: plan1Id,
+      expectedVoidRevision: 3,
+      expectedPlanRecordRevision: 1,
+      idempotencyKey: 'd7-p1-3-accept',
+    })
+
+    // Seed:
+    // 1. P1-3: earned_unmaterialized retained_check obligation for A with narrow [openAt, closeAt] window excluding Nov 13 -> must defer!
+    // 2. P1-4: preserved progression fields on C's first planned session -> learnJobs.commandIntentDigest must match preserved fields!
+    const { obligationId, preservedBasisId, cPlacementId } = await fx.t.run(async (ctx) => {
+      const plan1 = (await ctx.db.get(plan1Id))!
+      const sessions = await ctx.db.query('studySessions')
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', plan1Id))
+        .take(50)
+      const cLearn = sessions.find(s => s.primaryObjectiveId === fx.objectives.C && s.placementKind === 'learning')!
+      // Move A & B learning sessions to completed so C is the FIRST queued session on plan2!
+      for (const s of sessions.filter(row => row.primaryObjectiveId !== fx.objectives.C && row.placementKind === 'learning')) {
+        await ctx.db.patch(s._id, { status: 'completed', revision: 2 })
+      }
+      const basisId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: fx.blueprintRevisionId,
+        objectiveId: fx.objectives.C!,
+        kind: 'independent_application',
+        attemptedAt: BASE_NOW - 10_000,
+        idempotencyKey: 'd7-p1-4-basis-c',
+        serverScorePercent: 60,
+        usedHint: false,
+        usedReveal: false,
+        confidence: 2,
+        rubricVersion: ASSESSMENT_CONTRACT.version,
+        blueprintRecordRevision: 2,
+        masteryStateBefore: 'unseen',
+        masteryStateAfter: 'learning',
+        masteryTransitionVersion: LEARN_V2_MASTERY_TRANSITION_VERSION,
+        result: 'learning',
+      })
+      await ctx.db.patch(cLearn._id, {
+        basisAttemptId: basisId,
+        teachingPurpose: 'remediation',
+        followUpReason: 'scored_remediation',
+        effectiveDurationMinutes: 30,
+        originalEstimatedMinutes: 30,
+        workloadTreatment: 'standard',
+      })
+
+      const ob = await registerEarnedObligation(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: fx.learningVoidId,
+        blueprintRevisionId: fx.blueprintRevisionId,
+        objectiveId: fx.objectives.A!,
+        studyPlanId: plan1.studyPlanId,
+        obligationKind: 'retained_check',
+        status: 'earned_unmaterialized',
+        firstIndependentLocalDate: '2030-11-06',
+        timezone: TIMEZONE,
+        // Deliberately exclude 2030-11-13!
+        openAt: Date.UTC(2030, 10, 20, 14, 0, 0),
+        closeAt: Date.UTC(2030, 10, 21, 14, 0, 0),
+        now: BASE_NOW,
+      })
+      return { obligationId: ob.obligationId, preservedBasisId: basisId, cPlacementId: cLearn.placementId! }
+    })
+
+    // Narrow window excluding 2030-11-13 -> MUST defer with obligation_window_violation!
+    let windowErr: unknown
+    try {
+      await fx.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+        studyPlanRevisionId: plan1Id,
+        expectedPlanRecordRevision: 2,
+        idempotencyKey: 'd7-p1-3-bad-window',
+      })
+    }
+    catch (err) {
+      windowErr = err
+    }
+    expect(extractConvexErrorData(windowErr)).toMatchObject({
+      status: 'blocked',
+      code: 'revision_replacement_deferred',
+      reasonCodes: expect.arrayContaining(['obligation_window_violation']),
+    })
+
+    // Widen [openAt, closeAt] to cover 2030-11-13 -> reflow succeeds, materializes obligation onto successor retained_review,
+    // AND queues learnJobs with commandIntentDigest matching C's preserved progression fields!
+    await fx.t.run(ctx => ctx.db.patch(obligationId, {
+      openAt: Date.UTC(2030, 10, 13, 12, 0, 0),
+      closeAt: Date.UTC(2030, 10, 15, 20, 0, 0),
+    }))
+    const okReflow = await fx.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+      studyPlanRevisionId: plan1Id,
+      expectedPlanRecordRevision: 2,
+      idempotencyKey: 'd7-p1-3-ok-window',
+    })
+    const plan2Id = okReflow.successorPlanRevisionId!
+    const verified = await fx.t.run(async (ctx) => {
+      const ob = (await ctx.db.get(obligationId))!
+      const sessions2 = await ctx.db.query('studySessions')
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', plan2Id))
+        .take(50)
+      const jobs = await ctx.db.query('learnJobs')
+        .withIndex('by_userId_and_learningVoidId_and_type', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('learningVoidId', fx.learningVoidId).eq('type', 'session_content_generation'))
+        .take(20)
+      return { ob, sessions2, jobs }
+    })
+
+    const retainedSucc = verified.sessions2.find(s => s.primaryObjectiveId === fx.objectives.A && s.placementKind === 'retained_review')!
+    expect(verified.ob.status).toBe('materialized')
+    expect(verified.ob.studySessionId).toBe(retainedSucc._id)
+
+    const cSucc = verified.sessions2.find(s => s.placementId === cPlacementId)!
+    const cJob = verified.jobs.find(j => j.studySessionId === cSucc._id)!
+    expect(cJob).toBeDefined()
+    const expectedCQueue = buildSessionGenerationQueueBinding({
+      studySessionId: cSucc._id,
+      blueprintRevisionId: fx.blueprintRevisionId,
+      studyPlanRevisionId: plan2Id,
+      primaryObjectiveId: fx.objectives.C!,
+      sessionRevision: cSucc.revision,
+      sourceSnapshotIds: [fx.sourceSnapshotId],
+      purpose: 'remediation',
+      followUpReason: 'scored_remediation',
+      workloadTreatment: 'standard',
+      effectiveDurationMinutes: 30,
+      originalEstimatedMinutes: 30,
+      basisAttemptId: preservedBasisId,
+    })
+    expect(cJob.commandIntentDigest).toBe(expectedCQueue.commandIntentDigest)
+    expect(cJob.inputDigest).toBe(expectedCQueue.queueInputDigest)
+  })
+
+  test('12. P2-5: hardens scoringExecution/opportunity proof matching, activeBlueprintRevisionId scope, and follow-up capacity hook fail-closed checks', async () => {
+    enablePhaseD()
+    const fx = await seedCalibrationVoid({ voidStatus: 'plan_review' })
+    const calA = await seedCanonicalCalibrationAttempt(fx, 'A', { scorePercent: 92 })
+    const calB = await seedCanonicalCalibrationAttempt(fx, 'B', { scorePercent: 92 })
+    await seedCanonicalCalibrationAttempt(fx, 'C', { scorePercent: 55, masteryState: 'learning' })
+
+    const checks = await fx.t.run(async (ctx) => {
+      // 1. Attach an invalid scoringExecution (outcome: 'error') to A's attempt -> A must lose compact discount!
+      const badJobId = await ctx.db.insert('learnJobs', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: fx.learningVoidId,
+        blueprintRevisionId: fx.blueprintRevisionId,
+        type: 'calibration_scoring',
+        status: 'failed',
+        revision: 1,
+        idempotencyKey: 'd7-p2-5-bad-exec-job',
+        createdAt: BASE_ACCEPTED_AT,
+        updatedAt: BASE_ACCEPTED_AT,
+      })
+      const respA = (await ctx.db.get(calA.submissionId!))!
+      const badExecId = await ctx.db.insert('learnScoringExecutions', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: BASE_ACCEPTED_AT,
+        learningVoidId: fx.learningVoidId,
+        blueprintRevisionId: fx.blueprintRevisionId,
+        objectiveId: fx.objectives.A!,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+        assessmentContractDigest: sha256LearnDigest(ASSESSMENT_CONTRACT),
+        depth: 'working',
+        evidenceStatus: 'available',
+        assessmentOpportunityId: calA.opportunityId!,
+        submissionId: calA.submissionId!,
+        jobId: badJobId,
+        dispatchOrdinal: 1,
+        leaseIdentityHash: 'hash-1',
+        dispatchedAt: BASE_ACCEPTED_AT,
+        responseDigest: respA.payloadDigest,
+        assessmentPins: 'assessmentPins' in respA ? respA.assessmentPins : (() => { throw new Error('expected pins') })(),
+        scoringBinding: SCORING_BINDING,
+        frozenConfiguration: { digest: 'd'.repeat(64), snapshot: '{}' },
+        requestDigest: 'r'.repeat(64),
+        requestBytes: 10,
+        transportSettingsDigest: 't'.repeat(64),
+        observedIdentity: { status: 'deterministic', engineVersion: 'v1' },
+        outcome: 'error',
+        usage: null,
+        authoritativeAttemptId: calA.attemptId,
+        integrityResult: 'failed',
+      })
+      await ctx.db.patch(calA.attemptId, { scoringExecutionId: badExecId })
+
+      // 2. Point B's attempt.assessmentOpportunityId to A's opportunity (mismatch with response.assessmentOpportunityId!) -> B must lose compact discount!
+      await ctx.db.patch(calB.attemptId, { assessmentOpportunityId: calA.opportunityId! })
+
+      const lv = (await ctx.db.get(fx.learningVoidId))!
+      const bp = (await ctx.db.get(fx.blueprintRevisionId))!
+      const derived = await deriveCalibrationWorkloadForOwner(ctx, OWNER.tokenIdentifier, {
+        learningVoid: lv,
+        blueprint: bp,
+        preferredSessionMinutes: 30,
+        timezone: TIMEZONE,
+        asOfUtcMs: BASE_NOW,
+      })
+
+      // 2b. Verify activeBlueprintRevisionId scope check: a non-active blueprint cannot keep compact credit!
+      const staleVoid = { ...lv, activeBlueprintRevisionId: undefined }
+      const derivedInactiveBlueprint = await deriveCalibrationWorkloadForOwner(ctx, OWNER.tokenIdentifier, {
+        learningVoid: staleVoid,
+        blueprint: bp,
+        preferredSessionMinutes: 30,
+        timezone: TIMEZONE,
+        asOfUtcMs: BASE_NOW,
+      })
+
+      // 3. Follow-up capacity hook fails closed on infeasible plan, retained_review dedicated capacity unmet, and > 128 session scan overflow!
+      const validV1InputSnapshot = JSON.stringify({
+        ...baseSchedulingInput(),
+        nowUtcMs: BASE_NOW,
+        objectives: [{
+          id: String(fx.objectives.C!),
+          order: 0,
+          estimatedMinutes: 30,
+          prerequisiteIds: [],
+          priority: 'new_learning',
+        }],
+        retainedReviews: [],
+      })
+      const planRootId = await ctx.db.insert('studyPlans', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: fx.learningVoidId,
+        revision: 1,
+        createdAt: BASE_NOW,
+      })
+      const infeasiblePlanId = await ctx.db.insert('studyPlanRevisions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanId: planRootId,
+        learningVoidId: fx.learningVoidId,
+        blueprintRevisionId: fx.blueprintRevisionId,
+        blueprintRecordRevision: 2,
+        revision: 1,
+        recordRevision: 1,
+        status: 'accepted',
+        feasibility: 'infeasible',
+        timezone: TIMEZONE,
+        inputSnapshot: validV1InputSnapshot,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      const overflowPlanId = await ctx.db.insert('studyPlanRevisions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanId: planRootId,
+        learningVoidId: fx.learningVoidId,
+        blueprintRevisionId: fx.blueprintRevisionId,
+        blueprintRecordRevision: 2,
+        revision: 2,
+        recordRevision: 1,
+        status: 'accepted',
+        feasibility: 'feasible',
+        timezone: TIMEZONE,
+        inputSnapshot: validV1InputSnapshot,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      for (let i = 0; i < 129; i++) {
+        await ctx.db.insert('studySessions', {
+          userId: OWNER.tokenIdentifier,
+          studyPlanRevisionId: overflowPlanId,
+          primaryObjectiveId: fx.objectives.C!,
+          placementId: `overflow:${i}`,
+          status: 'planned',
+          revision: 1,
+          scheduledStartAt: BASE_NOW + (i + 1) * 3_600_000,
+          scheduledEndAt: BASE_NOW + (i + 1) * 3_600_000 + 30 * 60_000,
+          timezone: TIMEZONE,
+          placementKind: 'learning',
+          schedulingPriority: 'new_learning',
+        })
+      }
+
+      const hook = createCalibratedFollowUpCapacityHook()
+      const objA = (await ctx.db.get(fx.objectives.A!))!
+      const infeasibleDecision = await hook(ctx, {
+        userId: OWNER.tokenIdentifier,
+        kind: 'review',
+        followUpReason: 'remediation',
+        voidRow: lv,
+        blueprint: bp,
+        plan: (await ctx.db.get(infeasiblePlanId))!,
+        objective: objA,
+        durationMinutes: 30,
+        earliestLocalDate: '2030-11-10',
+        earliestStartAt: BASE_NOW,
+        timezone: TIMEZONE,
+        now: BASE_NOW,
+      })
+      const overflowDecision = await hook(ctx, {
+        userId: OWNER.tokenIdentifier,
+        kind: 'review',
+        followUpReason: 'remediation',
+        voidRow: lv,
+        blueprint: bp,
+        plan: (await ctx.db.get(overflowPlanId))!,
+        objective: objA,
+        durationMinutes: 30,
+        earliestLocalDate: '2030-11-10',
+        earliestStartAt: BASE_NOW,
+        timezone: TIMEZONE,
+        now: BASE_NOW,
+      })
+
+      return {
+        pins: derived.workloadPins,
+        inactiveBlueprintPins: derivedInactiveBlueprint.workloadPins,
+        infeasibleDecision,
+        overflowDecision,
+      }
+    })
+
+    expect(checks.pins.find(p => p.id === String(fx.objectives.A))?.treatment).toBe('standard')
+    expect(checks.pins.find(p => p.id === String(fx.objectives.B))?.treatment).toBe('standard')
+    expect(checks.inactiveBlueprintPins.every(p => p.treatment === 'standard')).toBe(true)
+    expect(checks.infeasibleDecision).toEqual({ feasible: false, reasonCodes: ['plan_infeasible'] })
+    expect(checks.overflowDecision).toEqual({ feasible: false, reasonCodes: ['session_capacity_scan_overflow'] })
   })
 })
