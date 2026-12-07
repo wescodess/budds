@@ -3,14 +3,53 @@ import { getLiveFolder } from './lib/folderAncestry'
 import { advanceLearnSessionBinding, getLearnSession, patchLearnSession, readPreviouslyLoadedLearnSessionState } from './lib/learnV2SessionStates'
 import { isKnownAiGatewayFailure,
   classifyAiGatewayFailure,
-  generateCompletion } from '../server/utils/ai-gateway'
-import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
+  generateCompletion,
+  type GenerateResponse } from '../server/utils/ai-gateway'
+import {
+  LearnFolderEvidenceError,
+  retrieveLearnV2FolderEvidence,
+  retrieveLearnV2TargetedFolderEvidence,
+} from '../server/utils/learn-v2-folder-evidence'
 import { LearnSessionContentInputError, LearnBlueprintAuthorityError, LearnInputValidationError } from '../shared/learn-v2-errors'
+import {
+  LEARN_RICH_CONTENT_VERSION,
+  canonicalLearnRichContentText,
+  learnRichContentToPlainText,
+  validateLearnRichContent,
+  type LearnRichContentBody,
+} from '../shared/learn-rich-content'
+import {
+  learnCasePromptsMatch,
+  normalizeLearnCasePrompt,
+} from '../shared/learn-v2-case-prompt'
+import { isLearnAssessmentTestOnly } from '../shared/learn-v2-delayed-check'
+import {
+  LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+  buildLearnGenerationProviderPayload,
+  canonicalLearnerBriefDigest,
+  evaluateGenerationReconciliationPolicy,
+  sha256LearnDigest,
+  type LearnGenerationProviderPayload,
+  type LearnLearnerBrief,
+  type LearnV2GenerationFailureReason,
+} from '../shared/learn-v2-learner-brief'
+import {
+  LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+  canReleaseSurfaceAtStage,
+  type LearnSessionStageDeliveryState,
+  type LearnTeachingSurfaceRole,
+} from '../shared/learn-v2-formative'
+import {
+  learnPublicFadedPracticeGuideSchema,
+  learnPublicFadedPracticePromptSchema,
+} from '../shared/learn-v2-teaching-api'
+import { LEARN_TEACHING_BRIEF_STORAGE_LIMITS } from '../shared/learn-v2-teaching-storage-manifest'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { budgetLearnMutation, withLearnReadBudget } from './lib/learnV2AuthorityReads'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
+import { sameStoredTeachingRef } from './lib/learnV2TeachingErrors'
 import type {
   InternalTeachingContinuationGuard,
   TeachingTxPatch,
@@ -38,12 +77,25 @@ import {
 } from "./lib/learnV2Access";
 import { requireActiveBlueprint } from "./lib/learnV2BlueprintAuthority";
 import {
+  LEARN_V2_CONTENT_V2_LIMITS,
   LEARN_V2_ENTAILMENT_VERIFIER_VERSION,
   LEARN_V2_MASTERY_LOOP_BLOCKS,
+  LEARN_V2_OBSOLETE_GENERATED_KINDS,
+  LEARN_V2_PROSE_COVERAGE_VERSION,
+  LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+  LEARN_V2_SURFACE_REGISTRY,
+  canonicalLearnV2SurfaceText,
+  computeSurfaceManifestDigest,
   learnV2SessionCandidateFailureReason,
   normalizeLearnV2SessionContentProviderOutput,
+  normalizeLearnV2SessionContentV2ProviderOutput,
   validateLearnV2EntailmentDecisions,
   validateLearnV2SessionContentCandidate,
+  validateLearnV2TeachingCandidateV2,
+  type LearnV2CaseRole,
+  type LearnV2ComparisonGuideMetadata,
+  type LearnV2FadedPracticeMetadata,
+  type LearnV2TeachingCandidateV2,
 } from "../shared/learn-v2-session-content";
 import { localDateAt } from "../shared/learn-v2-mastery";
 import type { LearnV2AssessmentContract } from "../shared/learn-v2-blueprint";
@@ -51,7 +103,53 @@ import { findCurrentAdaptiveActivityForSessionContent, hasLearnActivityEvent, wr
 import { hasAdaptiveExperienceAccess } from "./lib/adaptiveLearnAccess";
 import { loadAdaptiveClaimProjection } from "./lib/adaptiveClaimProjection";
 import { matchesLegacyFingerprint, privacyDigest } from "./lib/learnV2ResponsePrivacy";
-import { isTestOnlyMeasurementSession, measurementCanonical, publishInstructionalSessionCases, sessionMeasurementScope, validatedSessionMeasurement } from "./lib/learnV2MeasurementItems";
+import {
+  MeasurementValidationError,
+  isTestOnlyMeasurementSession,
+  measurementCanonical,
+  measurementItemAdapters,
+  publishInstructionalSessionCases,
+  sessionMeasurementScope,
+  validatedSessionMeasurement,
+} from "./lib/learnV2MeasurementItems";
+import {
+  buildSessionGenerationQueueBinding,
+  resolveAuthoritativeSessionWorkloadForOwner,
+  verifySessionGenerationQueueBinding,
+} from "./lib/learnV2CalibrationWorkload";
+import {
+  assembleLearnerBriefForOwner,
+  assertLearnerBriefCurrent,
+  computeLearnerBriefContentDigest,
+  computeScopedHistoryWatermarkForOwner,
+  freezeAssembledLearnerBriefForOwner,
+  isPhaseDTeachingEnabled,
+  pinBriefProviderRequestDigestForOwner,
+  reconstructFrozenLearnerBriefPayloadForOwner,
+} from "./lib/learnV2LearnerBrief";
+import {
+  LEARN_V2_GENERATOR_PROMPT_VERSION,
+  LEARN_V2_GENERATOR_SCHEMA_VERSION,
+  LEARN_V2_PROVIDER_DISPATCH_LIMITS,
+  buildFrozenGenerationRequest,
+  classifyProviderDispatchFailure,
+  extractObservedProviderExecution,
+  verifyProviderCallbackFence,
+} from "./lib/learnV2GenerationPayload";
+import {
+  buildFrozenPublicationVerificationRequest,
+  loadConsumedEvidenceDictionaryForOwner,
+  loadFullCatalogueGateForOwner,
+  parseAndValidatePublicationVerificationResponse,
+  type LearnV2CatalogueGateInput,
+  type LearnV2ConsumedEvidenceEntry,
+  type LearnV2ObjectiveVerificationTarget,
+  type LearnV2PredecessorSurface,
+  type LearnV2RemediationVerificationContext,
+  type LearnV2RetrievalVerificationContext,
+  type PinnedConsumedExcerptReadRequest,
+} from "./lib/learnV2PublicationVerification";
+import { readFormativeStageStateForOwner } from "./lib/learnV2FormativeFeedback";
 import { LEARN_MEASUREMENT_CAPABILITIES } from "../shared/learn-v2-measurement-storage-manifest";
 import { isFrozenTodayCanvasAssignment, todayCanvasChecksEnabled } from "../shared/learn-v2-today-check";
 import { closeUnplayableTodayChecks, canEnrollTodayMeasurementColdCheck, prepareTodayLesson, resolveTodayAssessment, resolveTodayLesson, todayAssessmentSummary, type TodayAssessment, type TodayLesson } from './learnV2Today';
@@ -91,6 +189,1806 @@ const TYPE = "session_content_generation";
 const LEASE_MS = 5 * 60_000;
 const PROVIDER_TIMEOUT_MS = 90_000;
 const MAX_ATTEMPTS = 2;
+const LEARN_V2_GENERATOR_VERSION_V2 = "learn-v2.session-content-generator.v2" as const;
+const OBSOLETE_V2_BLOCK_KIND_SET = new Set<string>(LEARN_V2_OBSOLETE_GENERATED_KINDS);
+const LEGACY_V1_BLOCK_TO_SURFACE_ROLE: Readonly<Record<string, LearnTeachingSurfaceRole>> = {
+  retrieval: "retrieval_prompt",
+  cold_attempt: "prediction_prompt",
+  explanation: "explanation_body",
+  worked_example: "worked_example_body",
+  faded_example: "practice_prompt",
+  independent_application: "independent_application_prompt",
+  confidence_teach_back: "teach_back_prompt",
+};
+
+type PhaseDFolderSourceDescriptor = {
+  alias: string;
+  group: "primary" | "retrieval";
+  sourceSnapshotId: Id<"learnSourceSnapshots">;
+  sourceExcerptId: Id<"learnSourceExcerpts">;
+  excerptLocator: string;
+  documentId: string;
+  contentHash: string;
+  sourceRevision: string;
+};
+
+type PhaseDSerializedGenerationInput = {
+  briefSnapshotId: Id<"learnLearnerBriefSnapshots">;
+  briefDigest: string;
+  commandIntentDigest: string;
+  executionInputDigest: string;
+  attemptsUsed: number;
+  purpose: Doc<"learnLearnerBriefSnapshots">["purpose"];
+  workload: Doc<"learnLearnerBriefSnapshots">["workload"];
+  effectiveScheduledMinutes: number;
+  retrievalStatus: Doc<"learnLearnerBriefSnapshots">["retrievalStatus"];
+  brief: LearnLearnerBrief;
+  assessmentContract: LearnGenerationProviderPayload["assessmentContract"];
+  assessmentRubric: LearnV2AssessmentContract;
+  primaryObjective: LearnV2ObjectiveVerificationTarget;
+  retrievalTarget: LearnV2RetrievalVerificationContext | null;
+  primarySources: Array<{
+    alias: string;
+    sourceSnapshotId: string;
+    sourceExcerptId: string;
+    excerpt?: string;
+    excerptDigest: string;
+  }>;
+  retrievalSources: Array<{
+    alias: string;
+    sourceSnapshotId: string;
+    sourceExcerptId: string;
+    excerpt?: string;
+    excerptDigest: string;
+  }>;
+  folderSources: PhaseDFolderSourceDescriptor[];
+  sourceAliases: Record<string, string>;
+  objectiveAliases: Record<string, string>;
+  forbiddenRawIds: string[];
+  briefPayloadDigest: string | null;
+  consumedEvidence: LearnV2ConsumedEvidenceEntry[];
+  remediation: LearnV2RemediationVerificationContext | null;
+  catalogueGate: LearnV2CatalogueGateInput | null;
+  hasReservedCatalogueCases: boolean;
+  reservedCatalogueCaseDocs: Doc<"learnAssessmentCases">[];
+  verifierModel: string;
+};
+
+function isPhaseDTeachingJobActive(
+  session: Doc<"studySessions">,
+  job: Doc<"learnJobs">,
+): boolean {
+  if (isTestOnlyMeasurementSession(session)) return false;
+  if (hasStoredPilotScope(session) || hasStoredPilotScope(job)) return false;
+  return isPhaseDTeachingEnabled("today");
+}
+
+function isPhaseDTrackedJob(job: Doc<"learnJobs">): boolean {
+  return (
+    job.briefSnapshotId !== undefined
+    || job.reconciliationState !== undefined
+    || job.providerRequestDigest !== undefined
+    || job.verifierRequestDigest !== undefined
+  );
+}
+
+function resolveOriginatingThreadPins(
+  job: Doc<"learnJobs">,
+): {
+  originatingThreadId?: Id<"learningThreads">;
+  originatingActivityId?: Id<"learningThreadActivities">;
+} {
+  if (job.adaptiveThreadId) {
+    return {
+      originatingThreadId: job.adaptiveThreadId,
+      ...(job.adaptiveActivityId ? { originatingActivityId: job.adaptiveActivityId } : {}),
+    };
+  }
+  return {};
+}
+
+function parseTransientFolderEvidenceJson(raw: string | undefined): {
+  primary: Map<string, string>;
+  retrieval: Map<string, string>;
+} | undefined {
+  if (!raw) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const record = parsed as Record<string, unknown>;
+  const primary = new Map<string, string>();
+  const retrieval = new Map<string, string>();
+  const fill = (bucket: unknown, target: Map<string, string>) => {
+    if (!bucket || typeof bucket !== "object" || Array.isArray(bucket)) return;
+    for (const [alias, text] of Object.entries(bucket as Record<string, unknown>)) {
+      if (typeof text === "string" && text.trim()) {
+        target.set(alias, text);
+      }
+    }
+  };
+  fill(record.primary, primary);
+  fill(record.retrieval, retrieval);
+  return primary.size > 0 || retrieval.size > 0 ? { primary, retrieval } : undefined;
+}
+
+function mapPhaseDCandidateFailureReason(error: unknown): LearnV2GenerationFailureReason {
+  const message = error instanceof Error ? error.message : "";
+  if (message.includes("tier_policy_failed")) return "tier_policy_failed";
+  if (message.includes("retrieval_evidence_unavailable")) return "retrieval_evidence_unavailable";
+  if (message.includes("remediation_change_unverified") || message.includes("Remediation must not reuse")) return "remediation_change_unverified";
+  if (message.includes("remediation_context_unavailable")) return "remediation_context_unavailable";
+  if (message.includes("prose_coverage_failed")) return "prose_coverage_failed";
+  if (message.includes("prose_coverage_unverified")) return "prose_coverage_unverified";
+  if (message.includes("entailment_verification_failed")) return "entailment_verification_failed";
+  if (message.includes("stale_brief_input")) return "stale_brief_input";
+  if (message.includes("protected_payload_blocked")) return "protected_payload_blocked";
+  return "candidate_invalid";
+}
+
+function isLeaseUnavailableError(error: unknown): boolean {
+  if (error instanceof LearnSessionContentInputError && error.message.includes("Session-content lease unavailable")) {
+    return true;
+  }
+  return error instanceof Error && error.message.includes("Session-content lease unavailable");
+}
+
+function isBlockingPhaseDFailureReason(reason: string): boolean {
+  return (
+    reason === "stale_brief_input"
+    || reason === "source_unavailable"
+    || reason === "evidence_unavailable"
+    || reason === "retrieval_evidence_unavailable"
+    || reason === "remediation_context_unavailable"
+    || reason === "measurement_context_withheld"
+    || reason === "generation_input_too_large"
+    || reason === "verification_input_too_large"
+    || reason === "protected_payload_blocked"
+    || reason === "reconciliation_required"
+    || reason === "calibration_credit_expired"
+    || reason === "calibration_credit_revoked_restored"
+    || reason === "input_revision_conflict"
+    || reason === "rubric_revision_conflict"
+    || reason === "access_revoked"
+  );
+}
+
+async function invalidateStaleBriefOnTerminalFailure(
+  ctx: MutationCtx,
+  userId: string,
+  briefSnapshotId: Id<"learnLearnerBriefSnapshots"> | undefined,
+  reason: string,
+  now: number,
+) {
+  if (!briefSnapshotId) return;
+  if (reason === "reconciliation_required") return;
+  if (
+    reason !== "stale_brief_input"
+    && reason !== "source_unavailable"
+    && reason !== "evidence_unavailable"
+    && reason !== "retrieval_evidence_unavailable"
+    && reason !== "calibration_credit_expired"
+    && reason !== "calibration_credit_revoked_restored"
+    && reason !== "input_revision_conflict"
+    && reason !== "rubric_revision_conflict"
+    && reason !== "remediation_context_unavailable"
+  ) {
+    return;
+  }
+  const snapshot = await ctx.db.get(briefSnapshotId);
+  if (!snapshot || snapshot.userId !== userId || snapshot.status !== "frozen") return;
+  const invalidationReason =
+    reason === "source_unavailable"
+    || reason === "evidence_unavailable"
+    || reason === "retrieval_evidence_unavailable"
+      ? "source_dependency_purged" as const
+      : "authority_changed" as const;
+  await ctx.db.patch(snapshot._id, {
+    status: "invalidated",
+    invalidatedAt: snapshot.invalidatedAt ?? now,
+    invalidationReason,
+    updatedAt: now,
+  });
+  // Bounded D3 cleanup of reverse-dependency rows belonging strictly to this invalidated Brief.
+  const deps = await ctx.db.query("learnLearnerBriefDependencies")
+    .withIndex("by_userId_and_briefSnapshotId", q => q.eq("userId", userId).eq("briefSnapshotId", snapshot._id))
+    .take(LEARN_TEACHING_BRIEF_STORAGE_LIMITS.maxDependenciesPerBrief);
+  for (const dep of deps) {
+    if (dep.invalidatedAt !== undefined) continue;
+    await ctx.db.patch(dep._id, {
+      invalidatedAt: now,
+      invalidationReason,
+    });
+  }
+}
+
+async function preparePhaseDBeginForJob(
+  ctx: MutationCtx,
+  userId: string,
+  input: {
+    session: Doc<"studySessions">;
+    plan: Doc<"studyPlanRevisions">;
+    blueprint: Doc<"learnBlueprintRevisions">;
+    learningVoid: Doc<"learningVoids">;
+  },
+  job: Doc<"learnJobs">,
+  now: number,
+): Promise<
+  | {
+    ok: true;
+    briefSnapshotId: Id<"learnLearnerBriefSnapshots">;
+    commandIntentDigest: string;
+    executionInputDigest: string;
+    combinedSourceIds: Id<"learnSourceSnapshots">[];
+  }
+  | { ok: false; reason: string }
+> {
+  const primaryObjective = await ctx.db.get(input.session.primaryObjectiveId);
+  if (
+    !primaryObjective
+    || primaryObjective.userId !== userId
+    || primaryObjective.blueprintRevisionId !== input.blueprint._id
+  ) {
+    return { ok: false, reason: "input_revision_conflict" };
+  }
+
+  const workloadContract = await resolveAuthoritativeSessionWorkloadForOwner(ctx, userId, {
+    learningVoid: input.learningVoid,
+    blueprintRevision: input.blueprint,
+    studyPlanRevision: input.plan,
+    studySession: input.session,
+    primaryObjective,
+    asOfUtcMs: now,
+    ...(job.teachingExecutionRef ? { expectedTeachingExecutionRef: job.teachingExecutionRef } : {}),
+  });
+  if (!workloadContract.validAtAsOf) {
+    return {
+      ok: false,
+      reason: workloadContract.blockReasonCodes[0] ?? "stale_brief_input",
+    };
+  }
+
+  const existingSnap = job.briefSnapshotId ? await ctx.db.get(job.briefSnapshotId) : null;
+  if (job.briefSnapshotId && (!existingSnap || existingSnap.userId !== userId)) {
+    return { ok: false, reason: "stale_brief_input" };
+  }
+
+  const threadPins = existingSnap
+    ? {
+        ...(existingSnap.originatingThreadId ? { originatingThreadId: existingSnap.originatingThreadId } : {}),
+        ...(existingSnap.originatingActivityId ? { originatingActivityId: existingSnap.originatingActivityId } : {}),
+      }
+    : resolveOriginatingThreadPins(job);
+
+  if (job.commandIntentDigest !== undefined) {
+    const expectedBinding = buildSessionGenerationQueueBinding({
+      studySessionId: input.session._id,
+      blueprintRevisionId: input.blueprint._id,
+      studyPlanRevisionId: input.plan._id,
+      primaryObjectiveId: primaryObjective._id,
+      sessionRevision: input.session.revision,
+      sourceSnapshotIds: job.dispatchSupportingSourceSnapshotIds ?? [],
+      purpose: workloadContract.teachingPurpose,
+      followUpReason: workloadContract.followUpReason,
+      workloadTreatment: workloadContract.treatment,
+      effectiveDurationMinutes: workloadContract.effectiveDurationMinutes,
+      originalEstimatedMinutes: workloadContract.originalEstimatedMinutes,
+      workloadProofAttemptId: workloadContract.supportingAttemptId,
+      workloadProofDigest: workloadContract.proofDigest,
+      workloadExpiresAt: workloadContract.expiresAtUtcMs,
+      basisAttemptId: workloadContract.basisAttemptId,
+      originatingThreadId: existingSnap?.originatingThreadId ?? job.adaptiveThreadId ?? null,
+    });
+    const bindingCheck = verifySessionGenerationQueueBinding(
+      {
+        commandIntentDigest: job.commandIntentDigest,
+        workloadTreatment: input.session.workloadTreatment ?? workloadContract.treatment,
+        effectiveDurationMinutes: input.session.effectiveDurationMinutes ?? workloadContract.effectiveDurationMinutes,
+        workloadProofAttemptId: input.session.workloadProofAttemptId ?? null,
+        workloadExpiresAt: input.session.workloadExpiresAt ?? null,
+        purpose: input.session.teachingPurpose ?? workloadContract.teachingPurpose,
+        followUpReason: input.session.followUpReason ?? workloadContract.followUpReason,
+        basisAttemptId: input.session.basisAttemptId ?? null,
+      },
+      {
+        commandIntentDigest: expectedBinding.commandIntentDigest,
+        workloadTreatment: workloadContract.treatment,
+        effectiveDurationMinutes: workloadContract.effectiveDurationMinutes,
+        workloadProofAttemptId: workloadContract.supportingAttemptId,
+        workloadExpiresAt: workloadContract.expiresAtUtcMs,
+        purpose: workloadContract.teachingPurpose,
+        followUpReason: workloadContract.followUpReason,
+        basisAttemptId: workloadContract.basisAttemptId,
+        asOfUtcMs: now,
+      },
+    );
+    if (!bindingCheck.valid) {
+      return {
+        ok: false,
+        reason: bindingCheck.reasonCodes.includes("calibration_credit_expired")
+          ? "calibration_credit_expired"
+          : "stale_brief_input",
+      };
+    }
+  }
+
+  // Definite pre-dispatch retry / requeue: verify and reuse the exact same frozen Brief!
+  if (existingSnap) {
+    if (
+      existingSnap.status !== "frozen"
+      || existingSnap.learningVoidId !== input.learningVoid._id
+      || existingSnap.blueprintRevisionId !== input.blueprint._id
+      || existingSnap.studyPlanRevisionId !== input.plan._id
+      || existingSnap.studySessionId !== input.session._id
+      || existingSnap.primaryObjectiveId !== primaryObjective._id
+      || existingSnap.purpose !== workloadContract.teachingPurpose
+      || existingSnap.workload !== workloadContract.treatment
+      || existingSnap.effectiveScheduledMinutes !== workloadContract.effectiveDurationMinutes
+      || !sameStoredTeachingRef(existingSnap.teachingEpochPin, job.teachingExecutionRef)
+    ) {
+      return { ok: false, reason: "stale_brief_input" };
+    }
+    const watermark = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
+      learningVoidId: existingSnap.learningVoidId,
+      blueprintRevisionId: existingSnap.blueprintRevisionId,
+      studyPlanRevisionId: existingSnap.studyPlanRevisionId,
+      studySessionId: existingSnap.studySessionId,
+      primaryObjectiveId: existingSnap.primaryObjectiveId,
+      retrievalObjectiveId: existingSnap.retrievalObjectiveId,
+      originatingThreadId: existingSnap.originatingThreadId,
+    });
+    const freshness = await assertLearnerBriefCurrent(ctx, userId, existingSnap._id, {
+      catalogRevision: watermark.catalogRevision,
+      historyCoverageWatermark: watermark.historyCoverageWatermark,
+      nowUtcMs: now,
+    });
+    if (freshness.status !== "current") {
+      return { ok: false, reason: "stale_brief_input" };
+    }
+    return {
+      ok: true,
+      briefSnapshotId: existingSnap._id,
+      commandIntentDigest: existingSnap.commandIntentDigest,
+      executionInputDigest: existingSnap.executionInputDigest,
+      combinedSourceIds: job.dispatchSupportingSourceSnapshotIds ?? existingSnap.selectedPins.sourceSnapshotPins.map(p => p.sourceSnapshotId),
+    };
+  }
+
+  const providerModel = job.providerModel?.trim()
+    || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+    || "learn-v2.unconfigured-model";
+
+  const frozen = await freezeAssembledLearnerBriefForOwner(ctx, userId, {
+    learningVoidId: input.learningVoid._id,
+    blueprintRevisionId: input.blueprint._id,
+    studyPlanRevisionId: input.plan._id,
+    studySessionId: input.session._id,
+    generationJobId: job._id,
+    purpose: workloadContract.teachingPurpose,
+    followUpReason: workloadContract.followUpReason,
+    ...(workloadContract.basisAttemptId ? { basisAttemptId: workloadContract.basisAttemptId } : {}),
+    ...threadPins,
+    asOfUtcMs: now,
+    generatorVersion: LEARN_V2_GENERATOR_VERSION_V2,
+    schemaVersion: LEARN_V2_GENERATOR_SCHEMA_VERSION,
+    promptVersion: LEARN_V2_GENERATOR_PROMPT_VERSION,
+    verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+    providerModel,
+    ...(job.teachingExecutionRef ? { teachingEpochPin: job.teachingExecutionRef } : {}),
+    now,
+  });
+  if (frozen.status !== "frozen") {
+    return { ok: false, reason: frozen.reasonCode };
+  }
+
+  const combinedSourceSet = new Set<Id<"learnSourceSnapshots">>();
+  for (const s of frozen.primarySources) combinedSourceSet.add(s.snapshot._id);
+  for (const s of frozen.retrievalSources) combinedSourceSet.add(s.snapshot._id);
+
+  return {
+    ok: true,
+    briefSnapshotId: frozen.briefSnapshotId,
+    commandIntentDigest: frozen.snapshotInput.commandIntentDigest,
+    executionInputDigest: frozen.snapshotInput.executionInputDigest,
+    combinedSourceIds: [...combinedSourceSet],
+  };
+}
+
+async function loadPhaseDPredecessorTeachingForOwner(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  snapshot: Doc<"learnLearnerBriefSnapshots">,
+  brief: LearnLearnerBrief,
+): Promise<
+  | { ok: true; remediation: LearnV2RemediationVerificationContext; exposedCaseAliases: string[] }
+  | { ok: false; reason: LearnV2GenerationFailureReason; message: string }
+> {
+  if (snapshot.purpose !== "remediation") {
+    return { ok: false, reason: "remediation_context_unavailable", message: "Not a remediation Brief" };
+  }
+  if (!snapshot.basisAttemptId || !brief.remediationDirective) {
+    return {
+      ok: false,
+      reason: "remediation_context_unavailable",
+      message: "Remediation Brief is missing basisAttemptId or remediationDirective",
+    };
+  }
+  const priorPin = snapshot.selectedPins.priorContentPins[0];
+  if (!priorPin) {
+    return {
+      ok: false,
+      reason: "remediation_change_unverified",
+      message: "Remediation Brief is missing a pinned predecessor sessionContent",
+    };
+  }
+  const priorContent = await ctx.db.get(priorPin.sessionContentId);
+  if (
+    !priorContent
+    || priorContent.userId !== userId
+    || (priorContent.status !== "published" && priorContent.status !== "superseded")
+    || priorContent.revision !== priorPin.contentRevision
+    || computeLearnerBriefContentDigest(priorContent) !== priorPin.contentDigest
+  ) {
+    return {
+      ok: false,
+      reason: "stale_brief_input",
+      message: "Pinned predecessor sessionContent is missing or changed since Brief freeze",
+    };
+  }
+  const priorBlocks = await ctx.db.query("sessionContentBlocks")
+    .withIndex("by_userId_and_sessionContentId_and_order", q => q.eq("userId", userId).eq("sessionContentId", priorContent._id))
+    .take(17);
+  if (priorBlocks.length === 0 || priorBlocks.length > 16) {
+    return {
+      ok: false,
+      reason: "remediation_change_unverified",
+      message: "Predecessor sessionContent blocks are unavailable or exceed bounds",
+    };
+  }
+
+  const predSurfaces: LearnV2PredecessorSurface[] = [];
+  const seenRoles = new Set<LearnTeachingSurfaceRole>();
+  const exposedCaseAliases = new Set<string>();
+  const failedCaseTexts: string[] = [];
+
+  for (const entry of brief.caseHistory) {
+    exposedCaseAliases.add(entry.caseAlias);
+  }
+
+  for (const block of priorBlocks) {
+    const role: LearnTeachingSurfaceRole | undefined = block.surfaceRole ?? LEGACY_V1_BLOCK_TO_SURFACE_ROLE[block.kind];
+    if (!role || seenRoles.has(role)) continue;
+    const text = block.content?.trim() ?? "";
+    if (!text) continue;
+    seenRoles.add(role);
+    if (block.caseAlias) exposedCaseAliases.add(block.caseAlias);
+    if (role === "independent_application_prompt" && !snapshot.measurementContextWithheld) {
+      failedCaseTexts.push(text);
+    }
+    predSurfaces.push({
+      role,
+      canonicalText: block.content!,
+      canonicalTextDigest: block.canonicalTextDigest ?? sha256LearnDigest(block.content!),
+      ...(block.caseAlias ? { caseAlias: block.caseAlias } : {}),
+    });
+  }
+
+  if (predSurfaces.length === 0) {
+    return {
+      ok: false,
+      reason: "remediation_change_unverified",
+      message: "Predecessor sessionContent has no retained teaching surfaces for remediation comparison",
+    };
+  }
+
+  const causalCaseEntry = brief.caseHistory.find(item => item.role === "causal_failed");
+  const priorAppSurface = predSurfaces.find(surface => surface.role === "independent_application_prompt");
+  const failedCaseAlias = brief.remediationDirective.priorInstructionRef?.failedCaseAlias
+    ?? causalCaseEntry?.caseAlias
+    ?? priorAppSurface?.caseAlias
+    ?? "case_failed_prior";
+  exposedCaseAliases.add(failedCaseAlias);
+
+  return {
+    ok: true,
+    exposedCaseAliases: [...exposedCaseAliases],
+    remediation: {
+      basisAttemptId: String(snapshot.basisAttemptId),
+      basisAlias: brief.remediationDirective.basisAlias,
+      repairStrategy: brief.remediationDirective.repairStrategy,
+      failedCriterionKeys: [...brief.remediationDirective.failedCriterionKeys],
+      errorTags: [...brief.remediationDirective.errorTags],
+      taxonomyVersion: brief.remediationDirective.taxonomyVersion,
+      scorerVersion: brief.remediationDirective.scorerVersion,
+      measurementContextWithheld: snapshot.measurementContextWithheld,
+      ...(!snapshot.measurementContextWithheld && brief.excerpts.causalAnswer
+        ? {
+            causalAnswerExcerpt: {
+              text: brief.excerpts.causalAnswer.text,
+              sourceDigest: brief.excerpts.causalAnswer.sourceDigest,
+            },
+          }
+        : {}),
+      ...(!snapshot.measurementContextWithheld && brief.excerpts.causalPrompt
+        ? {
+            causalPromptExcerpt: {
+              text: brief.excerpts.causalPrompt.text,
+              sourceDigest: brief.excerpts.causalPrompt.sourceDigest,
+            },
+          }
+        : {}),
+      predecessorTeaching: {
+        sessionContentId: String(priorContent._id),
+        contentRevision: priorContent.revision,
+        contentDigest: priorPin.contentDigest,
+        failedCaseAlias,
+        ...(failedCaseTexts.length > 0 ? { failedCaseTexts } : {}),
+        surfaces: predSurfaces,
+      },
+    },
+  };
+}
+
+async function evaluatePhaseDCatalogueGateForOwner(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  options: {
+    exposedCaseAliases?: readonly string[];
+    candidateForSemanticCheck?: LearnV2TeachingCandidateV2;
+  } = {},
+): Promise<
+  | {
+    ok: true;
+    gate: LearnV2CatalogueGateInput | null;
+    hasReservedCases: boolean;
+    reservedCaseDocs: Doc<"learnAssessmentCases">[];
+    catalog: Doc<"learnAssessmentCatalogs"> | null;
+  }
+  | { ok: false; reason: LearnV2GenerationFailureReason; message: string }
+> {
+  const catalogs = await ctx.db.query("learnAssessmentCatalogs")
+    .withIndex("by_userId", q => q.eq("userId", userId))
+    .take(2);
+  if (catalogs.length === 0) {
+    return { ok: true, gate: null, hasReservedCases: false, reservedCaseDocs: [], catalog: null };
+  }
+  const initialGate = await loadFullCatalogueGateForOwner(ctx, userId, {
+    ...(options.exposedCaseAliases ? { exposedCaseAliases: options.exposedCaseAliases } : {}),
+  });
+  if (!initialGate.ok) {
+    return { ok: false, reason: initialGate.failureReason, message: initialGate.message };
+  }
+  const reservedRows = initialGate.gate.existingCases.filter(
+    item => item.usageClass === "measurement_reserved" || item.reservedAt !== null,
+  );
+  const hasReservedCases = reservedRows.length > 0;
+  if (!hasReservedCases) {
+    return { ok: true, gate: initialGate.gate, hasReservedCases: false, reservedCaseDocs: [], catalog: catalogs[0]! };
+  }
+
+  // Symmetric holdout gate: load bounded real reserved case documents once for action & commit comparison.
+  const rawCases = await ctx.db.query("learnAssessmentCases")
+    .withIndex("by_userId_and_pilotSpaceId", q => q.eq("userId", userId).eq("pilotSpaceId", undefined))
+    .take(257);
+  if (rawCases.length > 256) {
+    return {
+      ok: false,
+      reason: options.candidateForSemanticCheck?.purpose === "remediation"
+        ? "remediation_change_unverified"
+        : "candidate_invalid",
+      message: "Assessment catalogue exceeds bounded comparison limit",
+    };
+  }
+  const reservedDocs = rawCases.filter(row => row.usageClass === "measurement_reserved" || row.reservedAt !== undefined);
+  if (!options.candidateForSemanticCheck) {
+    return { ok: true, gate: initialGate.gate, hasReservedCases, reservedCaseDocs: reservedDocs, catalog: catalogs[0]! };
+  }
+  const candidateProjection = {
+    blocks: options.candidateForSemanticCheck.surfaces.map(surface => ({
+      kind: LEARN_V2_SURFACE_REGISTRY[surface.role].blockKind,
+      content: surface.canonicalText,
+    })),
+    claims: options.candidateForSemanticCheck.claims.map(claim => ({ claim: claim.claim })),
+    assessmentRubric: options.candidateForSemanticCheck.assessmentRubric,
+  };
+  const corpusDigest = sha256LearnDigest(reservedRows);
+  const decision = await measurementItemAdapters.compare({
+    purpose: "instructional",
+    content: candidateProjection,
+    corpus: reservedDocs,
+    sources: [],
+    corpusDigest,
+  });
+  const semanticSeparationDecision = {
+    decision: decision.decision === "pass" ? "pass" as const : decision.decision === "reject" ? "reject" as const : "unknown" as const,
+    coverage: decision.coverage === "complete" ? "complete" as const : "unknown" as const,
+  };
+  const checkedGate = await loadFullCatalogueGateForOwner(ctx, userId, {
+    ...(options.exposedCaseAliases ? { exposedCaseAliases: options.exposedCaseAliases } : {}),
+    semanticSeparationDecision,
+  });
+  if (!checkedGate.ok) {
+    return { ok: false, reason: checkedGate.failureReason, message: checkedGate.message };
+  }
+  return { ok: true, gate: checkedGate.gate, hasReservedCases, reservedCaseDocs: reservedDocs, catalog: catalogs[0]! };
+}
+
+async function loadPhaseDGenerationContextForOwner(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  input: {
+    session: Doc<"studySessions">;
+    plan: Doc<"studyPlanRevisions">;
+    blueprint: Doc<"learnBlueprintRevisions">;
+    learningVoid: Doc<"learningVoids">;
+  },
+  job: Doc<"learnJobs">,
+  options: {
+    nowUtcMs?: number;
+    transientFolderExcerpts?: { primary?: ReadonlyMap<string, string>; retrieval?: ReadonlyMap<string, string> };
+    candidateForSemanticCheck?: LearnV2TeachingCandidateV2;
+  } = {},
+): Promise<
+  | {
+    ok: true;
+    snapshot: Doc<"learnLearnerBriefSnapshots">;
+    serialized: PhaseDSerializedGenerationInput;
+    payload: LearnGenerationProviderPayload | null;
+    liveCatalogRevision: number;
+    liveCatalogWatermark: string;
+    catalog: Doc<"learnAssessmentCatalogs"> | null;
+  }
+  | { ok: false; reason: LearnV2GenerationFailureReason | "calibration_credit_expired" | "calibration_credit_revoked_restored"; message: string }
+> {
+  if (!job.briefSnapshotId) {
+    return { ok: false, reason: "stale_brief_input", message: "Phase D generation job is missing briefSnapshotId" };
+  }
+  const nowUtcMs = options.nowUtcMs ?? Date.now();
+  const snapshot = await ctx.db.get(job.briefSnapshotId);
+  if (
+    !snapshot
+    || snapshot.userId !== userId
+    || snapshot.status !== "frozen"
+    || snapshot.learningVoidId !== input.learningVoid._id
+    || snapshot.blueprintRevisionId !== input.blueprint._id
+    || snapshot.studyPlanRevisionId !== input.plan._id
+    || snapshot.studySessionId !== input.session._id
+    || snapshot.executionInputDigest !== job.inputDigest
+    || !sameStoredTeachingRef(snapshot.teachingEpochPin, job.teachingExecutionRef)
+  ) {
+    return { ok: false, reason: "stale_brief_input", message: "Frozen Learner Brief snapshot is missing, mismatched, or invalidated" };
+  }
+
+  const primaryObjective = await ctx.db.get(snapshot.primaryObjectiveId);
+  if (
+    !primaryObjective
+    || primaryObjective.userId !== userId
+    || primaryObjective.blueprintRevisionId !== input.blueprint._id
+    || !primaryObjective.assessmentContract
+    || typeof primaryObjective.assessmentContract === "string"
+  ) {
+    return { ok: false, reason: "stale_brief_input", message: "Primary objective or structured assessment contract is unavailable" };
+  }
+
+  const workloadContract = await resolveAuthoritativeSessionWorkloadForOwner(ctx, userId, {
+    learningVoid: input.learningVoid,
+    blueprintRevision: input.blueprint,
+    studyPlanRevision: input.plan,
+    studySession: input.session,
+    primaryObjective,
+    asOfUtcMs: nowUtcMs,
+    ...(job.teachingExecutionRef ? { expectedTeachingExecutionRef: job.teachingExecutionRef } : {}),
+  });
+  if (
+    !workloadContract.validAtAsOf
+    || workloadContract.treatment !== snapshot.workload
+    || workloadContract.effectiveDurationMinutes !== snapshot.effectiveScheduledMinutes
+    || workloadContract.teachingPurpose !== snapshot.purpose
+    || workloadContract.followUpReason !== snapshot.followUpReason
+    || (workloadContract.basisAttemptId ?? undefined) !== snapshot.basisAttemptId
+  ) {
+    const creditReason = workloadContract.blockReasonCodes.includes("calibration_credit_expired")
+      ? "calibration_credit_expired" as const
+      : workloadContract.blockReasonCodes.includes("calibration_credit_revoked_restored")
+        ? "calibration_credit_revoked_restored" as const
+        : "stale_brief_input" as const;
+    return {
+      ok: false,
+      reason: creditReason,
+      message: "Authoritative workload or purpose no longer matches frozen Learner Brief",
+    };
+  }
+
+  const providerModel = job.providerModel?.trim()
+    || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+    || "learn-v2.unconfigured-model";
+  const verifierModel = process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim() || providerModel;
+
+  const watermark = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
+    learningVoidId: snapshot.learningVoidId,
+    blueprintRevisionId: snapshot.blueprintRevisionId,
+    studyPlanRevisionId: snapshot.studyPlanRevisionId,
+    studySessionId: snapshot.studySessionId,
+    primaryObjectiveId: snapshot.primaryObjectiveId,
+    retrievalObjectiveId: snapshot.retrievalObjectiveId,
+    originatingThreadId: snapshot.originatingThreadId,
+  });
+  const freshness = await assertLearnerBriefCurrent(ctx, userId, snapshot._id, {
+    catalogRevision: watermark.catalogRevision,
+    historyCoverageWatermark: watermark.historyCoverageWatermark,
+    nowUtcMs,
+  });
+  if (freshness.status !== "current") {
+    return {
+      ok: false,
+      reason: "stale_brief_input",
+      message: `Frozen Learner Brief is stale: ${freshness.reasonCodes.join(", ")}`,
+    };
+  }
+
+  const assembled = await assembleLearnerBriefForOwner(ctx, userId, {
+    learningVoidId: snapshot.learningVoidId,
+    blueprintRevisionId: snapshot.blueprintRevisionId,
+    studyPlanRevisionId: snapshot.studyPlanRevisionId,
+    studySessionId: snapshot.studySessionId,
+    generationJobId: snapshot.generationJobId,
+    purpose: snapshot.purpose,
+    followUpReason: snapshot.followUpReason,
+    basisAttemptId: snapshot.basisAttemptId,
+    originatingThreadId: snapshot.originatingThreadId,
+    originatingActivityId: snapshot.originatingActivityId,
+    asOfUtcMs: snapshot.asOfUtcMs,
+    generatorVersion: LEARN_V2_GENERATOR_VERSION_V2,
+    schemaVersion: LEARN_V2_GENERATOR_SCHEMA_VERSION,
+    promptVersion: LEARN_V2_GENERATOR_PROMPT_VERSION,
+    verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+    providerModel,
+    teachingEpochPin: snapshot.teachingEpochPin,
+    now: snapshot.createdAt,
+  });
+  if (assembled.status !== "assembled") {
+    return { ok: false, reason: assembled.reasonCode, message: assembled.message };
+  }
+  const reconstructedBriefDigest = canonicalLearnerBriefDigest(assembled.built.brief);
+  if (
+    reconstructedBriefDigest !== snapshot.briefDigest
+    || assembled.snapshotInput.executionInputDigest !== snapshot.executionInputDigest
+  ) {
+    return {
+      ok: false,
+      reason: "stale_brief_input",
+      message: "Reconstructed Learner Brief digest no longer matches frozen snapshot",
+    };
+  }
+
+  // Inspect whether any primary/retrieval source needs transient folder retrieval.
+  const folderSources: PhaseDFolderSourceDescriptor[] = [];
+  const collectFolderSources = async (
+    list: typeof assembled.primarySources,
+    group: "primary" | "retrieval",
+    transientMap: ReadonlyMap<string, string> | undefined,
+  ) => {
+    const out: PhaseDSerializedGenerationInput["primarySources"] = [];
+    for (const src of list) {
+      const alias = assembled.built.sourceAliases[String(src.snapshot._id)];
+      if (!alias) {
+        return { ok: false as const, reason: group === "retrieval" ? "retrieval_evidence_unavailable" as const : "source_unavailable" as const };
+      }
+      const storedText = src.storedExcerpt?.trim();
+      const transientText = transientMap?.get(alias)?.trim();
+      if (storedText) {
+        out.push({
+          alias,
+          sourceSnapshotId: String(src.snapshot._id),
+          sourceExcerptId: String(src.excerpt._id),
+          excerpt: storedText,
+          excerptDigest: src.excerptDigest,
+        });
+        continue;
+      }
+      if (transientText) {
+        out.push({
+          alias,
+          sourceSnapshotId: String(src.snapshot._id),
+          sourceExcerptId: String(src.excerpt._id),
+          excerpt: transientText,
+          excerptDigest: sha256LearnDigest(transientText),
+        });
+        continue;
+      }
+      const identity = await ctx.db.get(src.snapshot.sourceIdentityId);
+      if (
+        !identity
+        || identity.userId !== userId
+        || identity.learningVoidId !== input.learningVoid._id
+        || identity.origin !== "folder_document"
+        || !identity.folderDocumentId
+        || src.excerpt.rightsStatus === "prohibited"
+        || typeof src.snapshot.contentHash !== "string"
+        || typeof src.snapshot.sourceRevision !== "string"
+      ) {
+        return { ok: false as const, reason: group === "retrieval" ? "retrieval_evidence_unavailable" as const : "source_unavailable" as const };
+      }
+      folderSources.push({
+        alias,
+        group,
+        sourceSnapshotId: src.snapshot._id,
+        sourceExcerptId: src.excerpt._id,
+        excerptLocator: src.excerpt.locator,
+        documentId: String(identity.folderDocumentId),
+        contentHash: src.snapshot.contentHash,
+        sourceRevision: src.snapshot.sourceRevision,
+      });
+      out.push({
+        alias,
+        sourceSnapshotId: String(src.snapshot._id),
+        sourceExcerptId: String(src.excerpt._id),
+        excerptDigest: src.excerptDigest,
+      });
+    }
+    return { ok: true as const, entries: out };
+  };
+
+  const primaryCollected = await collectFolderSources(assembled.primarySources, "primary", options.transientFolderExcerpts?.primary);
+  if (!primaryCollected.ok) {
+    return { ok: false, reason: primaryCollected.reason, message: "Primary source excerpt unavailable" };
+  }
+  const retrievalCollected = await collectFolderSources(assembled.retrievalSources, "retrieval", options.transientFolderExcerpts?.retrieval);
+  if (!retrievalCollected.ok) {
+    return { ok: false, reason: retrievalCollected.reason, message: "Retrieval source excerpt unavailable" };
+  }
+
+  let payload: LearnGenerationProviderPayload | null = null;
+  let briefPayloadDigest: string | null = null;
+  if (folderSources.length === 0) {
+    const reconstructed = await reconstructFrozenLearnerBriefPayloadForOwner(ctx, userId, {
+      briefSnapshotId: snapshot._id,
+      generatorVersion: LEARN_V2_GENERATOR_VERSION_V2,
+      schemaVersion: LEARN_V2_GENERATOR_SCHEMA_VERSION,
+      promptVersion: LEARN_V2_GENERATOR_PROMPT_VERSION,
+      verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+      providerModel,
+      nowUtcMs,
+      ...(options.transientFolderExcerpts ? { transientFolderExcerpts: options.transientFolderExcerpts } : {}),
+    });
+    if (reconstructed.status === "stale") {
+      return { ok: false, reason: "stale_brief_input", message: reconstructed.message };
+    }
+    if (reconstructed.status === "blocked") {
+      return { ok: false, reason: reconstructed.reasonCode, message: reconstructed.message };
+    }
+    payload = reconstructed.payload;
+    briefPayloadDigest = reconstructed.providerRequestDigest;
+  }
+
+  let retrievalTarget: LearnV2RetrievalVerificationContext | null = null;
+  if (snapshot.retrievalStatus === "selected" && snapshot.retrievalObjectiveId) {
+    const retObj = await ctx.db.get(snapshot.retrievalObjectiveId);
+    if (
+      !retObj
+      || retObj.userId !== userId
+      || retObj.blueprintRevisionId !== input.blueprint._id
+      || !snapshot.retrievalPriorExposureId
+    ) {
+      return { ok: false, reason: "retrieval_evidence_unavailable", message: "Retrieval target objective is unavailable" };
+    }
+    retrievalTarget = {
+      objectiveId: String(retObj._id),
+      title: retObj.title,
+      capability: retObj.capability ?? retObj.title,
+      depth: retObj.depth ?? "working",
+      priorDeliveryExposureId: String(snapshot.retrievalPriorExposureId),
+      allowedSourceSnapshotIds: assembled.retrievalSources.map(s => String(s.snapshot._id)),
+    };
+  }
+
+  let remediation: LearnV2RemediationVerificationContext | null = null;
+  let exposedCaseAliases: string[] | undefined;
+  if (snapshot.purpose === "remediation") {
+    const remRes = await loadPhaseDPredecessorTeachingForOwner(ctx, userId, snapshot, assembled.built.brief);
+    if (!remRes.ok) {
+      return { ok: false, reason: remRes.reason, message: remRes.message };
+    }
+    remediation = remRes.remediation;
+    exposedCaseAliases = remRes.exposedCaseAliases;
+  } else if (assembled.built.brief.caseHistory.length > 0) {
+    exposedCaseAliases = assembled.built.brief.caseHistory.map(item => item.caseAlias);
+  }
+
+  const catalogueRes = await evaluatePhaseDCatalogueGateForOwner(ctx, userId, {
+    ...(exposedCaseAliases ? { exposedCaseAliases } : {}),
+    ...(options.candidateForSemanticCheck ? { candidateForSemanticCheck: options.candidateForSemanticCheck } : {}),
+  });
+  if (!catalogueRes.ok) {
+    return { ok: false, reason: catalogueRes.reason, message: catalogueRes.message };
+  }
+  if (snapshot.purpose === "remediation" && !catalogueRes.gate) {
+    return {
+      ok: false,
+      reason: "remediation_change_unverified",
+      message: "Remediation verification requires an active owner assessment catalogue",
+    };
+  }
+
+  // Load consumed evidence dictionary (complete when all excerpts are stored; metadata-only when folder retrieval is pending).
+  let consumedEvidence: LearnV2ConsumedEvidenceEntry[];
+  if (folderSources.length === 0) {
+    const transientBySnapshotId = new Map<string, string>();
+    if (options.transientFolderExcerpts) {
+      for (const s of [...primaryCollected.entries, ...retrievalCollected.entries]) {
+        if (s.excerpt) transientBySnapshotId.set(s.sourceSnapshotId, s.excerpt);
+      }
+    }
+    const pinnedBySnapshot = new Map<string, {
+      sourceSnapshotId: Id<"learnSourceSnapshots">;
+      sourceExcerptId: Id<"learnSourceExcerpts">;
+      evidenceGroups: Array<"primary" | "retrieval">;
+      targetObjectiveIds: Id<"learnObjectives">[];
+      resolvedFolderExcerptText?: string;
+    }>();
+    const registerPin = (
+      src: (typeof assembled.primarySources)[number],
+      group: "primary" | "retrieval",
+      objectiveId: Id<"learnObjectives">,
+    ) => {
+      const id = String(src.snapshot._id);
+      const existing = pinnedBySnapshot.get(id);
+      if (existing) {
+        if (!existing.evidenceGroups.includes(group)) existing.evidenceGroups.push(group);
+        if (!existing.targetObjectiveIds.includes(objectiveId)) existing.targetObjectiveIds.push(objectiveId);
+        return;
+      }
+      const folderText = !src.storedExcerpt?.trim() ? transientBySnapshotId.get(id) : undefined;
+      pinnedBySnapshot.set(id, {
+        sourceSnapshotId: src.snapshot._id,
+        sourceExcerptId: src.excerpt._id,
+        evidenceGroups: [group],
+        targetObjectiveIds: [objectiveId],
+        ...(folderText ? { resolvedFolderExcerptText: folderText } : {}),
+      });
+    };
+    for (const src of assembled.primarySources) registerPin(src, "primary", primaryObjective._id);
+    if (snapshot.retrievalStatus === "selected" && snapshot.retrievalObjectiveId) {
+      for (const src of assembled.retrievalSources) registerPin(src, "retrieval", snapshot.retrievalObjectiveId);
+    }
+    const pinnedExcerpts: PinnedConsumedExcerptReadRequest[] = [...pinnedBySnapshot.values()];
+    const evidenceRes = await loadConsumedEvidenceDictionaryForOwner(ctx, userId, {
+      learningVoidId: input.learningVoid._id,
+      blueprintRevisionId: input.blueprint._id,
+      pinnedExcerpts,
+    });
+    if (!evidenceRes.ok) {
+      return { ok: false, reason: evidenceRes.failureReason, message: evidenceRes.message };
+    }
+    consumedEvidence = evidenceRes.entries;
+  } else {
+    const bySnapshot = new Map<string, LearnV2ConsumedEvidenceEntry>();
+    const addMeta = (
+      src: (typeof assembled.primarySources)[number],
+      group: "primary" | "retrieval",
+      objectiveId: Id<"learnObjectives">,
+    ) => {
+      const id = String(src.snapshot._id);
+      const existing = bySnapshot.get(id);
+      if (existing) {
+        if (!existing.evidenceGroups.includes(group)) existing.evidenceGroups = [...existing.evidenceGroups, group];
+        if (!existing.authorizedObjectiveIds.includes(String(objectiveId))) {
+          existing.authorizedObjectiveIds = [...existing.authorizedObjectiveIds, String(objectiveId)];
+        }
+        return;
+      }
+      bySnapshot.set(id, {
+        sourceSnapshotId: id,
+        sourceSnapshotRevision: src.snapshot.revision,
+        sourceRecordRevision: src.snapshot.recordRevision ?? 1,
+        sourceExcerptId: String(src.excerpt._id),
+        excerptText: src.storedExcerpt ?? "",
+        excerptDigest: src.excerptDigest,
+        ...(src.storedExcerpt ? { excerptByteLength: new TextEncoder().encode(src.storedExcerpt).byteLength } : {}),
+        evidenceGroups: [group],
+        authorizedObjectiveIds: [String(objectiveId)],
+        rightsStatus: src.excerpt.rightsStatus === "prohibited" || src.snapshot.rightsStatus === "prohibited"
+          ? "prohibited"
+          : src.snapshot.rightsStatus === "permitted" && src.excerpt.rightsStatus === "permitted"
+            ? "permitted"
+            : "unknown",
+        status: src.snapshot.status,
+        effectiveStatus: src.snapshot.effectiveStatus ?? src.snapshot.status,
+        conflictStatus: src.snapshot.conflictStatus ?? "unresolved",
+        purged: false,
+        ...(typeof src.snapshot.contentHash === "string" ? { contentHash: src.snapshot.contentHash } : {}),
+        ...(typeof src.snapshot.sourceRevision === "string" ? { sourceRevision: src.snapshot.sourceRevision } : {}),
+      });
+    };
+    for (const src of assembled.primarySources) addMeta(src, "primary", primaryObjective._id);
+    if (snapshot.retrievalStatus === "selected" && snapshot.retrievalObjectiveId) {
+      for (const src of assembled.retrievalSources) addMeta(src, "retrieval", snapshot.retrievalObjectiveId);
+    }
+    consumedEvidence = [...bySnapshot.values()];
+  }
+
+  const forbiddenRawIds = [
+    userId,
+    String(input.learningVoid._id),
+    String(input.blueprint._id),
+    String(input.plan._id),
+    String(input.session._id),
+    String(primaryObjective._id),
+    ...(snapshot.retrievalObjectiveId ? [String(snapshot.retrievalObjectiveId)] : []),
+    ...assembled.primarySources.map(s => String(s.snapshot._id)),
+    ...assembled.retrievalSources.map(s => String(s.snapshot._id)),
+    ...(snapshot.basisAttemptId ? [String(snapshot.basisAttemptId)] : []),
+    ...(snapshot.basisSubmissionId ? [String(snapshot.basisSubmissionId)] : []),
+  ];
+
+  // Invert D8 alias maps (alias -> real id) for deterministic candidate normalization.
+  const sourceAliases: Record<string, string> = {};
+  for (const [realId, alias] of Object.entries(assembled.built.sourceAliases)) {
+    sourceAliases[alias] = realId;
+  }
+  const objectiveAliases: Record<string, string> = {};
+  for (const [realId, alias] of Object.entries(assembled.built.objectiveAliases)) {
+    objectiveAliases[alias] = realId;
+  }
+
+  return {
+    ok: true,
+    snapshot,
+    payload,
+    liveCatalogRevision: catalogueRes.catalog?.catalogRevision ?? watermark.catalogRevision,
+    liveCatalogWatermark: catalogueRes.catalog?.historyCoverageWatermark ?? watermark.historyCoverageWatermark,
+    catalog: catalogueRes.catalog,
+    serialized: {
+      briefSnapshotId: snapshot._id,
+      briefDigest: snapshot.briefDigest,
+      commandIntentDigest: snapshot.commandIntentDigest,
+      executionInputDigest: snapshot.executionInputDigest,
+      attemptsUsed: job.attempts ?? 1,
+      purpose: snapshot.purpose,
+      workload: snapshot.workload,
+      effectiveScheduledMinutes: snapshot.effectiveScheduledMinutes,
+      retrievalStatus: snapshot.retrievalStatus,
+      brief: assembled.built.brief,
+      assessmentContract: assembled.assessmentContract,
+      assessmentRubric: primaryObjective.assessmentContract,
+      primaryObjective: {
+        objectiveId: String(primaryObjective._id),
+        title: primaryObjective.title,
+        capability: primaryObjective.capability ?? primaryObjective.title,
+        depth: primaryObjective.depth ?? "working",
+      },
+      retrievalTarget,
+      primarySources: primaryCollected.entries,
+      retrievalSources: retrievalCollected.entries,
+      folderSources,
+      sourceAliases,
+      objectiveAliases,
+      forbiddenRawIds,
+      briefPayloadDigest,
+      consumedEvidence,
+      remediation,
+      catalogueGate: catalogueRes.gate,
+      hasReservedCatalogueCases: catalogueRes.hasReservedCases,
+      reservedCatalogueCaseDocs: catalogueRes.reservedCaseDocs,
+      verifierModel,
+    },
+  };
+}
+
+function canonicalizeAndValidatePhaseDCandidate(input: {
+  rawJson: unknown;
+  sourceAliases: Readonly<Record<string, string>>;
+  objectiveAliases: Readonly<Record<string, string>>;
+  assessmentRubric: LearnV2AssessmentContract;
+  primaryObjectiveId: string;
+  acceptedPrimarySourceSnapshotIds: string[];
+  acceptedRetrievalSourceSnapshotIds: string[];
+  retrievalTargetObjectiveId: string | null;
+  expectedRetrievalExposureId: string | null;
+  expectedRetrievalExposureAlias: string | null;
+  expectedPurpose: Doc<"learnLearnerBriefSnapshots">["purpose"];
+  expectedWorkload: Doc<"learnLearnerBriefSnapshots">["workload"];
+  expectedRetrievalStatus: Doc<"learnLearnerBriefSnapshots">["retrievalStatus"];
+  expectedBasisAttemptId: string | null;
+  expectedBasisAlias: string | null;
+  expectedRepairStrategy: Doc<"learnLearnerBriefSnapshots">["remediationRepairStrategy"] | null;
+  failedCaseAlias: string | null;
+}): { candidate: LearnV2TeachingCandidateV2; candidateDigest: string } {
+  const sourceAliasMap = new Map(Object.entries(input.sourceAliases));
+  const objectiveAliasMap = new Map(Object.entries(input.objectiveAliases));
+  const normalized = normalizeLearnV2SessionContentV2ProviderOutput(
+    input.rawJson,
+    { sourceAliases: sourceAliasMap, objectiveAliases: objectiveAliasMap },
+    input.assessmentRubric,
+  );
+
+  // Resolve server-owned retrieval exposureAlias -> real priorDeliveryExposureId so raw IDs stay off the wire.
+  if (
+    normalized.retrievalState
+    && typeof normalized.retrievalState === "object"
+    && !Array.isArray(normalized.retrievalState)
+    && input.expectedRetrievalExposureId
+    && input.expectedRetrievalExposureAlias
+  ) {
+    const retState = normalized.retrievalState as Record<string, unknown>;
+    if (retState.status === "selected" && retState.priorDeliveryExposureId === input.expectedRetrievalExposureAlias) {
+      normalized.retrievalState = {
+        ...retState,
+        priorDeliveryExposureId: input.expectedRetrievalExposureId,
+      };
+    }
+  }
+
+  // Resolve remediation basisAlias from the frozen Brief so raw attempt IDs stay off the wire.
+  if (
+    normalized.remediationManifest
+    && typeof normalized.remediationManifest === "object"
+    && !Array.isArray(normalized.remediationManifest)
+    && input.expectedBasisAttemptId
+  ) {
+    const manifest = normalized.remediationManifest as Record<string, unknown>;
+    if (
+      (input.expectedBasisAlias && manifest.basisAttemptId === input.expectedBasisAlias)
+      || manifest.basisAttemptId === "basis_01"
+    ) {
+      normalized.remediationManifest = {
+        ...manifest,
+        basisAttemptId: input.expectedBasisAttemptId,
+      };
+    }
+  }
+
+  // Canonicalize and syntax-validate every surface body BEFORE freezing canonicalTextDigest & surfaceManifestDigest.
+  if (Array.isArray(normalized.surfaces)) {
+    normalized.surfaces = normalized.surfaces.map((rawSurface) => {
+      if (!rawSurface || typeof rawSurface !== "object" || Array.isArray(rawSurface)) return rawSurface;
+      const surface = rawSurface as Record<string, unknown>;
+      const role = typeof surface.role === "string" ? surface.role : "";
+      if (OBSOLETE_V2_BLOCK_KIND_SET.has(role)) {
+        throw new LearnInputValidationError(`Obsolete generated kind '${role}' is forbidden in session-content.v2`);
+      }
+      const richRes = validateLearnRichContent(surface.body, {
+        maxCodeUnits: LEARN_V2_CONTENT_V2_LIMITS.maxSurfaceCodeUnits,
+      });
+      if (!richRes.ok) {
+        throw new LearnInputValidationError(`Surface '${role}' rich content invalid (${richRes.code}): ${richRes.message}`);
+      }
+      const rawGuide = surface.comparisonGuide && typeof surface.comparisonGuide === "object" && !Array.isArray(surface.comparisonGuide)
+        ? surface.comparisonGuide as LearnV2ComparisonGuideMetadata
+        : null;
+      const canonicalText = typeof surface.canonicalText === "string"
+        ? surface.canonicalText
+        : canonicalLearnV2SurfaceText(richRes.value, rawGuide);
+      const canonicalTextDigest = typeof surface.canonicalTextDigest === "string"
+        ? surface.canonicalTextDigest
+        : sha256LearnDigest(canonicalText);
+      return {
+        ...surface,
+        body: richRes.value,
+        canonicalText,
+        canonicalTextDigest,
+      };
+    });
+  }
+
+  // If provider omitted surfaceManifestDigest, compute it deterministically from canonicalized surfaces.
+  if (normalized.surfaceManifestDigest === undefined && Array.isArray(normalized.surfaces)) {
+    const preManifestSurfaces: Array<{
+      surfaceId: string;
+      role: LearnTeachingSurfaceRole;
+      path: string;
+      targetObjectiveId: string;
+      caseRole: LearnV2CaseRole;
+      caseAlias: string | null;
+      releaseBoundary: string;
+      provenanceTier: "T0_accepted_evidence" | "T1_fetched_attributed" | "T2_illustrative_synthesis";
+      canonicalTextDigest: string;
+      ranges: Array<{ startCodeUnit: number; endCodeUnit: number; kind: "assertion" | "nonfactual_instruction" | "hypothetical_given"; claimOrders: number[] }>;
+      claimOrders: number[];
+      comparisonGuide: LearnV2ComparisonGuideMetadata | null;
+      fadedPractice: LearnV2FadedPracticeMetadata | null;
+    }> = [];
+    let canComputeManifest = true;
+    for (const rawSurface of normalized.surfaces) {
+      if (!rawSurface || typeof rawSurface !== "object" || Array.isArray(rawSurface)) {
+        canComputeManifest = false;
+        break;
+      }
+      const s = rawSurface as Record<string, unknown>;
+      const role = s.role as LearnTeachingSurfaceRole;
+      const descriptor = Object.prototype.hasOwnProperty.call(LEARN_V2_SURFACE_REGISTRY, role)
+        ? LEARN_V2_SURFACE_REGISTRY[role]
+        : null;
+      if (
+        !descriptor
+        || typeof s.surfaceId !== "string"
+        || typeof s.targetObjectiveId !== "string"
+        || typeof s.canonicalTextDigest !== "string"
+        || !Array.isArray(s.ranges)
+        || !Array.isArray(s.claimOrders)
+      ) {
+        canComputeManifest = false;
+        break;
+      }
+      preManifestSurfaces.push({
+        surfaceId: s.surfaceId,
+        role,
+        path: typeof s.path === "string" ? s.path : descriptor.path,
+        targetObjectiveId: s.targetObjectiveId,
+        caseRole: (typeof s.caseRole === "string" ? s.caseRole : descriptor.caseRole) as LearnV2CaseRole,
+        caseAlias: typeof s.caseAlias === "string" ? s.caseAlias : null,
+        releaseBoundary: typeof s.releaseBoundary === "string" ? s.releaseBoundary : descriptor.releaseBoundary,
+        provenanceTier: (typeof s.provenanceTier === "string" ? s.provenanceTier : "T0_accepted_evidence") as "T0_accepted_evidence" | "T1_fetched_attributed" | "T2_illustrative_synthesis",
+        canonicalTextDigest: s.canonicalTextDigest,
+        ranges: s.ranges as typeof preManifestSurfaces[number]["ranges"],
+        claimOrders: s.claimOrders as number[],
+        comparisonGuide: (s.comparisonGuide ?? null) as LearnV2ComparisonGuideMetadata | null,
+        fadedPractice: (s.fadedPractice ?? null) as LearnV2FadedPracticeMetadata | null,
+      });
+    }
+    if (canComputeManifest && preManifestSurfaces.length > 0) {
+      normalized.surfaceManifestDigest = computeSurfaceManifestDigest(
+        preManifestSurfaces as unknown as Parameters<typeof computeSurfaceManifestDigest>[0],
+      );
+    }
+  }
+
+  const candidate = validateLearnV2TeachingCandidateV2(normalized, {
+    primaryObjectiveId: input.primaryObjectiveId,
+    acceptedPrimarySourceSnapshotIds: input.acceptedPrimarySourceSnapshotIds,
+    acceptedRetrievalSourceSnapshotIds: input.acceptedRetrievalSourceSnapshotIds,
+    retrievalTargetObjectiveId: input.retrievalTargetObjectiveId,
+    allowTeachingOnlyLowerTiers: false,
+    failedCaseAlias: input.failedCaseAlias,
+  });
+
+  if (candidate.purpose !== input.expectedPurpose) {
+    throw new LearnInputValidationError("Candidate purpose does not match frozen Learner Brief purpose");
+  }
+  if (candidate.workload !== input.expectedWorkload) {
+    throw new LearnInputValidationError("Candidate workload does not match frozen authoritative workload");
+  }
+  if (candidate.primaryObjectiveId !== input.primaryObjectiveId) {
+    throw new LearnInputValidationError("Candidate primaryObjectiveId does not match frozen objective");
+  }
+  if (candidate.retrievalState.status !== input.expectedRetrievalStatus) {
+    throw new LearnInputValidationError("Candidate retrievalState does not match frozen Learner Brief retrieval status");
+  }
+  if (
+    input.expectedRetrievalStatus === "selected"
+    && (
+      candidate.retrievalState.status !== "selected"
+      || candidate.retrievalState.targetObjectiveId !== input.retrievalTargetObjectiveId
+      || (input.expectedRetrievalExposureId && candidate.retrievalState.priorDeliveryExposureId !== input.expectedRetrievalExposureId)
+    )
+  ) {
+    throw new LearnInputValidationError("Candidate retrieval target does not match frozen Learner Brief retrieval target");
+  }
+  if (input.expectedPurpose === "remediation") {
+    if (
+      !candidate.remediationManifest
+      || !input.expectedBasisAttemptId
+      || candidate.remediationManifest.basisAttemptId !== input.expectedBasisAttemptId
+      || (input.expectedRepairStrategy && candidate.remediationManifest.repairStrategy !== input.expectedRepairStrategy)
+    ) {
+      throw new LearnInputValidationError("remediation_change_unverified: Candidate remediationManifest disagrees with frozen Brief directive");
+    }
+  } else if (candidate.remediationManifest !== null) {
+    throw new LearnInputValidationError("Non-remediation candidate must have null remediationManifest");
+  }
+  if (candidate.teachingAvailability === "t0_backed") {
+    if (!candidate.assessmentRubric || canonicalJson(candidate.assessmentRubric) !== canonicalJson(input.assessmentRubric)) {
+      throw new LearnInputValidationError("rubric_revision_conflict: Candidate assessmentRubric does not match pinned objective rubric");
+    }
+  }
+
+  return {
+    candidate,
+    candidateDigest: sha256LearnDigest(candidate),
+  };
+}
+
+function buildVerifierGenerateResponseFromCommitArgs(
+  verifierDecisionsJson: string,
+  verifierResponseEnvelopeJson: string | undefined,
+  fallbackModel: string,
+): GenerateResponse {
+  let meta: Record<string, unknown> = {};
+  if (verifierResponseEnvelopeJson) {
+    try {
+      const parsed = JSON.parse(verifierResponseEnvelopeJson) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        meta = parsed as Record<string, unknown>;
+      }
+    } catch {
+      throw new LearnInputValidationError("prose_coverage_unverified: Malformed verifier response envelope");
+    }
+  }
+  const id = typeof meta.id === "string" && meta.id.trim() ? meta.id.trim() : "";
+  const model = typeof meta.model === "string" && meta.model.trim() ? meta.model.trim() : fallbackModel;
+  const finishReason = typeof meta.finish_reason === "string" && meta.finish_reason.trim() ? meta.finish_reason.trim() : "stop";
+  const usage = meta.usage && typeof meta.usage === "object" && !Array.isArray(meta.usage)
+    ? meta.usage as GenerateResponse["usage"]
+    : { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+  return {
+    id,
+    model,
+    choices: [{
+      index: 0,
+      message: { role: "assistant", content: verifierDecisionsJson },
+      finish_reason: finishReason,
+    }],
+    usage,
+    ...(meta.scoringProvenance ? { scoringProvenance: meta.scoringProvenance as GenerateResponse["scoringProvenance"] } : {}),
+  };
+}
+
+function parseBlockFadedPracticeSafe(block: Doc<"sessionContentBlocks">): LearnV2FadedPracticeMetadata | null {
+  if (!block.fadedPracticeJson) return null;
+  try {
+    const parsed = learnPublicFadedPracticeGuideSchema.safeParse(JSON.parse(block.fadedPracticeJson));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseBlockClaimOrdersSafe(block: Doc<"sessionContentBlocks">): number[] | null {
+  if (!block.claimOrdersJson) return [];
+  try {
+    const parsed = JSON.parse(block.claimOrdersJson) as unknown;
+    if (!Array.isArray(parsed) || parsed.length > LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSurface) return null;
+    const seen = new Set<number>();
+    const out: number[] = [];
+    for (const item of parsed) {
+      if (typeof item !== "number" || !Number.isSafeInteger(item) || item < 0 || item >= LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSession || seen.has(item)) {
+        return null;
+      }
+      seen.add(item);
+      out.push(item);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function provenanceLabelForTierSafe(
+  tier: "T0_accepted_evidence" | "T1_fetched_attributed" | "T2_illustrative_synthesis",
+): "source_checked" | "fetched_attributed" | "not_source_checked" {
+  if (tier === "T0_accepted_evidence") return "source_checked";
+  if (tier === "T1_fetched_attributed") return "fetched_attributed";
+  return "not_source_checked";
+}
+
+function promptLeaksFinalStepSafe(
+  body: LearnRichContentBody,
+  content: string | undefined,
+  finalStepSummary: string,
+): boolean {
+  const normalizedFinal = normalizeLearnCasePrompt(finalStepSummary);
+  if (!normalizedFinal) return true;
+  const canonical = normalizeLearnCasePrompt(canonicalLearnRichContentText(body));
+  if (canonical.includes(normalizedFinal)) return true;
+  if (content && normalizeLearnCasePrompt(content).includes(normalizedFinal)) return true;
+  return learnCasePromptsMatch(canonicalLearnRichContentText(body), finalStepSummary);
+}
+
+async function hasActiveOpenTestOnlyCheckForSession(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  learningVoidId: Id<"learningVoids">,
+  studySessionId: Id<"studySessions"> | undefined,
+  pilotScoped: true | undefined,
+): Promise<boolean> {
+  if (studySessionId) {
+    const sessionRows = await ctx.db.query("learnAssessmentOpportunities")
+      .withIndex("by_userId_and_contextPins_studySessionId", q => q
+        .eq("userId", userId)
+        .eq("contextPins.studySessionId", studySessionId))
+      .take(17);
+    if (sessionRows.length > 16) return true;
+    if (sessionRows.some(row =>
+      !row.submissionId
+      && row.phase === "test_open"
+      && row.pilotLearnerCancelledAt === undefined
+      && row.pilotScoped === pilotScoped
+      && (isLearnAssessmentTestOnly(row.purpose) || isMeasurementOnlyPurpose(row.purpose.kind)),
+    )) {
+      return true;
+    }
+  }
+  const openRows = await ctx.db.query("learnAssessmentOpportunities")
+    .withIndex("by_userId_pilotScoped_phase_pilotLearnerCancelledAt_closeAt", q => q
+      .eq("userId", userId)
+      .eq("pilotScoped", pilotScoped)
+      .eq("phase", "test_open")
+      .eq("pilotLearnerCancelledAt", undefined))
+    .take(17);
+  if (openRows.length > 16) return true;
+  return openRows.some(row =>
+    row.learningVoidId === learningVoidId
+    && !row.submissionId
+    && row.pilotLearnerCancelledAt === undefined
+    && row.pilotScoped === pilotScoped
+    && (isLearnAssessmentTestOnly(row.purpose) || isMeasurementOnlyPurpose(row.purpose.kind)),
+  );
+}
+
+export async function projectPhaseDV2SessionContentForOwner(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  params: {
+    session: Doc<"studySessions">;
+    plan: Doc<"studyPlanRevisions">;
+    learningVoid: Doc<"learningVoids">;
+    blueprint: Doc<"learnBlueprintRevisions">;
+    content: Doc<"sessionContent">;
+    guard?: VersionedTeachingTxGuard;
+  },
+) {
+  const { session, plan, learningVoid, blueprint, content, guard } = params;
+  // Immediate deletion & evidence-readiness recheck before projecting any v2 surface.
+  if (
+    learningVoid.status === "archived"
+    || !await getLiveFolder(ctx, userId, learningVoid.folderId)
+  ) {
+    return null;
+  }
+  if (content.teachingAvailability !== "teaching_only_t1_t2") {
+    const evidenceReady = await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, true);
+    if (!evidenceReady) return null;
+  }
+
+  const [objective, briefSnapshot, rawBlocks, rawClaims] = await Promise.all([
+    ctx.db.get(session.primaryObjectiveId),
+    content.briefSnapshotId ? ctx.db.get(content.briefSnapshotId) : Promise.resolve(null),
+    ctx.db.query("sessionContentBlocks")
+      .withIndex("by_userId_and_sessionContentId_and_order", q => q.eq("userId", userId).eq("sessionContentId", content._id))
+      .take(17),
+    ctx.db.query("sessionContentClaims")
+      .withIndex("by_userId_and_sessionContentId_and_order", q => q.eq("userId", userId).eq("sessionContentId", content._id))
+      .take(33),
+  ]);
+  if (
+    !objective
+    || objective.userId !== userId
+    || objective.blueprintRevisionId !== blueprint._id
+    || rawBlocks.length === 0
+    || rawBlocks.length > 16
+    || rawClaims.length === 0
+    || rawClaims.length > 32
+  ) {
+    return null;
+  }
+  if (content.briefSnapshotId && (!briefSnapshot || briefSnapshot.userId !== userId || briefSnapshot.studySessionId !== session._id)) {
+    return null;
+  }
+
+  const retrievalApplicability = content.retrievalApplicability ?? briefSnapshot?.retrievalStatus ?? "retrieval_target_unknown";
+  const blockByRole = new Map<LearnTeachingSurfaceRole, Doc<"sessionContentBlocks">>();
+  for (const block of rawBlocks) {
+    if (OBSOLETE_V2_BLOCK_KIND_SET.has(block.kind)) return null;
+    if (block.surfaceRole && !blockByRole.has(block.surfaceRole)) {
+      blockByRole.set(block.surfaceRole, block);
+    }
+  }
+
+  type ProjectedSurface = {
+    surfaceId: string;
+    role: LearnTeachingSurfaceRole;
+    path: string;
+    targetObjectiveId: Id<"learnObjectives">;
+    caseRole: LearnV2CaseRole;
+    caseAlias?: string;
+    releaseBoundary: Doc<"sessionContentBlocks">["releaseBoundary"];
+    provenanceTier: "T0_accepted_evidence" | "T1_fetched_attributed" | "T2_illustrative_synthesis";
+    provenanceLabel: "source_checked" | "fetched_attributed" | "not_source_checked";
+    body: LearnRichContentBody;
+    plainText: string;
+    claimOrders: number[];
+    comparisonGuide: LearnV2ComparisonGuideMetadata | null;
+    fadedPracticePrompt?: { totalSteps: number; suppliedStepCount: number; omittedStepIndexes: number[] };
+    fadedPracticeGuide?: LearnV2FadedPracticeMetadata;
+  };
+  type WithheldSurface = {
+    role: LearnTeachingSurfaceRole;
+    releaseBoundary: Doc<"sessionContentBlocks">["releaseBoundary"];
+    reasonCode: "test_open" | "not_delivered" | "retrieval_target_unknown" | "retrieval_evidence_unavailable" | "unavailable";
+  };
+
+  let surfaces: ProjectedSurface[] = [];
+  let withheldSurfaces: WithheldSurface[] = [];
+  const releasedClaimOrderSet = new Set<number>();
+  let formativeStageSummary: {
+    currentStage: string;
+    retrievalApplicability: typeof retrievalApplicability;
+    applicationReady: boolean;
+    applicationBlockingReasons: string[];
+    applicationSealed: boolean;
+    activeTestOpen: boolean;
+  };
+
+  if (session.status === "in_progress") {
+    const stageState = await readFormativeStageStateForOwner(
+      ctx as QueryCtx,
+      userId,
+      { version: LEARN_V2_FORMATIVE_PRACTICE_VERSION, studySessionId: session._id, flow: "today" },
+      guard,
+    );
+    if (stageState.status !== "available") return null;
+    surfaces = stageState.surfaces.map((surface) => {
+      const sourceBlock = blockByRole.get(surface.role);
+      return {
+        surfaceId: surface.surfaceId,
+        role: surface.role,
+        path: sourceBlock?.surfacePath ?? LEARN_V2_SURFACE_REGISTRY[surface.role].path,
+        targetObjectiveId: surface.targetObjectiveId,
+        caseRole: surface.caseRole,
+        ...(sourceBlock?.caseAlias ? { caseAlias: sourceBlock.caseAlias } : {}),
+        releaseBoundary: surface.releaseBoundary,
+        provenanceTier: surface.provenanceTier,
+        provenanceLabel: surface.provenanceLabel,
+        body: surface.body as LearnRichContentBody,
+        plainText: surface.plainText,
+        claimOrders: [...surface.claimOrders],
+        comparisonGuide: surface.comparisonGuide ?? null,
+        ...(surface.fadedPracticePrompt ? { fadedPracticePrompt: surface.fadedPracticePrompt } : {}),
+        ...(surface.fadedPracticeGuide ? { fadedPracticeGuide: surface.fadedPracticeGuide } : {}),
+      };
+    });
+    withheldSurfaces = stageState.withheldSurfaces.map(item => ({
+      role: item.role,
+      releaseBoundary: item.releaseBoundary,
+      reasonCode: item.reasonCode,
+    }));
+    for (const claim of stageState.claims) {
+      releasedClaimOrderSet.add(claim.order);
+    }
+    formativeStageSummary = {
+      currentStage: stageState.compactStageState.stage,
+      retrievalApplicability: stageState.retrievalApplicability,
+      applicationReady: stageState.applicationReady,
+      applicationBlockingReasons: stageState.applicationBlockingReasons,
+      applicationSealed: stageState.applicationSealed,
+      activeTestOpen: stageState.activeTestOpen,
+    };
+  } else {
+    // Session is ready (not yet started): NEVER release guides, independent_application_prompt, or post-stage prompts.
+    const activeTestOpen = await hasActiveOpenTestOnlyCheckForSession(
+      ctx,
+      userId,
+      learningVoid._id,
+      session._id,
+      hasStoredPilotScope(learningVoid) ? true : undefined,
+    );
+    const hasPrediction = blockByRole.has("prediction_prompt");
+    const hasPractice = blockByRole.has("practice_prompt");
+    const hasTeachBack = blockByRole.has("teach_back_prompt");
+    const initialState: LearnSessionStageDeliveryState = {
+      version: "learn-v2.formative-practice.v1",
+      currentStage: retrievalApplicability === "selected" ? "retrieval" : hasPrediction ? "prediction" : "explanation",
+      retrievalApplicability,
+      activeTestOpen,
+      applicationSealed: false,
+      stages: {
+        retrieval: retrievalApplicability === "selected"
+          ? { status: "pending_delivery" }
+          : retrievalApplicability === "not_applicable_no_prior_teaching"
+            ? { status: "not_applicable" }
+            : { status: "blocked_unknown_target" },
+        prediction: hasPrediction ? { status: "pending_delivery" } : { status: "not_applicable" },
+        practice: hasPractice ? { status: "pending_delivery" } : { status: "not_applicable" },
+        teach_back: hasTeachBack ? { status: "awaiting_application_seal" } : { status: "not_applicable" },
+      },
+    };
+
+    const roleCounts = new Map<LearnTeachingSurfaceRole, number>();
+    for (const block of rawBlocks) {
+      const r = block.surfaceRole;
+      if (r && Object.prototype.hasOwnProperty.call(LEARN_V2_SURFACE_REGISTRY, r)) {
+        roleCounts.set(r, (roleCounts.get(r) ?? 0) + 1);
+      }
+    }
+    const withheldDuplicateRoles = new Set<LearnTeachingSurfaceRole>();
+
+    for (const block of rawBlocks) {
+      const role = block.surfaceRole;
+      if (!role || !Object.prototype.hasOwnProperty.call(LEARN_V2_SURFACE_REGISTRY, role)) continue;
+      const descriptor = LEARN_V2_SURFACE_REGISTRY[role];
+      if ((roleCounts.get(role) ?? 0) > 1) {
+        if (!withheldDuplicateRoles.has(role)) {
+          withheldDuplicateRoles.add(role);
+          withheldSurfaces.push({ role, releaseBoundary: descriptor.releaseBoundary, reasonCode: "unavailable" });
+        }
+        continue;
+      }
+      if (role === "independent_application_prompt") {
+        withheldSurfaces.push({ role, releaseBoundary: descriptor.releaseBoundary, reasonCode: activeTestOpen ? "test_open" : "not_delivered" });
+        continue;
+      }
+      if (descriptor.isGuide) {
+        withheldSurfaces.push({ role, releaseBoundary: descriptor.releaseBoundary, reasonCode: activeTestOpen ? "test_open" : "not_delivered" });
+        continue;
+      }
+      const gateDecision = canReleaseSurfaceAtStage(role, initialState);
+      if (!gateDecision.allowed) {
+        withheldSurfaces.push({ role, releaseBoundary: descriptor.releaseBoundary, reasonCode: gateDecision.reasonCode });
+        continue;
+      }
+      if (!block.richBodyJson || !block.surfaceId || !block.targetObjectiveId || !block.content?.trim()) {
+        withheldSurfaces.push({ role, releaseBoundary: descriptor.releaseBoundary, reasonCode: "unavailable" });
+        continue;
+      }
+      let parsedBody: unknown;
+      try {
+        parsedBody = JSON.parse(block.richBodyJson);
+      } catch {
+        withheldSurfaces.push({ role, releaseBoundary: descriptor.releaseBoundary, reasonCode: "unavailable" });
+        continue;
+      }
+      const richRes = validateLearnRichContent(parsedBody);
+      const claimOrders = parseBlockClaimOrdersSafe(block);
+      if (!richRes.ok || !claimOrders) {
+        withheldSurfaces.push({ role, releaseBoundary: descriptor.releaseBoundary, reasonCode: "unavailable" });
+        continue;
+      }
+      const unionClaimOrderSet = new Set(richRes.stats.claimOrdersUnion);
+      const claimOrderSet = new Set(claimOrders);
+      if (
+        claimOrderSet.size !== claimOrders.length
+        || unionClaimOrderSet.size !== claimOrderSet.size
+        || claimOrders.some(order => !unionClaimOrderSet.has(order))
+      ) {
+        withheldSurfaces.push({
+          role,
+          releaseBoundary: descriptor.releaseBoundary,
+          reasonCode: descriptor.evidenceGroup === "retrieval" ? "retrieval_evidence_unavailable" : "unavailable",
+        });
+        continue;
+      }
+      const tier = block.provenanceTier ?? "T0_accepted_evidence";
+      if (!(descriptor.allowedTiers as readonly string[]).includes(tier)) {
+        withheldSurfaces.push({
+          role,
+          releaseBoundary: descriptor.releaseBoundary,
+          reasonCode: descriptor.evidenceGroup === "retrieval" ? "retrieval_evidence_unavailable" : "unavailable",
+        });
+        continue;
+      }
+      let plainText: string;
+      try {
+        plainText = learnRichContentToPlainText(richRes.value);
+      } catch {
+        withheldSurfaces.push({ role, releaseBoundary: descriptor.releaseBoundary, reasonCode: "unavailable" });
+        continue;
+      }
+      let fadedPracticePrompt: { totalSteps: number; suppliedStepCount: number; omittedStepIndexes: number[] } | undefined;
+      if (role === "practice_prompt") {
+        const parsedFaded = parseBlockFadedPracticeSafe(block);
+        if (!parsedFaded || promptLeaksFinalStepSafe(richRes.value, block.content, parsedFaded.finalStepSummary)) {
+          withheldSurfaces.push({ role, releaseBoundary: descriptor.releaseBoundary, reasonCode: "unavailable" });
+          continue;
+        }
+        // Strictly strip finalStepSummary before practice acceptance!
+        fadedPracticePrompt = learnPublicFadedPracticePromptSchema.parse({
+          totalSteps: parsedFaded.totalSteps,
+          suppliedStepCount: parsedFaded.suppliedStepCount,
+          omittedStepIndexes: [...parsedFaded.omittedStepIndexes],
+        });
+      }
+      for (const order of claimOrders) releasedClaimOrderSet.add(order);
+      surfaces.push({
+        surfaceId: block.surfaceId,
+        role,
+        path: block.surfacePath ?? descriptor.path,
+        targetObjectiveId: block.targetObjectiveId,
+        caseRole: block.caseRole ?? descriptor.caseRole,
+        ...(block.caseAlias ? { caseAlias: block.caseAlias } : {}),
+        releaseBoundary: block.releaseBoundary ?? descriptor.releaseBoundary,
+        provenanceTier: tier,
+        provenanceLabel: provenanceLabelForTierSafe(tier),
+        body: richRes.value,
+        plainText,
+        claimOrders,
+        comparisonGuide: null,
+        ...(fadedPracticePrompt ? { fadedPracticePrompt } : {}),
+      });
+    }
+    formativeStageSummary = {
+      currentStage: initialState.currentStage,
+      retrievalApplicability,
+      applicationReady: false,
+      applicationBlockingReasons: ["session_not_started"],
+      applicationSealed: false,
+      activeTestOpen,
+    };
+  }
+
+  const releasedSurfaceByRole = new Map(surfaces.map(surface => [surface.role, surface]));
+  const visibleBlocks = rawBlocks
+    .filter(block => block.surfaceRole !== undefined && releasedSurfaceByRole.has(block.surfaceRole))
+    .map((block) => {
+      const projected = releasedSurfaceByRole.get(block.surfaceRole!)!;
+      // Never leak comparisonGuide or finalStepSummary through raw block JSON on ungranted surfaces.
+      const safeFadedJson = projected.fadedPracticePrompt
+        ? JSON.stringify(projected.fadedPracticePrompt)
+        : projected.fadedPracticeGuide
+          ? JSON.stringify(projected.fadedPracticeGuide)
+          : undefined;
+      return {
+        ...block,
+        content: projected.plainText,
+        richBodyJson: JSON.stringify(projected.body),
+        claimOrdersJson: JSON.stringify(projected.claimOrders),
+        ...(safeFadedJson !== undefined ? { fadedPracticeJson: safeFadedJson } : { fadedPracticeJson: undefined }),
+        ...(projected.comparisonGuide === null ? { bindingManifestJson: undefined } : {}),
+      };
+    });
+
+  // Only expose claims and supports referenced by actually released surfaces!
+  const visibleClaims = rawClaims.filter(claim => releasedClaimOrderSet.has(claim.order));
+  const supports: Array<Omit<Doc<"learnClaimSupports">, "sourceExcerptId">> = [];
+  for (const claim of visibleClaims) {
+    if (claim.provenanceTier === "T0_accepted_evidence" || claim.provenanceTier === undefined) {
+      const rows = await ctx.db.query("learnClaimSupports")
+        .withIndex("by_userId_and_sessionContentClaimId", q => q.eq("userId", userId).eq("sessionContentClaimId", claim._id))
+        .take(9);
+      if (!rows.length || rows.length > 8 || rows.some(row => row.evidenceStatus === "evidence_unavailable")) {
+        return null;
+      }
+      supports.push(...rows.map(({ sourceExcerptId: _private, ...row }) => row));
+    }
+  }
+
+  const purpose = session.teachingPurpose ?? briefSnapshot?.purpose ?? "first_lesson";
+  const workload = {
+    treatment: session.workloadTreatment ?? briefSnapshot?.workload ?? "standard",
+    effectiveDurationMinutes: session.effectiveDurationMinutes
+      ?? briefSnapshot?.effectiveScheduledMinutes
+      ?? Math.max(15, Math.min(480, objective.estimatedMinutes ?? 30)),
+    originalEstimatedMinutes: session.originalEstimatedMinutes
+      ?? Math.max(15, Math.min(480, objective.estimatedMinutes ?? 30)),
+  };
+  const retrievalState = retrievalApplicability === "selected" && briefSnapshot?.retrievalObjectiveId
+    ? { status: "selected" as const, targetObjectiveId: briefSnapshot.retrievalObjectiveId }
+    : retrievalApplicability === "not_applicable_no_prior_teaching"
+      ? { status: "not_applicable_no_prior_teaching" as const, marker: briefSnapshot?.retrievalMarker ?? "no_prior_target" }
+      : retrievalApplicability === "retrieval_evidence_unavailable"
+        ? { status: "retrieval_evidence_unavailable" as const }
+        : { status: "retrieval_target_unknown" as const };
+
+  return {
+    blocks: visibleBlocks,
+    claims: visibleClaims,
+    supports,
+    surfaces,
+    withheldSurfaces,
+    purpose,
+    workload,
+    teachingAvailability: content.teachingAvailability ?? "t0_backed",
+    assessmentEligibility: content.assessmentEligibility ?? "eligible_t0",
+    retrievalState,
+    objectiveMetadata: {
+      objectiveId: objective._id,
+      title: objective.title,
+      capability: objective.capability ?? objective.title,
+      depth: objective.depth ?? "working",
+    },
+    scheduleMetadata: {
+      studySessionId: session._id,
+      scheduledStartAt: session.scheduledStartAt,
+      ...(session.scheduledEndAt !== undefined ? { scheduledEndAt: session.scheduledEndAt } : {}),
+      timezone: session.timezone ?? plan.timezone ?? "UTC",
+      ...(session.placementKind ? { placementKind: session.placementKind } : {}),
+      followUpReason: session.followUpReason ?? briefSnapshot?.followUpReason ?? "none",
+    },
+    formativeStage: formativeStageSummary,
+  };
+}
 
 function isMeaningfulAdaptiveSessionActivity(
   activity: Doc<"learningThreadActivities">,
@@ -643,6 +2541,20 @@ export async function dispatchRetentionFollowUpSessionContentJob(
 }
 
 async function block(ctx: MutationCtx, job: Doc<"learnJobs">, reason: string) {
+  const now = Date.now();
+  if (job.briefSnapshotId !== undefined || isPhaseDTrackedJob(job)) {
+    await invalidateStaleBriefOnTerminalFailure(ctx, job.userId, job.briefSnapshotId, reason, now);
+    if (job.studySessionId) {
+      const session = await getLearnSession(ctx, job.studySessionId);
+      if (session?.status === "planned") {
+        await patchLearnSession(ctx, session._id, {
+          status: "blocked",
+          revision: session.revision + 1,
+          auditReasonCode: reason,
+        });
+      }
+    }
+  }
   await ctx.db.patch(job._id, {
     status: "blocked",
     terminalReason: reason,
@@ -652,7 +2564,7 @@ async function block(ctx: MutationCtx, job: Doc<"learnJobs">, reason: string) {
     leaseToken: undefined,
     leaseExpiresAt: undefined,
     checkpoint: undefined,
-    updatedAt: Date.now(),
+    updatedAt: now,
   });
   await dispatchFollowUpSessionContentJob(ctx, job);
 }
@@ -663,6 +2575,20 @@ async function blockGuarded(
   reason: string,
   guard?: InternalTeachingContinuationGuard,
 ) {
+  const now = Date.now();
+  if (job.briefSnapshotId !== undefined || isPhaseDTrackedJob(job)) {
+    await invalidateStaleBriefOnTerminalFailure(ctx, job.userId, job.briefSnapshotId, reason, now);
+    if (job.studySessionId) {
+      const session = await getLearnSession(ctx, job.studySessionId);
+      if (session?.status === "planned") {
+        await patchLearnSession(ctx, session._id, {
+          status: "blocked",
+          revision: session.revision + 1,
+          auditReasonCode: reason,
+        });
+      }
+    }
+  }
   await ctx.db.patch(job._id, {
     status: "blocked",
     terminalReason: reason,
@@ -672,7 +2598,7 @@ async function blockGuarded(
     leaseToken: undefined,
     leaseExpiresAt: undefined,
     checkpoint: undefined,
-    updatedAt: Date.now(),
+    updatedAt: now,
   });
   await dispatchFollowUpSessionContentJobGuarded(ctx, job, guard);
 }
@@ -860,8 +2786,9 @@ export async function leaseSessionContentGenerationInTx(
     await blockGuarded(ctx, job, "access_revoked", guard);
     return { kind: "blocked" as const };
   }
+  let loadedInput: Awaited<ReturnType<typeof inputsGuarded>>;
   try {
-    await inputsGuarded(ctx, args.tokenIdentifier, job, guard);
+    loadedInput = await inputsGuarded(ctx, args.tokenIdentifier, job, guard);
   } catch (error) {
     if (error instanceof LearnSessionContentInputError && error.message === "teaching_execution_unavailable")
       throw new LearnSessionContentInputError("Session-content job not found");
@@ -870,6 +2797,30 @@ export async function leaseSessionContentGenerationInTx(
     return { kind: "blocked" as const };
   }
   if (job.status === "running" && (job.leaseExpiresAt ?? 0) <= Date.now()) {
+    if (isPhaseDTrackedJob(job) || isPhaseDTeachingJobActive(loadedInput.session, job)) {
+      const now = Date.now();
+      if (loadedInput.session.status === "planned") {
+        await patchLearnSession(ctx, loadedInput.session._id, {
+          status: "blocked",
+          revision: loadedInput.session.revision + 1,
+          auditReasonCode: "reconciliation_required",
+        });
+      }
+      await ctx.db.patch(job._id, {
+        status: "blocked",
+        terminalReason: "reconciliation_required",
+        reconciliationState: "required",
+        revision: job.revision + 1,
+        ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
+        ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
+        leaseToken: undefined,
+        leaseExpiresAt: undefined,
+        checkpoint: undefined,
+        updatedAt: now,
+      });
+      await dispatchFollowUpSessionContentJobGuarded(ctx, job, guard);
+      return { kind: "blocked" as const };
+    }
     await blockGuarded(ctx, job, "provider_outcome_unknown", guard);
     return { kind: "blocked" as const };
   }
@@ -921,14 +2872,39 @@ export const leaseSessionContentGeneration = internalMutation({
       await block(ctx, job, "access_revoked");
       return { kind: "blocked" as const };
     }
+    let loadedInput: Awaited<ReturnType<typeof inputs>>;
     try {
-      await inputs(ctx, args.tokenIdentifier, job);
+      loadedInput = await inputs(ctx, args.tokenIdentifier, job);
     } catch (error) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnSessionContentInputError || error instanceof LearnBlueprintAuthorityError)) throw error
       await block(ctx, job, "input_revision_conflict");
       return { kind: "blocked" as const };
     }
     if (job.status === "running" && (job.leaseExpiresAt ?? 0) <= Date.now()) {
+      if (isPhaseDTrackedJob(job) || isPhaseDTeachingJobActive(loadedInput.session, job)) {
+        const now = Date.now();
+        if (loadedInput.session.status === "planned") {
+          await patchLearnSession(ctx, loadedInput.session._id, {
+            status: "blocked",
+            revision: loadedInput.session.revision + 1,
+            auditReasonCode: "reconciliation_required",
+          });
+        }
+        await ctx.db.patch(job._id, {
+          status: "blocked",
+          terminalReason: "reconciliation_required",
+          reconciliationState: "required",
+          revision: job.revision + 1,
+          ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
+          ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
+          leaseToken: undefined,
+          leaseExpiresAt: undefined,
+          checkpoint: undefined,
+          updatedAt: now,
+        });
+        await dispatchFollowUpSessionContentJob(ctx, job);
+        return { kind: "blocked" as const };
+      }
       await block(ctx, job, "provider_outcome_unknown");
       return { kind: "blocked" as const };
     }
@@ -986,8 +2962,9 @@ export async function beginSessionContentGenerationInTx(
     (job.leaseExpiresAt ?? 0) <= Date.now()
   )
     throw new LearnSessionContentInputError("Session-content lease unavailable");
+  let loadedInput: Awaited<ReturnType<typeof inputsGuarded>>;
   try {
-    await inputsGuarded(ctx, args.tokenIdentifier, job, guard);
+    loadedInput = await inputsGuarded(ctx, args.tokenIdentifier, job, guard);
   } catch (error) {
     if (error instanceof LearnSessionContentInputError && error.message === "teaching_execution_unavailable")
       throw new LearnSessionContentInputError("Session-content lease unavailable");
@@ -995,11 +2972,43 @@ export async function beginSessionContentGenerationInTx(
     await blockGuarded(ctx, job, "input_revision_conflict", guard);
     return { status: "blocked" as const, revision: job.revision + 1 };
   }
+  const now = Date.now();
+  if (!loadedInput.assessment && isPhaseDTeachingJobActive(loadedInput.session, job)) {
+    const phaseD = await preparePhaseDBeginForJob(ctx, args.tokenIdentifier, loadedInput, job, now);
+    if (!phaseD.ok) {
+      await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, phaseD.reason, now);
+      if (loadedInput.session.status === "planned") {
+        await patchLearnSession(ctx, loadedInput.session._id, {
+          status: "blocked",
+          revision: loadedInput.session.revision + 1,
+          auditReasonCode: phaseD.reason,
+        });
+      }
+      await blockGuarded(ctx, job, phaseD.reason, guard);
+      return { status: "blocked" as const, revision: job.revision + 1 };
+    }
+    await ctx.db.patch(job._id, {
+      status: "running",
+      checkpoint: "preparing_input",
+      revision: job.revision + 1,
+      briefSnapshotId: phaseD.briefSnapshotId,
+      commandIntentDigest: phaseD.commandIntentDigest,
+      inputDigest: phaseD.executionInputDigest,
+      dispatchSupportingSourceSnapshotIds: phaseD.combinedSourceIds,
+      providerPayloadPolicyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+      providerMaxRequestBytes: LEARN_V2_PROVIDER_DISPATCH_LIMITS.maxGenerationRequestBytes,
+      providerMaxResponseBytes: LEARN_V2_PROVIDER_DISPATCH_LIMITS.maxResponseBytes,
+      providerTimeoutMs: LEARN_V2_PROVIDER_DISPATCH_LIMITS.providerTimeoutMs,
+      reconciliationState: "not_required",
+      updatedAt: now,
+    });
+    return { status: "running" as const, revision: job.revision + 1 };
+  }
   await ctx.db.patch(job._id, {
     status: "running",
     checkpoint: "preparing_input",
     revision: job.revision + 1,
-    updatedAt: Date.now(),
+    updatedAt: now,
   });
   return { status: "running" as const, revision: job.revision + 1 };
 }
@@ -1023,18 +3032,51 @@ export const beginSessionContentGeneration = internalMutation({
       (job.leaseExpiresAt ?? 0) <= Date.now()
     )
       throw new LearnSessionContentInputError("Session-content lease unavailable");
+    let loadedInput: Awaited<ReturnType<typeof inputs>>;
     try {
-      await inputs(ctx, args.tokenIdentifier, job);
+      loadedInput = await inputs(ctx, args.tokenIdentifier, job);
     } catch (error) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnSessionContentInputError || error instanceof LearnBlueprintAuthorityError)) throw error
       await block(ctx, job, "input_revision_conflict");
       return { status: "blocked" as const, revision: job.revision + 1 };
     }
+    const now = Date.now();
+    if (!loadedInput.assessment && isPhaseDTeachingJobActive(loadedInput.session, job)) {
+      const phaseD = await preparePhaseDBeginForJob(ctx, args.tokenIdentifier, loadedInput, job, now);
+      if (!phaseD.ok) {
+        await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, phaseD.reason, now);
+        if (loadedInput.session.status === "planned") {
+          await patchLearnSession(ctx, loadedInput.session._id, {
+            status: "blocked",
+            revision: loadedInput.session.revision + 1,
+            auditReasonCode: phaseD.reason,
+          });
+        }
+        await block(ctx, job, phaseD.reason);
+        return { status: "blocked" as const, revision: job.revision + 1 };
+      }
+      await ctx.db.patch(job._id, {
+        status: "running",
+        checkpoint: "preparing_input",
+        revision: job.revision + 1,
+        briefSnapshotId: phaseD.briefSnapshotId,
+        commandIntentDigest: phaseD.commandIntentDigest,
+        inputDigest: phaseD.executionInputDigest,
+        dispatchSupportingSourceSnapshotIds: phaseD.combinedSourceIds,
+        providerPayloadPolicyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+        providerMaxRequestBytes: LEARN_V2_PROVIDER_DISPATCH_LIMITS.maxGenerationRequestBytes,
+        providerMaxResponseBytes: LEARN_V2_PROVIDER_DISPATCH_LIMITS.maxResponseBytes,
+        providerTimeoutMs: LEARN_V2_PROVIDER_DISPATCH_LIMITS.providerTimeoutMs,
+        reconciliationState: "not_required",
+        updatedAt: now,
+      });
+      return { status: "running" as const, revision: job.revision + 1 };
+    }
     await ctx.db.patch(job._id, {
       status: "running",
       checkpoint: "preparing_input",
       revision: job.revision + 1,
-      updatedAt: Date.now(),
+      updatedAt: now,
     });
     return { status: "running" as const, revision: job.revision + 1 };
   },
@@ -1081,6 +3123,38 @@ export async function getSessionContentGenerationInputInTx(
     const objective = await ctx.db.get(input.session.primaryObjectiveId);
     if (!objective?.assessmentContract)
       throw new LearnSessionContentInputError("objective_rubric_unavailable");
+    if (job.briefSnapshotId !== undefined && isPhaseDTeachingJobActive(input.session, job)) {
+      const phaseDCtx = await loadPhaseDGenerationContextForOwner(ctx, args.tokenIdentifier, input, job);
+      if (!phaseDCtx.ok) {
+        throw new LearnSessionContentInputError(phaseDCtx.reason);
+      }
+      const folderByKey = new Map(
+        phaseDCtx.serialized.folderSources.map(item => [`${item.group}:${item.alias}`, item]),
+      );
+      const compatSources = phaseDCtx.serialized.primarySources.map((src) => {
+        const folderItem = folderByKey.get(`primary:${src.alias}`);
+        return {
+          alias: src.alias,
+          sourceSnapshotId: src.sourceSnapshotId as Id<"learnSourceSnapshots">,
+          sourceExcerptId: src.sourceExcerptId as Id<"learnSourceExcerpts">,
+          ...(src.excerpt ? { excerpt: src.excerpt } : {}),
+          ...(folderItem
+            ? { folderEvidence: { documentId: folderItem.documentId, contentHash: folderItem.contentHash, sourceRevision: folderItem.sourceRevision } }
+            : {}),
+        };
+      });
+      return {
+        providerEnabled: job.providerEnabled === true,
+        model: job.providerModel ?? null,
+        objective: {
+          title: objective.title,
+          capability: objective.capability ?? "",
+          assessmentRubric: objective.assessmentContract,
+        },
+        sources: compatSources,
+        phaseD: phaseDCtx.serialized,
+      };
+    }
     const sources = [] as Array<{
       alias: string;
       sourceSnapshotId: Id<"learnSourceSnapshots">;
@@ -1178,6 +3252,38 @@ export const getSessionContentGenerationInput = internalQuery({
     const objective = await ctx.db.get(input.session.primaryObjectiveId);
     if (!objective?.assessmentContract)
       throw new LearnSessionContentInputError("objective_rubric_unavailable");
+    if (job.briefSnapshotId !== undefined && isPhaseDTeachingJobActive(input.session, job)) {
+      const phaseDCtx = await loadPhaseDGenerationContextForOwner(ctx, args.tokenIdentifier, input, job);
+      if (!phaseDCtx.ok) {
+        throw new LearnSessionContentInputError(phaseDCtx.reason);
+      }
+      const folderByKey = new Map(
+        phaseDCtx.serialized.folderSources.map(item => [`${item.group}:${item.alias}`, item]),
+      );
+      const compatSources = phaseDCtx.serialized.primarySources.map((src) => {
+        const folderItem = folderByKey.get(`primary:${src.alias}`);
+        return {
+          alias: src.alias,
+          sourceSnapshotId: src.sourceSnapshotId as Id<"learnSourceSnapshots">,
+          sourceExcerptId: src.sourceExcerptId as Id<"learnSourceExcerpts">,
+          ...(src.excerpt ? { excerpt: src.excerpt } : {}),
+          ...(folderItem
+            ? { folderEvidence: { documentId: folderItem.documentId, contentHash: folderItem.contentHash, sourceRevision: folderItem.sourceRevision } }
+            : {}),
+        };
+      });
+      return {
+        providerEnabled: job.providerEnabled === true,
+        model: job.providerModel ?? null,
+        objective: {
+          title: objective.title,
+          capability: objective.capability ?? "",
+          assessmentRubric: objective.assessmentContract,
+        },
+        sources: compatSources,
+        phaseD: phaseDCtx.serialized,
+      };
+    }
     const sources = [] as Array<{
       alias: string;
       sourceSnapshotId: Id<"learnSourceSnapshots">;
@@ -1245,6 +3351,13 @@ export async function markSessionContentDispatchStartedInTx(
     jobId: Id<"learnJobs">;
     leaseToken: string;
     expectedRevision: number;
+    providerRequestDigest?: string;
+    briefPayloadDigest?: string;
+    providerRequestBytes?: number;
+    providerMaxRequestBytes?: number;
+    providerMaxResponseBytes?: number;
+    providerTimeoutMs?: number;
+    providerPayloadPolicyVersion?: string;
   },
   guard?: InternalTeachingContinuationGuard,
 ) {
@@ -1253,18 +3366,52 @@ export async function markSessionContentDispatchStartedInTx(
     throw new LearnSessionContentInputError("Session-content lease unavailable");
   if ((await resolveSessionContentJobTeaching(ctx, job, undefined, guard)).kind === "unavailable")
     throw new LearnSessionContentInputError("Session-content lease unavailable");
+  const now = Date.now();
   if (
     job.status !== "running" ||
     job.leaseToken !== args.leaseToken ||
     job.revision !== args.expectedRevision ||
-    (job.leaseExpiresAt ?? 0) <= Date.now()
+    (job.leaseExpiresAt ?? 0) <= now
   )
     throw new LearnSessionContentInputError("Session-content lease unavailable");
+  if (job.briefSnapshotId) {
+    if (!args.providerRequestDigest || !args.briefPayloadDigest || args.providerRequestBytes === undefined) {
+      throw new LearnSessionContentInputError("Frozen providerRequestDigest is required before dispatch");
+    }
+    const pinned = await pinBriefProviderRequestDigestForOwner(ctx, args.tokenIdentifier, {
+      briefSnapshotId: job.briefSnapshotId,
+      providerRequestDigest: args.briefPayloadDigest,
+      providerRequestBytes: args.providerRequestBytes,
+      now,
+      nowUtcMs: now,
+    });
+    if (pinned.status !== "pinned") {
+      await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, "stale_brief_input", now);
+      if (job.studySessionId) {
+        const session = await getLearnSession(ctx, job.studySessionId);
+        if (session?.status === "planned") {
+          await patchLearnSession(ctx, session._id, {
+            status: "blocked",
+            revision: session.revision + 1,
+            auditReasonCode: "stale_brief_input",
+          });
+        }
+      }
+      await blockGuarded(ctx, job, "stale_brief_input", guard);
+      return { status: "stale" as const, reason: "stale_brief_input" as const };
+    }
+  }
   await ctx.db.patch(job._id, {
     checkpoint: "provider_dispatch_started",
-    updatedAt: Date.now(),
+    ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
+    ...(args.providerRequestBytes !== undefined ? { providerRequestBytes: args.providerRequestBytes } : {}),
+    ...(args.providerMaxRequestBytes !== undefined ? { providerMaxRequestBytes: args.providerMaxRequestBytes } : {}),
+    ...(args.providerMaxResponseBytes !== undefined ? { providerMaxResponseBytes: args.providerMaxResponseBytes } : {}),
+    ...(args.providerTimeoutMs !== undefined ? { providerTimeoutMs: args.providerTimeoutMs } : {}),
+    ...(args.providerPayloadPolicyVersion !== undefined ? { providerPayloadPolicyVersion: args.providerPayloadPolicyVersion } : {}),
+    updatedAt: now,
   });
-  return null;
+  return { status: "ok" as const };
 }
 
 export const markSessionContentDispatchStarted = internalMutation({
@@ -1273,9 +3420,17 @@ export const markSessionContentDispatchStarted = internalMutation({
     jobId: v.id("learnJobs"),
     leaseToken: v.string(),
     expectedRevision: v.number(),
+    providerRequestDigest: v.optional(v.string()),
+    briefPayloadDigest: v.optional(v.string()),
+    providerRequestBytes: v.optional(v.number()),
+    providerMaxRequestBytes: v.optional(v.number()),
+    providerMaxResponseBytes: v.optional(v.number()),
+    providerTimeoutMs: v.optional(v.number()),
+    providerPayloadPolicyVersion: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId);
+    const now = Date.now();
     if (
       !job ||
       job.userId !== args.tokenIdentifier ||
@@ -1283,14 +3438,47 @@ export const markSessionContentDispatchStarted = internalMutation({
       job.status !== "running" ||
       job.leaseToken !== args.leaseToken ||
       job.revision !== args.expectedRevision ||
-      (job.leaseExpiresAt ?? 0) <= Date.now()
+      (job.leaseExpiresAt ?? 0) <= now
     )
       throw new LearnSessionContentInputError("Session-content lease unavailable");
+    if (job.briefSnapshotId) {
+      if (!args.providerRequestDigest || !args.briefPayloadDigest || args.providerRequestBytes === undefined) {
+        throw new LearnSessionContentInputError("Frozen providerRequestDigest is required before dispatch");
+      }
+      const pinned = await pinBriefProviderRequestDigestForOwner(ctx, args.tokenIdentifier, {
+        briefSnapshotId: job.briefSnapshotId,
+        providerRequestDigest: args.briefPayloadDigest,
+        providerRequestBytes: args.providerRequestBytes,
+        now,
+        nowUtcMs: now,
+      });
+      if (pinned.status !== "pinned") {
+        await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, "stale_brief_input", now);
+        if (job.studySessionId) {
+          const session = await getLearnSession(ctx, job.studySessionId);
+          if (session?.status === "planned") {
+            await patchLearnSession(ctx, session._id, {
+              status: "blocked",
+              revision: session.revision + 1,
+              auditReasonCode: "stale_brief_input",
+            });
+          }
+        }
+        await block(ctx, job, "stale_brief_input");
+        return { status: "stale" as const, reason: "stale_brief_input" as const };
+      }
+    }
     await ctx.db.patch(job._id, {
       checkpoint: "provider_dispatch_started",
-      updatedAt: Date.now(),
+      ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
+      ...(args.providerRequestBytes !== undefined ? { providerRequestBytes: args.providerRequestBytes } : {}),
+      ...(args.providerMaxRequestBytes !== undefined ? { providerMaxRequestBytes: args.providerMaxRequestBytes } : {}),
+      ...(args.providerMaxResponseBytes !== undefined ? { providerMaxResponseBytes: args.providerMaxResponseBytes } : {}),
+      ...(args.providerTimeoutMs !== undefined ? { providerTimeoutMs: args.providerTimeoutMs } : {}),
+      ...(args.providerPayloadPolicyVersion !== undefined ? { providerPayloadPolicyVersion: args.providerPayloadPolicyVersion } : {}),
+      updatedAt: now,
     });
-    return null;
+    return { status: "ok" as const };
   },
 });
 
@@ -1301,6 +3489,10 @@ export async function markSessionContentVerifierDispatchStartedInTx(
     jobId: Id<"learnJobs">;
     leaseToken: string;
     expectedRevision: number;
+    providerRequestDigest?: string;
+    candidateDigest?: string;
+    verifierRequestDigest?: string;
+    verifierModel?: string;
   },
   guard?: InternalTeachingContinuationGuard,
 ) {
@@ -1309,18 +3501,84 @@ export async function markSessionContentVerifierDispatchStartedInTx(
     throw new LearnSessionContentInputError("Session-content lease unavailable");
   if ((await resolveSessionContentJobTeaching(ctx, job, undefined, guard)).kind === "unavailable")
     throw new LearnSessionContentInputError("Session-content lease unavailable");
+  const now = Date.now();
   if (
     job.status !== "running" ||
     job.leaseToken !== args.leaseToken ||
     job.revision !== args.expectedRevision ||
-    (job.leaseExpiresAt ?? 0) <= Date.now()
+    (job.leaseExpiresAt ?? 0) <= now
   )
     throw new LearnSessionContentInputError("Session-content lease unavailable");
+  if (job.briefSnapshotId) {
+    if (!job.providerRequestDigest || !args.candidateDigest || !args.verifierRequestDigest) {
+      throw new LearnSessionContentInputError("Frozen candidate and verifier request digests are required");
+    }
+    const fence = verifyProviderCallbackFence({
+      expectedJobRevision: job.revision,
+      observedJobRevision: args.expectedRevision,
+      expectedLeaseToken: job.leaseToken ?? "",
+      observedLeaseToken: args.leaseToken,
+      expectedRequestDigest: job.providerRequestDigest,
+      observedRequestDigest: args.providerRequestDigest ?? "",
+      leaseExpiresAt: job.leaseExpiresAt ?? 0,
+      now,
+    });
+    if (fence.fenced) {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
+    const snapshot = await ctx.db.get(job.briefSnapshotId);
+    if (!snapshot || snapshot.userId !== args.tokenIdentifier || snapshot.status !== "frozen") {
+      if (job.studySessionId) {
+        const session = await getLearnSession(ctx, job.studySessionId);
+        if (session?.status === "planned") {
+          await patchLearnSession(ctx, session._id, {
+            status: "blocked",
+            revision: session.revision + 1,
+            auditReasonCode: "stale_brief_input",
+          });
+        }
+      }
+      await blockGuarded(ctx, job, "stale_brief_input", guard);
+      return { status: "stale" as const, reason: "stale_brief_input" as const };
+    }
+    const watermark = await computeScopedHistoryWatermarkForOwner(ctx, args.tokenIdentifier, {
+      learningVoidId: snapshot.learningVoidId,
+      blueprintRevisionId: snapshot.blueprintRevisionId,
+      studyPlanRevisionId: snapshot.studyPlanRevisionId,
+      studySessionId: snapshot.studySessionId,
+      primaryObjectiveId: snapshot.primaryObjectiveId,
+      retrievalObjectiveId: snapshot.retrievalObjectiveId,
+      originatingThreadId: snapshot.originatingThreadId,
+    });
+    const freshness = await assertLearnerBriefCurrent(ctx, args.tokenIdentifier, snapshot._id, {
+      catalogRevision: watermark.catalogRevision,
+      historyCoverageWatermark: watermark.historyCoverageWatermark,
+      nowUtcMs: now,
+    });
+    if (freshness.status !== "current") {
+      await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, "stale_brief_input", now);
+      if (job.studySessionId) {
+        const session = await getLearnSession(ctx, job.studySessionId);
+        if (session?.status === "planned") {
+          await patchLearnSession(ctx, session._id, {
+            status: "blocked",
+            revision: session.revision + 1,
+            auditReasonCode: "stale_brief_input",
+          });
+        }
+      }
+      await blockGuarded(ctx, job, "stale_brief_input", guard);
+      return { status: "stale" as const, reason: "stale_brief_input" as const };
+    }
+  }
   await ctx.db.patch(job._id, {
     checkpoint: "verifier_dispatch_started",
-    updatedAt: Date.now(),
+    ...(args.candidateDigest !== undefined ? { candidateDigest: args.candidateDigest } : {}),
+    ...(args.verifierRequestDigest !== undefined ? { verifierRequestDigest: args.verifierRequestDigest } : {}),
+    ...(args.verifierModel !== undefined ? { verifierModel: args.verifierModel } : {}),
+    updatedAt: now,
   });
-  return null;
+  return { status: "ok" as const };
 }
 
 export const markSessionContentVerifierDispatchStarted = internalMutation({
@@ -1329,9 +3587,14 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
     jobId: v.id("learnJobs"),
     leaseToken: v.string(),
     expectedRevision: v.number(),
+    providerRequestDigest: v.optional(v.string()),
+    candidateDigest: v.optional(v.string()),
+    verifierRequestDigest: v.optional(v.string()),
+    verifierModel: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId);
+    const now = Date.now();
     if (
       !job ||
       job.userId !== args.tokenIdentifier ||
@@ -1339,14 +3602,79 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
       job.status !== "running" ||
       job.leaseToken !== args.leaseToken ||
       job.revision !== args.expectedRevision ||
-      (job.leaseExpiresAt ?? 0) <= Date.now()
+      (job.leaseExpiresAt ?? 0) <= now
     )
       throw new LearnSessionContentInputError("Session-content lease unavailable");
+    if (job.briefSnapshotId) {
+      if (!job.providerRequestDigest || !args.candidateDigest || !args.verifierRequestDigest) {
+        throw new LearnSessionContentInputError("Frozen candidate and verifier request digests are required");
+      }
+      const fence = verifyProviderCallbackFence({
+        expectedJobRevision: job.revision,
+        observedJobRevision: args.expectedRevision,
+        expectedLeaseToken: job.leaseToken ?? "",
+        observedLeaseToken: args.leaseToken,
+        expectedRequestDigest: job.providerRequestDigest,
+        observedRequestDigest: args.providerRequestDigest ?? "",
+        leaseExpiresAt: job.leaseExpiresAt ?? 0,
+        now,
+      });
+      if (fence.fenced) {
+        throw new LearnSessionContentInputError("Session-content lease unavailable");
+      }
+      const snapshot = await ctx.db.get(job.briefSnapshotId);
+      if (!snapshot || snapshot.userId !== args.tokenIdentifier || snapshot.status !== "frozen") {
+        if (job.studySessionId) {
+          const session = await getLearnSession(ctx, job.studySessionId);
+          if (session?.status === "planned") {
+            await patchLearnSession(ctx, session._id, {
+              status: "blocked",
+              revision: session.revision + 1,
+              auditReasonCode: "stale_brief_input",
+            });
+          }
+        }
+        await block(ctx, job, "stale_brief_input");
+        return { status: "stale" as const, reason: "stale_brief_input" as const };
+      }
+      const watermark = await computeScopedHistoryWatermarkForOwner(ctx, args.tokenIdentifier, {
+        learningVoidId: snapshot.learningVoidId,
+        blueprintRevisionId: snapshot.blueprintRevisionId,
+        studyPlanRevisionId: snapshot.studyPlanRevisionId,
+        studySessionId: snapshot.studySessionId,
+        primaryObjectiveId: snapshot.primaryObjectiveId,
+        retrievalObjectiveId: snapshot.retrievalObjectiveId,
+        originatingThreadId: snapshot.originatingThreadId,
+      });
+      const freshness = await assertLearnerBriefCurrent(ctx, args.tokenIdentifier, snapshot._id, {
+        catalogRevision: watermark.catalogRevision,
+        historyCoverageWatermark: watermark.historyCoverageWatermark,
+        nowUtcMs: now,
+      });
+      if (freshness.status !== "current") {
+        await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, "stale_brief_input", now);
+        if (job.studySessionId) {
+          const session = await getLearnSession(ctx, job.studySessionId);
+          if (session?.status === "planned") {
+            await patchLearnSession(ctx, session._id, {
+              status: "blocked",
+              revision: session.revision + 1,
+              auditReasonCode: "stale_brief_input",
+            });
+          }
+        }
+        await block(ctx, job, "stale_brief_input");
+        return { status: "stale" as const, reason: "stale_brief_input" as const };
+      }
+    }
     await ctx.db.patch(job._id, {
       checkpoint: "verifier_dispatch_started",
-      updatedAt: Date.now(),
+      ...(args.candidateDigest !== undefined ? { candidateDigest: args.candidateDigest } : {}),
+      ...(args.verifierRequestDigest !== undefined ? { verifierRequestDigest: args.verifierRequestDigest } : {}),
+      ...(args.verifierModel !== undefined ? { verifierModel: args.verifierModel } : {}),
+      updatedAt: now,
     });
-    return null;
+    return { status: "ok" as const };
   },
 });
 
@@ -1359,6 +3687,7 @@ export async function recordSessionContentProviderResponseInTx(
     expectedRevision: number;
     providerResponseId: string;
     providerResponseModel: string;
+    providerRequestDigest?: string;
   },
   guard?: InternalTeachingContinuationGuard,
 ) {
@@ -1367,20 +3696,39 @@ export async function recordSessionContentProviderResponseInTx(
     throw new LearnSessionContentInputError("Session-content lease unavailable");
   if ((await resolveSessionContentJobTeaching(ctx, job, undefined, guard)).kind === "unavailable")
     throw new LearnSessionContentInputError("Session-content lease unavailable");
+  const now = Date.now();
   if (
     job.status !== "running" ||
     job.leaseToken !== args.leaseToken ||
     job.revision !== args.expectedRevision ||
-    (job.leaseExpiresAt ?? 0) <= Date.now()
+    (job.leaseExpiresAt ?? 0) <= now
   )
     throw new LearnSessionContentInputError("Session-content lease unavailable");
+  if (job.briefSnapshotId) {
+    if (!job.providerRequestDigest) {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
+    const fence = verifyProviderCallbackFence({
+      expectedJobRevision: job.revision,
+      observedJobRevision: args.expectedRevision,
+      expectedLeaseToken: job.leaseToken ?? "",
+      observedLeaseToken: args.leaseToken,
+      expectedRequestDigest: job.providerRequestDigest,
+      observedRequestDigest: args.providerRequestDigest ?? "",
+      leaseExpiresAt: job.leaseExpiresAt ?? 0,
+      now,
+    });
+    if (fence.fenced) {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
+  }
   if (!args.providerResponseId.trim() || !args.providerResponseModel.trim())
     throw new LearnSessionContentInputError("Provider response identity is required");
   await ctx.db.patch(job._id, {
     providerResponseId: args.providerResponseId,
     providerResponseModel: args.providerResponseModel,
     checkpoint: "provider_response_received",
-    updatedAt: Date.now(),
+    updatedAt: now,
   });
   return null;
 }
@@ -1393,9 +3741,11 @@ export const recordSessionContentProviderResponse = internalMutation({
     expectedRevision: v.number(),
     providerResponseId: v.string(),
     providerResponseModel: v.string(),
+    providerRequestDigest: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId);
+    const now = Date.now();
     if (
       !job ||
       job.userId !== args.tokenIdentifier ||
@@ -1403,16 +3753,34 @@ export const recordSessionContentProviderResponse = internalMutation({
       job.status !== "running" ||
       job.leaseToken !== args.leaseToken ||
       job.revision !== args.expectedRevision ||
-      (job.leaseExpiresAt ?? 0) <= Date.now()
+      (job.leaseExpiresAt ?? 0) <= now
     )
       throw new LearnSessionContentInputError("Session-content lease unavailable");
+    if (job.briefSnapshotId) {
+      if (!job.providerRequestDigest) {
+        throw new LearnSessionContentInputError("Session-content lease unavailable");
+      }
+      const fence = verifyProviderCallbackFence({
+        expectedJobRevision: job.revision,
+        observedJobRevision: args.expectedRevision,
+        expectedLeaseToken: job.leaseToken ?? "",
+        observedLeaseToken: args.leaseToken,
+        expectedRequestDigest: job.providerRequestDigest,
+        observedRequestDigest: args.providerRequestDigest ?? "",
+        leaseExpiresAt: job.leaseExpiresAt ?? 0,
+        now,
+      });
+      if (fence.fenced) {
+        throw new LearnSessionContentInputError("Session-content lease unavailable");
+      }
+    }
     if (!args.providerResponseId.trim() || !args.providerResponseModel.trim())
       throw new LearnSessionContentInputError("Provider response identity is required");
     await ctx.db.patch(job._id, {
       providerResponseId: args.providerResponseId,
       providerResponseModel: args.providerResponseModel,
       checkpoint: "provider_response_received",
-      updatedAt: Date.now(),
+      updatedAt: now,
     });
     return null;
   },
@@ -1427,6 +3795,11 @@ export async function terminalizeSessionContentGenerationInTx(
     expectedRevision: number;
     reason: string;
     sessionStatus: "blocked" | "generation_failed";
+    reconciliationState?: "not_required" | "required";
+    providerRequestDigest?: string;
+    verifierRequestDigest?: string;
+    candidateDigest?: string;
+    verifierModel?: string;
   },
   guard?: InternalTeachingContinuationGuard,
 ) {
@@ -1441,6 +3814,10 @@ export async function terminalizeSessionContentGenerationInTx(
     return null;
   const continuation = await resolveSessionContentJobTeaching(ctx, job, undefined, guard);
   if (continuation.kind === "unavailable") return null;
+  const now = Date.now();
+  const effectiveReconciliation = args.reconciliationState
+    ?? (args.reason === "reconciliation_required" ? "required" as const : undefined);
+  await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, args.reason, now);
   if (job.studySessionId) {
     const session = await getLearnSession(ctx, job.studySessionId);
     if (continuation.kind === "dev" && session && !isLegacyTeachingAllowed([session.teachingExecutionRef])) return null;
@@ -1455,12 +3832,17 @@ export async function terminalizeSessionContentGenerationInTx(
     status: args.sessionStatus === "blocked" ? "blocked" : "failed",
     terminalReason: args.reason,
     revision: job.revision + 1,
+    ...(effectiveReconciliation !== undefined ? { reconciliationState: effectiveReconciliation } : {}),
+    ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
+    ...(args.verifierRequestDigest !== undefined ? { verifierRequestDigest: args.verifierRequestDigest } : {}),
+    ...(args.candidateDigest !== undefined ? { candidateDigest: args.candidateDigest } : {}),
+    ...(args.verifierModel !== undefined ? { verifierModel: args.verifierModel } : {}),
     ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
     ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
     leaseToken: undefined,
     leaseExpiresAt: undefined,
     checkpoint: undefined,
-    updatedAt: Date.now(),
+    updatedAt: now,
   });
   await dispatchFollowUpSessionContentJobGuarded(ctx, job, guard);
   return null;
@@ -1477,6 +3859,11 @@ export const terminalizeSessionContentGeneration = internalMutation({
       v.literal("blocked"),
       v.literal("generation_failed"),
     ),
+    reconciliationState: v.optional(v.union(v.literal("not_required"), v.literal("required"))),
+    providerRequestDigest: v.optional(v.string()),
+    verifierRequestDigest: v.optional(v.string()),
+    candidateDigest: v.optional(v.string()),
+    verifierModel: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId);
@@ -1488,6 +3875,10 @@ export const terminalizeSessionContentGeneration = internalMutation({
       job.revision !== args.expectedRevision
     )
       return null;
+    const now = Date.now();
+    const effectiveReconciliation = args.reconciliationState
+      ?? (args.reason === "reconciliation_required" ? "required" as const : undefined);
+    await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, args.reason, now);
     if (job.studySessionId) {
       const session = await getLearnSession(ctx, job.studySessionId);
       if (session?.status === "planned")
@@ -1501,12 +3892,17 @@ export const terminalizeSessionContentGeneration = internalMutation({
       status: args.sessionStatus === "blocked" ? "blocked" : "failed",
       terminalReason: args.reason,
       revision: job.revision + 1,
+      ...(effectiveReconciliation !== undefined ? { reconciliationState: effectiveReconciliation } : {}),
+      ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
+      ...(args.verifierRequestDigest !== undefined ? { verifierRequestDigest: args.verifierRequestDigest } : {}),
+      ...(args.candidateDigest !== undefined ? { candidateDigest: args.candidateDigest } : {}),
+      ...(args.verifierModel !== undefined ? { verifierModel: args.verifierModel } : {}),
       ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
       ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
       leaseToken: undefined,
       leaseExpiresAt: undefined,
       checkpoint: undefined,
-      updatedAt: Date.now(),
+      updatedAt: now,
     });
     await dispatchFollowUpSessionContentJob(ctx, job);
     return null;
@@ -1557,19 +3953,23 @@ export async function recoverTreatmentSessionContentJobInTx(
     });
     return { status: "recovered" };
   }
-  if (job.studySessionId) {
-    const session = await getLearnSession(ctx, job.studySessionId);
-    if (session?.status === "planned") {
-      await patchLearnSession(ctx, session._id, {
-        status: "blocked",
-        revision: session.revision + 1,
-        auditReasonCode: "provider_outcome_unknown",
-      });
-    }
+  const session = job.studySessionId ? await getLearnSession(ctx, job.studySessionId) : null;
+  const phaseDReconcile = isPhaseDTrackedJob(job)
+    || (session
+      ? isPhaseDTeachingJobActive(session, job)
+      : (!hasStoredPilotScope(job) && !job.assessmentPurpose && isPhaseDTeachingEnabled("today")));
+  const blockReason = phaseDReconcile ? "reconciliation_required" : "provider_outcome_unknown";
+  if (session?.status === "planned") {
+    await patchLearnSession(ctx, session._id, {
+      status: "blocked",
+      revision: session.revision + 1,
+      auditReasonCode: blockReason,
+    });
   }
   await ctx.db.patch(job._id, {
     status: "blocked",
-    terminalReason: "provider_outcome_unknown",
+    terminalReason: blockReason,
+    ...(phaseDReconcile ? { reconciliationState: "required" as const } : {}),
     revision: job.revision + 1,
     ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
     ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
@@ -1696,21 +4096,27 @@ export const recoverExpiredSessionContentJobs = internalMutation({
         }
         return;
       }
-      if (job.studySessionId) {
-        const session = preloadedSession !== undefined ? preloadedSession : await getLearnSession(ctx, job.studySessionId);
-        if (session && !isLegacyTeachingAllowed([session.teachingExecutionRef])) return;
-        if (session?.status === "planned" && (!hasStoredPilotScope(session)
-          || !await isRetiringPilotTarget(ctx, session.userId, { table: 'studySessions', id: session._id })))
-          await patchLearnSession(ctx, session._id, {
-            status: "blocked",
-            revision: session.revision + 1,
-            auditReasonCode: "provider_outcome_unknown",
-          });
-      }
+      const session = job.studySessionId
+        ? (preloadedSession !== undefined ? preloadedSession : await getLearnSession(ctx, job.studySessionId))
+        : null;
+      if (session && !isLegacyTeachingAllowed([session.teachingExecutionRef])) return;
+      const phaseDReconcile = isPhaseDTrackedJob(job)
+        || (session
+          ? isPhaseDTeachingJobActive(session, job)
+          : (!hasStoredPilotScope(job) && !job.assessmentPurpose && isPhaseDTeachingEnabled("today")));
+      const blockReason = phaseDReconcile ? "reconciliation_required" : "provider_outcome_unknown";
+      if (session?.status === "planned" && (!hasStoredPilotScope(session)
+        || !await isRetiringPilotTarget(ctx, session.userId, { table: 'studySessions', id: session._id })))
+        await patchLearnSession(ctx, session._id, {
+          status: "blocked",
+          revision: session.revision + 1,
+          auditReasonCode: blockReason,
+        });
       blocked++;
       await ctx.db.patch(job._id, {
         status: "blocked",
-        terminalReason: "provider_outcome_unknown",
+        terminalReason: blockReason,
+        ...(phaseDReconcile ? { reconciliationState: "required" as const } : {}),
         revision: job.revision + 1,
         ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
         ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
@@ -1748,6 +4154,466 @@ export const recoverExpiredSessionContentJobs = internalMutation({
   },
 });
 
+async function insertPublishedSessionContentRow(
+  ctx: MutationCtx,
+  doc: Omit<Doc<"sessionContent">, "_id" | "_creationTime">,
+): Promise<Id<"sessionContent">> {
+  return await ctx.db.insert("sessionContent", doc);
+}
+
+async function commitPhaseDV2SessionContentAtomically(
+  ctx: MutationCtx,
+  args: {
+    tokenIdentifier: string;
+    job: Doc<"learnJobs">;
+    leaseToken: string;
+    expectedRevision: number;
+    candidateJson: string;
+    verifierDecisionsJson: string;
+    providerRequestDigest?: string;
+    candidateDigest?: string;
+    verifierRequestDigest?: string;
+    verifierResponseEnvelopeJson?: string;
+    transientFolderEvidenceJson?: string;
+    input: {
+      session: Doc<"studySessions">;
+      plan: Doc<"studyPlanRevisions">;
+      blueprint: Doc<"learnBlueprintRevisions">;
+      learningVoid: Doc<"learningVoids">;
+    };
+    teachingPatch?: TeachingTxPatch;
+    guard?: InternalTeachingContinuationGuard;
+  },
+): Promise<{ status: "ready"; sessionContentId: Id<"sessionContent"> } | { status: "blocked" | "generation_failed" }> {
+  const { job, input, guard } = args;
+  const now = Date.now();
+
+  const failAndTerminalize = async (
+    reason: string,
+    sessionStatus: "blocked" | "generation_failed",
+  ): Promise<{ status: "blocked" | "generation_failed" }> => {
+    await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, reason, now);
+    if (input.session.status === "planned") {
+      await patchLearnSession(ctx, input.session._id, {
+        status: sessionStatus,
+        revision: input.session.revision + 1,
+        auditReasonCode: reason,
+      });
+    }
+    await ctx.db.patch(job._id, {
+      status: sessionStatus === "blocked" ? "blocked" : "failed",
+      terminalReason: reason,
+      revision: job.revision + 1,
+      ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
+      ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
+      leaseToken: undefined,
+      leaseExpiresAt: undefined,
+      checkpoint: undefined,
+      updatedAt: now,
+    });
+    if (guard) {
+      await dispatchFollowUpSessionContentJobGuarded(ctx, job, guard);
+    } else {
+      await dispatchFollowUpSessionContentJob(ctx, job);
+    }
+    return { status: sessionStatus };
+  };
+
+  // 1. Strict callback fence check (revision, leaseToken, leaseExpiresAt, providerRequestDigest, candidateDigest).
+  if (!job.providerRequestDigest || !job.candidateDigest || !job.verifierRequestDigest) {
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  }
+  const fence = verifyProviderCallbackFence({
+    expectedJobRevision: job.revision,
+    observedJobRevision: args.expectedRevision,
+    expectedLeaseToken: job.leaseToken ?? "",
+    observedLeaseToken: args.leaseToken,
+    expectedRequestDigest: job.providerRequestDigest,
+    observedRequestDigest: args.providerRequestDigest ?? "",
+    expectedCandidateDigest: job.candidateDigest,
+    observedCandidateDigest: args.candidateDigest ?? "",
+    leaseExpiresAt: job.leaseExpiresAt ?? 0,
+    now,
+  });
+  if (fence.fenced || args.verifierRequestDigest !== job.verifierRequestDigest) {
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  }
+
+  // 2. Check no existing sessionContent revision was already published.
+  const existing = await ctx.db
+    .query("sessionContent")
+    .withIndex("by_userId_and_studySessionId_and_revision", (q) =>
+      q.eq("userId", args.tokenIdentifier).eq("studySessionId", input.session._id),
+    )
+    .take(2);
+  if (existing.length) {
+    throw new LearnSessionContentInputError("Session content revision already exists");
+  }
+
+  // 3. Re-verify immediate deletion, live authority, D7 workload, D8 Brief freshness & reconstruction.
+  const transientFolderExcerpts = parseTransientFolderEvidenceJson(args.transientFolderEvidenceJson);
+  const initialCtx = await loadPhaseDGenerationContextForOwner(ctx, args.tokenIdentifier, input, job, {
+    nowUtcMs: now,
+    ...(transientFolderExcerpts ? { transientFolderExcerpts } : {}),
+  });
+  if (!initialCtx.ok) {
+    return await failAndTerminalize(
+      initialCtx.reason,
+      isBlockingPhaseDFailureReason(initialCtx.reason) ? "blocked" : "generation_failed",
+    );
+  }
+  if (initialCtx.serialized.folderSources.length > 0) {
+    return await failAndTerminalize("evidence_unavailable", "blocked");
+  }
+
+  // 4. Canonicalize & validate v2 candidate server-side and verify exact candidateDigest match.
+  let rawParsed: unknown;
+  try {
+    rawParsed = JSON.parse(args.candidateJson);
+  } catch {
+    return await failAndTerminalize("candidate_invalid", "generation_failed");
+  }
+  let validated: ReturnType<typeof canonicalizeAndValidatePhaseDCandidate>;
+  try {
+    validated = canonicalizeAndValidatePhaseDCandidate({
+      rawJson: rawParsed,
+      sourceAliases: initialCtx.serialized.sourceAliases,
+      objectiveAliases: initialCtx.serialized.objectiveAliases,
+      assessmentRubric: initialCtx.serialized.assessmentRubric,
+      primaryObjectiveId: initialCtx.serialized.primaryObjective.objectiveId,
+      acceptedPrimarySourceSnapshotIds: initialCtx.serialized.primarySources.map(s => s.sourceSnapshotId),
+      acceptedRetrievalSourceSnapshotIds: initialCtx.serialized.retrievalSources.map(s => s.sourceSnapshotId),
+      retrievalTargetObjectiveId: initialCtx.serialized.retrievalTarget?.objectiveId ?? null,
+      expectedRetrievalExposureId: initialCtx.serialized.retrievalTarget?.priorDeliveryExposureId ?? null,
+      expectedRetrievalExposureAlias: initialCtx.serialized.brief.retrievalTarget.status === "selected"
+        ? initialCtx.serialized.brief.retrievalTarget.priorDeliveryRef.exposureAlias
+        : null,
+      expectedPurpose: initialCtx.snapshot.purpose,
+      expectedWorkload: initialCtx.snapshot.workload,
+      expectedRetrievalStatus: initialCtx.snapshot.retrievalStatus,
+      expectedBasisAttemptId: initialCtx.snapshot.basisAttemptId ? String(initialCtx.snapshot.basisAttemptId) : null,
+      expectedBasisAlias: initialCtx.serialized.remediation?.basisAlias ?? null,
+      expectedRepairStrategy: initialCtx.snapshot.remediationRepairStrategy ?? null,
+      failedCaseAlias: initialCtx.serialized.remediation?.predecessorTeaching.failedCaseAlias ?? null,
+    });
+  } catch (error) {
+    const reason = mapPhaseDCandidateFailureReason(error);
+    return await failAndTerminalize(reason, isBlockingPhaseDFailureReason(reason) ? "blocked" : "generation_failed");
+  }
+  const { candidate, candidateDigest } = validated;
+  if (candidateDigest !== job.candidateDigest) {
+    return await failAndTerminalize("candidate_invalid", "generation_failed");
+  }
+
+  // 5. Re-evaluate symmetric catalogue gate (with semantic separation if reserved cases exist).
+  const gateRes = initialCtx.serialized.hasReservedCatalogueCases
+    ? await evaluatePhaseDCatalogueGateForOwner(ctx, args.tokenIdentifier, {
+        ...(initialCtx.serialized.catalogueGate?.exposedCaseAliases
+          ? { exposedCaseAliases: initialCtx.serialized.catalogueGate.exposedCaseAliases }
+          : {}),
+        candidateForSemanticCheck: candidate,
+      })
+    : { ok: true as const, gate: initialCtx.serialized.catalogueGate, hasReservedCases: false, catalog: initialCtx.catalog };
+  if (!gateRes.ok) {
+    return await failAndTerminalize(gateRes.reason, isBlockingPhaseDFailureReason(gateRes.reason) ? "blocked" : "generation_failed");
+  }
+
+  // 6. Rebuild frozen D9 publication verification request server-side and verify exact verifierRequestDigest!
+  const verifierRequestedModel = job.verifierModel?.trim() || initialCtx.serialized.verifierModel;
+  const generatorPin = job.providerResponseId && job.providerResponseModel
+    ? {
+        generatorObservedModel: job.providerResponseModel,
+        generatorResponseId: job.providerResponseId,
+        generatorRequestDigest: job.providerRequestDigest,
+      }
+    : null;
+  const frozenVerifier = buildFrozenPublicationVerificationRequest({
+    requestedModel: verifierRequestedModel,
+    candidate,
+    consumedEvidence: initialCtx.serialized.consumedEvidence,
+    primaryObjective: initialCtx.serialized.primaryObjective,
+    retrievalTarget: initialCtx.serialized.retrievalTarget,
+    remediation: initialCtx.serialized.remediation,
+    catalogueGate: gateRes.gate,
+    generatorExecutionPin: generatorPin,
+    allowTeachingOnlyLowerTiers: false,
+    requireZeroDataRetention: true,
+    denyProviderDataCollection: true,
+  });
+  if (!frozenVerifier.ok) {
+    return await failAndTerminalize(
+      frozenVerifier.failureReason,
+      isBlockingPhaseDFailureReason(frozenVerifier.failureReason) ? "blocked" : "generation_failed",
+    );
+  }
+  if (frozenVerifier.frozen.verifierRequestDigest !== job.verifierRequestDigest) {
+    return await failAndTerminalize("stale_brief_input", "blocked");
+  }
+
+  // 7. Parse & strictly validate D9 publication verification response server-side!
+  let verifierResponse: GenerateResponse;
+  try {
+    verifierResponse = buildVerifierGenerateResponseFromCommitArgs(
+      args.verifierDecisionsJson,
+      args.verifierResponseEnvelopeJson,
+      verifierRequestedModel,
+    );
+  } catch (error) {
+    const reason = mapPhaseDCandidateFailureReason(error);
+    return await failAndTerminalize(reason, "generation_failed");
+  }
+  const verification = parseAndValidatePublicationVerificationResponse({
+    frozenRequest: frozenVerifier.frozen,
+    candidate,
+    response: verifierResponse,
+    verifiedAt: now,
+    currentEvidence: initialCtx.serialized.consumedEvidence,
+    ...(gateRes.gate
+      ? {
+          currentCatalogState: {
+            catalogRevision: initialCtx.liveCatalogRevision,
+            historyCoverageWatermark: initialCtx.liveCatalogWatermark,
+          },
+        }
+      : {}),
+    generatorExecutionPin: generatorPin,
+  });
+  if (!verification.ok) {
+    return await failAndTerminalize(
+      verification.failureReason,
+      isBlockingPhaseDFailureReason(verification.failureReason) ? "blocked" : "generation_failed",
+    );
+  }
+
+  // 8. Validate scoring contract bounds for t0_backed independent application prompt.
+  const excerptBySnapshotId = new Map(
+    initialCtx.serialized.consumedEvidence.map(entry => [entry.sourceSnapshotId, entry.excerptText]),
+  );
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses && candidate.teachingAvailability === "t0_backed" && candidate.assessmentRubric) {
+    const appSurface = candidate.surfaces.find(surface => surface.role === "independent_application_prompt");
+    if (!appSurface) {
+      return await failAndTerminalize("candidate_invalid", "generation_failed");
+    }
+    const evidence = candidate.claims
+      .filter(claim => claim.provenanceTier === "T0_accepted_evidence")
+      .flatMap(claim => claim.supportSourceSnapshotIds.map(sourceId => ({
+        claim: claim.claim,
+        excerpt: excerptBySnapshotId.get(sourceId) ?? "",
+      })))
+      .map((row, index) => ({ ...row, alias: `S${index + 1}` }));
+    try {
+      assertMeasurementScoringContract(
+        { rubric: candidate.assessmentRubric, challenge: appSurface.canonicalText, evidence, learnerResponse: "x" },
+        { kind: "model", requestedModel: job.providerResponseModel ?? "", routingMode: "legacy_auto" },
+      );
+    } catch (error) {
+      if (!(error instanceof MeasurementItemBoundsError)) throw error;
+      return await failAndTerminalize(error.code, "blocked");
+    }
+  }
+
+  // 9. Symmetric catalogue holdout publication check (must succeed before writing sessionContent!).
+  if (gateRes.catalog) {
+    try {
+      const scope = gateRes.catalog.measurementCapability?.enabled === true
+        ? (await sessionMeasurementScope(ctx, args.tokenIdentifier, input.session)).scope
+        : null;
+      await publishInstructionalSessionCases(ctx, args.tokenIdentifier, scope, {
+        blocks: candidate.surfaces.map(surface => ({
+          kind: LEARN_V2_SURFACE_REGISTRY[surface.role].blockKind,
+          content: surface.canonicalText,
+        })),
+        claims: candidate.claims.map(claim => ({ claim: claim.claim })),
+        assessmentRubric: candidate.assessmentRubric,
+      });
+    } catch (error) {
+      if (!(error instanceof MeasurementValidationError)) throw error;
+      const reason = candidate.purpose === "remediation" ? "remediation_change_unverified" : "candidate_invalid";
+      return await failAndTerminalize(reason, "blocked");
+    }
+  }
+
+  // 10. ALL pins, freshness, D9 verdicts, scoring contract, and holdout gate PASSED — publish atomically!
+  const contentId = await insertPublishedSessionContentRow(ctx, {
+    userId: args.tokenIdentifier,
+    studySessionId: input.session._id,
+    studyPlanRevisionId: input.plan._id,
+    blueprintRevisionId: input.blueprint._id,
+    objectiveId: input.session.primaryObjectiveId,
+    revision: 1,
+    status: "published",
+    contentVersion: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+    proseCoverageVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+    richContentVersion: LEARN_RICH_CONTENT_VERSION,
+    briefSnapshotId: initialCtx.snapshot._id,
+    surfaceManifestDigest: candidate.surfaceManifestDigest,
+    verifierRequestDigest: verification.frozenRequest.verifierRequestDigest,
+    verificationReceipt: verification.receipt,
+    teachingAvailability: candidate.teachingAvailability,
+    assessmentEligibility: candidate.assessmentEligibility,
+    retrievalApplicability: candidate.retrievalState.status,
+    inputDigest: initialCtx.snapshot.executionInputDigest,
+    candidateDigest,
+    providerModel: job.providerResponseModel,
+    providerRequestId: job.providerResponseId,
+    ...(candidate.assessmentRubric ? { assessmentRubricSnapshot: JSON.stringify(candidate.assessmentRubric) } : {}),
+    generatorVersion: candidate.generatorVersion,
+    ...(args.teachingPatch ?? {}),
+    createdAt: now,
+    publishedAt: now,
+  });
+
+  for (let idx = 0; idx < candidate.surfaces.length; idx++) {
+    const surface = candidate.surfaces[idx]!;
+    const descriptor = LEARN_V2_SURFACE_REGISTRY[surface.role];
+    await ctx.db.insert("sessionContentBlocks", {
+      userId: args.tokenIdentifier,
+      sessionContentId: contentId,
+      order: idx,
+      kind: descriptor.blockKind,
+      content: surface.canonicalText,
+      claimOrdersJson: JSON.stringify(surface.claimOrders),
+      surfaceId: surface.surfaceId,
+      surfaceRole: surface.role,
+      surfacePath: surface.path,
+      targetObjectiveId: surface.targetObjectiveId as Id<"learnObjectives">,
+      caseRole: surface.caseRole,
+      ...(surface.caseAlias ? { caseAlias: surface.caseAlias } : {}),
+      releaseBoundary: surface.releaseBoundary,
+      provenanceTier: surface.provenanceTier,
+      richBodyJson: JSON.stringify(surface.body),
+      canonicalTextDigest: surface.canonicalTextDigest,
+      bindingManifestJson: JSON.stringify({
+        ranges: surface.ranges,
+        ...(surface.comparisonGuide ? { comparisonGuide: surface.comparisonGuide } : {}),
+        ...(surface.t1Attribution ? { t1Attribution: surface.t1Attribution } : {}),
+      }),
+      ...(surface.fadedPractice ? { fadedPracticeJson: JSON.stringify(surface.fadedPractice) } : {}),
+      ...(surface.comparisonGuide
+        ? { feedbackMode: "reference_comparison" as const, evaluationStatus: "not_evaluated" as const }
+        : {}),
+    });
+  }
+
+  // Extract validated T0 entailment confidences directly from the parsed verifier decisions.
+  const pinnedBySourceAlias = new Map(
+    verification.frozenRequest.pinnedEvidence.map(entry => [entry.sourceAlias, entry]),
+  );
+  const rawVerifierBody = JSON.parse(args.verifierDecisionsJson) as {
+    entailmentDecisions: Array<{
+      claimOrder: number;
+      sourceAlias: string;
+      confidence: number;
+    }>;
+  };
+  const confidenceByPair = new Map<string, number>();
+  for (const dec of rawVerifierBody.entailmentDecisions) {
+    const pinned = pinnedBySourceAlias.get(dec.sourceAlias);
+    if (pinned) {
+      confidenceByPair.set(`${dec.claimOrder}:${pinned.sourceSnapshotId}`, dec.confidence);
+    }
+  }
+  const pinnedBySnapshotId = new Map(
+    verification.frozenRequest.pinnedEvidence.map(entry => [entry.sourceSnapshotId, entry]),
+  );
+
+  for (const claim of candidate.claims) {
+    const isT0 = claim.provenanceTier === "T0_accepted_evidence";
+    const pairConfidences = isT0
+      ? claim.supportSourceSnapshotIds.map((srcId) => {
+          const conf = confidenceByPair.get(`${claim.order}:${srcId}`);
+          if (conf === undefined) throw new LearnSessionContentInputError("Entailment verification disappeared");
+          return conf;
+        })
+      : [];
+    const minConfidence = pairConfidences.length > 0 ? Math.min(...pairConfidences) : undefined;
+    const claimId = await ctx.db.insert("sessionContentClaims", {
+      userId: args.tokenIdentifier,
+      sessionContentId: contentId,
+      order: claim.order,
+      claim: claim.claim,
+      verifierVersion: isT0 ? LEARN_V2_ENTAILMENT_VERIFIER_VERSION : LEARN_V2_PROSE_COVERAGE_VERSION,
+      ...(minConfidence !== undefined ? { confidence: minConfidence } : {}),
+      provenanceTier: claim.provenanceTier,
+      evidenceGroup: claim.evidenceGroup,
+      targetObjectiveId: claim.targetObjectiveId as Id<"learnObjectives">,
+      ...(claim.t1Attribution ? { t1AttributionDigest: sha256LearnDigest(claim.t1Attribution) } : {}),
+    });
+    if (isT0) {
+      for (const sourceId of claim.supportSourceSnapshotIds) {
+        const pinned = pinnedBySnapshotId.get(sourceId);
+        const conf = confidenceByPair.get(`${claim.order}:${sourceId}`);
+        if (!pinned || conf === undefined) {
+          throw new LearnSessionContentInputError("Candidate support disappeared");
+        }
+        await ctx.db.insert("learnClaimSupports", {
+          userId: args.tokenIdentifier,
+          sessionContentClaimId: claimId,
+          sourceExcerptId: pinned.sourceExcerptId as Id<"learnSourceExcerpts">,
+          sourceSnapshotId: sourceId as Id<"learnSourceSnapshots">,
+          entailment: "entailed",
+          verifierVersion: LEARN_V2_ENTAILMENT_VERIFIER_VERSION,
+          confidence: conf,
+          conflictStatus: "clear",
+          evidenceStatus: "evidence_available",
+        });
+      }
+    }
+  }
+
+  await patchLearnSession(ctx, input.session._id, {
+    status: "ready",
+    revision: input.session.revision + 1,
+    activeBriefSnapshotId: initialCtx.snapshot._id,
+    teachingPurpose: initialCtx.snapshot.purpose,
+    followUpReason: initialCtx.snapshot.followUpReason,
+    workloadTreatment: initialCtx.snapshot.workload,
+    effectiveDurationMinutes: initialCtx.snapshot.effectiveScheduledMinutes,
+    auditReasonCode: undefined,
+  });
+
+  // Mark frozen Brief consumed with post-publish watermark (capturing our session revision + any catalog bump from this commit).
+  const postPublishWatermark = await computeScopedHistoryWatermarkForOwner(ctx, args.tokenIdentifier, {
+    learningVoidId: initialCtx.snapshot.learningVoidId,
+    blueprintRevisionId: initialCtx.snapshot.blueprintRevisionId,
+    studyPlanRevisionId: initialCtx.snapshot.studyPlanRevisionId,
+    studySessionId: initialCtx.snapshot.studySessionId,
+    primaryObjectiveId: initialCtx.snapshot.primaryObjectiveId,
+    retrievalObjectiveId: initialCtx.snapshot.retrievalObjectiveId,
+    originatingThreadId: initialCtx.snapshot.originatingThreadId,
+  });
+  await ctx.db.patch(initialCtx.snapshot._id, {
+    status: "consumed",
+    sessionContentId: contentId,
+    catalogRevision: postPublishWatermark.catalogRevision,
+    historyCoverageWatermark: postPublishWatermark.historyCoverageWatermark,
+    updatedAt: now,
+  });
+
+  await ctx.db.patch(job._id, {
+    status: "succeeded",
+    revision: job.revision + 1,
+    verifierModel: verification.observedExecution.observedModel,
+    verifierResponseId: verification.observedExecution.responseId,
+    verifierRequestDigest: verification.frozenRequest.verifierRequestDigest,
+    reconciliationState: "not_required",
+    ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
+    ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
+    leaseToken: undefined,
+    leaseExpiresAt: undefined,
+    checkpoint: undefined,
+    terminalReason: undefined,
+    updatedAt: now,
+  });
+
+  if (guard) {
+    await dispatchFollowUpSessionContentJobGuarded(ctx, job, guard);
+  } else {
+    await dispatchFollowUpSessionContentJob(ctx, job);
+  }
+  return { status: "ready" as const, sessionContentId: contentId };
+}
+
 export async function commitTreatmentSessionContentCandidateInTx(
   ctx: MutationCtx,
   args: {
@@ -1757,6 +4623,11 @@ export async function commitTreatmentSessionContentCandidateInTx(
     expectedRevision: number;
     candidateJson: string;
     verifierDecisionsJson: string;
+    providerRequestDigest?: string;
+    candidateDigest?: string;
+    verifierRequestDigest?: string;
+    verifierResponseEnvelopeJson?: string;
+    transientFolderEvidenceJson?: string;
   },
   guard: InternalTeachingContinuationGuard,
 ) {
@@ -1784,6 +4655,34 @@ export async function commitTreatmentSessionContentCandidateInTx(
   }
   if (input.assessment)
     throw new LearnSessionContentInputError("Session-content lease unavailable");
+  let parsedVersion: unknown;
+  try {
+    const parsedObj = JSON.parse(args.candidateJson) as { version?: unknown };
+    parsedVersion = parsedObj?.version;
+  } catch {
+    parsedVersion = undefined;
+  }
+  if (
+    job.briefSnapshotId !== undefined
+    || parsedVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
+  ) {
+    return await commitPhaseDV2SessionContentAtomically(ctx, {
+      tokenIdentifier: args.tokenIdentifier,
+      job,
+      leaseToken: args.leaseToken,
+      expectedRevision: args.expectedRevision,
+      candidateJson: args.candidateJson,
+      verifierDecisionsJson: args.verifierDecisionsJson,
+      providerRequestDigest: args.providerRequestDigest,
+      candidateDigest: args.candidateDigest,
+      verifierRequestDigest: args.verifierRequestDigest,
+      verifierResponseEnvelopeJson: args.verifierResponseEnvelopeJson,
+      transientFolderEvidenceJson: args.transientFolderEvidenceJson,
+      input,
+      teachingPatch: input.teachingDecision.patch,
+      guard,
+    });
+  }
   let candidate: ReturnType<typeof validateLearnV2SessionContentCandidate>;
   try {
     candidate = validateLearnV2SessionContentCandidate(
@@ -1903,7 +4802,7 @@ export async function commitTreatmentSessionContentCandidateInTx(
     }
   }
   const now = Date.now();
-  const contentId = await ctx.db.insert("sessionContent", {
+  const contentId = await insertPublishedSessionContentRow(ctx, {
     userId: args.tokenIdentifier,
     studySessionId: input.session._id,
     studyPlanRevisionId: input.plan._id,
@@ -1986,6 +4885,11 @@ export const commitSessionContentCandidate = pilotInternalMutation({
     expectedRevision: v.number(),
     candidateJson: v.string(),
     verifierDecisionsJson: v.string(),
+    providerRequestDigest: v.optional(v.string()),
+    candidateDigest: v.optional(v.string()),
+    verifierRequestDigest: v.optional(v.string()),
+    verifierResponseEnvelopeJson: v.optional(v.string()),
+    transientFolderEvidenceJson: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId);
@@ -2044,6 +4948,26 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       });
       await dispatchFollowUpSessionContentJob(ctx, job);
       return { status: "ready" as const, sessionContentId: contentId };
+    }
+    if (job.briefSnapshotId !== undefined && !inPilot) {
+      if (!input) {
+        input = await loadInputs();
+        if (!input) return { status: "blocked" as const };
+      }
+      return await commitPhaseDV2SessionContentAtomically(ctx, {
+        tokenIdentifier: args.tokenIdentifier,
+        job,
+        leaseToken: args.leaseToken,
+        expectedRevision: args.expectedRevision,
+        candidateJson: args.candidateJson,
+        verifierDecisionsJson: args.verifierDecisionsJson,
+        providerRequestDigest: args.providerRequestDigest,
+        candidateDigest: args.candidateDigest,
+        verifierRequestDigest: args.verifierRequestDigest,
+        verifierResponseEnvelopeJson: args.verifierResponseEnvelopeJson,
+        transientFolderEvidenceJson: args.transientFolderEvidenceJson,
+        input,
+      });
     }
     let candidate: ReturnType<typeof validateLearnV2SessionContentCandidate>;
     try {
@@ -2350,7 +5274,7 @@ export const executeSessionContentGeneration = internalAction({
         },
       );
     if (begun.status !== "running") return begun;
-    let input: ProviderInput;
+    let input: ProviderInput & { phaseD?: PhaseDSerializedGenerationInput };
     try {
       const generationInput = await ctx.runQuery(
         internal.learnV2SessionContent.getSessionContentGenerationInput,
@@ -2365,16 +5289,19 @@ export const executeSessionContentGeneration = internalAction({
           ...workArgs, leaseToken: lease.leaseToken, expectedRevision: begun.revision, candidateJson: "", verifierDecisionsJson: "",
         });
       }
-      input = generationInput as ProviderInput;
+      input = generationInput as ProviderInput & { phaseD?: PhaseDSerializedGenerationInput };
     } catch (error) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnSessionContentInputError || error instanceof LearnBlueprintAuthorityError)) throw error
+      const reason = error instanceof LearnSessionContentInputError && isBlockingPhaseDFailureReason(error.message)
+        ? error.message
+        : "evidence_unavailable";
       await ctx.runMutation(
         internal.learnV2SessionContent.terminalizeSessionContentGeneration,
         {
           ...workArgs,
           leaseToken: lease.leaseToken,
           expectedRevision: begun.revision,
-          reason: "evidence_unavailable",
+          reason,
           sessionStatus: "blocked",
         },
       );
@@ -2389,11 +5316,529 @@ export const executeSessionContentGeneration = internalAction({
           expectedRevision: begun.revision,
           reason: "provider_unavailable",
           sessionStatus: "generation_failed",
+          ...(input.phaseD ? { reconciliationState: "not_required" as const } : {}),
         },
       );
       return { status: "generation_failed" };
     }
     const providerModel = input.model;
+
+    // Phase D v2 generation, independent D9 publication verification, and atomic commit.
+    if (input.phaseD) {
+      const phaseD = input.phaseD;
+      let primarySources = phaseD.primarySources;
+      let retrievalSources = phaseD.retrievalSources;
+      let consumedEvidence = phaseD.consumedEvidence;
+      let briefPayloadDigest = phaseD.briefPayloadDigest;
+      let transientFolderEvidenceJson: string | undefined;
+
+      if (phaseD.folderSources.length > 0) {
+        const primaryFolderSources = phaseD.folderSources
+          .filter(src => src.group === "primary")
+          .map(({ alias, documentId, contentHash, sourceRevision }) => ({ alias, documentId, contentHash, sourceRevision }));
+        const retrievalFolderSources = phaseD.folderSources
+          .filter(src => src.group === "retrieval")
+          .map(({ alias, documentId, contentHash, sourceRevision }) => ({ alias, documentId, contentHash, sourceRevision }));
+        const existingExcerptChars = [...primarySources, ...retrievalSources]
+          .reduce((sum, item) => sum + (item.excerpt?.length ?? 0), 0);
+        try {
+          const targeted = await retrieveLearnV2TargetedFolderEvidence({
+            userId: args.tokenIdentifier,
+            primary: {
+              objective: {
+                title: phaseD.primaryObjective.title,
+                capability: phaseD.primaryObjective.capability,
+              },
+              sources: primaryFolderSources,
+            },
+            retrieval: phaseD.retrievalTarget && retrievalFolderSources.length > 0
+              ? {
+                  objective: {
+                    title: phaseD.retrievalTarget.title,
+                    capability: phaseD.retrievalTarget.capability,
+                  },
+                  sources: retrievalFolderSources,
+                }
+              : null,
+            existingExcerptChars,
+            signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+          });
+          if (!targeted.ok) {
+            await ctx.runMutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+              ...workArgs,
+              leaseToken: lease.leaseToken,
+              expectedRevision: begun.revision,
+              reason: targeted.errorCode,
+              sessionStatus: "blocked",
+              reconciliationState: "not_required",
+            });
+            return { status: "blocked" };
+          }
+          const primaryFolderMap: Record<string, string> = {};
+          const retrievalFolderMap: Record<string, string> = {};
+          const transientBySnapshotId = new Map<string, string>();
+          primarySources = primarySources.map((src) => {
+            if (src.excerpt?.trim()) return src;
+            const fetched = targeted.primaryExcerpts.get(src.alias)?.trim() ?? "";
+            if (fetched) {
+              primaryFolderMap[src.alias] = fetched;
+              transientBySnapshotId.set(src.sourceSnapshotId, fetched);
+              return { ...src, excerpt: fetched, excerptDigest: sha256LearnDigest(fetched) };
+            }
+            return src;
+          });
+          retrievalSources = retrievalSources.map((src) => {
+            if (src.excerpt?.trim()) return src;
+            const fetched = targeted.retrievalExcerpts.get(src.alias)?.trim() ?? "";
+            if (fetched) {
+              retrievalFolderMap[src.alias] = fetched;
+              transientBySnapshotId.set(src.sourceSnapshotId, fetched);
+              return { ...src, excerpt: fetched, excerptDigest: sha256LearnDigest(fetched) };
+            }
+            return src;
+          });
+          const folderLocatorBySnapshotId = new Map(
+            phaseD.folderSources.map(src => [String(src.sourceSnapshotId), src.excerptLocator]),
+          );
+          consumedEvidence = consumedEvidence.map((entry) => {
+            if (entry.excerptText.trim()) return entry;
+            const fetched = transientBySnapshotId.get(entry.sourceSnapshotId) ?? "";
+            const locator = folderLocatorBySnapshotId.get(entry.sourceSnapshotId);
+            if (!fetched || locator === undefined) return entry;
+            return {
+              ...entry,
+              excerptText: fetched,
+              excerptDigest: sha256LearnDigest({
+                excerptId: entry.sourceExcerptId,
+                locator,
+                excerpt: fetched,
+              }),
+              excerptByteLength: new TextEncoder().encode(fetched).byteLength,
+              ...(entry.rightsStatus !== "prohibited" ? { rightsStatus: "permitted" as const } : {}),
+            };
+          });
+          transientFolderEvidenceJson = JSON.stringify({
+            primary: primaryFolderMap,
+            retrieval: retrievalFolderMap,
+          });
+        } catch (error) {
+          if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnFolderEvidenceError)) throw error;
+          await ctx.runMutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+            ...workArgs,
+            leaseToken: lease.leaseToken,
+            expectedRevision: begun.revision,
+            reason: "evidence_unavailable",
+            sessionStatus: "blocked",
+            reconciliationState: "not_required",
+          });
+          return { status: "blocked" };
+        }
+      }
+
+      if (
+        primarySources.some(src => !src.excerpt?.trim())
+        || retrievalSources.some(src => !src.excerpt?.trim())
+      ) {
+        const missingRetrieval = retrievalSources.some(src => !src.excerpt?.trim());
+        await ctx.runMutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+          ...workArgs,
+          leaseToken: lease.leaseToken,
+          expectedRevision: begun.revision,
+          reason: missingRetrieval ? "retrieval_evidence_unavailable" : "evidence_unavailable",
+          sessionStatus: "blocked",
+          reconciliationState: "not_required",
+        });
+        return { status: "blocked" };
+      }
+
+      const payloadDecision = buildLearnGenerationProviderPayload({
+        brief: phaseD.brief,
+        primarySources: primarySources.map(src => ({
+          alias: src.alias,
+          excerpt: src.excerpt!,
+          excerptDigest: src.excerptDigest,
+        })),
+        retrievalSources: retrievalSources.map(src => ({
+          alias: src.alias,
+          excerpt: src.excerpt!,
+          excerptDigest: src.excerptDigest,
+        })),
+        assessmentContract: phaseD.assessmentContract,
+      });
+      if (!payloadDecision.allowed) {
+        await ctx.runMutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+          ...workArgs,
+          leaseToken: lease.leaseToken,
+          expectedRevision: begun.revision,
+          reason: payloadDecision.code,
+          sessionStatus: "blocked",
+          reconciliationState: "not_required",
+        });
+        return { status: "blocked" };
+      }
+      briefPayloadDigest = briefPayloadDigest ?? payloadDecision.providerRequestDigest;
+
+      const frozenGen = buildFrozenGenerationRequest({
+        teachingAvailability: "t0_backed",
+        requestedModel: providerModel,
+        payload: payloadDecision.payload,
+        forbiddenRawIds: phaseD.forbiddenRawIds,
+        commandIntentDigest: phaseD.commandIntentDigest,
+        executionInputDigest: phaseD.executionInputDigest,
+        signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+        requireZeroDataRetention: true,
+        denyProviderDataCollection: true,
+      });
+      if (!frozenGen.ok) {
+        const sessionStatus = isBlockingPhaseDFailureReason(frozenGen.failureReason) ? "blocked" : "generation_failed";
+        await ctx.runMutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+          ...workArgs,
+          leaseToken: lease.leaseToken,
+          expectedRevision: begun.revision,
+          reason: frozenGen.failureReason,
+          sessionStatus,
+          reconciliationState: "not_required",
+        });
+        return { status: sessionStatus };
+      }
+
+      let dispatchMark: { status: "ok" } | { status: "stale"; reason: "stale_brief_input" };
+      try {
+        dispatchMark = await ctx.runMutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+          ...workArgs,
+          leaseToken: lease.leaseToken,
+          expectedRevision: begun.revision,
+          providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+          briefPayloadDigest,
+          providerRequestBytes: frozenGen.frozen.wireRequestBytes,
+          providerMaxRequestBytes: frozenGen.frozen.maxRequestBytes,
+          providerMaxResponseBytes: frozenGen.frozen.requestedExecution.maxResponseBytes,
+          providerTimeoutMs: frozenGen.frozen.requestedExecution.timeoutMs,
+          providerPayloadPolicyVersion: frozenGen.frozen.policyVersion,
+        });
+      } catch (error) {
+        if (isLeaseUnavailableError(error)) return { status: "blocked" };
+        throw error;
+      }
+      if (dispatchMark.status === "stale") {
+        return { status: "blocked" };
+      }
+
+      let genResponse: GenerateResponse;
+      try {
+        genResponse = await generateCompletion(frozenGen.frozen.generateParams);
+      } catch (error) {
+        const classified = classifyProviderDispatchFailure({
+          stage: "generator_dispatched",
+          error,
+          frozenRequestDigest: frozenGen.frozen.providerRequestDigest,
+          requestedExecution: frozenGen.frozen.requestedExecution,
+          attemptsUsed: phaseD.attemptsUsed,
+        });
+        const terminalReason = classified.gatewayFailureKind === "not_dispatched"
+          ? "provider_unavailable"
+          : classified.failureReason;
+        try {
+          await ctx.runMutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+            ...workArgs,
+            leaseToken: lease.leaseToken,
+            expectedRevision: begun.revision,
+            reason: terminalReason,
+            sessionStatus: classified.sessionStatus,
+            reconciliationState: classified.reconciliationState,
+            providerRequestDigest: classified.preservedRequestDigest,
+          });
+        } catch (termError) {
+          if (!isLeaseUnavailableError(termError)) throw termError;
+        }
+        return { status: classified.sessionStatus };
+      }
+
+      const observedGen = extractObservedProviderExecution("generator", genResponse, Date.now());
+      if (!observedGen.ok) {
+        try {
+          await ctx.runMutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+            ...workArgs,
+            leaseToken: lease.leaseToken,
+            expectedRevision: begun.revision,
+            reason: "reconciliation_required",
+            sessionStatus: "blocked",
+            reconciliationState: "required",
+            providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+          });
+        } catch (termError) {
+          if (!isLeaseUnavailableError(termError)) throw termError;
+        }
+        return { status: "blocked" };
+      }
+
+      try {
+        await ctx.runMutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+          ...workArgs,
+          leaseToken: lease.leaseToken,
+          expectedRevision: begun.revision,
+          providerResponseId: observedGen.observed.responseId,
+          providerResponseModel: observedGen.observed.observedModel,
+          providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+        });
+      } catch (error) {
+        if (isLeaseUnavailableError(error)) return { status: "blocked" };
+        throw error;
+      }
+
+      let canonicalCandidate: LearnV2TeachingCandidateV2;
+      let candidateDigest: string;
+      try {
+        const rawJson = JSON.parse(genResponse.choices?.[0]?.message?.content ?? "") as unknown;
+        const validated = canonicalizeAndValidatePhaseDCandidate({
+          rawJson,
+          sourceAliases: phaseD.sourceAliases,
+          objectiveAliases: phaseD.objectiveAliases,
+          assessmentRubric: phaseD.assessmentRubric,
+          primaryObjectiveId: phaseD.primaryObjective.objectiveId,
+          acceptedPrimarySourceSnapshotIds: primarySources.map(s => s.sourceSnapshotId),
+          acceptedRetrievalSourceSnapshotIds: retrievalSources.map(s => s.sourceSnapshotId),
+          retrievalTargetObjectiveId: phaseD.retrievalTarget?.objectiveId ?? null,
+          expectedRetrievalExposureId: phaseD.retrievalTarget?.priorDeliveryExposureId ?? null,
+          expectedRetrievalExposureAlias: phaseD.brief.retrievalTarget.status === "selected"
+            ? phaseD.brief.retrievalTarget.priorDeliveryRef.exposureAlias
+            : null,
+          expectedPurpose: phaseD.purpose,
+          expectedWorkload: phaseD.workload,
+          expectedRetrievalStatus: phaseD.retrievalStatus,
+          expectedBasisAttemptId: phaseD.remediation?.basisAttemptId ?? null,
+          expectedBasisAlias: phaseD.remediation?.basisAlias ?? null,
+          expectedRepairStrategy: phaseD.remediation?.repairStrategy ?? null,
+          failedCaseAlias: phaseD.remediation?.predecessorTeaching.failedCaseAlias ?? null,
+        });
+        canonicalCandidate = validated.candidate;
+        candidateDigest = validated.candidateDigest;
+      } catch (error) {
+        const reason = mapPhaseDCandidateFailureReason(error);
+        const sessionStatus = isBlockingPhaseDFailureReason(reason) ? "blocked" : "generation_failed";
+        try {
+          await ctx.runMutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+            ...workArgs,
+            leaseToken: lease.leaseToken,
+            expectedRevision: begun.revision,
+            reason,
+            sessionStatus,
+            reconciliationState: "not_required",
+            providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+          });
+        } catch (termError) {
+          if (!isLeaseUnavailableError(termError)) throw termError;
+        }
+        return { status: sessionStatus };
+      }
+
+      // Evaluate symmetric semantic separation decision in action if reserved cases exist in the catalogue.
+      let actionCatalogueGate = phaseD.catalogueGate;
+      if (actionCatalogueGate && phaseD.hasReservedCatalogueCases) {
+        const reservedEntries = actionCatalogueGate.existingCases.filter(
+          item => item.usageClass === "measurement_reserved" || item.reservedAt !== null,
+        );
+        const candidateProjection = {
+          blocks: canonicalCandidate.surfaces.map(surface => ({
+            kind: LEARN_V2_SURFACE_REGISTRY[surface.role].blockKind,
+            content: surface.canonicalText,
+          })),
+          claims: canonicalCandidate.claims.map(claim => ({ claim: claim.claim })),
+          assessmentRubric: canonicalCandidate.assessmentRubric,
+        };
+        try {
+          const decision = await measurementItemAdapters.compare({
+            purpose: "instructional",
+            content: candidateProjection,
+            corpus: phaseD.reservedCatalogueCaseDocs,
+            sources: [],
+            corpusDigest: sha256LearnDigest(reservedEntries),
+          });
+          actionCatalogueGate = {
+            ...actionCatalogueGate,
+            semanticSeparationDecision: {
+              decision: decision.decision === "pass" ? "pass" : decision.decision === "reject" ? "reject" : "unknown",
+              coverage: decision.coverage === "complete" ? "complete" : "unknown",
+            },
+          };
+        } catch {
+          const reason = phaseD.purpose === "remediation" ? "remediation_change_unverified" : "candidate_invalid";
+          try {
+            await ctx.runMutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+              ...workArgs,
+              leaseToken: lease.leaseToken,
+              expectedRevision: begun.revision,
+              reason,
+              sessionStatus: "blocked",
+              reconciliationState: "not_required",
+              providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+              candidateDigest,
+            });
+          } catch (termError) {
+            if (!isLeaseUnavailableError(termError)) throw termError;
+          }
+          return { status: "blocked" };
+        }
+      }
+
+      const frozenVerifier = buildFrozenPublicationVerificationRequest({
+        requestedModel: phaseD.verifierModel,
+        candidate: canonicalCandidate,
+        consumedEvidence,
+        primaryObjective: phaseD.primaryObjective,
+        retrievalTarget: phaseD.retrievalTarget,
+        remediation: phaseD.remediation,
+        catalogueGate: actionCatalogueGate,
+        generatorExecutionPin: {
+          generatorObservedModel: observedGen.observed.observedModel,
+          generatorResponseId: observedGen.observed.responseId,
+          generatorRequestDigest: frozenGen.frozen.providerRequestDigest,
+        },
+        allowTeachingOnlyLowerTiers: false,
+        signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+        requireZeroDataRetention: true,
+        denyProviderDataCollection: true,
+      });
+      if (!frozenVerifier.ok) {
+        const sessionStatus = isBlockingPhaseDFailureReason(frozenVerifier.failureReason) ? "blocked" : "generation_failed";
+        try {
+          await ctx.runMutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+            ...workArgs,
+            leaseToken: lease.leaseToken,
+            expectedRevision: begun.revision,
+            reason: frozenVerifier.failureReason,
+            sessionStatus,
+            reconciliationState: "not_required",
+            providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+            candidateDigest,
+          });
+        } catch (termError) {
+          if (!isLeaseUnavailableError(termError)) throw termError;
+        }
+        return { status: sessionStatus };
+      }
+
+      let verifierMark: { status: "ok" } | { status: "stale"; reason: "stale_brief_input" };
+      try {
+        verifierMark = await ctx.runMutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+          ...workArgs,
+          leaseToken: lease.leaseToken,
+          expectedRevision: begun.revision,
+          providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+          candidateDigest,
+          verifierRequestDigest: frozenVerifier.frozen.verifierRequestDigest,
+          verifierModel: frozenVerifier.frozen.requestedExecution.requestedModel,
+        });
+      } catch (error) {
+        if (isLeaseUnavailableError(error)) return { status: "blocked" };
+        throw error;
+      }
+      if (verifierMark.status === "stale") {
+        return { status: "blocked" };
+      }
+
+      let verifierResponse: GenerateResponse;
+      try {
+        verifierResponse = await generateCompletion(frozenVerifier.frozen.generateParams);
+      } catch (error) {
+        const classified = classifyProviderDispatchFailure({
+          stage: "verifier_dispatched",
+          error,
+          frozenRequestDigest: frozenVerifier.frozen.verifierRequestDigest,
+          candidateDigest,
+          surfaceManifestDigest: canonicalCandidate.surfaceManifestDigest,
+          requestedExecution: frozenVerifier.frozen.requestedExecution,
+          attemptsUsed: phaseD.attemptsUsed,
+        });
+        try {
+          await ctx.runMutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+            ...workArgs,
+            leaseToken: lease.leaseToken,
+            expectedRevision: begun.revision,
+            reason: classified.failureReason,
+            sessionStatus: classified.sessionStatus,
+            reconciliationState: classified.reconciliationState,
+            providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+            verifierRequestDigest: frozenVerifier.frozen.verifierRequestDigest,
+            candidateDigest,
+            verifierModel: frozenVerifier.frozen.requestedExecution.requestedModel,
+          });
+        } catch (termError) {
+          if (!isLeaseUnavailableError(termError)) throw termError;
+        }
+        return { status: classified.sessionStatus };
+      }
+
+      const observedVerifier = extractObservedProviderExecution("verifier", verifierResponse, Date.now());
+      const verifierContent = verifierResponse.choices?.[0]?.message?.content;
+      if (!observedVerifier.ok || typeof verifierContent !== "string" || !verifierContent.trim()) {
+        try {
+          await ctx.runMutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+            ...workArgs,
+            leaseToken: lease.leaseToken,
+            expectedRevision: begun.revision,
+            reason: "reconciliation_required",
+            sessionStatus: "blocked",
+            reconciliationState: "required",
+            providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+            verifierRequestDigest: frozenVerifier.frozen.verifierRequestDigest,
+            candidateDigest,
+            verifierModel: frozenVerifier.frozen.requestedExecution.requestedModel,
+          });
+        } catch (termError) {
+          if (!isLeaseUnavailableError(termError)) throw termError;
+        }
+        return { status: "blocked" };
+      }
+
+      const verifierResponseEnvelopeJson = JSON.stringify({
+        id: observedVerifier.observed.responseId,
+        model: observedVerifier.observed.observedModel,
+        finish_reason: verifierResponse.choices[0]?.finish_reason ?? "stop",
+        usage: verifierResponse.usage,
+        ...(verifierResponse.scoringProvenance ? { scoringProvenance: verifierResponse.scoringProvenance } : {}),
+      });
+
+      try {
+        return await ctx.runMutation(
+          internal.learnV2SessionContent.commitSessionContentCandidate,
+          {
+            ...workArgs,
+            leaseToken: lease.leaseToken,
+            expectedRevision: begun.revision,
+            candidateJson: JSON.stringify(canonicalCandidate),
+            verifierDecisionsJson: verifierContent,
+            providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+            candidateDigest,
+            verifierRequestDigest: frozenVerifier.frozen.verifierRequestDigest,
+            verifierResponseEnvelopeJson,
+            ...(transientFolderEvidenceJson !== undefined ? { transientFolderEvidenceJson } : {}),
+          },
+        );
+      } catch (error) {
+        if (isLeaseUnavailableError(error)) {
+          return { status: "blocked" };
+        }
+        try {
+          await ctx.runMutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+            ...workArgs,
+            leaseToken: lease.leaseToken,
+            expectedRevision: begun.revision,
+            reason: "session_content_commit_failed",
+            sessionStatus: "generation_failed",
+            reconciliationState: "not_required",
+            providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+            verifierRequestDigest: frozenVerifier.frozen.verifierRequestDigest,
+            candidateDigest,
+            verifierModel: frozenVerifier.frozen.requestedExecution.requestedModel,
+          });
+        } catch (termError) {
+          if (!isLeaseUnavailableError(termError)) throw termError;
+        }
+        if (LEARN_MEASUREMENT_CAPABILITIES.responses) throw error;
+        return { status: "generation_failed" };
+      }
+    }
     const folderSources = input.sources.flatMap((source) => source.folderEvidence
       ? [{ alias: source.alias, ...source.folderEvidence }]
       : []);
@@ -2665,7 +6110,7 @@ export const retrySessionContentGeneration = mutation({
     const terminalJobs = (await Promise.all((["blocked", "failed"] as const).map((status) => ctx.db.query("learnJobs")
       .withIndex("by_userId_and_studySessionId_and_type_and_status", (q) => q.eq("userId", userId).eq("studySessionId", session._id).eq("type", TYPE).eq("status", status))
       .order("desc")
-      .take(2)))).flat().sort((a, b) => (b.updatedAt ?? b._creationTime) - (a.updatedAt ?? a._creationTime));
+      .take(8)))).flat().sort((a, b) => (b.updatedAt ?? b._creationTime) - (a.updatedAt ?? a._creationTime));
     const priorJob = terminalJobs[0];
     if (!priorJob || !isLegacyTeachingAllowed([priorJob.teachingExecutionRef]) || priorJob.studyPlanRevisionId !== plan._id || priorJob.blueprintRevisionId !== blueprint._id || !priorJob.dispatchSupportingSourceSnapshotIds?.length)
       throw new LearnSessionContentInputError("Session generation cannot be retried safely");
@@ -2677,6 +6122,255 @@ export const retrySessionContentGeneration = mutation({
     if (activeJobs.length) throw new LearnSessionContentInputError("Session generation is already in progress");
     const now = Date.now();
     const sessionRevision = session.revision + 1;
+    const isPhaseDRetry = !hasStoredPilotScope(session)
+      && !hasStoredPilotScope(priorJob)
+      && (isPhaseDTrackedJob(priorJob) || priorJob.commandIntentDigest !== undefined || isPhaseDTeachingEnabled("today"));
+    if (isPhaseDRetry) {
+      const attemptsUsed = Math.max(priorJob.attempts ?? 0, terminalJobs.length);
+      const isDefinitePreDispatchFailure =
+        priorJob.status === "failed"
+        && priorJob.reconciliationState === "not_required"
+        && !priorJob.verifierRequestDigest
+        && !priorJob.providerResponseId
+        && (priorJob.terminalReason === "provider_unavailable" || !priorJob.providerRequestDigest);
+      const stage = isDefinitePreDispatchFailure
+        ? "pre_dispatch" as const
+        : priorJob.verifierRequestDigest
+          ? "verifier_dispatched" as const
+          : priorJob.providerRequestDigest
+            ? "generator_dispatched" as const
+            : "pre_dispatch" as const;
+      const outcome = priorJob.reconciliationState === "reconciled_candidate"
+        ? "reconciled_candidate" as const
+        : priorJob.reconciliationState === "reconciled_no_candidate"
+          ? "reconciled_no_candidate" as const
+          : priorJob.reconciliationState === "required"
+              || priorJob.terminalReason === "reconciliation_required"
+              || priorJob.terminalReason === "provider_outcome_unknown"
+              || priorJob.terminalReason === "verifier_outcome_unknown"
+              || (priorJob.status === "blocked" && stage !== "pre_dispatch")
+            ? "unknown_outcome" as const
+            : "definitive_failure" as const;
+      const policyDecision = evaluateGenerationReconciliationPolicy({
+        stage,
+        outcome,
+        attemptsUsed,
+        reconciliationRecordDigest: priorJob.reconciliationRecordDigest ?? null,
+        requestedNewIdempotencyKey: true,
+        requestedShortcutReason: stage !== "pre_dispatch" && priorJob.status === "blocked" && !priorJob.reconciliationRecordDigest
+          ? "provider_outcome_reviewed_no_candidate"
+          : null,
+      });
+      if (policyDecision.action !== "retry_same_frozen_input" && policyDecision.action !== "allow_linked_replacement") {
+        throw new LearnSessionContentInputError(policyDecision.reasonCode);
+      }
+
+      const primaryObjective = await ctx.db.get(session.primaryObjectiveId);
+      if (!primaryObjective || primaryObjective.userId !== userId || primaryObjective.blueprintRevisionId !== blueprint._id) {
+        throw new LearnSessionContentInputError("Study session is not current");
+      }
+      const workloadContract = await resolveAuthoritativeSessionWorkloadForOwner(ctx, userId, {
+        learningVoid,
+        blueprintRevision: blueprint,
+        studyPlanRevision: plan,
+        studySession: session,
+        primaryObjective,
+        asOfUtcMs: now,
+      });
+      if (!workloadContract.validAtAsOf) {
+        throw new LearnSessionContentInputError(workloadContract.blockReasonCodes[0] ?? "stale_brief_input");
+      }
+
+      const priorBrief = priorJob.briefSnapshotId ? await ctx.db.get(priorJob.briefSnapshotId) : null;
+      let reuseBriefSnapshot: Doc<"learnLearnerBriefSnapshots"> | null = null;
+      if (priorJob.briefSnapshotId) {
+        if (!priorBrief || priorBrief.userId !== userId || priorBrief.studySessionId !== session._id || priorBrief.status !== "frozen") {
+          if (policyDecision.action === "retry_same_frozen_input") {
+            throw new LearnSessionContentInputError("stale_brief_input");
+          }
+        } else {
+          const providerModel = priorJob.providerModel?.trim()
+            || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+            || "learn-v2.unconfigured-model";
+          const precheckWatermark = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
+            learningVoidId: priorBrief.learningVoidId,
+            blueprintRevisionId: priorBrief.blueprintRevisionId,
+            studyPlanRevisionId: priorBrief.studyPlanRevisionId,
+            studySessionId: priorBrief.studySessionId,
+            primaryObjectiveId: priorBrief.primaryObjectiveId,
+            retrievalObjectiveId: priorBrief.retrievalObjectiveId,
+            originatingThreadId: priorBrief.originatingThreadId,
+          });
+          // Check live dependencies & catalog (sessionRev changed by terminalize; re-verify exact briefDigest!).
+          const depFreshness = await assertLearnerBriefCurrent(ctx, userId, priorBrief._id, {
+            catalogRevision: precheckWatermark.catalogRevision,
+            historyCoverageWatermark: priorBrief.historyCoverageWatermark,
+            nowUtcMs: now,
+          });
+          const precheckAssembled = depFreshness.status === "current"
+            ? await assembleLearnerBriefForOwner(ctx, userId, {
+                learningVoidId: priorBrief.learningVoidId,
+                blueprintRevisionId: priorBrief.blueprintRevisionId,
+                studyPlanRevisionId: priorBrief.studyPlanRevisionId,
+                studySessionId: priorBrief.studySessionId,
+                generationJobId: priorBrief.generationJobId,
+                purpose: priorBrief.purpose,
+                followUpReason: priorBrief.followUpReason,
+                basisAttemptId: priorBrief.basisAttemptId,
+                originatingThreadId: priorBrief.originatingThreadId,
+                originatingActivityId: priorBrief.originatingActivityId,
+                asOfUtcMs: priorBrief.asOfUtcMs,
+                generatorVersion: LEARN_V2_GENERATOR_VERSION_V2,
+                schemaVersion: LEARN_V2_GENERATOR_SCHEMA_VERSION,
+                promptVersion: LEARN_V2_GENERATOR_PROMPT_VERSION,
+                verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+                providerModel,
+                teachingEpochPin: priorBrief.teachingEpochPin,
+                now: priorBrief.createdAt,
+              })
+            : null;
+          const briefStillMatches = Boolean(
+            depFreshness.status === "current"
+            && precheckAssembled?.status === "assembled"
+            && canonicalLearnerBriefDigest(precheckAssembled.built.brief) === priorBrief.briefDigest
+            && precheckAssembled.snapshotInput.catalogRevision === priorBrief.catalogRevision
+            && precheckAssembled.snapshotInput.commandIntentDigest === priorBrief.commandIntentDigest,
+          );
+          if (briefStillMatches) {
+            reuseBriefSnapshot = priorBrief;
+          } else if (policyDecision.action === "retry_same_frozen_input") {
+            throw new LearnSessionContentInputError("stale_brief_input");
+          } else {
+            await ctx.db.patch(priorBrief._id, { status: "superseded", updatedAt: now });
+          }
+        }
+      }
+
+      // Fence callbacks on priorJob BEFORE creating an authorized linked replacement!
+      await ctx.db.patch(priorJob._id, {
+        ...(priorJob.status === "blocked" && priorJob.reconciliationState === "reconciled_no_candidate" && priorJob.reconciliationRecordDigest
+          ? { status: "failed" as const, terminalReason: "provider_outcome_reviewed_no_candidate" }
+          : {}),
+        revision: priorJob.revision + 1,
+        leaseToken: undefined,
+        leaseExpiresAt: undefined,
+        checkpoint: undefined,
+        updatedAt: now,
+      });
+
+      await patchLearnSession(ctx, session._id, {
+        status: "planned",
+        revision: sessionRevision,
+        auditReasonCode: undefined,
+      });
+
+      const queueBinding = buildSessionGenerationQueueBinding({
+        studySessionId: session._id,
+        blueprintRevisionId: blueprint._id,
+        studyPlanRevisionId: plan._id,
+        primaryObjectiveId: session.primaryObjectiveId,
+        sessionRevision,
+        sourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
+        purpose: workloadContract.teachingPurpose,
+        followUpReason: workloadContract.followUpReason,
+        workloadTreatment: workloadContract.treatment,
+        effectiveDurationMinutes: workloadContract.effectiveDurationMinutes,
+        originalEstimatedMinutes: workloadContract.originalEstimatedMinutes,
+        workloadProofAttemptId: workloadContract.supportingAttemptId,
+        workloadProofDigest: workloadContract.proofDigest,
+        workloadExpiresAt: workloadContract.expiresAtUtcMs,
+        basisAttemptId: workloadContract.basisAttemptId,
+        originatingThreadId: reuseBriefSnapshot?.originatingThreadId ?? priorJob.adaptiveThreadId ?? null,
+      });
+
+      const jobId = await ctx.db.insert("learnJobs", {
+        userId,
+        learningVoidId: learningVoid._id,
+        blueprintRevisionId: blueprint._id,
+        studyPlanRevisionId: plan._id,
+        studySessionId: session._id,
+        ...(priorJob.adaptiveThreadId ? { adaptiveThreadId: priorJob.adaptiveThreadId } : {}),
+        ...(priorJob.adaptiveActivityId ? { adaptiveActivityId: priorJob.adaptiveActivityId } : {}),
+        type: TYPE,
+        status: "queued",
+        revision: 1,
+        idempotencyKey: `session-content-retry:${session._id}:${sessionRevision}`,
+        requestFingerprint: reuseBriefSnapshot ? reuseBriefSnapshot.executionInputDigest : queueBinding.queueInputDigest,
+        inputDigest: reuseBriefSnapshot ? reuseBriefSnapshot.executionInputDigest : queueBinding.queueInputDigest,
+        commandIntentDigest: reuseBriefSnapshot ? reuseBriefSnapshot.commandIntentDigest : queueBinding.commandIntentDigest,
+        ...(reuseBriefSnapshot ? { briefSnapshotId: reuseBriefSnapshot._id } : {}),
+        expectedVoidRevision: learningVoid.revision,
+        expectedBlueprintRecordRevision: blueprint.recordRevision,
+        expectedSessionRevision: sessionRevision,
+        attempts: attemptsUsed,
+        dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
+        providerEnabled: priorJob.providerEnabled ?? (process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true"),
+        providerModel: priorJob.providerModel ?? (process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined),
+        providerPolicyVersion: priorJob.providerPolicyVersion ?? "learn-v2.session-content-provider.v1",
+        providerPayloadPolicyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+        providerMaxRequestBytes: LEARN_V2_PROVIDER_DISPATCH_LIMITS.maxGenerationRequestBytes,
+        providerMaxResponseBytes: LEARN_V2_PROVIDER_DISPATCH_LIMITS.maxResponseBytes,
+        providerTimeoutMs: LEARN_V2_PROVIDER_DISPATCH_LIMITS.providerTimeoutMs,
+        reconciliationState: "not_required",
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      if (reuseBriefSnapshot) {
+        const providerModel = priorJob.providerModel?.trim()
+          || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+          || "learn-v2.unconfigured-model";
+        const postRetryAssembled = await assembleLearnerBriefForOwner(ctx, userId, {
+          learningVoidId: reuseBriefSnapshot.learningVoidId,
+          blueprintRevisionId: reuseBriefSnapshot.blueprintRevisionId,
+          studyPlanRevisionId: reuseBriefSnapshot.studyPlanRevisionId,
+          studySessionId: reuseBriefSnapshot.studySessionId,
+          generationJobId: jobId,
+          purpose: reuseBriefSnapshot.purpose,
+          followUpReason: reuseBriefSnapshot.followUpReason,
+          basisAttemptId: reuseBriefSnapshot.basisAttemptId,
+          originatingThreadId: reuseBriefSnapshot.originatingThreadId,
+          originatingActivityId: reuseBriefSnapshot.originatingActivityId,
+          asOfUtcMs: reuseBriefSnapshot.asOfUtcMs,
+          generatorVersion: LEARN_V2_GENERATOR_VERSION_V2,
+          schemaVersion: LEARN_V2_GENERATOR_SCHEMA_VERSION,
+          promptVersion: LEARN_V2_GENERATOR_PROMPT_VERSION,
+          verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+          providerModel,
+          teachingEpochPin: reuseBriefSnapshot.teachingEpochPin,
+          now: reuseBriefSnapshot.createdAt,
+        });
+        if (
+          postRetryAssembled.status !== "assembled"
+          || canonicalLearnerBriefDigest(postRetryAssembled.built.brief) !== reuseBriefSnapshot.briefDigest
+        ) {
+          throw new LearnSessionContentInputError("stale_brief_input");
+        }
+        await ctx.db.patch(reuseBriefSnapshot._id, {
+          generationJobId: jobId,
+          historyCoverageWatermark: postRetryAssembled.snapshotInput.historyCoverageWatermark,
+          executionInputDigest: postRetryAssembled.snapshotInput.executionInputDigest,
+          updatedAt: now,
+        });
+        await ctx.db.patch(jobId, {
+          requestFingerprint: postRetryAssembled.snapshotInput.executionInputDigest,
+          inputDigest: postRetryAssembled.snapshotInput.executionInputDigest,
+        });
+      }
+
+      await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, { tokenIdentifier: userId, jobId, expectedRevision: 1 });
+      const response = { status: "pending" as const, sessionRevision, jobId };
+      await ctx.db.insert("learnPlanCommandReceipts", {
+        userId,
+        learningVoidId: learningVoid._id,
+        idempotencyKey: args.idempotencyKey,
+        command: "retrySessionContentGeneration",
+        requestFingerprint,
+        response: JSON.stringify(response),
+        createdAt: now,
+      });
+      return response;
+    }
     const inputDigest = await digest({
       planRevisionId: String(plan._id),
       sessionId: String(session._id),
@@ -3116,6 +6810,14 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
       throw new LearnSessionContentInputError("Published session content is required");
     if (!isLegacyTeachingAllowed([content.teachingExecutionRef]))
       return { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const };
+    if (content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
+      if (learningVoid.status === "archived" || !await getLiveFolder(ctx, userId, learningVoid.folderId)) {
+        throw new LearnSessionContentInputError("Study session is not ready");
+      }
+      if (content.teachingAvailability !== "teaching_only_t1_t2" && !await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, true)) {
+        throw new LearnSessionContentInputError("Published session content evidence is unavailable");
+      }
+    }
     const response = {
       status: "in_progress" as const,
       sessionContentId: content._id,
@@ -3406,6 +7108,34 @@ const getSessionContentRead = defineTeachingRead({
         })) return null;
       }
     }
+    if (content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
+      const projected = await projectPhaseDV2SessionContentForOwner(ctx, userId, {
+        session,
+        plan,
+        learningVoid,
+        blueprint,
+        content,
+      });
+      if (!projected) return null;
+      const { providerRequestId: _providerRequestId, providerModel, ...publicContent } = content;
+      return {
+        ...publicContent,
+        ...(!pilot && providerModel !== undefined ? { providerModel } : {}),
+        blocks: projected.blocks,
+        claims: projected.claims,
+        supports: projected.supports,
+        surfaces: projected.surfaces,
+        withheldSurfaces: projected.withheldSurfaces,
+        purpose: projected.purpose,
+        workload: projected.workload,
+        teachingAvailability: projected.teachingAvailability,
+        assessmentEligibility: projected.assessmentEligibility,
+        retrievalState: projected.retrievalState,
+        objectiveMetadata: projected.objectiveMetadata,
+        scheduleMetadata: projected.scheduleMetadata,
+        formativeStage: projected.formativeStage,
+      };
+    }
     const blocks = await ctx.db
       .query("sessionContentBlocks")
       .withIndex("by_userId_and_sessionContentId_and_order", (q) =>
@@ -3467,13 +7197,29 @@ const getSessionContentRead = defineTeachingRead({
 function todayTeachingProjection(value: Awaited<ReturnType<typeof getSessionContentRead.query.handler>>) {
   if (!value) return null;
   if (value.status === 'blocked') return value;
+  const v2Extra = 'surfaces' in value && value.surfaces
+    ? {
+        contentVersion: value.contentVersion,
+        surfaces: value.surfaces,
+        withheldSurfaces: value.withheldSurfaces,
+        purpose: value.purpose,
+        workload: value.workload,
+        teachingAvailability: value.teachingAvailability,
+        assessmentEligibility: value.assessmentEligibility,
+        retrievalState: value.retrievalState,
+        objectiveMetadata: value.objectiveMetadata,
+        scheduleMetadata: value.scheduleMetadata,
+        formativeStage: value.formativeStage,
+      }
+    : {};
   return { _id: value._id, studySessionId: value.studySessionId, studyPlanRevisionId: value.studyPlanRevisionId,
     blueprintRevisionId: value.blueprintRevisionId, objectiveId: value.objectiveId, revision: value.revision, status: value.status,
     blocks: value.blocks.map(row => ({ _id: row._id, sessionContentId: row.sessionContentId, order: row.order, kind: row.kind, content: row.content })),
     claims: value.claims.map(row => ({ _id: row._id, order: row.order, claim: row.claim })),
     supports: value.supports.map(row => ({ _id: row._id, sessionContentClaimId: row.sessionContentClaimId, sourceSnapshotId: row.sourceSnapshotId,
       entailment: row.entailment, conflictStatus: row.conflictStatus, evidenceStatus: row.evidenceStatus, verifierVersion: row.verifierVersion, confidence: row.confidence })),
-    ...(value.adaptivePresentation ? { adaptivePresentation: value.adaptivePresentation } : {}) };
+    ...v2Extra,
+    ...('adaptivePresentation' in value && value.adaptivePresentation ? { adaptivePresentation: value.adaptivePresentation } : {}) };
 }
 
 export const getSessionContent = pilotQuery({
@@ -3622,7 +7368,7 @@ export async function retrySessionContentGenerationInTx(
   const terminalJobs = (await Promise.all((["blocked", "failed"] as const).map((status) => ctx.db.query("learnJobs")
     .withIndex("by_userId_and_studySessionId_and_type_and_status", (q) => q.eq("userId", userId).eq("studySessionId", session._id).eq("type", TYPE).eq("status", status))
     .order("desc")
-    .take(2)))).flat().sort((a, b) => (b.updatedAt ?? b._creationTime) - (a.updatedAt ?? a._creationTime));
+    .take(8)))).flat().sort((a, b) => (b.updatedAt ?? b._creationTime) - (a.updatedAt ?? a._creationTime));
   const priorJob = terminalJobs[0];
   if (!priorJob || priorJob.studyPlanRevisionId !== plan._id || priorJob.blueprintRevisionId !== blueprint._id || !priorJob.dispatchSupportingSourceSnapshotIds?.length)
     throw new LearnSessionContentInputError("Session generation cannot be retried safely");
@@ -3637,6 +7383,248 @@ export async function retrySessionContentGenerationInTx(
   if (activeJobs.length) throw new LearnSessionContentInputError("Session generation is already in progress");
   const now = Date.now();
   const sessionRevision = session.revision + 1;
+  const isPhaseDRetry = !hasStoredPilotScope(session)
+    && !hasStoredPilotScope(priorJob)
+    && (isPhaseDTrackedJob(priorJob) || priorJob.commandIntentDigest !== undefined || isPhaseDTeachingEnabled("today"));
+  if (isPhaseDRetry) {
+    const attemptsUsed = Math.max(priorJob.attempts ?? 0, terminalJobs.length);
+    const isDefinitePreDispatchFailure =
+      priorJob.status === "failed"
+      && priorJob.reconciliationState === "not_required"
+      && !priorJob.verifierRequestDigest
+      && !priorJob.providerResponseId
+      && (priorJob.terminalReason === "provider_unavailable" || !priorJob.providerRequestDigest);
+    const stage = isDefinitePreDispatchFailure
+      ? "pre_dispatch" as const
+      : priorJob.verifierRequestDigest
+        ? "verifier_dispatched" as const
+        : priorJob.providerRequestDigest
+          ? "generator_dispatched" as const
+          : "pre_dispatch" as const;
+    const outcome = priorJob.reconciliationState === "reconciled_candidate"
+      ? "reconciled_candidate" as const
+      : priorJob.reconciliationState === "reconciled_no_candidate"
+        ? "reconciled_no_candidate" as const
+        : priorJob.reconciliationState === "required"
+            || priorJob.terminalReason === "reconciliation_required"
+            || priorJob.terminalReason === "provider_outcome_unknown"
+            || priorJob.terminalReason === "verifier_outcome_unknown"
+            || (priorJob.status === "blocked" && stage !== "pre_dispatch")
+          ? "unknown_outcome" as const
+          : "definitive_failure" as const;
+    const policyDecision = evaluateGenerationReconciliationPolicy({
+      stage,
+      outcome,
+      attemptsUsed,
+      reconciliationRecordDigest: priorJob.reconciliationRecordDigest ?? null,
+      requestedNewIdempotencyKey: true,
+      requestedShortcutReason: stage !== "pre_dispatch" && priorJob.status === "blocked" && !priorJob.reconciliationRecordDigest
+        ? "provider_outcome_reviewed_no_candidate"
+        : null,
+    });
+    if (policyDecision.action !== "retry_same_frozen_input" && policyDecision.action !== "allow_linked_replacement") {
+      throw new LearnSessionContentInputError(policyDecision.reasonCode);
+    }
+    const primaryObjective = await ctx.db.get(session.primaryObjectiveId);
+    if (!primaryObjective || primaryObjective.userId !== userId || primaryObjective.blueprintRevisionId !== blueprint._id) {
+      throw new LearnSessionContentInputError("Study session is not current");
+    }
+    const workloadContract = await resolveAuthoritativeSessionWorkloadForOwner(ctx, userId, {
+      learningVoid,
+      blueprintRevision: blueprint,
+      studyPlanRevision: plan,
+      studySession: session,
+      primaryObjective,
+      asOfUtcMs: now,
+      expectedTeachingExecutionRef: teachingExecutionRef,
+    });
+    if (!workloadContract.validAtAsOf) {
+      throw new LearnSessionContentInputError(workloadContract.blockReasonCodes[0] ?? "stale_brief_input");
+    }
+    const priorBrief = priorJob.briefSnapshotId ? await ctx.db.get(priorJob.briefSnapshotId) : null;
+    let reuseBriefSnapshot: Doc<"learnLearnerBriefSnapshots"> | null = null;
+    if (priorJob.briefSnapshotId) {
+      if (!priorBrief || priorBrief.userId !== userId || priorBrief.studySessionId !== session._id || priorBrief.status !== "frozen") {
+        if (policyDecision.action === "retry_same_frozen_input") {
+          throw new LearnSessionContentInputError("stale_brief_input");
+        }
+      } else {
+        const providerModel = priorJob.providerModel?.trim()
+          || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+          || "learn-v2.unconfigured-model";
+        const precheckWatermark = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
+          learningVoidId: priorBrief.learningVoidId,
+          blueprintRevisionId: priorBrief.blueprintRevisionId,
+          studyPlanRevisionId: priorBrief.studyPlanRevisionId,
+          studySessionId: priorBrief.studySessionId,
+          primaryObjectiveId: priorBrief.primaryObjectiveId,
+          retrievalObjectiveId: priorBrief.retrievalObjectiveId,
+          originatingThreadId: priorBrief.originatingThreadId,
+        });
+        const depFreshness = await assertLearnerBriefCurrent(ctx, userId, priorBrief._id, {
+          catalogRevision: precheckWatermark.catalogRevision,
+          historyCoverageWatermark: priorBrief.historyCoverageWatermark,
+          nowUtcMs: now,
+        });
+        const precheckAssembled = depFreshness.status === "current"
+          ? await assembleLearnerBriefForOwner(ctx, userId, {
+              learningVoidId: priorBrief.learningVoidId,
+              blueprintRevisionId: priorBrief.blueprintRevisionId,
+              studyPlanRevisionId: priorBrief.studyPlanRevisionId,
+              studySessionId: priorBrief.studySessionId,
+              generationJobId: priorBrief.generationJobId,
+              purpose: priorBrief.purpose,
+              followUpReason: priorBrief.followUpReason,
+              basisAttemptId: priorBrief.basisAttemptId,
+              originatingThreadId: priorBrief.originatingThreadId,
+              originatingActivityId: priorBrief.originatingActivityId,
+              asOfUtcMs: priorBrief.asOfUtcMs,
+              generatorVersion: LEARN_V2_GENERATOR_VERSION_V2,
+              schemaVersion: LEARN_V2_GENERATOR_SCHEMA_VERSION,
+              promptVersion: LEARN_V2_GENERATOR_PROMPT_VERSION,
+              verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+              providerModel,
+              teachingEpochPin: priorBrief.teachingEpochPin,
+              now: priorBrief.createdAt,
+            })
+          : null;
+        const briefStillMatches = Boolean(
+          depFreshness.status === "current"
+          && precheckAssembled?.status === "assembled"
+          && canonicalLearnerBriefDigest(precheckAssembled.built.brief) === priorBrief.briefDigest
+          && precheckAssembled.snapshotInput.catalogRevision === priorBrief.catalogRevision
+          && precheckAssembled.snapshotInput.commandIntentDigest === priorBrief.commandIntentDigest,
+        );
+        if (briefStillMatches) {
+          reuseBriefSnapshot = priorBrief;
+        } else if (policyDecision.action === "retry_same_frozen_input") {
+          throw new LearnSessionContentInputError("stale_brief_input");
+        } else {
+          await ctx.db.patch(priorBrief._id, { status: "superseded", updatedAt: now });
+        }
+      }
+    }
+    await ctx.db.patch(priorJob._id, {
+      ...(priorJob.status === "blocked" && priorJob.reconciliationState === "reconciled_no_candidate" && priorJob.reconciliationRecordDigest
+        ? { status: "failed" as const, terminalReason: "provider_outcome_reviewed_no_candidate" }
+        : {}),
+      revision: priorJob.revision + 1,
+      leaseToken: undefined,
+      leaseExpiresAt: undefined,
+      checkpoint: undefined,
+      updatedAt: now,
+    });
+    await patchLearnSession(ctx, session._id, {
+      status: "planned",
+      revision: sessionRevision,
+      auditReasonCode: undefined,
+    });
+    const queueBinding = buildSessionGenerationQueueBinding({
+      studySessionId: session._id,
+      blueprintRevisionId: blueprint._id,
+      studyPlanRevisionId: plan._id,
+      primaryObjectiveId: session.primaryObjectiveId,
+      sessionRevision,
+      sourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
+      purpose: workloadContract.teachingPurpose,
+      followUpReason: workloadContract.followUpReason,
+      workloadTreatment: workloadContract.treatment,
+      effectiveDurationMinutes: workloadContract.effectiveDurationMinutes,
+      originalEstimatedMinutes: workloadContract.originalEstimatedMinutes,
+      workloadProofAttemptId: workloadContract.supportingAttemptId,
+      workloadProofDigest: workloadContract.proofDigest,
+      workloadExpiresAt: workloadContract.expiresAtUtcMs,
+      basisAttemptId: workloadContract.basisAttemptId,
+      originatingThreadId: reuseBriefSnapshot?.originatingThreadId ?? priorJob.adaptiveThreadId ?? null,
+    });
+    const jobId = await ctx.db.insert("learnJobs", {
+      userId,
+      learningVoidId: learningVoid._id,
+      blueprintRevisionId: blueprint._id,
+      studyPlanRevisionId: plan._id,
+      studySessionId: session._id,
+      ...(priorJob.adaptiveThreadId ? { adaptiveThreadId: priorJob.adaptiveThreadId } : {}),
+      ...(priorJob.adaptiveActivityId ? { adaptiveActivityId: priorJob.adaptiveActivityId } : {}),
+      type: TYPE,
+      status: "queued",
+      revision: 1,
+      idempotencyKey: `session-content-retry:${session._id}:${sessionRevision}`,
+      requestFingerprint: reuseBriefSnapshot ? reuseBriefSnapshot.executionInputDigest : queueBinding.queueInputDigest,
+      inputDigest: reuseBriefSnapshot ? reuseBriefSnapshot.executionInputDigest : queueBinding.queueInputDigest,
+      commandIntentDigest: reuseBriefSnapshot ? reuseBriefSnapshot.commandIntentDigest : queueBinding.commandIntentDigest,
+      ...(reuseBriefSnapshot ? { briefSnapshotId: reuseBriefSnapshot._id } : {}),
+      expectedVoidRevision: learningVoid.revision,
+      expectedBlueprintRecordRevision: blueprint.recordRevision,
+      expectedSessionRevision: sessionRevision,
+      attempts: attemptsUsed,
+      dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
+      providerEnabled: priorJob.providerEnabled ?? (process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true"),
+      providerModel: priorJob.providerModel ?? (process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined),
+      providerPolicyVersion: priorJob.providerPolicyVersion ?? "learn-v2.session-content-provider.v1",
+      providerPayloadPolicyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+      providerMaxRequestBytes: LEARN_V2_PROVIDER_DISPATCH_LIMITS.maxGenerationRequestBytes,
+      providerMaxResponseBytes: LEARN_V2_PROVIDER_DISPATCH_LIMITS.maxResponseBytes,
+      providerTimeoutMs: LEARN_V2_PROVIDER_DISPATCH_LIMITS.providerTimeoutMs,
+      reconciliationState: "not_required",
+      teachingExecutionRef,
+      createdAt: now,
+      updatedAt: now,
+    });
+    if (reuseBriefSnapshot) {
+      const providerModel = priorJob.providerModel?.trim()
+        || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+        || "learn-v2.unconfigured-model";
+      const postRetryAssembled = await assembleLearnerBriefForOwner(ctx, userId, {
+        learningVoidId: reuseBriefSnapshot.learningVoidId,
+        blueprintRevisionId: reuseBriefSnapshot.blueprintRevisionId,
+        studyPlanRevisionId: reuseBriefSnapshot.studyPlanRevisionId,
+        studySessionId: reuseBriefSnapshot.studySessionId,
+        generationJobId: jobId,
+        purpose: reuseBriefSnapshot.purpose,
+        followUpReason: reuseBriefSnapshot.followUpReason,
+        basisAttemptId: reuseBriefSnapshot.basisAttemptId,
+        originatingThreadId: reuseBriefSnapshot.originatingThreadId,
+        originatingActivityId: reuseBriefSnapshot.originatingActivityId,
+        asOfUtcMs: reuseBriefSnapshot.asOfUtcMs,
+        generatorVersion: LEARN_V2_GENERATOR_VERSION_V2,
+        schemaVersion: LEARN_V2_GENERATOR_SCHEMA_VERSION,
+        promptVersion: LEARN_V2_GENERATOR_PROMPT_VERSION,
+        verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+        providerModel,
+        teachingEpochPin: reuseBriefSnapshot.teachingEpochPin,
+        now: reuseBriefSnapshot.createdAt,
+      });
+      if (
+        postRetryAssembled.status !== "assembled"
+        || canonicalLearnerBriefDigest(postRetryAssembled.built.brief) !== reuseBriefSnapshot.briefDigest
+      ) {
+        throw new LearnSessionContentInputError("stale_brief_input");
+      }
+      await ctx.db.patch(reuseBriefSnapshot._id, {
+        generationJobId: jobId,
+        historyCoverageWatermark: postRetryAssembled.snapshotInput.historyCoverageWatermark,
+        executionInputDigest: postRetryAssembled.snapshotInput.executionInputDigest,
+        updatedAt: now,
+      });
+      await ctx.db.patch(jobId, {
+        requestFingerprint: postRetryAssembled.snapshotInput.executionInputDigest,
+        inputDigest: postRetryAssembled.snapshotInput.executionInputDigest,
+      });
+    }
+    await ctx.scheduler.runAfter(0, internal.learnV2Teaching.executeTreatmentSessionContentGeneration, { tokenIdentifier: userId, jobId, expectedRevision: 1 });
+    const response = { status: "pending" as const, sessionRevision, jobId };
+    await ctx.db.insert("learnPlanCommandReceipts", {
+      userId,
+      learningVoidId: learningVoid._id,
+      idempotencyKey: args.idempotencyKey,
+      command: "retrySessionContentGeneration",
+      requestFingerprint,
+      response: JSON.stringify(response),
+      teachingExecutionRef,
+      createdAt: now,
+    });
+    return response;
+  }
   const inputDigest = await digest({
     planRevisionId: String(plan._id),
     sessionId: String(session._id),
@@ -3800,6 +7788,12 @@ export async function startStudySessionInTx(
     pilotAllows: !hasStoredPilotScope(content),
   });
   if (!contentDecision.allowed) return null;
+  if (content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
+    if (learningVoid.status === "archived" || !await getLiveFolder(ctx, userId, learningVoid.folderId)) return null;
+    if (content.teachingAvailability !== "teaching_only_t1_t2" && !await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, true)) {
+      return null;
+    }
+  }
   const adaptive = await hasAdaptiveExperienceAccess(ctx, userId)
     ? await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id, new Set(["eligible", "blocked"] as const))
     : null;
@@ -4022,6 +8016,44 @@ export async function getSessionContentInTx(
         sessionContent: content,
       })) return null;
     }
+  }
+  if (content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
+    const projected = await projectPhaseDV2SessionContentForOwner(ctx, userId, {
+      session,
+      plan,
+      learningVoid,
+      blueprint,
+      content,
+      guard,
+    });
+    if (!projected) return null;
+    return {
+      _id: content._id,
+      studySessionId: content.studySessionId,
+      ...(content.studyPlanRevisionId !== undefined ? { studyPlanRevisionId: content.studyPlanRevisionId } : {}),
+      ...(content.blueprintRevisionId !== undefined ? { blueprintRevisionId: content.blueprintRevisionId } : {}),
+      ...(content.objectiveId !== undefined ? { objectiveId: content.objectiveId } : {}),
+      revision: content.revision,
+      status: content.status,
+      blocks: projected.blocks.map((block) => ({
+        _id: block._id,
+        sessionContentId: block.sessionContentId,
+        order: block.order,
+        kind: block.kind,
+        ...(block.content !== undefined ? { content: block.content } : {}),
+      })),
+      claims: projected.claims.map((claim) => ({ _id: claim._id, order: claim.order, claim: claim.claim })),
+      supports: projected.supports.map((row) => ({
+        _id: row._id,
+        sessionContentClaimId: row.sessionContentClaimId,
+        ...(row.sourceSnapshotId !== undefined ? { sourceSnapshotId: row.sourceSnapshotId } : {}),
+        entailment: row.entailment,
+        conflictStatus: row.conflictStatus,
+        evidenceStatus: row.evidenceStatus,
+        verifierVersion: row.verifierVersion,
+        confidence: row.confidence,
+      })),
+    };
   }
   const blocks = await ctx.db.query("sessionContentBlocks")
     .withIndex("by_userId_and_sessionContentId_and_order", (q) => q.eq("userId", userId).eq("sessionContentId", content._id))
