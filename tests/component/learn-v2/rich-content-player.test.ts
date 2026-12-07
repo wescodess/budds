@@ -770,7 +770,11 @@ describe('Learn RichContent player and static Mermaid boundary (D13)', () => {
     wrappers.push(t1Wrapper)
     expect(t1Wrapper.find('[data-testid="learn-rich-sources"]').text()).toContain('Reference')
     expect(t1Wrapper.find('[data-testid="learn-rich-sources"]').text()).toContain('Open Physics Notes')
-    expect(t1Wrapper.find('[data-testid="learn-rich-source-0"]').attributes('aria-label')).toContain('fetched, not source-checked')
+    const t1SourceButton = t1Wrapper.find('[data-testid="learn-rich-source-0"]')
+    expect(t1SourceButton.attributes('aria-label')).toBeUndefined()
+    expect(t1SourceButton.text().replace(/\s+/g, ' ').trim()).toContain('Reference 1: Open Physics Notes')
+    expect(t1SourceButton.text().replace(/\s+/g, ' ').trim()).toContain('(fetched, not source-checked)')
+    expect(t1Wrapper.find('[data-testid="learn-rich-citation-pill-0-0"]').attributes('aria-label')).toContain('fetched, not source-checked')
 
     const t2Surface = lowerProjection.surfaces.find(s => s.provenanceTier === 'T2_illustrative_synthesis')!
     const t2Wrapper = await mountSuspended(RichContent, {
@@ -814,9 +818,14 @@ describe('Learn RichContent player and static Mermaid boundary (D13)', () => {
     wrappers.push(wrapper)
 
     expect(wrapper.find('[data-testid="learn-rich-unavailable"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="learn-rich-source-0"]').text()).toContain('Array<T> enforces element type safety.')
-    expect(wrapper.find('[data-testid="learn-rich-source-0"]').attributes('aria-label')).toBe('Source 1: Array<T> enforces element type safety.')
-    expect(wrapper.find('[data-testid="learn-rich-source-1"]').text()).toContain('Econ notes (x<y)')
+    const source0 = wrapper.find('[data-testid="learn-rich-source-0"]')
+    const source1 = wrapper.find('[data-testid="learn-rich-source-1"]')
+    expect(source0.attributes('aria-label')).toBeUndefined()
+    expect(source0.text().replace(/\s+/g, ' ').trim()).toBe('Source 1: Array<T> enforces element type safety.')
+    expect(wrapper.find('[data-testid="learn-rich-citation-pill-0-0"]').attributes('aria-label')).toBe('Source 1: Array<T> enforces element type safety.')
+    expect(source1.attributes('aria-label')).toBeUndefined()
+    expect(source1.text().replace(/\s+/g, ' ').trim()).toBe('Reference 2: Econ notes (x<y) (fetched, not source-checked)')
+    expect(wrapper.find('[data-testid="learn-rich-citation-pill-0-1"]').attributes('aria-label')).toBe('Reference 2 (fetched, not source-checked): Econ notes (x<y)')
     expect(wrapper.find('t').exists()).toBe(false)
 
     // Clicking T1 source emits canonicalized URL rather than raw uppercase/default-port input
@@ -841,6 +850,81 @@ describe('Learn RichContent player and static Mermaid boundary (D13)', () => {
       expect(badWrapper.find('[data-testid="learn-rich-unavailable"]').attributes('data-failure-code')).toBe('invalid_claim_projection')
       expect(badWrapper.text()).not.toContain('Generic arrays')
     }
+  })
+
+  it('does not re-invoke Mermaid render when unrelated prop references (claims/citationLabels) update with identical content', async () => {
+    const body: LearnRichContentBody = {
+      version: LEARN_RICH_CONTENT_VERSION,
+      segments: [
+        {
+          kind: 'mermaid',
+          source: 'flowchart LR\n  A[Start] --> B[Finish]',
+          description: 'Start flows to finish.',
+          claimOrders: [0],
+        },
+      ],
+    }
+    const claims: LearnRichCitationClaim[] = [makeT0Claim(0, 'Start leads to finish.', 'Lecture 1')]
+
+    const wrapper = await mountSuspended(RichContent, {
+      props: {
+        body,
+        claims,
+        citationLabels: { 0: 'Lecture 1' },
+        surfaceId: 'surf_stable_mermaid',
+        contentRevision: 1,
+      },
+    })
+    wrappers.push(wrapper)
+
+    await vi.waitFor(() => expect(mermaidRender).toHaveBeenCalledTimes(1))
+
+    // Pass fresh cloned references for claims and citationLabels without changing Mermaid inputs
+    await wrapper.setProps({
+      claims: claims.map(entry => ({ ...entry })),
+      citationLabels: { 0: 'Lecture 1' },
+    })
+    await flushPromises()
+
+    expect(mermaidRender).toHaveBeenCalledTimes(1)
+  })
+
+  it('makes scrollable <pre> and <table> wrappers keyboard-focusable and pads inline links for 24px target parity', async () => {
+    const body: LearnRichContentBody = {
+      version: LEARN_RICH_CONTENT_VERSION,
+      segments: [
+        {
+          kind: 'markdown',
+          source: [
+            'Read [external notes](https://example.org/notes) carefully.',
+            '',
+            '```ts',
+            'const veryLongIdentifier = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+            '```',
+            '',
+            '| Column A | Column B | Column C |',
+            '| :--- | :---: | ---: |',
+            '| Value 1 | Value 2 | Value 3 |',
+          ].join('\n'),
+          claimOrders: [],
+        },
+      ],
+    }
+    const wrapper = await mountSuspended(RichContent, { props: { body } })
+    wrappers.push(wrapper)
+
+    const pre = wrapper.find('pre')
+    expect(pre.attributes('tabindex')).toBe('0')
+    expect(pre.classes()).toContain('focus-visible:ring-[var(--learn-focus-ring)]')
+
+    const tableRegion = wrapper.find('[role="region"][aria-label="Scrollable table"]')
+    expect(tableRegion.exists()).toBe(true)
+    expect(tableRegion.attributes('tabindex')).toBe('0')
+    expect(tableRegion.classes()).toContain('focus-visible:ring-[var(--learn-focus-ring)]')
+    expect(tableRegion.find('table').exists()).toBe(true)
+
+    const link = wrapper.find('a')
+    expect(link.classes()).toContain('py-1')
   })
 
   it('supports deterministic plain-text fallback mode while preserving exact segment citations and epoch attribution', async () => {

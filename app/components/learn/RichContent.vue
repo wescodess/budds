@@ -388,8 +388,24 @@ function scheduleDiagramRender() {
   void renderDiagramsForGeneration(current, outcome.segments)
 }
 
+const diagramRenderKey = computed(() => {
+  const outcome = validation.value
+  const mermaidSegments = outcome.ok
+    ? outcome.segments.flatMap((segment, index) =>
+        segment.kind === 'mermaid' ? [[index, segment.source, segment.description]] : [],
+      )
+    : null
+  return JSON.stringify([
+    outcome.ok,
+    mermaidSegments,
+    props.surfaceId ?? null,
+    props.contentRevision ?? null,
+    props.plainTextFallbackOnly,
+  ])
+})
+
 watch(
-  [validation, () => props.surfaceId, () => props.contentRevision, () => props.plainTextFallbackOnly],
+  diagramRenderKey,
   () => { scheduleDiagramRender() },
   { immediate: true, flush: 'sync' },
 )
@@ -585,7 +601,7 @@ const LearnMarkdownAstView = defineComponent({
                     href: safeLink.url,
                     target: '_blank',
                     rel: 'noopener noreferrer',
-                    class: 'underline decoration-border underline-offset-4 hover:decoration-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background',
+                    class: 'py-1 underline decoration-border underline-offset-4 hover:decoration-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background',
                   },
                   renderInline(node.children),
                 ),
@@ -630,7 +646,8 @@ const LearnMarkdownAstView = defineComponent({
               'pre',
               {
                 key: `code-${blockIndex}`,
-                class: 'overflow-x-auto rounded-lg border border-border bg-muted p-4 font-mono text-[13px] leading-6 text-foreground',
+                tabindex: 0,
+                class: 'overflow-x-auto rounded-lg border border-border bg-muted p-4 font-mono text-[13px] leading-6 text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background',
               },
               [h('code', { 'data-language': block.language }, [createTextVNode(block.value)])],
             )
@@ -672,7 +689,13 @@ const LearnMarkdownAstView = defineComponent({
           case 'table':
             return h(
               'div',
-              { key: `table-${blockIndex}`, class: 'overflow-x-auto' },
+              {
+                key: `table-${blockIndex}`,
+                tabindex: 0,
+                role: 'region',
+                'aria-label': 'Scrollable table',
+                class: 'overflow-x-auto rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background',
+              },
               [
                 h('table', { class: 'w-full border-collapse text-left text-sm leading-6 text-foreground' }, [
                   h('thead', {}, [
@@ -899,14 +922,16 @@ defineExpose({
         type="button"
         :data-claim-order="citation.claimOrder"
         :data-testid="`learn-rich-source-${citation.claimOrder}`"
-        :aria-label="citation.ariaLabel"
         class="inline-flex min-h-11 items-center gap-2 rounded-lg text-left text-sm text-foreground underline decoration-border underline-offset-4 hover:decoration-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background"
         @click="selectCitation($event, citation, null)"
       >
+        <span class="sr-only">{{ citation.kind === 't1_attribution' ? 'Reference ' : 'Source ' }}</span>
         <span class="inline-flex h-6 min-w-6 shrink-0 items-center justify-center rounded-sm bg-primary px-1.5 font-inter text-xs font-medium text-primary-foreground">
           {{ citation.displayNumber }}
         </span>
+        <span class="sr-only">: </span>
         <span class="min-w-0 break-words">{{ citation.label }}</span>
+        <span v-if="citation.kind === 't1_attribution'" class="sr-only"> (fetched, not source-checked)</span>
       </button>
     </div>
   </div>

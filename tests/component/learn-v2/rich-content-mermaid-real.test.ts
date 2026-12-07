@@ -3,7 +3,8 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { chromium, type Browser, type Page } from '@playwright/test'
+import { chromium, type Browser, type BrowserContext, type Page } from '@playwright/test'
+import AxeBuilder from '@axe-core/playwright'
 import { LEARN_RICH_CONTENT_VERSION, type LearnRichContentBody } from '../../../shared/learn-rich-content'
 import type { LearnRichBrowserHarnessApi } from './fixtures/rich-content-browser-harness'
 
@@ -16,6 +17,7 @@ declare global {
 }
 
 let browser: Browser
+let context: BrowserContext
 let page: Page
 const networkRequests: string[] = []
 
@@ -38,7 +40,8 @@ describe('Real Mermaid 12.3.0 + DOMPurify 3.5.0 browser boundary for RichContent
     }
 
     browser = await chromium.launch({ headless: true, executablePath })
-    page = await browser.newPage()
+    context = await browser.newContext()
+    page = await context.newPage()
     await page.route('**/*', (route) => {
       networkRequests.push(route.request().url())
       return route.abort()
@@ -47,7 +50,76 @@ describe('Real Mermaid 12.3.0 + DOMPurify 3.5.0 browser boundary for RichContent
     const pageErrors: string[] = []
     page.on('pageerror', err => pageErrors.push(err.message))
 
-    await page.setContent('<!doctype html><html><head><style>:root{--background:#f7f4ef;--foreground:#221f1b;--muted:#ede9e3;--muted-foreground:#6c645f;--border:#ddd9d2;--primary:#d7a533}svg{display:block;max-width:100%;height:auto}</style></head><body></body></html>')
+    await page.setContent(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>RichContent browser verification</title>
+  <style>
+    :root {
+      --background: #f7f4ef;
+      --foreground: #221f1b;
+      --muted: #ede9e3;
+      --muted-foreground: #6c645f;
+      --border: #ddd9d2;
+      --primary: #d7a533;
+      --primary-foreground: #221f1b;
+      --learn-focus-ring: #b45309;
+    }
+    .dark {
+      --background: #221f1b;
+      --foreground: #fbfbf8;
+      --muted: #2d2924;
+      --muted-foreground: #aca294;
+      --border: rgba(255, 255, 255, 0.12);
+      --primary: #d7a533;
+      --primary-foreground: #221f1b;
+      --learn-focus-ring: #d7a533;
+    }
+    body { margin: 0; padding: 16px; background: var(--background); color: var(--foreground); font-family: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif; }
+    svg { display: block; max-width: 100%; height: auto; }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border-width: 0; }
+    .overflow-x-auto { overflow-x: auto; }
+    .py-1 { padding-top: 4px; padding-bottom: 4px; }
+    .min-h-11 { min-height: 44px; }
+    .h-6 { height: 24px; }
+    .min-w-6 { min-width: 24px; }
+    .px-1\\.5 { padding-left: 6px; padding-right: 6px; }
+    .p-4 { padding: 16px; }
+    .px-3 { padding-left: 12px; padding-right: 12px; }
+    .py-2 { padding-top: 8px; padding-bottom: 8px; }
+    .inline-flex { display: inline-flex; align-items: center; }
+    .flex { display: flex; }
+    .flex-wrap { flex-wrap: wrap; }
+    .gap-2 { gap: 8px; }
+    .bg-primary { background-color: var(--primary); }
+    .text-primary-foreground { color: var(--primary-foreground); }
+    .bg-muted { background-color: var(--muted); }
+    .text-foreground { color: var(--foreground); }
+    .text-muted-foreground { color: var(--muted-foreground); }
+    .border-border { border-color: var(--border); }
+    .text-\\[15px\\] { font-size: 15px; }
+    .leading-7 { line-height: 28px; }
+    .text-sm { font-size: 14px; }
+    .text-xs { font-size: 12px; }
+    .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .text-\\[13px\\] { font-size: 13px; }
+    .leading-6 { line-height: 24px; }
+    .fill-background { fill: var(--background); }
+    .fill-muted { fill: var(--muted); }
+    .fill-foreground { fill: var(--foreground); }
+    .fill-muted-foreground { fill: var(--muted-foreground); }
+    .stroke-border { stroke: var(--border); }
+    .stroke-primary { stroke: var(--primary); }
+    .stroke-muted-foreground { stroke: var(--muted-foreground); }
+    button { border: 0; background: transparent; color: inherit; cursor: pointer; font: inherit; }
+    a { color: inherit; }
+    pre { margin: 0; white-space: pre; }
+    table { border-collapse: collapse; width: 100%; }
+  </style>
+</head>
+<body><main id="landmark"></main></body>
+</html>`)
     await page.addScriptTag({ path: resolve('node_modules/mermaid/dist/mermaid.min.js') })
     await page.evaluate(() => {
       window.__mermaidRealModule = { ...window.mermaid }
@@ -62,6 +134,7 @@ describe('Real Mermaid 12.3.0 + DOMPurify 3.5.0 browser boundary for RichContent
   }, 120_000)
 
   afterAll(async () => {
+    await context?.close()
     await browser?.close()
   })
 
@@ -309,6 +382,9 @@ describe('Real Mermaid 12.3.0 + DOMPurify 3.5.0 browser boundary for RichContent
       '<svg xmlns="http://www.w3.org/2000/svg"><style>.node{background:url(https://evil.example/bg.png)}</style><rect width="10" height="10"/></svg>',
       '<svg xmlns="http://www.w3.org/2000/svg"><style>.node{width:expression(alert(1))}</style><rect width="10" height="10"/></svg>',
       '<svg xmlns="http://www.w3.org/2000/svg"><style>.node{background:url(/app/secret)}</style><rect width="10" height="10"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><style>.node{background:\\75rl(//evil.example)}</style><rect width="10" height="10"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><style>@\\69mport "//evil.example/x.css";</style><rect width="10" height="10"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" style="background:\\75rl(//evil.example)"/></svg>',
     ]
     for (const rawSvg of unsafeAttrs) {
       const res = await page.evaluate(
@@ -469,4 +545,106 @@ describe('Real Mermaid 12.3.0 + DOMPurify 3.5.0 browser boundary for RichContent
     expect(await page.locator('[data-learn-mermaid-staging]').count()).toBe(0)
     expect(networkRequests).toEqual([])
   }, 45_000)
+
+  it('passes axe WCAG 2.1/2.2 AA (zero violations) across dark and light themes at 384px and 320px with T0/T1 citations, links, <pre>, and wide <table>', async () => {
+    const richBody: LearnRichContentBody = {
+      version: LEARN_RICH_CONTENT_VERSION,
+      segments: [
+        {
+          kind: 'markdown',
+          source: [
+            'Review [Open Physics Notes](https://example.org/physics/momentum) before solving the collision step.',
+            '',
+            '```ts',
+            'const momentumConservationEquation = "p_initial_total_system_vector === p_final_total_system_vector_closed_boundary"',
+            '```',
+            '',
+            '| System State | Object A Velocity (m/s) | Object B Velocity (m/s) | Combined Momentum (kg m/s) | Conservation Check |',
+            '| :--- | :---: | :---: | :---: | ---: |',
+            '| Before impact | +4.00 | 0.00 | +8.00 | Conserved |',
+            '| After impact | +2.00 | +2.00 | +8.00 | Conserved |',
+          ].join('\n'),
+          claimOrders: [0, 1],
+        },
+        {
+          kind: 'mermaid',
+          source: 'flowchart TD\n  Before[Before impact] --> After[After impact]',
+          description: 'Momentum before impact equals momentum after impact.',
+          claimOrders: [0],
+        },
+      ],
+    }
+
+    const claims = [
+      {
+        order: 0,
+        claim: 'Total momentum is conserved in an isolated collision.',
+        provenanceTier: 'T0_accepted_evidence',
+        sourceCount: 1,
+        t1Attribution: null,
+        label: 'Mechanics notes, ch. 4',
+      },
+      {
+        order: 1,
+        claim: 'External reference summarizes elastic vs inelastic collision formulas.',
+        provenanceTier: 'T1_fetched_attributed',
+        sourceCount: 0,
+        t1Attribution: {
+          canonicalLocator: 'https://example.org/physics/momentum',
+          attributionLabel: 'Open Physics Notes',
+        },
+      },
+    ]
+
+    try {
+      for (const theme of ['light', 'dark'] as const) {
+        await page.evaluate((mode) => {
+          document.documentElement.classList.toggle('dark', mode === 'dark')
+        }, theme)
+
+        for (const widthPx of [384, 320] as const) {
+          await page.evaluate(({ body, claims, widthPx }) => {
+            window.__learnRichTest.mount(
+              { body, claims, surfaceId: 'surf_a11y_audit', contentRevision: 1 },
+              { widthPx },
+            )
+            const host = document.querySelector('#host')
+            const landmark = document.querySelector('#landmark')
+            if (host && landmark && host.parentElement !== landmark) {
+              landmark.append(host)
+            }
+          }, { body: richBody, claims, widthPx })
+
+          await expect.poll(() => page.locator('#host [data-testid="learn-rich-mermaid-svg"] svg[role="img"]').count(), { timeout: 20_000 }).toBe(1)
+
+          const { linkHeight, lineHeight } = await page.locator('#host a').evaluate(el => ({
+            linkHeight: el.getBoundingClientRect().height,
+            lineHeight: getComputedStyle(el.closest('p')!).lineHeight,
+          }))
+          expect(linkHeight, `${theme} ${widthPx}px link target height`).toBeGreaterThanOrEqual(24)
+          expect(lineHeight, `${theme} ${widthPx}px paragraph line-height`).toBe('28px')
+
+          const axeResults = await new AxeBuilder({ page })
+            .include('#host')
+            .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+            .analyze()
+
+          expect(
+            axeResults.violations.map(v => ({ id: v.id, impact: v.impact, nodes: v.nodes.map(n => n.html) })),
+            `${theme} ${widthPx}px axe violations`,
+          ).toEqual([])
+
+          await page.evaluate(() => window.__learnRichTest.unmount())
+        }
+      }
+    }
+    finally {
+      await page.evaluate(() => {
+        document.documentElement.classList.remove('dark')
+        window.__learnRichTest.unmount()
+      })
+    }
+
+    expect(networkRequests).toEqual([])
+  }, 60_000)
 })

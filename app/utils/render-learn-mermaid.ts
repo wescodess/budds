@@ -151,8 +151,8 @@ const PREFIX_RE = /^[a-z][a-z0-9_-]{0,63}$/i
 const ACTOR_FIGURE_ID_RE = /^actor-man-(?:torso|arms)\d+$/
 const SAFE_ATTR_VALUE_RE = /^[\d\s.,()+eEa-zA-Z%-]*$/
 const UNSAFE_ATTR_VALUE_RE = /\burl\s*\(|https?:|data:|javascript:|vbscript:|file:|blob:|@import|expression\s*\(/i
-const UNSAFE_STYLE_VALUE_RE = /\burl\s*\(|https?:|data:|javascript:|vbscript:|file:|blob:|@import|expression\s*\(/i
-const UNSAFE_STYLE_TEXT_RE = /@import|expression\s*\(|https?:|data:|javascript:|vbscript:|file:|blob:/i
+const UNSAFE_STYLE_VALUE_RE = /\\|\burl\s*\(|https?:|data:|javascript:|vbscript:|file:|blob:|@import|expression\s*\(/i
+const UNSAFE_STYLE_TEXT_RE = /\\|@import|expression\s*\(|https?:|data:|javascript:|vbscript:|file:|blob:/i
 const CSS_URL_CALL_RE = /\burl\s*\(/gi
 const SAFE_CSS_FRAGMENT_URL_RE = /^\s*(?:"#[A-Za-z0-9_.:-]+"|'#[A-Za-z0-9_.:-]+'|#[A-Za-z0-9_.:-]+)\s*\)/
 
