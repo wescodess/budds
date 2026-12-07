@@ -67,9 +67,16 @@ const MAX_OBJECTIVE_SOURCES_SCAN = 9
 const MAX_EVIDENCE_LINKS_SCAN = LEARN_V2_PREREQUISITE_LIMITS.maximumSourceSnapshotsPerProof + 1
 const MAX_OBJECTIVE_SESSIONS_SCAN = 64
 const MAX_OBLIGATIONS_SCAN = 65
-const MAX_OCCUPIED_SESSIONS_SCAN = 128
+const MAX_OCCUPIED_SESSIONS_SCAN = 200
 
 const COMPACT_BLOCK_REASON_SET = new Set<string>(LEARN_V2_COMPACT_WORKLOAD_BLOCK_REASONS)
+
+export type DerivedRetainedReviewAnchor = {
+  independentLocalDate: string
+  durationMinutes: number
+  earliestUtcMs?: number
+  latestEndUtcMs?: number
+}
 
 export type DerivedObjectiveCalibrationWorkload = {
   objective: Doc<'learnObjectives'>
@@ -84,7 +91,7 @@ export type DerivedObjectiveCalibrationWorkload = {
   hasStartedOrdinaryLearning: boolean
   hasRevokingOutcome: boolean
   revokingAttemptId: Id<'masteryAttempts'> | null
-  earnedRetainedReviewAnchor: { independentLocalDate: string, durationMinutes: number } | null
+  earnedRetainedReviewAnchor: DerivedRetainedReviewAnchor | null
   contingentDelayedObligation: { objectiveId: string, horizonDays: 7, durationMinutes: number } | null
   publicSummary: LearnPublicWorkloadSummary
 }
@@ -100,7 +107,13 @@ export type BlueprintCalibrationWorkloadDerivation = {
   byObjectiveId: Map<string, DerivedObjectiveCalibrationWorkload>
   workloadPins: ObjectiveWorkloadPinV2[]
   workloadProofDigest: string
-  retainedReviews: Array<{ objectiveId: string, independentLocalDate: string, durationMinutes: number }>
+  retainedReviews: Array<{
+    objectiveId: string
+    independentLocalDate: string
+    durationMinutes: number
+    earliestUtcMs?: number
+    latestEndUtcMs?: number
+  }>
   contingentDelayedObligations: Array<{ objectiveId: string, horizonDays: 7, durationMinutes: number }>
 }
 
@@ -114,6 +127,7 @@ export type CalibrationWorkloadCurrentResult =
     supportingAttemptId: Id<'masteryAttempts'> | null
     proofDigest: string | null
     expiresAtUtcMs: number | null
+    revokingAttemptId: Id<'masteryAttempts'> | null
     workload: LearnObjectiveWorkloadResult
   }
   | {
@@ -121,6 +135,7 @@ export type CalibrationWorkloadCurrentResult =
     code: 'compact_workload_invalid'
     objectiveId: Id<'learnObjectives'>
     reasonCodes: LearnCompactWorkloadBlockReason[]
+    revokingAttemptId: Id<'masteryAttempts'> | null
     workload: LearnObjectiveWorkloadResult
   }
 
@@ -262,7 +277,7 @@ function matchesExpectedScope(
   return sameStoredTeachingRef(doc.teachingExecutionRef, targetRef)
 }
 
-function matchesExpectedObligationScope(
+export function matchesExpectedObligationScope(
   doc: Pick<Doc<'learnEarnedObligations'>, 'teachingEpochPin'> & { pilotScoped?: true },
   learningVoid: Pick<Doc<'learningVoids'>, 'pilotScoped' | 'teachingExecutionRef'>,
   expectedTeachingRef?: LearnTeachingExecutionRef,
@@ -487,6 +502,15 @@ function isMeasurementCheckSession(session: Pick<Doc<'studySessions'>, 'assessme
   return session.assessmentPurpose === 'measurement_cold' || session.assessmentPurpose === 'measurement_delayed'
 }
 
+function isLearningEffortSession(
+  session: Pick<Doc<'studySessions'>, 'placementKind' | 'teachingPurpose'>,
+): boolean {
+  if (session.placementKind === 'retained_review') return false
+  return session.placementKind === undefined
+    || session.placementKind === 'learning'
+    || session.teachingPurpose === 'remediation'
+}
+
 async function readCompletedAndStartedLearningForObjective(
   ctx: DatabaseCtx,
   userId: string,
@@ -545,9 +569,9 @@ async function readCompletedAndStartedLearningForObjective(
       continue
     }
 
-    // Count only learning placements in this blueprint, excluding reviews, retained checks, and measurement checks.
-    const isLearningPlacement = session.placementKind === undefined || session.placementKind === 'learning'
-    if (!isLearningPlacement) continue
+    // Count learning placements and routed remediation chunks in this blueprint,
+    // excluding spaced reviews, retained checks, and measurement checks.
+    if (!isLearningEffortSession(session)) continue
 
     if (session.status === 'in_progress' || session.status === 'completed') {
       hasStartedOrdinaryLearning = true
@@ -639,7 +663,7 @@ export async function readBlueprintCompletedSessionCoverageForOwner(
       }
 
       const objKey = String(objectiveId)
-      if (session.placementKind === undefined || session.placementKind === 'learning') {
+      if (isLearningEffortSession(session)) {
         const duration = typeof session.effectiveDurationMinutes === 'number' && Number.isSafeInteger(session.effectiveDurationMinutes)
           ? Math.max(15, session.effectiveDurationMinutes)
           : session.scheduledEndAt !== undefined
@@ -768,7 +792,8 @@ export async function deriveCalibrationWorkloadForOwner(
   }
 
   // Active earned retained_check obligations indexed by objectiveId (real firstIndependentLocalDate only),
-  // enforcing symmetric pilot and teaching-epoch scope.
+  // enforcing symmetric pilot and teaching-epoch scope. Skip obligations already materialized onto
+  // non-retained_review sessions (legacy D6 shells) so we don't synthesize duplicate retained placements.
   const retainedObligationByObjective = new Map<string, Doc<'learnEarnedObligations'>>()
   for (const obligation of [...unmaterializedObligations, ...materializedObligations]) {
     if (
@@ -778,6 +803,12 @@ export async function deriveCalibrationWorkloadForOwner(
       || !matchesExpectedObligationScope(obligation, learningVoid, args.expectedTeachingExecutionRef)
     ) {
       continue
+    }
+    if (obligation.status === 'materialized' && obligation.studySessionId !== undefined) {
+      const boundSession = await ctx.db.get(obligation.studySessionId)
+      if (boundSession && boundSession.placementKind !== 'retained_review') {
+        continue
+      }
     }
     const key = String(obligation.objectiveId)
     if (!retainedObligationByObjective.has(key)) {
@@ -852,6 +883,7 @@ export async function deriveCalibrationWorkloadForOwner(
           && lastAttempt.objectiveId === objective._id
           && lastAttempt.kind === 'independent_application'
           && lastAttempt.masteryStateBefore === 'provisionally_known'
+          && matchesExpectedScope(lastAttempt, learningVoid, args.expectedTeachingExecutionRef)
         ) {
           assistedCompactRevoked = true
           revokingAttemptId = lastAttempt._id
@@ -887,6 +919,7 @@ export async function deriveCalibrationWorkloadForOwner(
       const hasAuthoritativeResponse = response !== null
 
       let opportunityValid = false
+      let resolvedOppId: Id<'learnAssessmentOpportunities'> | undefined
       if (response) {
         const attemptOppId = latestCalAttempt.assessmentOpportunityId
         const responseOppId = response.assessmentOpportunityId
@@ -896,6 +929,7 @@ export async function deriveCalibrationWorkloadForOwner(
         else {
           const oppId = attemptOppId ?? responseOppId
           if (oppId !== undefined) {
+            resolvedOppId = oppId
             const opp = await ctx.db.get(oppId)
             opportunityValid = Boolean(
               opp
@@ -905,24 +939,25 @@ export async function deriveCalibrationWorkloadForOwner(
               && opp.objectiveId === objective._id
               && opp.purpose.kind === 'calibration'
               && opp.submissionId === response._id
+              && opp.phase === 'scored_pass'
+              && opp.operationalEligibility === 'eligible'
+              && opp.authoritativeAttemptId === latestCalAttempt._id
               && opp.evidenceStatus === 'available'
               && opp.invalidatedAt === undefined
-              && opp.phase !== 'invalid'
-              && opp.phase !== 'cancelled'
-              && opp.phase !== 'abandoned'
               && matchesExpectedScope(opp, learningVoid, args.expectedTeachingExecutionRef),
             )
           }
         }
       }
 
-      let executionValid = true
-      if (response && latestCalAttempt.scoringExecutionId !== undefined) {
+      let executionValid = false
+      if (response && resolvedOppId !== undefined && latestCalAttempt.scoringExecutionId !== undefined) {
         const execution = await ctx.db.get(latestCalAttempt.scoringExecutionId)
         executionValid = Boolean(
           execution
           && execution.userId === userId
           && execution.submissionId === response._id
+          && execution.assessmentOpportunityId === resolvedOppId
           && execution.authoritativeAttemptId === latestCalAttempt._id
           && execution.outcome === 'validated'
           && execution.evidenceStatus === 'available'
@@ -1111,12 +1146,14 @@ export async function deriveCalibrationWorkloadForOwner(
 
     // Earned retained review anchor comes ONLY from a verified real first Independent pass
     // (or active earned retained_check obligation), NEVER from calibration!
-    let earnedRetainedReviewAnchor: { independentLocalDate: string, durationMinutes: number } | null = null
+    let earnedRetainedReviewAnchor: DerivedRetainedReviewAnchor | null = null
     const activeRetainedObligation = retainedObligationByObjective.get(String(objective._id))
     if (activeRetainedObligation?.firstIndependentLocalDate) {
       earnedRetainedReviewAnchor = {
         independentLocalDate: activeRetainedObligation.firstIndependentLocalDate,
         durationMinutes: workload.delayedCheckDurationMinutes,
+        ...(activeRetainedObligation.openAt !== undefined ? { earliestUtcMs: activeRetainedObligation.openAt } : {}),
+        ...(activeRetainedObligation.closeAt !== undefined ? { latestEndUtcMs: activeRetainedObligation.closeAt } : {}),
       }
     }
     else if (
@@ -1140,6 +1177,8 @@ export async function deriveCalibrationWorkloadForOwner(
         objectiveId: String(objective._id),
         independentLocalDate: earnedRetainedReviewAnchor.independentLocalDate,
         durationMinutes: earnedRetainedReviewAnchor.durationMinutes,
+        ...(earnedRetainedReviewAnchor.earliestUtcMs !== undefined ? { earliestUtcMs: earnedRetainedReviewAnchor.earliestUtcMs } : {}),
+        ...(earnedRetainedReviewAnchor.latestEndUtcMs !== undefined ? { latestEndUtcMs: earnedRetainedReviewAnchor.latestEndUtcMs } : {}),
       })
     }
 
@@ -1208,21 +1247,48 @@ export function buildV2SchedulingInputFromDerivation(
   derivation: BlueprintCalibrationWorkloadDerivation,
   preferences: Omit<StudyPlanSchedulingInput, 'nowUtcMs' | 'objectives' | 'retainedReviews'>,
   nowUtcMs: number,
-  extraRetainedReviews: ReadonlyArray<{ objectiveId: string, independentLocalDate: string, durationMinutes?: number }> = [],
+  extraRetainedReviews: ReadonlyArray<{
+    objectiveId: string
+    independentLocalDate: string
+    durationMinutes?: number
+    earliestUtcMs?: number
+    latestEndUtcMs?: number
+  }> = [],
 ): StudyPlanSchedulingInputV2 {
-  const retainedByObj = new Map<string, { objectiveId: string, independentLocalDate: string, durationMinutes: number }>()
+  const retainedByObj = new Map<string, {
+    objectiveId: string
+    independentLocalDate: string
+    durationMinutes: number
+    earliestUtcMs?: number
+    latestEndUtcMs?: number
+  }>()
   for (const row of derivation.retainedReviews) {
-    retainedByObj.set(row.objectiveId, row)
+    retainedByObj.set(row.objectiveId, { ...row })
   }
   for (const row of extraRetainedReviews) {
-    if (!retainedByObj.has(row.objectiveId)) {
+    const existing = retainedByObj.get(row.objectiveId)
+    if (!existing) {
       const derivedObj = derivation.byObjectiveId.get(row.objectiveId)
       if (!derivedObj) continue
       retainedByObj.set(row.objectiveId, {
         objectiveId: row.objectiveId,
         independentLocalDate: row.independentLocalDate,
         durationMinutes: row.durationMinutes ?? derivedObj.workload.delayedCheckDurationMinutes,
+        ...(row.earliestUtcMs !== undefined ? { earliestUtcMs: row.earliestUtcMs } : {}),
+        ...(row.latestEndUtcMs !== undefined ? { latestEndUtcMs: row.latestEndUtcMs } : {}),
       })
+    }
+    else {
+      if (row.earliestUtcMs !== undefined) {
+        existing.earliestUtcMs = existing.earliestUtcMs !== undefined
+          ? Math.max(existing.earliestUtcMs, row.earliestUtcMs)
+          : row.earliestUtcMs
+      }
+      if (row.latestEndUtcMs !== undefined) {
+        existing.latestEndUtcMs = existing.latestEndUtcMs !== undefined
+          ? Math.min(existing.latestEndUtcMs, row.latestEndUtcMs)
+          : row.latestEndUtcMs
+      }
     }
   }
   const retainedReviews = [...retainedByObj.values()].sort(
@@ -1257,7 +1323,13 @@ export function validatePinnedCompactWorkloadAgainstLive(
   if (!live) {
     return { valid: false, reasonCodes: ['calibration_scope_mismatch'] }
   }
-  if (live.hasRevokingOutcome && pinned.priority !== 'prerequisite_remediation') {
+  if (pinned.effectiveMinutes === 0 && !live.workload.supersededByMastery) {
+    return { valid: false, reasonCodes: ['compact_workload_not_qualified'] }
+  }
+  if (
+    live.hasRevokingOutcome
+    && (pinned.priority !== 'prerequisite_remediation' || pinned.effectiveMinutes < live.workload.effectiveMinutes)
+  ) {
     return { valid: false, reasonCodes: ['calibration_credit_revoked_restored'] }
   }
   if (pinned.treatment !== 'calibration_compact') {
@@ -1355,9 +1427,15 @@ export async function assertCalibrationWorkloadCurrent(
       code: 'compact_workload_invalid',
       objectiveId: args.objectiveId,
       reasonCodes: ['calibration_scope_mismatch'],
+      revokingAttemptId: null,
       workload: fallbackWorkload,
     }
   }
+
+  const liveRemediationBasisAttemptId = live.revokingAttemptId
+    ?? live.masteryRecord?.remediationAttemptId
+    ?? live.masteryRecord?.remedialCause?.attemptId
+    ?? null
 
   if (args.pinnedWorkloadPin) {
     const pinCheck = validatePinnedCompactWorkloadAgainstLive(args.pinnedWorkloadPin, live, {
@@ -1370,6 +1448,7 @@ export async function assertCalibrationWorkloadCurrent(
         code: 'compact_workload_invalid',
         objectiveId: args.objectiveId,
         reasonCodes: pinCheck.reasonCodes,
+        revokingAttemptId: liveRemediationBasisAttemptId,
         workload: live.workload,
       }
     }
@@ -1427,6 +1506,7 @@ export async function assertCalibrationWorkloadCurrent(
           code: 'compact_workload_invalid',
           objectiveId: args.objectiveId,
           reasonCodes: toCompactBlockReasons(reasons),
+          revokingAttemptId: liveRemediationBasisAttemptId,
           workload: live.workload,
         }
       }
@@ -1458,6 +1538,7 @@ export async function assertCalibrationWorkloadCurrent(
     supportingAttemptId: effectiveTreatment === 'calibration_compact' ? live.supportingAttemptId : null,
     proofDigest: effectiveTreatment === 'calibration_compact' ? live.workload.proofDigest : null,
     expiresAtUtcMs: effectiveTreatment === 'calibration_compact' ? live.workload.expiresAtUtcMs : null,
+    revokingAttemptId: liveRemediationBasisAttemptId,
     workload: live.workload,
   }
 }
@@ -1514,17 +1595,33 @@ export async function resolveAuthoritativeSessionWorkloadForOwner(
         ? LEARN_V2_CALIBRATION_COMPACT_MINUTES
         : (studySession.effectiveDurationMinutes ?? scheduledDuration ?? Math.min(60, originalEstimatedMinutes))
 
-  const isRemediation = studySession.teachingPurpose === 'remediation'
-    || studySession.schedulingPriority === 'prerequisite_remediation'
-    || check.workload.priority === 'prerequisite_remediation'
-  const teachingPurpose: LearnV2TeachingPurpose = studySession.teachingPurpose
-    ?? (isReview ? 'review' : isRemediation ? 'remediation' : 'first_lesson')
-  const followUpReason: LearnV2FollowUpReason = studySession.followUpReason
-    ?? (teachingPurpose === 'remediation'
-      ? 'scored_remediation'
-      : teachingPurpose === 'review'
-        ? 'scheduled_review'
-        : 'initial_sequence')
+  const resolvedBasisAttemptId = studySession.basisAttemptId ?? check.revokingAttemptId ?? null
+  const wantsRemediation = studySession.teachingPurpose === 'remediation'
+    || (!isReview && (
+      studySession.schedulingPriority === 'prerequisite_remediation'
+      || check.workload.priority === 'prerequisite_remediation'
+    ))
+  const canRemediate = wantsRemediation && resolvedBasisAttemptId !== null
+  const teachingPurpose: LearnV2TeachingPurpose = canRemediate
+    ? 'remediation'
+    : isReview
+      ? (studySession.teachingPurpose && studySession.teachingPurpose !== 'remediation'
+          ? studySession.teachingPurpose
+          : 'review')
+      : (studySession.teachingPurpose && studySession.teachingPurpose !== 'remediation'
+          ? studySession.teachingPurpose
+          : 'first_lesson')
+  const followUpReason: LearnV2FollowUpReason = teachingPurpose === 'remediation'
+    ? (studySession.followUpReason ?? 'scored_remediation')
+    : teachingPurpose === 'review'
+      ? (studySession.followUpReason && studySession.followUpReason !== 'scored_remediation' && studySession.followUpReason !== 'prerequisite_remediation'
+          ? studySession.followUpReason
+          : 'scheduled_review')
+      : (studySession.followUpReason && studySession.followUpReason !== 'scored_remediation' && studySession.followUpReason !== 'prerequisite_remediation'
+          ? studySession.followUpReason
+          : teachingPurpose === 'continuing_lesson'
+            ? 'continuation'
+            : 'initial_sequence')
 
   return {
     policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
@@ -1540,7 +1637,7 @@ export async function resolveAuthoritativeSessionWorkloadForOwner(
     expiresAtUtcMs: check.status === 'current' && treatment === 'calibration_compact' ? check.expiresAtUtcMs : null,
     teachingPurpose,
     followUpReason,
-    basisAttemptId: studySession.basisAttemptId ?? null,
+    basisAttemptId: teachingPurpose === 'remediation' ? resolvedBasisAttemptId : (studySession.basisAttemptId ?? null),
     validAtAsOf: check.status === 'current',
     blockReasonCodes: check.status === 'invalid' ? check.reasonCodes : [],
   }
@@ -1557,6 +1654,9 @@ export function buildSessionGenerationQueueBinding(
     throw new Error('Remediation purpose cannot bind to calibration_compact workload')
   }
   const basisAttemptId = input.basisAttemptId ?? null
+  if (input.purpose === 'remediation' && basisAttemptId === null) {
+    throw new Error('Remediation purpose requires a non-null basisAttemptId')
+  }
   const originatingThreadId = input.originatingThreadId ?? null
   const workloadProofAttemptId = input.workloadTreatment === 'calibration_compact'
     ? (input.workloadProofAttemptId ?? null)

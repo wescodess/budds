@@ -939,6 +939,8 @@ export const studyPlanSchedulingInputV2Schema = z.strictObject({
     objectiveId: schedulingIdSchema,
     independentLocalDate: schedulingDateSchema,
     durationMinutes: z.number().int().min(MIN_SESSION_MINUTES).max(MAX_SESSION_MINUTES).optional(),
+    earliestUtcMs: schedulingTimestampSchema.optional(),
+    latestEndUtcMs: schedulingTimestampSchema.optional(),
   })).max(30),
   // Contingent delayed obligations reserve future capacity against projected completion; they grant no eligibility.
   contingentDelayedObligations: z.array(z.strictObject({
@@ -1009,7 +1011,10 @@ function toV1BaseInput(input: z.output<typeof studyPlanSchedulingInputV2Schema>)
       prerequisiteIds: objective.prerequisiteIds,
       priority: objective.priority,
     })),
-    retainedReviews: input.retainedReviews,
+    retainedReviews: input.retainedReviews.map(row => ({
+      objectiveId: row.objectiveId,
+      independentLocalDate: row.independentLocalDate,
+    })),
   }
 }
 
@@ -1094,6 +1099,7 @@ function placeTaskV2(
     durationMinutes: number
     earliestLocalDate: string
     earliestUtcMs?: number
+    latestEndUtcMs?: number
     priority: SchedulingPriority
     workloadTreatment?: LearnWorkloadTreatment
     originalEstimatedMinutes?: number
@@ -1120,6 +1126,8 @@ function placeTaskV2(
     }
     const endMs = startMs + task.durationMinutes * MINUTE_MS
     if (endMs > segment.usableEndMs) continue
+    if (task.earliestUtcMs !== undefined && startMs < task.earliestUtcMs) continue
+    if (task.latestEndUtcMs !== undefined && endMs > task.latestEndUtcMs) return null
     const placement: StudyPlacementV2 = {
       id: task.id,
       kind: task.kind,
@@ -1246,6 +1254,8 @@ function runSingleSchedulePassV2(
       objectiveId: retained.objectiveId,
       durationMinutes,
       earliestLocalDate: addDays(retained.independentLocalDate, 7),
+      ...(retained.earliestUtcMs !== undefined ? { earliestUtcMs: retained.earliestUtcMs } : {}),
+      ...(retained.latestEndUtcMs !== undefined ? { latestEndUtcMs: retained.latestEndUtcMs } : {}),
       priority: 'overdue_retained_review',
     }, segments, placements, baseInput, occupiedIntervals)
     if (!placed) {
@@ -2077,7 +2087,14 @@ function buildUnaffectedRetentionCandidate(
     if (retainedSessions.length > 0) {
       if (!earnedRetained) continue
       const earliestRetained = addDays(earnedRetained.independentLocalDate, 7)
-      if (candidatePlacements.some(entry => entry.placement.kind === 'retained_review' && entry.placement.localDate < earliestRetained)) {
+      if (candidatePlacements.some(entry =>
+        entry.placement.kind === 'retained_review'
+        && (
+          entry.placement.localDate < earliestRetained
+          || (earnedRetained.earliestUtcMs !== undefined && entry.placement.startUtcMs < earnedRetained.earliestUtcMs)
+          || (earnedRetained.latestEndUtcMs !== undefined && entry.placement.endUtcMs > earnedRetained.latestEndUtcMs)
+        )
+      )) {
         continue
       }
     }

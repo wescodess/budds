@@ -75,6 +75,7 @@ import {
   didObjectiveWorkloadPinChange,
   isMaterializableSessionPlacement,
   isV2CalibratedPlanRevision,
+  matchesExpectedObligationScope,
   parseStoredV2ScheduleResult,
   projectSafeV2PlanSnapshot,
   readBlueprintCompletedSessionCoverageForOwner,
@@ -145,15 +146,10 @@ function inspectProtectedNonFixedPinWork(input: {
   return { blocked: reasonCodes.length > 0, reasonCodes, blockingReferences }
 }
 
-function hasAnyStoredProgressionField(session: Doc<'studySessions'>): boolean {
+function hasStoredNonWorkloadProgressionField(session: Doc<'studySessions'>): boolean {
   return session.basisAttemptId !== undefined
     || session.teachingPurpose !== undefined
     || session.followUpReason !== undefined
-    || session.effectiveDurationMinutes !== undefined
-    || session.originalEstimatedMinutes !== undefined
-    || session.workloadTreatment !== undefined
-    || session.workloadProofAttemptId !== undefined
-    || session.workloadExpiresAt !== undefined
 }
 
 function localDateAtTimezone(instantMs: number, timezone: string): string {
@@ -198,17 +194,25 @@ function buildV2MaterializedSessionFields(params: {
     : null
   const workloadProofDigest = isCompact ? pin.proofDigest : null
   const workloadExpiresAt = isCompact ? pin.expiresAtUtcMs : null
-  const basisAttemptId = isRemediation ? (derived?.revokingAttemptId ?? null) : null
+  const basisAttemptId = isRemediation
+    ? (
+        derived?.revokingAttemptId
+        ?? derived?.masteryRecord?.remediationAttemptId
+        ?? derived?.masteryRecord?.remedialCause?.attemptId
+        ?? null
+      )
+    : null
+  const isAuthoritativeRemediation = isRemediation && basisAttemptId !== null
   const teachingPurpose: LearnV2TeachingPurpose = !isLearning
     ? 'review'
-    : isRemediation
+    : isAuthoritativeRemediation
       ? 'remediation'
       : ((derived?.completedLearningMinutesInBlueprint ?? 0) > 0 || learningSequenceIndex > 0)
           ? 'continuing_lesson'
           : 'first_lesson'
   const followUpReason: LearnV2FollowUpReason = !isLearning
     ? 'scheduled_review'
-    : isRemediation
+    : isAuthoritativeRemediation
       ? (derived?.hasRevokingOutcome ? 'scored_remediation' : 'prerequisite_remediation')
       : teachingPurpose === 'continuing_lesson'
         ? 'continuation'
@@ -704,6 +708,7 @@ async function readActiveEarnedObligationsForReflow(
   userId: string,
   learningVoid: Doc<'learningVoids'>,
   blueprintRevisionId: Id<'learnBlueprintRevisions'> | undefined,
+  expectedTeachingExecutionRef?: StoredLearnTeachingExecutionRef,
 ): Promise<Doc<'learnEarnedObligations'>[]> {
   if (!blueprintRevisionId) return []
   const limit = 64
@@ -725,7 +730,10 @@ async function readActiveEarnedObligationsForReflow(
       reasonCodes: ['earned_obligation_tracking_overflow'],
     }))
   }
-  return [...unmaterialized, ...materialized].filter(row => row.learningVoidId === learningVoid._id)
+  return [...unmaterialized, ...materialized].filter(row =>
+    row.learningVoidId === learningVoid._id
+    && matchesExpectedObligationScope(row, learningVoid, expectedTeachingExecutionRef),
+  )
 }
 
 function mergeObligationRetainedReviews(
@@ -1069,12 +1077,17 @@ async function executeV2ReflowPlan(
     excludePlanRevisionId: plan._id,
     expectedTeachingExecutionRef: params.teachingExecutionRef,
   })
+  const sessionById = new Map(sessions.map(session => [session._id, session]))
   const activeRetainedObjectiveIdSet = new Set<string>()
   for (const obligation of activeObligations) {
     if (
       obligation.obligationKind === 'retained_check'
       && liveDerivation.byObjectiveId.has(String(obligation.objectiveId))
     ) {
+      const boundSession = obligation.status === 'materialized' && obligation.studySessionId
+        ? sessionById.get(obligation.studySessionId)
+        : undefined
+      if (boundSession && boundSession.placementKind !== 'retained_review') continue
       activeRetainedObjectiveIdSet.add(String(obligation.objectiveId))
     }
   }
@@ -1096,12 +1109,24 @@ async function executeV2ReflowPlan(
   }
   const priorCompletedRetainedSet = new Set(priorCompletedCoverage.completedRetainedObjectiveIds)
 
-  const extraRetainedReviews: Array<{ objectiveId: string, independentLocalDate: string, durationMinutes?: number }> = []
+  const extraRetainedReviews: Array<{
+    objectiveId: string
+    independentLocalDate: string
+    durationMinutes?: number
+    earliestUtcMs?: number
+    latestEndUtcMs?: number
+  }> = []
   for (const obligation of activeObligations) {
     if (obligation.obligationKind === 'retained_check' && obligation.firstIndependentLocalDate) {
+      const boundSession = obligation.status === 'materialized' && obligation.studySessionId
+        ? sessionById.get(obligation.studySessionId)
+        : undefined
+      if (boundSession && boundSession.placementKind !== 'retained_review') continue
       extraRetainedReviews.push({
         objectiveId: String(obligation.objectiveId),
         independentLocalDate: obligation.firstIndependentLocalDate,
+        ...(obligation.openAt !== undefined ? { earliestUtcMs: obligation.openAt } : {}),
+        ...(obligation.closeAt !== undefined ? { latestEndUtcMs: obligation.closeAt } : {}),
       })
     }
   }
@@ -1352,7 +1377,7 @@ async function executeV2ReflowPlan(
       ?? (placement.kind === 'retained_review' ? oldRetainedByObjectiveId.get(placement.objectiveId) : undefined)
     const isRetainedUnaffected = matchingOld !== undefined && retainedUnaffectedSet.has(String(matchingOld._id))
     const prevPin = storedPrefs.previousWorkloadPinsByObjectiveId.get(pin.id)
-    const pinChanged = didObjectiveWorkloadPinChange(prevPin, pin)
+    const pinChanged = prevPin === undefined || didObjectiveWorkloadPinChange(prevPin, pin)
     const objectiveHasNewV2Override = pinChanged
       || pin.treatment === 'calibration_compact'
       || pin.priority === 'prerequisite_remediation'
@@ -1360,7 +1385,41 @@ async function executeV2ReflowPlan(
       || Boolean(derived?.hasRevokingOutcome)
     const preserveStoredProgression = matchingOld !== undefined
       && !objectiveHasNewV2Override
-      && hasAnyStoredProgressionField(matchingOld)
+      && hasStoredNonWorkloadProgressionField(matchingOld)
+
+    const preservedBasisAttemptId = preserveStoredProgression
+      ? (matchingOld!.basisAttemptId ?? derivedFields.workloadBinding.basisAttemptId)
+      : derivedFields.workloadBinding.basisAttemptId
+    const candidatePurpose = preserveStoredProgression
+      ? (matchingOld!.teachingPurpose ?? derivedFields.workloadBinding.purpose)
+      : derivedFields.workloadBinding.purpose
+    const canUseRemediationPurpose = candidatePurpose === 'remediation'
+      && preservedBasisAttemptId !== null
+      && derivedFields.workloadBinding.workloadTreatment !== 'calibration_compact'
+    const normalizedPurpose: LearnV2TeachingPurpose = candidatePurpose === 'remediation' && !canUseRemediationPurpose
+      ? derivedFields.workloadBinding.purpose
+      : candidatePurpose
+    const normalizedFollowUpReason: LearnV2FollowUpReason = preserveStoredProgression && normalizedPurpose === candidatePurpose
+      ? (matchingOld!.followUpReason ?? derivedFields.workloadBinding.followUpReason)
+      : derivedFields.workloadBinding.followUpReason
+    const normalizedBasisAttemptId = normalizedPurpose === 'remediation' || preserveStoredProgression
+      ? preservedBasisAttemptId
+      : derivedFields.workloadBinding.basisAttemptId
+
+    const normalizedWorkloadBinding: SessionWorkloadQueueBinding = {
+      ...derivedFields.workloadBinding,
+      purpose: normalizedPurpose,
+      followUpReason: normalizedFollowUpReason,
+      basisAttemptId: normalizedBasisAttemptId,
+    }
+    const normalizedSessionFields = {
+      ...derivedFields.sessionFields,
+      teachingPurpose: normalizedWorkloadBinding.purpose,
+      followUpReason: normalizedWorkloadBinding.followUpReason,
+      ...(normalizedWorkloadBinding.basisAttemptId !== null
+        ? { basisAttemptId: normalizedWorkloadBinding.basisAttemptId }
+        : {}),
+    }
 
     const retainedBlock = isRetainedUnaffected
       && matchingOld !== undefined
@@ -1396,7 +1455,7 @@ async function executeV2ReflowPlan(
       schedulerVersion: LEARN_V2_SCHEDULER_V2_VERSION,
       auditReasonCode,
       ...(retainedBlock ? { assessmentPurpose: matchingOld!.assessmentPurpose } : {}),
-      ...(preserveStoredProgression ? preservedProgressionSessionFields(matchingOld!) : derivedFields.sessionFields),
+      ...normalizedSessionFields,
       ...(params.teachingExecutionRef ? { teachingExecutionRef: params.teachingExecutionRef } : {}),
     })
 
@@ -1422,36 +1481,12 @@ async function executeV2ReflowPlan(
     }
 
     if (status === 'planned') {
-      let effectiveWorkloadBinding: SessionWorkloadQueueBinding = derivedFields.workloadBinding
-      if (preserveStoredProgression && matchingOld) {
-        const preservedPurpose = matchingOld.teachingPurpose ?? derivedFields.workloadBinding.purpose
-        const preservedFollowUp = matchingOld.followUpReason ?? derivedFields.workloadBinding.followUpReason
-        const rawTreatment = matchingOld.workloadTreatment ?? derivedFields.workloadBinding.workloadTreatment
-        const hasValidCompactProof = matchingOld.workloadProofAttemptId !== undefined
-          && matchingOld.workloadExpiresAt !== undefined
-        const preservedTreatment: 'standard' | 'calibration_compact' = (
-          preservedPurpose === 'remediation' || !hasValidCompactProof
-        ) && rawTreatment === 'calibration_compact'
-          ? 'standard'
-          : rawTreatment
-        effectiveWorkloadBinding = {
-          purpose: preservedPurpose,
-          followUpReason: preservedFollowUp,
-          workloadTreatment: preservedTreatment,
-          effectiveDurationMinutes: matchingOld.effectiveDurationMinutes ?? derivedFields.workloadBinding.effectiveDurationMinutes,
-          originalEstimatedMinutes: matchingOld.originalEstimatedMinutes ?? derivedFields.workloadBinding.originalEstimatedMinutes,
-          workloadProofAttemptId: preservedTreatment === 'calibration_compact' ? (matchingOld.workloadProofAttemptId ?? null) : null,
-          workloadProofDigest: preservedTreatment === 'calibration_compact' ? derivedFields.workloadBinding.workloadProofDigest : null,
-          workloadExpiresAt: preservedTreatment === 'calibration_compact' ? (matchingOld.workloadExpiresAt ?? null) : null,
-          basisAttemptId: matchingOld.basisAttemptId ?? null,
-        }
-      }
       generationCandidates.push({
         id: successorSessionId,
         objectiveId,
         revision,
         scheduledStartAt: placement.startUtcMs,
-        workloadBinding: effectiveWorkloadBinding,
+        workloadBinding: normalizedWorkloadBinding,
       })
     }
   }
@@ -1558,7 +1593,19 @@ async function executeV2ReflowPlan(
       }
       if (obligation.status !== 'materialized' || !obligation.studySessionId) continue
       const remappedSessionId = sessionIdRemap.get(obligation.studySessionId)
-      if (!remappedSessionId) {
+      const supersededBoundSession = sessionById.get(obligation.studySessionId)
+      const fallbackRetained = !remappedSessionId
+        && obligation.obligationKind === 'retained_check'
+        && (!supersededBoundSession || supersededBoundSession.placementKind === 'retained_review')
+        ? newRetainedByObjective.get(String(obligation.objectiveId))
+        : undefined
+      const targetSessionId = remappedSessionId ?? fallbackRetained?.sessionId
+      const targetWindow = remappedSessionId
+        ? remappedSessionWindows.get(remappedSessionId)
+        : fallbackRetained
+          ? { startAt: fallbackRetained.startAt, endAt: fallbackRetained.endAt }
+          : undefined
+      if (!targetSessionId) {
         if (supersededSessionIds.has(obligation.studySessionId)) {
           throw new ConvexError(buildRevisionReplacementDeferredDecision({
             learningVoidId: learningVoid._id,
@@ -1583,12 +1630,12 @@ async function executeV2ReflowPlan(
         learningVoidId: learningVoid._id,
         expectedGuardRevision,
         obligation,
-        window: remappedSessionWindows.get(remappedSessionId),
+        window: targetWindow,
       })
       const rebound = await materializeEarnedObligation(pilotCtx, {
         userId,
         obligationId: obligation._id,
-        studySessionId: remappedSessionId,
+        studySessionId: targetSessionId,
         now,
       })
       expectedGuardRevision = rebound.guardRevision
@@ -3302,7 +3349,7 @@ export async function reflowFutureIncompleteInTx(
       now,
     })
     expectedGuardRevision = guardDecision.guardRevision
-    activeObligations = await readActiveEarnedObligationsForReflow(ctx, userId, learningVoid, plan.blueprintRevisionId)
+    activeObligations = await readActiveEarnedObligationsForReflow(ctx, userId, learningVoid, plan.blueprintRevisionId, teachingExecutionRef)
   }
   const useV2Reflow = (isPhaseDProgressionEnabled('today') || isV2CalibratedPlanRevision(plan)) && blueprint !== null
   const storedInput = useV2Reflow ? null : readReflowSchedulingSnapshot(plan.inputSnapshot)

@@ -1007,4 +1007,50 @@ describe('Phase D7 (#456): Shared calibration workload derivation & v2 obligatio
     expect(newRetainedPlacements).toHaveLength(1)
     expect(newRetainedPlacements[0]!.localDate >= '2030-11-27').toBe(true)
   })
+
+  test('P1-2: retainedReviews honors earliestUtcMs (skipping pre-openAt morning availability) and latestEndUtcMs bounds', () => {
+    const masteredA = toPin(deriveObjectiveWorkload({
+      objectiveId: 'obj-a',
+      blueprintRevisionId: BLUEPRINT_ID,
+      storedEstimateMinutes: 60,
+      preferredSessionMinutes: 30,
+      asOfUtcMs: BASE_NOW,
+      masteryState: 'independent',
+      hasProvenIndependentOrRetained: true,
+      calibrationProof: null,
+    }), 0)
+    // Nov 13 09:00 EST = 2030-11-13T14:00:00Z; availability starts at 07:00 EST (12:00Z) through 11:00 EST (16:00Z).
+    const openAt = Date.UTC(2030, 10, 13, 14, 0, 0)
+    const closeAt = Date.UTC(2030, 10, 27, 14, 0, 0)
+    const result = scheduleStudyPlanV2(baseV2Input({
+      availability: [{ weekday: 3, start: '07:00', end: '11:00' }],
+      objectives: [masteredA],
+      retainedReviews: [{
+        objectiveId: 'obj-a',
+        independentLocalDate: '2030-11-06',
+        durationMinutes: 30,
+        earliestUtcMs: openAt,
+        latestEndUtcMs: closeAt,
+      }],
+    }))
+    expect(result.status).toBe('feasible')
+    const retained = result.placements.find(p => p.kind === 'retained_review')!
+    expect(retained.startUtcMs).toBeGreaterThanOrEqual(openAt)
+    expect(retained.endUtcMs).toBeLessThanOrEqual(closeAt)
+
+    // When latestEndUtcMs closes before any usable slot after openAt, scheduling fails closed with retained_review_capacity_unmet!
+    const impossible = scheduleStudyPlanV2(baseV2Input({
+      availability: [{ weekday: 3, start: '07:00', end: '11:00' }],
+      objectives: [masteredA],
+      retainedReviews: [{
+        objectiveId: 'obj-a',
+        independentLocalDate: '2030-11-06',
+        durationMinutes: 30,
+        earliestUtcMs: openAt,
+        latestEndUtcMs: openAt + 15 * 60_000,
+      }],
+    }))
+    expect(impossible.status).toBe('infeasible')
+    expect(impossible.reasonCodes).toContain('retained_review_capacity_unmet')
+  })
 })
