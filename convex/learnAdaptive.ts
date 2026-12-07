@@ -41,6 +41,12 @@ import { createResponsePrivacyReadContext, privacyRead } from './lib/learnV2Priv
 import { adaptiveActivityStatus, adaptiveActivitySummary, adaptiveFallback, adaptiveIntent, adaptiveLifecycle,
   adaptiveThreadSummary, canReadActivityTeaching, disclosureLiterals, nonFactualPrimitive, pageFields, projectFields,
   projectNonFactualPayload, projectSourceScope, resolveAssessmentDisclosureContext } from './lib/learnV2AssessmentDisclosure'
+import { isTestOnlyMeasurementSession } from './lib/learnV2MeasurementItems'
+import {
+  evaluateSessionAdmissionForOwner,
+  isAdmittedSessionContinuationValid,
+} from './lib/learnV2PrerequisiteReadiness'
+import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
 
 const memoryPreferenceKeyValidator = v.union(v.literal('representation'), v.literal('pace'), v.literal('practice_style'))
 const memoryPreferenceOperationValidator = v.union(v.literal('set'), v.literal('disable'), v.literal('clear'))
@@ -1129,6 +1135,129 @@ export const resumeThread = mutation({
       })
       return { value: { lifecycle, changedAt }, revision }
     },
+  }, async (userId) => {
+    if (!isPhaseDProgressionEnabled('canvas')) return null
+    const thread = await ctx.db.get(args.threadId)
+    if (
+      !thread
+      || thread.userId !== userId
+      || thread.authorityKind !== 'v2_mission'
+      || thread.deletionStartedAt !== undefined
+      || thread.lifecycle !== 'paused'
+      || !thread.lifecycleBeforePause
+      || thread.revision !== args.expectedRevision
+    ) {
+      return null
+    }
+    const prepared = await prepareAdaptiveCommand({
+      userId,
+      commandName: 'resumeThread',
+      targetId: String(args.threadId),
+      expectedRevision: args.expectedRevision,
+      idempotencyKey: args.idempotencyKey,
+      payload: {},
+    })
+    const prior = await ctx.db.query('learnActivityCommandReceipts')
+      .withIndex('by_userId_and_idempotencyKeyHash', q =>
+        q.eq('userId', userId).eq('idempotencyKeyHash', prepared.idempotencyKeyHash))
+      .unique()
+    if (prior) return null
+
+    const activity = thread.currentActivityId ? await ctx.db.get(thread.currentActivityId) : null
+    if (
+      !activity
+      || activity.userId !== userId
+      || activity.threadId !== thread._id
+      || activity.activityClass !== 'factual'
+      || !activity.sessionContentId
+    ) {
+      return null
+    }
+    const content = await ctx.db.get(activity.sessionContentId)
+    const session = content ? await getLearnSession(ctx, content.studySessionId) : null
+    if (!content || !session || content.userId !== userId || session.userId !== userId) {
+      return {
+        kind: 'blocked' as const,
+        code: 'evidence_unavailable',
+        message: 'Thread is not available to resume',
+        retryable: false,
+      }
+    }
+    if (isTestOnlyMeasurementSession(session)) return null
+    if (session.assessmentOpportunityId) {
+      const opportunity = await ctx.db.get(session.assessmentOpportunityId)
+      if (
+        opportunity
+        && opportunity.userId === userId
+        && (opportunity.purpose.kind === 'measurement_cold' || opportunity.purpose.kind === 'measurement_delayed')
+      ) {
+        return null
+      }
+    }
+    const plan = await ctx.db.get(session.studyPlanRevisionId)
+    const stablePlan = plan ? await ctx.db.get(plan.studyPlanId) : null
+    const learningVoid = plan ? await ctx.db.get(plan.learningVoidId) : null
+    const blueprint = plan?.blueprintRevisionId ? await ctx.db.get(plan.blueprintRevisionId) : null
+    const objective = await ctx.db.get(session.primaryObjectiveId)
+    if (
+      !plan || !stablePlan || !learningVoid || !blueprint || !objective
+      || plan.userId !== userId || stablePlan.userId !== userId
+      || learningVoid.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
+    ) {
+      return {
+        kind: 'blocked' as const,
+        code: 'evidence_unavailable',
+        message: 'Thread is not available to resume',
+        retryable: false,
+      }
+    }
+    if (session.status === 'ready') {
+      const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+        flow: 'canvas',
+        learningVoid,
+        blueprintRevision: blueprint,
+        studyPlan: stablePlan,
+        studyPlanRevision: plan,
+        studySession: session,
+        primaryObjective: objective,
+        sessionContent: content,
+        expectedTeachingExecutionRef: session.teachingExecutionRef,
+        requireRubricSnapshot: false,
+      })
+      if (admission.status === 'blocked') {
+        return {
+          kind: 'blocked' as const,
+          message: 'Session admission is blocked',
+          retryable: false as const,
+          ...admission.block,
+        }
+      }
+      return null
+    }
+    if (session.status === 'in_progress') {
+      if (!await isAdmittedSessionContinuationValid(ctx, userId, {
+        learningVoid,
+        blueprintRevision: blueprint,
+        studyPlan: stablePlan,
+        studyPlanRevision: plan,
+        studySession: session,
+        sessionContent: content,
+      })) {
+        return {
+          kind: 'blocked' as const,
+          code: 'evidence_unavailable',
+          message: 'Thread is not available to resume',
+          retryable: false,
+        }
+      }
+      return null
+    }
+    return {
+      kind: 'blocked' as const,
+      code: 'session_unavailable',
+      message: 'Thread is not available to resume',
+      retryable: false,
+    }
   })),
 })
 

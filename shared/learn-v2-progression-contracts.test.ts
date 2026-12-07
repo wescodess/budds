@@ -29,6 +29,7 @@ import {
   LEARN_V2_PREREQUISITE_READINESS_VERSION,
   evaluatePrerequisiteReadiness,
   learnReadinessAdmissionSnapshotSchema,
+  learnSessionAdmissionBlockSchema,
 } from './learn-v2-prerequisites'
 import {
   LEARN_PROGRESSION_COLLECTIONS,
@@ -571,6 +572,7 @@ describe('D2 prerequisite readiness predicate (#368)', () => {
       code: 'prerequisite_graph_invalid',
       graphReasonCodes: ['cycle_detected'],
     })
+    // Proof overflow (>32 claims) fails closed with prerequisite_graph_invalid.
     expect(evaluatePrerequisiteReadiness({
       ...baseInput,
       records: [{
@@ -587,6 +589,84 @@ describe('D2 prerequisite readiness predicate (#368)', () => {
       code: 'prerequisite_graph_invalid',
       graphReasonCodes: ['proof_limit_exceeded'],
     })
+
+    // measurement_delayed qualifies ONLY when explicitly marked masteryAwarding=true; measurement_cold & calibration never qualify.
+    expect(evaluatePrerequisiteReadiness({
+      ...baseInput,
+      records: [{
+        objectiveId: objId('obj_a'),
+        blueprintRevisionId: BP_ID,
+        recordRevision: 2,
+        state: 'retained',
+        readinessAttemptId: attemptId('att_obj_a'),
+        lastAttemptId: attemptId('att_obj_a'),
+        proof: { ...qualifyingProof('obj_a'), kind: 'measurement_delayed', masteryAwarding: true },
+      }],
+    })).toMatchObject({ status: 'ready', ancestorObjectiveIds: [objId('obj_a')] })
+    expect(evaluatePrerequisiteReadiness({
+      ...baseInput,
+      records: [{
+        objectiveId: objId('obj_a'),
+        blueprintRevisionId: BP_ID,
+        recordRevision: 2,
+        state: 'retained',
+        readinessAttemptId: attemptId('att_obj_a'),
+        lastAttemptId: attemptId('att_obj_a'),
+        proof: { ...qualifyingProof('obj_a'), kind: 'measurement_delayed', masteryAwarding: false },
+      }],
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'prerequisites_not_ready',
+      blockingPrerequisites: [{ objectiveId: objId('obj_a'), state: 'retained', reason: 'proof_unavailable' }],
+    })
+    expect(evaluatePrerequisiteReadiness({
+      ...baseInput,
+      records: [{
+        objectiveId: objId('obj_a'),
+        blueprintRevisionId: BP_ID,
+        recordRevision: 2,
+        state: 'independent',
+        readinessAttemptId: attemptId('att_obj_a'),
+        lastAttemptId: attemptId('att_obj_a'),
+        proof: { ...qualifyingProof('obj_a'), kind: 'measurement_cold', masteryAwarding: true },
+      }],
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'prerequisites_not_ready',
+      blockingPrerequisites: [{ objectiveId: objId('obj_a'), state: 'independent', reason: 'proof_unavailable' }],
+    })
+
+    // Closed admission blocked union validates compact_workload_invalid, stale_brief_input, and admission_authority_invalid strictly.
+    expect(learnSessionAdmissionBlockSchema.parse({
+      status: 'blocked',
+      code: 'compact_workload_invalid',
+      predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+      studySessionId: SESSION_ID,
+      blueprintRevisionId: BP_ID,
+      blockingPrerequisites: [],
+      reasonCodes: ['calibration_credit_expired'],
+      canRetryGeneration: false,
+    }).code).toBe('compact_workload_invalid')
+    expect(learnSessionAdmissionBlockSchema.parse({
+      status: 'blocked',
+      code: 'stale_brief_input',
+      predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+      studySessionId: SESSION_ID,
+      blueprintRevisionId: BP_ID,
+      blockingPrerequisites: [],
+      staleReasonCodes: ['brief_snapshot_missing'],
+      canRetryGeneration: false,
+    }).code).toBe('stale_brief_input')
+    expect(learnSessionAdmissionBlockSchema.parse({
+      status: 'blocked',
+      code: 'admission_authority_invalid',
+      predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+      studySessionId: SESSION_ID,
+      blueprintRevisionId: BP_ID,
+      blockingPrerequisites: [],
+      authorityReasonCodes: ['rubric_invalid'],
+      canRetryGeneration: false,
+    }).code).toBe('admission_authority_invalid')
 
     // Bounded admission snapshot rejects >14 ancestors, duplicate ancestors, primaryObjectiveId in observedAncestors, or unknown fields.
     const validAdmissionSnapshot = {

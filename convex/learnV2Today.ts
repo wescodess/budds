@@ -44,6 +44,12 @@ import { messageSigningSecret } from './lib/learnV2MessageProvenance'
 import { hasTodayReadRoom, MAX_TODAY_ADMISSIONS, queueTodayDeliveryInterruption, readTodayAdmissionInventory, readTodayAdmissionLedger, readTodayPreparationRows,
   todayAdmissionEnabled, todayDeliveryAccessDenied, TODAY_PLAYABILITY_READ_LIMIT, transitionTodayAdmission, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 import { budgetLearnMutation, isLearnReadIncomplete, throwLearnReadBudgetExceeded, withLearnReadBudget } from './lib/learnV2AuthorityReads'
+import {
+  evaluateSessionAdmissionForOwner,
+  isAdmittedSessionContinuationValid,
+  resolveEffectiveSessionDurationMinutes,
+} from './lib/learnV2PrerequisiteReadiness'
+import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
 
 const MAX_SESSIONS = 128
 const todayReadLimit = { status: 'blocked', reason: 'today_candidate_limit' } as const
@@ -95,7 +101,7 @@ function compareTodayCandidates(
 }
 
 type PilotDelivery = { content: Doc<'sessionContent'>, assessment: Exclude<TodayAssessment, { kind: 'blocked' }> }
-type Candidate = { session: Doc<'studySessions'>, plan: Doc<'studyPlanRevisions'>, planRecordRevision: number | undefined,
+type Candidate = { session: Doc<'studySessions'>, plan: Doc<'studyPlanRevisions'>, root: Doc<'studyPlans'>, voidRow: Doc<'learningVoids'>, planRecordRevision: number | undefined,
   blueprint: Doc<'learnBlueprintRevisions'>, objective: Doc<'learnObjectives'>, record: Doc<'masteryRecords'> | null, pilot: PilotDelivery | null }
 
 export type TodayAssessment =
@@ -903,7 +909,7 @@ async function selectTodayLesson(ctx: QueryCtx, userId: string, options: {
         pilot = { content, assessment }
       }
       const record = (await getScopedMasteryRecord(ctx, userId, blueprint._id, objective._id)).record
-      candidates.push({ session, plan, planRecordRevision: currentPlan.recordRevision, blueprint, objective, record, pilot })
+      candidates.push({ session, plan, root, voidRow, planRecordRevision: currentPlan.recordRevision, blueprint, objective, record, pilot })
     }
     const nextScheduledAt = candidates.filter(row => row.session.status !== 'in_progress' && row.session.scheduledStartAt > now).map(row => row.session.scheduledStartAt).sort((a, b) => a - b)[0] ?? null
     const selectable = candidates.filter(row => {
@@ -1071,6 +1077,39 @@ export async function pilotTodayRouteCoverage(ctx: QueryCtx | MutationCtx, row: 
   }
 }
 
+export async function hasAvailableMeasurementFamily(
+  ctx: QueryCtx,
+  userId: string,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+  objectiveId: Id<'learnObjectives'>,
+): Promise<boolean> {
+  const families = await ctx.db.query('learnMeasurementFamilies')
+    .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q =>
+      q.eq('userId', userId).eq('blueprintRevisionId', blueprintRevisionId).eq('objectiveId', objectiveId))
+    .take(7)
+  const available = families.filter(row =>
+    ['provisional_equivalent', 'empirically_supported'].includes(row.status)
+    && row.evidenceStatus === 'available'
+    && row.invalidatedAt === undefined)
+  return families.length <= 6 && available.length === 1
+}
+
+export async function isPendingMeasurementCheckDelivery(
+  ctx: QueryCtx,
+  userId: string,
+  session: Doc<'studySessions'>,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+  objectiveId: Id<'learnObjectives'>,
+): Promise<boolean> {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return false
+  const { assessment } = await resolveTodayLesson(ctx, userId, session)
+  if (assessment.kind === 'check') return true
+  if (assessment.kind === 'unprepared') {
+    return await hasAvailableMeasurementFamily(ctx, userId, blueprintRevisionId, objectiveId)
+  }
+  return false
+}
+
 async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveTodayAdmissions = [], hasMeasurementHistory = true) {
     const selected = await selectTodayLesson(ctx, userId, { admissions, hasMeasurementHistory })
     if (selected.status !== 'selected') return selected
@@ -1119,7 +1158,56 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
       }
     }
     if (!Number.isSafeInteger(candidate.planRecordRevision)) return { status: 'blocked' as const, reason: 'plan_revision_unavailable', nextScheduledAt }
-    return { status: 'ready' as const, sessionId: candidate.session._id, sessionRevision: candidate.session.revision, scheduledStartAt: candidate.session.scheduledStartAt, scheduledEndAt: candidate.session.scheduledEndAt ?? null, timezone: candidate.session.timezone ?? candidate.plan.timezone ?? 'UTC', placementKind: candidate.session.placementKind ?? 'learning', objective: { id: candidate.objective._id, title: candidate.pilot ? PILOT_SPACE_TITLE : candidate.objective.title, capability: candidate.pilot ? null : candidate.objective.capability ?? null, estimatedMinutes: candidate.objective.estimatedMinutes ?? null }, mastery: { state: candidate.record?.state ?? 'unseen', nextReviewAt: candidate.record?.nextReviewAt ?? null }, content: { id: content._id, revision: content.revision, assessmentRubricVersion: (() => { try { return JSON.parse(content.assessmentRubricSnapshot ?? '{}').version ?? null } catch (error) {
+    const phaseDEnabled = isPhaseDProgressionEnabled('today')
+    const pendingColdCheck = assessment.kind === 'unprepared'
+      && await hasAvailableMeasurementFamily(ctx, userId, candidate.blueprint._id, candidate.objective._id)
+    if (phaseDEnabled && !pendingColdCheck) {
+      if (candidate.session.status === 'ready') {
+        const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+          flow: 'today',
+          learningVoid: candidate.voidRow,
+          blueprintRevision: candidate.blueprint,
+          studyPlan: candidate.root,
+          studyPlanRevision: candidate.plan,
+          studySession: candidate.session,
+          primaryObjective: candidate.objective,
+          sessionContent: content,
+          expectedTeachingExecutionRef: candidate.session.teachingExecutionRef,
+        })
+        if (admission.status === 'blocked') {
+          return {
+            ...admission.block,
+            reason: admission.block.code,
+            sessionId: candidate.session._id,
+            sessionRevision: candidate.session.revision,
+            nextScheduledAt,
+          }
+        }
+      }
+      else if (candidate.session.status === 'in_progress') {
+        if (!await isAdmittedSessionContinuationValid(ctx, userId, {
+          learningVoid: candidate.voidRow,
+          blueprintRevision: candidate.blueprint,
+          studyPlan: candidate.root,
+          studyPlanRevision: candidate.plan,
+          studySession: candidate.session,
+          sessionContent: content,
+        })) {
+          return {
+            status: 'blocked' as const,
+            reason: 'content_evidence_unavailable',
+            sessionId: candidate.session._id,
+            sessionRevision: candidate.session.revision,
+            canRetryGeneration: false as const,
+            nextScheduledAt,
+          }
+        }
+      }
+    }
+    const projectedEstimatedMinutes = phaseDEnabled
+      ? resolveEffectiveSessionDurationMinutes(candidate.session, candidate.objective)
+      : (candidate.objective.estimatedMinutes ?? null)
+    return { status: 'ready' as const, sessionId: candidate.session._id, sessionRevision: candidate.session.revision, scheduledStartAt: candidate.session.scheduledStartAt, scheduledEndAt: candidate.session.scheduledEndAt ?? null, timezone: candidate.session.timezone ?? candidate.plan.timezone ?? 'UTC', placementKind: candidate.session.placementKind ?? 'learning', objective: { id: candidate.objective._id, title: candidate.pilot ? PILOT_SPACE_TITLE : candidate.objective.title, capability: candidate.pilot ? null : candidate.objective.capability ?? null, estimatedMinutes: projectedEstimatedMinutes }, mastery: { state: candidate.record?.state ?? 'unseen', nextReviewAt: candidate.record?.nextReviewAt ?? null }, content: { id: content._id, revision: content.revision, assessmentRubricVersion: (() => { try { return JSON.parse(content.assessmentRubricSnapshot ?? '{}').version ?? null } catch (error) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof SyntaxError)) throw error
       return null
     } })() }, plan: { revisionId: candidate.plan._id, recordRevision: candidate.planRecordRevision!, blueprintRevisionId: candidate.blueprint._id, blueprintRecordRevision: candidate.blueprint.recordRevision }, ...(assessment.kind === 'ordinary' ? {} : { assessment: todayAssessmentSummary(assessment) }), nextScheduledAt }
