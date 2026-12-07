@@ -358,7 +358,18 @@ export const getUserDataPage = pilotQuery({
       case 'learnSourceExcerpts': { const result = await ordinaryPage('learnSourceExcerpts'); return { ...result, page: result.page.map(({ sourceSnapshotId: _sourceSnapshotId, locator: _locator, privateLocator: _privateLocator, excerpt: _excerpt, ...row }) => row) } }
       case 'learnObjectiveSources': return await ordinaryPage('learnObjectiveSources')
       case 'learnClaimSupports': { const result = await ordinaryPage('learnClaimSupports'); return { ...result, page: result.page.map(({ sessionContentClaimId: _claimId, sourceExcerptId: _excerptId, ...row }) => row) } }
-      case 'masteryRecords': return await ordinaryPage('masteryRecords')
+      case 'masteryRecords': {
+        const result = await ordinaryPage('masteryRecords')
+        return {
+          ...result,
+          page: result.page.map(({
+            remedialCause: _remedialCause,
+            priorInstructionPin: _priorInstructionPin,
+            readinessAttemptId: _readinessAttemptId,
+            ...row
+          }) => row),
+        }
+      }
       case 'studyPlans': {
         const result = await ordinaryPage('studyPlans')
         return { ...result, page: result.page.map(({ hasCarriedApplications: _carried, hasWorkPlanPins: _pinned,

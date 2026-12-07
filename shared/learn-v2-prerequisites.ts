@@ -434,7 +434,8 @@ export function evaluatePrerequisiteReadiness(
     }
 
     const pointerMatches = record.readinessAttemptId !== null
-      ? proof.attemptId === record.readinessAttemptId
+      ? (proof.attemptId === record.readinessAttemptId
+        && proof.proofSource === 'readiness_pointer')
       : (record.lastAttemptId !== null
         && proof.attemptId === record.lastAttemptId
         && proof.proofSource === 'legacy_last_attempt')

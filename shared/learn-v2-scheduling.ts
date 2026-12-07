@@ -788,6 +788,7 @@ export function deriveObjectiveWorkload(input: LearnObjectiveWorkloadInput): Lea
 
   const nonQualifyingReasons: string[] = []
   if (value.masteryState !== 'provisionally_known') nonQualifyingReasons.push('mastery_state_not_provisional')
+  if (value.schedulingPriorityHint === 'remediation') nonQualifyingReasons.push('scheduling_priority_remediation')
   if (value.hasStartedOrdinaryLearning) nonQualifyingReasons.push('ordinary_teaching_already_started')
 
   const proof = value.calibrationProof
@@ -1110,7 +1111,9 @@ function runSingleSchedulePassV2(
     if (retainedKeys.has(key)) throw new Error('Retained review identities must be unique')
     retainedKeys.add(key)
     retainedObjectiveIds.add(retained.objectiveId)
-    const durationMinutes = retained.durationMinutes ?? deriveDelayedCheckBudgetMinutes(objective.originalEstimatedMinutes)
+    const durationMinutes = retained.durationMinutes
+      ?? objective.delayedCheckDurationMinutes
+      ?? deriveDelayedCheckBudgetMinutes(objective.originalEstimatedMinutes)
     const placed = placeTaskV2({
       id: `retained-review:${key}`,
       kind: 'retained_review',
@@ -1136,7 +1139,7 @@ function runSingleSchedulePassV2(
     if (contingentByObjective.has(contingent.objectiveId)) {
       throw new Error('Contingent delayed obligation identities must be unique')
     }
-    if (retainedObjectiveIds.has(contingent.objectiveId)) {
+    if (retainedObjectiveIds.has(contingent.objectiveId) || (objective.supersededByMastery && objective.effectiveMinutes === 0)) {
       reconciledContingentObjectiveIds.push(contingent.objectiveId)
       continue
     }
@@ -1252,7 +1255,7 @@ function runSingleSchedulePassV2(
     + learningObjectivesCount * uniqueReviewIntervals.length * MIN_SESSION_MINUTES
     + parsed.retainedReviews.reduce((sum, row) => {
       const objective = objectiveById.get(row.objectiveId)
-      return sum + (row.durationMinutes ?? deriveDelayedCheckBudgetMinutes(objective?.originalEstimatedMinutes))
+      return sum + (row.durationMinutes ?? objective?.delayedCheckDurationMinutes ?? deriveDelayedCheckBudgetMinutes(objective?.originalEstimatedMinutes))
     }, 0)
     + [...contingentByObjective.values()].reduce((sum, row) => sum + row.durationMinutes, 0)
 

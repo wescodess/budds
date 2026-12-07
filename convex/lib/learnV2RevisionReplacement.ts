@@ -1,3 +1,4 @@
+import { ConvexError } from 'convex/values'
 import {
   LEARN_V2_OPEN_APPLICATION_VERSION,
   type LearnOpenIndependentApplicationResult,
@@ -83,6 +84,10 @@ export function isPhaseDProgressionEnabled(flow: 'today' | 'canvas' = 'today'): 
     : LEARN_TEACHING_ADMISSION_CONTROLS.phaseDAdmission === true
 }
 
+export function isAnyPhaseDProgressionEnabled(): boolean {
+  return isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')
+}
+
 export function resolvePhaseDAdmissionGate(flow: 'today' | 'canvas' = 'today'):
   | { status: 'enabled' }
   | Extract<LearnPrerequisiteAdmissionEnvelope, { status: 'unavailable' }> {
@@ -150,6 +155,185 @@ async function requireOwnedVoid(ctx: DatabaseCtx, userId: string, learningVoidId
   return learningVoid
 }
 
+function assertTeachingEpochPinMatchesParent(
+  pin: LearnTeachingExecutionRef | undefined,
+  parentRef: LearnTeachingExecutionRef | undefined,
+  label: string,
+) {
+  if (!pin || !parentRef) return
+  if (
+    pin.version !== parentRef.version
+    || pin.kind !== parentRef.kind
+    || pin.epochId !== parentRef.epochId
+    || pin.digest !== parentRef.digest
+  ) {
+    throw new Error(`${label} teachingEpochPin does not match parent teachingExecutionRef`)
+  }
+}
+
+async function requireScopedBlueprintRevision(
+  ctx: DatabaseCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+  label: string,
+) {
+  const revision = await ctx.db.get(blueprintRevisionId)
+  if (!revision || revision.userId !== userId || revision.learningVoidId !== learningVoidId) {
+    throw new Error(`${label} blueprint revision does not belong to the owned Learning Void`)
+  }
+  return revision
+}
+
+async function requireScopedStudyPlan(
+  ctx: DatabaseCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  studyPlanId: Id<'studyPlans'>,
+  label: string,
+) {
+  const plan = await ctx.db.get(studyPlanId)
+  if (!plan || plan.userId !== userId || plan.learningVoidId !== learningVoidId) {
+    throw new Error(`${label} study plan does not belong to the owned Learning Void`)
+  }
+  return plan
+}
+
+async function requireScopedStudyPlanRevision(
+  ctx: DatabaseCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  studyPlanRevisionId: Id<'studyPlanRevisions'>,
+  label: string,
+  expected?: {
+    studyPlanId?: Id<'studyPlans'>
+    blueprintRevisionId?: Id<'learnBlueprintRevisions'>
+  },
+) {
+  const planRevision = await ctx.db.get(studyPlanRevisionId)
+  if (!planRevision || planRevision.userId !== userId || planRevision.learningVoidId !== learningVoidId) {
+    throw new Error(`${label} study plan revision does not belong to the owned Learning Void`)
+  }
+  if (expected?.studyPlanId && planRevision.studyPlanId !== expected.studyPlanId) {
+    throw new Error(`${label} study plan revision does not belong to the scoped study plan`)
+  }
+  if (
+    expected?.blueprintRevisionId
+    && planRevision.blueprintRevisionId !== undefined
+    && planRevision.blueprintRevisionId !== expected.blueprintRevisionId
+  ) {
+    throw new Error(`${label} study plan revision does not belong to the scoped blueprint revision`)
+  }
+  return planRevision
+}
+
+async function requireScopedStudySession(
+  ctx: DatabaseCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  studySessionId: Id<'studySessions'>,
+  label: string,
+  expected?: {
+    studyPlanId?: Id<'studyPlans'>
+    studyPlanRevisionId?: Id<'studyPlanRevisions'>
+    blueprintRevisionId?: Id<'learnBlueprintRevisions'>
+    primaryObjectiveId?: Id<'learnObjectives'>
+  },
+) {
+  const session = await ctx.db.get(studySessionId)
+  if (!session || session.userId !== userId) {
+    throw new Error(`${label} study session is not owned by the authenticated user`)
+  }
+  if (expected?.studyPlanRevisionId && session.studyPlanRevisionId !== expected.studyPlanRevisionId) {
+    throw new Error(`${label} study session does not belong to the scoped study plan revision`)
+  }
+  if (expected?.primaryObjectiveId && session.primaryObjectiveId !== expected.primaryObjectiveId) {
+    throw new Error(`${label} study session does not match the scoped primary objective`)
+  }
+  const planRevision = await requireScopedStudyPlanRevision(
+    ctx,
+    userId,
+    learningVoidId,
+    session.studyPlanRevisionId,
+    `${label} session`,
+    {
+      studyPlanId: expected?.studyPlanId,
+      blueprintRevisionId: expected?.blueprintRevisionId,
+    },
+  )
+  return { session, planRevision }
+}
+
+async function requireScopedAssessmentOpportunity(
+  ctx: DatabaseCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  assessmentOpportunityId: Id<'learnAssessmentOpportunities'>,
+  label: string,
+  expected?: {
+    blueprintRevisionId?: Id<'learnBlueprintRevisions'>
+    objectiveId?: Id<'learnObjectives'>
+  },
+) {
+  const opportunity = await ctx.db.get(assessmentOpportunityId)
+  if (
+    !opportunity
+    || opportunity.userId !== userId
+    || opportunity.learningVoidId !== learningVoidId
+  ) {
+    throw new Error(`${label} assessment opportunity does not belong to the owned Learning Void`)
+  }
+  if (
+    expected?.blueprintRevisionId
+    && opportunity.blueprintRevisionId !== expected.blueprintRevisionId
+  ) {
+    throw new Error(`${label} assessment opportunity does not belong to the scoped blueprint revision`)
+  }
+  if (
+    expected?.objectiveId
+    && opportunity.objectiveId !== expected.objectiveId
+  ) {
+    throw new Error(`${label} assessment opportunity does not belong to the scoped objective`)
+  }
+  return opportunity
+}
+
+async function requireScopedSubmission(
+  ctx: DatabaseCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  submissionId: Id<'learnResponses'>,
+  label: string,
+  expected?: {
+    blueprintRevisionId?: Id<'learnBlueprintRevisions'>
+    assessmentOpportunityId?: Id<'learnAssessmentOpportunities'>
+  },
+) {
+  const submission = await ctx.db.get(submissionId)
+  if (
+    !submission
+    || submission.userId !== userId
+    || !('learningVoidId' in submission)
+    || submission.learningVoidId !== learningVoidId
+  ) {
+    throw new Error(`${label} submission does not belong to the owned Learning Void`)
+  }
+  if (
+    expected?.blueprintRevisionId
+    && 'blueprintRevisionId' in submission
+    && submission.blueprintRevisionId !== expected.blueprintRevisionId
+  ) {
+    throw new Error(`${label} submission does not belong to the scoped blueprint revision`)
+  }
+  if (
+    expected?.assessmentOpportunityId
+    && (!('assessmentOpportunityId' in submission) || submission.assessmentOpportunityId !== expected.assessmentOpportunityId)
+  ) {
+    throw new Error(`${label} submission does not belong to the scoped assessment opportunity`)
+  }
+  return submission
+}
+
 export async function bumpVoidReplacementGuardRevision(
   ctx: MutationCtx,
   input: {
@@ -166,7 +350,9 @@ export async function bumpVoidReplacementGuardRevision(
     .unique()
 
   const nextRevision = Math.max(existing?.guardRevision ?? 0, learningVoid.replacementGuardRevision ?? 0) + 1
-  const trackingMode = input.trackingMode ?? existing?.trackingMode ?? 'indexed_v1'
+  const trackingMode = input.trackingMode
+    ?? existing?.trackingMode
+    ?? (input.eventKind === 'initialized' ? 'indexed_v1' : 'legacy_unverified')
   let guardId: Id<'learnVoidReplacementGuards'>
 
   if (existing) {
@@ -215,9 +401,83 @@ export async function registerProtectedWorkLink(
     now: number
   },
 ) {
-  const blueprintRevision = await ctx.db.get(input.blueprintRevisionId)
-  if (!blueprintRevision || blueprintRevision.userId !== input.userId || blueprintRevision.learningVoidId !== input.learningVoidId) {
-    throw new Error('Protected work blueprint revision does not belong to the owned Learning Void')
+  const learningVoid = await requireOwnedVoid(ctx, input.userId, input.learningVoidId)
+  const blueprintRevision = await requireScopedBlueprintRevision(
+    ctx,
+    input.userId,
+    input.learningVoidId,
+    input.blueprintRevisionId,
+    'Protected work',
+  )
+  assertTeachingEpochPinMatchesParent(input.teachingEpochPin, learningVoid.teachingExecutionRef, 'Protected work Learning Void')
+  assertTeachingEpochPinMatchesParent(input.teachingEpochPin, blueprintRevision.teachingExecutionRef, 'Protected work blueprint revision')
+
+  if (input.studyPlanId) {
+    const plan = await requireScopedStudyPlan(ctx, input.userId, input.learningVoidId, input.studyPlanId, 'Protected work')
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, plan.teachingExecutionRef, 'Protected work study plan')
+  }
+  if (input.studyPlanRevisionId) {
+    const planRevision = await requireScopedStudyPlanRevision(
+      ctx,
+      input.userId,
+      input.learningVoidId,
+      input.studyPlanRevisionId,
+      'Protected work',
+      { studyPlanId: input.studyPlanId, blueprintRevisionId: input.blueprintRevisionId },
+    )
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, planRevision.teachingExecutionRef, 'Protected work study plan revision')
+  }
+  if (input.studySessionId) {
+    const { planRevision } = await requireScopedStudySession(
+      ctx,
+      input.userId,
+      input.learningVoidId,
+      input.studySessionId,
+      'Protected work',
+      {
+        studyPlanId: input.studyPlanId,
+        studyPlanRevisionId: input.studyPlanRevisionId,
+        blueprintRevisionId: input.blueprintRevisionId,
+      },
+    )
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, planRevision.teachingExecutionRef, 'Protected work session plan revision')
+  }
+  if (input.assessmentOpportunityId) {
+    const opportunity = await requireScopedAssessmentOpportunity(
+      ctx,
+      input.userId,
+      input.learningVoidId,
+      input.assessmentOpportunityId,
+      'Protected work',
+      { blueprintRevisionId: input.blueprintRevisionId },
+    )
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, opportunity.teachingExecutionRef, 'Protected work assessment opportunity')
+  }
+  if (input.submissionId) {
+    const submission = await requireScopedSubmission(
+      ctx,
+      input.userId,
+      input.learningVoidId,
+      input.submissionId,
+      'Protected work',
+      {
+        blueprintRevisionId: input.blueprintRevisionId,
+        assessmentOpportunityId: input.assessmentOpportunityId,
+      },
+    )
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, submission.teachingExecutionRef, 'Protected work submission')
+  }
+  if (input.scoringJobId) {
+    const scoringJob = await ctx.db.get(input.scoringJobId)
+    if (
+      !scoringJob
+      || scoringJob.userId !== input.userId
+      || scoringJob.learningVoidId !== input.learningVoidId
+      || (scoringJob.blueprintRevisionId !== undefined && scoringJob.blueprintRevisionId !== input.blueprintRevisionId)
+    ) {
+      throw new Error('Protected work scoring job does not belong to the scoped Learning Void')
+    }
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, scoringJob.teachingExecutionRef, 'Protected work scoring job')
   }
   const { guardRevision } = await bumpVoidReplacementGuardRevision(ctx, {
     userId: input.userId,
@@ -310,15 +570,69 @@ export async function registerEarnedObligation(
     now: number
   },
 ) {
+  const learningVoid = await requireOwnedVoid(ctx, input.userId, input.learningVoidId)
   const [blueprintRevision, objective] = await Promise.all([
-    ctx.db.get(input.blueprintRevisionId),
+    requireScopedBlueprintRevision(ctx, input.userId, input.learningVoidId, input.blueprintRevisionId, 'Earned obligation'),
     ctx.db.get(input.objectiveId),
   ])
-  if (!blueprintRevision || blueprintRevision.userId !== input.userId || blueprintRevision.learningVoidId !== input.learningVoidId) {
-    throw new Error('Earned obligation blueprint revision does not belong to the owned Learning Void')
-  }
   if (!objective || objective.userId !== input.userId || objective.blueprintRevisionId !== input.blueprintRevisionId) {
     throw new Error('Earned obligation objective does not belong to the scoped blueprint revision')
+  }
+  assertTeachingEpochPinMatchesParent(input.teachingEpochPin, learningVoid.teachingExecutionRef, 'Earned obligation Learning Void')
+  assertTeachingEpochPinMatchesParent(input.teachingEpochPin, blueprintRevision.teachingExecutionRef, 'Earned obligation blueprint revision')
+
+  if (input.studyPlanId) {
+    const plan = await requireScopedStudyPlan(ctx, input.userId, input.learningVoidId, input.studyPlanId, 'Earned obligation')
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, plan.teachingExecutionRef, 'Earned obligation study plan')
+  }
+  if (input.basisAttemptId) {
+    const basisAttempt = await ctx.db.get(input.basisAttemptId)
+    if (
+      !basisAttempt
+      || basisAttempt.userId !== input.userId
+      || basisAttempt.blueprintRevisionId !== input.blueprintRevisionId
+      || basisAttempt.objectiveId !== input.objectiveId
+    ) {
+      throw new Error('Earned obligation basis attempt does not belong to the scoped objective')
+    }
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, basisAttempt.teachingExecutionRef, 'Earned obligation basis attempt')
+  }
+  if (input.assignmentId) {
+    const assignment = await ctx.db.get(input.assignmentId)
+    if (
+      !assignment
+      || assignment.userId !== input.userId
+      || assignment.learningVoidId !== input.learningVoidId
+      || assignment.blueprintRevisionId !== input.blueprintRevisionId
+      || assignment.objectiveId !== input.objectiveId
+    ) {
+      throw new Error('Earned obligation assignment does not belong to the scoped objective')
+    }
+  }
+  if (input.assessmentOpportunityId) {
+    const opportunity = await requireScopedAssessmentOpportunity(
+      ctx,
+      input.userId,
+      input.learningVoidId,
+      input.assessmentOpportunityId,
+      'Earned obligation',
+      { blueprintRevisionId: input.blueprintRevisionId, objectiveId: input.objectiveId },
+    )
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, opportunity.teachingExecutionRef, 'Earned obligation assessment opportunity')
+  }
+  if (input.studySessionId) {
+    const { planRevision } = await requireScopedStudySession(
+      ctx,
+      input.userId,
+      input.learningVoidId,
+      input.studySessionId,
+      'Earned obligation',
+      {
+        studyPlanId: input.studyPlanId,
+        blueprintRevisionId: input.blueprintRevisionId,
+      },
+    )
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, planRevision.teachingExecutionRef, 'Earned obligation session plan revision')
   }
   const { guardRevision } = await bumpVoidReplacementGuardRevision(ctx, {
     userId: input.userId,
@@ -369,6 +683,31 @@ export async function materializeEarnedObligation(
   }
   if (obligation.status === 'terminal') {
     throw new Error('Terminal earned obligation cannot be materialized')
+  }
+  if (input.assessmentOpportunityId) {
+    const opportunity = await requireScopedAssessmentOpportunity(
+      ctx,
+      input.userId,
+      obligation.learningVoidId,
+      input.assessmentOpportunityId,
+      'Materialized earned obligation',
+      { blueprintRevisionId: obligation.blueprintRevisionId, objectiveId: obligation.objectiveId },
+    )
+    assertTeachingEpochPinMatchesParent(obligation.teachingEpochPin, opportunity.teachingExecutionRef, 'Materialized earned obligation assessment opportunity')
+  }
+  if (input.studySessionId) {
+    const { planRevision } = await requireScopedStudySession(
+      ctx,
+      input.userId,
+      obligation.learningVoidId,
+      input.studySessionId,
+      'Materialized earned obligation',
+      {
+        studyPlanId: obligation.studyPlanId,
+        blueprintRevisionId: obligation.blueprintRevisionId,
+      },
+    )
+    assertTeachingEpochPinMatchesParent(obligation.teachingEpochPin, planRevision.teachingExecutionRef, 'Materialized earned obligation session plan revision')
   }
   const { guardRevision } = await bumpVoidReplacementGuardRevision(ctx, {
     userId: input.userId,
@@ -462,16 +801,93 @@ export async function recordReadinessAdmissionSnapshot(
   },
 ) {
   const parsed = learnReadinessAdmissionSnapshotSchema.parse(input.snapshot)
-  await requireOwnedVoid(ctx, input.userId, input.snapshot.learningVoidId)
-  const session = await ctx.db.get(input.snapshot.studySessionId)
-  if (!session || session.userId !== input.userId) {
-    throw new Error('Readiness admission snapshot session is not owned by the authenticated user')
+  const learningVoid = await requireOwnedVoid(ctx, input.userId, input.snapshot.learningVoidId)
+  const blueprintRevision = await requireScopedBlueprintRevision(
+    ctx,
+    input.userId,
+    input.snapshot.learningVoidId,
+    input.snapshot.blueprintRevisionId,
+    'Readiness admission snapshot',
+  )
+  const planRevision = await requireScopedStudyPlanRevision(
+    ctx,
+    input.userId,
+    input.snapshot.learningVoidId,
+    input.snapshot.studyPlanRevisionId,
+    'Readiness admission snapshot',
+    { blueprintRevisionId: input.snapshot.blueprintRevisionId },
+  )
+  const primaryObjective = await ctx.db.get(input.snapshot.primaryObjectiveId)
+  if (
+    !primaryObjective
+    || primaryObjective.userId !== input.userId
+    || primaryObjective.blueprintRevisionId !== input.snapshot.blueprintRevisionId
+  ) {
+    throw new Error('Readiness admission snapshot primary objective does not belong to the scoped blueprint revision')
+  }
+  await requireScopedStudySession(
+    ctx,
+    input.userId,
+    input.snapshot.learningVoidId,
+    input.snapshot.studySessionId,
+    'Readiness admission snapshot',
+    {
+      studyPlanRevisionId: input.snapshot.studyPlanRevisionId,
+      blueprintRevisionId: input.snapshot.blueprintRevisionId,
+      primaryObjectiveId: input.snapshot.primaryObjectiveId,
+    },
+  )
+  const sessionContent = await ctx.db.get(input.snapshot.sessionContentId)
+  if (
+    !sessionContent
+    || sessionContent.userId !== input.userId
+    || sessionContent.studySessionId !== input.snapshot.studySessionId
+    || (sessionContent.studyPlanRevisionId !== undefined && sessionContent.studyPlanRevisionId !== input.snapshot.studyPlanRevisionId)
+    || (sessionContent.blueprintRevisionId !== undefined && sessionContent.blueprintRevisionId !== input.snapshot.blueprintRevisionId)
+    || (sessionContent.objectiveId !== undefined && sessionContent.objectiveId !== input.snapshot.primaryObjectiveId)
+  ) {
+    throw new Error('Readiness admission snapshot session content does not match the scoped session lineage')
+  }
+
+  assertTeachingEpochPinMatchesParent(input.teachingEpochPin, learningVoid.teachingExecutionRef, 'Readiness admission snapshot Learning Void')
+  assertTeachingEpochPinMatchesParent(input.teachingEpochPin, blueprintRevision.teachingExecutionRef, 'Readiness admission snapshot blueprint revision')
+  assertTeachingEpochPinMatchesParent(input.teachingEpochPin, planRevision.teachingExecutionRef, 'Readiness admission snapshot plan revision')
+  assertTeachingEpochPinMatchesParent(input.teachingEpochPin, sessionContent.teachingExecutionRef, 'Readiness admission snapshot session content')
+
+  for (const ancestor of input.snapshot.observedAncestors) {
+    const [ancestorObjective, proofAttempt] = await Promise.all([
+      ctx.db.get(ancestor.objectiveId),
+      ctx.db.get(ancestor.proofAttemptId),
+    ])
+    if (
+      !ancestorObjective
+      || ancestorObjective.userId !== input.userId
+      || ancestorObjective.blueprintRevisionId !== input.snapshot.blueprintRevisionId
+    ) {
+      throw new Error('Readiness admission snapshot ancestor objective does not belong to the scoped blueprint revision')
+    }
+    if (
+      !proofAttempt
+      || proofAttempt.userId !== input.userId
+      || proofAttempt.blueprintRevisionId !== input.snapshot.blueprintRevisionId
+      || proofAttempt.objectiveId !== ancestor.objectiveId
+    ) {
+      throw new Error('Readiness admission snapshot ancestor proof attempt does not belong to the scoped ancestor objective')
+    }
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, proofAttempt.teachingExecutionRef, 'Readiness admission snapshot proof attempt')
   }
 
   for (const sourceSnapshotId of input.snapshot.sourceSnapshotIds) {
     const sourceSnapshot = await ctx.db.get(sourceSnapshotId)
     if (!sourceSnapshot || sourceSnapshot.userId !== input.userId || sourceSnapshot.learningVoidId !== input.snapshot.learningVoidId) {
       throw new Error('Readiness admission snapshot references a foreign source snapshot')
+    }
+    const effectiveSourceStatus = sourceSnapshot.effectiveStatus ?? sourceSnapshot.status
+    if (
+      parsed.evidenceStatus === 'available'
+      && (sourceSnapshot.evidencePurgedAt !== undefined || effectiveSourceStatus !== 'user_accepted')
+    ) {
+      throw new Error('Readiness admission snapshot cannot mark purged or unaccepted source evidence as available')
     }
     if (!sourceSnapshot.hasReadinessSnapshots) {
       await ctx.db.patch(sourceSnapshot._id, { hasReadinessSnapshots: true })
@@ -577,6 +993,12 @@ export async function readRevisionReplacementBlockers(
   // Cross-blueprint replacement also defers while any earned retained-check or measurement
   // obligation (including unmaterialized obligations) still depends on the old blueprint.
   if (input.replacementKind === 'blueprint_replacement') {
+    if (
+      input.activeBlueprintRevisionId !== undefined
+      && input.activeBlueprintRevisionId !== learningVoid.activeBlueprintRevisionId
+    ) {
+      reasonCodes.push('blueprint_revision_mismatch')
+    }
     const obligationLimit = LEARN_PROGRESSION_STORAGE_LIMITS.maxActiveObligationsRead
     const [unmaterialized, materialized] = await Promise.all([
       input.activeBlueprintRevisionId
@@ -648,8 +1070,12 @@ export async function readRevisionReplacementBlockers(
 export async function assertRevisionReplacementAllowed(
   ctx: DatabaseCtx,
   input: Parameters<typeof readRevisionReplacementBlockers>[1],
-): Promise<RevisionReplacementDecision> {
-  return await readRevisionReplacementBlockers(ctx, input)
+): Promise<Extract<RevisionReplacementDecision, { status: 'allowed' }>> {
+  const decision = await readRevisionReplacementBlockers(ctx, input)
+  if (decision.status !== 'allowed') {
+    throw new ConvexError(decision)
+  }
+  return decision
 }
 
 export async function readRevisionHandoffReceipt(
@@ -703,6 +1129,7 @@ export async function recordRevisionHandoffReceipt(
   | { status: 'committed', receiptId: Id<'learnRevisionHandoffReceipts'>, committedGuardRevision: number }
   | { status: 'replay', receipt: Doc<'learnRevisionHandoffReceipts'> }
   | { status: 'conflict', code: 'idempotency_conflict' }
+  | { status: 'conflict', code: 'stale_guard_revision', currentGuardRevision: number | null }
 > {
   const replay = await readRevisionHandoffReceipt(ctx, {
     userId: input.userId,
@@ -712,6 +1139,67 @@ export async function recordRevisionHandoffReceipt(
     requestDigest: input.requestDigest,
   })
   if (replay.status !== 'absent') return replay
+
+  const learningVoid = await requireOwnedVoid(ctx, input.userId, input.learningVoidId)
+  const guard = await ctx.db.query('learnVoidReplacementGuards')
+    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', input.userId).eq('learningVoidId', input.learningVoidId))
+    .unique()
+
+  if (
+    !guard
+    || guard.trackingMode !== 'indexed_v1'
+    || guard.guardRevision !== input.expectedGuardRevision
+    || learningVoid.replacementGuardRevision !== input.expectedGuardRevision
+  ) {
+    return {
+      status: 'conflict',
+      code: 'stale_guard_revision',
+      currentGuardRevision: guard?.guardRevision ?? learningVoid.replacementGuardRevision ?? null,
+    }
+  }
+
+  assertTeachingEpochPinMatchesParent(input.teachingEpochPin, learningVoid.teachingExecutionRef, 'Revision handoff receipt Learning Void')
+
+  if (input.previousBlueprintRevisionId) {
+    const previousBlueprint = await requireScopedBlueprintRevision(
+      ctx,
+      input.userId,
+      input.learningVoidId,
+      input.previousBlueprintRevisionId,
+      'Revision handoff previous',
+    )
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, previousBlueprint.teachingExecutionRef, 'Revision handoff previous blueprint')
+  }
+  if (input.nextBlueprintRevisionId) {
+    const nextBlueprint = await requireScopedBlueprintRevision(
+      ctx,
+      input.userId,
+      input.learningVoidId,
+      input.nextBlueprintRevisionId,
+      'Revision handoff next',
+    )
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, nextBlueprint.teachingExecutionRef, 'Revision handoff next blueprint')
+  }
+  if (input.previousPlanRevisionId) {
+    const previousPlan = await requireScopedStudyPlanRevision(
+      ctx,
+      input.userId,
+      input.learningVoidId,
+      input.previousPlanRevisionId,
+      'Revision handoff previous',
+    )
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, previousPlan.teachingExecutionRef, 'Revision handoff previous plan')
+  }
+  if (input.nextPlanRevisionId) {
+    const nextPlan = await requireScopedStudyPlanRevision(
+      ctx,
+      input.userId,
+      input.learningVoidId,
+      input.nextPlanRevisionId,
+      'Revision handoff next',
+    )
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, nextPlan.teachingExecutionRef, 'Revision handoff next plan')
+  }
 
   const { guardRevision: committedGuardRevision } = await bumpVoidReplacementGuardRevision(ctx, {
     userId: input.userId,

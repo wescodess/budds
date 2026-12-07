@@ -237,7 +237,7 @@ export const PERSONAL_METADATA = {
   learnProtectedWorkLinks: ['learningVoidId', 'blueprintRevisionId', 'studyPlanId', 'studyPlanRevisionId', 'workKind', 'status', 'terminalDisposition', 'studySessionId', 'assessmentOpportunityId', 'submissionId', 'scoringJobId', 'guardRevision', 'createdAt', 'updatedAt', 'terminalizedAt'],
   learnEarnedObligations: ['learningVoidId', 'blueprintRevisionId', 'objectiveId', 'studyPlanId', 'obligationKind', 'status', 'terminalDisposition', 'basisAttemptId', 'assignmentId', 'assessmentOpportunityId', 'studySessionId', 'firstIndependentLocalDate', 'timezone', 'horizonDays', 'openAt', 'closeAt', 'guardRevision', 'createdAt', 'updatedAt', 'terminalizedAt'],
   learnReadinessSnapshots: ['learningVoidId', 'blueprintRevisionId', 'blueprintRecordRevision', 'studyPlanRevisionId', 'studySessionId', 'primaryObjectiveId', 'sessionContentId', 'contentRevision', 'version', 'predicateVersion', 'evidenceStatus', 'invalidatedAt', 'admittedAt', 'createdAt'],
-  learnReadinessSnapshotSources: ['learningVoidId', 'snapshotId', 'sourceSnapshotId', 'invalidatedAt', 'createdAt'],
+  learnReadinessSnapshotSources: ['learningVoidId', 'snapshotId', 'invalidatedAt', 'createdAt'],
   learnRevisionHandoffReceipts: ['learningVoidId', 'command', 'policyVersion', 'expectedGuardRevision', 'committedGuardRevision', 'previousBlueprintRevisionId', 'nextBlueprintRevisionId', 'previousPlanRevisionId', 'nextPlanRevisionId', 'createdAt'],
 } as const
 

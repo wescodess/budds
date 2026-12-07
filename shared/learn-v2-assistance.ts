@@ -229,7 +229,12 @@ export function classifyOpportunityTerminality(
     })
   }
 
-  if (value.phase === 'invalid' && value.callbacksFenced === false) {
+  const isNonScoredTerminal = value.phase === 'invalid'
+    || value.phase === 'cancelled'
+    || value.phase === 'abandoned'
+    || value.scoringState === 'final_unscored_excluded'
+
+  if (isNonScoredTerminal && (value.callbacksFenced === false || (hasSealed && value.callbacksFenced !== true))) {
     reasons.push('callbacks_not_fenced')
     return learnOpportunityTerminalitySchema.parse({
       version: LEARN_V2_TERMINALITY_VERSION,
@@ -489,6 +494,24 @@ export function deriveApplicationAssistance(
   })
   const assistingDeliveryRefs = preSealAssistingEvents.map(event => event.deliveryRef)
 
+  if (value.phase === 'invalid') {
+    return learnDerivedApplicationAssistanceSchema.parse({
+      policyVersion: value.policyVersion,
+      classification: 'ineligible_unknown',
+      assistanceState: 'unknown',
+      independentCreditEligible: false,
+      guidedCreditEligible: false,
+      measurementEligible: false,
+      retainedPromotionEligible: false,
+      preservesEarnedMastery: true,
+      countsAsValidFailure: false,
+      contaminated: false,
+      deniedHelpCount,
+      assistingDeliveryRefs,
+      reasonCodes: ['opportunity_invalid'],
+    })
+  }
+
   if (value.phase === 'abandoned' || value.phase === 'cancelled') {
     return learnDerivedApplicationAssistanceSchema.parse({
       policyVersion: value.policyVersion,
@@ -545,8 +568,30 @@ export function deriveApplicationAssistance(
     })
   }
 
+  if (value.phase === 'teaching' || value.phase === 'ready') {
+    return learnDerivedApplicationAssistanceSchema.parse({
+      policyVersion: value.policyVersion,
+      classification: 'ineligible_unknown',
+      assistanceState: !value.historyComplete || value.policyVersion === 'unknown'
+        ? 'unknown'
+        : assistingDeliveryRefs.length > 0 ? 'assisted' : 'unassisted',
+      independentCreditEligible: false,
+      guidedCreditEligible: false,
+      measurementEligible: false,
+      retainedPromotionEligible: false,
+      preservesEarnedMastery: true,
+      countsAsValidFailure: false,
+      contaminated: false,
+      deniedHelpCount,
+      assistingDeliveryRefs,
+      reasonCodes: ['opportunity_not_opened_for_credit', `phase_${value.phase}`],
+    })
+  }
+
   // Missing legacy fields or unknown policy always remain unknown, never unassisted.
-  if (!value.historyComplete || value.policyVersion === 'unknown') {
+  const missingLegacyFlags = value.policyVersion === LEARN_V2_ASSISTANCE_LEGACY_POLICY_VERSION
+    && value.legacySessionHelpFlags === null
+  if (!value.historyComplete || value.policyVersion === 'unknown' || missingLegacyFlags) {
     return learnDerivedApplicationAssistanceSchema.parse({
       policyVersion: value.policyVersion,
       classification: 'ineligible_unknown',
@@ -563,6 +608,7 @@ export function deriveApplicationAssistance(
       reasonCodes: [
         ...(!value.historyComplete ? ['assistance_history_unknown'] : []),
         ...(value.policyVersion === 'unknown' ? ['assistance_policy_unknown'] : []),
+        ...(missingLegacyFlags ? ['legacy_assistance_flags_missing'] : []),
       ],
     })
   }
@@ -618,16 +664,17 @@ export function deriveApplicationAssistance(
         ],
       })
     }
+    const isColdMeasurement = value.opportunityPurpose === 'measurement_cold'
     return learnDerivedApplicationAssistanceSchema.parse({
       policyVersion: value.policyVersion,
       classification: 'test_only_unassisted',
       assistanceState: 'unassisted',
       independentCreditEligible: false,
       guidedCreditEligible: false,
-      measurementEligible: value.opportunityPurpose === 'measurement_cold' || value.opportunityPurpose === 'measurement_delayed',
+      measurementEligible: isColdMeasurement || value.opportunityPurpose === 'measurement_delayed',
       retainedPromotionEligible: value.opportunityPurpose === 'retained_transfer' || value.opportunityPurpose === 'measurement_delayed',
-      preservesEarnedMastery: false,
-      countsAsValidFailure: true,
+      preservesEarnedMastery: isColdMeasurement,
+      countsAsValidFailure: !isColdMeasurement,
       contaminated: false,
       deniedHelpCount,
       assistingDeliveryRefs: [],

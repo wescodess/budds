@@ -18,7 +18,7 @@ import { retainPilotStimulusExposure } from './lib/learnV2PilotStimulusExposure'
 import { retireLearnReportFact } from './lib/learnV2MeasurementFacts'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { hasPilotExportTag } from './lib/learnV2PersonalExportCollections'
-import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
+import { isAnyPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
 import { isLearnProgressionCollection } from '../shared/learn-v2-progression-storage-manifest'
 
 export { drainPilotInventoryWalk, startNextAccountPilotRetirement, startPilotRetirement }
@@ -55,7 +55,7 @@ const tables = Object.entries(retirementTablePolicy).flatMap(([table, policy]) =
   policy.kind === 'owner' ? [{ table: table as TableNames, index: policy.index }] : [])
 
 const inventoryTables = Object.entries(retirementTablePolicy)
-  .filter(([table, policy]) => policy.kind !== 'authority' && (isPhaseDProgressionEnabled() || !isLearnProgressionCollection(table)))
+  .filter(([table, policy]) => policy.kind !== 'authority' && (isAnyPhaseDProgressionEnabled() || !isLearnProgressionCollection(table)))
   .map(([table]) => table as TableNames)
 inventoryTables.push('learnPilotRetirementRows')
 export const activationInventoryTables: readonly TableNames[] = inventoryTables
@@ -449,7 +449,7 @@ export const readActivationInventoryPage = internalMutation({
     const resolver = inventoryResolver(ctx, markerId, new Set([...roots.keys(), markerId]), page.page, priorWalk, savedFilter)
     const { follow, checkpoint, enrollmentAnchorsMatch } = resolver
     const allowedPilotTable = table === 'learnPilotAccessLosses' || table === 'learnPilotCanvasManifestEvents'
-      || (isPhaseDProgressionEnabled() && isLearnProgressionCollection(table))
+      || (isAnyPhaseDProgressionEnabled() && isLearnProgressionCollection(table))
       || /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Session|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
     let unresolvedRows = 0, rowsChecked = 0
     for (const entry of membershipPage?.page ?? []) {

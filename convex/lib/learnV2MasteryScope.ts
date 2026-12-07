@@ -1,11 +1,13 @@
 import {
   LEARN_V2_MASTERY_THRESHOLD,
-  LEARN_V2_MASTERY_TRANSITION_V2_VERSION,
   LEARN_V2_MASTERY_TRANSITION_VERSION,
+} from '../../shared/learn-v2-mastery'
+import {
+  LEARN_V2_MASTERY_TRANSITION_V2_VERSION,
   parseLearnMasteryPriorInstructionPin,
   parseLearnMasteryRemedialCause,
   type ReadinessAttemptAction,
-} from '../../shared/learn-v2-mastery'
+} from '../../shared/learn-v2-mastery-v2'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 
@@ -99,7 +101,7 @@ type MasteryTransition = Pick<Doc<'masteryRecords'>, 'state'> & Partial<Pick<Doc
 
 function isQualifyingReadinessAttempt(attempt: Doc<'masteryAttempts'>): boolean {
   const qualifyingKind = attempt.kind === 'independent_application' || attempt.kind === 'retained_transfer'
-  const unassisted = attempt.usedHint !== true && attempt.usedReveal !== true
+  const unassisted = attempt.usedHint === false && attempt.usedReveal === false
   const passed = typeof attempt.serverScorePercent === 'number' && attempt.serverScorePercent >= LEARN_V2_MASTERY_THRESHOLD
   return qualifyingKind && unassisted && passed
 }
@@ -141,9 +143,14 @@ export async function transitionScopedMasteryRecord(
 
   const nextStateQualifies = input.transition.state === 'independent' || input.transition.state === 'retained'
   const explicitReadinessId = input.transition.readinessAttemptId
+  const historyAction = isV2History ? history.masteryTransitionV2!.readinessAttemptAction : undefined
+  if (historyAction !== undefined && input.readinessAttemptAction !== undefined && input.readinessAttemptAction !== historyAction) {
+    throw new Error('Readiness attempt action does not match the authorizing v2 transition history')
+  }
+  const effectiveAction = input.readinessAttemptAction ?? historyAction
   let resolvedReadinessAttemptId: Id<'masteryAttempts'> | undefined = explicitReadinessId
 
-  if (input.readinessAttemptAction === 'establish') {
+  if (effectiveAction === 'establish') {
     if (!nextStateQualifies || !isQualifyingReadinessAttempt(history)) {
       throw new Error('Only an unassisted qualifying application or retained transfer pass may establish readinessAttemptId')
     }
@@ -152,20 +159,29 @@ export async function transitionScopedMasteryRecord(
     }
     resolvedReadinessAttemptId = input.historyAttemptId
   }
-  else if (input.readinessAttemptAction === 'preserve') {
+  else if (effectiveAction === 'preserve') {
     if (!nextStateQualifies) {
       throw new Error('Cannot preserve readinessAttemptId on a non-qualifying mastery state')
+    }
+    if ('readinessAttemptId' in input.transition && explicitReadinessId === undefined && record?.readinessAttemptId !== undefined) {
+      throw new Error('Cannot clear readinessAttemptId while preserving a qualifying mastery state')
     }
     if (explicitReadinessId !== undefined && explicitReadinessId !== record?.readinessAttemptId) {
       throw new Error('Preserved readinessAttemptId must match the existing scoped readiness pointer')
     }
     resolvedReadinessAttemptId = record?.readinessAttemptId
   }
-  else if (input.readinessAttemptAction === 'clear') {
+  else if (effectiveAction === 'clear') {
+    if (nextStateQualifies && record?.readinessAttemptId !== undefined) {
+      throw new Error('Cannot clear an existing readinessAttemptId while remaining in a qualifying mastery state')
+    }
     if (explicitReadinessId !== undefined) {
       throw new Error('Cannot set readinessAttemptId while clearing readiness')
     }
     resolvedReadinessAttemptId = undefined
+  }
+  else if ('readinessAttemptId' in input.transition && explicitReadinessId === undefined && nextStateQualifies && record?.readinessAttemptId !== undefined) {
+    throw new Error('Cannot clear an existing readinessAttemptId while remaining in a qualifying mastery state')
   }
   else if (explicitReadinessId !== undefined) {
     if (!nextStateQualifies) {
@@ -193,7 +209,7 @@ export async function transitionScopedMasteryRecord(
     recordRevision,
   }
   if (
-    input.readinessAttemptAction !== undefined
+    effectiveAction !== undefined
     || 'readinessAttemptId' in input.transition
     || (!nextStateQualifies && record?.readinessAttemptId !== undefined)
   ) {

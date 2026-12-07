@@ -12,17 +12,19 @@ import {
 import { LEARN_V2_CONTRACT, validateLearnV2Contract } from './learn-v2-contract'
 import {
   LEARN_V2_MASTERY_THRESHOLD,
-  LEARN_V2_MASTERY_TRANSITION_V2_VERSION,
   LEARN_V2_MASTERY_TRANSITION_VERSION,
-  LEARN_V2_PRIOR_INSTRUCTION_PIN_VERSION,
-  LEARN_V2_REMEDIAL_CAUSE_VERSION,
   deriveMastery,
   deriveMasteryTransition,
+} from './learn-v2-mastery'
+import {
+  LEARN_V2_MASTERY_TRANSITION_V2_VERSION,
+  LEARN_V2_PRIOR_INSTRUCTION_PIN_VERSION,
+  LEARN_V2_REMEDIAL_CAUSE_VERSION,
   deriveMasteryTransitionV2,
   deriveMasteryV2,
   parseLearnMasteryPriorInstructionPin,
   parseLearnMasteryRemedialCause,
-} from './learn-v2-mastery'
+} from './learn-v2-mastery-v2'
 import {
   LEARN_V2_PREREQUISITE_READINESS_VERSION,
   evaluatePrerequisiteReadiness,
@@ -276,6 +278,30 @@ describe('D2 mastery transition v2 and v1 replay preservation', () => {
 
     expect(() => parseLearnMasteryRemedialCause({
       ...cause,
+      kind: 'eligible_delayed_failure',
+      assisted: true,
+    })).toThrow(/cannot be marked assisted/i)
+
+    expect(parseLearnMasteryRemedialCause({
+      ...cause,
+      kind: 'eligible_delayed_failure',
+      assisted: false,
+    }).kind).toBe('eligible_delayed_failure')
+
+    expect(() => parseLearnMasteryRemedialCause({
+      ...cause,
+      kind: 'assisted_application_failure',
+      assisted: false,
+    })).toThrow(/must be marked assisted/i)
+
+    expect(parseLearnMasteryRemedialCause({
+      ...cause,
+      kind: 'assisted_application_failure',
+      assisted: true,
+    }).kind).toBe('assisted_application_failure')
+
+    expect(() => parseLearnMasteryRemedialCause({
+      ...cause,
       unexpected: 'nope',
     })).toThrow()
 
@@ -452,6 +478,25 @@ describe('D2 prerequisite readiness predicate (#368)', () => {
       }],
     })
     expect(legacyAssisted).toMatchObject({
+      status: 'blocked',
+      code: 'prerequisites_not_ready',
+      blockingPrerequisites: [{ objectiveId: objId('obj_a'), state: 'independent', reason: 'proof_unavailable' }],
+    })
+
+    // Explicit readinessAttemptId requires proofSource === 'readiness_pointer' (never legacy_last_attempt).
+    const mismatchedProofSource = evaluatePrerequisiteReadiness({
+      ...baseInput,
+      records: [{
+        objectiveId: objId('obj_a'),
+        blueprintRevisionId: BP_ID,
+        recordRevision: 2,
+        state: 'independent',
+        readinessAttemptId: attemptId('att_obj_a'),
+        lastAttemptId: attemptId('att_obj_a'),
+        proof: { ...qualifyingProof('obj_a'), proofSource: 'legacy_last_attempt' },
+      }],
+    })
+    expect(mismatchedProofSource).toMatchObject({
       status: 'blocked',
       code: 'prerequisites_not_ready',
       blockingPrerequisites: [{ objectiveId: objId('obj_a'), state: 'independent', reason: 'proof_unavailable' }],
@@ -722,7 +767,7 @@ describe('D2 opportunity-scoped assistance, clean opening, and typed terminality
       independentCreditEligible: false,
     })
 
-    // 10. Legacy session-wide v1 policy honors legacy session help flags without upgrading.
+    // 10. Legacy session-wide v1 policy honors legacy session help flags without upgrading, and fails closed when flags are missing.
     expect(deriveApplicationAssistance({
       policyVersion: LEARN_V2_ASSISTANCE_LEGACY_POLICY_VERSION,
       opportunityPurpose: 'independent_application',
@@ -734,6 +779,97 @@ describe('D2 opportunity-scoped assistance, clean opening, and typed terminality
       classification: 'assisted_guided_cap',
       assistanceState: 'assisted',
       independentCreditEligible: false,
+    })
+
+    expect(deriveApplicationAssistance({
+      policyVersion: LEARN_V2_ASSISTANCE_LEGACY_POLICY_VERSION,
+      opportunityPurpose: 'independent_application',
+      phase: 'submitted_sealed',
+      caseNovelty: 'distinct_unexposed',
+      historyComplete: true,
+      legacySessionHelpFlags: null,
+    })).toMatchObject({
+      classification: 'ineligible_unknown',
+      assistanceState: 'unknown',
+      independentCreditEligible: false,
+      guidedCreditEligible: false,
+      measurementEligible: false,
+      retainedPromotionEligible: false,
+      preservesEarnedMastery: true,
+      countsAsValidFailure: false,
+      reasonCodes: ['legacy_assistance_flags_missing'],
+    })
+
+    // 11. Invalid or not-yet-opened ('teaching' / 'ready') phases fail closed and never grant credit.
+    expect(deriveApplicationAssistance({
+      policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+      opportunityPurpose: 'independent_application',
+      phase: 'invalid',
+      caseNovelty: 'distinct_unexposed',
+      historyComplete: true,
+    })).toMatchObject({
+      classification: 'ineligible_unknown',
+      assistanceState: 'unknown',
+      independentCreditEligible: false,
+      guidedCreditEligible: false,
+      measurementEligible: false,
+      retainedPromotionEligible: false,
+      preservesEarnedMastery: true,
+      countsAsValidFailure: false,
+      reasonCodes: ['opportunity_invalid'],
+    })
+
+    for (const phase of ['teaching', 'ready'] as const) {
+      for (const opportunityPurpose of ['independent_application', 'measurement_delayed', 'retained_transfer'] as const) {
+        expect(deriveApplicationAssistance({
+          policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+          opportunityPurpose,
+          phase,
+          caseNovelty: 'distinct_unexposed',
+          historyComplete: true,
+        }), `${opportunityPurpose}:${phase}`).toMatchObject({
+          classification: 'ineligible_unknown',
+          independentCreditEligible: false,
+          guidedCreditEligible: false,
+          measurementEligible: false,
+          retainedPromotionEligible: false,
+          preservesEarnedMastery: true,
+          countsAsValidFailure: false,
+          reasonCodes: ['opportunity_not_opened_for_credit', `phase_${phase}`],
+        })
+      }
+    }
+
+    // 12. Cold measurement checks never revoke earned mastery or count as a valid mastery-revoking failure.
+    expect(deriveApplicationAssistance({
+      policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+      opportunityPurpose: 'measurement_cold',
+      phase: 'submitted_sealed',
+      caseNovelty: 'distinct_unexposed',
+      historyComplete: true,
+      sealedAt: 5_000,
+    })).toMatchObject({
+      classification: 'test_only_unassisted',
+      assistanceState: 'unassisted',
+      measurementEligible: true,
+      retainedPromotionEligible: false,
+      preservesEarnedMastery: true,
+      countsAsValidFailure: false,
+    })
+
+    expect(deriveApplicationAssistance({
+      policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+      opportunityPurpose: 'measurement_delayed',
+      phase: 'submitted_sealed',
+      caseNovelty: 'distinct_unexposed',
+      historyComplete: true,
+      sealedAt: 5_000,
+    })).toMatchObject({
+      classification: 'test_only_unassisted',
+      measurementEligible: true,
+      retainedPromotionEligible: true,
+      preservesEarnedMastery: false,
+      countsAsValidFailure: true,
     })
   })
 
@@ -753,11 +889,43 @@ describe('D2 opportunity-scoped assistance, clean opening, and typed terminality
       })).toMatchObject({ isTerminal: false, disposition: null, blocksRevisionReplacement: true })
     }
 
-    // Pausing, lease expiry, unknown phase, or unfenced invalid callbacks are NEVER terminal.
+    // Pausing, lease expiry, unknown phase, or unfenced non-scored dispositions are NEVER terminal.
     expect(classifyOpportunityTerminality({ phase: 'test_open', paused: true })).toMatchObject({ isTerminal: false, blocksRevisionReplacement: true })
     expect(classifyOpportunityTerminality({ phase: 'scoring_pending', leaseExpired: true })).toMatchObject({ isTerminal: false, blocksRevisionReplacement: true })
-    expect(classifyOpportunityTerminality({ phase: 'invalid', callbacksFenced: false })).toMatchObject({ isTerminal: false, blocksRevisionReplacement: true })
     expect(classifyOpportunityTerminality({ phase: 'unknown' })).toMatchObject({ isTerminal: false, blocksRevisionReplacement: true })
+    for (const nonScored of [
+      { phase: 'invalid' as const },
+      { phase: 'cancelled' as const },
+      { phase: 'abandoned' as const },
+      { phase: 'scored_fail' as const, scoringState: 'final_unscored_excluded' as const },
+    ]) {
+      expect(classifyOpportunityTerminality({ ...nonScored, callbacksFenced: false })).toMatchObject({
+        isTerminal: false,
+        disposition: null,
+        blocksRevisionReplacement: true,
+        reasonCodes: expect.arrayContaining(['callbacks_not_fenced']),
+      })
+      expect(classifyOpportunityTerminality({ ...nonScored, hasSealedSubmission: true })).toMatchObject({
+        isTerminal: false,
+        disposition: null,
+        blocksRevisionReplacement: true,
+        reasonCodes: expect.arrayContaining(['callbacks_not_fenced']),
+      })
+      expect(classifyOpportunityTerminality({ ...nonScored, hasSealedSubmission: true, callbacksFenced: true })).toMatchObject({
+        isTerminal: true,
+        blocksRevisionReplacement: false,
+      })
+    }
+    expect(classifyOpportunityTerminality({
+      phase: 'scoring_pending',
+      scoringState: 'final_unscored_excluded',
+      callbacksFenced: true,
+    })).toMatchObject({
+      isTerminal: false,
+      disposition: null,
+      blocksRevisionReplacement: true,
+      reasonCodes: ['phase_scoring_pending'],
+    })
 
     // Strict request/result validation rejects unknown fields.
     expect(learnOpenIndependentApplicationRequestSchema.safeParse({
@@ -861,6 +1029,7 @@ describe('D2 calibration workload, v2 scheduling/reflow, and safe public project
       ['exact 30-day expiry', { asOfUtcMs: NOV_5_UTC + LEARN_V2_CALIBRATION_CREDIT_TTL_MS }],
       ['ordinary teaching started', { hasStartedOrdinaryLearning: true }],
       ['<3 calibration items', { calibrationProof: { ...validCalibrationProof('obj_a'), completedCalibrationItemCount: 2 } }],
+      ['remediation scheduling priority', { schedulingPriorityHint: 'remediation' }],
     ]
     for (const [label, overrides] of disqualifyingCases) {
       const result = deriveObjectiveWorkload({
@@ -876,6 +1045,10 @@ describe('D2 calibration workload, v2 scheduling/reflow, and safe public project
       })
       expect(result.treatment, label).toBe('standard')
       expect(result.effectiveMinutes, label).toBe(90)
+      if (label === 'remediation scheduling priority') {
+        expect(result.priority).toBe('prerequisite_remediation')
+        expect(result.reasonCodes).toContain('scheduling_priority_remediation')
+      }
     }
 
     // Restoration after 15-min compact failure/assisted outcome: max(15, 90 - 15) = 75 min at remediation priority.
@@ -1061,6 +1234,66 @@ describe('D2 calibration workload, v2 scheduling/reflow, and safe public project
     expect(earnedPlacement?.grantsEligibility).toBe(true)
     expect(reconciled.placements.filter(p => p.kind === 'contingent_delayed_reservation')).toHaveLength(0)
 
+    // Earned retained review uses objective.delayedCheckDurationMinutes when retained.durationMinutes is omitted,
+    // and contingent delayed reservations on superseded 0-minute objectives are reconciled out of requiredMinutes.
+    const omittedDurationAndSuperseded = scheduleStudyPlanV2({
+      version: LEARN_V2_SCHEDULE_INPUT_V2_VERSION,
+      nowUtcMs: NOV_6_UTC,
+      timezone: 'America/Toronto',
+      startLocalDate: '2026-11-06',
+      targetLocalDate: null,
+      sessionMinutes: 30,
+      minRestMinutes: 5,
+      availability: dailyAvailability,
+      blackoutDates: [],
+      reviewIntervalsDays: [1, 3],
+      objectives: [
+        {
+          id: 'obj_a',
+          order: 0,
+          originalEstimatedMinutes: 90,
+          effectiveMinutes: 0,
+          treatment: 'standard',
+          supersededByMastery: true,
+          supportingAttemptId: null,
+          proofDigest: null,
+          expiresAtUtcMs: null,
+          workloadPolicyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+          prerequisiteIds: [],
+          priority: 'new_learning',
+          delayedCheckDurationMinutes: 45,
+        },
+        {
+          id: 'obj_b',
+          order: 1,
+          originalEstimatedMinutes: 90,
+          effectiveMinutes: 0,
+          treatment: 'standard',
+          supersededByMastery: true,
+          supportingAttemptId: null,
+          proofDigest: null,
+          expiresAtUtcMs: null,
+          workloadPolicyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+          prerequisiteIds: [],
+          priority: 'new_learning',
+          delayedCheckDurationMinutes: 30,
+        },
+      ],
+      retainedReviews: [{ objectiveId: 'obj_a', independentLocalDate: '2026-11-06' }],
+      contingentDelayedObligations: [{ objectiveId: 'obj_b', horizonDays: 7, durationMinutes: 30 }],
+    })
+    expect(omittedDurationAndSuperseded.reconciledContingentObjectiveIds).toEqual(['obj_b'])
+    expect(omittedDurationAndSuperseded.placements.filter(p => p.kind === 'contingent_delayed_reservation')).toHaveLength(0)
+    expect(omittedDurationAndSuperseded.placements).toEqual([
+      expect.objectContaining({
+        objectiveId: 'obj_a',
+        obligationKind: 'earned_retained_review',
+      }),
+    ])
+    const retainedPlacement = omittedDurationAndSuperseded.placements[0]!
+    expect((retainedPlacement.endUtcMs - retainedPlacement.startUtcMs) / 60_000).toBe(45)
+    expect(omittedDurationAndSuperseded.capacity.requiredMinutes).toBe(45)
+
     // Zero teaching budget without supersededByMastery is rejected.
     expect(() => scheduleStudyPlanV2({
       version: LEARN_V2_SCHEDULE_INPUT_V2_VERSION,
@@ -1191,5 +1424,7 @@ describe('D2 storage manifest and LEARN_V2_CONTRACT integrity', () => {
       expect(entry.voidDeletion).toBe('delete')
       expect(entry.accountDeletion).toBe('delete')
     }
+    const snapshotSourcesEntry = LEARN_PROGRESSION_STORAGE_MANIFEST.find(entry => entry.table === 'learnReadinessSnapshotSources')
+    expect(snapshotSourcesEntry?.withheldFields).toContain('sourceSnapshotId')
   })
 })

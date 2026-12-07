@@ -178,7 +178,7 @@ export const LEARN_PROGRESSION_STORAGE_MANIFEST = [
     parentIndex: 'by_userId_and_snapshotId',
     retention: 'evidence_identity',
     export: 'metadata_only',
-    withheldFields: [],
+    withheldFields: ['sourceSnapshotId'],
     voidDeletion: 'delete',
     accountDeletion: 'delete',
     sourcePurge: 'invalidate_snapshot',
