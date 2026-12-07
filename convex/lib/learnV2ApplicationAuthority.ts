@@ -79,9 +79,10 @@ import { readLearnDedicatedCheckCapacity, readLearnSessionPlanAuthority } from '
 import { invalidateLearnerBriefDependenciesBatch } from './learnV2LearnerBriefInvalidation'
 import { readScopedMasteryProofStatus } from './learnV2MasteryScope'
 import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
+import { documentHasCurrentRevision } from './learnV2BackingSource'
 import { hasStoredPilotScope, isRetiringPilot, withStoredPilotMembership } from './learnV2PilotBoundary'
 import { patchOrdinaryLearnCheckClosure, writePilotCheckDisposition } from './learnV2PilotCheckDisposition'
-import { privacyDigest } from './learnV2ResponsePrivacy'
+import { legacySourceIds, privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
 import {
   isPhaseDProgressionEnabled,
   materializeEarnedObligation,
@@ -584,7 +585,7 @@ async function verifyLiveT0SourceSnapshot(
   if (!identity || identity.userId !== userId || identity.learningVoidId !== learningVoidId || identity.tombstonedAt !== undefined) {
     return false
   }
-  return true
+  return await sourceBodyAvailable(ctx, userId, sourceId)
 }
 
 async function verifyProofAttemptLiveT0Evidence(
@@ -597,13 +598,22 @@ async function verifyProofAttemptLiveT0Evidence(
   let verifiedEvidenceSource = false
   if (proof.submissionId) {
     const proofResponse = await ctx.db.get(proof.submissionId)
-    if (!proofResponse || proofResponse.userId !== userId || proofResponse.evidenceStatus !== 'available' || proofResponse.invalidatedAt !== undefined) {
+    if (
+      !proofResponse
+      || proofResponse.userId !== userId
+      || proofResponse.evidenceStatus !== 'available'
+      || proofResponse.invalidatedAt !== undefined
+      || proofResponse.currentEligibility !== 'eligible'
+    ) {
       return false
     }
     const links = await ctx.db.query('learnResponseEvidenceLinks')
       .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', proof.submissionId!))
       .take(LEARN_V2_PREREQUISITE_LIMITS.maximumSourceSnapshotsPerProof + 1)
-    if (links.length > LEARN_V2_PREREQUISITE_LIMITS.maximumSourceSnapshotsPerProof) {
+    if (
+      links.length > LEARN_V2_PREREQUISITE_LIMITS.maximumSourceSnapshotsPerProof
+      || (proofResponse.scopeKind === 'v2' && links.length === 0)
+    ) {
       return false
     }
     for (const link of links) {
@@ -612,6 +622,31 @@ async function verifyProofAttemptLiveT0Evidence(
       }
       if (link.dependency.kind === 'snapshot') {
         if (!await verifyLiveT0SourceSnapshot(ctx, userId, learningVoidId, link.dependency.sourceSnapshotId)) {
+          return false
+        }
+        const source = await ctx.db.get(link.dependency.sourceSnapshotId)
+        if (!source || source.revision !== link.dependency.sourceSnapshotRevision || (source.recordRevision ?? 1) !== link.dependency.sourceRecordRevision) {
+          return false
+        }
+        verifiedEvidenceSource = true
+      }
+      else if (link.dependency.kind === 'document') {
+        const document = await ctx.db.get(link.dependency.documentId)
+        const folder = document && await getLiveFolder(ctx, userId, document.folderId)
+        if (
+          !document
+          || document.userId !== userId
+          || document.status !== 'success'
+          || !documentHasCurrentRevision(document, link.dependency.sourceRevision)
+          || !folder
+        ) {
+          return false
+        }
+        verifiedEvidenceSource = true
+      }
+      else {
+        const folder = await getLiveFolder(ctx, userId, link.dependency.folderId)
+        if (!folder) {
           return false
         }
         verifiedEvidenceSource = true
@@ -634,7 +669,23 @@ async function verifyProofAttemptLiveT0Evidence(
       verifiedEvidenceSource = true
     }
   }
-  if (!verifiedEvidenceSource) {
+  if (proof.sourceSnapshotIdsJson !== undefined) {
+    const legacyIds = legacySourceIds(ctx, proof.sourceSnapshotIdsJson)
+    if (
+      !legacyIds
+      || legacyIds.length === 0
+      || legacyIds.length > LEARN_V2_PREREQUISITE_LIMITS.maximumSourceSnapshotsPerProof
+    ) {
+      return false
+    }
+    for (const sourceId of legacyIds) {
+      if (!await verifyLiveT0SourceSnapshot(ctx, userId, learningVoidId, sourceId)) {
+        return false
+      }
+    }
+    verifiedEvidenceSource = true
+  }
+  if (!verifiedEvidenceSource && !proof.submissionId && !proof.sessionContentId && proof.sourceSnapshotIdsJson === undefined) {
     const objectiveLinks = await ctx.db.query('learnObjectiveSources')
       .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q =>
         q.eq('userId', userId).eq('objectiveId', ancestorObjectiveId))
@@ -1010,15 +1061,15 @@ async function checkCandidateCaseNovelty(
     }
   }
 
-  // 5. Inspect all cases sharing either scenarioFingerprint or solutionFingerprint across prior exposures.
+  // 5. Inspect all cases sharing either scenarioFingerprint or solutionFingerprint within the same pilot partition.
   const [scenarioMatches, solutionMatches] = await Promise.all([
     ctx.db.query('learnAssessmentCases')
-      .withIndex('by_userId_and_scenarioFingerprint', q =>
-        q.eq('userId', userId).eq('scenarioFingerprint', candidateCase.scenarioFingerprint))
+      .withIndex('by_userId_and_pilotSpaceId_and_scenarioFingerprint', q =>
+        q.eq('userId', userId).eq('pilotSpaceId', candidateCase.pilotSpaceId).eq('scenarioFingerprint', candidateCase.scenarioFingerprint))
       .take(MAX_CASE_COLLISIONS_READ + 1),
     ctx.db.query('learnAssessmentCases')
-      .withIndex('by_userId_and_solutionFingerprint', q =>
-        q.eq('userId', userId).eq('solutionFingerprint', candidateCase.solutionFingerprint))
+      .withIndex('by_userId_and_pilotSpaceId_and_solutionFingerprint', q =>
+        q.eq('userId', userId).eq('pilotSpaceId', candidateCase.pilotSpaceId).eq('solutionFingerprint', candidateCase.solutionFingerprint))
       .take(MAX_CASE_COLLISIONS_READ + 1),
   ])
   if (scenarioMatches.length > MAX_CASE_COLLISIONS_READ || solutionMatches.length > MAX_CASE_COLLISIONS_READ) {
@@ -2120,7 +2171,12 @@ export async function deliverOpportunityAssistanceWithMeta(
   // Teaching episode exposure ONLY (before independent application B has opened).
   // Studying worked example A or faded practice P alone never assists distinct application B.
   if (!targetOpportunity) {
-    const caseRef = (args.caseRef?.trim() || `teaching:${session._id}`).slice(0, 128)
+    const rawTrimmedCaseRef = args.caseRef?.trim()
+    if (rawTrimmedCaseRef && rawTrimmedCaseRef.length > 128) {
+      throw new Error('Teaching case reference is invalid')
+    }
+    const trimmedCaseRef = rawTrimmedCaseRef || undefined
+    const caseRef = (trimmedCaseRef ?? `teaching:${session._id}`).slice(0, 128)
     const receiptHash = await privacyDigest(['teaching-exposure.v1', session._id, args.idempotencyKey])
     const projectionDigest = await privacyDigest({ supportKind: args.supportKind, caseRef })
     const existingTeaching = await ctx.db.query('learnAssessmentExposures')
@@ -2147,11 +2203,20 @@ export async function deliverOpportunityAssistanceWithMeta(
     if (session.status !== 'in_progress' || session.revision !== args.expectedSessionRevision) {
       throw new Error('Study session revision conflict')
     }
-    const caseRow = args.caseRef
+    const caseRow = trimmedCaseRef
       ? await ctx.db.query('learnAssessmentCases')
-          .withIndex('by_userId_and_caseKey', q => q.eq('userId', userId).eq('caseKey', args.caseRef!))
+          .withIndex('by_userId_and_caseKey', q => q.eq('userId', userId).eq('caseKey', trimmedCaseRef))
           .unique()
       : null
+    if (caseRow) {
+      if (
+        caseRow.pilotSpaceId !== content.pilotSpaceId
+        || caseRow.usageClass !== 'instructional'
+        || caseRow.reservedAt !== undefined
+      ) {
+        throw new Error('Teaching case reference is unavailable')
+      }
+    }
     const teachingExposureId = await ctx.db.insert('learnAssessmentExposures', {
       userId,
       storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
@@ -2503,10 +2568,12 @@ export async function sealPhaseDSubmissionAuthority(
     ? opportunity.assessmentPins.itemPins.caseId
     : opportunity.assessmentPins.caseId
   const caseRow = await ctx.db.get(caseId)
+  const expectedPilotSpaceId = hasStoredPilotScope(opportunity) ? opportunity.learningVoidId : undefined
   let caseNovelty: 'distinct_unexposed' | 'same_case_exposed' | 'paraphrase_exposed' | 'unknown' = 'distinct_unexposed'
   if (
     !caseRow
     || caseRow.userId !== userId
+    || caseRow.pilotSpaceId !== expectedPilotSpaceId
     || (purposeKind === 'independent_application' && (caseRow.usageClass !== 'instructional' || caseRow.reservedAt !== undefined))
   ) {
     caseNovelty = 'unknown'
@@ -2562,12 +2629,12 @@ export async function sealPhaseDSubmissionAuthority(
     if (validationVerified && caseNovelty === 'distinct_unexposed') {
       const [scenarioMatches, solutionMatches] = await Promise.all([
         ctx.db.query('learnAssessmentCases')
-          .withIndex('by_userId_and_scenarioFingerprint', q =>
-            q.eq('userId', userId).eq('scenarioFingerprint', caseRow.scenarioFingerprint))
+          .withIndex('by_userId_and_pilotSpaceId_and_scenarioFingerprint', q =>
+            q.eq('userId', userId).eq('pilotSpaceId', caseRow.pilotSpaceId).eq('scenarioFingerprint', caseRow.scenarioFingerprint))
           .take(MAX_CASE_COLLISIONS_READ + 1),
         ctx.db.query('learnAssessmentCases')
-          .withIndex('by_userId_and_solutionFingerprint', q =>
-            q.eq('userId', userId).eq('solutionFingerprint', caseRow.solutionFingerprint))
+          .withIndex('by_userId_and_pilotSpaceId_and_solutionFingerprint', q =>
+            q.eq('userId', userId).eq('pilotSpaceId', caseRow.pilotSpaceId).eq('solutionFingerprint', caseRow.solutionFingerprint))
           .take(MAX_CASE_COLLISIONS_READ + 1),
       ])
       if (scenarioMatches.length > MAX_CASE_COLLISIONS_READ || solutionMatches.length > MAX_CASE_COLLISIONS_READ) {
@@ -3549,15 +3616,21 @@ export async function settleOpportunityProtectedWorkAndObligations(
     }
   }
   if (input.opportunity.purpose.kind === 'retained_transfer') {
-    const byBlueprint = await ctx.db.query('learnEarnedObligations')
-      .withIndex('by_userId_and_blueprintRevisionId_and_status', q =>
-        q.eq('userId', input.userId).eq('blueprintRevisionId', input.opportunity.blueprintRevisionId).eq('status', 'materialized'))
-      .take(MAX_OBLIGATIONS_SETTLE)
-    for (const row of byBlueprint) {
+    const [materializedRows, unmaterializedRows] = await Promise.all([
+      ctx.db.query('learnEarnedObligations')
+        .withIndex('by_userId_and_blueprintRevisionId_and_status', q =>
+          q.eq('userId', input.userId).eq('blueprintRevisionId', input.opportunity.blueprintRevisionId).eq('status', 'materialized'))
+        .take(MAX_OBLIGATIONS_SETTLE),
+      ctx.db.query('learnEarnedObligations')
+        .withIndex('by_userId_and_blueprintRevisionId_and_status', q =>
+          q.eq('userId', input.userId).eq('blueprintRevisionId', input.opportunity.blueprintRevisionId).eq('status', 'earned_unmaterialized'))
+        .take(MAX_OBLIGATIONS_SETTLE),
+    ])
+    for (const row of [...materializedRows, ...unmaterializedRows]) {
       if (
         row.objectiveId === input.opportunity.objectiveId
         && row.obligationKind === 'retained_check'
-        && (row.basisAttemptId === input.opportunity.purpose.basisAttemptId || row.studySessionId === studySessionId)
+        && (row.basisAttemptId === input.opportunity.purpose.basisAttemptId || (studySessionId !== undefined && row.studySessionId === studySessionId))
       ) {
         obligationIds.add(row._id)
       }
@@ -3606,6 +3679,10 @@ export async function registerCalibrationScoringProtectedWork(
     now?: number
   },
 ) {
+  const voidRow = await ctx.db.get(input.learningVoidId)
+  if (voidRow && voidRow.userId === input.userId) {
+    ctx = await withStoredPilotMembership(ctx, { ...voidRow, learningVoidId: voidRow._id })
+  }
   return await registerProtectedWorkLink(ctx, {
     userId: input.userId,
     learningVoidId: input.learningVoidId,
@@ -3634,6 +3711,10 @@ export async function settleCalibrationScoringProtectedWork(
 ) {
   const now = input.now ?? Date.now()
   if (input.linkId) {
+    const link = await ctx.db.get(input.linkId)
+    if (link && link.userId === input.userId) {
+      ctx = await withStoredPilotMembership(ctx, link)
+    }
     const settled = await settleProtectedWorkLink(ctx, {
       userId: input.userId,
       linkId: input.linkId,
@@ -3643,6 +3724,18 @@ export async function settleCalibrationScoringProtectedWork(
     return { settledCount: settled.alreadyTerminal ? 0 : 1 }
   }
   if (input.assessmentOpportunityId || input.submissionId) {
+    if (input.assessmentOpportunityId) {
+      const opp = await ctx.db.get(input.assessmentOpportunityId)
+      if (opp && opp.userId === input.userId) {
+        ctx = await withStoredPilotMembership(ctx, opp)
+      }
+    }
+    else if (input.submissionId) {
+      const resp = await ctx.db.get(input.submissionId)
+      if (resp && resp.userId === input.userId && 'learningVoidId' in resp) {
+        ctx = await withStoredPilotMembership(ctx, resp)
+      }
+    }
     return await settleOpportunityProtectedWork(ctx, {
       userId: input.userId,
       assessmentOpportunityId: input.assessmentOpportunityId,
@@ -3653,6 +3746,10 @@ export async function settleCalibrationScoringProtectedWork(
   }
   if (!input.learningVoidId) {
     return { settledCount: 0 }
+  }
+  const voidRow = await ctx.db.get(input.learningVoidId)
+  if (voidRow && voidRow.userId === input.userId) {
+    ctx = await withStoredPilotMembership(ctx, { ...voidRow, learningVoidId: voidRow._id })
   }
   const activeLinks = await ctx.db.query('learnProtectedWorkLinks')
     .withIndex('by_userId_and_learningVoidId_and_status', q =>
@@ -3686,6 +3783,10 @@ export async function registerSessionAdmittedProtectedWork(
     now?: number
   },
 ) {
+  const voidRow = await ctx.db.get(input.learningVoidId)
+  if (voidRow && voidRow.userId === input.userId) {
+    ctx = await withStoredPilotMembership(ctx, { ...voidRow, learningVoidId: voidRow._id })
+  }
   return await registerProtectedWorkLink(ctx, {
     userId: input.userId,
     learningVoidId: input.learningVoidId,
@@ -3924,7 +4025,12 @@ export async function terminalizeOpportunityForOwner(
 
   if (hasSealed) {
     const response = await ctx.db.get(opportunity.submissionId!)
-    if (response && response.userId === userId) {
+    if (
+      response
+      && response.userId === userId
+      && sameStoredTeachingRef(teachingRef, response.teachingExecutionRef)
+      && hasStoredPilotScope(response) === hasStoredPilotScope(opportunity)
+    ) {
       await ctx.db.patch(response._id, {
         currentEligibility: 'excluded',
         ...(args.disposition === 'invalid' ? { evidenceStatus: 'evidence_unavailable', invalidatedAt: now } : {}),
@@ -3932,7 +4038,13 @@ export async function terminalizeOpportunityForOwner(
     }
     if (opportunity.scoringJobId) {
       const job = await ctx.db.get(opportunity.scoringJobId)
-      if (job && job.userId === userId && job.status !== 'succeeded') {
+      if (
+        job
+        && job.userId === userId
+        && job.status !== 'succeeded'
+        && sameStoredTeachingRef(teachingRef, job.teachingExecutionRef)
+        && hasStoredPilotScope(job) === hasStoredPilotScope(opportunity)
+      ) {
         if (options?.settleJobReservation) {
           await options.settleJobReservation(ctx, job, true, now)
         }
@@ -3946,6 +4058,21 @@ export async function terminalizeOpportunityForOwner(
           terminalReason: `terminalized_${args.disposition}`,
           revision: job.revision + 1,
           updatedAt: now,
+        })
+      }
+    }
+    if (opportunity.contextPins.kind === 'session' && opportunity.purpose.kind === 'independent_application') {
+      const boundSession = await getLearnSession(ctx, opportunity.contextPins.studySessionId)
+      if (
+        boundSession
+        && boundSession.userId === userId
+        && boundSession.status === 'in_progress'
+        && sameStoredTeachingRef(teachingRef, boundSession.teachingExecutionRef)
+        && hasStoredPilotScope(boundSession) === hasStoredPilotScope(opportunity)
+      ) {
+        await patchLearnSession(ctx, boundSession, {
+          status: 'cancelled',
+          revision: boundSession.revision + 1,
         })
       }
     }

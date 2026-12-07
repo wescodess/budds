@@ -849,33 +849,50 @@ const recordAssistanceUseTeaching = defineTeachingMutation({
     if (matches.length !== 1) throw new Error('Requested assistance is unavailable')
     const assistance = { kind: args.kind, content: matches[0]!.content! }
     if ((isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')) && isProspectivePhaseDSession(scope.session, scope.content)) {
-      if (assessments.some(row => row?.submissionId && isLiveLearnPlanWork(row))) return assistanceDenied(scope.session.revision)
       const openApp = assessments.find((row): row is Doc<'learnAssessmentOpportunities'> =>
         !!row && !row.submissionId && row.purpose.kind === 'independent_application' && row.phase === 'test_open' && isLiveLearnPlanWork(row))
-      let effectiveFlow = openApp ? resolveOpportunityFlow(openApp, 'today') : 'today' as const
-      if (effectiveFlow === 'today') {
-        const linkedCanvas = await linkedAdaptiveActivityForSession(ctx, userId, scope.content._id)
-        if (linkedCanvas) effectiveFlow = 'canvas'
+      const linkedCanvas = await linkedAdaptiveActivityForSession(ctx, userId, scope.content._id)
+      const effectiveFlow: 'today' | 'canvas' = (openApp && resolveOpportunityFlow(openApp, 'today') === 'canvas') || linkedCanvas !== null
+        ? 'canvas'
+        : 'today'
+      if (isPhaseDProgressionEnabled(effectiveFlow)) {
+        if (assessments.some(row => row?.submissionId && isLiveLearnPlanWork(row))) return assistanceDenied(scope.session.revision)
+        if (effectiveFlow === 'canvas' && linkedCanvas && !isLegacyTeachingAllowed([linkedCanvas.thread.teachingExecutionRef, linkedCanvas.activity.teachingExecutionRef], { surface: 'canvas' })) {
+          throw new Error('Study session not found')
+        }
+        if (
+          effectiveFlow === 'canvas'
+          && !openApp
+          && (
+            !linkedCanvas
+            || linkedCanvas.thread.userId !== userId
+            || linkedCanvas.thread.deletionStartedAt !== undefined
+            || linkedCanvas.thread.lifecycle === 'ended'
+            || linkedCanvas.thread.lifecycle === 'rollback'
+            || linkedCanvas.thread.learningVoidId !== scope.voidRow._id
+          )
+        ) {
+          return assistanceDenied(scope.session.revision)
+        }
+        const delivered = await deliverOpportunityAssistanceWithMeta(ctx, userId, {
+          version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+          studySessionId: scope.session._id,
+          expectedSessionRevision: args.expectedSessionRevision,
+          assessmentOpportunityId: openApp?._id,
+          supportKind: args.kind === 'answer_reveal' ? 'answer_reveal' : 'faded_example',
+          caseRef: matches[0]!.caseAlias ?? matches[0]!.surfaceId ?? undefined,
+          idempotencyKey: `legacy-assistance:${scope.session._id}:${openApp?._id ?? 'teaching'}:${args.kind}:${args.expectedSessionRevision}`,
+          flow: effectiveFlow,
+        })
+        if (delivered.result.status === 'delivered') {
+          const latestSession = await getLearnSession(ctx, scope.session._id)
+          return { status: 'recorded' as const, revision: latestSession?.revision ?? scope.session.revision, replayed: delivered.result.replayed, assistance }
+        }
+        if (delivered.result.status === 'teaching_exposure_only') {
+          return { status: 'recorded' as const, revision: scope.session.revision, replayed: delivered.teachingExposureReplayed, assistance }
+        }
+        return assistanceDenied(scope.session.revision)
       }
-      if (!isPhaseDProgressionEnabled(effectiveFlow)) return assistanceDenied(scope.session.revision)
-      const delivered = await deliverOpportunityAssistanceWithMeta(ctx, userId, {
-        version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
-        studySessionId: scope.session._id,
-        expectedSessionRevision: args.expectedSessionRevision,
-        assessmentOpportunityId: openApp?._id,
-        supportKind: args.kind === 'answer_reveal' ? 'answer_reveal' : 'faded_example',
-        caseRef: matches[0]!.caseAlias ?? matches[0]!.surfaceId ?? undefined,
-        idempotencyKey: `legacy-assistance:${scope.session._id}:${openApp?._id ?? 'teaching'}:${args.kind}:${args.expectedSessionRevision}`,
-        flow: effectiveFlow,
-      })
-      if (delivered.result.status === 'delivered') {
-        const latestSession = await getLearnSession(ctx, scope.session._id)
-        return { status: 'recorded' as const, revision: latestSession?.revision ?? scope.session.revision, replayed: delivered.result.replayed, assistance }
-      }
-      if (delivered.result.status === 'teaching_exposure_only') {
-        return { status: 'recorded' as const, revision: scope.session.revision, replayed: delivered.teachingExposureReplayed, assistance }
-      }
-      return assistanceDenied(scope.session.revision)
     }
     const already = args.kind === 'substantive_hint' ? scope.session.substantiveHintUsedAt !== undefined : scope.session.answerRevealedAt !== undefined
     if (already) return { status: 'recorded' as const, revision: scope.session.revision, replayed: true, assistance }
@@ -1683,7 +1700,20 @@ export const beginSealedMasteryScoring = pilotInternalMutation({
           ctx.db.get(opportunity.learningVoidId),
         ])
         if (isProspectivePhaseDOpportunity(opportunity, response, session, learningVoid)) {
-          await settleOpportunityProtectedWorkAndObligations(ctx, {
+          const settleCtx = await withStoredPilotMembership(ctx, opportunity)
+          if (
+            opportunity.submissionId !== undefined
+            && opportunity.contextPins.kind === 'session'
+            && opportunity.purpose.kind === 'independent_application'
+            && session
+            && session.userId === args.tokenIdentifier
+            && session.status === 'in_progress'
+            && isLegacyTeachingAllowed([session.teachingExecutionRef])
+            && hasStoredPilotScope(session) === hasStoredPilotScope(opportunity)
+          ) {
+            await patchLearnSession(settleCtx, session._id, { status: 'cancelled', revision: session.revision + 1 })
+          }
+          await settleOpportunityProtectedWorkAndObligations(settleCtx, {
             userId: args.tokenIdentifier,
             opportunity,
             submissionId: response._id,
@@ -2195,9 +2225,17 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
       })
       if (!measured && kind !== 'calibration' && pins.kind === 'session') {
         const session = phaseDSession ?? await getLearnSession(ctx, pins.studySessionId)
-        if (session) await patchLearnSession(ctx, session._id, { status: 'completed', revision: session.revision + 1 })
+        if (session && session.status !== 'completed' && session.status !== 'cancelled' && session.status !== 'missed') {
+          await patchLearnSession(ctx, session._id, { status: 'completed', revision: session.revision + 1 })
+        }
       }
       await observePilotTodayRouteLoss(ctx, args.tokenIdentifier)
+    }
+    else if (phaseDActive && !measured && kind !== 'calibration' && pins.kind === 'session') {
+      const session = phaseDSession ?? await getLearnSession(ctx, pins.studySessionId)
+      if (session && session.status !== 'completed' && session.status !== 'cancelled' && session.status !== 'missed') {
+        await patchLearnSession(ctx, session._id, { status: 'completed', revision: session.revision + 1 })
+      }
     }
     if (phaseDActive) {
       await settleOpportunityProtectedWorkAndObligations(ctx, {
@@ -2392,33 +2430,54 @@ export async function recordAssistanceUseInTx(
     if (matches.length !== 1) throw new Error('Requested assistance is unavailable')
     const assistance = { kind: args.kind, content: matches[0]!.content! }
     if ((isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')) && isProspectivePhaseDSession(scope.session, scope.content)) {
-      if (assessments.some(row => row?.submissionId && isLiveLearnPlanWork(row))) return assistanceDenied(scope.session.revision)
       const openApp = assessments.find((row): row is Doc<'learnAssessmentOpportunities'> =>
         !!row && !row.submissionId && row.purpose.kind === 'independent_application' && row.phase === 'test_open' && isLiveLearnPlanWork(row))
-      let effectiveFlow = openApp ? resolveOpportunityFlow(openApp, 'today') : 'today' as const
-      if (effectiveFlow === 'today') {
-        const linkedCanvas = await linkedAdaptiveActivityForSession(ctx, userId, scope.content._id)
-        if (linkedCanvas) effectiveFlow = 'canvas'
+      const linkedCanvas = await linkedAdaptiveActivityForSession(ctx, userId, scope.content._id)
+      const effectiveFlow: 'today' | 'canvas' = (openApp && resolveOpportunityFlow(openApp, 'today') === 'canvas') || linkedCanvas !== null
+        ? 'canvas'
+        : 'today'
+      if (isPhaseDProgressionEnabled(effectiveFlow)) {
+        if (assessments.some(row => row?.submissionId && isLiveLearnPlanWork(row))) return assistanceDenied(scope.session.revision)
+        if (effectiveFlow === 'canvas' && linkedCanvas) {
+          requireTreatmentTeachingRef(guard, {
+            rawRefs: [teachingRef, linkedCanvas.thread.teachingExecutionRef, linkedCanvas.activity.teachingExecutionRef],
+            pilotAllows: !hasStoredPilotScope(linkedCanvas.thread) && !hasStoredPilotScope(linkedCanvas.activity),
+            surface: 'canvas',
+          })
+        }
+        if (
+          effectiveFlow === 'canvas'
+          && !openApp
+          && (
+            !linkedCanvas
+            || linkedCanvas.thread.userId !== userId
+            || linkedCanvas.thread.deletionStartedAt !== undefined
+            || linkedCanvas.thread.lifecycle === 'ended'
+            || linkedCanvas.thread.lifecycle === 'rollback'
+            || linkedCanvas.thread.learningVoidId !== scope.voidRow._id
+          )
+        ) {
+          return assistanceDenied(scope.session.revision)
+        }
+        const delivered = await deliverOpportunityAssistanceWithMeta(ctx, userId, {
+          version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+          studySessionId: scope.session._id,
+          expectedSessionRevision: args.expectedSessionRevision,
+          assessmentOpportunityId: openApp?._id,
+          supportKind: args.kind === 'answer_reveal' ? 'answer_reveal' : 'faded_example',
+          caseRef: matches[0]!.caseAlias ?? matches[0]!.surfaceId ?? undefined,
+          idempotencyKey: `legacy-assistance:${scope.session._id}:${openApp?._id ?? 'teaching'}:${args.kind}:${args.expectedSessionRevision}`,
+          flow: effectiveFlow,
+        }, guard)
+        if (delivered.result.status === 'delivered') {
+          const latestSession = await getLearnSession(ctx, scope.session._id)
+          return { status: 'recorded' as const, revision: latestSession?.revision ?? scope.session.revision, replayed: delivered.result.replayed, assistance }
+        }
+        if (delivered.result.status === 'teaching_exposure_only') {
+          return { status: 'recorded' as const, revision: scope.session.revision, replayed: delivered.teachingExposureReplayed, assistance }
+        }
+        return assistanceDenied(scope.session.revision)
       }
-      if (!isPhaseDProgressionEnabled(effectiveFlow)) return assistanceDenied(scope.session.revision)
-      const delivered = await deliverOpportunityAssistanceWithMeta(ctx, userId, {
-        version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
-        studySessionId: scope.session._id,
-        expectedSessionRevision: args.expectedSessionRevision,
-        assessmentOpportunityId: openApp?._id,
-        supportKind: args.kind === 'answer_reveal' ? 'answer_reveal' : 'faded_example',
-        caseRef: matches[0]!.caseAlias ?? matches[0]!.surfaceId ?? undefined,
-        idempotencyKey: `legacy-assistance:${scope.session._id}:${openApp?._id ?? 'teaching'}:${args.kind}:${args.expectedSessionRevision}`,
-        flow: effectiveFlow,
-      }, guard)
-      if (delivered.result.status === 'delivered') {
-        const latestSession = await getLearnSession(ctx, scope.session._id)
-        return { status: 'recorded' as const, revision: latestSession?.revision ?? scope.session.revision, replayed: delivered.result.replayed, assistance }
-      }
-      if (delivered.result.status === 'teaching_exposure_only') {
-        return { status: 'recorded' as const, revision: scope.session.revision, replayed: delivered.teachingExposureReplayed, assistance }
-      }
-      return assistanceDenied(scope.session.revision)
     }
     const already = args.kind === 'substantive_hint' ? scope.session.substantiveHintUsedAt !== undefined : scope.session.answerRevealedAt !== undefined
     if (already) return { status: 'recorded' as const, revision: scope.session.revision, replayed: true, assistance }
@@ -3091,7 +3150,20 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
             ctx.db.get(opportunity.learningVoidId),
           ])
           if (isProspectivePhaseDOpportunity(opportunity, response, session, learningVoid)) {
-            await settleOpportunityProtectedWorkAndObligations(ctx, {
+            const settleCtx = await withStoredPilotMembership(ctx, opportunity)
+            if (
+              opportunity.submissionId !== undefined
+              && opportunity.contextPins.kind === 'session'
+              && opportunity.purpose.kind === 'independent_application'
+              && session
+              && session.userId === args.tokenIdentifier
+              && session.status === 'in_progress'
+              && sameStoredTeachingRef(opportunity.teachingExecutionRef, session.teachingExecutionRef)
+              && hasStoredPilotScope(session) === hasStoredPilotScope(opportunity)
+            ) {
+              await patchLearnSession(settleCtx, session._id, { status: 'cancelled', revision: session.revision + 1 })
+            }
+            await settleOpportunityProtectedWorkAndObligations(settleCtx, {
               userId: args.tokenIdentifier,
               opportunity,
               submissionId: response._id,
@@ -3600,7 +3672,15 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       })
       if (!measured && kind !== 'calibration' && pins.kind === 'session') {
         const session = txPhaseDSession ?? await getLearnSession(ctx, pins.studySessionId)
-        if (session) await patchLearnSession(ctx, session._id, { status: 'completed', revision: session.revision + 1 })
+        if (session && session.status !== 'completed' && session.status !== 'cancelled' && session.status !== 'missed') {
+          await patchLearnSession(ctx, session._id, { status: 'completed', revision: session.revision + 1 })
+        }
+      }
+    }
+    else if (txPhaseDActive && !measured && kind !== 'calibration' && pins.kind === 'session') {
+      const session = txPhaseDSession ?? await getLearnSession(ctx, pins.studySessionId)
+      if (session && session.status !== 'completed' && session.status !== 'cancelled' && session.status !== 'missed') {
+        await patchLearnSession(ctx, session._id, { status: 'completed', revision: session.revision + 1 })
       }
     }
     if (txPhaseDActive) {

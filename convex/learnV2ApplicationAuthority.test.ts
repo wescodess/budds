@@ -727,6 +727,33 @@ async function seedPhaseDFixture(options: SeedOptions = {}) {
       identityPolicyVersion: 'learn-v2.case-identity.v1',
       createdAt: NOW,
     })
+    const validationAId = await ctx.db.insert('learnMeasurementValidations', {
+      userId: OWNER.tokenIdentifier,
+      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+      learningVoidId: voidId,
+      blueprintRevisionId,
+      objectiveId,
+      blueprintRecordRevision: 2,
+      assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+      assessmentContractDigest: contractDigest,
+      depth: 'working',
+      subject: { kind: 'case', caseId: caseAId },
+      subjectRevision: 1,
+      subjectDigest: fpA.scenarioFingerprint,
+      check: 'same_case_novelty',
+      decision: 'pass',
+      reasonCode: 'novel_verified',
+      validatorVersion: 'novelty-verifier.v1',
+      validatorModel: null,
+      promptVersion: 'novelty-prompt.v1',
+      harnessArtifactDigest: fpA.solutionFingerprint,
+      comparedCatalogRevision: 1,
+      corpusDigest: fpA.scenarioFingerprint,
+      coverageWatermark: 'watermark:d4:v1',
+      evidenceStatus: 'available',
+      createdAt: NOW,
+    })
+    await ctx.db.patch(caseAId, { identityValidationId: validationAId, usageClass: 'instructional' })
 
     const fpB = await normalizedInstructionalCaseFingerprints(applicationPrompt, applicationPrompt)
     const caseBId = await ctx.db.insert('learnAssessmentCases', {
@@ -4623,5 +4650,580 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
       })
     })
     expect(settledDirect.settledProtectedLinks).toBeGreaterThanOrEqual(1)
+  })
+
+  test('Stage B P1 #1: deliverOpportunityAssistance trims caseRef before lookup and rejects cross-pilot and measurement_reserved cases', async () => {
+    enablePhaseD()
+    const { t, owner, ids } = await seedPhaseDFixture()
+
+    // Whitespace-padded valid instructional caseRef resolves and links caseAId.
+    const padded = await owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'sb_p1_1_padded_001',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 4,
+      supportKind: 'worked_example',
+      caseRef: `  ${ids.caseKeyA}  `,
+      flow: 'today',
+    })
+    expect(padded.status).toBe('teaching_exposure_only')
+    if (padded.status !== 'teaching_exposure_only') throw new Error('Expected teaching_exposure_only')
+    expect(padded.caseRef).toBe(ids.caseKeyA)
+    const paddedExposure = await t.run(ctx => ctx.db.get(padded.teachingExposureId))
+    expect(paddedExposure?.caseId).toBe(ids.caseAId)
+
+    // Seed a measurement_reserved case and a cross-pilot instructional case.
+    const { reservedKey, crossPilotKey } = await t.run(async (ctx) => {
+      const otherFolderId = await ctx.db.insert('folders', { userId: OWNER.tokenIdentifier, name: 'Other Pilot Folder', documentCount: 0 })
+      const otherPilotVoidId = await ctx.db.insert('learningVoids', {
+        userId: OWNER.tokenIdentifier,
+        pilotScoped: true,
+        folderId: otherFolderId,
+        title: 'Other Pilot Void',
+        status: 'active',
+        revision: 1,
+        createdAt: NOW,
+        updatedAt: NOW,
+      })
+      const fpRes = await normalizedInstructionalCaseFingerprints('Reserved measurement case.', 'Reserved measurement case.')
+      const resCaseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        caseKey: 'case:sb-reserved-case',
+        usageClass: 'unknown',
+        scenarioFingerprint: fpRes.scenarioFingerprint,
+        solutionFingerprint: fpRes.solutionFingerprint,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        createdAt: NOW,
+      })
+      const resValId = await ctx.db.insert('learnMeasurementValidations', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+        assessmentContractDigest: await canonicalDigest(ASSESSMENT_CONTRACT),
+        depth: 'working',
+        subject: { kind: 'case', caseId: resCaseId },
+        subjectRevision: 1,
+        subjectDigest: fpRes.scenarioFingerprint,
+        check: 'same_case_novelty',
+        decision: 'pass',
+        reasonCode: 'novel',
+        validatorVersion: 'novelty.v1',
+        validatorModel: null,
+        promptVersion: 'novelty-prompt.v1',
+        harnessArtifactDigest: fpRes.solutionFingerprint,
+        comparedCatalogRevision: 1,
+        corpusDigest: fpRes.scenarioFingerprint,
+        coverageWatermark: 'watermark:d4:v1',
+        evidenceStatus: 'available',
+        createdAt: NOW,
+      })
+      await ctx.db.patch(resCaseId, { identityValidationId: resValId, usageClass: 'measurement_reserved', reservedAt: NOW })
+      const fpCross = await normalizedInstructionalCaseFingerprints('Cross-pilot teaching case.', 'Cross-pilot teaching case.')
+      const crossCaseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        pilotSpaceId: otherPilotVoidId,
+        caseKey: 'case:sb-cross-pilot-case',
+        usageClass: 'unknown',
+        scenarioFingerprint: fpCross.scenarioFingerprint,
+        solutionFingerprint: fpCross.solutionFingerprint,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        createdAt: NOW,
+      })
+      const crossValId = await ctx.db.insert('learnMeasurementValidations', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        learningVoidId: otherPilotVoidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+        assessmentContractDigest: await canonicalDigest(ASSESSMENT_CONTRACT),
+        depth: 'working',
+        subject: { kind: 'case', caseId: crossCaseId },
+        subjectRevision: 1,
+        subjectDigest: fpCross.scenarioFingerprint,
+        check: 'same_case_novelty',
+        decision: 'pass',
+        reasonCode: 'novel',
+        validatorVersion: 'novelty.v1',
+        validatorModel: null,
+        promptVersion: 'novelty-prompt.v1',
+        harnessArtifactDigest: fpCross.solutionFingerprint,
+        comparedCatalogRevision: 1,
+        corpusDigest: fpCross.scenarioFingerprint,
+        coverageWatermark: 'watermark:d4:v1',
+        evidenceStatus: 'available',
+        createdAt: NOW,
+      })
+      await ctx.db.patch(crossCaseId, { identityValidationId: crossValId, usageClass: 'instructional' })
+      return { reservedKey: 'case:sb-reserved-case', crossPilotKey: 'case:sb-cross-pilot-case' }
+    })
+
+    await expect(owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'sb_p1_1_res____001',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 4,
+      supportKind: 'worked_example',
+      caseRef: reservedKey,
+      flow: 'today',
+    })).rejects.toThrow('Teaching case reference is unavailable')
+
+    await expect(owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'sb_p1_1_cross__001',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 4,
+      supportKind: 'worked_example',
+      caseRef: crossPilotKey,
+      flow: 'today',
+    })).rejects.toThrow('Teaching case reference is unavailable')
+  })
+
+  test('Stage B P1 #2: sibling-case fingerprint collision scans are strictly partitioned by pilotSpaceId at both open and seal', async () => {
+    enablePhaseD()
+    const { t, owner, ids } = await seedPhaseDFixture()
+
+    // Insert an exposed sibling case sharing caseB's exact fingerprints in a DIFFERENT pilot space.
+    await t.run(async (ctx) => {
+      const otherFolderId = await ctx.db.insert('folders', { userId: OWNER.tokenIdentifier, name: 'Other Pilot Iso', documentCount: 0 })
+      const otherPilotVoidId = await ctx.db.insert('learningVoids', {
+        userId: OWNER.tokenIdentifier,
+        pilotScoped: true,
+        folderId: otherFolderId,
+        title: 'Other Pilot Iso Void',
+        status: 'active',
+        revision: 1,
+        createdAt: NOW,
+        updatedAt: NOW,
+      })
+      const caseB = (await ctx.db.get(ids.caseBId))!
+      const pilotSiblingId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        pilotSpaceId: otherPilotVoidId,
+        caseKey: 'case:pilot-sibling-b',
+        usageClass: 'unknown',
+        scenarioFingerprint: caseB.scenarioFingerprint,
+        solutionFingerprint: caseB.solutionFingerprint,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        createdAt: NOW - 5_000,
+      })
+      await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW - 4_000,
+        serverTime: NOW - 4_000,
+        learningVoidId: otherPilotVoidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        caseId: pilotSiblingId,
+        purpose: 'teaching',
+        status: 'granted',
+        projectionDigest: await canonicalDigest('pilot-sib-proj'),
+        deliveryReceiptHash: await canonicalDigest('pilot-sib-receipt'),
+        policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+        provenanceVersion: 'learn-v2.pilot-iso.v1',
+      })
+    })
+
+    // Ordinary open and seal MUST NOT collide with the exposed case in another pilot space!
+    const opened = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'sb_p1_2_open___001',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:sb-p1-2',
+      candidateCaseRef: ids.caseKeyB,
+      flow: 'today',
+    })
+    expect(opened.status).toBe('opened')
+    if (opened.status !== 'opened') throw new Error('Expected opened')
+
+    const sealed = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'sb_p1_2_sub____001',
+        response: {
+          target: { assessmentOpportunityId: opened.assessmentOpportunityId },
+          expectedRevision: opened.revision,
+          payload: { kind: 'text', text: '7 * 9 = 63 vials cleanly.' },
+          confidence: 5,
+        },
+      },
+    })
+    expect(sealed.kind).toBe('accepted')
+    if (sealed.kind !== 'accepted') throw new Error('Expected accepted')
+
+    const respRow = await t.run(ctx => ctx.db.get(sealed.submissionId))
+    expect(respRow?.validitySnapshot.status).toBe('valid')
+    expect(respRow?.validitySnapshot.masteryEligible).toBe(true)
+  })
+
+  test('Stage B P1 #3: excluded scored commit, sealed terminalization, and scoring_attempt_limit terminalize bound sessions and settle admitted_session protected work', async () => {
+    enablePhaseD()
+
+    // 3a: Excluded scored commit (outcome === null) completes bound session and settles admitted_session link.
+    const exclSetup = await seedPhaseDFixture()
+    const exclLink = await exclSetup.t.run(ctx => registerSessionAdmittedProtectedWork(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: exclSetup.ids.voidId,
+      blueprintRevisionId: exclSetup.ids.blueprintRevisionId,
+      studyPlanId: exclSetup.ids.planId,
+      studyPlanRevisionId: exclSetup.ids.planRevisionId,
+      studySessionId: exclSetup.ids.sessionId,
+      now: NOW,
+    }))
+    const openedExcl = await exclSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'sb_p1_3a_open__001',
+      studySessionId: exclSetup.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:sb-3a',
+      candidateCaseRef: exclSetup.ids.caseKeyB,
+      flow: 'today',
+    })
+    if (openedExcl.status !== 'opened') throw new Error('Expected opened')
+
+    // Leak same-partition sibling case before seal so validitySnapshot becomes excluded (outcome === null).
+    await exclSetup.t.run(async (ctx) => {
+      const caseB = (await ctx.db.get(exclSetup.ids.caseBId))!
+      const sibId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        caseKey: 'case:sb-3a-sib',
+        usageClass: 'unknown',
+        scenarioFingerprint: caseB.scenarioFingerprint,
+        solutionFingerprint: 'fp:sb-3a-other',
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        createdAt: NOW + 100,
+      })
+      await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW + 200,
+        serverTime: NOW + 200,
+        learningVoidId: exclSetup.ids.voidId,
+        blueprintRevisionId: exclSetup.ids.blueprintRevisionId,
+        objectiveId: exclSetup.ids.objectiveId,
+        studySessionId: exclSetup.ids.sessionId,
+        caseId: sibId,
+        purpose: 'teaching',
+        status: 'granted',
+        projectionDigest: await canonicalDigest('sb-3a-proj'),
+        deliveryReceiptHash: await canonicalDigest('sb-3a-receipt'),
+        policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+        provenanceVersion: 'learn-v2.sb-3a.v1',
+      })
+    })
+    vi.setSystemTime(NOW + 1_000)
+    await sealAndScoreOpportunity(exclSetup.t, exclSetup.owner, openedExcl.assessmentOpportunityId, {
+      expectedRevision: openedExcl.revision,
+      scorePercent: 100,
+    })
+
+    const [exclSession, exclLinkAfter, exclBlockers] = await exclSetup.t.run(async ctx => [
+      await ctx.db.get(exclSetup.ids.sessionId),
+      await ctx.db.get(exclLink.linkId),
+      await readRevisionReplacementBlockers(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: exclSetup.ids.voidId,
+        replacementKind: 'plan_reflow',
+      }),
+    ] as const)
+    expect(exclSession?.status).toBe('completed')
+    expect(exclLinkAfter?.status).toBe('terminal')
+    expect(exclBlockers.status).toBe('allowed')
+
+    // 3b: Sealed-then-terminalized opportunity cancels bound in_progress session and settles admitted_session link.
+    const termSetup = await seedPhaseDFixture()
+    const termLink = await termSetup.t.run(ctx => registerSessionAdmittedProtectedWork(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: termSetup.ids.voidId,
+      blueprintRevisionId: termSetup.ids.blueprintRevisionId,
+      studyPlanId: termSetup.ids.planId,
+      studyPlanRevisionId: termSetup.ids.planRevisionId,
+      studySessionId: termSetup.ids.sessionId,
+      now: NOW,
+    }))
+    const openedTerm = await termSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'sb_p1_3b_open__001',
+      studySessionId: termSetup.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:sb-3b',
+      candidateCaseRef: termSetup.ids.caseKeyB,
+      flow: 'today',
+    })
+    if (openedTerm.status !== 'opened') throw new Error('Expected opened')
+    const sealedTerm = await termSetup.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'sb_p1_3b_sub___001',
+        response: {
+          target: { assessmentOpportunityId: openedTerm.assessmentOpportunityId },
+          expectedRevision: openedTerm.revision,
+          payload: { kind: 'text', text: 'Sealed before terminalization' },
+          confidence: 4,
+        },
+      },
+    })
+    expect(sealedTerm.kind).toBe('accepted')
+
+    const oppForTerm = await termSetup.t.run(ctx => ctx.db.get(openedTerm.assessmentOpportunityId))
+    const termRes = await termSetup.owner.mutation(api.learnV2Mastery.terminalizeOpportunityAuthority, {
+      assessmentOpportunityId: openedTerm.assessmentOpportunityId,
+      expectedRevision: oppForTerm!.revision,
+      disposition: 'invalid',
+      reasonCode: 'sealed_terminalize_test',
+      idempotencyKey: 'sb_p1_3b_term__001',
+      flow: 'today',
+    })
+    expect(termRes).toMatchObject({ status: 'terminalized', phase: 'invalid' })
+
+    const [termSession, termLinkAfter, termBlockers] = await termSetup.t.run(async ctx => [
+      await ctx.db.get(termSetup.ids.sessionId),
+      await ctx.db.get(termLink.linkId),
+      await readRevisionReplacementBlockers(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: termSetup.ids.voidId,
+        replacementKind: 'plan_reflow',
+      }),
+    ] as const)
+    expect(termSession?.status).toBe('cancelled')
+    expect(termLinkAfter?.status).toBe('terminal')
+    expect(termBlockers.status).toBe('allowed')
+
+    // 3c: scoring_attempt_limit cancels bound in_progress session and settles admitted_session link.
+    const limSetup = await seedPhaseDFixture()
+    const limLink = await limSetup.t.run(ctx => registerSessionAdmittedProtectedWork(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: limSetup.ids.voidId,
+      blueprintRevisionId: limSetup.ids.blueprintRevisionId,
+      studyPlanId: limSetup.ids.planId,
+      studyPlanRevisionId: limSetup.ids.planRevisionId,
+      studySessionId: limSetup.ids.sessionId,
+      now: NOW,
+    }))
+    const openedLim = await limSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'sb_p1_3c_open__001',
+      studySessionId: limSetup.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:sb-3c',
+      candidateCaseRef: limSetup.ids.caseKeyB,
+      flow: 'today',
+    })
+    if (openedLim.status !== 'opened') throw new Error('Expected opened')
+    const sealedLim = await limSetup.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'sb_p1_3c_sub___001',
+        response: {
+          target: { assessmentOpportunityId: openedLim.assessmentOpportunityId },
+          expectedRevision: openedLim.revision,
+          payload: { kind: 'text', text: 'Scoring attempt limit response' },
+          confidence: 3,
+        },
+      },
+    })
+    if (sealedLim.kind !== 'accepted') throw new Error('Expected accepted')
+    await limSetup.t.run(async (ctx) => {
+      const opp = (await ctx.db.get(openedLim.assessmentOpportunityId))!
+      await ctx.db.patch(opp.scoringJobId!, { attempts: 3, status: 'queued' })
+    })
+    const limRes = await limSetup.owner.mutation(internal.learnV2Mastery.beginSealedMasteryScoring, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: sealedLim.submissionId,
+    })
+    expect(limRes.kind).toBe('blocked')
+
+    const [limSession, limLinkAfter, limBlockers] = await limSetup.t.run(async ctx => [
+      await ctx.db.get(limSetup.ids.sessionId),
+      await ctx.db.get(limLink.linkId),
+      await readRevisionReplacementBlockers(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: limSetup.ids.voidId,
+        replacementKind: 'plan_reflow',
+      }),
+    ] as const)
+    expect(limSession?.status).toBe('cancelled')
+    expect(limLinkAfter?.status).toBe('terminal')
+    expect(limBlockers.status).toBe('allowed')
+  })
+
+  test('Stage B P1 #4 & P2 #1/#3: staged rollout (today=true, canvas=false) falls back cleanly to legacy Canvas assistance, ended Canvas thread returns denied cleanly, corrupt proof sourceSnapshotIdsJson fails closed, and unmaterialized retained obligations settle', async () => {
+    // 4a: Staged rollout (today=true, canvas=false) on Canvas-bound session falls through to legacy v1 assistance!
+    enablePhaseD(false)
+    const stagedCanvas = await seedPhaseDFixture({ includeCanvasActivity: true })
+    const legacyHelp = await stagedCanvas.owner.mutation(api.learnV2Mastery.recordAssistanceUse, {
+      studySessionId: stagedCanvas.ids.sessionId,
+      expectedSessionRevision: 4,
+      kind: 'substantive_hint',
+    })
+    expect(legacyHelp).toMatchObject({ status: 'recorded', revision: 5, replayed: false })
+    const stagedSession = await stagedCanvas.t.run(ctx => ctx.db.get(stagedCanvas.ids.sessionId))
+    expect(stagedSession?.substantiveHintUsedAt).toBeDefined()
+
+    // 4b: Canvas enabled (today=true, canvas=true) on ended Canvas thread returns denied cleanly in both teaching phase and open-opportunity phase!
+    enablePhaseD(true)
+    await approveSyntheticCanvasPilot()
+    const endedTeach = await seedPhaseDFixture({ includeCanvasActivity: true })
+    await endedTeach.t.run(ctx => ctx.db.patch(endedTeach.ids.canvasThreadId!, { lifecycle: 'ended' }))
+    const deniedTeach = await endedTeach.owner.mutation(api.learnV2Mastery.recordAssistanceUse, {
+      studySessionId: endedTeach.ids.sessionId,
+      expectedSessionRevision: 4,
+      kind: 'substantive_hint',
+    })
+    expect(deniedTeach).toEqual({ status: 'denied', revision: 4, reasonCode: 'unavailable' })
+
+    const endedOpen = await seedPhaseDFixture({ includeCanvasActivity: true })
+    const openedCanvas = await endedOpen.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'sb_p1_4b_open__001',
+      studySessionId: endedOpen.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:sb-4b',
+      candidateCaseRef: endedOpen.ids.caseKeyB,
+      flow: 'canvas',
+    })
+    if (openedCanvas.status !== 'opened') throw new Error('Expected opened')
+    await endedOpen.t.run(ctx => ctx.db.patch(endedOpen.ids.canvasThreadId!, { lifecycle: 'ended' }))
+    const deniedOpen = await endedOpen.owner.mutation(api.learnV2Mastery.recordAssistanceUse, {
+      studySessionId: endedOpen.ids.sessionId,
+      expectedSessionRevision: 5,
+      kind: 'substantive_hint',
+    })
+    expect(deniedOpen).toEqual({ status: 'denied', revision: 5, reasonCode: 'unavailable' })
+    const deniedAudits = await endedOpen.t.run(ctx => ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_assessmentOpportunityId', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('assessmentOpportunityId', openedCanvas.assessmentOpportunityId))
+      .take(10))
+    expect(deniedAudits.some(e => e.status === 'requested_denied')).toBe(true)
+
+    // P2 #1: Corrupt sourceSnapshotIdsJson on prerequisite proof attempt fails closed even when live learnObjectiveSources exists!
+    const corruptProof = await seedPhaseDFixture({ withPrerequisite: 'independent_unassisted' })
+    await corruptProof.t.run(async (ctx) => {
+      const prereqRec = await ctx.db.query('masteryRecords')
+        .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('blueprintRevisionId', corruptProof.ids.blueprintRevisionId).eq('objectiveId', corruptProof.ids.prereqObjectiveId!))
+        .unique()
+      await ctx.db.patch(prereqRec!.readinessAttemptId!, { sourceSnapshotIdsJson: '{corrupt-json' })
+    })
+    expect(await corruptProof.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'sb_p2_1_corrupt001',
+      studySessionId: corruptProof.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:sb-p2-1',
+      candidateCaseRef: corruptProof.ids.caseKeyB,
+      flow: 'today',
+    })).toMatchObject({ status: 'blocked', code: 'prerequisites_not_ready' })
+
+    // P2 #3: Unmaterialized retained_check obligation settles cleanly on retained_transfer opportunity settlement!
+    const unmatSetup = await seedPhaseDFixture({
+      initialMasteryState: 'independent',
+      initialFirstIndependentLocalDate: addCalendarDays(localDateAt(NOW, TIMEZONE), -10),
+    })
+    const settledUnmat = await unmatSetup.t.run(async (ctx) => {
+      const { registerEarnedObligation } = await import('./lib/learnV2RevisionReplacement')
+      const { obligationId } = await registerEarnedObligation(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: unmatSetup.ids.voidId,
+        blueprintRevisionId: unmatSetup.ids.blueprintRevisionId,
+        objectiveId: unmatSetup.ids.objectiveId,
+        studyPlanId: unmatSetup.ids.planId,
+        obligationKind: 'retained_check',
+        status: 'earned_unmaterialized',
+        basisAttemptId: unmatSetup.ids.initialProofAttemptId!,
+        firstIndependentLocalDate: addCalendarDays(localDateAt(NOW, TIMEZONE), -10),
+        timezone: TIMEZONE,
+        horizonDays: 7,
+        openAt: NOW - 3 * 86_400_000,
+        closeAt: NOW + 86_400_000,
+        now: NOW,
+      })
+      const { registry } = await getLearnMeasurementScorer()
+      const { binding } = registry.resolveNew({
+        kind: 'legacy_published',
+        publishedContent: {
+          providerModel: 'openai/gpt-4o-mini',
+          requestSettingsDigest: (await baselineMasteryScoringArtifacts()).requestSettingsDigest,
+        },
+      })
+      const retOppId = await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW,
+        scopeKind: 'v2',
+        learningVoidId: unmatSetup.ids.voidId,
+        blueprintRevisionId: unmatSetup.ids.blueprintRevisionId,
+        objectiveId: unmatSetup.ids.objectiveId,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+        assessmentContractDigest: await canonicalDigest(ASSESSMENT_CONTRACT),
+        depth: 'working',
+        contextPins: { kind: 'calibration', origin: 'today' },
+        evidenceStatus: 'available',
+        delayedCheckId: 'sb-p2-3-unmat-ret',
+        purpose: {
+          kind: 'retained_transfer',
+          basisAttemptId: unmatSetup.ids.initialProofAttemptId!,
+          clock: {
+            protocolVersion: 'learn-v2.delayed-check.v1',
+            schedulingPolicyVersion: 'learn-v2.calendar.v1',
+            anchorKind: 'first_independent',
+            anchorEventId: String(unmatSetup.ids.initialProofAttemptId!),
+            anchorAt: NOW - 10 * 86_400_000,
+            horizonDays: 7,
+            timezone: TIMEZONE,
+            dueLocalDate: addCalendarDays(localDateAt(NOW, TIMEZONE), -3),
+            dueAt: NOW - 3 * 86_400_000,
+            openAt: NOW - 3 * 86_400_000,
+            closeAt: NOW + 86_400_000,
+          },
+        },
+        assessmentPins: {
+          kind: 'calibration',
+          caseId: unmatSetup.ids.caseBId,
+          promptDigest: await canonicalDigest(DISTINCT_CASE_B),
+          assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+          assessmentContractDigest: await canonicalDigest(ASSESSMENT_CONTRACT),
+          supportManifestDigest: await canonicalDigest([unmatSetup.ids.supportId]),
+        },
+        scoringBinding: binding,
+        phase: 'scored_pass',
+        revision: 2,
+        eligibilityPolicyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+        operationalEligibility: 'eligible',
+        openAt: NOW - 3 * 86_400_000,
+        closeAt: NOW + 86_400_000,
+        checkSequence: 0,
+        originalSlot: true,
+      })
+      const retOpp = (await ctx.db.get(retOppId))!
+      const result = await settleOpportunityProtectedWorkAndObligations(ctx, {
+        userId: OWNER.tokenIdentifier,
+        opportunity: retOpp,
+        terminalDisposition: 'scored_pass',
+        now: NOW + 100,
+      })
+      const obligationAfter = await ctx.db.get(obligationId)
+      return { result, obligationStatus: obligationAfter?.status }
+    })
+    expect(settledUnmat.result.settledObligations).toBe(1)
+    expect(settledUnmat.obligationStatus).toBe('terminal')
   })
 })
