@@ -2654,7 +2654,8 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
       ['active_in_progress_session'],
     )
 
-    // Complete session 1 and stamp Phase D progression fields on s2 -> versioned reflow preserves fields and pins teachingEpochPin!
+    // Complete session 1 and stamp Phase D progression fields on s2 -> versioned reflow preserves non-workload progression fields
+    // and enforces authoritative D7 workload derivation (replacing unverified compact pins with standard) while pinning teachingEpochPin!
     const treatBasisAttemptId = await t.run(async (ctx) => {
       const attId = await ctx.db.insert('masteryAttempts', {
         userId: OWNER.tokenIdentifier, blueprintRevisionId: bp1Id, objectiveId: s2.primaryObjectiveId, kind: 'independent_application',
@@ -2690,11 +2691,11 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
       teachingPurpose: 'remediation',
       followUpReason: 'scored_remediation',
       effectiveDurationMinutes: 20,
-      originalEstimatedMinutes: 30,
-      workloadTreatment: 'calibration_compact',
-      workloadProofAttemptId: treatBasisAttemptId,
-      workloadExpiresAt: BASE_NOW + 7 * 86_400_000,
+      originalEstimatedMinutes: 20,
+      workloadTreatment: 'standard',
     })
+    expect(treatS2Successor?.workloadProofAttemptId).toBeUndefined()
+    expect(treatS2Successor?.workloadExpiresAt).toBeUndefined()
 
     // Prepare candidate bp2 via versioned forkBlueprintDraft -> replaceDraftMap -> acceptBlueprintMap!
     const fork2 = await owner.mutation(api.learnV2Teaching.forkBlueprintDraft, {
@@ -2994,7 +2995,7 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
 
     // Seed Phase D follow-up + workload fields on BOTH a replaced (missed) shell and a preserved future shell,
     // plus an unopened check shell on the superseded plan while responses=false.
-    const { basisAttemptId, workloadProofAttemptId, unopenedOppId } = await setup.t.run(async (ctx) => {
+    const { basisAttemptId, unopenedOppId } = await setup.t.run(async (ctx) => {
       const basisId = await ctx.db.insert('masteryAttempts', {
         userId: OWNER.tokenIdentifier,
         blueprintRevisionId: setup.blueprintId,
@@ -3129,29 +3130,30 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
       unopenedCheck: await ctx.db.get(checkShell!._id),
     }))
 
-    // Verify all 8 Phase D fields survived onto BOTH the replaced successor shell AND the carried preserved shell!
+    // Verify compatible non-workload Phase D progression fields survived onto BOTH the replaced successor shell
+    // AND the carried preserved shell, while workload fields reflect authoritative D7 live derivation (no unverified compact pins)!
     const replacedSuccessor = afterOk.successorSessions.find(s => s.placementId === missedShell!.placementId)
     expect(replacedSuccessor).toMatchObject({
       basisAttemptId,
       teachingPurpose: 'remediation',
       followUpReason: 'scored_remediation',
-      effectiveDurationMinutes: 25,
-      originalEstimatedMinutes: 30,
+      effectiveDurationMinutes: 20,
+      originalEstimatedMinutes: 20,
       workloadTreatment: 'standard',
-      workloadProofAttemptId,
-      workloadExpiresAt: BASE_NOW + 14 * 86_400_000,
     })
+    expect(replacedSuccessor?.workloadProofAttemptId).toBeUndefined()
+    expect(replacedSuccessor?.workloadExpiresAt).toBeUndefined()
     const preservedSuccessor = afterOk.successorSessions.find(s => s.placementId === preservedShell!.placementId)
     expect(preservedSuccessor).toMatchObject({
       basisAttemptId,
       teachingPurpose: 'review',
       followUpReason: 'scheduled_review',
-      effectiveDurationMinutes: 15,
-      originalEstimatedMinutes: 30,
-      workloadTreatment: 'calibration_compact',
-      workloadProofAttemptId,
-      workloadExpiresAt: BASE_NOW + 14 * 86_400_000,
+      effectiveDurationMinutes: 20,
+      originalEstimatedMinutes: 20,
+      workloadTreatment: 'standard',
     })
+    expect(preservedSuccessor?.workloadProofAttemptId).toBeUndefined()
+    expect(preservedSuccessor?.workloadExpiresAt).toBeUndefined()
 
     // Verify unopened check shell stayed on superseded plan AND planRoot.reflowAuthority recorded lineage even with responses=false!
     expect(afterOk.unopenedCheck?.assessmentOpportunityId).toBe(unopenedOppId)
