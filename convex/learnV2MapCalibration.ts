@@ -790,11 +790,11 @@ export async function recordLegacyCalibrationAttemptForOwner(ctx: MutationCtx, a
     await transitionScopedMasteryRecord(ctx, { userId: args.tokenIdentifier, blueprintRevisionId: blueprint._id, objectiveId: objective._id, historyAttemptId: attemptId, transition: { state: result, schedulingPriority, recordRevision: masteryRecordRevision, updatedAt: now } })
     await observePilotTodayRouteLoss(ctx, args.tokenIdentifier)
     if (scoringJob && args.scoringLeaseToken) await ctx.db.patch(scoringJob._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: 'recorded', providerResponseId: args.providerResponseId, providerResponseModel: args.scorerModel, revision: scoringJob.revision + 1, updatedAt: now })
-    if (isRevisionReplacementGuardActive(learningVoid)) {
+    if (scoringJob && isRevisionReplacementGuardActive(learningVoid)) {
       await settleCalibrationScoringProtectedWork(ctx, {
         userId: args.tokenIdentifier,
         learningVoidId: learningVoid._id,
-        ...(scoringJob ? { scoringJobId: scoringJob._id } : {}),
+        scoringJobId: scoringJob._id,
         terminalDisposition: result === 'provisionally_known' ? 'scored_pass' : 'scored_fail',
         now,
       })

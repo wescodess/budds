@@ -3895,4 +3895,90 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
     expect(retiringDefault).toBeNull()
     expect(retiringInternal).toBeNull()
   })
+
+  test('19. Stage A R2 P1-1: guarded reflow with 8 ancestors and no unopened check shells defers with carried_session_tracking_overflow without mutating reflowAuthority and leaves acceptBlueprintMap unblocked', async () => {
+    const setup = await setupGuardedVoid({
+      withAcceptedPlan: true,
+      withReadyFirstSession: true,
+      enableMeasurementFlags: true,
+    })
+
+    // Seed 8 superseded ancestor revisions and attach matching 8-ancestor reflowAuthority to studyPlans
+    // while keeping zero unopened check shells on the active plan (hasUnopenedCheckShells === false).
+    const ancestors = await setup.t.run(async (ctx) => {
+      const created: Array<{ id: Id<'studyPlanRevisions'>, revision: number, acceptedRecordRevision: number }> = []
+      for (let rev = 1; rev <= 8; rev++) {
+        const ancestorId = await ctx.db.insert('studyPlanRevisions', {
+          userId: OWNER.tokenIdentifier,
+          studyPlanId: setup.studyPlanId,
+          learningVoidId: setup.learningVoidId,
+          revision: rev,
+          recordRevision: 2,
+          status: 'superseded',
+          blueprintRevisionId: setup.blueprintId,
+          blueprintRecordRevision: setup.blueprintRecordRevision,
+          timezone: TIMEZONE,
+          createdAt: BASE_NOW - (9 - rev) * 86_400_000,
+          acceptedAt: BASE_NOW - (9 - rev) * 86_400_000,
+          updatedAt: BASE_NOW - (9 - rev) * 86_400_000,
+        })
+        created.push({ id: ancestorId, revision: rev, acceptedRecordRevision: 1 })
+      }
+      await ctx.db.patch(setup.planRevisionId, {
+        revision: 9,
+        changeReason: 'future_incomplete_reflow',
+        parentRevisionId: created[7]!.id,
+      })
+      await ctx.db.patch(setup.studyPlanId, {
+        reflowAuthority: {
+          headRevisionId: setup.planRevisionId,
+          blueprintRevisionId: setup.blueprintId,
+          blueprintRecordRevision: setup.blueprintRecordRevision,
+          ancestors: created,
+        },
+      })
+      return created
+    })
+
+    // 9th reflow (with hasUnopenedCheckShells === false) must fail closed BEFORE writing 9 ancestors!
+    await expectDeferred(
+      setup.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+        studyPlanRevisionId: setup.planRevisionId,
+        expectedPlanRecordRevision: setup.planRecordRevision,
+        idempotencyKey: 'd6-r2-p1-1-ninth-reflow-overflow',
+      }),
+      ['carried_session_tracking_overflow'],
+    )
+
+    const afterDeferredReflow = await setup.t.run(async (ctx) => ({
+      planRoot: await ctx.db.get(setup.studyPlanId),
+      activePlan: await ctx.db.get(setup.planRevisionId),
+      allPlanRevs: await ctx.db.query('studyPlanRevisions')
+        .withIndex('by_userId_and_studyPlanId_and_revision', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanId', setup.studyPlanId))
+        .take(20),
+    }))
+    expect(afterDeferredReflow.planRoot?.activeRevisionId).toBe(setup.planRevisionId)
+    expect(afterDeferredReflow.planRoot?.reflowAuthority?.ancestors).toHaveLength(8)
+    expect(afterDeferredReflow.planRoot?.reflowAuthority?.ancestors).toEqual(ancestors)
+    expect(afterDeferredReflow.activePlan?.status).toBe('accepted')
+    expect(afterDeferredReflow.allPlanRevs).toHaveLength(9)
+
+    // Because reflowAuthority stayed bounded at 8 ancestors, cross-blueprint acceptBlueprintMap remains unblocked!
+    const candidate = await prepareCandidateBlueprint(setup, 'R2UnblockedSwap', 'd6-r2-p1-1-swap')
+    const swapped = await setup.owner.mutation(api.learnV2MapCalibration.acceptBlueprintMap, {
+      blueprintRevisionId: candidate.candidateBlueprintId,
+      expectedRecordRevision: candidate.candidateRecordRevision,
+      expectedVoidRevision: candidate.voidRevision,
+      idempotencyKey: 'd6-r2-p1-1-accept-bp2',
+    })
+    expect(swapped.status).toBe('accepted')
+
+    const afterSwap = await setup.t.run(async (ctx) => ({
+      learningVoid: await ctx.db.get(setup.learningVoidId),
+      planRoot: await ctx.db.get(setup.studyPlanId),
+    }))
+    expect(afterSwap.learningVoid?.activeBlueprintRevisionId).toBe(candidate.candidateBlueprintId)
+    expect(afterSwap.planRoot?.activeRevisionId).toBeUndefined()
+  })
 })

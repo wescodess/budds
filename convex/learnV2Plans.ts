@@ -111,7 +111,24 @@ function resolveNextReflowAuthority(input: {
   expectedGuardRevision: number | undefined
 }): Doc<'studyPlans'>['reflowAuthority'] {
   let nextReflowAuthority = advanceLearnReflowAuthority(input.planRoot, input.plan, input.successorId)
-  if (!input.guardActive || !input.hasUnopenedCheckShells) {
+  if (!input.guardActive) {
+    return nextReflowAuthority
+  }
+  if (!input.hasUnopenedCheckShells) {
+    if (
+      nextReflowAuthority
+      && (
+        nextReflowAuthority.ancestors.length > MAX_GUARDED_REFLOW_ANCESTORS
+        || nextReflowAuthority.legacyParentRevisionId !== undefined
+      )
+    ) {
+      throw new ConvexError(buildRevisionReplacementDeferredDecision({
+        learningVoidId: input.learningVoidId,
+        replacementKind: 'plan_reflow',
+        guardRevision: input.expectedGuardRevision ?? null,
+        reasonCodes: ['carried_session_tracking_overflow'],
+      }))
+    }
     return nextReflowAuthority
   }
   if (
