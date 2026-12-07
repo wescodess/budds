@@ -1276,6 +1276,15 @@ learnClaimSupports [owner]
   sessionContentClaimId -> sessionContentClaims
   sourceExcerptId -> learnSourceExcerpts
   sourceSnapshotId -> learnSourceSnapshots
+learnEarnedObligations [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  assignmentId -> learnMeasurementAssignments
+  basisAttemptId -> masteryAttempts
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  studyPlanId -> studyPlans
+  studySessionId -> studySessions
 learnFolderSourceManifestEntries [owner]
   documentId -> documents
   folderId -> folders
@@ -1562,6 +1571,29 @@ learnPostSealTeachingSources [owner]
   attemptId -> masteryAttempts
   learningVoidId -> learningVoids
   submissionId -> learnResponses
+learnProtectedWorkLinks [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
+  scoringJobId -> learnJobs
+  studyPlanId -> studyPlans
+  studyPlanRevisionId -> studyPlanRevisions
+  studySessionId -> studySessions
+  submissionId -> learnResponses
+learnReadinessSnapshotSources [owner]
+  learningVoidId -> learningVoids
+  snapshotId -> learnReadinessSnapshots
+  sourceSnapshotId -> learnSourceSnapshots
+learnReadinessSnapshots [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
+  observedAncestors.objectiveId -> learnObjectives
+  observedAncestors.proofAttemptId -> masteryAttempts
+  primaryObjectiveId -> learnObjectives
+  sessionContentId -> sessionContent
+  sourceSnapshotIds -> learnSourceSnapshots
+  studyPlanRevisionId -> studyPlanRevisions
+  studySessionId -> studySessions
 learnResponseBodies [owner]
   learningVoidId -> learningVoids
   submissionId -> learnResponses
@@ -1626,6 +1658,12 @@ learnResponses [owner]
   receiptId -> learnResponseCommandReceipts
   responseSlotId -> learnResponseSlots
   threadId -> learningThreads
+learnRevisionHandoffReceipts [owner]
+  learningVoidId -> learningVoids
+  nextBlueprintRevisionId -> learnBlueprintRevisions
+  nextPlanRevisionId -> studyPlanRevisions
+  previousBlueprintRevisionId -> learnBlueprintRevisions
+  previousPlanRevisionId -> studyPlanRevisions
 learnScoringExecutions [owner]
   assessmentOpportunityId -> learnAssessmentOpportunities
   assessmentPins.caseId -> learnAssessmentCases
@@ -1658,10 +1696,12 @@ learnSessionStates [owner]
   canvasColdCheckId -> learnAssessmentOpportunities
   carriedPlanRevisionId -> studyPlanRevisions
   primaryObjectiveId -> learnObjectives
+  readinessSnapshotId -> learnReadinessSnapshots
   sessionId -> studySessions
   startedSessionContentId -> sessionContent
   studyPlanRevisionId -> studyPlanRevisions
   workPlanPinId -> learnPlanWorkPins
+  workloadProofAttemptId -> masteryAttempts
 learnSourceCommandReceipts [owner]
   learningVoidId -> learningVoids
   sourceSnapshotId -> learnSourceSnapshots
@@ -1682,6 +1722,8 @@ learnSourceSnapshots [owner]
   folderManifestId -> learnFolderSourceManifests
   learningVoidId -> learningVoids
   sourceIdentityId -> learnSourceIdentities
+learnVoidReplacementGuards [owner]
+  learningVoidId -> learningVoids
 learningThreadActivities [owner]
   activityId -> learningThreadActivities
   blueprintRevisionId -> learnBlueprintRevisions
@@ -1760,6 +1802,13 @@ masteryAttempts [owner]
   measurementStorage.scope.objectiveId -> learnObjectives
   measurementStorage.submissionId -> learnResponses
   objectiveId -> learnObjectives
+  priorInstructionPin.blueprintRevisionId -> learnBlueprintRevisions
+  priorInstructionPin.objectiveId -> learnObjectives
+  priorInstructionPin.sessionContentId -> sessionContent
+  priorInstructionPin.studySessionId -> studySessions
+  remedialCause.assessmentOpportunityId -> learnAssessmentOpportunities
+  remedialCause.attemptId -> masteryAttempts
+  remedialCause.submissionId -> learnResponses
   scoringExecutionId -> learnScoringExecutions
   sessionContentId -> sessionContent
   studyPlanRevisionId -> studyPlanRevisions
@@ -1769,6 +1818,14 @@ masteryRecords [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   lastAttemptId -> masteryAttempts
   objectiveId -> learnObjectives
+  priorInstructionPin.blueprintRevisionId -> learnBlueprintRevisions
+  priorInstructionPin.objectiveId -> learnObjectives
+  priorInstructionPin.sessionContentId -> sessionContent
+  priorInstructionPin.studySessionId -> studySessions
+  readinessAttemptId -> masteryAttempts
+  remedialCause.assessmentOpportunityId -> learnAssessmentOpportunities
+  remedialCause.attemptId -> masteryAttempts
+  remedialCause.submissionId -> learnResponses
   remediationAttemptId -> masteryAttempts
 messages [owner]
   conversationId -> conversations
@@ -1848,9 +1905,11 @@ studySessions [owner]
   canvasColdCheckId -> learnAssessmentOpportunities
   carriedPlanRevisionId -> studyPlanRevisions
   primaryObjectiveId -> learnObjectives
+  readinessSnapshotId -> learnReadinessSnapshots
   startedSessionContentId -> sessionContent
   studyPlanRevisionId -> studyPlanRevisions
   workPlanPinId -> learnPlanWorkPins
+  workloadProofAttemptId -> masteryAttempts
 tasks [owner]
   audioOverviewRequest.documents.documentId -> documents
   audioOverviewRequest.documents.folderId -> folders

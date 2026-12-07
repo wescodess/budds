@@ -14,7 +14,7 @@ import { ADAPTIVE_LEARN_EXPORT_COLLECTIONS } from '../../../shared/adaptive-lear
 import { LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_COLLECTIONS, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, LEARN_V2_RESPONSE_TERMINALIZATION_VERSION } from '../../../shared/learn-v2-responses'
 import { deriveLearnAssessmentResponseContext } from '../../../shared/learn-v2-measurement'
-import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PILOT_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
 import { PERSONAL_EXPORT_CONTENT_CASES, measurementExportFixture, seedExportContent } from '../../../tests/fixtures/learn-v2-export-content'
 import { standaloneResponseFixture } from '../../../tests/fixtures/learn-v2-standalone-response'
 import { BACKING_SOURCE_CASES, BACKING_SOURCE_KINDS, backingResponseFixture, replaceBackingDocument, purgeBackingResponse } from '../../../tests/fixtures/learn-v2-backing-response'
@@ -470,7 +470,9 @@ describe('GET /api/export/me', () => {
         else expect(rows[0]).toMatchObject({ bodyAvailability: 'available' })
       }
       expect(new Set(calls.map(row => row.collection))).toEqual(new Set(PERSONAL_EXPORT_COLLECTIONS
-        .filter(collection => collection !== 'learnResponseCommandReceipts' && !Object.hasOwn(PILOT_EXPORT_FLAGS, collection))))
+        .filter(collection => collection !== 'learnResponseCommandReceipts'
+          && !Object.hasOwn(PILOT_EXPORT_FLAGS, collection)
+          && !Object.hasOwn(PROGRESSION_EXPORT_FLAGS, collection))))
       expect(getResponseReceiptPageMock).toHaveBeenCalled()
     }
     finally { vi.restoreAllMocks() }
@@ -623,7 +625,7 @@ describe('GET /api/export/me', () => {
 
   test('ZIP and Convex share the classified collection inventory and preserve permitted work and withhold copies without source authority', async () => {
     expect(EXPORT_COLLECTIONS).toBe(PERSONAL_EXPORT_COLLECTIONS)
-    expect(EXPORT_COLLECTIONS).toHaveLength(136)
+    expect(EXPORT_COLLECTIONS).toHaveLength(142)
     expect(EXPORT_COLLECTIONS).toEqual(expect.arrayContaining(['learnMeasurementTodayLedgers', 'learnMeasurementTodayAuthorities', 'learnMeasurementTodayWindowEvents']))
     expect(EXPORT_COLLECTIONS).not.toContain('learnMeasurementTodayAvailability')
     expect(PERSONAL_EXPORT_CONTENT_COLLECTIONS).toHaveLength(39)
