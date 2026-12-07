@@ -269,4 +269,68 @@ describe('Learn V2 transient folder evidence', () => {
       retrieval: { objective: { title: 'A', capability: 'Cap A' }, sources: [{ ...shared, contentHash: 'f'.repeat(64) }] },
     })).rejects.toThrow(/Conflicting source authorization pins/)
   })
+
+  test('fails with retrieval_evidence_unavailable when a shared source has primary hits but zero retrieval hits (R1 P1-2)', async () => {
+    const shared = { ...source, alias: 'src_shared' }
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        success: true,
+        result: {
+          data: [{
+            attributes: { file: { userid: 'owner-1', documentid: shared.documentId, contentHash: shared.contentHash, sourceRevision: shared.sourceRevision } },
+            content: [{ text: 'Primary-only hit must NOT mask missing retrieval hit.', score: 0.92 }],
+          }],
+        },
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        success: true,
+        result: { data: [] },
+      }), { status: 200 }))
+
+    const res = await retrieveLearnV2TargetedFolderEvidence({
+      userId: 'owner-1',
+      primary: { objective: { title: 'B', capability: 'Cap B' }, sources: [shared] },
+      retrieval: { objective: { title: 'A', capability: 'Cap A' }, sources: [shared] },
+    })
+    expect(res).toMatchObject({ ok: false, errorCode: 'retrieval_evidence_unavailable' })
+  })
+
+  test('allocates shared-alias cap fairly between primary and retrieval hits so large primary hits never starve retrieval (R1 P1-2)', async () => {
+    const shared = { ...source, alias: 'src_shared' }
+    const longPrimary = `PRIMARY_START_${'P'.repeat(3_900)}_PRIMARY_END`
+    const longRetrieval = `RETRIEVAL_START_${'R'.repeat(3_900)}_RETRIEVAL_END`
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        success: true,
+        result: {
+          data: [{
+            attributes: { file: { userid: 'owner-1', documentid: shared.documentId, contentHash: shared.contentHash, sourceRevision: shared.sourceRevision } },
+            content: [{ text: longPrimary, score: 0.91 }],
+          }],
+        },
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        success: true,
+        result: {
+          data: [{
+            attributes: { file: { userid: 'owner-1', documentid: shared.documentId, contentHash: shared.contentHash, sourceRevision: shared.sourceRevision } },
+            content: [{ text: longRetrieval, score: 0.93 }],
+          }],
+        },
+      }), { status: 200 }))
+
+    const res = await retrieveLearnV2TargetedFolderEvidence({
+      userId: 'owner-1',
+      primary: { objective: { title: 'B', capability: 'Cap B' }, sources: [shared] },
+      retrieval: { objective: { title: 'A', capability: 'Cap A' }, sources: [shared] },
+      maxTotalExcerptChars: 400,
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    const merged = res.primaryExcerpts.get('src_shared')!
+    expect(merged).toBe(res.retrievalExcerpts.get('src_shared'))
+    expect(merged.length).toBeLessThanOrEqual(400)
+    expect(merged).toContain('PRIMARY_START_')
+    expect(merged).toContain('RETRIEVAL_START_')
+  })
 })

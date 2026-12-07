@@ -742,4 +742,88 @@ describe('D8 remediation cause ordering, measurement-leak canaries, and untruste
     expect(envelope.untrustedData.learnerBrief.preferences.entries[0]?.value).toBe(injection)
     expect(canonicalLearnerBriefDigest(envelope.untrustedData.learnerBrief)).toBe(built.digest)
   })
+
+  test('deduplicates observations associatively across all permutations when basis flag sits on lower-rank duplicate (R1 P1-3)', () => {
+    const obsA: BuildLearnerBriefInput['observations'][number] = {
+      identity: 'sub_causal_basis',
+      targetRole: 'primary',
+      isRemedialBasis: false,
+      stage: 'application',
+      acceptedAt: AS_OF - 2 * DAY_MS,
+      gradingStatus: 'scored',
+      validityStatus: 'valid',
+      assistanceAtSeal: 'unassisted',
+      criterionOutcomes: [{ key: 'momentum_balance', awarded: false }],
+      confidence: 4,
+    }
+    const obsB: BuildLearnerBriefInput['observations'][number] = {
+      identity: 'sub_causal_basis',
+      targetRole: 'primary',
+      isRemedialBasis: false,
+      stage: 'application',
+      acceptedAt: AS_OF - 2 * DAY_MS,
+      gradingStatus: 'scored',
+      validityStatus: 'valid',
+      assistanceAtSeal: 'unassisted',
+      criterionOutcomes: [{ key: 'momentum_balance', awarded: false }],
+      confidence: 2,
+    }
+    const obsC: BuildLearnerBriefInput['observations'][number] = {
+      identity: 'sub_causal_basis',
+      targetRole: 'primary',
+      isRemedialBasis: true,
+      stage: 'application',
+      acceptedAt: AS_OF - 2 * DAY_MS,
+      gradingStatus: 'pending_score',
+      validityStatus: 'valid',
+      assistanceAtSeal: 'unassisted',
+      criterionOutcomes: [],
+      confidence: null,
+    }
+
+    const perms = [
+      [obsA, obsB, obsC],
+      [obsA, obsC, obsB],
+      [obsB, obsA, obsC],
+      [obsB, obsC, obsA],
+      [obsC, obsA, obsB],
+      [obsC, obsB, obsA],
+    ]
+    const digests = new Set<string>()
+    for (const obs of perms) {
+      const res = buildLearnerBrief(makeBaseInput({ observations: obs }))
+      expect(res.ok).toBe(true)
+      if (!res.ok) return
+      digests.add(res.digest)
+      expect(res.brief.recentObservations[0]?.gradingStatus).toBe('scored')
+      expect(res.selectedObservationIdentities[0]).toBe('sub_causal_basis')
+    }
+    expect(digests.size).toBe(1)
+  })
+
+  test('returns structured failures instead of throwing ZodError on invalid priorInstructionPin, workload, or observation keys (R1 P3-14)', () => {
+    const badPin = buildLearnerBrief(makeBaseInput({
+      remediation: {
+        ...makeBaseInput().remediation!,
+        priorInstructionPin: { version: 'bad-version' } as unknown as NonNullable<BuildLearnerBriefInput['remediation']>['priorInstructionPin'],
+      },
+    }))
+    expect(badPin).toMatchObject({ ok: false, errorCode: 'remediation_context_unavailable' })
+
+    const badWorkload = buildLearnerBrief(makeBaseInput({
+      workload: {
+        treatment: 'invalid_mode',
+        effectiveScheduledMinutes: 999,
+      } as unknown as BuildLearnerBriefInput['workload'],
+    }))
+    expect(badWorkload).toMatchObject({ ok: false, errorCode: 'candidate_invalid' })
+
+    const badCriterionKey = buildLearnerBrief(makeBaseInput({
+      observations: [{
+        ...makeBaseInput().observations[0]!,
+        criterionOutcomes: [{ key: 'INVALID UPPERCASE KEY!!!', awarded: false }],
+      }],
+    }))
+    expect(badCriterionKey).toMatchObject({ ok: false, errorCode: 'candidate_invalid' })
+  })
 })

@@ -313,21 +313,9 @@ export async function retrieveLearnV2TargetedFolderEvidence(args: {
       })
     : new Map<string, string>()
 
-  // Combine hits per unique alias so shared primary/retrieval sources keep identical text and digest.
-  const combinedByAlias = new Map<string, string>()
-  const sortedAliases = [...uniqueSources.keys()].sort(binaryAliasCompare)
-  for (const alias of sortedAliases) {
-    const pText = rawPrimary.get(alias)?.trim() ?? ''
-    const rText = rawRetrieval.get(alias)?.trim() ?? ''
-    const merged = pText && rText && pText !== rText
-      ? sliceSafeCodeUnits(`${pText}\n${rText}`, maxPerSource).trim()
-      : sliceSafeCodeUnits(pText || rText, maxPerSource).trim()
-    if (merged) combinedByAlias.set(alias, merged)
-  }
-
-  // Missing required target support fails explicitly; never silently drop retrieval evidence.
+  // Verify target-specific hits BEFORE merging so primary hits can never mask missing retrieval hits.
   if (retrievalAliases.size > 0) {
-    const missingRetrieval = [...retrievalAliases].some(alias => !combinedByAlias.get(alias)?.trim())
+    const missingRetrieval = [...retrievalAliases].some(alias => !(rawRetrieval.get(alias)?.trim()))
     if (missingRetrieval) {
       return {
         ok: false,
@@ -337,7 +325,7 @@ export async function retrieveLearnV2TargetedFolderEvidence(args: {
     }
   }
   if (primaryAliases.size > 0) {
-    const missingPrimary = [...primaryAliases].some(alias => !combinedByAlias.get(alias)?.trim())
+    const missingPrimary = [...primaryAliases].some(alias => !(rawPrimary.get(alias)?.trim()))
     if (missingPrimary) {
       return {
         ok: false,
@@ -347,48 +335,119 @@ export async function retrieveLearnV2TargetedFolderEvidence(args: {
     }
   }
 
-  // Enforce the shared total excerpt character budget fairly across all unique aliases.
-  const activeAliases = sortedAliases.filter(alias => combinedByAlias.has(alias))
-  const totalRawChars = activeAliases.reduce((sum, alias) => sum + combinedByAlias.get(alias)!.length, 0)
-  const boundedByAlias = new Map<string, string>()
+  // Keep (pText, rText) separate until each alias's final cap is determined, then allocate
+  // shared-alias caps fairly between primary and retrieval hits before joining into one identical excerpt.
+  type AliasTextParts =
+    | { kind: 'single', text: string, neededChars: number, minChars: number }
+    | { kind: 'shared_pair', pText: string, rText: string, neededChars: number, minChars: number }
 
-  if (totalRawChars <= remainingBudget) {
+  const sortedAliases = [...uniqueSources.keys()].sort(binaryAliasCompare)
+  const partsByAlias = new Map<string, AliasTextParts>()
+  for (const alias of sortedAliases) {
+    const pText = primaryAliases.has(alias) ? (rawPrimary.get(alias)?.trim() ?? '') : ''
+    const rText = retrievalAliases.has(alias) ? (rawRetrieval.get(alias)?.trim() ?? '') : ''
+    if (pText && rText && pText !== rText) {
+      partsByAlias.set(alias, {
+        kind: 'shared_pair',
+        pText,
+        rText,
+        neededChars: Math.min(maxPerSource, pText.length + 1 + rText.length),
+        minChars: 3,
+      })
+    }
+    else {
+      const text = pText || rText
+      partsByAlias.set(alias, {
+        kind: 'single',
+        text,
+        neededChars: Math.min(maxPerSource, text.length),
+        minChars: 1,
+      })
+    }
+  }
+
+  const renderSharedPair = (pText: string, rText: string, cap: number): string | null => {
+    if (pText.length + 1 + rText.length <= cap) return `${pText}\n${rText}`
+    if (cap < 3) return null
+    const avail = cap - 1
+    let pCap = Math.min(pText.length, Math.floor(avail / 2))
+    let rCap = Math.min(rText.length, avail - pCap)
+    const slack = avail - pCap - rCap
+    if (slack > 0) {
+      if (pCap < pText.length) {
+        pCap += Math.min(slack, pText.length - pCap)
+      }
+      else if (rCap < rText.length) {
+        rCap += Math.min(slack, rText.length - rCap)
+      }
+    }
+    const pSlice = sliceSafeCodeUnits(pText, pCap).trim()
+    const rSlice = sliceSafeCodeUnits(rText, rCap).trim()
+    if (!pSlice || !rSlice) return null
+    return `${pSlice}\n${rSlice}`
+  }
+
+  // Enforce the shared total excerpt character budget fairly across all unique aliases.
+  const activeAliases = sortedAliases.filter(alias => partsByAlias.has(alias))
+  const totalNeededChars = activeAliases.reduce((sum, alias) => sum + partsByAlias.get(alias)!.neededChars, 0)
+  const finalCapByAlias = new Map<string, number>()
+
+  if (totalNeededChars <= remainingBudget) {
     for (const alias of activeAliases) {
-      boundedByAlias.set(alias, combinedByAlias.get(alias)!)
+      finalCapByAlias.set(alias, partsByAlias.get(alias)!.neededChars)
     }
   }
   else {
-    const perAliasFloor = Math.floor(remainingBudget / activeAliases.length)
-    if (perAliasFloor < 1) {
+    const totalMinRequired = activeAliases.reduce((sum, alias) => sum + partsByAlias.get(alias)!.minChars, 0)
+    if (remainingBudget < totalMinRequired) {
       return {
         ok: false,
         errorCode: 'generation_input_too_large',
         message: 'Shared source excerpt budget cannot accommodate all required sources',
       }
     }
-    const allocations = new Map<string, number>()
-    let allocated = 0
+    // Fair water-filling allocation respecting each alias's minChars and neededChars (<= maxPerSource).
     for (const alias of activeAliases) {
-      const len = combinedByAlias.get(alias)!.length
-      const share = Math.min(len, perAliasFloor)
-      allocations.set(alias, share)
-      allocated += share
+      finalCapByAlias.set(alias, partsByAlias.get(alias)!.minChars)
     }
-    let leftover = remainingBudget - allocated
-    if (leftover > 0) {
-      for (const alias of activeAliases) {
+    let leftover = remainingBudget - totalMinRequired
+    while (leftover > 0) {
+      const expandable = activeAliases.filter(alias => finalCapByAlias.get(alias)! < partsByAlias.get(alias)!.neededChars)
+      if (expandable.length === 0) break
+      const step = Math.max(1, Math.floor(leftover / expandable.length))
+      let progressed = false
+      for (const alias of expandable) {
         if (leftover <= 0) break
-        const len = combinedByAlias.get(alias)!.length
-        const current = allocations.get(alias)!
-        const cap = Math.min(len, maxPerSource)
-        if (current >= cap) continue
-        const extra = Math.min(leftover, cap - current)
-        allocations.set(alias, current + extra)
-        leftover -= extra
+        const current = finalCapByAlias.get(alias)!
+        const cap = partsByAlias.get(alias)!.neededChars
+        const extra = Math.min(step, leftover, cap - current)
+        if (extra > 0) {
+          finalCapByAlias.set(alias, current + extra)
+          leftover -= extra
+          progressed = true
+        }
       }
+      if (!progressed) break
     }
-    for (const alias of activeAliases) {
-      const sliced = sliceSafeCodeUnits(combinedByAlias.get(alias)!, allocations.get(alias)!).trim()
+  }
+
+  const boundedByAlias = new Map<string, string>()
+  for (const alias of activeAliases) {
+    const part = partsByAlias.get(alias)!
+    const cap = Math.min(maxPerSource, finalCapByAlias.get(alias)!)
+    if (part.kind === 'shared_pair') {
+      const joined = renderSharedPair(part.pText, part.rText, cap)
+      if (!joined) {
+        return {
+          ok: false,
+          errorCode: 'generation_input_too_large',
+          message: `Shared source excerpt budget cannot preserve both primary and retrieval evidence for ${alias}`,
+        }
+      }
+      boundedByAlias.set(alias, joined)
+    }
+    else {
+      const sliced = sliceSafeCodeUnits(part.text, cap).trim()
       if (!sliced) {
         return {
           ok: false,

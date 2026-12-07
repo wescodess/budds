@@ -1174,20 +1174,20 @@ export function buildLearnerBrief(
       lastPerformanceAgeMs: p.lastPerformanceAt === null ? null : Math.max(0, input.asOfUtcMs - p.lastPerformanceAt),
     }))
 
-  // Observations: deterministically merge/deduplicate by identity (preserving isRemedialBasis: true
-  // and scored status over pending_score/ungraded_formative independent of input order),
-  // sort by acceptedAt desc then identity asc.
+  // Observations: deterministically deduplicate by identity using an associative total order
+  // over unmutated inputs, then apply basisIdentities post-reduction so input order never matters.
   // Select causal basis first (even outside 30-day window), then newest 2 other primary within window, then newest 1 retrieval within window.
   const gradingRank = (status: 'ungraded_formative' | 'pending_score' | 'scored'): number =>
     status === 'scored' ? 2 : status === 'pending_score' ? 1 : 0
+  const basisIdentities = new Set<string>()
   const dedupedByIdentity = new Map<string, BuildLearnerBriefInput['observations'][number]>()
   for (const obs of input.observations) {
+    if (obs.isRemedialBasis) basisIdentities.add(obs.identity)
     const existing = dedupedByIdentity.get(obs.identity)
     if (!existing) {
       dedupedByIdentity.set(obs.identity, obs)
       continue
     }
-    const mergedBasis = Boolean(existing.isRemedialBasis || obs.isRemedialBasis)
     const obsRank = gradingRank(obs.gradingStatus)
     const existingRank = gradingRank(existing.gradingStatus)
     const obsWins = obsRank !== existingRank
@@ -1197,13 +1197,16 @@ export function buildLearnerBrief(
         : Boolean(obs.isRemedialBasis) !== Boolean(existing.isRemedialBasis)
           ? Boolean(obs.isRemedialBasis)
           : binaryCompare(canonicalLearnJson(obs), canonicalLearnJson(existing)) < 0
-    const winner = obsWins ? obs : existing
-    dedupedByIdentity.set(obs.identity, { ...winner, ...(mergedBasis ? { isRemedialBasis: true } : {}) })
+    if (obsWins) {
+      dedupedByIdentity.set(obs.identity, obs)
+    }
   }
-  const allUniqueObs = [...dedupedByIdentity.values()].sort((a, b) => {
-    if (b.acceptedAt !== a.acceptedAt) return b.acceptedAt - a.acceptedAt
-    return binaryCompare(a.identity, b.identity)
-  })
+  const allUniqueObs = [...dedupedByIdentity.values()]
+    .map(obs => basisIdentities.has(obs.identity) && !obs.isRemedialBasis ? { ...obs, isRemedialBasis: true } : obs)
+    .sort((a, b) => {
+      if (b.acceptedAt !== a.acceptedAt) return b.acceptedAt - a.acceptedAt
+      return binaryCompare(a.identity, b.identity)
+    })
 
   const selectedObs: BuildLearnerBriefInput['observations'][number][] = []
   const selectedIdentities = new Set<string>()
@@ -1389,9 +1392,14 @@ export function buildLearnerBrief(
     catch {
       return { ok: false, errorCode: 'remediation_context_unavailable', message: 'Remedial cause does not satisfy the frozen schema' }
     }
-    const priorPin = input.remediation.priorInstructionPin
-      ? learnMasteryPriorInstructionPinSchema.parse(input.remediation.priorInstructionPin)
-      : null
+    let priorPin: z.infer<typeof learnMasteryPriorInstructionPinSchema> | null = null
+    if (input.remediation.priorInstructionPin) {
+      const parsedPin = learnMasteryPriorInstructionPinSchema.safeParse(input.remediation.priorInstructionPin)
+      if (!parsedPin.success) {
+        return { ok: false, errorCode: 'remediation_context_unavailable', message: 'Prior instruction pin does not satisfy the frozen schema' }
+      }
+      priorPin = parsedPin.data
+    }
     const failedCaseId = priorPin?.applicationCaseRef ?? null
     const derived = deriveRemediationDirective({
       basisAlias: `basis_${sha256LearnHex(input.remediation.basisIdentity).slice(0, 12)}`,
@@ -1514,7 +1522,13 @@ export function buildLearnerBrief(
   }
 
   // Remediation overrides compact workload; expired calibration proofs downgrade to standard workload.
-  const rawWorkload = parseLearnContract(learnBriefWorkloadSchema, input.workload)
+  let rawWorkload: z.infer<typeof learnBriefWorkloadSchema>
+  try {
+    rawWorkload = parseLearnContract(learnBriefWorkloadSchema, input.workload)
+  }
+  catch {
+    return { ok: false, errorCode: 'candidate_invalid', message: 'Learner Brief workload does not satisfy the frozen schema' }
+  }
   let workload: LearnLearnerBrief['workload']
   if (input.purpose === 'remediation' && rawWorkload.treatment === 'calibration_compact') {
     workload = {
@@ -1642,7 +1656,13 @@ export function buildLearnerBrief(
     }
   }
 
-  const validated = validateLearnerBrief(candidateBrief)
+  let validated: LearnLearnerBrief
+  try {
+    validated = validateLearnerBrief(candidateBrief)
+  }
+  catch {
+    return { ok: false, errorCode: 'candidate_invalid', message: 'Assembled Learner Brief failed strict contract validation' }
+  }
   return {
     ok: true,
     brief: validated,
