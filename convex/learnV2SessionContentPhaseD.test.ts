@@ -5,6 +5,14 @@ import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
 import type { GenerateParams, GenerateResponse } from '../server/utils/ai-gateway'
+import type { retrieveLearnV2TargetedFolderEvidence } from '../server/utils/learn-v2-folder-evidence'
+import {
+  beginSessionContentGenerationInTx,
+  commitTreatmentSessionContentCandidateInTx,
+  leaseSessionContentGenerationInTx,
+  markSessionContentDispatchStartedInTx,
+} from './learnV2SessionContent'
+import type { InternalTeachingContinuationGuard } from './lib/learnV2TeachingSlice4Guards'
 import {
   LEARN_RICH_CONTENT_VERSION,
   type LearnRichContentBody,
@@ -55,6 +63,7 @@ const phaseDControl = vi.hoisted(() => ({
   canvasEnabled: false,
   responses: true,
   generateCompletionMock: vi.fn<(params: GenerateParams) => Promise<GenerateResponse>>(),
+  retrieveFolderEvidenceMock: vi.fn<typeof retrieveLearnV2TargetedFolderEvidence>(),
 }))
 
 vi.mock('./lib/learnV2TeachingEpochFlag', () => ({
@@ -99,6 +108,16 @@ vi.mock('../server/utils/ai-gateway', async (importOriginal) => {
   return {
     ...actual,
     generateCompletion: (params: GenerateParams) => phaseDControl.generateCompletionMock(params),
+  }
+})
+
+vi.mock('../server/utils/learn-v2-folder-evidence', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../server/utils/learn-v2-folder-evidence')>()
+  return {
+    ...actual,
+    retrieveLearnV2TargetedFolderEvidence: (
+      args: Parameters<typeof retrieveLearnV2TargetedFolderEvidence>[0],
+    ) => phaseDControl.retrieveFolderEvidenceMock(args),
   }
 })
 
@@ -509,6 +528,7 @@ async function seedPhaseDGraph(options: {
   assessmentPurpose?: 'measurement_cold' | 'measurement_delayed' | 'retained_transfer'
   withReservedCaseText?: string
   withCatalog?: boolean
+  withFolderDocumentPrimarySource?: boolean
 } = {}) {
   vi.stubEnv('LEARN_V2_ENABLED', 'true')
   vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
@@ -601,34 +621,85 @@ async function seedPhaseDGraph(options: {
 
     const primaryObjectiveId = objective2Id ?? objective1Id
 
-    const src1IdentityId = await ctx.db.insert('learnSourceIdentities', {
-      userId: OWNER.tokenIdentifier,
-      learningVoidId: voidId,
-      origin: 'user_url',
-      externalKey: 'https://physics.example.org/inertia-and-momentum',
-    })
-    const src1SnapshotId = await ctx.db.insert('learnSourceSnapshots', {
-      userId: OWNER.tokenIdentifier,
-      sourceIdentityId: src1IdentityId,
-      learningVoidId: voidId,
-      blueprintRevisionId,
-      revision: 1,
-      recordRevision: 1,
-      status: 'user_accepted',
-      effectiveStatus: 'user_accepted',
-      rightsStatus: 'permitted',
-      conflictStatus: 'clear',
-      createdAt: now,
-    })
-    const src1ExcerptId = await ctx.db.insert('learnSourceExcerpts', {
-      userId: OWNER.tokenIdentifier,
-      sourceSnapshotId: src1SnapshotId,
-      locator: 'ch:3:p:12',
-      excerpt: options.withSecondObjectiveAndPriorExposure
-        ? 'Newtonian inertia resists any velocity change unless a net external force acts on the body.'
-        : 'In an isolated system with zero net external force, total linear momentum is conserved across collisions; final shared speed equals summed initial momenta divided by combined mass.',
-      rightsStatus: 'permitted',
-    })
+    let src1IdentityId: Id<'learnSourceIdentities'>
+    let src1SnapshotId: Id<'learnSourceSnapshots'>
+    let src1ExcerptId: Id<'learnSourceExcerpts'>
+    if (options.withFolderDocumentPrimarySource && !options.withSecondObjectiveAndPriorExposure) {
+      const folderContentHash = 'f'.repeat(64)
+      const folderSourceRevision = `sha256:${folderContentHash}`
+      const folderR2Key = 'users/phase-d11/physics-momentum-notes.pdf'
+      const folderDocId = await ctx.db.insert('documents', {
+        userId: OWNER.tokenIdentifier,
+        folderId,
+        filename: 'physics-momentum-notes.pdf',
+        status: 'success',
+        fileSize: 4096,
+        r2Key: folderR2Key,
+        sourceType: 'file',
+        mimeType: 'application/pdf',
+        contentHash: folderContentHash,
+        sourceRevision: folderSourceRevision,
+      })
+      src1IdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: voidId,
+        origin: 'folder_document',
+        folderDocumentId: folderDocId,
+        externalKey: `folder-doc:${folderDocId}`,
+      })
+      src1SnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: OWNER.tokenIdentifier,
+        sourceIdentityId: src1IdentityId,
+        learningVoidId: voidId,
+        blueprintRevisionId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'unknown',
+        conflictStatus: 'clear',
+        contentHash: folderContentHash,
+        sourceRevision: folderSourceRevision,
+        objectKey: folderR2Key,
+        createdAt: now,
+      })
+      src1ExcerptId = await ctx.db.insert('learnSourceExcerpts', {
+        userId: OWNER.tokenIdentifier,
+        sourceSnapshotId: src1SnapshotId,
+        locator: 'folder:page:4',
+        rightsStatus: 'unknown',
+      })
+    }
+    else {
+      src1IdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: voidId,
+        origin: 'user_url',
+        externalKey: 'https://physics.example.org/inertia-and-momentum',
+      })
+      src1SnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: OWNER.tokenIdentifier,
+        sourceIdentityId: src1IdentityId,
+        learningVoidId: voidId,
+        blueprintRevisionId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        conflictStatus: 'clear',
+        createdAt: now,
+      })
+      src1ExcerptId = await ctx.db.insert('learnSourceExcerpts', {
+        userId: OWNER.tokenIdentifier,
+        sourceSnapshotId: src1SnapshotId,
+        locator: 'ch:3:p:12',
+        excerpt: options.withSecondObjectiveAndPriorExposure
+          ? 'Newtonian inertia resists any velocity change unless a net external force acts on the body.'
+          : 'In an isolated system with zero net external force, total linear momentum is conserved across collisions; final shared speed equals summed initial momenta divided by combined mass.',
+        rightsStatus: 'permitted',
+      })
+    }
     await ctx.db.insert('learnObjectiveSources', {
       userId: OWNER.tokenIdentifier,
       objectiveId: objective1Id,
@@ -1157,6 +1228,7 @@ beforeEach(() => {
   phaseDControl.canvasEnabled = false
   phaseDControl.responses = true
   phaseDControl.generateCompletionMock.mockReset()
+  phaseDControl.retrieveFolderEvidenceMock.mockReset()
 })
 
 afterEach(() => {
@@ -2469,5 +2541,853 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
     }))
     expect(offState.briefs).toHaveLength(0)
     expect(offState.content?.contentVersion).toBeUndefined()
+  })
+
+  test('10. P0-1: treatment *InTx dispatch requires frozen digests on Brief-backed jobs and commit never falls through to v1 or consumes Brief unverified', async () => {
+    const { t, graph } = await seedPhaseDGraph()
+    const treatmentStamp = {
+      version: 'learn-v2.teaching-execution.v1' as const,
+      kind: 'treatment' as const,
+      epochId: 'd11.test.epoch.v1',
+      digest: sha256LearnDigest({ epochId: 'd11.test.epoch.v1' }),
+    }
+    const treatmentGuard: InternalTeachingContinuationGuard = {
+      resolveInternal: () => ({ allowed: true, patch: { teachingExecutionRef: treatmentStamp } }),
+      hasPilotScope: () => false,
+    }
+
+    await t.run(async (ctx) => {
+      await ctx.db.patch(graph.voidId, { teachingExecutionRef: treatmentStamp })
+      await ctx.db.patch(graph.blueprintRevisionId, { teachingExecutionRef: treatmentStamp })
+      await ctx.db.patch(graph.planRevisionId, { teachingExecutionRef: treatmentStamp })
+      await ctx.db.patch(graph.sessionId, { teachingExecutionRef: treatmentStamp })
+      await ctx.db.patch(graph.jobId, { teachingExecutionRef: treatmentStamp })
+    })
+
+    const leased = await t.run(ctx => leaseSessionContentGenerationInTx(ctx, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      expectedRevision: 1,
+    }, treatmentGuard))
+    expect(leased.kind).toBe('leased')
+    if (leased.kind !== 'leased') throw new Error('Expected treatment lease')
+
+    const begun = await t.run(ctx => beginSessionContentGenerationInTx(ctx, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      leaseToken: leased.leaseToken,
+      expectedRevision: leased.revision,
+    }, treatmentGuard))
+    expect(begun.status).toBe('running')
+
+    const afterBegin = await t.run(async (ctx) => {
+      const job = (await ctx.db.get(graph.jobId))!
+      const brief = job.briefSnapshotId ? await ctx.db.get(job.briefSnapshotId) : null
+      return { job, brief }
+    })
+    expect(afterBegin.job.briefSnapshotId).toBeDefined()
+    expect(afterBegin.brief?.status).toBe('frozen')
+
+    // 1. markSessionContentDispatchStartedInTx MUST reject omitted Phase D digests when briefSnapshotId is set.
+    await expect(t.run(ctx => markSessionContentDispatchStartedInTx(ctx, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      leaseToken: leased.leaseToken,
+      expectedRevision: begun.revision,
+    }, treatmentGuard))).rejects.toThrow('Frozen providerRequestDigest is required before dispatch')
+
+    // 2. commitTreatmentSessionContentCandidateInTx MUST NEVER fall through to v1 publication or consume the frozen Brief!
+    const v1CandidateJson = JSON.stringify({
+      version: 'learn-v2.session-content.v1',
+      generatorVersion: 'legacy-v1-bypass-attempt',
+      assessmentRubric: STANDARD_RUBRIC,
+      blocks: [
+        { order: 0, kind: 'objective', content: 'Momentum objective', claimOrders: [0] },
+        { order: 1, kind: 'retrieval', content: 'Recall inertia', claimOrders: [0] },
+        { order: 2, kind: 'cold_attempt', content: 'Predict outcome', claimOrders: [0] },
+        { order: 3, kind: 'explanation', content: 'Momentum is conserved.', claimOrders: [0] },
+        { order: 4, kind: 'worked_example', content: 'Worked example', claimOrders: [0] },
+        { order: 5, kind: 'faded_example', content: 'Faded example', claimOrders: [0] },
+        { order: 6, kind: 'independent_application', content: 'Apply momentum', claimOrders: [0] },
+        { order: 7, kind: 'misconception_feedback', content: 'Common error', claimOrders: [0] },
+        { order: 8, kind: 'confidence_teach_back', content: 'Teach back', claimOrders: [0] },
+        { order: 9, kind: 'next_review', content: 'Next review', claimOrders: [0] },
+      ],
+      claims: [{
+        order: 0,
+        claim: 'Total linear momentum stays conserved in an isolated system.',
+        supportSourceSnapshotIds: [String(graph.primarySourceId)],
+      }],
+    })
+    const v1VerifierJson = JSON.stringify({
+      version: 'learn-v2.entailment.v2',
+      decisions: [{
+        claimOrder: 0,
+        sourceSnapshotId: String(graph.primarySourceId),
+        sourceExcerptId: String(graph.primaryExcerptId),
+        decision: 'entailed',
+        verifierVersion: 'learn-v2.entailment.v2',
+        confidence: 0.94,
+      }],
+    })
+
+    await expect(t.run(ctx => commitTreatmentSessionContentCandidateInTx(ctx, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      leaseToken: leased.leaseToken,
+      expectedRevision: begun.revision,
+      candidateJson: v1CandidateJson,
+      verifierDecisionsJson: v1VerifierJson,
+    }, treatmentGuard))).rejects.toThrow('Session-content lease unavailable')
+
+    const afterBypassAttempt = await t.run(async (ctx) => {
+      const contents = await ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', graph.sessionId))
+        .take(5)
+      const session = (await ctx.db.get(graph.sessionId))!
+      const brief = (await ctx.db.get(afterBegin.job.briefSnapshotId!))!
+      return { contents, session, brief }
+    })
+    expect(afterBypassAttempt.contents).toHaveLength(0)
+    expect(afterBypassAttempt.session.status).toBe('planned')
+    expect(afterBypassAttempt.brief.status).toBe('frozen')
+    expect(afterBypassAttempt.brief.sessionContentId).toBeUndefined()
+  })
+
+  test('11. P1-1: executes Phase D folder_document source end-to-end with exact D9 excerptDigest and rights promotion', async () => {
+    const { t, owner, graph } = await seedPhaseDGraph({ withFolderDocumentPrimarySource: true })
+    const fetchedFolderText = 'From live folder PDF: in an isolated collision with zero net external force, total linear momentum is conserved and final velocity equals total initial momentum divided by combined mass.'
+
+    phaseDControl.retrieveFolderEvidenceMock.mockImplementation(async (args) => {
+      expect(args.primary.sources).toHaveLength(1)
+      const alias = args.primary.sources[0]!.alias
+      return {
+        ok: true,
+        primaryExcerpts: new Map([[alias, fetchedFolderText]]),
+        retrievalExcerpts: new Map(),
+        totalCharsUsed: fetchedFolderText.length,
+        queries: { primary: 'momentum conservation', retrieval: null },
+      }
+    })
+
+    phaseDControl.generateCompletionMock.mockImplementation(async (params) => {
+      if (phaseDControl.generateCompletionMock.mock.calls.length === 1) {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string, excerpt: string }>
+        }
+        expect(payload.primarySources).toHaveLength(1)
+        expect(payload.primarySources[0]!.excerpt).toBe(fetchedFolderText)
+        const cand = makeStandardV2Candidate({
+          purpose: 'first_lesson',
+          workload: 'standard',
+          primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+          primarySourceAlias: payload.primarySources[0]!.alias,
+          retrievalStatus: 'not_applicable_no_prior_teaching',
+          variantTag: 'folderdoc',
+        })
+        return makeCompletionResponse('gen-folder-1', 'openrouter/anthropic/claude-d11-gen', JSON.stringify(cand))
+      }
+      return makeCompletionResponse('ver-folder-1', 'openrouter/anthropic/claude-d11-ver', buildPassingVerifierContentFromRequest(params))
+    })
+
+    const res = await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(res).toMatchObject({ status: 'ready' })
+    expect(phaseDControl.retrieveFolderEvidenceMock).toHaveBeenCalledTimes(1)
+    expect(phaseDControl.generateCompletionMock).toHaveBeenCalledTimes(2)
+
+    const persisted = await t.run(async (ctx) => {
+      const job = (await ctx.db.get(graph.jobId))!
+      const brief = (await ctx.db.get(job.briefSnapshotId!))!
+      const content = await ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', graph.sessionId))
+        .unique()
+      const evidenceReady = content
+        ? await isLearnV2ContentEvidenceReady(ctx, OWNER.tokenIdentifier, content, graph.voidId)
+        : false
+      return { job, brief, content, evidenceReady }
+    })
+    expect(persisted.job.status).toBe('succeeded')
+    expect(persisted.brief.status).toBe('consumed')
+    expect(persisted.content?.contentVersion).toBe(LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION)
+    expect(persisted.content?.verificationReceipt).toBeDefined()
+    expect(persisted.evidenceReady).toBe(true)
+
+    const projected = await owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: graph.sessionId,
+    })
+    expect(projected?.status).toBe('published')
+  })
+
+  test('12. P1-2: invalidateStaleBriefOnTerminalFailure records invalidatedAt + invalidationReason on failed Brief without invalidating unrelated sessions sharing sourceSnapshotPins[0]', async () => {
+    const { t, graph } = await seedPhaseDGraph()
+
+    // Create a sibling session B and consumed session C sharing the EXACT SAME primarySourceId (sourceSnapshotPins[0]).
+    const sibling = await t.run(async (ctx) => {
+      const now = Date.now()
+      const sessionBId = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: graph.planRevisionId,
+        primaryObjectiveId: graph.primaryObjectiveId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: now + 3_600_000,
+        scheduledEndAt: now + 5_400_000,
+        timezone: 'UTC',
+        placementKind: 'learning',
+        teachingPurpose: 'first_lesson',
+        followUpReason: 'initial_sequence',
+        workloadTreatment: 'standard',
+        effectiveDurationMinutes: 30,
+        originalEstimatedMinutes: 30,
+      })
+      const bindingB = buildSessionGenerationQueueBinding({
+        studySessionId: sessionBId,
+        blueprintRevisionId: graph.blueprintRevisionId,
+        studyPlanRevisionId: graph.planRevisionId,
+        primaryObjectiveId: graph.primaryObjectiveId,
+        sessionRevision: 1,
+        sourceSnapshotIds: [graph.primarySourceId],
+        purpose: 'first_lesson',
+        followUpReason: 'initial_sequence',
+        workloadTreatment: 'standard',
+        effectiveDurationMinutes: 30,
+        originalEstimatedMinutes: 30,
+        workloadProofAttemptId: null,
+        workloadProofDigest: null,
+        workloadExpiresAt: null,
+        basisAttemptId: null,
+      })
+      const jobBId = await ctx.db.insert('learnJobs', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: graph.voidId,
+        blueprintRevisionId: graph.blueprintRevisionId,
+        studyPlanRevisionId: graph.planRevisionId,
+        studySessionId: sessionBId,
+        type: 'session_content_generation',
+        status: 'queued',
+        revision: 1,
+        idempotencyKey: `d11-job-sibling-${sessionBId}`,
+        requestFingerprint: bindingB.queueInputDigest,
+        inputDigest: bindingB.queueInputDigest,
+        commandIntentDigest: bindingB.commandIntentDigest,
+        expectedVoidRevision: 2,
+        expectedBlueprintRecordRevision: 1,
+        expectedSessionRevision: 1,
+        attempts: 0,
+        dispatchSupportingSourceSnapshotIds: [graph.primarySourceId],
+        providerEnabled: true,
+        providerModel: 'openrouter/anthropic/claude-d11-gen',
+        providerPolicyVersion: 'learn-v2.session-content-provider.v1',
+        createdAt: now,
+        updatedAt: now,
+      })
+      return { sessionBId, jobBId }
+    })
+
+    // Freeze briefs for both session A (graph.jobId) and session B (sibling.jobBId).
+    const leaseA = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      expectedRevision: 1,
+    })
+    if (leaseA.kind !== 'leased') throw new Error('Expected lease A')
+    const beginA = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      leaseToken: leaseA.leaseToken,
+      expectedRevision: leaseA.revision,
+    })
+
+    const leaseB = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: sibling.jobBId,
+      expectedRevision: 1,
+    })
+    if (leaseB.kind !== 'leased') throw new Error('Expected lease B')
+    await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: sibling.jobBId,
+      leaseToken: leaseB.leaseToken,
+      expectedRevision: leaseB.revision,
+    })
+
+    // Terminalize session A with source_unavailable (e.g. transient fetch error).
+    await t.mutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      leaseToken: leaseA.leaseToken,
+      expectedRevision: beginA.revision,
+      reason: 'source_unavailable',
+      sessionStatus: 'blocked',
+      reconciliationState: 'not_required',
+    })
+
+    const afterTerm = await t.run(async (ctx) => {
+      const jobA = (await ctx.db.get(graph.jobId))!
+      const jobB = (await ctx.db.get(sibling.jobBId))!
+      const briefA = (await ctx.db.get(jobA.briefSnapshotId!))!
+      const briefB = (await ctx.db.get(jobB.briefSnapshotId!))!
+      const depsA = await ctx.db.query('learnLearnerBriefDependencies')
+        .withIndex('by_userId_and_briefSnapshotId', q => q.eq('userId', OWNER.tokenIdentifier).eq('briefSnapshotId', briefA._id))
+        .take(32)
+      const depsB = await ctx.db.query('learnLearnerBriefDependencies')
+        .withIndex('by_userId_and_briefSnapshotId', q => q.eq('userId', OWNER.tokenIdentifier).eq('briefSnapshotId', briefB._id))
+        .take(32)
+      return { jobA, jobB, briefA, briefB, depsA, depsB }
+    })
+
+    // Failed Brief A + its own deps ARE invalidated with invalidatedAt and invalidationReason.
+    expect(afterTerm.briefA.status).toBe('invalidated')
+    expect(afterTerm.briefA.invalidatedAt).toBeDefined()
+    expect(afterTerm.briefA.invalidationReason).toBe('source_dependency_purged')
+    expect(afterTerm.depsA.length).toBeGreaterThan(0)
+    expect(afterTerm.depsA.every(dep => dep.invalidatedAt !== undefined && dep.invalidationReason === 'source_dependency_purged')).toBe(true)
+
+    // Unrelated sibling Brief B, its dependencies, and its job remain completely untouched!
+    expect(afterTerm.briefB.status).toBe('frozen')
+    expect(afterTerm.briefB.invalidatedAt).toBeUndefined()
+    expect(afterTerm.briefB.invalidationReason).toBeUndefined()
+    expect(afterTerm.jobB.status).toBe('running')
+    expect(afterTerm.depsB.length).toBeGreaterThan(0)
+    expect(afterTerm.depsB.every(dep => dep.invalidatedAt === undefined)).toBe(true)
+  })
+
+  test('13. P1-3: hasActiveOpenTestOnlyCheckForSession ignores cancelled/submitted/pilot checks and fails closed on >16 open check overflow', async () => {
+    const { t, owner, graph } = await seedPhaseDGraph()
+
+    phaseDControl.generateCompletionMock.mockImplementation(async (params) => {
+      if (phaseDControl.generateCompletionMock.mock.calls.length === 1) {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return makeCompletionResponse('gen-p13-1', 'openrouter/anthropic/claude-d11-gen', JSON.stringify(makeStandardV2Candidate({
+          purpose: 'first_lesson',
+          workload: 'standard',
+          primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+          primarySourceAlias: payload.primarySources[0]!.alias,
+          retrievalStatus: 'not_applicable_no_prior_teaching',
+          variantTag: 'p13',
+        })))
+      }
+      return makeCompletionResponse('ver-p13-1', 'openrouter/anthropic/claude-d11-ver', buildPassingVerifierContentFromRequest(params))
+    })
+
+    const pub = await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(pub).toMatchObject({ status: 'ready' })
+
+    const makeOppDoc = async (
+      ctx: Parameters<Parameters<typeof t.run>[0]>[0],
+      opts: {
+        voidId: Id<'learningVoids'>
+        key: string
+        pilotScoped?: true
+        pilotLearnerCancelledAt?: number
+        withSubmission?: boolean
+      },
+    ) => {
+      const now = Date.now()
+      const caseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        caseKey: `p13-case-${opts.key}`,
+        scenarioFingerprint: sha256LearnDigest(`scen-${opts.key}`).slice(7),
+        solutionFingerprint: sha256LearnDigest(`sol-${opts.key}`).slice(7),
+        identityPolicyVersion: 'identity.v1',
+        usageClass: 'unknown',
+        createdAt: now,
+      })
+      const scoringBinding = {
+        kind: 'model' as const,
+        configurationId: 'p13-scorer',
+        configurationVersion: 'config.v1',
+        configurationDigest: 'a'.repeat(64),
+        requestedModel: 'openrouter/anthropic/claude-d11-scorer',
+        routingMode: 'legacy_auto' as const,
+        endpoint: null,
+        scorerVersion: 'learn-v2.mastery-scorer.v1',
+        promptVersion: 'prompt.v1',
+        responseSchemaVersion: 'verdict.v1',
+        parserVersion: 'parser.v1',
+        guardVersion: 'guard.v1',
+        thresholdVersion: 'threshold.v1',
+        thresholdPercent: 80 as const,
+        transitionVersion: 'learn-v2.mastery-transition.v1' as const,
+      }
+      const assessmentPins = {
+        kind: 'calibration' as const,
+        caseId,
+        promptDigest: sha256LearnDigest(`prompt-${opts.key}`),
+        assessmentContractVersion: STANDARD_RUBRIC.version,
+        assessmentContractDigest: sha256LearnDigest(STANDARD_RUBRIC),
+        supportManifestDigest: `support-${opts.key}`,
+      }
+      let submissionId: Id<'learnResponses'> | undefined
+      if (opts.withSubmission) {
+        const receiptId = await ctx.db.insert('learnResponseCommandReceipts', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          learningVoidId: opts.voidId,
+          idempotencyKeyHash: sha256LearnDigest(`rcpt-${opts.key}`),
+          requestDigest: sha256LearnDigest(`rcpt-${opts.key}`),
+          commandVersion: 'learn-v2.responses.v1',
+          result: { kind: 'rejected', reasonCode: 'placeholder' },
+          expiresAt: now + 86_400_000,
+          createdAt: now,
+        })
+        const oppPlaceholder = await ctx.db.insert('learnAssessmentOpportunities', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          createdAt: now,
+          scopeKind: 'v2',
+          learningVoidId: opts.voidId,
+          blueprintRevisionId: graph.blueprintRevisionId,
+          objectiveId: graph.primaryObjectiveId,
+          blueprintRecordRevision: 1,
+          assessmentContractVersion: STANDARD_RUBRIC.version,
+          assessmentContractDigest: sha256LearnDigest(STANDARD_RUBRIC),
+          depth: 'working',
+          contextPins: { kind: 'calibration' },
+          evidenceStatus: 'available',
+          delayedCheckId: `dc-sub-${opts.key}`,
+          purpose: { kind: 'calibration' as const },
+          assessmentPins,
+          scoringBinding,
+          phase: 'test_open',
+          revision: 1,
+          eligibilityPolicyVersion: 'eligibility.v1',
+          operationalEligibility: 'eligible',
+          dueAt: now - 10_000,
+          openAt: now - 10_000,
+          closeAt: now + 60_000,
+          checkSequence: 0,
+          originalSlot: true,
+        })
+        const exposureId = await ctx.db.insert('learnAssessmentExposures', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          createdAt: now,
+          learningVoidId: opts.voidId,
+          blueprintRevisionId: graph.blueprintRevisionId,
+          objectiveId: graph.primaryObjectiveId,
+          assessmentOpportunityId: oppPlaceholder,
+          purpose: 'calibration',
+          status: 'granted',
+          projectionDigest: sha256LearnDigest(`proj-${opts.key}`),
+          deliveryReceiptHash: sha256LearnDigest(`del-${opts.key}`),
+          serverTime: now,
+          policyVersion: 'learn-v2.calibration.v1',
+          provenanceVersion: 'learn-v2.calibration.v1',
+        })
+        submissionId = await ctx.db.insert('learnResponses', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          createdAt: now,
+          scopeKind: 'v2',
+          learningVoidId: opts.voidId,
+          blueprintRevisionId: graph.blueprintRevisionId,
+          objectiveId: graph.primaryObjectiveId,
+          blueprintRecordRevision: 1,
+          assessmentContractVersion: STANDARD_RUBRIC.version,
+          assessmentContractDigest: sha256LearnDigest(STANDARD_RUBRIC),
+          depth: 'working',
+          contextPins: { kind: 'calibration' },
+          payloadDigest: sha256LearnDigest(`payload-${opts.key}`),
+          confidence: 4,
+          bodyAvailability: 'available',
+          acceptedAt: now,
+          evidenceStatus: 'available',
+          assistanceSnapshot: {
+            policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+            state: 'unassisted',
+            assistanceRevision: 1,
+            substantiveHintUsedAt: null,
+            answerRevealedAt: null,
+            priorExposure: 'prospectively_unexposed',
+            outsideHelp: 'not_reported',
+            pasteObserved: false,
+            focusLossObserved: false,
+            instrumentationVersion: 'learn-v2.inst.v1',
+            instrumentationProvenance: 'server',
+          },
+          validitySnapshot: {
+            policyVersion: 'learn-v2.validity.v1',
+            status: 'valid',
+            measurementEligible: true,
+            masteryEligible: true,
+            exclusionReasons: [],
+          },
+          currentEligibility: 'eligible',
+          responseContractVersion: 'learn-v2.responses.v1',
+          disclosurePolicyVersion: 'learn-v2.disclosure.v1',
+          receiptId,
+          assessmentOpportunityId: oppPlaceholder,
+          assessmentPins,
+          scoringBinding,
+          deliveryGrantId: exposureId,
+          baselineEpoch: 'p13-epoch',
+          flow: 'v2_today',
+        })
+        await ctx.db.patch(oppPlaceholder, { submissionId })
+        return oppPlaceholder
+      }
+      return await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        ...(opts.pilotScoped ? { pilotScoped: true as const } : {}),
+        ...(opts.pilotLearnerCancelledAt !== undefined ? { pilotLearnerCancelledAt: opts.pilotLearnerCancelledAt } : {}),
+        scopeKind: 'v2',
+        learningVoidId: opts.voidId,
+        blueprintRevisionId: graph.blueprintRevisionId,
+        objectiveId: graph.primaryObjectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: STANDARD_RUBRIC.version,
+        assessmentContractDigest: sha256LearnDigest(STANDARD_RUBRIC),
+        depth: 'working',
+        contextPins: { kind: 'calibration' },
+        evidenceStatus: 'available',
+        delayedCheckId: `dc-${opts.key}`,
+        purpose: { kind: 'calibration' as const },
+        assessmentPins,
+        scoringBinding,
+        phase: 'test_open',
+        revision: 1,
+        eligibilityPolicyVersion: 'eligibility.v1',
+        operationalEligibility: 'eligible',
+        dueAt: now - 10_000,
+        openAt: now - 10_000,
+        closeAt: now + 60_000,
+        checkSequence: 0,
+        originalSlot: true,
+      })
+    }
+
+    // Subcase A: cancelled, submitted, and pilotScoped test_open rows MUST NOT trigger activeTestOpen!
+    await t.run(async (ctx) => {
+      await makeOppDoc(ctx, { voidId: graph.voidId, key: 'cancelled', pilotLearnerCancelledAt: Date.now() })
+      await makeOppDoc(ctx, { voidId: graph.voidId, key: 'pilot', pilotScoped: true })
+      await makeOppDoc(ctx, { voidId: graph.voidId, key: 'submitted', withSubmission: true })
+    })
+    // Bypass outer help-admission middleware & D5 watermark check so getSessionContent directly exercises projectPhaseDV2SessionContentForOwner -> hasActiveOpenTestOnlyCheckForSession!
+    phaseDControl.enabled = false
+    phaseDControl.responses = false
+    const projClean = await owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: graph.sessionId,
+    })
+    expect(projClean?.status).toBe('published')
+    if (!projClean || projClean.status !== 'published' || !('formativeStage' in projClean)) {
+      throw new Error('Expected published v2 projection')
+    }
+    expect(projClean.formativeStage?.activeTestOpen).toBe(false)
+
+    // Subcase B: overflow (>16 non-pilot uncancelled open rows even on an unrelated void) MUST fail closed -> activeTestOpen: true!
+    const otherVoidId = await t.run(async (ctx) => {
+      const now = Date.now()
+      const otherVoid = await ctx.db.insert('learningVoids', {
+        userId: OWNER.tokenIdentifier,
+        folderId: graph.folderId,
+        title: 'Other Void',
+        status: 'scheduled',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      for (let i = 0; i < 17; i++) {
+        await makeOppDoc(ctx, { voidId: otherVoid, key: `overflow-${i}` })
+      }
+      return otherVoid
+    })
+    expect(otherVoidId).toBeDefined()
+    const projOverflow = await owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: graph.sessionId,
+    })
+    expect(projOverflow?.status).toBe('published')
+    if (!projOverflow || projOverflow.status !== 'published' || !('formativeStage' in projOverflow)) {
+      throw new Error('Expected published v2 projection under overflow')
+    }
+    expect(projOverflow.formativeStage?.activeTestOpen).toBe(true)
+    expect(projOverflow.withheldSurfaces?.some(s => s.reasonCode === 'test_open')).toBe(true)
+    phaseDControl.enabled = true
+    phaseDControl.responses = true
+  })
+
+  test('14. P1-4 & P3-3: enforces evidence readiness when teachingAvailability is undefined, rejects >8 claim supports, and fails closed on in-place block.content tampering', async () => {
+    const { t, owner, graph } = await seedPhaseDGraph()
+
+    phaseDControl.generateCompletionMock.mockImplementation(async (params) => {
+      if (phaseDControl.generateCompletionMock.mock.calls.length === 1) {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return makeCompletionResponse('gen-p14-1', 'openrouter/anthropic/claude-d11-gen', JSON.stringify(makeStandardV2Candidate({
+          purpose: 'first_lesson',
+          workload: 'standard',
+          primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+          primarySourceAlias: payload.primarySources[0]!.alias,
+          retrievalStatus: 'not_applicable_no_prior_teaching',
+          variantTag: 'p14',
+        })))
+      }
+      return makeCompletionResponse('ver-p14-1', 'openrouter/anthropic/claude-d11-ver', buildPassingVerifierContentFromRequest(params))
+    })
+
+    const pub = await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(pub).toMatchObject({ status: 'ready' })
+
+    const published = await t.run(async (ctx) => {
+      const content = (await ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', graph.sessionId))
+        .unique())!
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', content._id))
+        .take(16)
+      const claims = await ctx.db.query('sessionContentClaims')
+        .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', content._id))
+        .take(16)
+      const session = (await ctx.db.get(graph.sessionId))!
+      return { content, blocks, claims, session }
+    })
+
+    // Part A (P3-3): In-place block.content tampering fails isLearnV2ContentEvidenceReady, getSessionContent, and startStudySession!
+    const targetBlock = published.blocks[0]!
+    const originalBlockContent = targetBlock.content!
+    await t.run(ctx => ctx.db.patch(targetBlock._id, {
+      content: `${originalBlockContent} [TAMPERED IN PLACE]`,
+    }))
+
+    expect(await t.run(async (ctx) => {
+      const content = (await ctx.db.get(published.content._id))!
+      return await isLearnV2ContentEvidenceReady(ctx, OWNER.tokenIdentifier, content, graph.voidId)
+    })).toBe(false)
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: graph.sessionId,
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'admission_authority_invalid',
+      authorityReasonCodes: ['own_evidence_unavailable'],
+      blocks: [],
+      claims: [],
+      supports: [],
+    })
+    // Also verify projectPhaseDV2SessionContentForOwner directly returns null when D5 admission is bypassed.
+    phaseDControl.enabled = false
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: graph.sessionId,
+    })).toBeNull()
+    phaseDControl.enabled = true
+    await expect(owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: graph.sessionId,
+      expectedSessionRevision: published.session.revision,
+      expectedContentRevision: published.content.revision,
+      idempotencyKey: 'p33-tampered-start',
+    })).rejects.toThrow('Published session content evidence is unavailable')
+
+    // Restore block.content to verify clean baseline again.
+    await t.run(ctx => ctx.db.patch(targetBlock._id, { content: originalBlockContent }))
+    expect(await t.run(async (ctx) => {
+      const content = (await ctx.db.get(published.content._id))!
+      return await isLearnV2ContentEvidenceReady(ctx, OWNER.tokenIdentifier, content, graph.voidId)
+    })).toBe(true)
+
+    // Part B (P1-4): Unset teachingAvailability + verification pins (legacy-shaped v2 row) with >8 claim supports fails closed!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(published.content._id, {
+        teachingAvailability: undefined,
+        verificationReceipt: undefined,
+        surfaceManifestDigest: undefined,
+        verifierRequestDigest: undefined,
+      })
+      const targetClaim = published.claims[0]!
+      for (let i = 0; i < 8; i++) {
+        await ctx.db.insert('learnClaimSupports', {
+          userId: OWNER.tokenIdentifier,
+          sessionContentClaimId: targetClaim._id,
+          sourceExcerptId: graph.primaryExcerptId,
+          sourceSnapshotId: graph.primarySourceId,
+          entailment: 'entailed',
+          verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+          confidence: 0.91,
+          conflictStatus: 'clear',
+          evidenceStatus: 'evidence_available',
+        })
+      }
+    })
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: graph.sessionId,
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'admission_authority_invalid',
+      authorityReasonCodes: ['own_evidence_unavailable'],
+      blocks: [],
+      claims: [],
+      supports: [],
+    })
+    phaseDControl.enabled = false
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: graph.sessionId,
+    })).toBeNull()
+    phaseDControl.enabled = true
+    await expect(owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: graph.sessionId,
+      expectedSessionRevision: published.session.revision,
+      expectedContentRevision: published.content.revision,
+      idempotencyKey: 'p14-undef-avail-overflow-supports',
+    })).rejects.toThrow('Published session content evidence is unavailable')
+  })
+
+  test('15. P2-1, P2-2, P3-1, P3-2: pre-dispatch blocked retry, real case docs in compare, calibration_credit_expired preservation, and lease expiry reconciliation_required', async () => {
+    // Subcase A (P2-1): Pre-dispatch blocked Phase D job retries cleanly without triggering shortcut_forbidden!
+    const preBlocked = await seedPhaseDGraph()
+    const lPre = await preBlocked.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: preBlocked.graph.jobId,
+      expectedRevision: 1,
+    })
+    if (lPre.kind !== 'leased') throw new Error('Expected pre-dispatch lease')
+    const bPre = await preBlocked.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: preBlocked.graph.jobId,
+      leaseToken: lPre.leaseToken,
+      expectedRevision: lPre.revision,
+    })
+    // Terminalize pre-dispatch (no providerRequestDigest) with status 'blocked' (e.g. generation_input_too_large -> Brief remains frozen!).
+    await preBlocked.t.mutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: preBlocked.graph.jobId,
+      leaseToken: lPre.leaseToken,
+      expectedRevision: bPre.revision,
+      reason: 'generation_input_too_large',
+      sessionStatus: 'blocked',
+      reconciliationState: 'not_required',
+    })
+    const preBlockedState = await preBlocked.t.run(async (ctx) => ({
+      job: (await ctx.db.get(preBlocked.graph.jobId))!,
+      session: (await ctx.db.get(preBlocked.graph.sessionId))!,
+    }))
+    expect(preBlockedState.job.status).toBe('blocked')
+    expect(preBlockedState.job.providerRequestDigest).toBeUndefined()
+    const retryPreBlocked = await preBlocked.owner.mutation(api.learnV2SessionContent.retrySessionContentGeneration, {
+      studySessionId: preBlocked.graph.sessionId,
+      expectedSessionRevision: preBlockedState.session.revision,
+      idempotencyKey: 'p21-pre-dispatch-blocked-retry',
+    })
+    expect(retryPreBlocked.status).toBe('pending')
+
+    // Subcase B (P2-2): measurementItemAdapters.compare receives real Doc<'learnAssessmentCases'> records from action & commit!
+    const holdout = await seedPhaseDGraph({
+      withReservedCaseText: 'Reserved spring pendulum harmonic oscillation benchmark.',
+    })
+    const observedCorpora: Array<Array<Record<string, unknown>>> = []
+    const compareSpy = vi.spyOn(measurementItemAdapters, 'compare').mockImplementation(async (args) => {
+      observedCorpora.push(args.corpus as unknown as Array<Record<string, unknown>>)
+      return { decision: 'pass', coverage: 'complete', reasonCode: 'disjoint' }
+    })
+    phaseDControl.generateCompletionMock.mockReset()
+    phaseDControl.generateCompletionMock.mockImplementation(async (params) => {
+      if (phaseDControl.generateCompletionMock.mock.calls.length === 1) {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return makeCompletionResponse('gen-p22-1', 'openrouter/anthropic/claude-d11-gen', JSON.stringify(makeStandardV2Candidate({
+          purpose: 'first_lesson',
+          workload: 'standard',
+          primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+          primarySourceAlias: payload.primarySources[0]!.alias,
+          retrievalStatus: 'not_applicable_no_prior_teaching',
+          variantTag: 'p22',
+        })))
+      }
+      return makeCompletionResponse('ver-p22-1', 'openrouter/anthropic/claude-d11-ver', buildPassingVerifierContentFromRequest(params))
+    })
+    await holdout.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: holdout.graph.jobId,
+      expectedRevision: 1,
+    })
+    // Both action-side AND commit-side compare calls received identical real Doc<'learnAssessmentCases'> rows (not summary casts)!
+    expect(observedCorpora.length).toBeGreaterThanOrEqual(2)
+    expect(observedCorpora[0]).toEqual(observedCorpora[1])
+    for (const corpus of observedCorpora) {
+      expect(corpus).toHaveLength(1)
+      expect(typeof corpus[0]!._id).toBe('string')
+      expect(typeof corpus[0]!._creationTime).toBe('number')
+      expect(corpus[0]!.userId).toBe(OWNER.tokenIdentifier)
+      expect(corpus[0]!.caseKey).toBe('reserved_measurement_case_1')
+      expect(corpus[0]!.usageClass).toBe('measurement_reserved')
+    }
+    compareSpy.mockRestore()
+
+    // Subcase C (P3-1): Expired calibration credit after Brief freeze preserves calibration_credit_expired in getSessionContentGenerationInput!
+    const compact = await seedPhaseDGraph({ withCompactCalibration: true, compactExpired: false })
+    const lComp = await compact.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: compact.graph.jobId,
+      expectedRevision: 1,
+    })
+    if (lComp.kind !== 'leased') throw new Error('Expected compact lease')
+    const bComp = await compact.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: compact.graph.jobId,
+      leaseToken: lComp.leaseToken,
+      expectedRevision: lComp.revision,
+    })
+    // Advance clock past calibration credit TTL while lease is still kept valid!
+    const futureNow = BASE_NOW + LEARN_V2_CALIBRATION_CREDIT_TTL_MS + 120_000
+    vi.setSystemTime(futureNow)
+    await compact.t.run(ctx => ctx.db.patch(compact.graph.jobId, { leaseExpiresAt: futureNow + 60_000 }))
+    await expect(compact.t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: compact.graph.jobId,
+      leaseToken: lComp.leaseToken,
+      expectedRevision: bComp.revision,
+    })).rejects.toThrow('calibration_credit_expired')
+
+    // Subcase D (P3-2): leaseSessionContentGeneration on an expired running Phase D job blocks with reconciliation_required & moves session to blocked!
+    vi.setSystemTime(BASE_NOW)
+    const expLease = await seedPhaseDGraph()
+    const lExp = await expLease.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: expLease.graph.jobId,
+      expectedRevision: 1,
+    })
+    if (lExp.kind !== 'leased') throw new Error('Expected lease')
+    const bExp = await expLease.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: expLease.graph.jobId,
+      leaseToken: lExp.leaseToken,
+      expectedRevision: lExp.revision,
+    })
+    vi.setSystemTime(BASE_NOW + 6 * 60_000)
+    const leaseExpiredResult = await expLease.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: expLease.graph.jobId,
+      expectedRevision: bExp.revision,
+    })
+    expect(leaseExpiredResult).toEqual({ kind: 'blocked' })
+    const afterExpLease = await expLease.t.run(async (ctx) => ({
+      job: (await ctx.db.get(expLease.graph.jobId))!,
+      session: (await ctx.db.get(expLease.graph.sessionId))!,
+    }))
+    expect(afterExpLease.job.status).toBe('blocked')
+    expect(afterExpLease.job.terminalReason).toBe('reconciliation_required')
+    expect(afterExpLease.job.reconciliationState).toBe('required')
+    expect(afterExpLease.session.status).toBe('blocked')
+    expect(afterExpLease.session.auditReasonCode).toBe('reconciliation_required')
   })
 })

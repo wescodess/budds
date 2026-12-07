@@ -110,6 +110,7 @@ export async function readLearnV2ContentEvidenceSources(
           || !block.content?.trim()
           || !block.richBodyJson?.trim()
           || !block.canonicalTextDigest?.trim()
+          || sha256LearnDigest(block.content) !== block.canonicalTextDigest
           || block.provenanceTier !== 'T0_accepted_evidence'
         ) {
           return null
