@@ -1305,6 +1305,7 @@ learnJobs [owner]
   adaptiveThreadId -> learningThreads
   assessmentOpportunityId -> learnAssessmentOpportunities
   blueprintRevisionId -> learnBlueprintRevisions
+  briefSnapshotId -> learnLearnerBriefSnapshots
   dispatchSupportingSourceSnapshotIds -> learnSourceSnapshots
   familyId -> learnMeasurementFamilies
   followUpJobId -> learnJobs
@@ -1314,6 +1315,37 @@ learnJobs [owner]
   studyPlanRevisionId -> studyPlanRevisions
   studySessionId -> studySessions
   submissionId -> learnResponses
+learnLearnerBriefDependencies [owner]
+  briefSnapshotId -> learnLearnerBriefSnapshots
+  generationJobId -> learnJobs
+  learningVoidId -> learningVoids
+  preferenceId -> learningThreadPreferences
+  sessionContentId -> sessionContent
+  sourceExcerptId -> learnSourceExcerpts
+  sourceSnapshotId -> learnSourceSnapshots
+  studySessionId -> studySessions
+  submissionId -> learnResponses
+  threadId -> learningThreads
+learnLearnerBriefSnapshots [owner]
+  basisAttemptId -> masteryAttempts
+  basisSubmissionId -> learnResponses
+  blueprintRevisionId -> learnBlueprintRevisions
+  calibrationProofAttemptId -> masteryAttempts
+  generationJobId -> learnJobs
+  learningVoidId -> learningVoids
+  originatingActivityId -> learningThreadActivities
+  originatingThreadId -> learningThreads
+  primaryObjectiveId -> learnObjectives
+  retrievalObjectiveId -> learnObjectives
+  retrievalPriorExposureId -> learnAssessmentExposures
+  selectedPins.observationSubmissionIds -> learnResponses
+  selectedPins.preferencePins.preferenceId -> learningThreadPreferences
+  selectedPins.priorContentPins.sessionContentId -> sessionContent
+  selectedPins.sourceSnapshotPins.excerptId -> learnSourceExcerpts
+  selectedPins.sourceSnapshotPins.sourceSnapshotId -> learnSourceSnapshots
+  sessionContentId -> sessionContent
+  studyPlanRevisionId -> studyPlanRevisions
+  studySessionId -> studySessions
 learnLifecycleReceipts [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   learningVoidId -> learningVoids
@@ -1630,10 +1662,12 @@ learnResponseSlots [owner]
   contextPins.studyPlanRevisionId -> studyPlanRevisions
   contextPins.studySessionId -> studySessions
   deliveryExposureId -> learnAssessmentExposures
+  feedbackDeliveryExposureId -> learnAssessmentExposures
   learningVoidId -> learningVoids
   objectiveId -> learnObjectives
   practiceAssistance.lastAuthorizationId -> learnAssessmentExposures
   submissionId -> learnResponses
+  targetObjectiveId -> learnObjectives
   threadId -> learningThreads
 learnResponses [owner]
   activityId -> learningThreadActivities
@@ -1692,7 +1726,9 @@ learnSeparationProofs [owner]
   teaching.artifactId -> sessionContentBlocks
   teaching.lineageId -> learnArtifactLineages
 learnSessionStates [owner]
+  activeBriefSnapshotId -> learnLearnerBriefSnapshots
   assessmentOpportunityId -> learnAssessmentOpportunities
+  basisAttemptId -> masteryAttempts
   canvasColdCheckId -> learnAssessmentOpportunities
   carriedPlanRevisionId -> studyPlanRevisions
   primaryObjectiveId -> learnObjectives
@@ -1875,14 +1911,17 @@ searchReservations [owner]
 sessionContent [owner]
   assessmentOpportunityId -> learnAssessmentOpportunities
   blueprintRevisionId -> learnBlueprintRevisions
+  briefSnapshotId -> learnLearnerBriefSnapshots
   objectiveId -> learnObjectives
   pilotSpaceId -> learningVoids
   studyPlanRevisionId -> studyPlanRevisions
   studySessionId -> studySessions
 sessionContentBlocks [owner]
   sessionContentId -> sessionContent
+  targetObjectiveId -> learnObjectives
 sessionContentClaims [owner]
   sessionContentId -> sessionContent
+  targetObjectiveId -> learnObjectives
 studyPlanRevisions [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   learningVoidId -> learningVoids
@@ -1898,10 +1937,14 @@ studyPlans [owner]
   reflowAuthority.headRevisionId -> studyPlanRevisions
   reflowAuthority.legacyParentRevisionId -> studyPlanRevisions
 studySessionRetrievalObjectives [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
   objectiveId -> learnObjectives
+  priorDeliveryExposureId -> learnAssessmentExposures
   studySessionId -> studySessions
 studySessions [owner]
+  activeBriefSnapshotId -> learnLearnerBriefSnapshots
   assessmentOpportunityId -> learnAssessmentOpportunities
+  basisAttemptId -> masteryAttempts
   canvasColdCheckId -> learnAssessmentOpportunities
   carriedPlanRevisionId -> studyPlanRevisions
   primaryObjectiveId -> learnObjectives

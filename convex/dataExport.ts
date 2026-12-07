@@ -9,7 +9,7 @@ import { personalExportResponseContext, privateFields } from './lib/learnV2Respo
 import { requireAuth } from './lib/auth'
 import { createLiveFolderChecker, filterLiveFolders, getLiveFolder } from './lib/folderAncestry'
 import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
-import { PERSONAL_EXPORT_COLLECTIONS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
 import { personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } from './lib/learnV2PersonalExportPage'
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
 import { publicTask } from './lib/publicTask'
@@ -66,11 +66,14 @@ export const getExportMetadata = pilotQuery({
         && (collection !== 'learnSeparationProofs' || LEARN_MEASUREMENT_CAPABILITIES.responses))
     const progressionCollections = (Object.keys(PROGRESSION_EXPORT_FLAGS) as (keyof typeof PROGRESSION_EXPORT_FLAGS)[])
       .filter(collection => userRow?.[PROGRESSION_EXPORT_FLAGS[collection]] === true)
+    const teachingBriefCollections = (Object.keys(TEACHING_BRIEF_EXPORT_FLAGS) as (keyof typeof TEACHING_BRIEF_EXPORT_FLAGS)[])
+      .filter(collection => userRow?.[TEACHING_BRIEF_EXPORT_FLAGS[collection]] === true)
 
     return {
       userId,
       ...(pilotCollections.length ? { pilotCollections } : {}),
       ...(progressionCollections.length ? { progressionCollections } : {}),
+      ...(teachingBriefCollections.length ? { teachingBriefCollections } : {}),
       user: userRow
         ? {
             name: userRow.name,
@@ -305,8 +308,10 @@ export const getUserDataPage = pilotQuery({
         const result = await ordinaryPage('learnActivityOverrides')
         return { ...result, page: result.page.map(({ consumedDecisionId: _decisionId, ...row }) => row) }
       }
-      case 'learningThreadPreferences':
-        return await ordinaryPage('learningThreadPreferences')
+      case 'learningThreadPreferences': {
+        const result = await ordinaryPage('learningThreadPreferences')
+        return { ...result, page: result.page.map(({ hasLearnerBriefDependencies: _briefDeps, ...row }) => row) }
+      }
       case 'learningThreadPromotionProposals':
         return await ordinaryPage('learningThreadPromotionProposals')
       case 'learnActivityEvents': {

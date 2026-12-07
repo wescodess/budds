@@ -21,6 +21,8 @@ import { sourceSupportsGeneration } from './lib/learnV2BackingSource'
 import { appendLearnMeasurementFact, nextLearnMeasurementSourceSequence } from './lib/learnV2MeasurementFacts'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_PROGRESSION_COLLECTIONS } from '../shared/learn-v2-progression-storage-manifest'
+import { LEARN_TEACHING_BRIEF_COLLECTIONS } from '../shared/learn-v2-teaching-storage-manifest'
+import { invalidateLearnerBriefDependenciesBatch } from './lib/learnV2LearnerBriefInvalidation'
 
 // This deliberately stays below the account-deletion batch. Folder deletion
 // only has live lifecycle producers today; later producers must add their
@@ -78,6 +80,12 @@ export const purgeResponseCopies = internalMutation({
     if (response.scopeKind === 'v2' && hasStoredPilotScope(response) && await isRetiringPilot(ctx, { learningVoidId: response.learningVoidId }, args.userId)) return
     const now = Date.now()
     if (!args.phase) {
+      if (response.hasLearnerBriefDependencies) {
+        if (await invalidateLearnerBriefDependenciesBatch(ctx, args.userId, { kind: 'response', id: response._id }, 'response_dependency_purged', now)) {
+          await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeResponseCopies, args)
+          return
+        }
+      }
       const bodies = await ctx.db.query('learnResponseBodies').withIndex('by_userId_and_submissionId', q => q.eq('userId', args.userId).eq('submissionId', response._id)).take(BATCH_SIZE)
       await removeRows(ctx, bodies)
       if (response.bodyAvailability !== 'purged') {
@@ -290,7 +298,18 @@ export const purgeContentCopies = internalMutation({
       if (marker?.retirement) return
       if (marker && content.status === 'published' && content.assessmentRubricSnapshot !== undefined) await revokePilotEvidence(ctx, marker)
     }
-    await ctx.db.patch(content._id, { assessmentRubricSnapshot: undefined })
+    await ctx.db.patch(content._id, {
+      assessmentRubricSnapshot: undefined,
+      verificationReceipt: undefined,
+      surfaceManifestDigest: undefined,
+      verifierRequestDigest: undefined,
+    })
+    if (!args.phase && content.hasLearnerBriefDependencies) {
+      if (await invalidateLearnerBriefDependenciesBatch(ctx, args.userId, { kind: 'session_content', id: content._id }, 'content_dependency_changed')) {
+        await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeContentCopies, args)
+        return
+      }
+    }
     if (args.phase === 'activities') {
       const page = await ctx.db.query('learningThreadActivities').withIndex('by_userId_and_sessionContentId_and_updatedAt', q => q.eq('userId', args.userId).eq('sessionContentId', content._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
       for (const activity of page.page) await redactActivityCopies(ctx, activity)
@@ -298,7 +317,14 @@ export const purgeContentCopies = internalMutation({
       return
     }
     const page = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.userId).eq('sessionContentId', content._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
-    for (const block of page.page) await ctx.db.patch(block._id, { content: undefined, claimOrdersJson: undefined })
+    for (const block of page.page) await ctx.db.patch(block._id, {
+      content: undefined,
+      claimOrdersJson: undefined,
+      richBodyJson: undefined,
+      bindingManifestJson: undefined,
+      fadedPracticeJson: undefined,
+      canonicalTextDigest: undefined,
+    })
     await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeContentCopies, { ...args, phase: page.isDone ? 'activities' : undefined, cursor: page.isDone ? undefined : page.continueCursor })
   },
 })
@@ -451,13 +477,25 @@ async function deleteProgressionVoidBatch(
   return false
 }
 
+async function deleteTeachingBriefVoidBatch(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>) {
+  for (const table of LEARN_TEACHING_BRIEF_COLLECTIONS) {
+    const rows = await ctx.db.query(table)
+      .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId))
+      .take(BATCH_SIZE)
+    if (await removeRows(ctx, rows)) return true
+  }
+  return false
+}
+
 async function deleteVoidFoundation(
   ctx: MutationCtx,
   userId: string,
   learningVoidId: Id<'learningVoids'>,
   hasTodayAuthorities?: true,
   hasProgressionRecords?: boolean,
+  hasTeachingBriefRecords?: boolean,
 ) {
+  if (hasTeachingBriefRecords && await deleteTeachingBriefVoidBatch(ctx, userId, learningVoidId)) return true
   if (hasProgressionRecords && await deleteProgressionVoidBatch(ctx, userId, learningVoidId)) return true
   if (await deleteMeasurementVoidBatch(ctx, userId, learningVoidId, hasTodayAuthorities)) return true
 
@@ -713,6 +751,7 @@ export const deleteFolderFoundation = internalMutation({
         learningVoid._id,
         learningVoid.hasTodayAuthorities,
         learningVoid.hasProgressionRecords === true || learningVoid.replacementGuardRevision !== undefined,
+        learningVoid.hasTeachingBriefRecords === true,
       )
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.deleteFolderFoundation, args)
       return { deleted: 1, hasMore: true }
@@ -723,6 +762,9 @@ export const deleteFolderFoundation = internalMutation({
 })
 
 async function purgeExcerpt(ctx: MutationCtx, excerpt: Doc<'learnSourceExcerpts'>) {
+  if (excerpt.hasLearnerBriefDependencies) {
+    if (await invalidateLearnerBriefDependenciesBatch(ctx, excerpt.userId, { kind: 'source_excerpt', id: excerpt._id }, 'source_dependency_purged')) return true
+  }
   if (await purgeResponseSourceBatch(ctx, excerpt.userId, { kind: 'excerpt', id: excerpt._id })) return true
 
   const supportsWithoutStatus = await ctx.db.query('learnClaimSupports')
@@ -829,6 +871,12 @@ export const purgeSourceEvidence = internalMutation({
       return { pending: true }
     }
     for (const snapshot of snapshots) {
+      if (snapshot.hasLearnerBriefDependencies) {
+        if (await invalidateLearnerBriefDependenciesBatch(ctx, args.userId, { kind: 'source_snapshot', id: snapshot._id }, 'source_dependency_purged')) {
+          await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
+          return { pending: true }
+        }
+      }
       if (snapshot.hasReadinessSnapshots) {
         const snapshotSources = await ctx.db.query('learnReadinessSnapshotSources')
           .withIndex('by_userId_and_sourceSnapshotId_and_invalidatedAt', q => q

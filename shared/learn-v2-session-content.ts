@@ -1,9 +1,38 @@
 import { LearnInputValidationError } from './learn-v2-errors'
 import type { LearnV2AssessmentContract } from './learn-v2-blueprint'
 import { z } from 'zod'
-import { learnDigestSchema, learnIdSchema, learnVersionSchema, parseLearnContract } from './learn-v2-responses'
+import {
+  learnDigestSchema,
+  learnIdSchema,
+  learnRevisionSchema,
+  learnTimestampSchema,
+  learnVersionSchema,
+  parseLearnContract,
+} from './learn-v2-responses'
+import type { LearnTeachingSurfaceRole } from './learn-v2-formative'
 import { learnAssessmentPurposeSchema } from './learn-v2-delayed-check'
 import { learnMeasurementItemPinsSchema } from './learn-v2-measurement'
+import {
+  LEARN_RICH_CONTENT_LIMITS,
+  LEARN_RICH_CONTENT_VERSION,
+  canonicalLearnRichContentText,
+  hasProhibitedRichTextChars,
+  hasUnpairedUtf16Surrogate,
+  normalizeLineEndings,
+  validateLearnLink,
+  validateLearnRichContent,
+  type LearnLinkValidationOptions,
+  type LearnRichContentBody,
+} from './learn-rich-content'
+import {
+  LEARN_V2_LEARNER_BRIEF_LIMITS,
+  LEARN_V2_TEACHING_PURPOSES,
+  sha256LearnDigest,
+  type LearnV2TeachingPurpose,
+} from './learn-v2-learner-brief'
+import type { LearnWorkloadTreatment } from './learn-v2-scheduling'
+
+const LEARN_V2_WORKLOAD_TREATMENTS = ['standard', 'calibration_compact'] as const
 
 export const LEARN_V2_SESSION_CONTENT_VERSION = 'learn-v2.session-content.v1' as const
 export const LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION = 'learn-v2.session-content.v2' as const
@@ -52,6 +81,20 @@ export function learnV2SessionCandidateFailureReason(error: unknown) {
   if (/invalid shape/.test(message)) return 'provider_output_invalid_shape'
   if (/bounded nonblank text/.test(message)) return 'provider_output_invalid_text'
   return 'provider_output_invalid'
+}
+
+export function learnV2TeachingCandidateFailureReason(error: unknown) {
+  const message = error instanceof Error ? error.message : ''
+  if (/obsolete generated kind/i.test(message)) return 'obsolete_generated_kind_forbidden'
+  if (/verification_input_too_large|verifier request exceeds/i.test(message)) return 'verification_input_too_large'
+  if (/prose_coverage_unverified|coverage verdict is unknown/i.test(message)) return 'prose_coverage_unverified'
+  if (/prose_coverage_failed|coverage verdict/i.test(message)) return 'prose_coverage_failed'
+  if (/remediation_change_unverified|remediation change verdict/i.test(message)) return 'remediation_change_unverified'
+  if (/retrieval_evidence_unavailable|retrieval target/i.test(message)) return 'retrieval_evidence_unavailable'
+  if (/tier_policy_failed|provenance tier|mixed-tier|T0-only|not_source_checked/i.test(message)) return 'tier_policy_failed'
+  if (/entailment_verification_failed|Entailment verification/i.test(message)) return 'entailment_verification_failed'
+  if (/rich content|Mermaid|markdown|unsafe_link|forbidden_link_origin|malformed_link|link URL/i.test(message)) return 'rich_content_invalid'
+  return learnV2SessionCandidateFailureReason(error)
 }
 
 /**
@@ -175,4 +218,1487 @@ export function validateLearnV2EntailmentDecisions(
     return { claimOrder, sourceSnapshotId, sourceExcerptId, decision: 'entailed' as const, verifierVersion: LEARN_V2_ENTAILMENT_VERIFIER_VERSION, confidence: value.confidence }
   })
   return decisions
+}
+
+// ============================================================================
+// Phase D3: Composed v2 Teaching Candidate, Prose Coverage & Verification
+// ============================================================================
+
+export const LEARN_V2_PROSE_COVERAGE_VERSION = 'learn-v2.prose-coverage.v1' as const
+
+export const LEARN_V2_OBSOLETE_GENERATED_KINDS = [
+  'objective',
+  'misconception_feedback',
+  'next_review',
+] as const
+export type LearnV2ObsoleteGeneratedKind = typeof LEARN_V2_OBSOLETE_GENERATED_KINDS[number]
+
+export const LEARN_V2_CONTENT_V2_LIMITS = {
+  maxSurfaces: 16,
+  maxRangesPerSurface: 16,
+  maxClaimsPerSurface: 8,
+  maxClaimsPerRange: 8,
+  maxClaimsPerSession: 32,
+  maxSupportsPerClaim: 8,
+  maxSourcesPerSession: 64,
+  maxClaimSourcePairs: 256,
+  maxSurfaceCodeUnits: 4_000,
+  maxDiagramsPerSession: LEARN_RICH_CONTENT_LIMITS.maxDiagramsPerSession,
+  maxDiagramsPerSurface: LEARN_RICH_CONTENT_LIMITS.maxDiagramsPerBody,
+  minFadedPracticeSteps: 2,
+  maxFadedPracticeSteps: 8,
+  minGuideEssentialPoints: 1,
+  maxGuideEssentialPoints: 4,
+  maxVerifierRequestBytes: LEARN_V2_LEARNER_BRIEF_LIMITS.maxVerifierRequestBytes,
+  minCoverageConfidence: LEARN_V2_SESSION_CONTENT_MIN_CONFIDENCE,
+} as const
+
+export type LearnV2ProvenanceTier =
+  | 'T0_accepted_evidence'
+  | 'T1_fetched_attributed'
+  | 'T2_illustrative_synthesis'
+
+export type LearnV2EvidenceGroup = 'primary' | 'retrieval'
+export type LearnV2CaseRole = 'none' | 'worked_example_a' | 'faded_practice_p' | 'independent_application_b' | 'remediation_replacement'
+export type LearnV2SurfaceReleaseBoundary =
+  | 'immediate'
+  | 'after_retrieval_response'
+  | 'after_prediction_response'
+  | 'after_practice_response'
+  | 'after_application_sealed_and_teach_back_response'
+
+export type LearnV2SurfaceDescriptor = {
+  role: LearnTeachingSurfaceRole
+  path: string
+  blockKind: 'retrieval' | 'cold_attempt' | 'explanation' | 'worked_example' | 'faded_example' | 'independent_application' | 'confidence_teach_back'
+  consumers: readonly ('today' | 'canvas')[]
+  releaseBoundary: LearnV2SurfaceReleaseBoundary
+  caseRole: LearnV2CaseRole
+  evidenceGroup: LearnV2EvidenceGroup
+  allowedTiers: readonly LearnV2ProvenanceTier[]
+  requiresGuideMetadata: boolean
+  isGuide: boolean
+}
+
+export const LEARN_V2_SURFACE_REGISTRY: Readonly<Record<LearnTeachingSurfaceRole, LearnV2SurfaceDescriptor>> = {
+  retrieval_prompt: {
+    role: 'retrieval_prompt',
+    path: 'surfaces.retrieval_prompt',
+    blockKind: 'retrieval',
+    consumers: ['today', 'canvas'],
+    releaseBoundary: 'immediate',
+    caseRole: 'none',
+    evidenceGroup: 'retrieval',
+    allowedTiers: ['T0_accepted_evidence'],
+    requiresGuideMetadata: false,
+    isGuide: false,
+  },
+  retrieval_guide: {
+    role: 'retrieval_guide',
+    path: 'surfaces.retrieval_guide',
+    blockKind: 'retrieval',
+    consumers: ['today', 'canvas'],
+    releaseBoundary: 'after_retrieval_response',
+    caseRole: 'none',
+    evidenceGroup: 'retrieval',
+    allowedTiers: ['T0_accepted_evidence'],
+    requiresGuideMetadata: true,
+    isGuide: true,
+  },
+  prediction_prompt: {
+    role: 'prediction_prompt',
+    path: 'surfaces.prediction_prompt',
+    blockKind: 'cold_attempt',
+    consumers: ['today', 'canvas'],
+    releaseBoundary: 'after_retrieval_response',
+    caseRole: 'none',
+    evidenceGroup: 'primary',
+    allowedTiers: ['T0_accepted_evidence', 'T1_fetched_attributed', 'T2_illustrative_synthesis'],
+    requiresGuideMetadata: false,
+    isGuide: false,
+  },
+  prediction_guide: {
+    role: 'prediction_guide',
+    path: 'surfaces.prediction_guide',
+    blockKind: 'cold_attempt',
+    consumers: ['today', 'canvas'],
+    releaseBoundary: 'after_prediction_response',
+    caseRole: 'none',
+    evidenceGroup: 'primary',
+    allowedTiers: ['T0_accepted_evidence'],
+    requiresGuideMetadata: true,
+    isGuide: true,
+  },
+  explanation_body: {
+    role: 'explanation_body',
+    path: 'surfaces.explanation_body',
+    blockKind: 'explanation',
+    consumers: ['today', 'canvas'],
+    releaseBoundary: 'after_prediction_response',
+    caseRole: 'none',
+    evidenceGroup: 'primary',
+    allowedTiers: ['T0_accepted_evidence', 'T1_fetched_attributed', 'T2_illustrative_synthesis'],
+    requiresGuideMetadata: false,
+    isGuide: false,
+  },
+  worked_example_body: {
+    role: 'worked_example_body',
+    path: 'surfaces.worked_example_body',
+    blockKind: 'worked_example',
+    consumers: ['today', 'canvas'],
+    releaseBoundary: 'after_prediction_response',
+    caseRole: 'worked_example_a',
+    evidenceGroup: 'primary',
+    allowedTiers: ['T0_accepted_evidence', 'T1_fetched_attributed', 'T2_illustrative_synthesis'],
+    requiresGuideMetadata: false,
+    isGuide: false,
+  },
+  practice_prompt: {
+    role: 'practice_prompt',
+    path: 'surfaces.practice_prompt',
+    blockKind: 'faded_example',
+    consumers: ['today', 'canvas'],
+    releaseBoundary: 'after_prediction_response',
+    caseRole: 'faded_practice_p',
+    evidenceGroup: 'primary',
+    allowedTiers: ['T0_accepted_evidence', 'T1_fetched_attributed', 'T2_illustrative_synthesis'],
+    requiresGuideMetadata: false,
+    isGuide: false,
+  },
+  practice_guide: {
+    role: 'practice_guide',
+    path: 'surfaces.practice_guide',
+    blockKind: 'faded_example',
+    consumers: ['today', 'canvas'],
+    releaseBoundary: 'after_practice_response',
+    caseRole: 'faded_practice_p',
+    evidenceGroup: 'primary',
+    allowedTiers: ['T0_accepted_evidence'],
+    requiresGuideMetadata: true,
+    isGuide: true,
+  },
+  independent_application_prompt: {
+    role: 'independent_application_prompt',
+    path: 'surfaces.independent_application_prompt',
+    blockKind: 'independent_application',
+    consumers: ['today', 'canvas'],
+    releaseBoundary: 'after_practice_response',
+    caseRole: 'independent_application_b',
+    evidenceGroup: 'primary',
+    allowedTiers: ['T0_accepted_evidence'],
+    requiresGuideMetadata: false,
+    isGuide: false,
+  },
+  teach_back_prompt: {
+    role: 'teach_back_prompt',
+    path: 'surfaces.teach_back_prompt',
+    blockKind: 'confidence_teach_back',
+    consumers: ['today', 'canvas'],
+    releaseBoundary: 'after_practice_response',
+    caseRole: 'none',
+    evidenceGroup: 'primary',
+    allowedTiers: ['T0_accepted_evidence', 'T1_fetched_attributed', 'T2_illustrative_synthesis'],
+    requiresGuideMetadata: false,
+    isGuide: false,
+  },
+  teach_back_guide: {
+    role: 'teach_back_guide',
+    path: 'surfaces.teach_back_guide',
+    blockKind: 'confidence_teach_back',
+    consumers: ['today', 'canvas'],
+    releaseBoundary: 'after_application_sealed_and_teach_back_response',
+    caseRole: 'none',
+    evidenceGroup: 'primary',
+    allowedTiers: ['T0_accepted_evidence'],
+    requiresGuideMetadata: true,
+    isGuide: true,
+  },
+}
+
+export const LEARN_V2_SURFACE_ROLES = [
+  'retrieval_prompt',
+  'retrieval_guide',
+  'prediction_prompt',
+  'prediction_guide',
+  'explanation_body',
+  'worked_example_body',
+  'practice_prompt',
+  'practice_guide',
+  'independent_application_prompt',
+  'teach_back_prompt',
+  'teach_back_guide',
+] as const satisfies readonly LearnTeachingSurfaceRole[]
+
+export type LearnV2ProseRangeKind = 'assertion' | 'nonfactual_instruction' | 'hypothetical_given'
+
+export type LearnV2ProseRange = {
+  startCodeUnit: number
+  endCodeUnit: number
+  kind: LearnV2ProseRangeKind
+  claimOrders: number[]
+}
+
+export type LearnV2T1Attribution = {
+  fetchedSourceId: string
+  fetchedRevision: number
+  canonicalLocator: string
+  contentDigest: string
+  attributionLabel: string
+}
+
+export type LearnV2ComparisonGuideMetadata = {
+  feedbackMode: 'reference_comparison'
+  evaluationStatus: 'not_evaluated'
+  essentialPoints: string[]
+}
+
+export type LearnV2FadedPracticeMetadata = {
+  totalSteps: number
+  suppliedStepCount: number
+  omittedStepIndexes: number[]
+  finalStepSummary: string
+}
+
+export type LearnV2TeachingSurfaceV2 = {
+  surfaceId: string
+  role: LearnTeachingSurfaceRole
+  path: string
+  targetObjectiveId: string
+  evidenceGroup: LearnV2EvidenceGroup
+  caseRole: LearnV2CaseRole
+  caseAlias: string | null
+  releaseBoundary: LearnV2SurfaceReleaseBoundary
+  provenanceTier: LearnV2ProvenanceTier
+  provenanceLabel: 'source_checked' | 'fetched_attributed' | 'not_source_checked'
+  t1Attribution: LearnV2T1Attribution | null
+  body: LearnRichContentBody
+  canonicalText: string
+  canonicalTextDigest: string
+  ranges: LearnV2ProseRange[]
+  claimOrders: number[]
+  comparisonGuide: LearnV2ComparisonGuideMetadata | null
+  fadedPractice: LearnV2FadedPracticeMetadata | null
+}
+
+export type LearnV2TeachingClaimV2 = {
+  order: number
+  claim: string
+  provenanceTier: LearnV2ProvenanceTier
+  evidenceGroup: LearnV2EvidenceGroup
+  targetObjectiveId: string
+  supportSourceSnapshotIds: string[]
+  t1Attribution: LearnV2T1Attribution | null
+}
+
+export type LearnV2RemediationManifest = {
+  basisAttemptId: string
+  repairStrategy: 'trace_steps' | 'contrast_cases' | 'link_evidence' | 'worked_transfer' | 'reteach_failed_criterion'
+  failedCaseAlias: string
+  changedSurfaceRoles: LearnTeachingSurfaceRole[]
+  changedClaimOrders: number[]
+  changeSummary: string
+}
+
+export type LearnV2TeachingCandidateV2 = {
+  version: typeof LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
+  proseCoverageVersion: typeof LEARN_V2_PROSE_COVERAGE_VERSION
+  richContentVersion: typeof LEARN_RICH_CONTENT_VERSION
+  generatorVersion: string
+  purpose: LearnV2TeachingPurpose
+  workload: LearnWorkloadTreatment
+  primaryObjectiveId: string
+  retrievalState:
+    | { status: 'selected', targetObjectiveId: string, priorDeliveryExposureId: string }
+    | { status: 'not_applicable_no_prior_teaching', briefMarker: 'no_prior_target' | 'entry_recall' }
+    | { status: 'retrieval_target_unknown' }
+  teachingAvailability: 't0_backed' | 'teaching_only_t1_t2'
+  assessmentEligibility: 'eligible_t0' | 'ineligible_no_t0'
+  assessmentRubric: LearnV2AssessmentContract | null
+  surfaces: LearnV2TeachingSurfaceV2[]
+  claims: LearnV2TeachingClaimV2[]
+  remediationManifest: LearnV2RemediationManifest | null
+  surfaceManifestDigest: string
+}
+
+export type LearnV2TeachingCandidateValidationContext = {
+  primaryObjectiveId: string
+  acceptedPrimarySourceSnapshotIds: readonly string[]
+  acceptedRetrievalSourceSnapshotIds?: readonly string[]
+  retrievalTargetObjectiveId?: string | null
+  fetchedT1SourceIds?: readonly string[]
+  allowTeachingOnlyLowerTiers?: boolean
+  failedCaseAlias?: string | null
+  forbiddenLinkOrigins?: readonly string[]
+}
+
+function isHighSurrogateCodeUnit(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff
+}
+
+function isLowSurrogateCodeUnit(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff
+}
+
+function assertValidUtf16StringAndBoundary(text: string, index: number, label: string): void {
+  if (index < 0 || index > text.length) {
+    throw new LearnInputValidationError(`${label} boundary ${index} is out of bounds for length ${text.length}`)
+  }
+  if (index > 0 && index < text.length) {
+    const prev = text.charCodeAt(index - 1)
+    const curr = text.charCodeAt(index)
+    if (isHighSurrogateCodeUnit(prev) && isLowSurrogateCodeUnit(curr)) {
+      throw new LearnInputValidationError(`${label} splits a UTF-16 surrogate pair at code unit ${index}`)
+    }
+  }
+}
+
+export function validateLearnV2Utf16RangePartition(
+  canonicalText: string,
+  rawRanges: unknown,
+  options: { maxClaimOrder: number, label?: string },
+): LearnV2ProseRange[] {
+  const label = options.label ?? 'Surface range partition'
+  if (typeof canonicalText !== 'string' || canonicalText.length === 0) {
+    throw new LearnInputValidationError(`${label} requires non-empty canonical text`)
+  }
+  if (canonicalText.length > LEARN_V2_CONTENT_V2_LIMITS.maxSurfaceCodeUnits) {
+    throw new LearnInputValidationError(`${label} exceeds ${LEARN_V2_CONTENT_V2_LIMITS.maxSurfaceCodeUnits} UTF-16 code units`)
+  }
+  // Reject any lone surrogates anywhere in canonicalText.
+  for (let i = 0; i < canonicalText.length; i++) {
+    const code = canonicalText.charCodeAt(i)
+    if (isHighSurrogateCodeUnit(code)) {
+      if (i + 1 >= canonicalText.length || !isLowSurrogateCodeUnit(canonicalText.charCodeAt(i + 1))) {
+        throw new LearnInputValidationError(`${label} contains an unpaired high UTF-16 surrogate`)
+      }
+      i++
+    }
+    else if (isLowSurrogateCodeUnit(code)) {
+      throw new LearnInputValidationError(`${label} contains an unpaired low UTF-16 surrogate`)
+    }
+  }
+
+  if (!Array.isArray(rawRanges) || rawRanges.length < 1 || rawRanges.length > LEARN_V2_CONTENT_V2_LIMITS.maxRangesPerSurface) {
+    throw new LearnInputValidationError(`${label} must have 1 to ${LEARN_V2_CONTENT_V2_LIMITS.maxRangesPerSurface} ranges`)
+  }
+
+  const ranges: LearnV2ProseRange[] = []
+  let cursor = 0
+  for (let index = 0; index < rawRanges.length; index++) {
+    const raw = object(rawRanges[index], `${label} range ${index}`)
+    exact(raw, ['startCodeUnit', 'endCodeUnit', 'kind', 'claimOrders'], `${label} range ${index}`)
+    const startCodeUnit = raw.startCodeUnit
+    const endCodeUnit = raw.endCodeUnit
+    if (
+      typeof startCodeUnit !== 'number'
+      || typeof endCodeUnit !== 'number'
+      || !Number.isSafeInteger(startCodeUnit)
+      || !Number.isSafeInteger(endCodeUnit)
+    ) {
+      throw new LearnInputValidationError(`${label} range ${index} offsets must be safe integers`)
+    }
+    if (startCodeUnit !== cursor) {
+      throw new LearnInputValidationError(`${label} range ${index} has a gap or overlap (expected start ${cursor}, got ${startCodeUnit})`)
+    }
+    if (endCodeUnit <= startCodeUnit || endCodeUnit > canonicalText.length) {
+      throw new LearnInputValidationError(`${label} range ${index} must be a non-empty half-open slice within canonicalText`)
+    }
+    assertValidUtf16StringAndBoundary(canonicalText, startCodeUnit, `${label} range ${index} start`)
+    assertValidUtf16StringAndBoundary(canonicalText, endCodeUnit, `${label} range ${index} end`)
+
+    const kind = raw.kind
+    if (kind !== 'assertion' && kind !== 'nonfactual_instruction' && kind !== 'hypothetical_given') {
+      throw new LearnInputValidationError(`${label} range ${index} has unsupported kind`)
+    }
+    if (!Array.isArray(raw.claimOrders)) {
+      throw new LearnInputValidationError(`${label} range ${index} claimOrders must be an array`)
+    }
+    const claimOrders = raw.claimOrders.map((item, cIdx) => order(item, `${label} range ${index} claim ${cIdx}`, options.maxClaimOrder))
+    if (new Set(claimOrders).size !== claimOrders.length) {
+      throw new LearnInputValidationError(`${label} range ${index} claim links must be unique`)
+    }
+    if (kind === 'assertion') {
+      if (claimOrders.length < 1 || claimOrders.length > LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerRange) {
+        throw new LearnInputValidationError(`${label} assertion range ${index} requires 1 to ${LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerRange} claims`)
+      }
+    }
+    else if (claimOrders.length !== 0) {
+      throw new LearnInputValidationError(`${label} ${kind} range ${index} must declare zero claim references`)
+    }
+    ranges.push({ startCodeUnit, endCodeUnit, kind, claimOrders })
+    cursor = endCodeUnit
+  }
+
+  if (cursor !== canonicalText.length) {
+    throw new LearnInputValidationError(`${label} ranges do not partition canonicalText completely (ended at ${cursor} of ${canonicalText.length})`)
+  }
+  return ranges
+}
+
+function validateT1Attribution(
+  value: unknown,
+  allowedFetchedIds: ReadonlySet<string>,
+  label: string,
+  forbiddenLinkOrigins?: readonly string[],
+): LearnV2T1Attribution {
+  const attr = object(value, label)
+  exact(attr, ['fetchedSourceId', 'fetchedRevision', 'canonicalLocator', 'contentDigest', 'attributionLabel'], label)
+  const fetchedSourceId = string(attr.fetchedSourceId, `${label} fetchedSourceId`, 200)
+  if (!allowedFetchedIds.has(fetchedSourceId)) {
+    throw new LearnInputValidationError(`tier_policy_failed: ${label} references unpinned fetched T1 source ${fetchedSourceId}`)
+  }
+  const fetchedRevision = parseLearnContract(learnRevisionSchema, attr.fetchedRevision)
+  const rawLocator = string(attr.canonicalLocator, `${label} canonicalLocator`, 512)
+  const linkCheck = validateLearnLink(rawLocator, forbiddenLinkOrigins ? { forbiddenOrigins: forbiddenLinkOrigins } : {})
+  if (!linkCheck.ok) {
+    throw new LearnInputValidationError(`${linkCheck.code}: ${label} canonicalLocator is invalid (${linkCheck.message})`)
+  }
+  const contentDigest = parseLearnContract(learnDigestSchema, attr.contentDigest)
+  const attributionLabel = string(attr.attributionLabel, `${label} attributionLabel`, 200)
+  return { fetchedSourceId, fetchedRevision, canonicalLocator: linkCheck.url, contentDigest, attributionLabel }
+}
+
+/**
+ * Deterministic canonical surface string covering every publishable character of
+ * a surface — rich body (Markdown + Mermaid source/descriptions) AND guide
+ * comparisonGuide.essentialPoints — for complete UTF-16 prose coverage & digesting.
+ */
+export function canonicalLearnV2SurfaceText(
+  body: LearnRichContentBody,
+  comparisonGuide: { essentialPoints: readonly string[] } | null = null,
+  options?: LearnLinkValidationOptions,
+): string {
+  const bodyText = canonicalLearnRichContentText(body, options)
+  if (!comparisonGuide || comparisonGuide.essentialPoints.length === 0) return bodyText
+  return `${bodyText}\n\n${comparisonGuide.essentialPoints.map(normalizeLineEndings).join('\n')}`
+}
+
+export function computeSurfaceManifestDigest(
+  surfaces: ReadonlyArray<Pick<LearnV2TeachingSurfaceV2, 'surfaceId' | 'role' | 'path' | 'targetObjectiveId' | 'caseRole' | 'caseAlias' | 'releaseBoundary' | 'provenanceTier' | 'canonicalTextDigest' | 'ranges' | 'claimOrders' | 'comparisonGuide' | 'fadedPractice'>>,
+): string {
+  return sha256LearnDigest({
+    version: LEARN_V2_PROSE_COVERAGE_VERSION,
+    surfaces: surfaces.map(surface => ({
+      surfaceId: surface.surfaceId,
+      role: surface.role,
+      path: surface.path,
+      targetObjectiveId: surface.targetObjectiveId,
+      caseRole: surface.caseRole,
+      caseAlias: surface.caseAlias,
+      releaseBoundary: surface.releaseBoundary,
+      provenanceTier: surface.provenanceTier,
+      canonicalTextDigest: surface.canonicalTextDigest,
+      ranges: surface.ranges,
+      claimOrders: surface.claimOrders,
+      comparisonGuide: surface.comparisonGuide
+        ? {
+            ...surface.comparisonGuide,
+            essentialPoints: surface.comparisonGuide.essentialPoints.map(normalizeLineEndings),
+          }
+        : null,
+      fadedPractice: surface.fadedPractice
+        ? {
+            ...surface.fadedPractice,
+            finalStepSummary: normalizeLineEndings(surface.fadedPractice.finalStepSummary),
+          }
+        : null,
+    })),
+  })
+}
+
+export function normalizeLearnV2SessionContentV2ProviderOutput(
+  input: unknown,
+  aliases: {
+    sourceAliases?: ReadonlyMap<string, string>
+    objectiveAliases?: ReadonlyMap<string, string>
+  },
+  assessmentRubric: LearnV2AssessmentContract | null,
+): RecordValue {
+  const candidate = object(input, 'Session content v2 candidate')
+  if (Array.isArray(candidate.blocks)) {
+    for (const rawBlock of candidate.blocks) {
+      if (rawBlock && typeof rawBlock === 'object' && !Array.isArray(rawBlock)) {
+        const kind = (rawBlock as RecordValue).kind
+        if (typeof kind === 'string' && (LEARN_V2_OBSOLETE_GENERATED_KINDS as readonly string[]).includes(kind)) {
+          throw new LearnInputValidationError(`Obsolete generated kind '${kind}' is forbidden in session-content.v2`)
+        }
+      }
+    }
+  }
+  const normalized: RecordValue = { ...candidate, assessmentRubric }
+  const sourceAliases = aliases.sourceAliases ?? new Map<string, string>()
+  const objectiveAliases = aliases.objectiveAliases ?? new Map<string, string>()
+
+  if (typeof normalized.primaryObjectiveId === 'string') {
+    normalized.primaryObjectiveId = objectiveAliases.get(normalized.primaryObjectiveId) ?? normalized.primaryObjectiveId
+  }
+
+  if (normalized.retrievalState && typeof normalized.retrievalState === 'object' && !Array.isArray(normalized.retrievalState)) {
+    const rawRet = normalized.retrievalState as RecordValue
+    if (rawRet.status === 'selected' && typeof rawRet.targetObjectiveId === 'string') {
+      normalized.retrievalState = {
+        ...rawRet,
+        targetObjectiveId: objectiveAliases.get(rawRet.targetObjectiveId) ?? rawRet.targetObjectiveId,
+      }
+    }
+  }
+
+  if (Array.isArray(normalized.claims)) {
+    normalized.claims = normalized.claims.map((raw) => {
+      const claim = object(raw, 'Session content v2 claim')
+      return {
+        ...claim,
+        claim: typeof claim.claim === 'string' ? claim.claim.replace(/\r\n?/g, '\n').trim() : claim.claim,
+        targetObjectiveId: typeof claim.targetObjectiveId === 'string'
+          ? (objectiveAliases.get(claim.targetObjectiveId) ?? claim.targetObjectiveId)
+          : claim.targetObjectiveId,
+        supportSourceSnapshotIds: Array.isArray(claim.supportSourceSnapshotIds)
+          ? claim.supportSourceSnapshotIds.map(id => typeof id === 'string' ? (sourceAliases.get(id) ?? id) : id)
+          : claim.supportSourceSnapshotIds,
+      }
+    })
+  }
+
+  if (Array.isArray(normalized.surfaces)) {
+    normalized.surfaces = normalized.surfaces.map((raw) => {
+      const surface = object(raw, 'Session content v2 surface')
+      if (typeof surface.role === 'string' && (LEARN_V2_OBSOLETE_GENERATED_KINDS as readonly string[]).includes(surface.role)) {
+        throw new LearnInputValidationError(`Obsolete generated kind '${surface.role}' is forbidden in session-content.v2`)
+      }
+      const resolvedTarget = typeof surface.targetObjectiveId === 'string'
+        ? (objectiveAliases.get(surface.targetObjectiveId) ?? surface.targetObjectiveId)
+        : surface.targetObjectiveId
+      const canonicalText = typeof surface.canonicalText === 'string'
+        ? surface.canonicalText.replace(/\r\n?/g, '\n')
+        : surface.canonicalText
+      return {
+        ...surface,
+        targetObjectiveId: resolvedTarget,
+        canonicalText,
+        canonicalTextDigest: typeof canonicalText === 'string' && typeof surface.canonicalTextDigest !== 'string'
+          ? sha256LearnDigest(canonicalText)
+          : surface.canonicalTextDigest,
+      }
+    })
+  }
+
+  return normalized
+}
+
+export function validateLearnV2TeachingCandidateV2(
+  input: unknown,
+  context: LearnV2TeachingCandidateValidationContext,
+): LearnV2TeachingCandidateV2 {
+  const candidate = object(input, 'Session content v2 candidate')
+  if ('blocks' in candidate) {
+    throw new LearnInputValidationError('Session content v2 candidate must use registered surfaces, not legacy blocks')
+  }
+  exact(candidate, [
+    'version',
+    'proseCoverageVersion',
+    'richContentVersion',
+    'generatorVersion',
+    'purpose',
+    'workload',
+    'primaryObjectiveId',
+    'retrievalState',
+    'teachingAvailability',
+    'assessmentEligibility',
+    'assessmentRubric',
+    'surfaces',
+    'claims',
+    'remediationManifest',
+    'surfaceManifestDigest',
+  ], 'Session content v2 candidate')
+
+  if (candidate.version !== LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
+    throw new LearnInputValidationError('Session content v2 candidate has an unsupported version')
+  }
+  if (candidate.proseCoverageVersion !== LEARN_V2_PROSE_COVERAGE_VERSION) {
+    throw new LearnInputValidationError('Session content v2 candidate has an unsupported prose coverage version')
+  }
+  if (candidate.richContentVersion !== LEARN_RICH_CONTENT_VERSION) {
+    throw new LearnInputValidationError('Session content v2 candidate has an unsupported rich content version')
+  }
+  const generatorVersion = string(candidate.generatorVersion, 'Generator version', 200)
+  const purpose = candidate.purpose as LearnV2TeachingPurpose
+  if (typeof candidate.purpose !== 'string' || !(LEARN_V2_TEACHING_PURPOSES as readonly string[]).includes(candidate.purpose)) {
+    throw new LearnInputValidationError('Session content v2 candidate purpose is invalid')
+  }
+  const workload = candidate.workload as LearnWorkloadTreatment
+  if (typeof candidate.workload !== 'string' || !(LEARN_V2_WORKLOAD_TREATMENTS as readonly string[]).includes(candidate.workload)) {
+    throw new LearnInputValidationError('Session content v2 candidate workload is invalid')
+  }
+  if (purpose === 'remediation' && workload === 'calibration_compact') {
+    throw new LearnInputValidationError('Remediation takes precedence over calibration_compact workload')
+  }
+  const primaryObjectiveId = string(candidate.primaryObjectiveId, 'Primary objective id', 200)
+  if (primaryObjectiveId !== context.primaryObjectiveId) {
+    throw new LearnInputValidationError('Session content v2 candidate primaryObjectiveId does not match session target')
+  }
+
+  // Validate retrievalState against context.retrievalTargetObjectiveId
+  const rawRetrieval = object(candidate.retrievalState, 'Retrieval state')
+  let retrievalState: LearnV2TeachingCandidateV2['retrievalState']
+  if (rawRetrieval.status === 'selected') {
+    exact(rawRetrieval, ['status', 'targetObjectiveId', 'priorDeliveryExposureId'], 'Retrieval state')
+    const targetObjectiveId = string(rawRetrieval.targetObjectiveId, 'Retrieval target objective id', 200)
+    if (!context.retrievalTargetObjectiveId) {
+      throw new LearnInputValidationError('retrieval_evidence_unavailable: retrievalState cannot be selected without a Brief retrieval target')
+    }
+    if (targetObjectiveId !== context.retrievalTargetObjectiveId) {
+      throw new LearnInputValidationError('Retrieval target objective does not match Brief target')
+    }
+    retrievalState = {
+      status: 'selected',
+      targetObjectiveId,
+      priorDeliveryExposureId: string(rawRetrieval.priorDeliveryExposureId, 'Retrieval prior exposure id', 200),
+    }
+  }
+  else if (rawRetrieval.status === 'not_applicable_no_prior_teaching') {
+    if (context.retrievalTargetObjectiveId) {
+      throw new LearnInputValidationError('Retrieval state must be selected when Brief supplies a retrievalTargetObjectiveId')
+    }
+    exact(rawRetrieval, ['status', 'briefMarker'], 'Retrieval state')
+    if (rawRetrieval.briefMarker !== 'no_prior_target' && rawRetrieval.briefMarker !== 'entry_recall') {
+      throw new LearnInputValidationError('No-prior-teaching retrieval marker is invalid')
+    }
+    retrievalState = { status: 'not_applicable_no_prior_teaching', briefMarker: rawRetrieval.briefMarker }
+  }
+  else if (rawRetrieval.status === 'retrieval_target_unknown') {
+    if (context.retrievalTargetObjectiveId) {
+      throw new LearnInputValidationError('Retrieval state must be selected when Brief supplies a retrievalTargetObjectiveId')
+    }
+    exact(rawRetrieval, ['status'], 'Retrieval state')
+    retrievalState = { status: 'retrieval_target_unknown' }
+  }
+  else {
+    throw new LearnInputValidationError('Session content v2 retrievalState is invalid')
+  }
+
+  const teachingAvailability = candidate.teachingAvailability
+  const assessmentEligibility = candidate.assessmentEligibility
+  if (teachingAvailability !== 't0_backed' && teachingAvailability !== 'teaching_only_t1_t2') {
+    throw new LearnInputValidationError('teachingAvailability is invalid')
+  }
+  if (assessmentEligibility !== 'eligible_t0' && assessmentEligibility !== 'ineligible_no_t0') {
+    throw new LearnInputValidationError('assessmentEligibility is invalid')
+  }
+  if (teachingAvailability === 'teaching_only_t1_t2') {
+    if (!context.allowTeachingOnlyLowerTiers) {
+      throw new LearnInputValidationError('tier_policy_failed: teaching_only_t1_t2 lane is not admitted for this session')
+    }
+    if (assessmentEligibility !== 'ineligible_no_t0' || candidate.assessmentRubric !== null) {
+      throw new LearnInputValidationError('tier_policy_failed: teaching_only_t1_t2 cannot be assessment-eligible or carry an assessment rubric')
+    }
+  }
+  else if (assessmentEligibility !== 'eligible_t0' || candidate.assessmentRubric === null) {
+    throw new LearnInputValidationError('t0_backed teaching session requires eligible_t0 and a valid assessment rubric')
+  }
+
+  const assessmentRubric = candidate.assessmentRubric === null ? null : assessment(candidate.assessmentRubric)
+
+  // Validate source bounds
+  const acceptedPrimary = new Set(context.acceptedPrimarySourceSnapshotIds)
+  const acceptedRetrieval = new Set(context.acceptedRetrievalSourceSnapshotIds ?? [])
+  const fetchedT1 = new Set(context.fetchedT1SourceIds ?? [])
+  const combinedSourceCount = new Set([...acceptedPrimary, ...acceptedRetrieval, ...fetchedT1]).size
+  if (combinedSourceCount > LEARN_V2_CONTENT_V2_LIMITS.maxSourcesPerSession) {
+    throw new LearnInputValidationError('Session content v2 sources exceed the bounded ceiling of 64')
+  }
+  if (teachingAvailability === 't0_backed' && acceptedPrimary.size === 0) {
+    throw new LearnInputValidationError('t0_backed session content requires accepted primary sources')
+  }
+
+  // Validate claims
+  if (!Array.isArray(candidate.claims) || candidate.claims.length > LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSession) {
+    throw new LearnInputValidationError('Session content v2 claims exceed the bounded contract (max 32)')
+  }
+  let totalT0Pairs = 0
+  let t0ClaimCount = 0
+  const claims: LearnV2TeachingClaimV2[] = candidate.claims.map((raw, index) => {
+    const claim = object(raw, `Claim ${index}`)
+    exact(claim, [
+      'order',
+      'claim',
+      'provenanceTier',
+      'evidenceGroup',
+      'targetObjectiveId',
+      'supportSourceSnapshotIds',
+      't1Attribution',
+    ], `Claim ${index}`)
+    const claimOrder = order(claim.order, `Claim ${index}`, LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSession - 1)
+    if (claimOrder !== index) {
+      throw new LearnInputValidationError('Session content v2 claims must be densely ordered from 0')
+    }
+    const claimText = string(claim.claim, `Claim ${index}`, 1_000)
+    const provenanceTier = claim.provenanceTier
+    if (provenanceTier !== 'T0_accepted_evidence' && provenanceTier !== 'T1_fetched_attributed' && provenanceTier !== 'T2_illustrative_synthesis') {
+      throw new LearnInputValidationError(`tier_policy_failed: Claim ${index} has invalid provenance tier`)
+    }
+    const evidenceGroup = claim.evidenceGroup
+    if (evidenceGroup !== 'primary' && evidenceGroup !== 'retrieval') {
+      throw new LearnInputValidationError(`Claim ${index} has invalid evidenceGroup`)
+    }
+    const targetObjectiveId = string(claim.targetObjectiveId, `Claim ${index} targetObjectiveId`, 200)
+    if (evidenceGroup === 'primary' && targetObjectiveId !== primaryObjectiveId) {
+      throw new LearnInputValidationError(`Primary claim ${index} must target primaryObjectiveId`)
+    }
+    if (evidenceGroup === 'retrieval') {
+      if (retrievalState.status !== 'selected' || targetObjectiveId !== retrievalState.targetObjectiveId) {
+        throw new LearnInputValidationError(`Retrieval claim ${index} does not match selected retrieval target`)
+      }
+      if (provenanceTier !== 'T0_accepted_evidence') {
+        throw new LearnInputValidationError(`tier_policy_failed: Retrieval claim ${index} must be T0_accepted_evidence`)
+      }
+    }
+
+    if (!Array.isArray(claim.supportSourceSnapshotIds)) {
+      throw new LearnInputValidationError(`Claim ${index} supportSourceSnapshotIds must be an array`)
+    }
+    const supportIds = claim.supportSourceSnapshotIds.map((id, sIdx) => string(id, `Claim ${index} support ${sIdx}`, 200))
+    if (new Set(supportIds).size !== supportIds.length) {
+      throw new LearnInputValidationError(`Claim ${index} support source IDs must be unique`)
+    }
+
+    let t1Attribution: LearnV2T1Attribution | null = null
+    if (provenanceTier === 'T0_accepted_evidence') {
+      if (supportIds.length < 1 || supportIds.length > LEARN_V2_CONTENT_V2_LIMITS.maxSupportsPerClaim) {
+        throw new LearnInputValidationError(`Every factual claim requires 1 to ${LEARN_V2_CONTENT_V2_LIMITS.maxSupportsPerClaim} accepted supports`)
+      }
+      const allowedGroupSources = evidenceGroup === 'retrieval' ? acceptedRetrieval : acceptedPrimary
+      if (supportIds.some(id => !allowedGroupSources.has(id))) {
+        throw new LearnInputValidationError(`Every factual claim requires an accepted source from its ${evidenceGroup} evidence group`)
+      }
+      if (claim.t1Attribution !== null) {
+        throw new LearnInputValidationError(`tier_policy_failed: T0 claim ${index} must not include t1Attribution`)
+      }
+      totalT0Pairs += supportIds.length
+      t0ClaimCount++
+    }
+    else if (provenanceTier === 'T1_fetched_attributed') {
+      if (supportIds.length !== 0) {
+        throw new LearnInputValidationError(`tier_policy_failed: T1 claim ${index} must not fabricate accepted supportSourceSnapshotIds`)
+      }
+      t1Attribution = validateT1Attribution(claim.t1Attribution, fetchedT1, `Claim ${index} t1Attribution`, context.forbiddenLinkOrigins)
+    }
+    else {
+      // T2_illustrative_synthesis
+      if (supportIds.length !== 0 || claim.t1Attribution !== null) {
+        throw new LearnInputValidationError(`tier_policy_failed: T2 claim ${index} must not carry fake supportSourceSnapshotIds or t1Attribution`)
+      }
+    }
+
+    return {
+      order: claimOrder,
+      claim: claimText,
+      provenanceTier,
+      evidenceGroup,
+      targetObjectiveId,
+      supportSourceSnapshotIds: supportIds,
+      t1Attribution,
+    }
+  })
+
+  if (totalT0Pairs > LEARN_V2_CONTENT_V2_LIMITS.maxClaimSourcePairs) {
+    throw new LearnInputValidationError(`T0 claim/source pairs exceed the bounded ceiling of ${LEARN_V2_CONTENT_V2_LIMITS.maxClaimSourcePairs}`)
+  }
+  if (teachingAvailability === 't0_backed' && t0ClaimCount < 1) {
+    throw new LearnInputValidationError('tier_policy_failed: t0_backed session content requires at least one T0_accepted_evidence claim')
+  }
+  if (teachingAvailability === 'teaching_only_t1_t2' && t0ClaimCount > 0) {
+    throw new LearnInputValidationError('tier_policy_failed: teaching_only_t1_t2 must not mix T0 claims into a teaching-only session')
+  }
+
+  // Validate surfaces
+  if (!Array.isArray(candidate.surfaces) || candidate.surfaces.length < 1 || candidate.surfaces.length > LEARN_V2_CONTENT_V2_LIMITS.maxSurfaces) {
+    throw new LearnInputValidationError(`Session content v2 must contain 1 to ${LEARN_V2_CONTENT_V2_LIMITS.maxSurfaces} registered surfaces`)
+  }
+
+  const seenRoles = new Set<LearnTeachingSurfaceRole>()
+  const seenSurfaceIds = new Set<string>()
+  const referencedClaimOrders = new Set<number>()
+  let totalDiagrams = 0
+  const maxClaimOrder = claims.length - 1
+
+  const surfaces: LearnV2TeachingSurfaceV2[] = candidate.surfaces.map((raw, index) => {
+    const surface = object(raw, `Surface ${index}`)
+    if (typeof surface.role === 'string' && (LEARN_V2_OBSOLETE_GENERATED_KINDS as readonly string[]).includes(surface.role)) {
+      throw new LearnInputValidationError(`Obsolete generated kind '${surface.role}' is forbidden in session-content.v2`)
+    }
+    exact(surface, [
+      'surfaceId',
+      'role',
+      'path',
+      'targetObjectiveId',
+      'evidenceGroup',
+      'caseRole',
+      'caseAlias',
+      'releaseBoundary',
+      'provenanceTier',
+      'provenanceLabel',
+      't1Attribution',
+      'body',
+      'canonicalText',
+      'canonicalTextDigest',
+      'ranges',
+      'claimOrders',
+      'comparisonGuide',
+      'fadedPractice',
+    ], `Surface ${index}`)
+
+    const surfaceId = string(surface.surfaceId, `Surface ${index} surfaceId`, 128)
+    if (seenSurfaceIds.has(surfaceId)) {
+      throw new LearnInputValidationError(`Duplicate surfaceId '${surfaceId}'`)
+    }
+    seenSurfaceIds.add(surfaceId)
+
+    const role = surface.role as LearnTeachingSurfaceRole
+    if (typeof surface.role !== 'string' || !Object.hasOwn(LEARN_V2_SURFACE_REGISTRY, surface.role)) {
+      throw new LearnInputValidationError(`Surface ${index} has unregistered role '${String(surface.role)}'`)
+    }
+    if (seenRoles.has(role)) {
+      throw new LearnInputValidationError(`Duplicate surface role '${role}'`)
+    }
+    seenRoles.add(role)
+    const descriptor = LEARN_V2_SURFACE_REGISTRY[role]
+
+    if (surface.path !== descriptor.path) {
+      throw new LearnInputValidationError(`Surface '${role}' path must be '${descriptor.path}'`)
+    }
+    if (surface.releaseBoundary !== descriptor.releaseBoundary) {
+      throw new LearnInputValidationError(`Surface '${role}' releaseBoundary must be '${descriptor.releaseBoundary}'`)
+    }
+    if (surface.evidenceGroup !== descriptor.evidenceGroup) {
+      throw new LearnInputValidationError(`Surface '${role}' evidenceGroup must be '${descriptor.evidenceGroup}'`)
+    }
+    const expectedCaseRoles = purpose === 'remediation' && descriptor.caseRole !== 'none'
+      ? [descriptor.caseRole, 'remediation_replacement']
+      : [descriptor.caseRole]
+    if (typeof surface.caseRole !== 'string' || !expectedCaseRoles.includes(surface.caseRole as LearnV2CaseRole)) {
+      throw new LearnInputValidationError(`Surface '${role}' caseRole is invalid for purpose '${purpose}'`)
+    }
+    const caseRole = surface.caseRole as LearnV2CaseRole
+    const caseAlias = surface.caseAlias === null ? null : string(surface.caseAlias, `Surface '${role}' caseAlias`, 128)
+    if (descriptor.caseRole !== 'none' && caseAlias === null) {
+      throw new LearnInputValidationError(`Surface '${role}' requires a non-null caseAlias`)
+    }
+    if (descriptor.caseRole === 'none' && caseAlias !== null) {
+      throw new LearnInputValidationError(`Surface '${role}' must have null caseAlias`)
+    }
+
+    const targetObjectiveId = string(surface.targetObjectiveId, `Surface '${role}' targetObjectiveId`, 200)
+    if (descriptor.evidenceGroup === 'retrieval') {
+      if (retrievalState.status !== 'selected' || targetObjectiveId !== retrievalState.targetObjectiveId) {
+        throw new LearnInputValidationError(`Retrieval surface '${role}' does not match selected retrieval target`)
+      }
+    }
+    else if (targetObjectiveId !== primaryObjectiveId) {
+      throw new LearnInputValidationError(`Surface '${role}' must target primaryObjectiveId`)
+    }
+
+    const provenanceTier = surface.provenanceTier as LearnV2ProvenanceTier
+    if (typeof surface.provenanceTier !== 'string' || !descriptor.allowedTiers.includes(provenanceTier)) {
+      throw new LearnInputValidationError(`tier_policy_failed: Surface '${role}' does not allow provenance tier '${String(surface.provenanceTier)}'`)
+    }
+    const expectedProvenanceLabel = provenanceTier === 'T0_accepted_evidence'
+      ? 'source_checked'
+      : provenanceTier === 'T1_fetched_attributed'
+        ? 'fetched_attributed'
+        : 'not_source_checked'
+    if (surface.provenanceLabel !== expectedProvenanceLabel) {
+      throw new LearnInputValidationError(`tier_policy_failed: Surface '${role}' provenanceLabel must be '${expectedProvenanceLabel}'`)
+    }
+    const t1Attribution = provenanceTier === 'T1_fetched_attributed'
+      ? validateT1Attribution(surface.t1Attribution, fetchedT1, `Surface '${role}' t1Attribution`, context.forbiddenLinkOrigins)
+      : (() => {
+          if (surface.t1Attribution !== null) {
+            throw new LearnInputValidationError(`tier_policy_failed: Surface '${role}' of tier ${provenanceTier} must have null t1Attribution`)
+          }
+          return null
+        })()
+
+    // Validate comparisonGuide metadata BEFORE computing combined canonicalText & 4,000-unit ceiling
+    let comparisonGuide: LearnV2ComparisonGuideMetadata | null = null
+    if (descriptor.requiresGuideMetadata) {
+      const guide = object(surface.comparisonGuide, `Surface '${role}' comparisonGuide`)
+      exact(guide, ['feedbackMode', 'evaluationStatus', 'essentialPoints'], `Surface '${role}' comparisonGuide`)
+      if (guide.feedbackMode !== 'reference_comparison' || guide.evaluationStatus !== 'not_evaluated') {
+        throw new LearnInputValidationError(`Surface '${role}' comparisonGuide must be reference_comparison / not_evaluated`)
+      }
+      if (
+        !Array.isArray(guide.essentialPoints)
+        || guide.essentialPoints.length < LEARN_V2_CONTENT_V2_LIMITS.minGuideEssentialPoints
+        || guide.essentialPoints.length > LEARN_V2_CONTENT_V2_LIMITS.maxGuideEssentialPoints
+      ) {
+        throw new LearnInputValidationError(`Surface '${role}' comparisonGuide requires 1 to 4 essential points`)
+      }
+      const essentialPoints = guide.essentialPoints.map((pt, pIdx) => {
+        const rawPoint = string(pt, `Surface '${role}' essential point ${pIdx}`, 800)
+        const normalizedPoint = normalizeLineEndings(rawPoint)
+        if (hasUnpairedUtf16Surrogate(normalizedPoint) || hasProhibitedRichTextChars(normalizedPoint)) {
+          throw new LearnInputValidationError(`Surface '${role}' essential point ${pIdx} contains prohibited control, format, or unpaired surrogate characters`)
+        }
+        return normalizedPoint
+      })
+      comparisonGuide = {
+        feedbackMode: 'reference_comparison',
+        evaluationStatus: 'not_evaluated',
+        essentialPoints,
+      }
+    }
+    else if (surface.comparisonGuide !== null) {
+      throw new LearnInputValidationError(`Non-guide surface '${role}' must have null comparisonGuide`)
+    }
+
+    // Validate rich body and deterministic combined canonical text (body + guide essentialPoints)
+    const richResult = validateLearnRichContent(surface.body, {
+      maxCodeUnits: LEARN_V2_CONTENT_V2_LIMITS.maxSurfaceCodeUnits,
+      allowedClaimOrders: claims.map(c => c.order),
+      forbiddenOrigins: context.forbiddenLinkOrigins,
+      existingSessionDiagramCount: totalDiagrams,
+    })
+    if (!richResult.ok) {
+      throw new LearnInputValidationError(`Surface '${role}' rich content invalid (${richResult.code}): ${richResult.message}`)
+    }
+    totalDiagrams += richResult.stats.diagramCount
+    if (totalDiagrams > LEARN_V2_CONTENT_V2_LIMITS.maxDiagramsPerSession) {
+      throw new LearnInputValidationError(`Rich content exceeds session ceiling of ${LEARN_V2_CONTENT_V2_LIMITS.maxDiagramsPerSession} diagrams`)
+    }
+
+    const linkOpts: LearnLinkValidationOptions | undefined = context.forbiddenLinkOrigins
+      ? { forbiddenOrigins: context.forbiddenLinkOrigins }
+      : undefined
+    const expectedCanonical = canonicalLearnV2SurfaceText(richResult.value, comparisonGuide, linkOpts)
+    if (expectedCanonical.length > LEARN_V2_CONTENT_V2_LIMITS.maxSurfaceCodeUnits) {
+      throw new LearnInputValidationError(`Surface '${role}' combined body and essentialPoints exceed ${LEARN_V2_CONTENT_V2_LIMITS.maxSurfaceCodeUnits} UTF-16 code units`)
+    }
+    if (typeof surface.canonicalText !== 'string' || surface.canonicalText !== expectedCanonical) {
+      throw new LearnInputValidationError(`Surface '${role}' canonicalText must exactly equal deterministic surface canonical text`)
+    }
+    const expectedDigest = sha256LearnDigest(expectedCanonical)
+    if (surface.canonicalTextDigest !== expectedDigest) {
+      throw new LearnInputValidationError(`Surface '${role}' canonicalTextDigest does not match canonicalText`)
+    }
+
+    // Validate UTF-16 complete range partition over full canonicalText (body + guide essentialPoints)
+    const ranges = validateLearnV2Utf16RangePartition(expectedCanonical, surface.ranges, {
+      maxClaimOrder,
+      label: `Surface '${role}'`,
+    })
+
+    // Validate surface claimOrders match BOTH range assertions AND rich-body segment claim union
+    if (!Array.isArray(surface.claimOrders) || surface.claimOrders.length > LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSurface) {
+      throw new LearnInputValidationError(`Surface '${role}' claimOrders exceed the bounded ceiling of ${LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSurface}`)
+    }
+    const claimOrders = surface.claimOrders.map((item, cIdx) => order(item, `Surface '${role}' claim ${cIdx}`, maxClaimOrder))
+    if (new Set(claimOrders).size !== claimOrders.length) {
+      throw new LearnInputValidationError(`Surface '${role}' claim links must be unique`)
+    }
+    if (descriptor.isGuide && claimOrders.length < 1) {
+      throw new LearnInputValidationError(`tier_policy_failed: Guide surface '${role}' requires at least one T0_accepted_evidence claim`)
+    }
+
+    const rangeClaimSet = new Set(ranges.flatMap(range => range.claimOrders))
+    const segmentClaimSet = new Set(richResult.stats.claimOrdersUnion)
+    const surfaceClaimSet = new Set(claimOrders)
+
+    if (rangeClaimSet.size !== surfaceClaimSet.size || [...rangeClaimSet].some(id => !surfaceClaimSet.has(id))) {
+      throw new LearnInputValidationError(`Surface '${role}' range claim links must match surface claimOrders exactly`)
+    }
+    if (segmentClaimSet.size !== surfaceClaimSet.size || [...segmentClaimSet].some(id => !surfaceClaimSet.has(id))) {
+      throw new LearnInputValidationError(`Surface '${role}' rich-body segment claim links must match surface claimOrders exactly`)
+    }
+
+    // Check claim existence, tier isolation (no mixed-tier laundering!), and evidence group match
+    for (const claimOrder of claimOrders) {
+      const claim = claims[claimOrder]
+      if (!claim) {
+        throw new LearnInputValidationError(`Surface '${role}' references unknown claim order ${claimOrder}`)
+      }
+      if (claim.provenanceTier !== provenanceTier) {
+        throw new LearnInputValidationError(`tier_policy_failed: Surface '${role}' (${provenanceTier}) cannot reference claim ${claimOrder} of tier ${claim.provenanceTier} (mixed-tier laundering forbidden)`)
+      }
+      if (claim.evidenceGroup !== descriptor.evidenceGroup) {
+        throw new LearnInputValidationError(`Surface '${role}' cannot reference claim ${claimOrder} from ${claim.evidenceGroup} evidence group`)
+      }
+      referencedClaimOrders.add(claimOrder)
+    }
+
+    // Validate fadedPractice metadata on practice_prompt / practice_guide
+    let fadedPractice: LearnV2FadedPracticeMetadata | null = null
+    if (role === 'practice_prompt' || role === 'practice_guide') {
+      const fp = object(surface.fadedPractice, `Surface '${role}' fadedPractice`)
+      exact(fp, ['totalSteps', 'suppliedStepCount', 'omittedStepIndexes', 'finalStepSummary'], `Surface '${role}' fadedPractice`)
+      const totalSteps = fp.totalSteps
+      const suppliedStepCount = fp.suppliedStepCount
+      if (
+        typeof totalSteps !== 'number'
+        || !Number.isSafeInteger(totalSteps)
+        || totalSteps < LEARN_V2_CONTENT_V2_LIMITS.minFadedPracticeSteps
+        || totalSteps > LEARN_V2_CONTENT_V2_LIMITS.maxFadedPracticeSteps
+      ) {
+        throw new LearnInputValidationError(`Surface '${role}' fadedPractice totalSteps must be between 2 and 8`)
+      }
+      if (
+        typeof suppliedStepCount !== 'number'
+        || !Number.isSafeInteger(suppliedStepCount)
+        || suppliedStepCount < 1
+        || suppliedStepCount >= totalSteps
+      ) {
+        throw new LearnInputValidationError(`Surface '${role}' fadedPractice suppliedStepCount must be 1..(totalSteps - 1)`)
+      }
+      if (!Array.isArray(fp.omittedStepIndexes) || fp.omittedStepIndexes.length < 1) {
+        throw new LearnInputValidationError(`Surface '${role}' fadedPractice must omit at least the final step`)
+      }
+      const omittedStepIndexes = fp.omittedStepIndexes.map((idx, oIdx) => order(idx, `Omitted step ${oIdx}`, totalSteps - 1))
+      const expectedOmittedSteps = Array.from({ length: totalSteps - suppliedStepCount }, (_, offset) => suppliedStepCount + offset)
+      if (
+        suppliedStepCount + omittedStepIndexes.length !== totalSteps
+        || omittedStepIndexes.length !== expectedOmittedSteps.length
+        || omittedStepIndexes.some((stepIdx, idx) => stepIdx !== expectedOmittedSteps[idx])
+      ) {
+        throw new LearnInputValidationError(`Surface '${role}' fadedPractice omittedStepIndexes must exactly equal ${suppliedStepCount}..${totalSteps - 1}`)
+      }
+      const rawFinalStepSummary = string(fp.finalStepSummary, `Surface '${role}' finalStepSummary`, 400)
+      const finalStepSummary = normalizeLineEndings(rawFinalStepSummary)
+      if (hasUnpairedUtf16Surrogate(finalStepSummary) || hasProhibitedRichTextChars(finalStepSummary)) {
+        throw new LearnInputValidationError(`Surface '${role}' finalStepSummary contains prohibited control, format, or unpaired surrogate characters`)
+      }
+      const normalizeForLeakCheck = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim()
+      const normalizedSurfaceText = normalizeForLeakCheck(expectedCanonical)
+      const normalizedFinalStep = normalizeForLeakCheck(finalStepSummary)
+      if (role === 'practice_prompt' && normalizedSurfaceText.includes(normalizedFinalStep)) {
+        throw new LearnInputValidationError('practice_prompt must not reveal the omitted final step summary')
+      }
+      if (role === 'practice_guide' && !normalizedSurfaceText.includes(normalizedFinalStep)) {
+        throw new LearnInputValidationError('practice_guide must supply the omitted final step summary')
+      }
+      fadedPractice = { totalSteps, suppliedStepCount, omittedStepIndexes, finalStepSummary }
+    }
+    else if (surface.fadedPractice !== null) {
+      throw new LearnInputValidationError(`Surface '${role}' must have null fadedPractice`)
+    }
+
+    return {
+      surfaceId,
+      role,
+      path: descriptor.path,
+      targetObjectiveId,
+      evidenceGroup: descriptor.evidenceGroup,
+      caseRole,
+      caseAlias,
+      releaseBoundary: descriptor.releaseBoundary,
+      provenanceTier,
+      provenanceLabel: expectedProvenanceLabel,
+      t1Attribution,
+      body: richResult.value,
+      canonicalText: expectedCanonical,
+      canonicalTextDigest: expectedDigest,
+      ranges,
+      claimOrders,
+      comparisonGuide,
+      fadedPractice,
+    }
+  })
+
+  // Every declared claim must be referenced by at least one surface (no unused claims!)
+  if (referencedClaimOrders.size !== claims.length) {
+    throw new LearnInputValidationError('Every claim must be referenced by at least one registered surface')
+  }
+
+  // Enforce retrieval surface presence vs absence
+  if (retrievalState.status === 'selected') {
+    if (!seenRoles.has('retrieval_prompt') || !seenRoles.has('retrieval_guide')) {
+      throw new LearnInputValidationError('Selected retrieval target requires both retrieval_prompt and retrieval_guide surfaces')
+    }
+  }
+  else if (seenRoles.has('retrieval_prompt') || seenRoles.has('retrieval_guide')) {
+    throw new LearnInputValidationError('Sessions without a selected retrieval target must not create retrieval surfaces')
+  }
+
+  // Enforce required primary teaching surfaces for t0_backed sessions
+  if (teachingAvailability === 't0_backed') {
+    const requiredPrimaryRoles: LearnTeachingSurfaceRole[] = [
+      'prediction_prompt',
+      'prediction_guide',
+      'explanation_body',
+      'worked_example_body',
+      'practice_prompt',
+      'practice_guide',
+      'independent_application_prompt',
+      'teach_back_prompt',
+      'teach_back_guide',
+    ]
+    for (const requiredRole of requiredPrimaryRoles) {
+      if (!seenRoles.has(requiredRole)) {
+        throw new LearnInputValidationError(`t0_backed teaching session requires registered surface '${requiredRole}'`)
+      }
+    }
+  }
+  else {
+    // teaching_only_t1_t2 requires at least explanation_body and forbids independent_application_prompt
+    if (!seenRoles.has('explanation_body')) {
+      throw new LearnInputValidationError('teaching_only_t1_t2 session requires explanation_body')
+    }
+    if (seenRoles.has('independent_application_prompt')) {
+      throw new LearnInputValidationError('tier_policy_failed: teaching_only_t1_t2 cannot include independent_application_prompt')
+    }
+  }
+
+  // Enforce distinct case aliases between worked example A, faded practice P, and independent application B
+  const byRole = new Map(surfaces.map(surface => [surface.role, surface]))
+  const workedAlias = byRole.get('worked_example_body')?.caseAlias ?? null
+  const practicePromptAlias = byRole.get('practice_prompt')?.caseAlias ?? null
+  const practiceGuideAlias = byRole.get('practice_guide')?.caseAlias ?? null
+  const appAlias = byRole.get('independent_application_prompt')?.caseAlias ?? null
+
+  if (practicePromptAlias !== null && practiceGuideAlias !== null && practicePromptAlias !== practiceGuideAlias) {
+    throw new LearnInputValidationError('practice_prompt and practice_guide must share the same faded practice caseAlias')
+  }
+  const distinctCaseAliases = [workedAlias, practicePromptAlias, appAlias].filter((value): value is string => value !== null)
+  if (new Set(distinctCaseAliases).size !== distinctCaseAliases.length) {
+    throw new LearnInputValidationError('Worked example, faded practice, and independent application must use distinct case aliases')
+  }
+
+  // Validate practice_prompt and practice_guide share identical fadedPractice metadata
+  const practicePromptSurface = byRole.get('practice_prompt')
+  const practiceGuideSurface = byRole.get('practice_guide')
+  if (practicePromptSurface?.fadedPractice && practiceGuideSurface?.fadedPractice) {
+    const a = practicePromptSurface.fadedPractice
+    const b = practiceGuideSurface.fadedPractice
+    if (
+      a.totalSteps !== b.totalSteps
+      || a.suppliedStepCount !== b.suppliedStepCount
+      || a.finalStepSummary !== b.finalStepSummary
+      || a.omittedStepIndexes.join(',') !== b.omittedStepIndexes.join(',')
+    ) {
+      throw new LearnInputValidationError('practice_prompt and practice_guide fadedPractice pins must match')
+    }
+  }
+
+  // Validate remediationManifest
+  let remediationManifest: LearnV2RemediationManifest | null = null
+  if (purpose === 'remediation') {
+    const rawRem = object(candidate.remediationManifest, 'Remediation manifest')
+    exact(rawRem, ['basisAttemptId', 'repairStrategy', 'failedCaseAlias', 'changedSurfaceRoles', 'changedClaimOrders', 'changeSummary'], 'Remediation manifest')
+    const basisAttemptId = string(rawRem.basisAttemptId, 'Remediation basisAttemptId', 200)
+    const repairStrategy = rawRem.repairStrategy
+    if (
+      repairStrategy !== 'trace_steps'
+      && repairStrategy !== 'contrast_cases'
+      && repairStrategy !== 'link_evidence'
+      && repairStrategy !== 'worked_transfer'
+      && repairStrategy !== 'reteach_failed_criterion'
+    ) {
+      throw new LearnInputValidationError('Remediation manifest repairStrategy is invalid')
+    }
+    const failedCaseAlias = string(rawRem.failedCaseAlias, 'Remediation failedCaseAlias', 128)
+    if (context.failedCaseAlias && failedCaseAlias !== context.failedCaseAlias) {
+      throw new LearnInputValidationError('Remediation failedCaseAlias does not match prior attempt case alias')
+    }
+    if (distinctCaseAliases.includes(failedCaseAlias)) {
+      throw new LearnInputValidationError('Remediation must not reuse the failed case alias in worked example, practice, or application')
+    }
+    if (!Array.isArray(rawRem.changedSurfaceRoles) || rawRem.changedSurfaceRoles.length < 1) {
+      throw new LearnInputValidationError('Remediation manifest must identify at least one changed surface role')
+    }
+    const changedSurfaceRoles = rawRem.changedSurfaceRoles.map((item) => {
+      if (typeof item !== 'string' || !seenRoles.has(item as LearnTeachingSurfaceRole)) {
+        throw new LearnInputValidationError(`Remediation manifest references absent surface role '${String(item)}'`)
+      }
+      return item as LearnTeachingSurfaceRole
+    })
+    if (new Set(changedSurfaceRoles).size !== changedSurfaceRoles.length) {
+      throw new LearnInputValidationError('Remediation changedSurfaceRoles must be unique')
+    }
+    const remediationTeachingRoles: readonly LearnTeachingSurfaceRole[] = [
+      'explanation_body',
+      'worked_example_body',
+      'practice_prompt',
+    ]
+    if (!changedSurfaceRoles.some(role => remediationTeachingRoles.includes(role))) {
+      throw new LearnInputValidationError('Remediation manifest must change at least one teaching surface (explanation_body, worked_example_body, or practice_prompt)')
+    }
+    if (!Array.isArray(rawRem.changedClaimOrders)) {
+      throw new LearnInputValidationError('Remediation changedClaimOrders must be an array')
+    }
+    const changedClaimOrders = rawRem.changedClaimOrders.map((item, cIdx) => order(item, `Remediation changed claim ${cIdx}`, maxClaimOrder))
+    if (new Set(changedClaimOrders).size !== changedClaimOrders.length) {
+      throw new LearnInputValidationError('Remediation changedClaimOrders must be unique')
+    }
+    const changeSummary = string(rawRem.changeSummary, 'Remediation changeSummary', 600)
+    remediationManifest = {
+      basisAttemptId,
+      repairStrategy,
+      failedCaseAlias,
+      changedSurfaceRoles,
+      changedClaimOrders,
+      changeSummary,
+    }
+  }
+  else if (candidate.remediationManifest !== null) {
+    throw new LearnInputValidationError('Non-remediation session content v2 candidate must have null remediationManifest')
+  }
+
+  const expectedManifestDigest = computeSurfaceManifestDigest(surfaces)
+  if (candidate.surfaceManifestDigest !== expectedManifestDigest) {
+    throw new LearnInputValidationError('Session content v2 surfaceManifestDigest does not match canonical surfaces')
+  }
+
+  return {
+    version: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+    proseCoverageVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+    richContentVersion: LEARN_RICH_CONTENT_VERSION,
+    generatorVersion,
+    purpose,
+    workload,
+    primaryObjectiveId,
+    retrievalState,
+    teachingAvailability,
+    assessmentEligibility,
+    assessmentRubric,
+    surfaces,
+    claims,
+    remediationManifest,
+    surfaceManifestDigest: expectedManifestDigest,
+  }
+}
+
+export type LearnV2SurfaceCoverageVerdict = {
+  surfaceId: string
+  role: LearnTeachingSurfaceRole
+  canonicalTextDigest: string
+  decision: 'pass' | 'reject' | 'unknown'
+  tierPolicyCompliant: boolean
+  verifierVersion: typeof LEARN_V2_PROSE_COVERAGE_VERSION
+  confidence: number
+  reasonCodes: string[]
+}
+
+export type LearnV2PublicationVerificationEnvelope = {
+  version: typeof LEARN_V2_PROSE_COVERAGE_VERSION
+  verifierModel: string
+  verifierResponseId: string
+  verifierRequestDigest: string
+  verifiedAt: number
+  surfaceManifestDigest: string
+  entailmentDecisions: Array<LearnV2EntailmentDecision & { excerptDigest: string }>
+  surfaceVerdicts: LearnV2SurfaceCoverageVerdict[]
+  retrievalTargetVerdict: { decision: 'pass' | 'reject' | 'unknown', targetObjectiveId: string, confidence: number } | null
+  remediationChangeVerdict: { decision: 'pass' | 'reject' | 'unknown', basisAttemptId: string, confidence: number } | null
+}
+
+export type LearnV2VerificationReceipt = {
+  version: typeof LEARN_V2_PROSE_COVERAGE_VERSION
+  verifierVersion: typeof LEARN_V2_PROSE_COVERAGE_VERSION
+  verifierModel: string
+  verifierRequestDigest: string
+  verifierResponseId: string
+  verifiedAt: number
+  entailmentPairCount: number
+  surfaceVerdictCount: number
+  retrievalTargetVerified: boolean
+  remediationChangeVerified: boolean
+  receiptDigest: string
+}
+
+export function validateLearnV2PublicationVerification(
+  input: unknown,
+  candidate: LearnV2TeachingCandidateV2,
+  context: {
+    evidence: ReadonlyMap<string, { sourceExcerptId: string, excerptDigest: string }>
+    expectedVerifierRequestDigest: string
+    verifierRequestUtf8Bytes: number
+  },
+): LearnV2VerificationReceipt {
+  if (context.verifierRequestUtf8Bytes > LEARN_V2_CONTENT_V2_LIMITS.maxVerifierRequestBytes) {
+    throw new LearnInputValidationError(`verification_input_too_large: verifier request exceeds ${LEARN_V2_CONTENT_V2_LIMITS.maxVerifierRequestBytes} UTF-8 bytes`)
+  }
+  const envelope = object(input, 'Publication verification envelope')
+  exact(envelope, [
+    'version',
+    'verifierModel',
+    'verifierResponseId',
+    'verifierRequestDigest',
+    'verifiedAt',
+    'surfaceManifestDigest',
+    'entailmentDecisions',
+    'surfaceVerdicts',
+    'retrievalTargetVerdict',
+    'remediationChangeVerdict',
+  ], 'Publication verification envelope')
+
+  if (envelope.version !== LEARN_V2_PROSE_COVERAGE_VERSION) {
+    throw new LearnInputValidationError('Publication verification envelope has unsupported version')
+  }
+  const verifierModel = string(envelope.verifierModel, 'Verifier model', 128)
+  const verifierResponseId = string(envelope.verifierResponseId, 'Verifier response id', 200)
+  const verifierRequestDigest = parseLearnContract(learnDigestSchema, envelope.verifierRequestDigest)
+  if (verifierRequestDigest !== context.expectedVerifierRequestDigest) {
+    throw new LearnInputValidationError('Publication verification verifierRequestDigest does not match frozen request digest')
+  }
+  const verifiedAt = parseLearnContract(learnTimestampSchema, envelope.verifiedAt)
+  if (envelope.surfaceManifestDigest !== candidate.surfaceManifestDigest) {
+    throw new LearnInputValidationError('Publication verification surfaceManifestDigest does not match candidate manifest')
+  }
+
+  // 1. Validate exact 1-to-1 T0 entailment pairs
+  if (!Array.isArray(envelope.entailmentDecisions)) {
+    throw new LearnInputValidationError('entailment_verification_failed: entailmentDecisions must be an array')
+  }
+  const expectedPairs = new Map<string, { sourceExcerptId: string, excerptDigest: string }>()
+  for (const claim of candidate.claims) {
+    if (claim.provenanceTier !== 'T0_accepted_evidence') continue
+    for (const sourceSnapshotId of claim.supportSourceSnapshotIds) {
+      const ev = context.evidence.get(sourceSnapshotId)
+      if (!ev) {
+        throw new LearnInputValidationError('entailment_verification_failed: evidence excerpt is unavailable for T0 support')
+      }
+      expectedPairs.set(`${claim.order}\u0000${sourceSnapshotId}`, ev)
+    }
+  }
+  if (envelope.entailmentDecisions.length !== expectedPairs.size) {
+    throw new LearnInputValidationError('entailment_verification_failed: entailment decisions cardinality mismatch')
+  }
+  const seenPairs = new Set<string>()
+  for (let i = 0; i < envelope.entailmentDecisions.length; i++) {
+    const decision = object(envelope.entailmentDecisions[i], `Entailment decision ${i}`)
+    exact(decision, [
+      'claimOrder',
+      'sourceSnapshotId',
+      'sourceExcerptId',
+      'excerptDigest',
+      'decision',
+      'verifierVersion',
+      'confidence',
+    ], `Entailment decision ${i}`)
+    const claimOrder = order(decision.claimOrder, `Entailment decision ${i} claimOrder`, LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSession - 1)
+    const sourceSnapshotId = string(decision.sourceSnapshotId, `Entailment decision ${i} sourceSnapshotId`, 200)
+    const key = `${claimOrder}\u0000${sourceSnapshotId}`
+    const expected = expectedPairs.get(key)
+    if (!expected || seenPairs.has(key)) {
+      throw new LearnInputValidationError('entailment_verification_failed: unknown or duplicate claim/source pair')
+    }
+    seenPairs.add(key)
+    if (decision.sourceExcerptId !== expected.sourceExcerptId || decision.excerptDigest !== expected.excerptDigest) {
+      throw new LearnInputValidationError('entailment_verification_failed: excerpt identity or digest mismatch')
+    }
+    if (decision.decision !== 'entailed') {
+      throw new LearnInputValidationError('entailment_verification_failed: T0 pair is not entailed')
+    }
+    if (decision.verifierVersion !== LEARN_V2_ENTAILMENT_VERIFIER_VERSION) {
+      throw new LearnInputValidationError('entailment_verification_failed: unsupported entailment verifier version')
+    }
+    if (typeof decision.confidence !== 'number' || !Number.isFinite(decision.confidence) || decision.confidence < LEARN_V2_SESSION_CONTENT_MIN_CONFIDENCE || decision.confidence > 1) {
+      throw new LearnInputValidationError('entailment_verification_failed: confidence below publication threshold 0.8')
+    }
+  }
+
+  // 2. Validate exact 1-to-1 per-surface coverage & tier verdicts
+  if (!Array.isArray(envelope.surfaceVerdicts) || envelope.surfaceVerdicts.length !== candidate.surfaces.length) {
+    throw new LearnInputValidationError('prose_coverage_failed: surface coverage verdict count mismatch')
+  }
+  const surfacesById = new Map(candidate.surfaces.map(surface => [surface.surfaceId, surface]))
+  const seenSurfaceVerdicts = new Set<string>()
+  for (let i = 0; i < envelope.surfaceVerdicts.length; i++) {
+    const verdict = object(envelope.surfaceVerdicts[i], `Surface verdict ${i}`)
+    exact(verdict, [
+      'surfaceId',
+      'role',
+      'canonicalTextDigest',
+      'decision',
+      'tierPolicyCompliant',
+      'verifierVersion',
+      'confidence',
+      'reasonCodes',
+    ], `Surface verdict ${i}`)
+    const surfaceId = string(verdict.surfaceId, `Surface verdict ${i} surfaceId`, 128)
+    const surface = surfacesById.get(surfaceId)
+    if (!surface || seenSurfaceVerdicts.has(surfaceId)) {
+      throw new LearnInputValidationError('prose_coverage_failed: unknown or duplicate surface coverage verdict')
+    }
+    seenSurfaceVerdicts.add(surfaceId)
+    if (verdict.role !== surface.role) {
+      throw new LearnInputValidationError('prose_coverage_failed: surface verdict role mismatch')
+    }
+    if (verdict.canonicalTextDigest !== surface.canonicalTextDigest) {
+      throw new LearnInputValidationError('prose_coverage_failed: surface verdict digest mismatch')
+    }
+    if (verdict.verifierVersion !== LEARN_V2_PROSE_COVERAGE_VERSION) {
+      throw new LearnInputValidationError('prose_coverage_failed: unsupported coverage verifier version')
+    }
+    if (!Array.isArray(verdict.reasonCodes) || verdict.reasonCodes.length > 16 || verdict.reasonCodes.some(code => typeof code !== 'string' || !/^[a-z0-9_:-]{1,64}$/.test(code))) {
+      throw new LearnInputValidationError('prose_coverage_failed: invalid surface verdict reasonCodes')
+    }
+    if (typeof verdict.tierPolicyCompliant !== 'boolean') {
+      throw new LearnInputValidationError('tier_policy_failed: tierPolicyCompliant must be boolean')
+    }
+    if (!verdict.tierPolicyCompliant) {
+      throw new LearnInputValidationError(`tier_policy_failed: surface '${surface.role}' failed tier policy compliance`)
+    }
+    if (verdict.decision === 'unknown') {
+      throw new LearnInputValidationError(`prose_coverage_unverified: surface '${surface.role}' coverage verdict is unknown`)
+    }
+    if (verdict.decision !== 'pass') {
+      throw new LearnInputValidationError(`prose_coverage_failed: surface '${surface.role}' coverage verdict rejected`)
+    }
+    if (typeof verdict.confidence !== 'number' || !Number.isFinite(verdict.confidence) || verdict.confidence < LEARN_V2_CONTENT_V2_LIMITS.minCoverageConfidence || verdict.confidence > 1) {
+      throw new LearnInputValidationError(`prose_coverage_failed: surface '${surface.role}' confidence below publication threshold 0.8`)
+    }
+  }
+
+  // 3. Validate retrieval target verdict when retrieval is selected
+  let retrievalTargetVerified = false
+  if (candidate.retrievalState.status === 'selected') {
+    const rVerdict = object(envelope.retrievalTargetVerdict, 'Retrieval target verdict')
+    exact(rVerdict, ['decision', 'targetObjectiveId', 'confidence'], 'Retrieval target verdict')
+    if (rVerdict.targetObjectiveId !== candidate.retrievalState.targetObjectiveId) {
+      throw new LearnInputValidationError('retrieval_evidence_unavailable: retrieval target verdict objective mismatch')
+    }
+    if (rVerdict.decision !== 'pass' || typeof rVerdict.confidence !== 'number' || !Number.isFinite(rVerdict.confidence) || rVerdict.confidence < LEARN_V2_CONTENT_V2_LIMITS.minCoverageConfidence || rVerdict.confidence > 1) {
+      throw new LearnInputValidationError('retrieval_evidence_unavailable: retrieval target verdict did not pass threshold')
+    }
+    retrievalTargetVerified = true
+  }
+  else if (envelope.retrievalTargetVerdict !== null) {
+    throw new LearnInputValidationError('Non-retrieval candidate must have null retrievalTargetVerdict')
+  }
+
+  // 4. Validate remediation change verdict when purpose === 'remediation'
+  let remediationChangeVerified = false
+  if (candidate.purpose === 'remediation' && candidate.remediationManifest !== null) {
+    const remVerdict = object(envelope.remediationChangeVerdict, 'Remediation change verdict')
+    exact(remVerdict, ['decision', 'basisAttemptId', 'confidence'], 'Remediation change verdict')
+    if (remVerdict.basisAttemptId !== candidate.remediationManifest.basisAttemptId) {
+      throw new LearnInputValidationError('remediation_change_unverified: remediation verdict basisAttemptId mismatch')
+    }
+    if (remVerdict.decision !== 'pass' || typeof remVerdict.confidence !== 'number' || !Number.isFinite(remVerdict.confidence) || remVerdict.confidence < LEARN_V2_CONTENT_V2_LIMITS.minCoverageConfidence || remVerdict.confidence > 1) {
+      throw new LearnInputValidationError('remediation_change_unverified: remediation change verdict did not pass threshold')
+    }
+    remediationChangeVerified = true
+  }
+  else if (envelope.remediationChangeVerdict !== null) {
+    throw new LearnInputValidationError('Non-remediation candidate must have null remediationChangeVerdict')
+  }
+
+  const receiptBody = {
+    version: LEARN_V2_PROSE_COVERAGE_VERSION,
+    verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+    verifierModel,
+    verifierRequestDigest,
+    verifierResponseId,
+    verifiedAt,
+    entailmentPairCount: expectedPairs.size,
+    surfaceVerdictCount: candidate.surfaces.length,
+    retrievalTargetVerified,
+    remediationChangeVerified,
+  }
+  return {
+    ...receiptBody,
+    receiptDigest: sha256LearnDigest({
+      ...receiptBody,
+      surfaceManifestDigest: candidate.surfaceManifestDigest,
+    }),
+  }
 }

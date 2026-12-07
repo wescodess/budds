@@ -36,6 +36,9 @@ function stateFields(row: SessionFields, sessionId: Session['_id'], sessionCreat
     effectiveDurationMinutes: row.effectiveDurationMinutes, originalEstimatedMinutes: row.originalEstimatedMinutes,
     workloadTreatment: row.workloadTreatment, workloadProofAttemptId: row.workloadProofAttemptId,
     workloadExpiresAt: row.workloadExpiresAt, readinessSnapshotId: row.readinessSnapshotId,
+    teachingPurpose: row.teachingPurpose, followUpReason: row.followUpReason,
+    basisAttemptId: row.basisAttemptId, activeBriefSnapshotId: row.activeBriefSnapshotId,
+    formativeStageState: row.formativeStageState,
     teachingExecutionRef: row.teachingExecutionRef,
   }
   const definedFields = Object.fromEntries(Object.entries(state).flatMap(([key, value]) => value === undefined ? [] : [[key, value] as const]))

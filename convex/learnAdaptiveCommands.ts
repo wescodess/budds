@@ -3,6 +3,7 @@ import { recordPilotCanvasSurfaceLoss } from './lib/learnV2PilotSurfaceFacts'
 import { releaseLearnPlanPin } from './lib/learnV2PlanPins'
 import { preservesLearnCanvasLifecycleBinding } from './lib/learnV2CanvasBinding'
 import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
+import { invalidateLearnerBriefDependenciesBatch } from './lib/learnV2LearnerBriefInvalidation'
 import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
@@ -217,6 +218,12 @@ export async function deleteAdaptiveThreadAuthorityBatch(ctx: MutationCtx, job: 
   if (thread && thread.userId !== userId) throw new Error('Thread deletion authority mismatch')
 
   if (thread && thread.deletionStartedAt === undefined) await markAdaptiveThreadDeleting(ctx, thread, Date.now())
+  if (thread?.hasLearnerBriefDependencies) {
+    if (await invalidateLearnerBriefDependenciesBatch(ctx, userId, { kind: 'thread', id: threadId }, 'thread_dependency_deleted')) {
+      await ctx.db.patch(job._id, { phase: 'children', updatedAt: Date.now() })
+      return { phase: 'brief_dependencies' as const, deleted: 0, done: false, jobId: job._id }
+    }
+  }
   if (thread?.authorityKind === 'v2_mission' && thread.nextAction?.reasonCode !== 'canvas_history_detached') {
     const detached: boolean = await ctx.runMutation(internal.learnAdaptiveCommands.detachV2CanvasHistory, { userId, threadId, table: 'learnResponses' })
     if (!detached) return { phase: 'responses' as const, deleted: 0, done: false, waitingExternal: true, jobId: job._id }
@@ -251,7 +258,15 @@ export async function deleteAdaptiveThreadAuthorityBatch(ctx: MutationCtx, job: 
     .withIndex('by_userId_and_threadId_and_key', q => q.eq('userId', userId).eq('threadId', threadId))
     .take(THREAD_DELETION_BATCH_SIZE)
   if (preferences.length > 0) {
-    for (const preference of preferences) await ctx.db.delete(preference._id)
+    for (const preference of preferences) {
+      if (preference.hasLearnerBriefDependencies) {
+        if (await invalidateLearnerBriefDependenciesBatch(ctx, userId, { kind: 'preference', id: preference._id }, 'preference_dependency_changed')) {
+          await ctx.db.patch(job._id, { phase: 'children', updatedAt: Date.now() })
+          return { phase: 'brief_dependencies' as const, deleted: 0, done: false, jobId: job._id }
+        }
+      }
+      await ctx.db.delete(preference._id)
+    }
     await ctx.db.patch(job._id, { phase: 'children', updatedAt: Date.now() })
     return { phase: 'preferences' as const, deleted: preferences.length, done: false, jobId: job._id }
   }
