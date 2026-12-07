@@ -76,6 +76,10 @@ const untouchedDevDisabledCases: Readonly<Record<string, Sample>> = Object.fromE
 
 const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnV2Assistance:authorizeFileChat': { status: 'error', value: 'Teaching input is unavailable' },
+  'learnV2Mastery:deliverOpportunityAssistance': { status: 'ok', value: { status: 'unavailable', version: 'learn-v2.assistance-delivery.v1', reasonCode: 'phase_d_progression_disabled' } },
+  'learnV2Mastery:getIndependentApplicationPrompt': { status: 'ok', value: { status: 'unavailable', studySessionId: expect.any(String), reasonCode: 'phase_d_progression_disabled' } },
+  'learnV2Mastery:openIndependentApplication': { status: 'ok', value: { status: 'unavailable', version: 'learn-v2.open-independent-application.v1', studySessionId: expect.any(String), code: 'phase_d_progression_disabled', reasonCodes: ['phase_d_progression_disabled'] } },
+  'learnV2Mastery:terminalizeOpportunityAuthority': { status: 'ok', value: { status: 'unavailable', assessmentOpportunityId: expect.any(String), reasonCode: 'phase_d_progression_disabled' } },
   'learnV2PilotRetirement:deleteVoid': { status: 'error', value: 'Learning Void is unavailable' },
   'learnV2PilotSpaces:assertRouteTarget': { status: 'ok', value: null },
   'learnV2PilotSpaces:get': { status: 'ok', value: null },

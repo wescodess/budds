@@ -1366,6 +1366,7 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2Mastery:deliverOpportunityAssistance": null,
   "learnV2Mastery:failSealedMasteryScoring": {
     "status": "error",
     "sha256": "229a381f39874ba049b20e2837fb4dd9e1ca2160a9bb04515a68512426d5e154",
@@ -1380,6 +1381,7 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2Mastery:getIndependentApplicationPrompt": null,
   "learnV2Mastery:getMasteryScoringInput": {
     "status": "error",
     "sha256": "d025ced5cc97b03121cb8c43720d9ebf2a204f7f3cfef454644bf661ec82eb31",
@@ -1415,6 +1417,7 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2Mastery:openIndependentApplication": null,
   "learnV2Mastery:recordAssistanceUseTeachingSubtransaction": null,
   "learnV2Mastery:recordMasteryAttempt": {
     "status": "error",
@@ -1451,6 +1454,7 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2Mastery:terminalizeOpportunityAuthority": null,
   "learnV2MeasurementDueWork:applyTodayAuthorityChange": {
     "status": "ok",
     "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",

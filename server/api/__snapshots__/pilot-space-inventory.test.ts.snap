@@ -589,13 +589,16 @@ learnV2Mastery
   beginSealedMasteryScoring [specific authority]: submissionId -> learnResponses
   cleanupExpiredMasteryScoringRateEvents [shared guard]
   commitSealedMasteryAttempt [specific authority]: executionId -> learnScoringExecutions, submissionId -> learnResponses
+  deliverOpportunityAssistance [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
   failSealedMasteryScoring [specific authority]: leaseToken -> identifier or key, submissionId -> learnResponses
   finishMasteryScoringFailure [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+  getIndependentApplicationPrompt [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, studySessionId -> studySessions
   getMasteryScoringInput [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   getMasterySubmissionScoringState [specific authority]: idempotencyKey -> identifier or key, submissionId -> learnResponses
   getSealedMasteryAttemptOutcome [specific authority]: attemptId -> masteryAttempts
   getSealedMasteryScoringInput [specific authority]: submissionId -> learnResponses
   markMasteryScoringDispatched [shared guard]: adaptiveAdmission.activityId -> learningThreadActivities, adaptiveAdmission.threadId -> learningThreads, jobId -> learnJobs, leaseToken -> identifier or key
+  openIndependentApplication [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions, teachingEpisodeId -> identifier or key
   recordAssistanceUse [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, studySessionId -> studySessions
   recordAssistanceUseTeachingSubtransaction [specific authority]: studySessionId -> studySessions
   recordMasteryAttempt [shared guard]: idempotencyKey -> identifier or key, providerResponseId -> identifier or key, scoredContentRevisionPins.claimId -> identifier or key, scoredContentRevisionPins.excerptLocator -> identifier or key, scoredContentRevisionPins.sourceExcerptId -> identifier or key, scoredContentRevisionPins.sourceSnapshotId -> learnSourceSnapshots, scoredContentRevisionPins.supportId -> identifier or key, scoredSourceSnapshotIds -> learnSourceSnapshots, scoringJobId -> learnJobs, scoringLeaseToken -> identifier or key, studySessionId -> studySessions
@@ -605,6 +608,7 @@ learnV2Mastery
   registerSealedMasteryScoring [specific authority]: submissionId -> learnResponses
   scoreMasterySubmission [specific authority]: idempotencyKey -> identifier or key, submissionId -> learnResponses
   submitMasteryAttempt [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
+  terminalizeOpportunityAuthority [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
 
 learnV2Measurement
   enrollProspect [specific authority]: canvasActivityId -> learningThreadActivities, familyId -> learnMeasurementFamilies, studySessionId -> studySessions
