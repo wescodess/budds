@@ -11,6 +11,7 @@ import { LEARN_V2_FORMATIVE_PRACTICE_VERSION } from '../shared/learn-v2-formativ
 import { composeAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
 import {
   LEARN_V2_LEARNER_BRIEF_VERSION,
+  buildLearnerBrief,
   sha256LearnDigest,
 } from '../shared/learn-v2-learner-brief'
 import {
@@ -24,6 +25,7 @@ import {
   computeLearnerBriefContentDigest,
   computeLearnerBriefExcerptDigest,
   computeLearnerBriefPreferenceDigest,
+  deriveFrozenBriefSnapshotInput,
   freezeLearnerBriefForJob,
   invalidateLearnerBriefDependenciesBatch,
   isAnyPhaseDTeachingEnabled,
@@ -1279,10 +1281,15 @@ describe('Phase D3 compact session state forwarding, export gating, Void deletio
       otherThreadActivityId,
       deniedExposureId,
       unknownExposureId,
+      possibleExposureId,
+      coldMeasurementExposureId,
+      calibrationExposureId,
       exportExposureId,
       wrongVoidExposureId,
       wrongObjectiveExposureId,
       validExposureId,
+      validPracticeExposureId,
+      proofAttemptId,
     } = await t.run(async (ctx) => {
       const secondSessionId = await ctx.db.insert('studySessions', {
         userId: OWNER.tokenIdentifier,
@@ -1400,10 +1407,22 @@ describe('Phase D3 compact session state forwarding, export gating, Void deletio
       }
       const deniedExposureId = await ctx.db.insert('learnAssessmentExposures', { ...baseExposure, status: 'requested_denied' })
       const unknownExposureId = await ctx.db.insert('learnAssessmentExposures', { ...baseExposure, status: 'unknown' })
+      const possibleExposureId = await ctx.db.insert('learnAssessmentExposures', { ...baseExposure, status: 'possible' })
+      const coldMeasurementExposureId = await ctx.db.insert('learnAssessmentExposures', { ...baseExposure, purpose: 'cold_measurement' })
+      const calibrationExposureId = await ctx.db.insert('learnAssessmentExposures', { ...baseExposure, purpose: 'calibration' })
       const exportExposureId = await ctx.db.insert('learnAssessmentExposures', { ...baseExposure, policyVersion: 'learn-v2.personal-export.v1' })
       const wrongVoidExposureId = await ctx.db.insert('learnAssessmentExposures', { ...baseExposure, learningVoidId: otherVoid.learningVoidId })
       const wrongObjectiveExposureId = await ctx.db.insert('learnAssessmentExposures', { ...baseExposure, objectiveId: g.primaryObjectiveId })
       const validExposureId = await ctx.db.insert('learnAssessmentExposures', baseExposure)
+      const validPracticeExposureId = await ctx.db.insert('learnAssessmentExposures', { ...baseExposure, purpose: 'practice', status: 'known' })
+      const proofAttemptId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: g.blueprintRevisionId,
+        objectiveId: g.primaryObjectiveId,
+        studySessionId: g.studySessionId,
+        attemptedAt: NOW - 20_000,
+        idempotencyKey: 'stage-b-expired-proof-attempt',
+      })
       return {
         otherSessionJobId,
         wrongBlueprintJobId,
@@ -1411,10 +1430,15 @@ describe('Phase D3 compact session state forwarding, export gating, Void deletio
         otherThreadActivityId,
         deniedExposureId,
         unknownExposureId,
+        possibleExposureId,
+        coldMeasurementExposureId,
+        calibrationExposureId,
         exportExposureId,
         wrongVoidExposureId,
         wrongObjectiveExposureId,
         validExposureId,
+        validPracticeExposureId,
+        proofAttemptId,
       }
     })
 
@@ -1449,36 +1473,177 @@ describe('Phase D3 compact session state forwarding, export gating, Void deletio
     await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, { ...baseRecordArgs, generationJobId: wrongBlueprintJobId })))
       .rejects.toThrow(/generation job does not belong to the scoped study session/)
 
-    // Invalid retrievalPriorExposureId combinations are rejected
+    // Stage B P1-2: retrievalStatus <-> pin consistency
     await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
       ...baseRecordArgs,
-      retrievalPriorExposureId: validExposureId,
-    }))).rejects.toThrow(/does not match retrievalObjectiveId/)
-    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
-      ...baseRecordArgs,
+      retrievalStatus: 'selected',
+      retrievalMarker: undefined,
       retrievalObjectiveId: g.retrievalObjectiveId,
+    }))).rejects.toThrow(/requires both retrievalObjectiveId and retrievalPriorExposureId/)
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...baseRecordArgs,
+      retrievalStatus: 'selected',
+      retrievalMarker: undefined,
+      retrievalPriorExposureId: validExposureId,
+    }))).rejects.toThrow(/requires both retrievalObjectiveId and retrievalPriorExposureId/)
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...baseRecordArgs,
+      retrievalStatus: 'not_applicable_no_prior_teaching',
+      retrievalObjectiveId: g.retrievalObjectiveId,
+    }))).rejects.toThrow(/cannot pin retrievalObjectiveId/)
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...baseRecordArgs,
+      retrievalStatus: 'retrieval_target_unknown',
+      retrievalMarker: undefined,
+      retrievalObjectiveId: g.retrievalObjectiveId,
+    }))).rejects.toThrow(/cannot pin retrievalObjectiveId/)
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...baseRecordArgs,
+      retrievalStatus: 'retrieval_evidence_unavailable',
+      retrievalMarker: undefined,
+      retrievalObjectiveId: g.retrievalObjectiveId,
+      retrievalPriorExposureId: validExposureId,
+    }))).rejects.toThrow(/cannot pin retrievalPriorExposureId/)
+
+    // Invalid retrievalPriorExposureId purpose/status/scope combinations are rejected
+    const selectedBase = {
+      ...baseRecordArgs,
+      retrievalStatus: 'selected' as const,
+      retrievalMarker: undefined,
+      retrievalObjectiveId: g.retrievalObjectiveId,
+    }
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...selectedBase,
       retrievalPriorExposureId: wrongVoidExposureId,
     }))).rejects.toThrow(/does not belong to the scoped Learning Void/)
     await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
-      ...baseRecordArgs,
-      retrievalObjectiveId: g.retrievalObjectiveId,
+      ...selectedBase,
       retrievalPriorExposureId: wrongObjectiveExposureId,
     }))).rejects.toThrow(/does not match retrievalObjectiveId/)
     await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
-      ...baseRecordArgs,
-      retrievalObjectiveId: g.retrievalObjectiveId,
+      ...selectedBase,
       retrievalPriorExposureId: exportExposureId,
     }))).rejects.toThrow(/personal export exposure/)
     await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
-      ...baseRecordArgs,
-      retrievalObjectiveId: g.retrievalObjectiveId,
+      ...selectedBase,
+      retrievalPriorExposureId: coldMeasurementExposureId,
+    }))).rejects.toThrow(/teaching or practice prior exposure/)
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...selectedBase,
+      retrievalPriorExposureId: calibrationExposureId,
+    }))).rejects.toThrow(/teaching or practice prior exposure/)
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...selectedBase,
+      retrievalPriorExposureId: possibleExposureId,
+    }))).rejects.toThrow(/admitted prior exposure/)
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...selectedBase,
       retrievalPriorExposureId: deniedExposureId,
     }))).rejects.toThrow(/admitted prior exposure/)
     await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
-      ...baseRecordArgs,
-      retrievalObjectiveId: g.retrievalObjectiveId,
+      ...selectedBase,
       retrievalPriorExposureId: unknownExposureId,
     }))).rejects.toThrow(/admitted prior exposure/)
+
+    // Admitted practice/known exposure also passes
+    const practiceSnap = await t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...selectedBase,
+      retrievalPriorExposureId: validPracticeExposureId,
+      briefDigest: sha256LearnDigest('practice-exposure-ok'),
+    }))
+    expect(practiceSnap.briefSnapshotId).toBeDefined()
+
+    // Stage B P2-1: deriveFrozenBriefSnapshotInput derives persisted metadata directly from built.brief
+    // so an expired calibration_compact proof downgraded to standard cannot mismatch persisted snapshot metadata
+    const builtDowngraded = buildLearnerBrief({
+      asOfUtcMs: NOW,
+      purpose: 'first_lesson',
+      followUpReason: 'initial_sequence',
+      workload: {
+        treatment: 'calibration_compact',
+        effectiveScheduledMinutes: 15,
+        calibrationProof: {
+          status: 'valid_compact',
+          policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+          proofAttemptAlias: 'att_expired_01',
+          acceptedAt: NOW - 20_000,
+          expiresAt: NOW - 1,
+          assisted: false,
+          validityStatus: 'valid',
+        },
+      },
+      goal: {
+        voidTitle: 'Momentum',
+        primaryObjective: {
+          objectiveId: g.primaryObjectiveId,
+          title: 'Conservation of momentum',
+          capability: 'Predict final velocity',
+          depth: 'working',
+        },
+      },
+      prerequisites: [],
+      observations: [],
+      retrievalTarget: { status: 'not_applicable_no_prior_teaching' },
+      allSourceSnapshotIds: [g.sourceSnapshotId],
+    })
+    expect(builtDowngraded.ok).toBe(true)
+    if (builtDowngraded.ok) {
+      const derivedInput = deriveFrozenBriefSnapshotInput(
+        OWNER.tokenIdentifier,
+        builtDowngraded,
+        {
+          learningVoidId: g.learningVoidId,
+          blueprintRevisionId: g.blueprintRevisionId,
+          studyPlanRevisionId: g.studyPlanRevisionId,
+          studySessionId: g.studySessionId,
+          primaryObjectiveId: g.primaryObjectiveId,
+          asOfUtcMs: NOW,
+          purpose: 'first_lesson',
+          followUpReason: 'initial_sequence',
+          workload: 'calibration_compact', // stale caller input must be overridden by built.brief
+          effectiveScheduledMinutes: 15,
+          calibrationProofAttemptId: proofAttemptId,
+          retrievalStatus: 'not_applicable_no_prior_teaching',
+          retrievalMarker: 'no_prior_target',
+          staleContext: true,
+          measurementContextWithheld: true,
+          catalogRevision: 1,
+          historyCoverageWatermark: 'wm-r2',
+          selectedPins: { sourceSnapshotPins: [], observationSubmissionIds: [], priorContentPins: [], preferencePins: [], omissions: [] },
+          now: NOW,
+        },
+        {
+          sourceManifestDigest: DIGEST_A,
+          primaryObjectiveDigest: DIGEST_A,
+          retrievalObjectiveDigest: null,
+          assessmentContractDigest: DIGEST_A,
+          voidRevision: 1,
+          blueprintRecordRevision: 1,
+          planRecordRevision: 1,
+          sessionRevision: 1,
+          responseVersionPinsDigest: DIGEST_A,
+          readinessProofDigest: DIGEST_A,
+          calibrationProofDigest: DIGEST_A,
+          preferenceRevisionDigest: DIGEST_A,
+          catalogRevision: 1,
+          historyCoverageWatermark: 'wm-r2',
+          treatmentEpochDigest: null,
+          generatorVersion: 'learn-v2.generator.v2',
+          schemaVersion: 'learn-v2.session-content.v2',
+          promptVersion: 'learn-v2.prompt.v1',
+          verifierVersion: 'learn-v2.prose-coverage.v1',
+          providerModel: 'test-model',
+        },
+      )
+      expect(derivedInput.workload).toBe('standard')
+      expect(derivedInput.calibrationProofAttemptId).toBeUndefined()
+      expect(derivedInput.staleContext).toBe(false)
+      expect(derivedInput.measurementContextWithheld).toBe(false)
+      const persistedDowngraded = await t.run(ctx => recordLearnerBriefSnapshot(ctx, derivedInput))
+      const savedRow = await t.run(ctx => ctx.db.get(persistedDowngraded.briefSnapshotId))
+      expect(savedRow?.workload).toBe('standard')
+      expect(savedRow?.calibrationProofAttemptId).toBeUndefined()
+    }
 
     // First valid Brief freezes cleanly with admitted exposure
     const first = await t.run(ctx => recordLearnerBriefSnapshot(ctx, {

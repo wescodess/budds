@@ -506,6 +506,22 @@ export async function recordLearnerBriefSnapshot(
       throw new Error('Learner Brief sessionContentId does not belong to the scoped study session')
     }
   }
+  if (input.retrievalStatus === 'selected') {
+    if (!input.retrievalObjectiveId || !input.retrievalPriorExposureId) {
+      throw new Error('Learner Brief with selected retrievalStatus requires both retrievalObjectiveId and retrievalPriorExposureId')
+    }
+  }
+  else {
+    if (input.retrievalPriorExposureId !== undefined) {
+      throw new Error('Learner Brief with non-selected retrievalStatus cannot pin retrievalPriorExposureId')
+    }
+    if (
+      (input.retrievalStatus === 'not_applicable_no_prior_teaching' || input.retrievalStatus === 'retrieval_target_unknown')
+      && input.retrievalObjectiveId !== undefined
+    ) {
+      throw new Error(`Learner Brief with retrievalStatus ${input.retrievalStatus} cannot pin retrievalObjectiveId`)
+    }
+  }
   if (input.retrievalObjectiveId) {
     const retrievalObjective = await ctx.db.get(input.retrievalObjectiveId)
     if (!retrievalObjective || retrievalObjective.userId !== input.userId || retrievalObjective.blueprintRevisionId !== blueprintRevision._id) {
@@ -526,7 +542,10 @@ export async function recordLearnerBriefSnapshot(
     if (exposure.policyVersion === 'learn-v2.personal-export.v1') {
       throw new Error('Learner Brief retrievalPriorExposureId cannot reference a personal export exposure record')
     }
-    if (exposure.status === 'requested_denied' || exposure.status === 'unknown') {
+    if (exposure.purpose !== 'teaching' && exposure.purpose !== 'practice') {
+      throw new Error('Learner Brief retrievalPriorExposureId must reference a teaching or practice prior exposure')
+    }
+    if (exposure.status !== 'granted' && exposure.status !== 'acknowledged' && exposure.status !== 'known') {
       throw new Error('Learner Brief retrievalPriorExposureId must reference an admitted prior exposure')
     }
   }
@@ -806,6 +825,54 @@ export async function recordLearnerBriefSnapshot(
   return { briefSnapshotId, dependencyCount }
 }
 
+export function deriveFrozenBriefSnapshotInput(
+  userId: string,
+  built: Extract<BuildLearnerBriefResult, { ok: true }>,
+  snapshot: Omit<RecordLearnerBriefSnapshotInput, 'userId' | 'briefDigest' | 'commandIntentDigest' | 'executionInputDigest'>,
+  executionPins: Omit<Parameters<typeof computeFrozenGenerationInputDigest>[0], 'briefDigest' | 'payloadPolicyVersion'>,
+): RecordLearnerBriefSnapshotInput {
+  const derivedRetrievalMarker = built.brief.retrievalTarget.status === 'not_applicable_no_prior_teaching'
+    ? built.brief.retrievalTarget.marker
+    : undefined
+  const derivedCalibrationProofAttemptId = built.brief.workload.calibrationProof.status === 'valid_compact'
+    ? snapshot.calibrationProofAttemptId
+    : undefined
+
+  const commandIntentDigest = computeGenerationCommandIntentDigest({
+    studySessionId: snapshot.studySessionId,
+    blueprintRevisionId: snapshot.blueprintRevisionId,
+    studyPlanRevisionId: snapshot.studyPlanRevisionId,
+    primaryObjectiveId: snapshot.primaryObjectiveId,
+    purpose: built.brief.purpose,
+    followUpReason: built.brief.followUpReason,
+    basisAttemptId: snapshot.basisAttemptId ?? null,
+    originatingThreadId: snapshot.originatingThreadId ?? null,
+  })
+  const executionInputDigest = computeFrozenGenerationInputDigest({
+    ...executionPins,
+    briefDigest: built.digest,
+    payloadPolicyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+  })
+
+  return {
+    ...snapshot,
+    userId,
+    asOfUtcMs: built.brief.asOfUtcMs,
+    purpose: built.brief.purpose,
+    followUpReason: built.brief.followUpReason,
+    workload: built.brief.workload.treatment,
+    effectiveScheduledMinutes: built.brief.workload.effectiveScheduledMinutes,
+    calibrationProofAttemptId: derivedCalibrationProofAttemptId,
+    retrievalStatus: built.brief.retrievalTarget.status,
+    retrievalMarker: derivedRetrievalMarker,
+    staleContext: built.brief.remediationDirective?.staleContext ?? false,
+    measurementContextWithheld: built.brief.remediationDirective?.measurementContextWithheld ?? false,
+    commandIntentDigest,
+    briefDigest: built.digest,
+    executionInputDigest,
+  }
+}
+
 /**
  * Default-off gated entrypoint for freezing a Learner Brief for a generation job.
  */
@@ -843,29 +910,11 @@ export async function freezeLearnerBriefForJob(
       message: built.message,
     }
   }
-  const commandIntentDigest = computeGenerationCommandIntentDigest({
-    studySessionId: args.snapshot.studySessionId,
-    blueprintRevisionId: args.snapshot.blueprintRevisionId,
-    studyPlanRevisionId: args.snapshot.studyPlanRevisionId,
-    primaryObjectiveId: args.snapshot.primaryObjectiveId,
-    purpose: args.snapshot.purpose,
-    followUpReason: args.snapshot.followUpReason,
-    basisAttemptId: args.snapshot.basisAttemptId ?? null,
-    originatingThreadId: args.snapshot.originatingThreadId ?? null,
-  })
-  const executionInputDigest = computeFrozenGenerationInputDigest({
-    ...args.executionPins,
-    briefDigest: built.digest,
-    payloadPolicyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
-  })
 
-  const recorded = await recordLearnerBriefSnapshot(ctx, {
-    ...args.snapshot,
-    userId,
-    commandIntentDigest,
-    briefDigest: built.digest,
-    executionInputDigest,
-  })
+  const recorded = await recordLearnerBriefSnapshot(
+    ctx,
+    deriveFrozenBriefSnapshotInput(userId, built, args.snapshot, args.executionPins),
+  )
   return {
     status: 'frozen',
     briefSnapshotId: recorded.briefSnapshotId,

@@ -772,7 +772,7 @@ function parseTableSeparator(line: string, expectedCols?: number): Array<'left' 
   if (expectedCols !== undefined && cells.length !== expectedCols) return null
   const aligns: Array<'left' | 'center' | 'right' | null> = []
   for (const cell of cells) {
-    if (!/^:?-{3,}:?$/.test(cell)) return null
+    if (!/^:?-+:?$/.test(cell)) return null
     const left = cell.startsWith(':')
     const right = cell.endsWith(':')
     aligns.push(left && right ? 'center' : left ? 'left' : right ? 'right' : null)
@@ -814,8 +814,8 @@ function parseBlockMarkdown(
       continue
     }
 
-    // Reject 4+ space indented code blocks and indented fences (CommonMark §4.4 differential)
-    if (/^(?: {4,}|\t)/.test(rawLine)) {
+    // Reject 4+ space indented code blocks, 1..3 spaces + tab (column 4), and indented fences (CommonMark §2.2/§4.4)
+    if (/^(?: {4,}| *\t)/.test(rawLine)) {
       return fail('unsupported_markdown_node', 'Indented code blocks and 4-space indented fences are not allowed in Markdown')
     }
 
@@ -882,7 +882,7 @@ function parseBlockMarkdown(
     if (/^#{1,2}(?:\s|$)/.test(trimmed)) {
       return fail('unsupported_heading_depth', 'Headings must be level 3 through 6 below page and section headings')
     }
-    const headingMatch = /^(#{1,6})\s+(.+?)\s*#*$/.exec(trimmed)
+    const headingMatch = /^(#{1,6})\s+(.+?)(?:\s+#+)?\s*$/.exec(trimmed)
     if (headingMatch) {
       const headingDepth = headingMatch[1]!.length
       if (headingDepth < 3 || headingDepth > 6) {
@@ -1037,7 +1037,15 @@ function parseBlockMarkdown(
       if (/^ {0,3}(?:`{3,}|~{3,}|:[a-zA-Z:]|#{1,6}(?:\s|$)|>\s?|[-*+]\s+|\d+\.\s+)/.test(next)) break
       if (i + 1 < lines.length && nextTrimmed.includes('|')) {
         const maybeHeader = splitTableRow(next)
-        if (maybeHeader && parseTableSeparator(lines[i + 1]!, maybeHeader.cells.length)) break
+        if (
+          maybeHeader
+          && (
+            parseTableSeparator(lines[i + 1]!, maybeHeader.cells.length)
+            || (maybeHeader.pipeCrossesCodeSpan && parseTableSeparator(lines[i + 1]!) !== null)
+          )
+        ) {
+          break
+        }
       }
       paragraphLines.push(next)
       i++

@@ -55,11 +55,13 @@ import {
 import {
   learnCanvasTeachingProjectionSchema,
   learnPublicClaimSchema,
+  learnPublicComparisonGuideSchema,
   learnPublicFadedPracticeGuideSchema,
   learnPublicFadedPracticePromptSchema,
   learnPublicTeachingSurfaceSchema,
   learnPublicWithheldSurfaceSchema,
   learnTodayTeachingProjectionSchema,
+  projectLearnTeachingForPlayer,
 } from './learn-v2-teaching-api'
 import { validateAdaptiveActivityPrimitive } from './learn-adaptive-activity-registry'
 import {
@@ -1816,5 +1818,131 @@ describe('Phase D3 adversarial review regression suite (Round 2 fixes)', () => {
       failedCaseAlias: 'case_prior_failed_z',
     })
     expect(validatedCrlf.surfaces.find(s => s.role === 'retrieval_guide')!.comparisonGuide!.essentialPoints).toEqual(['Line one\nLine two.'])
+  })
+})
+
+describe('Phase D3 Stage B Final Review regression suite', () => {
+  test('P1-1 & P3-2: catches 1-hyphen GFM tables, spaces+tab column-4 lines, paragraph-prefixed malformed tables, and preserves ### C#', () => {
+    // 1-hyphen GFM table separator (| - | - | - |) catches code-span pipe XSS and 15-col tables
+    const singleDashXss = '| `<script>alert(1)</script>|x` | b | c |\n| - | - | - |\n| 1 | 2 | 3 |'
+    expect(parseAndValidateLearnMarkdown(singleDashXss).ok).toBe(false)
+
+    const fifteenColsHeader = Array.from({ length: 15 }, (_, i) => `c${i}`).join('|')
+    const fifteenColsSep = Array.from({ length: 15 }, () => '-').join('|')
+    const fifteenColsRow = Array.from({ length: 15 }, (_, i) => `v${i}`).join('|')
+    const wideTable = parseAndValidateLearnMarkdown(`${fifteenColsHeader}\n${fifteenColsSep}\n${fifteenColsRow}`)
+    expect(wideTable.ok).toBe(false)
+    if (!wideTable.ok) expect(wideTable.code).toBe('invalid_table')
+
+    // 1..3 spaces followed by \t advances to tab stop column 4 -> rejected at block start
+    for (const spaceTab of [' \t```js\nalert(1)\n```', '  \t::alert', '   \t[a]: https://example.com']) {
+      const res = parseAndValidateLearnMarkdown(spaceTab)
+      expect(res.ok).toBe(false)
+      if (!res.ok) expect(res.code).toBe('unsupported_markdown_node')
+    }
+
+    // Prefixing a paragraph line before a malformed table with pipe crossing code span still rejects as invalid_table
+    const prefixedMalformed = parseAndValidateLearnMarkdown(
+      'Intro paragraph line\n| `a | <script>alert(1)</script>` | b | c |\n| - | - | - |',
+    )
+    expect(prefixedMalformed.ok).toBe(false)
+    if (!prefixedMalformed.ok) expect(prefixedMalformed.code).toBe('invalid_table')
+
+    // P3-2: ATX heading closing hashes require preceding whitespace per CommonMark §4.2
+    const cSharpHeading = parseAndValidateLearnMarkdown('### C#')
+    expect(cSharpHeading.ok).toBe(true)
+    if (cSharpHeading.ok) {
+      expect(cSharpHeading.ast.children).toEqual([
+        { type: 'heading', depth: 3, children: [{ type: 'text', value: 'C#' }] },
+      ])
+    }
+    const closingHashes = parseAndValidateLearnMarkdown('### C# ###')
+    expect(closingHashes.ok).toBe(true)
+    if (closingHashes.ok) {
+      expect(closingHashes.ast.children).toEqual([
+        { type: 'heading', depth: 3, children: [{ type: 'text', value: 'C#' }] },
+      ])
+    }
+  })
+
+  test('P1-3 & P2-2: projects valid compact 12-column table expanding past 4,000 plainText chars and blocks bidi/surrogate in public guide schemas', () => {
+    // P1-3: Valid 12-col compact table (< 4,000 source chars, <= 512 nodes) whose plainText expands past 4,000 chars
+    const header = Array.from({ length: 12 }, (_, c) => `HeaderCol${String(c).padStart(2, '0')}XYZ`).join('|')
+    const sep = Array.from({ length: 12 }, () => '-').join('|')
+    const dataRows = Array.from({ length: 19 }, (_, r) =>
+      Array.from({ length: 12 }, (_, c) => `Val${String(r).padStart(2, '0')}Col${String(c).padStart(2, '0')}ABCD`).join('|'),
+    )
+    const compactTableMarkdown = [header, sep, ...dataRows].join('\n')
+    expect(compactTableMarkdown.length).toBeLessThan(4_000)
+
+    const body = {
+      version: LEARN_RICH_CONTENT_VERSION,
+      segments: [{ kind: 'markdown' as const, source: compactTableMarkdown, claimOrders: [1] }],
+    }
+    const richCheck = validateLearnRichContent(body, { allowedClaimOrders: [1] })
+    expect(richCheck.ok).toBe(true)
+    const plainText = learnRichContentToPlainText(body)
+    expect(plainText.length).toBeGreaterThan(4_000)
+    expect(plainText.length).toBeLessThanOrEqual(6_000)
+
+    const candidate = createRichT0TeachingCandidateV2()
+    const explanation = candidate.surfaces.find(s => s.role === 'explanation_body')!
+    explanation.body = body
+    explanation.canonicalText = canonicalLearnV2SurfaceText(body, null)
+    explanation.canonicalTextDigest = sha256LearnDigest(explanation.canonicalText)
+    explanation.ranges = [{ startCodeUnit: 0, endCodeUnit: explanation.canonicalText.length, kind: 'assertion', claimOrders: [1] }]
+    explanation.claimOrders = [1]
+    candidate.surfaceManifestDigest = computeSurfaceManifestDigest(candidate.surfaces)
+
+    const validated = validateLearnV2TeachingCandidateV2(candidate, {
+      primaryObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      acceptedPrimarySourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+      acceptedRetrievalSourceSnapshotIds: [FIXTURE_IDS.retrievalSourceId],
+      retrievalTargetObjectiveId: FIXTURE_IDS.retrievalObjectiveId,
+      failedCaseAlias: 'case_prior_failed_z',
+    })
+    const fixtures = buildAllTeachingApiFixtures()
+    if (fixtures.today.afterPredictionAccepted.status !== 'available') {
+      throw new Error('Expected available afterPredictionAccepted fixture')
+    }
+    const projected = projectLearnTeachingForPlayer(validated, {
+      player: 'today',
+      studySessionId: FIXTURE_IDS.studySessionId,
+      sessionContentId: FIXTURE_IDS.sessionContentId,
+      contentRevision: 1,
+      objectiveMetadata: fixtures.today.afterPredictionAccepted.objectiveMetadata,
+      scheduleMetadata: fixtures.today.afterPredictionAccepted.scheduleMetadata,
+      stageState: fixtures.today.afterPredictionAccepted.stageState,
+    })
+    expect(projected.status).toBe('available')
+    if (projected.status === 'available') {
+      const projExp = projected.surfaces.find(s => s.role === 'explanation_body')!
+      expect(projExp.plainText).toBe(plainText)
+      expect(projExp.plainText.length).toBeGreaterThan(4_000)
+    }
+
+    // P2-2: Public guide & faded-practice guide schemas reject bidi controls and unpaired UTF-16 surrogates
+    expect(learnPublicComparisonGuideSchema.safeParse({
+      feedbackMode: 'reference_comparison',
+      evaluationStatus: 'not_evaluated',
+      essentialPoints: ['Safe text with bidi\u202E override.'],
+    }).success).toBe(false)
+    expect(learnPublicComparisonGuideSchema.safeParse({
+      feedbackMode: 'reference_comparison',
+      evaluationStatus: 'not_evaluated',
+      essentialPoints: ['Unpaired surrogate \uD800 point.'],
+    }).success).toBe(false)
+    expect(learnPublicFadedPracticeGuideSchema.safeParse({
+      totalSteps: 3,
+      suppliedStepCount: 2,
+      omittedStepIndexes: [2],
+      finalStepSummary: 'Final step\u0007bell control.',
+    }).success).toBe(false)
+    expect(learnPublicFadedPracticeGuideSchema.safeParse({
+      totalSteps: 3,
+      suppliedStepCount: 2,
+      omittedStepIndexes: [2],
+      finalStepSummary: 'Final step \uD800 surrogate.',
+    }).success).toBe(false)
   })
 })

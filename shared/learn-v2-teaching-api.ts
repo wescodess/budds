@@ -2,6 +2,8 @@ import { z } from 'zod'
 import {
   LEARN_RICH_CONTENT_LIMITS,
   LEARN_RICH_CONTENT_VERSION,
+  hasProhibitedRichTextChars,
+  hasUnpairedUtf16Surrogate,
   learnRichContentToPlainText,
   validateLearnLink,
   validateLearnRichContent,
@@ -66,10 +68,15 @@ export const learnPublicT1AttributionSchema = z.strictObject({
   attributionLabel: learnTextSchema(200),
 })
 
+const safePublicPlainTextSchema = (maxCodeUnits: number) => learnTextSchema(maxCodeUnits).refine(
+  value => !hasUnpairedUtf16Surrogate(value) && !hasProhibitedRichTextChars(value),
+  'Text contains prohibited control, format, or unpaired surrogate characters',
+)
+
 export const learnPublicComparisonGuideSchema = z.strictObject({
   feedbackMode: z.literal('reference_comparison'),
   evaluationStatus: z.literal('not_evaluated'),
-  essentialPoints: z.array(learnTextSchema(800)).min(1).max(4),
+  essentialPoints: z.array(safePublicPlainTextSchema(800)).min(1).max(4),
 })
 
 function refineFadedPracticeSteps(
@@ -102,7 +109,7 @@ export const learnPublicFadedPracticeGuideSchema = z.strictObject({
   totalSteps: z.number().int().min(2).max(8),
   suppliedStepCount: z.number().int().min(1).max(7),
   omittedStepIndexes: z.array(z.number().int().min(0).max(7)).min(1).max(7),
-  finalStepSummary: learnTextSchema(400),
+  finalStepSummary: safePublicPlainTextSchema(400),
 }).superRefine(refineFadedPracticeSteps)
 
 export const learnPublicTeachingSurfaceSchema = z.strictObject({
@@ -123,7 +130,7 @@ export const learnPublicTeachingSurfaceSchema = z.strictObject({
   t1Attribution: learnPublicT1AttributionSchema.nullable(),
   richContentVersion: z.literal(LEARN_RICH_CONTENT_VERSION),
   body: learnRichContentDocumentSchema,
-  plainText: learnTextSchema(4_000),
+  plainText: learnTextSchema(6_000),
   claimOrders: z.array(z.number().int().min(0).max(31)).max(8),
   comparisonGuide: learnPublicComparisonGuideSchema.nullable(),
   fadedPracticePrompt: learnPublicFadedPracticePromptSchema.nullable(),
