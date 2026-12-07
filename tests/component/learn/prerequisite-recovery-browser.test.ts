@@ -658,7 +658,14 @@ describe('PrerequisiteRecovery real Chromium + WCAG AA + approved.html verificat
     await page.setViewportSize({ width: 1280, height: 832 })
     await page.evaluate(() => window.__prereqRecoveryTest.setTheme('dark'))
 
-    // 1. Modal Tab trap + scoped dialog row error + focus handoff never dropping to document.body
+    // 1. Modal Tab trap + immediate Shift+Tab from dialog heading (P1-2) + scoped dialog row error + focus handoff
+    await page.evaluate(() => {
+      const outerBefore = document.createElement('button')
+      outerBefore.id = 'outer-chrome-before'
+      outerBefore.type = 'button'
+      outerBefore.textContent = 'Outer page chrome'
+      document.body.prepend(outerBefore)
+    })
     await page.evaluate(opts => window.__prereqRecoveryTest.mount(opts), {
       host: 'today',
       sessionTitle: 'Interpret a hazard ratio and its confidence interval',
@@ -675,12 +682,26 @@ describe('PrerequisiteRecovery real Chromium + WCAG AA + approved.html verificat
     await page.keyboard.press('Enter')
     await page.getByTestId('prerequisite-see-all-dialog').waitFor({ state: 'visible' })
 
-    // Initial focus is inside the dialog
+    // Initial focus is on the dialog heading (tabindex="-1") inside the dialog
     const insideAfterOpen = await page.evaluate(() => {
       const dialog = document.querySelector('[data-testid="prerequisite-see-all-dialog"]')
       return Boolean(dialog && document.activeElement && dialog.contains(document.activeElement))
     })
     expect(insideAfterOpen).toBe(true)
+
+    // P1-2: Pressing Shift+Tab IMMEDIATELY after opening "See all" must wrap to Done inside dialog, never escape to #outer-chrome-before
+    await page.keyboard.press('Shift+Tab')
+    const wrappedToDoneOnImmediateShiftTab = await page.evaluate(() => {
+      const dialog = document.querySelector('[data-testid="prerequisite-see-all-dialog"]')
+      return {
+        inDialog: Boolean(dialog && document.activeElement && dialog.contains(document.activeElement)),
+        testId: document.activeElement?.getAttribute('data-testid') ?? null,
+        activeId: document.activeElement?.id ?? null,
+      }
+    })
+    expect(wrappedToDoneOnImmediateShiftTab.inDialog).toBe(true)
+    expect(wrappedToDoneOnImmediateShiftTab.testId).toBe('prerequisite-see-all-done')
+    expect(wrappedToDoneOnImmediateShiftTab.activeId).not.toBe('outer-chrome-before')
 
     // Tab forward through the entire dialog and verify focus wraps strictly inside the dialog
     for (let step = 0; step < 18; step++) {
@@ -712,6 +733,14 @@ describe('PrerequisiteRecovery real Chromium + WCAG AA + approved.html verificat
     })
     expect(duringBusyInDialog).toBe(true)
 
+    // P1-2: Shift+Tab during busy handoff (when focus sits on dialogHeadingRef) also stays trapped inside dialog
+    await page.keyboard.press('Shift+Tab')
+    const duringBusyShiftTabInDialog = await page.evaluate(() => {
+      const dialog = document.querySelector('[data-testid="prerequisite-see-all-dialog"]')
+      return Boolean(dialog && document.activeElement && dialog.contains(document.activeElement) && document.activeElement?.id !== 'outer-chrome-before')
+    })
+    expect(duringBusyShiftTabInDialog).toBe(true)
+
     await page.getByTestId('prerequisite-see-all-error').waitFor({ state: 'visible' })
     const afterErrorInDialog = await page.evaluate(() => {
       const dialog = document.querySelector('[data-testid="prerequisite-see-all-dialog"]')
@@ -729,6 +758,7 @@ describe('PrerequisiteRecovery real Chromium + WCAG AA + approved.html verificat
       document.activeElement?.getAttribute('data-testid') === 'prerequisite-recovery-see-all',
     )
     expect(restoredToTrigger).toBe(true)
+    await page.evaluate(() => document.getElementById('outer-chrome-before')?.remove())
 
     // 2. Card disabled-button focus handoff during async Retry failure + Learn Standard #16 live region
     await page.evaluate(opts => window.__prereqRecoveryTest.mount(opts), {

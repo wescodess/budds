@@ -1086,4 +1086,378 @@ describe('PrerequisiteRecovery.vue', () => {
     expect(wrapper.get('[data-testid="prerequisite-recovery-review-sources"]').attributes('href')).toBe('/app/learn/void-1/sources')
     wrapper.unmount()
   })
+
+  it('never fails open to ready on readinessReady: false or contradictory wrapper envelopes (P1-1)', () => {
+    const validD5Ready = {
+      status: 'ready',
+      predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+      studySessionId: FIXTURE_IDS.studySessionId,
+      blueprintRevisionId: FIXTURE_IDS.blueprintRevisionId,
+      primaryObjectiveId: 'obj_target',
+      ancestorObjectiveIds: [],
+      observedAncestors: [],
+      sourceSnapshotIds: [],
+    }
+
+    const shouldFailClosed = [
+      { status: 'ready', readinessReady: false },
+      { status: 'ready', readySummary: 42 },
+      { status: 'blocked', result: { status: 'ready' } },
+      { kind: 'not_admitted', reasonCode: 'disabled', result: { status: 'ready' } },
+      { status: 'blocked', readiness: validD5Ready },
+      { status: 'ready', readinessReady: false, readiness: validD5Ready },
+      { status: 'unavailable', data: validD5Ready },
+      { kind: 'blocked', data: { status: 'ready' } },
+    ]
+    for (const payload of shouldFailClosed) {
+      const parsed = parsePrerequisiteRecoveryModel({ host: 'today', payload })
+      expect(parsed.kind, JSON.stringify(payload)).toBe('read_error')
+    }
+
+    // Valid outer D5 blocked payload with contradictory nested data: { status: 'ready' } parses outer block, not ready.
+    const contradictoryBlocked = {
+      ...makeBlockedD5Payload([
+        { objectiveId: 'obj_a', state: 'learning', reason: 'state_insufficient' },
+      ]),
+      data: { status: 'ready' },
+    }
+    const parsedBlocked = parsePrerequisiteRecoveryModel({
+      host: 'today',
+      payload: contradictoryBlocked,
+      objectiveTitles: { obj_a: 'Topic A' },
+    })
+    expect(parsedBlocked.kind).toBe('blocked')
+    if (parsedBlocked.kind === 'blocked') {
+      expect(parsedBlocked.lead.objectiveId).toBe('obj_a')
+    }
+  })
+
+  it('routes live Convex Canvas evidence_unavailable envelopes without status: blocked to source_loss (P2-1)', () => {
+    const resumeThreadPayload = {
+      kind: 'blocked',
+      code: 'evidence_unavailable',
+      message: 'This source is no longer available.',
+      retryable: false,
+    }
+    const canvasUnavailablePayload = {
+      kind: 'not_admitted',
+      reasonCode: 'evidence_unavailable',
+      observations: 'no_observations',
+    }
+
+    for (const payload of [resumeThreadPayload, canvasUnavailablePayload]) {
+      const parsed = parsePrerequisiteRecoveryModel({
+        host: 'canvas',
+        payload,
+        reviewSourcesHref: '/app/learn/void-1/sources',
+      })
+      expect(parsed.kind).toBe('source_loss')
+      if (parsed.kind === 'source_loss') {
+        expect(parsed.canReviewSources).toBe(true)
+        expect(parsed.reviewSourcesHref).toBe('/app/learn/void-1/sources')
+      }
+    }
+  })
+
+  it('bounds fallback onRetry after passed check without nextBlock, surfacing cardActionError and keeping focus safe (P2-2)', async () => {
+    let rejectRefresh!: (error: Error) => void
+    const onRetry = vi.fn(() => new Promise<void>((_, reject) => {
+      rejectRefresh = reject
+    }))
+    const controller: PrerequisiteSkipAheadController = {
+      authorized: true,
+      loadQuestion: objectiveId => ({ objectiveId, checkId: `chk_${objectiveId}`, prompt: 'Explain this.' }),
+      submitCheck: vi.fn().mockResolvedValue({
+        status: 'passed',
+        submissionId: 'sub_no_next',
+      }),
+    }
+
+    const wrapper = await mountSuspended(PrerequisiteRecovery, {
+      props: {
+        host: 'today',
+        payload: makeBlockedD5Payload([
+          { objectiveId: 'obj_1', state: 'needs_review', reason: 'state_insufficient' },
+        ]),
+        objectiveTitles: { obj_1: 'Topic 1' },
+        studyTargets: { obj_1: '/app/learn/void-1/topic-1' },
+        skipAheadCheck: controller,
+        onRetry,
+      },
+      attachTo: document.body,
+    })
+
+    await wrapper.get('[data-testid="prerequisite-recovery-check-lead"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="prerequisite-check-answer"]').setValue('My answer')
+    await wrapper.get('[data-testid="prerequisite-check-confidence-4"]').trigger('change')
+    const submitBtn = wrapper.get('[data-testid="prerequisite-check-submit"]')
+    ;(submitBtn.element as HTMLElement).focus()
+    await submitBtn.trigger('click')
+    await flushPromises()
+
+    expect(onRetry).toHaveBeenCalledTimes(1)
+    // While fallback onRetry is in flight, busy is held true on the returned blocker card
+    expect(wrapper.get('[data-testid="prerequisite-recovery-check-lead"]').attributes('disabled')).toBeDefined()
+
+    rejectRefresh(new Error('network'))
+    await flushPromises()
+
+    // Rejection is caught and surfaced as cardActionError; focus settles inside component (not document.body)
+    expect(wrapper.get('[data-testid="prerequisite-recovery-card-error"]').text()).toContain('Couldn’t refresh this session right now')
+    expect(wrapper.get('[data-testid="prerequisite-recovery-check-lead"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.element.contains(document.activeElement)).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('fences stale loadQuestion/submitCheck responses when payload or studySessionId changes and handles post-unmount settlement (P2-3)', async () => {
+    let resolveLoad!: (q: { objectiveId: string, checkId: string, prompt: string }) => void
+    let resolveSubmit!: (outcome: { status: 'passed', submissionId: string, admissionReady: true }) => void
+
+    const controller: PrerequisiteSkipAheadController = {
+      authorized: true,
+      loadQuestion: vi.fn(() => new Promise(resolve => {
+        resolveLoad = resolve
+      })),
+      submitCheck: vi.fn(() => new Promise(resolve => {
+        resolveSubmit = resolve
+      })),
+    }
+
+    const wrapper = await mountSuspended(PrerequisiteRecovery, {
+      props: {
+        host: 'today',
+        studySessionId: 'sess_1',
+        payload: makeBlockedD5Payload([
+          { objectiveId: 'obj_1', state: 'needs_review', reason: 'state_insufficient' },
+        ]),
+        objectiveTitles: { obj_1: 'Topic 1' },
+        skipAheadCheck: controller,
+      },
+      attachTo: document.body,
+    })
+
+    // Start loadQuestion, then live server updates props.payload before it resolves
+    await wrapper.get('[data-testid="prerequisite-recovery-check-lead"]').trigger('click')
+    await wrapper.setProps({
+      payload: makeBlockedD5Payload([
+        { objectiveId: 'obj_2', state: 'learning', reason: 'state_insufficient' },
+      ]),
+      objectiveTitles: { obj_2: 'Topic 2' },
+    })
+    await flushPromises()
+
+    resolveLoad({ objectiveId: 'obj_1', checkId: 'chk_stale', prompt: 'Stale prompt' })
+    await flushPromises()
+
+    // Stale loadQuestion MUST NOT open the check card over the fresh blocker
+    expect(wrapper.find('[data-testid="prerequisite-check-card"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="prerequisite-recovery-lead-title"]').text()).toBe('Topic 2')
+
+    // Now test stale submitCheck when studySessionId changes mid-flight
+    const fastController: PrerequisiteSkipAheadController = {
+      authorized: true,
+      loadQuestion: objectiveId => ({ objectiveId, checkId: `chk_${objectiveId}`, prompt: 'Current prompt' }),
+      submitCheck: vi.fn(() => new Promise(resolve => {
+        resolveSubmit = resolve
+      })),
+    }
+    await wrapper.setProps({ skipAheadCheck: fastController })
+    await flushPromises()
+    await wrapper.get('[data-testid="prerequisite-recovery-check-lead"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="prerequisite-check-answer"]').setValue('Answer')
+    await wrapper.get('[data-testid="prerequisite-check-confidence-4"]').trigger('change')
+    await wrapper.get('[data-testid="prerequisite-check-submit"]').trigger('click')
+
+    // Parent switches studySessionId before submitCheck resolves
+    await wrapper.setProps({ studySessionId: 'sess_2' })
+    await flushPromises()
+    resolveSubmit({ status: 'passed', submissionId: 'sub_stale', admissionReady: true })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="prerequisite-check-passed"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="prerequisite-recovery-card"]').exists()).toBe(true)
+
+    // Unmount while submitCheck is pending -> settles silently without error
+    await wrapper.get('[data-testid="prerequisite-recovery-check-lead"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="prerequisite-check-answer"]').setValue('Answer 2')
+    await wrapper.get('[data-testid="prerequisite-check-confidence-5"]').trigger('change')
+    await wrapper.get('[data-testid="prerequisite-check-submit"]').trigger('click')
+    wrapper.unmount()
+    resolveSubmit({ status: 'passed', submissionId: 'sub_unmounted', admissionReady: true })
+    await flushPromises()
+  })
+
+  it('closes See all dialog and restores focus to card heading when live server update shrinks blockers to one (P2-4)', async () => {
+    const wrapper = await mountSuspended(PrerequisiteRecovery, {
+      props: {
+        host: 'today',
+        payload: makeBlockedD5Payload([
+          { objectiveId: 'obj_1', state: 'needs_review', reason: 'state_insufficient' },
+          { objectiveId: 'obj_2', state: 'learning', reason: 'state_insufficient' },
+        ]),
+        objectiveTitles: { obj_1: 'Topic 1', obj_2: 'Topic 2' },
+        studyTargets: { obj_1: '/app/learn/void-1/t1', obj_2: '/app/learn/void-1/t2' },
+      },
+      attachTo: document.body,
+    })
+
+    await wrapper.get('[data-testid="prerequisite-recovery-see-all"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="prerequisite-see-all-dialog"]').exists()).toBe(true)
+    ;(wrapper.get('[data-testid="prerequisite-see-all-close"]').element as HTMLElement).focus()
+
+    await wrapper.setProps({
+      payload: makeBlockedD5Payload([
+        { objectiveId: 'obj_2', state: 'learning', reason: 'state_insufficient' },
+      ]),
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="prerequisite-see-all-dialog"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="prerequisite-recovery-see-all"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="prerequisite-recovery-lead-title"]').element)
+    wrapper.unmount()
+  })
+
+  it('handles non-blocked nextBlock on failed check and provides Back button on single-blocker Canvas failed check without studyHref (P2-5)', async () => {
+    const submitCheck = vi.fn()
+      .mockResolvedValueOnce({
+        status: 'failed',
+        submissionId: 'sub_fail_1',
+        feedback: 'Missing key relationship.',
+      })
+      .mockResolvedValueOnce({
+        status: 'failed',
+        submissionId: 'sub_fail_stale',
+        feedback: 'Stale.',
+        nextBlock: {
+          status: 'blocked',
+          code: 'stale_brief_input',
+          predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+          studySessionId: FIXTURE_IDS.studySessionId,
+          blueprintRevisionId: FIXTURE_IDS.blueprintRevisionId,
+          blockingPrerequisites: [],
+          canRetryGeneration: false,
+          staleReasonCodes: ['brief_outdated'],
+        },
+      })
+
+    const controller: PrerequisiteSkipAheadController = {
+      authorized: true,
+      loadQuestion: objectiveId => ({ objectiveId, checkId: `chk_${objectiveId}`, prompt: 'Explain this.' }),
+      submitCheck,
+    }
+
+    const wrapper = await mountSuspended(PrerequisiteRecovery, {
+      props: {
+        host: 'canvas',
+        payload: makeBlockedD5Payload([
+          { objectiveId: 'obj_solo', state: 'needs_review', reason: 'state_insufficient' },
+        ]),
+        objectiveTitles: { obj_solo: 'Solo Canvas Topic' },
+        skipAheadCheck: controller,
+        onReload: vi.fn(),
+      },
+      attachTo: document.body,
+    })
+
+    // Single-blocker Canvas without studyHref or onStudyPrerequisite -> failed check MUST offer Back button
+    await wrapper.get('[data-testid="prerequisite-recovery-check-lead"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="prerequisite-check-answer"]').setValue('Guess')
+    await wrapper.get('[data-testid="prerequisite-check-confidence-2"]').trigger('change')
+    await wrapper.get('[data-testid="prerequisite-check-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="prerequisite-check-failed"]').text()).toContain('Not yet')
+    const backBtn = wrapper.get('[data-testid="prerequisite-check-back"]')
+    expect(backBtn.text()).toBe('Back')
+    await backBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="prerequisite-check-failed"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="prerequisite-recovery-card"]').exists()).toBe(true)
+
+    // Failed outcome carrying stale_brief_input nextBlock -> exits failed card into stale_conflict Reload state
+    await wrapper.get('[data-testid="prerequisite-recovery-check-lead"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="prerequisite-check-answer"]').setValue('Guess 2')
+    await wrapper.get('[data-testid="prerequisite-check-confidence-2"]').trigger('change')
+    await wrapper.get('[data-testid="prerequisite-check-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="prerequisite-check-failed"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="prerequisite-recovery-stale"]').text()).toContain('Your plan changed while this page was open')
+    wrapper.unmount()
+  })
+
+  it('gates retryable_failure Try again on submissionId (P3-1), omits absent action copy on read_error/stale_conflict (P3-2), and avoids duplicate alert announcements & silent invalid check outcomes (P3-3)', async () => {
+    // P3-2: read_error without onRetry & stale_conflict without onReload/onRetry omit action-naming sentences
+    const readErrorNoCallback = await mountSuspended(PrerequisiteRecovery, {
+      props: { host: 'today', payload: { status: 'error' } },
+      attachTo: document.body,
+    })
+    expect(readErrorNoCallback.get('[data-testid="prerequisite-recovery-error"]').text()).not.toContain('Try again')
+    expect(readErrorNoCallback.find('[data-testid="prerequisite-recovery-retry"]').exists()).toBe(false)
+    readErrorNoCallback.unmount()
+
+    const staleNoCallback = await mountSuspended(PrerequisiteRecovery, {
+      props: { host: 'today', payload: { status: 'stale_conflict' } },
+      attachTo: document.body,
+    })
+    expect(staleNoCallback.get('[data-testid="prerequisite-recovery-stale"]').text()).not.toContain('Reload')
+    expect(staleNoCallback.find('[data-testid="prerequisite-recovery-reload"]').exists()).toBe(false)
+    staleNoCallback.unmount()
+
+    // P3-1 + P3-3: empty submissionId hides Try again & copy; invalid runtime outcome surfaces cardActionError; role="alert" is not duplicated into live region
+    const submitCheck = vi.fn()
+      .mockResolvedValueOnce({ status: 'bogus_status' } as never)
+      .mockResolvedValueOnce({ status: 'retryable_failure', submissionId: '' })
+
+    const controller: PrerequisiteSkipAheadController = {
+      authorized: true,
+      loadQuestion: objectiveId => ({ objectiveId, checkId: `chk_${objectiveId}`, prompt: 'Explain this.' }),
+      submitCheck,
+    }
+
+    const wrapper = await mountSuspended(PrerequisiteRecovery, {
+      props: {
+        host: 'today',
+        payload: makeBlockedD5Payload([
+          { objectiveId: 'obj_1', state: 'needs_review', reason: 'state_insufficient' },
+        ]),
+        objectiveTitles: { obj_1: 'Topic 1' },
+        skipAheadCheck: controller,
+      },
+      attachTo: document.body,
+    })
+
+    await wrapper.get('[data-testid="prerequisite-recovery-check-lead"]').trigger('click')
+    await flushPromises()
+
+    // Validation error uses role="alert" alone without duplicating into liveAnnouncement
+    await wrapper.get('[data-testid="prerequisite-check-submit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="prerequisite-check-validation-error"]').attributes('role')).toBe('alert')
+    expect(wrapper.get('[data-testid="prerequisite-recovery-live"]').text()).not.toContain('Write your answer before submitting.')
+
+    // Unrecognized runtime outcome -> surfaces cardActionError (role="alert") without duplicating into live region
+    await wrapper.get('[data-testid="prerequisite-check-answer"]').setValue('Valid answer')
+    await wrapper.get('[data-testid="prerequisite-check-confidence-4"]').trigger('change')
+    await wrapper.get('[data-testid="prerequisite-check-submit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="prerequisite-recovery-card-error"]').attributes('role')).toBe('alert')
+    expect(wrapper.get('[data-testid="prerequisite-recovery-card-error"]').text()).toContain('Couldn’t check your answer right now')
+    expect(wrapper.get('[data-testid="prerequisite-recovery-live"]').text()).toBe('')
+
+    // retryable_failure with empty submissionId -> omits Try again button and Try again sentence
+    await wrapper.get('[data-testid="prerequisite-check-submit"]').trigger('click')
+    await flushPromises()
+    const retryableCard = wrapper.get('[data-testid="prerequisite-check-retryable"]')
+    expect(retryableCard.find('[data-testid="prerequisite-check-retry-result"]').exists()).toBe(false)
+    expect(retryableCard.text()).not.toContain('Try again')
+    wrapper.unmount()
+  })
 })

@@ -145,6 +145,34 @@ const activeCheck = ref<ActiveCheckState | null>(null)
 let seeAllOpener: HTMLElement | null = null
 let disposed = false
 let actionGeneration = 0
+let payloadEpoch = 0
+
+const VALID_SKIP_AHEAD_OUTCOME_STATUSES = new Set([
+  'passed',
+  'failed',
+  'pending',
+  'retryable_failure',
+  'unconfirmed',
+  'reconciliation_required',
+  'stale_conflict',
+  'evidence_unavailable',
+])
+
+function isValidSkipAheadOutcome(value: unknown): value is PrerequisiteSkipAheadSubmissionOutcome {
+  return (
+    typeof value === 'object'
+    && value !== null
+    && !Array.isArray(value)
+    && typeof (value as { status?: unknown }).status === 'string'
+    && VALID_SKIP_AHEAD_OUTCOME_STATUSES.has((value as { status: string }).status)
+  )
+}
+
+function normalizeSubmissionId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
 
 // Learn Standard #16: polite live region resets after settlement so repeated actions re-announce cleanly.
 const liveAnnouncement = ref('')
@@ -262,6 +290,8 @@ const model = computed(() =>
     hasStudyCallback: Boolean(effectiveStudyCallback.value),
     hasReviewSourcesCallback: Boolean(effectiveReviewSourcesCallback.value),
     hasResumeCallback: Boolean(effectiveResumeCallback.value),
+    hasRetryCallback: Boolean(props.onRetry),
+    hasReloadCallback: Boolean(effectiveReloadCallback.value),
     skipAheadCheck: effectiveSkipAhead.value,
     reviewSourcesHref: payloadMetadata.value.reviewSourcesHref,
     resumeHref: payloadMetadata.value.resumeHref,
@@ -274,6 +304,14 @@ const model = computed(() =>
     hideTimeGuidance: payloadMetadata.value.hideTimeGuidance,
   }),
 )
+
+const canRetrySavedCheckResult = computed(() => {
+  const controller = effectiveSkipAhead.value
+  const current = activeCheck.value
+  if (!controller || !current || !current.submissionId) return false
+  if (current.stage !== 'pending' && current.stage !== 'retryable_failure') return false
+  return typeof controller.retryResult === 'function' || current.confidence !== null
+})
 
 const hasHeader = computed(() => Boolean(props.showHeader && model.value.header.sessionTitle))
 const headerHeadingTag = computed(() => props.headingTag)
@@ -321,9 +359,17 @@ const checkMaxLength = computed(() => {
 const sessionWord = computed(() => (props.host === 'canvas' ? 'this session' : 'today’s session'))
 const sessionWordCap = computed(() => (props.host === 'canvas' ? 'This session' : 'Today’s session'))
 
-// Reset server override & progress when parent delivers fresh server payload.
-watch(() => props.payload, () => {
+// Reset server override & progress when parent delivers fresh server payload or session.
+watch(() => [props.payload, props.studySessionId] as const, () => {
+  payloadEpoch++
   const hadOwnedFocus = isFocusInsideRoot()
+  const focusWasInDialog = Boolean(
+    seeAllOpen.value
+    && dialogRef.value
+    && typeof document !== 'undefined'
+    && document.activeElement
+    && dialogRef.value.contains(document.activeElement),
+  )
   serverOverridePayload.value = undefined
   activeCheck.value = null
   recentPassedMessage.value = null
@@ -332,26 +378,54 @@ watch(() => props.payload, () => {
   cardActionError.value = null
   dialogActionError.value = null
   checkValidationError.value = null
-  if (seeAllOpen.value && model.value.kind !== 'blocked') {
+  const closingDialog = seeAllOpen.value && (model.value.kind !== 'blocked' || !model.value.hasMultiple)
+  if (closingDialog) {
     seeAllOpen.value = false
   }
-  if (hadOwnedFocus && props.active) {
+  if ((hadOwnedFocus || focusWasInDialog) && props.active) {
     void nextTick().then(() => {
-      if (!disposed) ensureSafeFocus()
+      if (disposed) return
+      if (closingDialog && focusWasInDialog && cardHeadingRef.value?.isConnected) {
+        cardHeadingRef.value.focus()
+        return
+      }
+      ensureSafeFocus()
     })
   }
 })
 
-watch(() => model.value.kind, async (kind) => {
-  if (kind !== 'blocked' && seeAllOpen.value) {
-    seeAllOpen.value = false
-    dialogActionError.value = null
-  }
-  if (props.active && isFocusLostOrOutsideDuringTransition()) {
-    await nextTick()
-    if (!disposed) ensureSafeFocus()
-  }
-}, { flush: 'pre' })
+watch(
+  () => [model.value.kind, model.value.kind === 'blocked' ? model.value.hasMultiple : false] as const,
+  async ([kind, hasMultiple]) => {
+    const focusWasInDialog = Boolean(
+      seeAllOpen.value
+      && dialogRef.value
+      && typeof document !== 'undefined'
+      && document.activeElement
+      && dialogRef.value.contains(document.activeElement),
+    )
+    if ((kind !== 'blocked' || !hasMultiple) && seeAllOpen.value) {
+      seeAllOpen.value = false
+      dialogActionError.value = null
+      if (props.active && focusWasInDialog) {
+        await nextTick()
+        if (disposed) return
+        if (cardHeadingRef.value?.isConnected) {
+          cardHeadingRef.value.focus()
+        }
+        else {
+          ensureSafeFocus()
+        }
+      }
+      return
+    }
+    if (props.active && isFocusLostOrOutsideDuringTransition()) {
+      await nextTick()
+      if (!disposed) ensureSafeFocus()
+    }
+  },
+  { flush: 'pre' },
+)
 
 watch(() => props.active, (isActive) => {
   if (!isActive && seeAllOpen.value) {
@@ -507,19 +581,20 @@ async function runBoundedAction(options: {
 
   busy.value = true
   const generation = ++actionGeneration
+  const startPayloadEpoch = payloadEpoch
   try {
     await options.run()
+    if (disposed || generation !== actionGeneration || payloadEpoch !== startPayloadEpoch) return false
     return true
   }
   catch {
-    if (disposed || generation !== actionGeneration) return false
+    if (disposed || generation !== actionGeneration || payloadEpoch !== startPayloadEpoch) return false
     if (options.scope === 'dialog' && seeAllOpen.value) {
       dialogActionError.value = options.fallbackError
     }
     else {
       cardActionError.value = options.fallbackError
     }
-    void announce(options.fallbackError)
     return false
   }
   finally {
@@ -590,13 +665,14 @@ function handleKeydown(event: KeyboardEvent) {
     const first = focusables[0]!
     const last = focusables[focusables.length - 1]!
     const active = document.activeElement as HTMLElement | null
+    const currentIndex = active ? focusables.indexOf(active) : -1
     if (event.shiftKey) {
-      if (!active || active === first || !dialogRef.value.contains(active)) {
+      if (currentIndex <= 0) {
         event.preventDefault()
         last.focus()
       }
     }
-    else if (!active || active === last || !dialogRef.value.contains(active)) {
+    else if (currentIndex === -1 || currentIndex >= focusables.length - 1) {
       event.preventDefault()
       first.focus()
     }
@@ -740,6 +816,7 @@ async function startSkipAheadCheck(
     initialTotalBlockers.value = model.value.totalCount
   }
 
+  const startEpoch = payloadEpoch
   let loadedQuestion: PrerequisiteSkipAheadQuestion | null = null
   const ok = await runBoundedAction({
     scope,
@@ -756,7 +833,7 @@ async function startSkipAheadCheck(
       }
     },
   })
-  if (!ok || !loadedQuestion) return
+  if (!ok || !loadedQuestion || disposed || payloadEpoch !== startEpoch) return
 
   const hadOwnedFocus = isFocusOwnedOrLost()
   if (seeAllOpen.value) {
@@ -807,7 +884,11 @@ async function applySkipAheadOutcome(
   if (outcome.status === 'stale_conflict') {
     activeCheck.value = null
     serverOverridePayload.value = { status: 'stale_conflict', code: 'stale_plan' }
-    void announce('Your plan changed while this page was open. Reload to see what’s next.')
+    void announce(
+      effectiveReloadCallback.value
+        ? 'Your plan changed while this page was open. Reload to see what’s next.'
+        : 'Your plan changed while this page was open.',
+    )
     await focusElement(() => cardHeadingRef.value, hadOwnedFocus)
     return
   }
@@ -836,7 +917,7 @@ async function applySkipAheadOutcome(
     activeCheck.value = {
       ...current,
       stage: 'pending',
-      submissionId: outcome.submissionId,
+      submissionId: normalizeSubmissionId(outcome.submissionId),
       savedWhenLabel: sanitizePrerequisiteLearnerText(outcome.savedWhenLabel, 60),
     }
     void announce('Your answer is saved. Its result isn’t in yet.')
@@ -845,13 +926,23 @@ async function applySkipAheadOutcome(
   }
 
   if (outcome.status === 'retryable_failure') {
+    const normalizedSubmissionId = normalizeSubmissionId(outcome.submissionId)
+    const canRetryResult = Boolean(
+      normalizedSubmissionId
+      && effectiveSkipAhead.value
+      && (typeof effectiveSkipAhead.value.retryResult === 'function' || current.confidence !== null),
+    )
     activeCheck.value = {
       ...current,
       stage: 'retryable_failure',
-      submissionId: outcome.submissionId,
+      submissionId: normalizedSubmissionId,
       savedWhenLabel: sanitizePrerequisiteLearnerText(outcome.savedWhenLabel, 60),
     }
-    void announce('The result is taking longer than usual. Try again to fetch its result.')
+    void announce(
+      canRetryResult
+        ? 'The result is taking longer than usual. Try again to fetch its result.'
+        : 'The result is taking longer than usual. Your answer is saved.',
+    )
     await focusElement(() => checkHeadingRef.value, hadOwnedFocus)
     return
   }
@@ -860,7 +951,7 @@ async function applySkipAheadOutcome(
     activeCheck.value = {
       ...current,
       stage: 'unconfirmed',
-      submissionId: outcome.submissionId,
+      submissionId: normalizeSubmissionId(outcome.submissionId),
       savedWhenLabel: sanitizePrerequisiteLearnerText(outcome.savedWhenLabel, 60),
       recheckAtLabel: sanitizePrerequisiteLearnerText(outcome.recheckAtLabel, 80),
     }
@@ -870,24 +961,77 @@ async function applySkipAheadOutcome(
   }
 
   if (outcome.status === 'failed') {
+    let nextBlocker = current.blocker
     if (outcome.nextBlock !== undefined) {
+      const mergedMeta = buildMergedMetadata(outcome.nextBlock)
+      const parsedNext = parsePrerequisiteRecoveryModel({
+        host: props.host,
+        payload: outcome.nextBlock,
+        hasStudyCallback: Boolean(mergedMeta.onStudyPrerequisite),
+        hasReviewSourcesCallback: Boolean(mergedMeta.onReviewSources),
+        hasResumeCallback: Boolean(mergedMeta.onResumeSession ?? props.onRetry),
+        hasRetryCallback: Boolean(props.onRetry),
+        hasReloadCallback: Boolean(mergedMeta.onReload ?? props.onRetry),
+        skipAheadCheck: mergedMeta.skipAheadCheck,
+        reviewSourcesHref: mergedMeta.reviewSourcesHref,
+        resumeHref: mergedMeta.resumeHref,
+        studyTargets: mergedMeta.studyTargets,
+        objectiveTitles: mergedMeta.objectiveTitles,
+        throughTitles: mergedMeta.throughTitles,
+        sessionTitle: mergedMeta.header.sessionTitle,
+        voidTitle: mergedMeta.header.voidTitle,
+        estimatedMinutes: mergedMeta.estimatedMinutes,
+        hideTimeGuidance: mergedMeta.hideTimeGuidance,
+      })
       serverOverridePayload.value = outcome.nextBlock
+      if (parsedNext.kind !== 'blocked') {
+        if (parsedNext.kind === 'source_loss') {
+          initialTotalBlockers.value = null
+          completedStepCount.value = 0
+          recentPassedMessage.value = null
+        }
+        activeCheck.value = null
+        if (parsedNext.kind === 'stale_conflict') {
+          void announce(
+            (mergedMeta.onReload ?? props.onRetry)
+              ? 'Your plan changed while this page was open. Reload to see what’s next.'
+              : 'Your plan changed while this page was open.',
+          )
+        }
+        else if (parsedNext.kind === 'source_loss') {
+          void announce('A source this was taught from was removed. Review sources.')
+        }
+        else if (parsedNext.kind === 'already_admitted') {
+          void announce('Your session is ready to resume.')
+        }
+        else if (parsedNext.kind === 'ready') {
+          void announce(`${sessionWordCap.value} is ready.`)
+        }
+        await focusElement(() => cardHeadingRef.value, hadOwnedFocus)
+        return
+      }
+      nextBlocker = parsedNext.blockers.find(item => item.objectiveId === current.blocker.objectiveId)
+        ?? parsedNext.lead
     }
     activeCheck.value = {
       ...current,
+      blocker: nextBlocker,
       stage: 'failed',
-      submissionId: outcome.submissionId,
+      submissionId: normalizeSubmissionId(outcome.submissionId),
       feedback: sanitizePrerequisiteLearnerText(outcome.feedback, 600)
         ?? 'Review this topic first, then come back to this session.',
       sourceLine: sanitizePrerequisiteLearnerText(outcome.sourceLine, 200),
       citations: sanitizeCitations(outcome.citations),
     }
-    void announce(`Not yet for ${current.blocker.title}.`)
+    void announce(`Not yet for ${nextBlocker.title}.`)
     await focusElement(() => checkHeadingRef.value, hadOwnedFocus)
     return
   }
 
-  if (outcome.status !== 'passed') return
+  if (outcome.status !== 'passed') {
+    cardActionError.value = 'Couldn’t check your answer right now. Your answer is still here — try again.'
+    return
+  }
 
   // outcome.status === 'passed'
   // Never infer readiness client-side: only advance based on server's updated nextBlock or explicit admissionReady.
@@ -899,6 +1043,8 @@ async function applySkipAheadOutcome(
       hasStudyCallback: Boolean(mergedMeta.onStudyPrerequisite),
       hasReviewSourcesCallback: Boolean(mergedMeta.onReviewSources),
       hasResumeCallback: Boolean(mergedMeta.onResumeSession ?? props.onRetry),
+      hasRetryCallback: Boolean(props.onRetry),
+      hasReloadCallback: Boolean(mergedMeta.onReload ?? props.onRetry),
       skipAheadCheck: mergedMeta.skipAheadCheck,
       reviewSourcesHref: mergedMeta.reviewSourcesHref,
       resumeHref: mergedMeta.resumeHref,
@@ -925,7 +1071,7 @@ async function applySkipAheadOutcome(
         activeCheck.value = {
           ...current,
           stage: 'passed_ready',
-          submissionId: outcome.submissionId,
+          submissionId: normalizeSubmissionId(outcome.submissionId),
           feedback: sanitizePrerequisiteLearnerText(outcome.feedback, 600)
             ?? 'Your answer held on its own.',
           sourceLine: sanitizePrerequisiteLearnerText(outcome.sourceLine, 200),
@@ -940,7 +1086,11 @@ async function applySkipAheadOutcome(
       case 'stale_conflict': {
         serverOverridePayload.value = outcome.nextBlock
         activeCheck.value = null
-        void announce('Your plan changed while this page was open. Reload to see what’s next.')
+        void announce(
+          (mergedMeta.onReload ?? props.onRetry)
+            ? 'Your plan changed while this page was open. Reload to see what’s next.'
+            : 'Your plan changed while this page was open.',
+        )
         await focusElement(() => cardHeadingRef.value, hadOwnedFocus)
         return
       }
@@ -964,7 +1114,6 @@ async function applySkipAheadOutcome(
       case 'read_error': {
         serverOverridePayload.value = outcome.nextBlock
         activeCheck.value = null
-        void announce('Couldn’t check what this session builds on. Try again in a moment.')
         await focusElement(() => cardHeadingRef.value, hadOwnedFocus)
         return
       }
@@ -975,7 +1124,7 @@ async function applySkipAheadOutcome(
     activeCheck.value = {
       ...current,
       stage: 'passed_ready',
-      submissionId: outcome.submissionId,
+      submissionId: normalizeSubmissionId(outcome.submissionId),
       feedback: sanitizePrerequisiteLearnerText(outcome.feedback, 600)
         ?? 'Your answer held on its own.',
       sourceLine: sanitizePrerequisiteLearnerText(outcome.sourceLine, 200),
@@ -993,9 +1142,21 @@ async function applySkipAheadOutcome(
   recentPassedMessage.value = `${current.blocker.title} held in today’s check.`
   activeCheck.value = null
   if (props.onRetry) {
-    await props.onRetry()
+    const refreshOk = await runBoundedAction({
+      scope: 'card',
+      sourceTestId: null,
+      fallbackError: 'Couldn’t refresh this session right now. Try again in a moment.',
+      run: async () => {
+        await props.onRetry?.()
+      },
+    })
+    if (refreshOk) {
+      void announce(`${current.blocker.title} held in today’s check.`)
+    }
   }
-  void announce(`${current.blocker.title} held in today’s check.`)
+  else {
+    void announce(`${current.blocker.title} held in today’s check.`)
+  }
   await focusElement(() => cardHeadingRef.value, hadOwnedFocus)
 }
 
@@ -1007,24 +1168,22 @@ async function submitSkipAheadCheck() {
   const trimmedAnswer = current.answer.trim()
   if (!trimmedAnswer) {
     checkValidationError.value = 'Write your answer before submitting.'
-    void announce('Write your answer before submitting.')
     await focusElement(() => checkTextareaRef.value)
     return
   }
   if (trimmedAnswer.length > checkMaxLength.value) {
     checkValidationError.value = `Shorten your answer to ${checkMaxLength.value.toLocaleString()} characters or fewer.`
-    void announce(checkValidationError.value)
     await focusElement(() => checkTextareaRef.value)
     return
   }
   if (current.confidence === null) {
     checkValidationError.value = 'Choose how sure you are of this answer before submitting.'
-    void announce('Choose how sure you are of this answer before submitting.')
     return
   }
 
   checkValidationError.value = null
   const confidenceValue = current.confidence
+  const startEpoch = payloadEpoch
   let outcome: PrerequisiteSkipAheadSubmissionOutcome | null = null
 
   const ok = await runBoundedAction({
@@ -1032,16 +1191,20 @@ async function submitSkipAheadCheck() {
     sourceTestId: 'prerequisite-check-submit',
     fallbackError: 'Couldn’t check your answer right now. Your answer is still here — try again.',
     run: async () => {
-      outcome = await controller.submitCheck({
+      const result: unknown = await controller.submitCheck({
         objectiveId: current.blocker.objectiveId,
         checkId: current.question.checkId,
         answer: trimmedAnswer,
         confidence: confidenceValue,
         idempotencyKey: current.idempotencyKey,
       })
+      if (!isValidSkipAheadOutcome(result)) {
+        throw new Error('Unexpected check submission outcome')
+      }
+      outcome = result
     },
   })
-  if (!ok || !outcome) return
+  if (!ok || !outcome || disposed || payloadEpoch !== startEpoch) return
   await applySkipAheadOutcome({ ...current, answer: trimmedAnswer }, outcome)
 }
 
@@ -1054,30 +1217,32 @@ async function retrySavedCheckResult() {
   // Fail closed: never fabricate a confidence score when retrying via submitCheck.
   if (!hasRetryHandler && current.confidence === null) return
 
+  const startEpoch = payloadEpoch
   let outcome: PrerequisiteSkipAheadSubmissionOutcome | null = null
   const ok = await runBoundedAction({
     scope: 'card',
     sourceTestId: 'prerequisite-check-retry-result',
     fallbackError: 'Still couldn’t fetch your result. Your answer is saved — try again in a moment.',
     run: async () => {
-      if (hasRetryHandler) {
-        outcome = await controller.retryResult!({
+      const result: unknown = hasRetryHandler
+        ? await controller.retryResult!({
           objectiveId: current.blocker.objectiveId,
           submissionId: current.submissionId!,
         })
-      }
-      else {
-        outcome = await controller.submitCheck({
+        : await controller.submitCheck({
           objectiveId: current.blocker.objectiveId,
           checkId: current.question.checkId,
           answer: current.answer,
           confidence: current.confidence!,
           idempotencyKey: current.idempotencyKey,
         })
+      if (!isValidSkipAheadOutcome(result)) {
+        throw new Error('Unexpected check retry outcome')
       }
+      outcome = result
     },
   })
-  if (!ok || !outcome) return
+  if (!ok || !outcome || disposed || payloadEpoch !== startEpoch) return
   await applySkipAheadOutcome(current, outcome)
 }
 
@@ -1368,7 +1533,7 @@ function onCheckAnswerInput(event: Event) {
                 <p class="mt-2 max-w-xl text-sm leading-6 text-foreground">
                   Its result isn’t in yet.
                 </p>
-                <div v-if="activeCheck.submissionId" class="mt-5 flex flex-wrap items-center gap-3">
+                <div v-if="canRetrySavedCheckResult" class="mt-5 flex flex-wrap items-center gap-3">
                   <button
                     type="button"
                     data-testid="prerequisite-check-retry-result"
@@ -1402,9 +1567,14 @@ function onCheckAnswerInput(event: Event) {
                   The result is taking longer than usual
                 </component>
                 <p class="mt-2 max-w-xl text-sm leading-6 text-foreground">
-                  {{ activeCheck.savedWhenLabel ? `Your answer from ${activeCheck.savedWhenLabel} is saved. Try again to fetch its result.` : 'Your answer is saved. Try again to fetch its result.' }}
+                  <template v-if="canRetrySavedCheckResult">
+                    {{ activeCheck.savedWhenLabel ? `Your answer from ${activeCheck.savedWhenLabel} is saved. Try again to fetch its result.` : 'Your answer is saved. Try again to fetch its result.' }}
+                  </template>
+                  <template v-else>
+                    {{ activeCheck.savedWhenLabel ? `Your answer from ${activeCheck.savedWhenLabel} is saved.` : 'Your answer is saved.' }}
+                  </template>
                 </p>
-                <div class="mt-5 flex flex-wrap items-center gap-3">
+                <div v-if="canRetrySavedCheckResult" class="mt-5 flex flex-wrap items-center gap-3">
                   <button
                     type="button"
                     data-testid="prerequisite-check-retry-result"
@@ -1594,7 +1764,7 @@ function onCheckAnswerInput(event: Event) {
                 </div>
               </div>
 
-              <div v-if="activeCheck.blocker.canStudy || (model.kind === 'blocked' && model.hasMultiple)" class="mt-5 flex flex-wrap items-center gap-3">
+              <div class="mt-5 flex flex-wrap items-center gap-3">
                 <template v-if="activeCheck.blocker.canStudy">
                   <button
                     v-if="effectiveStudyCallback"
@@ -1626,6 +1796,16 @@ function onCheckAnswerInput(event: Event) {
                   @click="exitCheckToBlockerCard"
                 >
                   Back to topics
+                </button>
+                <button
+                  v-else-if="!activeCheck.blocker.canStudy"
+                  type="button"
+                  data-testid="prerequisite-check-back"
+                  :disabled="busy"
+                  :class="inlineActionClass"
+                  @click="exitCheckToBlockerCard"
+                >
+                  Back
                 </button>
               </div>
             </div>
@@ -1875,7 +2055,7 @@ function onCheckAnswerInput(event: Event) {
               >
                 {{ model.title }}
               </component>
-              <p class="mt-1 text-sm leading-6 text-foreground">
+              <p v-if="model.body" class="mt-1 text-sm leading-6 text-foreground">
                 {{ model.body }}
               </p>
               <div v-if="effectiveReloadCallback" class="mt-4">
@@ -2015,7 +2195,7 @@ function onCheckAnswerInput(event: Event) {
               >
                 {{ model.title }}
               </component>
-              <p class="mt-1 text-sm leading-6 text-foreground">
+              <p v-if="model.body" class="mt-1 text-sm leading-6 text-foreground">
                 {{ model.body }}
               </p>
               <div v-if="onRetry" class="mt-4">
@@ -2043,7 +2223,7 @@ function onCheckAnswerInput(event: Event) {
     <!-- ================================================================== -->
     <!-- State 3: "See all" Desktop Modal Dialog / Mobile Bottom Sheet      -->
     <!-- ================================================================== -->
-    <template v-if="seeAllOpen && model.kind === 'blocked'">
+    <template v-if="seeAllOpen && model.kind === 'blocked' && model.hasMultiple">
       <div
         data-testid="prerequisite-see-all-backdrop"
         class="fixed inset-0 z-40 bg-black/80"

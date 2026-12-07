@@ -149,7 +149,7 @@ export type PrerequisiteRecoveryViewModel =
     host: PrerequisiteRecoveryHost
     header: PrerequisiteRecoveryHeaderInfo
     title: string
-    body: string
+    body: string | null
   }
   | {
     kind: 'read_error'
@@ -181,6 +181,8 @@ export interface ParsePrerequisiteRecoveryOptions {
   hasStudyCallback?: boolean
   hasReviewSourcesCallback?: boolean
   hasResumeCallback?: boolean
+  hasRetryCallback?: boolean
+  hasReloadCallback?: boolean
   skipAheadCheck?: PrerequisiteSkipAheadController | null
   reviewSourcesHref?: string | null
   resumeHref?: string | null
@@ -727,33 +729,85 @@ function extractRawBlockersArray(value: unknown): RawBlockerInput[] | null {
   return items.length > 0 ? items : null
 }
 
-function unwrapCandidateBlock(payload: Record<string, unknown>): unknown {
-  let current: unknown = payload
-  for (let depth = 0; depth < 3; depth++) {
-    if (!isPlainRecord(current)) return current
-    if (isPlainRecord(current.data)) {
-      current = current.data
-      continue
-    }
-    if (isPlainRecord(current.readiness)) {
-      current = current.readiness
-      continue
-    }
-    if (isPlainRecord(current.admission)) {
-      current = current.admission
-      continue
-    }
-    if (isPlainRecord(current.block)) {
-      current = current.block
-      continue
-    }
-    if (isPlainRecord(current.result)) {
-      current = current.result
-      continue
-    }
-    break
+const D5_BLOCK_CODES = new Set([
+  'prerequisites_not_ready',
+  'prerequisite_graph_invalid',
+  'compact_workload_invalid',
+  'stale_brief_input',
+  'admission_authority_invalid',
+  'evidence_unavailable',
+])
+
+function hasDenialSignal(record: Record<string, unknown>): boolean {
+  if (
+    record.status === 'blocked'
+    || record.status === 'unavailable'
+    || record.status === 'error'
+    || record.status === 'read_error'
+    || record.status === 'stale_conflict'
+  ) {
+    return true
   }
-  return current
+  if (record.kind === 'blocked' || record.kind === 'not_admitted') {
+    return true
+  }
+  if (record.readinessReady === false) {
+    return true
+  }
+  if (Array.isArray(record.blockingPrerequisites) && record.blockingPrerequisites.length > 0) {
+    return true
+  }
+  if (
+    typeof record.code === 'string'
+    && (D5_BLOCK_CODES.has(record.code) || STALE_CONFLICT_CODES.has(record.code))
+  ) {
+    return true
+  }
+  return false
+}
+
+function isOwnD5OrTerminalBlock(record: Record<string, unknown>): boolean {
+  if (record.status === 'blocked' && (typeof record.code === 'string' || typeof record.reason === 'string')) {
+    return true
+  }
+  if (record.kind === 'blocked' && (typeof record.code === 'string' || typeof record.reason === 'string')) {
+    return true
+  }
+  if (record.kind === 'not_admitted' && typeof record.reasonCode === 'string') {
+    return true
+  }
+  return false
+}
+
+function unwrapCandidateBlock(payload: Record<string, unknown>): {
+  candidate: unknown
+  hadOuterDenial: boolean
+} {
+  let current: unknown = payload
+  let hadOuterDenial = false
+  for (let depth = 0; depth < 3; depth++) {
+    if (!isPlainRecord(current)) return { candidate: current, hadOuterDenial }
+    if (isOwnD5OrTerminalBlock(current)) {
+      return { candidate: current, hadOuterDenial }
+    }
+    const next = isPlainRecord(current.data)
+      ? current.data
+      : isPlainRecord(current.readiness)
+        ? current.readiness
+        : isPlainRecord(current.admission)
+          ? current.admission
+          : isPlainRecord(current.block)
+            ? current.block
+            : isPlainRecord(current.result)
+              ? current.result
+              : null
+    if (!next) break
+    if (hasDenialSignal(current)) {
+      hadOuterDenial = true
+    }
+    current = next
+  }
+  return { candidate: current, hadOuterDenial }
 }
 
 function pickD5AdmissionBlockFields(candidate: Record<string, unknown>): Record<string, unknown> | null {
@@ -801,6 +855,8 @@ const EXPLICIT_READY_ALLOWED_KEYS = new Set(['status', 'readySummary', 'readines
 
 function isExplicitMinimalReadyEnvelope(candidate: Record<string, unknown>): boolean {
   if (candidate.status !== 'ready') return false
+  if (candidate.readinessReady !== undefined && candidate.readinessReady !== true) return false
+  if (candidate.readySummary !== undefined && typeof candidate.readySummary !== 'string') return false
   const keys = Object.keys(candidate)
   if (keys.length === 0) return false
   return keys.every(key => EXPLICIT_READY_ALLOWED_KEYS.has(key))
@@ -825,6 +881,8 @@ export function parsePrerequisiteRecoveryModel(
   const hasStudyCallback = Boolean(options.hasStudyCallback || metadata.onStudyPrerequisite)
   const hasReviewSourcesCallback = Boolean(options.hasReviewSourcesCallback || metadata.onReviewSources)
   const hasResumeCallback = Boolean(options.hasResumeCallback || metadata.onResumeSession)
+  const hasRetryCallback = Boolean(options.hasRetryCallback)
+  const hasReloadCallback = Boolean(options.hasReloadCallback || metadata.onReload)
   const effectiveSkipAhead = metadata.skipAheadCheck
 
   const buildReadError = (): PrerequisiteRecoveryViewModel => ({
@@ -832,7 +890,9 @@ export function parsePrerequisiteRecoveryModel(
     host,
     header: metadata.header,
     title: 'Couldn’t check what this session builds on',
-    body: 'Nothing was started. Try again in a moment.',
+    body: hasRetryCallback
+      ? 'Nothing was started. Try again in a moment.'
+      : 'Nothing was started.',
   })
 
   const buildStaleConflict = (): PrerequisiteRecoveryViewModel => ({
@@ -840,7 +900,7 @@ export function parsePrerequisiteRecoveryModel(
     host,
     header: metadata.header,
     title: 'Your plan changed while this page was open',
-    body: 'Reload to see what’s next.',
+    body: hasReloadCallback ? 'Reload to see what’s next.' : null,
   })
 
   const buildSourceLoss = (title?: string | null): PrerequisiteRecoveryViewModel => ({
@@ -884,7 +944,8 @@ export function parsePrerequisiteRecoveryModel(
   }
 
   // Unwrap host, live query, and ConvexError envelopes (data, readiness, admission, block, result).
-  const candidateBlock: unknown = unwrapCandidateBlock(payload)
+  const { candidate: candidateBlock, hadOuterDenial } = unwrapCandidateBlock(payload)
+  const canResolveReady = !hadOuterDenial && !(isPlainRecord(candidateBlock) && hasDenialSignal(candidateBlock))
 
   // Explicit stale conflict / source loss / read error markers on wrapper or unwrapped payload.
   const topCode = typeof payload.code === 'string' ? payload.code : null
@@ -895,9 +956,17 @@ export function parsePrerequisiteRecoveryModel(
   const innerReason = isPlainRecord(candidateBlock) && typeof candidateBlock.reason === 'string'
     ? candidateBlock.reason
     : null
+  const topReasonCode = typeof payload.reasonCode === 'string' ? payload.reasonCode : null
+  const innerReasonCode = isPlainRecord(candidateBlock) && typeof candidateBlock.reasonCode === 'string'
+    ? candidateBlock.reasonCode
+    : null
   const topStatus = typeof payload.status === 'string' ? payload.status : null
   const innerStatus = isPlainRecord(candidateBlock) && typeof candidateBlock.status === 'string'
     ? candidateBlock.status
+    : null
+  const topKind = typeof payload.kind === 'string' ? payload.kind : null
+  const innerKind = isPlainRecord(candidateBlock) && typeof candidateBlock.kind === 'string'
+    ? candidateBlock.kind
     : null
 
   if (
@@ -963,9 +1032,10 @@ export function parsePrerequisiteRecoveryModel(
   }
 
   // Try strict D5 admission envelope / ready schema (including spread ready envelopes).
+  // Never resolve to ready when any outer wrapper or candidate carries a denial signal.
   const strictEnvelope = learnPrerequisiteAdmissionEnvelopeSchema.safeParse(candidateBlock)
   if (strictEnvelope.success) {
-    if (strictEnvelope.data.status === 'ready') {
+    if (strictEnvelope.data.status === 'ready' && canResolveReady) {
       const readySummary = sanitizePrerequisiteLearnerText(payload.readySummary, MAX_BODY_LENGTH)
         ?? 'Everything this session builds on holds.'
       return {
@@ -979,7 +1049,7 @@ export function parsePrerequisiteRecoveryModel(
     return buildReadError()
   }
 
-  if (isPlainRecord(candidateBlock)) {
+  if (canResolveReady && isPlainRecord(candidateBlock)) {
     const pickedReady = pickD5ReadyFields(candidateBlock)
     if (pickedReady && learnPrerequisiteReadinessReadySchema.safeParse(pickedReady).success) {
       const readySummary = sanitizePrerequisiteLearnerText(
@@ -1013,11 +1083,18 @@ export function parsePrerequisiteRecoveryModel(
     return buildReadError()
   }
 
-  // Live Convex evidence-unavailable blocked envelopes ({ status: 'blocked', reason: 'content_evidence_unavailable' }
-  // and { status: 'blocked', code: 'evidence_unavailable' }).
+  // Live Convex evidence-unavailable envelopes across Today and Canvas:
+  // - { status: 'blocked', reason: 'content_evidence_unavailable' | 'evidence_unavailable' }
+  // - { status: 'blocked', code: 'evidence_unavailable' }
+  // - { kind: 'blocked', code: 'evidence_unavailable' | reason: 'evidence_unavailable' | 'content_evidence_unavailable' }
+  // - { kind: 'not_admitted', reasonCode: 'evidence_unavailable' }
   if (
     (innerStatus === 'blocked' && (innerReason === 'content_evidence_unavailable' || innerReason === 'evidence_unavailable' || innerCode === 'evidence_unavailable'))
     || (topStatus === 'blocked' && (topReason === 'content_evidence_unavailable' || topReason === 'evidence_unavailable' || topCode === 'evidence_unavailable'))
+    || (innerKind === 'blocked' && (innerCode === 'evidence_unavailable' || innerReason === 'evidence_unavailable' || innerReason === 'content_evidence_unavailable'))
+    || (topKind === 'blocked' && (topCode === 'evidence_unavailable' || topReason === 'evidence_unavailable' || topReason === 'content_evidence_unavailable'))
+    || (innerKind === 'not_admitted' && innerReasonCode === 'evidence_unavailable')
+    || (topKind === 'not_admitted' && topReasonCode === 'evidence_unavailable')
   ) {
     return buildSourceLoss()
   }
@@ -1055,8 +1132,8 @@ export function parsePrerequisiteRecoveryModel(
     }
   }
 
-  // Only allow explicit minimal ready envelopes with no block/session-status fields (never fail open on learnV2Journey { status: 'ready', ... }).
-  if (isPlainRecord(candidateBlock) && isExplicitMinimalReadyEnvelope(candidateBlock)) {
+  // Only allow explicit minimal ready envelopes with no block/session-status fields or outer denial signals.
+  if (canResolveReady && isPlainRecord(candidateBlock) && isExplicitMinimalReadyEnvelope(candidateBlock)) {
     const readySummary = sanitizePrerequisiteLearnerText(
       candidateBlock.readySummary ?? payload.readySummary,
       MAX_BODY_LENGTH,
