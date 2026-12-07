@@ -32,7 +32,10 @@ import {
   type LearnPublicTeachingSurface,
   type LearnTodayTeachingProjection,
 } from '#shared/learn-v2-teaching-api'
+import { isTeachingMutationDenied } from '#shared/learn-v2-teaching-mutation'
 import type { LearnRichCitationClaim } from '~/utils/render-learn-mermaid'
+
+export const LEARN_SESSION_PUBLIC_API_VERSION: typeof LEARN_V2_PUBLIC_API_VERSION = 'learn-v2.public-api.v1'
 
 export type LearnAcceptResponseRequest = z.infer<typeof learnAcceptResponseRequestSchema>
 export type LearnFinalResponseBundle = z.infer<typeof learnFinalResponseBundleSchema>
@@ -525,10 +528,13 @@ export function createDefaultConvexFlowCommands(): LearnSessionFlowCommands {
             }) as {
               revision?: number
               assistance?: { content?: string }
-              status?: string
+              status?: unknown
               reasonCode?: string
             } | null
-            if (!raw || raw.status === 'denied') {
+            if (isTeachingMutationDenied(raw) || !raw || raw.status !== 'recorded') {
+              const reasonCode = isTeachingMutationDenied(raw) && raw.admission.reasonCode === 'unavailable'
+                ? 'evidence_unavailable'
+                : 'phase_not_open'
               return {
                 result: {
                   status: 'denied',
@@ -536,7 +542,7 @@ export function createDefaultConvexFlowCommands(): LearnSessionFlowCommands {
                   policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
                   assessmentOpportunityId: assessmentOpportunityId as never,
                   kind: 'requested_denied',
-                  reasonCode: 'phase_not_open',
+                  reasonCode,
                   assistancePenaltyApplied: false,
                   requestedAt: Date.now(),
                 },

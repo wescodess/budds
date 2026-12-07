@@ -265,4 +265,65 @@ describe('ReadySessionCanvas Phase D approved session flow (D14)', () => {
     expect(wrapper.get('[data-testid="learn-canvas-start"]').exists()).toBe(true)
     wrapper.unmount()
   })
+
+  it('gates Canvas named-slot seams on active=true, keeps legacy Canvas visible under active replacement recovery, and remounts across activity switches', async () => {
+    const inactiveSlots = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: baseCanvas,
+        teachingProjection: fixtures.canvas.directIndependentApplication,
+      },
+      slots: {
+        'prerequisite-recovery': () => h('div', { 'data-testid': 'canvas-slot-d16' }, 'Inactive D16'),
+        'replacement-recovery': () => h('div', { 'data-testid': 'canvas-slot-d17' }, 'Inactive D17'),
+      },
+    })
+    expect(inactiveSlots.find('[data-host-seam="prerequisite-recovery"]').exists()).toBe(false)
+    expect(inactiveSlots.find('[data-host-seam="replacement-recovery"]').exists()).toBe(false)
+    expect(inactiveSlots.get('[data-testid="learn-session-threshold"]').exists()).toBe(true)
+    inactiveSlots.unmount()
+
+    const legacyWithReplacement = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: baseCanvas,
+        teachingProjection: fixtures.canvas.legacyBaseline,
+        replacementRecovery: { active: true, payload: {} },
+      },
+      slots: {
+        'replacement-recovery': () => h('div', { 'data-testid': 'canvas-slot-d17-legacy' }, 'Canvas replacement banner'),
+      },
+    })
+    expect(legacyWithReplacement.get('[data-host-seam="replacement-recovery"]').text()).toContain('Canvas replacement banner')
+    expect(legacyWithReplacement.get('[data-testid="learn-canvas-start"]').exists()).toBe(true)
+    legacyWithReplacement.unmount()
+
+    const prereqCanvas = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: baseCanvas,
+        teachingProjection: fixtures.canvas.directIndependentApplication,
+        prerequisiteRecovery: { active: true, payload: {} },
+      },
+      slots: {
+        'prerequisite-recovery': () => h('div', { 'data-testid': 'canvas-slot-d16-active' }, 'Canvas prereq'),
+      },
+    })
+    const section = prereqCanvas.get('[data-testid="learn-adaptive-canvas"]')
+    expect(section.attributes('aria-labelledby')).toBeUndefined()
+    expect(section.attributes('aria-label')).toBe('Session recovery')
+    prereqCanvas.unmount()
+
+    // Switching activity.id remounts SessionFlowPlayer cleanly
+    const practiceWrapper = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: baseCanvas,
+        teachingProjection: fixtures.canvas.beforeResponses,
+      },
+    })
+    await practiceWrapper.get('[data-testid="learn-session-practice-input"]').setValue('Activity 1 draft')
+    await practiceWrapper.setProps({
+      canvas: { ...baseCanvas, activity: { ...baseCanvas.activity, id: 'act_canvas_d3_02' } },
+    })
+    await flushPromises()
+    expect((practiceWrapper.get('[data-testid="learn-session-practice-input"]').element as HTMLTextAreaElement).value).toBe('')
+    practiceWrapper.unmount()
+  })
 })

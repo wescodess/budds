@@ -3,7 +3,7 @@ import { useTeachingQuery } from '~/composables/useTeachingQuery'
 import { assessmentAddress, studySessionAssistanceArgs } from '~/utils/learn-session-requests'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
-import { computed, nextTick, onBeforeUnmount, ref, useSlots, watch } from 'vue'
+import { computed, defineComponent, h, nextTick, onBeforeUnmount, ref, useSlots, watch } from 'vue'
 import { ArrowLeft, BookOpenCheck, ChevronRight, CircleCheck, Eye, Lightbulb, Lock, ShieldCheck } from '@lucide/vue'
 import LearnV2SessionFlowPlayer from '~/components/learn-v2/SessionFlowPlayer.vue'
 import {
@@ -191,12 +191,12 @@ const phaseDSessionProjection = computed(() => {
   if (!proj || proj.status === 'legacy_baseline') return null
   return proj
 })
-const hasPrerequisiteRecoverySeam = computed(() =>
-  Boolean(slots['prerequisite-recovery'] || (prerequisiteRecovery?.active && prerequisiteRecovery.component)),
-)
-const hasReplacementRecoverySeam = computed(() =>
-  Boolean(slots['replacement-recovery'] || (replacementRecovery?.active && replacementRecovery.component)),
-)
+function isPrerequisiteRecoveryActive() {
+  return Boolean(prerequisiteRecovery?.active && (slots['prerequisite-recovery'] || prerequisiteRecovery.component))
+}
+function isReplacementRecoveryActive() {
+  return Boolean(replacementRecovery?.active && (slots['replacement-recovery'] || replacementRecovery.component))
+}
 const prerequisiteRecoveryContext = computed<LearnSessionPrerequisiteRecoveryContext>(() => ({
   host: 'today',
   studySessionId: candidate.studySessionId,
@@ -220,6 +220,29 @@ const replacementRecoveryContext = computed<LearnSessionReplacementRecoveryConte
   onRetry: () => { void contentQuery.refresh() },
   onLeave: () => emit('leave'),
 }))
+const ReplacementSeamFrame = defineComponent({
+  name: 'TodayReplacementSeamFrame',
+  setup(_, { slots: frameSlots }) {
+    return () => {
+      const content = frameSlots.default?.() ?? []
+      if (!isReplacementRecoveryActive()) {
+        return content.length === 1 ? content[0] : content
+      }
+      const ctx = replacementRecoveryContext.value
+      const seamNode = slots['replacement-recovery']
+        ? slots['replacement-recovery'](ctx)
+        : (replacementRecovery?.component ? h(replacementRecovery.component, ctx) : null)
+      return h('div', { class: 'w-full' }, [
+        h('div', {
+          'data-host-seam': 'replacement-recovery',
+          'data-testid': 'learn-host-seam-replacement-recovery',
+          'class': 'mx-auto mb-4 w-full max-w-3xl px-4 pt-4 sm:px-6 sm:pt-6',
+        }, seamNode ?? undefined),
+        ...content,
+      ])
+    }
+  },
+})
 const phaseDFlowCommands = computed<LearnSessionFlowCommands | null>(() => {
   if (!flowCommands) {
     return { refreshProjection: () => contentQuery.refresh() }
@@ -403,69 +426,62 @@ async function retryScore() { await submit() }
 </script>
 
 <template>
-  <section
-    v-if="hasReplacementRecoverySeam || hasPrerequisiteRecoverySeam || phaseDSessionProjection"
-    aria-labelledby="today-session-title"
-    data-testid="learn-v2-session"
-    class="learn-v2-session mx-auto flex min-h-full w-full max-w-3xl flex-col px-4 pb-8 pt-4 sm:px-6 sm:pt-6"
-    :class="{ 'learn-v2-reduced-motion motion-reduce:transition-none': reduceMotion, 'learn-v2-enhanced-contrast contrast-125': enhancedContrast }"
-  >
-    <div
-      v-if="hasReplacementRecoverySeam"
-      data-host-seam="replacement-recovery"
-      data-testid="learn-host-seam-replacement-recovery"
-      class="mb-4"
+  <ReplacementSeamFrame>
+    <section
+      v-if="isPrerequisiteRecoveryActive()"
+      aria-label="Session recovery"
+      data-testid="learn-v2-session"
+      class="learn-v2-session mx-auto flex min-h-full w-full max-w-3xl flex-col px-4 pb-8 pt-4 sm:px-6 sm:pt-6"
+      :class="{ 'learn-v2-reduced-motion motion-reduce:transition-none': reduceMotion, 'learn-v2-enhanced-contrast contrast-125': enhancedContrast }"
     >
-      <slot name="replacement-recovery" v-bind="replacementRecoveryContext">
-        <component
-          :is="replacementRecovery!.component"
-          v-if="replacementRecovery?.active && replacementRecovery.component"
-          v-bind="replacementRecoveryContext"
-        />
-      </slot>
-    </div>
-
-    <div
-      v-if="hasPrerequisiteRecoverySeam"
-      data-host-seam="prerequisite-recovery"
-      data-testid="learn-host-seam-prerequisite-recovery"
-    >
-      <slot name="prerequisite-recovery" v-bind="prerequisiteRecoveryContext">
-        <component
-          :is="prerequisiteRecovery!.component"
-          v-if="prerequisiteRecovery?.active && prerequisiteRecovery.component"
-          v-bind="prerequisiteRecoveryContext"
-        />
-      </slot>
-    </div>
-
-    <LearnV2SessionFlowPlayer
+      <div
+        data-host-seam="prerequisite-recovery"
+        data-testid="learn-host-seam-prerequisite-recovery"
+      >
+        <slot name="prerequisite-recovery" v-bind="prerequisiteRecoveryContext">
+          <component
+            :is="prerequisiteRecovery!.component"
+            v-if="prerequisiteRecovery?.active && prerequisiteRecovery.component"
+            v-bind="prerequisiteRecoveryContext"
+          />
+        </slot>
+      </div>
+    </section>
+    <section
       v-else-if="phaseDSessionProjection"
-      host="today"
-      :projection="phaseDSessionProjection"
-      :study-session-id="candidate.studySessionId"
-      :session-revision="sessionRevision"
-      :estimated-minutes="candidate.estimatedMinutes"
-      :hide-time-guidance="hideTimeGuidance"
-      :initial-application-grant="initialApplicationGrant"
-      :initial-assistance-state="initialAssistanceState"
-      :commands="phaseDFlowCommands"
-      :teaching-epoch-id="teachingEpochId"
-      :forbidden-link-origins="forbiddenLinkOrigins"
-      :plain-text-fallback-only="plainTextFallbackOnly"
-      @leave="emit('leave')"
-      @completed="emit('completed')"
-      @citation-select="emit('citationSelect', $event)"
-      @delivery-change="emit('deliveryChange', $event)"
-    />
-  </section>
-  <section
-    v-else
-    aria-labelledby="today-session-title"
-    data-testid="learn-v2-session"
-    class="learn-v2-session mx-auto flex min-h-full w-full max-w-3xl flex-col px-4 pb-8 pt-4 sm:px-6 sm:pt-6"
-    :class="{ 'learn-v2-reduced-motion motion-reduce:transition-none': reduceMotion, 'learn-v2-enhanced-contrast contrast-125': enhancedContrast }"
-  >
+      aria-labelledby="today-session-title"
+      data-testid="learn-v2-session"
+      class="learn-v2-session mx-auto flex min-h-full w-full max-w-3xl flex-col px-4 pb-8 pt-4 sm:px-6 sm:pt-6"
+      :class="{ 'learn-v2-reduced-motion motion-reduce:transition-none': reduceMotion, 'learn-v2-enhanced-contrast contrast-125': enhancedContrast }"
+    >
+      <LearnV2SessionFlowPlayer
+        :key="candidate.studySessionId"
+        host="today"
+        :projection="phaseDSessionProjection"
+        :study-session-id="candidate.studySessionId"
+        :assessment-opportunity-id="candidate.assessmentOpportunityId ?? null"
+        :session-revision="sessionRevision"
+        :estimated-minutes="candidate.estimatedMinutes"
+        :hide-time-guidance="hideTimeGuidance"
+        :initial-application-grant="initialApplicationGrant"
+        :initial-assistance-state="initialAssistanceState"
+        :commands="phaseDFlowCommands"
+        :teaching-epoch-id="teachingEpochId"
+        :forbidden-link-origins="forbiddenLinkOrigins"
+        :plain-text-fallback-only="plainTextFallbackOnly"
+        @leave="emit('leave')"
+        @completed="emit('completed')"
+        @citation-select="emit('citationSelect', $event)"
+        @delivery-change="emit('deliveryChange', $event)"
+      />
+    </section>
+    <section
+      v-else
+      aria-labelledby="today-session-title"
+      data-testid="learn-v2-session"
+      class="learn-v2-session mx-auto flex min-h-full w-full max-w-3xl flex-col px-4 pb-8 pt-4 sm:px-6 sm:pt-6"
+      :class="{ 'learn-v2-reduced-motion motion-reduce:transition-none': reduceMotion, 'learn-v2-enhanced-contrast contrast-125': enhancedContrast }"
+    >
     <p aria-live="polite" data-testid="learn-v2-live" class="sr-only">{{ notice }}</p>
     <header class="border-b border-border pb-5">
       <div class="flex items-start justify-between gap-4">
@@ -578,5 +594,6 @@ async function retryScore() { await submit() }
         <article v-if="phase === 'next_review'" data-testid="learn-v2-next-review-panel" class="rounded-xl border border-border bg-card p-5 sm:p-6 forced-colors:border-current"><p class="font-inter text-xs font-medium uppercase tracking-[0.16em] text-primary">What comes next</p><h2 class="mt-2 font-dm-sans text-xl font-semibold text-foreground">Your next review</h2><p class="mt-3 leading-7 text-muted-foreground">{{ feedback?.nextReviewAt ? new Date(feedback.nextReviewAt).toLocaleString() : 'No further review is scheduled yet.' }}</p><button type="button" data-testid="learn-v2-complete-leave" class="mt-6 inline-flex min-h-11 items-center gap-2 rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground transition-colors hover:border-stone-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none forced-colors:border-current" @click="emit('leave')"><ArrowLeft class="h-4 w-4" aria-hidden="true" />Back to workspace</button></article>
       </template>
     </div>
-  </section>
+    </section>
+  </ReplacementSeamFrame>
 </template>

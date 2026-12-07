@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, useSlots, watch } from 'vue'
+import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, useSlots, watch } from 'vue'
 import { api } from '#convex/api'
 import LearnV2SessionFlowPlayer from '~/components/learn-v2/SessionFlowPlayer.vue'
 import {
@@ -120,12 +120,12 @@ const phaseDCanvasProjection = computed(() => {
   return proj
 })
 const phaseDCanvasMode = computed(() => Boolean(phaseDCanvasProjection.value))
-const hasPrerequisiteRecoverySeam = computed(() =>
-  Boolean(slots['prerequisite-recovery'] || (props.prerequisiteRecovery?.active && props.prerequisiteRecovery.component)),
-)
-const hasReplacementRecoverySeam = computed(() =>
-  Boolean(slots['replacement-recovery'] || (props.replacementRecovery?.active && props.replacementRecovery.component)),
-)
+function isPrerequisiteRecoveryActive() {
+  return Boolean(props.prerequisiteRecovery?.active && (slots['prerequisite-recovery'] || props.prerequisiteRecovery.component))
+}
+function isReplacementRecoveryActive() {
+  return Boolean(props.replacementRecovery?.active && (slots['replacement-recovery'] || props.replacementRecovery.component))
+}
 const checkIdentity = useStableCheckIdentity(() => checkBinding.value)
 const checkReplaced = ref(false)
 watch(checkIdentity, (next, previous) => { if (next && previous && next !== previous) checkReplaced.value = true })
@@ -265,6 +265,29 @@ const replacementRecoveryContext = computed<LearnSessionReplacementRecoveryConte
   onRetry: () => { void props.flowCommands?.refreshProjection?.() },
   onLeave: () => emit('leave'),
 }))
+const ReplacementSeamFrame = defineComponent({
+  name: 'CanvasReplacementSeamFrame',
+  setup(_, { slots: frameSlots }) {
+    return () => {
+      const content = frameSlots.default?.() ?? []
+      if (!isReplacementRecoveryActive()) {
+        return content.length === 1 ? content[0] : content
+      }
+      const ctx = replacementRecoveryContext.value
+      const seamNode = slots['replacement-recovery']
+        ? slots['replacement-recovery'](ctx)
+        : (props.replacementRecovery?.component ? h(props.replacementRecovery.component, ctx) : null)
+      return h('div', { class: 'w-full' }, [
+        h('div', {
+          'data-host-seam': 'replacement-recovery',
+          'data-testid': 'learn-host-seam-replacement-recovery',
+          'class': 'mb-4',
+        }, seamNode ?? undefined),
+        ...content,
+      ])
+    }
+  },
+})
 
 watch([started, responseStep, exampleRevealed, isOnline, busy, meaningfulStartRetryTick, () => props.active], async ([hasStarted, showingResponse, , online, , , visible]) => {
   if (checkMode.value || phaseDCanvasMode.value || !visible || !hasStarted || !online || meaningfulStartRecorded.value || meaningfulStartPending.value) return
@@ -593,61 +616,48 @@ async function submitWithValidation() {
 </script>
 
 <template>
-  <LearnAdaptiveCanvasCheck v-if="checkBinding" :key="checkIdentity ?? undefined" :announce-on-mount="checkReplaced" :owner-id="canvas.ownerId" :thread-id="canvas.thread.id" :outcome="canvas.thread.outcome" :intent="canvas.thread.intent" :binding="checkBinding" :show-header="showHeader" :active="active" @leave="emit('leave')" @today="emit('today')" @inspect-citation="(origin, request) => emit('inspectCitation', origin, request)" />
-  <section v-else-if="hasReplacementRecoverySeam || hasPrerequisiteRecoverySeam || phaseDCanvasProjection" class="w-full" data-testid="learn-adaptive-canvas" :aria-labelledby="showHeader ? 'learn-canvas-title' : undefined" :aria-label="showHeader ? undefined : 'Current activity'">
-    <div
-      v-if="hasReplacementRecoverySeam"
-      data-host-seam="replacement-recovery"
-      data-testid="learn-host-seam-replacement-recovery"
-      class="mb-4"
-    >
-      <slot name="replacement-recovery" v-bind="replacementRecoveryContext">
-        <component
-          :is="replacementRecovery!.component"
-          v-if="replacementRecovery?.active && replacementRecovery.component"
-          v-bind="replacementRecoveryContext"
-        />
-      </slot>
-    </div>
-
-    <div
-      v-if="hasPrerequisiteRecoverySeam"
-      data-host-seam="prerequisite-recovery"
-      data-testid="learn-host-seam-prerequisite-recovery"
-    >
-      <slot name="prerequisite-recovery" v-bind="prerequisiteRecoveryContext">
-        <component
-          :is="prerequisiteRecovery!.component"
-          v-if="prerequisiteRecovery?.active && prerequisiteRecovery.component"
-          v-bind="prerequisiteRecoveryContext"
-        />
-      </slot>
-    </div>
-
-    <LearnV2SessionFlowPlayer
-      v-else-if="phaseDCanvasProjection"
-      host="canvas"
-      :projection="phaseDCanvasProjection"
-      :study-session-id="canvas.session.studySessionId"
-      :session-revision="sessionRevision"
-      :owner-id="canvas.ownerId"
-      :show-header="showHeader"
-      :canvas-intent="canvas.thread.intent"
-      :canvas-outcome="canvas.thread.outcome"
-      :initial-application-grant="initialApplicationGrant"
-      :initial-assistance-state="initialAssistanceState"
-      :commands="flowCommands"
-      :teaching-epoch-id="teachingEpochId"
-      :forbidden-link-origins="forbiddenLinkOrigins"
-      :plain-text-fallback-only="plainTextFallbackOnly"
-      :active="active"
-      @leave="emit('leave')"
-      @completed="emit('completed')"
-      @citation-select="emit('citationSelect', $event)"
-      @delivery-change="emit('deliveryChange', $event)"
-    />
-  </section>
-  <section v-else class="w-full" data-testid="learn-adaptive-canvas" :aria-labelledby="showHeader ? 'learn-canvas-title' : undefined" :aria-label="showHeader ? undefined : 'Current activity'">
+  <ReplacementSeamFrame>
+    <LearnAdaptiveCanvasCheck v-if="checkBinding" :key="checkIdentity ?? undefined" :announce-on-mount="checkReplaced" :owner-id="canvas.ownerId" :thread-id="canvas.thread.id" :outcome="canvas.thread.outcome" :intent="canvas.thread.intent" :binding="checkBinding" :show-header="showHeader" :active="active" @leave="emit('leave')" @today="emit('today')" @inspect-citation="(origin, request) => emit('inspectCitation', origin, request)" />
+    <section v-else-if="isPrerequisiteRecoveryActive()" class="w-full" data-testid="learn-adaptive-canvas" aria-label="Session recovery">
+      <div
+        data-host-seam="prerequisite-recovery"
+        data-testid="learn-host-seam-prerequisite-recovery"
+      >
+        <slot name="prerequisite-recovery" v-bind="prerequisiteRecoveryContext">
+          <component
+            :is="prerequisiteRecovery!.component"
+            v-if="prerequisiteRecovery?.active && prerequisiteRecovery.component"
+            v-bind="prerequisiteRecoveryContext"
+          />
+        </slot>
+      </div>
+    </section>
+    <section v-else-if="phaseDCanvasProjection" class="w-full" data-testid="learn-adaptive-canvas" :aria-labelledby="showHeader ? 'learn-canvas-title' : undefined" :aria-label="showHeader ? undefined : 'Current activity'">
+      <LearnV2SessionFlowPlayer
+        :key="`${canvas.session.studySessionId}:${canvas.activity.id}`"
+        host="canvas"
+        :projection="phaseDCanvasProjection"
+        :study-session-id="canvas.session.studySessionId"
+        :assessment-opportunity-id="canvas.assessment?.assessmentOpportunityId ?? null"
+        :session-revision="sessionRevision"
+        :owner-id="canvas.ownerId"
+        :show-header="showHeader"
+        :canvas-intent="canvas.thread.intent"
+        :canvas-outcome="canvas.thread.outcome"
+        :initial-application-grant="initialApplicationGrant"
+        :initial-assistance-state="initialAssistanceState"
+        :commands="flowCommands"
+        :teaching-epoch-id="teachingEpochId"
+        :forbidden-link-origins="forbiddenLinkOrigins"
+        :plain-text-fallback-only="plainTextFallbackOnly"
+        :active="active"
+        @leave="emit('leave')"
+        @completed="emit('completed')"
+        @citation-select="emit('citationSelect', $event)"
+        @delivery-change="emit('deliveryChange', $event)"
+      />
+    </section>
+    <section v-else class="w-full" data-testid="learn-adaptive-canvas" :aria-labelledby="showHeader ? 'learn-canvas-title' : undefined" :aria-label="showHeader ? undefined : 'Current activity'">
     <p v-if="showHeader" class="text-xs font-medium uppercase tracking-wide text-primary">Void · {{ canvas.thread.intent }}</p>
     <h1 v-if="showHeader" id="learn-canvas-title" class="mt-2 font-dm-sans text-3xl font-bold">{{ canvas.thread.outcome }}</h1>
     <p class="mt-2 text-sm text-muted-foreground">{{ canvas.activity.purpose }}</p>
@@ -749,5 +759,6 @@ async function submitWithValidation() {
         </div>
       </div>
     </div>
-  </section>
+    </section>
+  </ReplacementSeamFrame>
 </template>

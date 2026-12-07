@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, shallowRef, useId, watch } from 'vue'
+import { computed, nextTick, onMounted, onScopeDispose, reactive, ref, shallowRef, useId, watch } from 'vue'
 import {
   ArrowLeft,
   BookOpen,
@@ -17,6 +17,7 @@ import {
 import LearnRichContent from '~/components/learn/RichContent.vue'
 import SessionFlowHelpDrawer, { type HelpDrawerMode } from '~/components/learn-v2/SessionFlowHelpDrawer.vue'
 import {
+  LEARN_SESSION_PUBLIC_API_VERSION,
   buildFinalApplicationSubmission,
   buildFormativeAcceptRequest,
   buildOpenIndependentApplicationRequest,
@@ -42,7 +43,6 @@ import {
   type LearnSessionViewStep,
   type LearnUnavailableTeachingProjection,
 } from '~/components/learn-v2/session-flow-seams'
-import { LEARN_V2_PUBLIC_API_VERSION } from '~~/convex/lib/learnV2PublicContract'
 import type { LearnRichContentBody } from '#shared/learn-rich-content'
 import type { LearnV2FormativeStage } from '#shared/learn-v2-formative'
 import type { LearnResponseReceipt } from '#shared/learn-v2-responses'
@@ -76,6 +76,7 @@ const props = withDefaults(defineProps<{
   projection: LearnAvailableTeachingProjection | LearnUnavailableTeachingProjection
   studySessionId: string
   sessionRevision: number
+  assessmentOpportunityId?: string | null
   ownerId?: string | null
   estimatedMinutes?: number
   hideTimeGuidance?: boolean
@@ -90,6 +91,7 @@ const props = withDefaults(defineProps<{
   plainTextFallbackOnly?: boolean
   active?: boolean
 }>(), {
+  assessmentOpportunityId: null,
   ownerId: null,
   estimatedMinutes: 20,
   hideTimeGuidance: false,
@@ -114,8 +116,24 @@ const emit = defineEmits<{
 
 const { isOnline } = useOnlineStatus()
 const id = useId()
-const defaultCommands = props.commands ? null : createDefaultConvexFlowCommands()
-const effectiveCommands = computed<LearnSessionFlowCommands>(() => props.commands ?? defaultCommands ?? {})
+const defaultCommands = createDefaultConvexFlowCommands()
+const effectiveCommands = computed<LearnSessionFlowCommands>(() => ({
+  ...defaultCommands,
+  ...(props.commands ?? {}),
+}))
+
+let flowGeneration = 0
+let isDisposed = false
+function isFlowActive(generation: number): boolean {
+  return !isDisposed && generation === flowGeneration
+}
+onScopeDispose(() => {
+  isDisposed = true
+  flowGeneration++
+})
+watch(() => props.studySessionId, () => {
+  flowGeneration++
+})
 
 const availableProjection = computed<LearnAvailableTeachingProjection | null>(() =>
   props.projection.status === 'available' ? props.projection : null,
@@ -148,7 +166,6 @@ const hadHelp = computed(() => assistanceState.value === 'assisted')
 
 const notice = ref('')
 const busy = ref(false)
-const localError = ref<SubmitErrorState | null>(null)
 const thresholdError = ref<SubmitErrorState | null>(null)
 
 // Track locally accepted formative stages & canonical saved bodies (synced with server projection & getResponseState)
@@ -239,6 +256,7 @@ const answerFieldRef = ref<HTMLTextAreaElement | null>(null)
 const teachBackFieldRef = ref<HTMLTextAreaElement | null>(null)
 const confidenceRadioRefs = ref<HTMLInputElement[]>([])
 const helpButtonRef = ref<HTMLButtonElement | null>(null)
+const postSealExampleButtonRef = ref<HTMLButtonElement | null>(null)
 const submittedHeadingRef = ref<HTMLElement | null>(null)
 
 const viewStep = ref<LearnSessionViewStep>(
@@ -305,6 +323,36 @@ const teachBackGuideSurface = computed(() => availableProjection.value ? getSurf
 const workedExampleTitle = computed(() =>
   extractSafeSurfaceTitle(workedExampleSurface.value, 'Worked example from your sources'),
 )
+
+function normalizeComparisonText(value: string): string {
+  return value.replace(/^#{1,6}\s+/, '').replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '').replace(/[*_`…]/g, '').replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+const workedExampleHeadingText = computed(() => {
+  const surface = workedExampleSurface.value
+  const title = workedExampleTitle.value
+  if (!surface) return title
+  const normalizedTitle = normalizeComparisonText(title)
+  if (!normalizedTitle) return 'Worked example'
+  const firstSegment = surface.body.segments[0]
+  if (firstSegment?.kind === 'markdown') {
+    const firstNonEmpty = firstSegment.source
+      .split('\n')
+      .map(line => line.trim())
+      .find(Boolean)
+    if (firstNonEmpty && normalizeComparisonText(firstNonEmpty).startsWith(normalizedTitle)) {
+      return 'Worked example'
+    }
+  }
+  const firstPlainLine = surface.plainText
+    .split('\n')
+    .map(line => line.trim())
+    .find(Boolean)
+  if (firstPlainLine && normalizeComparisonText(firstPlainLine).startsWith(normalizedTitle)) {
+    return 'Worked example'
+  }
+  return title
+})
 
 const retrievalHonestNotice = computed(() => {
   const proj = availableProjection.value
@@ -447,21 +495,65 @@ async function focusElement(target: HTMLElement | null | undefined) {
   if (props.active && target) target.focus()
 }
 
+function purgeHelpDrawer() {
+  helpDrawerOpen.value = false
+  helpDrawerMode.value = 'options'
+  helpError.value = null
+  serverWorkedExampleOverride.value = null
+  serverHintContent.value = null
+}
+
+function resolveScoreUiFromResult(input: {
+  feedbackCodes: readonly string[]
+  currentEligibility?: string | null
+  validityStatus?: string | null
+}): ScoreUiState {
+  const codes = input.feedbackCodes
+  if (codes.includes('assisted_result')) {
+    markAssistedFromServer()
+  }
+  if (
+    codes.includes('excluded_result')
+    || input.currentEligibility === 'excluded'
+    || input.validityStatus === 'excluded'
+  ) {
+    return { kind: 'invalid' }
+  }
+  if (
+    (input.currentEligibility !== undefined && input.currentEligibility !== null && input.currentEligibility !== 'eligible')
+    || (input.validityStatus !== undefined && input.validityStatus !== null && input.validityStatus !== 'valid')
+  ) {
+    return { kind: 'reconciliation_required' }
+  }
+  const hasPass = codes.includes('pass')
+  const hasNeedsReview = codes.includes('needs_review')
+  if (hasPass && !hasNeedsReview) {
+    return { kind: 'scored', passed: true, assisted: codes.includes('assisted_result') || hadHelp.value }
+  }
+  if (hasNeedsReview && !hasPass) {
+    return { kind: 'scored', passed: false, assisted: codes.includes('assisted_result') || hadHelp.value }
+  }
+  return { kind: 'reconciliation_required' }
+}
+
 // Recover canonical saved state from server via getResponseState
 async function hydrateCanonicalResponses() {
+  const gen = flowGeneration
   const proj = availableProjection.value
   const reader = effectiveCommands.value.readResponseState
   if (!proj || !reader) return
 
   const stages: FormativeStageKey[] = ['retrieval', 'prediction', 'practice']
   for (const stage of stages) {
+    if (!isFlowActive(gen)) return
     const entry = proj.stageState.stages[stage]
     if (entry.status === 'response_accepted_guide_released' && entry.responseSlotId && !formativeSaved[stage]) {
       try {
         const res = await reader({
-          version: LEARN_V2_PUBLIC_API_VERSION,
+          version: LEARN_SESSION_PUBLIC_API_VERSION,
           target: { responseSlotId: entry.responseSlotId },
         })
+        if (!isFlowActive(gen)) return
         if (res?.status === 'available' && res.work) {
           formativeSaved[stage] = {
             bodyAvailability: res.work.body.bodyAvailability,
@@ -476,13 +568,15 @@ async function hydrateCanonicalResponses() {
     }
   }
 
+  if (!isFlowActive(gen)) return
   const teachBackEntry = proj.stageState.stages.teach_back
   if (proj.stageState.applicationSealed && teachBackEntry.responseSlotId && !sealedTeachBackBody.value) {
     try {
       const res = await reader({
-        version: LEARN_V2_PUBLIC_API_VERSION,
+        version: LEARN_SESSION_PUBLIC_API_VERSION,
         target: { responseSlotId: teachBackEntry.responseSlotId },
       })
+      if (!isFlowActive(gen)) return
       if (res?.status === 'available' && res.work) {
         sealedTeachBackBody.value = {
           bodyAvailability: res.work.body.bodyAvailability,
@@ -496,13 +590,15 @@ async function hydrateCanonicalResponses() {
     catch { /* ignore */ }
   }
 
-  const oppId = applicationGrant.value?.assessmentOpportunityId
+  if (!isFlowActive(gen)) return
+  const oppId = applicationGrant.value?.assessmentOpportunityId ?? props.assessmentOpportunityId ?? null
   if (oppId) {
     try {
       const res = await reader({
-        version: LEARN_V2_PUBLIC_API_VERSION,
+        version: LEARN_SESSION_PUBLIC_API_VERSION,
         target: { assessmentOpportunityId: oppId },
       })
+      if (!isFlowActive(gen)) return
       if (res?.status === 'available' && res.work) {
         if (res.work.assistanceSnapshot.state === 'assisted') {
           markAssistedFromServer()
@@ -522,12 +618,11 @@ async function hydrateCanonicalResponses() {
           }
           clearCaseDraft()
           if (res.work.result) {
-            const codes = res.work.result.feedbackCodes
-            scoreUi.value = {
-              kind: 'scored',
-              passed: codes.includes('pass'),
-              assisted: codes.includes('assisted_result') || hadHelp.value,
-            }
+            scoreUi.value = resolveScoreUiFromResult({
+              feedbackCodes: res.work.result.feedbackCodes,
+              currentEligibility: res.work.currentEligibility,
+              validityStatus: res.work.validitySnapshot.status,
+            })
           }
           viewStep.value = 'submitted'
         }
@@ -542,13 +637,16 @@ onMounted(() => {
   void hydrateCanonicalResponses()
 })
 
-// React to authoritative server projection updates (refresh / cross-tab / post-commit updates)
+// React to authoritative server projection & grant updates (refresh / cross-tab / post-commit / async prompt arrival)
 watch(
-  () => props.projection,
-  (proj) => {
+  [() => props.projection, applicationGrant],
+  ([proj, grant], prev) => {
     if (proj.status !== 'available') {
-      helpDrawerOpen.value = false
+      purgeHelpDrawer()
       return
+    }
+    if (proj.stageState.activeTestOpen) {
+      purgeHelpDrawer()
     }
     if (proj.stageState.applicationSealed) {
       localApplicationSealed.value = true
@@ -560,12 +658,16 @@ watch(
         viewStep.value = 'submitted'
       }
     }
-    else if (proj.stageState.activeTestOpen && viewStep.value !== 'case') {
-      helpDrawerOpen.value = false
+    else if (grant && !proj.stageState.activeTestOpen && applicationPromptSurface.value && viewStep.value === 'opening') {
+      loadCaseDraft()
+      viewStep.value = 'case'
+      notice.value = 'New case ready.'
     }
-    void hydrateCanonicalResponses()
+    if (prev !== undefined) {
+      void hydrateCanonicalResponses()
+    }
   },
-  { deep: true },
+  { deep: true, immediate: true },
 )
 
 // Focus shifts when viewStep changes (matching approved.html focus specs)
@@ -698,6 +800,7 @@ async function commitFormative(stage: FormativeStageKey) {
   formativeUnwrittenPayloads[stage] = null
   formativeKeys[stage] ??= createSessionCommandKey(`learn-formative-${stage}`)
 
+  const gen = flowGeneration
   busy.value = true
   formativeErrors[stage] = null
   try {
@@ -708,7 +811,7 @@ async function commitFormative(stage: FormativeStageKey) {
       text: trimmed,
     })
     const receipt = await formativeRetry.run(() => effectiveCommands.value.commitFormativeResponse!(request)) as LearnResponseReceipt
-    if (formativeRetry.disposed()) return
+    if (formativeRetry.disposed() || !isFlowActive(gen)) return
 
     if (isVerificationIncomplete(receipt) || receipt.kind === 'retryable') {
       formativeUnwrittenPayloads[stage] = payloadFingerprint
@@ -759,11 +862,13 @@ async function commitFormative(stage: FormativeStageKey) {
     formativeKeys[stage] = null
     notice.value = 'Answer saved. Read the source-backed guide next to yours.'
     await effectiveCommands.value.refreshProjection?.()
+    if (!isFlowActive(gen)) return
     await nextTick()
+    if (!isFlowActive(gen)) return
     void focusElement(compareHeadingRef.value)
   }
   catch {
-    if (formativeRetry.disposed()) return
+    if (formativeRetry.disposed() || !isFlowActive(gen)) return
     formativeErrors[stage] = {
       kind: 'request',
       title: 'Your response wasn’t saved',
@@ -771,7 +876,7 @@ async function commitFormative(stage: FormativeStageKey) {
     }
   }
   finally {
-    busy.value = false
+    if (isFlowActive(gen)) busy.value = false
   }
 }
 
@@ -791,6 +896,7 @@ async function startNewCase() {
     return
   }
 
+  const gen = flowGeneration
   busy.value = true
   thresholdError.value = null
   viewStep.value = 'opening'
@@ -809,19 +915,22 @@ async function startNewCase() {
       flow: props.host,
     })
     const result = await effectiveCommands.value.openIndependentApplication(request)
+    if (!isFlowActive(gen)) return
     if (result.status === 'opened') {
       applicationGrant.value = result
       localSessionRevision.value = Math.max(localSessionRevision.value, result.revision)
       openCaseKey.value = null
-      await effectiveCommands.value.refreshProjection?.()
-      await nextTick()
+      if (!applicationPromptSurface.value) {
+        await effectiveCommands.value.refreshProjection?.()
+        if (!isFlowActive(gen)) return
+        await nextTick()
+        if (!isFlowActive(gen)) return
+      }
       if (applicationPromptSurface.value) {
         loadCaseDraft()
         viewStep.value = 'case'
       }
-      else {
-        viewStep.value = 'no_case'
-      }
+      // Once opened by the server, stay on 'opening' until the async projection delivers the prompt surface.
       return
     }
 
@@ -829,7 +938,9 @@ async function startNewCase() {
     if (result.status === 'blocked') {
       if (result.code === 'already_sealed') {
         await effectiveCommands.value.refreshProjection?.()
+        if (!isFlowActive(gen)) return
         await hydrateCanonicalResponses()
+        if (!isFlowActive(gen)) return
         viewStep.value = 'submitted'
         return
       }
@@ -871,6 +982,7 @@ async function startNewCase() {
     viewStep.value = 'threshold'
   }
   catch {
+    if (!isFlowActive(gen)) return
     thresholdError.value = {
       kind: 'request',
       title: 'Couldn’t open a new case',
@@ -879,12 +991,13 @@ async function startNewCase() {
     viewStep.value = 'threshold'
   }
   finally {
-    busy.value = false
+    if (isFlowActive(gen)) busy.value = false
   }
 }
 
 // Help drawer interactions: opening records NOTHING; choosing example/hint calls server authority first.
 function openHelpSheet() {
+  if (availableProjection.value?.stageState.activeTestOpen) return
   helpError.value = null
   helpDrawerPostSeal.value = false
   helpDrawerMode.value = 'options'
@@ -900,9 +1013,13 @@ function openPostSealExampleFreely() {
 }
 
 function closeHelpDrawer() {
+  const wasPostSeal = helpDrawerPostSeal.value
   helpDrawerOpen.value = false
   helpError.value = null
-  if (!helpDrawerPostSeal.value) {
+  if (wasPostSeal) {
+    void focusElement(postSealExampleButtonRef.value)
+  }
+  else {
     void focusElement(helpButtonRef.value)
   }
 }
@@ -920,6 +1037,7 @@ async function requestHelpFromServer(supportKind: 'worked_example' | 'progressiv
     return
   }
 
+  const gen = flowGeneration
   helpLoading.value = true
   helpError.value = null
   try {
@@ -930,6 +1048,7 @@ async function requestHelpFromServer(supportKind: 'worked_example' | 'progressiv
       supportKind,
       idempotencyKey: createSessionCommandKey(`learn-help-${supportKind}`),
     })
+    if (!isFlowActive(gen) || availableProjection.value?.stageState.activeTestOpen) return
 
     if (response.result.status !== 'delivered') {
       // Denied or unavailable help NEVER adds the "Had help" marker!
@@ -963,10 +1082,11 @@ async function requestHelpFromServer(supportKind: 'worked_example' | 'progressiv
     }
   }
   catch {
+    if (!isFlowActive(gen)) return
     helpError.value = 'Could not load support. Try again.'
   }
   finally {
-    helpLoading.value = false
+    if (isFlowActive(gen)) helpLoading.value = false
   }
 }
 
@@ -980,22 +1100,30 @@ async function runScoring(submissionId: string) {
     scoreUi.value = { kind: 'retryable_failure' }
     return
   }
+  const gen = flowGeneration
   scoreBusy.value = true
   scoreUi.value = { kind: 'pending' }
   try {
     const outcome: LearnSessionScoreOutcome = await scorer({
-      version: LEARN_V2_PUBLIC_API_VERSION,
+      version: LEARN_SESSION_PUBLIC_API_VERSION,
       submissionId,
       idempotencyKey: `learn-session-score-${submissionId}`,
     })
+    if (!isFlowActive(gen)) return
     if (outcome.status === 'scored') {
-      const codes = outcome.result.feedbackCodes
-      scoreUi.value = {
-        kind: 'scored',
-        passed: codes.includes('pass'),
-        assisted: codes.includes('assisted_result') || hadHelp.value,
+      const nextScore = resolveScoreUiFromResult({
+        feedbackCodes: outcome.result.feedbackCodes,
+      })
+      scoreUi.value = nextScore
+      if (nextScore.kind === 'scored') {
+        notice.value = nextScore.passed ? 'Result ready: passed.' : 'Result ready: not yet.'
       }
-      notice.value = codes.includes('pass') ? 'Result ready: passed.' : 'Result ready: not yet.'
+      else if (nextScore.kind === 'invalid') {
+        notice.value = 'Result couldn’t be counted.'
+      }
+      else {
+        notice.value = 'Checking your result.'
+      }
     }
     else if (outcome.status === 'scoring_pending') {
       scoreUi.value = { kind: 'pending' }
@@ -1011,10 +1139,11 @@ async function runScoring(submissionId: string) {
     }
   }
   catch {
+    if (!isFlowActive(gen)) return
     scoreUi.value = { kind: 'retryable_failure' }
   }
   finally {
-    scoreBusy.value = false
+    if (isFlowActive(gen)) scoreBusy.value = false
   }
 }
 
@@ -1065,6 +1194,14 @@ async function submitCase() {
   }
 
   const teachBackSlotId = proj.stageState.stages.teach_back.responseSlotId
+  if (teachBackApplicable.value && !teachBackSlotId) {
+    applicationSubmitError.value = {
+      kind: 'rejected',
+      title: 'Your answer wasn’t submitted',
+      body: 'This session isn’t ready to save your explanation yet. Your draft is still here on this device. Refresh the session and try again.',
+    }
+    return
+  }
   const payloadFingerprint = JSON.stringify([trimmedAnswer, teachBackApplicable.value ? trimmedTeachBack : null, confidence.value])
   if (applicationUnwrittenPayload !== null && applicationUnwrittenPayload !== payloadFingerprint) {
     applicationSubmitKey.value = null
@@ -1072,6 +1209,7 @@ async function submitCase() {
   applicationUnwrittenPayload = null
   applicationSubmitKey.value ??= createSessionCommandKey('learn-final-bundle')
 
+  const gen = flowGeneration
   busy.value = true
   applicationSubmitError.value = null
   try {
@@ -1091,7 +1229,7 @@ async function submitCase() {
     })
 
     const receipt = await applicationSubmitRetry.run(() => submitter(submission)) as LearnResponseReceipt
-    if (applicationSubmitRetry.disposed()) return
+    if (applicationSubmitRetry.disposed() || !isFlowActive(gen)) return
 
     if (isVerificationIncomplete(receipt) || receipt.kind === 'retryable') {
       applicationUnwrittenPayload = payloadFingerprint
@@ -1138,10 +1276,11 @@ async function submitCase() {
     notice.value = 'Answer submitted and locked.'
     emit('completed')
     await effectiveCommands.value.refreshProjection?.()
+    if (!isFlowActive(gen)) return
     await runScoring(receipt.submissionId)
   }
   catch {
-    if (applicationSubmitRetry.disposed()) return
+    if (applicationSubmitRetry.disposed() || !isFlowActive(gen)) return
     applicationSubmitError.value = {
       kind: 'request',
       title: 'Your answer wasn’t submitted',
@@ -1149,18 +1288,19 @@ async function submitCase() {
     }
   }
   finally {
-    busy.value = false
+    if (isFlowActive(gen)) busy.value = false
   }
 }
 
 async function refreshSession() {
-  localError.value = null
+  const gen = flowGeneration
   thresholdError.value = null
   applicationSubmitError.value = null
   formativeErrors.retrieval = null
   formativeErrors.prediction = null
   formativeErrors.practice = null
   await effectiveCommands.value.refreshProjection?.()
+  if (!isFlowActive(gen)) return
   await hydrateCanonicalResponses()
 }
 
@@ -1208,7 +1348,8 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
     :data-session-step="viewStep"
     class="relative w-full"
   >
-    <p aria-live="polite" data-testid="learn-session-flow-live" class="sr-only">{{ notice }}</p>
+    <div :inert="helpDrawerOpen || undefined" data-testid="learn-session-flow-body">
+      <p aria-live="polite" data-testid="learn-session-flow-live" class="sr-only">{{ notice }}</p>
 
     <!-- Header (Today or Canvas when showHeader is true) -->
     <header
@@ -1347,7 +1488,7 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
 
       <!-- Active test-open pause inside an available projection -->
       <section
-        v-else-if="availableProjection && availableProjection.stageState.activeTestOpen && viewStep !== 'case'"
+        v-else-if="availableProjection && availableProjection.stageState.activeTestOpen"
         data-testid="learn-session-test-open-paused"
         class="rounded-xl border border-border bg-card p-4 sm:p-6"
       >
@@ -1630,7 +1771,7 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
               {{ surfaceProvenanceCaption(workedExampleSurface).text }}
             </span>
           </p>
-          <h2 class="mt-2 font-dm-sans text-xl font-semibold text-foreground">{{ workedExampleTitle }}</h2>
+          <h2 class="mt-2 font-dm-sans text-xl font-semibold text-foreground">{{ workedExampleHeadingText }}</h2>
           <div v-if="workedExampleSurface" class="mt-3">
             <LearnRichContent
               :body="workedExampleSurface.body"
@@ -1778,7 +1919,7 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
               <ChevronRight class="h-4 w-4 shrink-0" aria-hidden="true" />
             </button>
             <button
-              v-if="workedExampleSurface && !directCanvasApplication"
+              v-if="workedExampleSurface && !directCanvasApplication && !applicationGrant"
               type="button"
               data-testid="learn-session-look-back"
               :class="secondaryButtonClass"
@@ -1802,7 +1943,7 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
             tabindex="-1"
             class="mt-2 font-dm-sans text-xl font-semibold text-foreground focus:outline-none"
           >
-            {{ workedExampleTitle }}
+            {{ workedExampleHeadingText }}
           </h2>
           <div v-if="workedExampleSurface" class="mt-3">
             <LearnRichContent
@@ -1901,7 +2042,7 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
               {{ leaveLabel }}
             </button>
             <button
-              v-if="workedExampleSurface"
+              v-if="workedExampleSurface && !applicationGrant"
               type="button"
               data-testid="learn-session-look-back"
               :class="secondaryButtonClass"
@@ -2300,6 +2441,7 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
             </button>
             <button
               v-if="workedExampleSurface"
+              ref="postSealExampleButtonRef"
               type="button"
               data-testid="learn-session-post-seal-example"
               :class="secondaryButtonClass"
@@ -2311,6 +2453,7 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
           </div>
         </template>
       </template>
+      </div>
     </div>
 
     <!-- Approved dimmed Help drawer (and free post-seal example drawer) -->
@@ -2323,9 +2466,9 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
       :error="helpError"
       :worked-example-available="Boolean(workedExampleSurface)"
       :worked-example-title="workedExampleTitle"
-      :worked-example-body="serverWorkedExampleOverride?.body ?? workedExampleSurface?.body ?? null"
-      :worked-example-claims="serverWorkedExampleOverride?.claims ?? claimsForSurface(availableProjection, workedExampleSurface)"
-      :worked-example-allowed-claim-orders="serverWorkedExampleOverride?.allowedClaimOrders ?? workedExampleSurface?.claimOrders"
+      :worked-example-body="(helpDrawerPostSeal || hadHelp) ? (serverWorkedExampleOverride?.body ?? workedExampleSurface?.body ?? null) : null"
+      :worked-example-claims="(helpDrawerPostSeal || hadHelp) ? (serverWorkedExampleOverride?.claims ?? claimsForSurface(availableProjection, workedExampleSurface)) : []"
+      :worked-example-allowed-claim-orders="(helpDrawerPostSeal || hadHelp) ? (serverWorkedExampleOverride?.allowedClaimOrders ?? workedExampleSurface?.claimOrders) : undefined"
       :worked-example-surface-id="workedExampleSurface?.surfaceId ?? null"
       :content-revision="availableProjection.contentRevision"
       :hint-available="!helpDrawerPostSeal"
@@ -2333,10 +2476,14 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
       :hint-plain-text="serverHintContent?.plainText ?? null"
       :hint-claims="serverHintContent?.claims ?? []"
       :hint-allowed-claim-orders="serverHintContent?.allowedClaimOrders"
+      :teaching-epoch-id="teachingEpochId"
+      :forbidden-link-origins="forbiddenLinkOrigins"
+      :plain-text-fallback-only="plainTextFallbackOnly"
       @close="closeHelpDrawer"
       @select-example="requestHelpFromServer('worked_example')"
       @select-hint="requestHelpFromServer('progressive_hint')"
       @citation-select="emit('citationSelect', $event)"
+      @delivery-change="emit('deliveryChange', $event)"
     />
   </div>
 </template>

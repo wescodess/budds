@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { BookOpen, CircleAlert, Lightbulb, LoaderCircle, X } from '@lucide/vue'
 import LearnRichContent from '~/components/learn/RichContent.vue'
 import type { LearnRichContentBody } from '#shared/learn-rich-content'
-import type { LearnRichCitationClaim, LearnRichCitationSelectPayload } from '~/utils/render-learn-mermaid'
+import type { LearnRichCitationClaim, LearnRichCitationSelectPayload, LearnRichDeliveryReport } from '~/utils/render-learn-mermaid'
 
 export type HelpDrawerMode = 'options' | 'worked_example' | 'hint'
 
@@ -25,6 +25,9 @@ const props = withDefaults(defineProps<{
   hintPlainText?: string | null
   hintClaims?: readonly LearnRichCitationClaim[]
   hintAllowedClaimOrders?: readonly number[]
+  teachingEpochId?: string | null
+  forbiddenLinkOrigins?: readonly string[]
+  plainTextFallbackOnly?: boolean
 }>(), {
   postSealFreeReopen: false,
   loading: false,
@@ -37,6 +40,9 @@ const props = withDefaults(defineProps<{
   hintPlainText: null,
   hintClaims: () => [],
   hintAllowedClaimOrders: undefined,
+  teachingEpochId: null,
+  forbiddenLinkOrigins: () => [],
+  plainTextFallbackOnly: false,
 })
 
 const emit = defineEmits<{
@@ -44,8 +50,10 @@ const emit = defineEmits<{
   selectExample: []
   selectHint: []
   citationSelect: [payload: LearnRichCitationSelectPayload]
+  deliveryChange: [report: LearnRichDeliveryReport]
 }>()
 
+const drawerRef = ref<HTMLElement | null>(null)
 const headingRef = ref<HTMLElement | null>(null)
 const closeButtonRef = ref<HTMLButtonElement | null>(null)
 
@@ -66,11 +74,41 @@ const closeAriaLabel = computed(() => {
   return 'Close help'
 })
 
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(
+    container.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter(el => el.getAttribute('aria-hidden') !== 'true')
+}
+
 function onKeydown(event: KeyboardEvent) {
   if (!props.open) return
   if (event.key === 'Escape') {
     event.preventDefault()
     emit('close')
+    return
+  }
+  if (event.key === 'Tab' && drawerRef.value) {
+    const focusables = getFocusableElements(drawerRef.value)
+    if (focusables.length === 0) {
+      event.preventDefault()
+      headingRef.value?.focus()
+      return
+    }
+    const first = focusables[0]!
+    const last = focusables[focusables.length - 1]!
+    const active = document.activeElement as HTMLElement | null
+    if (event.shiftKey) {
+      if (!active || active === first || !drawerRef.value.contains(active)) {
+        event.preventDefault()
+        last.focus()
+      }
+    }
+    else if (!active || active === last || !drawerRef.value.contains(active)) {
+      event.preventDefault()
+      first.focus()
+    }
   }
 }
 
@@ -110,6 +148,7 @@ onBeforeUnmount(() => {
       @click="emit('close')"
     />
     <div
+      ref="drawerRef"
       role="dialog"
       aria-modal="true"
       :aria-label="dialogLabel"
@@ -199,7 +238,11 @@ onBeforeUnmount(() => {
               :allowed-claim-orders="workedExampleAllowedClaimOrders"
               :surface-id="workedExampleSurfaceId"
               :content-revision="contentRevision"
+              :teaching-epoch-id="teachingEpochId"
+              :forbidden-link-origins="forbiddenLinkOrigins"
+              :plain-text-fallback-only="plainTextFallbackOnly"
               @citation-select="emit('citationSelect', $event)"
+              @delivery-change="emit('deliveryChange', $event)"
             />
             <p v-else class="text-sm leading-6 text-muted-foreground">
               The worked example isn’t available right now.
@@ -230,7 +273,11 @@ onBeforeUnmount(() => {
               :claims="hintClaims"
               :allowed-claim-orders="hintAllowedClaimOrders"
               :content-revision="contentRevision"
+              :teaching-epoch-id="teachingEpochId"
+              :forbidden-link-origins="forbiddenLinkOrigins"
+              :plain-text-fallback-only="plainTextFallbackOnly"
               @citation-select="emit('citationSelect', $event)"
+              @delivery-change="emit('deliveryChange', $event)"
             />
             <p v-else-if="hintPlainText" class="whitespace-pre-wrap text-[15px] leading-7 text-foreground">
               {{ hintPlainText }}
