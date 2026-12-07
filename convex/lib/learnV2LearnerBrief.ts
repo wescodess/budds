@@ -19,6 +19,8 @@ import { LEARN_TEACHING_BRIEF_STORAGE_LIMITS } from '../../shared/learn-v2-teach
 import type { LearnWorkloadTreatment } from '../../shared/learn-v2-scheduling'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
+import { getLiveFolder } from './folderAncestry'
+import { retainedSourceExcerpt, sourceBodyAvailable } from './learnV2ResponsePrivacy'
 import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
 import type { LearnTeachingExecutionRef } from './learnV2TeachingEpochContract'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './learnV2TeachingEpochFlag'
@@ -101,6 +103,89 @@ async function requireOwnedVoid(ctx: DatabaseCtx, userId: string, learningVoidId
     throw new Error('Learning Void is not owned by the authenticated user')
   }
   return learningVoid
+}
+
+export function computeLearnerBriefExcerptDigest(
+  excerpt: Pick<Doc<'learnSourceExcerpts'>, '_id' | 'locator' | 'excerpt'>,
+): string {
+  return sha256LearnDigest({
+    excerptId: excerpt._id,
+    locator: excerpt.locator,
+    excerpt: excerpt.excerpt ?? null,
+  })
+}
+
+export function computeLearnerBriefContentDigest(
+  content: Pick<Doc<'sessionContent'>, '_id' | 'revision' | 'candidateDigest'>,
+): string {
+  return content.candidateDigest ?? sha256LearnDigest({
+    sessionContentId: content._id,
+    revision: content.revision,
+  })
+}
+
+export function computeLearnerBriefPreferenceDigest(
+  pref: Pick<Doc<'learningThreadPreferences'>, '_id' | 'key' | 'value'>,
+): string {
+  return sha256LearnDigest({
+    preferenceId: pref._id,
+    key: pref.key,
+    value: pref.value,
+  })
+}
+
+async function requireScopedMasteryAttempt(
+  ctx: DatabaseCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  attemptId: Id<'masteryAttempts'>,
+  label: string,
+) {
+  const attempt = await ctx.db.get(attemptId)
+  if (!attempt || attempt.userId !== userId) {
+    throw new Error(`${label} mastery attempt is not owned by the authenticated user`)
+  }
+  if (attempt.blueprintRevisionId) {
+    const bp = await ctx.db.get(attempt.blueprintRevisionId)
+    if (!bp || bp.userId !== userId || bp.learningVoidId !== learningVoidId) {
+      throw new Error(`${label} mastery attempt does not belong to the scoped Learning Void`)
+    }
+    return attempt
+  }
+  const objective = await ctx.db.get(attempt.objectiveId)
+  if (!objective || objective.userId !== userId) {
+    throw new Error(`${label} mastery attempt objective is not owned by the authenticated user`)
+  }
+  const bp = await ctx.db.get(objective.blueprintRevisionId)
+  if (!bp || bp.userId !== userId || bp.learningVoidId !== learningVoidId) {
+    throw new Error(`${label} mastery attempt does not belong to the scoped Learning Void`)
+  }
+  return attempt
+}
+
+async function requireScopedResponse(
+  ctx: DatabaseCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  originatingThread: Doc<'learningThreads'> | null,
+  submissionId: Id<'learnResponses'>,
+  label: string,
+) {
+  const response = await ctx.db.get(submissionId)
+  if (!response || response.userId !== userId) {
+    throw new Error(`${label} response dependency is not owned by the authenticated user`)
+  }
+  if (response.scopeKind === 'v2') {
+    if (response.learningVoidId !== learningVoidId) {
+      throw new Error(`${label} response dependency does not belong to the scoped Learning Void`)
+    }
+  }
+  else {
+    if (!originatingThread || response.threadId !== originatingThread._id) {
+      throw new Error(`${label} standalone response dependency does not belong to the scoped originating thread`)
+    }
+  }
+  return response
 }
 
 async function requireScopedBlueprintRevision(
@@ -227,19 +312,9 @@ export async function readLearnerBriefInputsForOwner(
 
   const acceptedSources: LearnerBriefOwnerInputs['acceptedSources'] = []
   for (const snapshot of snapshots) {
-    if (snapshot.evidencePurgedAt !== undefined || snapshot.conflictStatus === 'unresolved') continue
-    const excerpt = await ctx.db.query('learnSourceExcerpts')
-      .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q => q
-        .eq('userId', userId)
-        .eq('sourceSnapshotId', snapshot._id)
-        .eq('evidencePurgedAt', undefined))
-      .first()
-    if (!excerpt || excerpt.rightsStatus === 'prohibited') continue
-    const excerptDigest = sha256LearnDigest({
-      excerptId: excerpt._id,
-      locator: excerpt.locator,
-      excerpt: excerpt.excerpt ?? null,
-    })
+    const excerpt = await retainedSourceExcerpt(ctx, userId, snapshot._id)
+    if (!excerpt) continue
+    const excerptDigest = computeLearnerBriefExcerptDigest(excerpt)
     acceptedSources.push({ snapshot, excerpt, excerptDigest })
   }
 
@@ -274,7 +349,7 @@ export async function readLearnerBriefInputsForOwner(
     .filter(row => row.status === 'published' || row.status === 'superseded')
     .map(content => ({
       content,
-      contentDigest: content.candidateDigest ?? sha256LearnDigest({ sessionContentId: content._id, revision: content.revision }),
+      contentDigest: computeLearnerBriefContentDigest(content),
     }))
 
   return {
@@ -394,54 +469,120 @@ export async function recordLearnerBriefSnapshot(
     assertTeachingBriefEpochPinMatchesParent(input.teachingEpochPin, originatingThread.teachingExecutionRef, 'Learner Brief originatingThread')
   }
 
-  // Verify dependency cardinality fits ceiling before any writes
-  const totalDeps = input.selectedPins.sourceSnapshotPins.length * 2
-    + input.selectedPins.observationSubmissionIds.length
-    + input.selectedPins.priorContentPins.length
-    + (originatingThread ? 1 : 0)
-    + input.selectedPins.preferencePins.length
-  if (totalDeps > LEARN_TEACHING_BRIEF_STORAGE_LIMITS.maxDependenciesPerBrief) {
-    throw new Error(`Learner Brief exceeds max dependency ceiling of ${LEARN_TEACHING_BRIEF_STORAGE_LIMITS.maxDependenciesPerBrief}`)
+  if (!originatingThread && input.selectedPins.preferencePins.length > 0) {
+    throw new Error('Learner Brief preference pins require a pinned originatingThreadId')
+  }
+  if (input.originatingActivityId) {
+    if (!originatingThread) {
+      throw new Error('Learner Brief originatingActivityId requires a pinned originatingThreadId')
+    }
+    const activity = await ctx.db.get(input.originatingActivityId)
+    if (!activity || activity.userId !== input.userId || activity.threadId !== originatingThread._id) {
+      throw new Error('Learner Brief originating activity does not belong to the scoped originating thread')
+    }
+  }
+  if (input.sessionContentId) {
+    const content = await ctx.db.get(input.sessionContentId)
+    if (!content || content.userId !== input.userId || content.studySessionId !== studySession._id || content.blueprintRevisionId !== blueprintRevision._id) {
+      throw new Error('Learner Brief sessionContentId does not belong to the scoped study session')
+    }
+  }
+  if (input.retrievalObjectiveId) {
+    const retrievalObjective = await ctx.db.get(input.retrievalObjectiveId)
+    if (!retrievalObjective || retrievalObjective.userId !== input.userId || retrievalObjective.blueprintRevisionId !== blueprintRevision._id) {
+      throw new Error('Learner Brief retrievalObjectiveId does not belong to the scoped blueprint revision')
+    }
+  }
+  if (input.retrievalPriorExposureId) {
+    const exposure = await ctx.db.get(input.retrievalPriorExposureId)
+    if (!exposure || exposure.userId !== input.userId) {
+      throw new Error('Learner Brief retrievalPriorExposureId is not owned by the authenticated user')
+    }
+    if (exposure.learningVoidId && exposure.learningVoidId !== learningVoid._id) {
+      throw new Error('Learner Brief retrievalPriorExposureId does not belong to the scoped Learning Void')
+    }
+    if (input.retrievalObjectiveId && exposure.objectiveId && exposure.objectiveId !== input.retrievalObjectiveId) {
+      throw new Error('Learner Brief retrievalPriorExposureId does not match retrievalObjectiveId')
+    }
+  }
+  if (input.basisAttemptId) {
+    await requireScopedMasteryAttempt(ctx, input.userId, learningVoid._id, input.basisAttemptId, 'Learner Brief basisAttemptId')
+  }
+  if (input.calibrationProofAttemptId) {
+    await requireScopedMasteryAttempt(ctx, input.userId, learningVoid._id, input.calibrationProofAttemptId, 'Learner Brief calibrationProofAttemptId')
   }
 
-  // Validate all owned dependency targets before inserting
-  const verifiedSnapshots: Array<{ pin: typeof input.selectedPins.sourceSnapshotPins[number], snapshot: Doc<'learnSourceSnapshots'>, excerpt: Doc<'learnSourceExcerpts'> }> = []
+  // Deduplicate dependencies before cardinality check and writes.
+  const uniqueSourceSnapshots = new Map<Id<'learnSourceSnapshots'>, { pin: typeof input.selectedPins.sourceSnapshotPins[number], snapshot: Doc<'learnSourceSnapshots'> }>()
+  const uniqueSourceExcerpts = new Map<Id<'learnSourceExcerpts'>, { pin: typeof input.selectedPins.sourceSnapshotPins[number], snapshot: Doc<'learnSourceSnapshots'>, excerpt: Doc<'learnSourceExcerpts'> }>()
   for (const pin of input.selectedPins.sourceSnapshotPins) {
     const [snapshot, excerpt] = await Promise.all([ctx.db.get(pin.sourceSnapshotId), ctx.db.get(pin.excerptId)])
-    if (!snapshot || snapshot.userId !== input.userId || snapshot.learningVoidId !== learningVoid._id) {
-      throw new Error('Learner Brief source snapshot dependency does not belong to the scoped Learning Void')
+    if (!snapshot || snapshot.userId !== input.userId || snapshot.learningVoidId !== learningVoid._id || snapshot.blueprintRevisionId !== blueprintRevision._id) {
+      throw new Error('Learner Brief source snapshot dependency does not belong to the scoped Learning Void and blueprint revision')
     }
     if (!excerpt || excerpt.userId !== input.userId || excerpt.sourceSnapshotId !== snapshot._id) {
       throw new Error('Learner Brief source excerpt dependency does not match its source snapshot')
     }
-    verifiedSnapshots.push({ pin, snapshot, excerpt })
-  }
-
-  const verifiedResponses: Doc<'learnResponses'>[] = []
-  for (const submissionId of input.selectedPins.observationSubmissionIds) {
-    const response = await ctx.db.get(submissionId)
-    if (!response || response.userId !== input.userId) {
-      throw new Error('Learner Brief response dependency is not owned by the authenticated user')
+    if (!uniqueSourceSnapshots.has(snapshot._id)) {
+      uniqueSourceSnapshots.set(snapshot._id, { pin, snapshot })
     }
-    verifiedResponses.push(response)
+    if (!uniqueSourceExcerpts.has(excerpt._id)) {
+      uniqueSourceExcerpts.set(excerpt._id, { pin, snapshot, excerpt })
+    }
   }
 
-  const verifiedContents: Array<{ pin: typeof input.selectedPins.priorContentPins[number], content: Doc<'sessionContent'> }> = []
+  // Always track basisSubmissionId alongside observationSubmissionIds in reverse dependencies.
+  const uniqueResponses = new Map<Id<'learnResponses'>, Doc<'learnResponses'>>()
+  const allSubmissionIds: Id<'learnResponses'>[] = [
+    ...input.selectedPins.observationSubmissionIds,
+    ...(input.basisSubmissionId ? [input.basisSubmissionId] : []),
+  ]
+  for (const submissionId of allSubmissionIds) {
+    if (uniqueResponses.has(submissionId)) continue
+    const response = await requireScopedResponse(ctx, input.userId, learningVoid._id, originatingThread, submissionId, 'Learner Brief')
+    uniqueResponses.set(response._id, response)
+  }
+
+  const uniqueContents = new Map<Id<'sessionContent'>, { pin: typeof input.selectedPins.priorContentPins[number], content: Doc<'sessionContent'> }>()
   for (const pin of input.selectedPins.priorContentPins) {
+    if (uniqueContents.has(pin.sessionContentId)) continue
     const content = await ctx.db.get(pin.sessionContentId)
     if (!content || content.userId !== input.userId) {
       throw new Error('Learner Brief prior sessionContent dependency is not owned by the authenticated user')
     }
-    verifiedContents.push({ pin, content })
+    const contentSession = await ctx.db.get(content.studySessionId)
+    const contentPlanRev = contentSession ? await ctx.db.get(contentSession.studyPlanRevisionId) : null
+    if (!contentSession || contentSession.userId !== input.userId || !contentPlanRev || contentPlanRev.userId !== input.userId || contentPlanRev.learningVoidId !== learningVoid._id) {
+      throw new Error('Learner Brief prior sessionContent dependency does not belong to the scoped Learning Void')
+    }
+    if (content.blueprintRevisionId) {
+      const contentBlueprint = await ctx.db.get(content.blueprintRevisionId)
+      if (!contentBlueprint || contentBlueprint.userId !== input.userId || contentBlueprint.learningVoidId !== learningVoid._id) {
+        throw new Error('Learner Brief prior sessionContent dependency blueprint does not belong to the scoped Learning Void')
+      }
+    }
+    uniqueContents.set(content._id, { pin, content })
   }
 
-  const verifiedPreferences: Array<{ pin: typeof input.selectedPins.preferencePins[number], pref: Doc<'learningThreadPreferences'> }> = []
+  const uniquePreferences = new Map<Id<'learningThreadPreferences'>, { pin: typeof input.selectedPins.preferencePins[number], pref: Doc<'learningThreadPreferences'> }>()
   for (const pin of input.selectedPins.preferencePins) {
+    if (uniquePreferences.has(pin.preferenceId)) continue
     const pref = await ctx.db.get(pin.preferenceId)
-    if (!pref || pref.userId !== input.userId || (originatingThread && pref.threadId !== originatingThread._id)) {
+    if (!pref || pref.userId !== input.userId || !originatingThread || pref.threadId !== originatingThread._id) {
       throw new Error('Learner Brief preference dependency does not belong to the scoped originating thread')
     }
-    verifiedPreferences.push({ pin, pref })
+    uniquePreferences.set(pref._id, { pin, pref })
+  }
+
+  // Verify deduplicated dependency cardinality fits ceiling before any writes.
+  const totalDeps = uniqueSourceSnapshots.size
+    + uniqueSourceExcerpts.size
+    + uniqueResponses.size
+    + uniqueContents.size
+    + (originatingThread ? 1 : 0)
+    + uniquePreferences.size
+  if (totalDeps > LEARN_TEACHING_BRIEF_STORAGE_LIMITS.maxDependenciesPerBrief) {
+    throw new Error(`Learner Brief exceeds max dependency ceiling of ${LEARN_TEACHING_BRIEF_STORAGE_LIMITS.maxDependenciesPerBrief}`)
   }
 
   const briefSnapshotId = await ctx.db.insert('learnLearnerBriefSnapshots', {
@@ -497,8 +638,8 @@ export async function recordLearnerBriefSnapshot(
   })
 
   let dependencyCount = 0
-  // Insert normalized reverse dependencies and mark presence flags on parents
-  for (const { pin, snapshot, excerpt } of verifiedSnapshots) {
+  // Insert normalized deduplicated reverse dependencies and mark presence flags on parents
+  for (const { pin, snapshot } of uniqueSourceSnapshots.values()) {
     await ctx.db.insert('learnLearnerBriefDependencies', {
       userId: input.userId,
       learningVoidId: learningVoid._id,
@@ -510,6 +651,13 @@ export async function recordLearnerBriefSnapshot(
       pinnedRevision: pin.sourceRecordRevision,
       createdAt: input.now,
     })
+    dependencyCount++
+    if (!snapshot.hasLearnerBriefDependencies) {
+      await ctx.db.patch(snapshot._id, { hasLearnerBriefDependencies: true })
+    }
+  }
+
+  for (const { pin, snapshot, excerpt } of uniqueSourceExcerpts.values()) {
     await ctx.db.insert('learnLearnerBriefDependencies', {
       userId: input.userId,
       learningVoidId: learningVoid._id,
@@ -523,16 +671,13 @@ export async function recordLearnerBriefSnapshot(
       pinnedDigest: pin.excerptDigest,
       createdAt: input.now,
     })
-    dependencyCount += 2
-    if (!snapshot.hasLearnerBriefDependencies) {
-      await ctx.db.patch(snapshot._id, { hasLearnerBriefDependencies: true })
-    }
+    dependencyCount++
     if (!excerpt.hasLearnerBriefDependencies) {
       await ctx.db.patch(excerpt._id, { hasLearnerBriefDependencies: true })
     }
   }
 
-  for (const response of verifiedResponses) {
+  for (const response of uniqueResponses.values()) {
     await ctx.db.insert('learnLearnerBriefDependencies', {
       userId: input.userId,
       learningVoidId: learningVoid._id,
@@ -551,7 +696,7 @@ export async function recordLearnerBriefSnapshot(
     }
   }
 
-  for (const { pin, content } of verifiedContents) {
+  for (const { pin, content } of uniqueContents.values()) {
     await ctx.db.insert('learnLearnerBriefDependencies', {
       userId: input.userId,
       learningVoidId: learningVoid._id,
@@ -588,7 +733,7 @@ export async function recordLearnerBriefSnapshot(
     }
   }
 
-  for (const { pin, pref } of verifiedPreferences) {
+  for (const { pin, pref } of uniquePreferences.values()) {
     await ctx.db.insert('learnLearnerBriefDependencies', {
       userId: input.userId,
       learningVoidId: learningVoid._id,
@@ -719,16 +864,30 @@ export async function assertLearnerBriefCurrent(
     getLearnSession(ctx, snapshot.studySessionId),
   ])
 
+  const liveVoidFolder = learningVoid && learningVoid.userId === userId
+    ? await getLiveFolder(ctx, userId, learningVoid.folderId)
+    : null
+
   const authorityChanged = !learningVoid
     || learningVoid.userId !== userId
+    || learningVoid.status === 'archived'
+    || learningVoid.status === 'failed'
+    || !liveVoidFolder
     || !blueprintRevision
     || blueprintRevision.userId !== userId
+    || blueprintRevision.learningVoidId !== snapshot.learningVoidId
+    || blueprintRevision.status === 'superseded'
     || blueprintRevision.recordRevision !== snapshot.blueprintRecordRevision
     || !studyPlanRevision
     || studyPlanRevision.userId !== userId
+    || studyPlanRevision.learningVoidId !== snapshot.learningVoidId
+    || studyPlanRevision.status === 'superseded'
     || !studySession
     || studySession.userId !== userId
+    || studySession.studyPlanRevisionId !== snapshot.studyPlanRevisionId
     || studySession.primaryObjectiveId !== snapshot.primaryObjectiveId
+    || studySession.status === 'cancelled'
+    || studySession.status === 'missed'
 
   const deps = await ctx.db.query('learnLearnerBriefDependencies')
     .withIndex('by_userId_and_briefSnapshotId', q => q.eq('userId', userId).eq('briefSnapshotId', snapshot._id))
@@ -763,18 +922,23 @@ export async function assertLearnerBriefCurrent(
     switch (dep.dependencyKind) {
       case 'source_snapshot': {
         const row = dep.sourceSnapshotId ? await ctx.db.get(dep.sourceSnapshotId) : null
-        if (!row || row.userId !== userId || row.evidencePurgedAt !== undefined || row.effectiveStatus !== 'user_accepted') {
+        const available = row && await sourceBodyAvailable(ctx, userId, row._id)
+        if (!row || !available || row.rightsStatus !== 'permitted') {
           purged = true
         }
-        else if ((row.recordRevision ?? 0) !== dep.pinnedRevision) {
+        else if ((row.recordRevision ?? 1) !== dep.pinnedRevision) {
           revisionMatches = false
         }
         break
       }
       case 'source_excerpt': {
         const row = dep.sourceExcerptId ? await ctx.db.get(dep.sourceExcerptId) : null
-        if (!row || row.userId !== userId || row.evidencePurgedAt !== undefined) {
+        const retained = row && row.userId === userId ? await retainedSourceExcerpt(ctx, userId, row.sourceSnapshotId) : null
+        if (!row || !retained || retained._id !== row._id) {
           purged = true
+        }
+        else if (dep.pinnedDigest && computeLearnerBriefExcerptDigest(row) !== dep.pinnedDigest) {
+          digestMatches = false
         }
         break
       }
@@ -790,22 +954,31 @@ export async function assertLearnerBriefCurrent(
       }
       case 'session_content': {
         const row = dep.sessionContentId ? await ctx.db.get(dep.sessionContentId) : null
-        if (!row || row.userId !== userId || row.revision !== dep.pinnedRevision) {
+        if (!row || row.userId !== userId || (row.status !== 'published' && row.status !== 'superseded') || row.revision !== dep.pinnedRevision) {
           revisionMatches = false
+        }
+        else if (dep.pinnedDigest && computeLearnerBriefContentDigest(row) !== dep.pinnedDigest) {
+          digestMatches = false
         }
         break
       }
       case 'thread': {
         const row = dep.threadId ? await ctx.db.get(dep.threadId) : null
-        if (!row || row.userId !== userId || row.deletionStartedAt !== undefined) {
+        if (!row || row.userId !== userId || row.deletionStartedAt !== undefined || row.lifecycle === 'ended' || row.lifecycle === 'rollback') {
           purged = true
+        }
+        else if (row.revision !== dep.pinnedRevision) {
+          revisionMatches = false
         }
         break
       }
       case 'preference': {
         const row = dep.preferenceId ? await ctx.db.get(dep.preferenceId) : null
-        if (!row || row.userId !== userId || row.state !== 'active' || row.revision !== dep.pinnedRevision) {
+        if (!row || row.userId !== userId || row.state !== 'active' || row.value === null || !row.value.trim() || row.revision !== dep.pinnedRevision) {
           revisionMatches = false
+        }
+        else if (dep.pinnedDigest && computeLearnerBriefPreferenceDigest(row) !== dep.pinnedDigest) {
+          digestMatches = false
         }
         break
       }

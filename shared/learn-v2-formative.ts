@@ -34,10 +34,34 @@ export const LEARN_V2_FORMATIVE_REJECTION_CODES = [
 export type LearnV2FormativeRejectionCode = typeof LEARN_V2_FORMATIVE_REJECTION_CODES[number]
 
 export const LEARN_V2_FORMATIVE_STAGE_SURFACES = {
-  retrieval: { prompt: 'retrieval_prompt', guide: 'retrieval_guide', targetRole: 'prior_objective', releaseBoundary: 'after_retrieval_response' },
-  prediction: { prompt: 'prediction_prompt', guide: 'prediction_guide', targetRole: 'primary_objective', releaseBoundary: 'after_prediction_response' },
-  practice: { prompt: 'practice_prompt', guide: 'practice_guide', targetRole: 'primary_objective', releaseBoundary: 'after_practice_response' },
-  teach_back: { prompt: 'teach_back_prompt', guide: 'teach_back_guide', targetRole: 'primary_objective', releaseBoundary: 'after_application_sealed_and_teach_back_response' },
+  retrieval: {
+    prompt: 'retrieval_prompt',
+    guide: 'retrieval_guide',
+    targetRole: 'prior_objective',
+    allowedTargetRoles: ['prior_objective', 'primary_objective'],
+    releaseBoundary: 'after_retrieval_response',
+  },
+  prediction: {
+    prompt: 'prediction_prompt',
+    guide: 'prediction_guide',
+    targetRole: 'primary_objective',
+    allowedTargetRoles: ['primary_objective'],
+    releaseBoundary: 'after_prediction_response',
+  },
+  practice: {
+    prompt: 'practice_prompt',
+    guide: 'practice_guide',
+    targetRole: 'primary_objective',
+    allowedTargetRoles: ['primary_objective'],
+    releaseBoundary: 'after_practice_response',
+  },
+  teach_back: {
+    prompt: 'teach_back_prompt',
+    guide: 'teach_back_guide',
+    targetRole: 'primary_objective',
+    allowedTargetRoles: ['primary_objective'],
+    releaseBoundary: 'after_application_sealed_and_teach_back_response',
+  },
 } as const
 
 export const learnFormativeStageSchema = z.enum(LEARN_V2_FORMATIVE_STAGES)
@@ -72,8 +96,11 @@ export const learnFormativeSlotTargetPinsSchema = z.strictObject({
   if (value.guideSurfaceRole !== expected.guide) {
     ctx.addIssue({ code: 'custom', message: `Stage ${value.stage} requires guide surface ${expected.guide}` })
   }
-  if (value.targetRole !== expected.targetRole) {
-    ctx.addIssue({ code: 'custom', message: `Stage ${value.stage} requires targetRole ${expected.targetRole}` })
+  if (!(expected.allowedTargetRoles as readonly string[]).includes(value.targetRole)) {
+    ctx.addIssue({
+      code: 'custom',
+      message: `Stage ${value.stage} requires targetRole in ${expected.allowedTargetRoles.join(', ')}`,
+    })
   }
   if (value.requiresApplicationSealedBeforeGuide !== (value.stage === 'teach_back')) {
     ctx.addIssue({ code: 'custom', message: 'requiresApplicationSealedBeforeGuide must be true only for teach_back' })
@@ -115,7 +142,12 @@ export const learnFormativeStageDeliveryEntrySchema = z.strictObject({
   guideDeliveryExposureId: learnIdSchema<'learnAssessmentExposures'>().optional(),
 }).superRefine((entry, ctx) => {
   if (entry.status === 'not_applicable' || entry.status === 'blocked_unknown_target') {
-    if (entry.responseSlotId !== undefined || entry.submissionId !== undefined || entry.guideReleasedAt !== undefined) {
+    if (
+      entry.responseSlotId !== undefined
+      || entry.submissionId !== undefined
+      || entry.guideReleasedAt !== undefined
+      || entry.guideDeliveryExposureId !== undefined
+    ) {
       ctx.addIssue({ code: 'custom', message: `${entry.status} stage must not hold a response slot, submission, or guide release` })
     }
   }
@@ -160,6 +192,28 @@ export const learnSessionStageDeliveryStateSchema = z.strictObject({
   }
   if (state.retrievalApplicability === 'retrieval_target_unknown' && state.stages.retrieval.status !== 'blocked_unknown_target') {
     ctx.addIssue({ code: 'custom', message: 'Unknown retrieval history must keep retrieval blocked_unknown_target' })
+  }
+  if (state.retrievalApplicability === 'retrieval_evidence_unavailable') {
+    if (
+      state.stages.retrieval.status !== 'not_applicable'
+      && state.stages.retrieval.status !== 'blocked_unknown_target'
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Unavailable retrieval evidence must not activate retrieval slots, submissions, or guide releases',
+      })
+    }
+    if (
+      state.stages.retrieval.responseSlotId !== undefined
+      || state.stages.retrieval.submissionId !== undefined
+      || state.stages.retrieval.guideReleasedAt !== undefined
+      || state.stages.retrieval.guideDeliveryExposureId !== undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Unavailable retrieval evidence must not hold retrieval slot, submission, or guide release pins',
+      })
+    }
   }
   if (state.applicationSealed && state.applicationSubmissionId === undefined) {
     ctx.addIssue({ code: 'custom', message: 'Sealed independent application requires applicationSubmissionId' })
@@ -251,9 +305,22 @@ export function canReleaseSurfaceAtStage(
   if (state.activeTestOpen) {
     return { allowed: false, reasonCode: 'test_open' }
   }
+  const retrievalSatisfied =
+    state.retrievalApplicability !== 'selected'
+    || state.stages.retrieval.status === 'not_applicable'
+    || state.stages.retrieval.status === 'response_accepted_guide_released'
+  const predictionSatisfied =
+    state.stages.prediction.status === 'not_applicable'
+    || state.stages.prediction.status === 'response_accepted_guide_released'
+  const practiceSatisfied =
+    state.stages.practice.status === 'not_applicable'
+    || state.stages.practice.status === 'response_accepted_guide_released'
+
   switch (surfaceRole) {
     case 'retrieval_prompt':
-      if (state.retrievalApplicability === 'not_applicable_no_prior_teaching') return { allowed: false, reasonCode: 'unavailable' }
+      if (state.retrievalApplicability === 'not_applicable_no_prior_teaching' || state.stages.retrieval.status === 'not_applicable') {
+        return { allowed: false, reasonCode: 'unavailable' }
+      }
       if (state.retrievalApplicability === 'retrieval_target_unknown') return { allowed: false, reasonCode: 'retrieval_target_unknown' }
       if (state.retrievalApplicability === 'retrieval_evidence_unavailable') return { allowed: false, reasonCode: 'retrieval_evidence_unavailable' }
       return { allowed: true }
@@ -264,25 +331,89 @@ export function canReleaseSurfaceAtStage(
       if (readiness.kind === 'blocked' && readiness.reasonCode === 'retrieval_evidence_unavailable') return { allowed: false, reasonCode: 'retrieval_evidence_unavailable' }
       return { allowed: false, reasonCode: 'not_delivered' }
     }
+    case 'prediction_prompt':
+      if (!retrievalSatisfied) return { allowed: false, reasonCode: 'not_delivered' }
+      if (state.stages.prediction.status === 'not_applicable') return { allowed: false, reasonCode: 'unavailable' }
+      return { allowed: true }
     case 'prediction_guide':
+      if (!retrievalSatisfied) return { allowed: false, reasonCode: 'not_delivered' }
       return resolveFormativeStageReadiness(state, 'prediction').kind === 'guide_released'
         ? { allowed: true }
         : { allowed: false, reasonCode: 'not_delivered' }
+    case 'explanation_body':
+    case 'worked_example_body':
+      if (!retrievalSatisfied || !predictionSatisfied) return { allowed: false, reasonCode: 'not_delivered' }
+      return { allowed: true }
+    case 'practice_prompt':
+      if (!retrievalSatisfied || !predictionSatisfied) return { allowed: false, reasonCode: 'not_delivered' }
+      if (state.stages.practice.status === 'not_applicable') return { allowed: false, reasonCode: 'unavailable' }
+      return { allowed: true }
     case 'practice_guide':
+      if (!retrievalSatisfied || !predictionSatisfied) return { allowed: false, reasonCode: 'not_delivered' }
       return resolveFormativeStageReadiness(state, 'practice').kind === 'guide_released'
         ? { allowed: true }
         : { allowed: false, reasonCode: 'not_delivered' }
+    case 'independent_application_prompt':
+      if (!retrievalSatisfied || !predictionSatisfied || !practiceSatisfied) return { allowed: false, reasonCode: 'not_delivered' }
+      return { allowed: true }
+    case 'teach_back_prompt':
+      if (!retrievalSatisfied || !predictionSatisfied || !practiceSatisfied) return { allowed: false, reasonCode: 'not_delivered' }
+      if (state.stages.teach_back.status === 'not_applicable') return { allowed: false, reasonCode: 'unavailable' }
+      return { allowed: true }
     case 'teach_back_guide':
-      if (!state.applicationSealed) return { allowed: false, reasonCode: 'not_delivered' }
+      if (!retrievalSatisfied || !predictionSatisfied || !practiceSatisfied || !state.applicationSealed) {
+        return { allowed: false, reasonCode: 'not_delivered' }
+      }
       return resolveFormativeStageReadiness(state, 'teach_back').kind === 'guide_released'
         ? { allowed: true }
         : { allowed: false, reasonCode: 'not_delivered' }
-    case 'prediction_prompt':
-    case 'explanation_body':
-    case 'worked_example_body':
-    case 'practice_prompt':
-    case 'independent_application_prompt':
-    case 'teach_back_prompt':
-      return { allowed: true }
   }
+}
+
+export type LearnFormativeStageStatus = LearnFormativeStageDeliveryEntry['status']
+
+export const LEARN_COMPACT_FORMATIVE_STAGE_STATUS_MAP = {
+  not_applicable: 'na',
+  pending_delivery: 'pending',
+  delivered_awaiting_response: 'open',
+  response_accepted_guide_released: 'released',
+  awaiting_application_seal: 'seal_wait',
+  blocked_unknown_target: 'blocked',
+  withheld_test_open: 'withheld',
+} as const satisfies Record<LearnFormativeStageStatus, string>
+
+export type LearnCompactFormativeStageStatus = typeof LEARN_COMPACT_FORMATIVE_STAGE_STATUS_MAP[LearnFormativeStageStatus]
+
+const EXPAND_COMPACT_FORMATIVE_STAGE_STATUS_MAP: Record<LearnCompactFormativeStageStatus, LearnFormativeStageStatus> = {
+  na: 'not_applicable',
+  pending: 'pending_delivery',
+  open: 'delivered_awaiting_response',
+  released: 'response_accepted_guide_released',
+  seal_wait: 'awaiting_application_seal',
+  blocked: 'blocked_unknown_target',
+  withheld: 'withheld_test_open',
+}
+
+export interface LearnCompactFormativeStageSummary {
+  stage: LearnSessionStageDeliveryState['currentStage']
+  sealed: boolean
+  retrieval: LearnCompactFormativeStageStatus
+  prediction: LearnCompactFormativeStageStatus
+  practice: LearnCompactFormativeStageStatus
+  teachBack: LearnCompactFormativeStageStatus
+}
+
+export function toCompactFormativeStageSummary(state: LearnSessionStageDeliveryState): LearnCompactFormativeStageSummary {
+  return {
+    stage: state.currentStage,
+    sealed: state.applicationSealed,
+    retrieval: LEARN_COMPACT_FORMATIVE_STAGE_STATUS_MAP[state.stages.retrieval.status],
+    prediction: LEARN_COMPACT_FORMATIVE_STAGE_STATUS_MAP[state.stages.prediction.status],
+    practice: LEARN_COMPACT_FORMATIVE_STAGE_STATUS_MAP[state.stages.practice.status],
+    teachBack: LEARN_COMPACT_FORMATIVE_STAGE_STATUS_MAP[state.stages.teach_back.status],
+  }
+}
+
+export function expandCompactFormativeStageStatus(status: LearnCompactFormativeStageStatus): LearnFormativeStageStatus {
+  return EXPAND_COMPACT_FORMATIVE_STAGE_STATUS_MAP[status]
 }

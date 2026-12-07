@@ -335,7 +335,7 @@ export const getUserDataPage = pilotQuery({
       // provider identifiers, quota details, and job internals out of export.
       case 'learningVoids': {
         const result = await ordinaryPage('learningVoids')
-        const sanitized = result.page.map(({ hasWorkPlanPins: _pinned, hasProgressionRecords: _progression, hasTeachingBriefRecords: _briefRecords, ...row }) => row)
+        const sanitized = result.page.map(({ hasWorkPlanPins: _pinned, ...row }) => row)
         if (!(await hasActiveFolderDeletion(ctx, userId))) {
           return { ...result, page: sanitized }
         }
@@ -352,7 +352,7 @@ export const getUserDataPage = pilotQuery({
       case 'learnObjectives': return await ordinaryPage('learnObjectives')
       case 'learnObjectivePrerequisites': return await ordinaryPage('learnObjectivePrerequisites')
       case 'learnSourceIdentities': { const result = await ordinaryPage('learnSourceIdentities'); return { ...result, page: result.page.map(({ externalKey: _externalKey, canonicalUrl: _canonicalUrl, privateLocator: _privateLocator, publicLocator, folderDocumentId: _folderDocumentId, title, ...row }) => ({ ...row, ...(row.origin === 'folder_document' ? {} : { title }), ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}) })) } }
-      case 'learnSourceSnapshots': { const result = await ordinaryPage('learnSourceSnapshots'); return { ...result, page: result.page.map(({ sourceIdentityId: _sourceIdentityId, folderManifestId: _folderManifestId, objectKey: _objectKey, folderId: _folderId, filename: _filename, privateLocator: _privateLocator, hasReadinessSnapshots: _readiness, hasLearnerBriefDependencies: _briefDeps, publicLocator, ...row }) => ({ ...row, ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}) })) } }
+      case 'learnSourceSnapshots': { const result = await ordinaryPage('learnSourceSnapshots'); return { ...result, page: result.page.map(({ sourceIdentityId: _sourceIdentityId, folderManifestId: _folderManifestId, objectKey: _objectKey, folderId: _folderId, filename: _filename, privateLocator: _privateLocator, publicLocator, ...row }) => ({ ...row, ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}) })) } }
       case 'learnSourceFetchLeases': { const result = await ordinaryPage('learnSourceFetchLeases'); return { ...result, page: result.page.map(({ leaseToken: _leaseToken, requestFingerprint: _fingerprint, idempotencyKeyHash: _keyHash, ...row }) => row) } }
       case 'learnSourceFetchRateEvents': return await ordinaryPage('learnSourceFetchRateEvents')
       case 'learnMasteryScoringRateEvents': return await ordinaryPage('learnMasteryScoringRateEvents')
@@ -360,7 +360,7 @@ export const getUserDataPage = pilotQuery({
       case 'learnFolderSourceManifests': { const result = await ordinaryPage('learnFolderSourceManifests'); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, explicitDocumentIds: _explicitDocumentIds, rootFolderId: _rootFolderId, ...row }) => row) } }
       case 'learnFolderSourceManifestFolders': { const result = await ordinaryPage('learnFolderSourceManifestFolders'); return { ...result, page: result.page.map(({ folderId: _folderId, parentFolderId: _parentFolderId, name: _name, childCursor: _childCursor, documentCursor: _documentCursor, ...row }) => row) } }
       case 'learnFolderSourceManifestEntries': { const result = await ordinaryPage('learnFolderSourceManifestEntries'); return { ...result, page: result.page.map(({ documentId: _documentId, folderId: _folderId, sourceIdentityId: _sourceIdentityId, sourceSnapshotId: _sourceSnapshotId, ...row }) => row) } }
-      case 'learnSourceExcerpts': { const result = await ordinaryPage('learnSourceExcerpts'); return { ...result, page: result.page.map(({ sourceSnapshotId: _sourceSnapshotId, locator: _locator, privateLocator: _privateLocator, excerpt: _excerpt, hasLearnerBriefDependencies: _briefDeps, ...row }) => row) } }
+      case 'learnSourceExcerpts': { const result = await ordinaryPage('learnSourceExcerpts'); return { ...result, page: result.page.map(({ sourceSnapshotId: _sourceSnapshotId, locator: _locator, privateLocator: _privateLocator, excerpt: _excerpt, ...row }) => row) } }
       case 'learnObjectiveSources': return await ordinaryPage('learnObjectiveSources')
       case 'learnClaimSupports': { const result = await ordinaryPage('learnClaimSupports'); return { ...result, page: result.page.map(({ sessionContentClaimId: _claimId, sourceExcerptId: _excerptId, ...row }) => row) } }
       case 'masteryRecords': {
@@ -387,16 +387,10 @@ export const getUserDataPage = pilotQuery({
       case 'studySessionRetrievalObjectives': return await ordinaryPage('studySessionRetrievalObjectives')
       case 'sessionContent': {
         const result = await ordinaryPage('sessionContent')
-        return { ...result, page: result.page.map(({ teachingExecutionRef: _teachingExecutionRef, verificationReceipt: _verificationReceipt, surfaceManifestDigest: _surfaceManifestDigest, verifierRequestDigest: _verifierRequestDigest, hasLearnerBriefDependencies: _briefDeps, ...row }) => row) }
+        return { ...result, page: result.page.map(({ teachingExecutionRef: _teachingExecutionRef, ...row }) => row) }
       }
-      case 'sessionContentBlocks': {
-        const result = await ordinaryPage('sessionContentBlocks')
-        return { ...result, page: result.page.map(({ richBodyJson: _richBodyJson, bindingManifestJson: _bindingManifestJson, fadedPracticeJson: _fadedPracticeJson, canonicalTextDigest: _canonicalTextDigest, ...row }) => row) }
-      }
-      case 'sessionContentClaims': {
-        const result = await ordinaryPage('sessionContentClaims')
-        return { ...result, page: result.page.map(({ t1AttributionDigest: _t1AttributionDigest, ...row }) => row) }
-      }
+      case 'sessionContentBlocks': return await ordinaryPage('sessionContentBlocks')
+      case 'sessionContentClaims': return await ordinaryPage('sessionContentClaims')
       case 'calendarProjections': {
         const result = await ordinaryPage('calendarProjections')
         return {
@@ -472,7 +466,7 @@ export const getUserDataPage = pilotQuery({
           })),
         }
       }
-      case 'learnJobs': { const result = await ordinaryPage('learnJobs'); return { ...result, page: result.page.map(({ scoringBinding: _scoringBinding, idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, inputDigest: _inputDigest, candidateDigest: _candidateDigest, providerRequestDigest: _providerRequestDigest, expectedVoidRevision: _expectedVoidRevision, expectedBlueprintRecordRevision: _expectedBlueprintRecordRevision, providerResponseId: _providerResponseId, providerAdmissionCountedAttempt: _providerAdmissionCountedAttempt, providerBudgetDeniedAttempt: _providerBudgetDeniedAttempt, adaptiveThreadId: _adaptiveThreadId, adaptiveActivityId: _adaptiveActivityId, followUpJobId: _followUpJobId, fallbackScheduledId: _fallbackScheduledId, leaseToken: _leaseToken, leaseExpiresAt: _leaseExpiresAt, checkpoint: _checkpoint, terminalReason: _terminalReason, briefSnapshotId: _briefSnapshotId, commandIntentDigest: _commandIntentDigest, verifierRequestDigest: _verifierRequestDigest, verifierModel: _verifierModel, verifierResponseId: _verifierResponseId, reconciliationState: _reconciliationState, reconciliationRecordDigest: _reconciliationRecordDigest, teachingExecutionRef: _teachingExecutionRef, ...row }) => row) } }
+      case 'learnJobs': { const result = await ordinaryPage('learnJobs'); return { ...result, page: result.page.map(({ scoringBinding: _scoringBinding, idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, inputDigest: _inputDigest, candidateDigest: _candidateDigest, providerRequestDigest: _providerRequestDigest, expectedVoidRevision: _expectedVoidRevision, expectedBlueprintRecordRevision: _expectedBlueprintRecordRevision, providerResponseId: _providerResponseId, providerAdmissionCountedAttempt: _providerAdmissionCountedAttempt, providerBudgetDeniedAttempt: _providerBudgetDeniedAttempt, adaptiveThreadId: _adaptiveThreadId, adaptiveActivityId: _adaptiveActivityId, followUpJobId: _followUpJobId, fallbackScheduledId: _fallbackScheduledId, leaseToken: _leaseToken, leaseExpiresAt: _leaseExpiresAt, checkpoint: _checkpoint, terminalReason: _terminalReason, teachingExecutionRef: _teachingExecutionRef, ...row }) => row) } }
       case 'learnLifecycleReceipts': { const result = await ordinaryPage('learnLifecycleReceipts'); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, teachingExecutionRef: _teachingExecutionRef, ...row }) => row) } }
       case 'learnPlanCommandReceipts': { const result = await ordinaryPage('learnPlanCommandReceipts'); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, response: _response, teachingExecutionRef: _teachingExecutionRef, ...row }) => row) } }
       case 'learnPlanAuditEvents': return await ordinaryPage('learnPlanAuditEvents')

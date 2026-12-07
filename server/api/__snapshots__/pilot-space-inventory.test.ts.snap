@@ -1731,19 +1731,6 @@ learnSessionStates [owner]
   basisAttemptId -> masteryAttempts
   canvasColdCheckId -> learnAssessmentOpportunities
   carriedPlanRevisionId -> studyPlanRevisions
-  formativeStageState.applicationSubmissionId -> learnResponses
-  formativeStageState.stages.practice.guideDeliveryExposureId -> learnAssessmentExposures
-  formativeStageState.stages.practice.responseSlotId -> learnResponseSlots
-  formativeStageState.stages.practice.submissionId -> learnResponses
-  formativeStageState.stages.prediction.guideDeliveryExposureId -> learnAssessmentExposures
-  formativeStageState.stages.prediction.responseSlotId -> learnResponseSlots
-  formativeStageState.stages.prediction.submissionId -> learnResponses
-  formativeStageState.stages.retrieval.guideDeliveryExposureId -> learnAssessmentExposures
-  formativeStageState.stages.retrieval.responseSlotId -> learnResponseSlots
-  formativeStageState.stages.retrieval.submissionId -> learnResponses
-  formativeStageState.stages.teach_back.guideDeliveryExposureId -> learnAssessmentExposures
-  formativeStageState.stages.teach_back.responseSlotId -> learnResponseSlots
-  formativeStageState.stages.teach_back.submissionId -> learnResponses
   primaryObjectiveId -> learnObjectives
   readinessSnapshotId -> learnReadinessSnapshots
   sessionId -> studySessions
@@ -1960,19 +1947,6 @@ studySessions [owner]
   basisAttemptId -> masteryAttempts
   canvasColdCheckId -> learnAssessmentOpportunities
   carriedPlanRevisionId -> studyPlanRevisions
-  formativeStageState.applicationSubmissionId -> learnResponses
-  formativeStageState.stages.practice.guideDeliveryExposureId -> learnAssessmentExposures
-  formativeStageState.stages.practice.responseSlotId -> learnResponseSlots
-  formativeStageState.stages.practice.submissionId -> learnResponses
-  formativeStageState.stages.prediction.guideDeliveryExposureId -> learnAssessmentExposures
-  formativeStageState.stages.prediction.responseSlotId -> learnResponseSlots
-  formativeStageState.stages.prediction.submissionId -> learnResponses
-  formativeStageState.stages.retrieval.guideDeliveryExposureId -> learnAssessmentExposures
-  formativeStageState.stages.retrieval.responseSlotId -> learnResponseSlots
-  formativeStageState.stages.retrieval.submissionId -> learnResponses
-  formativeStageState.stages.teach_back.guideDeliveryExposureId -> learnAssessmentExposures
-  formativeStageState.stages.teach_back.responseSlotId -> learnResponseSlots
-  formativeStageState.stages.teach_back.submissionId -> learnResponses
   primaryObjectiveId -> learnObjectives
   readinessSnapshotId -> learnReadinessSnapshots
   startedSessionContentId -> sessionContent

@@ -4,6 +4,7 @@ import { LEARN_V2_REMEDIAL_CAUSE_VERSION } from './learn-v2-mastery-v2'
 import { LEARN_V2_CALIBRATION_WORKLOAD_VERSION } from './learn-v2-scheduling'
 import {
   LEARN_RICH_CONTENT_VERSION,
+  LEARN_RICH_RENDERING_CONTRACT,
   canonicalLearnRichContentText,
   learnRichContentToPlainText,
   parseAndValidateLearnMarkdown,
@@ -23,6 +24,7 @@ import {
   evaluateLearnerBriefFreshness,
   learnBriefWorkloadSchema,
   learnExecutionPurposeBranchSchema,
+  learnLearnerBriefSchema,
   sha256LearnDigest,
   validateLearnGenerationProviderPayload,
 } from './learn-v2-learner-brief'
@@ -38,6 +40,7 @@ import {
   LEARN_V2_PROSE_COVERAGE_VERSION,
   LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
   LEARN_V2_SESSION_CONTENT_VERSION,
+  canonicalLearnV2SurfaceText,
   computeSurfaceManifestDigest,
   learnV2TeachingCandidateFailureReason,
   normalizeLearnV2SessionContentV2ProviderOutput,
@@ -485,7 +488,7 @@ describe('Phase D3 Learner Brief, remediation precedence, generation allowlist, 
     const oversized = {
       ...validPayload,
       primarySources: Array.from({ length: 14 }, (_, i) => ({
-        alias: `src_${String(i + 1).padStart(2, '0')}`,
+        alias: `src_${String(i + 10).padStart(2, '0')}`,
         excerpt: 'X'.repeat(3_900),
         excerptDigest: sha256LearnDigest(`X-${i}`),
       })),
@@ -951,6 +954,8 @@ describe('Phase D3 exact API fixtures for Today and Canvas players', () => {
     for (const fixture of [
       fixtures.today.beforeResponses,
       fixtures.today.afterRetrievalAccepted,
+      fixtures.today.afterPredictionAccepted,
+      fixtures.today.afterPracticeAccepted,
       fixtures.today.afterAllGuidesReleased,
       fixtures.today.noPriorTeaching,
       fixtures.today.unknownHistory,
@@ -967,6 +972,7 @@ describe('Phase D3 exact API fixtures for Today and Canvas players', () => {
     for (const fixture of [
       fixtures.canvas.beforeResponses,
       fixtures.canvas.afterRetrievalAccepted,
+      fixtures.canvas.directIndependentApplication,
       fixtures.canvas.afterAllGuidesReleased,
       fixtures.canvas.noPriorTeaching,
       fixtures.canvas.teachingOnlyLowerTier,
@@ -980,31 +986,75 @@ describe('Phase D3 exact API fixtures for Today and Canvas players', () => {
     expect(Object.keys(fixtures.today.unavailableByReason)).toEqual([...LEARN_V2_PUBLIC_TEACHING_UNAVAILABLE_REASONS])
     expect(Object.keys(fixtures.canvas.unavailableByReason)).toEqual([...LEARN_V2_PUBLIC_TEACHING_UNAVAILABLE_REASONS])
 
-    // Before responses: all 4 guides withheld AND claims unique to guides (2, 3) are NOT leaked!
+    // Before responses: phase-aware disclosure releases ONLY retrieval_prompt and withholds every downstream surface & claim!
     const before = fixtures.today.beforeResponses
     expect(before.status).toBe('available')
     if (before.status !== 'available') return
+    expect(before.surfaces.map(s => s.role)).toEqual(['retrieval_prompt'])
     expect(before.withheldSurfaces.map(s => s.role)).toEqual([
       'retrieval_guide',
+      'prediction_prompt',
       'prediction_guide',
+      'explanation_body',
+      'worked_example_body',
+      'practice_prompt',
       'practice_guide',
+      'independent_application_prompt',
+      'teach_back_prompt',
       'teach_back_guide',
     ])
-    expect(before.claims.map(c => c.order)).toEqual([0, 1])
-    const practicePrompt = before.surfaces.find(s => s.role === 'practice_prompt')
-    expect(practicePrompt?.fadedPracticePrompt).toEqual({ totalSteps: 2, suppliedStepCount: 1, omittedStepIndexes: [1] })
-    expect(practicePrompt?.fadedPracticeGuide).toBeNull()
+    expect(before.claims).toEqual([])
     expect(JSON.stringify(before)).not.toContain('Divide combined momentum 12 kg*m/s by combined mass 6 kg to obtain 2 m/s.')
 
-    // After retrieval accepted: retrieval_guide and claim 3 appear while other 3 guides stay withheld
+    // After retrieval accepted: retrieval_guide + prediction_prompt release, while explanation/worked/practice/application stay withheld
     const afterRet = fixtures.today.afterRetrievalAccepted
     expect(afterRet.status).toBe('available')
     if (afterRet.status !== 'available') return
-    expect(afterRet.surfaces.some(s => s.role === 'retrieval_guide')).toBe(true)
-    expect(afterRet.withheldSurfaces.map(s => s.role)).toEqual(['prediction_guide', 'practice_guide', 'teach_back_guide'])
-    expect(afterRet.claims.map(c => c.order)).toEqual([0, 1, 3])
+    expect(afterRet.surfaces.map(s => s.role)).toEqual(['retrieval_prompt', 'retrieval_guide', 'prediction_prompt'])
+    expect(afterRet.claims.map(c => c.order)).toEqual([3])
 
-    // After application sealed + all responses accepted: all 4 guides & all 4 claims released
+    // After prediction accepted: prediction_guide, explanation_body, worked_example_body, practice_prompt release (accessible plainText!)
+    const afterPred = fixtures.today.afterPredictionAccepted
+    expect(afterPred.status).toBe('available')
+    if (afterPred.status !== 'available') return
+    expect(afterPred.surfaces.map(s => s.role)).toEqual([
+      'retrieval_prompt',
+      'retrieval_guide',
+      'prediction_prompt',
+      'prediction_guide',
+      'explanation_body',
+      'worked_example_body',
+      'practice_prompt',
+    ])
+    expect(afterPred.withheldSurfaces.map(s => s.role)).toEqual([
+      'practice_guide',
+      'independent_application_prompt',
+      'teach_back_prompt',
+      'teach_back_guide',
+    ])
+    const explanationSurface = afterPred.surfaces.find(s => s.role === 'explanation_body')
+    expect(explanationSurface?.plainText).toBe(learnRichContentToPlainText(explanationSurface!.body))
+    expect(explanationSurface?.plainText).not.toContain('###')
+    expect(explanationSurface?.plainText).not.toContain('flowchart LR')
+    const practicePrompt = afterPred.surfaces.find(s => s.role === 'practice_prompt')
+    expect(practicePrompt?.fadedPracticePrompt).toEqual({ totalSteps: 2, suppliedStepCount: 1, omittedStepIndexes: [1] })
+    expect(practicePrompt?.fadedPracticeGuide).toBeNull()
+    expect(JSON.stringify(afterPred)).not.toContain('Divide combined momentum 12 kg*m/s by combined mass 6 kg to obtain 2 m/s.')
+
+    // After practice accepted: practice_guide, independent_application_prompt, teach_back_prompt release; ONLY teach_back_guide stays withheld
+    const afterPrac = fixtures.today.afterPracticeAccepted
+    expect(afterPrac.status).toBe('available')
+    if (afterPrac.status !== 'available') return
+    expect(afterPrac.withheldSurfaces.map(s => s.role)).toEqual(['teach_back_guide'])
+
+    // Canvas direct independent application activity honors its own declared applicable stages
+    const directCanvas = fixtures.canvas.directIndependentApplication
+    expect(directCanvas.status).toBe('available')
+    if (directCanvas.status !== 'available') return
+    expect(directCanvas.surfaces.map(s => s.role)).toEqual(['independent_application_prompt'])
+    expect(directCanvas.withheldSurfaces).toEqual([])
+
+    // After application sealed + all responses accepted: all 11 surfaces & all 4 claims released
     const afterAll = fixtures.today.afterAllGuidesReleased
     expect(afterAll.status).toBe('available')
     if (afterAll.status !== 'available') return
@@ -1019,12 +1069,12 @@ describe('Phase D3 exact API fixtures for Today and Canvas players', () => {
     expect(openTest.claims).toEqual([])
     expect(openTest.withheldSurfaces.every(w => w.reasonCode === 'test_open')).toBe(true)
 
-    // No prior teaching preserves Brief marker with zero retrieval task
+    // No prior teaching preserves Brief marker with zero retrieval task and releases prediction_prompt immediately
     const noPrior = fixtures.today.noPriorTeaching
     expect(noPrior.status).toBe('available')
     if (noPrior.status !== 'available') return
     expect(noPrior.retrievalState).toEqual({ status: 'not_applicable_no_prior_teaching', briefMarker: 'no_prior_target' })
-    expect(noPrior.surfaces.some(s => s.role === 'retrieval_prompt' || s.role === 'retrieval_guide')).toBe(false)
+    expect(noPrior.surfaces.map(s => s.role)).toEqual(['prediction_prompt'])
 
     // Legacy baseline replay explicitly marks proseCoverageVerified: false
     expect(fixtures.today.legacyBaseline).toMatchObject({ status: 'legacy_baseline', proseCoverageVerified: false })
@@ -1045,5 +1095,400 @@ describe('Phase D3 exact API fixtures for Today and Canvas players', () => {
       t1Attribution: null,
     })
     expect(() => learnTodayTeachingProjectionSchema.parse(before)).toThrow(/hidden-guide claim leak/)
+  })
+})
+
+describe('Phase D3 adversarial review regression suite (Round 1 fixes)', () => {
+  test('P0-1: blocks all 5 CommonMark / @nuxtjs/mdc parser-differential XSS, MDC, and link-reference bypasses', () => {
+    expect(LEARN_RICH_RENDERING_CONTRACT).toBe('validated_ast_only')
+
+    const bypassPayloads = [
+      // 1. Backtick run-length differential (CommonMark §6.1)
+      '``a```<img src=x onerror=alert(1)>`',
+      '``a```:evil-comp{v-html="x"}`',
+      '``a```[click](javascript:alert(1))`',
+      // 2. Strong-emphasis vs inline-code precedence
+      '**a `**`<img src=x onerror=alert(1)>`',
+      '__a `__`<script>alert(1)</script>`',
+      // 3. 4-space indented code fence / indented code block differential
+      '    ```\n<script>alert(1)</script>\n    ```',
+      '```js\nconst ok = 1\n    ```',
+      // 4. Multiline link reference definitions
+      '[ref]:\njavascript:alert(1)\n\n[click][ref]',
+      'Intro paragraph\n[ref]:\nhttps://example.org',
+      // 5. MDC leaf/indented components & bare boolean attribute extensions
+      ':ProsePre',
+      'Intro\n  ::evil-component\n  ::',
+      '**bold**{hidden}',
+      '_em_{hidden}',
+      '`code`{hidden}',
+    ]
+    for (const payload of bypassPayloads) {
+      const res = parseAndValidateLearnMarkdown(payload)
+      expect(res.ok, `Expected rejection for payload: ${JSON.stringify(payload)}`).toBe(false)
+    }
+
+    // Legitimate double-backtick inline code containing single backtick still parses cleanly
+    const validDoubleTick = parseAndValidateLearnMarkdown('Use ``a ` b`` inside inline code.')
+    expect(validDoubleTick.ok).toBe(true)
+  })
+
+  test('P1-2, P2-1, P3-1, P3-2: hardens Mermaid parser, link prefix validation, educational labels, and canonical separator byte accounting', () => {
+    // P1-2: Cartesian & explosions, chained edges, inner parens/quotes, o--o/x--x/~~~, fa* icons, semicolon-less HTML5 entities
+    const badMermaid = [
+      'flowchart LR\n  A & B & C --> D & E & F',
+      'flowchart LR\n  A[x] & B[y] --> C[z]',
+      'flowchart LR\n  A("x") & B("y") --> C("z")',
+      'flowchart LR\n  A --> B --> C',
+      'flowchart LR\n  A o--o B',
+      'flowchart LR\n  A x--x B',
+      'flowchart LR\n  A ~~~ B',
+      'flowchart LR\n  A[fas:fa-user Admin] --> B[End]',
+      'flowchart LR\n  A[fab:fa-github Repo] --> B[End]',
+      'flowchart LR\n  A[far:fa-bell Alert] --> B[End]',
+      'flowchart LR\n  A[fal:fa-lock Lock] --> B[End]',
+      'flowchart LR\n  A[fad:fa-bolt Bolt] --> B[End]',
+      'flowchart LR\n  A[&#60img src=x] --> B[End]',
+      'flowchart LR\n  A[&#x3cscript] --> B[End]',
+      'flowchart LR\n  class A highlight',
+      'flowchart LR\n  style A fill:#f00',
+      'flowchart LR\n  click A "javascript:alert(1)"',
+    ]
+    for (const src of badMermaid) {
+      expect(validateLearnMermaid(src, 'Bad diagram.').ok, `Expected rejection for Mermaid: ${src}`).toBe(false)
+    }
+
+    // P3-1: Educational labels with "class" or "call" pass cleanly
+    expect(validateLearnMermaid('flowchart LR\n  A[Base class] --> B[Derived class]', 'Inheritance hierarchy.').ok).toBe(true)
+    expect(validateLearnMermaid('sequenceDiagram\n  Client->>Server: API call', 'Client sends API call to server.').ok).toBe(true)
+
+    // P2-1: Reject schemeless-slash URLs before URL constructor normalization
+    expect(validateLearnLink('https:@example.com').ok).toBe(false)
+    expect(validateLearnLink('https:/example.com').ok).toBe(false)
+    expect(validateLearnLink('http:/example.com/path').ok).toBe(false)
+
+    // P3-2: Separator '\n\n' code units counted in totalCodeUnits (matching canonicalLearnRichContentText)
+    const twoSegBody = {
+      version: LEARN_RICH_CONTENT_VERSION,
+      segments: [
+        { kind: 'markdown' as const, source: 'Alpha', claimOrders: [] },
+        { kind: 'mermaid' as const, source: 'flowchart LR\n  A --> B', description: 'A to B.', claimOrders: [] },
+      ],
+    }
+    const exactCanonical = canonicalLearnRichContentText(twoSegBody)
+    const exactCheck = validateLearnRichContent(twoSegBody, { maxCodeUnits: exactCanonical.length })
+    expect(exactCheck.ok).toBe(true)
+    if (exactCheck.ok) {
+      expect(exactCheck.stats.totalCodeUnits).toBe(exactCanonical.length)
+    }
+    const oneUnder = validateLearnRichContent(twoSegBody, { maxCodeUnits: exactCanonical.length - 1 })
+    expect(oneUnder.ok).toBe(false)
+    if (!oneUnder.ok) expect(oneUnder.code).toBe('code_unit_limit_exceeded')
+  })
+
+  test('P1-3 & P2-4: blocks all Brief payload bypasses, expired compact proofs, purpose/followUp mismatches, and normalizes observations/sources/reconciliation', () => {
+    const asOf = 1_800_000_000_000
+    const baseInput = {
+      asOfUtcMs: asOf,
+      purpose: 'first_lesson' as const,
+      followUpReason: 'initial_sequence' as const,
+      workload: {
+        treatment: 'calibration_compact' as const,
+        effectiveScheduledMinutes: 15,
+        calibrationProof: {
+          status: 'valid_compact' as const,
+          policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+          proofAttemptAlias: 'att_cal_01',
+          acceptedAt: asOf - 20_000,
+          expiresAt: asOf - 1, // EXPIRED as of asOfUtcMs!
+          assisted: false as const,
+          validityStatus: 'valid' as const,
+        },
+      },
+      goal: {
+        desiredOutcome: null,
+        voidTitle: 'Physics notes for secret@example.com',
+        primaryObjective: {
+          objectiveId: FIXTURE_IDS.primaryObjectiveId,
+          title: 'Conservation of momentum',
+          capability: 'Predict final velocity',
+          depth: 'working' as const,
+        },
+        originatingThread: {
+          threadId: FIXTURE_IDS.threadId,
+          threadRevision: 1,
+          intent: 'understand' as const,
+          outcome: '   \n\t  ', // whitespace-only -> must become null
+        },
+      },
+      prerequisites: [],
+      observations: [
+        {
+          identity: 'obs_dup_1',
+          targetRole: 'primary' as const,
+          isRemedialBasis: false,
+          stage: 'application' as const,
+          acceptedAt: asOf - 10_000,
+          gradingStatus: 'scored' as const,
+          validityStatus: 'valid' as const,
+          assistanceAtSeal: 'unassisted' as const,
+          criterionOutcomes: [{ key: 'c1', awarded: false }],
+        },
+        {
+          identity: 'obs_dup_1',
+          targetRole: 'primary' as const,
+          isRemedialBasis: true,
+          stage: 'application' as const,
+          acceptedAt: asOf - 10_000,
+          gradingStatus: 'scored' as const,
+          validityStatus: 'valid' as const,
+          assistanceAtSeal: 'unassisted' as const,
+          criterionOutcomes: [{ key: 'c1', awarded: false }],
+        },
+      ],
+      retrievalTarget: { status: 'not_applicable_no_prior_teaching' as const },
+      allSourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+    }
+
+    const built = buildLearnerBrief(baseInput)
+    expect(built.ok).toBe(true)
+    if (!built.ok) return
+    // Expired compact proof downgraded to standard / expired
+    expect(built.brief.workload.treatment).toBe('standard')
+    expect(built.brief.workload.calibrationProof.status).toBe('expired')
+    // Protected voidTitle omitted
+    expect(built.brief.goal.desiredOutcome).toEqual({ status: 'omitted', reason: 'protected_content_omitted' })
+    // Whitespace-only thread outcome became null
+    expect(built.brief.goal.originatingThreadIntent?.outcomeExcerpt).toBeNull()
+    // Reversed observation order produces identical digest (preserving isRemedialBasis: true)
+    const builtReversed = buildLearnerBrief({ ...baseInput, observations: [...baseInput.observations].reverse() })
+    expect(builtReversed.ok).toBe(true)
+    if (builtReversed.ok) expect(builtReversed.digest).toBe(built.digest)
+
+    // Schema strictly rejects expired valid_compact proof & invalid purpose/followUp pairing
+    const expiredRaw = structuredClone(built.brief)
+    expiredRaw.workload = {
+      treatment: 'calibration_compact',
+      effectiveScheduledMinutes: 15,
+      calibrationProof: {
+        status: 'valid_compact',
+        policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+        proofAttemptAlias: 'att_cal_01',
+        acceptedAt: asOf - 20_000,
+        expiresAt: asOf, // <= asOfUtcMs
+        assisted: false,
+        validityStatus: 'valid',
+      },
+    }
+    expect(learnLearnerBriefSchema.safeParse(expiredRaw).success).toBe(false)
+
+    const badFollowUp = structuredClone(built.brief)
+    badFollowUp.followUpReason = 'scored_remediation'
+    expect(learnLearnerBriefSchema.safeParse(badFollowUp).success).toBe(false)
+
+    // Payload allowlist blocks protected content in desiredOutcome, outcomeExcerpt, retrievalTarget, and assessmentContract.instructions
+    const cleanPayload = {
+      policyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+      purpose: 'first_lesson' as const,
+      workload: 'standard' as const,
+      brief: built.brief,
+      primarySources: [{ alias: 'src_01', excerpt: 'Momentum is conserved.', excerptDigest: sha256LearnDigest('Momentum is conserved.') }],
+      retrievalSources: [{ alias: 'src_01', excerpt: 'Momentum is conserved.', excerptDigest: sha256LearnDigest('Momentum is conserved.') }],
+      assessmentContract: {
+        version: 'learn-v2.assessment.v1' as const,
+        kind: 'bounded_rubric' as const,
+        responseFormat: 'short_text' as const,
+        instructions: 'Compute final velocity.',
+        passingScorePercent: 80 as const,
+        criteriaKeys: ['c1'],
+      },
+    }
+    const okPayload = validateLearnGenerationProviderPayload(cleanPayload)
+    expect(okPayload.allowed).toBe(true)
+    // Shared primary/retrieval source alias char count deduplicated!
+    if (okPayload.allowed) expect(okPayload.totalSourceExcerptChars).toBe('Momentum is conserved.'.length)
+
+    // Shared alias digest/excerpt mismatch rejected
+    const mismatchedAlias = structuredClone(cleanPayload)
+    mismatchedAlias.retrievalSources[0]!.excerpt = 'Different text'
+    expect(validateLearnGenerationProviderPayload(mismatchedAlias).allowed).toBe(false)
+
+    // Protected content in assessmentContract.instructions blocked
+    const leakedInstr = structuredClone(cleanPayload)
+    leakedInstr.assessmentContract.instructions = 'Send results to leaked@example.com'
+    const instrDecision = validateLearnGenerationProviderPayload(leakedInstr)
+    expect(instrDecision.allowed).toBe(false)
+    if (!instrDecision.allowed) expect(instrDecision.code).toBe('protected_payload_blocked')
+
+    // Protected content in originatingThreadIntent.outcomeExcerpt blocked
+    const leakedThread = structuredClone(cleanPayload)
+    leakedThread.brief.goal.originatingThreadIntent = {
+      threadAlias: 'thread_abcdef123456',
+      threadRevision: 1,
+      intent: 'understand',
+      outcomeExcerpt: 'Read /Users/alice/private.pdf',
+    }
+    const threadDecision = validateLearnGenerationProviderPayload(leakedThread)
+    expect(threadDecision.allowed).toBe(false)
+    if (!threadDecision.allowed) expect(threadDecision.code).toBe('protected_payload_blocked')
+
+    // Reconciliation returns dedicated consume_reconciled_candidate for reconciled_candidate
+    const recDecision = evaluateGenerationReconciliationPolicy({
+      stage: 'generator_dispatched',
+      outcome: 'reconciled_candidate',
+      attemptsUsed: 1,
+      reconciliationRecordDigest: sha256LearnDigest('reconciled-cand'),
+      requestedNewIdempotencyKey: false,
+      requestedShortcutReason: null,
+    })
+    expect(recDecision.action).toBe('consume_reconciled_candidate')
+  })
+
+  test('P1-5, P1-6, P2-3, P2-5, P2-2: enforces guide essentialPoints coverage, alias normalization, retrieval/remediation/faded-practice invariants, and strict API checks', () => {
+    // P2-3: same_objective_recall allows targetRole: 'primary_objective' on retrieval stage
+    expect(() => learnFormativeSlotTargetPinsSchema.parse({
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      stage: 'retrieval',
+      slotKey: 'slot-ret-same-obj',
+      blockId: 'blk-ret-1',
+      targetObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      targetRole: 'primary_objective',
+      promptSurfaceRole: 'retrieval_prompt',
+      guideSurfaceRole: 'retrieval_guide',
+      promptDigest: sha256LearnDigest('p'),
+      promptRevision: 1,
+      guideDigest: sha256LearnDigest('g'),
+      guideRevision: 1,
+      responseFormatVersion: 'learn-v2.formative-response.v1',
+      deliveryExposureId: FIXTURE_IDS.priorExposureId,
+      revision: 1,
+      feedbackMode: 'reference_comparison',
+      evaluationStatus: 'not_evaluated',
+      confidenceRequested: false,
+      requiresApplicationSealedBeforeGuide: false,
+    })).not.toThrow()
+
+    // P2-3: retrieval_evidence_unavailable forbids active slot/submission/guide release
+    expect(learnSessionStageDeliveryStateSchema.safeParse({
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      currentStage: 'retrieval',
+      retrievalApplicability: 'retrieval_evidence_unavailable',
+      activeTestOpen: false,
+      applicationSealed: false,
+      stages: {
+        retrieval: { status: 'delivered_awaiting_response', responseSlotId: FIXTURE_IDS.retrievalSlotId },
+        prediction: { status: 'pending_delivery' },
+        practice: { status: 'pending_delivery' },
+        teach_back: { status: 'awaiting_application_seal' },
+      },
+    }).success).toBe(false)
+
+    // P1-6: normalizer resolves retrievalState.targetObjectiveId via objectiveAliases
+    const norm = normalizeLearnV2SessionContentV2ProviderOutput({
+      primaryObjectiveId: 'obj_01',
+      retrievalState: { status: 'selected', targetObjectiveId: 'obj_02', priorDeliveryExposureId: FIXTURE_IDS.priorExposureId },
+      surfaces: [],
+      claims: [],
+    }, {
+      objectiveAliases: new Map([['obj_01', FIXTURE_IDS.primaryObjectiveId], ['obj_02', FIXTURE_IDS.retrievalObjectiveId]]),
+    }, null)
+    expect((norm.retrievalState as { targetObjectiveId: string }).targetObjectiveId).toBe(FIXTURE_IDS.retrievalObjectiveId)
+
+    // P1-5: guide essentialPoints included in canonicalText and combined 4,000-unit ceiling
+    const candidate = createRichT0TeachingCandidateV2({ purpose: 'remediation', retrievalMode: 'selected' })
+    const retGuide = candidate.surfaces.find(s => s.role === 'retrieval_guide')!
+    expect(retGuide.canonicalText).toBe(canonicalLearnV2SurfaceText(retGuide.body, retGuide.comparisonGuide))
+    expect(retGuide.canonicalText).toContain(retGuide.comparisonGuide!.essentialPoints[0]!)
+
+    // Exceeding combined 4,000-unit ceiling across body + essentialPoints is rejected
+    const oversizedGuide = structuredClone(candidate)
+    const gSurf = oversizedGuide.surfaces.find(s => s.role === 'retrieval_guide')!
+    gSurf.body.segments[0]!.source = 'A'.repeat(3_500)
+    gSurf.comparisonGuide!.essentialPoints = ['B'.repeat(600)]
+    gSurf.canonicalText = canonicalLearnV2SurfaceText(gSurf.body, gSurf.comparisonGuide)
+    gSurf.canonicalTextDigest = sha256LearnDigest(gSurf.canonicalText)
+    gSurf.ranges = [{ startCodeUnit: 0, endCodeUnit: gSurf.canonicalText.length, kind: 'assertion', claimOrders: [3] }]
+    oversizedGuide.surfaceManifestDigest = computeSurfaceManifestDigest(oversizedGuide.surfaces)
+    expect(() => validateLearnV2TeachingCandidateV2(oversizedGuide, {
+      primaryObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      acceptedPrimarySourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+      acceptedRetrievalSourceSnapshotIds: [FIXTURE_IDS.retrievalSourceId],
+      retrievalTargetObjectiveId: FIXTURE_IDS.retrievalObjectiveId,
+      failedCaseAlias: 'case_prior_failed_z',
+    })).toThrow(/exceed 4000 UTF-16 code units/)
+
+    // P1-6: retrievalTargetObjectiveId correspondence (non-null requires selected; null forbids selected)
+    expect(() => validateLearnV2TeachingCandidateV2(candidate, {
+      primaryObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      acceptedPrimarySourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+      acceptedRetrievalSourceSnapshotIds: [FIXTURE_IDS.retrievalSourceId],
+      retrievalTargetObjectiveId: null,
+      failedCaseAlias: 'case_prior_failed_z',
+    })).toThrow(/retrieval_evidence_unavailable/)
+
+    // P1-6: remediation + calibration_compact rejected
+    const remCompact = structuredClone(candidate)
+    remCompact.workload = 'calibration_compact'
+    expect(() => validateLearnV2TeachingCandidateV2(remCompact, {
+      primaryObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      acceptedPrimarySourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+      acceptedRetrievalSourceSnapshotIds: [FIXTURE_IDS.retrievalSourceId],
+      retrievalTargetObjectiveId: FIXTURE_IDS.retrievalObjectiveId,
+      failedCaseAlias: 'case_prior_failed_z',
+    })).toThrow(/calibration_compact/)
+
+    // P1-6: remediation changing zero teaching surfaces rejected
+    const remNoTeach = structuredClone(candidate)
+    remNoTeach.remediationManifest!.changedSurfaceRoles = ['retrieval_guide']
+    expect(() => validateLearnV2TeachingCandidateV2(remNoTeach, {
+      primaryObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      acceptedPrimarySourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+      acceptedRetrievalSourceSnapshotIds: [FIXTURE_IDS.retrievalSourceId],
+      retrievalTargetObjectiveId: FIXTURE_IDS.retrievalObjectiveId,
+      failedCaseAlias: 'case_prior_failed_z',
+    })).toThrow(/at least one teaching surface/)
+
+    // P1-6: whitespace/casing normalized faded-practice finalStepSummary leak rejected
+    const leakedFinalStep = structuredClone(candidate)
+    const pracPrompt = leakedFinalStep.surfaces.find(s => s.role === 'practice_prompt')!
+    pracPrompt.body.segments[0]!.source = 'Step 1: divide   COMBINED MOMENTUM 12 KG*M/S BY COMBINED MASS 6 KG TO OBTAIN 2 M/S.'
+    pracPrompt.canonicalText = canonicalLearnV2SurfaceText(pracPrompt.body, null)
+    pracPrompt.canonicalTextDigest = sha256LearnDigest(pracPrompt.canonicalText)
+    pracPrompt.ranges = [{ startCodeUnit: 0, endCodeUnit: pracPrompt.canonicalText.length, kind: 'assertion', claimOrders: [1] }]
+    leakedFinalStep.surfaceManifestDigest = computeSurfaceManifestDigest(leakedFinalStep.surfaces)
+    expect(() => validateLearnV2TeachingCandidateV2(leakedFinalStep, {
+      primaryObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      acceptedPrimarySourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+      acceptedRetrievalSourceSnapshotIds: [FIXTURE_IDS.retrievalSourceId],
+      retrievalTargetObjectiveId: FIXTURE_IDS.retrievalObjectiveId,
+      failedCaseAlias: 'case_prior_failed_z',
+    })).toThrow(/must not reveal the omitted final step/)
+
+    // P2-5: 'claim links must be unique' maps to provider_output_invalid_block_claims (not rich_content_invalid)
+    expect(learnV2TeachingCandidateFailureReason(new Error("Surface 'explanation_body' claim links must be unique")))
+      .toBe('provider_output_invalid_block_claims')
+    // P2-5: maxClaimOrder = -1 rejects claim 0 when claims array is empty
+    expect(() => validateLearnV2Utf16RangePartition('Some text', [
+      { startCodeUnit: 0, endCodeUnit: 9, kind: 'assertion', claimOrders: [0] },
+    ], { maxClaimOrder: -1 })).toThrow(/bounded order/)
+
+    // P2-2: Public API schema rejects non-practice fadedPractice, duplicate surface roles, dangling claimOrders, and bad T1 canonicalLocator
+    const fixtures = buildAllTeachingApiFixtures()
+    const badFaded = structuredClone(fixtures.today.afterPredictionAccepted)
+    if (badFaded.status === 'available') {
+      const exp = badFaded.surfaces.find(s => s.role === 'explanation_body')!
+      exp.fadedPracticePrompt = { totalSteps: 2, suppliedStepCount: 1, omittedStepIndexes: [1] }
+      expect(learnTodayTeachingProjectionSchema.safeParse(badFaded).success).toBe(false)
+    }
+    const badDangling = structuredClone(fixtures.today.afterPredictionAccepted)
+    if (badDangling.status === 'available') {
+      badDangling.claims = badDangling.claims.filter(c => c.order !== 1)
+      expect(learnTodayTeachingProjectionSchema.safeParse(badDangling).success).toBe(false)
+    }
+    const badT1Url = structuredClone(fixtures.today.teachingOnlyLowerTier)
+    if (badT1Url.status === 'available') {
+      badT1Url.surfaces[0]!.t1Attribution!.canonicalLocator = 'javascript:alert(1)'
+      expect(learnTodayTeachingProjectionSchema.safeParse(badT1Url).success).toBe(false)
+    }
   })
 })

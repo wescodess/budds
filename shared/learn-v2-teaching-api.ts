@@ -1,7 +1,9 @@
 import { z } from 'zod'
 import {
+  LEARN_RICH_CONTENT_LIMITS,
   LEARN_RICH_CONTENT_VERSION,
-  canonicalLearnRichContentText,
+  learnRichContentToPlainText,
+  validateLearnLink,
   validateLearnRichContent,
   type LearnRichContentBody,
 } from './learn-rich-content'
@@ -60,7 +62,7 @@ const learnRichContentDocumentSchema = z.custom<LearnRichContentBody>((value) =>
 }, 'Invalid rich content document')
 
 export const learnPublicT1AttributionSchema = z.strictObject({
-  canonicalLocator: learnTextSchema(512),
+  canonicalLocator: learnTextSchema(512).refine(url => validateLearnLink(url).ok, 'T1 canonicalLocator must be a valid safe external URL'),
   attributionLabel: learnTextSchema(200),
 })
 
@@ -126,8 +128,28 @@ export const learnPublicTeachingSurfaceSchema = z.strictObject({
   if (surface.role === 'practice_guide' && (surface.fadedPracticeGuide === null || surface.fadedPracticePrompt !== null)) {
     ctx.addIssue({ code: 'custom', message: 'practice_guide must expose fadedPracticeGuide only' })
   }
-  if (surface.plainText !== canonicalLearnRichContentText(surface.body)) {
-    ctx.addIssue({ code: 'custom', message: 'Public surface plainText must equal deterministic rich-content projection' })
+  if (surface.role !== 'practice_prompt' && surface.role !== 'practice_guide' && (surface.fadedPracticePrompt !== null || surface.fadedPracticeGuide !== null)) {
+    ctx.addIssue({ code: 'custom', message: `Non-practice surface ${surface.role} must not carry fadedPractice fields` })
+  }
+  if (!descriptor.allowedTiers.includes(surface.provenanceTier)) {
+    ctx.addIssue({ code: 'custom', message: `Surface ${surface.role} does not allow provenanceTier ${surface.provenanceTier}` })
+  }
+  const expectedProvenanceLabel = surface.provenanceTier === 'T0_accepted_evidence'
+    ? 'source_checked'
+    : surface.provenanceTier === 'T1_fetched_attributed'
+      ? 'fetched_attributed'
+      : 'not_source_checked'
+  if (surface.provenanceLabel !== expectedProvenanceLabel) {
+    ctx.addIssue({ code: 'custom', message: `Surface ${surface.role} provenanceLabel must match provenanceTier (${expectedProvenanceLabel})` })
+  }
+  if (surface.provenanceTier === 'T1_fetched_attributed' && surface.t1Attribution === null) {
+    ctx.addIssue({ code: 'custom', message: `T1 surface ${surface.role} requires t1Attribution` })
+  }
+  if (surface.provenanceTier !== 'T1_fetched_attributed' && surface.t1Attribution !== null) {
+    ctx.addIssue({ code: 'custom', message: `Non-T1 surface ${surface.role} must not include t1Attribution` })
+  }
+  if (surface.plainText !== learnRichContentToPlainText(surface.body)) {
+    ctx.addIssue({ code: 'custom', message: 'Public surface plainText must equal deterministic accessible plain-text projection' })
   }
 })
 export type LearnPublicTeachingSurface = z.infer<typeof learnPublicTeachingSurfaceSchema>
@@ -202,6 +224,8 @@ const baseAvailableFields = {
 
 function refineAvailableProjection(
   projection: {
+    teachingAvailability: 't0_backed' | 'teaching_only_t1_t2'
+    assessmentEligibility: 'eligible_t0' | 'ineligible_no_t0'
     surfaces: LearnPublicTeachingSurface[]
     withheldSurfaces: LearnPublicWithheldSurface[]
     claims: LearnPublicClaim[]
@@ -209,20 +233,79 @@ function refineAvailableProjection(
   },
   ctx: z.RefinementCtx,
 ) {
-  const releasedRoles = new Set(projection.surfaces.map(surface => surface.role))
-  for (const withheld of projection.withheldSurfaces) {
-    if (releasedRoles.has(withheld.role)) {
-      ctx.addIssue({ code: 'custom', message: `Surface ${withheld.role} cannot be both released and withheld` })
-    }
+  if (projection.teachingAvailability === 't0_backed' && projection.assessmentEligibility !== 'eligible_t0') {
+    ctx.addIssue({ code: 'custom', message: 't0_backed teaching projection requires assessmentEligibility eligible_t0' })
   }
+  if (projection.teachingAvailability === 'teaching_only_t1_t2' && projection.assessmentEligibility !== 'ineligible_no_t0') {
+    ctx.addIssue({ code: 'custom', message: 'teaching_only_t1_t2 projection requires assessmentEligibility ineligible_no_t0' })
+  }
+
+  const releasedRoles = new Set<LearnTeachingSurfaceRole>()
+  const seenSurfaceIds = new Set<string>()
+  let totalDiagrams = 0
   for (const surface of projection.surfaces) {
+    if (releasedRoles.has(surface.role)) {
+      ctx.addIssue({ code: 'custom', message: `Duplicate released surface role ${surface.role}` })
+    }
+    releasedRoles.add(surface.role)
+    if (seenSurfaceIds.has(surface.surfaceId)) {
+      ctx.addIssue({ code: 'custom', message: `Duplicate released surfaceId ${surface.surfaceId}` })
+    }
+    seenSurfaceIds.add(surface.surfaceId)
+    totalDiagrams += surface.body.segments.filter(segment => segment.kind === 'mermaid').length
+    if (projection.teachingAvailability === 'teaching_only_t1_t2') {
+      if (surface.provenanceTier === 'T0_accepted_evidence') {
+        ctx.addIssue({ code: 'custom', message: `teaching_only_t1_t2 cannot emit T0 surface ${surface.role}` })
+      }
+      if (surface.role === 'independent_application_prompt') {
+        ctx.addIssue({ code: 'custom', message: 'teaching_only_t1_t2 cannot emit independent_application_prompt' })
+      }
+    }
     const decision = canReleaseSurfaceAtStage(surface.role, projection.stageState)
     if (!decision.allowed) {
       ctx.addIssue({ code: 'custom', message: `Surface ${surface.role} is not authorized for release (${decision.reasonCode})` })
     }
   }
-  // Claims MUST ONLY belong to released surfaces (no hidden-guide claim leakage!)
-  const releasedClaimOrders = new Set(projection.surfaces.flatMap(surface => surface.claimOrders))
+  if (totalDiagrams > LEARN_RICH_CONTENT_LIMITS.maxDiagramsPerSession) {
+    ctx.addIssue({ code: 'custom', message: `Projected surfaces exceed maximum of ${LEARN_RICH_CONTENT_LIMITS.maxDiagramsPerSession} diagrams` })
+  }
+
+  const seenWithheldRoles = new Set<LearnTeachingSurfaceRole>()
+  for (const withheld of projection.withheldSurfaces) {
+    if (releasedRoles.has(withheld.role)) {
+      ctx.addIssue({ code: 'custom', message: `Surface ${withheld.role} cannot be both released and withheld` })
+    }
+    if (seenWithheldRoles.has(withheld.role)) {
+      ctx.addIssue({ code: 'custom', message: `Duplicate withheld surface role ${withheld.role}` })
+    }
+    seenWithheldRoles.add(withheld.role)
+  }
+
+  const claimsByOrder = new Map<number, LearnPublicClaim>()
+  for (const claim of projection.claims) {
+    if (claimsByOrder.has(claim.order)) {
+      ctx.addIssue({ code: 'custom', message: `Duplicate claim order ${claim.order}` })
+    }
+    claimsByOrder.set(claim.order, claim)
+    if (projection.teachingAvailability === 'teaching_only_t1_t2' && claim.provenanceTier === 'T0_accepted_evidence') {
+      ctx.addIssue({ code: 'custom', message: `teaching_only_t1_t2 cannot emit T0 claim ${claim.order}` })
+    }
+  }
+
+  // Claims MUST ONLY belong to released surfaces, every surface claimOrder must resolve, and tiers must match.
+  const releasedClaimOrders = new Set<number>()
+  for (const surface of projection.surfaces) {
+    for (const claimOrder of surface.claimOrders) {
+      releasedClaimOrders.add(claimOrder)
+      const claim = claimsByOrder.get(claimOrder)
+      if (!claim) {
+        ctx.addIssue({ code: 'custom', message: `Surface ${surface.role} references dangling claim order ${claimOrder}` })
+      }
+      else if (claim.provenanceTier !== surface.provenanceTier) {
+        ctx.addIssue({ code: 'custom', message: `Surface ${surface.role} (${surface.provenanceTier}) cannot reference claim ${claimOrder} (${claim.provenanceTier})` })
+      }
+    }
+  }
   for (const claim of projection.claims) {
     if (!releasedClaimOrders.has(claim.order)) {
       ctx.addIssue({ code: 'custom', message: `Claim ${claim.order} is not referenced by any released surface (hidden-guide claim leak)` })
@@ -474,7 +557,7 @@ export function projectLearnTeachingForPlayer(
         : null,
       richContentVersion: LEARN_RICH_CONTENT_VERSION,
       body: surface.body,
-      plainText: surface.canonicalText,
+      plainText: learnRichContentToPlainText(surface.body),
       claimOrders: [...surface.claimOrders],
       comparisonGuide: surface.comparisonGuide
         ? {

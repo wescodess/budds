@@ -1,6 +1,5 @@
 import {
   LEARN_RICH_CONTENT_VERSION,
-  canonicalLearnRichContentText,
   type LearnRichContentBody,
 } from '../../shared/learn-rich-content'
 import {
@@ -19,6 +18,7 @@ import {
   LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
   LEARN_V2_SESSION_CONTENT_VERSION,
   LEARN_V2_SURFACE_REGISTRY,
+  canonicalLearnV2SurfaceText,
   computeSurfaceManifestDigest,
   validateLearnV2SessionContentCandidate,
   validateLearnV2TeachingCandidateV2,
@@ -110,7 +110,7 @@ function makeRichSurface(input: {
     : provenanceTier === 'T1_fetched_attributed'
       ? 'fetched_attributed'
       : 'not_source_checked'
-  const canonicalText = canonicalLearnRichContentText(input.body)
+  const canonicalText = canonicalLearnV2SurfaceText(input.body, input.comparisonGuide ?? null)
   const rangeKind = input.rangeKind ?? (input.claimOrders.length > 0 ? 'assertion' : 'nonfactual_instruction')
   return {
     surfaceId: input.surfaceId,
@@ -272,8 +272,8 @@ export function createRichT0TeachingCandidateV2(options: {
           },
           {
             kind: 'mermaid',
-            source: 'flowchart LR\n  Initial[Initial Momentum p1 + p2] --> Collision[Isolated Collision]\n  Collision --> Final[Final Momentum (m1 + m2) * v_f]',
-            description: 'Diagram showing initial total momentum p1 plus p2 flowing through an isolated collision to equal final combined momentum (m1 plus m2) times shared final velocity v_f.',
+            source: 'flowchart LR\n  Initial[Initial Momentum p1 + p2] --> Collision[Isolated Collision]\n  Collision --> Final[Final Momentum total_m * v_f]',
+            description: 'Diagram showing initial total momentum p1 plus p2 flowing through an isolated collision to equal final combined momentum total_m times shared final velocity v_f.',
             claimOrders: [0, 1],
           },
         ],
@@ -646,6 +646,57 @@ export const FIXTURE_STAGE_STATES = {
       teach_back: { status: 'awaiting_application_seal' },
     },
   } satisfies LearnSessionStageDeliveryState,
+  afterPredictionAccepted: {
+    version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+    currentStage: 'practice',
+    retrievalApplicability: 'selected',
+    activeTestOpen: false,
+    applicationSealed: false,
+    stages: {
+      retrieval: {
+        status: 'response_accepted_guide_released',
+        responseSlotId: FIXTURE_IDS.retrievalSlotId,
+        submissionId: FIXTURE_IDS.retrievalSubmissionId,
+        guideReleasedAt: 1_800_000_010_000,
+      },
+      prediction: {
+        status: 'response_accepted_guide_released',
+        responseSlotId: FIXTURE_IDS.predictionSlotId,
+        submissionId: FIXTURE_IDS.predictionSubmissionId,
+        guideReleasedAt: 1_800_000_020_000,
+      },
+      practice: { status: 'delivered_awaiting_response', responseSlotId: FIXTURE_IDS.practiceSlotId },
+      teach_back: { status: 'awaiting_application_seal' },
+    },
+  } satisfies LearnSessionStageDeliveryState,
+  afterPracticeAccepted: {
+    version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+    currentStage: 'independent_application',
+    retrievalApplicability: 'selected',
+    activeTestOpen: false,
+    applicationSealed: false,
+    stages: {
+      retrieval: {
+        status: 'response_accepted_guide_released',
+        responseSlotId: FIXTURE_IDS.retrievalSlotId,
+        submissionId: FIXTURE_IDS.retrievalSubmissionId,
+        guideReleasedAt: 1_800_000_010_000,
+      },
+      prediction: {
+        status: 'response_accepted_guide_released',
+        responseSlotId: FIXTURE_IDS.predictionSlotId,
+        submissionId: FIXTURE_IDS.predictionSubmissionId,
+        guideReleasedAt: 1_800_000_020_000,
+      },
+      practice: {
+        status: 'response_accepted_guide_released',
+        responseSlotId: FIXTURE_IDS.practiceSlotId,
+        submissionId: FIXTURE_IDS.practiceSubmissionId,
+        guideReleasedAt: 1_800_000_030_000,
+      },
+      teach_back: { status: 'awaiting_application_seal' },
+    },
+  } satisfies LearnSessionStageDeliveryState,
   afterApplicationSealedAndTeachBackAccepted: {
     version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
     currentStage: 'completed',
@@ -706,6 +757,45 @@ export const FIXTURE_STAGE_STATES = {
       teach_back: { status: 'awaiting_application_seal' },
     },
   } satisfies LearnSessionStageDeliveryState,
+  teachingOnlyReady: {
+    version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+    currentStage: 'explanation',
+    retrievalApplicability: 'not_applicable_no_prior_teaching',
+    activeTestOpen: false,
+    applicationSealed: false,
+    stages: {
+      retrieval: { status: 'not_applicable' },
+      prediction: { status: 'not_applicable' },
+      practice: { status: 'not_applicable' },
+      teach_back: { status: 'not_applicable' },
+    },
+  } satisfies LearnSessionStageDeliveryState,
+  canvasPracticeActivity: {
+    version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+    currentStage: 'practice',
+    retrievalApplicability: 'not_applicable_no_prior_teaching',
+    activeTestOpen: false,
+    applicationSealed: false,
+    stages: {
+      retrieval: { status: 'not_applicable' },
+      prediction: { status: 'not_applicable' },
+      practice: { status: 'delivered_awaiting_response', responseSlotId: FIXTURE_IDS.practiceSlotId },
+      teach_back: { status: 'not_applicable' },
+    },
+  } satisfies LearnSessionStageDeliveryState,
+  canvasDirectIndependentApplication: {
+    version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+    currentStage: 'independent_application',
+    retrievalApplicability: 'not_applicable_no_prior_teaching',
+    activeTestOpen: false,
+    applicationSealed: false,
+    stages: {
+      retrieval: { status: 'not_applicable' },
+      prediction: { status: 'not_applicable' },
+      practice: { status: 'not_applicable' },
+      teach_back: { status: 'not_applicable' },
+    },
+  } satisfies LearnSessionStageDeliveryState,
   activeTestOpen: {
     version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
     currentStage: 'independent_application',
@@ -725,6 +815,8 @@ export function buildAllTeachingApiFixtures(): {
   today: {
     beforeResponses: LearnTodayTeachingProjection
     afterRetrievalAccepted: LearnTodayTeachingProjection
+    afterPredictionAccepted: LearnTodayTeachingProjection
+    afterPracticeAccepted: LearnTodayTeachingProjection
     afterAllGuidesReleased: LearnTodayTeachingProjection
     noPriorTeaching: LearnTodayTeachingProjection
     unknownHistory: LearnTodayTeachingProjection
@@ -737,6 +829,7 @@ export function buildAllTeachingApiFixtures(): {
   canvas: {
     beforeResponses: LearnCanvasTeachingProjection
     afterRetrievalAccepted: LearnCanvasTeachingProjection
+    directIndependentApplication: LearnCanvasTeachingProjection
     afterAllGuidesReleased: LearnCanvasTeachingProjection
     noPriorTeaching: LearnCanvasTeachingProjection
     teachingOnlyLowerTier: LearnCanvasTeachingProjection
@@ -787,12 +880,14 @@ export function buildAllTeachingApiFixtures(): {
     today: {
       beforeResponses: projectLearnTeachingForPlayer(fullCandidate, { ...sharedToday, stageState: FIXTURE_STAGE_STATES.beforeResponses }),
       afterRetrievalAccepted: projectLearnTeachingForPlayer(fullCandidate, { ...sharedToday, stageState: FIXTURE_STAGE_STATES.afterRetrievalAccepted }),
+      afterPredictionAccepted: projectLearnTeachingForPlayer(fullCandidate, { ...sharedToday, stageState: FIXTURE_STAGE_STATES.afterPredictionAccepted }),
+      afterPracticeAccepted: projectLearnTeachingForPlayer(fullCandidate, { ...sharedToday, stageState: FIXTURE_STAGE_STATES.afterPracticeAccepted }),
       afterAllGuidesReleased: projectLearnTeachingForPlayer(fullCandidate, { ...sharedToday, stageState: FIXTURE_STAGE_STATES.afterApplicationSealedAndTeachBackAccepted }),
       noPriorTeaching: projectLearnTeachingForPlayer(firstLessonCandidate, { ...sharedToday, stageState: FIXTURE_STAGE_STATES.noPriorTeaching }),
       unknownHistory: projectLearnTeachingForPlayer(unknownHistoryCandidate, { ...sharedToday, stageState: FIXTURE_STAGE_STATES.unknownHistory }),
       activeTestOpen: projectLearnTeachingForPlayer(fullCandidate, { ...sharedToday, stageState: FIXTURE_STAGE_STATES.activeTestOpen }),
       remediation: projectLearnTeachingForPlayer(remediationCandidate, { ...sharedToday, stageState: FIXTURE_STAGE_STATES.beforeResponses }),
-      teachingOnlyLowerTier: projectLearnTeachingForPlayer(teachingOnlyCandidate, { ...sharedToday, stageState: FIXTURE_STAGE_STATES.noPriorTeaching }),
+      teachingOnlyLowerTier: projectLearnTeachingForPlayer(teachingOnlyCandidate, { ...sharedToday, stageState: FIXTURE_STAGE_STATES.teachingOnlyReady }),
       legacyBaseline: projectLegacyBaselineForPlayer(legacyCandidate, {
         player: 'today',
         studySessionId: FIXTURE_IDS.studySessionId,
@@ -804,13 +899,18 @@ export function buildAllTeachingApiFixtures(): {
     canvas: {
       beforeResponses: projectLearnTeachingForPlayer(fullCandidate, {
         ...sharedCanvas,
-        stageState: FIXTURE_STAGE_STATES.beforeResponses,
+        stageState: FIXTURE_STAGE_STATES.canvasPracticeActivity,
         allowedRoles: ['explanation_body', 'worked_example_body', 'practice_prompt', 'practice_guide', 'independent_application_prompt'],
       }),
       afterRetrievalAccepted: projectLearnTeachingForPlayer(fullCandidate, {
         ...sharedCanvas,
         stageState: FIXTURE_STAGE_STATES.afterRetrievalAccepted,
-        allowedRoles: ['retrieval_prompt', 'retrieval_guide', 'explanation_body', 'worked_example_body'],
+        allowedRoles: ['retrieval_prompt', 'retrieval_guide', 'prediction_prompt', 'explanation_body', 'worked_example_body'],
+      }),
+      directIndependentApplication: projectLearnTeachingForPlayer(fullCandidate, {
+        ...sharedCanvas,
+        stageState: FIXTURE_STAGE_STATES.canvasDirectIndependentApplication,
+        allowedRoles: ['independent_application_prompt'],
       }),
       afterAllGuidesReleased: projectLearnTeachingForPlayer(fullCandidate, {
         ...sharedCanvas,
@@ -822,7 +922,7 @@ export function buildAllTeachingApiFixtures(): {
       }),
       teachingOnlyLowerTier: projectLearnTeachingForPlayer(teachingOnlyCandidate, {
         ...sharedCanvas,
-        stageState: FIXTURE_STAGE_STATES.noPriorTeaching,
+        stageState: FIXTURE_STAGE_STATES.teachingOnlyReady,
       }),
       legacyBaseline: projectLegacyBaselineForPlayer(legacyCandidate, {
         player: 'canvas',

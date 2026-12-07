@@ -57,7 +57,7 @@ export const learnPublicTeachingUnavailableReasonValidator = v.union(
 
 export const LEARN_TEACHING_BRIEF_STORAGE_LIMITS = {
   cleanupBatchSize: 8,
-  maxDependenciesPerBrief: 128,
+  maxDependenciesPerBrief: 144,
   maxSources: 64,
   maxObservations: 4,
   maxPreferences: 3,
@@ -300,17 +300,24 @@ export const learnFormativeStageStatusValidator = v.union(
   v.literal('withheld_test_open'),
 )
 
-export const learnFormativeStageEntryValidator = v.object({
-  status: learnFormativeStageStatusValidator,
-  responseSlotId: v.optional(v.id('learnResponseSlots')),
-  submissionId: v.optional(v.id('learnResponses')),
-  guideReleasedAt: v.optional(v.number()),
-  guideDeliveryExposureId: v.optional(v.id('learnAssessmentExposures')),
-})
+// Compact stage status enum used inside studySessions / learnSessionStates
+// so compact session state stays strictly below MAX_LEARN_SESSION_STATE_BYTES (2048).
+export const learnCompactFormativeStageStatusValidator = v.union(
+  v.literal('na'),
+  v.literal('pending'),
+  v.literal('open'),
+  v.literal('released'),
+  v.literal('seal_wait'),
+  v.literal('blocked'),
+  v.literal('withheld'),
+)
 
+// Compact stage progression summary stored on studySessions / learnSessionStates.
+// Canonical per-stage slot/response/exposure bindings live on learnResponseSlots,
+// retrievalApplicability lives on sessionContent, and application submissionId
+// lives on learnAssessmentOpportunities so compact session state stays <= 2048 bytes.
 export const learnFormativeStageStateValidator = v.object({
-  version: v.literal('learn-v2.formative-practice.v1'),
-  currentStage: v.union(
+  stage: v.union(
     v.literal('retrieval'),
     v.literal('prediction'),
     v.literal('explanation'),
@@ -320,15 +327,11 @@ export const learnFormativeStageStateValidator = v.object({
     v.literal('teach_back'),
     v.literal('completed'),
   ),
-  retrievalApplicability: learnRetrievalStatusValidator,
-  applicationSealed: v.boolean(),
-  applicationSubmissionId: v.optional(v.id('learnResponses')),
-  stages: v.object({
-    retrieval: learnFormativeStageEntryValidator,
-    prediction: learnFormativeStageEntryValidator,
-    practice: learnFormativeStageEntryValidator,
-    teach_back: learnFormativeStageEntryValidator,
-  }),
+  sealed: v.boolean(),
+  retrieval: learnCompactFormativeStageStatusValidator,
+  prediction: learnCompactFormativeStageStatusValidator,
+  practice: learnCompactFormativeStageStatusValidator,
+  teachBack: learnCompactFormativeStageStatusValidator,
 })
 
 export const learnSessionContentVerificationReceiptValidator = v.object({

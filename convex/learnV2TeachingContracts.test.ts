@@ -2,7 +2,7 @@
 import { convexTest, type TestConvex } from 'convex-test'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
-import type { GenericValidator } from 'convex/values'
+import { getDocumentSize, type GenericValidator } from 'convex/values'
 import schema from './schema'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { LEARN_V2_CONTRACT } from '../shared/learn-v2-contract'
@@ -20,6 +20,9 @@ import {
 } from '../shared/learn-v2-teaching-storage-manifest'
 import {
   assertLearnerBriefCurrent,
+  computeLearnerBriefContentDigest,
+  computeLearnerBriefExcerptDigest,
+  computeLearnerBriefPreferenceDigest,
   freezeLearnerBriefForJob,
   invalidateLearnerBriefDependenciesBatch,
   isAnyPhaseDTeachingEnabled,
@@ -29,6 +32,7 @@ import {
   resolvePhaseDTeachingGate,
 } from './lib/learnV2LearnerBrief'
 import {
+  MAX_LEARN_SESSION_STATE_BYTES,
   insertLearnSession,
   patchLearnSession,
   promoteLearnSession,
@@ -700,7 +704,16 @@ describe('Phase D3 symmetric epoch pins, bounded reads, freshness, and reverse i
     expect(inputs.priorContents).toHaveLength(1)
     expect(inputs.sourcesOverflow).toBe(false)
 
-    // Record Brief with all 6 dependency kinds
+    // Record Brief with all 6 dependency kinds using exact canonical digests
+    const [excerptRow, contentRow, prefRow] = await t.run(async ctx => [
+      (await ctx.db.get(g.sourceExcerptId))!,
+      (await ctx.db.get(g.sessionContentId))!,
+      (await ctx.db.get(g.preferenceId))!,
+    ] as const)
+    const excerptDigest = computeLearnerBriefExcerptDigest(excerptRow)
+    const contentDigest = computeLearnerBriefContentDigest(contentRow)
+    const preferenceDigest = computeLearnerBriefPreferenceDigest(prefRow)
+
     const { briefSnapshotId } = await t.run(ctx => recordLearnerBriefSnapshot(ctx, {
       userId: OWNER.tokenIdentifier,
       learningVoidId: g.learningVoidId,
@@ -729,19 +742,19 @@ describe('Phase D3 symmetric epoch pins, bounded reads, freshness, and reverse i
           sourceSnapshotRevision: 1,
           sourceRecordRevision: 1,
           excerptId: g.sourceExcerptId,
-          excerptDigest: DIGEST_A,
+          excerptDigest,
         }],
         observationSubmissionIds: [g.submissionId],
         priorContentPins: [{
           sessionContentId: g.sessionContentId,
           contentRevision: 1,
-          contentDigest: DIGEST_A,
+          contentDigest,
         }],
         preferencePins: [{
           preferenceId: g.preferenceId,
           key: 'representation',
           revision: 1,
-          valueDigest: DIGEST_A,
+          valueDigest: preferenceDigest,
         }],
         omissions: [],
       },
@@ -896,9 +909,9 @@ describe('Phase D3 symmetric epoch pins, bounded reads, freshness, and reverse i
 })
 
 describe('Phase D3 compact session state forwarding, export gating, Void deletion, and account deletion', () => {
-  test('compact learnSessionStates forwards all D3 studySessionFields within 2048-byte ceiling', async () => {
+  test('compact learnSessionStates forwards all D3 studySessionFields within 2048-byte ceiling even in worst-case fully populated session (P0-2)', async () => {
     const t = convexTest(schema, modules)
-    const g = await seedD3Graph(t, OWNER.tokenIdentifier, 'CompactState')
+    const g = await seedD3Graph(t, OWNER.tokenIdentifier, 'CompactState', EPOCH_PIN)
     const { briefSnapshotId } = await t.run(ctx => recordLearnerBriefSnapshot(ctx, {
       userId: OWNER.tokenIdentifier,
       learningVoidId: g.learningVoidId,
@@ -921,38 +934,336 @@ describe('Phase D3 compact session state forwarding, export gating, Void deletio
       commandIntentDigest: DIGEST_A,
       briefDigest: DIGEST_A,
       executionInputDigest: DIGEST_A,
+      teachingEpochPin: EPOCH_PIN,
       now: NOW,
     }))
 
-    const projected = await t.run(async (ctx) => {
+    // Populate EVERY optional field simultaneously on studySessions & verify compact learnSessionStates stays <= 2048 bytes (with 128-byte guard margin)
+    const { projected, compactBytes } = await t.run(async (ctx) => {
+      const readinessSnapshotId = await ctx.db.insert('learnReadinessSnapshots', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: g.learningVoidId,
+        blueprintRevisionId: g.blueprintRevisionId,
+        blueprintRecordRevision: 1,
+        studyPlanRevisionId: g.studyPlanRevisionId,
+        studySessionId: g.studySessionId,
+        primaryObjectiveId: g.primaryObjectiveId,
+        sessionContentId: g.sessionContentId,
+        contentRevision: 1,
+        version: 'learn-v2.readiness-snapshot.v1',
+        predicateVersion: 'learn-v2.prerequisite-readiness.v1',
+        graphDigest: DIGEST_A,
+        observedAncestors: [],
+        sourceSnapshotIds: [],
+        evidenceStatus: 'available',
+        admittedAt: NOW,
+        createdAt: NOW,
+      })
+      const basisAttemptId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: g.blueprintRevisionId,
+        objectiveId: g.primaryObjectiveId,
+        studySessionId: g.studySessionId,
+        attemptedAt: NOW - 10_000,
+        idempotencyKey: 'worst-case-basis-attempt',
+      })
+      const caseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: NOW,
+        caseKey: 'worst-case-case',
+        scenarioFingerprint: DIGEST_A,
+        solutionFingerprint: DIGEST_B,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+      })
+      const assessmentOpportunityId = await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: NOW,
+        scopeKind: 'v2',
+        learningVoidId: g.learningVoidId,
+        blueprintRevisionId: g.blueprintRevisionId,
+        objectiveId: g.primaryObjectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: 'learn-v2.assessment-contract.v1',
+        assessmentContractDigest: DIGEST_A,
+        depth: 'working',
+        evidenceStatus: 'available',
+        delayedCheckId: 'worst-case-check',
+        purpose: { kind: 'independent_application' },
+        assessmentPins: {
+          kind: 'session_application',
+          caseId,
+          promptDigest: DIGEST_A,
+          rubricVersion: 'learn-v2.rubric.v1',
+          rubricDigest: DIGEST_B,
+          supportManifestDigest: DIGEST_A,
+        },
+        scoringBinding: {
+          kind: 'deterministic',
+          engineVersion: 'learn-v2.det.v1',
+          thresholdVersion: 'learn-v2.threshold.v1',
+          thresholdPercent: 80,
+          transitionVersion: 'learn-v2.mastery-transition.v1',
+        },
+        phase: 'scored_pass',
+        revision: 1,
+        eligibilityPolicyVersion: 'learn-v2.eligibility.v1',
+        operationalEligibility: 'eligible',
+        contextPins: {
+          kind: 'session',
+          studyPlanId: g.studyPlanId,
+          studyPlanRevisionId: g.studyPlanRevisionId,
+          planRevision: 1,
+          planRecordRevision: 1,
+          studySessionId: g.studySessionId,
+          sessionRevision: 1,
+          sessionContentId: g.sessionContentId,
+          contentRevision: 1,
+          contentInputDigest: DIGEST_A,
+          generatorVersion: 'learn-v2.generator.v2',
+        },
+        openAt: NOW,
+        closeAt: NOW + 3_600_000,
+        checkSequence: 1,
+        originalSlot: true,
+      })
+      const workPlanPinId = await ctx.db.insert('learnPlanWorkPins', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: g.learningVoidId,
+        studyPlanId: g.studyPlanId,
+        studyPlanRevisionId: g.studyPlanRevisionId,
+        planRevision: 1,
+        planRecordRevision: 1,
+        studySessionId: g.studySessionId,
+        fixed: true,
+      })
+
       await patchLearnSession(ctx, g.studySessionId, {
-        teachingPurpose: 'review',
-        followUpReason: 'scheduled_review',
+        workPlanPinId,
+        carriedPlanRevisionId: g.studyPlanRevisionId,
+        canvasColdCheckId: assessmentOpportunityId,
+        assessmentOpportunityId,
+        assessmentPurpose: 'independent_application',
+        scheduledEndAt: NOW + 1_800_000,
+        missedAt: NOW + 3_600_000,
+        startedSessionContentId: g.sessionContentId,
+        startedSessionContentRevision: 1,
+        substantiveHintUsedAt: NOW + 1_000,
+        answerRevealedAt: NOW + 2_000,
+        assistanceRevision: 2,
+        placementKind: 'retained_review',
+        offsetMinutes: 30,
+        placementId: 'placement_id_20chars',
+        timezone: 'America/New_York',
+        schedulingPriority: 'high',
+        schedulerVersion: 'learn-v2.scheduler.v2',
+        auditReasonCode: 'calibration_workload_v2',
+        effectiveDurationMinutes: 25,
+        originalEstimatedMinutes: 30,
+        workloadTreatment: 'standard',
+        workloadProofAttemptId: basisAttemptId,
+        workloadExpiresAt: NOW + 86_400_000,
+        readinessSnapshotId,
+        teachingPurpose: 'remediation',
+        followUpReason: 'scored_remediation',
+        basisAttemptId,
         activeBriefSnapshotId: briefSnapshotId,
         formativeStageState: {
-          version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
-          currentStage: 'practice',
-          retrievalApplicability: 'not_applicable_no_prior_teaching',
-          applicationSealed: false,
-          stages: {
-            retrieval: { status: 'not_applicable' },
-            prediction: { status: 'response_accepted_guide_released', responseSlotId: g.slotId, submissionId: g.submissionId, guideReleasedAt: NOW },
-            practice: { status: 'delivered_awaiting_response', responseSlotId: g.slotId },
-            teach_back: { status: 'awaiting_application_seal' },
-          },
+          stage: 'independent_application',
+          sealed: true,
+          retrieval: 'released',
+          prediction: 'released',
+          practice: 'released',
+          teachBack: 'seal_wait',
         },
       })
       const raw = (await ctx.db.get(g.studySessionId))!
       await promoteLearnSession(ctx, raw)
+      const stateRow = await ctx.db.query('learnSessionStates')
+        .withIndex('by_sessionId', q => q.eq('sessionId', g.studySessionId))
+        .unique()
+      expect(stateRow).not.toBeNull()
+      const { _id: _stateId, _creationTime: _stateTime, ...definedFields } = stateRow!
+      const bytes = getDocumentSize(definedFields)
       const promotedRaw = (await ctx.db.get(g.studySessionId))!
-      return await readLearnSessionFromOriginal(ctx, promotedRaw)
+      return {
+        projected: await readLearnSessionFromOriginal(ctx, promotedRaw),
+        compactBytes: bytes,
+      }
     })
 
-    expect(projected?.teachingPurpose).toBe('review')
-    expect(projected?.followUpReason).toBe('scheduled_review')
+    expect(compactBytes + 128).toBeLessThanOrEqual(MAX_LEARN_SESSION_STATE_BYTES)
+    expect(projected?.teachingPurpose).toBe('remediation')
+    expect(projected?.followUpReason).toBe('scored_remediation')
     expect(projected?.activeBriefSnapshotId).toBe(briefSnapshotId)
-    expect(projected?.formativeStageState?.currentStage).toBe('practice')
-    expect(projected?.formativeStageState?.stages.retrieval.status).toBe('not_applicable')
+    expect(projected?.formativeStageState?.stage).toBe('independent_application')
+    expect(projected?.formativeStageState?.sealed).toBe(true)
+    expect(projected?.formativeStageState?.retrieval).toBe('released')
+    expect(projected?.formativeStageState?.teachBack).toBe('seal_wait')
+  })
+
+  test('P1-4: validates Brief storage scope, source deduplication, basisSubmissionId tracking, 144-dep ceiling, and freshness drift detection', async () => {
+    expect(LEARN_TEACHING_BRIEF_STORAGE_LIMITS.maxDependenciesPerBrief).toBe(144)
+    const t = convexTest(schema, modules)
+    const g = await seedD3Graph(t, OWNER.tokenIdentifier, 'BriefHardening')
+    const otherVoid = await seedD3Graph(t, OWNER.tokenIdentifier, 'OtherVoid')
+
+    const [excerptRow, contentRow, prefRow] = await t.run(async ctx => [
+      (await ctx.db.get(g.sourceExcerptId))!,
+      (await ctx.db.get(g.sessionContentId))!,
+      (await ctx.db.get(g.preferenceId))!,
+    ] as const)
+    const excerptDigest = computeLearnerBriefExcerptDigest(excerptRow)
+    const contentDigest = computeLearnerBriefContentDigest(contentRow)
+    const preferenceDigest = computeLearnerBriefPreferenceDigest(prefRow)
+
+    // Reject preferencePins when originatingThreadId is omitted
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: g.learningVoidId,
+      blueprintRevisionId: g.blueprintRevisionId,
+      studyPlanRevisionId: g.studyPlanRevisionId,
+      studySessionId: g.studySessionId,
+      primaryObjectiveId: g.primaryObjectiveId,
+      asOfUtcMs: NOW,
+      purpose: 'first_lesson',
+      followUpReason: 'initial_sequence',
+      workload: 'standard',
+      effectiveScheduledMinutes: 25,
+      retrievalStatus: 'not_applicable_no_prior_teaching',
+      retrievalMarker: 'no_prior_target',
+      staleContext: false,
+      measurementContextWithheld: false,
+      catalogRevision: 1,
+      historyCoverageWatermark: 'wm-1',
+      selectedPins: {
+        sourceSnapshotPins: [],
+        observationSubmissionIds: [],
+        priorContentPins: [],
+        preferencePins: [{ preferenceId: g.preferenceId, key: 'representation', revision: 1, valueDigest: preferenceDigest }],
+        omissions: [],
+      },
+      commandIntentDigest: DIGEST_A,
+      briefDigest: DIGEST_A,
+      executionInputDigest: DIGEST_A,
+      now: NOW,
+    }))).rejects.toThrow(/originatingThreadId/)
+
+    // Reject cross-Void response and cross-Void prior sessionContent dependencies
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: g.learningVoidId,
+      blueprintRevisionId: g.blueprintRevisionId,
+      studyPlanRevisionId: g.studyPlanRevisionId,
+      studySessionId: g.studySessionId,
+      primaryObjectiveId: g.primaryObjectiveId,
+      asOfUtcMs: NOW,
+      purpose: 'first_lesson',
+      followUpReason: 'initial_sequence',
+      workload: 'standard',
+      effectiveScheduledMinutes: 25,
+      retrievalStatus: 'not_applicable_no_prior_teaching',
+      retrievalMarker: 'no_prior_target',
+      staleContext: false,
+      measurementContextWithheld: false,
+      catalogRevision: 1,
+      historyCoverageWatermark: 'wm-1',
+      selectedPins: {
+        sourceSnapshotPins: [],
+        observationSubmissionIds: [otherVoid.submissionId],
+        priorContentPins: [],
+        preferencePins: [],
+        omissions: [],
+      },
+      commandIntentDigest: DIGEST_A,
+      briefDigest: DIGEST_A,
+      executionInputDigest: DIGEST_A,
+      now: NOW,
+    }))).rejects.toThrow(/scoped Learning Void/)
+
+    // Deduplicates duplicate source_snapshot pins AND tracks basisSubmissionId in reverse dependencies
+    const recorded = await t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: g.learningVoidId,
+      blueprintRevisionId: g.blueprintRevisionId,
+      studyPlanRevisionId: g.studyPlanRevisionId,
+      studySessionId: g.studySessionId,
+      primaryObjectiveId: g.primaryObjectiveId,
+      asOfUtcMs: NOW,
+      purpose: 'remediation',
+      followUpReason: 'scored_remediation',
+      workload: 'standard',
+      effectiveScheduledMinutes: 25,
+      retrievalStatus: 'not_applicable_no_prior_teaching',
+      retrievalMarker: 'no_prior_target',
+      basisSubmissionId: g.submissionId,
+      staleContext: false,
+      measurementContextWithheld: false,
+      originatingThreadId: g.threadId,
+      originatingThreadRevision: 1,
+      catalogRevision: 1,
+      historyCoverageWatermark: 'wm-1',
+      selectedPins: {
+        sourceSnapshotPins: [
+          { sourceSnapshotId: g.sourceSnapshotId, sourceSnapshotRevision: 1, sourceRecordRevision: 1, excerptId: g.sourceExcerptId, excerptDigest },
+          { sourceSnapshotId: g.sourceSnapshotId, sourceSnapshotRevision: 1, sourceRecordRevision: 1, excerptId: g.sourceExcerptId, excerptDigest },
+        ],
+        observationSubmissionIds: [], // basisSubmissionId alone must still create a response dependency!
+        priorContentPins: [{ sessionContentId: g.sessionContentId, contentRevision: 1, contentDigest }],
+        preferencePins: [{ preferenceId: g.preferenceId, key: 'representation', revision: 1, valueDigest: preferenceDigest }],
+        omissions: [],
+      },
+      commandIntentDigest: DIGEST_A,
+      briefDigest: DIGEST_B,
+      executionInputDigest: DIGEST_A,
+      now: NOW,
+    }))
+    // 1 source_snapshot + 1 source_excerpt + 1 basisSubmissionId response + 1 session_content + 1 thread + 1 preference = 6
+    expect(recorded.dependencyCount).toBe(6)
+
+    // Current before mutations
+    const initialFresh = await t.run(ctx => assertLearnerBriefCurrent(ctx, OWNER.tokenIdentifier, recorded.briefSnapshotId, {
+      catalogRevision: 1,
+      historyCoverageWatermark: 'wm-1',
+    }))
+    expect(initialFresh.status).toBe('current')
+
+    // Thread revision change + preference value mutation + tombstoned source identity all trigger stale detection
+    await t.run(async (ctx) => {
+      await ctx.db.patch(g.threadId, { revision: 2 })
+      await ctx.db.patch(g.preferenceId, { value: 'Updated preference text' })
+      await ctx.db.patch(g.sourceIdentityId, { tombstonedAt: NOW + 10 })
+    })
+    const drifted = await t.run(ctx => assertLearnerBriefCurrent(ctx, OWNER.tokenIdentifier, recorded.briefSnapshotId, {
+      catalogRevision: 1,
+      historyCoverageWatermark: 'wm-1',
+    }))
+    expect(drifted.status).toBe('stale')
+    expect(drifted.reasonCodes).toEqual(expect.arrayContaining([
+      'source_dependency_purged',
+      'thread_dependency_deleted',
+      'preference_dependency_changed',
+    ]))
+
+    // readLearnerBriefInputsForOwner also omits tombstoned sources via retainedSourceExcerpt
+    const ownerInputs = await t.run(ctx => readLearnerBriefInputsForOwner(ctx, OWNER.tokenIdentifier, {
+      learningVoidId: g.learningVoidId,
+      blueprintRevisionId: g.blueprintRevisionId,
+      studyPlanRevisionId: g.studyPlanRevisionId,
+      studySessionId: g.studySessionId,
+    }))
+    expect(ownerInputs.acceptedSources).toHaveLength(0)
+
+    // Archived Learning Void marks authority_changed
+    await t.run(ctx => ctx.db.patch(g.learningVoidId, { status: 'archived' }))
+    const archivedCheck = await t.run(ctx => assertLearnerBriefCurrent(ctx, OWNER.tokenIdentifier, recorded.briefSnapshotId, {
+      catalogRevision: 1,
+      historyCoverageWatermark: 'wm-1',
+    }))
+    expect(archivedCheck.status).toBe('stale')
+    expect(archivedCheck.reasonCodes).toContain('authority_changed')
   })
 
   test('presence-flagged export metadata omits D3 collections on baseline owners and exposes metadata-only with flags off when present', async () => {

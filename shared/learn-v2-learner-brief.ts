@@ -494,6 +494,18 @@ export const learnLearnerBriefSchema = z.strictObject({
   if (brief.recentWindowCutoffUtcMs !== Math.max(0, brief.asOfUtcMs - LEARN_V2_LEARNER_BRIEF_LIMITS.recentWindowMs)) {
     ctx.addIssue({ code: 'custom', message: 'Brief recentWindowCutoffUtcMs must match the 30-day window from asOfUtcMs' })
   }
+  const allowedFollowUpsByPurpose: Readonly<Record<LearnV2TeachingPurpose, readonly LearnV2FollowUpReason[]>> = {
+    first_lesson: ['none', 'initial_sequence'],
+    continuing_lesson: ['none', 'continuation'],
+    review: ['scheduled_review', 'guided_review'],
+    remediation: ['scored_remediation', 'prerequisite_remediation'],
+  }
+  if (!allowedFollowUpsByPurpose[brief.purpose].includes(brief.followUpReason)) {
+    ctx.addIssue({
+      code: 'custom',
+      message: `Teaching purpose ${brief.purpose} is incompatible with followUpReason ${brief.followUpReason}`,
+    })
+  }
   if (brief.purpose === 'remediation' && brief.remediationDirective === null) {
     ctx.addIssue({ code: 'custom', message: 'Remediation brief requires a remediationDirective' })
   }
@@ -502,6 +514,9 @@ export const learnLearnerBriefSchema = z.strictObject({
   }
   if (brief.purpose === 'remediation' && brief.workload.treatment === 'calibration_compact') {
     ctx.addIssue({ code: 'custom', message: 'Remediation takes precedence over compact calibration workload' })
+  }
+  if (brief.workload.calibrationProof.status === 'valid_compact' && brief.workload.calibrationProof.expiresAt <= brief.asOfUtcMs) {
+    ctx.addIssue({ code: 'custom', message: 'Valid compact calibration proof must not be expired as of asOfUtcMs' })
   }
   if (brief.remediationDirective?.measurementContextWithheld) {
     if (brief.excerpts.causalAnswer !== null || brief.excerpts.causalPrompt !== null) {
@@ -794,11 +809,24 @@ export function buildLearnerBrief(
       lastPerformanceAgeMs: p.lastPerformanceAt === null ? null : Math.max(0, input.asOfUtcMs - p.lastPerformanceAt),
     }))
 
-  // Observations: deduplicate by identity, sort by acceptedAt desc then identity asc.
+  // Observations: deterministically merge/deduplicate by identity (preserving isRemedialBasis: true
+  // independent of input order), sort by acceptedAt desc then identity asc.
   // Select causal basis first (even outside 30-day window), then newest 2 other primary within window, then newest 1 retrieval within window.
   const dedupedByIdentity = new Map<string, BuildLearnerBriefInput['observations'][number]>()
   for (const obs of input.observations) {
-    if (!dedupedByIdentity.has(obs.identity)) dedupedByIdentity.set(obs.identity, obs)
+    const existing = dedupedByIdentity.get(obs.identity)
+    if (!existing) {
+      dedupedByIdentity.set(obs.identity, obs)
+      continue
+    }
+    const mergedBasis = Boolean(existing.isRemedialBasis || obs.isRemedialBasis)
+    const obsWins = obs.acceptedAt !== existing.acceptedAt
+      ? obs.acceptedAt > existing.acceptedAt
+      : Boolean(obs.isRemedialBasis) !== Boolean(existing.isRemedialBasis)
+        ? Boolean(obs.isRemedialBasis)
+        : binaryCompare(canonicalLearnJson(obs), canonicalLearnJson(existing)) < 0
+    const winner = obsWins ? obs : existing
+    dedupedByIdentity.set(obs.identity, { ...winner, ...(mergedBasis ? { isRemedialBasis: true } : {}) })
   }
   const allUniqueObs = [...dedupedByIdentity.values()].sort((a, b) => {
     if (b.acceptedAt !== a.acceptedAt) return b.acceptedAt - a.acceptedAt
@@ -935,6 +963,11 @@ export function buildLearnerBrief(
 
   // Remediation directive + bounded excerpts
   const omissions: Array<{ field: LearnV2BriefOmissionField, reason: LearnV2BriefOmissionReason }> = []
+  const pushOmission = (field: LearnV2BriefOmissionField, reason: LearnV2BriefOmissionReason) => {
+    if (!omissions.some(o => o.field === field && o.reason === reason)) {
+      omissions.push({ field, reason })
+    }
+  }
   let remediationDirective: LearnRemediationDirective | null = null
   const excerpts: LearnLearnerBrief['excerpts'] = {
     causalAnswer: null,
@@ -978,8 +1011,8 @@ export function buildLearnerBrief(
     remediationDirective = derived.value
 
     if (input.remediation.isMeasurementBasis) {
-      omissions.push({ field: 'causal_response_excerpt', reason: 'measurement_context_withheld' })
-      omissions.push({ field: 'causal_prompt_excerpt', reason: 'measurement_context_withheld' })
+      pushOmission('causal_response_excerpt', 'measurement_context_withheld')
+      pushOmission('causal_prompt_excerpt', 'measurement_context_withheld')
     }
     else if (input.remediation.excerpts) {
       const ex = input.remediation.excerpts
@@ -990,7 +1023,7 @@ export function buildLearnerBrief(
       ) => {
         if (!raw || !raw.text.trim()) return null
         if (containsProtectedGenerationContent(raw.text)) {
-          omissions.push({ field: omissionField, reason: 'protected_content_omitted' })
+          pushOmission(omissionField, 'protected_content_omitted')
           return null
         }
         const bounded = truncateCodeUnitsSafe(raw.text, limit)
@@ -1006,11 +1039,11 @@ export function buildLearnerBrief(
     return { ok: false, errorCode: 'candidate_invalid', message: 'Non-remediation brief cannot accept remediation context' }
   }
 
-  // Goal excerpt
+  // Goal excerpt (scan both desiredOutcome and voidTitle fallback for protected content)
   let desiredOutcome: LearnLearnerBrief['goal']['desiredOutcome']
   if (input.goal.desiredOutcome && input.goal.desiredOutcome.trim()) {
     if (containsProtectedGenerationContent(input.goal.desiredOutcome)) {
-      omissions.push({ field: 'goal_excerpt', reason: 'protected_content_omitted' })
+      pushOmission('goal_excerpt', 'protected_content_omitted')
       desiredOutcome = { status: 'omitted', reason: 'protected_content_omitted' }
     }
     else {
@@ -1019,7 +1052,13 @@ export function buildLearnerBrief(
     }
   }
   else if (input.goal.voidTitle && input.goal.voidTitle.trim()) {
-    desiredOutcome = { status: 'void_title_fallback', label: truncateCodeUnitsSafe(input.goal.voidTitle, 200).text }
+    if (containsProtectedGenerationContent(input.goal.voidTitle)) {
+      pushOmission('goal_excerpt', 'protected_content_omitted')
+      desiredOutcome = { status: 'omitted', reason: 'protected_content_omitted' }
+    }
+    else {
+      desiredOutcome = { status: 'void_title_fallback', label: truncateCodeUnitsSafe(input.goal.voidTitle, 200).text }
+    }
   }
   else {
     desiredOutcome = { status: 'unknown' }
@@ -1041,9 +1080,7 @@ export function buildLearnerBrief(
       const row = byKey.get(key)
       if (!row || row.state !== 'active' || !row.value || !row.value.trim()) continue
       if (containsProtectedGenerationContent(row.value)) {
-        if (!omissions.some(o => o.field === 'preference_text' && o.reason === 'protected_content_omitted')) {
-          omissions.push({ field: 'preference_text', reason: 'protected_content_omitted' })
-        }
+        pushOmission('preference_text', 'protected_content_omitted')
         continue
       }
       prefEntries.push({
@@ -1054,19 +1091,36 @@ export function buildLearnerBrief(
     }
   }
 
-  // Remediation overrides invalidated compact workload.
-  const workload: LearnLearnerBrief['workload'] = input.purpose === 'remediation' && input.workload.treatment === 'calibration_compact'
-    ? {
-        treatment: 'standard',
-        effectiveScheduledMinutes: Math.max(25, input.workload.effectiveScheduledMinutes),
-        calibrationProof: {
-          status: 'invalidated_by_remediation',
-          policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
-          reasonCode: 'remediation_precedence',
-        },
-      }
-    : parseLearnContract(learnBriefWorkloadSchema, input.workload)
+  // Remediation overrides compact workload; expired calibration proofs downgrade to standard workload.
+  const rawWorkload = parseLearnContract(learnBriefWorkloadSchema, input.workload)
+  let workload: LearnLearnerBrief['workload']
+  if (input.purpose === 'remediation' && rawWorkload.treatment === 'calibration_compact') {
+    workload = {
+      treatment: 'standard',
+      effectiveScheduledMinutes: Math.max(25, rawWorkload.effectiveScheduledMinutes),
+      calibrationProof: {
+        status: 'invalidated_by_remediation',
+        policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+        reasonCode: 'remediation_precedence',
+      },
+    }
+  }
+  else if (rawWorkload.calibrationProof.status === 'valid_compact' && rawWorkload.calibrationProof.expiresAt <= input.asOfUtcMs) {
+    workload = {
+      treatment: 'standard',
+      effectiveScheduledMinutes: Math.max(25, rawWorkload.effectiveScheduledMinutes),
+      calibrationProof: {
+        status: 'expired',
+        policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+        reasonCode: 'calibration_proof_expired',
+      },
+    }
+  }
+  else {
+    workload = rawWorkload
+  }
 
+  const trimmedThreadOutcome = input.goal.originatingThread?.outcome?.trim() ?? ''
   const candidateBrief: LearnLearnerBrief = {
     version: LEARN_V2_LEARNER_BRIEF_VERSION,
     asOfUtcMs: input.asOfUtcMs,
@@ -1090,8 +1144,8 @@ export function buildLearnerBrief(
             threadAlias: originatingThreadAlias!,
             threadRevision: input.goal.originatingThread.threadRevision,
             intent: input.goal.originatingThread.intent,
-            outcomeExcerpt: input.goal.originatingThread.outcome && !containsProtectedGenerationContent(input.goal.originatingThread.outcome)
-              ? truncateCodeUnitsSafe(input.goal.originatingThread.outcome, 240).text
+            outcomeExcerpt: trimmedThreadOutcome.length > 0 && !containsProtectedGenerationContent(trimmedThreadOutcome)
+              ? truncateCodeUnitsSafe(trimmedThreadOutcome, 240).text
               : null,
           }
         : null,
@@ -1215,22 +1269,46 @@ export function validateLearnGenerationProviderPayload(
     return { allowed: false, code: 'candidate_invalid', message: 'Generation payload purpose/workload disagrees with frozen brief' }
   }
 
-  const allSources = [...payload.primarySources, ...payload.retrievalSources]
-  const uniqueAliases = new Set(allSources.map(s => s.alias))
-  if (uniqueAliases.size > LEARN_V2_LEARNER_BRIEF_LIMITS.maxSources) {
+  const primaryAliasSet = new Set<string>()
+  const retrievalAliasSet = new Set<string>()
+  const uniqueSourcesByAlias = new Map<string, z.infer<typeof learnGenerationSourceEnvelopeEntrySchema>>()
+
+  for (const source of payload.primarySources) {
+    if (primaryAliasSet.has(source.alias)) {
+      return { allowed: false, code: 'candidate_invalid', message: `Duplicate primary source alias ${source.alias}` }
+    }
+    primaryAliasSet.add(source.alias)
+    uniqueSourcesByAlias.set(source.alias, source)
+  }
+  for (const source of payload.retrievalSources) {
+    if (retrievalAliasSet.has(source.alias)) {
+      return { allowed: false, code: 'candidate_invalid', message: `Duplicate retrieval source alias ${source.alias}` }
+    }
+    retrievalAliasSet.add(source.alias)
+    const existing = uniqueSourcesByAlias.get(source.alias)
+    if (existing) {
+      if (existing.excerptDigest !== source.excerptDigest || existing.excerpt !== source.excerpt) {
+        return { allowed: false, code: 'candidate_invalid', message: `Shared primary/retrieval source alias ${source.alias} has mismatched digest or excerpt` }
+      }
+    }
+    else {
+      uniqueSourcesByAlias.set(source.alias, source)
+    }
+  }
+
+  if (uniqueSourcesByAlias.size > LEARN_V2_LEARNER_BRIEF_LIMITS.maxSources) {
     return { allowed: false, code: 'generation_input_too_large', message: 'Total generation sources exceed 64 ceiling' }
   }
 
   if (payload.brief.retrievalTarget.status === 'selected') {
-    const retrievalSet = new Set(payload.retrievalSources.map(s => s.alias))
-    const missing = payload.brief.retrievalTarget.sourceAliases.some(alias => !retrievalSet.has(alias))
+    const missing = payload.brief.retrievalTarget.sourceAliases.some(alias => !retrievalAliasSet.has(alias))
     if (missing) {
       return { allowed: false, code: 'retrieval_evidence_unavailable', message: 'Retrieval target source group is missing authorized evidence' }
     }
   }
 
   let totalSourceExcerptChars = 0
-  for (const source of allSources) {
+  for (const source of uniqueSourcesByAlias.values()) {
     if (source.excerpt.length > LEARN_V2_LEARNER_BRIEF_LIMITS.maxPerSourceExcerptChars) {
       return { allowed: false, code: 'generation_input_too_large', message: 'Source excerpt exceeds 4,000-character limit' }
     }
@@ -1243,18 +1321,21 @@ export function validateLearnGenerationProviderPayload(
     return { allowed: false, code: 'generation_input_too_large', message: 'Total source excerpts exceed 32,000-character limit' }
   }
 
-  // Check serialized brief text fields against protected content.
-  const briefStrings = [
-    payload.brief.goal.primaryObjective.title,
-    payload.brief.goal.primaryObjective.capability,
-    payload.brief.excerpts.causalAnswer?.text ?? '',
-    payload.brief.excerpts.causalPrompt?.text ?? '',
-    payload.brief.excerpts.priorExplanation?.text ?? '',
-    payload.brief.excerpts.priorWorkedExample?.text ?? '',
-    ...payload.brief.preferences.entries.map(e => e.value),
-  ]
-  if (briefStrings.some(str => str.length > 0 && containsProtectedGenerationContent(str))) {
-    return { allowed: false, code: 'protected_payload_blocked', message: 'Learner Brief contains protected payload content' }
+  // Recursively scan every string field across the generation payload against protected content.
+  const hasProtectedString = (value: unknown): boolean => {
+    if (typeof value === 'string') {
+      return value.length > 0 && containsProtectedGenerationContent(value)
+    }
+    if (Array.isArray(value)) {
+      return value.some(item => hasProtectedString(item))
+    }
+    if (value && typeof value === 'object') {
+      return Object.values(value).some(entry => hasProtectedString(entry))
+    }
+    return false
+  }
+  if (hasProtectedString(payload.brief) || hasProtectedString(payload.assessmentContract)) {
+    return { allowed: false, code: 'protected_payload_blocked', message: 'Generation payload contains protected content' }
   }
 
   const canonical = canonicalLearnJson(payload)
@@ -1327,7 +1408,7 @@ export const learnBriefFreshnessCheckInputSchema = z.strictObject({
   authorityCurrent: z.boolean(),
   remediationResolvedLater: z.boolean(),
   dependencyCount: z.number().int().min(0),
-  maxDependencies: z.number().int().min(1).default(128),
+  maxDependencies: z.number().int().min(1).default(144),
   dependencies: z.array(z.strictObject({
     dependencyKind: z.enum(['source_snapshot', 'source_excerpt', 'response', 'session_content', 'thread', 'preference']),
     invalidated: z.boolean(),
@@ -1398,6 +1479,7 @@ export const learnGenerationReconciliationInputSchema = z.strictObject({
 
 export type LearnGenerationReconciliationDecision =
   | { version: typeof LEARN_V2_GENERATION_RECONCILIATION_VERSION, action: 'retry_same_frozen_input', reasonCode: 'pre_dispatch_retry_allowed' }
+  | { version: typeof LEARN_V2_GENERATION_RECONCILIATION_VERSION, action: 'consume_reconciled_candidate', reasonCode: 'reconciled_candidate_ready' }
   | { version: typeof LEARN_V2_GENERATION_RECONCILIATION_VERSION, action: 'allow_linked_replacement', reasonCode: 'reconciled_replacement_allowed' }
   | { version: typeof LEARN_V2_GENERATION_RECONCILIATION_VERSION, action: 'block_reconciliation_required', reasonCode: 'reconciliation_required' }
   | { version: typeof LEARN_V2_GENERATION_RECONCILIATION_VERSION, action: 'block_terminal', reasonCode: 'attempt_budget_exhausted' | 'shortcut_forbidden' | 'key_cannot_reset_budget' }
@@ -1440,7 +1522,15 @@ export function evaluateGenerationReconciliationPolicy(
     }
   }
 
-  if ((value.outcome === 'reconciled_no_candidate' || value.outcome === 'reconciled_candidate') && value.reconciliationRecordDigest !== null) {
+  if (value.outcome === 'reconciled_candidate' && value.reconciliationRecordDigest !== null) {
+    return {
+      version: LEARN_V2_GENERATION_RECONCILIATION_VERSION,
+      action: 'consume_reconciled_candidate',
+      reasonCode: 'reconciled_candidate_ready',
+    }
+  }
+
+  if (value.outcome === 'reconciled_no_candidate' && value.reconciliationRecordDigest !== null) {
     return {
       version: LEARN_V2_GENERATION_RECONCILIATION_VERSION,
       action: 'allow_linked_replacement',

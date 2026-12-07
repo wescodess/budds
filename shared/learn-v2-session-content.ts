@@ -16,7 +16,9 @@ import {
   LEARN_RICH_CONTENT_LIMITS,
   LEARN_RICH_CONTENT_VERSION,
   canonicalLearnRichContentText,
+  validateLearnLink,
   validateLearnRichContent,
+  type LearnLinkValidationOptions,
   type LearnRichContentBody,
 } from './learn-rich-content'
 import {
@@ -88,7 +90,7 @@ export function learnV2TeachingCandidateFailureReason(error: unknown) {
   if (/retrieval_evidence_unavailable|retrieval target/i.test(message)) return 'retrieval_evidence_unavailable'
   if (/tier_policy_failed|provenance tier|mixed-tier|T0-only|not_source_checked/i.test(message)) return 'tier_policy_failed'
   if (/entailment_verification_failed|Entailment verification/i.test(message)) return 'entailment_verification_failed'
-  if (/rich content|Mermaid|markdown|link/i.test(message)) return 'rich_content_invalid'
+  if (/rich content|Mermaid|markdown|unsafe_link|forbidden_link_origin|malformed_link|link URL/i.test(message)) return 'rich_content_invalid'
   return learnV2SessionCandidateFailureReason(error)
 }
 
@@ -305,7 +307,7 @@ export const LEARN_V2_SURFACE_REGISTRY: Readonly<Record<LearnTeachingSurfaceRole
     path: 'surfaces.prediction_prompt',
     blockKind: 'cold_attempt',
     consumers: ['today', 'canvas'],
-    releaseBoundary: 'immediate',
+    releaseBoundary: 'after_retrieval_response',
     caseRole: 'none',
     evidenceGroup: 'primary',
     allowedTiers: ['T0_accepted_evidence', 'T1_fetched_attributed', 'T2_illustrative_synthesis'],
@@ -329,7 +331,7 @@ export const LEARN_V2_SURFACE_REGISTRY: Readonly<Record<LearnTeachingSurfaceRole
     path: 'surfaces.explanation_body',
     blockKind: 'explanation',
     consumers: ['today', 'canvas'],
-    releaseBoundary: 'immediate',
+    releaseBoundary: 'after_prediction_response',
     caseRole: 'none',
     evidenceGroup: 'primary',
     allowedTiers: ['T0_accepted_evidence', 'T1_fetched_attributed', 'T2_illustrative_synthesis'],
@@ -341,7 +343,7 @@ export const LEARN_V2_SURFACE_REGISTRY: Readonly<Record<LearnTeachingSurfaceRole
     path: 'surfaces.worked_example_body',
     blockKind: 'worked_example',
     consumers: ['today', 'canvas'],
-    releaseBoundary: 'immediate',
+    releaseBoundary: 'after_prediction_response',
     caseRole: 'worked_example_a',
     evidenceGroup: 'primary',
     allowedTiers: ['T0_accepted_evidence', 'T1_fetched_attributed', 'T2_illustrative_synthesis'],
@@ -353,7 +355,7 @@ export const LEARN_V2_SURFACE_REGISTRY: Readonly<Record<LearnTeachingSurfaceRole
     path: 'surfaces.practice_prompt',
     blockKind: 'faded_example',
     consumers: ['today', 'canvas'],
-    releaseBoundary: 'immediate',
+    releaseBoundary: 'after_prediction_response',
     caseRole: 'faded_practice_p',
     evidenceGroup: 'primary',
     allowedTiers: ['T0_accepted_evidence', 'T1_fetched_attributed', 'T2_illustrative_synthesis'],
@@ -377,7 +379,7 @@ export const LEARN_V2_SURFACE_REGISTRY: Readonly<Record<LearnTeachingSurfaceRole
     path: 'surfaces.independent_application_prompt',
     blockKind: 'independent_application',
     consumers: ['today', 'canvas'],
-    releaseBoundary: 'immediate',
+    releaseBoundary: 'after_practice_response',
     caseRole: 'independent_application_b',
     evidenceGroup: 'primary',
     allowedTiers: ['T0_accepted_evidence'],
@@ -389,7 +391,7 @@ export const LEARN_V2_SURFACE_REGISTRY: Readonly<Record<LearnTeachingSurfaceRole
     path: 'surfaces.teach_back_prompt',
     blockKind: 'confidence_teach_back',
     consumers: ['today', 'canvas'],
-    releaseBoundary: 'immediate',
+    releaseBoundary: 'after_practice_response',
     caseRole: 'none',
     evidenceGroup: 'primary',
     allowedTiers: ['T0_accepted_evidence', 'T1_fetched_attributed', 'T2_illustrative_synthesis'],
@@ -630,7 +632,12 @@ export function validateLearnV2Utf16RangePartition(
   return ranges
 }
 
-function validateT1Attribution(value: unknown, allowedFetchedIds: ReadonlySet<string>, label: string): LearnV2T1Attribution {
+function validateT1Attribution(
+  value: unknown,
+  allowedFetchedIds: ReadonlySet<string>,
+  label: string,
+  forbiddenLinkOrigins?: readonly string[],
+): LearnV2T1Attribution {
   const attr = object(value, label)
   exact(attr, ['fetchedSourceId', 'fetchedRevision', 'canonicalLocator', 'contentDigest', 'attributionLabel'], label)
   const fetchedSourceId = string(attr.fetchedSourceId, `${label} fetchedSourceId`, 200)
@@ -638,14 +645,33 @@ function validateT1Attribution(value: unknown, allowedFetchedIds: ReadonlySet<st
     throw new LearnInputValidationError(`tier_policy_failed: ${label} references unpinned fetched T1 source ${fetchedSourceId}`)
   }
   const fetchedRevision = parseLearnContract(learnRevisionSchema, attr.fetchedRevision)
-  const canonicalLocator = string(attr.canonicalLocator, `${label} canonicalLocator`, 512)
+  const rawLocator = string(attr.canonicalLocator, `${label} canonicalLocator`, 512)
+  const linkCheck = validateLearnLink(rawLocator, forbiddenLinkOrigins ? { forbiddenOrigins: forbiddenLinkOrigins } : {})
+  if (!linkCheck.ok) {
+    throw new LearnInputValidationError(`${linkCheck.code}: ${label} canonicalLocator is invalid (${linkCheck.message})`)
+  }
   const contentDigest = parseLearnContract(learnDigestSchema, attr.contentDigest)
   const attributionLabel = string(attr.attributionLabel, `${label} attributionLabel`, 200)
-  return { fetchedSourceId, fetchedRevision, canonicalLocator, contentDigest, attributionLabel }
+  return { fetchedSourceId, fetchedRevision, canonicalLocator: linkCheck.url, contentDigest, attributionLabel }
+}
+
+/**
+ * Deterministic canonical surface string covering every publishable character of
+ * a surface — rich body (Markdown + Mermaid source/descriptions) AND guide
+ * comparisonGuide.essentialPoints — for complete UTF-16 prose coverage & digesting.
+ */
+export function canonicalLearnV2SurfaceText(
+  body: LearnRichContentBody,
+  comparisonGuide: { essentialPoints: readonly string[] } | null = null,
+  options?: LearnLinkValidationOptions,
+): string {
+  const bodyText = canonicalLearnRichContentText(body, options)
+  if (!comparisonGuide || comparisonGuide.essentialPoints.length === 0) return bodyText
+  return `${bodyText}\n\n${comparisonGuide.essentialPoints.join('\n')}`
 }
 
 export function computeSurfaceManifestDigest(
-  surfaces: ReadonlyArray<Pick<LearnV2TeachingSurfaceV2, 'surfaceId' | 'role' | 'path' | 'targetObjectiveId' | 'caseRole' | 'caseAlias' | 'releaseBoundary' | 'provenanceTier' | 'canonicalTextDigest' | 'ranges' | 'claimOrders'>>,
+  surfaces: ReadonlyArray<Pick<LearnV2TeachingSurfaceV2, 'surfaceId' | 'role' | 'path' | 'targetObjectiveId' | 'caseRole' | 'caseAlias' | 'releaseBoundary' | 'provenanceTier' | 'canonicalTextDigest' | 'ranges' | 'claimOrders' | 'comparisonGuide' | 'fadedPractice'>>,
 ): string {
   return sha256LearnDigest({
     version: LEARN_V2_PROSE_COVERAGE_VERSION,
@@ -661,6 +687,8 @@ export function computeSurfaceManifestDigest(
       canonicalTextDigest: surface.canonicalTextDigest,
       ranges: surface.ranges,
       claimOrders: surface.claimOrders,
+      comparisonGuide: surface.comparisonGuide,
+      fadedPractice: surface.fadedPractice,
     })),
   })
 }
@@ -690,6 +718,16 @@ export function normalizeLearnV2SessionContentV2ProviderOutput(
 
   if (typeof normalized.primaryObjectiveId === 'string') {
     normalized.primaryObjectiveId = objectiveAliases.get(normalized.primaryObjectiveId) ?? normalized.primaryObjectiveId
+  }
+
+  if (normalized.retrievalState && typeof normalized.retrievalState === 'object' && !Array.isArray(normalized.retrievalState)) {
+    const rawRet = normalized.retrievalState as RecordValue
+    if (rawRet.status === 'selected' && typeof rawRet.targetObjectiveId === 'string') {
+      normalized.retrievalState = {
+        ...rawRet,
+        targetObjectiveId: objectiveAliases.get(rawRet.targetObjectiveId) ?? rawRet.targetObjectiveId,
+      }
+    }
   }
 
   if (Array.isArray(normalized.claims)) {
@@ -778,18 +816,24 @@ export function validateLearnV2TeachingCandidateV2(
   if (typeof candidate.workload !== 'string' || !(LEARN_V2_WORKLOAD_TREATMENTS as readonly string[]).includes(candidate.workload)) {
     throw new LearnInputValidationError('Session content v2 candidate workload is invalid')
   }
+  if (purpose === 'remediation' && workload === 'calibration_compact') {
+    throw new LearnInputValidationError('Remediation takes precedence over calibration_compact workload')
+  }
   const primaryObjectiveId = string(candidate.primaryObjectiveId, 'Primary objective id', 200)
   if (primaryObjectiveId !== context.primaryObjectiveId) {
     throw new LearnInputValidationError('Session content v2 candidate primaryObjectiveId does not match session target')
   }
 
-  // Validate retrievalState
+  // Validate retrievalState against context.retrievalTargetObjectiveId
   const rawRetrieval = object(candidate.retrievalState, 'Retrieval state')
   let retrievalState: LearnV2TeachingCandidateV2['retrievalState']
   if (rawRetrieval.status === 'selected') {
     exact(rawRetrieval, ['status', 'targetObjectiveId', 'priorDeliveryExposureId'], 'Retrieval state')
     const targetObjectiveId = string(rawRetrieval.targetObjectiveId, 'Retrieval target objective id', 200)
-    if (context.retrievalTargetObjectiveId && targetObjectiveId !== context.retrievalTargetObjectiveId) {
+    if (!context.retrievalTargetObjectiveId) {
+      throw new LearnInputValidationError('retrieval_evidence_unavailable: retrievalState cannot be selected without a Brief retrieval target')
+    }
+    if (targetObjectiveId !== context.retrievalTargetObjectiveId) {
       throw new LearnInputValidationError('Retrieval target objective does not match Brief target')
     }
     retrievalState = {
@@ -799,6 +843,9 @@ export function validateLearnV2TeachingCandidateV2(
     }
   }
   else if (rawRetrieval.status === 'not_applicable_no_prior_teaching') {
+    if (context.retrievalTargetObjectiveId) {
+      throw new LearnInputValidationError('Retrieval state must be selected when Brief supplies a retrievalTargetObjectiveId')
+    }
     exact(rawRetrieval, ['status', 'briefMarker'], 'Retrieval state')
     if (rawRetrieval.briefMarker !== 'no_prior_target' && rawRetrieval.briefMarker !== 'entry_recall') {
       throw new LearnInputValidationError('No-prior-teaching retrieval marker is invalid')
@@ -806,6 +853,9 @@ export function validateLearnV2TeachingCandidateV2(
     retrievalState = { status: 'not_applicable_no_prior_teaching', briefMarker: rawRetrieval.briefMarker }
   }
   else if (rawRetrieval.status === 'retrieval_target_unknown') {
+    if (context.retrievalTargetObjectiveId) {
+      throw new LearnInputValidationError('Retrieval state must be selected when Brief supplies a retrievalTargetObjectiveId')
+    }
     exact(rawRetrieval, ['status'], 'Retrieval state')
     retrievalState = { status: 'retrieval_target_unknown' }
   }
@@ -917,7 +967,7 @@ export function validateLearnV2TeachingCandidateV2(
       if (supportIds.length !== 0) {
         throw new LearnInputValidationError(`tier_policy_failed: T1 claim ${index} must not fabricate accepted supportSourceSnapshotIds`)
       }
-      t1Attribution = validateT1Attribution(claim.t1Attribution, fetchedT1, `Claim ${index} t1Attribution`)
+      t1Attribution = validateT1Attribution(claim.t1Attribution, fetchedT1, `Claim ${index} t1Attribution`, context.forbiddenLinkOrigins)
     }
     else {
       // T2_illustrative_synthesis
@@ -940,6 +990,9 @@ export function validateLearnV2TeachingCandidateV2(
   if (totalT0Pairs > LEARN_V2_CONTENT_V2_LIMITS.maxClaimSourcePairs) {
     throw new LearnInputValidationError(`T0 claim/source pairs exceed the bounded ceiling of ${LEARN_V2_CONTENT_V2_LIMITS.maxClaimSourcePairs}`)
   }
+  if (teachingAvailability === 't0_backed' && t0ClaimCount < 1) {
+    throw new LearnInputValidationError('tier_policy_failed: t0_backed session content requires at least one T0_accepted_evidence claim')
+  }
   if (teachingAvailability === 'teaching_only_t1_t2' && t0ClaimCount > 0) {
     throw new LearnInputValidationError('tier_policy_failed: teaching_only_t1_t2 must not mix T0 claims into a teaching-only session')
   }
@@ -953,7 +1006,7 @@ export function validateLearnV2TeachingCandidateV2(
   const seenSurfaceIds = new Set<string>()
   const referencedClaimOrders = new Set<number>()
   let totalDiagrams = 0
-  const maxClaimOrder = Math.max(0, claims.length - 1)
+  const maxClaimOrder = claims.length - 1
 
   const surfaces: LearnV2TeachingSurfaceV2[] = candidate.surfaces.map((raw, index) => {
     const surface = object(raw, `Surface ${index}`)
@@ -1044,7 +1097,7 @@ export function validateLearnV2TeachingCandidateV2(
       throw new LearnInputValidationError(`tier_policy_failed: Surface '${role}' provenanceLabel must be '${expectedProvenanceLabel}'`)
     }
     const t1Attribution = provenanceTier === 'T1_fetched_attributed'
-      ? validateT1Attribution(surface.t1Attribution, fetchedT1, `Surface '${role}' t1Attribution`)
+      ? validateT1Attribution(surface.t1Attribution, fetchedT1, `Surface '${role}' t1Attribution`, context.forbiddenLinkOrigins)
       : (() => {
           if (surface.t1Attribution !== null) {
             throw new LearnInputValidationError(`tier_policy_failed: Surface '${role}' of tier ${provenanceTier} must have null t1Attribution`)
@@ -1052,7 +1105,33 @@ export function validateLearnV2TeachingCandidateV2(
           return null
         })()
 
-    // Validate rich body and deterministic plain-text projection
+    // Validate comparisonGuide metadata BEFORE computing combined canonicalText & 4,000-unit ceiling
+    let comparisonGuide: LearnV2ComparisonGuideMetadata | null = null
+    if (descriptor.requiresGuideMetadata) {
+      const guide = object(surface.comparisonGuide, `Surface '${role}' comparisonGuide`)
+      exact(guide, ['feedbackMode', 'evaluationStatus', 'essentialPoints'], `Surface '${role}' comparisonGuide`)
+      if (guide.feedbackMode !== 'reference_comparison' || guide.evaluationStatus !== 'not_evaluated') {
+        throw new LearnInputValidationError(`Surface '${role}' comparisonGuide must be reference_comparison / not_evaluated`)
+      }
+      if (
+        !Array.isArray(guide.essentialPoints)
+        || guide.essentialPoints.length < LEARN_V2_CONTENT_V2_LIMITS.minGuideEssentialPoints
+        || guide.essentialPoints.length > LEARN_V2_CONTENT_V2_LIMITS.maxGuideEssentialPoints
+      ) {
+        throw new LearnInputValidationError(`Surface '${role}' comparisonGuide requires 1 to 4 essential points`)
+      }
+      const essentialPoints = guide.essentialPoints.map((pt, pIdx) => string(pt, `Surface '${role}' essential point ${pIdx}`, 800))
+      comparisonGuide = {
+        feedbackMode: 'reference_comparison',
+        evaluationStatus: 'not_evaluated',
+        essentialPoints,
+      }
+    }
+    else if (surface.comparisonGuide !== null) {
+      throw new LearnInputValidationError(`Non-guide surface '${role}' must have null comparisonGuide`)
+    }
+
+    // Validate rich body and deterministic combined canonical text (body + guide essentialPoints)
     const richResult = validateLearnRichContent(surface.body, {
       maxCodeUnits: LEARN_V2_CONTENT_V2_LIMITS.maxSurfaceCodeUnits,
       allowedClaimOrders: claims.map(c => c.order),
@@ -1067,16 +1146,22 @@ export function validateLearnV2TeachingCandidateV2(
       throw new LearnInputValidationError(`Rich content exceeds session ceiling of ${LEARN_V2_CONTENT_V2_LIMITS.maxDiagramsPerSession} diagrams`)
     }
 
-    const expectedCanonical = canonicalLearnRichContentText(richResult.value)
+    const linkOpts: LearnLinkValidationOptions | undefined = context.forbiddenLinkOrigins
+      ? { forbiddenOrigins: context.forbiddenLinkOrigins }
+      : undefined
+    const expectedCanonical = canonicalLearnV2SurfaceText(richResult.value, comparisonGuide, linkOpts)
+    if (expectedCanonical.length > LEARN_V2_CONTENT_V2_LIMITS.maxSurfaceCodeUnits) {
+      throw new LearnInputValidationError(`Surface '${role}' combined body and essentialPoints exceed ${LEARN_V2_CONTENT_V2_LIMITS.maxSurfaceCodeUnits} UTF-16 code units`)
+    }
     if (typeof surface.canonicalText !== 'string' || surface.canonicalText !== expectedCanonical) {
-      throw new LearnInputValidationError(`Surface '${role}' canonicalText must exactly equal deterministic rich-content projection`)
+      throw new LearnInputValidationError(`Surface '${role}' canonicalText must exactly equal deterministic surface canonical text`)
     }
     const expectedDigest = sha256LearnDigest(expectedCanonical)
     if (surface.canonicalTextDigest !== expectedDigest) {
       throw new LearnInputValidationError(`Surface '${role}' canonicalTextDigest does not match canonicalText`)
     }
 
-    // Validate UTF-16 complete range partition
+    // Validate UTF-16 complete range partition over full canonicalText (body + guide essentialPoints)
     const ranges = validateLearnV2Utf16RangePartition(expectedCanonical, surface.ranges, {
       maxClaimOrder,
       label: `Surface '${role}'`,
@@ -1089,6 +1174,9 @@ export function validateLearnV2TeachingCandidateV2(
     const claimOrders = surface.claimOrders.map((item, cIdx) => order(item, `Surface '${role}' claim ${cIdx}`, maxClaimOrder))
     if (new Set(claimOrders).size !== claimOrders.length) {
       throw new LearnInputValidationError(`Surface '${role}' claim links must be unique`)
+    }
+    if (descriptor.isGuide && claimOrders.length < 1) {
+      throw new LearnInputValidationError(`tier_policy_failed: Guide surface '${role}' requires at least one T0_accepted_evidence claim`)
     }
 
     const rangeClaimSet = new Set(ranges.flatMap(range => range.claimOrders))
@@ -1115,36 +1203,6 @@ export function validateLearnV2TeachingCandidateV2(
         throw new LearnInputValidationError(`Surface '${role}' cannot reference claim ${claimOrder} from ${claim.evidenceGroup} evidence group`)
       }
       referencedClaimOrders.add(claimOrder)
-    }
-
-    // Validate comparisonGuide metadata on guide surfaces
-    let comparisonGuide: LearnV2ComparisonGuideMetadata | null = null
-    if (descriptor.requiresGuideMetadata) {
-      const guide = object(surface.comparisonGuide, `Surface '${role}' comparisonGuide`)
-      exact(guide, ['feedbackMode', 'evaluationStatus', 'essentialPoints'], `Surface '${role}' comparisonGuide`)
-      if (guide.feedbackMode !== 'reference_comparison' || guide.evaluationStatus !== 'not_evaluated') {
-        throw new LearnInputValidationError(`Surface '${role}' comparisonGuide must be reference_comparison / not_evaluated`)
-      }
-      if (
-        !Array.isArray(guide.essentialPoints)
-        || guide.essentialPoints.length < LEARN_V2_CONTENT_V2_LIMITS.minGuideEssentialPoints
-        || guide.essentialPoints.length > LEARN_V2_CONTENT_V2_LIMITS.maxGuideEssentialPoints
-      ) {
-        throw new LearnInputValidationError(`Surface '${role}' comparisonGuide requires 1 to 4 essential points`)
-      }
-      const essentialPoints = guide.essentialPoints.map((pt, pIdx) => string(pt, `Surface '${role}' essential point ${pIdx}`, 800))
-      const totalPointsLen = essentialPoints.reduce((sum, pt) => sum + pt.length, 0)
-      if (totalPointsLen > LEARN_V2_CONTENT_V2_LIMITS.maxSurfaceCodeUnits) {
-        throw new LearnInputValidationError(`Surface '${role}' comparisonGuide essential points exceed 4000 code units`)
-      }
-      comparisonGuide = {
-        feedbackMode: 'reference_comparison',
-        evaluationStatus: 'not_evaluated',
-        essentialPoints,
-      }
-    }
-    else if (surface.comparisonGuide !== null) {
-      throw new LearnInputValidationError(`Non-guide surface '${role}' must have null comparisonGuide`)
     }
 
     // Validate fadedPractice metadata on practice_prompt / practice_guide
@@ -1174,14 +1232,22 @@ export function validateLearnV2TeachingCandidateV2(
         throw new LearnInputValidationError(`Surface '${role}' fadedPractice must omit at least the final step`)
       }
       const omittedStepIndexes = fp.omittedStepIndexes.map((idx, oIdx) => order(idx, `Omitted step ${oIdx}`, totalSteps - 1))
-      if (new Set(omittedStepIndexes).size !== omittedStepIndexes.length || !omittedStepIndexes.includes(totalSteps - 1)) {
-        throw new LearnInputValidationError(`Surface '${role}' fadedPractice must uniquely list omitted steps including the final step`)
+      const expectedOmittedSteps = Array.from({ length: totalSteps - suppliedStepCount }, (_, offset) => suppliedStepCount + offset)
+      if (
+        suppliedStepCount + omittedStepIndexes.length !== totalSteps
+        || omittedStepIndexes.length !== expectedOmittedSteps.length
+        || omittedStepIndexes.some((stepIdx, idx) => stepIdx !== expectedOmittedSteps[idx])
+      ) {
+        throw new LearnInputValidationError(`Surface '${role}' fadedPractice omittedStepIndexes must exactly equal ${suppliedStepCount}..${totalSteps - 1}`)
       }
       const finalStepSummary = string(fp.finalStepSummary, `Surface '${role}' finalStepSummary`, 400)
-      if (role === 'practice_prompt' && expectedCanonical.includes(finalStepSummary)) {
+      const normalizeForLeakCheck = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim()
+      const normalizedSurfaceText = normalizeForLeakCheck(expectedCanonical)
+      const normalizedFinalStep = normalizeForLeakCheck(finalStepSummary)
+      if (role === 'practice_prompt' && normalizedSurfaceText.includes(normalizedFinalStep)) {
         throw new LearnInputValidationError('practice_prompt must not reveal the omitted final step summary')
       }
-      if (role === 'practice_guide' && !expectedCanonical.includes(finalStepSummary)) {
+      if (role === 'practice_guide' && !normalizedSurfaceText.includes(normalizedFinalStep)) {
         throw new LearnInputValidationError('practice_guide must supply the omitted final step summary')
       }
       fadedPractice = { totalSteps, suppliedStepCount, omittedStepIndexes, finalStepSummary }
@@ -1321,6 +1387,14 @@ export function validateLearnV2TeachingCandidateV2(
     })
     if (new Set(changedSurfaceRoles).size !== changedSurfaceRoles.length) {
       throw new LearnInputValidationError('Remediation changedSurfaceRoles must be unique')
+    }
+    const remediationTeachingRoles: readonly LearnTeachingSurfaceRole[] = [
+      'explanation_body',
+      'worked_example_body',
+      'practice_prompt',
+    ]
+    if (!changedSurfaceRoles.some(role => remediationTeachingRoles.includes(role))) {
+      throw new LearnInputValidationError('Remediation manifest must change at least one teaching surface (explanation_body, worked_example_body, or practice_prompt)')
     }
     if (!Array.isArray(rawRem.changedClaimOrders)) {
       throw new LearnInputValidationError('Remediation changedClaimOrders must be an array')
