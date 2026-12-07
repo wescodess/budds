@@ -46,6 +46,7 @@ import {
   readRevisionHandoffReceipt,
   recordRevisionHandoffReceipt,
   retireUnstartedPlanAuthority,
+  type RevisionReplacementBlockerReference,
 } from './lib/learnV2RevisionReplacement'
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128
@@ -56,6 +57,56 @@ const MAX_BLACKOUT_DATES = 90
 const MAX_REVIEW_INTERVALS = 4
 const INITIAL_SESSION_GENERATION_FALLBACK_MS = 5 * 60_000
 const MAX_GUARDED_REFLOW_ANCESTORS = 8
+const TERMINAL_PIN_OPPORTUNITY_PHASES = new Set<Doc<'learnAssessmentOpportunities'>['phase']>([
+  'scored_pass',
+  'scored_fail',
+  'abandoned',
+  'cancelled',
+  'invalid',
+])
+
+function isMeasurementProtocolOpportunity(opportunity: Doc<'learnAssessmentOpportunities'> | null | undefined): boolean {
+  return opportunity?.purpose.kind === 'measurement_cold' || opportunity?.purpose.kind === 'measurement_delayed'
+}
+
+function inspectProtectedNonFixedPinWork(input: {
+  pin: Doc<'learnPlanWorkPins'>
+  session: Doc<'studySessions'> | null
+  opportunity: Doc<'learnAssessmentOpportunities'> | null
+}): { blocked: boolean, reasonCodes: string[], blockingReferences: RevisionReplacementBlockerReference[] } {
+  if (input.pin.fixed || isMeasurementProtocolOpportunity(input.opportunity)) {
+    return { blocked: false, reasonCodes: [], blockingReferences: [] }
+  }
+  const reasonCodes: string[] = []
+  const blockingReferences: RevisionReplacementBlockerReference[] = []
+  if (input.session?.status === 'in_progress') {
+    reasonCodes.push('active_in_progress_session')
+    blockingReferences.push({
+      kind: 'live_session',
+      studySessionId: input.session._id,
+      studyPlanRevisionId: input.session.studyPlanRevisionId,
+      status: input.session.status,
+    })
+  }
+  if (
+    input.opportunity
+    && (input.opportunity.phase === 'test_open' || input.opportunity.deliveryGrantId !== undefined)
+    && !TERMINAL_PIN_OPPORTUNITY_PHASES.has(input.opportunity.phase)
+  ) {
+    reasonCodes.push(input.opportunity.phase === 'test_open' ? 'active_assessment_open' : 'active_assessment_delivered')
+    blockingReferences.push({
+      kind: 'assessment_opportunity',
+      assessmentOpportunityId: input.opportunity._id,
+      blueprintRevisionId: input.opportunity.blueprintRevisionId,
+      objectiveId: input.opportunity.objectiveId,
+      phase: input.opportunity.phase,
+      purposeKind: input.opportunity.purpose.kind,
+      ...(input.opportunity.contextPins.kind === 'session' ? { studySessionId: input.opportunity.contextPins.studySessionId } : {}),
+      ...(input.opportunity.submissionId ? { submissionId: input.opportunity.submissionId } : {}),
+    })
+  }
+  return { blocked: reasonCodes.length > 0, reasonCodes, blockingReferences }
+}
 
 function preservedProgressionSessionFields(session: Doc<'studySessions'>) {
   return {
@@ -839,9 +890,22 @@ const bulkExpiryOperation = {
       }
     }
     const pinnedSessions = new Set<Id<'studySessions'>>()
+    const expiryGuardActive = isRevisionReplacementGuardActive(learningVoid)
     if (hasPins) for await (const pin of activeLearnVoidPlanPins(ctx, userId, learningVoid._id)) {
       if (pin.studySessionId) pinnedSessions.add(pin.studySessionId)
-      if (await finalizePinnedPlanWork(ctx, pin, now) === 'missed' && pin.studySessionId) missedSessionIds.push(pin.studySessionId)
+      let pinnedSession: Doc<'studySessions'> | null = null
+      let pinnedOpportunity: Doc<'learnAssessmentOpportunities'> | null = null
+      if (expiryGuardActive && !pin.fixed) {
+        pinnedSession = pin.studySessionId ? await getLearnSession(ctx, pin.studySessionId) : null
+        pinnedOpportunity = pin.assessmentOpportunityId ? await ctx.db.get(pin.assessmentOpportunityId) : null
+        if (inspectProtectedNonFixedPinWork({ pin, session: pinnedSession, opportunity: pinnedOpportunity }).blocked) {
+          continue
+        }
+      }
+      if (await finalizePinnedPlanWork(ctx, pin, now, {
+        ...(pinnedSession ? { session: pinnedSession } : {}),
+        ...(pinnedOpportunity ? { assessment: pinnedOpportunity } : {}),
+      }) === 'missed' && pin.studySessionId) missedSessionIds.push(pin.studySessionId)
     }
     const currentSessions = await readLearnOrdinaryPlanSessions(ctx, userId, revision._id, MAX_SESSIONS)
     if (currentSessions.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
@@ -1011,6 +1075,20 @@ const sessionExpiryOperation = {
       if (session.revision !== args.expectedSessionRevision) throw new Error('Study Session revision conflict')
       if (pinnedAssessment ? now < pinnedAssessment.closeAt : now <= (session.scheduledEndAt ?? session.scheduledStartAt))
         throw new Error('Future Study Session cannot be marked missed')
+      const pinLearningVoid = await ctx.db.get(pin.learningVoidId)
+      if (pinLearningVoid && pinLearningVoid.userId === userId && isRevisionReplacementGuardActive(pinLearningVoid)) {
+        const pinOpportunity = pinnedAssessment ?? (pin.assessmentOpportunityId ? await ctx.db.get(pin.assessmentOpportunityId) : null)
+        const protection = inspectProtectedNonFixedPinWork({ pin, session, opportunity: pinOpportunity })
+        if (protection.blocked) {
+          throw new ConvexError(buildRevisionReplacementDeferredDecision({
+            learningVoidId: pinLearningVoid._id,
+            replacementKind: 'plan_reflow',
+            guardRevision: pinLearningVoid.replacementGuardRevision ?? null,
+            reasonCodes: protection.reasonCodes,
+            blockingReferences: protection.blockingReferences,
+          }))
+        }
+      }
       const expired = await finalizePinnedPlanWork(ctx, pin, now, { session, assessment: pinnedAssessment ?? undefined })
       if (!expired) return schedulingUnavailable
       const response = expired === 'missed' ? { _id: session._id, status: 'missed' as const, revision: session.revision } : schedulingUnavailable
@@ -1284,6 +1362,13 @@ const reflow = {
       if (session.status === 'ready' || session.status === 'planned') generationCandidates.push({ id: successorSessionId, objectiveId: session.primaryObjectiveId, revision: session.status === 'ready' ? 1 : session.revision, scheduledStartAt: session.scheduledStartAt })
     }
     if (guardActive) {
+      const supersededSessionIds = new Set(sessions.map(session => session._id))
+      for (const session of sessions) {
+        if (retiredSessionIds.has(session._id)) continue
+        if (!carriedStatuses.has(session.status)) continue
+        await patchLearnSession(ctx, session, { status: 'cancelled', revision: session.revision + 1, auditReasonCode: 'plan_superseded' })
+        retiredSessionIds.add(session._id)
+      }
       await fenceSessionContentGenerationJobs(ctx, {
         userId,
         learningVoidId: learningVoid._id,
@@ -1297,7 +1382,27 @@ const reflow = {
       for (const obligation of activeObligations) {
         if (obligation.status !== 'materialized' || !obligation.studySessionId) continue
         const remappedSessionId = sessionIdRemap.get(obligation.studySessionId)
-        if (!remappedSessionId) continue
+        if (!remappedSessionId) {
+          if (supersededSessionIds.has(obligation.studySessionId)) {
+            throw new ConvexError(buildRevisionReplacementDeferredDecision({
+              learningVoidId: learningVoid._id,
+              replacementKind: 'plan_reflow',
+              guardRevision: expectedGuardRevision ?? null,
+              reasonCodes: ['obligation_remapping_unavailable'],
+              blockingReferences: [{
+                kind: 'earned_obligation',
+                obligationId: obligation._id,
+                obligationKind: obligation.obligationKind,
+                status: 'materialized',
+                blueprintRevisionId: obligation.blueprintRevisionId,
+                objectiveId: obligation.objectiveId,
+                ...(obligation.assessmentOpportunityId ? { assessmentOpportunityId: obligation.assessmentOpportunityId } : {}),
+                ...(obligation.assignmentId ? { assignmentId: obligation.assignmentId } : {}),
+              }],
+            }))
+          }
+          continue
+        }
         assertRemappedObligationWindow({
           learningVoidId: learningVoid._id,
           expectedGuardRevision,
@@ -1995,6 +2100,13 @@ export async function reflowFutureIncompleteInTx(
     }
   }
   if (guardActive) {
+    const supersededSessionIds = new Set(sessions.map(session => session._id))
+    for (const session of sessions) {
+      if (retiredSessionIds.has(session._id)) continue
+      if (!carriedStatuses.has(session.status)) continue
+      await patchLearnSession(ctx, session, { status: 'cancelled', revision: session.revision + 1, auditReasonCode: 'plan_superseded' })
+      retiredSessionIds.add(session._id)
+    }
     await fenceSessionContentGenerationJobs(ctx, {
       userId,
       learningVoidId: learningVoid._id,
@@ -2008,7 +2120,27 @@ export async function reflowFutureIncompleteInTx(
     for (const obligation of activeObligations) {
       if (obligation.status !== 'materialized' || !obligation.studySessionId) continue
       const remappedSessionId = sessionIdRemap.get(obligation.studySessionId)
-      if (!remappedSessionId) continue
+      if (!remappedSessionId) {
+        if (supersededSessionIds.has(obligation.studySessionId)) {
+          throw new ConvexError(buildRevisionReplacementDeferredDecision({
+            learningVoidId: learningVoid._id,
+            replacementKind: 'plan_reflow',
+            guardRevision: expectedGuardRevision ?? null,
+            reasonCodes: ['obligation_remapping_unavailable'],
+            blockingReferences: [{
+              kind: 'earned_obligation',
+              obligationId: obligation._id,
+              obligationKind: obligation.obligationKind,
+              status: 'materialized',
+              blueprintRevisionId: obligation.blueprintRevisionId,
+              objectiveId: obligation.objectiveId,
+              ...(obligation.assessmentOpportunityId ? { assessmentOpportunityId: obligation.assessmentOpportunityId } : {}),
+              ...(obligation.assignmentId ? { assignmentId: obligation.assignmentId } : {}),
+            }],
+          }))
+        }
+        continue
+      }
       assertRemappedObligationWindow({
         learningVoidId: learningVoid._id,
         expectedGuardRevision,

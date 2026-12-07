@@ -21,7 +21,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { getLiveFolder } from './folderAncestry'
 import { LEARN_DELAYED_DELIVERY_VERSION, MAX_LEARN_DEDICATED_CHECKS, readLearnOrdinaryPlanSessions } from './learnV2FixedChecks'
 import { hasStoredPilotScope, isRetiringPilot, withStoredPilotMembership } from './learnV2PilotBoundary'
-import { patchLearnSession } from './learnV2SessionStates'
+import { patchLearnSession, projectLearnSessionState } from './learnV2SessionStates'
 import type { LearnTeachingExecutionRef } from './learnV2TeachingEpochContract'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './learnV2TeachingEpochFlag'
 import { LEARN_TEACHING_ADMISSION_CONTROLS } from './learnV2TeachingEpochRegistry'
@@ -42,6 +42,12 @@ const MAX_HISTORY_PLANS_READ = 16
 const MAX_HISTORY_ATTEMPTS_PER_BLUEPRINT_READ = 64
 const ACTIVE_GENERATION_JOB_STATUSES = ['queued', 'leased', 'running', 'awaiting_approval'] as const
 const ACTIVE_SCORING_JOB_STATUSES = ['queued', 'leased', 'running', 'awaiting_approval', 'blocked'] as const
+const SCORING_JOB_TYPES = ['mastery_scoring', 'calibration_scoring', 'sealed_response_scoring'] as const
+type ScoringJobType = (typeof SCORING_JOB_TYPES)[number]
+
+function isScoringJobType(type: string): type is ScoringJobType {
+  return type === 'mastery_scoring' || type === 'calibration_scoring' || type === 'sealed_response_scoring'
+}
 const TERMINAL_OPPORTUNITY_PHASES = new Set<Doc<'learnAssessmentOpportunities'>['phase']>(LEARN_V2_TERMINAL_ASSESSMENT_PHASES)
 const ACTIVE_OPPORTUNITY_PHASE_REASONS: Partial<Record<Doc<'learnAssessmentOpportunities'>['phase'], string>> = {
   test_open: 'active_assessment_open',
@@ -102,7 +108,7 @@ export type RevisionReplacementBlockerReference =
   | {
     kind: 'scoring_job'
     scoringJobId: Id<'learnJobs'>
-    jobType: 'mastery_scoring' | 'calibration_scoring'
+    jobType: ScoringJobType
     status: Doc<'learnJobs'>['status']
     assessmentOpportunityId?: Id<'learnAssessmentOpportunities'>
     submissionId?: Id<'learnResponses'>
@@ -1500,6 +1506,9 @@ function scoringJobBlockerReason(job: Doc<'learnJobs'>): string {
   if (job.type === 'calibration_scoring') {
     return job.status === 'blocked' ? 'active_ambiguous_calibration_scoring' : 'active_calibration_scoring'
   }
+  if (job.type === 'sealed_response_scoring') {
+    return job.status === 'blocked' ? 'active_ambiguous_scoring_outcome' : 'active_sealed_response_scoring'
+  }
   return job.status === 'blocked' ? 'active_ambiguous_scoring_outcome' : 'active_mastery_scoring'
 }
 
@@ -1559,6 +1568,23 @@ export async function evaluateRevisionReplacementGuard(
         })
       }
 
+      const carriedPlanIdSet = new Set<Id<'studyPlanRevisions'>>([activePlan._id])
+      const ancestorPlanIds: Id<'studyPlanRevisions'>[] = []
+      if (planRoot.reflowAuthority) {
+        if (
+          planRoot.reflowAuthority.ancestors.length > MAX_GUARD_CARRIED_ANCESTORS_READ
+          || planRoot.reflowAuthority.legacyParentRevisionId !== undefined
+        ) {
+          reasonCodes.push('carried_session_tracking_overflow')
+        }
+        for (const ancestor of planRoot.reflowAuthority.ancestors.slice(0, MAX_GUARD_CARRIED_ANCESTORS_READ)) {
+          if (!carriedPlanIdSet.has(ancestor.id)) {
+            carriedPlanIdSet.add(ancestor.id)
+            ancestorPlanIds.push(ancestor.id)
+          }
+        }
+      }
+
       const planSessions = await readLearnOrdinaryPlanSessions(ctx, input.userId, activePlan._id, MAX_GUARD_SESSION_SCAN, false)
       if (planSessions.length > MAX_GUARD_SESSION_SCAN) {
         reasonCodes.push('session_inventory_overflow')
@@ -1570,47 +1596,95 @@ export async function evaluateRevisionReplacementGuard(
       }
 
       if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
-        const dedicatedCompactStates = await ctx.db.query('learnSessionStates')
-          .withIndex('by_userId_and_studyPlanRevisionId_and_fixed', q =>
-            q.eq('userId', input.userId).eq('studyPlanRevisionId', activePlan._id).eq('fixed', true))
-          .take(MAX_LEARN_DEDICATED_CHECKS + 1)
-        if (dedicatedCompactStates.length > MAX_LEARN_DEDICATED_CHECKS) {
+        let remainingDedicatedBudget = MAX_LEARN_DEDICATED_CHECKS
+        let dedicatedOverflow = false
+        for (const planId of carriedPlanIdSet) {
+          if (remainingDedicatedBudget <= 0) {
+            const compactProbe = await ctx.db.query('learnSessionStates')
+              .withIndex('by_userId_and_studyPlanRevisionId_and_fixed', q =>
+                q.eq('userId', input.userId).eq('studyPlanRevisionId', planId).eq('fixed', true))
+              .take(1)
+            const unprojectedProbe = compactProbe.length > 0
+              ? []
+              : await ctx.db.query('studySessions')
+                  .withIndex('by_userId_hasCompactState_studyPlanRevisionId_schedulerVersion', q =>
+                    q.eq('userId', input.userId)
+                      .eq('hasCompactState', undefined)
+                      .eq('studyPlanRevisionId', planId)
+                      .eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION))
+                  .take(1)
+            if (compactProbe.length > 0 || unprojectedProbe.length > 0) {
+              dedicatedOverflow = true
+              break
+            }
+            continue
+          }
+          const dedicatedCompactStates = await ctx.db.query('learnSessionStates')
+            .withIndex('by_userId_and_studyPlanRevisionId_and_fixed', q =>
+              q.eq('userId', input.userId).eq('studyPlanRevisionId', planId).eq('fixed', true))
+            .take(remainingDedicatedBudget + 1)
+          if (dedicatedCompactStates.length > remainingDedicatedBudget) {
+            dedicatedOverflow = true
+          }
+          for (const state of dedicatedCompactStates.slice(0, remainingDedicatedBudget)) {
+            if (state.status === 'in_progress') {
+              recordLiveSession(state.sessionId, state.studyPlanRevisionId, state.status)
+            }
+          }
+          remainingDedicatedBudget = Math.max(0, remainingDedicatedBudget - dedicatedCompactStates.length)
+          if (dedicatedOverflow) break
+
+          const unprojectedDedicatedChecks = await ctx.db.query('studySessions')
+            .withIndex('by_userId_hasCompactState_studyPlanRevisionId_schedulerVersion', q =>
+              q.eq('userId', input.userId)
+                .eq('hasCompactState', undefined)
+                .eq('studyPlanRevisionId', planId)
+                .eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION))
+            .take(remainingDedicatedBudget + 1)
+          if (unprojectedDedicatedChecks.length > remainingDedicatedBudget) {
+            dedicatedOverflow = true
+          }
+          for (const session of unprojectedDedicatedChecks.slice(0, remainingDedicatedBudget)) {
+            if (session.status === 'in_progress') {
+              recordLiveSession(session._id, session.studyPlanRevisionId, session.status)
+            }
+          }
+          remainingDedicatedBudget = Math.max(0, remainingDedicatedBudget - unprojectedDedicatedChecks.length)
+          if (dedicatedOverflow) break
+        }
+        if (dedicatedOverflow) {
           reasonCodes.push('dedicated_session_inventory_overflow')
         }
-        for (const state of dedicatedCompactStates.slice(0, MAX_LEARN_DEDICATED_CHECKS)) {
-          if (state.status === 'in_progress') {
-            recordLiveSession(state.sessionId, state.studyPlanRevisionId, state.status)
+      }
+      else if (ancestorPlanIds.length > 0) {
+        let remainingAncestorBudget = MAX_GUARD_SESSION_SCAN
+        let ancestorOverflow = false
+        for (const ancestorId of ancestorPlanIds) {
+          if (remainingAncestorBudget <= 0) {
+            const probe = await readLearnOrdinaryPlanSessions(ctx, input.userId, ancestorId, 0, false)
+            if (probe.length > 0) {
+              ancestorOverflow = true
+              break
+            }
+            continue
           }
-        }
-        const unprojectedDedicatedChecks = await ctx.db.query('studySessions')
-          .withIndex('by_userId_hasCompactState_studyPlanRevisionId_schedulerVersion', q =>
-            q.eq('userId', input.userId)
-              .eq('hasCompactState', undefined)
-              .eq('studyPlanRevisionId', activePlan._id)
-              .eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION))
-          .take(MAX_LEARN_DEDICATED_CHECKS + 1)
-        if (unprojectedDedicatedChecks.length > MAX_LEARN_DEDICATED_CHECKS) {
-          reasonCodes.push('dedicated_session_inventory_overflow')
-        }
-        for (const session of unprojectedDedicatedChecks.slice(0, MAX_LEARN_DEDICATED_CHECKS)) {
-          if (session.status === 'in_progress') {
-            recordLiveSession(session._id, session.studyPlanRevisionId, session.status)
+          const ancestorSessions = await readLearnOrdinaryPlanSessions(ctx, input.userId, ancestorId, remainingAncestorBudget, false)
+          if (ancestorSessions.length > remainingAncestorBudget) {
+            ancestorOverflow = true
           }
+          for (const session of ancestorSessions.slice(0, remainingAncestorBudget)) {
+            if (session.status === 'in_progress') {
+              recordLiveSession(session._id, session.studyPlanRevisionId, session.status)
+            }
+          }
+          remainingAncestorBudget = Math.max(0, remainingAncestorBudget - ancestorSessions.length)
+          if (ancestorOverflow) break
+        }
+        if (ancestorOverflow) {
+          reasonCodes.push('session_inventory_overflow')
         }
       }
 
-      const carriedPlanIdSet = new Set<Id<'studyPlanRevisions'>>([activePlan._id])
-      if (planRoot.reflowAuthority) {
-        if (
-          planRoot.reflowAuthority.ancestors.length > MAX_GUARD_CARRIED_ANCESTORS_READ
-          || planRoot.reflowAuthority.legacyParentRevisionId !== undefined
-        ) {
-          reasonCodes.push('carried_session_tracking_overflow')
-        }
-        for (const ancestor of planRoot.reflowAuthority.ancestors.slice(0, MAX_GUARD_CARRIED_ANCESTORS_READ)) {
-          carriedPlanIdSet.add(ancestor.id)
-        }
-      }
       for (const carriedPlanId of carriedPlanIdSet) {
         for (const fixed of [false, true] as const) {
           const compactCarried = await ctx.db.query('learnSessionStates')
@@ -1700,7 +1774,7 @@ export async function evaluateRevisionReplacementGuard(
     if (opp.scoringJobId && !checkedJobIds.has(opp.scoringJobId)) {
       checkedJobIds.add(opp.scoringJobId)
       const job = await ctx.db.get(opp.scoringJobId)
-      if (job && job.userId === input.userId && (job.type === 'mastery_scoring' || job.type === 'calibration_scoring')) {
+      if (job && job.userId === input.userId && isScoringJobType(job.type)) {
         const jobRef: RevisionReplacementBlockerReference = {
           kind: 'scoring_job',
           scoringJobId: job._id,
@@ -1729,11 +1803,11 @@ export async function evaluateRevisionReplacementGuard(
     }
   }
 
-  // 3. Bounded indexed scan of live/failed scoring jobs (mastery_scoring & calibration_scoring).
+  // 3. Bounded indexed scan of live/failed scoring jobs (mastery_scoring, calibration_scoring & sealed_response_scoring).
   const inspectScoringJob = async (job: Doc<'learnJobs'>) => {
     if (checkedJobIds.has(job._id)) return
     checkedJobIds.add(job._id)
-    if (job.type !== 'mastery_scoring' && job.type !== 'calibration_scoring') return
+    if (!isScoringJobType(job.type)) return
     const jobRef: RevisionReplacementBlockerReference = {
       kind: 'scoring_job',
       scoringJobId: job._id,
@@ -1768,12 +1842,16 @@ export async function evaluateRevisionReplacementGuard(
         reasonCodes.push('active_failed_unsettled_calibration_job')
         blockingReferences.push(jobRef)
       }
+      else if (job.type === 'sealed_response_scoring' && !job.terminalReason?.startsWith('terminalized_')) {
+        reasonCodes.push('active_failed_unsettled_scoring_job')
+        blockingReferences.push(jobRef)
+      }
     }
   }
 
   if (targetBlueprintId) {
     const scoringStatuses: Array<Doc<'learnJobs'>['status']> = [...ACTIVE_SCORING_JOB_STATUSES, 'failed']
-    for (const jobType of ['mastery_scoring', 'calibration_scoring'] as const) {
+    for (const jobType of SCORING_JOB_TYPES) {
       for (const status of scoringStatuses) {
         const rows = await ctx.db.query('learnJobs')
           .withIndex('by_userId_and_blueprintRevisionId_and_type_and_status', q =>
@@ -1790,7 +1868,7 @@ export async function evaluateRevisionReplacementGuard(
     }
   }
   else {
-    for (const jobType of ['mastery_scoring', 'calibration_scoring'] as const) {
+    for (const jobType of SCORING_JOB_TYPES) {
       const rows = await ctx.db.query('learnJobs')
         .withIndex('by_userId_and_learningVoidId_and_type', q =>
           q.eq('userId', input.userId).eq('learningVoidId', input.learningVoidId).eq('type', jobType))
@@ -2023,9 +2101,9 @@ export async function retireUnstartedPlanAuthority(
 ): Promise<{ retiredSessionIds: Id<'studySessions'>[], fencedJobIds: Id<'learnJobs'>[] }> {
   const learningVoid = await requireOwnedVoid(ctx, input.userId, input.learningVoidId)
   ctx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
-  const sessions = input.sessions
+  const ordinarySessions = input.sessions
     ?? await readLearnOrdinaryPlanSessions(ctx, input.userId, input.planRevision._id, MAX_GUARD_SESSION_SCAN, false)
-  if (sessions.length > MAX_GUARD_SESSION_SCAN) {
+  if (ordinarySessions.length > MAX_GUARD_SESSION_SCAN) {
     throw new ConvexError(buildRevisionReplacementDeferredDecision({
       learningVoidId: input.learningVoidId,
       replacementKind: input.reason,
@@ -2033,6 +2111,48 @@ export async function retireUnstartedPlanAuthority(
       reasonCodes: ['session_inventory_overflow'],
     }))
   }
+
+  const sessionsById = new Map<Id<'studySessions'>, Doc<'studySessions'>>()
+  for (const session of ordinarySessions) {
+    sessionsById.set(session._id, session)
+  }
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    const dedicatedCompactStates = await ctx.db.query('learnSessionStates')
+      .withIndex('by_userId_and_studyPlanRevisionId_and_fixed', q =>
+        q.eq('userId', input.userId).eq('studyPlanRevisionId', input.planRevision._id).eq('fixed', true))
+      .take(MAX_LEARN_DEDICATED_CHECKS + 1)
+    if (dedicatedCompactStates.length > MAX_LEARN_DEDICATED_CHECKS) {
+      throw new ConvexError(buildRevisionReplacementDeferredDecision({
+        learningVoidId: input.learningVoidId,
+        replacementKind: input.reason,
+        guardRevision: learningVoid.replacementGuardRevision ?? null,
+        reasonCodes: ['dedicated_session_inventory_overflow'],
+      }))
+    }
+    for (const state of dedicatedCompactStates) {
+      const projected = projectLearnSessionState(state)
+      if (!sessionsById.has(projected._id)) sessionsById.set(projected._id, projected)
+    }
+    const unprojectedDedicatedChecks = await ctx.db.query('studySessions')
+      .withIndex('by_userId_hasCompactState_studyPlanRevisionId_schedulerVersion', q =>
+        q.eq('userId', input.userId)
+          .eq('hasCompactState', undefined)
+          .eq('studyPlanRevisionId', input.planRevision._id)
+          .eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION))
+      .take(MAX_LEARN_DEDICATED_CHECKS + 1)
+    if (unprojectedDedicatedChecks.length > MAX_LEARN_DEDICATED_CHECKS) {
+      throw new ConvexError(buildRevisionReplacementDeferredDecision({
+        learningVoidId: input.learningVoidId,
+        replacementKind: input.reason,
+        guardRevision: learningVoid.replacementGuardRevision ?? null,
+        reasonCodes: ['dedicated_session_inventory_overflow'],
+      }))
+    }
+    for (const session of unprojectedDedicatedChecks) {
+      if (!sessionsById.has(session._id)) sessionsById.set(session._id, session)
+    }
+  }
+  const sessions = [...sessionsById.values()]
 
   for (const session of sessions) {
     if (session.status === 'in_progress') {
@@ -2134,6 +2254,43 @@ export async function retirePlanForBlueprintReplacement(
       })
       retiredSessionIds.push(...retired.retiredSessionIds)
       fencedJobIds.push(...retired.fencedJobIds)
+
+      if (planRoot.reflowAuthority) {
+        if (
+          planRoot.reflowAuthority.ancestors.length > MAX_GUARD_CARRIED_ANCESTORS_READ
+          || planRoot.reflowAuthority.legacyParentRevisionId !== undefined
+        ) {
+          throw new ConvexError(buildRevisionReplacementDeferredDecision({
+            learningVoidId: input.learningVoid._id,
+            replacementKind: 'blueprint_replacement',
+            guardRevision: input.learningVoid.replacementGuardRevision ?? null,
+            reasonCodes: ['carried_session_tracking_overflow'],
+          }))
+        }
+        const retiredPlanIds = new Set<Id<'studyPlanRevisions'>>([activePlan._id])
+        for (const ancestor of planRoot.reflowAuthority.ancestors.slice(0, MAX_GUARD_CARRIED_ANCESTORS_READ)) {
+          if (retiredPlanIds.has(ancestor.id)) continue
+          retiredPlanIds.add(ancestor.id)
+          const ancestorPlan = await ctx.db.get(ancestor.id)
+          if (!ancestorPlan || ancestorPlan.userId !== input.userId || ancestorPlan.learningVoidId !== input.learningVoid._id) continue
+          const ancestorRetired = await retireUnstartedPlanAuthority(ctx, {
+            userId: input.userId,
+            learningVoidId: input.learningVoid._id,
+            planRevision: ancestorPlan,
+            retirementStatus: 'cancelled',
+            reason: 'blueprint_replacement',
+            auditReasonCode: 'blueprint_replaced',
+            now: input.now,
+          })
+          for (const sessionId of ancestorRetired.retiredSessionIds) {
+            if (!retiredSessionIds.includes(sessionId)) retiredSessionIds.push(sessionId)
+          }
+          for (const jobId of ancestorRetired.fencedJobIds) {
+            if (!fencedJobIds.includes(jobId)) fencedJobIds.push(jobId)
+          }
+        }
+      }
+
       await ctx.db.patch(activePlan._id, {
         status: 'superseded',
         recordRevision: (activePlan.recordRevision ?? 0) + 1,
