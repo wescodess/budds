@@ -99,11 +99,100 @@ type MasteryTransition = Pick<Doc<'masteryRecords'>, 'state'> & Partial<Pick<Doc
   'firstIndependentTimezone' | 'lastAttemptAt' | 'lastAttemptId' | 'readinessAttemptId' | 'remediationAttemptId' |
   'remedialCause' | 'priorInstructionPin' | 'nextReviewAt' | 'updatedAt'>>
 
-function isQualifyingReadinessAttempt(attempt: Doc<'masteryAttempts'>): boolean {
-  const qualifyingKind = attempt.kind === 'independent_application' || attempt.kind === 'retained_transfer'
-  const unassisted = attempt.usedHint === false && attempt.usedReveal === false
+export function isQualifyingReadinessAttempt(attempt: Doc<'masteryAttempts'>): boolean {
+  const qualifyingKind = attempt.kind === 'independent_application'
+    || attempt.kind === 'retained_transfer'
+    || attempt.kind === 'measurement_delayed'
+  const unassisted = attempt.usedHint === false
+    && attempt.usedReveal === false
+    && (attempt.assistanceSnapshot === undefined || attempt.assistanceSnapshot.state === 'unassisted')
+  const validForMastery = attempt.validitySnapshot === undefined
+    || (attempt.validitySnapshot.status === 'valid' && attempt.validitySnapshot.masteryEligible === true)
   const passed = typeof attempt.serverScorePercent === 'number' && attempt.serverScorePercent >= LEARN_V2_MASTERY_THRESHOLD
-  return qualifyingKind && unassisted && passed
+  return qualifyingKind && unassisted && validForMastery && passed
+}
+
+export async function readScopedMasteryProofStatus(
+  ctx: DatabaseCtx,
+  userId: string,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+  objectiveId: Id<'learnObjectives'>,
+) {
+  const readiness = await readScopedMasteryReadinessRecord(ctx, userId, blueprintRevisionId, objectiveId)
+  if (!readiness.record) {
+    return {
+      ...readiness,
+      satisfied: false as const,
+      reasonCode: 'no_mastery_record' as const,
+    }
+  }
+  const qualifyingState = readiness.record.state === 'independent' || readiness.record.state === 'retained'
+  if (!qualifyingState) {
+    return {
+      ...readiness,
+      satisfied: false as const,
+      reasonCode: 'state_not_independent' as const,
+    }
+  }
+  if (!readiness.proofAttempt) {
+    return {
+      ...readiness,
+      satisfied: false as const,
+      reasonCode: 'proof_attempt_missing' as const,
+    }
+  }
+  if (!isQualifyingReadinessAttempt(readiness.proofAttempt)) {
+    return {
+      ...readiness,
+      satisfied: false as const,
+      reasonCode: 'proof_attempt_not_qualifying' as const,
+    }
+  }
+  return {
+    ...readiness,
+    satisfied: true as const,
+    reasonCode: 'proof_satisfied' as const,
+  }
+}
+
+export async function readScopedCalibrationRevocationState(
+  ctx: DatabaseCtx,
+  userId: string,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+  objectiveId: Id<'learnObjectives'>,
+) {
+  const { record, scopeKey } = await getScopedMasteryRecord(ctx, userId, blueprintRevisionId, objectiveId)
+  if (!record) {
+    return {
+      scopeKey,
+      record: null,
+      revoked: false,
+      remedialCause: null,
+      priorInstructionPin: null,
+      triggeringAttempt: null,
+    }
+  }
+  const attemptId = record.remediationAttemptId ?? record.lastAttemptId
+  const triggeringAttempt = attemptId ? await ctx.db.get(attemptId) : null
+  const scopedAttempt = triggeringAttempt
+    && triggeringAttempt.userId === userId
+    && triggeringAttempt.blueprintRevisionId === blueprintRevisionId
+    && triggeringAttempt.objectiveId === objectiveId
+    ? triggeringAttempt
+    : null
+  const remedialCause = record.remedialCause ?? scopedAttempt?.remedialCause ?? null
+  const revoked = record.schedulingPriority === 'remediation' && (
+    remedialCause?.kind === 'calibration_nonqualifying'
+    || scopedAttempt?.masteryStateBefore === 'provisionally_known'
+  )
+  return {
+    scopeKey,
+    record,
+    revoked,
+    remedialCause,
+    priorInstructionPin: record.priorInstructionPin ?? scopedAttempt?.priorInstructionPin ?? null,
+    triggeringAttempt: scopedAttempt,
+  }
 }
 
 export async function transitionScopedMasteryRecord(

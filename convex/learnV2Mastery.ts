@@ -22,7 +22,7 @@ import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { ConvexError, v, type Infer } from 'convex/values'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
-import { action, internalMutation, internalQuery, pilotInternalMutation, pilotInternalQuery, pilotMutation, type ActionCtx, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
+import { action, internalMutation, internalQuery, pilotInternalMutation, pilotInternalQuery, pilotMutation, pilotQuery, type ActionCtx, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import { action as pilotAction } from './_generated/server'
 import { requireAuth } from './lib/auth'
 import { requireOwnedSubmission, verifyTreatmentResponseScope } from './lib/learnV2PublicAccess'
@@ -40,7 +40,48 @@ import { representativeNextAction } from '../shared/learn-adaptive-completion'
 import { buildBaselineMasteryScoringPayload, buildBaselineMasteryScoringRequest, parseBaselineMasteryScoringResponse, scorerCanonicalJson } from '../server/utils/learn-v2-mastery-scorer'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { matchesLegacyFingerprint, privacyDigest } from './lib/learnV2ResponsePrivacy'
-import { getScopedMasteryRecord, transitionScopedMasteryRecord } from './lib/learnV2MasteryScope'
+import {
+  getScopedMasteryRecord,
+  isQualifyingReadinessAttempt,
+  readScopedCalibrationRevocationState,
+  readScopedMasteryProofStatus,
+  transitionScopedMasteryRecord,
+} from './lib/learnV2MasteryScope'
+import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
+import { LEARN_V2_ASSISTANCE_DELIVERY_VERSION, LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION } from '../shared/learn-v2-assistance'
+import {
+  buildPriorInstructionPin,
+  buildTypedRemedialCause,
+  defaultFollowUpWorkloadCapacityHook,
+  deliverOpportunityAssistanceArgs,
+  deliverOpportunityAssistanceForOwner,
+  deliverOpportunityAssistanceResultValidator,
+  derivePhaseDScoredMasteryOutcome,
+  evaluateCalibrationCreditRevocation,
+  getIndependentApplicationPromptArgs,
+  getIndependentApplicationPromptResultValidator,
+  isProspectivePhaseDOpportunity,
+  isProspectivePhaseDSession,
+  isScoringCallbackFenced,
+  openIndependentApplicationArgs,
+  openIndependentApplicationForOwner,
+  openIndependentApplicationResultValidator,
+  readIndependentApplicationPromptForOwner,
+  registerCalibrationScoringProtectedWork,
+  registerSessionAdmittedProtectedWork,
+  resolveOpportunityAssistancePolicyVersion,
+  routeScoredFollowUpObligation,
+  sealPhaseDSubmissionAuthority,
+  settleCalibrationScoringProtectedWork,
+  settleOpportunityProtectedWork,
+  settleOpportunityProtectedWorkAndObligations,
+  terminalizeOpportunityAuthorityArgs,
+  terminalizeOpportunityAuthorityResultValidator,
+  terminalizeOpportunityForOwner,
+  type FollowUpPlacementCapacityDecision,
+  type FollowUpPlacementCapacityRequest,
+  type FollowUpWorkloadCapacityHook,
+} from './lib/learnV2ApplicationAuthority'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision, validateAdaptiveProviderPayload } from '../shared/adaptive-v2-pilot-policy'
 import {
   ADAPTIVE_FEEDBACK_TEMPLATE_VERSION,
@@ -687,6 +728,62 @@ async function createFollowUp(ctx: MutationCtx, input: { userId: string, scope: 
   return { sessionId, scheduledStartAt }
 }
 
+async function schedulePhaseDFollowUpContentGeneration(
+  ctx: MutationCtx,
+  input: {
+    userId: string
+    plan: Doc<'studyPlanRevisions'>
+    objective: Doc<'learnObjectives'>
+    blueprint: Doc<'learnBlueprintRevisions'>
+    voidRow: Doc<'learningVoids'>
+    attemptId: Id<'masteryAttempts'>
+    sessionId: Id<'studySessions'>
+    sourceIds: Id<'learnSourceSnapshots'>[]
+    now: number
+    teachingRef?: StoredLearnTeachingExecutionRef
+  },
+) {
+  const teachingPatch = input.teachingRef ? { teachingExecutionRef: input.teachingRef } : {}
+  const inputDigest = await digest({
+    attemptId: String(input.attemptId),
+    planRevisionId: String(input.plan._id),
+    sessionId: String(input.sessionId),
+    objectiveId: String(input.objective._id),
+    sourceIds: input.sourceIds.map(String).sort(),
+  })
+  const jobId = await ctx.db.insert('learnJobs', {
+    userId: input.userId,
+    learningVoidId: input.voidRow._id,
+    blueprintRevisionId: input.blueprint._id,
+    studyPlanRevisionId: input.plan._id,
+    studySessionId: input.sessionId,
+    type: FOLLOW_UP_JOB_TYPE,
+    status: 'queued',
+    revision: 1,
+    idempotencyKey: `mastery-followup:${input.attemptId}`,
+    requestFingerprint: inputDigest,
+    inputDigest,
+    expectedVoidRevision: input.voidRow.revision,
+    expectedBlueprintRecordRevision: input.blueprint.recordRevision,
+    expectedSessionRevision: 1,
+    attempts: 0,
+    dispatchSupportingSourceSnapshotIds: input.sourceIds,
+    providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true',
+    providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined,
+    providerPolicyVersion: 'learn-v2.session-content-provider.v1',
+    createdAt: input.now,
+    updatedAt: input.now,
+    ...teachingPatch,
+  })
+  await ctx.scheduler.runAfter(
+    0,
+    input.teachingRef
+      ? internal.learnV2Teaching.executeTreatmentSessionContentGeneration
+      : internal.learnV2SessionContent.executeSessionContentGeneration,
+    { tokenIdentifier: input.userId, jobId, expectedRevision: 1 },
+  )
+}
+
 const assistanceDenied = (revision: number) => ({ status: 'denied' as const, revision, reasonCode: 'unavailable' as const })
 
 const recordAssistanceUseResultValidator = v.union(
@@ -747,6 +844,29 @@ const recordAssistanceUseTeaching = defineTeachingMutation({
     const matches = blocks.filter(block => block.kind === blockKind && block.content?.trim())
     if (matches.length !== 1) throw new Error('Requested assistance is unavailable')
     const assistance = { kind: args.kind, content: matches[0]!.content! }
+    if (isPhaseDProgressionEnabled('today') && isProspectivePhaseDSession(scope.session, scope.content)) {
+      if (assessments.some(row => row?.submissionId && isLiveLearnPlanWork(row))) return assistanceDenied(scope.session.revision)
+      const openApp = assessments.find((row): row is Doc<'learnAssessmentOpportunities'> =>
+        !!row && !row.submissionId && row.purpose.kind === 'independent_application' && row.phase === 'test_open' && isLiveLearnPlanWork(row))
+      const delivered = await deliverOpportunityAssistanceForOwner(ctx, userId, {
+        version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+        studySessionId: scope.session._id,
+        expectedSessionRevision: args.expectedSessionRevision,
+        assessmentOpportunityId: openApp?._id,
+        supportKind: args.kind === 'answer_reveal' ? 'answer_reveal' : 'faded_example',
+        caseRef: matches[0]!.caseAlias ?? matches[0]!.surfaceId ?? undefined,
+        idempotencyKey: `legacy-assistance:${scope.session._id}:${openApp?._id ?? 'teaching'}:${args.kind}:${args.expectedSessionRevision}`,
+        flow: 'today',
+      })
+      if (delivered.status === 'delivered') {
+        const latestSession = await getLearnSession(ctx, scope.session._id)
+        return { status: 'recorded' as const, revision: latestSession?.revision ?? scope.session.revision, replayed: delivered.replayed, assistance }
+      }
+      if (delivered.status === 'teaching_exposure_only') {
+        return { status: 'recorded' as const, revision: scope.session.revision, replayed: false, assistance }
+      }
+      return assistanceDenied(scope.session.revision)
+    }
     const already = args.kind === 'substantive_hint' ? scope.session.substantiveHintUsedAt !== undefined : scope.session.answerRevealedAt !== undefined
     if (already) return { status: 'recorded' as const, revision: scope.session.revision, replayed: true, assistance }
     if (assessments.some(row => row?.submissionId && isLiveLearnPlanWork(row))) return assistanceDenied(scope.session.revision)
@@ -1405,6 +1525,23 @@ async function acceptMasteryResponse(
     await ctx.db.patch(response._id, { masteryAtAcceptance: { performanceTimezone, opportunityRevision: ('response' in request.submission ? request.submission.response : request.submission.application).expectedRevision, state: record?.state ?? 'unseen', recordRevision: record?.recordRevision ?? 0,
       firstIndependentLocalDate: record?.firstIndependentLocalDate ?? null, firstIndependentTimezone: record?.firstIndependentTimezone ?? null } })
   }
+  const phaseDFlow = response.contextPins.kind === 'session' && response.contextPins.canvas ? 'canvas' as const : 'today' as const
+  if (
+    isPhaseDProgressionEnabled(phaseDFlow)
+    && isProspectivePhaseDOpportunity(opportunity)
+    && (!existed || response.assistanceSnapshot.policyVersion !== LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION)
+  ) {
+    const session = response.contextPins.kind === 'session' ? await getLearnSession(ctx, response.contextPins.studySessionId) : null
+    const sealed = await sealPhaseDSubmissionAuthority(ctx, tokenIdentifier, {
+      opportunity,
+      response,
+      session,
+      now: response.acceptedAt,
+    })
+    response.assistanceSnapshot = sealed.assistanceSnapshot
+    response.validitySnapshot = sealed.validitySnapshot
+    response.currentEligibility = sealed.currentEligibility
+  }
   const protocol = getFrozenLearnMeasurementProtocol()
   if (!response.masteryAtAcceptance && !opportunity.assignmentId && protocol) await writeLearnResponseAcceptanceFact(ctx, tokenIdentifier, response, protocol.epoch)
   if ('clock' in opportunity.purpose) await writeLearnMeasurementEvent(ctx, tokenIdentifier, {
@@ -1521,6 +1658,10 @@ export const registerSealedMasteryScoring = pilotInternalMutation({
   handler: async (ctx, args) => {
     if (!LEARN_MEASUREMENT_CAPABILITIES.scoring || args.receiptJson.length > 128_000) throw new Error('Learn scoring unavailable')
     const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId)
+    const registerPhaseDFlow = input.response.contextPins.kind === 'session' && input.response.contextPins.canvas ? 'canvas' as const : 'today' as const
+    if (isPhaseDProgressionEnabled(registerPhaseDFlow) && isScoringCallbackFenced(input.opportunity, input.job)) {
+      throw new Error('Learn scoring opportunity terminalized')
+    }
     const pins = input.response.contextPins
     if (pins.kind === 'session' && pins.canvas && input.response.scoringBinding.kind === 'model') {
       const canvas = pins.canvas
@@ -1546,6 +1687,18 @@ export const recordMasteryScoringReceipt = pilotInternalMutation({
   args: { tokenIdentifier: v.string(), executionId: v.id('learnScoringExecutions'), resultJson: v.string() },
   handler: async (ctx, args) => {
     if (!LEARN_MEASUREMENT_CAPABILITIES.scoring || args.resultJson.length > 128_000) throw new Error('Learn scoring unavailable')
+    if (isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')) {
+      const pendingExecution = await ctx.db.get(args.executionId)
+      if (pendingExecution && pendingExecution.userId === args.tokenIdentifier) {
+        const [pendingOpportunity, pendingJob] = await Promise.all([
+          ctx.db.get(pendingExecution.assessmentOpportunityId),
+          ctx.db.get(pendingExecution.jobId),
+        ])
+        if (pendingOpportunity && isScoringCallbackFenced(pendingOpportunity, pendingJob)) {
+          throw new Error('Learn scoring opportunity terminalized')
+        }
+      }
+    }
     const verified = await saveLearnModelScoringResult(ctx, args.tokenIdentifier, args.executionId, JSON.parse(args.resultJson) as LearnScoringExecutionResult)
     if (!verified) {
       const execution = (await ctx.db.get(args.executionId))!
@@ -1677,6 +1830,11 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
     if (!LEARN_MEASUREMENT_CAPABILITIES.scoring) throw new Error('Learn scoring disabled')
     const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId)
     const { response, opportunity, job } = input
+    const commitPhaseDFlow = response.contextPins.kind === 'session' && response.contextPins.canvas ? 'canvas' as const : 'today' as const
+    const phaseDEnabled = isPhaseDProgressionEnabled(commitPhaseDFlow)
+    if (phaseDEnabled && isScoringCallbackFenced(opportunity, job)) {
+      throw new Error('Learn scoring opportunity terminalized')
+    }
     const execution = await ctx.db.get(args.executionId)
     if (!execution || execution.userId !== args.tokenIdentifier || !isLegacyTeachingAllowed([execution.teachingExecutionRef]) || execution.submissionId !== response._id
       || execution.assessmentOpportunityId !== opportunity._id || execution.jobId !== job._id
@@ -1686,6 +1844,17 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
     if (opportunity.authoritativeAttemptId) {
       if (execution.authoritativeAttemptId !== opportunity.authoritativeAttemptId) throw new Error('Learn receipt already consumed')
       return opportunity.authoritativeAttemptId
+    }
+    if (phaseDEnabled) {
+      const existingBySubmission = await ctx.db.query('masteryAttempts')
+        .withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', `submission:${response._id}`))
+        .unique()
+      if (existingBySubmission) {
+        if (execution.authoritativeAttemptId && execution.authoritativeAttemptId !== existingBySubmission._id) {
+          throw new Error('Learn receipt already consumed')
+        }
+        return existingBySubmission._id
+      }
     }
     const policy = response.scoringBinding.kind === 'model' ? (await getLearnMeasurementScorer(response.scoringBinding)).registry.identityPolicy
       : { version: LEARN_V2_SCORER_IDENTITY_POLICY_VERSION, verifiedModelAliases: [] }
@@ -1720,15 +1889,59 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
       && isLearnRetainedPromotionTimeEligible({ previousState, acceptedAt: response.acceptedAt,
         firstIndependentLocalDate: record?.firstIndependentLocalDate ?? null, firstIndependentTimezone: record?.firstIndependentTimezone ?? null })
     const masteryEligible = clean && response.validitySnapshot.masteryEligible && retainedEligible
-    const outcome = measured ? deriveEligibleMeasurementMastery({ kind, scorePercent, previousState,
-      measurementEligible: clean && response.validitySnapshot.measurementEligible, masteryEligible,
-      firstIndependentLocalDate: record?.firstIndependentLocalDate, attemptLocalDate })
-      : masteryEligible ? deriveMastery({ kind, scorePercent, previousState,
-        assisted: response.assistanceSnapshot.state !== 'unassisted', firstIndependentLocalDate: record?.firstIndependentLocalDate, attemptLocalDate }) : null
+    const phaseDActive = phaseDEnabled && isProspectivePhaseDOpportunity(opportunity)
+    const phaseDOutcome = phaseDActive
+      ? derivePhaseDScoredMasteryOutcome({
+          kind,
+          scorePercent,
+          previousState,
+          assistanceSnapshot: response.assistanceSnapshot,
+          validitySnapshot: response.validitySnapshot,
+          currentEligibility: response.currentEligibility,
+          retainedTimeEligible: retainedEligible,
+          firstIndependentLocalDate: record?.firstIndependentLocalDate,
+          attemptLocalDate,
+        })
+      : null
+    const legacyOutcome = phaseDActive
+      ? null
+      : (measured
+          ? deriveEligibleMeasurementMastery({ kind, scorePercent, previousState,
+              measurementEligible: clean && response.validitySnapshot.measurementEligible, masteryEligible,
+              firstIndependentLocalDate: record?.firstIndependentLocalDate, attemptLocalDate })
+          : masteryEligible
+            ? deriveMastery({ kind, scorePercent, previousState,
+                assisted: response.assistanceSnapshot.state !== 'unassisted', firstIndependentLocalDate: record?.firstIndependentLocalDate, attemptLocalDate })
+            : null)
+    const outcome = phaseDActive ? phaseDOutcome : legacyOutcome
     const now = Date.now()
     const masteryRecordRevision = outcome ? (record?.recordRevision ?? 0) + 1 : record?.recordRevision ?? 0
     const pins = response.contextPins
     const identity = receipt.observedIdentity
+    const phaseDSession = phaseDActive && pins.kind === 'session' ? await getLearnSession(ctx, pins.studySessionId) : null
+    const phaseDObjective = phaseDActive ? await ctx.db.get(response.objectiveId) : null
+    const priorInstructionPin = phaseDActive && pins.kind === 'session'
+      ? await buildPriorInstructionPin(ctx, args.tokenIdentifier, {
+          studySessionId: pins.studySessionId,
+          sessionContentId: pins.sessionContentId,
+          contentRevision: pins.contentRevision,
+          blueprintRevisionId: response.blueprintRevisionId,
+          objectiveId: response.objectiveId,
+          assessmentPins: response.assessmentPins,
+          pinnedAt: now,
+        })
+      : undefined
+    const calibrationRevocation = phaseDActive
+      ? evaluateCalibrationCreditRevocation({
+          attemptKind: kind,
+          previousState,
+          priorSchedulingPriority: record?.schedulingPriority,
+          assisted: response.assistanceSnapshot.state === 'assisted',
+          remediationTriggered: Boolean(phaseDOutcome?.remediation),
+          session: phaseDSession,
+          objectiveEstimatedMinutes: phaseDObjective?.estimatedMinutes,
+        })
+      : null
     const common = { userId: args.tokenIdentifier, blueprintRevisionId: response.blueprintRevisionId, objectiveId: response.objectiveId,
       attemptedAt: response.acceptedAt, acceptedAt: response.acceptedAt, scoreCommittedAt: now, attemptLocalDate, attemptTimezone,
       idempotencyKey: `submission:${response._id}`, requestFingerprint: response.payloadDigest, serverScorePercent: scorePercent,
@@ -1741,7 +1954,26 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
       scorerVersion: response.scoringBinding.kind === 'model' ? response.scoringBinding.scorerVersion : response.scoringBinding.engineVersion,
       criterionResultsJson: JSON.stringify(receipt.verdict.criterionResults), misconceptionTagsJson: JSON.stringify(receipt.verdict.misconceptionTags),
       masteryStateBefore: previousState, masteryStateAfter: outcome?.state ?? previousState,
-      masteryTransitionVersion: 'learn-v2.mastery-transition.v1' as const, masteryTransitionReason: outcome?.reason,
+      ...(phaseDActive
+        ? {
+            assistancePolicyVersion: resolveOpportunityAssistancePolicyVersion(response.assistanceSnapshot.policyVersion),
+            ...(phaseDOutcome
+              ? {
+                  masteryTransitionV2: {
+                    version: phaseDOutcome.transitionVersion,
+                    event: phaseDOutcome.event,
+                    reason: phaseDOutcome.reason,
+                    readinessAttemptAction: phaseDOutcome.readinessAttemptAction,
+                    revokesReadiness: phaseDOutcome.revokesReadiness,
+                  },
+                }
+              : {}),
+            ...(priorInstructionPin ? { priorInstructionPin } : {}),
+          }
+        : {
+            masteryTransitionVersion: 'learn-v2.mastery-transition.v1' as const,
+            masteryTransitionReason: legacyOutcome?.reason,
+          }),
       masteryRecordRevision, result: outcome?.state ?? previousState,
       ...(pins.kind === 'session' ? { studySessionId: pins.studySessionId, sessionContentId: pins.sessionContentId, studyPlanRevisionId: pins.studyPlanRevisionId } : {}),
     }
@@ -1758,6 +1990,41 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
           ...(opportunity.firstCheckClaim ? { firstCheckClaim: opportunity.firstCheckClaim, checkSequence: opportunity.checkSequence } : {}) } })
     } else if (!measured) attemptId = await ctx.db.insert('masteryAttempts', { ...common, kind })
     else throw new Error('Learn measurement pins unavailable')
+    const requiresPhaseDRemediation = Boolean(phaseDActive && (phaseDOutcome?.remediation || calibrationRevocation?.invalidated))
+    const remedialCause = requiresPhaseDRemediation && phaseDOutcome
+      ? buildTypedRemedialCause({
+          kind: phaseDOutcome.remedialCauseKind ?? 'calibration_nonqualifying',
+          attemptId,
+          assessmentOpportunityId: opportunity._id,
+          submissionId: response._id,
+          scorePercent,
+          assisted: response.assistanceSnapshot.state === 'assisted',
+          criterionResults: receipt.verdict.criterionResults,
+          misconceptionTags: receipt.verdict.misconceptionTags,
+          recordedAt: now,
+        })
+      : undefined
+    if (remedialCause) {
+      await ctx.db.patch(attemptId, { remedialCause })
+    }
+    if (phaseDActive && calibrationRevocation?.invalidated && pins.kind !== 'calibration') {
+      await ctx.db.insert('learnPlanAuditEvents', {
+        userId: args.tokenIdentifier,
+        learningVoidId: response.learningVoidId,
+        studyPlanRevisionId: pins.studyPlanRevisionId,
+        ...(pins.kind === 'session' ? { studySessionId: pins.studySessionId } : {}),
+        reasonCode: 'calibration_credit_invalidated',
+        details: JSON.stringify({
+          attemptId,
+          objectiveId: response.objectiveId,
+          reasonCode: calibrationRevocation.reasonCode,
+          restoreMinutes: calibrationRevocation.restoreMinutes,
+          previousState,
+          nextState: phaseDOutcome?.state ?? previousState,
+        }),
+        createdAt: now,
+      })
+    }
     await settleAdaptiveProductReservation(ctx, job, false, now)
     await ctx.db.patch(execution._id, { authoritativeAttemptId: attemptId, committedAt: now })
     await ctx.db.patch(job._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, revision: job.revision + 1, updatedAt: now })
@@ -1766,26 +2033,86 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
     let followUp: { sessionId: Id<'studySessions'>, scheduledStartAt: number } | null = null
     if (outcome && kind !== 'calibration' && pins.kind !== 'calibration') {
       const plan = await ctx.db.get(pins.studyPlanRevisionId)
-      const objective = await ctx.db.get(response.objectiveId)
+      const objective = phaseDObjective ?? await ctx.db.get(response.objectiveId)
       const blueprint = await ctx.db.get(response.blueprintRevisionId)
       const voidRow = await ctx.db.get(response.learningVoidId)
       const links = await ctx.db.query('learnResponseEvidenceLinks').withIndex('by_userId_and_submissionId', q => q.eq('userId', args.tokenIdentifier).eq('submissionId', response._id)).take(65)
       if (!plan || !objective || !blueprint || !voidRow || links.length > 64) throw new Error('Learn follow-up scope unavailable')
-      followUp = await createFollowUp(ctx, { userId: args.tokenIdentifier, scope: { plan, objective, blueprint, voidRow }, work: opportunity, testOnly: true,
-        attemptId, outcome, now, timezone: attemptTimezone, firstIndependentLocalDate: outcome.setFirstIndependent ? attemptLocalDate : record?.firstIndependentLocalDate,
-        sourceIds: links.flatMap(row => row.dependency.kind === 'snapshot' ? [row.dependency.sourceSnapshotId] : []) })
+      const sourceIds = links.flatMap(row => row.dependency.kind === 'snapshot' ? [row.dependency.sourceSnapshotId] : [])
+      if (phaseDActive && phaseDOutcome && calibrationRevocation) {
+        const activePlan = await requireLearnActiveWorkPlan(ctx, args.tokenIdentifier, plan, opportunity)
+        const routed = await routeScoredFollowUpObligation(ctx, {
+          userId: args.tokenIdentifier,
+          plan: activePlan,
+          objective,
+          blueprint,
+          voidRow,
+          attemptId,
+          outcome: phaseDOutcome,
+          calibrationRevocation,
+          now,
+          timezone: attemptTimezone,
+          firstIndependentLocalDate: phaseDOutcome.setFirstIndependent ? attemptLocalDate : record?.firstIndependentLocalDate,
+          scheduleContentGeneration: async (sessionId) => {
+            await schedulePhaseDFollowUpContentGeneration(ctx, {
+              userId: args.tokenIdentifier,
+              plan: activePlan,
+              objective,
+              blueprint,
+              voidRow,
+              attemptId,
+              sessionId,
+              sourceIds,
+              now,
+            })
+          },
+        })
+        if (routed.status === 'placed') {
+          followUp = { sessionId: routed.sessionId, scheduledStartAt: routed.scheduledStartAt }
+        }
+      } else {
+        followUp = await createFollowUp(ctx, { userId: args.tokenIdentifier, scope: { plan, objective, blueprint, voidRow }, work: opportunity, testOnly: true,
+          attemptId, outcome, now, timezone: attemptTimezone, firstIndependentLocalDate: outcome.setFirstIndependent ? attemptLocalDate : record?.firstIndependentLocalDate,
+          sourceIds })
+      }
     }
     if (outcome) {
       await observePilotTodayRouteLoss(ctx, args.tokenIdentifier)
-      await transitionScopedMasteryRecord(ctx, { userId: args.tokenIdentifier, blueprintRevisionId: response.blueprintRevisionId,
-        objectiveId: response.objectiveId, historyAttemptId: attemptId, transition: { state: outcome.state, recordRevision: masteryRecordRevision,
-          schedulingPriority: outcome.remediation ? 'remediation' : 'standard', nextReviewAt: followUp?.scheduledStartAt, remediationAttemptId: outcome.remediation ? attemptId : undefined, lastAttemptAt: response.acceptedAt, lastAttemptId: attemptId,
-          ...(outcome.setFirstIndependent ? { firstIndependentPassAt: response.acceptedAt, firstIndependentLocalDate: attemptLocalDate, firstIndependentTimezone: attemptTimezone } : {}), updatedAt: now } })
+      await transitionScopedMasteryRecord(ctx, {
+        userId: args.tokenIdentifier,
+        blueprintRevisionId: response.blueprintRevisionId,
+        objectiveId: response.objectiveId,
+        historyAttemptId: attemptId,
+        ...(phaseDActive && phaseDOutcome ? { readinessAttemptAction: phaseDOutcome.readinessAttemptAction } : {}),
+        transition: {
+          state: outcome.state,
+          recordRevision: masteryRecordRevision,
+          schedulingPriority: (outcome.remediation || Boolean(calibrationRevocation?.invalidated)) ? 'remediation' : 'standard',
+          nextReviewAt: followUp?.scheduledStartAt,
+          remediationAttemptId: (outcome.remediation || Boolean(calibrationRevocation?.invalidated)) ? attemptId : undefined,
+          ...(phaseDActive ? { remedialCause: requiresPhaseDRemediation ? remedialCause : undefined } : {}),
+          ...(phaseDActive && priorInstructionPin ? { priorInstructionPin } : {}),
+          lastAttemptAt: response.acceptedAt,
+          lastAttemptId: attemptId,
+          ...(outcome.setFirstIndependent ? { firstIndependentPassAt: response.acceptedAt, firstIndependentLocalDate: attemptLocalDate, firstIndependentTimezone: attemptTimezone } : {}),
+          updatedAt: now,
+        },
+      })
       if (!measured && kind !== 'calibration' && pins.kind === 'session') {
-        const session = await getLearnSession(ctx, pins.studySessionId)
+        const session = phaseDSession ?? await getLearnSession(ctx, pins.studySessionId)
         if (session) await patchLearnSession(ctx, session._id, { status: 'completed', revision: session.revision + 1 })
       }
       await observePilotTodayRouteLoss(ctx, args.tokenIdentifier)
+    }
+    if (phaseDActive) {
+      await settleOpportunityProtectedWorkAndObligations(ctx, {
+        userId: args.tokenIdentifier,
+        opportunity,
+        submissionId: response._id,
+        sessionContentId: pins.kind === 'session' ? pins.sessionContentId : undefined,
+        terminalDisposition: scorePercent >= 80 ? 'scored_pass' : 'scored_fail',
+        now,
+      })
     }
     const protocol = getFrozenLearnMeasurementProtocol()
     const assignment = opportunity.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
@@ -1965,6 +2292,29 @@ export async function recordAssistanceUseInTx(
     const matches = blocks.filter(block => block.kind === blockKind && block.content?.trim())
     if (matches.length !== 1) throw new Error('Requested assistance is unavailable')
     const assistance = { kind: args.kind, content: matches[0]!.content! }
+    if (isPhaseDProgressionEnabled('today') && isProspectivePhaseDSession(scope.session, scope.content)) {
+      if (assessments.some(row => row?.submissionId && isLiveLearnPlanWork(row))) return assistanceDenied(scope.session.revision)
+      const openApp = assessments.find((row): row is Doc<'learnAssessmentOpportunities'> =>
+        !!row && !row.submissionId && row.purpose.kind === 'independent_application' && row.phase === 'test_open' && isLiveLearnPlanWork(row))
+      const delivered = await deliverOpportunityAssistanceForOwner(ctx, userId, {
+        version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+        studySessionId: scope.session._id,
+        expectedSessionRevision: args.expectedSessionRevision,
+        assessmentOpportunityId: openApp?._id,
+        supportKind: args.kind === 'answer_reveal' ? 'answer_reveal' : 'faded_example',
+        caseRef: matches[0]!.caseAlias ?? matches[0]!.surfaceId ?? undefined,
+        idempotencyKey: `legacy-assistance:${scope.session._id}:${openApp?._id ?? 'teaching'}:${args.kind}:${args.expectedSessionRevision}`,
+        flow: 'today',
+      }, guard)
+      if (delivered.status === 'delivered') {
+        const latestSession = await getLearnSession(ctx, scope.session._id)
+        return { status: 'recorded' as const, revision: latestSession?.revision ?? scope.session.revision, replayed: delivered.replayed, assistance }
+      }
+      if (delivered.status === 'teaching_exposure_only') {
+        return { status: 'recorded' as const, revision: scope.session.revision, replayed: false, assistance }
+      }
+      return assistanceDenied(scope.session.revision)
+    }
     const already = args.kind === 'substantive_hint' ? scope.session.substantiveHintUsedAt !== undefined : scope.session.answerRevealedAt !== undefined
     if (already) return { status: 'recorded' as const, revision: scope.session.revision, replayed: true, assistance }
     if (assessments.some(row => row?.submissionId && isLiveLearnPlanWork(row))) return assistanceDenied(scope.session.revision)
@@ -2498,6 +2848,20 @@ export async function acceptTreatmentMasterySubmissionInTx(
         },
       })
     }
+    const treatmentPhaseDFlow = response.contextPins.kind === 'session' && response.contextPins.canvas ? 'canvas' as const : 'today' as const
+    if (
+      isPhaseDProgressionEnabled(treatmentPhaseDFlow)
+      && isProspectivePhaseDOpportunity(opportunity)
+      && (!existed || response.assistanceSnapshot.policyVersion !== LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION)
+    ) {
+      const session = response.contextPins.kind === 'session' ? await getLearnSession(ctx, response.contextPins.studySessionId) : null
+      await sealPhaseDSubmissionAuthority(ctx, userId, {
+        opportunity,
+        response,
+        session,
+        now: response.acceptedAt,
+      })
+    }
     return receipt
   }
   catch (error) {
@@ -2600,6 +2964,10 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
         return { kind: 'unavailable' as const }
       }
       const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId, undefined, guard)
+      const txRegisterFlow = input.response.contextPins.kind === 'session' && input.response.contextPins.canvas ? 'canvas' as const : 'today' as const
+      if (isPhaseDProgressionEnabled(txRegisterFlow) && isScoringCallbackFenced(input.opportunity, input.job)) {
+        throw new Error('Learn scoring opportunity terminalized')
+      }
       const pins = input.response.contextPins
       if (pins.kind === 'session' && pins.canvas && input.response.scoringBinding.kind === 'model') {
         const canvas = pins.canvas
@@ -2642,6 +3010,18 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       if (!LEARN_MEASUREMENT_CAPABILITIES.scoring || !args.executionId || !args.resultJson || args.resultJson.length > 128_000) {
         return { kind: 'unavailable' as const }
       }
+      if (isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')) {
+        const pendingExecution = await ctx.db.get(args.executionId)
+        if (pendingExecution && pendingExecution.userId === args.tokenIdentifier) {
+          const [pendingOpportunity, pendingJob] = await Promise.all([
+            ctx.db.get(pendingExecution.assessmentOpportunityId),
+            ctx.db.get(pendingExecution.jobId),
+          ])
+          if (pendingOpportunity && isScoringCallbackFenced(pendingOpportunity, pendingJob)) {
+            throw new Error('Learn scoring opportunity terminalized')
+          }
+        }
+      }
       const verified = await saveLearnModelScoringResult(ctx, args.tokenIdentifier, args.executionId, JSON.parse(args.resultJson) as LearnScoringExecutionResult, guard)
       if (!verified) {
         const execution = (await ctx.db.get(args.executionId))!
@@ -2681,6 +3061,11 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
     const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId, undefined, guard)
     const { response, opportunity, job, teachingRef } = input
     if (!teachingRef) return { kind: 'unavailable' as const }
+    const txCommitPhaseDFlow = response.contextPins.kind === 'session' && response.contextPins.canvas ? 'canvas' as const : 'today' as const
+    const txPhaseDEnabled = isPhaseDProgressionEnabled(txCommitPhaseDFlow)
+    if (txPhaseDEnabled && isScoringCallbackFenced(opportunity, job)) {
+      throw new Error('Learn scoring opportunity terminalized')
+    }
     const execution = await ctx.db.get(args.executionId)
     if (!execution || execution.userId !== args.tokenIdentifier) return { kind: 'unavailable' as const }
     requireTreatmentTeachingRef(guard, {
@@ -2703,6 +3088,21 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       })
       if (execution.authoritativeAttemptId !== opportunity.authoritativeAttemptId) throw new Error('Learn receipt already consumed')
       return { kind: 'committed' as const, attemptId: opportunity.authoritativeAttemptId }
+    }
+    if (txPhaseDEnabled) {
+      const existingBySubmission = await ctx.db.query('masteryAttempts')
+        .withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', `submission:${response._id}`))
+        .unique()
+      if (existingBySubmission) {
+        requireTreatmentTeachingRef(guard, {
+          rawRefs: [teachingRef, existingBySubmission.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(existingBySubmission),
+        })
+        if (execution.authoritativeAttemptId && execution.authoritativeAttemptId !== existingBySubmission._id) {
+          throw new Error('Learn receipt already consumed')
+        }
+        return { kind: 'committed' as const, attemptId: existingBySubmission._id }
+      }
     }
     const policy = response.scoringBinding.kind === 'model' ? (await getLearnMeasurementScorer(response.scoringBinding)).registry.identityPolicy
       : { version: LEARN_V2_SCORER_IDENTITY_POLICY_VERSION, verifiedModelAliases: [] }
@@ -2742,15 +3142,59 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       && isLearnRetainedPromotionTimeEligible({ previousState, acceptedAt: response.acceptedAt,
         firstIndependentLocalDate: record?.firstIndependentLocalDate ?? null, firstIndependentTimezone: record?.firstIndependentTimezone ?? null })
     const masteryEligible = clean && response.validitySnapshot.masteryEligible && retainedEligible
-    const outcome = measured ? deriveEligibleMeasurementMastery({ kind, scorePercent, previousState,
-      measurementEligible: clean && response.validitySnapshot.measurementEligible, masteryEligible,
-      firstIndependentLocalDate: record?.firstIndependentLocalDate, attemptLocalDate })
-      : masteryEligible ? deriveMastery({ kind, scorePercent, previousState,
-        assisted: response.assistanceSnapshot.state !== 'unassisted', firstIndependentLocalDate: record?.firstIndependentLocalDate, attemptLocalDate }) : null
+    const txPhaseDActive = txPhaseDEnabled && isProspectivePhaseDOpportunity(opportunity)
+    const txPhaseDOutcome = txPhaseDActive
+      ? derivePhaseDScoredMasteryOutcome({
+          kind,
+          scorePercent,
+          previousState,
+          assistanceSnapshot: response.assistanceSnapshot,
+          validitySnapshot: response.validitySnapshot,
+          currentEligibility: response.currentEligibility,
+          retainedTimeEligible: retainedEligible,
+          firstIndependentLocalDate: record?.firstIndependentLocalDate,
+          attemptLocalDate,
+        })
+      : null
+    const txLegacyOutcome = txPhaseDActive
+      ? null
+      : (measured
+          ? deriveEligibleMeasurementMastery({ kind, scorePercent, previousState,
+              measurementEligible: clean && response.validitySnapshot.measurementEligible, masteryEligible,
+              firstIndependentLocalDate: record?.firstIndependentLocalDate, attemptLocalDate })
+          : masteryEligible
+            ? deriveMastery({ kind, scorePercent, previousState,
+                assisted: response.assistanceSnapshot.state !== 'unassisted', firstIndependentLocalDate: record?.firstIndependentLocalDate, attemptLocalDate })
+            : null)
+    const outcome = txPhaseDActive ? txPhaseDOutcome : txLegacyOutcome
     const now = Date.now()
     const masteryRecordRevision = outcome ? (record?.recordRevision ?? 0) + 1 : record?.recordRevision ?? 0
     const pins = response.contextPins
     const identity = receipt.observedIdentity
+    const txPhaseDSession = txPhaseDActive && pins.kind === 'session' ? await getLearnSession(ctx, pins.studySessionId) : null
+    const txPhaseDObjective = txPhaseDActive ? await ctx.db.get(response.objectiveId) : null
+    const txPriorInstructionPin = txPhaseDActive && pins.kind === 'session'
+      ? await buildPriorInstructionPin(ctx, args.tokenIdentifier, {
+          studySessionId: pins.studySessionId,
+          sessionContentId: pins.sessionContentId,
+          contentRevision: pins.contentRevision,
+          blueprintRevisionId: response.blueprintRevisionId,
+          objectiveId: response.objectiveId,
+          assessmentPins: response.assessmentPins,
+          pinnedAt: now,
+        })
+      : undefined
+    const txCalibrationRevocation = txPhaseDActive
+      ? evaluateCalibrationCreditRevocation({
+          attemptKind: kind,
+          previousState,
+          priorSchedulingPriority: record?.schedulingPriority,
+          assisted: response.assistanceSnapshot.state === 'assisted',
+          remediationTriggered: Boolean(txPhaseDOutcome?.remediation),
+          session: txPhaseDSession,
+          objectiveEstimatedMinutes: txPhaseDObjective?.estimatedMinutes,
+        })
+      : null
     const common = {
       userId: args.tokenIdentifier, blueprintRevisionId: response.blueprintRevisionId, objectiveId: response.objectiveId,
       attemptedAt: response.acceptedAt, acceptedAt: response.acceptedAt, scoreCommittedAt: now, attemptLocalDate, attemptTimezone,
@@ -2764,7 +3208,26 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       scorerVersion: response.scoringBinding.kind === 'model' ? response.scoringBinding.scorerVersion : response.scoringBinding.engineVersion,
       criterionResultsJson: JSON.stringify(receipt.verdict.criterionResults), misconceptionTagsJson: JSON.stringify(receipt.verdict.misconceptionTags),
       masteryStateBefore: previousState, masteryStateAfter: outcome?.state ?? previousState,
-      masteryTransitionVersion: 'learn-v2.mastery-transition.v1' as const, masteryTransitionReason: outcome?.reason,
+      ...(txPhaseDActive
+        ? {
+            assistancePolicyVersion: resolveOpportunityAssistancePolicyVersion(response.assistanceSnapshot.policyVersion),
+            ...(txPhaseDOutcome
+              ? {
+                  masteryTransitionV2: {
+                    version: txPhaseDOutcome.transitionVersion,
+                    event: txPhaseDOutcome.event,
+                    reason: txPhaseDOutcome.reason,
+                    readinessAttemptAction: txPhaseDOutcome.readinessAttemptAction,
+                    revokesReadiness: txPhaseDOutcome.revokesReadiness,
+                  },
+                }
+              : {}),
+            ...(txPriorInstructionPin ? { priorInstructionPin: txPriorInstructionPin } : {}),
+          }
+        : {
+            masteryTransitionVersion: 'learn-v2.mastery-transition.v1' as const,
+            masteryTransitionReason: txLegacyOutcome?.reason,
+          }),
       masteryRecordRevision, result: outcome?.state ?? previousState, teachingExecutionRef: teachingRef,
       ...(pins.kind === 'session' ? { studySessionId: pins.studySessionId, sessionContentId: pins.sessionContentId, studyPlanRevisionId: pins.studyPlanRevisionId } : {}),
     }
@@ -2794,6 +3257,41 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
     } else {
       throw new Error('Learn measurement pins unavailable')
     }
+    const txRequiresRemediation = Boolean(txPhaseDActive && (txPhaseDOutcome?.remediation || txCalibrationRevocation?.invalidated))
+    const txRemedialCause = txRequiresRemediation && txPhaseDOutcome
+      ? buildTypedRemedialCause({
+          kind: txPhaseDOutcome.remedialCauseKind ?? 'calibration_nonqualifying',
+          attemptId,
+          assessmentOpportunityId: opportunity._id,
+          submissionId: response._id,
+          scorePercent,
+          assisted: response.assistanceSnapshot.state === 'assisted',
+          criterionResults: receipt.verdict.criterionResults,
+          misconceptionTags: receipt.verdict.misconceptionTags,
+          recordedAt: now,
+        })
+      : undefined
+    if (txRemedialCause) {
+      await ctx.db.patch(attemptId, { remedialCause: txRemedialCause })
+    }
+    if (txPhaseDActive && txCalibrationRevocation?.invalidated && pins.kind !== 'calibration') {
+      await ctx.db.insert('learnPlanAuditEvents', {
+        userId: args.tokenIdentifier,
+        learningVoidId: response.learningVoidId,
+        studyPlanRevisionId: pins.studyPlanRevisionId,
+        ...(pins.kind === 'session' ? { studySessionId: pins.studySessionId } : {}),
+        reasonCode: 'calibration_credit_invalidated',
+        details: JSON.stringify({
+          attemptId,
+          objectiveId: response.objectiveId,
+          reasonCode: txCalibrationRevocation.reasonCode,
+          restoreMinutes: txCalibrationRevocation.restoreMinutes,
+          previousState,
+          nextState: txPhaseDOutcome?.state ?? previousState,
+        }),
+        createdAt: now,
+      })
+    }
     await settleAdaptiveProductReservation(ctx, job, false, now)
     await ctx.db.patch(execution._id, { authoritativeAttemptId: attemptId, committedAt: now })
     await ctx.db.patch(job._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, revision: job.revision + 1, updatedAt: now })
@@ -2802,36 +3300,86 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
     let followUp: { sessionId: Id<'studySessions'>, scheduledStartAt: number } | null = null
     if (outcome && kind !== 'calibration' && pins.kind !== 'calibration') {
       const plan = await ctx.db.get(pins.studyPlanRevisionId)
-      const objective = await ctx.db.get(response.objectiveId)
+      const objective = txPhaseDObjective ?? await ctx.db.get(response.objectiveId)
       const blueprint = await ctx.db.get(response.blueprintRevisionId)
       const voidRow = await ctx.db.get(response.learningVoidId)
       const links = await ctx.db.query('learnResponseEvidenceLinks').withIndex('by_userId_and_submissionId', q => q.eq('userId', args.tokenIdentifier).eq('submissionId', response._id)).take(65)
       if (!plan || !objective || !blueprint || !voidRow || links.length > 64) throw new Error('Learn follow-up scope unavailable')
-      followUp = await createFollowUp(ctx, {
-        userId: args.tokenIdentifier, scope: { plan, objective, blueprint, voidRow }, work: opportunity, testOnly: true,
-        attemptId, outcome, now, timezone: attemptTimezone,
-        firstIndependentLocalDate: outcome.setFirstIndependent ? attemptLocalDate : record?.firstIndependentLocalDate,
-        sourceIds: links.flatMap(row => row.dependency.kind === 'snapshot' ? [row.dependency.sourceSnapshotId] : []),
-        teachingRef, teachingGuard: guard,
-      })
+      const sourceIds = links.flatMap(row => row.dependency.kind === 'snapshot' ? [row.dependency.sourceSnapshotId] : [])
+      if (txPhaseDActive && txPhaseDOutcome && txCalibrationRevocation) {
+        const activePlan = await requireLearnActiveWorkPlan(ctx, args.tokenIdentifier, plan, opportunity)
+        const routed = await routeScoredFollowUpObligation(ctx, {
+          userId: args.tokenIdentifier,
+          plan: activePlan,
+          objective,
+          blueprint,
+          voidRow,
+          attemptId,
+          outcome: txPhaseDOutcome,
+          calibrationRevocation: txCalibrationRevocation,
+          now,
+          timezone: attemptTimezone,
+          firstIndependentLocalDate: txPhaseDOutcome.setFirstIndependent ? attemptLocalDate : record?.firstIndependentLocalDate,
+          scheduleContentGeneration: async (sessionId) => {
+            await schedulePhaseDFollowUpContentGeneration(ctx, {
+              userId: args.tokenIdentifier,
+              plan: activePlan,
+              objective,
+              blueprint,
+              voidRow,
+              attemptId,
+              sessionId,
+              sourceIds,
+              now,
+              teachingRef,
+            })
+          },
+          teachingRef,
+        })
+        if (routed.status === 'placed') {
+          followUp = { sessionId: routed.sessionId, scheduledStartAt: routed.scheduledStartAt }
+        }
+      } else {
+        followUp = await createFollowUp(ctx, {
+          userId: args.tokenIdentifier, scope: { plan, objective, blueprint, voidRow }, work: opportunity, testOnly: true,
+          attemptId, outcome, now, timezone: attemptTimezone,
+          firstIndependentLocalDate: outcome.setFirstIndependent ? attemptLocalDate : record?.firstIndependentLocalDate,
+          sourceIds,
+          teachingRef, teachingGuard: guard,
+        })
+      }
     }
     if (outcome) {
       await transitionScopedMasteryRecord(ctx, {
         userId: args.tokenIdentifier, blueprintRevisionId: response.blueprintRevisionId,
         objectiveId: response.objectiveId, historyAttemptId: attemptId,
+        ...(txPhaseDActive && txPhaseDOutcome ? { readinessAttemptAction: txPhaseDOutcome.readinessAttemptAction } : {}),
         transition: {
           state: outcome.state, recordRevision: masteryRecordRevision,
-          schedulingPriority: outcome.remediation ? 'remediation' : 'standard',
-          nextReviewAt: followUp?.scheduledStartAt, remediationAttemptId: outcome.remediation ? attemptId : undefined,
+          schedulingPriority: (outcome.remediation || Boolean(txCalibrationRevocation?.invalidated)) ? 'remediation' : 'standard',
+          nextReviewAt: followUp?.scheduledStartAt,
+          remediationAttemptId: (outcome.remediation || Boolean(txCalibrationRevocation?.invalidated)) ? attemptId : undefined,
+          ...(txPhaseDActive ? { remedialCause: txRequiresRemediation ? txRemedialCause : undefined } : {}),
+          ...(txPhaseDActive && txPriorInstructionPin ? { priorInstructionPin: txPriorInstructionPin } : {}),
           lastAttemptAt: response.acceptedAt, lastAttemptId: attemptId,
           ...(outcome.setFirstIndependent ? { firstIndependentPassAt: response.acceptedAt, firstIndependentLocalDate: attemptLocalDate, firstIndependentTimezone: attemptTimezone } : {}),
           updatedAt: now,
         },
       })
       if (!measured && kind !== 'calibration' && pins.kind === 'session') {
-        const session = await getLearnSession(ctx, pins.studySessionId)
+        const session = txPhaseDSession ?? await getLearnSession(ctx, pins.studySessionId)
         if (session) await patchLearnSession(ctx, session._id, { status: 'completed', revision: session.revision + 1 })
       }
+    }
+    if (txPhaseDActive) {
+      await settleOpportunityProtectedWorkAndObligations(ctx, {
+        userId: args.tokenIdentifier,
+        opportunity,
+        submissionId: response._id,
+        sessionContentId: pins.kind === 'session' ? pins.sessionContentId : undefined,
+        terminalDisposition: scorePercent >= 80 ? 'scored_pass' : 'scored_fail',
+        now,
+      })
     }
     return { kind: 'committed' as const, attemptId }
   }
@@ -2839,4 +3387,95 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
     if (error instanceof LearnTeachingUnavailableError) return { kind: 'unavailable' as const }
     throw error
   }
+}
+
+export const openIndependentApplication = pilotMutation({
+  args: openIndependentApplicationArgs,
+  returns: openIndependentApplicationResultValidator,
+  handler: async (ctx, args) => {
+    if (!isPhaseDProgressionEnabled(args.flow)) {
+      return {
+        status: 'unavailable' as const,
+        version: 'learn-v2.open-independent-application.v1' as const,
+        studySessionId: args.studySessionId,
+        code: 'phase_d_progression_disabled' as const,
+        reasonCodes: ['phase_d_progression_disabled'],
+      }
+    }
+    return await openIndependentApplicationForOwner(ctx, await requireAuth(ctx), args)
+  },
+})
+
+export const deliverOpportunityAssistance = pilotMutation({
+  args: deliverOpportunityAssistanceArgs,
+  returns: deliverOpportunityAssistanceResultValidator,
+  handler: async (ctx, args) => {
+    if (!isPhaseDProgressionEnabled(args.flow)) {
+      return {
+        status: 'unavailable' as const,
+        version: 'learn-v2.assistance-delivery.v1' as const,
+        reasonCode: 'phase_d_progression_disabled' as const,
+      }
+    }
+    return await deliverOpportunityAssistanceForOwner(ctx, await requireAuth(ctx), args)
+  },
+})
+
+export const getIndependentApplicationPrompt = pilotQuery({
+  args: getIndependentApplicationPromptArgs,
+  returns: getIndependentApplicationPromptResultValidator,
+  handler: async (ctx, args) => {
+    if (!isPhaseDProgressionEnabled(args.flow)) {
+      return {
+        status: 'unavailable' as const,
+        studySessionId: args.studySessionId,
+        reasonCode: 'phase_d_progression_disabled' as const,
+      }
+    }
+    return await readIndependentApplicationPromptForOwner(ctx, await requireAuth(ctx), args)
+  },
+})
+
+export const terminalizeOpportunityAuthority = pilotMutation({
+  args: terminalizeOpportunityAuthorityArgs,
+  returns: terminalizeOpportunityAuthorityResultValidator,
+  handler: async (ctx, args) => {
+    if (!isPhaseDProgressionEnabled(args.flow)) {
+      return {
+        status: 'unavailable' as const,
+        assessmentOpportunityId: args.assessmentOpportunityId,
+        reasonCode: 'phase_d_progression_disabled' as const,
+      }
+    }
+    return await terminalizeOpportunityForOwner(ctx, await requireAuth(ctx), args)
+  },
+})
+
+// Named post-foundation seam exports for downstream Phase D consumers (#454, #455, #456, #457, #459, #460).
+export {
+  buildPriorInstructionPin,
+  buildTypedRemedialCause,
+  defaultFollowUpWorkloadCapacityHook,
+  deliverOpportunityAssistanceForOwner,
+  derivePhaseDScoredMasteryOutcome,
+  evaluateCalibrationCreditRevocation,
+  isProspectivePhaseDOpportunity,
+  isProspectivePhaseDSession,
+  isQualifyingReadinessAttempt,
+  isScoringCallbackFenced,
+  openIndependentApplicationForOwner,
+  readIndependentApplicationPromptForOwner,
+  readScopedCalibrationRevocationState,
+  readScopedMasteryProofStatus,
+  registerCalibrationScoringProtectedWork,
+  registerSessionAdmittedProtectedWork,
+  routeScoredFollowUpObligation,
+  sealPhaseDSubmissionAuthority,
+  settleCalibrationScoringProtectedWork,
+  settleOpportunityProtectedWork,
+  settleOpportunityProtectedWorkAndObligations,
+  terminalizeOpportunityForOwner,
+  type FollowUpPlacementCapacityDecision,
+  type FollowUpPlacementCapacityRequest,
+  type FollowUpWorkloadCapacityHook,
 }
