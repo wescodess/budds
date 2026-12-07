@@ -491,5 +491,24 @@ describe('Phase D9 learnV2GenerationPayload: policy, freezing, wire bounds, lowe
       zdr: true,
       data_collection: 'deny',
     })
+
+    // Stage B P2 regression: callers cannot disable requireZeroDataRetention or denyProviderDataCollection
+    const disableZdr = buildFrozenGenerationRequest({
+      teachingAvailability: 't0_backed',
+      requestedModel: 'openrouter/anthropic/claude-generator-pinned',
+      payload,
+      requireZeroDataRetention: false as unknown as true,
+    })
+    expect(disableZdr.ok).toBe(false)
+    if (!disableZdr.ok) expect(disableZdr.failureReason).toBe('candidate_invalid')
+
+    const disableDenyCollection = buildFrozenGenerationRequest({
+      teachingAvailability: 't0_backed',
+      requestedModel: 'openrouter/anthropic/claude-generator-pinned',
+      payload,
+      denyProviderDataCollection: false as unknown as true,
+    })
+    expect(disableDenyCollection.ok).toBe(false)
+    if (!disableDenyCollection.ok) expect(disableDenyCollection.failureReason).toBe('candidate_invalid')
   })
 })

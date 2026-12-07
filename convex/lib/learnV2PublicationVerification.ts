@@ -52,7 +52,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { getLiveFolder } from './folderAncestry'
 import { publicationCatalog } from './learnV2ArtifactLineage'
 import { documentMatchesSnapshot } from './learnV2BackingSource'
-import { isRetiringPilot } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, isRetiringPilot } from './learnV2PilotBoundary'
 import {
   LEARN_V2_PROVIDER_DISPATCH_LIMITS,
   LEARN_V2_VERIFIER_PAYLOAD_POLICY_VERSION,
@@ -377,8 +377,8 @@ export type BuildFrozenPublicationVerificationRequestInput = {
   providerMaxRequestBytes?: number
   maxResponseBytes?: number
   timeoutMs?: number
-  requireZeroDataRetention?: boolean
-  denyProviderDataCollection?: boolean
+  requireZeroDataRetention?: true
+  denyProviderDataCollection?: true
   signal?: AbortSignal
   generatorExecutionPin?: LearnV2GeneratorExecutionPin | null
 }
@@ -1214,9 +1214,12 @@ function validateCatalogueAndRemediationGate(
     const allCandidateNormalized = allCandidateTexts.map(normalizeLearnCasePrompt)
 
     for (const reserved of reservedCases) {
+      const normalizedReservedPrompt = typeof reserved.normalizedPrompt === 'string'
+        ? normalizeLearnCasePrompt(reserved.normalizedPrompt)
+        : ''
       if (
         allCandidateFingerprints.some(fp => fp === reserved.scenarioFingerprint || (reserved.solutionFingerprint !== undefined && reserved.solutionFingerprint !== null && fp === reserved.solutionFingerprint))
-        || (reserved.normalizedPrompt && allCandidateNormalized.some(text => text === reserved.normalizedPrompt || text.includes(reserved.normalizedPrompt!)))
+        || (normalizedReservedPrompt.length > 0 && allCandidateNormalized.some(text => text === normalizedReservedPrompt || text.includes(normalizedReservedPrompt)))
       ) {
         return {
           ok: false,
@@ -1225,7 +1228,8 @@ function validateCatalogueAndRemediationGate(
         }
       }
     }
-    if (reservedCases.length > 0) {
+    const hasExplicitSeparationDecision = catalogueGate.semanticSeparationDecision !== undefined && catalogueGate.semanticSeparationDecision !== null
+    if (reservedCases.length > 0 || hasExplicitSeparationDecision) {
       if (
         !catalogueGate.semanticSeparationDecision
         || catalogueGate.semanticSeparationDecision.decision !== 'pass'
@@ -1272,21 +1276,26 @@ function validateCatalogueAndRemediationGate(
       message: 'Remediation documented error taxonomyVersion is unsupported',
     }
   }
-  if (remediation.errorTags.some(tag => !ALLOWLISTED_TAG_SET.has(tag))) {
+  if (
+    remediation.errorTags.length > ADAPTIVE_MISCONCEPTION_TAGS.length
+    || new Set(remediation.errorTags).size !== remediation.errorTags.length
+    || remediation.errorTags.some(tag => !ALLOWLISTED_TAG_SET.has(tag))
+  ) {
     return {
       ok: false,
       failureReason: 'remediation_context_unavailable',
-      message: 'Remediation documented error contains a non-allowlisted misconception tag',
+      message: 'Remediation documented error tags must be unique allowlisted misconception tags within taxonomy bounds',
     }
   }
   if (
     remediation.failedCriterionKeys.length > 8
+    || new Set(remediation.failedCriterionKeys).size !== remediation.failedCriterionKeys.length
     || remediation.failedCriterionKeys.some(key => typeof key !== 'string' || !CRITERION_KEY_RE.test(key))
   ) {
     return {
       ok: false,
       failureReason: 'remediation_context_unavailable',
-      message: 'Remediation documented error failedCriterionKeys must contain at most 8 valid criterion keys',
+      message: 'Remediation documented error failedCriterionKeys must contain at most 8 unique valid criterion keys',
     }
   }
   if (remediation.failedCriterionKeys.length === 0 && remediation.errorTags.length === 0) {
@@ -1475,10 +1484,10 @@ function validateCatalogueAndRemediationGate(
       .filter((fp): fp is string => typeof fp === 'string' && fp.length > 0),
   ])
   const forbiddenNormalizedPrompts = new Set<string>([
-    ...forbiddenCaseTexts.map(normalizeLearnCasePrompt),
+    ...forbiddenCaseTexts.map(normalizeLearnCasePrompt).filter(text => text.length > 0),
     ...catalogueGate.existingCases
-      .map(item => item.normalizedPrompt)
-      .filter((text): text is string => typeof text === 'string' && text.length > 0),
+      .map(item => (typeof item.normalizedPrompt === 'string' ? normalizeLearnCasePrompt(item.normalizedPrompt) : ''))
+      .filter(text => text.length > 0),
   ])
 
   const remediationCaseSurfaces = [worked, practicePrompt, practiceGuide, application].filter(
@@ -2211,7 +2220,7 @@ export function parseAndValidatePublicationVerificationResponse(input: {
   const observedExecution = observedResult.observed
 
   // Reject generator self-verdict (verifier must be a separate execution from generation).
-  if (generatorPin && observedExecution.responseId === generatorPin.generatorResponseId) {
+  if (generatorPin && observedExecution.responseId === generatorPin.generatorResponseId.trim()) {
     return failResult(
       'prose_coverage_unverified',
       'Verifier responseId cannot equal generatorResponseId (generator self-verdict is forbidden)',
@@ -2529,7 +2538,9 @@ export function parseAndValidatePublicationVerificationResponse(input: {
         observedExecution,
       })
     }
-    const resolvedObjectiveId = frozen.aliasMaps.objectiveAliasToId[rawRet.targetObjectiveAlias]
+    const resolvedObjectiveId = Object.hasOwn(frozen.aliasMaps.objectiveAliasToId, rawRet.targetObjectiveAlias)
+      ? frozen.aliasMaps.objectiveAliasToId[rawRet.targetObjectiveAlias]
+      : undefined
     if (!resolvedObjectiveId || resolvedObjectiveId !== candidate.retrievalState.targetObjectiveId) {
       return failResult('retrieval_evidence_unavailable', 'Retrieval target verdict does not match frozen retrieval objective alias', {
         frozenRequest: frozen,
@@ -2599,7 +2610,9 @@ export function parseAndValidatePublicationVerificationResponse(input: {
         observedExecution,
       })
     }
-    const resolvedBasisAttemptId = frozen.aliasMaps.basisAliasToAttemptId[rawRem.basisAlias]
+    const resolvedBasisAttemptId = Object.hasOwn(frozen.aliasMaps.basisAliasToAttemptId, rawRem.basisAlias)
+      ? frozen.aliasMaps.basisAliasToAttemptId[rawRem.basisAlias]
+      : undefined
     if (!resolvedBasisAttemptId || resolvedBasisAttemptId !== candidate.remediationManifest.basisAttemptId) {
       return failResult('remediation_change_unverified', 'Remediation change verdict basisAlias does not match frozen remedial basis', {
         frozenRequest: frozen,
@@ -2859,17 +2872,19 @@ export async function loadConsumedEvidenceDictionaryForOwner(
     }
   }
 
-  const [liveVoid, blueprintRevision] = await Promise.all([
+  const [liveVoid, learningVoid, blueprintRevision] = await Promise.all([
     liveResponseAggregate(ctx, userId, { scopeKind: 'v2', learningVoidId: args.learningVoidId }),
+    ctx.db.get(args.learningVoidId),
     ctx.db.get(args.blueprintRevisionId),
   ])
-  if (!liveVoid) {
+  if (!liveVoid || !learningVoid || learningVoid.userId !== userId) {
     return {
       ok: false,
       failureReason: 'source_unavailable',
       message: 'Learning Void aggregate or backing folder is no longer live for owner',
     }
   }
+  const voidPilot = hasStoredPilotScope(learningVoid)
   if (
     !blueprintRevision
     || blueprintRevision.userId !== userId
@@ -2951,11 +2966,23 @@ export async function loadConsumedEvidenceDictionaryForOwner(
     if (identity.folderDocumentId) {
       const document = await ctx.db.get(identity.folderDocumentId)
       const documentFolder = document ? await getLiveFolder(ctx, userId, document.folderId) : null
-      if (!document || document.userId !== userId || document.status !== 'success' || !documentMatchesSnapshot(document, snapshot) || !documentFolder) {
+      const retiringDocumentFolder = documentFolder
+        ? await isRetiringPilot(ctx, { folderId: documentFolder._id }, userId)
+        : false
+      if (
+        !document
+        || document.userId !== userId
+        || document.status !== 'success'
+        || !documentMatchesSnapshot(document, snapshot)
+        || !documentFolder
+        || hasStoredPilotScope(document) !== voidPilot
+        || hasStoredPilotScope(documentFolder) !== voidPilot
+        || retiringDocumentFolder
+      ) {
         return {
           ok: false,
           failureReason: 'source_unavailable',
-          message: 'Pinned folder document no longer matches accepted snapshot revision or content hash',
+          message: 'Pinned folder document no longer matches accepted snapshot revision, content hash, or pilot scope',
         }
       }
     }
@@ -2989,7 +3016,7 @@ export async function loadConsumedEvidenceDictionaryForOwner(
           message: `Objective ${objectiveId} is outside owner or accepted blueprint revision scope`,
         }
       }
-      const link = await ctx.db
+      const links = await ctx.db
         .query('learnObjectiveSources')
         .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q =>
           q
@@ -2997,13 +3024,13 @@ export async function loadConsumedEvidenceDictionaryForOwner(
             .eq('objectiveId', objectiveId)
             .eq('sourceSnapshotId', snapshot._id),
         )
-        .unique()
-      if (!link || link.coverage === 'gap') {
+        .take(2)
+      if (links.length !== 1 || links[0]!.coverage === 'gap') {
         const isRetrievalOnly = uniqueEvidenceGroups.length === 1 && uniqueEvidenceGroups[0] === 'retrieval'
         return {
           ok: false,
           failureReason: isRetrievalOnly ? 'retrieval_evidence_unavailable' : 'source_unavailable',
-          message: `Source snapshot ${snapshot._id} lacks live non-gap link for objective ${objectiveId}`,
+          message: `Source snapshot ${snapshot._id} lacks a unique live non-gap link for objective ${objectiveId}`,
         }
       }
     }
@@ -3087,11 +3114,12 @@ export async function loadFullCatalogueGateForOwner(
       ctx.db.get(options.pilotSpaceId),
       isRetiringPilot(ctx, { learningVoidId: options.pilotSpaceId }, userId),
     ])
-    if (!pilot || pilot.userId !== userId || pilot.status === 'archived' || retiring) {
+    const pilotFolder = pilot ? await getLiveFolder(ctx, userId, pilot.folderId) : null
+    if (!pilot || pilot.userId !== userId || pilot.status === 'archived' || !hasStoredPilotScope(pilot) || !pilotFolder || retiring) {
       return {
         ok: false,
         failureReason: 'remediation_change_unverified',
-        message: 'Pilot space is missing, outside owner scope, archived, or retiring',
+        message: 'Pilot space is missing, non-pilot, outside owner scope, archived, missing a live folder, or retiring',
       }
     }
     effectiveCatalog = publicationCatalog(ownerCatalog, pilot)

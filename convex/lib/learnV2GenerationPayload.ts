@@ -133,8 +133,8 @@ export type LearnV2RequestedProviderExecution = {
   timeoutMs: number
   maxRequestBytes: number
   maxResponseBytes: number
-  requireZeroDataRetention: boolean
-  denyProviderDataCollection: boolean
+  requireZeroDataRetention: true
+  denyProviderDataCollection: true
   collectLogPayload: false
   skipGatewayCache: true
 }
@@ -166,8 +166,8 @@ export type BuildRequestedExecutionInput = {
   maxRequestBytes: number
   maxResponseBytes?: number
   timeoutMs?: number
-  requireZeroDataRetention?: boolean
-  denyProviderDataCollection?: boolean
+  requireZeroDataRetention?: true
+  denyProviderDataCollection?: true
 }
 
 export function buildRequestedProviderExecution(
@@ -192,6 +192,16 @@ export function buildRequestedProviderExecution(
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > LEARN_V2_PROVIDER_DISPATCH_LIMITS.providerTimeoutMs) {
     return { ok: false, code: 'candidate_invalid', message: 'Provider timeout exceeds 90-second ceiling' }
   }
+  if (
+    (input.requireZeroDataRetention !== undefined && input.requireZeroDataRetention !== true)
+    || (input.denyProviderDataCollection !== undefined && input.denyProviderDataCollection !== true)
+  ) {
+    return {
+      ok: false,
+      code: 'candidate_invalid',
+      message: 'Zero data retention and provider data collection denial are mandatory and cannot be disabled',
+    }
+  }
   return {
     ok: true,
     execution: {
@@ -207,8 +217,8 @@ export function buildRequestedProviderExecution(
       timeoutMs,
       maxRequestBytes: effectiveMaxRequestBytes,
       maxResponseBytes,
-      requireZeroDataRetention: input.requireZeroDataRetention ?? true,
-      denyProviderDataCollection: input.denyProviderDataCollection ?? true,
+      requireZeroDataRetention: true,
+      denyProviderDataCollection: true,
       collectLogPayload: false,
       skipGatewayCache: true,
     },
@@ -291,8 +301,8 @@ export type BuildFrozenGenerationRequestInput = {
   providerMaxRequestBytes?: number
   maxResponseBytes?: number
   timeoutMs?: number
-  requireZeroDataRetention?: boolean
-  denyProviderDataCollection?: boolean
+  requireZeroDataRetention?: true
+  denyProviderDataCollection?: true
   signal?: AbortSignal
   jsonSchema?: {
     name: string

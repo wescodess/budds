@@ -1571,6 +1571,76 @@ describe('Phase D9 authenticated Convex read helpers: exact pinned excerpts and 
     }))
     expect(overflowObjs.ok).toBe(false)
     if (!overflowObjs.ok) expect(overflowObjs.failureReason).toBe('verification_input_too_large')
+
+    // Stage B P2 regression: folder_document pilot-scope parity & retiring folder fail closed
+    await t.run(async (ctx) => {
+      await ctx.db.patch(folderSeed.docId, { contentHash: 'hash-ch4-v1', pilotScoped: true })
+    })
+    const pilotDocInOrdinaryVoid = await t.run(ctx => loadConsumedEvidenceDictionaryForOwner(ctx, userId, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      pinnedExcerpts: [
+        {
+          sourceSnapshotId: folderSeed.folderSnapshotId,
+          sourceExcerptId: folderSeed.folderExcerptId,
+          evidenceGroups: ['primary'],
+          targetObjectiveIds: [seeded.primaryObjectiveId],
+          resolvedFolderExcerptText: PRIMARY_EXCERPT_TEXT,
+        },
+      ],
+    }))
+    expect(pilotDocInOrdinaryVoid.ok).toBe(false)
+    if (!pilotDocInOrdinaryVoid.ok) expect(pilotDocInOrdinaryVoid.failureReason).toBe('source_unavailable')
+
+    await t.run(async (ctx) => {
+      await ctx.db.patch(folderSeed.docId, { pilotScoped: undefined })
+      const folder = await ctx.db.query('folders').withIndex('by_userId', q => q.eq('userId', userId)).first()
+      await ctx.db.insert('learnPilotFolderTombstones', {
+        folderId: folder!._id,
+        userId,
+        retirement: { phase: 'discover', table: 0, cursor: null, found: false },
+        retirementUpdatedAt: now,
+      })
+    })
+    const retiringDocFolder = await t.run(ctx => loadConsumedEvidenceDictionaryForOwner(ctx, userId, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      pinnedExcerpts: [
+        {
+          sourceSnapshotId: folderSeed.folderSnapshotId,
+          sourceExcerptId: folderSeed.folderExcerptId,
+          evidenceGroups: ['primary'],
+          targetObjectiveIds: [seeded.primaryObjectiveId],
+          resolvedFolderExcerptText: PRIMARY_EXCERPT_TEXT,
+        },
+      ],
+    }))
+    expect(retiringDocFolder.ok).toBe(false)
+    if (!retiringDocFolder.ok) expect(retiringDocFolder.failureReason).toBe('source_unavailable')
+
+    // Stage B P3 regression: duplicate learnObjectiveSources rows return { ok: false, failureReason } instead of throwing
+    await t.run(async (ctx) => {
+      await ctx.db.insert('learnObjectiveSources', {
+        userId,
+        objectiveId: seeded.primaryObjectiveId,
+        sourceSnapshotId: seeded.snapshotId,
+        coverage: 'strong',
+      })
+    })
+    const duplicateObjLink = await t.run(ctx => loadConsumedEvidenceDictionaryForOwner(ctx, userId, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      pinnedExcerpts: [
+        {
+          sourceSnapshotId: seeded.snapshotId,
+          sourceExcerptId: seeded.secondExcerptId,
+          evidenceGroups: ['primary'],
+          targetObjectiveIds: [seeded.primaryObjectiveId],
+        },
+      ],
+    }))
+    expect(duplicateObjLink.ok).toBe(false)
+    if (!duplicateObjLink.ok) expect(duplicateObjLink.failureReason).toBe('source_unavailable')
   })
 
   test('loadFullCatalogueGateForOwner reads bounded owner catalogue, matches artifact-lineage fingerprints, and flags overflow above 256 cases', async () => {
@@ -1711,6 +1781,42 @@ describe('Phase D9 authenticated Convex read helpers: exact pinned excerpts and 
     const retiringPilot = await t.run(ctx => loadFullCatalogueGateForOwner(ctx, userId, { pilotSpaceId: pilotIds.pilotVoidId }))
     expect(retiringPilot.ok).toBe(false)
     if (!retiringPilot.ok) expect(retiringPilot.failureReason).toBe('remediation_change_unverified')
+
+    // Stage B P1 regression: ordinary (non-pilot) learningVoidId and pilot void with deleted backing folder MUST fail closed!
+    const extraPilotChecks = await t.run(async (ctx) => {
+      const ordinaryFolderId = await ctx.db.insert('folders', { userId, name: 'Ordinary Folder', documentCount: 0, updatedAt: now })
+      const ordinaryVoidId = await ctx.db.insert('learningVoids', {
+        userId,
+        folderId: ordinaryFolderId,
+        title: 'Ordinary Non-Pilot Void',
+        status: 'active',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      const deletedFolderId = await ctx.db.insert('folders', { userId, name: 'Deleted Pilot Folder', documentCount: 0, updatedAt: now })
+      const orphanedPilotVoidId = await ctx.db.insert('learningVoids', {
+        userId,
+        folderId: deletedFolderId,
+        pilotScoped: true,
+        pilotCatalogRevision: 25,
+        title: 'Orphaned Pilot Void',
+        status: 'active',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      await ctx.db.delete(deletedFolderId)
+      return { ordinaryVoidId, orphanedPilotVoidId }
+    })
+
+    const ordinaryPassedAsPilot = await t.run(ctx => loadFullCatalogueGateForOwner(ctx, userId, { pilotSpaceId: extraPilotChecks.ordinaryVoidId }))
+    expect(ordinaryPassedAsPilot.ok).toBe(false)
+    if (!ordinaryPassedAsPilot.ok) expect(ordinaryPassedAsPilot.failureReason).toBe('remediation_change_unverified')
+
+    const deletedFolderPilot = await t.run(ctx => loadFullCatalogueGateForOwner(ctx, userId, { pilotSpaceId: extraPilotChecks.orphanedPilotVoidId }))
+    expect(deletedFolderPilot.ok).toBe(false)
+    if (!deletedFolderPilot.ok) expect(deletedFolderPilot.failureReason).toBe('remediation_change_unverified')
 
     // Overflow sentinel: 257th case flips corpusOverflow to true without calling .collect()
     await t.run(async (ctx) => {
@@ -1994,6 +2100,129 @@ describe('Phase D9 authenticated Convex read helpers: exact pinned excerpts and 
       candidate: remCandidate,
       retrievalTarget: null,
       remediation: unregisteredPredRole,
+      catalogueGate: makeCatalogueGate(),
+    })).ok).toBe(false)
+
+    // Stage B P2/P3 regressions: locked ZDR/deny-data-collection, Object.hasOwn alias lookup, trimmed generatorResponseId,
+    // normalizedPrompt hygiene & explicit non-passing semanticSeparationDecision with 0 reserved cases, and unique errorTags/criterionKeys!
+    const verifierDisableZdr = buildFrozenPublicationVerificationRequest({
+      ...baseT0VerificationInput(),
+      requireZeroDataRetention: false as unknown as true,
+    })
+    expect(verifierDisableZdr.ok).toBe(false)
+    if (!verifierDisableZdr.ok) expect(verifierDisableZdr.failureReason).toBe('candidate_invalid')
+
+    const protoAliasRetrieval = await executePublicationVerification({
+      ...baseT0VerificationInput(),
+      provider: createDeterministicVerifierAdapter({
+        mutateEnvelope(envelope) {
+          ;(envelope.retrievalTargetVerdict as Record<string, unknown>).targetObjectiveAlias = 'toString'
+        },
+      }).provider,
+      now: () => 1_800_000_010_000,
+    })
+    expect(protoAliasRetrieval.ok).toBe(false)
+    if (!protoAliasRetrieval.ok) expect(protoAliasRetrieval.failureReason).toBe('retrieval_evidence_unavailable')
+
+    const protoAliasRemediation = await executePublicationVerification({
+      ...baseT0VerificationInput({
+        candidate: remCandidate,
+        retrievalTarget: null,
+        remediation: makeRemediationContext(),
+        catalogueGate: makeCatalogueGate(),
+      }),
+      provider: createDeterministicVerifierAdapter({
+        mutateEnvelope(envelope) {
+          ;(envelope.remediationChangeVerdict as Record<string, unknown>).basisAlias = 'constructor'
+        },
+      }).provider,
+      now: () => 1_800_000_010_000,
+    })
+    expect(protoAliasRemediation.ok).toBe(false)
+    if (!protoAliasRemediation.ok) expect(protoAliasRemediation.failureReason).toBe('remediation_change_unverified')
+
+    const paddedSelfVerdict = await executePublicationVerification({
+      ...baseT0VerificationInput({
+        generatorExecutionPin: {
+          generatorResponseId: '  verif_resp_deterministic_01  ',
+          generatorObservedModel: 'openrouter/anthropic/claude-generator-observed',
+          generatorRequestDigest: sha256LearnDigest('gen-req-padded'),
+        },
+      }),
+      provider: createDeterministicVerifierAdapter({ responseId: 'verif_resp_deterministic_01' }).provider,
+      now: () => 1_800_000_010_000,
+    })
+    expect(paddedSelfVerdict.ok).toBe(false)
+    if (!paddedSelfVerdict.ok) expect(paddedSelfVerdict.failureReason).toBe('prose_coverage_unverified')
+
+    // Explicit non-passing semanticSeparationDecision fails closed even when reservedCases is empty!
+    const nonPassingNoReserved = buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: makeRemediationContext(),
+      catalogueGate: makeCatalogueGate({
+        existingCases: [],
+        semanticSeparationDecision: { decision: 'reject', coverage: 'complete' },
+      }),
+    }))
+    expect(nonPassingNoReserved.ok).toBe(false)
+    if (!nonPassingNoReserved.ok) expect(nonPassingNoReserved.failureReason).toBe('remediation_change_unverified')
+
+    // Whitespace-only normalizedPrompt does not falsely match unrelated prose; unnormalized uppercase prompt DOES match!
+    const whitespacePromptOk = buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: makeRemediationContext(),
+      catalogueGate: makeCatalogueGate({
+        existingCases: [
+          {
+            caseId: 'case_whitespace',
+            usageClass: 'measurement_reserved',
+            reservedAt: 1_799_000_000_000,
+            scenarioFingerprint: computeCanonicalCaseScenarioFingerprint('completely unrelated scenario'),
+            normalizedPrompt: '   ',
+          },
+        ],
+      }),
+    }))
+    expect(whitespacePromptOk.ok).toBe(true)
+
+    const remWorkedText = remCandidate.surfaces.find(s => s.role === 'worked_example_body')!.canonicalText
+    const unnormalizedCollision = buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: makeRemediationContext(),
+      catalogueGate: makeCatalogueGate({
+        existingCases: [
+          {
+            caseId: 'case_upper',
+            usageClass: 'measurement_reserved',
+            reservedAt: 1_799_000_000_000,
+            scenarioFingerprint: computeCanonicalCaseScenarioFingerprint('different fp'),
+            normalizedPrompt: `  ${remWorkedText.toUpperCase()}  `,
+          },
+        ],
+      }),
+    }))
+    expect(unnormalizedCollision.ok).toBe(false)
+    if (!unnormalizedCollision.ok) expect(unnormalizedCollision.failureReason).toBe('remediation_change_unverified')
+
+    // Duplicate errorTags and duplicate failedCriterionKeys -> rejected!
+    const dupErrorTags = makeRemediationContext()
+    dupErrorTags.errorTags = ['calculation_or_unit_error', 'calculation_or_unit_error']
+    expect(buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: dupErrorTags,
+      catalogueGate: makeCatalogueGate(),
+    })).ok).toBe(false)
+
+    const dupCriterionKeys = makeRemediationContext()
+    dupCriterionKeys.failedCriterionKeys = ['application', 'application']
+    expect(buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: dupCriterionKeys,
       catalogueGate: makeCatalogueGate(),
     })).ok).toBe(false)
   })
