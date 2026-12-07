@@ -915,6 +915,7 @@ async function setupGuardedVoid(opts: {
         revision: 1,
         status: 'published',
         generatorVersion: 'd6-test.v1',
+        assessmentRubricSnapshot: JSON.stringify(ASSESSMENT_CONTRACT),
         createdAt: BASE_NOW,
         publishedAt: BASE_NOW,
       })
@@ -923,6 +924,8 @@ async function setupGuardedVoid(opts: {
         sessionContentId: contentId,
         order: 0,
         claim: 'Supported instructional claim.',
+        verifierVersion: 'learn-v2.entailment.v2',
+        confidence: 0.95,
       })
       await ctx.db.insert('learnClaimSupports', {
         userId: OWNER.tokenIdentifier,
@@ -930,6 +933,8 @@ async function setupGuardedVoid(opts: {
         sourceExcerptId: seededMap.sourceExcerptId,
         sourceSnapshotId: seededMap.sourceSnapshotId,
         entailment: 'entailed',
+        verifierVersion: 'learn-v2.entailment.v2',
+        confidence: 0.95,
         conflictStatus: 'clear',
         evidenceStatus: 'evidence_available',
       })

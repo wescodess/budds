@@ -53,6 +53,196 @@ export const learnPrerequisiteBlockReasonValidator = v.union(
   v.literal('evidence_unavailable'),
 )
 
+export const learnPrerequisiteGraphInvalidReasonValidator = v.union(
+  v.literal('objective_limit_exceeded'),
+  v.literal('edge_limit_exceeded'),
+  v.literal('duplicate_objective'),
+  v.literal('duplicate_edge'),
+  v.literal('self_edge'),
+  v.literal('missing_node'),
+  v.literal('foreign_edge_scope'),
+  v.literal('cycle_detected'),
+  v.literal('primary_objective_missing'),
+  v.literal('ancestor_limit_exceeded'),
+  v.literal('proof_limit_exceeded'),
+  v.literal('input_invalid'),
+)
+
+export const LEARN_V2_COMPACT_WORKLOAD_BLOCK_REASONS = [
+  'calibration_credit_revoked_restored',
+  'calibration_credit_expired',
+  'calibration_proof_missing',
+  'calibration_proof_mismatch',
+  'calibration_scope_mismatch',
+  'calibration_item_count_invalid',
+  'calibration_contract_unverified',
+  'calibration_score_below_threshold',
+  'calibration_assisted_or_unknown',
+  'calibration_prior_exposure',
+  'calibration_validity_not_valid',
+  'calibration_evidence_or_rubric_changed',
+  'mastery_state_not_provisional',
+  'scheduling_priority_remediation',
+  'ordinary_teaching_already_started',
+  'mastery_supersedes_calibration',
+  'compact_workload_not_qualified',
+] as const
+
+export const LEARN_V2_STALE_BRIEF_BLOCK_REASONS = [
+  'brief_snapshot_missing',
+  'brief_snapshot_mismatch',
+  'snapshot_invalidated',
+  'authority_changed',
+  'source_dependency_changed',
+  'source_dependency_purged',
+  'response_dependency_purged',
+  'content_dependency_changed',
+  'thread_dependency_deleted',
+  'preference_dependency_changed',
+  'history_watermark_changed',
+  'catalog_revision_changed',
+  'remediation_obsolete',
+  'dependency_limit_exceeded',
+] as const
+
+export const LEARN_V2_ADMISSION_AUTHORITY_BLOCK_REASONS = [
+  'void_inactive',
+  'folder_unavailable',
+  'blueprint_inactive',
+  'plan_inactive',
+  'content_unpinned',
+  'rubric_invalid',
+  'own_evidence_unavailable',
+  'teaching_epoch_mismatch',
+] as const
+
+const learnPrerequisiteMasteryStateValidator = v.union(
+  v.literal('unseen'),
+  v.literal('learning'),
+  v.literal('guided'),
+  v.literal('independent'),
+  v.literal('retained'),
+  v.literal('needs_review'),
+  v.literal('blocked'),
+  v.literal('provisionally_known'),
+)
+
+export const learnPrerequisiteBlockerValidator = v.object({
+  objectiveId: v.id('learnObjectives'),
+  state: learnPrerequisiteMasteryStateValidator,
+  reason: learnPrerequisiteBlockReasonValidator,
+})
+
+export const learnCompactWorkloadBlockReasonValidator = v.union(
+  v.literal('calibration_credit_revoked_restored'),
+  v.literal('calibration_credit_expired'),
+  v.literal('calibration_proof_missing'),
+  v.literal('calibration_proof_mismatch'),
+  v.literal('calibration_scope_mismatch'),
+  v.literal('calibration_item_count_invalid'),
+  v.literal('calibration_contract_unverified'),
+  v.literal('calibration_score_below_threshold'),
+  v.literal('calibration_assisted_or_unknown'),
+  v.literal('calibration_prior_exposure'),
+  v.literal('calibration_validity_not_valid'),
+  v.literal('calibration_evidence_or_rubric_changed'),
+  v.literal('mastery_state_not_provisional'),
+  v.literal('scheduling_priority_remediation'),
+  v.literal('ordinary_teaching_already_started'),
+  v.literal('mastery_supersedes_calibration'),
+  v.literal('compact_workload_not_qualified'),
+)
+
+export const learnStaleBriefBlockReasonValidator = v.union(
+  v.literal('brief_snapshot_missing'),
+  v.literal('brief_snapshot_mismatch'),
+  v.literal('snapshot_invalidated'),
+  v.literal('authority_changed'),
+  v.literal('source_dependency_changed'),
+  v.literal('source_dependency_purged'),
+  v.literal('response_dependency_purged'),
+  v.literal('content_dependency_changed'),
+  v.literal('thread_dependency_deleted'),
+  v.literal('preference_dependency_changed'),
+  v.literal('history_watermark_changed'),
+  v.literal('catalog_revision_changed'),
+  v.literal('remediation_obsolete'),
+  v.literal('dependency_limit_exceeded'),
+)
+
+export const learnAdmissionAuthorityBlockReasonValidator = v.union(
+  v.literal('void_inactive'),
+  v.literal('folder_unavailable'),
+  v.literal('blueprint_inactive'),
+  v.literal('plan_inactive'),
+  v.literal('content_unpinned'),
+  v.literal('rubric_invalid'),
+  v.literal('own_evidence_unavailable'),
+  v.literal('teaching_epoch_mismatch'),
+)
+
+export const learnPrerequisiteReadinessBlockedValidator = v.object({
+  status: v.literal('blocked'),
+  code: v.literal('prerequisites_not_ready'),
+  predicateVersion: v.literal(LEARN_V2_PREREQUISITE_READINESS_VERSION),
+  studySessionId: v.id('studySessions'),
+  blueprintRevisionId: v.id('learnBlueprintRevisions'),
+  blockingPrerequisites: v.array(learnPrerequisiteBlockerValidator),
+  canRetryGeneration: v.literal(false),
+})
+
+export const learnPrerequisiteReadinessGraphInvalidValidator = v.object({
+  status: v.literal('blocked'),
+  code: v.literal('prerequisite_graph_invalid'),
+  predicateVersion: v.literal(LEARN_V2_PREREQUISITE_READINESS_VERSION),
+  studySessionId: v.id('studySessions'),
+  blueprintRevisionId: v.id('learnBlueprintRevisions'),
+  blockingPrerequisites: v.array(learnPrerequisiteBlockerValidator),
+  graphReasonCodes: v.array(learnPrerequisiteGraphInvalidReasonValidator),
+  canRetryGeneration: v.literal(false),
+})
+
+export const learnCompactWorkloadBlockedValidator = v.object({
+  status: v.literal('blocked'),
+  code: v.literal('compact_workload_invalid'),
+  predicateVersion: v.literal(LEARN_V2_PREREQUISITE_READINESS_VERSION),
+  studySessionId: v.id('studySessions'),
+  blueprintRevisionId: v.id('learnBlueprintRevisions'),
+  blockingPrerequisites: v.array(learnPrerequisiteBlockerValidator),
+  reasonCodes: v.array(learnCompactWorkloadBlockReasonValidator),
+  canRetryGeneration: v.literal(false),
+})
+
+export const learnStaleBriefBlockedValidator = v.object({
+  status: v.literal('blocked'),
+  code: v.literal('stale_brief_input'),
+  predicateVersion: v.literal(LEARN_V2_PREREQUISITE_READINESS_VERSION),
+  studySessionId: v.id('studySessions'),
+  blueprintRevisionId: v.id('learnBlueprintRevisions'),
+  blockingPrerequisites: v.array(learnPrerequisiteBlockerValidator),
+  staleReasonCodes: v.array(learnStaleBriefBlockReasonValidator),
+  canRetryGeneration: v.literal(false),
+})
+
+export const learnAdmissionAuthorityBlockedValidator = v.object({
+  status: v.literal('blocked'),
+  code: v.literal('admission_authority_invalid'),
+  predicateVersion: v.literal(LEARN_V2_PREREQUISITE_READINESS_VERSION),
+  studySessionId: v.id('studySessions'),
+  blueprintRevisionId: v.id('learnBlueprintRevisions'),
+  blockingPrerequisites: v.array(learnPrerequisiteBlockerValidator),
+  authorityReasonCodes: v.array(learnAdmissionAuthorityBlockReasonValidator),
+  canRetryGeneration: v.literal(false),
+})
+
+export const learnSessionAdmissionBlockValidator = v.union(
+  learnPrerequisiteReadinessBlockedValidator,
+  learnPrerequisiteReadinessGraphInvalidValidator,
+  learnCompactWorkloadBlockedValidator,
+  learnStaleBriefBlockedValidator,
+  learnAdmissionAuthorityBlockedValidator,
+)
+
 export const learnReadinessAncestorProofValidator = v.object({
   objectiveId: v.id('learnObjectives'),
   state: v.union(v.literal('independent'), v.literal('retained')),
@@ -68,8 +258,12 @@ export const learnReadinessSnapshotEvidenceStatusValidator = v.union(
 
 export type LearnPrerequisiteBlockReason = Infer<typeof learnPrerequisiteBlockReasonValidator>
 export type LearnPrerequisiteGraphInvalidReason = (typeof LEARN_V2_PREREQUISITE_GRAPH_INVALID_REASONS)[number]
+export type LearnCompactWorkloadBlockReason = (typeof LEARN_V2_COMPACT_WORKLOAD_BLOCK_REASONS)[number]
+export type LearnStaleBriefBlockReason = (typeof LEARN_V2_STALE_BRIEF_BLOCK_REASONS)[number]
+export type LearnAdmissionAuthorityBlockReason = (typeof LEARN_V2_ADMISSION_AUTHORITY_BLOCK_REASONS)[number]
 export type LearnReadinessAncestorProof = Infer<typeof learnReadinessAncestorProofValidator>
 export type LearnReadinessSnapshotEvidenceStatus = Infer<typeof learnReadinessSnapshotEvidenceStatusValidator>
+export type LearnSessionAdmissionBlock = Infer<typeof learnSessionAdmissionBlockValidator>
 
 const masteryStateSchema = z.enum([
   'unseen',
@@ -84,6 +278,9 @@ const masteryStateSchema = z.enum([
 
 export const learnPrerequisiteBlockReasonSchema = z.enum(LEARN_V2_PREREQUISITE_BLOCK_REASONS)
 export const learnPrerequisiteGraphInvalidReasonSchema = z.enum(LEARN_V2_PREREQUISITE_GRAPH_INVALID_REASONS)
+export const learnCompactWorkloadBlockReasonSchema = z.enum(LEARN_V2_COMPACT_WORKLOAD_BLOCK_REASONS)
+export const learnStaleBriefBlockReasonSchema = z.enum(LEARN_V2_STALE_BRIEF_BLOCK_REASONS)
+export const learnAdmissionAuthorityBlockReasonSchema = z.enum(LEARN_V2_ADMISSION_AUTHORITY_BLOCK_REASONS)
 
 export const learnPrerequisiteBlockerSchema = z.strictObject({
   objectiveId: learnIdSchema<'learnObjectives'>(),
@@ -143,6 +340,7 @@ export const learnPrerequisiteProofEvidenceSchema = z.strictObject({
   sourceSnapshotIds: z.array(learnIdSchema<'learnSourceSnapshots'>()).max(256),
   proofSource: z.enum(['readiness_pointer', 'legacy_last_attempt']),
   proofRevision: learnRevisionSchema,
+  masteryAwarding: z.boolean().optional(),
 })
 
 export const learnAncestorReadinessRecordSchema = z.strictObject({
@@ -204,6 +402,47 @@ export const learnPrerequisiteReadinessResultSchema = z.union([
   learnPrerequisiteReadinessReadySchema,
   learnPrerequisiteReadinessBlockedSchema,
   learnPrerequisiteReadinessGraphInvalidSchema,
+])
+
+export const learnCompactWorkloadBlockedSchema = z.strictObject({
+  status: z.literal('blocked'),
+  code: z.literal('compact_workload_invalid'),
+  predicateVersion: z.literal(LEARN_V2_PREREQUISITE_READINESS_VERSION),
+  studySessionId: learnIdSchema<'studySessions'>(),
+  blueprintRevisionId: learnIdSchema<'learnBlueprintRevisions'>(),
+  blockingPrerequisites: z.array(learnPrerequisiteBlockerSchema).max(0),
+  reasonCodes: z.array(learnCompactWorkloadBlockReasonSchema).min(1).max(16),
+  canRetryGeneration: z.literal(false),
+})
+
+export const learnStaleBriefBlockedSchema = z.strictObject({
+  status: z.literal('blocked'),
+  code: z.literal('stale_brief_input'),
+  predicateVersion: z.literal(LEARN_V2_PREREQUISITE_READINESS_VERSION),
+  studySessionId: learnIdSchema<'studySessions'>(),
+  blueprintRevisionId: learnIdSchema<'learnBlueprintRevisions'>(),
+  blockingPrerequisites: z.array(learnPrerequisiteBlockerSchema).max(0),
+  staleReasonCodes: z.array(learnStaleBriefBlockReasonSchema).min(1).max(16),
+  canRetryGeneration: z.literal(false),
+})
+
+export const learnAdmissionAuthorityBlockedSchema = z.strictObject({
+  status: z.literal('blocked'),
+  code: z.literal('admission_authority_invalid'),
+  predicateVersion: z.literal(LEARN_V2_PREREQUISITE_READINESS_VERSION),
+  studySessionId: learnIdSchema<'studySessions'>(),
+  blueprintRevisionId: learnIdSchema<'learnBlueprintRevisions'>(),
+  blockingPrerequisites: z.array(learnPrerequisiteBlockerSchema).max(0),
+  authorityReasonCodes: z.array(learnAdmissionAuthorityBlockReasonSchema).min(1).max(16),
+  canRetryGeneration: z.literal(false),
+})
+
+export const learnSessionAdmissionBlockSchema = z.union([
+  learnPrerequisiteReadinessBlockedSchema,
+  learnPrerequisiteReadinessGraphInvalidSchema,
+  learnCompactWorkloadBlockedSchema,
+  learnStaleBriefBlockedSchema,
+  learnAdmissionAuthorityBlockedSchema,
 ])
 
 export const learnPrerequisiteAdmissionUnavailableSchema = z.strictObject({
@@ -444,7 +683,13 @@ export function evaluatePrerequisiteReadiness(
         && proof.attemptId === record.lastAttemptId
         && proof.proofSource === 'legacy_last_attempt')
 
-    const qualifyingAttemptKind = proof.kind === 'independent_application' || proof.kind === 'retained_transfer'
+    const qualifyingAttemptKind = (
+      (proof.kind === 'independent_application' || proof.kind === 'retained_transfer')
+      && proof.masteryAwarding !== false
+    ) || (
+      proof.kind === 'measurement_delayed'
+      && proof.masteryAwarding === true
+    )
     const proofScopeMatches = proof.blueprintRevisionId === value.blueprintRevisionId && proof.objectiveId === objectiveId
     const proofQualified = pointerMatches
       && proofScopeMatches

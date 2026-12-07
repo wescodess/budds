@@ -25,6 +25,16 @@ import {
 } from './lib/learnV2AssessmentDisclosure'
 import { assessmentDeliveryValidator } from './lib/learnV2PublicContract'
 import { sanitizePublicSourceLocator } from './lib/learnV2SourceSanitization'
+import { learnSessionAdmissionBlockValidator, type LearnSessionAdmissionBlock } from '../shared/learn-v2-prerequisites'
+import { isPendingMeasurementCheckDelivery } from './learnV2Today'
+import {
+  evaluateSessionAdmissionForOwner,
+  isAdmittedSessionContinuationValid,
+  isMeasurementOnlySession,
+  readSessionPrerequisiteReadiness,
+  resolveEffectiveSessionDurationMinutes,
+} from './lib/learnV2PrerequisiteReadiness'
+import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
 
 const MAX_VOIDS = 32
 const fixedCheckSummary = v.object({ ...sessionSummary.fields, assessmentPurpose: v.union(v.literal('measurement_delayed'), v.literal('measurement_cold')),
@@ -394,7 +404,8 @@ export const getSessionCandidate = query({
     scheduledStartAt: v.number(), scheduledEndAt: v.optional(v.number()), timezone: v.optional(v.string()),
     assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),
     objective: v.object({ title: v.string(), capability: v.optional(v.string()), estimatedMinutes: v.union(v.number(), v.null()) }),
-    plan: v.object({ recordRevision: v.number() }), blueprint: v.object({ recordRevision: v.number() }), content: v.union(v.object({ revision: v.number() }), v.null()) }), v.null()),
+    plan: v.object({ recordRevision: v.number() }), blueprint: v.object({ recordRevision: v.number() }), content: v.union(v.object({ revision: v.number() }), v.null()),
+    readiness: v.optional(learnSessionAdmissionBlockValidator) }), v.null()),
   handler: async (ctx, args) => await withLearnReadBudget(ctx, async ctx => {
     const userId = await requireLearnV2QueryAccess(ctx)
     const owned = await ownedVoid(ctx, userId, args.learningVoidId)
@@ -421,15 +432,80 @@ export const getSessionCandidate = query({
     const content = session.status === 'in_progress' && session.startedSessionContentRevision !== undefined
       ? await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id).eq('revision', session.startedSessionContentRevision!)).unique()
       : await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id)).order('desc').first()
-    const contentIsPinned = content?.status === 'published'
+    const contentIsPinned = Boolean(content?.status === 'published'
       && isLegacyTeachingAllowed([content.teachingExecutionRef])
       && content.studyPlanRevisionId === plan._id
       && content.blueprintRevisionId === blueprint._id
       && content.objectiveId === objective._id
       && (session.status !== 'in_progress'
-        || session.startedSessionContentId === content._id && session.startedSessionContentRevision === content.revision)
-    const admission = contentIsPinned && observedTodayAdmission(ctx, userId, args)
-    return { status: session.status, studySessionId: session._id, sessionRevision: session.revision, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt, timezone: session.timezone, objective: { title: objective.title, capability: objective.capability, estimatedMinutes: objective.estimatedMinutes ?? null }, plan: { recordRevision: authority.recordRevision ?? 1 }, blueprint: { recordRevision: blueprint.recordRevision }, content: contentIsPinned ? { revision: content.revision } : null,
+        || session.startedSessionContentId === content._id && session.startedSessionContentRevision === content.revision))
+    const phaseDEnabled = isPhaseDProgressionEnabled('today')
+    let exposeContent = contentIsPinned
+    let readinessBlock: LearnSessionAdmissionBlock | undefined
+    const pendingMeasurementCheck = phaseDEnabled && !isMeasurementOnlySession(session)
+      && LEARN_MEASUREMENT_CAPABILITIES.responses
+      && await isPendingMeasurementCheckDelivery(ctx, userId, {
+        session,
+        blueprint,
+        objective,
+        plan,
+        learningVoid: owned.row,
+      })
+    if (phaseDEnabled && !isMeasurementOnlySession(session) && !pendingMeasurementCheck) {
+      if (session.status === 'ready') {
+        if (contentIsPinned && content) {
+          const studyPlan = await ctx.db.get(plan.studyPlanId)
+          if (!studyPlan || studyPlan.userId !== userId) return null
+          const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+            flow: 'today',
+            learningVoid: owned.row,
+            blueprintRevision: blueprint,
+            studyPlan,
+            studyPlanRevision: plan,
+            studySession: session,
+            primaryObjective: objective,
+            sessionContent: content,
+            expectedTeachingExecutionRef: session.teachingExecutionRef,
+          })
+          if (admission.status === 'blocked') {
+            exposeContent = false
+            readinessBlock = admission.block
+          }
+        }
+        else {
+          const prereq = await readSessionPrerequisiteReadiness(ctx, userId, {
+            studySessionId: session._id,
+            learningVoidId: owned.row._id,
+            blueprintRevisionId: blueprint._id,
+            primaryObjectiveId: objective._id,
+            expectedTeachingExecutionRef: session.teachingExecutionRef,
+          })
+          if (prereq.readiness.status !== 'ready') {
+            exposeContent = false
+            readinessBlock = prereq.readiness
+          }
+        }
+      }
+      else if (session.status === 'in_progress' && contentIsPinned && content) {
+        const studyPlan = await ctx.db.get(plan.studyPlanId)
+        if (!studyPlan || !await isAdmittedSessionContinuationValid(ctx, userId, {
+          learningVoid: owned.row,
+          blueprintRevision: blueprint,
+          studyPlan,
+          studyPlanRevision: plan,
+          studySession: session,
+          sessionContent: content,
+        })) {
+          exposeContent = false
+        }
+      }
+    }
+    const projectedEstimatedMinutes = phaseDEnabled
+      ? resolveEffectiveSessionDurationMinutes(session, objective)
+      : (objective.estimatedMinutes ?? null)
+    const admission = exposeContent && observedTodayAdmission(ctx, userId, args)
+    return { status: session.status, studySessionId: session._id, sessionRevision: session.revision, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt, timezone: session.timezone, objective: { title: objective.title, capability: objective.capability, estimatedMinutes: projectedEstimatedMinutes }, plan: { recordRevision: authority.recordRevision ?? 1 }, blueprint: { recordRevision: blueprint.recordRevision }, content: exposeContent && content ? { revision: content.revision } : null,
+      ...(readinessBlock ? { readiness: readinessBlock } : {}),
       ...(admission && !admission.canvasThreadId && admission.opportunityId === session.assessmentOpportunityId
         ? { assessmentOpportunityId: admission.opportunityId } : {}) }
   }, null),

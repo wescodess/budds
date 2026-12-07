@@ -54,11 +54,20 @@ import { matchesLegacyFingerprint, privacyDigest } from "./lib/learnV2ResponsePr
 import { isTestOnlyMeasurementSession, measurementCanonical, publishInstructionalSessionCases, sessionMeasurementScope, validatedSessionMeasurement } from "./lib/learnV2MeasurementItems";
 import { LEARN_MEASUREMENT_CAPABILITIES } from "../shared/learn-v2-measurement-storage-manifest";
 import { isFrozenTodayCanvasAssignment, todayCanvasChecksEnabled } from "../shared/learn-v2-today-check";
-import { closeUnplayableTodayChecks, prepareTodayLesson, resolveTodayAssessment, resolveTodayLesson, todayAssessmentSummary, type TodayAssessment, type TodayLesson } from './learnV2Today';
+import { closeUnplayableTodayChecks, canEnrollTodayMeasurementColdCheck, prepareTodayLesson, resolveTodayAssessment, resolveTodayLesson, todayAssessmentSummary, type TodayAssessment, type TodayLesson } from './learnV2Today';
 import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentForOwner } from './lib/learnV2AssessmentDelivery';
 import { recordLearnMeasurementInstructionForOwner } from './lib/learnV2Measurement';
 import { getLearnResponseStateForOwner } from './lib/learnV2Responses';
 import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady';
+import {
+  evaluateSessionAdmissionForOwner,
+  isAdmittedSessionContinuationValid,
+  isMeasurementOnlyPurpose,
+  persistAdmittedSessionFacts,
+  type SessionAdmissionEvaluation,
+} from './lib/learnV2PrerequisiteReadiness';
+import type { LearnSessionAdmissionBlock } from '../shared/learn-v2-prerequisites';
+import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement';
 import { assessmentCasesForPair, createArtifactLineageReadContext, normalizedInstructionalCaseFingerprints, pilotLessonEvidenceStatus, readPilotSessionProofs, registerEqualGroupsSession } from './lib/learnV2ArtifactLineage';
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy';
 import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution, renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack';
@@ -297,7 +306,16 @@ async function todayAssessmentEnvelope(ctx: QueryCtx | MutationCtx, userId: stri
 
 type TodayContentGate =
   | { kind: 'ordinary', lesson: TodayLesson | null, pilotScoped?: true }
-  | { kind: 'withheld', value: Awaited<ReturnType<typeof todayAssessmentEnvelope>> }
+  | {
+    kind: 'withheld'
+    value:
+      | Awaited<ReturnType<typeof todayAssessmentEnvelope>>
+      | (LearnSessionAdmissionBlock & {
+        blocks: Doc<'sessionContentBlocks'>[]
+        claims: Doc<'sessionContentClaims'>[]
+        supports: Array<Omit<Doc<'learnClaimSupports'>, 'sourceExcerptId'>>
+      })
+  }
   | { kind: 'teach', userId: string, content: Doc<'sessionContent'>, assessment: TeachAssessment, lesson: TodayLesson, pilotScoped?: true };
 
 async function todayContentGate(ctx: QueryCtx | MutationCtx, studySessionId: Id<'studySessions'>, delivery: boolean): Promise<TodayContentGate> {
@@ -314,10 +332,133 @@ async function todayContentGate(ctx: QueryCtx | MutationCtx, studySessionId: Id<
   if (assessment.kind === 'ordinary') return { kind: 'ordinary', lesson, pilotScoped: session.pilotScoped };
   const plan = await ctx.db.get(session.studyPlanRevisionId);
   if (!isLegacyTeachingAllowed([session.teachingExecutionRef, plan?.teachingExecutionRef])) return { kind: 'withheld', value: null };
+  const learningVoid = plan ? await ctx.db.get(plan.learningVoidId) : null;
+  const blueprint = plan?.blueprintRevisionId ? await ctx.db.get(plan.blueprintRevisionId) : null;
   if (plan) {
-    const learningVoid = await ctx.db.get(plan.learningVoidId);
-    const blueprint = plan.blueprintRevisionId ? await ctx.db.get(plan.blueprintRevisionId) : null;
     if (!isLegacyTeachingAllowed([learningVoid?.teachingExecutionRef, blueprint?.teachingExecutionRef])) return { kind: 'withheld', value: null };
+  }
+  if (isPhaseDProgressionEnabled('today')) {
+    if (assessment.kind === 'check' && !isMeasurementOnlyPurpose(assessment.opportunity.purpose.kind)) {
+      const remotePins = assessment.opportunity.contextPins.kind === 'session'
+        && assessment.opportunity.contextPins.studySessionId !== session._id
+        ? assessment.opportunity.contextPins
+        : null;
+      const checkSession = remotePins
+        ? await getLearnSession(ctx, remotePins.studySessionId)
+        : session;
+      const checkContent = remotePins
+        ? await ctx.db.get(remotePins.sessionContentId)
+        : await todaySessionContentRow(ctx, userId, session);
+      const checkPlan = remotePins
+        ? (checkSession ? await ctx.db.get(checkSession.studyPlanRevisionId) : null)
+        : plan;
+      const checkStable = checkPlan ? await ctx.db.get(checkPlan.studyPlanId) : null;
+      const checkVoid = remotePins
+        ? (checkPlan ? await ctx.db.get(checkPlan.learningVoidId) : null)
+        : learningVoid;
+      const checkBlueprint = remotePins
+        ? (checkPlan?.blueprintRevisionId ? await ctx.db.get(checkPlan.blueprintRevisionId) : null)
+        : blueprint;
+      const checkObjective = checkSession ? await ctx.db.get(checkSession.primaryObjectiveId) : null;
+      if (
+        !checkSession || !checkContent || !checkPlan || !checkStable || !checkVoid || !checkBlueprint || !checkObjective
+        || checkSession.userId !== userId || checkContent.userId !== userId || checkPlan.userId !== userId
+        || checkStable.userId !== userId || checkVoid.userId !== userId || checkBlueprint.userId !== userId
+        || checkObjective.userId !== userId || checkObjective.blueprintRevisionId !== checkBlueprint._id
+      ) {
+        return { kind: 'withheld', value: null };
+      }
+      if (checkSession.status === 'ready') {
+        const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+          flow: assessment.flow === 'canvas' ? 'canvas' : 'today',
+          learningVoid: checkVoid,
+          blueprintRevision: checkBlueprint,
+          studyPlan: checkStable,
+          studyPlanRevision: checkPlan,
+          studySession: checkSession,
+          primaryObjective: checkObjective,
+          sessionContent: checkContent,
+          expectedTeachingExecutionRef: checkSession.teachingExecutionRef,
+        });
+        if (admission.status === 'blocked') {
+          return {
+            kind: 'withheld',
+            value: {
+              ...admission.block,
+              blocks: [] as Doc<'sessionContentBlocks'>[],
+              claims: [] as Doc<'sessionContentClaims'>[],
+              supports: [] as Array<Omit<Doc<'learnClaimSupports'>, 'sourceExcerptId'>>,
+            },
+          };
+        }
+      }
+      else if (checkSession.status === 'in_progress') {
+        if (!await isAdmittedSessionContinuationValid(ctx, userId, {
+          learningVoid: checkVoid,
+          blueprintRevision: checkBlueprint,
+          studyPlan: checkStable,
+          studyPlanRevision: checkPlan,
+          studySession: checkSession,
+          sessionContent: checkContent,
+        })) {
+          return { kind: 'withheld', value: null };
+        }
+      }
+    }
+    else if (assessment.kind === 'unprepared' && plan && learningVoid && blueprint) {
+      const objective = await ctx.db.get(session.primaryObjectiveId);
+      const stable = await ctx.db.get(plan.studyPlanId);
+      const content = await todaySessionContentRow(ctx, userId, session);
+      if (
+        objective && stable && content
+        && objective.userId === userId && objective.blueprintRevisionId === blueprint._id
+        && stable.userId === userId
+        && !await canEnrollTodayMeasurementColdCheck(ctx, userId, {
+          session,
+          blueprint,
+          objective,
+          plan,
+          learningVoid,
+        })
+      ) {
+        if (session.status === 'ready') {
+          const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+            flow: 'today',
+            learningVoid,
+            blueprintRevision: blueprint,
+            studyPlan: stable,
+            studyPlanRevision: plan,
+            studySession: session,
+            primaryObjective: objective,
+            sessionContent: content,
+            expectedTeachingExecutionRef: session.teachingExecutionRef,
+          });
+          if (admission.status === 'blocked') {
+            return {
+              kind: 'withheld',
+              value: {
+                ...admission.block,
+                blocks: [] as Doc<'sessionContentBlocks'>[],
+                claims: [] as Doc<'sessionContentClaims'>[],
+                supports: [] as Array<Omit<Doc<'learnClaimSupports'>, 'sourceExcerptId'>>,
+              },
+            };
+          }
+        }
+        else if (session.status === 'in_progress') {
+          if (!await isAdmittedSessionContinuationValid(ctx, userId, {
+            learningVoid,
+            blueprintRevision: blueprint,
+            studyPlan: stable,
+            studyPlanRevision: plan,
+            studySession: session,
+            sessionContent: content,
+          })) {
+            return { kind: 'withheld', value: null };
+          }
+        }
+      }
+    }
   }
   if (assessment.kind !== 'teach') return { kind: 'withheld', value: await todayAssessmentEnvelope(ctx, userId, session, assessment) };
   const content = await todaySessionContentRow(ctx, userId, session);
@@ -2642,9 +2783,32 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
       || await hasRevokedPilotEvidence(ctx, userId, learningVoid._id)))
       throw new LearnSessionContentInputError("Study session is not ready");
     if (inPilot) ctx = await withPilotMembership(ctx, userId, learningVoid._id);
+    const phaseDEnabled = isPhaseDProgressionEnabled('today');
     const lesson = LEARN_MEASUREMENT_CAPABILITIES.responses ? await resolveTodayLesson(ctx, userId, session) : null;
     const resolved = lesson?.assessment ?? null;
-    if (lesson && !isTestOnlyMeasurementSession(session)) await closeUnplayableTodayChecks(ctx, userId, lesson);
+    const fingerprint = sessionStartFingerprint(args);
+    let precheckedPrior: Doc<'learnPlanCommandReceipts'> | null | undefined;
+    let admittedEvaluation: Extract<SessionAdmissionEvaluation, { status: 'ready' }> | null = null;
+    let pendingColdCheck = false;
+    if (phaseDEnabled && resolved?.kind === 'unprepared') {
+      const precheckObjective = await ctx.db.get(session.primaryObjectiveId);
+      if (precheckObjective && precheckObjective.userId === userId && precheckObjective.blueprintRevisionId === blueprint._id) {
+        pendingColdCheck = await canEnrollTodayMeasurementColdCheck(ctx, userId, {
+          session,
+          blueprint,
+          objective: precheckObjective,
+          plan,
+          learningVoid,
+        });
+      }
+    }
+    if (
+      lesson
+      && !isTestOnlyMeasurementSession(session)
+      && (!phaseDEnabled || (resolved?.kind === 'check' && isMeasurementOnlyPurpose(resolved.opportunity.purpose.kind)))
+    ) {
+      await closeUnplayableTodayChecks(ctx, userId, lesson);
+    }
     if (resolved && resolved.kind !== 'ordinary') {
       if (!Number.isSafeInteger(args.expectedSessionRevision) || args.expectedSessionRevision < 1
         || !Number.isSafeInteger(args.expectedContentRevision) || args.expectedContentRevision < 1) throw new LearnSessionContentInputError('Expected session revision is invalid');
@@ -2663,13 +2827,130 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
       const timezone = session.timezone ?? plan.timezone ?? 'UTC';
       if (session.scheduledStartAt > now && localDateAt(session.scheduledStartAt, timezone) !== localDateAt(now, timezone)) throw new LearnSessionContentInputError('Study session is not scheduled for today');
       if (session.scheduledEndAt !== undefined && session.scheduledEndAt < now) throw new LearnSessionContentInputError('Study session window has expired');
-      const assessment = lesson?.own.kind === 'unprepared' && resolved.kind !== 'blocked' ? await prepareTodayLesson(ctx, userId, session, args.entryPoint ?? 'today') : resolved;
+      if (phaseDEnabled && resolved.kind === 'unprepared' && !pendingColdCheck) {
+        precheckedPrior = await ctx.db
+          .query("learnPlanCommandReceipts")
+          .withIndex("by_userId_and_idempotencyKey", (q) =>
+            q.eq("userId", userId).eq("idempotencyKey", args.idempotencyKey),
+          )
+          .unique();
+        if (!precheckedPrior) {
+          if (session.status !== 'ready' || session.revision !== args.expectedSessionRevision) {
+            throw new LearnSessionContentInputError("Study session is not ready");
+          }
+          const unpreparedObjective = await ctx.db.get(session.primaryObjectiveId);
+          if (!unpreparedObjective || unpreparedObjective.userId !== userId || unpreparedObjective.blueprintRevisionId !== blueprint._id) {
+            throw new LearnSessionContentInputError("Active Blueprint pointer is unavailable");
+          }
+          const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+            flow: 'today',
+            learningVoid,
+            blueprintRevision: blueprint,
+            studyPlan: stable,
+            studyPlanRevision: plan,
+            studySession: session,
+            primaryObjective: unpreparedObjective,
+            sessionContent: content,
+            expectedTeachingExecutionRef: session.teachingExecutionRef,
+            now,
+          });
+          if (admission.status === 'blocked') return admission.block;
+          admittedEvaluation = admission;
+          if (lesson) {
+            await closeUnplayableTodayChecks(ctx, userId, lesson);
+          }
+        }
+      }
+      const assessment = lesson?.own.kind === 'unprepared' && resolved.kind !== 'blocked' && !precheckedPrior
+        ? await prepareTodayLesson(ctx, userId, session, args.entryPoint ?? 'today')
+        : resolved;
       const receipt = (current: Exclude<TodayAssessment, { kind: 'ordinary' }>, reasonCode?: string,
         deliveryGrant: Awaited<ReturnType<typeof grantLearnAssessmentDeliveryForOwner>> | null = null) => ({ status: 'assessment' as const,
         sessionContentId: content._id, sessionContentRevision: content.revision, assessment: todayAssessmentSummary(current, reasonCode), deliveryGrant });
-      if (assessment.kind === 'blocked' || assessment.kind === 'unprepared') return receipt(assessment);
+      if (!precheckedPrior && (assessment.kind === 'blocked' || assessment.kind === 'unprepared')) return receipt(assessment);
       if (assessment.kind === 'check') {
         const opportunity = assessment.opportunity;
+        let admittedCheckEvaluation: Extract<SessionAdmissionEvaluation, { status: 'ready' }> | null = null;
+        let admittedCheckTarget: {
+          session: Doc<'studySessions'>
+          content: Doc<'sessionContent'>
+          plan: Doc<'studyPlanRevisions'>
+          stable: Doc<'studyPlans'>
+          learningVoid: Doc<'learningVoids'>
+          blueprint: Doc<'learnBlueprintRevisions'>
+        } | null = null;
+        if (phaseDEnabled && !isMeasurementOnlyPurpose(opportunity.purpose.kind)) {
+          const remotePins = opportunity.contextPins.kind === 'session'
+            && opportunity.contextPins.studySessionId !== session._id
+            ? opportunity.contextPins
+            : null;
+          const checkSession = remotePins
+            ? await getLearnSession(ctx, remotePins.studySessionId)
+            : session;
+          const checkContent = remotePins
+            ? await ctx.db.get(remotePins.sessionContentId)
+            : content;
+          const checkPlan = remotePins
+            ? (checkSession ? await ctx.db.get(checkSession.studyPlanRevisionId) : null)
+            : plan;
+          const checkStable = remotePins
+            ? (checkPlan ? await ctx.db.get(checkPlan.studyPlanId) : null)
+            : stable;
+          const checkVoid = remotePins
+            ? (checkPlan ? await ctx.db.get(checkPlan.learningVoidId) : null)
+            : learningVoid;
+          const checkBlueprint = remotePins
+            ? (checkPlan?.blueprintRevisionId ? await ctx.db.get(checkPlan.blueprintRevisionId) : null)
+            : blueprint;
+          const checkObjective = checkSession ? await ctx.db.get(checkSession.primaryObjectiveId) : null;
+          if (
+            !checkSession || !checkContent || !checkPlan || !checkStable || !checkVoid || !checkBlueprint || !checkObjective
+            || checkSession.userId !== userId || checkContent.userId !== userId || checkPlan.userId !== userId
+            || checkStable.userId !== userId || checkVoid.userId !== userId || checkBlueprint.userId !== userId
+            || checkObjective.userId !== userId || checkObjective.blueprintRevisionId !== checkBlueprint._id
+          ) {
+            throw new LearnSessionContentInputError('Study session is not ready');
+          }
+          if (checkSession.status === 'ready') {
+            const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+              flow: assessment.flow === 'canvas' ? 'canvas' : 'today',
+              learningVoid: checkVoid,
+              blueprintRevision: checkBlueprint,
+              studyPlan: checkStable,
+              studyPlanRevision: checkPlan,
+              studySession: checkSession,
+              primaryObjective: checkObjective,
+              sessionContent: checkContent,
+              expectedTeachingExecutionRef: checkSession.teachingExecutionRef,
+              now,
+            });
+            if (admission.status === 'blocked') return admission.block;
+            admittedCheckEvaluation = admission;
+            admittedCheckTarget = {
+              session: checkSession,
+              content: checkContent,
+              plan: checkPlan,
+              stable: checkStable,
+              learningVoid: checkVoid,
+              blueprint: checkBlueprint,
+            };
+            if (lesson && !isTestOnlyMeasurementSession(session)) {
+              await closeUnplayableTodayChecks(ctx, userId, lesson);
+            }
+          }
+          else if (checkSession.status === 'in_progress') {
+            if (!await isAdmittedSessionContinuationValid(ctx, userId, {
+              learningVoid: checkVoid,
+              blueprintRevision: checkBlueprint,
+              studyPlan: checkStable,
+              studyPlanRevision: checkPlan,
+              studySession: checkSession,
+              sessionContent: checkContent,
+            })) {
+              throw new LearnSessionContentInputError('Study session is not ready');
+            }
+          }
+        }
         if (assessment.flow === 'canvas') return { ...receipt(assessment),
           sessionContentId: opportunity.contextPins.kind === 'session' ? opportunity.contextPins.sessionContentId : content._id,
           sessionContentRevision: opportunity.contextPins.kind === 'session' ? opportunity.contextPins.contentRevision : content.revision };
@@ -2682,8 +2963,26 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
             expectedRevision: opportunity.revision, idempotencyKey: (await privacyDigest(args.idempotencyKey)).slice(7), flow: 'today' });
         if (grant.status === 'granted' && session.status === 'ready' && opportunity.contextPins.kind === 'session'
           && opportunity.contextPins.studySessionId === session._id) {
+          let admittedCheckSnapshotId: Id<'learnReadinessSnapshots'> | undefined;
+          if (admittedCheckEvaluation && admittedCheckTarget && admittedCheckTarget.session._id === session._id) {
+            const persisted = await persistAdmittedSessionFacts(ctx, userId, {
+              learningVoid: admittedCheckTarget.learningVoid,
+              blueprintRevision: admittedCheckTarget.blueprint,
+              studyPlanId: admittedCheckTarget.stable._id,
+              studyPlanRevisionId: admittedCheckTarget.plan._id,
+              studySession: admittedCheckTarget.session,
+              sessionContent: admittedCheckTarget.content,
+              graphDigest: admittedCheckEvaluation.graphDigest,
+              observedAncestors: admittedCheckEvaluation.observedAncestors,
+              sourceSnapshotIds: admittedCheckEvaluation.sourceSnapshotIds,
+              ...(admittedCheckTarget.session.teachingExecutionRef ? { teachingEpochPin: admittedCheckTarget.session.teachingExecutionRef } : {}),
+              now,
+            });
+            admittedCheckSnapshotId = persisted.snapshotId;
+          }
           await advanceLearnSessionBinding(ctx, session, {
             status: 'in_progress', startedSessionContentId: content._id, startedSessionContentRevision: content.revision,
+            ...(admittedCheckSnapshotId ? { readinessSnapshotId: admittedCheckSnapshotId } : {}),
           }, [opportunity]);
         }
         const current = await resolveTodayAssessment(ctx, userId, session);
@@ -2692,14 +2991,50 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
         return receipt(current.kind === 'ordinary' ? assessment : current, undefined, grant);
       }
       if (assessment.kind === 'teach') {
-        const evidence = await separateTeachingReady(ctx, userId, content, assessment);
-        if (evidence !== true) return receipt(assessment, evidence === 'incomplete' ? SEPARATION_VERIFICATION_INCOMPLETE : 'instructional_holdout_unknown');
-        if (await settleMissedCold(ctx, assessment) === SEPARATION_VERIFICATION_INCOMPLETE) {
-          const current = await ctx.db.get(assessment.opportunity._id);
-          if (!current || ['preparing', 'ready', 'test_open'].includes(current.phase))
-            return receipt({ kind: 'blocked', reasonCode: SEPARATION_VERIFICATION_INCOMPLETE, opportunity: null, state: null });
+        if (phaseDEnabled && precheckedPrior === undefined) {
+          precheckedPrior = await ctx.db
+            .query("learnPlanCommandReceipts")
+            .withIndex("by_userId_and_idempotencyKey", (q) =>
+              q.eq("userId", userId).eq("idempotencyKey", args.idempotencyKey),
+            )
+            .unique();
         }
-        await recordTodayInstruction(ctx, userId, content, assessment);
+        if (!precheckedPrior) {
+          if (phaseDEnabled && !admittedEvaluation) {
+            if (session.status !== 'ready' || session.revision !== args.expectedSessionRevision) {
+              throw new LearnSessionContentInputError("Study session is not ready");
+            }
+            const teachObjective = await ctx.db.get(session.primaryObjectiveId);
+            if (!teachObjective || teachObjective.userId !== userId || teachObjective.blueprintRevisionId !== blueprint._id) {
+              throw new LearnSessionContentInputError("Active Blueprint pointer is unavailable");
+            }
+            const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+              flow: 'today',
+              learningVoid,
+              blueprintRevision: blueprint,
+              studyPlan: stable,
+              studyPlanRevision: plan,
+              studySession: session,
+              primaryObjective: teachObjective,
+              sessionContent: content,
+              expectedTeachingExecutionRef: session.teachingExecutionRef,
+              now,
+            });
+            if (admission.status === 'blocked') return admission.block;
+            admittedEvaluation = admission;
+            if (lesson && resolved.kind === 'teach') {
+              await closeUnplayableTodayChecks(ctx, userId, lesson);
+            }
+          }
+          const evidence = await separateTeachingReady(ctx, userId, content, assessment);
+          if (evidence !== true) return receipt(assessment, evidence === 'incomplete' ? SEPARATION_VERIFICATION_INCOMPLETE : 'instructional_holdout_unknown');
+          if (await settleMissedCold(ctx, assessment) === SEPARATION_VERIFICATION_INCOMPLETE) {
+            const current = await ctx.db.get(assessment.opportunity._id);
+            if (!current || ['preparing', 'ready', 'test_open'].includes(current.phase))
+              return receipt({ kind: 'blocked', reasonCode: SEPARATION_VERIFICATION_INCOMPLETE, opportunity: null, state: null });
+          }
+          await recordTodayInstruction(ctx, userId, content, assessment);
+        }
       }
     }
     if (isTestOnlyMeasurementSession(session)) throw new LearnSessionContentInputError("Assessment delivery is unavailable");
@@ -2711,13 +3046,14 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
         assessment: todayAssessmentSummary({ kind: 'blocked', reasonCode: SEPARATION_VERIFICATION_INCOMPLETE, opportunity: null, state: null }), deliveryGrant: null };
       if (!proofs) await assertPilotGenerationAllowed(ctx, pilotTargets, userId);
     }
-    const fingerprint = sessionStartFingerprint(args);
-    const prior = await ctx.db
-      .query("learnPlanCommandReceipts")
-      .withIndex("by_userId_and_idempotencyKey", (q) =>
-        q.eq("userId", userId).eq("idempotencyKey", args.idempotencyKey),
-      )
-      .unique();
+    const prior = precheckedPrior !== undefined
+      ? precheckedPrior
+      : await ctx.db
+          .query("learnPlanCommandReceipts")
+          .withIndex("by_userId_and_idempotencyKey", (q) =>
+            q.eq("userId", userId).eq("idempotencyKey", args.idempotencyKey),
+          )
+          .unique();
     if (prior) {
       if (!isLegacyTeachingAllowed([prior.teachingExecutionRef]))
         return { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const };
@@ -2728,11 +3064,31 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
         throw new LearnSessionContentInputError(
           "Idempotency key was already used for a different request",
         );
-      return JSON.parse(prior.response) as {
+      const saved = JSON.parse(prior.response) as {
         status: "in_progress";
         sessionContentId: Id<"sessionContent">;
         sessionContentRevision: number;
       };
+      if (phaseDEnabled) {
+        const replayContent = await ctx.db.get(saved.sessionContentId);
+        if (
+          !replayContent
+          || saved.sessionContentRevision !== args.expectedContentRevision
+          || !await isAdmittedSessionContinuationValid(ctx, userId, {
+            learningVoid,
+            blueprintRevision: blueprint,
+            studyPlan: stable,
+            studyPlanRevision: plan,
+            studySession: session,
+            sessionContent: replayContent,
+            expectedContentId: saved.sessionContentId,
+            expectedContentRevision: saved.sessionContentRevision,
+          })
+        ) {
+          throw new LearnSessionContentInputError("Study session is not ready");
+        }
+      }
+      return saved;
     }
     if (
       session.status !== "ready" ||
@@ -2770,11 +3126,52 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
       : null;
     if (adaptive && !isLegacyTeachingAllowed([adaptive.thread.teachingExecutionRef, adaptive.activity.teachingExecutionRef], { surface: 'canvas' }))
       return { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const };
+    let admittedSnapshotId: Id<'learnReadinessSnapshots'> | undefined;
+    if (phaseDEnabled) {
+      if (!admittedEvaluation) {
+        const objective = await ctx.db.get(session.primaryObjectiveId);
+        if (!objective || objective.userId !== userId || objective.blueprintRevisionId !== blueprint._id) {
+          throw new LearnSessionContentInputError("Active Blueprint pointer is unavailable");
+        }
+        const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+          flow: 'today',
+          learningVoid,
+          blueprintRevision: blueprint,
+          studyPlan: stable,
+          studyPlanRevision: plan,
+          studySession: session,
+          primaryObjective: objective,
+          sessionContent: content,
+          expectedTeachingExecutionRef: session.teachingExecutionRef,
+          now,
+        });
+        if (admission.status === 'blocked') return admission.block;
+        admittedEvaluation = admission;
+      }
+      if (lesson && resolved?.kind === 'ordinary') {
+        await closeUnplayableTodayChecks(ctx, userId, lesson);
+      }
+      const persisted = await persistAdmittedSessionFacts(ctx, userId, {
+        learningVoid,
+        blueprintRevision: blueprint,
+        studyPlanId: stable._id,
+        studyPlanRevisionId: plan._id,
+        studySession: session,
+        sessionContent: content,
+        graphDigest: admittedEvaluation.graphDigest,
+        observedAncestors: admittedEvaluation.observedAncestors,
+        sourceSnapshotIds: admittedEvaluation.sourceSnapshotIds,
+        ...(session.teachingExecutionRef ? { teachingEpochPin: session.teachingExecutionRef } : {}),
+        now,
+      });
+      admittedSnapshotId = persisted.snapshotId;
+    }
     await patchLearnSession(ctx, session, {
       status: "in_progress",
       revision: session.revision + 1,
       startedSessionContentId: content._id,
       startedSessionContentRevision: content.revision,
+      ...(admittedSnapshotId ? { readinessSnapshotId: admittedSnapshotId } : {}),
     });
     if (!inPilot) await observePilotTodayRouteLoss(ctx, userId);
     if (!inPilot || resolved?.kind === 'teach') await bindSessionApplication(ctx, userId, (await getLearnSession(ctx, session._id))!, content);
@@ -2974,6 +3371,41 @@ const getSessionContentRead = defineTeachingRead({
       if (proofs === 'incomplete') throw new ConvexError(SEPARATION_VERIFICATION_INCOMPLETE);
       if (!proofs) return null;
     }
+    if (isPhaseDProgressionEnabled('today')) {
+      if (session.status === 'ready') {
+        const objective = await ctx.db.get(session.primaryObjectiveId);
+        if (!objective || objective.userId !== userId || objective.blueprintRevisionId !== blueprint._id) return null;
+        const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+          flow: 'today',
+          learningVoid,
+          blueprintRevision: blueprint,
+          studyPlan: stable,
+          studyPlanRevision: plan,
+          studySession: session,
+          primaryObjective: objective,
+          sessionContent: content,
+          expectedTeachingExecutionRef: session.teachingExecutionRef,
+        });
+        if (admission.status === 'blocked') {
+          return {
+            ...admission.block,
+            blocks: [] as Doc<'sessionContentBlocks'>[],
+            claims: [] as Doc<'sessionContentClaims'>[],
+            supports: [] as Array<Omit<Doc<'learnClaimSupports'>, 'sourceExcerptId'>>,
+          };
+        }
+      }
+      else if (session.status === 'in_progress') {
+        if (!await isAdmittedSessionContinuationValid(ctx, userId, {
+          learningVoid,
+          blueprintRevision: blueprint,
+          studyPlan: stable,
+          studyPlanRevision: plan,
+          studySession: session,
+          sessionContent: content,
+        })) return null;
+      }
+    }
     const blocks = await ctx.db
       .query("sessionContentBlocks")
       .withIndex("by_userId_and_sessionContentId_and_order", (q) =>
@@ -3031,9 +3463,10 @@ const getSessionContentRead = defineTeachingRead({
     return { ...publicContent, ...(!pilot && providerModel !== undefined ? { providerModel } : {}), blocks: visibleBlocks, claims, supports, ...(adaptivePresentation ? { adaptivePresentation } : {}) };
   },
 
-})
+}, { hasContent: value => Boolean(value && value.status !== 'blocked' && value.blocks.length > 0) })
 function todayTeachingProjection(value: Awaited<ReturnType<typeof getSessionContentRead.query.handler>>) {
   if (!value) return null;
+  if (value.status === 'blocked') return value;
   return { _id: value._id, studySessionId: value.studySessionId, studyPlanRevisionId: value.studyPlanRevisionId,
     blueprintRevisionId: value.blueprintRevisionId, objectiveId: value.objectiveId, revision: value.revision, status: value.status,
     blocks: value.blocks.map(row => ({ _id: row._id, sessionContentId: row.sessionContentId, order: row.order, kind: row.kind, content: row.content })),
@@ -3054,7 +3487,10 @@ export const getSessionContent = pilotQuery({
       throw error;
     }
     if (gate.kind === 'withheld') {
-      const delivered = gate.value?.delivered;
+      if (gate.value && gate.value.status === 'blocked') {
+        return gate.value;
+      }
+      const delivered = gate.value && 'delivered' in gate.value ? gate.value.delivered : undefined;
       if (delivered?.status !== 'delivered') await requireTodayDeliveryMutation(ctx, target, delivered?.status === 'unavailable');
       return gate.value;
     }
@@ -3078,11 +3514,18 @@ const studyDelivery = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFun
   handler: async (ctx, args) => {
     const gate = await todayContentGate(ctx, args.studySessionId, true);
     if (gate.kind === 'withheld') return { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }, value: gate.value };
-    if (gate.lesson) await closeUnplayableTodayChecks(ctx, await requireLearnV2MutationAccess(ctx), gate.lesson);
-    if (gate.kind === 'teach') await settleMissedCold(ctx, gate.assessment);
+    const phaseDEnabled = isPhaseDProgressionEnabled('today');
+    if (gate.lesson && !phaseDEnabled) await closeUnplayableTodayChecks(ctx, await requireLearnV2MutationAccess(ctx), gate.lesson);
+    if (gate.kind === 'teach' && !phaseDEnabled) await settleMissedCold(ctx, gate.assessment);
     const result = await getSessionContentRead.delivery.handler(ctx, args, gate.pilotScoped);
+    if (phaseDEnabled && gate.lesson && result.admission.status !== 'denied' && result.value && result.value.status !== 'blocked') {
+      await closeUnplayableTodayChecks(ctx, await requireLearnV2MutationAccess(ctx), gate.lesson);
+    }
     if (gate.kind !== 'teach') return result;
-    if (result.admission.status !== 'denied' && result.value) await recordTodayInstruction(ctx, gate.userId, gate.content, gate.assessment);
+    if (result.admission.status !== 'denied' && result.value && result.value.status !== 'blocked') {
+      if (phaseDEnabled) await settleMissedCold(ctx, gate.assessment);
+      await recordTodayInstruction(ctx, gate.userId, gate.content, gate.assessment);
+    }
     return {
       admission: result.admission,
       value: todayTeachingProjection(result.value),
@@ -3284,7 +3727,31 @@ export async function startStudySessionInTx(
       pilotAllows: !hasStoredPilotScope(prior) && !hasStoredPilotScope(replayVoid) && !hasStoredPilotScope(replayFolder),
     });
     if (!replayDecision.allowed) return null;
-    return JSON.parse(prior.response) as { status: "in_progress"; sessionContentId: Id<"sessionContent">; sessionContentRevision: number };
+    const saved = JSON.parse(prior.response) as { status: "in_progress"; sessionContentId: Id<"sessionContent">; sessionContentRevision: number };
+    if (isPhaseDProgressionEnabled('today')) {
+      const replaySession = await getLearnSession(ctx, args.studySessionId);
+      const replayContent = await ctx.db.get(saved.sessionContentId);
+      const replayPlan = replaySession ? await ctx.db.get(replaySession.studyPlanRevisionId) : null;
+      const replayStable = replayPlan ? await ctx.db.get(replayPlan.studyPlanId) : null;
+      const replayBlueprint = replayPlan?.blueprintRevisionId ? await ctx.db.get(replayPlan.blueprintRevisionId) : null;
+      if (
+        !replaySession || !replayContent || !replayPlan || !replayStable || !replayBlueprint
+        || saved.sessionContentRevision !== args.expectedContentRevision
+        || !await isAdmittedSessionContinuationValid(ctx, userId, {
+          learningVoid: replayVoid,
+          blueprintRevision: replayBlueprint,
+          studyPlan: replayStable,
+          studyPlanRevision: replayPlan,
+          studySession: replaySession,
+          sessionContent: replayContent,
+          expectedContentId: saved.sessionContentId,
+          expectedContentRevision: saved.sessionContentRevision,
+        })
+      ) {
+        return null;
+      }
+    }
+    return saved;
   }
   const session = await getLearnSession(ctx, args.studySessionId);
   if (!session || session.userId !== userId) return null;
@@ -3366,11 +3833,45 @@ export async function startStudySessionInTx(
       if (!existingDecision.allowed) return null;
     }
   }
+  let admittedSnapshotId: Id<'learnReadinessSnapshots'> | undefined;
+  if (isPhaseDProgressionEnabled('today')) {
+    const objective = await ctx.db.get(session.primaryObjectiveId);
+    if (!objective || objective.userId !== userId || objective.blueprintRevisionId !== blueprint._id) return null;
+    const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+      flow: 'today',
+      learningVoid,
+      blueprintRevision: blueprint,
+      studyPlan: stable,
+      studyPlanRevision: plan,
+      studySession: session,
+      primaryObjective: objective,
+      sessionContent: content,
+      expectedTeachingExecutionRef: teachingExecutionRef,
+      requireRubricSnapshot: false,
+      now,
+    });
+    if (admission.status !== 'ready') return null;
+    const persisted = await persistAdmittedSessionFacts(ctx, userId, {
+      learningVoid,
+      blueprintRevision: blueprint,
+      studyPlanId: stable._id,
+      studyPlanRevisionId: plan._id,
+      studySession: session,
+      sessionContent: content,
+      graphDigest: admission.graphDigest,
+      observedAncestors: admission.observedAncestors,
+      sourceSnapshotIds: admission.sourceSnapshotIds,
+      teachingEpochPin: teachingExecutionRef,
+      now,
+    });
+    admittedSnapshotId = persisted.snapshotId;
+  }
   await patchLearnSession(ctx, session, {
     status: "in_progress",
     revision: session.revision + 1,
     startedSessionContentId: content._id,
     startedSessionContentRevision: content.revision,
+    ...(admittedSnapshotId ? { readinessSnapshotId: admittedSnapshotId } : {}),
   });
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && LEARN_MEASUREMENT_CAPABILITIES.delivery && LEARN_MEASUREMENT_CAPABILITIES.enrollment) {
     await bindSessionApplication(ctx, userId, (await getLearnSession(ctx, session._id))!, content, "today", guard);
@@ -3493,6 +3994,35 @@ export async function getSessionContentInTx(
   if (!decision.allowed) return null;
   try { await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id); }
   catch { return null; }
+  if (isPhaseDProgressionEnabled('today')) {
+    if (session.status === 'ready') {
+      const objective = await ctx.db.get(session.primaryObjectiveId);
+      if (!objective || objective.userId !== userId || objective.blueprintRevisionId !== blueprint._id) return null;
+      const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+        flow: 'today',
+        learningVoid,
+        blueprintRevision: blueprint,
+        studyPlan: stable,
+        studyPlanRevision: plan,
+        studySession: session,
+        primaryObjective: objective,
+        sessionContent: content,
+        expectedTeachingExecutionRef: session.teachingExecutionRef,
+        requireRubricSnapshot: false,
+      });
+      if (admission.status !== 'ready') return null;
+    }
+    else if (session.status === 'in_progress') {
+      if (!await isAdmittedSessionContinuationValid(ctx, userId, {
+        learningVoid,
+        blueprintRevision: blueprint,
+        studyPlan: stable,
+        studyPlanRevision: plan,
+        studySession: session,
+        sessionContent: content,
+      })) return null;
+    }
+  }
   const blocks = await ctx.db.query("sessionContentBlocks")
     .withIndex("by_userId_and_sessionContentId_and_order", (q) => q.eq("userId", userId).eq("sessionContentId", content._id))
     .take(16);
