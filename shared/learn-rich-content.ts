@@ -784,11 +784,16 @@ function parseTableSeparator(
   if (!parsed || parsed.pipeCrossesCodeSpan) return null
   const { cells } = parsed
   if (expectedCols !== undefined && cells.length !== expectedCols) return null
+  // When no unescaped pipe is present in the separator (single-cell delimiter row), require
+  // at least one alignment colon (`:-`, `-:`, `:-:`) so bare `-` / `---` falls through to
+  // Setext H2 rejection, matching CommonMark / @nuxtjs/mdc/runtime precedence.
+  const hasUnescapedPipe = splitTableRow(line, false) !== null
   const aligns: Array<'left' | 'center' | 'right' | null> = []
   for (const cell of cells) {
     if (!/^:?-+:?$/.test(cell)) return null
     const left = cell.startsWith(':')
     const right = cell.endsWith(':')
+    if (!hasUnescapedPipe && !left && !right) return null
     aligns.push(left && right ? 'center' : left ? 'left' : right ? 'right' : null)
   }
   return aligns
@@ -799,7 +804,7 @@ function isTableInterruptingLine(line: string): boolean {
   if (/^(?: {4,}| *\t)/.test(line)) return true
   if (MDC_BLOCK_DIRECTIVE_RE.test(line) || MDC_CONTAINER_DIRECTIVE_MULTILINE_RE.test(line) || MDC_SLOT_RE.test(line)) return true
   if (LINK_REF_DEF_RE.test(line)) return true
-  if (/^ {0,3}(?:`{3,}|~{3,}|#{1,6}(?:\s|$)|> ?|[-*+]\s+|\d+[.)]\s+|<[a-zA-Z!/?])/.test(line)) return true
+  if (/^ {0,3}(?:`{3,}|~{3,}|#{1,6}(?:\s|$)|> ?|[-*+](?:\s|$)|\d{1,9}[.)](?:\s|$)|<[a-zA-Z!/?])/.test(line)) return true
   if (/^ {0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(line)) return true
   return false
 }
@@ -1030,14 +1035,20 @@ function parseBlockMarkdown(
       }
     }
 
-    // Reject tab-separated or 5+ space indented list markers per CommonMark §5.2
-    if (/^ {0,3}(?:[-*+]|\d+[.)])(?: *\t| {5,})/.test(rawLine)) {
+    // Reject )-delimited ordered lists, blank-first-line markers, and tab/5+ space markers per CommonMark §5.2
+    if (/^ {0,3}\d{1,9}\)(?:\s|$)/.test(rawLine)) {
+      return fail('unsupported_markdown_node', 'Parenthesis-delimited ordered list markers are not allowed in Markdown')
+    }
+    if (/^ {0,3}(?:[-*+]|\d{1,9}[.)])\s*$/.test(rawLine)) {
+      return fail('unsupported_markdown_node', 'Blank-first-line list markers are not allowed in Markdown')
+    }
+    if (/^ {0,3}(?:[-*+]|\d{1,9}[.)])(?: *\t| {5,})/.test(rawLine)) {
       return fail('unsupported_markdown_node', 'Tab-separated or over-indented list item markers are not allowed in Markdown')
     }
 
-    // Ordered or unordered list with exact CommonMark §5.2 marker width (1..4 spaces after marker)
+    // Ordered or unordered list with exact CommonMark §5.2 marker width (1..9 digits, 1..4 spaces after marker)
     const unorderedMatch = /^( {0,3})([-*+])( {1,4})(.*)$/.exec(rawLine)
-    const orderedMatch = /^( {0,3})(\d+)\.( {1,4})(.*)$/.exec(rawLine)
+    const orderedMatch = /^( {0,3})(\d{1,9})\.( {1,4})(.*)$/.exec(rawLine)
     if (unorderedMatch || orderedMatch) {
       const ordered = Boolean(orderedMatch)
       const baseIndent = (orderedMatch ? orderedMatch[1]! : unorderedMatch![1]!).length
@@ -1047,9 +1058,14 @@ function parseBlockMarkdown(
       while (i < lines.length) {
         const current = lines[i]!
         if (!current.trim()) break
-        if (/^ {0,3}(?:[-*+]|\d+[.)])(?: *\t| {5,})/.test(current)) break
+        if (
+          /^ {0,3}\d{1,9}\)(?:\s|$)/.test(current)
+          || /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?: *\t| {5,}|\s*$)/.test(current)
+        ) {
+          break
+        }
         const uMatch = /^( {0,3})([-*+])( {1,4})(.*)$/.exec(current)
-        const oMatch = /^( {0,3})(\d+)\.( {1,4})(.*)$/.exec(current)
+        const oMatch = /^( {0,3})(\d{1,9})\.( {1,4})(.*)$/.exec(current)
         const match = ordered ? oMatch : uMatch
         if (!match || match[1]!.length !== baseIndent) break
         const markerWidth = ordered
@@ -1106,7 +1122,7 @@ function parseBlockMarkdown(
         return fail('unsafe_link', 'Reference-style link definitions are not allowed in Markdown')
       }
       if (
-        /^ {0,3}(?:`{3,}|~{3,}|:[a-zA-Z:]|#{1,6}(?:\s|$)|>\s?|[-*+]\s+|\d+[.)]\s+|<[a-zA-Z!/?])/.test(next)
+        /^ {0,3}(?:`{3,}|~{3,}|:[a-zA-Z:]|#{1,6}(?:\s|$)|>\s?|[-*+](?:\s|$)|\d{1,9}[.)](?:\s|$)|<[a-zA-Z!/?])/.test(next)
         || /^ {0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(next)
       ) {
         break

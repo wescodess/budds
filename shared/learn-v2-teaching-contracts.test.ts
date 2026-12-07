@@ -1952,13 +1952,20 @@ describe('Phase D3 Stage B Final Review regression suite', () => {
     expect(parseAndValidateLearnMarkdown('>\t```js\n>\t<script>alert(1)</script>\n>\t```').ok).toBe(false)
     expect(parseAndValidateLearnMarkdown('>quote line').ok).toBe(true)
 
-    // P1-1(b): Exact CommonMark list marker width + rejection of tab / 5+ space markers
+    // P1-1(b): Exact CommonMark §5.2 list marker width, 1..9 digit cap, )-ordered rejection, and blank-first-line rejection
     for (const badList of [
       '- ```js\n <script>alert(1)</script>\n ```',
       '1. ```js\n <script>alert(1)</script>\n ```',
       '-   ```js\n  <script>alert(1)</script>\n  ```',
       '-     ```js\n     code\n     ```',
       '-\t   ```js\n     code\n     ```',
+      '10) `\n    <script>alert(1)</script>\n    `',
+      '1)  `\n    <script>alert(1)</script>\n    `',
+      '10) - `\n    - x <script>alert(1)</script> `',
+      '-\n  `\n    <script>alert(1)</script>\n  `',
+      '1.\n   `\n    <script>alert(1)</script>\n   `',
+      '1234567890. ~~~js\n            <script>alert(1)</script>\n            ~~~',
+      '1234567890. ```js\n            <script>alert(1)</script>\n            ````',
     ]) {
       expect(parseAndValidateLearnMarkdown(badList).ok).toBe(false)
     }
@@ -1970,24 +1977,32 @@ describe('Phase D3 Stage B Final Review regression suite', () => {
       'Intro `\n<script>alert(1)</script>\n`',
       'Intro `\n***\n<script>alert(1)</script>\n`',
       'Intro `\n___\n<script>alert(1)</script>\n`',
-      'Intro `\n1) item\n<script>alert(1)</script>\n`',
     ]) {
       const res = parseAndValidateLearnMarkdown(badParagraphBreak)
       expect(res.ok).toBe(false)
       if (!res.ok) expect(res.code).toBe('raw_html_rejected')
     }
+    const parenOrderedBreak = parseAndValidateLearnMarkdown('Intro `\n1) item\n<script>alert(1)</script>\n`')
+    expect(parenOrderedBreak.ok).toBe(false)
+    if (!parenOrderedBreak.ok) expect(parenOrderedBreak.code).toBe('unsupported_markdown_node')
 
-    // P1-1(d): GFM 1-column tables (both header-piped and separator-piped) & pipe-less continuation rejection
-    const oneColHeaderPiped = parseAndValidateLearnMarkdown('| Header |\n---\n| Cell |')
+    // P1-1(d) & P2: GFM 1-column tables require alignment colon when delimiter has no pipe (matching @nuxtjs/mdc Setext H2 precedence)
+    const oneColHeaderPiped = parseAndValidateLearnMarkdown('| Header |\n:---:\n| Cell |')
     expect(oneColHeaderPiped.ok).toBe(true)
     if (oneColHeaderPiped.ok) expect(oneColHeaderPiped.ast.children[0]!.type).toBe('table')
+
+    for (const setextH2PipeHeader of ['| Header |\n---\n| Cell |', '| a |\n-\n| b |']) {
+      const res = parseAndValidateLearnMarkdown(setextH2PipeHeader)
+      expect(res.ok).toBe(false)
+      if (!res.ok) expect(res.code).toBe('unsupported_heading_depth')
+    }
 
     const oneColSepPiped = parseAndValidateLearnMarkdown('Header\n| - |\nCell')
     expect(oneColSepPiped.ok).toBe(true)
     if (oneColSepPiped.ok) expect(oneColSepPiped.ast.children[0]!.type).toBe('table')
 
     expect(parseAndValidateLearnMarkdown('Header\n| - |\nfoo <script>alert(1)</script>').ok).toBe(false)
-    const oneColPipeCross = parseAndValidateLearnMarkdown('| `a | <script>alert(1)</script>` |\n-')
+    const oneColPipeCross = parseAndValidateLearnMarkdown('| `a | <script>alert(1)</script>` |\n:-:')
     expect(oneColPipeCross.ok).toBe(false)
     if (!oneColPipeCross.ok) expect(oneColPipeCross.code).toBe('invalid_table')
 
