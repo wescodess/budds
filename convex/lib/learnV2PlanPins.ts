@@ -208,7 +208,8 @@ export async function hasPublishedLearnAssessmentFeedback(ctx: ReadCtx, row: Ass
   if (!submissionId || !authoritativeAttemptId) return false
   const feedback = await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
     q.eq('userId', row.userId).eq('submissionId', submissionId)).first()
-  return feedback?.assessmentOpportunityId === row._id && feedback.attemptId === authoritativeAttemptId && feedback.content.status !== 'pending'
+  return feedback?.assessmentOpportunityId === row._id && feedback.attemptId === authoritativeAttemptId
+    && feedback.content.status !== 'pending' && sameStoredTeachingRef(row.teachingExecutionRef, feedback.teachingExecutionRef)
 }
 
 export async function insertLearnPinnedAssessment(ctx: MutationCtx, fields: Omit<Assessment, '_id' | '_creationTime' | 'workPlanPinId'>,

@@ -6,9 +6,13 @@ import { hasStoredPilotScope, withStoredPilotMembership } from './learnV2PilotBo
 import type { Doc, Id } from '../_generated/dataModel'
 import { retainPilotStimulusExposure, stimulusExposureHash } from './learnV2PilotStimulusExposure'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import { requireOwnedResponseTarget } from './learnV2PublicAccess'
-import { resolveAssessmentDisclosureContext, canReadSourceEvidence } from './learnV2AssessmentDisclosure'
+import { requireOwnedResponseTarget, requireResponseTargetForOwner } from './learnV2PublicAccess'
+import { resolveAssessmentDisclosureContextForOwner, canReadSourceEvidence, sourceEvidenceAvailableToOwner } from './learnV2AssessmentDisclosure'
 import { relevantOpenLearnCheck } from './learnV2HelpAdmission'
+import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
+import { LearnTeachingUnavailableError, requireTreatmentTeachingRef, sameStoredTeachingRef } from './learnV2TeachingErrors'
+import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
+import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 import { learnCheckUsesCanvasSurface } from './learnV2DelayedDelivery'
 import { normalizedInstructionalCaseFingerprints, readPilotSessionProofs, resolveArtifactLineageForOwner } from './learnV2ArtifactLineage'
 import { measurementItemAdapters } from './learnV2MeasurementItems'
@@ -61,10 +65,25 @@ class PostSealUnavailable extends Error {
 }
 function deny(reason: Reason = 'disclosure_unknown'): never { throw new PostSealUnavailable(reason) }
 function validationReason(error: unknown): Reason {
+  if (error instanceof LearnTeachingUnavailableError) throw error
   if (error instanceof PostSealUnavailable) return error.reason
   if (error instanceof ConvexError && error.data === SEPARATION_VERIFICATION_INCOMPLETE) return SEPARATION_VERIFICATION_INCOMPLETE
   if (error instanceof z.ZodError || error instanceof LearnInputValidationError) return 'disclosure_unknown'
   throw error
+}
+function assertCohortMatch(
+  expectedRef: StoredLearnTeachingExecutionRef | undefined,
+  rows: ReadonlyArray<{ teachingExecutionRef?: StoredLearnTeachingExecutionRef, pilotScoped?: true } | null | undefined>,
+  isTreatment: boolean,
+) {
+  for (const doc of rows) {
+    if (!doc) continue
+    if (!sameStoredTeachingRef(expectedRef, doc.teachingExecutionRef)
+      || (isTreatment && hasStoredPilotScope(doc))) {
+      if (isTreatment) throw new LearnTeachingUnavailableError()
+      deny('unavailable')
+    }
+  }
 }
 const deniedHelp = (reasonCode: HelpReason): LearnPracticeAssistanceAuthorization => ({ version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'denied', reasonCode })
 function base(userId: string, learningVoidId: Id<'learningVoids'>, createdAt = Date.now()) {
@@ -76,7 +95,7 @@ function normalizeDependencies(values: Dependency[]): Dependency[] {
   return [...unique.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, value]) => value)
 }
 
-async function liveDependency(ctx: ReadCtx, userId: string, dependency: Dependency) {
+async function liveDependency(ctx: ReadCtx, userId: string, dependency: Dependency, internalOwner = false) {
   if (dependency.kind === 'folder') return Boolean(await getLiveFolder(ctx, userId, dependency.folderId))
   if (dependency.kind === 'document') {
     const document = await ctx.db.get(dependency.documentId)
@@ -87,14 +106,15 @@ async function liveDependency(ctx: ReadCtx, userId: string, dependency: Dependen
   if (!source || source.userId !== userId || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted'
     || source.rightsStatus !== 'permitted' || source.conflictStatus !== 'clear' || source.revision !== dependency.revision
     || source.recordRevision !== dependency.recordRevision || source.contentHash !== dependency.contentHash
-    || !await canReadSourceEvidence(ctx, source) || !await sourceBodyAvailable(ctx, userId, source._id)) return false
+    || !(await (internalOwner ? sourceEvidenceAvailableToOwner(ctx, userId, source) : canReadSourceEvidence(ctx, source)))
+    || !await sourceBodyAvailable(ctx, userId, source._id)) return false
   if (dependency.kind === 'snapshot') return true
   const excerpt = await ctx.db.get(dependency.sourceExcerptId)
   return excerpt?.userId === userId && excerpt.sourceSnapshotId === source._id && excerpt.rightsStatus === 'permitted'
     && excerpt.evidencePurgedAt === undefined && Boolean(excerpt.excerpt?.trim())
 }
 
-async function checkDependencies(ctx: ReadCtx, userId: string, submissionId: Id<'learnResponses'>) {
+async function checkDependencies(ctx: ReadCtx, userId: string, submissionId: Id<'learnResponses'>, internalOwner = false) {
   const links = await ctx.db.query('learnResponseEvidenceLinks').withIndex('by_userId_and_submissionId', q =>
     q.eq('userId', userId).eq('submissionId', submissionId)).take(65)
   if (!links.length || links.length > 64) deny('evidence_unavailable')
@@ -110,7 +130,7 @@ async function checkDependencies(ctx: ReadCtx, userId: string, submissionId: Id<
     } else if (pin.kind === 'document') dependencies.push({ kind: 'document', documentId: pin.documentId, sourceRevision: pin.sourceRevision })
     else dependencies.push({ kind: 'folder', folderId: pin.folderId })
   }
-  for (const dependency of dependencies) if (!await liveDependency(ctx, userId, dependency)) deny('evidence_unavailable')
+  for (const dependency of dependencies) if (!await liveDependency(ctx, userId, dependency, internalOwner)) deny('evidence_unavailable')
   return normalizeDependencies(dependencies)
 }
 
@@ -120,6 +140,9 @@ async function validScore(ctx: ReadCtx, row: Doc<'learnAssessmentOpportunities'>
   const attempt = await ctx.db.get(row.authoritativeAttemptId)
   const execution = attempt?.scoringExecutionId ? await ctx.db.get(attempt.scoringExecutionId) : null
   if (!attempt || !execution || attempt.userId !== row.userId || execution.userId !== row.userId
+    || !sameStoredTeachingRef(row.teachingExecutionRef, response.teachingExecutionRef)
+    || !sameStoredTeachingRef(row.teachingExecutionRef, attempt.teachingExecutionRef)
+    || !sameStoredTeachingRef(row.teachingExecutionRef, execution.teachingExecutionRef)
     || attempt.submissionId !== response._id || attempt.assessmentOpportunityId !== row._id
     || execution.submissionId !== response._id || execution.assessmentOpportunityId !== row._id
     || execution.authoritativeAttemptId !== attempt._id || execution.evidenceStatus !== 'available' || execution.invalidatedAt !== undefined
@@ -145,10 +168,12 @@ async function validScore(ctx: ReadCtx, row: Doc<'learnAssessmentOpportunities'>
 }
 
 async function checkAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>,
-  ignoreOpenCheckId?: Id<'learnAssessmentOpportunities'>) {
-  const row = await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: id })
+  ignoreOpenCheckId?: Id<'learnAssessmentOpportunities'>, teachingGuard?: AnyTeachingTxGuard) {
+  const row = teachingGuard
+    ? await requireResponseTargetForOwner(ctx, userId, { assessmentOpportunityId: id }, undefined, teachingGuard)
+    : await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: id })
   if (!('assessmentPins' in row)) deny('unavailable')
-  const disclosure = await resolveAssessmentDisclosureContext(ctx, id, true)
+  const disclosure = await resolveAssessmentDisclosureContextForOwner(ctx, userId, id, true, teachingGuard)
   if (!disclosure) deny()
   if (row.assessmentPins.kind === 'measurement' && row.assignmentId) {
     const assignment = await ctx.db.get(row.assignmentId)
@@ -161,6 +186,30 @@ async function checkAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAssessm
   const objective = await ctx.db.get(row.objectiveId)
   const learningVoid = await ctx.db.get(row.learningVoidId)
   const blueprint = await ctx.db.get(row.blueprintRevisionId)
+  const surface = row.contextPins.kind === 'session' && row.contextPins.canvas ? 'canvas' as const : 'other' as const
+  let teachingRef: StoredLearnTeachingExecutionRef | undefined
+  if (teachingGuard) {
+    teachingRef = requireTreatmentTeachingRef(teachingGuard, {
+      rawRefs: [
+        row.teachingExecutionRef,
+        ...(response ? [response.teachingExecutionRef] : []),
+        ...(learningVoid ? [learningVoid.teachingExecutionRef] : []),
+        ...(blueprint ? [blueprint.teachingExecutionRef] : []),
+      ],
+      pilotAllows: !hasStoredPilotScope(row)
+        && (!response || !hasStoredPilotScope(response))
+        && (!learningVoid || !hasStoredPilotScope(learningVoid))
+        && (!blueprint || !hasStoredPilotScope(blueprint)),
+      surface,
+    })
+  } else if (!isLegacyTeachingAllowed([
+    row.teachingExecutionRef,
+    response?.teachingExecutionRef,
+    learningVoid?.teachingExecutionRef,
+    blueprint?.teachingExecutionRef,
+  ], { surface })) {
+    deny('unavailable')
+  }
   const promptDigest = row.assessmentPins.kind === 'measurement' ? row.assessmentPins.itemPins.promptDigest : row.assessmentPins.promptDigest
   disclosure.pinsMatch &&= Boolean(objective?.assessmentContract && typeof objective.assessmentContract === 'object'
     && await privacyDigest(objective.assessmentContract) === row.assessmentContractDigest
@@ -182,7 +231,7 @@ async function checkAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAssessm
   const reason = learnPostSealTeachingDenial(context)
   if (reason) deny(reason)
   if (!response || response.userId !== userId || response.scopeKind !== 'v2' || !row.submissionId) deny('not_sealed')
-  return { row, response, context, dependencies: await checkDependencies(ctx, userId, response._id) }
+  return { row, response, context, dependencies: await checkDependencies(ctx, userId, response._id, Boolean(teachingGuard)), teachingRef }
 }
 type Authority = Awaited<ReturnType<typeof checkAuthority>>
 
@@ -193,6 +242,7 @@ async function blockAuthority(ctx: ReadCtx, userId: string, authority: Authority
     || content.status !== 'published'
     || content.blueprintRevisionId !== authority.row.blueprintRevisionId || content.objectiveId !== authority.row.objectiveId
     || content.assessmentPurpose && content.assessmentPurpose !== 'independent_application') deny()
+  assertCohortMatch(authority.row.teachingExecutionRef, [content], Boolean(authority.teachingRef))
   parseLearnContract(learnTextSchema(), block.content)
   const lineages = await ctx.db.query('learnArtifactLineages').withIndex('by_artifact_kind_and_artifact_id_and_nextId', q =>
     q.eq('artifact.kind', 'session_block').eq('artifact.id', blockId).eq('nextId', undefined)).take(2)
@@ -245,7 +295,7 @@ async function blockAuthority(ctx: ReadCtx, userId: string, authority: Authority
     for (const link of links) dependencies.push(parseLearnContract(learnArtifactSourceDependencySchema, link.dependency))
   }
   const complete = normalizeDependencies([...authority.dependencies, ...dependencies])
-  for (const dependency of complete) if (!await liveDependency(ctx, userId, dependency)) deny('evidence_unavailable')
+  for (const dependency of complete) if (!await liveDependency(ctx, userId, dependency, Boolean(authority.teachingRef))) deny('evidence_unavailable')
   return { block, content, bound, lineage, pack, claims: claims.filter(claim => claimOrders.includes(claim.order)), checkCaseId, caseId: candidate.caseId, dependencies: complete, instructionalDependencies: dependencies.length ? normalizeDependencies(dependencies) : [],
     validationDigest: await privacyDigest({ policy, checkCaseId, validation: bound.validation, cases: bound.cases }) }
 }
@@ -344,12 +394,13 @@ async function separateCaseProof(ctx: ReadCtx, userId: string, authority: Author
 }
 
 export async function postSealApplicationAdmissionForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>,
-  contentId: Id<'sessionContent'>, options: { replay?: boolean, applicationOpportunityId?: Id<'learnAssessmentOpportunities'> } = {}): Promise<Reason | null> {
+  contentId: Id<'sessionContent'>, options: { replay?: boolean, applicationOpportunityId?: Id<'learnAssessmentOpportunities'> } = {},
+  teachingGuard?: AnyTeachingTxGuard): Promise<Reason | null> {
   ctx = measurementReadContext(ctx, userId)
-  await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: id })
+  await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: id }, undefined, teachingGuard)
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return 'disabled'
   try {
-    const authority = await checkAuthority(ctx, userId, id, options.replay ? options.applicationOpportunityId : undefined)
+    const authority = await checkAuthority(ctx, userId, id, options.replay ? options.applicationOpportunityId : undefined, teachingGuard)
     if (['cancelled', 'abandoned', 'invalid'].includes(authority.row.phase)) deny('disclosure_unknown')
     await readCurrentTeachingSource(ctx, userId, authority)
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
@@ -372,14 +423,14 @@ async function sourceLinks(ctx: ReadCtx, userId: string, target: SourceTarget) {
   return await ctx.db.query('learnPostSealSourceLinks').withIndex('by_userId_and_target_helpReceiptId', q => q.eq('userId', userId).eq('target.helpReceiptId', target.helpReceiptId)).take(65)
 }
 async function verifyPublication(ctx: ReadCtx, userId: string, row: { learningVoidId: Id<'learningVoids'>, sourceDependencyCount: number,
-  content: { status: 'available', payload: unknown, publication: Awaited<ReturnType<typeof publication>> } }, target: SourceTarget, dependencies: Dependency[], validationDigest: string) {
+  content: { status: 'available', payload: unknown, publication: Awaited<ReturnType<typeof publication>> } }, target: SourceTarget, dependencies: Dependency[], validationDigest: string, internalOwner = false) {
   const links = await sourceLinks(ctx, userId, target)
   if (links.length !== row.sourceDependencyCount || links.length !== dependencies.length) deny()
   const actual: Dependency[] = []
   for (const link of links) {
     const value = parseLearnContract(learnPostSealSourceLinkStorageSchema, postSealApplicationFields(link))
     if (value.learningVoidId !== row.learningVoidId || value.evidenceStatus !== 'available' || !value.dependency) deny('evidence_unavailable')
-    if (!await liveDependency(ctx, userId, value.dependency)) deny('evidence_unavailable')
+    if (!await liveDependency(ctx, userId, value.dependency, internalOwner)) deny('evidence_unavailable')
     actual.push(value.dependency)
   }
   if (canonicalPrivacyJson(normalizeDependencies(actual)) !== canonicalPrivacyJson(dependencies)) deny()
@@ -401,8 +452,10 @@ async function practiceAuthority(ctx: ReadCtx, userId: string, authority: Author
     q.eq('userId', userId).eq('submissionId', authority.response._id)).take(2)
   if (bindings.length !== 1) deny()
   const binding = bindings[0]!
+  assertCohortMatch(authority.row.teachingExecutionRef, [binding], Boolean(authority.teachingRef))
   parseLearnContract(learnPostSealPracticeBindingStorageSchema, postSealApplicationFields(binding))
   const slot = await ctx.db.get(binding.responseSlotId)
+  assertCohortMatch(authority.row.teachingExecutionRef, [slot], Boolean(authority.teachingRef))
   if (binding.evidenceStatus !== 'available' || binding.content.status !== 'available') deny('evidence_unavailable')
   if (binding.assessmentOpportunityId !== authority.row._id || binding.learningVoidId !== authority.row.learningVoidId
     || !slot || slot.userId !== userId || slot.scopeKind !== 'v2' || slot.stage !== 'practice'
@@ -426,13 +479,14 @@ async function practiceAuthority(ctx: ReadCtx, userId: string, authority: Author
   const siblings = await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId_and_responseSlotId', q =>
     q.eq('userId', userId).eq('responseSlotId', slot._id)).take(2)
   const delivery = await ctx.db.get(slot.deliveryExposureId)
+  assertCohortMatch(authority.row.teachingExecutionRef, [delivery], Boolean(authority.teachingRef))
   if (siblings.length !== 1 || siblings[0]!._id !== binding._id || !delivery || delivery.userId !== userId
     || delivery.assessmentOpportunityId !== undefined || delivery.practiceHelp !== undefined || delivery.purpose !== 'practice'
     || !['granted', 'acknowledged'].includes(delivery.status) || delivery.caseId !== binding.practiceCaseId
     || delivery.learningVoidId !== slot.learningVoidId || delivery.blueprintRevisionId !== slot.blueprintRevisionId
     || delivery.objectiveId !== slot.objectiveId || delivery.projectionDigest !== slot.promptDigest
     || delivery.serverTime < authority.response.acceptedAt || delivery.serverTime > Date.now()) deny()
-  await verifyPublication(ctx, userId, { ...binding, content: binding.content }, { practiceBindingId: binding._id }, proof.dependencies, proof.validationDigest)
+  await verifyPublication(ctx, userId, { ...binding, content: binding.content }, { practiceBindingId: binding._id }, proof.dependencies, proof.validationDigest, Boolean(authority.teachingRef))
   authority.context.practiceBinding = { assessmentOpportunityId: authority.row._id, submissionId: authority.response._id,
     target: { responseSlotId: slot._id }, revision: slot.revision, stage: 'practice', owned: true, evidenceAvailable: true,
     caseRelation: 'separate_case', reservedCase: 'no' }
@@ -440,9 +494,10 @@ async function practiceAuthority(ctx: ReadCtx, userId: string, authority: Author
 }
 type PracticeAuthority = Awaited<ReturnType<typeof practiceAuthority>>
 
-async function helpLedger(ctx: ReadCtx, userId: string, slot: Doc<'learnResponseSlots'>) {
+async function helpLedger(ctx: ReadCtx, userId: string, slot: Doc<'learnResponseSlots'>, isTreatment = false) {
   const receipts = await ctx.db.query('learnPostSealHelpReceipts').withIndex('by_userId_and_responseSlotId_and_assistanceSequence', q =>
     q.eq('userId', userId).eq('responseSlotId', slot._id)).order('desc').take(POST_SEAL_HELP_DELIVERY_LIMIT + 1)
+  assertCohortMatch(slot.teachingExecutionRef, receipts, isTreatment)
   const previous = slot.stage === 'practice' ? slot.practiceAssistance : undefined
   if (previous) parseLearnContract(learnPracticeSlotAssistanceStorageSchema, previous)
   if (receipts.length > POST_SEAL_HELP_DELIVERY_LIMIT || (previous ? receipts[0]?.assistanceSequence !== previous.deliveryCount
@@ -458,7 +513,7 @@ async function helpAvailability(ctx: ReadCtx, userId: string, authority: Authori
   const limit = postSealHelpPolicy.distinctContentLimit()
   const { slot } = practice
   try {
-    const ledger = await helpLedger(ctx, userId, slot)
+    const ledger = await helpLedger(ctx, userId, slot, Boolean(authority.teachingRef))
     const open = slot.status === 'open' && slot.submissionId === undefined && authority.context.capabilities.canTeachSeparateCase
     const state = (kind: 'hint' | 'worked_example'): HelpAvailability['hint'] => {
       if (!open || kind === 'hint' && !canReadPostSealLesson(authority.context)) return { status: 'unavailable', reasonCode: 'unavailable' }
@@ -488,10 +543,14 @@ async function instructionalContent(ctx: ReadCtx, userId: string, authority: Aut
       || opportunity.submissionId !== basis.submissionId || opportunity.learningVoidId !== row.learningVoidId
       || opportunity.blueprintRevisionId !== row.blueprintRevisionId || opportunity.objectiveId !== row.objectiveId
       || opportunity.purpose.kind !== 'independent_application' || opportunity.contextPins.kind !== 'session') deny('unavailable')
+    assertCohortMatch(row.teachingExecutionRef, [basis, opportunity], Boolean(authority.teachingRef))
     return opportunity.contextPins.sessionContentId
   }
   const content = row.contextPins.kind === 'session' ? await ctx.db.get(row.contextPins.sessionContentId) : null
-  if (content && (!content.assessmentPurpose || content.assessmentPurpose === 'independent_application')) return content._id
+  if (content && (!content.assessmentPurpose || content.assessmentPurpose === 'independent_application')) {
+    assertCohortMatch(row.teachingExecutionRef, [content], Boolean(authority.teachingRef))
+    return content._id
+  }
   if (row.assessmentPins.kind !== 'measurement') deny()
   const item = await ctx.db.get(row.assessmentPins.itemPins.itemId)
   const job = item ? await ctx.db.get(item.generationJobId) : null
@@ -500,6 +559,7 @@ async function instructionalContent(ctx: ReadCtx, userId: string, authority: Aut
   const publications = await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q =>
     q.eq('userId', userId).eq('studySessionId', job.studySessionId!)).take(2)
   if (publications.length !== 1) deny()
+  assertCohortMatch(row.teachingExecutionRef, [job, publications[0]], Boolean(authority.teachingRef))
   return publications[0]!._id
 }
 
@@ -511,7 +571,8 @@ async function instructionalBlock(ctx: ReadCtx, userId: string, authority: Autho
   return await blockAuthority(ctx, userId, authority, matches[0]!._id, kind)
 }
 type TeachingPayload = Extract<Doc<'learnPostSealTeachingSources'>['content'], { status: 'available' }>['payload']
-function currentTeachingSource(source: Doc<'learnPostSealTeachingSources'>, row: Authority['row']) {
+function currentTeachingSource(source: Doc<'learnPostSealTeachingSources'>, row: Authority['row'], isTreatment = false) {
+  assertCohortMatch(row.teachingExecutionRef, [source], isTreatment)
   if (source.learningVoidId !== row.learningVoidId || source.assessmentOpportunityId !== row._id) deny()
   if (source.attemptId === (row.authoritativeAttemptId ?? null)) return source
   if (row.phase === 'reconciliation_required' && row.authoritativeAttemptId === undefined
@@ -524,10 +585,11 @@ async function readCurrentTeachingSource(ctx: ReadCtx, userId: string, authority
   if (rows.length > 1 || !rows.length && authority.row.authoritativeAttemptId) deny()
   const stored = rows[0]
   if (!stored) return undefined
+  assertCohortMatch(authority.row.teachingExecutionRef, [stored], Boolean(authority.teachingRef))
   parseLearnContract(learnPostSealTeachingSourceStorageSchema, postSealApplicationFields(stored))
   if (stored.content.status === 'purged') deny('evidence_unavailable')
   if (stored.content.status === 'pending' && (await sourceLinks(ctx, userId, { teachingSourceId: stored._id })).length) deny()
-  return currentTeachingSource(stored, authority.row)
+  return currentTeachingSource(stored, authority.row, Boolean(authority.teachingRef))
 }
 async function instructionalSourceRefs(dependencies: Dependency[]) {
   const ids = [...new Set(dependencies.flatMap(dependency => dependency.kind === 'snapshot' || dependency.kind === 'excerpt' ? [dependency.sourceSnapshotId] : []))]
@@ -547,6 +609,7 @@ async function teachingPayload(ctx: ReadCtx, userId: string, authority: Authorit
   if (!attempt || attempt.userId !== userId || attempt.submissionId !== authority.response._id
     || attempt.assessmentOpportunityId !== authority.row._id || attempt.serverScorePercent === undefined
     || !Number.isFinite(attempt.serverScorePercent) || attempt.serverScorePercent < 0 || attempt.serverScorePercent > 100) deny()
+  assertCohortMatch(authority.row.teachingExecutionRef, [attempt], Boolean(authority.teachingRef))
   const passed = attempt.serverScorePercent >= 80
   const explanation = await instructionalBlock(ctx, userId, authority, await instructionalContent(ctx, userId, authority), 'explanation')
   const dependencies = explanation.dependencies
@@ -567,14 +630,20 @@ async function teachingPayload(ctx: ReadCtx, userId: string, authority: Authorit
   return { payload: actual, dependencies, instructionalDependencies: explanation.instructionalDependencies, validationDigest: await privacyDigest([policy, authority.row.authoritativeAttemptId, feedback.validationDigest, lesson?.validationDigest ?? null]) }
 }
 
-export async function preparePostSealPracticeForOwner(ctx: MutationCtx, userId: string, id: Id<'learnAssessmentOpportunities'>) {
+export async function preparePostSealPracticeForOwner(
+  ctx: MutationCtx,
+  userId: string,
+  id: Id<'learnAssessmentOpportunities'>,
+  teachingGuard?: AnyTeachingTxGuard,
+) {
   ctx = measurementReadContext(ctx, userId)
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailableLearnPostSealTeaching('disabled')
   let writing = false
   try {
-    const authority = await checkAuthority(ctx, userId, id)
+    const authority = await checkAuthority(ctx, userId, id, undefined, teachingGuard)
     const previous = await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId_and_submissionId', q =>
       q.eq('userId', userId).eq('submissionId', authority.response._id)).take(2)
+    assertCohortMatch(authority.row.teachingExecutionRef, previous, Boolean(authority.teachingRef))
     if (previous.length) {
       const existing = await practiceAuthority(ctx, userId, authority)
       return { status: 'prepared' as const, responseSlotId: existing.slot._id }
@@ -591,12 +660,14 @@ export async function preparePostSealPracticeForOwner(ctx: MutationCtx, userId: 
       q.eq('userId', userId).eq('submissionId', authority.response._id)).take(2)
     if (sources.length > 1) deny()
     if (sources[0]) {
+      assertCohortMatch(authority.row.teachingExecutionRef, [sources[0]], Boolean(authority.teachingRef))
       parseLearnContract(learnPostSealTeachingSourceStorageSchema, postSealApplicationFields(sources[0]))
       if (sources[0].content.status === 'purged') deny('evidence_unavailable')
       if (sources[0].content.status === 'pending' && (await sourceLinks(ctx, userId, { teachingSourceId: sources[0]._id })).length) deny()
-      currentTeachingSource(sources[0], authority.row)
+      currentTeachingSource(sources[0], authority.row, Boolean(authority.teachingRef))
     }
     const row = authority.row
+    const teachingPatch = authority.teachingRef ? { teachingExecutionRef: authority.teachingRef } : {}
     writing = true
     ctx = await withStoredPilotMembership(ctx, row)
     const stimulusHash = hasStoredPilotScope(row) ? await stimulusExposureHash(userId, proof.bound.cases[0]!.scenarioFingerprint) : undefined
@@ -604,24 +675,28 @@ export async function preparePostSealPracticeForOwner(ctx: MutationCtx, userId: 
     const exposureId = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       createdAt: now, serverTime: now, learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,
       caseId: proof.caseId, ...(stimulusHash ? { stimulusHash } : {}), purpose: 'practice', status: 'granted', projectionDigest: promptDigest,
-      deliveryReceiptHash: await privacyDigest([policy, authority.response._id, 'prompt']), policyVersion: policy, provenanceVersion: policy })
+      deliveryReceiptHash: await privacyDigest([policy, authority.response._id, 'prompt']), policyVersion: policy, provenanceVersion: policy,
+      ...teachingPatch })
     const responseSlotId = await ctx.db.insert('learnResponseSlots', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       scopeKind: 'v2', learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,
       blueprintRecordRevision: row.blueprintRecordRevision, assessmentContractVersion: row.assessmentContractVersion, assessmentContractDigest: row.assessmentContractDigest,
       depth: row.depth, contextPins: authority.response.contextPins, stage: 'practice', slotKey: `post-seal:${authority.response._id}`, blockId,
       promptDigest, promptRevision: proof.content.revision, responseFormatVersion: 'learn-v2.text-response.v1', confidenceRequested: false,
-      deliveryExposureId: exposureId, revision: 1, status: 'open', evidenceStatus: 'available' })
+      deliveryExposureId: exposureId, revision: 1, status: 'open', evidenceStatus: 'available',
+      ...teachingPatch })
     const fields = { ...base(userId, row.learningVoidId, now), assessmentOpportunityId: id, submissionId: authority.response._id, responseSlotId,
       checkCaseId: proof.checkCaseId, practiceCaseId: proof.caseId, caseRelation: 'separate_case' as const, reservedCase: 'no' as const,
       identityPolicyVersion: proof.bound.cases[0]!.identityPolicyVersion, caseValidationDigest: proof.validationDigest, catalogRevision: proof.bound.catalogRevision,
       sourceDependencyCount: proof.dependencies.length, evidenceStatus: 'available' as const,
-      content: { status: 'available' as const, payload, publication: publicationPins } }
+      content: { status: 'available' as const, payload, publication: publicationPins },
+      ...teachingPatch }
     parseLearnContract(learnPostSealPracticeBindingStorageSchema, fields)
     const practiceBindingId = await ctx.db.insert('learnPostSealPracticeBindings', fields)
     await writeLinks(ctx, userId, row.learningVoidId, { practiceBindingId }, proof.dependencies, now)
     if (!sources.length) {
       const pending = { ...base(userId, row.learningVoidId, now), assessmentOpportunityId: id, submissionId: authority.response._id,
-        attemptId: row.authoritativeAttemptId ?? null, sourceDependencyCount: 0 as const, evidenceStatus: 'available' as const, content: { status: 'pending' as const } }
+        attemptId: row.authoritativeAttemptId ?? null, sourceDependencyCount: 0 as const, evidenceStatus: 'available' as const, content: { status: 'pending' as const },
+        ...teachingPatch }
       parseLearnContract(learnPostSealTeachingSourceStorageSchema, pending)
       await ctx.db.insert('learnPostSealTeachingSources', pending)
     }
@@ -632,17 +707,23 @@ export async function preparePostSealPracticeForOwner(ctx: MutationCtx, userId: 
   }
 }
 
-export async function publishPostSealTeachingForOwner(ctx: MutationCtx, userId: string, id: Id<'learnAssessmentOpportunities'>) {
+export async function publishPostSealTeachingForOwner(
+  ctx: MutationCtx,
+  userId: string,
+  id: Id<'learnAssessmentOpportunities'>,
+  teachingGuard?: AnyTeachingTxGuard,
+) {
   ctx = measurementReadContext(ctx, userId)
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailableLearnPostSealTeaching('disabled')
   let writing = false
   try {
-    const authority = await checkAuthority(ctx, userId, id)
+    const authority = await checkAuthority(ctx, userId, id, undefined, teachingGuard)
     if (!authority.context.validScore || !authority.context.capabilities.canReadFeedback) deny('unavailable')
     const rows = await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
       q.eq('userId', userId).eq('submissionId', authority.response._id)).take(2)
     if (rows.length !== 1) deny()
     const source = rows[0]!
+    assertCohortMatch(authority.row.teachingExecutionRef, [source], Boolean(authority.teachingRef))
     parseLearnContract(learnPostSealTeachingSourceStorageSchema, postSealApplicationFields(source))
     if (source.assessmentOpportunityId !== id || source.learningVoidId !== authority.row.learningVoidId
       || source.attemptId !== authority.row.authoritativeAttemptId) deny()
@@ -650,9 +731,9 @@ export async function publishPostSealTeachingForOwner(ctx: MutationCtx, userId: 
     const teaching = await teachingPayload(ctx, userId, authority, source.content.status === 'pending',
       source.content.status === 'available' ? source.content.payload : undefined)
     if (source.content.status === 'available') {
-      await verifyPublication(ctx, userId, { ...source, content: source.content }, { teachingSourceId: source._id }, teaching.dependencies, teaching.validationDigest)
+      await verifyPublication(ctx, userId, { ...source, content: source.content }, { teachingSourceId: source._id }, teaching.dependencies, teaching.validationDigest, Boolean(authority.teachingRef))
       writing = true
-      await releaseLearnPlanPin(ctx, authority.row.workPlanPinId, userId, { assessmentOpportunityId: authority.row._id })
+      await releaseLearnPlanPin(ctx, authority.row.workPlanPinId, userId, { assessmentOpportunityId: authority.row._id, teachingExecutionRef: authority.row.teachingExecutionRef })
       return { status: 'published' as const }
     }
     if ((await sourceLinks(ctx, userId, { teachingSourceId: source._id })).length) deny()
@@ -664,7 +745,7 @@ export async function publishPostSealTeachingForOwner(ctx: MutationCtx, userId: 
     ctx = await withStoredPilotMembership(ctx, authority.row)
     await writeLinks(ctx, userId, source.learningVoidId, { teachingSourceId: source._id }, teaching.dependencies, now)
     await ctx.db.patch(source._id, { sourceDependencyCount: teaching.dependencies.length, content })
-    await releaseLearnPlanPin(ctx, authority.row.workPlanPinId, userId, { assessmentOpportunityId: authority.row._id })
+    await releaseLearnPlanPin(ctx, authority.row.workPlanPinId, userId, { assessmentOpportunityId: authority.row._id, teachingExecutionRef: authority.row.teachingExecutionRef })
     return { status: 'published' as const }
   } catch (error) {
     if (writing) throw error
@@ -672,17 +753,23 @@ export async function publishPostSealTeachingForOwner(ctx: MutationCtx, userId: 
   }
 }
 
-export async function readPostSealTeachingForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, preparationFailure: Reason | null = null): Promise<LearnPostSealTeaching> {
+export async function readPostSealTeachingForOwner(
+  ctx: ReadCtx,
+  userId: string,
+  id: Id<'learnAssessmentOpportunities'>,
+  preparationFailure: Reason | null = null,
+  teachingGuard?: AnyTeachingTxGuard,
+): Promise<LearnPostSealTeaching> {
   ctx = measurementReadContext(ctx, userId)
-  await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: id })
+  await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: id }, undefined, teachingGuard)
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailableLearnPostSealTeaching('disabled')
   try {
-    const authority = await checkAuthority(ctx, userId, id)
+    const authority = await checkAuthority(ctx, userId, id, undefined, teachingGuard)
     const source = await readCurrentTeachingSource(ctx, userId, authority)
     let disclosed: TeachingPayload | null = null
     if (source?.content.status === 'available') {
       const teaching = await teachingPayload(ctx, userId, authority, false, source.content.payload)
-      await verifyPublication(ctx, userId, { ...source, content: source.content }, { teachingSourceId: source._id }, teaching.dependencies, teaching.validationDigest)
+      await verifyPublication(ctx, userId, { ...source, content: source.content }, { teachingSourceId: source._id }, teaching.dependencies, teaching.validationDigest, Boolean(authority.teachingRef))
       disclosed = await instructionalTeaching(source.content.payload, teaching.instructionalDependencies)
     }
     const bindings = await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId_and_submissionId', q =>
@@ -705,21 +792,27 @@ export async function readPostSealTeachingForOwner(ctx: ReadCtx, userId: string,
   } catch (error) { return unavailableLearnPostSealTeaching(validationReason(error)) }
 }
 
-export async function readPostSealCitationForOwner(ctx: QueryCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, sourceRef: string): Promise<PostSealCitationSource> {
+export async function readPostSealCitationForOwner(
+  ctx: QueryCtx,
+  userId: string,
+  id: Id<'learnAssessmentOpportunities'>,
+  sourceRef: string,
+  teachingGuard?: AnyTeachingTxGuard,
+): Promise<PostSealCitationSource> {
   ctx = measurementReadContext(ctx, userId)
-  const teaching = await readPostSealTeachingForOwner(ctx, userId, id)
+  const teaching = await readPostSealTeachingForOwner(ctx, userId, id, null, teachingGuard)
   if (teaching.status !== 'available') return unavailablePostSealCitation(teaching.reasonCode === SEPARATION_VERIFICATION_INCOMPLETE
     ? SEPARATION_VERIFICATION_INCOMPLETE : 'unavailable')
   if (!sourceRef.length || sourceRef.length > 200) return unavailablePostSealCitation()
   const cited = [teaching.feedback, teaching.lesson].find(content => content?.citations.some(citation => citation.sourceRef === sourceRef))
   if (!cited) return unavailablePostSealCitation()
-  const authority = await checkAuthority(ctx, userId, id)
+  const authority = await checkAuthority(ctx, userId, id, undefined, teachingGuard)
   const explanation = await instructionalBlock(ctx, userId, authority, await instructionalContent(ctx, userId, authority), 'explanation')
   const dependencies = explanation.instructionalDependencies
   for (const dependency of dependencies) {
     if (dependency.kind !== 'snapshot' && dependency.kind !== 'excerpt') continue
     if (`source_${(await privacyDigest([policy, dependency.sourceSnapshotId])).slice(7)}` !== sourceRef) continue
-    if (!await liveDependency(ctx, userId, dependency)) return unavailablePostSealCitation()
+    if (!await liveDependency(ctx, userId, dependency, Boolean(authority.teachingRef))) return unavailablePostSealCitation()
     const source = await ctx.db.get(dependency.sourceSnapshotId)
     const identity = source ? await ctx.db.get(source.sourceIdentityId) : null
     if (!source || !identity || identity.userId !== userId || identity.tombstonedAt !== undefined) return unavailablePostSealCitation()
@@ -736,26 +829,39 @@ export async function readPostSealCitationForOwner(ctx: QueryCtx, userId: string
   return unavailablePostSealCitation()
 }
 
-export async function postSealPracticeAcceptanceAuthority(ctx: ReadCtx, userId: string, slot: Doc<'learnResponseSlots'>): Promise<boolean> {
+export async function postSealPracticeAcceptanceAuthority(
+  ctx: ReadCtx,
+  userId: string,
+  slot: Doc<'learnResponseSlots'>,
+  teachingGuard?: AnyTeachingTxGuard,
+): Promise<boolean> {
   if (slot.scopeKind !== 'v2' || slot.stage !== 'practice' || !slot.slotKey.startsWith('post-seal:')) return false
   try {
     const rows = await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId_and_responseSlotId', q =>
-    q.eq('userId', userId).eq('responseSlotId', slot._id)).take(2)
-  if (rows.length !== 1) deny()
-  const authority = await checkAuthority(ctx, userId, rows[0]!.assessmentOpportunityId)
-  const practice = await practiceAuthority(ctx, userId, authority)
+      q.eq('userId', userId).eq('responseSlotId', slot._id)).take(2)
+    if (rows.length !== 1) deny()
+    assertCohortMatch(slot.teachingExecutionRef, [rows[0]], Boolean(teachingGuard))
+    const authority = await checkAuthority(ctx, userId, rows[0]!.assessmentOpportunityId, undefined, teachingGuard)
+    const practice = await practiceAuthority(ctx, userId, authority)
     return practice.slot._id === slot._id
   } catch (error) { validationReason(error); return false }
 }
 
-export async function postSealPracticeResponseDependencies(ctx: ReadCtx, userId: string, slot: Doc<'learnResponseSlots'>): Promise<z.infer<typeof learnResponseDependencySchema>[]> {
+export async function postSealPracticeResponseDependencies(
+  ctx: ReadCtx,
+  userId: string,
+  slot: Doc<'learnResponseSlots'>,
+  teachingGuard?: AnyTeachingTxGuard,
+): Promise<z.infer<typeof learnResponseDependencySchema>[]> {
   const rows = await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId_and_responseSlotId', q =>
     q.eq('userId', userId).eq('responseSlotId', slot._id)).take(2)
   if (rows.length !== 1) deny()
-  const authority = await checkAuthority(ctx, userId, rows[0]!.assessmentOpportunityId)
+  assertCohortMatch(slot.teachingExecutionRef, [rows[0]], Boolean(teachingGuard))
+  const authority = await checkAuthority(ctx, userId, rows[0]!.assessmentOpportunityId, undefined, teachingGuard)
   const practice = await practiceAuthority(ctx, userId, authority)
   const latest = await ctx.db.query('learnPostSealHelpReceipts').withIndex('by_userId_and_responseSlotId_and_assistanceSequence', q =>
     q.eq('userId', userId).eq('responseSlotId', slot._id)).order('desc').take(2)
+  assertCohortMatch(slot.teachingExecutionRef, latest, Boolean(teachingGuard))
   const assistance = slot.stage === 'practice' ? slot.practiceAssistance : undefined
   if (assistance) parseLearnContract(learnPracticeSlotAssistanceStorageSchema, assistance)
   if (assistance ? latest[0]?.assistanceSequence !== assistance.deliveryCount || latest[0].authorizationId !== assistance.lastAuthorizationId
@@ -771,14 +877,22 @@ export async function postSealPracticeResponseDependencies(ctx: ReadCtx, userId:
   return [...new Map(result.map(value => [canonicalPrivacyJson(value), parseLearnContract(learnResponseDependencySchema, value)])).values()]
 }
 
-export async function authorizePostSealPracticeForOwner(ctx: MutationCtx, userId: string, request: Request): Promise<LearnPracticeAssistanceAuthorization> {
+export async function authorizePostSealPracticeForOwner(
+  ctx: MutationCtx,
+  userId: string,
+  request: Request,
+  teachingGuard?: AnyTeachingTxGuard,
+): Promise<LearnPracticeAssistanceAuthorization> {
   ctx = measurementReadContext(ctx, userId)
-  await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: request.assessmentOpportunityId })
-  await requireOwnedResponseTarget(ctx, userId, request.target)
+  const opportunityRow = await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: request.assessmentOpportunityId }, undefined, teachingGuard)
+  const slotRow = await requireOwnedResponseTarget(ctx, userId, request.target, undefined, teachingGuard)
+  if (teachingGuard && !sameStoredTeachingRef(opportunityRow.teachingExecutionRef, slotRow.teachingExecutionRef)) {
+    throw new LearnTeachingUnavailableError()
+  }
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return deniedHelp('disabled')
   let writing = false
   try {
-    const authority = await checkAuthority(ctx, userId, request.assessmentOpportunityId)
+    const authority = await checkAuthority(ctx, userId, request.assessmentOpportunityId, undefined, teachingGuard)
     const practice = await practiceAuthority(ctx, userId, authority)
     const { binding, slot } = practice
     if (!authority.context.capabilities.canTeachSeparateCase || slot._id !== request.target.responseSlotId
@@ -788,8 +902,11 @@ export async function authorizePostSealPracticeForOwner(ctx: MutationCtx, userId
       q.eq('userId', userId).eq('idempotencyKeyHash', fingerprint.idempotencyKeyHash)).take(2)
     if (existing.length > 1) deny()
     const prior = existing[0]
-    if (prior) parseLearnContract(learnPostSealHelpReceiptStorageSchema, postSealApplicationFields(prior))
-    const ledger = await helpLedger(ctx, userId, slot)
+    if (prior) {
+      assertCohortMatch(authority.row.teachingExecutionRef, [prior], Boolean(authority.teachingRef))
+      parseLearnContract(learnPostSealHelpReceiptStorageSchema, postSealApplicationFields(prior))
+    }
+    const ledger = await helpLedger(ctx, userId, slot, Boolean(authority.teachingRef))
     const previous = ledger.previous
     const block = await relatedBlock(ctx, userId, authority, practice, request.kind === 'hint' ? 'explanation' : 'worked_example')
     if (request.kind === 'hint' && !canReadPostSealLesson(authority.context)) deny('unavailable')
@@ -801,6 +918,7 @@ export async function authorizePostSealPracticeForOwner(ctx: MutationCtx, userId
     const dependencies = normalizeDependencies([...practice.proof.dependencies, ...help.dependencies])
     const validationDigest = await privacyDigest([policy, binding._id, practice.proof.validationDigest, help.validationDigest, request.kind])
     if (replay) {
+      assertCohortMatch(authority.row.teachingExecutionRef, [replay], Boolean(authority.teachingRef))
       if (replay.content.status !== 'available' || replay.evidenceStatus !== 'available') deny('evidence_unavailable')
       if (replay.learningVoidId !== authority.row.learningVoidId || replay.assessmentOpportunityId !== authority.row._id
         || replay.submissionId !== authority.response._id || replay.practiceBindingId !== binding._id || replay.responseSlotId !== slot._id
@@ -809,6 +927,7 @@ export async function authorizePostSealPracticeForOwner(ctx: MutationCtx, userId
         || replay === prior && (replay.fingerprintVersion !== fingerprint.fingerprintVersion || replay.requestDigest !== fingerprint.requestDigest)
         || replay.deliveredAt < authority.response.acceptedAt || canonicalPrivacyJson(replay.content.payload) !== canonicalPrivacyJson(payload)) deny()
       const exposure = await ctx.db.get(replay.authorizationId)
+      assertCohortMatch(authority.row.teachingExecutionRef, [exposure], Boolean(authority.teachingRef))
       if (!exposure || exposure.userId !== userId || exposure.assessmentOpportunityId !== undefined || exposure.purpose !== 'practice'
         || exposure.learningVoidId !== authority.row.learningVoidId || exposure.blueprintRevisionId !== authority.row.blueprintRevisionId
         || exposure.objectiveId !== authority.row.objectiveId || exposure.policyVersion !== assistancePolicy || exposure.provenanceVersion !== policy
@@ -820,7 +939,7 @@ export async function authorizePostSealPracticeForOwner(ctx: MutationCtx, userId
       const authorizations = await ctx.db.query('learnPostSealHelpReceipts').withIndex('by_userId_and_authorizationId', q =>
         q.eq('userId', userId).eq('authorizationId', replay.authorizationId)).take(2)
       if (authorizations.length !== 1 || authorizations[0]!._id !== replay._id) deny()
-      await verifyPublication(ctx, userId, { ...replay, content: replay.content }, { helpReceiptId: replay._id }, dependencies, validationDigest)
+      await verifyPublication(ctx, userId, { ...replay, content: replay.content }, { helpReceiptId: replay._id }, dependencies, validationDigest, Boolean(authority.teachingRef))
       return projectPracticeAssistanceAuthorization({ request, result: { version: request.version, status: 'authorized',
         assessmentOpportunityId: authority.row._id, target: request.target, revision: replay.expectedRevision,
         authorizationId: replay.authorizationId, deliveredAt: replay.deliveredAt, content: replay.content.payload } }, request, authority.context)
@@ -832,18 +951,21 @@ export async function authorizePostSealPracticeForOwner(ctx: MutationCtx, userId
     parseLearnContract(learnRevisionSchema, sequence)
     const now = Date.now()
     const publicationPins = await publication(payload, dependencies, validationDigest, now)
+    const teachingPatch = authority.teachingRef ? { teachingExecutionRef: authority.teachingRef } : {}
     writing = true
     ctx = await withStoredPilotMembership(ctx, authority.row)
     const authorizationId = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       createdAt: now, serverTime: now, learningVoidId: authority.row.learningVoidId, blueprintRevisionId: authority.row.blueprintRevisionId,
       objectiveId: authority.row.objectiveId, caseId: binding.practiceCaseId, purpose: 'practice', status: 'granted',
       projectionDigest: await privacyDigest(payload), deliveryReceiptHash: fingerprint.requestDigest, policyVersion: assistancePolicy, provenanceVersion: policy,
-      practiceHelp: { responseSlotId: slot._id, practiceBindingId: binding._id, kind: request.kind, assistanceSequence: sequence } })
+      practiceHelp: { responseSlotId: slot._id, practiceBindingId: binding._id, kind: request.kind, assistanceSequence: sequence },
+      ...teachingPatch })
     const fields = { ...base(userId, authority.row.learningVoidId, now), assessmentOpportunityId: authority.row._id, submissionId: authority.response._id,
       practiceBindingId: binding._id, responseSlotId: slot._id, expectedRevision: request.expectedRevision, kind: request.kind,
       commandVersion: request.version, ...fingerprint, authorizationId, deliveredAt: now, assistanceSequence: sequence,
       sourceDependencyCount: dependencies.length, evidenceStatus: 'available' as const,
-      content: { status: 'available' as const, payload, publication: publicationPins } }
+      content: { status: 'available' as const, payload, publication: publicationPins },
+      ...teachingPatch }
     parseLearnContract(learnPostSealHelpReceiptStorageSchema, fields)
     const helpReceiptId = await ctx.db.insert('learnPostSealHelpReceipts', fields)
     await writeLinks(ctx, userId, authority.row.learningVoidId, { helpReceiptId }, dependencies, now)

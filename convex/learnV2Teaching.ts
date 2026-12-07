@@ -82,6 +82,19 @@ import {
   treatmentSealedScoringStateValidator,
   treatmentSealedScoringTransitionResultValidator,
 } from './lib/learnV2TeachingSlice5Validators'
+import {
+  admitTreatmentHelpArgsValidator,
+  admitTreatmentHelpOutcomeValidator,
+  authorizeAssistanceArgsValidator,
+  authorizeAssistanceOutcomeValidator,
+  authorizePostSealPracticeArgsValidator,
+  authorizePostSealPracticeOutcomeValidator,
+  getPostSealCitationSourceArgsValidator,
+  getPostSealTeachingArgsValidator,
+  postSealCitationOutcomeValidator,
+  postSealTeachingOutcomeValidator,
+  publishTreatmentPostSealTeachingResultValidator,
+} from './lib/learnV2TeachingSlice6Validators'
 
 const unavailableResult = { status: 'unavailable' as const }
 const unavailableValidator = v.object({ status: v.literal('unavailable') })
@@ -1886,5 +1899,202 @@ export const recoverTreatmentDueWork = pilotInternalMutation({
       import('./lib/learnV2TeachingSlice5Guards'),
     ])
     return await recoverTreatmentDueWorkInTx(ctx, args, createInternalTeachingContinuationGuard())
+  },
+})
+
+export const getPostSealTeaching = query({
+  args: getPostSealTeachingArgsValidator,
+  returns: postSealTeachingOutcomeValidator,
+  handler: async (ctx, { contract, version, assessmentOpportunityId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return { status: 'unavailable' as const }
+    const [{ getTreatmentPostSealTeachingInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./lib/learnV2TeachingSlice6PostSeal'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    const teaching = await getTreatmentPostSealTeachingInTx(
+      ctx,
+      identity.tokenIdentifier,
+      { version, assessmentOpportunityId },
+      createVersionedTeachingTxGuard(contract),
+    )
+    if (!teaching) return { status: 'unavailable' as const }
+    return { status: 'ok' as const, contract, teaching }
+  },
+})
+
+export const getPostSealCitationSource = query({
+  args: getPostSealCitationSourceArgsValidator,
+  returns: postSealCitationOutcomeValidator,
+  handler: async (ctx, { contract, postSealReference, sourceRef }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return { status: 'unavailable' as const }
+    const [{ getTreatmentPostSealCitationSourceInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./lib/learnV2TeachingSlice6PostSeal'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    const citation = await getTreatmentPostSealCitationSourceInTx(
+      ctx,
+      identity.tokenIdentifier,
+      { postSealReference, sourceRef },
+      createVersionedTeachingTxGuard(contract),
+    )
+    if (!citation) return { status: 'unavailable' as const }
+    return { status: 'ok' as const, contract, citation }
+  },
+})
+
+export const publishPostSealFeedback = mutation({
+  args: getPostSealTeachingArgsValidator,
+  returns: postSealTeachingOutcomeValidator,
+  handler: async (ctx, { contract, version, assessmentOpportunityId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return { status: 'unavailable' as const }
+    const [{ publishTreatmentPostSealFeedbackInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./lib/learnV2TeachingSlice6PostSeal'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    const teaching = await publishTreatmentPostSealFeedbackInTx(
+      ctx,
+      identity.tokenIdentifier,
+      { version, assessmentOpportunityId },
+      createVersionedTeachingTxGuard(contract),
+    )
+    if (!teaching) return { status: 'unavailable' as const }
+    return { status: 'ok' as const, contract, teaching }
+  },
+})
+
+export const openPostSealPractice = mutation({
+  args: getPostSealTeachingArgsValidator,
+  returns: postSealTeachingOutcomeValidator,
+  handler: async (ctx, { contract, version, assessmentOpportunityId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return { status: 'unavailable' as const }
+    const [{ openTreatmentPostSealPracticeInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./lib/learnV2TeachingSlice6PostSeal'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    const teaching = await openTreatmentPostSealPracticeInTx(
+      ctx,
+      identity.tokenIdentifier,
+      { version, assessmentOpportunityId },
+      createVersionedTeachingTxGuard(contract),
+    )
+    if (!teaching) return { status: 'unavailable' as const }
+    return { status: 'ok' as const, contract, teaching }
+  },
+})
+
+export const authorizePostSealPractice = mutation({
+  args: authorizePostSealPracticeArgsValidator,
+  returns: authorizePostSealPracticeOutcomeValidator,
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return { status: 'unavailable' as const }
+    const [{ authorizeTreatmentPostSealPracticeInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./lib/learnV2TeachingSlice6PostSeal'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    const authorization = await authorizeTreatmentPostSealPracticeInTx(
+      ctx,
+      identity.tokenIdentifier,
+      rest,
+      createVersionedTeachingTxGuard(contract),
+    )
+    if (!authorization) return { status: 'unavailable' as const }
+    return { status: 'ok' as const, contract, authorization }
+  },
+})
+
+export const authorizeAssistance = mutation({
+  args: authorizeAssistanceArgsValidator,
+  returns: authorizeAssistanceOutcomeValidator,
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return { status: 'unavailable' as const }
+    const [{ authorizeTreatmentAssistanceInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./lib/learnV2TeachingSlice6PostSeal'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    const authorization = await authorizeTreatmentAssistanceInTx(
+      ctx,
+      identity.tokenIdentifier,
+      rest,
+      createVersionedTeachingTxGuard(contract),
+    )
+    if (!authorization) return { status: 'unavailable' as const }
+    return { status: 'ok' as const, contract, authorization }
+  },
+})
+
+export const admitHelp = mutation({
+  args: admitTreatmentHelpArgsValidator,
+  returns: admitTreatmentHelpOutcomeValidator,
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return { status: 'unavailable' as const }
+    const [{ admitTreatmentHelpInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./lib/learnV2TeachingSlice6PostSeal'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    const admission = await admitTreatmentHelpInTx(
+      ctx,
+      identity.tokenIdentifier,
+      rest,
+      false,
+      createVersionedTeachingTxGuard(contract),
+    )
+    if (!admission) return { status: 'unavailable' as const }
+    return { status: 'ok' as const, contract, admission }
+  },
+})
+
+export const deliverHelp = mutation({
+  args: admitTreatmentHelpArgsValidator,
+  returns: admitTreatmentHelpOutcomeValidator,
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return { status: 'unavailable' as const }
+    const [{ admitTreatmentHelpInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./lib/learnV2TeachingSlice6PostSeal'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    const admission = await admitTreatmentHelpInTx(
+      ctx,
+      identity.tokenIdentifier,
+      rest,
+      true,
+      createVersionedTeachingTxGuard(contract),
+    )
+    if (!admission) return { status: 'unavailable' as const }
+    return { status: 'ok' as const, contract, admission }
+  },
+})
+
+export const publishTreatmentPostSealTeaching = pilotInternalMutation({
+  allowTreatmentSessionJobs: true,
+  args: {
+    tokenIdentifier: v.string(),
+    submissionId: v.id('learnResponses'),
+  },
+  returns: publishTreatmentPostSealTeachingResultValidator,
+  handler: async (ctx, args) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { kind: 'unavailable' as const }
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity || identity.tokenIdentifier !== args.tokenIdentifier) return { kind: 'unavailable' as const }
+    const [{ publishTreatmentPostSealTeachingInternalInTx }, { createInternalTeachingContinuationGuard }] = await Promise.all([
+      import('./lib/learnV2TeachingSlice6PostSeal'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    return await publishTreatmentPostSealTeachingInternalInTx(ctx, args, createInternalTeachingContinuationGuard())
   },
 })

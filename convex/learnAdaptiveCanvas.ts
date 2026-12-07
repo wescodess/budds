@@ -349,9 +349,11 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
       if (!cold || cold.userId !== userId || cold.purpose.kind !== 'measurement_cold'
         || !cold.submissionId || !cold.deliveryGrantId
         || ['cancelled', 'abandoned', 'invalid'].includes(cold.phase)
-        || cold.evidenceStatus !== 'available' || cold.invalidatedAt !== undefined) return canvasUnavailable('session_unavailable')
+        || cold.evidenceStatus !== 'available' || cold.invalidatedAt !== undefined
+        || (HAS_APPROVED_LEARN_TEACHING_EPOCHS && !isLegacyTeachingAllowed([cold.teachingExecutionRef], { surface: 'canvas' }))) return canvasUnavailable('session_unavailable')
       if (pilotTeaching !== hasStoredPilotScope(cold) || hasStoredPilotScope(scope.opportunity) !== hasStoredPilotScope(cold)) return canvasUnavailable('pins_mismatch')
       const coldResponse = await ctx.db.get(cold.submissionId)
+      if (HAS_APPROVED_LEARN_TEACHING_EPOCHS && coldResponse && !isLegacyTeachingAllowed([coldResponse.teachingExecutionRef], { surface: 'canvas' })) return canvasUnavailable('session_unavailable')
       const coldResponseRequired = pilotTeaching || hasStoredPilotScope(cold) || cold.phase === 'reconciliation_required' || !cold.authoritativeAttemptId
       if (coldResponse
         ? coldResponse.userId !== userId || coldResponse.scopeKind !== 'v2'
@@ -361,7 +363,8 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
         : coldResponseRequired) return canvasUnavailable('evidence_unavailable')
       const coldGrant = await ctx.db.get(cold.deliveryGrantId)
       if (!coldGrant || coldGrant.userId !== userId || coldGrant.assessmentOpportunityId !== cold._id
-        || !['granted', 'acknowledged'].includes(coldGrant.status)) return canvasUnavailable('disclosure_unknown')
+        || !['granted', 'acknowledged'].includes(coldGrant.status)
+        || (HAS_APPROVED_LEARN_TEACHING_EPOCHS && !isLegacyTeachingAllowed([coldGrant.teachingExecutionRef], { surface: 'canvas' }))) return canvasUnavailable('disclosure_unknown')
       if (pilotTeaching || hasStoredPilotScope(cold) || cold.phase === 'reconciliation_required') {
         const reason = await postSealApplicationAdmissionForOwner(ctx, userId, cold._id, scope.content._id,
           { replay: true, applicationOpportunityId: scope.opportunity._id })
@@ -394,6 +397,7 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
     const checkContent = cold?.contextPins.kind === 'session' ? await ctx.db.get(cold.contextPins.sessionContentId) : null
     if (!cold || cold.purpose.kind !== 'measurement_cold' || cold.contextPins.kind !== 'session' || !cold.contextPins.canvas
       || cold.contextPins.studySessionId === session._id || !checkContent
+      || (HAS_APPROVED_LEARN_TEACHING_EPOCHS && !isLegacyTeachingAllowed([cold.teachingExecutionRef, checkContent.teachingExecutionRef], { surface: 'canvas' }))
       || !await canvasInstructionMatches(ctx, userId, cold, checkContent, session, content)) return canvasUnavailable('pins_mismatch')
     if (cold.contextPins.studyPlanRevisionId === session.studyPlanRevisionId && cold.phase !== 'reconciliation_required' && !pilotTeaching) {
       const teaching = await readPostSealTeachingForOwner(ctx, userId, cold._id)
@@ -1343,6 +1347,12 @@ async function canvasAssessmentScope(ctx: QueryCtx | MutationCtx, userId: string
   if (legacy.incomplete !== priorIncomplete) throwLearnReadBudgetExceeded()
   const opportunityId = session?.assessmentOpportunityId ?? content?.assessmentOpportunityId
   const opportunity = opportunityId ? await ctx.db.get(opportunityId) : null
+  if ((content?.userId === userId && !isLegacyTeachingAllowed([content.teachingExecutionRef], { surface: 'canvas' }))
+    || (session?.userId === userId && !isLegacyTeachingAllowed([session.teachingExecutionRef], { surface: 'canvas' }))
+    || (opportunity?.userId === userId && !isLegacyTeachingAllowed([opportunity.teachingExecutionRef], { surface: 'canvas' }))) {
+    onTeachingWithheld?.()
+    return null
+  }
   const endedAfterSeal = opportunity?.userId === userId && thread?.userId === userId && thread.lifecycle === 'ended'
     && scoringSubmissionId !== undefined && opportunity.submissionId === scoringSubmissionId
     && matchesEndedSealedCanvasThread(opportunity, thread, await ctx.db.get(scoringSubmissionId))

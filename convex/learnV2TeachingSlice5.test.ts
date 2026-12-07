@@ -794,8 +794,10 @@ describe('D1 Slice 5: defaults, schema classification, and closed-off invariants
       })
       expect(validatorHasField(schema.tables[table].validator, 'teachingExecutionRef'), table).toBe(true)
     }
-    // Slice 6 tables must remain unstamped in Slice 5.
-    expect(validatorHasField(schema.tables.learnPostSealTeachingSources.validator, 'teachingExecutionRef')).toBe(false)
+    // All 3 Slice 6 post-seal tables now complete the 26/26 D1 schema inventory.
+    expect(validatorHasField(schema.tables.learnPostSealTeachingSources.validator, 'teachingExecutionRef')).toBe(true)
+    expect(validatorHasField(schema.tables.learnPostSealPracticeBindings.validator, 'teachingExecutionRef')).toBe(true)
+    expect(validatorHasField(schema.tables.learnPostSealHelpReceipts.validator, 'teachingExecutionRef')).toBe(true)
   })
 
   test('Owner Decision #30: enrollMeasurementProspect refuses by default with 0 writes even when controls and capabilities are enabled', async () => {
@@ -1307,8 +1309,10 @@ describe('D1 Slice 5: delivery, responses, receipts, sealed scoring, pins, due w
     expect(scoringTables.executions.every(e => e.teachingExecutionRef?.epochId === treatmentEpochA.epochId)).toBe(true)
     expect(scoringTables.attempts.length).toBeGreaterThanOrEqual(1)
     expect(scoringTables.attempts.every(a => a.teachingExecutionRef?.epochId === treatmentEpochA.epochId)).toBe(true)
-    // Slice 5 must never write to Slice 6 post-seal teaching sources.
-    expect(scoringTables.postSeal).toHaveLength(0)
+    // Slice 6 stamps the pending post-seal teaching source on sealed mastery commit.
+    expect(scoringTables.postSeal).toHaveLength(1)
+    expect(scoringTables.postSeal[0]?.content.status).toBe('pending')
+    expect(scoringTables.postSeal[0]?.teachingExecutionRef).toEqual(refFor(treatmentEpochA))
 
     // 6. Treatment due-work recovery finalizes and releases the expired D-stamped plan_pin_release without rebinding.
     await t.run(async (ctx) => {

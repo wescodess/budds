@@ -110,12 +110,12 @@ function requireAvailable(row: { evidenceStatus: string, invalidatedAt?: number 
   if (row.evidenceStatus !== 'available' || row.invalidatedAt !== undefined) reject('evidence_unavailable')
 }
 
-async function currentScope(ctx: ReadCtx, userId: string, row: Target) {
+async function currentScope(ctx: ReadCtx, userId: string, row: Target, teachingGuard?: AnyTeachingTxGuard) {
   const pins = scope(row)
   requireAvailable(row)
   if (!await liveResponseAggregate(ctx, userId, row)) reject('unavailable')
   if ('stage' in row && row.scopeKind === 'v2' && row.stage === 'practice' && row.slotKey.startsWith('post-seal:')) {
-    if (!await postSealPracticeAcceptanceAuthority(ctx, userId, row)) reject('unavailable')
+    if (!await postSealPracticeAcceptanceAuthority(ctx, userId, row, teachingGuard)) reject('unavailable')
     return { pins, session: null, content: null }
   }
   if (pins.scopeKind === 'standalone') {
@@ -207,10 +207,10 @@ async function threadDependencies(ctx: ReadCtx, userId: string, thread: Doc<'lea
   return [parseLearnContract(learnResponseDependencySchema, { kind: 'folder', folderId: folder._id, scopeRevision: `thread:${threadRevision}` })]
 }
 
-async function responseDependencies(ctx: ReadCtx, userId: string, authority: Awaited<ReturnType<typeof currentScope>>, row: Target): Promise<Dependency[]> {
+async function responseDependencies(ctx: ReadCtx, userId: string, authority: Awaited<ReturnType<typeof currentScope>>, row: Target, teachingGuard?: AnyTeachingTxGuard): Promise<Dependency[]> {
   const { pins, content } = authority
   if ('stage' in row && row.scopeKind === 'v2' && row.stage === 'practice' && row.slotKey.startsWith('post-seal:')) {
-    return await postSealPracticeResponseDependencies(ctx, userId, row)
+    return await postSealPracticeResponseDependencies(ctx, userId, row, teachingGuard)
   }
   if (pins.scopeKind === 'standalone') return await threadDependencies(ctx, userId, (await ctx.db.get(pins.threadId))!, pins.threadRevision)
   const sources = new Set<Id<'learnSourceSnapshots'>>()
@@ -433,6 +433,7 @@ async function practiceHelpTimestamps(ctx: ReadCtx, userId: string, row: Doc<'le
   let workedExampleCount = 0
   for (const [index, exposure] of history.entries()) {
     if (exposure.userId !== userId || exposure.status !== 'granted' || exposure.purpose !== 'practice'
+      || !sameStoredTeachingRef(exposure.teachingExecutionRef, row.teachingExecutionRef)
       || exposure.assessmentOpportunityId !== undefined || exposure.practiceHelp?.responseSlotId !== row._id
       || exposure.practiceHelp.assistanceSequence !== index + 1
       || exposure.practiceHelp.practiceBindingId !== history[0]!.practiceHelp!.practiceBindingId
@@ -487,9 +488,9 @@ async function prepareResponse(ctx: MutationCtx, userId: string, entry: Entry, r
     const admission = await readTodayAdmission(ctx, userId, row)
     if (!admission.entry) reject(admission.reason === 'pins_mismatch' ? 'pins_mismatch' : 'unavailable')
   }
-  const authority = await currentScope(ctx, userId, row)
+  const authority = await currentScope(ctx, userId, row, teachingGuard)
   await requireDelivery(ctx, userId, row, now, teachingGuard)
-  const dependencies = await responseDependencies(ctx, userId, authority, row)
+  const dependencies = await responseDependencies(ctx, userId, authority, row, teachingGuard)
   const observation = resolveLearnInstrumentation(entry.instrumentation)
   const exposures = 'assessmentPins' in row ? await responseExposureHistory(ctx, userId, { opportunity: row }) : []
   if (exposures.length > 64) reject('unavailable')
@@ -1023,8 +1024,8 @@ export async function prepareLearnResponseAssistanceForOwner(ctx: MutationCtx, u
   try {
     requireAvailable(row)
     if (!row.submissionId) {
-      const authority = await currentScope(ctx, userId, row)
-      await responseDependencies(ctx, userId, authority, row)
+      const authority = await currentScope(ctx, userId, row, teachingGuard)
+      await responseDependencies(ctx, userId, authority, row, teachingGuard)
     } else {
       const response = await ctx.db.get(row.submissionId)
       if (!response) return deny('unavailable')
@@ -1088,7 +1089,16 @@ export async function prepareLearnResponseAssistanceForOwner(ctx: MutationCtx, u
   return { row, request, denied, commit }
 }
 
-export async function authorizeLearnResponseAssistanceForOwner(ctx: MutationCtx, userId: string, input: z.infer<typeof authorizeAssistanceSchema>): Promise<LearnV2AssistanceAuthorization> {
+export async function authorizeLearnResponseAssistanceForOwner(
+  ctx: MutationCtx,
+  userId: string,
+  input: z.infer<typeof authorizeAssistanceSchema>,
+  teachingGuard?: AnyTeachingTxGuard,
+): Promise<LearnV2AssistanceAuthorization> {
+  if (teachingGuard) {
+    const prepared = await prepareLearnResponseAssistanceForOwner(ctx, userId, input, undefined, teachingGuard)
+    return 'status' in prepared ? prepared : await prepared.commit()
+  }
   const interrupt = async (): Promise<LearnV2AssistanceAuthorization | null> => {
     if (!input.assessmentOpportunityId) return null
     const bounded = learnReadContext(ctx)

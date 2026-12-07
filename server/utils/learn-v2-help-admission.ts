@@ -6,6 +6,7 @@ import type { Id } from '../../convex/_generated/dataModel'
 import { LEARN_HELP_ADMISSION_VERSION, helpAdmissionKey, type ScopedHelpAdmission, type LearnHelpReference, type LearnHelpRequest } from '../../convex/lib/learnV2HelpContract'
 import { makeConvexClient } from './convex-client'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+import { isLearnTeachingUnavailableError } from '../../shared/learn-v2-teaching-route-error'
 
 export function assertHelpAdmission(result: ScopedHelpAdmission, ordinaryOnly = false) {
   if (result?.version !== LEARN_HELP_ADMISSION_VERSION) throw createError({ statusCode: 503, message: 'Service unavailable' })
@@ -39,7 +40,20 @@ export function createHelpAdmissionGuard(event: H3Event, input: Pick<LearnHelpRe
     const client = references.length ? existingClient ?? makeConvexClient(event) : null
     let checked: Promise<null> | undefined
     return async (_delivery = false) => {
-      if (client) await (checked ??= client.query(api.learnV2PilotSpaces.assertRouteTarget, { references }))
+      if (!client) return
+      try {
+        await (checked ??= client.query(api.learnV2PilotSpaces.assertRouteTarget, { references }))
+      }
+      catch (error) {
+        if (isLearnTeachingUnavailableError(error)) {
+          throw createError({
+            statusCode: 403,
+            message: 'Forbidden',
+            data: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' },
+          })
+        }
+        throw error
+      }
     }
   }
   const client = existingClient ?? makeConvexClient(event)

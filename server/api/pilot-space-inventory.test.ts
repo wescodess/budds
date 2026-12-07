@@ -75,6 +75,7 @@ const alternateAuthority = {
     'submitMasteryAttempt', 'beginTreatmentMasteryScoring', 'getTreatmentMasteryScoringInput', 'transitionTreatmentMasteryScoringJob', 'recordTreatmentMasteryAttempt', 'recoverTreatmentMasteryScoringJob', 'recordAssistanceUseTeachingSubtransaction',
     'submitCalibrationAttempt', 'transitionTreatmentCalibrationScoring', 'getTreatmentCalibrationScoringInput',
     'scoreMasterySubmission', 'transitionTreatmentSealedMasteryScoring', 'getTreatmentSealedMasteryScoringInput', 'getTreatmentMasterySubmissionScoringState', 'recoverTreatmentDueWork',
+    'publishTreatmentPostSealTeaching',
   ],
   learnV2Today: ['recordPresentationWithinBudget'],
   quizAnswerAssessments: ['listPendingForAttempt', 'listPendingForShadowAttempt', 'claimBatch', 'recordAvailable', 'recordUnavailable',

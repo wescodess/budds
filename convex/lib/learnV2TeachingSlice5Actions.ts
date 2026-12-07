@@ -604,6 +604,12 @@ export async function runTreatmentScoreMasterySubmission(
       { contract, tokenIdentifier, submissionId: args.submissionId },
     )
     if (state.kind !== 'ok') return { status: 'unavailable' as const }
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && state.scoring.status === 'scored') {
+      await ctx.runMutation(internal.learnV2Teaching.publishTreatmentPostSealTeaching, {
+        tokenIdentifier,
+        submissionId: args.submissionId,
+      })
+    }
     return { status: 'ok' as const, contract, scoring: state.scoring }
   }
   catch (error) {

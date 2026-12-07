@@ -159,7 +159,8 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
       createdAt: Date.now(), learningVoidId: opportunity.learningVoidId, blueprintRevisionId: opportunity.blueprintRevisionId,
       objectiveId: opportunity.objectiveId, assessmentOpportunityId: opportunity._id, purpose: 'imported', status: 'unknown',
       projectionDigest: receiptHash, deliveryReceiptHash: receiptHash, serverTime: Date.now(),
-      policyVersion: PERSONAL_EXPORT_POLICY, provenanceVersion: PERSONAL_EXPORT_POLICY })
+      policyVersion: PERSONAL_EXPORT_POLICY, provenanceVersion: PERSONAL_EXPORT_POLICY,
+      ...(opportunity.teachingExecutionRef ? { teachingExecutionRef: opportunity.teachingExecutionRef } : {}) })
     // The opportunity read above conflicts with a concurrent seal; the
     // exposure range read during acceptance conflicts with this insert.
   }

@@ -18,9 +18,12 @@ import { isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded }
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, admitHelpSchema, helpReference,
   type LearnHelpAdmission, type LearnHelpRequest, type LearnHelpReference, type ScopedHelpAdmission } from './learnV2HelpContract'
 import { observedLearnHelpDenialSchema, type DeniedHelpAdmission, type ObservedLearnHelpDenial } from './learnV2TeachingMutationContract'
+import { getLiveFolder } from './folderAncestry'
 import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './learnV2TeachingEpochFlag'
+import { sameStoredTeachingRef } from './learnV2TeachingErrors'
 import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
-import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
+import { extractTeachingRef, pinTeachingTxGuard, resolveTeachingGuardDecision, type AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 
 function resolveRowTeachingRef(guard: AnyTeachingTxGuard, row: Doc<'learnAssessmentOpportunities'>): StoredLearnTeachingExecutionRef | null {
   if (row.teachingExecutionRef === undefined) return null
@@ -28,6 +31,101 @@ function resolveRowTeachingRef(guard: AnyTeachingTxGuard, row: Doc<'learnAssessm
   const input = { rawRefs: [row.teachingExecutionRef], pilotAllows: !hasStoredPilotScope(row), surface }
   const decision = 'resolveContinue' in guard ? guard.resolveContinue(input) : guard.resolveInternal(input)
   return decision.allowed ? decision.patch.teachingExecutionRef : null
+}
+
+type DirectTeachingScopeResult =
+  | { readonly allowed: false }
+  | { readonly allowed: true, readonly expectedRef: StoredLearnTeachingExecutionRef | null }
+
+function shouldRecordDenialForRow(
+  row: Doc<'learnAssessmentOpportunities'>,
+  teachingGuard?: AnyTeachingTxGuard,
+): boolean {
+  if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) return true
+  if (!row.submissionId && row.phase === 'test_open' && isLearnAssessmentTestOnly(row.purpose)) return true
+  if (!teachingGuard) return isLegacyTeachingAllowed([row.teachingExecutionRef])
+  return Boolean(resolveRowTeachingRef(teachingGuard, row))
+}
+
+async function directTeachingScopeAllowed(
+  ctx: ReadCtx,
+  userId: string,
+  references: readonly LearnHelpReference[],
+  teachingGuard?: AnyTeachingTxGuard,
+): Promise<DirectTeachingScopeResult> {
+  if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) return { allowed: true, expectedRef: null }
+  let expectedRef: StoredLearnTeachingExecutionRef | null = null
+  for (const reference of references) {
+    if (reference.kind !== 'learning_void' && reference.kind !== 'thread' && reference.kind !== 'source_snapshot') continue
+    if (reference.kind === 'source_snapshot') {
+      const snapshot = await ctx.db.get(reference.id)
+      if (!snapshot || snapshot.userId !== userId) continue
+      const voidRow = await ctx.db.get(snapshot.learningVoidId)
+      if (!voidRow || voidRow.userId !== userId) continue
+      if (!teachingGuard) {
+        if (!isLegacyTeachingAllowed([voidRow.teachingExecutionRef], { surface: 'other' })) return { allowed: false }
+      } else {
+        const folder = await getLiveFolder(ctx, userId, voidRow.folderId)
+        if (!folder) return { allowed: false }
+        const ref = extractTeachingRef(resolveTeachingGuardDecision(teachingGuard, {
+          rawRefs: [voidRow.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(voidRow) && !hasStoredPilotScope(folder),
+          surface: 'other',
+        }))
+        if (!ref || (expectedRef && !sameStoredTeachingRef(expectedRef, ref))) return { allowed: false }
+        expectedRef = ref
+      }
+    } else if (reference.kind === 'learning_void') {
+      const voidRow = await ctx.db.get(reference.id)
+      if (!voidRow || voidRow.userId !== userId) continue
+      if (!teachingGuard) {
+        if (!isLegacyTeachingAllowed([voidRow.teachingExecutionRef], { surface: 'other' })) return { allowed: false }
+      } else {
+        const folder = await getLiveFolder(ctx, userId, voidRow.folderId)
+        if (!folder) return { allowed: false }
+        const ref = extractTeachingRef(resolveTeachingGuardDecision(teachingGuard, {
+          rawRefs: [voidRow.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(voidRow) && !hasStoredPilotScope(folder),
+          surface: 'other',
+        }))
+        if (!ref || (expectedRef && !sameStoredTeachingRef(expectedRef, ref))) return { allowed: false }
+        expectedRef = ref
+      }
+    } else {
+      const thread = await ctx.db.get(reference.id)
+      if (!thread || thread.userId !== userId) continue
+      if (!teachingGuard) {
+        const parentVoid = (thread.authorityKind === 'v2_mission' || thread.learningVoidId !== undefined) && thread.learningVoidId
+          ? await ctx.db.get(thread.learningVoidId)
+          : null
+        const rawRefs = parentVoid && parentVoid.userId === userId
+          ? [thread.teachingExecutionRef, parentVoid.teachingExecutionRef]
+          : [thread.teachingExecutionRef]
+        if (!isLegacyTeachingAllowed(rawRefs, { surface: 'canvas' })) return { allowed: false }
+      } else if (thread.authorityKind === 'v2_mission' || thread.learningVoidId !== undefined) {
+        const parentVoid = thread.learningVoidId ? await ctx.db.get(thread.learningVoidId) : null
+        if (!parentVoid || parentVoid.userId !== userId) return { allowed: false }
+        const folder = await getLiveFolder(ctx, userId, parentVoid.folderId)
+        if (!folder) return { allowed: false }
+        const ref = extractTeachingRef(resolveTeachingGuardDecision(teachingGuard, {
+          rawRefs: [thread.teachingExecutionRef, parentVoid.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(thread) && !hasStoredPilotScope(parentVoid) && !hasStoredPilotScope(folder),
+          surface: 'canvas',
+        }))
+        if (!ref || (expectedRef && !sameStoredTeachingRef(expectedRef, ref))) return { allowed: false }
+        expectedRef = ref
+      } else {
+        const ref = extractTeachingRef(resolveTeachingGuardDecision(teachingGuard, {
+          rawRefs: [thread.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(thread),
+          surface: 'canvas',
+        }))
+        if (!ref || (expectedRef && !sameStoredTeachingRef(expectedRef, ref))) return { allowed: false }
+        expectedRef = ref
+      }
+    }
+  }
+  return { allowed: true, expectedRef }
 }
 
 type Scope = { voids: Set<string>, threads: Set<string>, folders: Set<string>, ancestors: Set<string>, sources: Set<string> }
@@ -402,6 +500,10 @@ async function admitOwnedLearnHelp(ctx: MutationCtx, userId: string, input: Lear
             }
           }
         }
+        const directReferences = [...(request.scope?.references ?? []), ...(ordinarySecondary ?? [])]
+        if (!(await directTeachingScopeAllowed(ctx, userId, directReferences, teachingGuard)).allowed) {
+          return { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' }
+        }
         const resolver = scopeResolver(ctx, userId, { pilot, enforceOrdinary: ordinarySecondary !== undefined, bounded: true, documents })
         const scope = emptyScope()
         for (const reference of request.scope!.references) await resolver.reference(scope, reference)
@@ -412,7 +514,7 @@ async function admitOwnedLearnHelp(ctx: MutationCtx, userId: string, input: Lear
             matches.push(candidate)
         }
         if (matches.length) {
-          await recordTodayGateInterruptions(ctx, matches)
+          if (!teachingGuard) await recordTodayGateInterruptions(ctx, matches)
           return { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' }
         }
       }
@@ -673,8 +775,12 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
   const requireOrdinary = async (inputs: PilotTarget[]) => {
     if (pilot && inputs.length && await matchesPilotTargets(ctx, pilot, inputs)) throw new PilotHelpScope()
   }
+  const directReferences = [...(input.scope?.references ?? []), ...(ordinarySecondary ?? [])]
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
     await requireOrdinary([...scopeTargets, ...secondaryTargets])
+    if (!(await directTeachingScopeAllowed(ctx, userId, directReferences, teachingGuard)).allowed) {
+      return { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' }
+    }
     return ordinary
   }
   await requireOrdinary(secondaryTargets)
@@ -703,10 +809,14 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
   }
   if (!open.length && !future.length) {
     if (ordinarySecondary) await requireOrdinary(scopeTargets)
+    if (!(await directTeachingScopeAllowed(ctx, userId, directReferences, teachingGuard)).allowed) return deny('unavailable')
     return ordinary
   }
   if (!request.scope) {
-    if (!open.length) return ordinary
+    if (!open.length) {
+      if (!(await directTeachingScopeAllowed(ctx, userId, directReferences, teachingGuard)).allowed) return deny('unavailable')
+      return ordinary
+    }
     const scopeDigest = await privacyDigest({ kind: request.kind, scope: null })
     for (const row of open) await record(row, 'disclosure_unknown', scopeDigest)
     return deny('disclosure_unknown')
@@ -721,7 +831,10 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
     if (isLearnReadIncomplete(error)) return deny('disclosure_unknown')
     if (!(error instanceof ScopeUnknown || error instanceof ScopeUnavailable)) throw error
     if (ordinarySecondary) await requireOrdinary(scopeTargets)
-    if (!open.length) return ordinary
+    if (!open.length) {
+      if (!(await directTeachingScopeAllowed(ctx, userId, directReferences, teachingGuard)).allowed) return deny('unavailable')
+      return ordinary
+    }
     const reason = error instanceof ScopeUnknown ? 'disclosure_unknown' : 'unavailable'
     const scopeDigest = await privacyDigest({ kind: request.kind, scope: request.scope })
     for (const row of open) await record(row, reason, scopeDigest)
@@ -740,38 +853,59 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
     }
     if (relevant(scope, assessment)) later.push(row)
   }
-  if (!matches.length && !later.length) return ordinary
+  if (!matches.length && !later.length) {
+    if (!(await directTeachingScopeAllowed(ctx, userId, directReferences, teachingGuard)).allowed) return deny('unavailable')
+    return ordinary
+  }
   const scopeDigest = await privacyDigest({ kind: request.kind, scope: request.scope })
   if (request.ordinaryOnly) {
-    if (!matches.length) return ordinary
+    if (!matches.length) {
+      if (!(await directTeachingScopeAllowed(ctx, userId, directReferences, teachingGuard)).allowed) return deny('unavailable')
+      return ordinary
+    }
     const reason = matches.some(row => row.phase === 'test_open' && isLearnAssessmentTestOnly(row.purpose)) ? 'test_open' : 'unavailable'
-    for (const row of matches) await record(row, reason, scopeDigest)
+    for (const row of matches) {
+      if (shouldRecordDenialForRow(row, teachingGuard)) await record(row, reason, scopeDigest)
+    }
     return deny(reason)
   }
   if (readOnly) {
     if (matches.some(row => row.phase === 'test_open' && isLearnAssessmentTestOnly(row.purpose))) return deny('test_open')
     if (matches.some(row => row.phase !== 'test_open')) return deny('unavailable')
+    if (!(await directTeachingScopeAllowed(ctx, userId, directReferences, teachingGuard)).allowed) return deny('unavailable')
     return { version: LEARN_HELP_ADMISSION_VERSION, status: 'authorized', authorizations: [] }
   }
   if (!isMutationContext(ctx)) throw new Error('Help admission unavailable')
+  const directScope = await directTeachingScopeAllowed(ctx, userId, directReferences, teachingGuard)
+  if (!directScope.allowed) {
+    const testOnly = matches.some(row => !row.submissionId && row.phase === 'test_open' && isLearnAssessmentTestOnly(row.purpose))
+    const reason = testOnly ? 'test_open' : 'unavailable'
+    for (const row of matches) {
+      if (shouldRecordDenialForRow(row, teachingGuard)) await record(row, reason, scopeDigest)
+    }
+    return deny(reason)
+  }
+  const effectiveTeachingGuard = teachingGuard && directScope.expectedRef
+    ? pinTeachingTxGuard(teachingGuard, directScope.expectedRef)
+    : teachingGuard
   const key = `help_${(await privacyDigest([request.idempotencyKey, request.kind])).slice(7)}`
   const preparations: Array<Awaited<ReturnType<typeof prepareLearnResponseAssistanceForOwner>> | null> = []
   let crossCohortTestOpen = false
   for (const row of matches) {
     const isTestOnlyOpen = !row.submissionId && row.phase === 'test_open' && isLearnAssessmentTestOnly(row.purpose)
-    if (!teachingGuard && !isLegacyTeachingAllowed([row.teachingExecutionRef])) {
+    if (!effectiveTeachingGuard && !isLegacyTeachingAllowed([row.teachingExecutionRef])) {
       if (isTestOnlyOpen) crossCohortTestOpen = true
       else preparations.push(null)
       continue
     }
-    if (teachingGuard && !resolveRowTeachingRef(teachingGuard, row)) {
+    if (effectiveTeachingGuard && !resolveRowTeachingRef(effectiveTeachingGuard, row)) {
       if (isTestOnlyOpen) crossCohortTestOpen = true
       else preparations.push(null)
       continue
     }
     try {
       preparations.push(await prepareLearnResponseAssistanceForOwner(ctx, userId, { version: LEARN_V2_PUBLIC_API_VERSION,
-        kind: request.kind, idempotencyKey: key, assessmentOpportunityId: row._id }, undefined, teachingGuard))
+        kind: request.kind, idempotencyKey: key, assessmentOpportunityId: row._id }, undefined, effectiveTeachingGuard))
     } catch (error) {
       if (isLearnReadIncomplete(error)) return deny('disclosure_unknown')
       if (!(error instanceof LearnAccessError) && !(error instanceof Error && error.name === 'LearnTeachingUnavailableError')) throw error
@@ -782,7 +916,9 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
   const testOnly = crossCohortTestOpen || preparations.some(value => value && !('status' in value) && value.denied)
   if (unavailable || testOnly) {
     const reason = unavailable ? 'unavailable' : 'test_open'
-    for (const row of matches) await record(row, reason, scopeDigest)
+    for (const row of matches) {
+      if (shouldRecordDenialForRow(row, effectiveTeachingGuard)) await record(row, reason, scopeDigest)
+    }
     return deny(reason)
   }
   if (!delivery) return { version: LEARN_HELP_ADMISSION_VERSION, status: 'authorized', authorizations: [] }
@@ -794,6 +930,6 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
     if (result.status !== 'authorized') throw new Error('Help admission unavailable')
     authorizations.push({ assessmentOpportunityId: prepared.row._id, authorizationId: result.authorizationId })
   }
-  await recordInterveningLearning(ctx, userId, later, scopeDigest, now, teachingGuard)
+  await recordInterveningLearning(ctx, userId, later, scopeDigest, now, effectiveTeachingGuard)
   return { version: LEARN_HELP_ADMISSION_VERSION, status: 'authorized', authorizations }
 }

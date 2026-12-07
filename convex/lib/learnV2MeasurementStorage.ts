@@ -1,5 +1,5 @@
 import { v, type Infer, type Validator } from 'convex/values'
-import { practiceSlotAssistanceValidator, practiceHelpExposureValidator } from './learnV2PostSealStorageContract'
+import { practiceSlotAssistanceValidator, practiceHelpExposureValidator, teachingExecutionRefField } from './learnV2PostSealStorageContract'
 import { masteryStateValidator } from '../../shared/learn-v2-mastery'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION, LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION } from '../../shared/learn-v2-measurement-report'
 import {
@@ -15,12 +15,6 @@ export { postSealTeachingSourceValidator, postSealPracticeBindingFields, postSea
 // supplied by the following serial contracts; no current player writes these.
 const base = { userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number(),
   pilotScoped: v.optional(v.literal(true)) }
-const teachingExecutionRefField = v.optional(v.object({
-  version: v.literal('learn-v2.teaching-execution.v1'),
-  kind: v.literal('treatment'),
-  epochId: v.string(),
-  digest: v.string(),
-}))
 const evidenceState = {
   evidenceStatus: v.union(v.literal('available'), v.literal('evidence_unavailable')),
   invalidatedAt: v.optional(v.number()),

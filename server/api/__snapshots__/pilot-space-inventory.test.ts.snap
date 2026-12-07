@@ -788,7 +788,10 @@ learnV2Teaching
   acceptMasterySubmission [shared guard]: submission.application.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.application.target.responseSlotId -> learnResponseSlots, submission.idempotencyKey -> identifier or key, submission.response.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.response.target.responseSlotId -> learnResponseSlots, submission.teachBack.target.assessmentOpportunityId -> learnAssessmentOpportunities, submission.teachBack.target.responseSlotId -> learnResponseSlots
   acceptPlanPreview [shared guard]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
   acceptResponse [shared guard]: submission.idempotencyKey -> identifier or key, submission.response.target.responseSlotId -> learnResponseSlots
+  admitHelp [shared guard]: idempotencyKey -> identifier or key, scope.references.id -> audioOverviewJobs, scope.references.id -> audioOverviews, scope.references.id -> conversations, scope.references.id -> courses, scope.references.id -> documents, scope.references.id -> folders, scope.references.id -> learnSourceSnapshots, scope.references.id -> learningThreads, scope.references.id -> learningVoids
   attachReadySession [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  authorizeAssistance [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
+  authorizePostSealPractice [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, target.responseSlotId -> learnResponseSlots
   beginTreatmentMasteryScoring [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   completeCalibration [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
   configureBlueprintIntent [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
@@ -796,6 +799,7 @@ learnV2Teaching
   createLearningVoid [shared guard]: folderId -> folders, idempotencyKey -> identifier or key
   createPlanPreview [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids
   createThreadDraft [shared guard]: idempotencyKey -> identifier or key, sourceScope.documentId -> documents, sourceScope.folderId -> folders
+  deliverHelp [shared guard]: idempotencyKey -> identifier or key, scope.references.id -> audioOverviewJobs, scope.references.id -> audioOverviews, scope.references.id -> conversations, scope.references.id -> courses, scope.references.id -> documents, scope.references.id -> folders, scope.references.id -> learnSourceSnapshots, scope.references.id -> learningThreads, scope.references.id -> learningVoids
   editPlanPreview [shared guard]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
   enrollMeasurementProspect [shared guard]: target.activityId -> learningThreadActivities, target.studySessionId -> studySessions, target.threadId -> learningThreads
   executeTreatmentSessionContentGeneration [specific authority]: jobId -> learnJobs
@@ -808,6 +812,8 @@ learnV2Teaching
   getBlueprintRevision [shared guard]: blueprintRevisionId -> learnBlueprintRevisions
   getLearningVoid [shared guard]: learningVoidId -> learningVoids
   getPlanPreview [shared guard]: studyPlanRevisionId -> studyPlanRevisions
+  getPostSealCitationSource [shared guard]: postSealReference.assessmentOpportunityId -> learnAssessmentOpportunities
+  getPostSealTeaching [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities
   getResponseState [shared guard]: submissionId -> learnResponses, target.assessmentOpportunityId -> learnAssessmentOpportunities, target.responseSlotId -> learnResponseSlots
   getSessionContent [shared guard]: studySessionId -> studySessions
   getThreadDraft [shared guard]: threadId -> learningThreads
@@ -822,7 +828,10 @@ learnV2Teaching
   listCalendarProposals [shared guard]
   markExpiredSessionsMissed [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
   markStudySessionMissed [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  openPostSealPractice [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities
   projectSession [specific authority]: studySessionId -> studySessions
+  publishPostSealFeedback [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities
+  publishTreatmentPostSealTeaching [specific authority]: submissionId -> learnResponses
   recordAssistanceUse [shared guard]: studySessionId -> studySessions
   recordAssistanceUseTeachingSubtransaction [specific authority]: studySessionId -> studySessions
   recordTreatmentExternalChange [shared guard]: externalEventId -> identifier or key
