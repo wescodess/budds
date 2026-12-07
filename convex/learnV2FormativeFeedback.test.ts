@@ -2817,6 +2817,9 @@ describe('Phase D10 formative response commit and reference-comparison feedback'
       const pracPrompt = blocks.find(b => b.surfaceRole === 'practice_prompt')!
       await ctx.db.patch(pracPrompt._id, { claimOrdersJson: JSON.stringify([1, 2]) })
 
+      const retPrompt = blocks.find(b => b.surfaceRole === 'retrieval_prompt')!
+      await ctx.db.patch(retPrompt._id, { provenanceTier: 'T1_fetched_attributed' })
+
       const predPrompt = blocks.find(b => b.surfaceRole === 'prediction_prompt')!
       const { _id: _omitId, _creationTime: _omitTime, ...predRest } = predPrompt
       await ctx.db.insert('sessionContentBlocks', {
@@ -2838,11 +2841,15 @@ describe('Phase D10 formative response commit and reference-comparison feedback'
     expect(emitted).not.toContain('explanation_body')
     expect(emitted).not.toContain('practice_prompt')
     expect(emitted).not.toContain('prediction_prompt')
+    expect(emitted).not.toContain('retrieval_prompt')
     for (const role of ['worked_example_body', 'explanation_body', 'practice_prompt', 'prediction_prompt'] as const) {
       expect(hardenedState.withheldSurfaces).toContainEqual(
         expect.objectContaining({ role, reasonCode: 'unavailable' }),
       )
     }
+    expect(hardenedState.withheldSurfaces).toContainEqual(
+      expect.objectContaining({ role: 'retrieval_prompt', reasonCode: 'retrieval_evidence_unavailable' }),
+    )
   })
 
   test('Stage B P2-1: verifyRetrievalTargetAuthority rejects current-session exposure as prior teaching', async () => {

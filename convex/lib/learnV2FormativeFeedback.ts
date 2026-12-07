@@ -3094,6 +3094,16 @@ export async function readFormativeStageStateForOwner(
       continue
     }
 
+    // Enforce surface-registry allowed provenance tiers (e.g. retrieval_prompt requires T0_accepted_evidence).
+    if (!(descriptor.allowedTiers as readonly string[]).includes(tier)) {
+      withheldSurfaces.push({
+        role,
+        releaseBoundary: descriptor.releaseBoundary,
+        reasonCode: descriptor.evidenceGroup === 'retrieval' ? 'retrieval_evidence_unavailable' : 'unavailable',
+      })
+      continue
+    }
+
     // Require non-empty, live verified T0 claims for EVERY T0 surface (including non-guide T0 surfaces).
     if (tier === 'T0_accepted_evidence') {
       if (blockClaimOrders.length === 0) {
