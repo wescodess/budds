@@ -3,8 +3,20 @@ import { useTeachingQuery } from '~/composables/useTeachingQuery'
 import { assessmentAddress, studySessionAssistanceArgs } from '~/utils/learn-session-requests'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineComponent, h, nextTick, onBeforeUnmount, ref, useSlots, watch } from 'vue'
 import { ArrowLeft, BookOpenCheck, ChevronRight, CircleCheck, Eye, Lightbulb, Lock, ShieldCheck } from '@lucide/vue'
+import LearnV2SessionFlowPlayer from '~/components/learn-v2/SessionFlowPlayer.vue'
+import {
+  parseTodayTeachingProjection,
+  type LearnSessionApplicationGrant,
+  type LearnSessionFlowCommands,
+  type LearnSessionPrerequisiteRecoveryContext,
+  type LearnSessionPrerequisiteRecoverySeam,
+  type LearnSessionReplacementRecoveryContext,
+  type LearnSessionReplacementRecoverySeam,
+} from '~/components/learn-v2/session-flow-seams'
+import type { LearnTodayTeachingProjection } from '#shared/learn-v2-teaching-api'
+import type { LearnRichCitationSelectPayload, LearnRichDeliveryReport } from '~/utils/render-learn-mermaid'
 import { learnTodayCheckPointerSchema, type LearnTodayCheckPointer } from '#shared/learn-v2-today-check'
 import type { Infer } from 'convex/values'
 import type { todayCheckPointersValidator } from '~~/convex/lib/learnV2PublicContract'
@@ -50,8 +62,43 @@ type Feedback = {
   feedback?: { criterionResults: Array<{ key: string, label: string, awarded: boolean, message: string }>, misconceptionFeedback: Array<{ tag: string, message: string }> }
 }
 
-const { candidate, checkPointers = null, checkLock = null, planNotice = null } = defineProps<{ candidate: Candidate, checkPointers?: TodayCheckEnvelope | null, checkLock?: LearnTodayCheckPointer | null, planNotice?: LearnTodayPlanNotice | null }>()
-const emit = defineEmits<{ leave: [], started: [], completed: [] }>()
+const {
+  candidate,
+  checkPointers = null,
+  checkLock = null,
+  planNotice = null,
+  teachingProjection = null,
+  flowCommands = null,
+  initialApplicationGrant = null,
+  initialAssistanceState = 'unassisted',
+  teachingEpochId = null,
+  forbiddenLinkOrigins = [],
+  plainTextFallbackOnly = false,
+  prerequisiteRecovery = null,
+  replacementRecovery = null,
+} = defineProps<{
+  candidate: Candidate
+  checkPointers?: TodayCheckEnvelope | null
+  checkLock?: LearnTodayCheckPointer | null
+  planNotice?: LearnTodayPlanNotice | null
+  teachingProjection?: LearnTodayTeachingProjection | null
+  flowCommands?: LearnSessionFlowCommands | null
+  initialApplicationGrant?: LearnSessionApplicationGrant | null
+  initialAssistanceState?: 'unassisted' | 'assisted' | 'unknown'
+  teachingEpochId?: string | null
+  forbiddenLinkOrigins?: readonly string[]
+  plainTextFallbackOnly?: boolean
+  prerequisiteRecovery?: LearnSessionPrerequisiteRecoverySeam | null
+  replacementRecovery?: LearnSessionReplacementRecoverySeam | null
+}>()
+const emit = defineEmits<{
+  leave: []
+  started: []
+  completed: []
+  citationSelect: [payload: LearnRichCitationSelectPayload]
+  deliveryChange: [report: LearnRichDeliveryReport]
+}>()
+const slots = useSlots()
 const { isOnline } = useOnlineStatus()
 
 const startMutation = import.meta.client ? useConvexMutation(api.learnV2SessionContent.startStudySession) : { mutate: async () => ({}) }
@@ -82,9 +129,18 @@ const submitKey = ref<string | null>(null)
 const submitRetry = useVerificationRetry(isOnline)
 let unwrittenSubmitPayload: string | null = null
 watch(() => candidate.studySessionId, () => {
+  sessionRevision.value = candidate.sessionRevision
+  contentRevision.value = candidate.contentRevision
+  grantedAssessmentId.value = null
   submitRetry.cancel()
   submitKey.value = null
   unwrittenSubmitPayload = null
+})
+watch(() => candidate.sessionRevision, (rev) => {
+  sessionRevision.value = Math.max(sessionRevision.value, rev)
+})
+watch(() => candidate.contentRevision, (rev) => {
+  contentRevision.value = Math.max(contentRevision.value, rev)
 })
 const reduceMotion = ref(false)
 const enhancedContrast = ref(false)
@@ -135,7 +191,93 @@ watch(contentRevoked, (revoked) => {
   if (feedback.value?.feedback) feedback.value = { ...feedback.value, feedback: undefined }
 }, { flush: 'sync' })
 
-const blocks = computed(() => ((contentQuery.data?.value as SessionContent)?.blocks ?? []).slice().sort((a, b) => (a.order ?? 0) - (b.order ?? 0)))
+const resolvedTodayProjection = computed<LearnTodayTeachingProjection | null>(() => {
+  return parseTodayTeachingProjection(teachingProjection) ?? parseTodayTeachingProjection(contentQuery.data?.value)
+})
+const phaseDSessionProjection = computed(() => {
+  if (lessonLock.value) return null
+  const proj = resolvedTodayProjection.value
+  if (!proj || proj.status === 'legacy_baseline') return null
+  return proj
+})
+function isPrerequisiteRecoveryActive() {
+  return Boolean(prerequisiteRecovery?.active && (slots['prerequisite-recovery'] || prerequisiteRecovery.component))
+}
+function isReplacementRecoveryActive() {
+  return Boolean(replacementRecovery?.active && (slots['replacement-recovery'] || replacementRecovery.component))
+}
+const prerequisiteRecoveryContext = computed<LearnSessionPrerequisiteRecoveryContext>(() => ({
+  host: 'today',
+  studySessionId: candidate.studySessionId,
+  sessionRevision: sessionRevision.value,
+  contentRevision: contentRevision.value,
+  payload: prerequisiteRecovery?.payload ?? null,
+  onRetry: () => { void contentQuery.refresh() },
+  onLeave: () => emit('leave'),
+}))
+const replacementRecoveryContext = computed<LearnSessionReplacementRecoveryContext>(() => ({
+  host: 'today',
+  studySessionId: candidate.studySessionId,
+  sessionRevision: sessionRevision.value,
+  contentRevision: contentRevision.value,
+  assessmentOpportunityId: assessmentOpportunityId.value ?? null,
+  submissionId: phaseDSessionProjection.value?.status === 'available'
+    ? (phaseDSessionProjection.value.stageState.applicationSubmissionId ?? null)
+    : null,
+  payload: replacementRecovery?.payload ?? null,
+  onResume: () => { void contentQuery.refresh() },
+  onRetry: () => { void contentQuery.refresh() },
+  onLeave: () => emit('leave'),
+}))
+const TodayLegacySectionHost = defineComponent({
+  name: 'TodayLegacySectionHost',
+  setup(_, { slots: frameSlots }) {
+    return () => {
+      const content = frameSlots.default?.() ?? []
+      const children = isReplacementRecoveryActive()
+        ? [
+            h('div', {
+              'key': 'replacement-recovery',
+              'data-host-seam': 'replacement-recovery',
+              'data-testid': 'learn-host-seam-replacement-recovery',
+              'class': 'mb-4',
+            }, (slots['replacement-recovery']
+              ? slots['replacement-recovery'](replacementRecoveryContext.value)
+              : (replacementRecovery?.component ? h(replacementRecovery.component, replacementRecoveryContext.value) : null)) ?? undefined),
+            ...content,
+          ]
+        : content
+      return h('section', {
+        'aria-labelledby': 'today-session-title',
+        'data-testid': 'learn-v2-session',
+        'class': [
+          'learn-v2-session mx-auto flex min-h-full w-full max-w-3xl flex-col px-4 pb-8 pt-4 sm:px-6 sm:pt-6',
+          {
+            'learn-v2-reduced-motion motion-reduce:transition-none': reduceMotion.value,
+            'learn-v2-enhanced-contrast contrast-125': enhancedContrast.value,
+          },
+        ],
+      }, children)
+    }
+  },
+})
+const phaseDFlowCommands = computed<LearnSessionFlowCommands | null>(() => {
+  if (!flowCommands) {
+    return { refreshProjection: () => contentQuery.refresh() }
+  }
+  return {
+    refreshProjection: () => contentQuery.refresh(),
+    ...flowCommands,
+  }
+})
+
+const blocks = computed(() => {
+  const fromQuery = (contentQuery.data?.value as SessionContent)?.blocks
+  if (fromQuery?.length) return fromQuery.slice().sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+  const proj = resolvedTodayProjection.value
+  if (proj?.status === 'legacy_baseline') return proj.blocks.slice().sort((a, b) => a.order - b.order)
+  return []
+})
 const adaptivePresentation = computed(() => (contentQuery.data?.value as SessionContent)?.adaptivePresentation ?? null)
 function block(kind: string) { return blocks.value.find(item => item.kind === kind)?.content ?? '' }
 const blockKind = computed(() => ({ retrieval: 'retrieval', prediction: 'cold_attempt', teaching: 'explanation', transfer: 'independent_application', confidence: 'confidence_teach_back' } as const)[phase.value as 'retrieval' | 'prediction' | 'teaching' | 'transfer' | 'confidence'])
@@ -229,8 +371,9 @@ async function start() {
   busy.value = true; error.value = null
   startKey.value ??= makeKey('learn-v2-start')
   const requestedVersion = authoritativeVersion
+  const dispatchedRevision = sessionRevision.value
   try {
-    const result = await startMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: sessionRevision.value, expectedContentRevision: contentRevision.value, idempotencyKey: startKey.value, ...assessmentAddress(assessmentOpportunityId.value) }) as { sessionContentRevision?: number, status?: string, assessment?: { kind?: string, check?: unknown }, deliveryGrant?: { status: string, assessmentOpportunityId?: string } | null }
+    const result = await startMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: dispatchedRevision, expectedContentRevision: contentRevision.value, idempotencyKey: startKey.value, ...assessmentAddress(assessmentOpportunityId.value) }) as { sessionContentRevision?: number, status?: string, assessment?: { kind?: string, check?: unknown }, deliveryGrant?: { status: string, assessmentOpportunityId?: string } | null }
     const lock = canvasLock(result)
     if (lock) {
       startKey.value = null
@@ -239,7 +382,7 @@ async function start() {
       notice.value = 'Your check comes first. Today’s session opens after your check.'
       return
     }
-    sessionRevision.value += 1
+    sessionRevision.value = Math.max(sessionRevision.value, dispatchedRevision + 1)
     contentRevision.value = result.sessionContentRevision ?? contentRevision.value
     if (result.deliveryGrant?.status === 'granted') grantedAssessmentId.value = result.deliveryGrant.assessmentOpportunityId ?? null
     started.value = true
@@ -257,7 +400,7 @@ async function assistance(kind: 'substantive_hint' | 'answer_reveal') {
     if (!result || ('status' in result && result.status === 'denied')) {
       throw new Error('Could not load that support. Try again.')
     }
-    sessionRevision.value = result.revision
+    sessionRevision.value = Math.max(sessionRevision.value, result.revision)
     if (generation !== contentGeneration || contentRevoked.value) return
     if (kind === 'substantive_hint') hint.value = result.assistance.content
     else reveal.value = result.assistance.content
@@ -303,11 +446,65 @@ async function retryScore() { await submit() }
 
 <template>
   <section
-    aria-labelledby="today-session-title"
+    v-if="isPrerequisiteRecoveryActive() || phaseDSessionProjection"
+    :aria-labelledby="isPrerequisiteRecoveryActive() ? undefined : 'today-session-title'"
+    :aria-label="isPrerequisiteRecoveryActive() ? 'Session recovery' : undefined"
     data-testid="learn-v2-session"
     class="learn-v2-session mx-auto flex min-h-full w-full max-w-3xl flex-col px-4 pb-8 pt-4 sm:px-6 sm:pt-6"
     :class="{ 'learn-v2-reduced-motion motion-reduce:transition-none': reduceMotion, 'learn-v2-enhanced-contrast contrast-125': enhancedContrast }"
   >
+    <div
+      v-if="isReplacementRecoveryActive()"
+      data-host-seam="replacement-recovery"
+      data-testid="learn-host-seam-replacement-recovery"
+      class="mb-4"
+    >
+      <slot name="replacement-recovery" v-bind="replacementRecoveryContext">
+        <component
+          :is="replacementRecovery!.component"
+          v-if="replacementRecovery?.active && replacementRecovery.component"
+          v-bind="replacementRecoveryContext"
+        />
+      </slot>
+    </div>
+
+    <div
+      v-if="isPrerequisiteRecoveryActive()"
+      data-host-seam="prerequisite-recovery"
+      data-testid="learn-host-seam-prerequisite-recovery"
+    >
+      <slot name="prerequisite-recovery" v-bind="prerequisiteRecoveryContext">
+        <component
+          :is="prerequisiteRecovery!.component"
+          v-if="prerequisiteRecovery?.active && prerequisiteRecovery.component"
+          v-bind="prerequisiteRecoveryContext"
+        />
+      </slot>
+    </div>
+
+    <LearnV2SessionFlowPlayer
+      v-else
+      :key="candidate.studySessionId"
+      host="today"
+      :projection="phaseDSessionProjection!"
+      :study-session-id="candidate.studySessionId"
+      :assessment-opportunity-id="candidate.assessmentOpportunityId ?? null"
+      :session-revision="sessionRevision"
+      :estimated-minutes="candidate.estimatedMinutes"
+      :hide-time-guidance="hideTimeGuidance"
+      :initial-application-grant="initialApplicationGrant"
+      :initial-assistance-state="initialAssistanceState"
+      :commands="phaseDFlowCommands"
+      :teaching-epoch-id="teachingEpochId"
+      :forbidden-link-origins="forbiddenLinkOrigins"
+      :plain-text-fallback-only="plainTextFallbackOnly"
+      @leave="emit('leave')"
+      @completed="emit('completed')"
+      @citation-select="emit('citationSelect', $event)"
+      @delivery-change="emit('deliveryChange', $event)"
+    />
+  </section>
+  <TodayLegacySectionHost v-else>
     <p aria-live="polite" data-testid="learn-v2-live" class="sr-only">{{ notice }}</p>
     <header class="border-b border-border pb-5">
       <div class="flex items-start justify-between gap-4">
@@ -420,5 +617,5 @@ async function retryScore() { await submit() }
         <article v-if="phase === 'next_review'" data-testid="learn-v2-next-review-panel" class="rounded-xl border border-border bg-card p-5 sm:p-6 forced-colors:border-current"><p class="font-inter text-xs font-medium uppercase tracking-[0.16em] text-primary">What comes next</p><h2 class="mt-2 font-dm-sans text-xl font-semibold text-foreground">Your next review</h2><p class="mt-3 leading-7 text-muted-foreground">{{ feedback?.nextReviewAt ? new Date(feedback.nextReviewAt).toLocaleString() : 'No further review is scheduled yet.' }}</p><button type="button" data-testid="learn-v2-complete-leave" class="mt-6 inline-flex min-h-11 items-center gap-2 rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground transition-colors hover:border-stone-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none forced-colors:border-current" @click="emit('leave')"><ArrowLeft class="h-4 w-4" aria-hidden="true" />Back to workspace</button></article>
       </template>
     </div>
-  </section>
+  </TodayLegacySectionHost>
 </template>
