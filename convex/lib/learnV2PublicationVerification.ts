@@ -14,13 +14,19 @@ import { learnCasePromptsMatch, normalizeLearnCasePrompt } from '../../shared/le
 import { LearnInputValidationError } from '../../shared/learn-v2-errors'
 import type { LearnTeachingSurfaceRole } from '../../shared/learn-v2-formative'
 import {
+  LEARN_V2_LEARNER_BRIEF_LIMITS,
   canonicalLearnJson,
   sha256LearnDigest,
   sha256LearnHex,
   type LearnV2GenerationFailureReason,
   type LearnV2RemediationRepairStrategy,
 } from '../../shared/learn-v2-learner-brief'
-import { learnDigestSchema, learnRevisionSchema } from '../../shared/learn-v2-responses'
+import {
+  learnDigestSchema,
+  learnRevisionSchema,
+  learnSequenceSchema,
+  learnVersionSchema,
+} from '../../shared/learn-v2-responses'
 import {
   LEARN_V2_CONTENT_V2_LIMITS,
   LEARN_V2_ENTAILMENT_VERIFIER_VERSION,
@@ -44,7 +50,9 @@ import {
 import type { Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { getLiveFolder } from './folderAncestry'
+import { publicationCatalog } from './learnV2ArtifactLineage'
 import { documentMatchesSnapshot } from './learnV2BackingSource'
+import { isRetiringPilot } from './learnV2PilotBoundary'
 import {
   LEARN_V2_PROVIDER_DISPATCH_LIMITS,
   LEARN_V2_VERIFIER_PAYLOAD_POLICY_VERSION,
@@ -92,6 +100,7 @@ export const LEARN_V2_VERIFIER_STATIC_SYSTEM_PROMPT = [
 ].join(' ')
 
 const REASON_CODE_RE = /^[a-z0-9_:-]{1,64}$/
+const CRITERION_KEY_RE = /^[a-z0-9][a-z0-9._:-]{0,63}$/
 const ALIAS_RE = /^[a-z][a-z0-9_:-]{1,63}$/
 const SHA256_RE = /^sha256:[a-f0-9]{64}$/
 const ALLOWLISTED_TAG_SET = new Set<string>(ADAPTIVE_MISCONCEPTION_TAGS)
@@ -374,6 +383,11 @@ export type BuildFrozenPublicationVerificationRequestInput = {
   generatorExecutionPin?: LearnV2GeneratorExecutionPin | null
 }
 
+export type FrozenAuthorizedGroupObjective = {
+  evidenceGroup: LearnV2EvidenceGroup
+  objectiveId: string
+}
+
 export type FrozenPinnedEvidenceRecord = {
   sourceAlias: string
   excerptAlias: string
@@ -386,6 +400,7 @@ export type FrozenPinnedEvidenceRecord = {
   excerptByteLength: number
   evidenceGroups: LearnV2EvidenceGroup[]
   authorizedObjectiveIds: string[]
+  authorizedGroupObjectives: FrozenAuthorizedGroupObjective[]
   contentHash: string | null
   sourceRevision: string | null
 }
@@ -684,6 +699,20 @@ export function isTriviallyUnchangedRemediationText(
   return { unchanged: false }
 }
 
+function makeGroupObjectivePairKey(evidenceGroup: LearnV2EvidenceGroup, objectiveId: string): string {
+  return `${evidenceGroup}\u0000${objectiveId}`
+}
+
+function hasAuthorizedGroupObjective(
+  record: Pick<FrozenPinnedEvidenceRecord, 'authorizedGroupObjectives'>,
+  evidenceGroup: LearnV2EvidenceGroup,
+  objectiveId: string,
+): boolean {
+  return record.authorizedGroupObjectives.some(
+    pair => pair.evidenceGroup === evidenceGroup && pair.objectiveId === objectiveId,
+  )
+}
+
 function buildDeduplicatedEvidence(
   consumedEvidence: readonly LearnV2ConsumedEvidenceEntry[],
   fetchedT1Evidence: readonly LearnV2FetchedT1EvidenceEntry[],
@@ -709,6 +738,7 @@ function buildDeduplicatedEvidence(
     excerptByteLength: number
     evidenceGroups: Set<LearnV2EvidenceGroup>
     authorizedObjectiveIds: Set<string>
+    authorizedGroupObjectives: Map<string, FrozenAuthorizedGroupObjective>
     contentHash: string | null
     sourceRevision: string | null
   }
@@ -742,8 +772,9 @@ function buildDeduplicatedEvidence(
     if (entry.excerptByteLength !== undefined && entry.excerptByteLength !== actualByteLength) {
       return { ok: false, failureReason: 'stale_brief_input', message: `Evidence ${sourceSnapshotId} excerptByteLength disagrees with consumed excerpt bytes` }
     }
-    if (entry.evidenceGroups.length === 0 || entry.authorizedObjectiveIds.length === 0) {
-      return { ok: false, failureReason: 'source_unavailable', message: `Evidence ${sourceSnapshotId} must declare authorized evidenceGroups and objectiveIds` }
+    const trimmedObjectiveIds = entry.authorizedObjectiveIds.map(id => id.trim())
+    if (entry.evidenceGroups.length === 0 || trimmedObjectiveIds.length === 0 || trimmedObjectiveIds.some(id => id.length === 0)) {
+      return { ok: false, failureReason: 'source_unavailable', message: `Evidence ${sourceSnapshotId} must declare non-empty authorized evidenceGroups and objectiveIds` }
     }
 
     const excerptTextDigest = sha256LearnDigest(entry.excerptText)
@@ -766,10 +797,27 @@ function buildDeduplicatedEvidence(
           message: `Conflicting consumed excerpt pins for source ${sourceSnapshotId}`,
         }
       }
-      for (const group of entry.evidenceGroups) existing.evidenceGroups.add(group)
-      for (const objectiveId of entry.authorizedObjectiveIds) existing.authorizedObjectiveIds.add(objectiveId)
+      for (const group of entry.evidenceGroups) {
+        existing.evidenceGroups.add(group)
+        for (const objectiveId of trimmedObjectiveIds) {
+          existing.authorizedObjectiveIds.add(objectiveId)
+          existing.authorizedGroupObjectives.set(
+            makeGroupObjectivePairKey(group, objectiveId),
+            { evidenceGroup: group, objectiveId },
+          )
+        }
+      }
     }
     else {
+      const authorizedGroupObjectives = new Map<string, FrozenAuthorizedGroupObjective>()
+      for (const group of entry.evidenceGroups) {
+        for (const objectiveId of trimmedObjectiveIds) {
+          authorizedGroupObjectives.set(
+            makeGroupObjectivePairKey(group, objectiveId),
+            { evidenceGroup: group, objectiveId },
+          )
+        }
+      }
       mergedBySnapshot.set(sourceSnapshotId, {
         sourceSnapshotId,
         sourceSnapshotRevision: entry.sourceSnapshotRevision,
@@ -780,7 +828,8 @@ function buildDeduplicatedEvidence(
         excerptTextDigest,
         excerptByteLength: actualByteLength,
         evidenceGroups: new Set(entry.evidenceGroups),
-        authorizedObjectiveIds: new Set(entry.authorizedObjectiveIds),
+        authorizedObjectiveIds: new Set(trimmedObjectiveIds),
+        authorizedGroupObjectives,
         contentHash,
         sourceRevision,
       })
@@ -851,6 +900,9 @@ function buildDeduplicatedEvidence(
       excerptByteLength: entry.excerptByteLength,
       evidenceGroups: [...entry.evidenceGroups].sort(binaryCompare) as LearnV2EvidenceGroup[],
       authorizedObjectiveIds: [...entry.authorizedObjectiveIds].sort(binaryCompare),
+      authorizedGroupObjectives: [...entry.authorizedGroupObjectives.values()].sort((a, b) =>
+        binaryCompare(a.evidenceGroup, b.evidenceGroup) || binaryCompare(a.objectiveId, b.objectiveId),
+      ),
       contentHash: entry.contentHash,
       sourceRevision: entry.sourceRevision,
     }
@@ -1031,8 +1083,7 @@ function validateRetrievalEvidenceBinding(
     const pinned = evidenceBySnapshotId.get(sourceId)
     if (
       !pinned
-      || !pinned.evidenceGroups.includes('retrieval')
-      || !pinned.authorizedObjectiveIds.includes(retrievalTarget.objectiveId)
+      || !hasAuthorizedGroupObjective(pinned, 'retrieval', retrievalTarget.objectiveId)
     ) {
       return {
         ok: false,
@@ -1174,9 +1225,9 @@ function validateCatalogueAndRemediationGate(
         }
       }
     }
-    if (reservedCases.length > 0 && catalogueGate.semanticSeparationDecision !== undefined) {
+    if (reservedCases.length > 0) {
       if (
-        catalogueGate.semanticSeparationDecision === null
+        !catalogueGate.semanticSeparationDecision
         || catalogueGate.semanticSeparationDecision.decision !== 'pass'
         || catalogueGate.semanticSeparationDecision.coverage !== 'complete'
       ) {
@@ -1228,11 +1279,28 @@ function validateCatalogueAndRemediationGate(
       message: 'Remediation documented error contains a non-allowlisted misconception tag',
     }
   }
+  if (
+    remediation.failedCriterionKeys.length > 8
+    || remediation.failedCriterionKeys.some(key => typeof key !== 'string' || !CRITERION_KEY_RE.test(key))
+  ) {
+    return {
+      ok: false,
+      failureReason: 'remediation_context_unavailable',
+      message: 'Remediation documented error failedCriterionKeys must contain at most 8 valid criterion keys',
+    }
+  }
   if (remediation.failedCriterionKeys.length === 0 && remediation.errorTags.length === 0) {
     return {
       ok: false,
       failureReason: 'remediation_context_unavailable',
       message: 'Remediation requires at least one failed criterion key or allowlisted error tag',
+    }
+  }
+  if (!learnVersionSchema.safeParse(remediation.scorerVersion).success) {
+    return {
+      ok: false,
+      failureReason: 'remediation_context_unavailable',
+      message: 'Remediation documented error requires a valid non-empty scorerVersion',
     }
   }
   if (remediation.basisAttemptId !== candidate.remediationManifest.basisAttemptId) {
@@ -1254,6 +1322,38 @@ function validateCatalogueAndRemediationGate(
       ok: false,
       failureReason: 'measurement_context_withheld',
       message: 'Failed Measurement Item answer/prompt excerpts must remain withheld from remediation verification input',
+    }
+  }
+  if (!remediation.measurementContextWithheld) {
+    if (remediation.causalAnswerExcerpt) {
+      const { text, sourceDigest } = remediation.causalAnswerExcerpt
+      if (
+        typeof text !== 'string'
+        || !text.trim()
+        || text.length > LEARN_V2_LEARNER_BRIEF_LIMITS.maxCausalAnswerCodeUnits
+        || !learnDigestSchema.safeParse(sourceDigest).success
+      ) {
+        return {
+          ok: false,
+          failureReason: 'remediation_context_unavailable',
+          message: 'Remediation causalAnswerExcerpt must be non-empty, <= 768 code units, and carry a valid sourceDigest',
+        }
+      }
+    }
+    if (remediation.causalPromptExcerpt) {
+      const { text, sourceDigest } = remediation.causalPromptExcerpt
+      if (
+        typeof text !== 'string'
+        || !text.trim()
+        || text.length > LEARN_V2_LEARNER_BRIEF_LIMITS.maxCausalPromptCodeUnits
+        || !learnDigestSchema.safeParse(sourceDigest).success
+      ) {
+        return {
+          ok: false,
+          failureReason: 'remediation_context_unavailable',
+          message: 'Remediation causalPromptExcerpt must be non-empty, <= 512 code units, and carry a valid sourceDigest',
+        }
+      }
     }
   }
 
@@ -1282,6 +1382,20 @@ function validateCatalogueAndRemediationGate(
 
   const predByRole = new Map<LearnTeachingSurfaceRole, LearnV2PredecessorSurface>()
   for (const predSurface of pred.surfaces) {
+    if (!Object.prototype.hasOwnProperty.call(LEARN_V2_SURFACE_REGISTRY, predSurface.role)) {
+      return {
+        ok: false,
+        failureReason: 'remediation_change_unverified',
+        message: `Predecessor surface role '${String(predSurface.role)}' is not a registered teaching surface role`,
+      }
+    }
+    if (typeof predSurface.canonicalText !== 'string' || !predSurface.canonicalText.trim()) {
+      return {
+        ok: false,
+        failureReason: 'remediation_change_unverified',
+        message: `Predecessor surface '${predSurface.role}' canonicalText must be non-blank`,
+      }
+    }
     if (predByRole.has(predSurface.role)) {
       return {
         ok: false,
@@ -1299,15 +1413,24 @@ function validateCatalogueAndRemediationGate(
     predByRole.set(predSurface.role, predSurface)
   }
 
-  // Require at least one declared changed teaching surface to have an actual predecessor surface
+  // Require an actual predecessor surface for every declared changed teaching surface
   // AND reject unchanged, encouragement-only, or name-swap-only copies across all declared changed surfaces.
   let comparedTeachingSurfaceCount = 0
   for (const changedRole of candidate.remediationManifest.changedSurfaceRoles) {
     const candidateSurface = byRole.get(changedRole)
     const predSurface = predByRole.get(changedRole)
-    if (!candidateSurface || !predSurface) continue
     if (TEACHING_REMEDIATION_ROLES.has(changedRole)) {
+      if (!candidateSurface || !predSurface) {
+        return {
+          ok: false,
+          failureReason: 'remediation_change_unverified',
+          message: `Remediation lacks predecessor teaching surface for declared changed teaching role '${changedRole}'`,
+        }
+      }
       comparedTeachingSurfaceCount++
+    }
+    else if (!candidateSurface || !predSurface) {
+      continue
     }
     const check = isTriviallyUnchangedRemediationText(predSurface.canonicalText, candidateSurface.canonicalText)
     if (check.unchanged) {
@@ -1434,13 +1557,12 @@ export function buildFrozenPublicationVerificationRequest(
   }
 
   const acceptedPrimarySourceIds = evidenceResult.pinnedEvidence
-    .filter(entry => entry.evidenceGroups.includes('primary') && entry.authorizedObjectiveIds.includes(input.primaryObjective.objectiveId))
+    .filter(entry => hasAuthorizedGroupObjective(entry, 'primary', input.primaryObjective.objectiveId))
     .map(entry => entry.sourceSnapshotId)
   const acceptedRetrievalSourceIds = input.retrievalTarget
     ? evidenceResult.pinnedEvidence
         .filter(entry =>
-          entry.evidenceGroups.includes('retrieval')
-          && entry.authorizedObjectiveIds.includes(input.retrievalTarget!.objectiveId)
+          hasAuthorizedGroupObjective(entry, 'retrieval', input.retrievalTarget!.objectiveId)
           && input.retrievalTarget!.allowedSourceSnapshotIds.includes(entry.sourceSnapshotId),
         )
         .map(entry => entry.sourceSnapshotId)
@@ -1573,7 +1695,8 @@ export function buildFrozenPublicationVerificationRequest(
       : 'basis_01'
     basisAliasToAttemptId[basisAlias] = input.remediation.basisAttemptId
     const pred = input.remediation.predecessorTeaching
-    const predecessorSurfacesPayload = pred.surfaces.map(surface => ({
+    const sortedPredSurfaces = [...pred.surfaces].sort((a, b) => binaryCompare(a.role, b.role))
+    const predecessorSurfacesPayload = sortedPredSurfaces.map(surface => ({
       role: surface.role,
       canonicalTextDigest: surface.canonicalTextDigest,
       canonicalText: surface.canonicalText,
@@ -1613,7 +1736,7 @@ export function buildFrozenPublicationVerificationRequest(
       predecessorContentRevision: pred.contentRevision,
       predecessorContentDigest: pred.contentDigest,
       failedCaseAlias: pred.failedCaseAlias,
-      predecessorSurfaceDigests: pred.surfaces.map(s => ({ role: s.role, digest: s.canonicalTextDigest })),
+      predecessorSurfaceDigests: sortedPredSurfaces.map(s => ({ role: s.role, digest: s.canonicalTextDigest })),
       failedCriterionKeys: input.remediation.failedCriterionKeys,
       errorTags: input.remediation.errorTags,
       repairStrategy: input.remediation.repairStrategy,
@@ -1687,6 +1810,12 @@ export function buildFrozenPublicationVerificationRequest(
         authorizedObjectiveAliases: entry.authorizedObjectiveIds
           .map(id => objectiveIdToAlias[id])
           .filter((alias): alias is string => alias !== undefined),
+        authorizedGroupObjectives: entry.authorizedGroupObjectives
+          .map(pair => {
+            const objectiveAlias = objectiveIdToAlias[pair.objectiveId]
+            return objectiveAlias ? { evidenceGroup: pair.evidenceGroup, objectiveAlias } : null
+          })
+          .filter((pair): pair is { evidenceGroup: LearnV2EvidenceGroup, objectiveAlias: string } => pair !== null),
         excerpt: full.excerptText,
       }
     })
@@ -1908,16 +2037,56 @@ function assertCurrentPinsMatchFrozen(
 
   if (currentEvidence) {
     type MergedCurrent = {
+      sourceSnapshotId: string
+      sourceExcerptId: string
       entry: LearnV2ConsumedEvidenceEntry
-      evidenceGroups: Set<LearnV2EvidenceGroup>
-      authorizedObjectiveIds: Set<string>
+      authorizedPairKeys: Set<string>
     }
     const currentBySnapshot = new Map<string, MergedCurrent>()
     for (const entry of currentEvidence) {
-      const existing = currentBySnapshot.get(entry.sourceSnapshotId)
+      const sourceSnapshotId = entry.sourceSnapshotId.trim()
+      const sourceExcerptId = entry.sourceExcerptId.trim()
+      if (!sourceSnapshotId || !sourceExcerptId) {
+        return {
+          ok: false,
+          failureReason: 'source_unavailable',
+          message: 'Current evidence entry requires non-empty sourceSnapshotId and sourceExcerptId',
+        }
+      }
+      if (
+        entry.purged
+        || entry.rightsStatus !== 'permitted'
+        || entry.status !== 'user_accepted'
+        || entry.effectiveStatus !== 'user_accepted'
+        || entry.conflictStatus !== 'clear'
+      ) {
+        return {
+          ok: false,
+          failureReason: 'source_unavailable',
+          message: `Current evidence for source ${sourceSnapshotId} is purged, revoked, or no longer accepted`,
+        }
+      }
+      const actualByteLength = utf8ByteLength(entry.excerptText)
+      if (entry.excerptByteLength !== undefined && entry.excerptByteLength !== actualByteLength) {
+        return {
+          ok: false,
+          failureReason: 'stale_brief_input',
+          message: `Current evidence for source ${sourceSnapshotId} excerptByteLength disagrees with consumed excerpt bytes`,
+        }
+      }
+      const trimmedObjectiveIds = entry.authorizedObjectiveIds.map(id => id.trim())
+      if (entry.evidenceGroups.length === 0 || trimmedObjectiveIds.length === 0 || trimmedObjectiveIds.some(id => id.length === 0)) {
+        return {
+          ok: false,
+          failureReason: 'source_unavailable',
+          message: `Current evidence for source ${sourceSnapshotId} must declare non-empty authorized evidenceGroups and objectiveIds`,
+        }
+      }
+
+      const existing = currentBySnapshot.get(sourceSnapshotId)
       if (existing) {
         if (
-          existing.entry.sourceExcerptId !== entry.sourceExcerptId
+          existing.sourceExcerptId !== sourceExcerptId
           || existing.entry.excerptDigest !== entry.excerptDigest
           || existing.entry.excerptText !== entry.excerptText
           || existing.entry.sourceSnapshotRevision !== entry.sourceSnapshotRevision
@@ -1928,17 +2097,27 @@ function assertCurrentPinsMatchFrozen(
           return {
             ok: false,
             failureReason: 'stale_brief_input',
-            message: `Current evidence for source ${entry.sourceSnapshotId} has conflicting revisions or excerpts`,
+            message: `Current evidence for source ${sourceSnapshotId} has conflicting revisions or excerpts`,
           }
         }
-        for (const group of entry.evidenceGroups) existing.evidenceGroups.add(group)
-        for (const objId of entry.authorizedObjectiveIds) existing.authorizedObjectiveIds.add(objId)
+        for (const group of entry.evidenceGroups) {
+          for (const objId of trimmedObjectiveIds) {
+            existing.authorizedPairKeys.add(makeGroupObjectivePairKey(group, objId))
+          }
+        }
       }
       else {
-        currentBySnapshot.set(entry.sourceSnapshotId, {
+        const authorizedPairKeys = new Set<string>()
+        for (const group of entry.evidenceGroups) {
+          for (const objId of trimmedObjectiveIds) {
+            authorizedPairKeys.add(makeGroupObjectivePairKey(group, objId))
+          }
+        }
+        currentBySnapshot.set(sourceSnapshotId, {
+          sourceSnapshotId,
+          sourceExcerptId,
           entry,
-          evidenceGroups: new Set(entry.evidenceGroups),
-          authorizedObjectiveIds: new Set(entry.authorizedObjectiveIds),
+          authorizedPairKeys,
         })
       }
     }
@@ -1946,15 +2125,7 @@ function assertCurrentPinsMatchFrozen(
     for (const pinned of frozen.pinnedEvidence) {
       const merged = currentBySnapshot.get(pinned.sourceSnapshotId)
       const current = merged?.entry
-      if (
-        !merged
-        || !current
-        || current.purged
-        || current.rightsStatus !== 'permitted'
-        || current.status !== 'user_accepted'
-        || current.effectiveStatus !== 'user_accepted'
-        || current.conflictStatus !== 'clear'
-      ) {
+      if (!merged || !current) {
         return {
           ok: false,
           failureReason: 'source_unavailable',
@@ -1964,7 +2135,7 @@ function assertCurrentPinsMatchFrozen(
       const currentTextDigest = sha256LearnDigest(current.excerptText)
       const currentByteLength = utf8ByteLength(current.excerptText)
       if (
-        current.sourceExcerptId !== pinned.sourceExcerptId
+        merged.sourceExcerptId !== pinned.sourceExcerptId
         || current.excerptDigest !== pinned.excerptDigest
         || currentTextDigest !== pinned.excerptTextDigest
         || currentByteLength !== pinned.excerptByteLength
@@ -1979,15 +2150,16 @@ function assertCurrentPinsMatchFrozen(
           message: `Pinned excerpt identity, digest, or revision drifted for source ${pinned.sourceSnapshotId}`,
         }
       }
-      const missingGroup = pinned.evidenceGroups.find(group => !merged.evidenceGroups.has(group))
-      const missingObjective = pinned.authorizedObjectiveIds.find(objId => !merged.authorizedObjectiveIds.has(objId))
-      if (missingGroup || missingObjective) {
-        const lostRetrieval = missingGroup === 'retrieval'
-          || (frozen.retrievalComparison !== null && missingObjective === frozen.retrievalComparison.targetObjectiveId)
+      const missingPair = pinned.authorizedGroupObjectives.find(
+        pair => !merged.authorizedPairKeys.has(makeGroupObjectivePairKey(pair.evidenceGroup, pair.objectiveId)),
+      )
+      if (missingPair) {
+        const lostRetrieval = missingPair.evidenceGroup === 'retrieval'
+          || (frozen.retrievalComparison !== null && missingPair.objectiveId === frozen.retrievalComparison.targetObjectiveId)
         return {
           ok: false,
           failureReason: lostRetrieval ? 'retrieval_evidence_unavailable' : 'source_unavailable',
-          message: `Pinned source ${pinned.sourceSnapshotId} lost authorized evidence group or objective link after freeze`,
+          message: `Pinned source ${pinned.sourceSnapshotId} lost authorized (${missingPair.evidenceGroup}, ${missingPair.objectiveId}) link after freeze`,
         }
       }
     }
@@ -2570,13 +2742,21 @@ export async function executePublicationVerification(input: BuildFrozenPublicati
 
   const frozen = built.frozen
   let dispatchStarted = false
+  let observedResponseId: string | null = null
   try {
     if (input.onBeforeDispatch) {
       await input.onBeforeDispatch(frozen)
     }
     dispatchStarted = true
     const provider: PublicationVerifierProvider = input.provider ?? (params => generateCompletion(params))
-    const response = await provider(frozen.generateParams)
+    const providerParams: GenerateParams = frozen.generateParams.signal
+      ? frozen.generateParams
+      : {
+          ...frozen.generateParams,
+          signal: AbortSignal.timeout(frozen.requestedExecution.timeoutMs),
+        }
+    const response = await provider(providerParams)
+    observedResponseId = typeof response?.id === 'string' && response.id.trim() ? response.id.trim() : null
     const verifiedAt = input.now ? input.now() : Date.now()
     const currentPins = input.loadCurrentPinsAfterDispatch
       ? await input.loadCurrentPinsAfterDispatch()
@@ -2598,6 +2778,7 @@ export async function executePublicationVerification(input: BuildFrozenPublicati
       candidateDigest: frozen.candidateDigest,
       surfaceManifestDigest: frozen.surfaceManifestDigest,
       requestedExecution: frozen.requestedExecution,
+      partialResponseId: observedResponseId,
       attemptsUsed: input.attemptsUsed ?? 1,
       reconciliationRecordDigest: input.reconciliationRecordDigest ?? null,
       requestedNewIdempotencyKey: input.requestedNewIdempotencyKey ?? false,
@@ -2678,7 +2859,10 @@ export async function loadConsumedEvidenceDictionaryForOwner(
     }
   }
 
-  const liveVoid = await liveResponseAggregate(ctx, userId, { scopeKind: 'v2', learningVoidId: args.learningVoidId })
+  const [liveVoid, blueprintRevision] = await Promise.all([
+    liveResponseAggregate(ctx, userId, { scopeKind: 'v2', learningVoidId: args.learningVoidId }),
+    ctx.db.get(args.blueprintRevisionId),
+  ])
   if (!liveVoid) {
     return {
       ok: false,
@@ -2686,14 +2870,35 @@ export async function loadConsumedEvidenceDictionaryForOwner(
       message: 'Learning Void aggregate or backing folder is no longer live for owner',
     }
   }
+  if (
+    !blueprintRevision
+    || blueprintRevision.userId !== userId
+    || blueprintRevision.learningVoidId !== args.learningVoidId
+    || (blueprintRevision.status !== 'accepted' && blueprintRevision.status !== 'active')
+  ) {
+    return {
+      ok: false,
+      failureReason: 'source_unavailable',
+      message: 'Blueprint revision is missing, outside owner/void scope, or not accepted/active',
+    }
+  }
 
   const entries: LearnV2ConsumedEvidenceEntry[] = []
   for (const pin of args.pinnedExcerpts) {
-    if (pin.evidenceGroups.length === 0 || pin.targetObjectiveIds.length === 0) {
+    const uniqueEvidenceGroups = [...new Set(pin.evidenceGroups)]
+    const uniqueObjectiveIds = [...new Set(pin.targetObjectiveIds)]
+    if (uniqueEvidenceGroups.length === 0 || uniqueObjectiveIds.length === 0) {
       return {
         ok: false,
         failureReason: 'source_unavailable',
         message: 'Pinned consumed excerpt must declare non-empty evidenceGroups and targetObjectiveIds',
+      }
+    }
+    if (uniqueObjectiveIds.length > LEARN_V2_LEARNER_BRIEF_LIMITS.maxObjectiveExposureLookups) {
+      return {
+        ok: false,
+        failureReason: 'verification_input_too_large',
+        message: 'Pinned consumed excerpt targetObjectiveIds exceeds 15-objective ceiling',
       }
     }
     const [snapshot, excerpt] = await Promise.all([
@@ -2774,10 +2979,10 @@ export async function loadConsumedEvidenceDictionaryForOwner(
       }
     }
 
-    for (const objectiveId of pin.targetObjectiveIds) {
+    for (const objectiveId of uniqueObjectiveIds) {
       const objective = await ctx.db.get(objectiveId)
       if (!objective || objective.userId !== userId || objective.blueprintRevisionId !== args.blueprintRevisionId) {
-        const isRetrievalOnly = pin.evidenceGroups.length === 1 && pin.evidenceGroups[0] === 'retrieval'
+        const isRetrievalOnly = uniqueEvidenceGroups.length === 1 && uniqueEvidenceGroups[0] === 'retrieval'
         return {
           ok: false,
           failureReason: isRetrievalOnly ? 'retrieval_evidence_unavailable' : 'source_unavailable',
@@ -2794,7 +2999,7 @@ export async function loadConsumedEvidenceDictionaryForOwner(
         )
         .unique()
       if (!link || link.coverage === 'gap') {
-        const isRetrievalOnly = pin.evidenceGroups.length === 1 && pin.evidenceGroups[0] === 'retrieval'
+        const isRetrievalOnly = uniqueEvidenceGroups.length === 1 && uniqueEvidenceGroups[0] === 'retrieval'
         return {
           ok: false,
           failureReason: isRetrievalOnly ? 'retrieval_evidence_unavailable' : 'source_unavailable',
@@ -2816,8 +3021,8 @@ export async function loadConsumedEvidenceDictionaryForOwner(
       }),
       excerptText,
       excerptByteLength: utf8ByteLength(excerptText),
-      evidenceGroups: [...pin.evidenceGroups],
-      authorizedObjectiveIds: pin.targetObjectiveIds.map(String),
+      evidenceGroups: uniqueEvidenceGroups,
+      authorizedObjectiveIds: uniqueObjectiveIds.map(String),
       rightsStatus: 'permitted',
       status: snapshot.status,
       effectiveStatus: snapshot.effectiveStatus ?? snapshot.status,
@@ -2841,6 +3046,10 @@ export async function loadFullCatalogueGateForOwner(
   options: {
     pilotSpaceId?: Id<'learningVoids'>
     exposedCaseAliases?: readonly string[]
+    semanticSeparationDecision?: {
+      decision: 'pass' | 'reject' | 'unknown'
+      coverage: 'complete' | 'unknown'
+    } | null
   } = {},
 ): Promise<
   | { ok: true, gate: LearnV2CatalogueGateInput }
@@ -2857,7 +3066,44 @@ export async function loadFullCatalogueGateForOwner(
       message: 'Owner assessment catalogue is unavailable or ambiguous',
     }
   }
-  const catalog = catalogs[0]!
+  const ownerCatalog = catalogs[0]!
+  if (
+    ownerCatalog.historyCompleteness !== 'prospective_complete'
+    || !ownerCatalog.historyCoverageWatermark.trim()
+    || !ownerCatalog.historyBasisVersion.trim()
+    || !ownerCatalog.instrumentationEpoch.trim()
+    || !learnSequenceSchema.safeParse(ownerCatalog.catalogRevision).success
+  ) {
+    return {
+      ok: false,
+      failureReason: 'remediation_change_unverified',
+      message: 'Owner assessment catalogue history completeness or provenance fields are incomplete',
+    }
+  }
+
+  let effectiveCatalog = ownerCatalog
+  if (options.pilotSpaceId !== undefined) {
+    const [pilot, retiring] = await Promise.all([
+      ctx.db.get(options.pilotSpaceId),
+      isRetiringPilot(ctx, { learningVoidId: options.pilotSpaceId }, userId),
+    ])
+    if (!pilot || pilot.userId !== userId || pilot.status === 'archived' || retiring) {
+      return {
+        ok: false,
+        failureReason: 'remediation_change_unverified',
+        message: 'Pilot space is missing, outside owner scope, archived, or retiring',
+      }
+    }
+    effectiveCatalog = publicationCatalog(ownerCatalog, pilot)
+    if (!learnSequenceSchema.safeParse(effectiveCatalog.catalogRevision).success) {
+      return {
+        ok: false,
+        failureReason: 'remediation_change_unverified',
+        message: 'Pilot assessment catalogue revision is invalid',
+      }
+    }
+  }
+
   const rawCases = await ctx.db
     .query('learnAssessmentCases')
     .withIndex('by_userId_and_pilotSpaceId', q =>
@@ -2871,10 +3117,10 @@ export async function loadFullCatalogueGateForOwner(
   return {
     ok: true,
     gate: {
-      catalogRevision: catalog.catalogRevision,
-      currentCatalogRevision: catalog.catalogRevision,
-      historyCoverageWatermark: catalog.historyCoverageWatermark,
-      currentHistoryCoverageWatermark: catalog.historyCoverageWatermark,
+      catalogRevision: effectiveCatalog.catalogRevision,
+      currentCatalogRevision: effectiveCatalog.catalogRevision,
+      historyCoverageWatermark: effectiveCatalog.historyCoverageWatermark,
+      currentHistoryCoverageWatermark: effectiveCatalog.historyCoverageWatermark,
       corpusOverflow,
       existingCases: boundedCases.map(row => ({
         caseId: String(row._id),
@@ -2883,6 +3129,7 @@ export async function loadFullCatalogueGateForOwner(
         scenarioFingerprint: row.scenarioFingerprint,
         solutionFingerprint: row.solutionFingerprint,
       })),
+      semanticSeparationDecision: options.semanticSeparationDecision ?? null,
       ...(options.exposedCaseAliases ? { exposedCaseAliases: [...options.exposedCaseAliases] } : {}),
     },
   }

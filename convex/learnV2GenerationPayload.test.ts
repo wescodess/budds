@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'vitest'
+import { serializeCompletionRequest } from '../server/utils/ai-gateway'
 import { LEARN_V2_CALIBRATION_WORKLOAD_VERSION } from '../shared/learn-v2-scheduling'
 import {
   LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
@@ -389,5 +390,106 @@ describe('Phase D9 learnV2GenerationPayload: policy, freezing, wire bounds, lowe
     expect(verifyProviderCallbackFence({ ...baseFence, now: 2_000_000 })).toEqual({ fenced: true, reasonCode: 'lease_expired' })
     expect(verifyProviderCallbackFence({ ...baseFence, observedRequestDigest: sha256LearnDigest('other') })).toEqual({ fenced: true, reasonCode: 'request_digest_mismatch' })
     expect(verifyProviderCallbackFence({ ...baseFence, observedCandidateDigest: sha256LearnDigest('other-cand') })).toEqual({ fenced: true, reasonCode: 'candidate_digest_mismatch' })
+
+    // Finding 8: NaN/Infinity timestamps and empty request digests fail closed
+    expect(verifyProviderCallbackFence({ ...baseFence, leaseExpiresAt: Number.NaN })).toEqual({ fenced: true, reasonCode: 'lease_expired' })
+    expect(verifyProviderCallbackFence({ ...baseFence, now: Number.NaN })).toEqual({ fenced: true, reasonCode: 'lease_expired' })
+    expect(verifyProviderCallbackFence({ ...baseFence, leaseExpiresAt: Number.POSITIVE_INFINITY })).toEqual({ fenced: true, reasonCode: 'lease_expired' })
+    expect(verifyProviderCallbackFence({ ...baseFence, expectedRequestDigest: '', observedRequestDigest: '' })).toEqual({ fenced: true, reasonCode: 'request_digest_mismatch' })
+
+    // Finding 4: post-dispatch invalid_response -> unknown_outcome + reconciliation_required / blocked
+    const invalidRespError = Object.assign(new Error('Malformed JSON body'), { aiGatewayFailureKind: 'invalid_response' })
+    const postDispatchInvalid = classifyProviderDispatchFailure({
+      stage: 'verifier_dispatched',
+      error: invalidRespError,
+      frozenRequestDigest: requestDigest,
+      candidateDigest,
+      surfaceManifestDigest: surfaceDigest,
+      requestedExecution: requested.execution,
+      attemptsUsed: 1,
+    })
+    expect(postDispatchInvalid.gatewayFailureKind).toBe('invalid_response')
+    expect(postDispatchInvalid.outcome).toBe('unknown_outcome')
+    expect(postDispatchInvalid.reconciliationState).toBe('required')
+    expect(postDispatchInvalid.sessionStatus).toBe('blocked')
+    expect(postDispatchInvalid.failureReason).toBe('reconciliation_required')
+    expect(postDispatchInvalid.reconciliationPolicy.action).toBe('block_reconciliation_required')
+
+    // Finding 4: post-dispatch definitive_failure when policy demands reconciliation aligns state cleanly (no contradiction)
+    const definitivePostDispatchError = Object.assign(new Error('HTTP 400 upstream'), { aiGatewayFailureKind: 'definitive_failure' })
+    const postDispatchDefinitive = classifyProviderDispatchFailure({
+      stage: 'verifier_dispatched',
+      error: definitivePostDispatchError,
+      frozenRequestDigest: requestDigest,
+      requestedExecution: requested.execution,
+      attemptsUsed: 1,
+    })
+    expect(postDispatchDefinitive.reconciliationPolicy.action).toBe('block_reconciliation_required')
+    expect(postDispatchDefinitive.reconciliationState).toBe('required')
+    expect(postDispatchDefinitive.sessionStatus).toBe('blocked')
+    expect(postDispatchDefinitive.failureReason).toBe('reconciliation_required')
+
+    // Exhausted post-dispatch definitive_failure hits block_terminal cleanly without claiming reconciliation_required
+    const postDispatchExhausted = classifyProviderDispatchFailure({
+      stage: 'verifier_dispatched',
+      error: definitivePostDispatchError,
+      frozenRequestDigest: requestDigest,
+      requestedExecution: requested.execution,
+      attemptsUsed: 2,
+    })
+    expect(postDispatchExhausted.reconciliationPolicy.action).toBe('block_terminal')
+    expect(postDispatchExhausted.reconciliationState).toBe('not_required')
+    expect(postDispatchExhausted.sessionStatus).toBe('generation_failed')
+    expect(postDispatchExhausted.failureReason).toBe('prose_coverage_unverified')
+  })
+
+  test('Finding 1 regression: wire payload always emits response_format and strict ZDR/no-fallback/deny-data-collection provider flags with or without jsonSchema', () => {
+    const { payload } = makeT0Payload({ withRetrieval: false })
+
+    // Without jsonSchema -> jsonMode fallback emits json_object + strict provider policy
+    const withoutSchema = buildFrozenGenerationRequest({
+      teachingAvailability: 't0_backed',
+      requestedModel: 'openrouter/anthropic/claude-generator-pinned',
+      payload,
+    })
+    expect(withoutSchema.ok).toBe(true)
+    if (!withoutSchema.ok) return
+    const wireWithoutSchema = JSON.parse(serializeCompletionRequest(withoutSchema.frozen.generateParams)) as {
+      response_format: { type: string }
+      provider: Record<string, unknown>
+    }
+    expect(wireWithoutSchema.response_format).toEqual({ type: 'json_object' })
+    expect(wireWithoutSchema.provider).toEqual({
+      require_parameters: true,
+      allow_fallbacks: false,
+      zdr: true,
+      data_collection: 'deny',
+    })
+
+    // With jsonSchema -> json_schema + strict provider policy
+    const withSchema = buildFrozenGenerationRequest({
+      teachingAvailability: 't0_backed',
+      requestedModel: 'openrouter/anthropic/claude-generator-pinned',
+      payload,
+      jsonSchema: {
+        name: 'learn_v2_session_content_v2',
+        strict: true,
+        schema: { type: 'object', additionalProperties: false, properties: {}, required: [] },
+      },
+    })
+    expect(withSchema.ok).toBe(true)
+    if (!withSchema.ok) return
+    const wireWithSchema = JSON.parse(serializeCompletionRequest(withSchema.frozen.generateParams)) as {
+      response_format: { type: string, json_schema?: { name: string } }
+      provider: Record<string, unknown>
+    }
+    expect(wireWithSchema.response_format.type).toBe('json_schema')
+    expect(wireWithSchema.response_format.json_schema?.name).toBe('learn_v2_session_content_v2')
+    expect(wireWithSchema.provider).toEqual({
+      require_parameters: true,
+      allow_fallbacks: false,
+      zdr: true,
+      data_collection: 'deny',
+    })
   })
 })

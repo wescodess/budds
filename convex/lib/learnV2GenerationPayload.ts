@@ -479,7 +479,7 @@ export function buildFrozenGenerationRequest(
     redactUpstreamErrorBody: true,
     strictErrors: true,
     ...(input.signal ? { signal: input.signal } : {}),
-    ...(input.jsonSchema ? { jsonSchema: input.jsonSchema } : {}),
+    ...(input.jsonSchema ? { jsonSchema: input.jsonSchema } : { jsonMode: true }),
     messages: [
       { role: 'system', content: LEARN_V2_GENERATOR_STATIC_SYSTEM_PROMPT },
       { role: 'user', content: canonicalPayload },
@@ -570,9 +570,9 @@ export function classifyProviderDispatchFailure(input: {
 }): LearnV2ClassifiedPostDispatchOutcome {
   const gatewayFailureKind = classifyFailureKind(input.stage, input.error)
   const effectiveStage: LearnV2DispatchStage = gatewayFailureKind === 'not_dispatched' ? 'pre_dispatch' : input.stage
-  const isAmbiguousPostDispatch = effectiveStage !== 'pre_dispatch' && gatewayFailureKind === 'outcome_unknown'
+  const isAmbiguousPostDispatch = effectiveStage !== 'pre_dispatch'
+    && (gatewayFailureKind === 'outcome_unknown' || gatewayFailureKind === 'invalid_response')
   const outcome = isAmbiguousPostDispatch ? 'unknown_outcome' : 'definitive_failure'
-  const reconciliationState = isAmbiguousPostDispatch ? 'required' : 'not_required'
 
   const reconciliationPolicy = evaluateGenerationReconciliationPolicy({
     stage: effectiveStage,
@@ -583,10 +583,12 @@ export function classifyProviderDispatchFailure(input: {
     requestedShortcutReason: input.requestedShortcutReason ?? null,
   })
 
+  const requiresReconciliation = isAmbiguousPostDispatch || reconciliationPolicy.action === 'block_reconciliation_required'
+  const reconciliationState = requiresReconciliation ? 'required' : 'not_required'
   const isVerifier = input.requestedExecution.role === 'verifier'
   let failureReason: LearnV2GenerationFailureReason
   let sessionStatus: 'blocked' | 'generation_failed'
-  if (isAmbiguousPostDispatch) {
+  if (requiresReconciliation) {
     failureReason = 'reconciliation_required'
     sessionStatus = 'blocked'
   }
@@ -638,10 +640,10 @@ export function verifyProviderCallbackFence(
   if (!input.expectedLeaseToken || input.observedLeaseToken !== input.expectedLeaseToken) {
     return { fenced: true, reasonCode: 'lease_mismatch' }
   }
-  if (input.leaseExpiresAt <= input.now) {
+  if (!Number.isFinite(input.leaseExpiresAt) || !Number.isFinite(input.now) || input.leaseExpiresAt <= input.now) {
     return { fenced: true, reasonCode: 'lease_expired' }
   }
-  if (input.observedRequestDigest !== input.expectedRequestDigest) {
+  if (!input.expectedRequestDigest || input.observedRequestDigest !== input.expectedRequestDigest) {
     return { fenced: true, reasonCode: 'request_digest_mismatch' }
   }
   if (

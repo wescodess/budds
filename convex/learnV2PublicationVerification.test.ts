@@ -1494,6 +1494,83 @@ describe('Phase D9 authenticated Convex read helpers: exact pinned excerpts and 
     }))
     expect(folderDrifted.ok).toBe(false)
     if (!folderDrifted.ok) expect(folderDrifted.failureReason).toBe('source_unavailable')
+
+    // Finding 6 regression: rejects draft/superseded blueprint revisions and > 15 unique targetObjectiveIds
+    const extraBp = await t.run(async (ctx) => {
+      const bp = await ctx.db.query('learnBlueprints').withIndex('by_userId', q => q.eq('userId', userId)).first()
+      const draftBpId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId,
+        blueprintId: bp!._id,
+        learningVoidId: seeded.learningVoidId,
+        revision: 2,
+        recordRevision: 1,
+        status: 'draft',
+        createdAt: now,
+        updatedAt: now,
+      })
+      const extraObjectiveIds: Id<'learnObjectives'>[] = []
+      for (let i = 0; i < 16; i++) {
+        extraObjectiveIds.push(await ctx.db.insert('learnObjectives', {
+          userId,
+          blueprintRevisionId: seeded.blueprintRevisionId,
+          order: 10 + i,
+          title: `Extra Objective ${i}`,
+          capability: `Extra capability ${i}`,
+          depth: 'foundational',
+        }))
+      }
+      return { draftBpId, extraObjectiveIds }
+    })
+
+    const draftBpResult = await t.run(ctx => loadConsumedEvidenceDictionaryForOwner(ctx, userId, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: extraBp.draftBpId,
+      pinnedExcerpts: [
+        {
+          sourceSnapshotId: seeded.snapshotId,
+          sourceExcerptId: seeded.secondExcerptId,
+          evidenceGroups: ['primary'],
+          targetObjectiveIds: [seeded.primaryObjectiveId],
+        },
+      ],
+    }))
+    expect(draftBpResult.ok).toBe(false)
+    if (!draftBpResult.ok) expect(draftBpResult.failureReason).toBe('source_unavailable')
+
+    // Deduplicated duplicate objective IDs stay under limit (1 unique objective passes)
+    const dedupObjOk = await t.run(ctx => loadConsumedEvidenceDictionaryForOwner(ctx, userId, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      pinnedExcerpts: [
+        {
+          sourceSnapshotId: seeded.snapshotId,
+          sourceExcerptId: seeded.secondExcerptId,
+          evidenceGroups: ['primary', 'primary'],
+          targetObjectiveIds: Array.from({ length: 16 }, () => seeded.primaryObjectiveId),
+        },
+      ],
+    }))
+    expect(dedupObjOk.ok).toBe(true)
+    if (dedupObjOk.ok) {
+      expect(dedupObjOk.entries[0]!.authorizedObjectiveIds).toHaveLength(1)
+      expect(dedupObjOk.entries[0]!.evidenceGroups).toEqual(['primary'])
+    }
+
+    // 16 distinct targetObjectiveIds fails closed with verification_input_too_large
+    const overflowObjs = await t.run(ctx => loadConsumedEvidenceDictionaryForOwner(ctx, userId, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      pinnedExcerpts: [
+        {
+          sourceSnapshotId: seeded.snapshotId,
+          sourceExcerptId: seeded.secondExcerptId,
+          evidenceGroups: ['primary'],
+          targetObjectiveIds: extraBp.extraObjectiveIds,
+        },
+      ],
+    }))
+    expect(overflowObjs.ok).toBe(false)
+    if (!overflowObjs.ok) expect(overflowObjs.failureReason).toBe('verification_input_too_large')
   })
 
   test('loadFullCatalogueGateForOwner reads bounded owner catalogue, matches artifact-lineage fingerprints, and flags overflow above 256 cases', async () => {
@@ -1504,8 +1581,8 @@ describe('Phase D9 authenticated Convex read helpers: exact pinned excerpts and 
     const artifactFingerprint = await normalizedInstructionalCaseFingerprint(reservedText)
     expect(computeCanonicalCaseScenarioFingerprint(reservedText)).toBe(artifactFingerprint)
 
-    await t.run(async (ctx) => {
-      await ctx.db.insert('learnAssessmentCatalogs', {
+    const catalogId = await t.run(async (ctx) => {
+      const id = await ctx.db.insert('learnAssessmentCatalogs', {
         userId,
         storageVersion: 'learn-v2.measurement-storage.v1',
         catalogRevision: 7,
@@ -1526,8 +1603,10 @@ describe('Phase D9 authenticated Convex read helpers: exact pinned excerpts and 
         reservedAt: now,
         createdAt: now,
       })
+      return id
     })
 
+    // Finding 2 regression: semanticSeparationDecision defaults explicitly to null, or propagates caller decision
     const gate = await t.run(ctx => loadFullCatalogueGateForOwner(ctx, userId))
     expect(gate.ok).toBe(true)
     if (!gate.ok) return
@@ -1535,6 +1614,103 @@ describe('Phase D9 authenticated Convex read helpers: exact pinned excerpts and 
     expect(gate.gate.corpusOverflow).toBe(false)
     expect(gate.gate.existingCases).toHaveLength(1)
     expect(gate.gate.existingCases[0]!.scenarioFingerprint).toBe(artifactFingerprint)
+    expect(gate.gate.semanticSeparationDecision).toBeNull()
+
+    const gateWithDecision = await t.run(ctx => loadFullCatalogueGateForOwner(ctx, userId, {
+      semanticSeparationDecision: { decision: 'pass', coverage: 'complete' },
+    }))
+    expect(gateWithDecision.ok).toBe(true)
+    if (gateWithDecision.ok) {
+      expect(gateWithDecision.gate.semanticSeparationDecision).toEqual({ decision: 'pass', coverage: 'complete' })
+    }
+
+    // Finding 3 regression: historyCompleteness === 'unknown' or blank provenance fails closed
+    await t.run(async (ctx) => {
+      await ctx.db.patch(catalogId, { historyCompleteness: 'unknown' })
+    })
+    const unknownHistory = await t.run(ctx => loadFullCatalogueGateForOwner(ctx, userId))
+    expect(unknownHistory.ok).toBe(false)
+    if (!unknownHistory.ok) expect(unknownHistory.failureReason).toBe('remediation_change_unverified')
+
+    await t.run(async (ctx) => {
+      await ctx.db.patch(catalogId, { historyCompleteness: 'prospective_complete', historyCoverageWatermark: '   ' })
+    })
+    const blankWatermark = await t.run(ctx => loadFullCatalogueGateForOwner(ctx, userId))
+    expect(blankWatermark.ok).toBe(false)
+    if (!blankWatermark.ok) expect(blankWatermark.failureReason).toBe('remediation_change_unverified')
+
+    await t.run(async (ctx) => {
+      await ctx.db.patch(catalogId, { historyCoverageWatermark: 'watermark.v1:7' })
+    })
+
+    // Finding 3 regression: pilotSpaceId applies publicationCatalog(catalog, pilot) and denies cross-owner/archived/retiring pilots
+    const pilotIds = await t.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot Folder', documentCount: 0, updatedAt: now })
+      const pilotVoidId = await ctx.db.insert('learningVoids', {
+        userId,
+        folderId,
+        pilotScoped: true,
+        pilotCatalogRevision: 19,
+        title: 'Pilot Void',
+        status: 'active',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      const archivedVoidId = await ctx.db.insert('learningVoids', {
+        userId,
+        folderId,
+        pilotScoped: true,
+        pilotCatalogRevision: 20,
+        title: 'Archived Pilot Void',
+        status: 'archived',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      const otherFolderId = await ctx.db.insert('folders', { userId: 'token|someone-else', name: 'Other', documentCount: 0, updatedAt: now })
+      const otherVoidId = await ctx.db.insert('learningVoids', {
+        userId: 'token|someone-else',
+        folderId: otherFolderId,
+        pilotScoped: true,
+        pilotCatalogRevision: 21,
+        title: 'Other Owner Pilot Void',
+        status: 'active',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      return { folderId, pilotVoidId, archivedVoidId, otherVoidId }
+    })
+
+    const pilotGate = await t.run(ctx => loadFullCatalogueGateForOwner(ctx, userId, { pilotSpaceId: pilotIds.pilotVoidId }))
+    expect(pilotGate.ok).toBe(true)
+    if (pilotGate.ok) {
+      expect(pilotGate.gate.catalogRevision).toBe(19)
+      expect(pilotGate.gate.currentCatalogRevision).toBe(19)
+    }
+
+    const archivedPilot = await t.run(ctx => loadFullCatalogueGateForOwner(ctx, userId, { pilotSpaceId: pilotIds.archivedVoidId }))
+    expect(archivedPilot.ok).toBe(false)
+    if (!archivedPilot.ok) expect(archivedPilot.failureReason).toBe('remediation_change_unverified')
+
+    const foreignPilot = await t.run(ctx => loadFullCatalogueGateForOwner(ctx, userId, { pilotSpaceId: pilotIds.otherVoidId }))
+    expect(foreignPilot.ok).toBe(false)
+    if (!foreignPilot.ok) expect(foreignPilot.failureReason).toBe('remediation_change_unverified')
+
+    // Retiring pilot tombstone blocks catalogue gate
+    await t.run(async (ctx) => {
+      await ctx.db.insert('learnPilotFolderTombstones', {
+        folderId: pilotIds.folderId,
+        userId,
+        learningVoidId: pilotIds.pilotVoidId,
+        retirement: { phase: 'discover', table: 0, cursor: null, found: false },
+        retirementUpdatedAt: now,
+      })
+    })
+    const retiringPilot = await t.run(ctx => loadFullCatalogueGateForOwner(ctx, userId, { pilotSpaceId: pilotIds.pilotVoidId }))
+    expect(retiringPilot.ok).toBe(false)
+    if (!retiringPilot.ok) expect(retiringPilot.failureReason).toBe('remediation_change_unverified')
 
     // Overflow sentinel: 257th case flips corpusOverflow to true without calling .collect()
     await t.run(async (ctx) => {
@@ -1557,5 +1733,268 @@ describe('Phase D9 authenticated Convex read helpers: exact pinned excerpts and 
       expect(overflowGate.gate.corpusOverflow).toBe(true)
       expect(overflowGate.gate.existingCases).toHaveLength(256)
     }
+  })
+
+  test('Stage A review regressions (Findings 2, 4, 5, 7): fail-closed separation, timeout signal + preserved responseId, pair-exact evidence liveness, and deterministic remediation hardening', async () => {
+    // Finding 2: reserved cases with semanticSeparationDecision omitted (undefined) MUST fail closed!
+    const remCandidate = createRichT0TeachingCandidateV2({ purpose: 'remediation', retrievalMode: 'no_prior_teaching' })
+    const gateWithoutDecision = makeCatalogueGate()
+    delete gateWithoutDecision.semanticSeparationDecision
+    const missingSeparation = buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: makeRemediationContext(),
+      catalogueGate: gateWithoutDecision,
+    }))
+    expect(missingSeparation.ok).toBe(false)
+    if (!missingSeparation.ok) expect(missingSeparation.failureReason).toBe('remediation_change_unverified')
+
+    // Finding 4: default AbortSignal is attached at dispatch without altering frozen verifierRequestDigest,
+    // AND response.id is preserved in reconciliation.preservedResponseId when post-dispatch pin loading throws!
+    let receivedSignal: AbortSignal | undefined
+    const signalAdapter = createDeterministicVerifierAdapter({
+      responseId: 'verif_resp_captured_before_throw_01',
+      inspectPayload(_payload, params) {
+        receivedSignal = params.signal
+      },
+    })
+    const postDispatchThrow = await executePublicationVerification({
+      ...baseT0VerificationInput(),
+      provider: signalAdapter.provider,
+      loadCurrentPinsAfterDispatch: async () => {
+        throw new Error('Convex read failed after provider returned response')
+      },
+      now: () => 1_800_000_010_000,
+    })
+    expect(receivedSignal).toBeInstanceOf(AbortSignal)
+    expect(postDispatchThrow.ok).toBe(false)
+    if (!postDispatchThrow.ok) {
+      expect(postDispatchThrow.failureReason).toBe('reconciliation_required')
+      expect(postDispatchThrow.sessionStatus).toBe('blocked')
+      expect(postDispatchThrow.reconciliation?.preservedResponseId).toBe('verif_resp_captured_before_throw_01')
+    }
+
+    // Finding 5: flat-set blurring across (evidenceGroup, objectiveId) pairs is prevented on freeze AND post-dispatch,
+    // and a purged/revoked duplicate currentEvidence entry fails closed!
+    const blurredEvidence: LearnV2ConsumedEvidenceEntry[] = [
+      {
+        sourceSnapshotId: FIXTURE_IDS.primarySourceId,
+        sourceSnapshotRevision: 1,
+        sourceRecordRevision: 1,
+        sourceExcerptId: 'exc_blur_01' as Id<'learnSourceExcerpts'>,
+        excerptDigest: sha256LearnDigest(PRIMARY_EXCERPT_TEXT),
+        excerptText: PRIMARY_EXCERPT_TEXT,
+        evidenceGroups: ['primary'],
+        authorizedObjectiveIds: [FIXTURE_IDS.primaryObjectiveId],
+        rightsStatus: 'permitted',
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        conflictStatus: 'clear',
+        purged: false,
+      },
+      {
+        sourceSnapshotId: FIXTURE_IDS.primarySourceId,
+        sourceSnapshotRevision: 1,
+        sourceRecordRevision: 1,
+        sourceExcerptId: 'exc_blur_01' as Id<'learnSourceExcerpts'>,
+        excerptDigest: sha256LearnDigest(PRIMARY_EXCERPT_TEXT),
+        excerptText: PRIMARY_EXCERPT_TEXT,
+        evidenceGroups: ['retrieval'],
+        authorizedObjectiveIds: ['obj_unrelated_99'],
+        rightsStatus: 'permitted',
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        conflictStatus: 'clear',
+        purged: false,
+      },
+    ]
+    // Snapshot has ('primary', primaryObj) and ('retrieval', obj_unrelated_99) — NOT ('retrieval', retrievalObj)!
+    const blurCandidate = createRichT0TeachingCandidateV2({ purpose: 'continuing_lesson', retrievalMode: 'selected' })
+    for (const claim of blurCandidate.claims) {
+      if (claim.evidenceGroup === 'retrieval') claim.supportSourceSnapshotIds = [FIXTURE_IDS.primarySourceId]
+    }
+    const blurredFreeze = buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: blurCandidate,
+      consumedEvidence: blurredEvidence,
+      retrievalTarget: {
+        ...RETRIEVAL_TARGET,
+        allowedSourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+      },
+    }))
+    expect(blurredFreeze.ok).toBe(false)
+    if (!blurredFreeze.ok) expect(blurredFreeze.failureReason).toBe('retrieval_evidence_unavailable')
+
+    // Post-dispatch duplicate currentEvidence entry where the 2nd duplicate is purged -> MUST reject!
+    const validSharedEvidence: LearnV2ConsumedEvidenceEntry[] = [
+      blurredEvidence[0]!,
+      {
+        ...blurredEvidence[1]!,
+        authorizedObjectiveIds: [FIXTURE_IDS.retrievalObjectiveId],
+      },
+    ]
+    const purgedDuplicateAfterDispatch = await executePublicationVerification({
+      ...baseT0VerificationInput({
+        candidate: blurCandidate,
+        consumedEvidence: validSharedEvidence,
+        retrievalTarget: {
+          ...RETRIEVAL_TARGET,
+          allowedSourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+        },
+      }),
+      provider: createDeterministicVerifierAdapter().provider,
+      loadCurrentPinsAfterDispatch: () => ({
+        currentEvidence: [
+          validSharedEvidence[0]!,
+          { ...validSharedEvidence[1]!, purged: true },
+        ],
+      }),
+      now: () => 1_800_000_010_000,
+    })
+    expect(purgedDuplicateAfterDispatch.ok).toBe(false)
+    if (!purgedDuplicateAfterDispatch.ok) expect(purgedDuplicateAfterDispatch.failureReason).toBe('source_unavailable')
+
+    // Post-dispatch cross-group pair swap: ('primary', retrievalObj) + ('retrieval', primaryObj) must NOT satisfy ('retrieval', retrievalObj)!
+    const swappedPairAfterDispatch = await executePublicationVerification({
+      ...baseT0VerificationInput({
+        candidate: blurCandidate,
+        consumedEvidence: validSharedEvidence,
+        retrievalTarget: {
+          ...RETRIEVAL_TARGET,
+          allowedSourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+        },
+      }),
+      provider: createDeterministicVerifierAdapter().provider,
+      loadCurrentPinsAfterDispatch: () => ({
+        currentEvidence: [
+          { ...validSharedEvidence[0]!, evidenceGroups: ['primary'], authorizedObjectiveIds: [FIXTURE_IDS.retrievalObjectiveId] },
+          { ...validSharedEvidence[1]!, evidenceGroups: ['retrieval'], authorizedObjectiveIds: [FIXTURE_IDS.primaryObjectiveId] },
+        ],
+      }),
+      now: () => 1_800_000_010_000,
+    })
+    expect(swappedPairAfterDispatch.ok).toBe(false)
+    if (!swappedPairAfterDispatch.ok) expect(swappedPairAfterDispatch.failureReason).toBe('source_unavailable')
+
+    // Finding 7: deterministic predecessor sorting + strict validation of predecessor roles/text,
+    // required changed teaching predecessor coverage, criterion keys, scorerVersion, and causal excerpt bounds!
+    const remA = makeRemediationContext()
+    const remB = makeRemediationContext()
+    remB.predecessorTeaching.surfaces = [...remB.predecessorTeaching.surfaces].reverse()
+    const frozenA = buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: remA,
+      catalogueGate: makeCatalogueGate(),
+    }))
+    const frozenB = buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: remB,
+      catalogueGate: makeCatalogueGate(),
+    }))
+    expect(frozenA.ok && frozenB.ok).toBe(true)
+    if (frozenA.ok && frozenB.ok) {
+      expect(frozenA.frozen.remediationComparisonDigest).toBe(frozenB.frozen.remediationComparisonDigest)
+      expect(frozenA.frozen.verifierRequestDigest).toBe(frozenB.frozen.verifierRequestDigest)
+    }
+
+    // Missing predecessor surface for one of the declared changed teaching roles -> rejected!
+    const missingPredTeachingRole = makeRemediationContext()
+    missingPredTeachingRole.predecessorTeaching.surfaces = missingPredTeachingRole.predecessorTeaching.surfaces
+      .filter(s => s.role !== 'worked_example_body')
+    const missingPredResult = buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: missingPredTeachingRole,
+      catalogueGate: makeCatalogueGate(),
+    }))
+    expect(missingPredResult.ok).toBe(false)
+    if (!missingPredResult.ok) expect(missingPredResult.failureReason).toBe('remediation_change_unverified')
+
+    // Blank predecessor surface canonicalText -> rejected!
+    const blankPred = makeRemediationContext()
+    blankPred.predecessorTeaching.surfaces[0]!.canonicalText = '   '
+    blankPred.predecessorTeaching.surfaces[0]!.canonicalTextDigest = sha256LearnDigest('   ')
+    expect(buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: blankPred,
+      catalogueGate: makeCatalogueGate(),
+    })).ok).toBe(false)
+
+    // Invalid failedCriterionKeys (> 8 or invalid chars), empty scorerVersion, and oversize causal excerpts -> rejected!
+    const badKeys = makeRemediationContext()
+    badKeys.failedCriterionKeys = ['INVALID KEY WITH SPACES']
+    const badKeysRes = buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: badKeys,
+      catalogueGate: makeCatalogueGate(),
+    }))
+    expect(badKeysRes.ok).toBe(false)
+    if (!badKeysRes.ok) expect(badKeysRes.failureReason).toBe('remediation_context_unavailable')
+
+    const tooManyKeys = makeRemediationContext()
+    tooManyKeys.failedCriterionKeys = ['k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'k8', 'k9']
+    expect(buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: tooManyKeys,
+      catalogueGate: makeCatalogueGate(),
+    })).ok).toBe(false)
+
+    const emptyScorer = makeRemediationContext()
+    emptyScorer.scorerVersion = '   '
+    expect(buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: emptyScorer,
+      catalogueGate: makeCatalogueGate(),
+    })).ok).toBe(false)
+
+    const oversizeCausalAnswer = makeRemediationContext()
+    oversizeCausalAnswer.causalAnswerExcerpt = { text: 'a'.repeat(769), sourceDigest: sha256LearnDigest('a') }
+    expect(buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: oversizeCausalAnswer,
+      catalogueGate: makeCatalogueGate(),
+    })).ok).toBe(false)
+
+    const oversizeCausalPrompt = makeRemediationContext()
+    oversizeCausalPrompt.causalPromptExcerpt = { text: 'p'.repeat(513), sourceDigest: sha256LearnDigest('p') }
+    expect(buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: oversizeCausalPrompt,
+      catalogueGate: makeCatalogueGate(),
+    })).ok).toBe(false)
+
+    // Invalid causal sourceDigest and unregistered predecessor role -> rejected!
+    const badCausalDigest = makeRemediationContext()
+    badCausalDigest.causalAnswerExcerpt = { text: 'valid length', sourceDigest: 'not-a-sha256-digest' }
+    expect(buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: badCausalDigest,
+      catalogueGate: makeCatalogueGate(),
+    })).ok).toBe(false)
+
+    const unregisteredPredRole = makeRemediationContext()
+    unregisteredPredRole.predecessorTeaching.surfaces = [
+      ...unregisteredPredRole.predecessorTeaching.surfaces,
+      {
+        role: 'unknown_role' as unknown as LearnV2TeachingCandidateV2['surfaces'][number]['role'],
+        canonicalText: 'Unregistered predecessor surface.',
+        canonicalTextDigest: sha256LearnDigest('Unregistered predecessor surface.'),
+        caseAlias: null,
+      },
+    ]
+    expect(buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      candidate: remCandidate,
+      retrievalTarget: null,
+      remediation: unregisteredPredRole,
+      catalogueGate: makeCatalogueGate(),
+    })).ok).toBe(false)
   })
 })
