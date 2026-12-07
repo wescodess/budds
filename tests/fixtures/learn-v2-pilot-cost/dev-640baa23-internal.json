@@ -1784,6 +1784,9 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2Responses:deliverFormativeFeedback": null,
+  "learnV2Responses:getFormativeFeedback": null,
+  "learnV2Responses:getFormativeStageState": null,
   "learnV2Responses:terminalizeResponseWithinBudget": {
     "status": "ok",
     "sha256": "23607aeafb6fddedf1828026a87cd3e8e57bb6d0e38f04c9d339a81d020ec098",
