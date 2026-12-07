@@ -147,6 +147,36 @@ Report only model and harness provenance actually exposed by the environment. Pu
 PR-only screenshots, recordings, and bulky logs in GitHub uploads, comments, or
 the repository's configured artifact store rather than committing them.
 
+## Routinely reclaim workspace space
+
+Reclaim finished orchestration artifacts routinely without risking user or active
+work:
+
+- **Cadence:** Reclaim finished delegated task worktrees after every completed
+  read-only review round and after every merged PR (after verifying the remote
+  target SHA and accounting for every intended change and item of evidence; never
+  rely solely on commit ancestry after a squash merge). Also run a hygiene check
+  when free disk space drops below 40 GiB or worktree count grows beyond active
+  work.
+- **Non-destructive five-guard gate:** Remove a delegated task worktree only when
+  all five conditions hold:
+  1. It is a completed delegated task worktree (never a user checkout, top-level
+     thread worktree, or persistent warm read-only review worktree).
+  2. It is not attached to any active, queued, or waiting agent thread, nor checked
+     out on an open PR branch.
+  3. `git status --porcelain` is completely empty (no modified, staged, or
+     untracked files).
+  4. Its `HEAD` commit is already preserved on the remote (or verified accounted
+     for on the merged target) with zero unpushed commits.
+  5. Removal uses plain `git worktree remove <path>` (never `--force`), followed by
+     `git worktree prune`.
+- **Safe temp and cache hygiene (idle-only):** Remove stale parity or e2e temp
+  directories older than 60 minutes (never active test runs) and close finished
+  test terminals. Run `git gc --auto` or `pnpm store prune` only when zero writer
+  or test delegates are running so maintenance cannot race package installation.
+- **Never touch:** User worktrees, top-level session worktrees, dirty or unpushed
+  worktrees, active delegated worktrees, or persistent warm review checkouts.
+
 ## Keep artifacts useful
 
 Use issues or project items for active plans. Keep durable repository documentation
