@@ -1,13 +1,20 @@
 import { getFunctionName, makeFunctionReference, type FunctionArgs, type FunctionReference, type FunctionReturnType } from 'convex/server'
 import type { MaybeRefOrGetter, Ref } from 'vue'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
+import { normalizeOpenCheckDestination, type OpenCheckDestination } from '#shared/learn-open-check-destination'
 import { isTeachingMutationDeniedError } from '#shared/learn-v2-teaching-mutation'
 import type { LearnHelpAdmission } from '../../convex/lib/learnV2HelpContract'
 
 type Query = FunctionReference<'query'>
 
 export type TeachingReadDenial = 'test_open' | 'disclosure_unknown' | 'unavailable'
-export type TeachingReadFailure = { reason: TeachingReadDenial | 'error', retryable: boolean, revoked: boolean, message: string | null }
+export type TeachingReadFailure = {
+  reason: TeachingReadDenial | 'error'
+  retryable: boolean
+  revoked: boolean
+  message: string | null
+  checkDestination?: OpenCheckDestination | null
+}
 
 const DENIALS: readonly TeachingReadDenial[] = ['test_open', 'disclosure_unknown', 'unavailable']
 const PAUSED_COPY: Partial<Record<TeachingReadDenial, string>> = {
@@ -16,7 +23,10 @@ const PAUSED_COPY: Partial<Record<TeachingReadDenial, string>> = {
 }
 
 export class TeachingReadDeniedError extends Error {
-  constructor(readonly reason: TeachingReadDenial) {
+  constructor(
+    readonly reason: TeachingReadDenial,
+    readonly checkDestination: OpenCheckDestination | null = null,
+  ) {
     super('Teaching content is unavailable.')
     this.name = 'TeachingReadDeniedError'
   }
@@ -31,11 +41,26 @@ export function teachingReadDenial(cause: unknown): TeachingReadDenial | null {
   return DENIALS.includes(admission.reasonCode as TeachingReadDenial) ? admission.reasonCode as TeachingReadDenial : 'unavailable'
 }
 
+function teachingReadCheckDestination(cause: unknown, reason: TeachingReadDenial | 'error'): OpenCheckDestination | null {
+  if (reason !== 'test_open') return null
+  if (cause instanceof TeachingReadDeniedError) return normalizeOpenCheckDestination(cause.checkDestination)
+  type DestinationData = { checkDestination?: unknown }
+  const data = (cause as { data?: DestinationData & { data?: DestinationData } } | null | undefined)?.data
+  return normalizeOpenCheckDestination(data?.checkDestination ?? data?.data?.checkDestination)
+}
+
 export function teachingReadFailure(cause: unknown): TeachingReadFailure | null {
   if (!cause) return null
   const reason = teachingReadDenial(cause) ?? 'error'
   const message = reason === 'error' ? null : PAUSED_COPY[reason] ?? null
-  return { reason, retryable: message === null, revoked: reason !== 'error', message }
+  const checkDestination = teachingReadCheckDestination(cause, reason)
+  return {
+    reason,
+    retryable: message === null,
+    revoked: reason !== 'error',
+    message,
+    ...(checkDestination ? { checkDestination } : {}),
+  }
 }
 
 function withFailure<T extends { error: Ref<Error | null> }>(result: T) {
@@ -49,7 +74,11 @@ export function useTeachingQuery<Q extends Query>(query: Q, args: MaybeRefOrGett
   const error = shallowRef<Error | null>(null)
   const pending = ref(true)
   const status = ref<'idle' | 'pending' | 'success' | 'error'>('pending')
-  const delivery = makeFunctionReference<'mutation', FunctionArgs<Q> & { idempotencyKey: string }, { admission: LearnHelpAdmission, value: FunctionReturnType<Q> | null }>(`${getFunctionName(query)}Delivery`)
+  const delivery = makeFunctionReference<
+    'mutation',
+    FunctionArgs<Q> & { idempotencyKey: string },
+    { admission: LearnHelpAdmission, value: FunctionReturnType<Q> | null, checkDestination?: OpenCheckDestination | null }
+  >(`${getFunctionName(query)}Delivery`)
   let stop: (() => void) | undefined
   let generation = 0
   let disposed = false
@@ -85,11 +114,20 @@ export function useTeachingQuery<Q extends Query>(query: Q, args: MaybeRefOrGett
       const receiptRevision = ++revision
       data.value = null
       if (!String(cause).includes('help_delivery_required')) { fail(cause); return }
+      pending.value = true
+      status.value = 'pending'
+      error.value = null
       const superseded = () => current !== generation || receiptRevision !== revision
       try {
         const result = await client.mutation(delivery, { ...input, idempotencyKey })
         if (superseded()) return
-        if (result.admission.status === 'denied') { fail(new TeachingReadDeniedError(result.admission.reasonCode)); return }
+        if (result.admission.status === 'denied') {
+          const destination = result.admission.reasonCode === 'test_open'
+            ? normalizeOpenCheckDestination(result.checkDestination)
+            : null
+          fail(new TeachingReadDeniedError(result.admission.reasonCode, destination))
+          return
+        }
         data.value = result.value
         pending.value = false
         status.value = 'success'

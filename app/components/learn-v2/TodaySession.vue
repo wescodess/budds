@@ -4,7 +4,7 @@ import { assessmentAddress, studySessionAssistanceArgs } from '~/utils/learn-ses
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { ArrowLeft, BookOpenCheck, ChevronRight, CircleAlert, CircleCheck, Eye, Lightbulb, Lock, ShieldCheck } from '@lucide/vue'
+import { ArrowLeft, BookOpenCheck, ChevronRight, CircleCheck, Eye, Lightbulb, Lock, ShieldCheck } from '@lucide/vue'
 import { learnTodayCheckPointerSchema, type LearnTodayCheckPointer } from '#shared/learn-v2-today-check'
 import type { Infer } from 'convex/values'
 import type { todayCheckPointersValidator } from '~~/convex/lib/learnV2PublicContract'
@@ -339,7 +339,7 @@ async function retryScore() { await submit() }
       <LearnV2MeasurementTodayChecks v-for="(lock, index) in checkLists" :key="index" :envelope="checkPointers" :lock @checks="listedChecks = $event" />
       <LearnV2TodayPlanNotice v-for="plan in planNotices" :key="plan.kind" :notice="plan" :context="planContext" />
       <p v-if="!isOnline" id="learn-v2-offline-notice" data-testid="learn-v2-offline-notice" role="status" class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm leading-6 text-amber-100 forced-colors:border-current">Server-scored sessions require a connection. No offline attempt is queued.</p>
-      <p v-if="contentPaused" role="status" data-testid="learn-v2-content-paused" class="flex items-start gap-2 rounded-lg border border-border px-4 py-3 text-sm leading-6 text-foreground forced-colors:border-current"><CircleAlert class="mt-1 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ contentPaused.message }}</span></p>
+      <LearnOpenCheckNotice v-if="contentPaused" :failure="contentPaused" density="page" data-testid="learn-v2-content-paused" />
       <p v-if="error" role="alert" data-testid="learn-v2-error" class="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm leading-6 text-destructive forced-colors:border-current">{{ error }}</p>
 
       <details data-testid="learn-v2-evidence-context" class="rounded-lg border border-border bg-card/50 px-4 text-sm text-muted-foreground forced-colors:border-current">

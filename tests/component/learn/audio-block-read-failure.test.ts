@@ -39,16 +39,19 @@ describe('AudioBlock with responses on', () => {
     const wrapper = await mountSuspended(Comp.default, { props: { entityId: 'audio_123' } })
     const paused = wrapper.get('[data-testid="audio-read-paused"]')
     expect(paused.attributes('role')).toBe('status')
-    expect(paused.text()).toBe('This is paused while you have a check open. Finish the check, then come back.')
+    expect(paused.text()).toContain('Paused while your check is open')
+    expect(paused.find('[data-testid="open-check-action-today"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="audio-read-retry"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Loading audio data')
   })
 
-  it('says plainly when disclosure is unknown', async () => {
+  it('says plainly when disclosure is unknown and omits Open Today in embedded density', async () => {
     overview.error.value = deniedRead('disclosure_unknown')
     const Comp = await import(componentPath)
     const wrapper = await mountSuspended(Comp.default, { props: { entityId: 'audio_123' } })
-    expect(wrapper.get('[data-testid="audio-read-paused"]').text()).toBe('This isn’t available right now.')
+    const paused = wrapper.get('[data-testid="audio-read-paused"]')
+    expect(paused.text()).toContain('Check status couldn’t be confirmed')
+    expect(paused.find('[data-testid="open-check-action-today"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="audio-read-retry"]').exists()).toBe(false)
   })
 

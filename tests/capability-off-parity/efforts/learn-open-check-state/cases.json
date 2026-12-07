@@ -1,0 +1,1050 @@
+[
+  {
+    "id": "open-check-quizzes-get-with-questions",
+    "entry": "convex:quizzes:getWithQuestions",
+    "mode": "success"
+  },
+  {
+    "id": "open-check-quizzes-get-with-questions-delivery",
+    "entry": "convex:quizzes:getWithQuestionsDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Ordinary teaching delivery returns the ordinary envelope without writing while responses are off"
+    }
+  },
+  {
+    "id": "open-check-courses-get",
+    "entry": "convex:courses:get",
+    "mode": "success"
+  },
+  {
+    "id": "open-check-courses-get-delivery",
+    "entry": "convex:courses:getDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Ordinary teaching delivery returns the ordinary envelope without writing while responses are off"
+    }
+  },
+  {
+    "id": "open-check-audio-overviews-get-by-share-token",
+    "entry": "convex:audioOverviews:getByShareToken",
+    "mode": "success"
+  },
+  {
+    "id": "open-check-audio-overviews-get-by-share-token-delivery",
+    "entry": "convex:audioOverviews:getByShareTokenDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Ordinary teaching delivery returns the ordinary envelope without writing while responses are off"
+    }
+  },
+  {
+    "id": "teaching-s6-get-post-seal-teaching-off",
+    "entry": "convex:learnV2Teaching:getPostSealTeaching",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-s6-get-post-seal-citation-source-off",
+    "entry": "convex:learnV2Teaching:getPostSealCitationSource",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-s6-publish-post-seal-feedback-off",
+    "entry": "convex:learnV2Teaching:publishPostSealFeedback",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s6-open-post-seal-practice-off",
+    "entry": "convex:learnV2Teaching:openPostSealPractice",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s6-authorize-post-seal-practice-off",
+    "entry": "convex:learnV2Teaching:authorizePostSealPractice",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s6-authorize-assistance-off",
+    "entry": "convex:learnV2Teaching:authorizeAssistance",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s6-admit-help-off",
+    "entry": "convex:learnV2Teaching:admitHelp",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s6-deliver-help-off",
+    "entry": "convex:learnV2Teaching:deliverHelp",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s6-publish-treatment-post-seal-teaching-off",
+    "entry": "convex:learnV2Teaching:publishTreatmentPostSealTeaching",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-s6-publish-treatment-post-seal-teaching-off",
+    "entry": "scheduled:convex:learnV2Teaching:publishTreatmentPostSealTeaching",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-record-assistance-use-off",
+    "entry": "convex:learnV2Teaching:recordAssistanceUse",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-record-assistance-use-subtransaction-off",
+    "entry": "convex:learnV2Teaching:recordAssistanceUseTeachingSubtransaction",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-record-assistance-use-subtransaction-off",
+    "entry": "scheduled:convex:learnV2Teaching:recordAssistanceUseTeachingSubtransaction",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-submit-mastery-attempt-off",
+    "entry": "convex:learnV2Teaching:submitMasteryAttempt",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-begin-treatment-mastery-scoring-off",
+    "entry": "convex:learnV2Teaching:beginTreatmentMasteryScoring",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-begin-treatment-mastery-scoring-off",
+    "entry": "scheduled:convex:learnV2Teaching:beginTreatmentMasteryScoring",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-get-treatment-mastery-scoring-input-off",
+    "entry": "convex:learnV2Teaching:getTreatmentMasteryScoringInput",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-transition-treatment-mastery-scoring-job-off",
+    "entry": "convex:learnV2Teaching:transitionTreatmentMasteryScoringJob",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-transition-treatment-mastery-scoring-job-off",
+    "entry": "scheduled:convex:learnV2Teaching:transitionTreatmentMasteryScoringJob",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-record-treatment-mastery-attempt-off",
+    "entry": "convex:learnV2Teaching:recordTreatmentMasteryAttempt",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-record-treatment-mastery-attempt-off",
+    "entry": "scheduled:convex:learnV2Teaching:recordTreatmentMasteryAttempt",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-recover-treatment-mastery-scoring-job-off",
+    "entry": "convex:learnV2Teaching:recoverTreatmentMasteryScoringJob",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-recover-treatment-mastery-scoring-job-off",
+    "entry": "scheduled:convex:learnV2Teaching:recoverTreatmentMasteryScoringJob",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-submit-calibration-attempt-off",
+    "entry": "convex:learnV2Teaching:submitCalibrationAttempt",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-complete-calibration-off",
+    "entry": "convex:learnV2Teaching:completeCalibration",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-transition-treatment-calibration-scoring-off",
+    "entry": "convex:learnV2Teaching:transitionTreatmentCalibrationScoring",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-transition-treatment-calibration-scoring-off",
+    "entry": "scheduled:convex:learnV2Teaching:transitionTreatmentCalibrationScoring",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-get-treatment-calibration-scoring-input-off",
+    "entry": "convex:learnV2Teaching:getTreatmentCalibrationScoringInput",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-enroll-measurement-prospect-off",
+    "entry": "convex:learnV2Teaching:enrollMeasurementProspect",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-grant-assessment-delivery-off",
+    "entry": "convex:learnV2Teaching:grantAssessmentDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-get-assessment-off",
+    "entry": "convex:learnV2Teaching:getAssessment",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-get-assessment-state-off",
+    "entry": "convex:learnV2Teaching:getAssessmentState",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-accept-response-off",
+    "entry": "convex:learnV2Teaching:acceptResponse",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-get-response-state-off",
+    "entry": "convex:learnV2Teaching:getResponseState",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-terminalize-response-off",
+    "entry": "convex:learnV2Teaching:terminalizeResponse",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-accept-mastery-submission-off",
+    "entry": "convex:learnV2Teaching:acceptMasterySubmission",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-score-mastery-submission-off",
+    "entry": "convex:learnV2Teaching:scoreMasterySubmission",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-transition-treatment-sealed-mastery-scoring-off",
+    "entry": "convex:learnV2Teaching:transitionTreatmentSealedMasteryScoring",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-transition-treatment-sealed-mastery-scoring-off",
+    "entry": "scheduled:convex:learnV2Teaching:transitionTreatmentSealedMasteryScoring",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-get-treatment-sealed-mastery-scoring-input-off",
+    "entry": "convex:learnV2Teaching:getTreatmentSealedMasteryScoringInput",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-get-treatment-mastery-submission-scoring-state-off",
+    "entry": "convex:learnV2Teaching:getTreatmentMasterySubmissionScoringState",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-recover-treatment-due-work-off",
+    "entry": "convex:learnV2Teaching:recoverTreatmentDueWork",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-recover-treatment-due-work-off",
+    "entry": "scheduled:convex:learnV2Teaching:recoverTreatmentDueWork",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "adaptive-submit-response",
+    "entry": "convex:learnAdaptive:submitResponse",
+    "mode": "success"
+  },
+  {
+    "id": "plans-accept-preview",
+    "entry": "convex:learnV2Plans:acceptPlanPreview",
+    "mode": "success"
+  },
+  {
+    "id": "plans-reflow-future-incomplete",
+    "entry": "convex:learnV2Plans:reflowFutureIncomplete",
+    "mode": "success"
+  },
+  {
+    "id": "plans-reflow-within-budget",
+    "entry": "convex:learnV2Plans:reflowWithinBudget",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-plans-reflow-within-budget",
+    "entry": "scheduled:convex:learnV2Plans:reflowWithinBudget",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "requires authenticated user identity before any read or write"
+    }
+  },
+  {
+    "id": "cal-submit-attempt",
+    "entry": "convex:learnV2MapCalibration:submitCalibrationAttempt",
+    "mode": "success"
+  },
+  {
+    "id": "session-recover-expired-jobs",
+    "entry": "convex:learnV2SessionContent:recoverExpiredSessionContentJobs",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-session-recover-expired-jobs",
+    "entry": "scheduled:convex:learnV2SessionContent:recoverExpiredSessionContentJobs",
+    "mode": "success"
+  },
+  {
+    "id": "cron-recover-expired-session-content-jobs",
+    "entry": "cron:recover expired Learn V2 session-content jobs",
+    "mode": "success"
+  },
+  {
+    "id": "mastery-commit-sealed-inert",
+    "entry": "convex:learnV2Mastery:commitSealedMasteryAttempt",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Sealed mastery commit requires measurement response and execution capability"
+    }
+  },
+  {
+    "id": "scheduled-mastery-commit-sealed-inert",
+    "entry": "scheduled:convex:learnV2Mastery:commitSealedMasteryAttempt",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Sealed mastery commit requires measurement response and execution capability"
+    }
+  },
+  {
+    "id": "mastery-record-attempt",
+    "entry": "convex:learnV2Mastery:recordMasteryAttempt",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-mastery-record-attempt",
+    "entry": "scheduled:convex:learnV2Mastery:recordMasteryAttempt",
+    "mode": "success"
+  },
+  {
+    "id": "mastery-score-submission-inert",
+    "entry": "convex:learnV2Mastery:scoreMasterySubmission",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Sealed mastery scoring requires measurement response capability"
+    }
+  },
+  {
+    "id": "mastery-submit-attempt",
+    "entry": "convex:learnV2Mastery:submitMasteryAttempt",
+    "mode": "success"
+  },
+  {
+    "id": "mastery-recover-expired",
+    "entry": "convex:learnV2Mastery:recoverExpiredMasteryScoringJobs",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-mastery-recover-expired",
+    "entry": "scheduled:convex:learnV2Mastery:recoverExpiredMasteryScoringJobs",
+    "mode": "success"
+  },
+  {
+    "id": "cron-mastery-recover-expired",
+    "entry": "cron:recover expired Learn V2 mastery scoring jobs",
+    "mode": "success"
+  },
+  {
+    "id": "retention-purge-legacy-source",
+    "entry": "convex:learnV2Retention:purgeLegacySourceCopies",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-retention-purge-legacy-source",
+    "entry": "scheduled:convex:learnV2Retention:purgeLegacySourceCopies",
+    "mode": "success"
+  },
+  {
+    "id": "retention-purge-source-evidence",
+    "entry": "convex:learnV2Retention:purgeSourceEvidence",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-retention-purge-source-evidence",
+    "entry": "scheduled:convex:learnV2Retention:purgeSourceEvidence",
+    "mode": "success"
+  },
+  {
+    "id": "retention-purge-folder-doc-sources",
+    "entry": "convex:learnV2Retention:purgeFolderDocumentSources",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-retention-purge-folder-doc-sources",
+    "entry": "scheduled:convex:learnV2Retention:purgeFolderDocumentSources",
+    "mode": "success"
+  },
+  {
+    "id": "sources-accept",
+    "entry": "convex:learnV2Sources:acceptSource",
+    "mode": "success"
+  },
+  {
+    "id": "sources-reject",
+    "entry": "convex:learnV2Sources:rejectSource",
+    "mode": "success"
+  },
+  {
+    "id": "sources-mark-unavailable",
+    "entry": "convex:learnV2Sources:markUnavailable",
+    "mode": "success"
+  },
+  {
+    "id": "docs-create",
+    "entry": "convex:documents:createDocument",
+    "mode": "success"
+  },
+  {
+    "id": "docs-create-source",
+    "entry": "convex:documents:createDocumentFromSource",
+    "mode": "success"
+  },
+  {
+    "id": "docs-create-text",
+    "entry": "convex:documents:createDocumentFromText",
+    "mode": "success"
+  },
+  {
+    "id": "docs-delete",
+    "entry": "convex:documents:deleteDocument",
+    "mode": "success"
+  },
+  {
+    "id": "docs-remove-failed",
+    "entry": "convex:documents:removeFailedDocument",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-docs-remove-failed",
+    "entry": "scheduled:convex:documents:removeFailedDocument",
+    "mode": "success"
+  },
+  {
+    "id": "doc-actions-ingest-doc",
+    "entry": "convex:documentActions:ingestDocument",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-doc-actions-ingest-doc",
+    "entry": "scheduled:convex:documentActions:ingestDocument",
+    "mode": "success"
+  },
+  {
+    "id": "doc-actions-ingest-text",
+    "entry": "convex:documentActions:ingestText",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-doc-actions-ingest-text",
+    "entry": "scheduled:convex:documentActions:ingestText",
+    "mode": "success"
+  },
+  {
+    "id": "doc-imports-youtube",
+    "entry": "convex:documentImports:importDocumentFromUrl",
+    "mode": "success"
+  },
+  {
+    "id": "folders-delete",
+    "entry": "convex:folders:deleteFolder",
+    "mode": "success"
+  },
+  {
+    "id": "folders-run-deletion-batch",
+    "entry": "convex:folders:runFolderDeletionBatch",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-folders-run-deletion-batch",
+    "entry": "scheduled:convex:folders:runFolderDeletionBatch",
+    "mode": "success"
+  },
+  {
+    "id": "folders-resume-stale-deletion",
+    "entry": "convex:folders:resumeStaleFolderDeletionJobs",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-folders-resume-stale-deletion",
+    "entry": "scheduled:convex:folders:resumeStaleFolderDeletionJobs",
+    "mode": "success"
+  },
+  {
+    "id": "cron-folders-resume-stale-deletion",
+    "entry": "cron:resume stale folder deletion jobs",
+    "mode": "success"
+  },
+  {
+    "id": "due-work-sweep-inert",
+    "entry": "convex:learnV2MeasurementDueWork:sweepDelayedCheckEligibility",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Capability-off measurement/assessment/scoring path is inert without writes while flags are off"
+    }
+  },
+  {
+    "id": "scheduled-due-work-sweep-inert",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:sweepDelayedCheckEligibility",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Capability-off measurement/assessment/scoring path is inert without writes while flags are off"
+    }
+  },
+  {
+    "id": "cron-due-work-sweep-inert",
+    "entry": "cron:materialize Learn V2 delayed checks",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Capability-off measurement/assessment/scoring path is inert without writes while flags are off"
+    }
+  },
+  {
+    "id": "due-work-continue-sweep-inert",
+    "entry": "convex:learnV2MeasurementDueWork:continueDelayedCheckSweep",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Capability-off measurement/assessment/scoring path is inert without writes while flags are off"
+    }
+  },
+  {
+    "id": "scheduled-due-work-continue-sweep-inert",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:continueDelayedCheckSweep",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Capability-off measurement/assessment/scoring path is inert without writes while flags are off"
+    }
+  },
+  {
+    "id": "teaching-s4-get-blueprint-generation-job-off",
+    "entry": "convex:learnV2Teaching:getBlueprintGenerationJob",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-s4-get-blueprint-map-off",
+    "entry": "convex:learnV2Teaching:getBlueprintMap",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-s4-get-plan-preview-off",
+    "entry": "convex:learnV2Teaching:getPlanPreview",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-s4-get-session-content-off",
+    "entry": "convex:learnV2Teaching:getSessionContent",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-s4-list-calendar-projections-off",
+    "entry": "convex:learnV2Teaching:listCalendarProjections",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-s4-list-calendar-proposals-off",
+    "entry": "convex:learnV2Teaching:listCalendarProposals",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-s4-get-treatment-projection-input-off",
+    "entry": "convex:learnV2Teaching:getTreatmentProjectionInput",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-s4-get-treatment-session-content-input-off",
+    "entry": "convex:learnV2Teaching:getTreatmentSessionContentInput",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-s4-configure-blueprint-intent-off",
+    "entry": "convex:learnV2Teaching:configureBlueprintIntent",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-start-blueprint-generation-off",
+    "entry": "convex:learnV2Teaching:startBlueprintGeneration",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-replace-draft-map-off",
+    "entry": "convex:learnV2Teaching:replaceDraftMap",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-accept-blueprint-map-off",
+    "entry": "convex:learnV2Teaching:acceptBlueprintMap",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-create-plan-preview-off",
+    "entry": "convex:learnV2Teaching:createPlanPreview",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-edit-plan-preview-off",
+    "entry": "convex:learnV2Teaching:editPlanPreview",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-accept-plan-preview-off",
+    "entry": "convex:learnV2Teaching:acceptPlanPreview",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-mark-study-session-missed-off",
+    "entry": "convex:learnV2Teaching:markStudySessionMissed",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-mark-expired-sessions-missed-off",
+    "entry": "convex:learnV2Teaching:markExpiredSessionsMissed",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-reflow-future-incomplete-off",
+    "entry": "convex:learnV2Teaching:reflowFutureIncomplete",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-retry-session-content-generation-off",
+    "entry": "convex:learnV2Teaching:retrySessionContentGeneration",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-start-study-session-off",
+    "entry": "convex:learnV2Teaching:startStudySession",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-reject-calendar-proposal-off",
+    "entry": "convex:learnV2Teaching:rejectCalendarProposal",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-project-session-off",
+    "entry": "convex:learnV2Teaching:projectSession",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-reserve-treatment-projection-off",
+    "entry": "convex:learnV2Teaching:reserveTreatmentProjection",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-s4-reserve-treatment-projection-off",
+    "entry": "scheduled:convex:learnV2Teaching:reserveTreatmentProjection",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-transition-treatment-projection-off",
+    "entry": "convex:learnV2Teaching:transitionTreatmentProjection",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-s4-transition-treatment-projection-off",
+    "entry": "scheduled:convex:learnV2Teaching:transitionTreatmentProjection",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-record-treatment-external-change-off",
+    "entry": "convex:learnV2Teaching:recordTreatmentExternalChange",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-s4-record-treatment-external-change-off",
+    "entry": "scheduled:convex:learnV2Teaching:recordTreatmentExternalChange",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-expire-treatment-proposal-off",
+    "entry": "convex:learnV2Teaching:expireTreatmentProposal",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-s4-expire-treatment-proposal-off",
+    "entry": "scheduled:convex:learnV2Teaching:expireTreatmentProposal",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-transition-treatment-session-content-job-off",
+    "entry": "convex:learnV2Teaching:transitionTreatmentSessionContentJob",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-s4-transition-treatment-session-content-job-off",
+    "entry": "scheduled:convex:learnV2Teaching:transitionTreatmentSessionContentJob",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-recover-treatment-session-content-job-off",
+    "entry": "convex:learnV2Teaching:recoverTreatmentSessionContentJob",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-s4-recover-treatment-session-content-job-off",
+    "entry": "scheduled:convex:learnV2Teaching:recoverTreatmentSessionContentJob",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s4-execute-treatment-session-content-generation-off",
+    "entry": "convex:learnV2Teaching:executeTreatmentSessionContentGeneration",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "scheduled-teaching-s4-execute-treatment-session-content-generation-off",
+    "entry": "scheduled:convex:learnV2Teaching:executeTreatmentSessionContentGeneration",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s3-create-learning-void-off",
+    "entry": "convex:learnV2Teaching:createLearningVoid",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s3-upgrade-legacy-course-off",
+    "entry": "convex:learnV2Teaching:upgradeLegacyCourse",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s3-create-blueprint-draft-off",
+    "entry": "convex:learnV2Teaching:createBlueprintDraft",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s3-fork-blueprint-draft-off",
+    "entry": "convex:learnV2Teaching:forkBlueprintDraft",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s3-create-thread-draft-off",
+    "entry": "convex:learnV2Teaching:createThreadDraft",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s3-attach-ready-session-off",
+    "entry": "convex:learnV2Teaching:attachReadySession",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Versioned teaching handler short-circuits statically read-only when APPROVED_LEARN_TEACHING_EPOCHS is empty"
+    }
+  },
+  {
+    "id": "teaching-s3-get-learning-void-off",
+    "entry": "convex:learnV2Teaching:getLearningVoid",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-s3-get-blueprint-revision-off",
+    "entry": "convex:learnV2Teaching:getBlueprintRevision",
+    "mode": "success"
+  },
+  {
+    "id": "teaching-s3-get-thread-draft-off",
+    "entry": "convex:learnV2Teaching:getThreadDraft",
+    "mode": "success"
+  },
+  {
+    "id": "journey-get-mission-delivery",
+    "entry": "convex:learnV2Journey:getMissionDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Ordinary teaching delivery returns the ordinary envelope without writing while responses are off"
+    }
+  },
+  {
+    "id": "journey-get-current-mission-delivery",
+    "entry": "convex:learnV2Journey:getCurrentMissionDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Ordinary teaching delivery returns the ordinary envelope without writing while responses are off"
+    }
+  },
+  {
+    "id": "journey-deliver-mission-within-budget",
+    "entry": "convex:learnV2Journey:deliverMissionWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted delivery internal mutation is statically read-only while responses are off"
+    }
+  },
+  {
+    "id": "journey-deliver-current-mission-within-budget",
+    "entry": "convex:learnV2Journey:deliverCurrentMissionWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted delivery internal mutation is statically read-only while responses are off"
+    }
+  },
+  {
+    "id": "open-check-adaptive-artifact-canvas-delivery",
+    "entry": "convex:learnAdaptive:getArtifactCanvasDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Ordinary teaching delivery returns the ordinary envelope without writing while responses are off"
+    }
+  },
+  {
+    "id": "open-check-adaptive-reflection-canvas-delivery",
+    "entry": "convex:learnAdaptive:getReflectionCanvasDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Ordinary teaching delivery returns the ordinary envelope without writing while responses are off"
+    }
+  },
+  {
+    "id": "open-check-adaptive-thread-evidence-delivery",
+    "entry": "convex:learnAdaptiveEvidence:getThreadActivityEvidenceDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Ordinary teaching delivery returns the ordinary envelope without writing while responses are off"
+    }
+  },
+  {
+    "id": "open-check-sources-list-review-delivery",
+    "entry": "convex:learnV2Sources:listSourceReviewDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Ordinary teaching delivery returns the ordinary envelope without writing while responses are off"
+    }
+  },
+  {
+    "id": "session-get-content-delivery",
+    "entry": "convex:learnV2SessionContent:getSessionContentDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Ordinary session content delivery returns the ordinary envelope without writing while responses are off"
+    }
+  },
+  {
+    "id": "session-deliver-study-within-budget",
+    "entry": "convex:learnV2SessionContent:deliverStudyWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted study delivery internal mutation is statically read-only while responses are off"
+    }
+  },
+  {
+    "id": "scheduled-session-deliver-study-within-budget",
+    "entry": "scheduled:convex:learnV2SessionContent:deliverStudyWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted study delivery internal mutation is statically read-only while responses are off"
+    }
+  },
+  {
+    "id": "session-get-content",
+    "entry": "convex:learnV2SessionContent:getSessionContent",
+    "mode": "success"
+  }
+]

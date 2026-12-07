@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useTeachingQuery } from '~/composables/useTeachingQuery'
 
-import { CircleAlert, RotateCcw } from '@lucide/vue'
+import { RotateCcw } from '@lucide/vue'
 import { api } from '#convex/api'
 import type { Id } from '../../../convex/_generated/dataModel'
 import type { AttemptHistoryItem } from '~/composables/useQuizHistory'
@@ -172,8 +172,8 @@ const { springGentle } = useMotionPresets()
 </script>
 
 <template>
-  <div v-if="resultsFailure && !resultsFailure.retryable" role="status" data-testid="quiz-read-paused" class="p-6">
-    <p class="flex items-start gap-2 rounded-md border p-6 text-sm font-medium text-foreground"><CircleAlert class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ resultsFailure.message }}</span></p>
+  <div v-if="resultsFailure && !resultsFailure.retryable" class="p-6">
+    <LearnOpenCheckNotice :failure="resultsFailure" density="page" data-testid="quiz-read-paused" />
   </div>
 
   <div v-else-if="resultsFailure" role="alert" data-testid="quiz-read-error" class="p-6">

@@ -37,14 +37,16 @@ describe('FlashcardBlock teaching read failures', () => {
     roomError.value = denied('test_open')
     const wrapper = await mount()
     expect(wrapper.text()).not.toContain('Loading flashcards...')
-    expect(wrapper.get('[data-testid="flashcard-block-read-paused"]').text()).toBe('This is paused while you have a check open. Finish the check, then come back.')
+    expect(wrapper.get('[data-testid="flashcard-block-read-paused"]').text()).toContain('Paused while your check is open')
     expect(wrapper.find('[data-testid="flashcard-block-read-retry"]').exists()).toBe(false)
   })
 
   it('says the content is unavailable when disclosure is unknown', async () => {
     roomError.value = denied('disclosure_unknown')
     const wrapper = await mount()
-    expect(wrapper.get('[data-testid="flashcard-block-read-paused"]').text()).toBe('This isn’t available right now.')
+    const paused = wrapper.get('[data-testid="flashcard-block-read-paused"]')
+    expect(paused.text()).toContain('Check status couldn’t be confirmed')
+    expect(paused.find('[data-testid="open-check-action-today"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="flashcard-block-read-retry"]').exists()).toBe(false)
   })
 

@@ -3,9 +3,10 @@ import { useTeachingQuery } from '~/composables/useTeachingQuery'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
 import { ref, computed, onUnmounted, watch } from 'vue'
-import { Headphones, Play, Pause, FileText, ChevronDown, ChevronUp, CircleAlert } from '@lucide/vue'
+import { Headphones, Play, Pause, FileText, ChevronDown, ChevronUp } from '@lucide/vue'
 import { api } from '#convex/api'
 import type { Id } from '../../../convex/_generated/dataModel'
+import LearnOpenCheckNotice from '~/components/learn/OpenCheckNotice.vue'
 
 const props = defineProps<{ entityId?: string }>()
 
@@ -171,7 +172,7 @@ const hasData = computed(() => !!overview.value && turns.value.length > 0)
       <span class="text-xs font-medium uppercase tracking-wide text-stone-400">Audio Primer</span>
     </div>
 
-    <p v-if="readFailure && !readFailure.retryable" role="status" data-testid="audio-read-paused" class="flex items-start gap-2 rounded-lg border border-border px-4 py-3 text-sm leading-6 text-foreground forced-colors:border-current"><CircleAlert class="mt-1 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ readFailure.message }}</span></p>
+    <LearnOpenCheckNotice v-if="readFailure && !readFailure.retryable" :failure="readFailure" density="embedded" data-testid="audio-read-paused" />
     <div v-else-if="readFailure" role="alert" data-testid="audio-read-error" class="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm leading-6 text-destructive forced-colors:border-current"><p>Could not load this audio overview.</p><button type="button" data-testid="audio-read-retry" class="mt-2 font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="overviewQuery.refresh?.()">Try again</button></div>
 
     <div v-else-if="!entityId || !hasData" class="flex items-center gap-4 rounded-lg border border-stone-800 bg-stone-950 p-4">

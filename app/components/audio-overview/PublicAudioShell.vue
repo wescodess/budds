@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { useTeachingQuery } from '~/composables/useTeachingQuery'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
 import { toast } from 'vue-sonner'
 import { getErrorMessage } from '~~/shared/errors'
 import { ref, computed, watch } from 'vue'
-import { Pause, Play, Rewind, FastForward, Download, CircleAlert } from '@lucide/vue'
+import { Pause, Play, Rewind, FastForward, Download } from '@lucide/vue'
 import { api } from '#convex/api'
 import { buildContinuousPlaybackTurns, createAudioOverviewPlayback, type AudioOverviewTurn } from '~/composables/useAudioOverviewStore'
+import LearnOpenCheckNotice from '~/components/learn/OpenCheckNotice.vue'
+import LearnTeachingLoadingState from '~/components/learn/TeachingLoadingState.vue'
 
 const props = defineProps<{
   token: string
@@ -32,6 +35,13 @@ const { data: v2PlaybackData } = v2PlaybackQuery
 const readQueries = [overviewQuery, turnUrlQuery, v2PlaybackQuery]
 const readFailure = computed(() => readQueries.map(query => query.failure.value).find(Boolean) ?? null)
 const readBlocked = computed(() => Boolean(readFailure.value))
+const userSession = LEARN_MEASUREMENT_CAPABILITIES.responses && typeof useUserSession === 'function'
+  ? useUserSession()
+  : null
+const isAnonymousVisitor = computed(() => {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !userSession) return false
+  return userSession.loggedIn?.value !== true && !userSession.user?.value
+})
 function retryRead() {
   for (const query of readQueries) if (query.failure.value) void query.refresh?.()
 }
@@ -119,8 +129,18 @@ watch(readBlocked, (blocked) => {
   if (blocked && import.meta.client) playback.dismiss()
 }, { immediate: true, flush: 'sync' })
 
-const loading = computed(() => overviewData.value === undefined || v2PlaybackData.value === undefined)
-const notFound = computed(() => overviewData.value === null && v2PlaybackData.value === null)
+const loading = computed(() => {
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    return Boolean(overviewQuery.pending?.value || v2PlaybackQuery.pending?.value)
+  }
+  return overviewData.value === undefined || v2PlaybackData.value === undefined
+})
+const notFound = computed(() => {
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    return !loading.value && !readFailure.value && overviewData.value === null && v2PlaybackData.value === null
+  }
+  return overviewData.value === null && v2PlaybackData.value === null
+})
 
 const PUBLIC_SENTINEL_ID = 'public-playback' as unknown as import('../../../convex/_generated/dataModel').Id<'audioOverviews'>
 
@@ -240,7 +260,14 @@ const ringMiddleStyle = computed(() => ({
     v-if="readFailure"
     class="flex min-h-[60vh] flex-1 items-center justify-center p-6"
   >
-    <p v-if="!readFailure.retryable" role="status" data-testid="audio-read-paused" class="flex max-w-md items-start gap-2 rounded-lg border border-border px-4 py-3 text-sm leading-6 text-foreground forced-colors:border-current"><CircleAlert class="mt-1 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ readFailure.message }}</span></p>
+    <LearnOpenCheckNotice
+      v-if="!readFailure.retryable"
+      :failure="readFailure"
+      density="page"
+      :anonymous-share="isAnonymousVisitor"
+      class="w-full max-w-2xl"
+      data-testid="audio-read-paused"
+    />
     <div v-else role="alert" data-testid="audio-read-error" class="max-w-md rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm leading-6 text-destructive forced-colors:border-current"><p>Could not load this audio overview.</p><button type="button" data-testid="audio-read-retry" class="mt-2 font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="retryRead">Try again</button></div>
   </div>
 
@@ -248,8 +275,14 @@ const ringMiddleStyle = computed(() => ({
     v-else-if="loading"
     data-testid="public-audio-loading"
     class="flex min-h-[60vh] flex-1 items-center justify-center text-muted-foreground"
+    :class="LEARN_MEASUREMENT_CAPABILITIES.responses ? 'p-6' : undefined"
   >
-    <p class="font-inter text-sm">Loading audio overview…</p>
+    <LearnTeachingLoadingState
+      v-if="LEARN_MEASUREMENT_CAPABILITIES.responses"
+      label="Loading audio overview…"
+      class="max-w-md"
+    />
+    <p v-else class="font-inter text-sm">Loading audio overview…</p>
   </div>
 
   <div

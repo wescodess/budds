@@ -72,7 +72,8 @@ describe('audio teaching read failures with responses on', () => {
       const wrapper = await mountShell()
       const paused = wrapper.get('[data-testid="audio-read-paused"]')
       expect(paused.attributes('role')).toBe('status')
-      expect(paused.text()).toBe('This is paused while you have a check open. Finish the check, then come back.')
+      expect(paused.text()).toContain('Paused while your check is open')
+      expect(paused.text()).toContain('Open Today')
       expect(wrapper.find('[data-testid="audio-read-retry"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="public-audio-loading"]').exists()).toBe(false)
     })
@@ -81,8 +82,55 @@ describe('audio teaching read failures with responses on', () => {
       stubQueries(names)
       queries['audioOverviews:getByShareToken']!.error.value = denied('disclosure_unknown')
       const wrapper = await mountShell()
-      expect(wrapper.get('[data-testid="audio-read-paused"]').text()).toBe('This isn’t available right now.')
+      const paused = wrapper.get('[data-testid="audio-read-paused"]')
+      expect(paused.text()).toContain('Can’t confirm your check status right now')
+      expect(paused.text()).toContain('Open Today')
       expect(wrapper.find('[data-testid="audio-read-retry"]').exists()).toBe(false)
+    })
+
+    it('renders neutral unavailable notice for anonymous visitors without learner copy or Open Today link', async () => {
+      vi.stubGlobal('useUserSession', () => ({ loggedIn: ref(false), user: ref(null) }))
+      stubQueries(names)
+      queries['audioOverviews:getByShareToken']!.error.value = denied('disclosure_unknown')
+      const wrapper = await mountShell()
+      const paused = wrapper.get('[data-testid="audio-read-paused"]')
+      expect(paused.text()).toContain('This audio overview isn’t available right now')
+      expect(paused.text()).not.toContain('Can’t confirm your check status right now')
+      expect(paused.text()).not.toContain('Open Today')
+      expect(paused.find('[data-testid="open-check-action-today"]').exists()).toBe(false)
+    })
+
+    it('fails closed to neutral anonymous notice when useUserSession loggedIn is undefined pre-hydration', async () => {
+      vi.stubGlobal('useUserSession', () => ({ loggedIn: ref(undefined), user: ref(null) }))
+      stubQueries(names)
+      queries['audioOverviews:getByShareToken']!.error.value = denied('test_open', {
+        href: '/app/learn/void/thread_1?check=chk_1',
+        topicLabel: 'Cell respiration',
+      })
+      const wrapper = await mountShell()
+      const paused = wrapper.get('[data-testid="audio-read-paused"]')
+      expect(paused.text()).toContain('This audio overview isn’t available right now')
+      expect(paused.text()).not.toContain('Paused while your check is open')
+      expect(paused.text()).not.toContain('Go to your check')
+      expect(paused.text()).not.toContain('Open Today')
+      expect(paused.find('[data-testid="open-check-action-check"]').exists()).toBe(false)
+      expect(paused.find('[data-testid="open-check-action-today"]').exists()).toBe(false)
+    })
+
+    it('shows the calm loading state while pending instead of flashing not-found, then shows not-found when confirmed null', async () => {
+      resetTeachingReads()
+      queries = Object.fromEntries(names.map(name => [name, teachingRead(name)]))
+      const wrapper = await mountShell()
+      expect(wrapper.find('[data-testid="public-audio-loading"]').exists()).toBe(true)
+      expect(wrapper.get('[data-testid="public-audio-loading"]').text()).toContain('Loading audio overview…')
+      expect(wrapper.find('[data-testid="public-audio-not-found"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('This link is no longer active')
+
+      for (const read of Object.values(queries)) read.data.value = null
+      await flushPromises()
+      expect(wrapper.find('[data-testid="public-audio-loading"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="public-audio-not-found"]').exists()).toBe(true)
+      expect(wrapper.text()).toContain('This link is no longer active')
     })
 
     it('retries only the failed read and recovers', async () => {
@@ -157,9 +205,13 @@ describe('audio teaching read failures with responses on', () => {
 
     it('pauses without retry while a check is open', async () => {
       stubQueries(names)
-      queries['audioOverviews:getWithTurns']!.error.value = denied('test_open')
+      queries['audioOverviews:getWithTurns']!.error.value = denied('test_open', { href: '/app/learn/void/thread_1?check=chk_1', topicLabel: 'Membrane transport' })
       const wrapper = await mountPlayer()
-      expect(wrapper.get('[data-testid="audio-read-paused"]').text()).toBe('This is paused while you have a check open. Finish the check, then come back.')
+      const paused = wrapper.get('[data-testid="audio-read-paused"]')
+      expect(paused.text()).toContain('Paused while your check is open')
+      expect(paused.text()).toContain('Membrane transport')
+      const checkLink = paused.get('[data-testid="open-check-action-check"]')
+      expect(checkLink.attributes('href') ?? checkLink.attributes('to')).toBe('/app/learn/void/thread_1?check=chk_1')
       expect(wrapper.find('[data-testid="audio-read-retry"]').exists()).toBe(false)
     })
 
@@ -184,7 +236,7 @@ describe('audio teaching read failures with responses on', () => {
       expect(store.continuousMediaUrl.value).toBeNull()
       expect(store.turns.value).toEqual([])
       expect(store.turnUrls.value).toEqual([])
-      expect(wrapper.get(`[data-testid="audio-read-${reason === 'unavailable' ? 'error' : 'paused'}"]`).text()).toBe(reason === 'test_open' ? 'This is paused while you have a check open. Finish the check, then come back.' : 'Could not load this audio overview.Try again')
+      expect(wrapper.get(`[data-testid="audio-read-${reason === 'unavailable' ? 'error' : 'paused'}"]`).text()).toContain(reason === 'test_open' ? 'Paused while your check is open' : 'Could not load this audio overview.')
       expect(wrapper.text()).not.toContain('Host A opens.')
       for (const id of ['audio-overview-play-btn', 'audio-overview-skip-back', 'audio-overview-skip-forward', 'audio-overview-scrubber', 'audio-overview-speed-btn', 'audio-overview-download-btn', 'audio-overview-share-btn', 'audio-overview-ask-btn']) {
         expect(wrapper.get(`[data-testid="${id}"]`).attributes('disabled'), id).toBeDefined()

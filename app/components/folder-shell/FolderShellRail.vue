@@ -15,7 +15,6 @@ import {
   LogOut,
   ChevronsLeft,
   ChevronsRight,
-  CircleAlert,
   Eye,
   Trash2,
 } from '@lucide/vue'
@@ -310,7 +309,7 @@ useHorizontalSwipeGesture({
           @click="emit('navigate-learn')"
         />
         <template v-if="coursesFailure && !resolvedCompact">
-          <p v-if="!coursesFailure.retryable" role="status" data-testid="rail-courses-read-paused" class="flex items-start gap-2 px-2 py-1 text-xs leading-5 text-foreground"><CircleAlert class="mt-0.5 size-3.5 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ coursesFailure.message }}</span></p>
+          <LearnOpenCheckNotice v-if="!coursesFailure.retryable" :failure="coursesFailure" density="compact" data-testid="rail-courses-read-paused" />
           <p v-else role="alert" data-testid="rail-courses-read-error" class="px-2 py-1 text-xs leading-5 text-destructive">Could not load courses. <button type="button" data-testid="rail-courses-read-retry" class="font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="coursesQuery.refresh?.()">Try again</button></p>
         </template>
 

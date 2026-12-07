@@ -12,7 +12,7 @@ vi.mock('#shared/learn-v2-measurement-storage-manifest', async (importOriginal) 
 const courses = teachingRead('courses:listByFolder')
 
 mockNuxtImport('useConvex', () => () => teachingClient)
-mockNuxtImport('useUserSession', () => () => ({ signOut: vi.fn() }))
+mockNuxtImport('useUserSession', () => () => ({ signOut: vi.fn(), loggedIn: ref(true), ready: ref(true) }))
 mockNuxtImport('useConvexQuery', () => () => ({ data: ref([]) }))
 mockNuxtImport('useFolders', () => () => ({ allFolders: ref([]) }))
 mockNuxtImport('useGestureGuards', () => () => ({ shouldStartHorizontalGesture: () => true }))
@@ -35,9 +35,12 @@ describe('FolderShellRail with responses on', () => {
   it('[P2] shows a small paused row and a retryable course error under Learn', async () => {
     mockMatchMedia({ mobile: false, touch: false })
     const Rail = (await import('~/components/folder-shell/FolderShellRail.vue')).default
-    courses.error.value = deniedRead('test_open')
+    courses.error.value = deniedRead('test_open', { href: '/app/learn/void/thread_1?check=chk_1', topicLabel: 'Enzymes and temperature' })
     const wrapper = await mountSuspended(Rail, { props })
-    expect(wrapper.get('[data-testid="rail-courses-read-paused"]').text()).toBe('This is paused while you have a check open. Finish the check, then come back.')
+    const paused = wrapper.get('[data-testid="rail-courses-read-paused"]')
+    expect(paused.text()).toContain('Paused for your check')
+    expect(paused.text()).toContain('Enzymes and temperature')
+    expect(paused.get('[data-testid="open-check-action-check"]').classes()).toContain('min-h-11')
     expect(wrapper.find('[data-testid="rail-courses-read-retry"]').exists()).toBe(false)
 
     courses.error.value = new Error('network down')

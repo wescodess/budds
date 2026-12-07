@@ -50,7 +50,7 @@ describe('RoomShell teaching read failures', () => {
     roomError.value = denied('test_open')
     const wrapper = await mountShell()
     const paused = wrapper.get('[data-testid="flashcards-read-paused"]')
-    expect(paused.text()).toBe('This is paused while you have a check open. Finish the check, then come back.')
+    expect(paused.text()).toContain('Paused while your check is open')
     expect(paused.attributes('role')).toBe('status')
     expect(wrapper.find('[data-testid="flashcards-read-retry"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="flashcards-read-error"]').exists()).toBe(false)
@@ -59,7 +59,7 @@ describe('RoomShell teaching read failures', () => {
   it('says the content is unavailable when disclosure is unknown', async () => {
     roomError.value = denied('disclosure_unknown')
     const wrapper = await mountShell()
-    expect(wrapper.get('[data-testid="flashcards-read-paused"]').text()).toBe('This isn’t available right now.')
+    expect(wrapper.get('[data-testid="flashcards-read-paused"]').text()).toContain('Can’t confirm your check status right now')
     expect(wrapper.find('[data-testid="flashcards-read-retry"]').exists()).toBe(false)
   })
 

@@ -2155,3 +2155,140 @@ test.each(['admitted', 'legacy_open'] as const)('two Voids exceeding 128 total a
   expect(closed.reasonCode).not.toBe('missed_window')
   expect(closed.todayWindowOutcome?.reasonCode).toBe(mode === 'admitted' ? 'system_today_never_presented_v1' : 'system_today_authority_lost_v1')
 })
+
+test('preserves checkDestination when a gate.kind === teach delivery is denied by an open Canvas check', async () => {
+  const f = await fixture()
+  await f.seal()
+  await f.owner.mutation(api.learnV2SessionContent.startStudySession, f.request)
+  vi.stubEnv('LEARN_ADAPTIVE_ENABLED', 'true')
+  await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+  const { threadId, delayedCheckId } = await f.t.run(async ctx => {
+    const now = Date.now()
+    const cold = (await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).first())!
+    const { _id: _omitId, _creationTime: _omitTime, submissionId: _omitSub, deliveryGrantId: _omitGrant, ...template } = cold
+    const session = (await getLearnSession(ctx, f.graph.studySessionId))!
+    const content = (await ctx.db.get(session.startedSessionContentId!))!
+    const { _id: _omitSessId, _creationTime: _omitSessTime, hasCompactState: _omitCompact, ...sessionTemplate } = session
+    const otherSessionId = await ctx.db.insert('studySessions', {
+      ...sessionTemplate,
+      status: 'in_progress',
+      revision: 1,
+      assessmentOpportunityId: undefined,
+      assessmentPurpose: undefined,
+      workPlanPinId: undefined,
+      startedSessionContentId: undefined,
+      startedSessionContentRevision: undefined,
+    })
+    const { _id: _omitContentId, _creationTime: _omitContentTime, ...contentTemplate } = content
+    const otherContentId = await ctx.db.insert('sessionContent', {
+      ...contentTemplate,
+      studySessionId: otherSessionId,
+      revision: 1,
+      status: 'published',
+    })
+    await ctx.db.patch(otherSessionId, {
+      startedSessionContentId: otherContentId,
+      startedSessionContentRevision: 1,
+    })
+    const learningVoid = (await ctx.db.get(f.graph.learningVoidId))!
+    const threadId = await ctx.db.insert('learningThreads', {
+      userId,
+      authorityKind: 'v2_mission',
+      learningVoidId: f.graph.learningVoidId,
+      originalNeed: 'Canvas open check',
+      outcomeProvenance: 'need_fallback',
+      intent: 'explore',
+      availableTime: '15',
+      sourceScope: { kind: 'folder', sourceId: String(learningVoid.folderId) },
+      evidenceState: 'ready',
+      lifecycle: 'active',
+      revision: 1,
+      createdAt: now,
+      updatedAt: now,
+    })
+    const { composeAdaptiveActivityPlan } = await import('../shared/learn-adaptive-activity-plan')
+    const plan = await composeAdaptiveActivityPlan({
+      activityId: `canvas:${String(threadId)}`, threadId: String(threadId), boundaryOrdinal: 1, planRevision: 1,
+      activityClass: 'non_factual', intent: 'explore', objectiveId: null, purpose: 'Record a starting point.', reasonCode: 'standalone_diagnostic',
+      primitiveSequence: [{ type: 'diagnostic_prompt', action: 'submit_response', props: { prompt: 'Check prompt', responseFormat: 'short_text', assistance: 'none' } }],
+      requiredAction: { kind: 'submit_response', label: 'Save response' }, evaluationContract: { version: 'learn-adaptive.evaluation.v1', kind: 'learner_response', responseFormat: 'short_text', passingScorePercent: null },
+      accessibilityMetadata: { heading: 'Check', instructions: 'Answer.', focusTargetTestId: 'learn-primitive-diagnostic-prompt', liveRegionMode: 'polite' },
+      pins: { learningVoidId: null, blueprintRevisionId: null, objectiveId: null, sessionContentId: null }, evidenceReferences: [],
+      generationInputs: { sessionContentRevision: null, sessionContentInputDigest: null, generatorVersion: null },
+      decisionInputs: { intentRevision: 1, routerVersion: 'learn-adaptive.preparing-diagnostic.v1', availableTime: '15', sourceState: 'none', sourceInputs: [], priorActivityId: null, priorAttemptId: null, priorOutcome: null, assistance: 'none', confidence: null },
+    })
+    const activityId = await ctx.db.insert('learningThreadActivities', {
+      userId, threadId, activityId: plan.activityId, boundaryOrdinal: 1, planRevision: 1, activityClass: 'non_factual', status: 'started',
+      planVersion: plan.planVersion, replayVersion: plan.replayVersion, contractVersion: plan.contractVersion, rendererVersion: plan.rendererVersion,
+      validationVersion: plan.validationVersion, sequenceValidationVersion: plan.sequenceValidationVersion, fallbackVersion: plan.fallbackVersion,
+      intent: plan.intent, objectiveId: f.graph.objectiveId, purpose: plan.purpose, reasonCode: plan.reasonCode, primitivePlan: plan.primitivePlan,
+      requiredAction: plan.requiredAction, evaluationContract: plan.evaluationContract, fallback: plan.fallback, accessibilityMetadata: plan.accessibilityMetadata,
+      learningVoidId: f.graph.learningVoidId, blueprintRevisionId: f.graph.blueprintRevisionId, sessionContentId: otherContentId, evidenceReferences: [], generationInputs: plan.generationInputs,
+      decisionInputs: plan.decisionInputs, replacesActivityId: null, canonicalInputSnapshot: plan.canonicalInputSnapshot, inputDigest: plan.inputDigest,
+      createdAt: now, updatedAt: now,
+    })
+    await ctx.db.patch(threadId, { currentActivityId: activityId })
+    const delayedCheckId = 'teach-gate-canvas-open-check'
+    const baseAssignment = (await ctx.db.get(cold.assignmentId!))!
+    const { _id: _omitAssnId, _creationTime: _omitAssnTime, ...assnTemplate } = baseAssignment
+    const canvasAssignmentId = await ctx.db.insert('learnMeasurementAssignments', {
+      ...assnTemplate,
+      assignmentKey: 'teach-gate-canvas-assignment',
+      flow: 'v2_canvas',
+      entryPoint: 'canvas',
+    })
+    const planRevisionRow = (await ctx.db.get(f.graph.studyPlanRevisionId))!
+    await ctx.db.insert('learnAssessmentOpportunities', {
+      ...template,
+      todayAdmission: undefined,
+      workPlanPinId: undefined,
+      assignmentId: canvasAssignmentId,
+      purpose: {
+        kind: 'measurement_cold',
+        assignmentId: canvasAssignmentId,
+        protocolVersion: 'protocolVersion' in baseAssignment ? baseAssignment.protocolVersion : 'protocol.fixture',
+      },
+      delayedCheckId,
+      phase: 'test_open',
+      openAt: now - 1_000,
+      closeAt: now + 60_000,
+      contextPins: {
+        kind: 'session',
+        studyPlanId: planRevisionRow.studyPlanId,
+        studyPlanRevisionId: planRevisionRow._id,
+        planRevision: planRevisionRow.revision,
+        planRecordRevision: planRevisionRow.recordRevision ?? 1,
+        studySessionId: otherSessionId,
+        sessionRevision: 1,
+        sessionContentId: otherContentId,
+        contentRevision: 1,
+        contentInputDigest: content.inputDigest!,
+        generatorVersion: content.generatorVersion!,
+        canvas: {
+          threadId,
+          threadRevision: 1,
+          activityId,
+          activityRevision: plan.planRevision,
+          planVersion: plan.planVersion,
+          replayVersion: plan.replayVersion,
+          rendererVersion: plan.rendererVersion,
+          evaluationVersion: plan.evaluationContract.version,
+          pilotConfigurationVersion: 'learn-pilot.canvas.v1',
+        },
+      },
+    })
+    return { threadId, delayedCheckId }
+  })
+
+  const denied = await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
+    studySessionId: f.graph.studySessionId,
+    idempotencyKey: 'teach_gate_open_canvas_check_dest',
+  })
+  expect(denied).toMatchObject({
+    admission: { status: 'denied', reasonCode: 'test_open' },
+    value: null,
+    checkDestination: {
+      href: `/app/learn/void/${encodeURIComponent(threadId)}?check=${encodeURIComponent(delayedCheckId)}`,
+    },
+  })
+})

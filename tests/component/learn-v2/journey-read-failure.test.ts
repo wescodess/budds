@@ -41,7 +41,7 @@ describe('Learn V2 workspace reads', () => {
     readFailure.value = { reason: 'test_open', retryable: false, message: pausedCopy }
     const Page = await import(page('[learningVoidId]', 'index.vue'))
     const wrapper = await mountSuspended(Page.default)
-    expect(wrapper.get('[data-testid="learn-v2-workspace-read-paused"]').text()).toBe(pausedCopy)
+    expect(wrapper.get('[data-testid="learn-v2-workspace-read-paused"]').text()).toContain('Paused while your check is open')
     expect(wrapper.find('[data-testid="learn-v2-workspace-read-retry"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Loading learning workspace')
   })
@@ -63,7 +63,7 @@ describe('Learn V2 workspace reads', () => {
     readFailure.value = { reason: 'disclosure_unknown', retryable: false, message: 'This isn’t available right now.' }
     const Page = await import(page('[learningVoidId]', 'calibration.vue'))
     const wrapper = await mountSuspended(Page.default)
-    expect(wrapper.get('[data-testid="learn-v2-calibration-read-paused"]').text()).toBe('This isn’t available right now.')
+    expect(wrapper.get('[data-testid="learn-v2-calibration-read-paused"]').text()).toContain('Can’t confirm your check status right now')
     expect(wrapper.text()).not.toContain('Preparing calibration')
   })
 })
