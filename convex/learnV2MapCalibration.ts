@@ -42,6 +42,11 @@ import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { LearnTeachingUnavailableError, requireTreatmentTeachingRef } from './lib/learnV2TeachingErrors'
 import type { TeachingTxPatch, VersionedTeachingTxGuard, InternalTeachingContinuationGuard } from './lib/learnV2TeachingSlice4Guards'
 import type { StoredLearnTeachingExecutionRef } from './lib/learnV2TeachingExecution'
+import {
+  assertCalibrationWorkloadCurrent,
+  deriveCalibrationWorkloadForOwner,
+  resolveAuthoritativeSessionWorkloadForOwner,
+} from './lib/learnV2CalibrationWorkload'
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128
 const MIN_CALIBRATION_ITEMS = 3
@@ -989,6 +994,29 @@ export const completeCalibration = mutation({
     const revision = learningVoid.revision + 1
     await ctx.db.patch(learningVoid._id, { status: 'plan_review', revision, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
     await ctx.db.insert('learnLifecycleReceipts', { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'completeCalibration', requestFingerprint, revision, status: 'plan_review', blueprintRevisionId: blueprint._id, createdAt: now })
+    if (isPhaseDProgressionEnabled('today')) {
+      const derivation = await deriveCalibrationWorkloadForOwner(ctx, userId, {
+        learningVoid,
+        blueprint,
+        preferredSessionMinutes: blueprint.sessionMinutes ?? 30,
+        timezone: 'UTC',
+        asOfUtcMs: now,
+      })
+      const compactObjectiveCount = derivation.workloadPins.filter(pin => pin.treatment === 'calibration_compact').length
+      const pilotCtx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
+      await pilotCtx.db.insert('learnPlanAuditEvents', {
+        userId,
+        learningVoidId: learningVoid._id,
+        reasonCode: 'calibration_workload_evaluated',
+        details: JSON.stringify({
+          policyVersion: derivation.policyVersion,
+          calibratedItemCount: derivation.calibratedItemCount,
+          compactObjectiveCount,
+          standardObjectiveCount: derivation.workloadPins.length - compactObjectiveCount,
+        }),
+        createdAt: now,
+      })
+    }
     return { _id: learningVoid._id, status: 'plan_review' as const, revision, activeBlueprintRevisionId: blueprint._id }
   },
 })
@@ -1392,10 +1420,40 @@ export async function completeTreatmentCalibrationInTx(
       requestFingerprint, revision, status: 'plan_review', blueprintRevisionId: blueprint._id,
       teachingExecutionRef: teachingRef, createdAt: now,
     })
+    if (isPhaseDProgressionEnabled('today')) {
+      const derivation = await deriveCalibrationWorkloadForOwner(ctx, userId, {
+        learningVoid,
+        blueprint,
+        preferredSessionMinutes: blueprint.sessionMinutes ?? 30,
+        timezone: 'UTC',
+        asOfUtcMs: now,
+        expectedTeachingExecutionRef: teachingRef,
+      })
+      const compactObjectiveCount = derivation.workloadPins.filter(pin => pin.treatment === 'calibration_compact').length
+      const pilotCtx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
+      await pilotCtx.db.insert('learnPlanAuditEvents', {
+        userId,
+        learningVoidId: learningVoid._id,
+        reasonCode: 'calibration_workload_evaluated',
+        details: JSON.stringify({
+          policyVersion: derivation.policyVersion,
+          calibratedItemCount: derivation.calibratedItemCount,
+          compactObjectiveCount,
+          standardObjectiveCount: derivation.workloadPins.length - compactObjectiveCount,
+        }),
+        createdAt: now,
+      })
+    }
     return { _id: learningVoid._id, status: 'plan_review' as const, revision, activeBlueprintRevisionId: blueprint._id }
   }
   catch (error) {
     if (error instanceof LearnTeachingUnavailableError) return null
     throw error
   }
+}
+
+export {
+  assertCalibrationWorkloadCurrent,
+  deriveCalibrationWorkloadForOwner,
+  resolveAuthoritativeSessionWorkloadForOwner,
 }
