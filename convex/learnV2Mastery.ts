@@ -741,6 +741,7 @@ async function schedulePhaseDFollowUpContentGeneration(
     voidRow: Doc<'learningVoids'>
     attemptId: Id<'masteryAttempts'>
     sessionId: Id<'studySessions'>
+    idempotencyKey?: string
     sourceIds: Id<'learnSourceSnapshots'>[]
     now: number
     teachingRef?: StoredLearnTeachingExecutionRef
@@ -763,7 +764,7 @@ async function schedulePhaseDFollowUpContentGeneration(
     type: FOLLOW_UP_JOB_TYPE,
     status: 'queued',
     revision: 1,
-    idempotencyKey: `mastery-followup:${input.attemptId}`,
+    idempotencyKey: input.idempotencyKey ?? `mastery-followup:${input.attemptId}`,
     requestFingerprint: inputDigest,
     inputDigest,
     expectedVoidRevision: input.voidRow.revision,
@@ -1651,10 +1652,13 @@ export const beginSealedMasteryScoring = pilotInternalMutation({
       const preOpportunity = preResponse && preResponse.userId === args.tokenIdentifier && 'assessmentOpportunityId' in preResponse
         ? await ctx.db.get(preResponse.assessmentOpportunityId)
         : null
-      if (preOpportunity && preOpportunity.userId === args.tokenIdentifier && isPhaseDProgressionEnabled(resolveOpportunityFlow(preOpportunity, 'today'))) {
+      if (preResponse && preOpportunity && preOpportunity.userId === args.tokenIdentifier && isPhaseDProgressionEnabled(resolveOpportunityFlow(preOpportunity, 'today'))) {
         const preJob = preOpportunity.scoringJobId ? await ctx.db.get(preOpportunity.scoringJobId) : null
         const ownedPreJob = preJob && preJob.userId === args.tokenIdentifier ? preJob : null
-        if (isScoringCallbackFenced(preOpportunity, ownedPreJob)) {
+        if (
+          isLegacyTeachingAllowed([preResponse.teachingExecutionRef, preOpportunity.teachingExecutionRef, ownedPreJob?.teachingExecutionRef])
+          && isScoringCallbackFenced(preOpportunity, ownedPreJob)
+        ) {
           return { kind: 'blocked' as const }
         }
       }
@@ -1737,15 +1741,23 @@ export const recordMasteryScoringReceipt = pilotInternalMutation({
     if (isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')) {
       const pendingExecution = await ctx.db.get(args.executionId)
       if (pendingExecution && pendingExecution.userId === args.tokenIdentifier) {
-        const [pendingOpportunity, pendingJob] = await Promise.all([
+        const [pendingResponse, pendingOpportunity, pendingJob] = await Promise.all([
+          ctx.db.get(pendingExecution.submissionId),
           ctx.db.get(pendingExecution.assessmentOpportunityId),
           ctx.db.get(pendingExecution.jobId),
         ])
+        const ownedPendingResponse = pendingResponse && pendingResponse.userId === args.tokenIdentifier ? pendingResponse : null
         const ownedPendingOpportunity = pendingOpportunity && pendingOpportunity.userId === args.tokenIdentifier ? pendingOpportunity : null
         const ownedPendingJob = pendingJob && pendingJob.userId === args.tokenIdentifier ? pendingJob : null
         if (
           ownedPendingOpportunity
           && isPhaseDProgressionEnabled(resolveOpportunityFlow(ownedPendingOpportunity, 'today'))
+          && isLegacyTeachingAllowed([
+            pendingExecution.teachingExecutionRef,
+            ownedPendingResponse?.teachingExecutionRef,
+            ownedPendingOpportunity.teachingExecutionRef,
+            ownedPendingJob?.teachingExecutionRef,
+          ])
           && isScoringCallbackFenced(ownedPendingOpportunity, ownedPendingJob)
         ) {
           throw new Error('Learn scoring opportunity terminalized')
@@ -1769,10 +1781,15 @@ export const failSealedMasteryScoring = pilotInternalMutation({
       const preOpportunity = preResponse && preResponse.userId === args.tokenIdentifier && 'assessmentOpportunityId' in preResponse
         ? await ctx.db.get(preResponse.assessmentOpportunityId)
         : null
-      if (preOpportunity && preOpportunity.userId === args.tokenIdentifier && isPhaseDProgressionEnabled(resolveOpportunityFlow(preOpportunity, 'today'))) {
+      if (preResponse && preOpportunity && preOpportunity.userId === args.tokenIdentifier && isPhaseDProgressionEnabled(resolveOpportunityFlow(preOpportunity, 'today'))) {
         const preJob = preOpportunity.scoringJobId ? await ctx.db.get(preOpportunity.scoringJobId) : null
         const ownedPreJob = preJob && preJob.userId === args.tokenIdentifier ? preJob : null
-        if (TERMINAL_RECOVERY_OPPORTUNITY_PHASES.has(preOpportunity.phase) || isScoringCallbackFenced(preOpportunity, ownedPreJob)) return
+        if (
+          isLegacyTeachingAllowed([preResponse.teachingExecutionRef, preOpportunity.teachingExecutionRef, ownedPreJob?.teachingExecutionRef])
+          && (TERMINAL_RECOVERY_OPPORTUNITY_PHASES.has(preOpportunity.phase) || isScoringCallbackFenced(preOpportunity, ownedPreJob))
+        ) {
+          return
+        }
       }
     }
     const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId)
@@ -2004,13 +2021,13 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
           pinnedAt: now,
         })
       : undefined
-    const calibrationRevocation = phaseDActive
+    const calibrationRevocation = phaseDActive && phaseDOutcome
       ? evaluateCalibrationCreditRevocation({
           attemptKind: kind,
           previousState,
           priorSchedulingPriority: record?.schedulingPriority,
           assisted: response.assistanceSnapshot.state === 'assisted',
-          remediationTriggered: Boolean(phaseDOutcome?.remediation),
+          remediationTriggered: Boolean(phaseDOutcome.remediation),
           session: phaseDSession,
           objectiveEstimatedMinutes: phaseDObjective?.estimatedMinutes,
         })
@@ -2080,7 +2097,7 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
     if (remedialCause) {
       await ctx.db.patch(attemptId, { remedialCause })
     }
-    if (phaseDActive && calibrationRevocation?.invalidated && pins.kind !== 'calibration') {
+    if (phaseDActive && phaseDOutcome && calibrationRevocation?.invalidated && pins.kind !== 'calibration') {
       await ctx.db.insert('learnPlanAuditEvents', {
         userId: args.tokenIdentifier,
         learningVoidId: response.learningVoidId,
@@ -2093,7 +2110,7 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
           reasonCode: calibrationRevocation.reasonCode,
           restoreMinutes: calibrationRevocation.restoreMinutes,
           previousState,
-          nextState: phaseDOutcome?.state ?? previousState,
+          nextState: phaseDOutcome.state,
         }),
         createdAt: now,
       })
@@ -2126,7 +2143,7 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
           now,
           timezone: attemptTimezone,
           firstIndependentLocalDate: phaseDOutcome.setFirstIndependent ? attemptLocalDate : record?.firstIndependentLocalDate,
-          scheduleContentGeneration: async (sessionId) => {
+          scheduleContentGeneration: async (sessionId, idempotencyKey) => {
             await schedulePhaseDFollowUpContentGeneration(ctx, {
               userId: args.tokenIdentifier,
               plan: activePlan,
@@ -2135,6 +2152,7 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
               voidRow,
               attemptId,
               sessionId,
+              idempotencyKey,
               sourceIds,
               now,
             })
@@ -3030,9 +3048,15 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
         const preOpportunity = preResponse && preResponse.userId === args.tokenIdentifier && 'assessmentOpportunityId' in preResponse
           ? await ctx.db.get(preResponse.assessmentOpportunityId)
           : null
-        if (preOpportunity && preOpportunity.userId === args.tokenIdentifier && isPhaseDProgressionEnabled(resolveOpportunityFlow(preOpportunity, 'today'))) {
+        if (preResponse && preOpportunity && preOpportunity.userId === args.tokenIdentifier && isPhaseDProgressionEnabled(resolveOpportunityFlow(preOpportunity, 'today'))) {
           const preJob = preOpportunity.scoringJobId ? await ctx.db.get(preOpportunity.scoringJobId) : null
           const ownedPreJob = preJob && preJob.userId === args.tokenIdentifier ? preJob : null
+          const preSurface = resolveOpportunityFlow(preOpportunity, 'today') === 'canvas' ? 'canvas' : 'other'
+          requireTreatmentTeachingRef(guard, {
+            rawRefs: [preResponse.teachingExecutionRef, preOpportunity.teachingExecutionRef, ...(ownedPreJob ? [ownedPreJob.teachingExecutionRef] : [])],
+            pilotAllows: !hasStoredPilotScope(preResponse) && !hasStoredPilotScope(preOpportunity) && (!ownedPreJob || !hasStoredPilotScope(ownedPreJob)),
+            surface: preSurface,
+          })
           if (isScoringCallbackFenced(preOpportunity, ownedPreJob)) {
             return { kind: 'blocked' as const, reasonCode: preOpportunity.reasonCode ?? 'blocked' }
           }
@@ -3138,18 +3162,35 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       if (isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')) {
         const pendingExecution = await ctx.db.get(args.executionId)
         if (pendingExecution && pendingExecution.userId === args.tokenIdentifier) {
-          const [pendingOpportunity, pendingJob] = await Promise.all([
+          const [pendingResponse, pendingOpportunity, pendingJob] = await Promise.all([
+            ctx.db.get(pendingExecution.submissionId),
             ctx.db.get(pendingExecution.assessmentOpportunityId),
             ctx.db.get(pendingExecution.jobId),
           ])
+          const ownedPendingResponse = pendingResponse && pendingResponse.userId === args.tokenIdentifier ? pendingResponse : null
           const ownedPendingOpportunity = pendingOpportunity && pendingOpportunity.userId === args.tokenIdentifier ? pendingOpportunity : null
           const ownedPendingJob = pendingJob && pendingJob.userId === args.tokenIdentifier ? pendingJob : null
           if (
             ownedPendingOpportunity
             && isPhaseDProgressionEnabled(resolveOpportunityFlow(ownedPendingOpportunity, 'today'))
-            && isScoringCallbackFenced(ownedPendingOpportunity, ownedPendingJob)
           ) {
-            throw new Error('Learn scoring opportunity terminalized')
+            const preSurface = resolveOpportunityFlow(ownedPendingOpportunity, 'today') === 'canvas' ? 'canvas' : 'other'
+            requireTreatmentTeachingRef(guard, {
+              rawRefs: [
+                pendingExecution.teachingExecutionRef,
+                ...(ownedPendingResponse ? [ownedPendingResponse.teachingExecutionRef] : []),
+                ownedPendingOpportunity.teachingExecutionRef,
+                ...(ownedPendingJob ? [ownedPendingJob.teachingExecutionRef] : []),
+              ],
+              pilotAllows: !hasStoredPilotScope(pendingExecution)
+                && (!ownedPendingResponse || !hasStoredPilotScope(ownedPendingResponse))
+                && !hasStoredPilotScope(ownedPendingOpportunity)
+                && (!ownedPendingJob || !hasStoredPilotScope(ownedPendingJob)),
+              surface: preSurface,
+            })
+            if (isScoringCallbackFenced(ownedPendingOpportunity, ownedPendingJob)) {
+              throw new Error('Learn scoring opportunity terminalized')
+            }
           }
         }
       }
@@ -3168,9 +3209,15 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
         const preOpportunity = preResponse && preResponse.userId === args.tokenIdentifier && 'assessmentOpportunityId' in preResponse
           ? await ctx.db.get(preResponse.assessmentOpportunityId)
           : null
-        if (preOpportunity && preOpportunity.userId === args.tokenIdentifier && isPhaseDProgressionEnabled(resolveOpportunityFlow(preOpportunity, 'today'))) {
+        if (preResponse && preOpportunity && preOpportunity.userId === args.tokenIdentifier && isPhaseDProgressionEnabled(resolveOpportunityFlow(preOpportunity, 'today'))) {
           const preJob = preOpportunity.scoringJobId ? await ctx.db.get(preOpportunity.scoringJobId) : null
           const ownedPreJob = preJob && preJob.userId === args.tokenIdentifier ? preJob : null
+          const preSurface = resolveOpportunityFlow(preOpportunity, 'today') === 'canvas' ? 'canvas' : 'other'
+          requireTreatmentTeachingRef(guard, {
+            rawRefs: [preResponse.teachingExecutionRef, preOpportunity.teachingExecutionRef, ...(ownedPreJob ? [ownedPreJob.teachingExecutionRef] : [])],
+            pilotAllows: !hasStoredPilotScope(preResponse) && !hasStoredPilotScope(preOpportunity) && (!ownedPreJob || !hasStoredPilotScope(ownedPreJob)),
+            surface: preSurface,
+          })
           if (TERMINAL_RECOVERY_OPPORTUNITY_PHASES.has(preOpportunity.phase) || isScoringCallbackFenced(preOpportunity, ownedPreJob)) {
             return { kind: 'failed' as const }
           }
@@ -3339,13 +3386,13 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
           pinnedAt: now,
         })
       : undefined
-    const txCalibrationRevocation = txPhaseDActive
+    const txCalibrationRevocation = txPhaseDActive && txPhaseDOutcome
       ? evaluateCalibrationCreditRevocation({
           attemptKind: kind,
           previousState,
           priorSchedulingPriority: record?.schedulingPriority,
           assisted: response.assistanceSnapshot.state === 'assisted',
-          remediationTriggered: Boolean(txPhaseDOutcome?.remediation),
+          remediationTriggered: Boolean(txPhaseDOutcome.remediation),
           session: txPhaseDSession,
           objectiveEstimatedMinutes: txPhaseDObjective?.estimatedMinutes,
         })
@@ -3429,7 +3476,7 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
     if (txRemedialCause) {
       await ctx.db.patch(attemptId, { remedialCause: txRemedialCause })
     }
-    if (txPhaseDActive && txCalibrationRevocation?.invalidated && pins.kind !== 'calibration') {
+    if (txPhaseDActive && txPhaseDOutcome && txCalibrationRevocation?.invalidated && pins.kind !== 'calibration') {
       await ctx.db.insert('learnPlanAuditEvents', {
         userId: args.tokenIdentifier,
         learningVoidId: response.learningVoidId,
@@ -3442,7 +3489,7 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
           reasonCode: txCalibrationRevocation.reasonCode,
           restoreMinutes: txCalibrationRevocation.restoreMinutes,
           previousState,
-          nextState: txPhaseDOutcome?.state ?? previousState,
+          nextState: txPhaseDOutcome.state,
         }),
         createdAt: now,
       })
@@ -3500,7 +3547,7 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
           now,
           timezone: attemptTimezone,
           firstIndependentLocalDate: txPhaseDOutcome.setFirstIndependent ? attemptLocalDate : record?.firstIndependentLocalDate,
-          scheduleContentGeneration: async (sessionId) => {
+          scheduleContentGeneration: async (sessionId, idempotencyKey) => {
             await schedulePhaseDFollowUpContentGeneration(ctx, {
               userId: args.tokenIdentifier,
               plan: activePlan,
@@ -3509,6 +3556,7 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
               voidRow,
               attemptId,
               sessionId,
+              idempotencyKey,
               sourceIds,
               now,
               teachingRef,

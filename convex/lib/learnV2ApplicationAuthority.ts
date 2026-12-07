@@ -373,10 +373,16 @@ export function isProspectivePhaseDOpportunity(
   session?: Pick<Doc<'studySessions'>, 'formativeStageState' | 'teachingPurpose' | 'teachingExecutionRef'> | null,
   learningVoid?: Pick<Doc<'learningVoids'>, 'hasProgressionRecords' | 'teachingExecutionRef'> | null,
 ): boolean {
-  return opportunity.eligibilityPolicyVersion === LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION
+  if (
+    opportunity.eligibilityPolicyVersion === LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION
     || response?.assistanceSnapshot.policyVersion === LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION
-    || (session ? isProspectivePhaseDSession(session, null) : false)
-    || learningVoid?.hasProgressionRecords === true
+  ) {
+    return true
+  }
+  if (session != null) {
+    return isProspectivePhaseDSession(session, null)
+  }
+  return learningVoid?.hasProgressionRecords === true
 }
 
 export function isScoringCallbackFenced(
@@ -434,7 +440,7 @@ async function resolveAuthoritativeSessionFlow(
     return { effectiveFlow: 'canvas', canvasLookup }
   }
   const canvasLookup = await resolveLinkedLiveCanvasActivity(ctx, userId, contentId, learningVoidId)
-  if (canvasLookup?.status === 'live') {
+  if (canvasLookup !== null) {
     return { effectiveFlow: 'canvas', canvasLookup }
   }
   return { effectiveFlow: 'today', canvasLookup }
@@ -1746,7 +1752,7 @@ export async function readIndependentApplicationPromptForOwner(
     ? candidateOpportunity
     : null
 
-  const { effectiveFlow } = await resolveAuthoritativeSessionFlow(
+  const { effectiveFlow, canvasLookup } = await resolveAuthoritativeSessionFlow(
     ctx,
     userId,
     content._id,
@@ -1772,6 +1778,43 @@ export async function readIndependentApplicationPromptForOwner(
       status: 'unavailable',
       studySessionId: session._id,
       reasonCode: 'session_unavailable',
+    }
+  }
+  if (effectiveFlow === 'canvas') {
+    if (canvasLookup) {
+      if (teachingGuard) {
+        try {
+          requireTreatmentTeachingRef(teachingGuard, {
+            rawRefs: [teachingRef, canvasLookup.linked.thread.teachingExecutionRef, canvasLookup.linked.activity.teachingExecutionRef],
+            pilotAllows: !hasStoredPilotScope(canvasLookup.linked.thread) && !hasStoredPilotScope(canvasLookup.linked.activity),
+            surface: 'canvas',
+          })
+        }
+        catch (error) {
+          if (error instanceof LearnTeachingUnavailableError) {
+            return {
+              status: 'unavailable',
+              studySessionId: session._id,
+              reasonCode: 'session_unavailable',
+            }
+          }
+          throw error
+        }
+      }
+      else if (!isLegacyTeachingAllowed([canvasLookup.linked.thread.teachingExecutionRef, canvasLookup.linked.activity.teachingExecutionRef], { surface: 'canvas' })) {
+        return {
+          status: 'unavailable',
+          studySessionId: session._id,
+          reasonCode: 'session_unavailable',
+        }
+      }
+    }
+    if (canvasLookup?.status !== 'live') {
+      return {
+        status: 'unavailable',
+        studySessionId: session._id,
+        reasonCode: 'session_unavailable',
+      }
     }
   }
 
@@ -1989,7 +2032,7 @@ export async function deliverOpportunityAssistanceWithMeta(
     }
   }
 
-  const { effectiveFlow } = await resolveAuthoritativeSessionFlow(
+  const { effectiveFlow, canvasLookup } = await resolveAuthoritativeSessionFlow(
     ctx,
     userId,
     content._id,
@@ -2011,6 +2054,38 @@ export async function deliverOpportunityAssistanceWithMeta(
   }
   if (args.flow !== effectiveFlow) {
     throw new Error('Assessment flow mismatch')
+  }
+  if (effectiveFlow === 'canvas') {
+    if (canvasLookup) {
+      if (teachingGuard) {
+        requireTreatmentTeachingRef(teachingGuard, {
+          rawRefs: [teachingRef, canvasLookup.linked.thread.teachingExecutionRef, canvasLookup.linked.activity.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(canvasLookup.linked.thread) && !hasStoredPilotScope(canvasLookup.linked.activity),
+          surface: 'canvas',
+        })
+      }
+      else if (!isLegacyTeachingAllowed([canvasLookup.linked.thread.teachingExecutionRef, canvasLookup.linked.activity.teachingExecutionRef], { surface: 'canvas' })) {
+        throw new Error('Study session not found')
+      }
+    }
+    if (canvasLookup?.status !== 'live') {
+      if (targetOpportunity) {
+        ctx = await withStoredPilotMembership(ctx, { ...voidRow, learningVoidId: voidRow._id })
+        return {
+          result: await recordOpportunityAssistanceDenial(ctx, userId, {
+            opportunity: targetOpportunity,
+            studySessionId: session._id,
+            supportKind: args.supportKind,
+            idempotencyKey: args.idempotencyKey,
+            reasonCode: 'evidence_unavailable',
+            teachingRef,
+            now: Date.now(),
+          }),
+          teachingExposureReplayed: false,
+        }
+      }
+      throw new Error('Canvas activity is unavailable')
+    }
   }
 
   ctx = await withStoredPilotMembership(ctx, { ...voidRow, learningVoidId: voidRow._id })
@@ -2238,6 +2313,9 @@ export async function deliverOpportunityAssistanceWithMeta(
     ])
     if (
       thread && activity && thread.userId === userId && activity.userId === userId
+      && thread.deletionStartedAt === undefined
+      && thread.lifecycle !== 'ended'
+      && thread.lifecycle !== 'rollback'
       && activity.threadId === thread._id
       && sameStoredTeachingRef(teachingRef, thread.teachingExecutionRef)
       && sameStoredTeachingRef(teachingRef, activity.teachingExecutionRef)
@@ -3127,7 +3205,7 @@ export async function routeScoredFollowUpObligation(
     now: number
     timezone: string
     firstIndependentLocalDate?: string
-    scheduleContentGeneration?: (sessionId: Id<'studySessions'>) => Promise<void>
+    scheduleContentGeneration?: (sessionId: Id<'studySessions'>, idempotencyKey: string) => Promise<void>
     teachingRef?: StoredLearnTeachingExecutionRef
     capacityHook?: FollowUpWorkloadCapacityHook
   },
@@ -3327,6 +3405,7 @@ export async function routeScoredFollowUpObligation(
   for (let index = 0; index < plannedChunks.length; index++) {
     const chunk = plannedChunks[index]!
     const suffix = plannedChunks.length > 1 ? `:part-${index + 1}` : ''
+    const placementId = `mastery-followup:${input.attemptId}${suffix}`
     const chunkSessionId = await ctx.db.insert('studySessions', {
       userId: input.userId,
       studyPlanRevisionId: input.plan._id,
@@ -3347,13 +3426,13 @@ export async function routeScoredFollowUpObligation(
       teachingPurpose,
       followUpReason: followUpReason === 'assisted_review' ? 'guided_review' : 'scored_remediation',
       basisAttemptId: input.attemptId,
-      placementId: `mastery-followup:${input.attemptId}${suffix}`,
+      placementId,
       auditReasonCode: `mastery_followup:${input.attemptId}${suffix}`,
       ...teachingPatch,
     })
     placedSessionIds.push(chunkSessionId)
     if (input.scheduleContentGeneration) {
-      await input.scheduleContentGeneration(chunkSessionId)
+      await input.scheduleContentGeneration(chunkSessionId, placementId)
     }
   }
 
@@ -3437,6 +3516,7 @@ export async function settleOpportunityProtectedWorkAndObligations(
     now: number
   },
 ): Promise<{ settledProtectedLinks: number, settledObligations: number }> {
+  ctx = await withStoredPilotMembership(ctx, input.opportunity)
   const studySessionId = input.opportunity.contextPins.kind === 'session'
     ? input.opportunity.contextPins.studySessionId
     : undefined
@@ -3716,7 +3796,7 @@ export async function terminalizeOpportunityForOwner(
       opportunity.contextPins.sessionContentId,
       voidRow._id,
     )
-    if (linked?.status === 'live') effectiveFlow = 'canvas'
+    if (linked !== null) effectiveFlow = 'canvas'
   }
   if (!isPhaseDProgressionEnabled(effectiveFlow)) {
     return {
