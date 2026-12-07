@@ -21,6 +21,7 @@ import {
   learnCasePromptsMatch,
   normalizeLearnCasePrompt,
 } from '../shared/learn-v2-case-prompt'
+import { isLearnAssessmentTestOnly } from '../shared/learn-v2-delayed-check'
 import {
   LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
   buildLearnGenerationProviderPayload,
@@ -1566,7 +1567,8 @@ async function hasActiveOpenTestOnlyCheckForSession(
   ctx: QueryCtx | MutationCtx,
   userId: string,
   learningVoidId: Id<"learningVoids">,
-  studySessionId?: Id<"studySessions">,
+  studySessionId: Id<"studySessions"> | undefined,
+  pilotScoped: true | undefined,
 ): Promise<boolean> {
   if (studySessionId) {
     const sessionRows = await ctx.db.query("learnAssessmentOpportunities")
@@ -1579,8 +1581,8 @@ async function hasActiveOpenTestOnlyCheckForSession(
       !row.submissionId
       && row.phase === "test_open"
       && row.pilotLearnerCancelledAt === undefined
-      && row.pilotScoped === undefined
-      && isMeasurementOnlyPurpose(row.purpose.kind),
+      && row.pilotScoped === pilotScoped
+      && (isLearnAssessmentTestOnly(row.purpose) || isMeasurementOnlyPurpose(row.purpose.kind)),
     )) {
       return true;
     }
@@ -1588,7 +1590,7 @@ async function hasActiveOpenTestOnlyCheckForSession(
   const openRows = await ctx.db.query("learnAssessmentOpportunities")
     .withIndex("by_userId_pilotScoped_phase_pilotLearnerCancelledAt_closeAt", q => q
       .eq("userId", userId)
-      .eq("pilotScoped", undefined)
+      .eq("pilotScoped", pilotScoped)
       .eq("phase", "test_open")
       .eq("pilotLearnerCancelledAt", undefined))
     .take(17);
@@ -1597,12 +1599,12 @@ async function hasActiveOpenTestOnlyCheckForSession(
     row.learningVoidId === learningVoidId
     && !row.submissionId
     && row.pilotLearnerCancelledAt === undefined
-    && row.pilotScoped === undefined
-    && isMeasurementOnlyPurpose(row.purpose.kind),
+    && row.pilotScoped === pilotScoped
+    && (isLearnAssessmentTestOnly(row.purpose) || isMeasurementOnlyPurpose(row.purpose.kind)),
   );
 }
 
-async function projectPhaseDV2SessionContentForOwner(
+export async function projectPhaseDV2SessionContentForOwner(
   ctx: QueryCtx | MutationCtx,
   userId: string,
   params: {
@@ -1742,7 +1744,13 @@ async function projectPhaseDV2SessionContentForOwner(
     };
   } else {
     // Session is ready (not yet started): NEVER release guides, independent_application_prompt, or post-stage prompts.
-    const activeTestOpen = await hasActiveOpenTestOnlyCheckForSession(ctx, userId, learningVoid._id, session._id);
+    const activeTestOpen = await hasActiveOpenTestOnlyCheckForSession(
+      ctx,
+      userId,
+      learningVoid._id,
+      session._id,
+      hasStoredPilotScope(learningVoid) ? true : undefined,
+    );
     const hasPrediction = blockByRole.has("prediction_prompt");
     const hasPractice = blockByRole.has("practice_prompt");
     const hasTeachBack = blockByRole.has("teach_back_prompt");
@@ -3414,7 +3422,10 @@ export async function markSessionContentVerifierDispatchStartedInTx(
     (job.leaseExpiresAt ?? 0) <= now
   )
     throw new LearnSessionContentInputError("Session-content lease unavailable");
-  if (job.briefSnapshotId && job.providerRequestDigest) {
+  if (job.briefSnapshotId) {
+    if (!job.providerRequestDigest || !args.candidateDigest || !args.verifierRequestDigest) {
+      throw new LearnSessionContentInputError("Frozen candidate and verifier request digests are required");
+    }
     const fence = verifyProviderCallbackFence({
       expectedJobRevision: job.revision,
       observedJobRevision: args.expectedRevision,
@@ -3606,7 +3617,10 @@ export async function recordSessionContentProviderResponseInTx(
     (job.leaseExpiresAt ?? 0) <= now
   )
     throw new LearnSessionContentInputError("Session-content lease unavailable");
-  if (job.briefSnapshotId && job.providerRequestDigest) {
+  if (job.briefSnapshotId) {
+    if (!job.providerRequestDigest) {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
     const fence = verifyProviderCallbackFence({
       expectedJobRevision: job.revision,
       observedJobRevision: args.expectedRevision,
@@ -3655,7 +3669,10 @@ export const recordSessionContentProviderResponse = internalMutation({
       (job.leaseExpiresAt ?? 0) <= now
     )
       throw new LearnSessionContentInputError("Session-content lease unavailable");
-    if (job.briefSnapshotId && job.providerRequestDigest) {
+    if (job.briefSnapshotId) {
+      if (!job.providerRequestDigest) {
+        throw new LearnSessionContentInputError("Session-content lease unavailable");
+      }
       const fence = verifyProviderCallbackFence({
         expectedJobRevision: job.revision,
         observedJobRevision: args.expectedRevision,

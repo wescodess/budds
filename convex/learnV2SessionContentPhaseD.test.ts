@@ -11,6 +11,8 @@ import {
   commitTreatmentSessionContentCandidateInTx,
   leaseSessionContentGenerationInTx,
   markSessionContentDispatchStartedInTx,
+  markSessionContentVerifierDispatchStartedInTx,
+  projectPhaseDV2SessionContentForOwner,
 } from './learnV2SessionContent'
 import type { InternalTeachingContinuationGuard } from './lib/learnV2TeachingSlice4Guards'
 import {
@@ -3389,5 +3391,265 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
     expect(afterExpLease.job.reconciliationState).toBe('required')
     expect(afterExpLease.session.status).toBe('blocked')
     expect(afterExpLease.session.auditReasonCode).toBe('reconciliation_required')
+  })
+
+  test('16. Round 2 (P1-1, P1-2, P2-3): matches Void pilotScoped on open check queries, withholds on open retained_transfer checks, and enforces verifier digest guard in *InTx', async () => {
+    // Part A (P1-2 + P1-1): Ready v2 session open-check detection for retained_transfer AND pilotScoped partitioning.
+    const { t, owner, graph } = await seedPhaseDGraph()
+    phaseDControl.generateCompletionMock.mockImplementation(async (params) => {
+      if (phaseDControl.generateCompletionMock.mock.calls.length === 1) {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return makeCompletionResponse('gen-r2-1', 'openrouter/anthropic/claude-d11-gen', JSON.stringify(makeStandardV2Candidate({
+          purpose: 'first_lesson',
+          workload: 'standard',
+          primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+          primarySourceAlias: payload.primarySources[0]!.alias,
+          retrievalStatus: 'not_applicable_no_prior_teaching',
+          variantTag: 'r2',
+        })))
+      }
+      return makeCompletionResponse('ver-r2-1', 'openrouter/anthropic/claude-d11-ver', buildPassingVerifierContentFromRequest(params))
+    })
+
+    const pub = await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(pub).toMatchObject({ status: 'ready' })
+
+    const insertRetainedTransferOpenCheck = async (
+      ctx: Parameters<Parameters<typeof t.run>[0]>[0],
+      opts: { voidId: Id<'learningVoids'>, key: string, pilotScoped?: true },
+    ) => {
+      const now = Date.now()
+      const basisAttemptId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        ...(opts.pilotScoped ? { pilotScoped: true as const } : {}),
+        objectiveId: graph.primaryObjectiveId,
+        blueprintRevisionId: graph.blueprintRevisionId,
+        studyPlanRevisionId: graph.planRevisionId,
+        kind: 'independent_application',
+        idempotencyKey: `r2-basis-attempt-${opts.key}`,
+        serverScorePercent: 90,
+        usedHint: false,
+        usedReveal: false,
+        attemptedAt: now - 7 * 86_400_000,
+        acceptedAt: now - 7 * 86_400_000,
+        masteryStateBefore: 'learning',
+        masteryStateAfter: 'independent',
+        masteryTransitionVersion: LEARN_V2_MASTERY_TRANSITION_VERSION,
+        result: 'independent',
+      })
+      const caseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        caseKey: `r2-ret-case-${opts.key}`,
+        scenarioFingerprint: sha256LearnDigest(`r2-scen-${opts.key}`).slice(7),
+        solutionFingerprint: sha256LearnDigest(`r2-sol-${opts.key}`).slice(7),
+        identityPolicyVersion: 'identity.v1',
+        usageClass: 'unknown',
+        createdAt: now,
+      })
+      return await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        ...(opts.pilotScoped ? { pilotScoped: true as const } : {}),
+        scopeKind: 'v2',
+        learningVoidId: opts.voidId,
+        blueprintRevisionId: graph.blueprintRevisionId,
+        objectiveId: graph.primaryObjectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: STANDARD_RUBRIC.version,
+        assessmentContractDigest: sha256LearnDigest(STANDARD_RUBRIC),
+        depth: 'working',
+        contextPins: { kind: 'calibration' },
+        evidenceStatus: 'available',
+        delayedCheckId: `dc-r2-${opts.key}`,
+        purpose: {
+          kind: 'retained_transfer',
+          basisAttemptId,
+          clock: {
+            protocolVersion: 'protocol.v1',
+            schedulingPolicyVersion: 'sched.v1',
+            anchorKind: 'independent_application',
+            anchorEventId: `anchor-${opts.key}`,
+            anchorAt: now - 7 * 86_400_000,
+            horizonDays: 7,
+            timezone: 'UTC',
+            dueLocalDate: '2026-12-07',
+            dueAt: now - 10_000,
+            openAt: now - 10_000,
+            closeAt: now + 60_000,
+          },
+        },
+        assessmentPins: {
+          kind: 'calibration',
+          caseId,
+          promptDigest: sha256LearnDigest(`r2-prompt-${opts.key}`),
+          assessmentContractVersion: STANDARD_RUBRIC.version,
+          assessmentContractDigest: sha256LearnDigest(STANDARD_RUBRIC),
+          supportManifestDigest: `r2-support-${opts.key}`,
+        },
+        scoringBinding: {
+          kind: 'model',
+          configurationId: 'r2-scorer',
+          configurationVersion: 'config.v1',
+          configurationDigest: 'a'.repeat(64),
+          requestedModel: 'openrouter/anthropic/claude-d11-scorer',
+          routingMode: 'legacy_auto',
+          endpoint: null,
+          scorerVersion: 'learn-v2.mastery-scorer.v1',
+          promptVersion: 'prompt.v1',
+          responseSchemaVersion: 'verdict.v1',
+          parserVersion: 'parser.v1',
+          guardVersion: 'guard.v1',
+          thresholdVersion: 'threshold.v1',
+          thresholdPercent: 80,
+          transitionVersion: 'learn-v2.mastery-transition.v1',
+        },
+        phase: 'test_open',
+        revision: 1,
+        eligibilityPolicyVersion: 'eligibility.v1',
+        operationalEligibility: 'eligible',
+        dueAt: now - 10_000,
+        openAt: now - 10_000,
+        closeAt: now + 60_000,
+        checkSequence: 0,
+        originalSlot: true,
+      })
+    }
+
+    // P1-2: Open retained_transfer check on an ordinary ready v2 session MUST set activeTestOpen: true and withhold with test_open!
+    const ordinaryRetainedOppId = await t.run(ctx => insertRetainedTransferOpenCheck(ctx, {
+      voidId: graph.voidId,
+      key: 'ordinary-retained',
+    }))
+    phaseDControl.enabled = false
+    phaseDControl.responses = false
+    const ordinaryWithRetained = await owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: graph.sessionId,
+    })
+    expect(ordinaryWithRetained?.status).toBe('published')
+    if (!ordinaryWithRetained || ordinaryWithRetained.status !== 'published' || !('formativeStage' in ordinaryWithRetained)) {
+      throw new Error('Expected published v2 projection with open retained_transfer')
+    }
+    expect(ordinaryWithRetained.formativeStage?.activeTestOpen).toBe(true)
+    expect(ordinaryWithRetained.withheldSurfaces?.some(s => s.reasonCode === 'test_open')).toBe(true)
+
+    // P1-1: Switch the Void to pilotScoped: true AND add 16 more ordinary test_open rows (17 total ordinary open checks!).
+    // Ordinary overflow MUST NOT spuriously fail-close the pilot Void!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(graph.voidId, { pilotScoped: true })
+      for (let i = 0; i < 16; i++) {
+        await insertRetainedTransferOpenCheck(ctx, {
+          voidId: graph.voidId,
+          key: `ordinary-extra-${i}`,
+        })
+      }
+    })
+    expect(ordinaryRetainedOppId).toBeDefined()
+    const runPilotProjection = () => t.run(async (ctx) => {
+      const session = (await ctx.db.get(graph.sessionId))!
+      const plan = (await ctx.db.get(graph.planRevisionId))!
+      const learningVoid = (await ctx.db.get(graph.voidId))!
+      const blueprint = (await ctx.db.get(graph.blueprintRevisionId))!
+      const content = (await ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', graph.sessionId))
+        .unique())!
+      return await projectPhaseDV2SessionContentForOwner(ctx, OWNER.tokenIdentifier, {
+        session,
+        plan,
+        learningVoid,
+        blueprint,
+        content,
+      })
+    })
+
+    const pilotUnaffectedByOrdinary = await runPilotProjection()
+    expect(pilotUnaffectedByOrdinary).not.toBeNull()
+    expect(pilotUnaffectedByOrdinary?.formativeStage.activeTestOpen).toBe(false)
+
+    // Now insert an open pilotScoped: true retained_transfer check on that pilot Void -> MUST fail closed with activeTestOpen: true!
+    await t.run(ctx => insertRetainedTransferOpenCheck(ctx, {
+      voidId: graph.voidId,
+      key: 'pilot-retained',
+      pilotScoped: true,
+    }))
+    const pilotBlockedByOwnCheck = await runPilotProjection()
+    expect(pilotBlockedByOwnCheck).not.toBeNull()
+    expect(pilotBlockedByOwnCheck?.formativeStage.activeTestOpen).toBe(true)
+    expect(pilotBlockedByOwnCheck?.withheldSurfaces.some(s => s.reasonCode === 'test_open')).toBe(true)
+    phaseDControl.enabled = true
+    phaseDControl.responses = true
+
+    // Part B (P2-3): markSessionContentVerifierDispatchStartedInTx enforces frozen digests when job.briefSnapshotId is set (even if job.providerRequestDigest is unset).
+    const txSeed = await seedPhaseDGraph()
+    const treatmentStamp = {
+      version: 'learn-v2.teaching-execution.v1' as const,
+      kind: 'treatment' as const,
+      epochId: 'd11.test.epoch.v1',
+      digest: sha256LearnDigest({ epochId: 'd11.test.epoch.v1' }),
+    }
+    const treatmentGuard: InternalTeachingContinuationGuard = {
+      resolveInternal: () => ({ allowed: true, patch: { teachingExecutionRef: treatmentStamp } }),
+      hasPilotScope: () => false,
+    }
+    await txSeed.t.run(async (ctx) => {
+      await ctx.db.patch(txSeed.graph.voidId, { teachingExecutionRef: treatmentStamp })
+      await ctx.db.patch(txSeed.graph.blueprintRevisionId, { teachingExecutionRef: treatmentStamp })
+      await ctx.db.patch(txSeed.graph.planRevisionId, { teachingExecutionRef: treatmentStamp })
+      await ctx.db.patch(txSeed.graph.sessionId, { teachingExecutionRef: treatmentStamp })
+      await ctx.db.patch(txSeed.graph.jobId, { teachingExecutionRef: treatmentStamp })
+    })
+    const leasedTx = await txSeed.t.run(ctx => leaseSessionContentGenerationInTx(ctx, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: txSeed.graph.jobId,
+      expectedRevision: 1,
+    }, treatmentGuard))
+    if (leasedTx.kind !== 'leased') throw new Error('Expected treatment lease')
+    const begunTx = await txSeed.t.run(ctx => beginSessionContentGenerationInTx(ctx, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: txSeed.graph.jobId,
+      leaseToken: leasedTx.leaseToken,
+      expectedRevision: leasedTx.revision,
+    }, treatmentGuard))
+
+    // 1. Calling verifier dispatch BEFORE providerRequestDigest is pinned on job MUST reject!
+    await expect(txSeed.t.run(ctx => markSessionContentVerifierDispatchStartedInTx(ctx, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: txSeed.graph.jobId,
+      leaseToken: leasedTx.leaseToken,
+      expectedRevision: begunTx.revision,
+      candidateDigest: sha256LearnDigest('cand-r2'),
+      verifierRequestDigest: sha256LearnDigest('ver-req-r2'),
+    }, treatmentGuard))).rejects.toThrow('Frozen candidate and verifier request digests are required')
+
+    const jobAfterRejected = (await txSeed.t.run(ctx => ctx.db.get(txSeed.graph.jobId)))!
+    expect(jobAfterRejected.checkpoint).toBe('preparing_input')
+    expect(jobAfterRejected.verifierRequestDigest).toBeUndefined()
+
+    // 2. Even after providerRequestDigest is pinned, omitting candidateDigest or verifierRequestDigest MUST reject!
+    const pinnedReqDigest = sha256LearnDigest('wire-r2')
+    await txSeed.t.run(ctx => markSessionContentDispatchStartedInTx(ctx, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: txSeed.graph.jobId,
+      leaseToken: leasedTx.leaseToken,
+      expectedRevision: begunTx.revision,
+      providerRequestDigest: pinnedReqDigest,
+      briefPayloadDigest: sha256LearnDigest('brief-payload-r2'),
+      providerRequestBytes: 512,
+    }, treatmentGuard))
+    await expect(txSeed.t.run(ctx => markSessionContentVerifierDispatchStartedInTx(ctx, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: txSeed.graph.jobId,
+      leaseToken: leasedTx.leaseToken,
+      expectedRevision: begunTx.revision,
+      providerRequestDigest: pinnedReqDigest,
+    }, treatmentGuard))).rejects.toThrow('Frozen candidate and verifier request digests are required')
   })
 })
