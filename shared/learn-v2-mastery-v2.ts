@@ -205,6 +205,9 @@ export function parseLearnMasteryRemedialCause(input: unknown) {
   if (parsed.kind === 'assisted_application_failure' && !parsed.assisted) {
     throw new Error('Assisted application failure must be marked assisted')
   }
+  if (parsed.kind === 'guided_application_failure' && !parsed.assisted) {
+    throw new Error('Guided application failure must be marked assisted')
+  }
   return parsed
 }
 

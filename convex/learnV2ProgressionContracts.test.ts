@@ -46,6 +46,13 @@ import {
   settleEarnedObligation,
   settleProtectedWorkLink,
 } from './lib/learnV2RevisionReplacement'
+import {
+  LEARN_DELAYED_DELIVERY_VERSION,
+  insertLearnSession,
+  patchLearnSession,
+  promoteLearnSession,
+  readLearnSessionFromOriginal,
+} from './lib/learnV2SessionStates'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
 import { APPROVED_LEARN_TEACHING_EPOCHS, LEARN_TEACHING_ADMISSION_CONTROLS } from './lib/learnV2TeachingEpochRegistry'
 
@@ -66,7 +73,12 @@ afterEach(() => {
   vi.unstubAllEnvs()
 })
 
-async function seedVoidGraph(t: TestConvex<typeof schema>, userId: string, name: string) {
+async function seedVoidGraph(
+  t: TestConvex<typeof schema>,
+  userId: string,
+  name: string,
+  teachingExecutionRef?: typeof EPOCH_PIN,
+) {
   return await t.run(async (ctx) => {
     const existingUser = await ctx.db.query('users')
       .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
@@ -79,6 +91,7 @@ async function seedVoidGraph(t: TestConvex<typeof schema>, userId: string, name:
       title: `${name} Void`,
       status: 'active',
       revision: 1,
+      ...(teachingExecutionRef ? { teachingExecutionRef } : {}),
       createdAt: NOW,
       updatedAt: NOW,
     })
@@ -95,6 +108,7 @@ async function seedVoidGraph(t: TestConvex<typeof schema>, userId: string, name:
       revision: 1,
       recordRevision: 1,
       status: 'active',
+      ...(teachingExecutionRef ? { teachingExecutionRef } : {}),
       createdAt: NOW,
       updatedAt: NOW,
     })
@@ -109,6 +123,7 @@ async function seedVoidGraph(t: TestConvex<typeof schema>, userId: string, name:
       userId,
       learningVoidId,
       revision: 1,
+      ...(teachingExecutionRef ? { teachingExecutionRef } : {}),
       createdAt: NOW,
     })
     const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
@@ -119,6 +134,7 @@ async function seedVoidGraph(t: TestConvex<typeof schema>, userId: string, name:
       revision: 1,
       recordRevision: 1,
       status: 'active',
+      ...(teachingExecutionRef ? { teachingExecutionRef } : {}),
       createdAt: NOW,
     })
     await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
@@ -130,6 +146,7 @@ async function seedVoidGraph(t: TestConvex<typeof schema>, userId: string, name:
       revision: 1,
       scheduledStartAt: NOW,
       scheduledEndAt: NOW + 1_800_000,
+      ...(teachingExecutionRef ? { teachingExecutionRef } : {}),
     })
     const sessionContentId = await ctx.db.insert('sessionContent', {
       userId,
@@ -139,6 +156,7 @@ async function seedVoidGraph(t: TestConvex<typeof schema>, userId: string, name:
       objectiveId,
       revision: 1,
       status: 'published',
+      ...(teachingExecutionRef ? { teachingExecutionRef } : {}),
       createdAt: NOW,
     })
     const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
@@ -235,6 +253,57 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
       code: 'phase_d_progression_disabled',
       reasonCodes: ['phase_d_progression_disabled'],
     })
+  })
+
+  test('master phaseDAdmission kill-switch closes all D2 Canvas gates and isAnyPhaseDProgressionEnabled even when phaseDCanvasAdmission is true', async () => {
+    const t = convexTest(schema, modules)
+    const graph = await seedVoidGraph(t, OWNER.tokenIdentifier, 'kill-switch')
+
+    vi.resetModules()
+    vi.doMock('./lib/learnV2TeachingEpochFlag', () => ({
+      HAS_APPROVED_LEARN_TEACHING_EPOCHS: true,
+    }))
+    vi.doMock('./lib/learnV2TeachingEpochRegistry', () => ({
+      APPROVED_LEARN_TEACHING_EPOCHS: [],
+      LEARN_TEACHING_ADMISSION_CONTROLS: Object.freeze({
+        phaseDAdmission: false,
+        phaseDCanvasAdmission: true,
+      }),
+    }))
+    try {
+      const mod = await import('./lib/learnV2RevisionReplacement')
+      expect(mod.isPhaseDProgressionEnabled('today')).toBe(false)
+      expect(mod.isPhaseDProgressionEnabled('canvas')).toBe(false)
+      expect(mod.isAnyPhaseDProgressionEnabled()).toBe(false)
+      expect(mod.resolvePhaseDAdmissionGate('canvas')).toEqual({
+        status: 'unavailable',
+        predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+        reasonCode: 'phase_d_progression_disabled',
+        canRetryGeneration: false,
+      })
+      expect(mod.resolvePhaseDHandoffGate('canvas')).toEqual({
+        status: 'unavailable',
+        policyVersion: LEARN_V2_REVISION_REPLACEMENT_VERSION,
+        reasonCode: 'phase_d_progression_disabled',
+      })
+      expect(mod.resolvePhaseDWorkloadGate('canvas')).toEqual({
+        status: 'unavailable',
+        policyVersion: 'learn-v2.calibration-workload.v1',
+        reasonCode: 'phase_d_progression_disabled',
+      })
+      expect(mod.resolvePhaseDCleanApplicationGate(graph.studySessionId, 'canvas')).toEqual({
+        status: 'unavailable',
+        version: 'learn-v2.open-independent-application.v1',
+        studySessionId: graph.studySessionId,
+        code: 'phase_d_progression_disabled',
+        reasonCodes: ['phase_d_progression_disabled'],
+      })
+    }
+    finally {
+      vi.doUnmock('./lib/learnV2TeachingEpochFlag')
+      vi.doUnmock('./lib/learnV2TeachingEpochRegistry')
+      vi.resetModules()
+    }
   })
 
   test('transitionScopedMasteryRecord supports v1 and v2, enforces readinessAttemptId invariants, and persists remedial/prior-instruction pins', async () => {
@@ -774,7 +843,45 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
         ...EPOCH_PIN,
         epochId: 'different-epoch-id',
       }
+
+      // Symmetric baseline/treatment epoch isolation: treatment teachingEpochPin is rejected on unstamped baseline parents.
+      await expect(registerProtectedWorkLink(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: g.learningVoidId,
+        blueprintRevisionId: g.blueprintRevisionId,
+        workKind: 'admitted_session',
+        teachingEpochPin: EPOCH_PIN,
+        now: NOW + 45,
+      })).rejects.toThrow(/requires symmetric teachingEpochPin and parent teachingExecutionRef/i)
+
+      await expect(registerEarnedObligation(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: g.learningVoidId,
+        blueprintRevisionId: g.blueprintRevisionId,
+        objectiveId: g.objectiveId,
+        obligationKind: 'retained_check',
+        teachingEpochPin: EPOCH_PIN,
+        now: NOW + 45,
+      })).rejects.toThrow(/requires symmetric teachingEpochPin and parent teachingExecutionRef/i)
+
+      // Partial treatment stamping (Void stamped while blueprintRevision is still unstamped baseline) also fails closed.
       await ctx.db.patch(g.learningVoidId, { teachingExecutionRef: EPOCH_PIN })
+      await expect(registerProtectedWorkLink(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: g.learningVoidId,
+        blueprintRevisionId: g.blueprintRevisionId,
+        workKind: 'admitted_session',
+        teachingEpochPin: EPOCH_PIN,
+        now: NOW + 46,
+      })).rejects.toThrow(/blueprint revision requires symmetric teachingEpochPin and parent teachingExecutionRef/i)
+
+      // Stamp the full treatment graph symmetrically before verifying mismatch & unpinned rejections.
+      await ctx.db.patch(g.blueprintRevisionId, { teachingExecutionRef: EPOCH_PIN })
+      await ctx.db.patch(g.studyPlanId, { teachingExecutionRef: EPOCH_PIN })
+      await ctx.db.patch(g.studyPlanRevisionId, { teachingExecutionRef: EPOCH_PIN })
+      await ctx.db.patch(g.studySessionId, { teachingExecutionRef: EPOCH_PIN })
+      await ctx.db.patch(g.sessionContentId, { teachingExecutionRef: EPOCH_PIN })
+
       await expect(registerProtectedWorkLink(ctx, {
         userId: OWNER.tokenIdentifier,
         learningVoidId: g.learningVoidId,
@@ -791,7 +898,7 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
         blueprintRevisionId: g.blueprintRevisionId,
         workKind: 'admitted_session',
         now: NOW + 50,
-      })).rejects.toThrow(/requires a matching teachingEpochPin/i)
+      })).rejects.toThrow(/requires symmetric teachingEpochPin and parent teachingExecutionRef/i)
 
       // A study session stamped with a mismatched teachingExecutionRef is rejected across protected-work and snapshot writes.
       await ctx.db.patch(g.studySessionId, { teachingExecutionRef: mismatchedEpoch })
@@ -1022,10 +1129,10 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
         },
         teachingEpochPin: EPOCH_PIN,
         now: NOW + 576,
-      })).rejects.toThrow(/purged, unaccepted, prohibited, or conflicted source evidence/i)
+      })).rejects.toThrow(/purged, tombstoned, unaccepted, prohibited, or conflicted source evidence/i)
       await ctx.db.patch(g.sourceSnapshotId, { evidencePurgedAt: undefined })
 
-      // Rights-prohibited and conflict-unresolved source snapshots also cannot be admitted as available.
+      // Rights-prohibited, conflict-unresolved, non-user_accepted status, and tombstoned identity cannot be admitted as available.
       await ctx.db.patch(g.sourceSnapshotId, { rightsStatus: 'prohibited' })
       await expect(recordReadinessAdmissionSnapshot(ctx, {
         userId: OWNER.tokenIdentifier,
@@ -1048,7 +1155,7 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
         },
         teachingEpochPin: EPOCH_PIN,
         now: NOW + 576,
-      })).rejects.toThrow(/purged, unaccepted, prohibited, or conflicted source evidence/i)
+      })).rejects.toThrow(/purged, tombstoned, unaccepted, prohibited, or conflicted source evidence/i)
       await ctx.db.patch(g.sourceSnapshotId, { rightsStatus: 'permitted', conflictStatus: 'unresolved' })
       await expect(recordReadinessAdmissionSnapshot(ctx, {
         userId: OWNER.tokenIdentifier,
@@ -1071,8 +1178,102 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
         },
         teachingEpochPin: EPOCH_PIN,
         now: NOW + 576,
-      })).rejects.toThrow(/purged, unaccepted, prohibited, or conflicted source evidence/i)
-      await ctx.db.patch(g.sourceSnapshotId, { conflictStatus: 'clear' })
+      })).rejects.toThrow(/purged, tombstoned, unaccepted, prohibited, or conflicted source evidence/i)
+      await ctx.db.patch(g.sourceSnapshotId, { conflictStatus: 'clear', status: 'evaluated', effectiveStatus: 'user_accepted' })
+      await expect(recordReadinessAdmissionSnapshot(ctx, {
+        userId: OWNER.tokenIdentifier,
+        snapshot: {
+          version: LEARN_V2_READINESS_SNAPSHOT_VERSION,
+          predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+          learningVoidId: g.learningVoidId,
+          blueprintRevisionId: g.blueprintRevisionId,
+          blueprintRecordRevision: 1,
+          studyPlanRevisionId: g.studyPlanRevisionId,
+          studySessionId: g.studySessionId,
+          primaryObjectiveId: g.objectiveId,
+          sessionContentId: g.sessionContentId,
+          contentRevision: 1,
+          graphDigest: DIGEST_B,
+          observedAncestors: [],
+          sourceSnapshotIds: [g.sourceSnapshotId],
+          evidenceStatus: 'available',
+          admittedAt: NOW + 576,
+        },
+        teachingEpochPin: EPOCH_PIN,
+        now: NOW + 576,
+      })).rejects.toThrow(/purged, tombstoned, unaccepted, prohibited, or conflicted source evidence/i)
+      await ctx.db.patch(g.sourceSnapshotId, { status: 'user_accepted', effectiveStatus: 'user_accepted' })
+      await ctx.db.patch(g.sourceIdentityId, { tombstonedAt: NOW + 576 })
+      await expect(recordReadinessAdmissionSnapshot(ctx, {
+        userId: OWNER.tokenIdentifier,
+        snapshot: {
+          version: LEARN_V2_READINESS_SNAPSHOT_VERSION,
+          predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+          learningVoidId: g.learningVoidId,
+          blueprintRevisionId: g.blueprintRevisionId,
+          blueprintRecordRevision: 1,
+          studyPlanRevisionId: g.studyPlanRevisionId,
+          studySessionId: g.studySessionId,
+          primaryObjectiveId: g.objectiveId,
+          sessionContentId: g.sessionContentId,
+          contentRevision: 1,
+          graphDigest: DIGEST_B,
+          observedAncestors: [],
+          sourceSnapshotIds: [g.sourceSnapshotId],
+          evidenceStatus: 'available',
+          admittedAt: NOW + 576,
+        },
+        teachingEpochPin: EPOCH_PIN,
+        now: NOW + 576,
+      })).rejects.toThrow(/purged, tombstoned, unaccepted, prohibited, or conflicted source evidence/i)
+      await ctx.db.patch(g.sourceIdentityId, { tombstonedAt: undefined })
+
+      // Mismatched blueprintRecordRevision or contentRevision is rejected.
+      await expect(recordReadinessAdmissionSnapshot(ctx, {
+        userId: OWNER.tokenIdentifier,
+        snapshot: {
+          version: LEARN_V2_READINESS_SNAPSHOT_VERSION,
+          predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+          learningVoidId: g.learningVoidId,
+          blueprintRevisionId: g.blueprintRevisionId,
+          blueprintRecordRevision: 99,
+          studyPlanRevisionId: g.studyPlanRevisionId,
+          studySessionId: g.studySessionId,
+          primaryObjectiveId: g.objectiveId,
+          sessionContentId: g.sessionContentId,
+          contentRevision: 1,
+          graphDigest: DIGEST_B,
+          observedAncestors: [],
+          sourceSnapshotIds: [g.sourceSnapshotId],
+          evidenceStatus: 'available',
+          admittedAt: NOW + 576,
+        },
+        teachingEpochPin: EPOCH_PIN,
+        now: NOW + 576,
+      })).rejects.toThrow(/blueprintRecordRevision does not match/i)
+
+      await expect(recordReadinessAdmissionSnapshot(ctx, {
+        userId: OWNER.tokenIdentifier,
+        snapshot: {
+          version: LEARN_V2_READINESS_SNAPSHOT_VERSION,
+          predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+          learningVoidId: g.learningVoidId,
+          blueprintRevisionId: g.blueprintRevisionId,
+          blueprintRecordRevision: 1,
+          studyPlanRevisionId: g.studyPlanRevisionId,
+          studySessionId: g.studySessionId,
+          primaryObjectiveId: g.objectiveId,
+          sessionContentId: g.sessionContentId,
+          contentRevision: 99,
+          graphDigest: DIGEST_B,
+          observedAncestors: [],
+          sourceSnapshotIds: [g.sourceSnapshotId],
+          evidenceStatus: 'available',
+          admittedAt: NOW + 576,
+        },
+        teachingEpochPin: EPOCH_PIN,
+        now: NOW + 576,
+      })).rejects.toThrow(/contentRevision does not match/i)
 
       // Readiness admission snapshot also rejects a session with a mismatched teachingExecutionRef.
       await ctx.db.patch(g.studySessionId, { teachingExecutionRef: mismatchedEpoch })
@@ -1100,6 +1301,83 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
       })).rejects.toThrow(/study session teachingEpochPin does not match parent/i)
       await ctx.db.patch(g.studySessionId, { teachingExecutionRef: EPOCH_PIN })
 
+      // Primary objective or duplicate ancestors in observedAncestors are rejected.
+      const ancestorObjectiveId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: g.blueprintRevisionId,
+        order: 1,
+        title: 'Ancestor objective',
+      })
+      const unstampedProofAttemptId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: g.blueprintRevisionId,
+        objectiveId: ancestorObjectiveId,
+        kind: 'independent_application',
+        attemptedAt: NOW + 576,
+        idempotencyKey: 'unstamped-ancestor-proof-1',
+        serverScorePercent: 90,
+        usedHint: false,
+        usedReveal: false,
+      })
+      await expect(recordReadinessAdmissionSnapshot(ctx, {
+        userId: OWNER.tokenIdentifier,
+        snapshot: {
+          version: LEARN_V2_READINESS_SNAPSHOT_VERSION,
+          predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+          learningVoidId: g.learningVoidId,
+          blueprintRevisionId: g.blueprintRevisionId,
+          blueprintRecordRevision: 1,
+          studyPlanRevisionId: g.studyPlanRevisionId,
+          studySessionId: g.studySessionId,
+          primaryObjectiveId: g.objectiveId,
+          sessionContentId: g.sessionContentId,
+          contentRevision: 1,
+          graphDigest: DIGEST_B,
+          observedAncestors: [{
+            objectiveId: g.objectiveId,
+            state: 'independent',
+            recordRevision: 1,
+            proofAttemptId: unstampedProofAttemptId,
+            proofRevision: 1,
+          }],
+          sourceSnapshotIds: [g.sourceSnapshotId],
+          evidenceStatus: 'available',
+          admittedAt: NOW + 577,
+        },
+        teachingEpochPin: EPOCH_PIN,
+        now: NOW + 577,
+      })).rejects.toThrow(/primary objective cannot appear/i)
+
+      // Treatment snapshot referencing an unstamped baseline proof attempt is rejected symmetrically.
+      await expect(recordReadinessAdmissionSnapshot(ctx, {
+        userId: OWNER.tokenIdentifier,
+        snapshot: {
+          version: LEARN_V2_READINESS_SNAPSHOT_VERSION,
+          predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+          learningVoidId: g.learningVoidId,
+          blueprintRevisionId: g.blueprintRevisionId,
+          blueprintRecordRevision: 1,
+          studyPlanRevisionId: g.studyPlanRevisionId,
+          studySessionId: g.studySessionId,
+          primaryObjectiveId: g.objectiveId,
+          sessionContentId: g.sessionContentId,
+          contentRevision: 1,
+          graphDigest: DIGEST_B,
+          observedAncestors: [{
+            objectiveId: ancestorObjectiveId,
+            state: 'independent',
+            recordRevision: 1,
+            proofAttemptId: unstampedProofAttemptId,
+            proofRevision: 1,
+          }],
+          sourceSnapshotIds: [g.sourceSnapshotId],
+          evidenceStatus: 'available',
+          admittedAt: NOW + 577,
+        },
+        teachingEpochPin: EPOCH_PIN,
+        now: NOW + 577,
+      })).rejects.toThrow(/proof attempt requires symmetric teachingEpochPin and parent teachingExecutionRef/i)
+
       const foreignProofAttemptId = await ctx.db.insert('masteryAttempts', {
         userId: OWNER.tokenIdentifier,
         blueprintRevisionId: other.blueprintRevisionId,
@@ -1126,7 +1404,7 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
           contentRevision: 1,
           graphDigest: DIGEST_B,
           observedAncestors: [{
-            objectiveId: g.objectiveId,
+            objectiveId: ancestorObjectiveId,
             state: 'independent',
             recordRevision: 1,
             proofAttemptId: foreignProofAttemptId,
@@ -1293,7 +1571,7 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
         now: NOW + 120,
       })).rejects.toThrow(/assessment opportunity does not match the scoped assignment/i)
 
-      // Matching assignmentId + assessmentOpportunityId succeeds.
+      // Matching assignmentId + assessmentOpportunityId succeeds, and materializeEarnedObligation rejects mismatched opportunity.assignmentId.
       const matchedObligation = await registerEarnedObligation(ctx, {
         userId: OWNER.tokenIdentifier,
         learningVoidId: m.learningVoidId,
@@ -1305,14 +1583,169 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
         now: NOW + 130,
       })
       expect(matchedObligation.obligationId).toBeDefined()
+
+      const secondAssignmentOpportunityId = await ctx.db.insert('learnAssessmentOpportunities', {
+        ...oppFields,
+        assignmentId: secondAssignmentId,
+        delayedCheckId: 'fixture-opportunity-other-assignment',
+      })
+      await expect(materializeEarnedObligation(ctx, {
+        userId: OWNER.tokenIdentifier,
+        obligationId: matchedObligation.obligationId,
+        assessmentOpportunityId: secondAssignmentOpportunityId,
+        now: NOW + 135,
+      })).rejects.toThrow(/assessment opportunity does not match the scoped assignment/i)
+
+      const materialized = await materializeEarnedObligation(ctx, {
+        userId: OWNER.tokenIdentifier,
+        obligationId: matchedObligation.obligationId,
+        assessmentOpportunityId: m.rows.learnAssessmentOpportunities,
+        now: NOW + 140,
+      })
+      expect(materialized.obligationId).toBe(matchedObligation.obligationId)
     })
+  })
+
+  test('compact-state studySessions round-trip all 6 D2 fields through learnSessionStates and export safe workload metadata only', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'false')
+    const t = convexTest(schema, modules)
+    const g = await seedVoidGraph(t, OWNER.tokenIdentifier, 'compact-sessions')
+
+    const { compactD2SessionId, compactOrdinarySessionId, proofAttemptId, readinessSnapshotId } = await t.run(async (ctx) => {
+      const proofAttemptId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: g.blueprintRevisionId,
+        objectiveId: g.objectiveId,
+        kind: 'calibration',
+        attemptedAt: NOW,
+        idempotencyKey: 'compact-session-cal-proof',
+        serverScorePercent: 90,
+        usedHint: false,
+        usedReveal: false,
+      })
+      const snap = await recordReadinessAdmissionSnapshot(ctx, {
+        userId: OWNER.tokenIdentifier,
+        snapshot: {
+          version: LEARN_V2_READINESS_SNAPSHOT_VERSION,
+          predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+          learningVoidId: g.learningVoidId,
+          blueprintRevisionId: g.blueprintRevisionId,
+          blueprintRecordRevision: 1,
+          studyPlanRevisionId: g.studyPlanRevisionId,
+          studySessionId: g.studySessionId,
+          primaryObjectiveId: g.objectiveId,
+          sessionContentId: g.sessionContentId,
+          contentRevision: 1,
+          graphDigest: DIGEST_A,
+          observedAncestors: [],
+          sourceSnapshotIds: [g.sourceSnapshotId],
+          evidenceStatus: 'available',
+          admittedAt: NOW + 10,
+        },
+        now: NOW + 10,
+      })
+
+      // 1. Compact-state session with all 6 D2 fields promoted via promoteLearnSession and patched via patchLearnSession.
+      const compactD2SessionId = await insertLearnSession(ctx, {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: g.studyPlanRevisionId,
+        primaryObjectiveId: g.objectiveId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: NOW + 1_000,
+        scheduledEndAt: NOW + 1_900_000,
+        schedulerVersion: LEARN_DELAYED_DELIVERY_VERSION,
+        effectiveDurationMinutes: 15,
+        originalEstimatedMinutes: 90,
+        workloadTreatment: 'calibration_compact',
+        workloadProofAttemptId: proofAttemptId,
+        workloadExpiresAt: NOW + 30 * 86_400_000,
+        readinessSnapshotId: snap.snapshotId,
+      })
+      const insertedD2 = (await ctx.db.get(compactD2SessionId))!
+      await promoteLearnSession(ctx, insertedD2)
+
+      // Patching compact-state session preserves existing D2 fields and updates patched ones.
+      await patchLearnSession(ctx, compactD2SessionId, {
+        status: 'ready',
+        revision: 2,
+        effectiveDurationMinutes: 75,
+        workloadTreatment: 'standard',
+      })
+
+      const rawD2 = (await ctx.db.get(compactD2SessionId))!
+      expect(rawD2.hasCompactState).toBe(true)
+      const hydratedD2 = await readLearnSessionFromOriginal(ctx, rawD2)
+      expect(hydratedD2).toMatchObject({
+        _id: compactD2SessionId,
+        hasCompactState: true,
+        status: 'ready',
+        revision: 2,
+        effectiveDurationMinutes: 75,
+        originalEstimatedMinutes: 90,
+        workloadTreatment: 'standard',
+        workloadProofAttemptId: proofAttemptId,
+        workloadExpiresAt: NOW + 30 * 86_400_000,
+        readinessSnapshotId: snap.snapshotId,
+      })
+
+      // 2. Ordinary compact-state session without D2 fields omits all 6 keys.
+      const compactOrdinarySessionId = await insertLearnSession(ctx, {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: g.studyPlanRevisionId,
+        primaryObjectiveId: g.objectiveId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: NOW + 2_000,
+        schedulerVersion: LEARN_DELAYED_DELIVERY_VERSION,
+      })
+      const insertedOrdinary = (await ctx.db.get(compactOrdinarySessionId))!
+      await promoteLearnSession(ctx, insertedOrdinary)
+      const rawOrdinary = (await ctx.db.get(compactOrdinarySessionId))!
+      const hydratedOrdinary = await readLearnSessionFromOriginal(ctx, rawOrdinary)
+      expect(hydratedOrdinary).toMatchObject({ _id: compactOrdinarySessionId, hasCompactState: true, status: 'planned' })
+      expect(hydratedOrdinary).not.toHaveProperty('effectiveDurationMinutes')
+      expect(hydratedOrdinary).not.toHaveProperty('originalEstimatedMinutes')
+      expect(hydratedOrdinary).not.toHaveProperty('workloadTreatment')
+      expect(hydratedOrdinary).not.toHaveProperty('workloadProofAttemptId')
+      expect(hydratedOrdinary).not.toHaveProperty('workloadExpiresAt')
+      expect(hydratedOrdinary).not.toHaveProperty('readinessSnapshotId')
+
+      return { compactD2SessionId, compactOrdinarySessionId, proofAttemptId, readinessSnapshotId: snap.snapshotId }
+    })
+
+    // Personal data export projects safe workload metadata from compact learnSessionStates and withholds internal pointers.
+    const authId = await authorizeExport(t.withIdentity(OWNER))
+    const exported = await t.withIdentity(OWNER).query(api.dataExport.getUserDataPage, {
+      collection: 'studySessions',
+      authorizationId: authId,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    const exportedD2 = exported.page.find((row: Record<string, unknown>) => row._id === compactD2SessionId) as Record<string, unknown> | undefined
+    const exportedOrdinary = exported.page.find((row: Record<string, unknown>) => row._id === compactOrdinarySessionId) as Record<string, unknown> | undefined
+    expect(exportedD2).toMatchObject({
+      _id: compactD2SessionId,
+      effectiveDurationMinutes: 75,
+      originalEstimatedMinutes: 90,
+      workloadTreatment: 'standard',
+    })
+    expect(exportedD2).not.toHaveProperty('workloadProofAttemptId')
+    expect(exportedD2).not.toHaveProperty('workloadExpiresAt')
+    expect(exportedD2).not.toHaveProperty('readinessSnapshotId')
+    expect(JSON.stringify(exportedD2)).not.toContain(proofAttemptId)
+    expect(JSON.stringify(exportedD2)).not.toContain(readinessSnapshotId)
+
+    expect(exportedOrdinary).toMatchObject({ _id: compactOrdinarySessionId, status: 'planned' })
+    expect(exportedOrdinary).not.toHaveProperty('effectiveDurationMinutes')
+    expect(exportedOrdinary).not.toHaveProperty('originalEstimatedMinutes')
+    expect(exportedOrdinary).not.toHaveProperty('workloadTreatment')
   })
 
   test('exports safe metadata only (withholding epoch pins/digests/hashes), invalidates readiness snapshots on source purge, and cleans up in bounded batches of 8 for Void and account deletion', async () => {
     vi.stubEnv('LEARN_V2_ENABLED', 'false')
     const t = convexTest(schema, modules)
-    const ownerGraph = await seedVoidGraph(t, OWNER.tokenIdentifier, 'owner')
-    const foreignGraph = await seedVoidGraph(t, FOREIGN.tokenIdentifier, 'foreign')
+    const ownerGraph = await seedVoidGraph(t, OWNER.tokenIdentifier, 'owner', EPOCH_PIN)
+    const foreignGraph = await seedVoidGraph(t, FOREIGN.tokenIdentifier, 'foreign', EPOCH_PIN)
 
     // Ordinary user with no progression records gets zero progressionCollections metadata.
     const foreignMetaBefore = await t.withIdentity(FOREIGN).query(api.dataExport.getExportMetadata, {})

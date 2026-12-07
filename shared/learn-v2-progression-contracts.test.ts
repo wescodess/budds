@@ -302,6 +302,18 @@ describe('D2 mastery transition v2 and v1 replay preservation', () => {
 
     expect(() => parseLearnMasteryRemedialCause({
       ...cause,
+      kind: 'guided_application_failure',
+      assisted: false,
+    })).toThrow(/must be marked assisted/i)
+
+    expect(parseLearnMasteryRemedialCause({
+      ...cause,
+      kind: 'guided_application_failure',
+      assisted: true,
+    }).kind).toBe('guided_application_failure')
+
+    expect(() => parseLearnMasteryRemedialCause({
+      ...cause,
       unexpected: 'nope',
     })).toThrow()
 
@@ -576,9 +588,9 @@ describe('D2 prerequisite readiness predicate (#368)', () => {
       graphReasonCodes: ['proof_limit_exceeded'],
     })
 
-    // Bounded admission snapshot rejects >14 ancestors or unknown fields.
-    expect(() => learnReadinessAdmissionSnapshotSchema.parse({
-      version: 'learn-v2.readiness-snapshot.v1',
+    // Bounded admission snapshot rejects >14 ancestors, duplicate ancestors, primaryObjectiveId in observedAncestors, or unknown fields.
+    const validAdmissionSnapshot = {
+      version: 'learn-v2.readiness-snapshot.v1' as const,
       predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
       learningVoidId: VOID_ID,
       blueprintRevisionId: BP_ID,
@@ -589,6 +601,20 @@ describe('D2 prerequisite readiness predicate (#368)', () => {
       sessionContentId: CONTENT_ID,
       contentRevision: 1,
       graphDigest: DIGEST_A,
+      observedAncestors: [{
+        objectiveId: objId('obj_a'),
+        state: 'independent' as const,
+        recordRevision: 1,
+        proofAttemptId: attemptId('att_a'),
+        proofRevision: 1,
+      }],
+      sourceSnapshotIds: [],
+      evidenceStatus: 'available' as const,
+      admittedAt: 1_800_000_000_000,
+    }
+    expect(learnReadinessAdmissionSnapshotSchema.parse(validAdmissionSnapshot).observedAncestors).toHaveLength(1)
+    expect(() => learnReadinessAdmissionSnapshotSchema.parse({
+      ...validAdmissionSnapshot,
       observedAncestors: Array.from({ length: 15 }, (_, index) => ({
         objectiveId: objId(`obj_${index}`),
         state: 'independent' as const,
@@ -596,10 +622,20 @@ describe('D2 prerequisite readiness predicate (#368)', () => {
         proofAttemptId: attemptId(`att_${index}`),
         proofRevision: 1,
       })),
-      sourceSnapshotIds: [],
-      evidenceStatus: 'available',
-      admittedAt: 1_800_000_000_000,
     })).toThrow()
+    expect(() => learnReadinessAdmissionSnapshotSchema.parse({
+      ...validAdmissionSnapshot,
+      observedAncestors: [
+        { objectiveId: objId('obj_a'), state: 'independent' as const, recordRevision: 1, proofAttemptId: attemptId('att_a'), proofRevision: 1 },
+        { objectiveId: objId('obj_a'), state: 'independent' as const, recordRevision: 1, proofAttemptId: attemptId('att_a'), proofRevision: 1 },
+      ],
+    })).toThrow(/duplicate observed ancestor/i)
+    expect(() => learnReadinessAdmissionSnapshotSchema.parse({
+      ...validAdmissionSnapshot,
+      observedAncestors: [
+        { objectiveId: objId('obj_b'), state: 'independent' as const, recordRevision: 1, proofAttemptId: attemptId('att_b'), proofRevision: 1 },
+      ],
+    })).toThrow(/primary objective cannot appear/i)
   })
 })
 

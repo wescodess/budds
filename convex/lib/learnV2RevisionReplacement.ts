@@ -76,12 +76,14 @@ export type PhaseDProgressionUnavailable = {
 }
 
 // Authoritative default-off gate for Phase D progression capabilities.
-// Never returns a successful stub when epochs or admission controls are off.
+// Matches D1's master kill-switch: phaseDAdmission gates ALL surfaces, and
+// Canvas additionally requires phaseDCanvasAdmission.
 export function isPhaseDProgressionEnabled(flow: 'today' | 'canvas' = 'today'): boolean {
   if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) return false
+  if (LEARN_TEACHING_ADMISSION_CONTROLS.phaseDAdmission !== true) return false
   return flow === 'canvas'
     ? LEARN_TEACHING_ADMISSION_CONTROLS.phaseDCanvasAdmission === true
-    : LEARN_TEACHING_ADMISSION_CONTROLS.phaseDAdmission === true
+    : true
 }
 
 export function isAnyPhaseDProgressionEnabled(): boolean {
@@ -160,9 +162,9 @@ function assertTeachingEpochPinMatchesParent(
   parentRef: LearnTeachingExecutionRef | undefined,
   label: string,
 ) {
-  if (!parentRef) return
-  if (!pin) {
-    throw new Error(`${label} requires a matching teachingEpochPin for parent teachingExecutionRef`)
+  if (!pin && !parentRef) return
+  if (!pin || !parentRef) {
+    throw new Error(`${label} requires symmetric teachingEpochPin and parent teachingExecutionRef`)
   }
   if (
     pin.version !== parentRef.version
@@ -709,6 +711,13 @@ export async function materializeEarnedObligation(
       'Materialized earned obligation',
       { blueprintRevisionId: obligation.blueprintRevisionId, objectiveId: obligation.objectiveId },
     )
+    if (
+      obligation.assignmentId !== undefined
+      && opportunity.assignmentId !== undefined
+      && opportunity.assignmentId !== obligation.assignmentId
+    ) {
+      throw new Error('Materialized earned obligation assessment opportunity does not match the scoped assignment')
+    }
     assertTeachingEpochPinMatchesParent(obligation.teachingEpochPin, opportunity.teachingExecutionRef, 'Materialized earned obligation assessment opportunity')
   }
   if (input.studySessionId) {
@@ -826,6 +835,9 @@ export async function recordReadinessAdmissionSnapshot(
     input.snapshot.blueprintRevisionId,
     'Readiness admission snapshot',
   )
+  if (parsed.blueprintRecordRevision !== blueprintRevision.recordRevision) {
+    throw new Error('Readiness admission snapshot blueprintRecordRevision does not match the stored blueprint revision')
+  }
   const planRevision = await requireScopedStudyPlanRevision(
     ctx,
     input.userId,
@@ -865,6 +877,9 @@ export async function recordReadinessAdmissionSnapshot(
   ) {
     throw new Error('Readiness admission snapshot session content does not match the scoped session lineage')
   }
+  if (parsed.contentRevision !== sessionContent.revision) {
+    throw new Error('Readiness admission snapshot contentRevision does not match the stored session content revision')
+  }
 
   assertTeachingEpochPinMatchesParent(input.teachingEpochPin, learningVoid.teachingExecutionRef, 'Readiness admission snapshot Learning Void')
   assertTeachingEpochPinMatchesParent(input.teachingEpochPin, blueprintRevision.teachingExecutionRef, 'Readiness admission snapshot blueprint revision')
@@ -872,7 +887,15 @@ export async function recordReadinessAdmissionSnapshot(
   assertTeachingEpochPinMatchesParent(input.teachingEpochPin, studySession.teachingExecutionRef, 'Readiness admission snapshot study session')
   assertTeachingEpochPinMatchesParent(input.teachingEpochPin, sessionContent.teachingExecutionRef, 'Readiness admission snapshot session content')
 
+  const seenAncestorObjectiveIds = new Set<string>()
   for (const ancestor of input.snapshot.observedAncestors) {
+    if (ancestor.objectiveId === input.snapshot.primaryObjectiveId) {
+      throw new Error('Readiness admission snapshot primary objective cannot appear in observedAncestors')
+    }
+    if (seenAncestorObjectiveIds.has(ancestor.objectiveId)) {
+      throw new Error('Readiness admission snapshot contains duplicate observed ancestor objective IDs')
+    }
+    seenAncestorObjectiveIds.add(ancestor.objectiveId)
     const [ancestorObjective, proofAttempt] = await Promise.all([
       ctx.db.get(ancestor.objectiveId),
       ctx.db.get(ancestor.proofAttemptId),
@@ -900,17 +923,22 @@ export async function recordReadinessAdmissionSnapshot(
     if (!sourceSnapshot || sourceSnapshot.userId !== input.userId || sourceSnapshot.learningVoidId !== input.snapshot.learningVoidId) {
       throw new Error('Readiness admission snapshot references a foreign source snapshot')
     }
-    const effectiveSourceStatus = sourceSnapshot.effectiveStatus ?? sourceSnapshot.status
-    if (
-      parsed.evidenceStatus === 'available'
-      && (
+    if (parsed.evidenceStatus === 'available') {
+      const effectiveSourceStatus = sourceSnapshot.effectiveStatus ?? sourceSnapshot.status
+      const sourceIdentity = await ctx.db.get(sourceSnapshot.sourceIdentityId)
+      if (
         sourceSnapshot.evidencePurgedAt !== undefined
+        || sourceSnapshot.status !== 'user_accepted'
         || effectiveSourceStatus !== 'user_accepted'
         || sourceSnapshot.rightsStatus === 'prohibited'
         || sourceSnapshot.conflictStatus === 'unresolved'
-      )
-    ) {
-      throw new Error('Readiness admission snapshot cannot mark purged, unaccepted, prohibited, or conflicted source evidence as available')
+        || !sourceIdentity
+        || sourceIdentity.userId !== input.userId
+        || sourceIdentity.learningVoidId !== input.snapshot.learningVoidId
+        || sourceIdentity.tombstonedAt !== undefined
+      ) {
+        throw new Error('Readiness admission snapshot cannot mark purged, tombstoned, unaccepted, prohibited, or conflicted source evidence as available')
+      }
     }
     if (!sourceSnapshot.hasReadinessSnapshots) {
       await ctx.db.patch(sourceSnapshot._id, { hasReadinessSnapshots: true })

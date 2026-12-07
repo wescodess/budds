@@ -232,12 +232,16 @@ export const learnReadinessAdmissionSnapshotSchema = z.strictObject({
   sessionContentId: learnIdSchema<'sessionContent'>(),
   contentRevision: learnRevisionSchema,
   graphDigest: learnDigestSchema,
-  observedAncestors: z.array(learnReadinessObservedAncestorSchema).max(LEARN_V2_PREREQUISITE_LIMITS.maximumAncestors),
+  observedAncestors: z.array(learnReadinessObservedAncestorSchema).max(LEARN_V2_PREREQUISITE_LIMITS.maximumAncestors)
+    .refine(values => new Set(values.map(entry => entry.objectiveId)).size === values.length, 'Duplicate observed ancestor objective IDs'),
   sourceSnapshotIds: z.array(learnIdSchema<'learnSourceSnapshots'>()).max(LEARN_V2_PREREQUISITE_LIMITS.maximumSourceSnapshotsPerProof)
     .refine(values => new Set(values).size === values.length, 'Duplicate source snapshot IDs'),
   evidenceStatus: z.enum(['available', 'evidence_unavailable']),
   admittedAt: learnTimestampSchema,
-})
+}).refine(
+  snapshot => !snapshot.observedAncestors.some(entry => entry.objectiveId === snapshot.primaryObjectiveId),
+  'Primary objective cannot appear in observedAncestors',
+)
 
 export type LearnPrerequisiteReadinessInput = z.input<typeof learnPrerequisiteReadinessInputSchema>
 export type LearnPrerequisiteReadinessResult = z.infer<typeof learnPrerequisiteReadinessResultSchema>

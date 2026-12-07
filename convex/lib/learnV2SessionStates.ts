@@ -33,6 +33,9 @@ function stateFields(row: SessionFields, sessionId: Session['_id'], sessionCreat
     assistanceRevision: row.assistanceRevision, missedAt: row.missedAt, placementKind: row.placementKind, offsetMinutes: row.offsetMinutes,
     placementId: bounded(row.placementId, 256), timezone: bounded(row.timezone), schedulingPriority: bounded(row.schedulingPriority),
     schedulerVersion: bounded(row.schedulerVersion), auditReasonCode: bounded(row.auditReasonCode),
+    effectiveDurationMinutes: row.effectiveDurationMinutes, originalEstimatedMinutes: row.originalEstimatedMinutes,
+    workloadTreatment: row.workloadTreatment, workloadProofAttemptId: row.workloadProofAttemptId,
+    workloadExpiresAt: row.workloadExpiresAt, readinessSnapshotId: row.readinessSnapshotId,
     teachingExecutionRef: row.teachingExecutionRef,
   }
   const definedFields = Object.fromEntries(Object.entries(state).flatMap(([key, value]) => value === undefined ? [] : [[key, value] as const]))
