@@ -543,8 +543,11 @@ async function hasOpenTestOnlyCheck(
     }
   }
   const openOpportunities = await ctx.db.query('learnAssessmentOpportunities')
-    .withIndex('by_owner_pilot_phase_closeAt', q =>
-      q.eq('userId', userId).eq('pilotScoped', pilotScoped).eq('phase', 'test_open'))
+    .withIndex('by_userId_pilotScoped_phase_pilotLearnerCancelledAt_closeAt', q =>
+      q.eq('userId', userId)
+        .eq('pilotScoped', pilotScoped)
+        .eq('phase', 'test_open')
+        .eq('pilotLearnerCancelledAt', undefined))
     .take(MAX_OPEN_TEST_ONLY_READ + 1)
   if (openOpportunities.length > MAX_OPEN_TEST_ONLY_READ) {
     return { blocked: true, opportunity: null, reasonCode: 'open_check_scan_overflow' }
@@ -566,6 +569,8 @@ async function inspectSessionApplications(
   ctx: ReadCtx,
   userId: string,
   studySessionId: Id<'studySessions'>,
+  pilotScoped: true | undefined,
+  teachingRef: StoredLearnTeachingExecutionRef | undefined,
 ): Promise<{
   overflow: boolean
   openOrdinary: Doc<'learnAssessmentOpportunities'> | null
@@ -582,6 +587,8 @@ async function inspectSessionApplications(
   let sealedOrdinary: Doc<'learnAssessmentOpportunities'> | null = null
   for (const row of rows) {
     if (row.purpose.kind !== 'independent_application') continue
+    if (row.pilotScoped !== pilotScoped) continue
+    if (!sameStoredTeachingRef(teachingRef, row.teachingExecutionRef)) continue
     if (row.submissionId !== undefined) {
       sealedOrdinary ??= row
     }
@@ -596,16 +603,20 @@ async function hasGrantedOpportunityAssistance(
   ctx: ReadCtx,
   userId: string,
   opportunity: Doc<'learnAssessmentOpportunities'>,
+  teachingRef: StoredLearnTeachingExecutionRef | undefined,
 ): Promise<boolean> {
   const exposures = await ctx.db.query('learnAssessmentExposures')
     .withIndex('by_userId_and_assessmentOpportunityId_and_status', q =>
       q.eq('userId', userId).eq('assessmentOpportunityId', opportunity._id).eq('status', 'granted'))
     .take(MAX_OPPORTUNITY_EXPOSURES_READ + 1)
   if (exposures.length > MAX_OPPORTUNITY_EXPOSURES_READ) return false
+  const oppPilotScoped = hasStoredPilotScope(opportunity)
   return exposures.some(exposure =>
     exposure._id !== opportunity.deliveryGrantId
     && exposure.purpose !== 'assistance_requested_denied'
-    && ['teaching', 'practice', 'feedback'].includes(exposure.purpose),
+    && ['teaching', 'practice', 'feedback'].includes(exposure.purpose)
+    && hasStoredPilotScope(exposure) === oppPilotScoped
+    && sameStoredTeachingRef(teachingRef, exposure.teachingExecutionRef),
   )
 }
 
@@ -981,6 +992,9 @@ async function verifyRetrievalTargetAuthority(
       || priorExposure.userId !== userId
       || priorExposure.learningVoidId !== input.voidRow._id
       || priorExposure.objectiveId !== link.objectiveId
+      || priorExposure.studySessionId === input.session._id
+      || priorExposure._id === input.slot.deliveryExposureId
+      || (priorExposure.blueprintRevisionId !== undefined && priorExposure.blueprintRevisionId !== input.blueprint._id)
       || !['granted', 'acknowledged', 'known'].includes(priorExposure.status)
       || !['teaching', 'practice', 'feedback'].includes(priorExposure.purpose)
       || priorExposure.serverTime >= input.slot.createdAt
@@ -1121,6 +1135,42 @@ export async function evaluatePreApplicationFormativeReadiness(
   }
 }
 
+async function collectLiveAcceptedFormativeSlotIds(
+  ctx: ReadCtx,
+  userId: string,
+  slotsByStage: ReadonlyMap<LearnV2FormativeStage, Doc<'learnResponseSlots'>[]>,
+  teachingRef: StoredLearnTeachingExecutionRef | undefined,
+): Promise<Set<Id<'learnResponseSlots'>>> {
+  const liveIds = new Set<Id<'learnResponseSlots'>>()
+  for (const stageSlots of slotsByStage.values()) {
+    for (const slot of stageSlots) {
+      if (
+        slot.status !== 'accepted'
+        || !slot.submissionId
+        || slot.evidenceStatus !== 'available'
+        || slot.invalidatedAt !== undefined
+        || !sameStoredTeachingRef(teachingRef, slot.teachingExecutionRef)
+      ) {
+        continue
+      }
+      const response = await ctx.db.get(slot.submissionId)
+      if (
+        !response
+        || response.userId !== userId
+        || !('responseSlotId' in response)
+        || response.responseSlotId !== slot._id
+        || response.evidenceStatus !== 'available'
+        || response.invalidatedAt !== undefined
+        || !sameStoredTeachingRef(teachingRef, response.teachingExecutionRef)
+      ) {
+        continue
+      }
+      liveIds.add(slot._id)
+    }
+  }
+  return liveIds
+}
+
 async function verifyPriorStagesCommittedForStage(
   ctx: ReadCtx,
   userId: string,
@@ -1128,6 +1178,7 @@ async function verifyPriorStagesCommittedForStage(
   session: Doc<'studySessions'>,
   content: Doc<'sessionContent'>,
   blocks: readonly Doc<'sessionContentBlocks'>[],
+  teachingRef: StoredLearnTeachingExecutionRef | undefined,
 ): Promise<{ ok: true } | { ok: false, reasonCode: 'stale_stage_state' | 'retrieval_target_unknown' }> {
   if (stage === 'retrieval') return { ok: true }
   const slots = await loadSessionFormativeSlots(ctx, userId, session._id)
@@ -1154,11 +1205,25 @@ async function verifyPriorStagesCommittedForStage(
       return { ok: false, reasonCode: 'stale_stage_state' }
     }
     for (const priorSlot of priorSlots) {
-      if (priorSlot.status !== 'accepted' || !priorSlot.submissionId) {
+      if (
+        priorSlot.status !== 'accepted'
+        || !priorSlot.submissionId
+        || priorSlot.evidenceStatus !== 'available'
+        || priorSlot.invalidatedAt !== undefined
+        || !sameStoredTeachingRef(teachingRef, priorSlot.teachingExecutionRef)
+      ) {
         return { ok: false, reasonCode: 'stale_stage_state' }
       }
       const response = await ctx.db.get(priorSlot.submissionId)
-      if (!response || response.userId !== userId || response.evidenceStatus !== 'available') {
+      if (
+        !response
+        || response.userId !== userId
+        || !('responseSlotId' in response)
+        || response.responseSlotId !== priorSlot._id
+        || response.evidenceStatus !== 'available'
+        || response.invalidatedAt !== undefined
+        || !sameStoredTeachingRef(teachingRef, response.teachingExecutionRef)
+      ) {
         return { ok: false, reasonCode: 'stale_stage_state' }
       }
     }
@@ -1172,6 +1237,7 @@ function buildCompactStageStateForSession(
   content: Doc<'sessionContent'>,
   blocks: readonly Doc<'sessionContentBlocks'>[],
   slotsByStage: ReadonlyMap<LearnV2FormativeStage, Doc<'learnResponseSlots'>[]>,
+  liveAcceptedSlotIds: ReadonlySet<Id<'learnResponseSlots'>>,
   sealed: boolean,
   activeTestOpen: boolean,
 ): CompactStageState {
@@ -1186,8 +1252,8 @@ function buildCompactStageStateForSession(
     const applies = stageAppliesInSession(stage, content, blocks, slotsByStage)
     if (!applies) return 'na'
     if (!stageSlots.length) return 'pending'
-    const slot = stageSlots[0]!
-    if (slot.status === 'accepted' && slot.submissionId) {
+    const allAcceptedAndLive = stageSlots.every(slot => liveAcceptedSlotIds.has(slot._id))
+    if (allAcceptedAndLive) {
       if (stage === 'teach_back' && !sealed) return 'seal_wait'
       return 'released'
     }
@@ -1542,13 +1608,24 @@ async function findLiveFormativeResponseReceipt(
   ctx: MutationCtx,
   userId: string,
   idempotencyKey: string,
-): Promise<Doc<'learnResponseCommandReceipts'> | null> {
+  teachingRef: StoredLearnTeachingExecutionRef | undefined,
+): Promise<
+  | { status: 'none' }
+  | { status: 'foreign_cohort' }
+  | { status: 'live', receipt: Doc<'learnResponseCommandReceipts'> }
+> {
   const keyHash = await privacyDigest(idempotencyKey)
   const receipt = await ctx.db.query('learnResponseCommandReceipts')
     .withIndex('by_userId_and_idempotencyKeyHash', q => q.eq('userId', userId).eq('idempotencyKeyHash', keyHash))
     .unique()
-  if (!receipt || isExpiredLearnRejectionReceipt(receipt, Date.now())) return null
-  return receipt
+  if (!receipt) return { status: 'none' }
+  if (!sameStoredTeachingRef(teachingRef, receipt.teachingExecutionRef)) {
+    return { status: 'foreign_cohort' }
+  }
+  if (isExpiredLearnRejectionReceipt(receipt, Date.now())) {
+    return { status: 'none' }
+  }
+  return { status: 'live', receipt }
 }
 
 async function saveFormativeRejectionReceipt(
@@ -1559,6 +1636,7 @@ async function saveFormativeRejectionReceipt(
   requestDigest: string,
   reasonCode: ResponseRejectionCode,
   teachingRef: StoredLearnTeachingExecutionRef | undefined,
+  teachingGuard?: AnyTeachingTxGuard,
 ): Promise<LearnResponseReceipt> {
   if (
     !LEARN_MEASUREMENT_CAPABILITIES.responses
@@ -1571,31 +1649,42 @@ async function saveFormativeRejectionReceipt(
   const existing = await ctx.db.query('learnResponseCommandReceipts')
     .withIndex('by_userId_and_idempotencyKeyHash', q => q.eq('userId', userId).eq('idempotencyKeyHash', idempotencyKeyHash))
     .unique()
-  if (!existing) {
-    const now = Date.now()
+  const now = Date.now()
+  if (existing) {
+    if (!sameStoredTeachingRef(teachingRef, existing.teachingExecutionRef)) {
+      if (teachingGuard) throw new LearnTeachingUnavailableError()
+      return rejectedReceipt('unavailable')
+    }
+    if (!isExpiredLearnRejectionReceipt(existing, now)) {
+      return rejectedReceipt(reasonCode)
+    }
     const learningVoid = await ctx.db.get(slot.learningVoidId)
     const pilotScoped = learningVoid && hasStoredPilotScope(learningVoid) ? true : undefined
-    const recent = await ctx.db.query('learnResponseCommandReceipts')
-      .withIndex('by_userId_and_pilotScoped', q =>
-        q.eq('userId', userId).eq('pilotScoped', pilotScoped).gte('_creationTime', now - 60_000))
-      .take(8)
-    if (recent.length < 8) {
-      if (pilotScoped) ctx = await withPilotMembership(ctx, userId, slot.learningVoidId)
-      await ctx.db.insert('learnResponseCommandReceipts', {
-        userId,
-        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-        createdAt: now,
-        learningVoidId: slot.learningVoidId,
-        ...(slot.contextPins.kind === 'session' && slot.contextPins.canvas ? { threadId: slot.contextPins.canvas.threadId } : {}),
-        idempotencyKeyHash,
-        requestDigest,
-        commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
-        target: { responseSlotId: slot._id },
-        result: { kind: 'rejected', reasonCode },
-        expiresAt: now + REJECTION_RETENTION_MS,
-        ...(teachingRef ? { teachingExecutionRef: teachingRef } : {}),
-      })
-    }
+    const deleteCtx = pilotScoped ? await withPilotMembership(ctx, userId, slot.learningVoidId) : ctx
+    await deleteCtx.db.delete(existing._id)
+  }
+  const learningVoid = await ctx.db.get(slot.learningVoidId)
+  const pilotScoped = learningVoid && hasStoredPilotScope(learningVoid) ? true : undefined
+  const recent = await ctx.db.query('learnResponseCommandReceipts')
+    .withIndex('by_userId_and_pilotScoped', q =>
+      q.eq('userId', userId).eq('pilotScoped', pilotScoped).gte('_creationTime', now - 60_000))
+    .take(8)
+  if (recent.length < 8) {
+    if (pilotScoped) ctx = await withPilotMembership(ctx, userId, slot.learningVoidId)
+    await ctx.db.insert('learnResponseCommandReceipts', {
+      userId,
+      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+      createdAt: now,
+      learningVoidId: slot.learningVoidId,
+      ...(slot.contextPins.kind === 'session' && slot.contextPins.canvas ? { threadId: slot.contextPins.canvas.threadId } : {}),
+      idempotencyKeyHash,
+      requestDigest,
+      commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      target: { responseSlotId: slot._id },
+      result: { kind: 'rejected', reasonCode },
+      expiresAt: now + REJECTION_RETENTION_MS,
+      ...(teachingRef ? { teachingExecutionRef: teachingRef } : {}),
+    })
   }
   return rejectedReceipt(reasonCode)
 }
@@ -1697,23 +1786,47 @@ export async function acceptPhaseDFormativeResponseForOwner(
       if (isPhaseDProgressionEnabled(flow)) {
         const session = await getLearnSession(ctx, opportunityBefore.contextPins.studySessionId)
         const content = await ctx.db.get(opportunityBefore.contextPins.sessionContentId)
-        if (session && content && isProspectivePhaseDSession(session, content)) {
+        if (
+          session
+          && content
+          && isProspectivePhaseDSession(session, content)
+          && hasStoredPilotScope(opportunityBefore) === hasStoredPilotScope(session)
+          && sameStoredTeachingRef(opportunityBefore.teachingExecutionRef, session.teachingExecutionRef)
+          && sameStoredTeachingRef(opportunityBefore.teachingExecutionRef, content.teachingExecutionRef)
+        ) {
           const slots = await loadSessionFormativeSlots(ctx, tokenIdentifier, session._id)
           const acceptedTeachBack = slots?.find(
-            slot => slot.stage === 'teach_back' && slot.status === 'accepted' && slot.submissionId !== undefined,
+            slot =>
+              slot.stage === 'teach_back'
+              && slot.status === 'accepted'
+              && slot.submissionId !== undefined
+              && slot.evidenceStatus === 'available'
+              && slot.invalidatedAt === undefined
+              && sameStoredTeachingRef(opportunityBefore.teachingExecutionRef, slot.teachingExecutionRef),
           )
-          if (acceptedTeachBack && acceptedTeachBack.feedbackEligibleAt === undefined) {
-            const pilotCtx = await withStoredPilotMembership(ctx, { ...opportunityBefore, learningVoidId: opportunityBefore.learningVoidId })
-            await pilotCtx.db.patch(acceptedTeachBack._id, { feedbackEligibleAt: receipt.acceptedAt })
-            if (session.formativeStageState) {
-              await patchLearnSession(pilotCtx, session, {
-                formativeStageState: {
-                  ...session.formativeStageState,
-                  sealed: true,
-                  teachBack: 'released',
-                  stage: 'teach_back',
-                },
-              })
+          if (acceptedTeachBack && acceptedTeachBack.submissionId && acceptedTeachBack.feedbackEligibleAt === undefined) {
+            const tbResponse = await ctx.db.get(acceptedTeachBack.submissionId)
+            if (
+              tbResponse
+              && tbResponse.userId === tokenIdentifier
+              && 'responseSlotId' in tbResponse
+              && tbResponse.responseSlotId === acceptedTeachBack._id
+              && tbResponse.evidenceStatus === 'available'
+              && tbResponse.invalidatedAt === undefined
+              && sameStoredTeachingRef(opportunityBefore.teachingExecutionRef, tbResponse.teachingExecutionRef)
+            ) {
+              const pilotCtx = await withStoredPilotMembership(ctx, { ...opportunityBefore, learningVoidId: opportunityBefore.learningVoidId })
+              await pilotCtx.db.patch(acceptedTeachBack._id, { feedbackEligibleAt: receipt.acceptedAt })
+              if (session.formativeStageState) {
+                await patchLearnSession(pilotCtx, session, {
+                  formativeStageState: {
+                    ...session.formativeStageState,
+                    sealed: true,
+                    teachBack: 'released',
+                    stage: 'teach_back',
+                  },
+                })
+              }
             }
           }
         }
@@ -1763,6 +1876,7 @@ export async function acceptPhaseDFormativeResponseForOwner(
   const { session, blueprint, voidRow, content, teachingRef } = scope
 
   if (!sameStoredTeachingRef(teachingRef, slot.teachingExecutionRef)) {
+    if (teachingGuard) throw new LearnTeachingUnavailableError()
     return rejectedReceipt('unauthorized')
   }
 
@@ -1797,11 +1911,13 @@ export async function acceptPhaseDFormativeResponseForOwner(
   // Replay live idempotency receipts (including blank/oversized rejections without crashing baseAccept's Zod schema)
   // and delegate accepted replays / already-accepted valid slots to Phase C's canonical ledger.
   if (idempotencyKeyValid) {
-    const liveReceipt = await findLiveFormativeResponseReceipt(ctx, tokenIdentifier, input.idempotencyKey)
-    if (liveReceipt) {
-      if (!sameStoredTeachingRef(teachingRef, liveReceipt.teachingExecutionRef)) {
-        return rejectedReceipt('unavailable')
-      }
+    const liveReceiptLookup = await findLiveFormativeResponseReceipt(ctx, tokenIdentifier, input.idempotencyKey, teachingRef)
+    if (liveReceiptLookup.status === 'foreign_cohort') {
+      if (teachingGuard) throw new LearnTeachingUnavailableError()
+      return rejectedReceipt('unavailable')
+    }
+    if (liveReceiptLookup.status === 'live') {
+      const liveReceipt = liveReceiptLookup.receipt
       if (liveReceipt.result.kind === 'rejected') {
         if (liveReceipt.requestDigest === requestDigest) {
           const parsed = learnResponseReceiptSchema.safeParse({
@@ -1828,7 +1944,7 @@ export async function acceptPhaseDFormativeResponseForOwner(
 
   if (textError) {
     if (idempotencyKeyValid) {
-      return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, textError, teachingRef)
+      return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, textError, teachingRef, teachingGuard)
     }
     return rejectedReceipt(textError)
   }
@@ -1837,16 +1953,18 @@ export async function acceptPhaseDFormativeResponseForOwner(
     return await baseAccept(ctx, tokenIdentifier, input, teachingGuard)
   }
 
+  const voidPilotScoped = hasStoredPilotScope(voidRow) ? true : undefined
+
   // Deny formative acceptance while a test-only check is open.
   const activeTestOnly = await hasOpenTestOnlyCheck(
     ctx,
     tokenIdentifier,
     voidRow._id,
     session._id,
-    hasStoredPilotScope(voidRow) ? true : undefined,
+    voidPilotScoped,
   )
   if (activeTestOnly.blocked) {
-    return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, 'unavailable', teachingRef)
+    return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, 'unavailable', teachingRef, teachingGuard)
   }
 
   const blocks = await ctx.db.query('sessionContentBlocks')
@@ -1854,7 +1972,7 @@ export async function acceptPhaseDFormativeResponseForOwner(
       q.eq('userId', tokenIdentifier).eq('sessionContentId', content._id))
     .take(MAX_SESSION_BLOCKS_READ + 1)
   if (!blocks.length || blocks.length > MAX_SESSION_BLOCKS_READ) {
-    return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, 'evidence_unavailable', teachingRef)
+    return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, 'evidence_unavailable', teachingRef, teachingGuard)
   }
 
   const validated = await validateFormativeSlotAndBlocks(ctx, tokenIdentifier, {
@@ -1875,12 +1993,13 @@ export async function acceptPhaseDFormativeResponseForOwner(
       requestDigest,
       mapFormativeReasonToResponseRejection(validated.reasonCode),
       teachingRef,
+      teachingGuard,
     )
   }
 
   if (isBundle) {
     if (validated.stage !== 'teach_back') {
-      return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, 'pins_mismatch', teachingRef)
+      return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, 'pins_mismatch', teachingRef, teachingGuard)
     }
     const appId = (input.application.target as { assessmentOpportunityId: Id<'learnAssessmentOpportunities'> }).assessmentOpportunityId
     const appRow = await ctx.db.get(appId)
@@ -1890,14 +2009,16 @@ export async function acceptPhaseDFormativeResponseForOwner(
       || appRow.purpose.kind !== 'independent_application'
       || appRow.contextPins.kind !== 'session'
       || appRow.contextPins.studySessionId !== session._id
+      || appRow.pilotScoped !== voidPilotScoped
+      || !sameStoredTeachingRef(teachingRef, appRow.teachingExecutionRef)
       || appRow.phase !== 'test_open'
       || appRow.submissionId !== undefined
     ) {
-      return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, 'pins_mismatch', teachingRef)
+      return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, 'pins_mismatch', teachingRef, teachingGuard)
     }
   }
 
-  const prereqCheck = await verifyPriorStagesCommittedForStage(ctx, tokenIdentifier, validated.stage, session, content, blocks)
+  const prereqCheck = await verifyPriorStagesCommittedForStage(ctx, tokenIdentifier, validated.stage, session, content, blocks, teachingRef)
   if (!prereqCheck.ok) {
     return await saveFormativeRejectionReceipt(
       ctx,
@@ -1907,6 +2028,7 @@ export async function acceptPhaseDFormativeResponseForOwner(
       requestDigest,
       mapFormativeReasonToResponseRejection(prereqCheck.reasonCode),
       teachingRef,
+      teachingGuard,
     )
   }
 
@@ -1918,7 +2040,7 @@ export async function acceptPhaseDFormativeResponseForOwner(
 
   // Same-transaction post-acceptance progression: enable guide eligibility and update compact stage state.
   const pilotCtx = await withStoredPilotMembership(ctx, { ...voidRow, learningVoidId: voidRow._id })
-  const apps = await inspectSessionApplications(pilotCtx, tokenIdentifier, session._id)
+  const apps = await inspectSessionApplications(pilotCtx, tokenIdentifier, session._id, voidPilotScoped, teachingRef)
   const applicationSealed = isBundle || apps.sealedOrdinary !== null
 
   if (validated.stage !== 'teach_back' || applicationSealed) {
@@ -1934,11 +2056,13 @@ export async function acceptPhaseDFormativeResponseForOwner(
       list.push(s)
       slotsByStage.set(s.stage, list)
     }
+    const liveAcceptedSlotIds = await collectLiveAcceptedFormativeSlotIds(pilotCtx, tokenIdentifier, slotsByStage, teachingRef)
     const nextCompact = buildCompactStageStateForSession(
       session,
       content,
       blocks,
       slotsByStage,
+      liveAcceptedSlotIds,
       applicationSealed,
       false,
     )
@@ -2030,21 +2154,30 @@ export async function grantFormativeFeedbackForOwner(
     return deny('unauthorized')
   }
 
-  const canvasCheck = await verifyCanvasAccessIfRequired(
-    ctx,
-    userId,
-    content._id,
-    voidRow._id,
-    request.flow,
-    slot.contextPins.canvas,
-    teachingRef,
-    teachingGuard,
-  )
+  let canvasCheck: Awaited<ReturnType<typeof verifyCanvasAccessIfRequired>>
+  try {
+    canvasCheck = await verifyCanvasAccessIfRequired(
+      ctx,
+      userId,
+      content._id,
+      voidRow._id,
+      request.flow,
+      slot.contextPins.canvas,
+      teachingRef,
+      teachingGuard,
+    )
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) return deny('unauthorized')
+    throw error
+  }
   if (!canvasCheck.ok) {
     if (canvasCheck.reasonCode === 'phase_d_teaching_disabled') return unavailable('phase_d_teaching_disabled')
     if (canvasCheck.reasonCode === 'unauthorized') return deny('unauthorized')
     return unavailable('evidence_unavailable')
   }
+
+  const voidPilotScoped = hasStoredPilotScope(voidRow) ? true : undefined
 
   // Check idempotency key conflict before mutating anything.
   const receiptKey = `deliver-formative-feedback:${await privacyDigest(request.idempotencyKey)}`
@@ -2072,7 +2205,7 @@ export async function grantFormativeFeedbackForOwner(
     userId,
     voidRow._id,
     session._id,
-    hasStoredPilotScope(voidRow) ? true : undefined,
+    voidPilotScoped,
   )
   if (activeTestOnly.blocked) {
     if (activeTestOnly.opportunity) {
@@ -2094,7 +2227,7 @@ export async function grantFormativeFeedbackForOwner(
           createdAt: now,
           serverTime: now,
           learningVoidId: voidRow._id,
-          blueprintRevisionId: blueprint._id,
+          blueprintRevisionId: activeTestOnly.opportunity.blueprintRevisionId,
           objectiveId: activeTestOnly.opportunity.objectiveId,
           studySessionId: session._id,
           assessmentOpportunityId: activeTestOnly.opportunity._id,
@@ -2128,7 +2261,7 @@ export async function grantFormativeFeedbackForOwner(
   }
 
   // Inspect session application opportunities for sealing / open ordinary application B serialization.
-  const apps = await inspectSessionApplications(ctx, userId, session._id)
+  const apps = await inspectSessionApplications(ctx, userId, session._id, voidPilotScoped, teachingRef)
   if (apps.overflow) {
     return unavailable('feedback_unavailable')
   }
@@ -2165,6 +2298,63 @@ export async function grantFormativeFeedbackForOwner(
     if (validated.reasonCode === 'evidence_unavailable') return unavailable('feedback_unavailable')
     if (validated.reasonCode === 'retrieval_evidence_unavailable') return unavailable('retrieval_evidence_unavailable')
     return deny(validated.reasonCode)
+  }
+
+  const guideSurfaceRole = slot.guideSurfaceRole as LearnFormativeFeedbackGrantReceipt['guideSurfaceRole']
+
+  // Validate existing feedback exposure (or delivery-hash match) BEFORE invoking D4 assistance
+  // so a guide_pins_mismatch denial NEVER contaminates an open ordinary application B!
+  let prevalidatedExistingExposure: Doc<'learnAssessmentExposures'> | null = null
+  let precomputedDeliveryReceiptHash: string | null = null
+  let prevalidatedExistingByHash: Doc<'learnAssessmentExposures'> | null = null
+
+  if (slot.feedbackDeliveryExposureId) {
+    const existingExposure = await ctx.db.get(slot.feedbackDeliveryExposureId)
+    if (
+      !existingExposure
+      || existingExposure.userId !== userId
+      || existingExposure.purpose !== 'feedback'
+      || existingExposure.status !== 'granted'
+      || existingExposure.projectionDigest !== slot.guideDigest
+      || existingExposure.learningVoidId !== voidRow._id
+      || existingExposure.studySessionId !== session._id
+      || existingExposure.objectiveId !== slot.targetObjectiveId
+      || !sameStoredTeachingRef(teachingRef, existingExposure.teachingExecutionRef)
+    ) {
+      return deny('guide_pins_mismatch')
+    }
+    prevalidatedExistingExposure = existingExposure
+  }
+  else {
+    precomputedDeliveryReceiptHash = await privacyDigest([
+      'formative-feedback-delivery.v1',
+      slot._id,
+      response._id,
+      content._id,
+      content.revision,
+      guideSurfaceRole,
+      slot.guideDigest,
+      slot.guideRevision,
+      validated.caseId ?? null,
+    ])
+    const existingByHash = await ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', precomputedDeliveryReceiptHash!))
+      .unique()
+    if (existingByHash) {
+      if (
+        existingByHash.userId !== userId
+        || existingByHash.purpose !== 'feedback'
+        || existingByHash.status !== 'granted'
+        || existingByHash.projectionDigest !== slot.guideDigest
+        || existingByHash.learningVoidId !== voidRow._id
+        || existingByHash.studySessionId !== session._id
+        || existingByHash.objectiveId !== slot.targetObjectiveId
+        || !sameStoredTeachingRef(teachingRef, existingByHash.teachingExecutionRef)
+      ) {
+        return deny('guide_pins_mismatch')
+      }
+      prevalidatedExistingByHash = existingByHash
+    }
   }
 
   // Serialize against an open ordinary independent application B: delivering or redisplaying
@@ -2227,24 +2417,9 @@ export async function grantFormativeFeedbackForOwner(
 
   const pilotCtx = await withStoredPilotMembership(ctx, { ...voidRow, learningVoidId: voidRow._id })
   const now = Date.now()
-  const guideSurfaceRole = slot.guideSurfaceRole as LearnFormativeFeedbackGrantReceipt['guideSurfaceRole']
 
   // Same-submission / same-key replay: recover the exact same exposure and guide revision!
-  if (slot.feedbackDeliveryExposureId) {
-    const existingExposure = await pilotCtx.db.get(slot.feedbackDeliveryExposureId)
-    if (
-      !existingExposure
-      || existingExposure.userId !== userId
-      || existingExposure.purpose !== 'feedback'
-      || existingExposure.status !== 'granted'
-      || existingExposure.projectionDigest !== slot.guideDigest
-      || existingExposure.learningVoidId !== voidRow._id
-      || existingExposure.studySessionId !== session._id
-      || existingExposure.objectiveId !== slot.targetObjectiveId
-      || !sameStoredTeachingRef(teachingRef, existingExposure.teachingExecutionRef)
-    ) {
-      return deny('guide_pins_mismatch')
-    }
+  if (prevalidatedExistingExposure) {
     const receipt = parseLearnContract(learnFormativeFeedbackGrantReceiptSchema, {
       version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
       stage: validated.stage,
@@ -2255,8 +2430,8 @@ export async function grantFormativeFeedbackForOwner(
       guideRevision: slot.guideRevision!,
       feedbackMode: 'reference_comparison',
       evaluationStatus: 'not_evaluated',
-      deliveryExposureId: existingExposure._id,
-      releasedAt: existingExposure.serverTime,
+      deliveryExposureId: prevalidatedExistingExposure._id,
+      releasedAt: prevalidatedExistingExposure.serverTime,
     })
     if (!priorReceipt) {
       await pilotCtx.db.insert('learnPlanCommandReceipts', {
@@ -2280,38 +2455,11 @@ export async function grantFormativeFeedbackForOwner(
   }
 
   // First grant: atomically write case/content/submission-linked delivery in learnAssessmentExposures!
-  const deliveryReceiptHash = await privacyDigest([
-    'formative-feedback-delivery.v1',
-    slot._id,
-    response._id,
-    content._id,
-    content.revision,
-    guideSurfaceRole,
-    slot.guideDigest,
-    slot.guideRevision,
-    validated.caseId ?? null,
-  ])
-  let existingByHash = await pilotCtx.db.query('learnAssessmentExposures')
-    .withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', deliveryReceiptHash))
-    .unique()
-
   let deliveryExposureId: Id<'learnAssessmentExposures'>
   let releasedAt: number
-  if (existingByHash) {
-    if (
-      existingByHash.userId !== userId
-      || existingByHash.purpose !== 'feedback'
-      || existingByHash.status !== 'granted'
-      || existingByHash.projectionDigest !== slot.guideDigest
-      || existingByHash.learningVoidId !== voidRow._id
-      || existingByHash.studySessionId !== session._id
-      || existingByHash.objectiveId !== slot.targetObjectiveId
-      || !sameStoredTeachingRef(teachingRef, existingByHash.teachingExecutionRef)
-    ) {
-      return deny('guide_pins_mismatch')
-    }
-    deliveryExposureId = existingByHash._id
-    releasedAt = existingByHash.serverTime
+  if (prevalidatedExistingByHash) {
+    deliveryExposureId = prevalidatedExistingByHash._id
+    releasedAt = prevalidatedExistingByHash.serverTime
   }
   else {
     deliveryExposureId = await pilotCtx.db.insert('learnAssessmentExposures', {
@@ -2328,13 +2476,12 @@ export async function grantFormativeFeedbackForOwner(
       purpose: 'feedback',
       status: 'granted',
       projectionDigest: slot.guideDigest!,
-      deliveryReceiptHash,
+      deliveryReceiptHash: precomputedDeliveryReceiptHash!,
       policyVersion: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
       provenanceVersion: `learn-v2.formative-feedback.${validated.stage}.${request.flow}.v1`,
       ...(teachingRef ? { teachingExecutionRef: teachingRef } : {}),
     })
     releasedAt = now
-    existingByHash = null
   }
 
   await pilotCtx.db.patch(slot._id, {
@@ -2356,23 +2503,25 @@ export async function grantFormativeFeedbackForOwner(
     releasedAt,
   })
 
-  await pilotCtx.db.insert('learnPlanCommandReceipts', {
-    userId,
-    learningVoidId: voidRow._id,
-    idempotencyKey: receiptKey,
-    command: DELIVER_FEEDBACK_COMMAND,
-    requestFingerprint,
-    response: JSON.stringify(usedD4SupportKind ? { ...receipt, d4SupportKind: usedD4SupportKind } : receipt),
-    ...(teachingRef ? { teachingExecutionRef: teachingRef } : {}),
-    createdAt: now,
-  })
+  if (!priorReceipt) {
+    await pilotCtx.db.insert('learnPlanCommandReceipts', {
+      userId,
+      learningVoidId: voidRow._id,
+      idempotencyKey: receiptKey,
+      command: DELIVER_FEEDBACK_COMMAND,
+      requestFingerprint,
+      response: JSON.stringify(usedD4SupportKind ? { ...receipt, d4SupportKind: usedD4SupportKind } : receipt),
+      ...(teachingRef ? { teachingExecutionRef: teachingRef } : {}),
+      createdAt: now,
+    })
+  }
 
   return {
     status: 'granted',
     receipt,
     assistedOpportunityId,
     assistanceDeliveryExposureId,
-    replayed: existingByHash !== null,
+    replayed: prevalidatedExistingByHash !== null,
   }
 }
 
@@ -2450,21 +2599,30 @@ export async function readFormativeFeedbackForOwner(
     return withheld('unauthorized')
   }
 
-  const canvasCheck = await verifyCanvasAccessIfRequired(
-    ctx,
-    userId,
-    content._id,
-    voidRow._id,
-    input.flow,
-    slot.contextPins.canvas,
-    teachingRef,
-    teachingGuard,
-  )
+  let canvasCheck: Awaited<ReturnType<typeof verifyCanvasAccessIfRequired>>
+  try {
+    canvasCheck = await verifyCanvasAccessIfRequired(
+      ctx,
+      userId,
+      content._id,
+      voidRow._id,
+      input.flow,
+      slot.contextPins.canvas,
+      teachingRef,
+      teachingGuard,
+    )
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) return withheld('unauthorized')
+    throw error
+  }
   if (!canvasCheck.ok) {
     if (canvasCheck.reasonCode === 'phase_d_teaching_disabled') return unavailable('phase_d_teaching_disabled')
     if (canvasCheck.reasonCode === 'unauthorized') return withheld('unauthorized')
     return unavailable('evidence_unavailable')
   }
+
+  const voidPilotScoped = hasStoredPilotScope(voidRow) ? true : undefined
 
   const response = slot.submissionId ? await ctx.db.get(slot.submissionId) : null
   const scopedResponse = response
@@ -2482,7 +2640,7 @@ export async function readFormativeFeedbackForOwner(
     userId,
     voidRow._id,
     session._id,
-    hasStoredPilotScope(voidRow) ? true : undefined,
+    voidPilotScoped,
   )
   if (activeTestOnly.blocked) {
     return withheld('guide_withheld_test_open', retainedWork)
@@ -2492,7 +2650,7 @@ export async function readFormativeFeedbackForOwner(
     return withheld('response_required_before_guide', retainedWork)
   }
 
-  const apps = await inspectSessionApplications(ctx, userId, session._id)
+  const apps = await inspectSessionApplications(ctx, userId, session._id, voidPilotScoped, teachingRef)
   if (apps.overflow) {
     return unavailable('feedback_unavailable', retainedWork)
   }
@@ -2503,7 +2661,7 @@ export async function readFormativeFeedbackForOwner(
   // While an ordinary application B is open, never silently redisplay substantive feedback
   // unless D4 assistance has already been recorded on B.
   if (apps.openOrdinary && slot.stage !== 'teach_back') {
-    const assisted = await hasGrantedOpportunityAssistance(ctx, userId, apps.openOrdinary)
+    const assisted = await hasGrantedOpportunityAssistance(ctx, userId, apps.openOrdinary, teachingRef)
     if (!assisted) {
       return withheld('guide_withheld_test_open', retainedWork)
     }
@@ -2632,26 +2790,35 @@ export async function readFormativeStageStateForOwner(
   if (!scope) {
     return unavailable('session_unavailable')
   }
-  const { session, voidRow, content, teachingRef } = scope
+  const { session, blueprint, voidRow, content, teachingRef } = scope
 
   if (!isProspectivePhaseDSession(session, content)) {
     return unavailable('legacy_session_frozen')
   }
 
-  const canvasCheck = await verifyCanvasAccessIfRequired(
-    ctx,
-    userId,
-    content._id,
-    voidRow._id,
-    input.flow,
-    undefined,
-    teachingRef,
-    teachingGuard,
-  )
+  let canvasCheck: Awaited<ReturnType<typeof verifyCanvasAccessIfRequired>>
+  try {
+    canvasCheck = await verifyCanvasAccessIfRequired(
+      ctx,
+      userId,
+      content._id,
+      voidRow._id,
+      input.flow,
+      undefined,
+      teachingRef,
+      teachingGuard,
+    )
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) return unavailable('session_unavailable')
+    throw error
+  }
   if (!canvasCheck.ok) {
     if (canvasCheck.reasonCode === 'phase_d_teaching_disabled') return unavailable('phase_d_teaching_disabled')
     return unavailable('session_unavailable')
   }
+
+  const voidPilotScoped = hasStoredPilotScope(voidRow) ? true : undefined
 
   const blocks = await ctx.db.query('sessionContentBlocks')
     .withIndex('by_userId_and_sessionContentId_and_order', q =>
@@ -2662,7 +2829,7 @@ export async function readFormativeStageStateForOwner(
   }
 
   const readiness = await evaluatePreApplicationFormativeReadiness(ctx, userId, session, content, blocks)
-  const apps = await inspectSessionApplications(ctx, userId, session._id)
+  const apps = await inspectSessionApplications(ctx, userId, session._id, voidPilotScoped, teachingRef)
   if (apps.overflow) {
     return unavailable('evidence_unavailable')
   }
@@ -2671,11 +2838,11 @@ export async function readFormativeStageStateForOwner(
     userId,
     voidRow._id,
     session._id,
-    hasStoredPilotScope(voidRow) ? true : undefined,
+    voidPilotScoped,
   )
   const applicationSealed = apps.sealedOrdinary !== null
   const openOrdinaryAssisted = apps.openOrdinary
-    ? await hasGrantedOpportunityAssistance(ctx, userId, apps.openOrdinary)
+    ? await hasGrantedOpportunityAssistance(ctx, userId, apps.openOrdinary, teachingRef)
     : true
 
   const preApplicationAssistanceGatedSurfaces = new Set<LearnTeachingSurfaceRole>([
@@ -2689,11 +2856,13 @@ export async function readFormativeStageStateForOwner(
     'practice_guide',
   ])
 
+  const liveAcceptedSlotIds = await collectLiveAcceptedFormativeSlotIds(ctx, userId, readiness.slotsByStage, teachingRef)
   const compact = buildCompactStageStateForSession(
     session,
     content,
     blocks,
     readiness.slotsByStage,
+    liveAcceptedSlotIds,
     applicationSealed,
     activeTestOnly.blocked,
   )
@@ -2704,6 +2873,12 @@ export async function readFormativeStageStateForOwner(
     apps.sealedOrdinary,
     activeTestOnly.blocked,
   )
+
+  const roleCounts = new Map<LearnTeachingSurfaceRole, number>()
+  for (const b of blocks) {
+    if (!b.surfaceRole) continue
+    roleCounts.set(b.surfaceRole, (roleCounts.get(b.surfaceRole) ?? 0) + 1)
+  }
 
   const surfaces: Extract<GetFormativeStageStateResult, { status: 'available' }>['surfaces'] = []
   const withheldSurfaces: Extract<GetFormativeStageStateResult, { status: 'available' }>['withheldSurfaces'] = []
@@ -2735,6 +2910,16 @@ export async function readFormativeStageStateForOwner(
       continue
     }
 
+    // Withhold duplicate surfaceRole blocks instead of emitting ambiguous copies.
+    if ((roleCounts.get(role) ?? 0) > 1) {
+      withheldSurfaces.push({
+        role,
+        releaseBoundary: descriptor.releaseBoundary,
+        reasonCode: 'unavailable',
+      })
+      continue
+    }
+
     const decision = canReleaseSurfaceAtStage(role, deliveryState)
     if (!decision.allowed) {
       withheldSurfaces.push({
@@ -2746,7 +2931,8 @@ export async function readFormativeStageStateForOwner(
     }
 
     // Guide surfaces additionally require a recorded delivery exposure in learnAssessmentExposures,
-    // matching cohort/void/session/objective scope, and live slot + response evidence.
+    // matching cohort/void/session/objective scope, live slot + response evidence, AND full
+    // validateFormativeSlotAndBlocks pin/digest/faded-practice/case/claim parity.
     if (descriptor.isGuide) {
       const stageForGuide: LearnV2FormativeStage =
         role === 'retrieval_guide' ? 'retrieval'
@@ -2811,6 +2997,75 @@ export async function readFormativeStageStateForOwner(
         })
         continue
       }
+      const validated = await validateFormativeSlotAndBlocks(ctx, userId, {
+        slot: stageSlot,
+        session,
+        blueprint,
+        voidRow,
+        content,
+        blocks,
+        teachingRef,
+      })
+      if (!validated.ok) {
+        withheldSurfaces.push({
+          role,
+          releaseBoundary: descriptor.releaseBoundary,
+          reasonCode: validated.reasonCode === 'retrieval_evidence_unavailable'
+            ? 'retrieval_evidence_unavailable'
+            : 'unavailable',
+        })
+        continue
+      }
+    }
+
+    // Verify retrieval target authority for retrieval_prompt.
+    if (role === 'retrieval_prompt') {
+      const retrievalSlot = (readiness.slotsByStage.get('retrieval') ?? [])[0]
+      if (
+        !retrievalSlot
+        || !sameStoredTeachingRef(teachingRef, retrievalSlot.teachingExecutionRef)
+        || block.targetObjectiveId !== retrievalSlot.targetObjectiveId
+      ) {
+        withheldSurfaces.push({
+          role,
+          releaseBoundary: descriptor.releaseBoundary,
+          reasonCode: 'retrieval_evidence_unavailable',
+        })
+        continue
+      }
+      const retrievalCheck = await verifyRetrievalTargetAuthority(ctx, userId, {
+        session,
+        blueprint,
+        voidRow,
+        content,
+        slot: retrievalSlot,
+        teachingRef,
+      })
+      if (!retrievalCheck.ok) {
+        withheldSurfaces.push({
+          role,
+          releaseBoundary: descriptor.releaseBoundary,
+          reasonCode: retrievalCheck.reasonCode === 'retrieval_evidence_unavailable'
+            ? 'retrieval_evidence_unavailable'
+            : retrievalCheck.reasonCode === 'retrieval_target_unknown'
+              ? 'retrieval_target_unknown'
+              : 'unavailable',
+        })
+        continue
+      }
+    }
+
+    // Verify instructional case authority whenever caseAlias is present (blocks measurement_reserved or cross-pilot cases).
+    if (block.caseAlias) {
+      const caseLookup = await resolveInstructionalCaseId(ctx, userId, content, block.caseAlias)
+      if (!caseLookup.ok) {
+        withheldSurfaces.push({
+          role,
+          releaseBoundary: descriptor.releaseBoundary,
+          reasonCode: 'unavailable',
+        })
+        continue
+      }
     }
 
     const richBody = parseBlockRichBody(block)
@@ -2825,8 +3080,12 @@ export async function readFormativeStageStateForOwner(
       continue
     }
 
-    // Require non-empty T0 accepted-evidence claims for every guide surface and retrieval_prompt.
-    if ((descriptor.isGuide || role === 'retrieval_prompt') && (tier !== 'T0_accepted_evidence' || blockClaimOrders.length === 0)) {
+    // Enforce richBody.segments claim-order union equality with blockClaimOrders.
+    const segmentClaimOrders = new Set(richBody.segments.flatMap(segment => segment.claimOrders))
+    if (
+      segmentClaimOrders.size !== blockClaimOrders.length
+      || blockClaimOrders.some(order => !segmentClaimOrders.has(order))
+    ) {
       withheldSurfaces.push({
         role,
         releaseBoundary: descriptor.releaseBoundary,
@@ -2835,8 +3094,16 @@ export async function readFormativeStageStateForOwner(
       continue
     }
 
-    // Verify live T0 evidence for every T0 surface before releasing it.
-    if (tier === 'T0_accepted_evidence' && blockClaimOrders.length > 0) {
+    // Require non-empty, live verified T0 claims for EVERY T0 surface (including non-guide T0 surfaces).
+    if (tier === 'T0_accepted_evidence') {
+      if (blockClaimOrders.length === 0) {
+        withheldSurfaces.push({
+          role,
+          releaseBoundary: descriptor.releaseBoundary,
+          reasonCode: descriptor.evidenceGroup === 'retrieval' ? 'retrieval_evidence_unavailable' : 'unavailable',
+        })
+        continue
+      }
       const evidenceCheck = await verifyLiveT0SourceForClaims(ctx, userId, voidRow._id, content._id, blockClaimOrders, {
         expectedEvidenceGroup: descriptor.evidenceGroup,
         expectedTargetObjectiveId: block.targetObjectiveId,
@@ -2940,7 +3207,7 @@ export async function readFormativeStageStateForOwner(
         provenanceTier: claim.provenanceTier ?? 'T0_accepted_evidence',
         evidenceGroup: claim.evidenceGroup ?? 'primary',
         targetObjectiveId: claim.targetObjectiveId ?? session.primaryObjectiveId,
-        sourceCount: supports.length,
+        sourceCount: new Set(supports.map(s => s.sourceSnapshotId)).size,
       })
     }
   }

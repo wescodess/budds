@@ -2420,9 +2420,10 @@ describe('Phase D10 formative response commit and reference-comparison feedback'
     })
     expect(invalidatedResp.status).toBe('available')
     if (invalidatedResp.status !== 'available') throw new Error('expected available')
+    expect(invalidatedResp.compactStageState.retrieval).toBe('open')
     expect(invalidatedResp.surfaces.map(s => s.role)).not.toContain('retrieval_guide')
     expect(invalidatedResp.withheldSurfaces).toContainEqual(
-      expect.objectContaining({ role: 'retrieval_guide', reasonCode: 'retrieval_evidence_unavailable' }),
+      expect.objectContaining({ role: 'retrieval_guide', reasonCode: 'not_delivered' }),
     )
 
     // Restore response, then break exposure objectiveId scope -> withheld as not_delivered.
@@ -2687,5 +2688,299 @@ describe('Phase D10 formative response commit and reference-comparison feedback'
     if (dupState.status !== 'available') throw new Error('expected available')
     expect(dupState.applicationReady).toBe(false)
     expect(dupState.applicationBlockingReasons).toContain('formative_stage_uncommitted_prediction')
+  })
+
+  test('Stage B P1-1: denied deliverFormativeFeedback with drifted exposure does not contaminate open ordinary B with D4 assistance', async () => {
+    setPhaseDFlags({ hasEpochs: true, phaseDAdmission: true, responses: true })
+    const f = await createFormativeFixture()
+    await commitAllPreApplicationStages(f)
+
+    // Grant retrieval guide before opening B, then drift its exposure objectiveId so replay will deny.
+    const granted = await f.owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: 'key_sb_p1_1_initial_grant',
+      responseSlotId: f.slots.retrieval!,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    })
+    expect(granted.status).toBe('granted')
+    if (granted.status !== 'granted') throw new Error('expected granted')
+
+    const opened = await f.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'open_app_sb_p1_1_clean_01',
+      studySessionId: f.studySessionId,
+      expectedSessionRevision: 1,
+      expectedContentRevision: 1,
+      teachingEpisodeId: 'ep-sb-p1-1',
+      candidateCaseRef: f.caseAliasB,
+      flow: 'today',
+    })
+    expect(opened.status).toBe('opened')
+    if (opened.status !== 'opened') throw new Error('expected opened')
+
+    const beforeState = await f.t.run(async ctx => ({
+      opp: await ctx.db.get(opened.assessmentOpportunityId),
+      session: await ctx.db.get(f.studySessionId),
+      oppExposures: await ctx.db.query('learnAssessmentExposures')
+        .withIndex('by_userId_and_assessmentOpportunityId', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('assessmentOpportunityId', opened.assessmentOpportunityId))
+        .take(16),
+    }))
+
+    // Drift exposure objectiveId so deliverFormativeFeedback MUST deny with guide_pins_mismatch.
+    await f.t.run(async (ctx) => {
+      await ctx.db.patch(granted.receipt.deliveryExposureId, { objectiveId: f.primaryObjectiveId })
+    })
+
+    const denied = await f.owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: 'key_sb_p1_1_denied_dur_b',
+      responseSlotId: f.slots.retrieval!,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    })
+    expect(denied).toMatchObject({ status: 'denied', reasonCode: 'guide_pins_mismatch' })
+
+    const afterState = await f.t.run(async ctx => ({
+      opp: await ctx.db.get(opened.assessmentOpportunityId),
+      session: await ctx.db.get(f.studySessionId),
+      oppExposures: await ctx.db.query('learnAssessmentExposures')
+        .withIndex('by_userId_and_assessmentOpportunityId', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('assessmentOpportunityId', opened.assessmentOpportunityId))
+        .take(16),
+    }))
+
+    expect(afterState.oppExposures).toHaveLength(beforeState.oppExposures.length)
+    expect(afterState.opp?.revision).toBe(beforeState.opp?.revision)
+    expect(afterState.session?.revision).toBe(beforeState.session?.revision)
+  })
+
+  test('Stage B P1-2: getFormativeStageState withholds on pin drift, reserved case, duplicate surfaceRole, segment mismatch, and empty T0 claims', async () => {
+    setPhaseDFlags({ hasEpochs: true, phaseDAdmission: true, responses: true })
+    const f = await createFormativeFixture()
+
+    expect(await commitStage(f, 'retrieval', 'Momentum = mass * velocity.', 'key_sb_p1_2_ret_00000001')).toMatchObject({ kind: 'accepted' })
+    expect(await commitStage(f, 'prediction', 'Total momentum stays constant.', 'key_sb_p1_2_pred_0000001')).toMatchObject({ kind: 'accepted' })
+    const retGrant = await f.owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: 'key_sb_p1_2_ret_grant_01',
+      responseSlotId: f.slots.retrieval!,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    })
+    expect(retGrant.status).toBe('granted')
+
+    // 1) Pin drift on retrieval slot withholds retrieval_guide in getFormativeStageState.
+    await f.t.run(async (ctx) => {
+      const slot = await ctx.db.get(f.slots.retrieval!)
+      if (!slot || slot.scopeKind !== 'v2' || slot.contextPins.kind !== 'session') throw new Error('expected session slot')
+      await ctx.db.patch(slot._id, { contextPins: { ...slot.contextPins, contentRevision: 99 } })
+    })
+    const driftState = await f.owner.query(api.learnV2Responses.getFormativeStageState, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: f.studySessionId,
+      flow: 'today',
+    })
+    expect(driftState.status).toBe('available')
+    if (driftState.status !== 'available') throw new Error('expected available')
+    expect(driftState.surfaces.map(s => s.role)).not.toContain('retrieval_guide')
+    expect(driftState.withheldSurfaces).toContainEqual(
+      expect.objectContaining({ role: 'retrieval_guide', reasonCode: 'unavailable' }),
+    )
+
+    // Restore pin drift, then mutate:
+    // - worked_example_body to reference measurement_reserved caseAliasB
+    // - explanation_body to empty T0 claims (claimOrdersJson: undefined)
+    // - practice_prompt to segment/block claim mismatch (claimOrdersJson: '[1, 2]' while body only references [1])
+    // - duplicate prediction_prompt block
+    await f.t.run(async (ctx) => {
+      const slot = await ctx.db.get(f.slots.retrieval!)
+      if (!slot || slot.scopeKind !== 'v2' || slot.contextPins.kind !== 'session') throw new Error('expected session slot')
+      await ctx.db.patch(slot._id, { contextPins: { ...slot.contextPins, contentRevision: 1 } })
+
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', f.sessionContentId))
+        .take(24)
+
+      await ctx.db.patch(f.caseIdB, { usageClass: 'measurement_reserved', reservedAt: NOW })
+      const workedBlock = blocks.find(b => b.surfaceRole === 'worked_example_body')!
+      await ctx.db.patch(workedBlock._id, { caseAlias: f.caseAliasB })
+
+      const explBlock = blocks.find(b => b.surfaceRole === 'explanation_body')!
+      await ctx.db.patch(explBlock._id, {
+        claimOrdersJson: undefined,
+        richBodyJson: JSON.stringify(makeRichBody('Explanation without T0 claims.', [])),
+      })
+
+      const pracPrompt = blocks.find(b => b.surfaceRole === 'practice_prompt')!
+      await ctx.db.patch(pracPrompt._id, { claimOrdersJson: JSON.stringify([1, 2]) })
+
+      const predPrompt = blocks.find(b => b.surfaceRole === 'prediction_prompt')!
+      const { _id: _omitId, _creationTime: _omitTime, ...predRest } = predPrompt
+      await ctx.db.insert('sessionContentBlocks', {
+        ...predRest,
+        order: 98,
+        surfaceId: 'surf_prediction_prompt_dup_sb',
+      })
+    })
+
+    const hardenedState = await f.owner.query(api.learnV2Responses.getFormativeStageState, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: f.studySessionId,
+      flow: 'today',
+    })
+    expect(hardenedState.status).toBe('available')
+    if (hardenedState.status !== 'available') throw new Error('expected available')
+    const emitted = hardenedState.surfaces.map(s => s.role)
+    expect(emitted).not.toContain('worked_example_body')
+    expect(emitted).not.toContain('explanation_body')
+    expect(emitted).not.toContain('practice_prompt')
+    expect(emitted).not.toContain('prediction_prompt')
+    for (const role of ['worked_example_body', 'explanation_body', 'practice_prompt', 'prediction_prompt'] as const) {
+      expect(hardenedState.withheldSurfaces).toContainEqual(
+        expect.objectContaining({ role, reasonCode: 'unavailable' }),
+      )
+    }
+  })
+
+  test('Stage B P2-1: verifyRetrievalTargetAuthority rejects current-session exposure as prior teaching', async () => {
+    setPhaseDFlags({ hasEpochs: true, phaseDAdmission: true, responses: true })
+    const f = await createFormativeFixture()
+
+    await f.t.run(async (ctx) => {
+      const links = await ctx.db.query('studySessionRetrievalObjectives')
+        .withIndex('by_userId_and_studySessionId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', f.studySessionId))
+        .take(4)
+      const priorExpId = links[0]!.priorDeliveryExposureId!
+      await ctx.db.patch(priorExpId, { studySessionId: f.studySessionId })
+    })
+
+    const rejected = await commitStage(f, 'retrieval', 'Momentum recall from current session.', 'key_sb_p2_1_curr_sess_01')
+    expect(rejected).toMatchObject({ kind: 'rejected', reasonCode: 'pins_mismatch' })
+
+    const stageState = await f.owner.query(api.learnV2Responses.getFormativeStageState, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: f.studySessionId,
+      flow: 'today',
+    })
+    expect(stageState.status).toBe('available')
+    if (stageState.status !== 'available') throw new Error('expected available')
+    expect(stageState.surfaces.map(s => s.role)).not.toContain('retrieval_prompt')
+    expect(stageState.withheldSurfaces).toContainEqual(
+      expect.objectContaining({ role: 'retrieval_prompt', reasonCode: 'unavailable' }),
+    )
+  })
+
+  test('Stage B P2-2: invalidated prior slot/response and partial multi-slot stage block downstream commit and compact released state', async () => {
+    setPhaseDFlags({ hasEpochs: true, phaseDAdmission: true, responses: true })
+    const f = await createFormativeFixture()
+
+    const retReceipt = await commitStage(f, 'retrieval', 'Momentum = m * v.', 'key_sb_p2_2_ret_00000001')
+    expect(retReceipt).toMatchObject({ kind: 'accepted' })
+    if (retReceipt.kind !== 'accepted') throw new Error('expected accepted')
+
+    // 1) Invalidate retrieval response -> prediction commit must reject with stale_revision and compact retrieval must be 'open'.
+    await f.t.run(async (ctx) => {
+      await ctx.db.patch(retReceipt.submissionId, { invalidatedAt: NOW })
+    })
+    const blockedPred = await commitStage(f, 'prediction', 'Velocity halves.', 'key_sb_p2_2_pred_block_1')
+    expect(blockedPred).toMatchObject({ kind: 'rejected', reasonCode: 'stale_revision' })
+
+    const invState = await f.owner.query(api.learnV2Responses.getFormativeStageState, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: f.studySessionId,
+      flow: 'today',
+    })
+    expect(invState.status).toBe('available')
+    if (invState.status !== 'available') throw new Error('expected available')
+    expect(invState.compactStageState.retrieval).toBe('open')
+
+    // 2) Restore retrieval response, add a second open retrieval slot -> multi-slot retrieval must NOT report 'released'.
+    await f.t.run(async (ctx) => {
+      await ctx.db.patch(retReceipt.submissionId, { invalidatedAt: undefined })
+      const slot = await ctx.db.get(f.slots.retrieval!)
+      if (!slot || slot.scopeKind !== 'v2') throw new Error('expected v2 slot')
+      const { _id: _omitId, _creationTime: _omitTime, submissionId: _omitSub, feedbackEligibleAt: _omitElig, ...rest } = slot
+      await ctx.db.insert('learnResponseSlots', {
+        ...rest,
+        slotKey: 'slot:retrieval:v1:second',
+        status: 'open',
+        revision: 1,
+      })
+    })
+    const multiSlotState = await f.owner.query(api.learnV2Responses.getFormativeStageState, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: f.studySessionId,
+      flow: 'today',
+    })
+    expect(multiSlotState.status).toBe('available')
+    if (multiSlotState.status !== 'available') throw new Error('expected available')
+    expect(multiSlotState.compactStageState.retrieval).toBe('open')
+    const blockedByMulti = await commitStage(f, 'prediction', 'Velocity halves.', 'key_sb_p2_2_pred_block_2')
+    expect(blockedByMulti).toMatchObject({ kind: 'rejected', reasonCode: 'stale_revision' })
+  })
+
+  test('Stage B P2-3: expired foreign-cohort rejection receipt fails closed and expired same-cohort rejection receipt is replaced cleanly', async () => {
+    setPhaseDFlags({ hasEpochs: true, phaseDAdmission: true, responses: true })
+    const f = await createFormativeFixture()
+
+    const foreignKey = 'key_sb_p2_3_foreign_exp1'
+    const foreignKeyHash = await privacyDigest(foreignKey)
+    const foreignRef = {
+      version: 'learn-v2.teaching-execution.v1' as const,
+      kind: 'treatment' as const,
+      epochId: 'other.epoch.v1',
+      digest: `sha256:${'b'.repeat(64)}`,
+    }
+    const foreignReceiptId = await f.t.run(async (ctx) => {
+      return await ctx.db.insert('learnResponseCommandReceipts', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW - 10_000_000,
+        learningVoidId: f.voidId,
+        idempotencyKeyHash: foreignKeyHash,
+        requestDigest: `sha256:${'c'.repeat(64)}`,
+        commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        target: { responseSlotId: f.slots.retrieval! },
+        result: { kind: 'rejected', reasonCode: 'empty_response' },
+        expiresAt: NOW - 1_000,
+        teachingExecutionRef: foreignRef,
+      })
+    })
+
+    // Expired foreign-cohort receipt MUST fail closed with unavailable and MUST NOT be deleted or overwritten!
+    const foreignCollision = await commitStage(f, 'retrieval', 'Valid recall text.', foreignKey)
+    expect(foreignCollision).toMatchObject({ kind: 'rejected', reasonCode: 'unavailable' })
+    const foreignAfter = await f.t.run(ctx => ctx.db.get(foreignReceiptId))
+    expect(foreignAfter?.teachingExecutionRef).toEqual(foreignRef)
+
+    // Expired same-cohort rejection receipt IS cleanly deleted & replaced on a new rejection with zero duplicates.
+    const sameKey = 'key_sb_p2_3_same_exp_001'
+    const sameKeyHash = await privacyDigest(sameKey)
+    await f.t.run(async (ctx) => {
+      await ctx.db.insert('learnResponseCommandReceipts', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW - 10_000_000,
+        learningVoidId: f.voidId,
+        idempotencyKeyHash: sameKeyHash,
+        requestDigest: `sha256:${'d'.repeat(64)}`,
+        commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        target: { responseSlotId: f.slots.retrieval! },
+        result: { kind: 'rejected', reasonCode: 'empty_response' },
+        expiresAt: NOW - 1_000,
+      })
+    })
+    const replaced = await commitStage(f, 'retrieval', '   ', sameKey)
+    expect(replaced).toMatchObject({ kind: 'rejected', reasonCode: 'empty_response' })
+    const receiptsForKey = await f.t.run(ctx => ctx.db.query('learnResponseCommandReceipts')
+      .withIndex('by_userId_and_idempotencyKeyHash', q => q.eq('userId', OWNER.tokenIdentifier).eq('idempotencyKeyHash', sameKeyHash))
+      .take(4))
+    expect(receiptsForKey).toHaveLength(1)
+    const replacedReceipt = receiptsForKey[0]!
+    expect('expiresAt' in replacedReceipt ? replacedReceipt.expiresAt : undefined).toBeGreaterThan(NOW)
   })
 })
