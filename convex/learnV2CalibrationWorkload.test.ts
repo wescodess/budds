@@ -24,6 +24,7 @@ import {
   createCalibratedFollowUpCapacityHook,
   deriveCalibrationWorkloadForOwner,
   parseStoredV2ScheduleResult,
+  readBlueprintCompletedSessionCoverageForOwner,
   resolveAuthoritativeSessionWorkloadForOwner,
   verifySessionGenerationQueueBinding,
 } from './lib/learnV2CalibrationWorkload'
@@ -2243,5 +2244,411 @@ describe('Phase D7 (#456): Calibrated plans & restoration end-to-end Convex inte
     expect(checks.inactiveBlueprintPins.every(p => p.treatment === 'standard')).toBe(true)
     expect(checks.infeasibleDecision).toEqual({ feasible: false, reasonCodes: ['plan_infeasible'] })
     expect(checks.overflowDecision).toEqual({ feasible: false, reasonCodes: ['session_capacity_scan_overflow'] })
+  })
+
+  test('13. P1-A: failed delayed check retains remediation contingent capacity, schedules & materializes newly earned retained_check, and fails closed if unplaceable', async () => {
+    enablePhaseD()
+    const fx = await seedCalibrationVoid({ voidStatus: 'plan_review' })
+    await seedCanonicalCalibrationAttempt(fx, 'A', { scorePercent: 92, acceptedAt: BASE_ACCEPTED_AT })
+    await seedCanonicalCalibrationAttempt(fx, 'B', { scorePercent: 55, masteryState: 'learning', acceptedAt: BASE_ACCEPTED_AT })
+    await seedCanonicalCalibrationAttempt(fx, 'C', { scorePercent: 50, masteryState: 'learning', acceptedAt: BASE_ACCEPTED_AT })
+
+    const preview = await fx.owner.mutation(api.learnV2Plans.createPlanPreview, {
+      learningVoidId: fx.learningVoidId,
+      blueprintRevisionId: fx.blueprintRevisionId,
+      expectedVoidRevision: 3,
+      expectedBlueprintRecordRevision: 2,
+      idempotencyKey: 'd7-p1-a-preview',
+      schedulingInput: baseSchedulingInput({ targetLocalDate: '2031-01-20' }),
+    })
+    const plan1Id = preview._id as Id<'studyPlanRevisions'>
+    await fx.owner.mutation(api.learnV2Plans.acceptPlanPreview, {
+      studyPlanRevisionId: plan1Id,
+      expectedVoidRevision: 3,
+      expectedPlanRecordRevision: 1,
+      idempotencyKey: 'd7-p1-a-accept',
+    })
+
+    // Step 1: Complete A's compact session and pass Independent #1 on Nov 6 -> plan2 schedules retained_review S1.
+    const pass1At = Date.UTC(2030, 10, 6, 15, 0, 0)
+    vi.setSystemTime(pass1At + 60_000)
+    await fx.t.run(async (ctx) => {
+      const s1 = await ctx.db.query('studySessions')
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', plan1Id))
+        .take(50)
+      const aLearn = s1.find(s => s.primaryObjectiveId === fx.objectives.A && s.placementKind === 'learning')!
+      await ctx.db.patch(aLearn._id, { status: 'completed', revision: 2 })
+      const pass1Id = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: fx.blueprintRevisionId,
+        objectiveId: fx.objectives.A!,
+        studySessionId: aLearn._id,
+        kind: 'independent_application',
+        attemptedAt: pass1At,
+        idempotencyKey: 'd7-p1-a-pass-1',
+        serverScorePercent: 90,
+        usedHint: false,
+        usedReveal: false,
+        confidence: 4,
+        rubricVersion: ASSESSMENT_CONTRACT.version,
+        blueprintRecordRevision: 2,
+        masteryStateBefore: 'provisionally_known',
+        masteryStateAfter: 'independent',
+        masteryTransitionVersion: LEARN_V2_MASTERY_TRANSITION_VERSION,
+        result: 'independent',
+      })
+      const scopeA = await masteryScopeKey(OWNER.tokenIdentifier, fx.blueprintRevisionId, fx.objectives.A!)
+      const recA = (await ctx.db.query('masteryRecords').withIndex('by_userId_and_scopeKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('scopeKey', scopeA)).unique())!
+      await ctx.db.patch(recA._id, {
+        state: 'independent',
+        firstIndependentPassAt: pass1At,
+        firstIndependentLocalDate: '2030-11-06',
+        firstIndependentTimezone: TIMEZONE,
+        readinessAttemptId: pass1Id,
+        lastAttemptId: pass1Id,
+        recordRevision: (recA.recordRevision ?? 1) + 1,
+        updatedAt: pass1At,
+      })
+    })
+    const reflow1 = await fx.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+      studyPlanRevisionId: plan1Id,
+      expectedPlanRecordRevision: 2,
+      idempotencyKey: 'd7-p1-a-reflow-1',
+    })
+    const plan2Id = reflow1.successorPlanRevisionId!
+    const plan2Sessions = await fx.t.run(ctx =>
+      ctx.db.query('studySessions')
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', plan2Id))
+        .take(50))
+    const s1Retained = plan2Sessions.find(s => s.primaryObjectiveId === fx.objectives.A && s.placementKind === 'retained_review')!
+    expect(s1Retained).toBeDefined()
+
+    // Step 2: Complete S1 and FAIL the delayed transfer check -> remediation reflow plan2 -> plan3 MUST retain contingent_delayed_reservation for A!
+    const failDelayedAt = s1Retained.scheduledEndAt! + 60_000
+    vi.setSystemTime(failDelayedAt + 60_000)
+    await fx.t.run(async (ctx) => {
+      await ctx.db.patch(s1Retained._id, { status: 'completed', revision: 2 })
+      const failDelayedId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: fx.blueprintRevisionId,
+        objectiveId: fx.objectives.A!,
+        studySessionId: s1Retained._id,
+        kind: 'retained_transfer',
+        attemptedAt: failDelayedAt,
+        idempotencyKey: 'd7-p1-a-fail-delayed',
+        serverScorePercent: 50,
+        usedHint: false,
+        usedReveal: false,
+        confidence: 2,
+        rubricVersion: ASSESSMENT_CONTRACT.version,
+        blueprintRecordRevision: 2,
+        masteryStateBefore: 'independent',
+        masteryStateAfter: 'needs_review',
+        masteryTransitionVersion: LEARN_V2_MASTERY_TRANSITION_VERSION,
+        result: 'needs_review',
+      })
+      const scopeA = await masteryScopeKey(OWNER.tokenIdentifier, fx.blueprintRevisionId, fx.objectives.A!)
+      const recA = (await ctx.db.query('masteryRecords').withIndex('by_userId_and_scopeKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('scopeKey', scopeA)).unique())!
+      await ctx.db.patch(recA._id, {
+        state: 'needs_review',
+        schedulingPriority: 'remediation',
+        remediationAttemptId: failDelayedId,
+        lastAttemptId: failDelayedId,
+        recordRevision: (recA.recordRevision ?? 2) + 1,
+        updatedAt: failDelayedAt,
+      })
+    })
+    const reflow2 = await fx.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+      studyPlanRevisionId: plan2Id,
+      expectedPlanRecordRevision: 1,
+      idempotencyKey: 'd7-p1-a-reflow-2',
+    })
+    const plan3Id = reflow2.successorPlanRevisionId!
+    const { plan3Row, plan3Sessions } = await fx.t.run(async ctx => ({
+      plan3Row: (await ctx.db.get(plan3Id))!,
+      plan3Sessions: await ctx.db.query('studySessions')
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', plan3Id))
+        .take(60),
+    }))
+    const plan3Parsed = JSON.parse(plan3Row.resultSnapshot!) as {
+      schedule: { placements: Array<{ objectiveId: string, kind: string }>, reconciledContingentObjectiveIds: string[] }
+    }
+    expect(plan3Parsed.schedule.placements.filter(p => p.objectiveId === String(fx.objectives.A) && p.kind === 'contingent_delayed_reservation')).toHaveLength(1)
+    expect(plan3Parsed.schedule.reconciledContingentObjectiveIds).not.toContain(String(fx.objectives.A))
+    const aRemediationOnPlan3 = plan3Sessions.filter(s => s.primaryObjectiveId === fx.objectives.A && s.placementKind === 'learning')
+    expect(aRemediationOnPlan3.reduce((sum, s) => sum + (s.effectiveDurationMinutes ?? 0), 0)).toBe(75)
+
+    // Step 3: Complete remediation on plan3, pass Independent #2 on Nov 20, register new earned_unmaterialized retained_check O2 -> reflow plan3 -> plan4 MUST schedule & materialize O2!
+    const pass2At = Date.UTC(2030, 10, 20, 15, 0, 0)
+    vi.setSystemTime(pass2At + 60_000)
+    const { o2Id } = await fx.t.run(async (ctx) => {
+      for (const s of aRemediationOnPlan3) {
+        await ctx.db.patch(s._id, { status: 'completed', revision: 2 })
+      }
+      const pass2Id = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: fx.blueprintRevisionId,
+        objectiveId: fx.objectives.A!,
+        studySessionId: aRemediationOnPlan3.at(-1)!._id,
+        kind: 'independent_application',
+        attemptedAt: pass2At,
+        idempotencyKey: 'd7-p1-a-pass-2',
+        serverScorePercent: 94,
+        usedHint: false,
+        usedReveal: false,
+        confidence: 5,
+        rubricVersion: ASSESSMENT_CONTRACT.version,
+        blueprintRecordRevision: 2,
+        masteryStateBefore: 'needs_review',
+        masteryStateAfter: 'independent',
+        masteryTransitionVersion: LEARN_V2_MASTERY_TRANSITION_VERSION,
+        result: 'independent',
+      })
+      const scopeA = await masteryScopeKey(OWNER.tokenIdentifier, fx.blueprintRevisionId, fx.objectives.A!)
+      const recA = (await ctx.db.query('masteryRecords').withIndex('by_userId_and_scopeKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('scopeKey', scopeA)).unique())!
+      await ctx.db.patch(recA._id, {
+        state: 'independent',
+        schedulingPriority: 'standard',
+        remediationAttemptId: undefined,
+        firstIndependentPassAt: pass2At,
+        firstIndependentLocalDate: '2030-11-20',
+        firstIndependentTimezone: TIMEZONE,
+        readinessAttemptId: pass2Id,
+        lastAttemptId: pass2Id,
+        recordRevision: (recA.recordRevision ?? 3) + 1,
+        updatedAt: pass2At,
+      })
+      const ob = await registerEarnedObligation(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: fx.learningVoidId,
+        blueprintRevisionId: fx.blueprintRevisionId,
+        objectiveId: fx.objectives.A!,
+        studyPlanId: plan3Row.studyPlanId,
+        obligationKind: 'retained_check',
+        status: 'earned_unmaterialized',
+        firstIndependentLocalDate: '2030-11-20',
+        timezone: TIMEZONE,
+        openAt: Date.UTC(2030, 10, 27, 12, 0, 0),
+        closeAt: Date.UTC(2030, 11, 5, 22, 0, 0),
+        now: pass2At,
+      })
+      return { o2Id: ob.obligationId }
+    })
+    const reflow3 = await fx.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+      studyPlanRevisionId: plan3Id,
+      expectedPlanRecordRevision: 1,
+      idempotencyKey: 'd7-p1-a-reflow-3',
+    })
+    const plan4Id = reflow3.successorPlanRevisionId!
+    const { o2After, plan4Sessions } = await fx.t.run(async ctx => ({
+      o2After: (await ctx.db.get(o2Id))!,
+      plan4Sessions: await ctx.db.query('studySessions')
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', plan4Id))
+        .take(60),
+    }))
+    const s2Retained = plan4Sessions.find(s => s.primaryObjectiveId === fx.objectives.A && s.placementKind === 'retained_review')!
+    expect(s2Retained).toBeDefined()
+    expect(o2After.status).toBe('materialized')
+    expect(o2After.studySessionId).toBe(s2Retained._id)
+
+    // Step 4: An earned_unmaterialized retained_check that cannot be placed (missing anchor date) MUST fail closed with obligation_remapping_unavailable!
+    await fx.t.run(async (ctx) => {
+      const p4 = (await ctx.db.get(plan4Id))!
+      await registerEarnedObligation(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: fx.learningVoidId,
+        blueprintRevisionId: fx.blueprintRevisionId,
+        objectiveId: fx.objectives.C!,
+        studyPlanId: p4.studyPlanId,
+        obligationKind: 'retained_check',
+        status: 'earned_unmaterialized',
+        timezone: TIMEZONE,
+        now: pass2At + 120_000,
+      })
+    })
+    let unplaceableErr: unknown
+    try {
+      await fx.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+        studyPlanRevisionId: plan4Id,
+        expectedPlanRecordRevision: 1,
+        idempotencyKey: 'd7-p1-a-unplaceable',
+      })
+    }
+    catch (err) {
+      unplaceableErr = err
+    }
+    expect(extractConvexErrorData(unplaceableErr)).toMatchObject({
+      status: 'blocked',
+      code: 'revision_replacement_deferred',
+      reasonCodes: ['obligation_remapping_unavailable'],
+    })
+    const plan4StillAccepted = await fx.t.run(ctx => ctx.db.get(plan4Id))
+    expect(plan4StillAccepted?.status).toBe('accepted')
+  })
+
+  test('14. P2-A & P3-A: untagged 15m/endless legacy sessions stay standard, checkScheduledStartExpiry:false preserves compact, and >64 completed sessions fail closed', async () => {
+    enablePhaseD()
+    const fx = await seedCalibrationVoid({ voidStatus: 'plan_review' })
+    const calA = await seedCanonicalCalibrationAttempt(fx, 'A', { scorePercent: 92, acceptedAt: BASE_ACCEPTED_AT })
+    await seedCanonicalCalibrationAttempt(fx, 'B', { scorePercent: 55, masteryState: 'learning', acceptedAt: BASE_ACCEPTED_AT })
+    await seedCanonicalCalibrationAttempt(fx, 'C', { scorePercent: 50, masteryState: 'learning', acceptedAt: BASE_ACCEPTED_AT })
+
+    const preview = await fx.owner.mutation(api.learnV2Plans.createPlanPreview, {
+      learningVoidId: fx.learningVoidId,
+      blueprintRevisionId: fx.blueprintRevisionId,
+      expectedVoidRevision: 3,
+      expectedBlueprintRecordRevision: 2,
+      idempotencyKey: 'd7-p2-a-preview',
+      schedulingInput: baseSchedulingInput(),
+    })
+    const planId = preview._id as Id<'studyPlanRevisions'>
+    await fx.owner.mutation(api.learnV2Plans.acceptPlanPreview, {
+      studyPlanRevisionId: planId,
+      expectedVoidRevision: 3,
+      expectedPlanRecordRevision: 1,
+      idempotencyKey: 'd7-p2-a-accept',
+    })
+
+    const p2a = await fx.t.run(async (ctx) => {
+      const lv = (await ctx.db.get(fx.learningVoidId))!
+      const bp = (await ctx.db.get(fx.blueprintRevisionId))!
+      const sessions = await ctx.db.query('studySessions')
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', planId))
+        .take(50)
+      const aSession = sessions.find(s => s.primaryObjectiveId === fx.objectives.A && s.placementKind === 'learning')!
+
+      // 1. Untagged legacy v1 15-minute session MUST NOT be promoted to calibration_compact!
+      const untagged15m = await assertCalibrationWorkloadCurrent(ctx, OWNER.tokenIdentifier, {
+        learningVoid: lv,
+        blueprint: bp,
+        objectiveId: fx.objectives.A!,
+        preferredSessionMinutes: 30,
+        timezone: TIMEZONE,
+        asOfUtcMs: BASE_NOW,
+        pinnedSession: {
+          _id: aSession._id,
+          status: 'planned',
+          placementKind: 'learning',
+          scheduledStartAt: aSession.scheduledStartAt,
+          scheduledEndAt: aSession.scheduledStartAt + 15 * 60_000,
+        },
+      })
+
+      // 2. Untagged legacy v1 session without scheduledEndAt MUST NOT be promoted to calibration_compact!
+      const untaggedEndLess = await assertCalibrationWorkloadCurrent(ctx, OWNER.tokenIdentifier, {
+        learningVoid: lv,
+        blueprint: bp,
+        objectiveId: fx.objectives.A!,
+        preferredSessionMinutes: 30,
+        timezone: TIMEZONE,
+        asOfUtcMs: BASE_NOW,
+        pinnedSession: {
+          _id: aSession._id,
+          status: 'planned',
+          placementKind: 'learning',
+          scheduledStartAt: aSession.scheduledStartAt,
+        },
+      })
+
+      // 3. Compact-tagged session with checkScheduledStartExpiry:false on Day 1 stays calibration_compact (never downgraded to standard)!
+      const compactIgnoreStartExpiry = await assertCalibrationWorkloadCurrent(ctx, OWNER.tokenIdentifier, {
+        learningVoid: lv,
+        blueprint: bp,
+        objectiveId: fx.objectives.A!,
+        preferredSessionMinutes: 30,
+        timezone: TIMEZONE,
+        asOfUtcMs: BASE_NOW,
+        checkScheduledStartExpiry: false,
+        pinnedSession: {
+          _id: aSession._id,
+          status: 'planned',
+          placementKind: 'learning',
+          scheduledStartAt: BASE_ACCEPTED_AT + LEARN_V2_CALIBRATION_CREDIT_TTL_MS + 60_000,
+          scheduledEndAt: BASE_ACCEPTED_AT + LEARN_V2_CALIBRATION_CREDIT_TTL_MS + 16 * 60_000,
+          workloadTreatment: 'calibration_compact',
+          effectiveDurationMinutes: 15,
+          workloadProofAttemptId: calA.attemptId,
+          workloadExpiresAt: BASE_ACCEPTED_AT + LEARN_V2_CALIBRATION_CREDIT_TTL_MS,
+        },
+      })
+
+      return { untagged15m, untaggedEndLess, compactIgnoreStartExpiry }
+    })
+
+    expect(p2a.untagged15m).toMatchObject({
+      status: 'current',
+      treatment: 'standard',
+      effectiveDurationMinutes: 15,
+      supportingAttemptId: null,
+      expiresAtUtcMs: null,
+    })
+    expect(p2a.untaggedEndLess).toMatchObject({
+      status: 'current',
+      treatment: 'standard',
+      effectiveDurationMinutes: 90,
+      supportingAttemptId: null,
+      expiresAtUtcMs: null,
+    })
+    expect(p2a.compactIgnoreStartExpiry).toMatchObject({
+      status: 'current',
+      treatment: 'calibration_compact',
+      effectiveDurationMinutes: 15,
+      supportingAttemptId: calA.attemptId,
+      expiresAtUtcMs: BASE_ACCEPTED_AT + LEARN_V2_CALIBRATION_CREDIT_TTL_MS,
+    })
+
+    // P3-A: >64 completed sessions on an objective throws bounded-contract overflow in BOTH helpers!
+    const p3a = await fx.t.run(async (ctx) => {
+      const lv = (await ctx.db.get(fx.learningVoidId))!
+      const bp = (await ctx.db.get(fx.blueprintRevisionId))!
+      for (let i = 0; i < 65; i++) {
+        await ctx.db.insert('studySessions', {
+          userId: OWNER.tokenIdentifier,
+          studyPlanRevisionId: planId,
+          primaryObjectiveId: fx.objectives.C!,
+          placementId: `completed-overflow:${i}`,
+          status: 'completed',
+          revision: 2,
+          scheduledStartAt: BASE_NOW - (i + 2) * 3_600_000,
+          scheduledEndAt: BASE_NOW - (i + 2) * 3_600_000 + 30 * 60_000,
+          timezone: TIMEZONE,
+          placementKind: 'learning',
+          schedulingPriority: 'new_learning',
+        })
+      }
+      let deriveError: string | null = null
+      try {
+        await deriveCalibrationWorkloadForOwner(ctx, OWNER.tokenIdentifier, {
+          learningVoid: lv,
+          blueprint: bp,
+          preferredSessionMinutes: 30,
+          timezone: TIMEZONE,
+          asOfUtcMs: BASE_NOW,
+        })
+      }
+      catch (err) {
+        deriveError = err instanceof Error ? err.message : String(err)
+      }
+      let coverageError: string | null = null
+      try {
+        await readBlueprintCompletedSessionCoverageForOwner(ctx, OWNER.tokenIdentifier, {
+          learningVoid: lv,
+          blueprint: bp,
+          objectiveIds: [fx.objectives.C!],
+        })
+      }
+      catch (err) {
+        coverageError = err instanceof Error ? err.message : String(err)
+      }
+      return { deriveError, coverageError }
+    })
+
+    expect(p3a.deriveError).toBe('Objective session history exceeds bounded contract')
+    expect(p3a.coverageError).toBe('Objective session history exceeds bounded contract')
   })
 })

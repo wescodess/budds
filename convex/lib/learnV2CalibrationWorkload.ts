@@ -504,12 +504,18 @@ async function readCompletedAndStartedLearningForObjective(
     ctx.db.query('studySessions')
       .withIndex('by_userId_and_status_and_primaryObjectiveId', q =>
         q.eq('userId', userId).eq('status', 'completed').eq('primaryObjectiveId', objectiveId))
-      .take(MAX_OBJECTIVE_SESSIONS_SCAN),
+      .take(MAX_OBJECTIVE_SESSIONS_SCAN + 1),
     ctx.db.query('studySessions')
       .withIndex('by_userId_and_status_and_primaryObjectiveId', q =>
         q.eq('userId', userId).eq('status', 'in_progress').eq('primaryObjectiveId', objectiveId))
-      .take(MAX_OBJECTIVE_SESSIONS_SCAN),
+      .take(MAX_OBJECTIVE_SESSIONS_SCAN + 1),
   ])
+  if (
+    completedRaw.length > MAX_OBJECTIVE_SESSIONS_SCAN
+    || inProgressRaw.length > MAX_OBJECTIVE_SESSIONS_SCAN
+  ) {
+    throw new Error('Objective session history exceeds bounded contract')
+  }
 
   const seen = new Set<string>()
   let completedLearningMinutesInBlueprint = 0
@@ -605,7 +611,10 @@ export async function readBlueprintCompletedSessionCoverageForOwner(
     const completedRaw = await ctx.db.query('studySessions')
       .withIndex('by_userId_and_status_and_primaryObjectiveId', q =>
         q.eq('userId', userId).eq('status', 'completed').eq('primaryObjectiveId', objectiveId))
-      .take(MAX_OBJECTIVE_SESSIONS_SCAN)
+      .take(MAX_OBJECTIVE_SESSIONS_SCAN + 1)
+    if (completedRaw.length > MAX_OBJECTIVE_SESSIONS_SCAN) {
+      throw new Error('Objective session history exceeds bounded contract')
+    }
 
     for (const raw of completedRaw) {
       const session = await readLearnSessionFromOriginal(ctx, raw)
@@ -1428,21 +1437,8 @@ export async function assertCalibrationWorkloadCurrent(
     && args.pinnedSession.scheduledEndAt > args.pinnedSession.scheduledStartAt
     ? Math.max(15, Math.round((args.pinnedSession.scheduledEndAt - args.pinnedSession.scheduledStartAt) / 60_000))
     : null
-  const sessionPinnedStandard = args.pinnedSession !== undefined && (
-    args.pinnedSession.workloadTreatment === 'standard'
-    || (
-      live.workload.treatment === 'calibration_compact'
-      && live.workload.expiresAtUtcMs !== null
-      && args.pinnedSession.scheduledStartAt >= live.workload.expiresAtUtcMs
-    )
-    || (
-      args.pinnedSession.workloadTreatment === undefined
-      && args.pinnedSession.workloadProofAttemptId === undefined
-      && args.pinnedSession.workloadExpiresAt === undefined
-      && scheduledDuration !== null
-      && scheduledDuration !== LEARN_V2_CALIBRATION_COMPACT_MINUTES
-    )
-  )
+  const sessionPinnedStandard = args.pinnedSession !== undefined
+    && args.pinnedSession.workloadTreatment !== 'calibration_compact'
   const effectiveTreatment: LearnWorkloadTreatment = sessionPinnedStandard
     ? 'standard'
     : live.workload.treatment

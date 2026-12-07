@@ -1062,13 +1062,38 @@ async function executeV2ReflowPlan(
     expectedTeachingExecutionRef: params.teachingExecutionRef,
   })
 
-  const priorCompletedCoverage = await readBlueprintCompletedSessionCoverageForOwner(ctx, userId, {
+  const rawPriorCompletedCoverage = await readBlueprintCompletedSessionCoverageForOwner(ctx, userId, {
     learningVoid,
     blueprint,
     objectiveIds: liveDerivation.objectives.map(entry => entry.objective._id),
     excludePlanRevisionId: plan._id,
     expectedTeachingExecutionRef: params.teachingExecutionRef,
   })
+  const activeRetainedObjectiveIdSet = new Set<string>()
+  for (const obligation of activeObligations) {
+    if (
+      obligation.obligationKind === 'retained_check'
+      && liveDerivation.byObjectiveId.has(String(obligation.objectiveId))
+    ) {
+      activeRetainedObjectiveIdSet.add(String(obligation.objectiveId))
+    }
+  }
+  for (const entry of liveDerivation.objectives) {
+    if (entry.earnedRetainedReviewAnchor !== null) {
+      activeRetainedObjectiveIdSet.add(String(entry.objective._id))
+    }
+  }
+  const priorCompletedCoverage = {
+    ...rawPriorCompletedCoverage,
+    completedRetainedObjectiveIds: rawPriorCompletedCoverage.completedRetainedObjectiveIds.filter((objectiveId) => {
+      if (activeRetainedObjectiveIdSet.has(objectiveId)) return false
+      const derivedObj = liveDerivation.byObjectiveId.get(objectiveId)
+      if (derivedObj?.hasRevokingOutcome || derivedObj?.workloadPin.priority === 'prerequisite_remediation') {
+        return false
+      }
+      return true
+    }),
+  }
   const priorCompletedRetainedSet = new Set(priorCompletedCoverage.completedRetainedObjectiveIds)
 
   const extraRetainedReviews: Array<{ objectiveId: string, independentLocalDate: string, durationMinutes?: number }> = []
@@ -1192,6 +1217,7 @@ async function executeV2ReflowPlan(
     affectedObjectiveIds: [...affectedObjectiveIds].sort(),
     occupiedIntervals,
     priorCompletedCoverage,
+    activeRetainedObjectiveIds: [...activeRetainedObjectiveIdSet].sort(),
   })
 
   if (rebuild.status === 'deferred') {
@@ -1497,7 +1523,24 @@ async function executeV2ReflowPlan(
     for (const obligation of activeObligations) {
       if (obligation.status === 'earned_unmaterialized' && obligation.obligationKind === 'retained_check') {
         const newRetained = newRetainedByObjective.get(String(obligation.objectiveId))
-        if (!newRetained) continue
+        if (!newRetained) {
+          throw new ConvexError(buildRevisionReplacementDeferredDecision({
+            learningVoidId: learningVoid._id,
+            replacementKind: 'plan_reflow',
+            guardRevision: expectedGuardRevision ?? null,
+            reasonCodes: ['obligation_remapping_unavailable'],
+            blockingReferences: [{
+              kind: 'earned_obligation',
+              obligationId: obligation._id,
+              obligationKind: obligation.obligationKind,
+              status: 'earned_unmaterialized',
+              blueprintRevisionId: obligation.blueprintRevisionId,
+              objectiveId: obligation.objectiveId,
+              ...(obligation.assessmentOpportunityId ? { assessmentOpportunityId: obligation.assessmentOpportunityId } : {}),
+              ...(obligation.assignmentId ? { assignmentId: obligation.assignmentId } : {}),
+            }],
+          }))
+        }
         assertRemappedObligationWindow({
           learningVoidId: learningVoid._id,
           expectedGuardRevision,

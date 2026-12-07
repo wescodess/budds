@@ -904,4 +904,107 @@ describe('Phase D7 (#456): Shared calibration workload derivation & v2 obligatio
     const withoutPriorExtend = infeasibleWithoutPrior.alternatives.find(a => a.code === 'extend_deadline')
     expect(withoutPriorExtend?.code === 'extend_deadline' ? withoutPriorExtend.earliestCompletionLocalDate : null).toBe('2030-11-28')
   })
+
+  test('P1-A: completed failed retained_review never suppresses remediation contingent capacity or newly earned active retained_check', () => {
+    // Part 1: After a failed delayed check, objective enters prerequisite_remediation -> prior/existing completed retained_review MUST NOT drop contingent_delayed_reservation!
+    const remediationA = toPin(deriveObjectiveWorkload({
+      objectiveId: 'obj-a',
+      blueprintRevisionId: BLUEPRINT_ID,
+      storedEstimateMinutes: 90,
+      preferredSessionMinutes: 30,
+      asOfUtcMs: BASE_NOW + 10 * 86_400_000,
+      masteryState: 'needs_review',
+      schedulingPriorityHint: 'remediation',
+      hasStartedOrdinaryLearning: true,
+      completedLearningMinutesInBlueprint: 15,
+      hasRevokingOutcome: true,
+      calibrationProof: null,
+    }), 0)
+    const remediationReflow = rebuildStudyPlanObligationsV2({
+      version: 'learn-v2.session-reflow-input.v2',
+      nowUtcMs: BASE_NOW + 10 * 86_400_000,
+      schedulingInput: baseV2Input({
+        nowUtcMs: BASE_NOW + 10 * 86_400_000,
+        startLocalDate: '2030-11-15',
+        targetLocalDate: '2030-12-20',
+        objectives: [remediationA],
+        contingentDelayedObligations: [{ objectiveId: 'obj-a', horizonDays: 7, durationMinutes: 30 }],
+      }),
+      hasUnresolvedProtectedWork: false,
+      existingSessions: [{
+        id: 'sess-failed-retained-1',
+        objectiveId: 'obj-a',
+        placementId: 'retained:obj-a:2030-11-06',
+        kind: 'retained_review',
+        priority: 'overdue_retained_review',
+        status: 'completed',
+        scheduledStartAt: Date.UTC(2030, 10, 14, 14, 0, 0),
+        scheduledEndAt: Date.UTC(2030, 10, 14, 14, 30, 0),
+      }],
+      priorCompletedCoverage: {
+        completedLearningByObjective: [{
+          objectiveId: 'obj-a',
+          completedMinutes: 15,
+          latestEndUtcMs: Date.UTC(2030, 10, 6, 14, 15, 0),
+        }],
+        completedReviewKeys: [],
+        completedRetainedObjectiveIds: ['obj-a'],
+      },
+    })
+    expect(remediationReflow.status).toBe('feasible')
+    if (remediationReflow.status !== 'feasible') throw new Error('Expected feasible remediation reflow')
+    expect(remediationReflow.schedule.placements.filter(p => p.objectiveId === 'obj-a' && p.kind === 'contingent_delayed_reservation')).toHaveLength(1)
+    expect(remediationReflow.schedule.reconciledContingentObjectiveIds).not.toContain('obj-a')
+
+    // Part 2: After passing Independent again, activeRetainedObjectiveIds overrides prior completed retained_review so the new retained_review schedules cleanly!
+    const independentAgainA = toPin(deriveObjectiveWorkload({
+      objectiveId: 'obj-a',
+      blueprintRevisionId: BLUEPRINT_ID,
+      storedEstimateMinutes: 90,
+      preferredSessionMinutes: 30,
+      asOfUtcMs: BASE_NOW + 15 * 86_400_000,
+      masteryState: 'independent',
+      hasProvenIndependentOrRetained: true,
+      hasStartedOrdinaryLearning: true,
+      completedLearningMinutesInBlueprint: 90,
+      calibrationProof: null,
+    }), 0)
+    const newRetainedReflow = rebuildStudyPlanObligationsV2({
+      version: 'learn-v2.session-reflow-input.v2',
+      nowUtcMs: BASE_NOW + 15 * 86_400_000,
+      schedulingInput: baseV2Input({
+        nowUtcMs: BASE_NOW + 15 * 86_400_000,
+        startLocalDate: '2030-11-20',
+        targetLocalDate: '2030-12-20',
+        objectives: [independentAgainA],
+        retainedReviews: [{ objectiveId: 'obj-a', independentLocalDate: '2030-11-20', durationMinutes: 30 }],
+      }),
+      hasUnresolvedProtectedWork: false,
+      existingSessions: [{
+        id: 'sess-failed-retained-1',
+        objectiveId: 'obj-a',
+        placementId: 'retained:obj-a:2030-11-06',
+        kind: 'retained_review',
+        priority: 'overdue_retained_review',
+        status: 'completed',
+        scheduledStartAt: Date.UTC(2030, 10, 14, 14, 0, 0),
+        scheduledEndAt: Date.UTC(2030, 10, 14, 14, 30, 0),
+      }],
+      priorCompletedCoverage: {
+        completedLearningByObjective: [{
+          objectiveId: 'obj-a',
+          completedMinutes: 90,
+          latestEndUtcMs: Date.UTC(2030, 10, 19, 14, 30, 0),
+        }],
+        completedReviewKeys: [],
+        completedRetainedObjectiveIds: ['obj-a'],
+      },
+      activeRetainedObjectiveIds: ['obj-a'],
+    })
+    expect(newRetainedReflow.status).toBe('feasible')
+    if (newRetainedReflow.status !== 'feasible') throw new Error('Expected feasible reflow for new retained check')
+    const newRetainedPlacements = newRetainedReflow.schedule.placements.filter(p => p.objectiveId === 'obj-a' && p.kind === 'retained_review')
+    expect(newRetainedPlacements).toHaveLength(1)
+    expect(newRetainedPlacements[0]!.localDate >= '2030-11-27').toBe(true)
+  })
 })

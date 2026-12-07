@@ -1818,6 +1818,7 @@ export const studySessionReflowInputV2Schema = z.strictObject({
     completedReviewKeys: z.array(z.string().min(3).max(160)).max(240).default([]),
     completedRetainedObjectiveIds: z.array(schedulingIdSchema).max(15).default([]),
   }).optional(),
+  activeRetainedObjectiveIds: z.array(schedulingIdSchema).max(15).optional(),
 })
 
 export type StudySessionReflowInputV2 = z.input<typeof studySessionReflowInputV2Schema>
@@ -2197,7 +2198,11 @@ export function rebuildStudyPlanObligationsV2(input: StudySessionReflowInputV2):
     }
   }
   for (const objective of schedulingInputV2.objectives) {
-    if (objective.supersededByMastery || objective.priority === 'prerequisite_remediation') continue
+    if (objective.priority === 'prerequisite_remediation') {
+      completedRetainedObjectiveIds.delete(objective.id)
+      continue
+    }
+    if (objective.supersededByMastery) continue
     const completedMins = completedLearningMinutesByObj.get(objective.id) ?? 0
     const maxEnd = completedLearningEndByObj.get(objective.id)
     if (completedMins >= objective.originalEstimatedMinutes && maxEnd !== undefined) {
@@ -2206,6 +2211,9 @@ export function rebuildStudyPlanObligationsV2(input: StudySessionReflowInputV2):
         endUtcMs: maxEnd,
       })
     }
+  }
+  for (const activeRetainedObjectiveId of parsed.activeRetainedObjectiveIds ?? []) {
+    completedRetainedObjectiveIds.delete(activeRetainedObjectiveId)
   }
 
   const completedOptions: SchedulePassOptionsV2 = {
