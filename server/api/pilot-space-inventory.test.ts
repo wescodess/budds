@@ -65,7 +65,7 @@ const alternateAuthority = {
   learnV2PilotSpaces: ['assertActionTarget', 'assertRouteTarget', 'closeWithdrawnChecks', 'create', 'get', 'publishCanvasManifest', 'resumeStaleWithdrawals', 'withdrawProof'],
   learnV2Plans: ['markExpiredWithinBudget', 'markSessionMissedWithinBudget', 'reflowFutureIncomplete', 'reflowWithinBudget'],
   learnV2PostSealTeaching: ['getPostSealCitationSource', 'openPractice', 'publishFeedback', 'publishTeaching', 'purgeAccess'],
-  learnV2Responses: ['acceptResponse', 'acceptResponseWithinBudget', 'getResponseState', 'terminalizeResponse', 'terminalizeResponseWithinBudget'],
+  learnV2Responses: ['acceptResponse', 'acceptResponseWithinBudget', 'deliverFormativeFeedback', 'getFormativeFeedback', 'getFormativeStageState', 'getResponseState', 'terminalizeResponse', 'terminalizeResponseWithinBudget'],
   learnV2SearchActions: ['reconcileSearchReservation', 'searchPublicWeb'],
   learnV2Retention: ['invalidateReportRows', 'deleteVoidReportRows', 'purgeResponseCopies', 'purgeLegacyObjectiveCopies', 'purgeLegacySourceCopies', 'purgeContentCopies', 'purgeScopedActivityCopies', 'purgeAdaptiveCopies', 'purgeExpiredResponseRejections', 'deleteFolderFoundation', 'purgeSourceEvidence', 'purgeFolderDocumentSources', 'purgeFolderDocumentManifestHeaders', 'purgeFolderManifestFolder'],
   learnV2SessionContent: ['commitSessionContentCandidate', 'deliverStudyWithinBudget', 'publishPilotLesson', 'startStudySession', 'startStudyWithinBudget', 'recordMeaningfulActivityStarted', 'getSessionContent', 'getSessionContentDelivery', 'executeSessionContentGeneration'],
