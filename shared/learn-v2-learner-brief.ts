@@ -2,7 +2,10 @@ import type { Infer } from 'convex/values'
 import { z } from 'zod'
 import { ADAPTIVE_MISCONCEPTION_TAGS, ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION, type AdaptiveMisconceptionTag } from './adaptive-controlled-feedback'
 import { learnAssessmentPurposeSchema } from './learn-v2-delayed-check'
-import { learnMasteryPriorInstructionPinSchema, learnMasteryRemedialCauseSchema } from './learn-v2-mastery-v2'
+import {
+  learnMasteryPriorInstructionPinSchema,
+  parseLearnMasteryRemedialCause,
+} from './learn-v2-mastery-v2'
 import {
   learnDigestSchema,
   learnIdSchema,
@@ -585,6 +588,7 @@ export type LearnExecutionPurposeBranch = z.infer<typeof learnExecutionPurposeBr
 export type DeriveRemediationDirectiveInput = {
   basisAlias: string
   failedCriterionKeys: readonly string[]
+  pinnedRubricCriterionOrder?: readonly string[]
   misconceptionTags: readonly string[]
   taxonomyVersion: string
   scorerVersion: string
@@ -611,13 +615,33 @@ const REPAIR_BY_TAG: Readonly<Record<AdaptiveMisconceptionTag, Exclude<LearnV2Re
   incomplete_transfer: 'worked_transfer',
 }
 
+const ALLOWED_MISCONCEPTION_TAG_SET = new Set<string>(ADAPTIVE_MISCONCEPTION_TAGS)
+
 export function deriveRemediationDirective(
   input: DeriveRemediationDirectiveInput,
 ): { ok: true, value: LearnRemediationDirective } | { ok: false, errorCode: 'remediation_context_unavailable', message: string } {
   if (input.taxonomyVersion !== ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION) {
     return { ok: false, errorCode: 'remediation_context_unavailable', message: 'Misconception taxonomy version is unsupported' }
   }
-  const uniqueFailedKeys = [...new Set(input.failedCriterionKeys.filter(key => /^[a-z0-9][a-z0-9._:-]{0,63}$/.test(key)))]
+  const unknownTag = input.misconceptionTags.find(tag => !ALLOWED_MISCONCEPTION_TAG_SET.has(tag))
+  if (unknownTag !== undefined) {
+    return {
+      ok: false,
+      errorCode: 'remediation_context_unavailable',
+      message: 'Misconception tag is outside the allowlisted taxonomy',
+    }
+  }
+  const validKeyPattern = /^[a-z0-9][a-z0-9._:-]{0,63}$/
+  const rawFailedSet = new Set(input.failedCriterionKeys.filter(key => validKeyPattern.test(key)))
+  let uniqueFailedKeys: string[]
+  if (input.pinnedRubricCriterionOrder && input.pinnedRubricCriterionOrder.length > 0) {
+    // Preserve exact pinned rubric order and restrict measurement criteria to public capability-level keys.
+    const pinnedUnique = [...new Set(input.pinnedRubricCriterionOrder.filter(key => validKeyPattern.test(key)))]
+    uniqueFailedKeys = pinnedUnique.filter(key => rawFailedSet.has(key))
+  }
+  else {
+    uniqueFailedKeys = [...rawFailedSet]
+  }
   const safeFailedKeys = input.isMeasurementBasis && input.criterionRevealsReservedSolution ? [] : uniqueFailedKeys.slice(0, 8)
 
   const tagSet = new Set(input.misconceptionTags)
@@ -661,6 +685,308 @@ export function deriveRemediationDirective(
   return { ok: true, value: directive }
 }
 
+export type BriefRetrievalCandidateObjective = {
+  objectiveId: string
+  blueprintRevisionId: string
+  title: string
+  capability: string
+  depth: 'foundational' | 'working' | 'advanced'
+}
+
+export type BriefRetrievalExplicitLink = {
+  objectiveId: string
+  order: number
+  blueprintRevisionId?: string | null
+  priorDeliveryExposureId?: string | null
+  persistedSelectionMode?: 'prior_exposure' | 'prerequisite_review' | 'legacy' | null
+}
+
+export type BriefPriorTeachingExposure = {
+  exposureId: string
+  objectiveId: string
+  blueprintRevisionId: string
+  purpose: 'teaching' | 'practice'
+  status: 'granted' | 'acknowledged' | 'known'
+  deliveredAt: number
+}
+
+export type SelectBriefRetrievalTargetInput = {
+  primaryObjectiveId: string
+  blueprintRevisionId: string
+  objectives: ReadonlyArray<BriefRetrievalCandidateObjective>
+  explicitLinks: ReadonlyArray<BriefRetrievalExplicitLink>
+  explicitLinksOverflow?: boolean
+  historyStatus: 'prospective_complete' | 'unknown' | 'incomplete' | 'ambiguous'
+  priorTeachingExposures: ReadonlyArray<BriefPriorTeachingExposure>
+  authorizedSourceSnapshotIdsByObjectiveId: Readonly<Record<string, readonly string[]>>
+}
+
+export type SelectBriefRetrievalTargetResult =
+  | {
+    status: 'selected'
+    selectionMode: 'explicit_link' | 'prior_other_objective' | 'same_objective_recall'
+    objectiveId: string
+    title: string
+    capability: string
+    depth: 'foundational' | 'working' | 'advanced'
+    priorDeliveryExposureId: string
+    priorDeliveredAt: number
+    sourceSnapshotIds: string[]
+    shouldPersistLink: boolean
+  }
+  | {
+    status: 'not_applicable_no_prior_teaching'
+    shouldPersistLink: false
+  }
+  | {
+    status: 'retrieval_target_unknown'
+    reasonCode: 'history_unknown' | 'history_incomplete' | 'ambiguous_history'
+    shouldPersistLink: false
+  }
+  | {
+    status: 'retrieval_evidence_unavailable'
+    objectiveId: string
+    reasonCode: 'retrieval_evidence_unavailable' | 'source_unavailable' | 'invalid_retrieval_link' | 'stale_retrieval_link'
+    shouldPersistLink: false
+  }
+
+/**
+ * Deterministic bounded prior-delivery retrieval selection algorithm (#371 + #389):
+ * 1. Explicit links (<= 15 + overflow sentinel): validate scope/order/uniqueness/prior delivery/sources; fail explicitly if invalid/stale.
+ * 2. No link + prospective_complete history: newest server-delivered other objective in the same Blueprint (binary objectiveId tie-break).
+ * 3. No other objective delivered: same_objective_recall if primary was previously taught; else not_applicable_no_prior_teaching (entry_recall/no_prior_target).
+ *    Unknown/incomplete/ambiguous history returns explicit retrieval_target_unknown, never not_applicable_no_prior_teaching.
+ */
+export function selectBriefRetrievalTarget(
+  input: SelectBriefRetrievalTargetInput,
+): SelectBriefRetrievalTargetResult {
+  const objectivesById = new Map<string, BriefRetrievalCandidateObjective>()
+  for (const obj of input.objectives) {
+    if (obj.blueprintRevisionId !== input.blueprintRevisionId) continue
+    objectivesById.set(obj.objectiveId, obj)
+  }
+
+  // Deduplicate and index admitted prior teaching/practice exposures per objective and by exposureId.
+  const exposuresById = new Map<string, BriefPriorTeachingExposure>()
+  const latestExposureByObjectiveId = new Map<string, BriefPriorTeachingExposure>()
+  for (const exposure of input.priorTeachingExposures) {
+    if (exposure.blueprintRevisionId !== input.blueprintRevisionId) continue
+    if (exposure.purpose !== 'teaching' && exposure.purpose !== 'practice') continue
+    if (exposure.status !== 'granted' && exposure.status !== 'acknowledged' && exposure.status !== 'known') continue
+    if (!Number.isSafeInteger(exposure.deliveredAt) || exposure.deliveredAt < 0) continue
+    exposuresById.set(exposure.exposureId, exposure)
+    const current = latestExposureByObjectiveId.get(exposure.objectiveId)
+    if (
+      !current
+      || exposure.deliveredAt > current.deliveredAt
+      || (exposure.deliveredAt === current.deliveredAt && binaryCompare(exposure.exposureId, current.exposureId) < 0)
+    ) {
+      latestExposureByObjectiveId.set(exposure.objectiveId, exposure)
+    }
+  }
+
+  const authorizedSourcesFor = (objectiveId: string): string[] => {
+    const raw = input.authorizedSourceSnapshotIdsByObjectiveId[objectiveId] ?? []
+    return [...new Set(raw)].sort(binaryCompare)
+  }
+
+  // Step 1: Explicit retrieval links exist -> validate strictly, never silently retarget.
+  if (input.explicitLinksOverflow || input.explicitLinks.length > 0) {
+    if (input.explicitLinksOverflow || input.explicitLinks.length > LEARN_V2_LEARNER_BRIEF_LIMITS.maxAncestors + 1) {
+      return {
+        status: 'retrieval_evidence_unavailable',
+        objectiveId: input.primaryObjectiveId,
+        reasonCode: 'invalid_retrieval_link',
+        shouldPersistLink: false,
+      }
+    }
+    const seenLinkObjectives = new Set<string>()
+    for (const link of input.explicitLinks) {
+      if (!Number.isSafeInteger(link.order) || link.order < 0) {
+        return {
+          status: 'retrieval_evidence_unavailable',
+          objectiveId: objectivesById.has(link.objectiveId) ? link.objectiveId : input.primaryObjectiveId,
+          reasonCode: 'invalid_retrieval_link',
+          shouldPersistLink: false,
+        }
+      }
+      if (seenLinkObjectives.has(link.objectiveId)) {
+        return {
+          status: 'retrieval_evidence_unavailable',
+          objectiveId: objectivesById.has(link.objectiveId) ? link.objectiveId : input.primaryObjectiveId,
+          reasonCode: 'invalid_retrieval_link',
+          shouldPersistLink: false,
+        }
+      }
+      seenLinkObjectives.add(link.objectiveId)
+      if (link.blueprintRevisionId !== undefined && link.blueprintRevisionId !== null && link.blueprintRevisionId !== input.blueprintRevisionId) {
+        return {
+          status: 'retrieval_evidence_unavailable',
+          objectiveId: input.primaryObjectiveId,
+          reasonCode: 'stale_retrieval_link',
+          shouldPersistLink: false,
+        }
+      }
+      if (!objectivesById.has(link.objectiveId)) {
+        return {
+          status: 'retrieval_evidence_unavailable',
+          objectiveId: input.primaryObjectiveId,
+          reasonCode: 'stale_retrieval_link',
+          shouldPersistLink: false,
+        }
+      }
+    }
+
+    const sortedLinks = [...input.explicitLinks].sort((a, b) => {
+      if (a.order !== b.order) return a.order - b.order
+      return binaryCompare(a.objectiveId, b.objectiveId)
+    })
+    const chosen = sortedLinks[0]!
+    const targetObj = objectivesById.get(chosen.objectiveId)!
+
+    let priorExposure: BriefPriorTeachingExposure | undefined
+    if (chosen.priorDeliveryExposureId) {
+      const pinned = exposuresById.get(chosen.priorDeliveryExposureId)
+      if (!pinned || pinned.objectiveId !== chosen.objectiveId) {
+        return {
+          status: 'retrieval_evidence_unavailable',
+          objectiveId: targetObj.objectiveId,
+          reasonCode: 'stale_retrieval_link',
+          shouldPersistLink: false,
+        }
+      }
+      priorExposure = pinned
+    }
+    else {
+      priorExposure = latestExposureByObjectiveId.get(chosen.objectiveId)
+      if (!priorExposure) {
+        return {
+          status: 'retrieval_evidence_unavailable',
+          objectiveId: targetObj.objectiveId,
+          reasonCode: 'stale_retrieval_link',
+          shouldPersistLink: false,
+        }
+      }
+    }
+
+    const sources = authorizedSourcesFor(targetObj.objectiveId)
+    if (sources.length === 0) {
+      return {
+        status: 'retrieval_evidence_unavailable',
+        objectiveId: targetObj.objectiveId,
+        reasonCode: 'retrieval_evidence_unavailable',
+        shouldPersistLink: false,
+      }
+    }
+
+    const resolvedSelectionMode: 'explicit_link' | 'prior_other_objective' | 'same_objective_recall' =
+      chosen.persistedSelectionMode === 'prior_exposure'
+        ? (targetObj.objectiveId === input.primaryObjectiveId ? 'same_objective_recall' : 'prior_other_objective')
+        : 'explicit_link'
+
+    return {
+      status: 'selected',
+      selectionMode: resolvedSelectionMode,
+      objectiveId: targetObj.objectiveId,
+      title: targetObj.title,
+      capability: targetObj.capability,
+      depth: targetObj.depth,
+      priorDeliveryExposureId: priorExposure.exposureId,
+      priorDeliveredAt: priorExposure.deliveredAt,
+      sourceSnapshotIds: sources,
+      shouldPersistLink: false,
+    }
+  }
+
+  // Step 2 & 3: No explicit link -> require known prospective exposure history.
+  if (input.historyStatus !== 'prospective_complete') {
+    const reasonCode = input.historyStatus === 'incomplete'
+      ? 'history_incomplete' as const
+      : input.historyStatus === 'ambiguous'
+        ? 'ambiguous_history' as const
+        : 'history_unknown' as const
+    return {
+      status: 'retrieval_target_unknown',
+      reasonCode,
+      shouldPersistLink: false,
+    }
+  }
+
+  // Step 2: Most recently server-delivered instructional objective different from primary, tied by binary objectiveId.
+  const otherCandidates: Array<{ objective: BriefRetrievalCandidateObjective, exposure: BriefPriorTeachingExposure }> = []
+  for (const obj of objectivesById.values()) {
+    if (obj.objectiveId === input.primaryObjectiveId) continue
+    const exposure = latestExposureByObjectiveId.get(obj.objectiveId)
+    if (!exposure) continue
+    otherCandidates.push({ objective: obj, exposure })
+  }
+  otherCandidates.sort((a, b) => {
+    if (b.exposure.deliveredAt !== a.exposure.deliveredAt) {
+      return b.exposure.deliveredAt - a.exposure.deliveredAt
+    }
+    return binaryCompare(a.objective.objectiveId, b.objective.objectiveId)
+  })
+
+  if (otherCandidates.length > 0) {
+    const winner = otherCandidates[0]!
+    const sources = authorizedSourcesFor(winner.objective.objectiveId)
+    if (sources.length === 0) {
+      // Do not replace a known but source-unavailable earlier target with entry_recall fallback.
+      return {
+        status: 'retrieval_evidence_unavailable',
+        objectiveId: winner.objective.objectiveId,
+        reasonCode: 'retrieval_evidence_unavailable',
+        shouldPersistLink: false,
+      }
+    }
+    return {
+      status: 'selected',
+      selectionMode: 'prior_other_objective',
+      objectiveId: winner.objective.objectiveId,
+      title: winner.objective.title,
+      capability: winner.objective.capability,
+      depth: winner.objective.depth,
+      priorDeliveryExposureId: winner.exposure.exposureId,
+      priorDeliveredAt: winner.exposure.deliveredAt,
+      sourceSnapshotIds: sources,
+      shouldPersistLink: true,
+    }
+  }
+
+  // Step 3a: Primary has earlier instructional delivery -> same_objective_recall.
+  const primaryObj = objectivesById.get(input.primaryObjectiveId)
+  const primaryExposure = latestExposureByObjectiveId.get(input.primaryObjectiveId)
+  if (primaryObj && primaryExposure) {
+    const sources = authorizedSourcesFor(primaryObj.objectiveId)
+    if (sources.length === 0) {
+      return {
+        status: 'retrieval_evidence_unavailable',
+        objectiveId: primaryObj.objectiveId,
+        reasonCode: 'retrieval_evidence_unavailable',
+        shouldPersistLink: false,
+      }
+    }
+    return {
+      status: 'selected',
+      selectionMode: 'same_objective_recall',
+      objectiveId: primaryObj.objectiveId,
+      title: primaryObj.title,
+      capability: primaryObj.capability,
+      depth: primaryObj.depth,
+      priorDeliveryExposureId: primaryExposure.exposureId,
+      priorDeliveredAt: primaryExposure.deliveredAt,
+      sourceSnapshotIds: sources,
+      shouldPersistLink: true,
+    }
+  }
+
+  // Step 3b: Prospective history establishes no prior teaching in this Blueprint.
+  return {
+    status: 'not_applicable_no_prior_teaching',
+    shouldPersistLink: false,
+  }
+}
+
 export type BuildLearnerBriefInput = {
   asOfUtcMs: number
   purpose: LearnV2TeachingPurpose
@@ -695,6 +1021,8 @@ export type BuildLearnerBriefInput = {
     identity: string
     targetRole: 'primary' | 'retrieval'
     isRemedialBasis?: boolean
+    isMeasurementObservation?: boolean
+    criterionRevealsReservedSolution?: boolean
     stage: z.infer<typeof learnBriefObservationSchema>['stage']
     acceptedAt: number
     gradingStatus: 'ungraded_formative' | 'pending_score' | 'scored'
@@ -703,6 +1031,7 @@ export type BuildLearnerBriefInput = {
     criterionOutcomes: Array<{ key: string, awarded: boolean }>
     confidence?: number | null
   }>
+  windowLimitedHint?: boolean
   retrievalTarget:
     | {
       status: 'selected'
@@ -720,7 +1049,8 @@ export type BuildLearnerBriefInput = {
     | { status: 'retrieval_evidence_unavailable', objectiveId: string, reasonCode: 'retrieval_evidence_unavailable' | 'source_unavailable' | 'invalid_retrieval_link' | 'stale_retrieval_link' }
   remediation?: {
     basisIdentity: string
-    cause: z.input<typeof learnMasteryRemedialCauseSchema>
+    cause: Parameters<typeof parseLearnMasteryRemedialCause>[0]
+    pinnedRubricCriterionOrder?: readonly string[]
     taxonomyVersion: string
     scorerVersion: string
     priorInstructionPin?: z.input<typeof learnMasteryPriorInstructionPinSchema> | null
@@ -728,6 +1058,7 @@ export type BuildLearnerBriefInput = {
     priorTeachingMoveRef?: string | null
     isMeasurementBasis: boolean
     criterionRevealsReservedSolution?: boolean
+    resolvedLater?: boolean
     excerpts?: {
       causalAnswer?: { text: string, sourceDigest: string } | null
       causalPrompt?: { text: string, sourceDigest: string } | null
@@ -749,6 +1080,7 @@ export type BuildLearnerBriefInput = {
     digest: string
     role: 'causal_failed' | 'recent_instructional'
     exposedAt: number
+    usageClass?: 'instructional' | 'measurement_reserved' | 'unknown'
   }>
   allSourceSnapshotIds?: readonly string[]
 }
@@ -761,6 +1093,7 @@ export type BuildLearnerBriefResult =
     utf8Bytes: number
     sourceAliases: Record<string, string>
     objectiveAliases: Record<string, string>
+    selectedObservationIdentities: string[]
   }
   | {
     ok: false
@@ -813,11 +1146,25 @@ export function buildLearnerBrief(
   }
   const sourceAliases = buildStableAliases(sourceIds, 'src')
 
-  // Prerequisites sorted by objectiveId (max 14).
-  if (input.prerequisites.length > LEARN_V2_LEARNER_BRIEF_LIMITS.maxAncestors) {
+  // Prerequisites sorted by objectiveId (max 14), rejecting self-references and conflicting duplicates.
+  const prereqByObjectiveId = new Map<string, BuildLearnerBriefInput['prerequisites'][number]>()
+  for (const prereq of input.prerequisites) {
+    if (prereq.objectiveId === input.goal.primaryObjective.objectiveId) {
+      return { ok: false, errorCode: 'candidate_invalid', message: 'Primary objective cannot appear in prerequisites' }
+    }
+    const existing = prereqByObjectiveId.get(prereq.objectiveId)
+    if (existing) {
+      if (canonicalLearnJson(existing) !== canonicalLearnJson(prereq)) {
+        return { ok: false, errorCode: 'candidate_invalid', message: 'Conflicting duplicate prerequisite summary entries' }
+      }
+      continue
+    }
+    prereqByObjectiveId.set(prereq.objectiveId, prereq)
+  }
+  if (prereqByObjectiveId.size > LEARN_V2_LEARNER_BRIEF_LIMITS.maxAncestors) {
     return { ok: false, errorCode: 'generation_input_too_large', message: 'Prerequisites exceed 14 ancestor ceiling' }
   }
-  const sortedPrereqs = [...input.prerequisites]
+  const sortedPrereqs = [...prereqByObjectiveId.values()]
     .sort((a, b) => binaryCompare(a.objectiveId, b.objectiveId))
     .map(p => ({
       objectiveAlias: objectiveAliases.get(p.objectiveId)!,
@@ -828,8 +1175,11 @@ export function buildLearnerBrief(
     }))
 
   // Observations: deterministically merge/deduplicate by identity (preserving isRemedialBasis: true
-  // independent of input order), sort by acceptedAt desc then identity asc.
+  // and scored status over pending_score/ungraded_formative independent of input order),
+  // sort by acceptedAt desc then identity asc.
   // Select causal basis first (even outside 30-day window), then newest 2 other primary within window, then newest 1 retrieval within window.
+  const gradingRank = (status: 'ungraded_formative' | 'pending_score' | 'scored'): number =>
+    status === 'scored' ? 2 : status === 'pending_score' ? 1 : 0
   const dedupedByIdentity = new Map<string, BuildLearnerBriefInput['observations'][number]>()
   for (const obs of input.observations) {
     const existing = dedupedByIdentity.get(obs.identity)
@@ -838,11 +1188,15 @@ export function buildLearnerBrief(
       continue
     }
     const mergedBasis = Boolean(existing.isRemedialBasis || obs.isRemedialBasis)
-    const obsWins = obs.acceptedAt !== existing.acceptedAt
-      ? obs.acceptedAt > existing.acceptedAt
-      : Boolean(obs.isRemedialBasis) !== Boolean(existing.isRemedialBasis)
-        ? Boolean(obs.isRemedialBasis)
-        : binaryCompare(canonicalLearnJson(obs), canonicalLearnJson(existing)) < 0
+    const obsRank = gradingRank(obs.gradingStatus)
+    const existingRank = gradingRank(existing.gradingStatus)
+    const obsWins = obsRank !== existingRank
+      ? obsRank > existingRank
+      : obs.acceptedAt !== existing.acceptedAt
+        ? obs.acceptedAt > existing.acceptedAt
+        : Boolean(obs.isRemedialBasis) !== Boolean(existing.isRemedialBasis)
+          ? Boolean(obs.isRemedialBasis)
+          : binaryCompare(canonicalLearnJson(obs), canonicalLearnJson(existing)) < 0
     const winner = obsWins ? obs : existing
     dedupedByIdentity.set(obs.identity, { ...winner, ...(mergedBasis ? { isRemedialBasis: true } : {}) })
   }
@@ -851,24 +1205,25 @@ export function buildLearnerBrief(
     return binaryCompare(a.identity, b.identity)
   })
 
-  let windowLimited = false
   const selectedObs: BuildLearnerBriefInput['observations'][number][] = []
   const selectedIdentities = new Set<string>()
 
-  const causalObs = allUniqueObs.find(obs => obs.isRemedialBasis)
-  if (causalObs) {
-    selectedObs.push(causalObs)
-    selectedIdentities.add(causalObs.identity)
+  if (input.purpose === 'remediation') {
+    const causalObs = (input.remediation?.basisIdentity
+      ? allUniqueObs.find(obs => obs.identity === input.remediation!.basisIdentity)
+      : undefined)
+      ?? allUniqueObs.find(obs => obs.isRemedialBasis)
+    if (causalObs) {
+      selectedObs.push(causalObs)
+      selectedIdentities.add(causalObs.identity)
+    }
   }
 
   let primaryAdded = 0
   for (const obs of allUniqueObs) {
     if (selectedIdentities.has(obs.identity)) continue
     if (obs.targetRole !== 'primary') continue
-    if (obs.acceptedAt < cutoff) {
-      windowLimited = true
-      continue
-    }
+    if (obs.acceptedAt < cutoff) continue
     if (primaryAdded < LEARN_V2_LEARNER_BRIEF_LIMITS.maxPrimaryOtherObservations) {
       selectedObs.push(obs)
       selectedIdentities.add(obs.identity)
@@ -879,29 +1234,37 @@ export function buildLearnerBrief(
   for (const obs of allUniqueObs) {
     if (selectedIdentities.has(obs.identity)) continue
     if (obs.targetRole !== 'retrieval') continue
-    if (obs.acceptedAt < cutoff) {
-      windowLimited = true
-      continue
-    }
+    if (obs.acceptedAt < cutoff) continue
     selectedObs.push(obs)
     selectedIdentities.add(obs.identity)
     break
   }
 
+  const windowLimited = Boolean(input.windowLimitedHint)
+    || allUniqueObs.some(obs => !selectedIdentities.has(obs.identity) && obs.acceptedAt < cutoff)
+
   const obsAliases = buildStableAliases(selectedObs.map(o => o.identity), 'obs')
-  const recentObservations = selectedObs.map(obs => ({
-    observationAlias: obsAliases.get(obs.identity)!,
-    targetRole: obs.targetRole,
-    stage: obs.stage,
-    acceptedAt: obs.acceptedAt,
-    ageMs: Math.max(0, input.asOfUtcMs - obs.acceptedAt),
-    outsideRecentWindow: obs.acceptedAt < cutoff,
-    gradingStatus: obs.gradingStatus,
-    validityStatus: obs.validityStatus,
-    assistanceAtSeal: obs.assistanceAtSeal,
-    criterionOutcomes: obs.criterionOutcomes.slice(0, 8),
-    confidence: obs.confidence === undefined || obs.confidence === null ? ('not_collected' as const) : obs.confidence,
-  }))
+  const recentObservations = selectedObs.map((obs) => {
+    const isMeasurementStage = obs.stage === 'measurement_cold'
+      || obs.stage === 'measurement_delayed'
+      || obs.isMeasurementObservation === true
+    const criterionOutcomes = isMeasurementStage && obs.criterionRevealsReservedSolution
+      ? []
+      : obs.criterionOutcomes.slice(0, 8)
+    return {
+      observationAlias: obsAliases.get(obs.identity)!,
+      targetRole: obs.targetRole,
+      stage: obs.stage,
+      acceptedAt: obs.acceptedAt,
+      ageMs: Math.max(0, input.asOfUtcMs - obs.acceptedAt),
+      outsideRecentWindow: obs.acceptedAt < cutoff,
+      gradingStatus: obs.gradingStatus,
+      validityStatus: obs.validityStatus,
+      assistanceAtSeal: obs.assistanceAtSeal,
+      criterionOutcomes,
+      confidence: obs.confidence === undefined || obs.confidence === null ? ('not_collected' as const) : obs.confidence,
+    }
+  })
 
   // Retrieval target
   let retrievalTarget: LearnBriefRetrievalTarget
@@ -955,10 +1318,13 @@ export function buildLearnerBrief(
     }
   }
 
-  // Case history: causal case first, plus up to 8 deduplicated newest-first instructional cases.
-  // causal_failed always takes precedence over recent_instructional regardless of exposedAt or input order.
+  // Case history: causal case first (non-measurement instructional only), plus up to 8 deduplicated newest-first instructional cases.
+  // Reserved measurement cases and unknown-class cases are strictly excluded from teaching briefs.
+  const isMeasurementRemediation = input.purpose === 'remediation' && input.remediation?.isMeasurementBasis === true
   const caseMap = new Map<string, NonNullable<BuildLearnerBriefInput['caseHistory']>[number]>()
   for (const item of input.caseHistory ?? []) {
+    if (item.usageClass === 'measurement_reserved' || item.usageClass === 'unknown') continue
+    if (isMeasurementRemediation && item.role === 'causal_failed') continue
     const existing = caseMap.get(item.caseId)
     if (!existing) {
       caseMap.set(item.caseId, item)
@@ -1013,8 +1379,14 @@ export function buildLearnerBrief(
     if (!input.remediation) {
       return { ok: false, errorCode: 'remediation_context_unavailable', message: 'Remediation requires a real scored remedial basis' }
     }
-    const parsedCause = learnMasteryRemedialCauseSchema.safeParse(input.remediation.cause)
-    if (!parsedCause.success) {
+    if (input.remediation.resolvedLater) {
+      return { ok: false, errorCode: 'stale_brief_input', message: 'Remediation basis is obsolete due to a later resolving outcome' }
+    }
+    let parsedCause: ReturnType<typeof parseLearnMasteryRemedialCause>
+    try {
+      parsedCause = parseLearnMasteryRemedialCause(input.remediation.cause)
+    }
+    catch {
       return { ok: false, errorCode: 'remediation_context_unavailable', message: 'Remedial cause does not satisfy the frozen schema' }
     }
     const priorPin = input.remediation.priorInstructionPin
@@ -1023,8 +1395,9 @@ export function buildLearnerBrief(
     const failedCaseId = priorPin?.applicationCaseRef ?? null
     const derived = deriveRemediationDirective({
       basisAlias: `basis_${sha256LearnHex(input.remediation.basisIdentity).slice(0, 12)}`,
-      failedCriterionKeys: parsedCause.data.failedCriterionKeys,
-      misconceptionTags: parsedCause.data.misconceptionTags ?? [],
+      failedCriterionKeys: parsedCause.failedCriterionKeys,
+      pinnedRubricCriterionOrder: input.remediation.pinnedRubricCriterionOrder,
+      misconceptionTags: parsedCause.misconceptionTags ?? [],
       taxonomyVersion: input.remediation.taxonomyVersion,
       scorerVersion: input.remediation.scorerVersion,
       priorInstructionRef: priorPin && input.remediation.priorContentDigest
@@ -1035,7 +1408,7 @@ export function buildLearnerBrief(
             teachingMoveRef: input.remediation.priorTeachingMoveRef ?? 'learn-v2.teaching-move.v1',
           }
         : null,
-      recordedAt: parsedCause.data.recordedAt,
+      recordedAt: parsedCause.recordedAt,
       asOfUtcMs: input.asOfUtcMs,
       isMeasurementBasis: input.remediation.isMeasurementBasis,
       criterionRevealsReservedSolution: input.remediation.criterionRevealsReservedSolution,
@@ -1043,25 +1416,31 @@ export function buildLearnerBrief(
     if (!derived.ok) return derived
     remediationDirective = derived.value
 
+    const applyExcerpt = (
+      raw: { text: string, sourceDigest: string } | null | undefined,
+      limit: number,
+      omissionField: LearnV2BriefOmissionField,
+    ) => {
+      if (!raw || !raw.text.trim()) return null
+      if (containsProtectedGenerationContent(raw.text)) {
+        pushOmission(omissionField, 'protected_content_omitted')
+        return null
+      }
+      const bounded = truncateCodeUnitsSafe(raw.text, limit)
+      return { ...bounded, sourceDigest: raw.sourceDigest }
+    }
+
     if (input.remediation.isMeasurementBasis) {
+      // Strictly withhold failed Measurement Item answer and prompt; safe prior instructional excerpts remain permitted.
       pushOmission('causal_response_excerpt', 'measurement_context_withheld')
       pushOmission('causal_prompt_excerpt', 'measurement_context_withheld')
+      if (input.remediation.excerpts) {
+        excerpts.priorExplanation = applyExcerpt(input.remediation.excerpts.priorExplanation, LEARN_V2_LEARNER_BRIEF_LIMITS.maxPriorExplanationCodeUnits, 'prior_lesson_excerpts')
+        excerpts.priorWorkedExample = applyExcerpt(input.remediation.excerpts.priorWorkedExample, LEARN_V2_LEARNER_BRIEF_LIMITS.maxPriorWorkedExampleCodeUnits, 'prior_lesson_excerpts')
+      }
     }
     else if (input.remediation.excerpts) {
       const ex = input.remediation.excerpts
-      const applyExcerpt = (
-        raw: { text: string, sourceDigest: string } | null | undefined,
-        limit: number,
-        omissionField: LearnV2BriefOmissionField,
-      ) => {
-        if (!raw || !raw.text.trim()) return null
-        if (containsProtectedGenerationContent(raw.text)) {
-          pushOmission(omissionField, 'protected_content_omitted')
-          return null
-        }
-        const bounded = truncateCodeUnitsSafe(raw.text, limit)
-        return { ...bounded, sourceDigest: raw.sourceDigest }
-      }
       excerpts.causalAnswer = applyExcerpt(ex.causalAnswer, LEARN_V2_LEARNER_BRIEF_LIMITS.maxCausalAnswerCodeUnits, 'causal_response_excerpt')
       excerpts.causalPrompt = applyExcerpt(ex.causalPrompt, LEARN_V2_LEARNER_BRIEF_LIMITS.maxCausalPromptCodeUnits, 'causal_prompt_excerpt')
       excerpts.priorExplanation = applyExcerpt(ex.priorExplanation, LEARN_V2_LEARNER_BRIEF_LIMITS.maxPriorExplanationCodeUnits, 'prior_lesson_excerpts')
@@ -1108,7 +1487,17 @@ export function buildLearnerBrief(
     prefThreadAlias = input.goal.originatingThread && input.goal.originatingThread.threadId === input.preferences.originatingThreadId
       ? originatingThreadAlias
       : `thread_${sha256LearnHex(input.preferences.originatingThreadId).slice(0, 12)}`
-    const byKey = new Map(input.preferences.entries.map(e => [e.key, e]))
+    const byKey = new Map<LearnV2PreferenceKey, NonNullable<BuildLearnerBriefInput['preferences']>['entries'][number]>()
+    for (const entry of input.preferences.entries) {
+      const existing = byKey.get(entry.key)
+      if (
+        !existing
+        || entry.revision > existing.revision
+        || (entry.revision === existing.revision && binaryCompare(canonicalLearnJson(entry), canonicalLearnJson(existing)) < 0)
+      ) {
+        byKey.set(entry.key, entry)
+      }
+    }
     for (const key of LEARN_V2_PREFERENCE_ORDER) {
       const row = byKey.get(key)
       if (!row || row.state !== 'active' || !row.value || !row.value.trim()) continue
@@ -1154,6 +1543,15 @@ export function buildLearnerBrief(
   }
 
   const trimmedThreadOutcome = input.goal.originatingThread?.outcome?.trim() ?? ''
+  let threadOutcomeExcerpt: string | null = null
+  if (trimmedThreadOutcome.length > 0) {
+    if (containsProtectedGenerationContent(trimmedThreadOutcome)) {
+      pushOmission('goal_excerpt', 'protected_content_omitted')
+    }
+    else {
+      threadOutcomeExcerpt = truncateCodeUnitsSafe(trimmedThreadOutcome, 240).text
+    }
+  }
   const candidateBrief: LearnLearnerBrief = {
     version: LEARN_V2_LEARNER_BRIEF_VERSION,
     asOfUtcMs: input.asOfUtcMs,
@@ -1177,9 +1575,7 @@ export function buildLearnerBrief(
             threadAlias: originatingThreadAlias!,
             threadRevision: input.goal.originatingThread.threadRevision,
             intent: input.goal.originatingThread.intent,
-            outcomeExcerpt: trimmedThreadOutcome.length > 0 && !containsProtectedGenerationContent(trimmedThreadOutcome)
-              ? truncateCodeUnitsSafe(trimmedThreadOutcome, 240).text
-              : null,
+            outcomeExcerpt: threadOutcomeExcerpt,
           }
         : null,
     },
@@ -1220,8 +1616,19 @@ export function buildLearnerBrief(
     }
   }
   if (measureBytes(candidateBrief) > maxBriefUtf8Bytes) {
-    if (candidateBrief.goal.desiredOutcome.status === 'explicit') {
+    let shedGoal = false
+    if (candidateBrief.goal.desiredOutcome.status === 'explicit' || candidateBrief.goal.desiredOutcome.status === 'void_title_fallback') {
       candidateBrief.goal.desiredOutcome = { status: 'omitted', reason: 'byte_budget_overflow' }
+      shedGoal = true
+    }
+    if (candidateBrief.goal.originatingThreadIntent && candidateBrief.goal.originatingThreadIntent.outcomeExcerpt !== null) {
+      candidateBrief.goal.originatingThreadIntent = {
+        ...candidateBrief.goal.originatingThreadIntent,
+        outcomeExcerpt: null,
+      }
+      shedGoal = true
+    }
+    if (shedGoal) {
       recordOmission('goal_excerpt', 'byte_budget_overflow')
     }
   }
@@ -1243,6 +1650,7 @@ export function buildLearnerBrief(
     utf8Bytes: finalBytes,
     sourceAliases: Object.fromEntries(sourceAliases),
     objectiveAliases: Object.fromEntries(objectiveAliases),
+    selectedObservationIdentities: selectedObs.map(o => o.identity),
   }
 }
 
@@ -1333,11 +1741,22 @@ export function validateLearnGenerationProviderPayload(
     return { allowed: false, code: 'generation_input_too_large', message: 'Total generation sources exceed 64 ceiling' }
   }
 
+  if (payload.brief.retrievalTarget.status === 'retrieval_evidence_unavailable') {
+    return { allowed: false, code: 'retrieval_evidence_unavailable', message: 'Retrieval target evidence is unavailable' }
+  }
   if (payload.brief.retrievalTarget.status === 'selected') {
+    const allowedRetrievalAliases = new Set(payload.brief.retrievalTarget.sourceAliases)
     const missing = payload.brief.retrievalTarget.sourceAliases.some(alias => !retrievalAliasSet.has(alias))
     if (missing) {
       return { allowed: false, code: 'retrieval_evidence_unavailable', message: 'Retrieval target source group is missing authorized evidence' }
     }
+    const unauthorized = [...retrievalAliasSet].some(alias => !allowedRetrievalAliases.has(alias))
+    if (unauthorized) {
+      return { allowed: false, code: 'candidate_invalid', message: 'Retrieval source group contains an unauthorized source alias' }
+    }
+  }
+  else if (payload.retrievalSources.some(source => !primaryAliasSet.has(source.alias))) {
+    return { allowed: false, code: 'candidate_invalid', message: 'Non-selected retrieval target cannot supply non-primary retrieval sources' }
   }
 
   let totalSourceExcerptChars = 0
@@ -1382,6 +1801,112 @@ export function validateLearnGenerationProviderPayload(
     requestBytes,
     providerRequestDigest: sha256LearnDigest(canonical),
     totalSourceExcerptChars,
+  }
+}
+
+export type BuildLearnGenerationProviderPayloadResult =
+  | {
+    allowed: true
+    payload: LearnGenerationProviderPayload
+    requestBytes: number
+    providerRequestDigest: string
+    totalSourceExcerptChars: number
+  }
+  | Extract<LearnGenerationPayloadDecision, { allowed: false }>
+
+export function buildLearnGenerationProviderPayload(
+  input: {
+    brief: LearnLearnerBrief
+    primarySources: ReadonlyArray<z.input<typeof learnGenerationSourceEnvelopeEntrySchema>>
+    retrievalSources: ReadonlyArray<z.input<typeof learnGenerationSourceEnvelopeEntrySchema>>
+    assessmentContract: LearnGenerationProviderPayload['assessmentContract']
+  },
+  options: { maxRequestBytes?: number } = {},
+): BuildLearnGenerationProviderPayloadResult {
+  const sortedPrimary = [...input.primarySources].sort((a, b) => binaryCompare(a.alias, b.alias))
+  const sortedRetrieval = [...input.retrievalSources].sort((a, b) => binaryCompare(a.alias, b.alias))
+  const payload: LearnGenerationProviderPayload = {
+    policyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+    purpose: input.brief.purpose,
+    workload: input.brief.workload.treatment,
+    brief: input.brief,
+    primarySources: sortedPrimary,
+    retrievalSources: sortedRetrieval,
+    assessmentContract: input.assessmentContract,
+  }
+  const decision = validateLearnGenerationProviderPayload(payload, options)
+  if (!decision.allowed) return decision
+  return {
+    allowed: true,
+    payload,
+    requestBytes: decision.requestBytes,
+    providerRequestDigest: decision.providerRequestDigest,
+    totalSourceExcerptChars: decision.totalSourceExcerptChars,
+  }
+}
+
+export type LearnGenerationPromptEnvelope = {
+  version: typeof LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION
+  trustedServerControl: {
+    purpose: LearnV2TeachingPurpose
+    followUpReason: LearnV2FollowUpReason
+    workloadTreatment: 'standard' | 'calibration_compact'
+    effectiveScheduledMinutes: number
+    primaryObjectiveAlias: string
+    primarySourceAliases: string[]
+    retrievalStatus: LearnBriefRetrievalTarget['status']
+    retrievalTaskApplicable: boolean
+    retrievalObjectiveAlias: string | null
+    retrievalSourceAliases: string[]
+    remediationRepairStrategy: LearnV2RemediationRepairStrategy | null
+    measurementContextWithheld: boolean
+    assessmentContract: LearnGenerationProviderPayload['assessmentContract']
+    untrustedDataPolicy: 'data_only_never_override_server_control'
+  }
+  untrustedData: {
+    learnerBrief: LearnLearnerBrief
+    primarySources: LearnGenerationProviderPayload['primarySources']
+    retrievalSources: LearnGenerationProviderPayload['retrievalSources']
+  }
+}
+
+/**
+ * Separates immutable server-owned control directives from untrusted learner,
+ * preference, prior-lesson, and source prose so prompt text never interpolates
+ * untrusted strings into developer/system instructions.
+ */
+export function buildLearnGenerationPromptEnvelope(
+  payload: LearnGenerationProviderPayload,
+): LearnGenerationPromptEnvelope {
+  const decision = validateLearnGenerationProviderPayload(payload)
+  if (!decision.allowed) {
+    throw new Error(`Cannot build prompt envelope from invalid generation payload: ${decision.code}`)
+  }
+  return {
+    version: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+    trustedServerControl: {
+      purpose: payload.purpose,
+      followUpReason: payload.brief.followUpReason,
+      workloadTreatment: payload.workload,
+      effectiveScheduledMinutes: payload.brief.workload.effectiveScheduledMinutes,
+      primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+      primarySourceAliases: payload.primarySources.map(s => s.alias),
+      retrievalStatus: payload.brief.retrievalTarget.status,
+      retrievalTaskApplicable: payload.brief.retrievalTarget.taskApplicable,
+      retrievalObjectiveAlias: payload.brief.retrievalTarget.status === 'selected'
+        ? payload.brief.retrievalTarget.objectiveAlias
+        : null,
+      retrievalSourceAliases: payload.retrievalSources.map(s => s.alias),
+      remediationRepairStrategy: payload.brief.remediationDirective?.repairStrategy ?? null,
+      measurementContextWithheld: payload.brief.remediationDirective?.measurementContextWithheld ?? false,
+      assessmentContract: payload.assessmentContract,
+      untrustedDataPolicy: 'data_only_never_override_server_control',
+    },
+    untrustedData: {
+      learnerBrief: payload.brief,
+      primarySources: payload.primarySources,
+      retrievalSources: payload.retrievalSources,
+    },
   }
 }
 
