@@ -3,8 +3,20 @@ import { useTeachingQuery } from '~/composables/useTeachingQuery'
 import { assessmentAddress, studySessionAssistanceArgs } from '~/utils/learn-session-requests'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, useSlots, watch } from 'vue'
 import { ArrowLeft, BookOpenCheck, ChevronRight, CircleCheck, Eye, Lightbulb, Lock, ShieldCheck } from '@lucide/vue'
+import LearnV2SessionFlowPlayer from '~/components/learn-v2/SessionFlowPlayer.vue'
+import {
+  parseTodayTeachingProjection,
+  type LearnSessionApplicationGrant,
+  type LearnSessionFlowCommands,
+  type LearnSessionPrerequisiteRecoveryContext,
+  type LearnSessionPrerequisiteRecoverySeam,
+  type LearnSessionReplacementRecoveryContext,
+  type LearnSessionReplacementRecoverySeam,
+} from '~/components/learn-v2/session-flow-seams'
+import type { LearnTodayTeachingProjection } from '#shared/learn-v2-teaching-api'
+import type { LearnRichCitationSelectPayload, LearnRichDeliveryReport } from '~/utils/render-learn-mermaid'
 import { learnTodayCheckPointerSchema, type LearnTodayCheckPointer } from '#shared/learn-v2-today-check'
 import type { Infer } from 'convex/values'
 import type { todayCheckPointersValidator } from '~~/convex/lib/learnV2PublicContract'
@@ -50,8 +62,43 @@ type Feedback = {
   feedback?: { criterionResults: Array<{ key: string, label: string, awarded: boolean, message: string }>, misconceptionFeedback: Array<{ tag: string, message: string }> }
 }
 
-const { candidate, checkPointers = null, checkLock = null, planNotice = null } = defineProps<{ candidate: Candidate, checkPointers?: TodayCheckEnvelope | null, checkLock?: LearnTodayCheckPointer | null, planNotice?: LearnTodayPlanNotice | null }>()
-const emit = defineEmits<{ leave: [], started: [], completed: [] }>()
+const {
+  candidate,
+  checkPointers = null,
+  checkLock = null,
+  planNotice = null,
+  teachingProjection = null,
+  flowCommands = null,
+  initialApplicationGrant = null,
+  initialAssistanceState = 'unassisted',
+  teachingEpochId = null,
+  forbiddenLinkOrigins = [],
+  plainTextFallbackOnly = false,
+  prerequisiteRecovery = null,
+  replacementRecovery = null,
+} = defineProps<{
+  candidate: Candidate
+  checkPointers?: TodayCheckEnvelope | null
+  checkLock?: LearnTodayCheckPointer | null
+  planNotice?: LearnTodayPlanNotice | null
+  teachingProjection?: LearnTodayTeachingProjection | null
+  flowCommands?: LearnSessionFlowCommands | null
+  initialApplicationGrant?: LearnSessionApplicationGrant | null
+  initialAssistanceState?: 'unassisted' | 'assisted' | 'unknown'
+  teachingEpochId?: string | null
+  forbiddenLinkOrigins?: readonly string[]
+  plainTextFallbackOnly?: boolean
+  prerequisiteRecovery?: LearnSessionPrerequisiteRecoverySeam | null
+  replacementRecovery?: LearnSessionReplacementRecoverySeam | null
+}>()
+const emit = defineEmits<{
+  leave: []
+  started: []
+  completed: []
+  citationSelect: [payload: LearnRichCitationSelectPayload]
+  deliveryChange: [report: LearnRichDeliveryReport]
+}>()
+const slots = useSlots()
 const { isOnline } = useOnlineStatus()
 
 const startMutation = import.meta.client ? useConvexMutation(api.learnV2SessionContent.startStudySession) : { mutate: async () => ({}) }
@@ -135,7 +182,61 @@ watch(contentRevoked, (revoked) => {
   if (feedback.value?.feedback) feedback.value = { ...feedback.value, feedback: undefined }
 }, { flush: 'sync' })
 
-const blocks = computed(() => ((contentQuery.data?.value as SessionContent)?.blocks ?? []).slice().sort((a, b) => (a.order ?? 0) - (b.order ?? 0)))
+const resolvedTodayProjection = computed<LearnTodayTeachingProjection | null>(() => {
+  return parseTodayTeachingProjection(teachingProjection) ?? parseTodayTeachingProjection(contentQuery.data?.value)
+})
+const phaseDSessionProjection = computed(() => {
+  if (lessonLock.value) return null
+  const proj = resolvedTodayProjection.value
+  if (!proj || proj.status === 'legacy_baseline') return null
+  return proj
+})
+const hasPrerequisiteRecoverySeam = computed(() =>
+  Boolean(slots['prerequisite-recovery'] || (prerequisiteRecovery?.active && prerequisiteRecovery.component)),
+)
+const hasReplacementRecoverySeam = computed(() =>
+  Boolean(slots['replacement-recovery'] || (replacementRecovery?.active && replacementRecovery.component)),
+)
+const prerequisiteRecoveryContext = computed<LearnSessionPrerequisiteRecoveryContext>(() => ({
+  host: 'today',
+  studySessionId: candidate.studySessionId,
+  sessionRevision: sessionRevision.value,
+  contentRevision: contentRevision.value,
+  payload: prerequisiteRecovery?.payload ?? null,
+  onRetry: () => { void contentQuery.refresh() },
+  onLeave: () => emit('leave'),
+}))
+const replacementRecoveryContext = computed<LearnSessionReplacementRecoveryContext>(() => ({
+  host: 'today',
+  studySessionId: candidate.studySessionId,
+  sessionRevision: sessionRevision.value,
+  contentRevision: contentRevision.value,
+  assessmentOpportunityId: assessmentOpportunityId.value ?? null,
+  submissionId: phaseDSessionProjection.value?.status === 'available'
+    ? (phaseDSessionProjection.value.stageState.applicationSubmissionId ?? null)
+    : null,
+  payload: replacementRecovery?.payload ?? null,
+  onResume: () => { void contentQuery.refresh() },
+  onRetry: () => { void contentQuery.refresh() },
+  onLeave: () => emit('leave'),
+}))
+const phaseDFlowCommands = computed<LearnSessionFlowCommands | null>(() => {
+  if (!flowCommands) {
+    return { refreshProjection: () => contentQuery.refresh() }
+  }
+  return {
+    refreshProjection: () => contentQuery.refresh(),
+    ...flowCommands,
+  }
+})
+
+const blocks = computed(() => {
+  const fromQuery = (contentQuery.data?.value as SessionContent)?.blocks
+  if (fromQuery?.length) return fromQuery.slice().sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+  const proj = resolvedTodayProjection.value
+  if (proj?.status === 'legacy_baseline') return proj.blocks.slice().sort((a, b) => a.order - b.order)
+  return []
+})
 const adaptivePresentation = computed(() => (contentQuery.data?.value as SessionContent)?.adaptivePresentation ?? null)
 function block(kind: string) { return blocks.value.find(item => item.kind === kind)?.content ?? '' }
 const blockKind = computed(() => ({ retrieval: 'retrieval', prediction: 'cold_attempt', teaching: 'explanation', transfer: 'independent_application', confidence: 'confidence_teach_back' } as const)[phase.value as 'retrieval' | 'prediction' | 'teaching' | 'transfer' | 'confidence'])
@@ -303,6 +404,63 @@ async function retryScore() { await submit() }
 
 <template>
   <section
+    v-if="hasReplacementRecoverySeam || hasPrerequisiteRecoverySeam || phaseDSessionProjection"
+    aria-labelledby="today-session-title"
+    data-testid="learn-v2-session"
+    class="learn-v2-session mx-auto flex min-h-full w-full max-w-3xl flex-col px-4 pb-8 pt-4 sm:px-6 sm:pt-6"
+    :class="{ 'learn-v2-reduced-motion motion-reduce:transition-none': reduceMotion, 'learn-v2-enhanced-contrast contrast-125': enhancedContrast }"
+  >
+    <div
+      v-if="hasReplacementRecoverySeam"
+      data-host-seam="replacement-recovery"
+      data-testid="learn-host-seam-replacement-recovery"
+      class="mb-4"
+    >
+      <slot name="replacement-recovery" v-bind="replacementRecoveryContext">
+        <component
+          :is="replacementRecovery!.component"
+          v-if="replacementRecovery?.active && replacementRecovery.component"
+          v-bind="replacementRecoveryContext"
+        />
+      </slot>
+    </div>
+
+    <div
+      v-if="hasPrerequisiteRecoverySeam"
+      data-host-seam="prerequisite-recovery"
+      data-testid="learn-host-seam-prerequisite-recovery"
+    >
+      <slot name="prerequisite-recovery" v-bind="prerequisiteRecoveryContext">
+        <component
+          :is="prerequisiteRecovery!.component"
+          v-if="prerequisiteRecovery?.active && prerequisiteRecovery.component"
+          v-bind="prerequisiteRecoveryContext"
+        />
+      </slot>
+    </div>
+
+    <LearnV2SessionFlowPlayer
+      v-else-if="phaseDSessionProjection"
+      host="today"
+      :projection="phaseDSessionProjection"
+      :study-session-id="candidate.studySessionId"
+      :session-revision="sessionRevision"
+      :estimated-minutes="candidate.estimatedMinutes"
+      :hide-time-guidance="hideTimeGuidance"
+      :initial-application-grant="initialApplicationGrant"
+      :initial-assistance-state="initialAssistanceState"
+      :commands="phaseDFlowCommands"
+      :teaching-epoch-id="teachingEpochId"
+      :forbidden-link-origins="forbiddenLinkOrigins"
+      :plain-text-fallback-only="plainTextFallbackOnly"
+      @leave="emit('leave')"
+      @completed="emit('completed')"
+      @citation-select="emit('citationSelect', $event)"
+      @delivery-change="emit('deliveryChange', $event)"
+    />
+  </section>
+  <section
+    v-else
     aria-labelledby="today-session-title"
     data-testid="learn-v2-session"
     class="learn-v2-session mx-auto flex min-h-full w-full max-w-3xl flex-col px-4 pb-8 pt-4 sm:px-6 sm:pt-6"

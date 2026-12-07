@@ -1,0 +1,268 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
+import { flushPromises } from '@vue/test-utils'
+import { defineComponent, h, ref } from 'vue'
+import { getFunctionName } from 'convex/server'
+import { FIXTURE_IDS, buildAllTeachingApiFixtures } from '../../fixtures/learn-v2-teaching-contracts'
+import { LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION, LEARN_V2_OPEN_APPLICATION_VERSION } from '#shared/learn-v2-assistance'
+import { LEARN_V2_RESPONSE_CONTRACT_VERSION } from '#shared/learn-v2-responses'
+import type { LearnSessionApplicationGrant } from '~/components/learn-v2/session-flow-seams'
+
+const startMutation = vi.fn()
+const assistanceMutation = vi.fn()
+const stageMutation = vi.fn()
+const meaningfulStartMutation = vi.fn()
+const reportRenderFailureMutation = vi.fn()
+const submitAction = vi.fn()
+const isOnline = ref(true)
+
+mockNuxtImport('useOnlineStatus', () => () => ({ isOnline }))
+mockNuxtImport('useConvexMutation', () => (reference: unknown) => {
+  const name = getFunctionName(reference as never) ?? ''
+  if (name.includes('startStudySession')) return { mutate: startMutation }
+  if (name.includes('recordAssistanceUse')) return { mutate: assistanceMutation }
+  if (name.includes('submitCanvasResponse')) return { mutate: stageMutation }
+  if (name.includes('recordMeaningfulActivityStarted')) return { mutate: meaningfulStartMutation }
+  if (name.includes('reportRenderFailure')) return { mutate: reportRenderFailureMutation }
+  return { mutate: vi.fn() }
+})
+mockNuxtImport('useConvexAction', () => (reference: unknown) => {
+  const name = getFunctionName(reference as never) ?? ''
+  return { mutate: name.includes('submitResponse') ? submitAction : vi.fn() }
+})
+
+const baseCanvas = {
+  ownerId: 'owner_1',
+  status: 'ready',
+  thread: { id: FIXTURE_IDS.threadId, outcome: 'Apply conservation of momentum', intent: 'understand', revision: 2 },
+  activity: {
+    id: FIXTURE_IDS.activityId,
+    status: 'eligible',
+    purpose: 'Apply the concept to a new case.',
+    reasonCode: 'ready_v2_session',
+    planRevision: 1,
+    evidenceScope: { version: 'learn-adaptive.canvas-evidence-scope.v1', integrityState: 'accepted', sourceRefs: ['source_1'] },
+    primitive: {
+      contractVersion: 'learn-adaptive.activity-contract.v1',
+      rendererVersion: 'learn-adaptive.renderer.v1',
+      type: 'cited_explanation',
+      action: 'continue',
+      testId: 'learn-primitive-cited-explanation',
+      props: { heading: 'Momentum', explanation: 'Baseline plain-text explanation.', sourceRefs: ['source_1'] },
+    },
+    fallback: { testId: 'learn-activity-fallback', title: 'Activity unavailable', body: 'Try later.', primaryAction: { label: 'Continue safely' } },
+    requiredAction: { kind: 'continue', label: 'Continue' },
+  },
+  session: {
+    studySessionId: FIXTURE_IDS.studySessionId,
+    revision: 2,
+    contentRevision: 1,
+    planRecordRevision: 5,
+    blueprintRecordRevision: 3,
+    scheduledStartAt: 0,
+    scheduledEndAt: null,
+    timezone: 'UTC',
+  },
+  responsePrompt: 'Baseline plain-text prompt.',
+}
+
+const canvasGrant: LearnSessionApplicationGrant = {
+  status: 'opened',
+  version: LEARN_V2_OPEN_APPLICATION_VERSION,
+  policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+  studySessionId: FIXTURE_IDS.studySessionId,
+  assessmentOpportunityId: 'opp_canvas_d14_01' as never,
+  deliveryGrantId: 'exp_canvas_grant_01' as never,
+  phase: 'test_open',
+  openedAt: 1_800_000_040_000,
+  revision: 3,
+  priorTeachingExposureIds: [],
+  replayed: false,
+}
+
+let ReadySessionCanvas: typeof import('~/components/learn-adaptive/ReadySessionCanvas.vue')['default']
+
+beforeAll(async () => {
+  ReadySessionCanvas = (await import('~/components/learn-adaptive/ReadySessionCanvas.vue')).default
+})
+
+describe('ReadySessionCanvas Phase D approved session flow (D14)', () => {
+  let fixtures: ReturnType<typeof buildAllTeachingApiFixtures>
+
+  beforeEach(() => {
+    fixtures = buildAllTeachingApiFixtures()
+    isOnline.value = true
+    startMutation.mockReset().mockResolvedValue({ status: 'in_progress', sessionContentRevision: 1 })
+    assistanceMutation.mockReset()
+    stageMutation.mockReset()
+    meaningfulStartMutation.mockReset()
+    reportRenderFailureMutation.mockReset()
+    submitAction.mockReset()
+    sessionStorage.clear()
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('honors direct independent application on Canvas by opening straight on the threshold without fake study steps', async () => {
+    const openIndependentApplication = vi.fn().mockResolvedValue(canvasGrant)
+    const submitFinalBundle = vi.fn().mockResolvedValue({
+      kind: 'accepted',
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      target: { assessmentOpportunityId: canvasGrant.assessmentOpportunityId },
+      submissionId: FIXTURE_IDS.applicationSubmissionId,
+      acceptedAt: 1_800_000_050_000,
+      revision: 4,
+      phase: 'submitted_sealed',
+      bodyAvailability: 'available',
+    })
+    const scoreSubmission = vi.fn().mockResolvedValue({
+      status: 'reconciliation_required',
+      submissionId: FIXTURE_IDS.applicationSubmissionId,
+      reasonCodes: ['provider_outcome_requires_reconciliation'],
+    })
+
+    const wrapper = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: baseCanvas,
+        teachingProjection: fixtures.canvas.directIndependentApplication,
+        flowCommands: { openIndependentApplication, submitFinalBundle, scoreSubmission },
+      },
+      attachTo: document.body,
+    })
+
+    // Opens directly on Canvas threshold: no Study progress bar, no What you studied list, no prompt leakage!
+    expect(wrapper.get('[data-testid="learn-session-eyebrow"]').text()).toBe('Void · understand')
+    expect(wrapper.find('[data-testid="learn-session-progress"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="learn-session-studied-list"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="learn-session-threshold"]').text()).toContain('Next: a case you haven’t seen')
+    expect(wrapper.text()).not.toContain('A 5 kg railcar moving at 4 m/s')
+    expect(reportRenderFailureMutation).not.toHaveBeenCalled()
+
+    // Start new case via server command seam
+    await wrapper.get('[data-testid="learn-session-start-case"]').trigger('click')
+    await flushPromises()
+    expect(openIndependentApplication).toHaveBeenCalledWith(expect.objectContaining({ flow: 'canvas' }))
+    expect(wrapper.get('[data-testid="learn-session-case-prompt"]').text()).toContain('A 5 kg railcar moving at 4 m/s')
+
+    // Teach-back is not_applicable on direct Canvas application -> only answer + confidence requested
+    expect(wrapper.find('[data-testid="learn-session-teach-back"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="learn-session-answer"]').setValue('Velocity is 2.5 m/s and total momentum is conserved.')
+    await wrapper.get('[data-testid="learn-session-confidence-5"]').setValue()
+    await wrapper.get('[data-testid="learn-session-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(submitFinalBundle).toHaveBeenCalledWith(expect.objectContaining({
+      response: expect.objectContaining({
+        target: { assessmentOpportunityId: canvasGrant.assessmentOpportunityId },
+        confidence: 5,
+      }),
+    }))
+
+    // Reconciliation-required state never offers retry or guesses a score
+    expect(wrapper.get('[data-testid="learn-session-score-status"]').attributes('data-score-state')).toBe('reconciliation_required')
+    expect(wrapper.get('[data-testid="learn-session-score-status"]').text()).toContain('Budds won’t guess')
+    expect(wrapper.find('[data-testid="learn-session-retry-score"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('honors Canvas practice activity applicability without imposing fake retrieval or prediction steps', async () => {
+    const wrapper = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: baseCanvas,
+        teachingProjection: fixtures.canvas.beforeResponses,
+      },
+    })
+
+    expect(wrapper.find('[data-testid="learn-session-stage-retrieval"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="learn-session-stage-prediction"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="learn-session-stage-practice"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="learn-session-faded-step-cue"]').text()).toContain('1 of 2 steps shown')
+    wrapper.unmount()
+  })
+
+  it('recovers unfinished case draft on refresh and clears it after server seal', async () => {
+    const draftKey = `learn-d14-case:${baseCanvas.ownerId}:${baseCanvas.session.studySessionId}:${canvasGrant.assessmentOpportunityId}`
+    sessionStorage.setItem(draftKey, JSON.stringify({
+      answer: 'Draft momentum calculation in progress.',
+      teachBack: '',
+      confidence: 3,
+      savedAt: Date.now(),
+    }))
+
+    const submitFinalBundle = vi.fn().mockResolvedValue({
+      kind: 'accepted',
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      target: { assessmentOpportunityId: canvasGrant.assessmentOpportunityId },
+      submissionId: FIXTURE_IDS.applicationSubmissionId,
+      acceptedAt: 1_800_000_050_000,
+      revision: 4,
+      phase: 'submitted_sealed',
+      bodyAvailability: 'available',
+    })
+
+    const wrapper = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: baseCanvas,
+        teachingProjection: fixtures.canvas.directIndependentApplication,
+        initialApplicationGrant: canvasGrant,
+        flowCommands: { submitFinalBundle },
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="learn-session-draft-restored"]').text()).toContain('Same case, same draft')
+    expect((wrapper.get('[data-testid="learn-session-answer"]').element as HTMLTextAreaElement).value).toBe('Draft momentum calculation in progress.')
+
+    await wrapper.get('[data-testid="learn-session-submit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="learn-session-submitted"]').exists()).toBe(true)
+    expect(sessionStorage.getItem(draftKey)).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('keeps D16/D17 host seams inactive by default and mounts them cleanly on Canvas when activated', async () => {
+    const inactive = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: baseCanvas,
+        teachingProjection: fixtures.canvas.directIndependentApplication,
+      },
+    })
+    expect(inactive.find('[data-host-seam="prerequisite-recovery"]').exists()).toBe(false)
+    expect(inactive.find('[data-host-seam="replacement-recovery"]').exists()).toBe(false)
+    inactive.unmount()
+
+    const FakeReplacement = defineComponent({
+      props: { host: { type: String, required: true } },
+      setup(props) {
+        return () => h('div', { 'data-testid': 'fake-canvas-d17' }, `Deferred on ${props.host}`)
+      },
+    })
+    const withReplacement = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: baseCanvas,
+        teachingProjection: fixtures.canvas.directIndependentApplication,
+        replacementRecovery: { active: true, payload: { deferred: true }, component: FakeReplacement },
+      },
+    })
+    expect(withReplacement.get('[data-host-seam="replacement-recovery"]').text()).toContain('Deferred on canvas')
+    // Replacement recovery preserves the active Canvas flow underneath!
+    expect(withReplacement.get('[data-testid="learn-session-threshold"]').exists()).toBe(true)
+    withReplacement.unmount()
+  })
+
+  it('keeps exact legacy baseline/v1 Canvas behavior untouched when teachingProjection is legacy_baseline or absent', async () => {
+    const wrapper = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: baseCanvas,
+        teachingProjection: fixtures.canvas.legacyBaseline,
+      },
+    })
+    expect(wrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="learn-primitive-cited-explanation-ready"]').text()).toContain('Momentum')
+    expect(wrapper.get('[data-testid="learn-canvas-start"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+})
