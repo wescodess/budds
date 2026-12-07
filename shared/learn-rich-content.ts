@@ -13,6 +13,7 @@ export const LEARN_RICH_CONTENT_LIMITS = {
   maxSegments: 16,
   maxSurfacesPerCandidate: 16,
   maxTotalCodeUnits: 4_000,
+  maxPlainTextCodeUnits: 6_000,
   maxClaimOrdersPerSegment: 8,
   maxClaimOrderValue: 31,
   maxMarkdownDepth: 8,
@@ -713,9 +714,15 @@ function isEscapedAt(input: string, index: number): boolean {
   return backslashes % 2 === 1
 }
 
-function splitTableRow(line: string): { cells: string[], pipeCrossesCodeSpan: boolean } | null {
+function splitTableRow(
+  line: string,
+  allowSingleCellWithoutPipe = false,
+): { cells: string[], pipeCrossesCodeSpan: boolean } | null {
   const trimmed = line.trim()
-  if (!trimmed.includes('|')) return null
+  if (!trimmed) return null
+  if (!trimmed.includes('|')) {
+    return allowSingleCellWithoutPipe ? { cells: [trimmed], pipeCrossesCodeSpan: false } : null
+  }
 
   // Collect positions of all unescaped pipes while flagging any pipe crossing a backtick code span.
   const codeSpanRanges: Array<{ start: number, end: number }> = []
@@ -760,13 +767,20 @@ function splitTableRow(line: string): { cells: string[], pipeCrossesCodeSpan: bo
     }
     current += trimmed[i]!
   }
-  if (!sawUnescapedPipe) return null
+  if (!sawUnescapedPipe) {
+    return allowSingleCellWithoutPipe ? { cells: [trimmed], pipeCrossesCodeSpan: false } : null
+  }
   cells.push(current.trim())
   return cells.length >= 1 ? { cells, pipeCrossesCodeSpan } : null
 }
 
-function parseTableSeparator(line: string, expectedCols?: number): Array<'left' | 'center' | 'right' | null> | null {
-  const parsed = splitTableRow(line)
+function parseTableSeparator(
+  line: string,
+  expectedCols?: number,
+  allowSingleCellWithoutPipe = false,
+): Array<'left' | 'center' | 'right' | null> | null {
+  if (/^(?: {4,}| *\t)/.test(line)) return null
+  const parsed = splitTableRow(line, allowSingleCellWithoutPipe)
   if (!parsed || parsed.pipeCrossesCodeSpan) return null
   const { cells } = parsed
   if (expectedCols !== undefined && cells.length !== expectedCols) return null
@@ -778,6 +792,52 @@ function parseTableSeparator(line: string, expectedCols?: number): Array<'left' 
     aligns.push(left && right ? 'center' : left ? 'left' : right ? 'right' : null)
   }
   return aligns
+}
+
+function isTableInterruptingLine(line: string): boolean {
+  if (!line.trim()) return true
+  if (/^(?: {4,}| *\t)/.test(line)) return true
+  if (MDC_BLOCK_DIRECTIVE_RE.test(line) || MDC_CONTAINER_DIRECTIVE_MULTILINE_RE.test(line) || MDC_SLOT_RE.test(line)) return true
+  if (LINK_REF_DEF_RE.test(line)) return true
+  if (/^ {0,3}(?:`{3,}|~{3,}|#{1,6}(?:\s|$)|> ?|[-*+]\s+|\d+[.)]\s+|<[a-zA-Z!/?])/.test(line)) return true
+  if (/^ {0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(line)) return true
+  return false
+}
+
+function detectTableStart(
+  headerLine: string,
+  sepLine: string,
+): { kind: 'valid', headerCells: string[], aligns: Array<'left' | 'center' | 'right' | null>, pipeCrossesCodeSpan: boolean }
+  | { kind: 'invalid_pipe_cross' }
+  | null {
+  if (isTableInterruptingLine(headerLine)) return null
+  const headerParsed = splitTableRow(headerLine, false)
+  if (headerParsed) {
+    const aligns = parseTableSeparator(sepLine, headerParsed.cells.length, headerParsed.cells.length === 1)
+    if (aligns) {
+      return {
+        kind: 'valid',
+        headerCells: headerParsed.cells,
+        aligns,
+        pipeCrossesCodeSpan: headerParsed.pipeCrossesCodeSpan,
+      }
+    }
+    if (headerParsed.pipeCrossesCodeSpan && parseTableSeparator(sepLine, undefined, true) !== null) {
+      return { kind: 'invalid_pipe_cross' }
+    }
+    return null
+  }
+  // 1-column GFM table with pipe-less header and piped delimiter row (e.g. "Header\n| - |").
+  const singleColAligns = parseTableSeparator(sepLine, 1, false)
+  if (singleColAligns) {
+    return {
+      kind: 'valid',
+      headerCells: [headerLine.trim()],
+      aligns: singleColAligns,
+      pipeCrossesCodeSpan: false,
+    }
+  }
+  return null
 }
 
 function normalizeHighlightLanguage(raw: string): LearnRichHighlightLanguage {
@@ -878,9 +938,12 @@ function parseBlockMarkdown(
       continue
     }
 
-    // ATX Headings: ONLY depth 3..6 (strictly below page h1 and section h2), including empty # / ##
+    // ATX Headings: ONLY depth 3..6 (strictly below page h1 and section h2), rejecting empty headings
     if (/^#{1,2}(?:\s|$)/.test(trimmed)) {
       return fail('unsupported_heading_depth', 'Headings must be level 3 through 6 below page and section headings')
+    }
+    if (/^#{3,6}(?:\s+#*)?\s*$/.test(trimmed)) {
+      return fail('invalid_text', 'Heading must contain nonblank text')
     }
     const headingMatch = /^(#{1,6})\s+(.+?)(?:\s+#+)?\s*$/.exec(trimmed)
     if (headingMatch) {
@@ -898,11 +961,11 @@ function parseBlockMarkdown(
       continue
     }
 
-    // Blockquote: strictly 0..3 leading spaces per CommonMark §5.1 (never 4-space lazy continuation)
-    if (/^ {0,3}>\s?/.test(rawLine)) {
+    // Blockquote: strictly 0..3 leading spaces + optional single space per CommonMark §5.1 (so >\t leaves leading \t)
+    if (/^ {0,3}> ?/.test(rawLine)) {
       const quoteLines: string[] = []
-      while (i < lines.length && /^ {0,3}>\s?/.test(lines[i]!)) {
-        quoteLines.push(lines[i]!.replace(/^ {0,3}>\s?/, ''))
+      while (i < lines.length && /^ {0,3}> ?/.test(lines[i]!)) {
+        quoteLines.push(lines[i]!.replace(/^ {0,3}> ?/, ''))
         i++
       }
       const inner = parseBlockMarkdown(quoteLines, options, depth + 1, nodeCounter)
@@ -913,15 +976,17 @@ function parseBlockMarkdown(
       continue
     }
 
-    // Simple Markdown table (header + separator + data rows)
-    if (i + 1 < lines.length && trimmed.includes('|')) {
-      const headerParsed = splitTableRow(rawLine)
-      const aligns = headerParsed ? parseTableSeparator(lines[i + 1]!, headerParsed.cells.length) : null
-      if (headerParsed && aligns) {
-        if (headerParsed.pipeCrossesCodeSpan) {
+    // Simple Markdown table (header + separator + data rows, including 1-column GFM tables)
+    if (i + 1 < lines.length) {
+      const tableStart = detectTableStart(rawLine, lines[i + 1]!)
+      if (tableStart?.kind === 'invalid_pipe_cross') {
+        return fail('invalid_table', 'Table header pipe separators cannot cross inline code spans')
+      }
+      if (tableStart?.kind === 'valid') {
+        if (tableStart.pipeCrossesCodeSpan) {
           return fail('invalid_table', 'Table pipe separators cannot cross inline code spans')
         }
-        const headerCells = headerParsed.cells
+        const { headerCells, aligns } = tableStart
         if (headerCells.length > LEARN_RICH_CONTENT_LIMITS.maxTableColumns) {
           return fail('invalid_table', 'Table exceeds maximum column count')
         }
@@ -935,8 +1000,8 @@ function parseBlockMarkdown(
         }
         i += 2
         const rows: LearnMarkdownTableCellNode[][] = []
-        while (i < lines.length && lines[i]!.trim().includes('|') && lines[i]!.trim().length > 0) {
-          const rowParsed = splitTableRow(lines[i]!)
+        while (i < lines.length && !isTableInterruptingLine(lines[i]!)) {
+          const rowParsed = splitTableRow(lines[i]!, headerCells.length === 1)
           if (!rowParsed || rowParsed.pipeCrossesCodeSpan) {
             return fail('invalid_table', 'Table row is malformed or contains a pipe crossing an inline code span')
           }
@@ -963,14 +1028,16 @@ function parseBlockMarkdown(
         nodes.push({ type: 'table', align: aligns, headers, rows })
         continue
       }
-      if (headerParsed?.pipeCrossesCodeSpan && parseTableSeparator(lines[i + 1]!) !== null) {
-        return fail('invalid_table', 'Table header pipe separators cannot cross inline code spans')
-      }
     }
 
-    // Ordered or unordered list
-    const unorderedMatch = /^(\s*)[-*+]\s+(.*)$/.exec(rawLine)
-    const orderedMatch = /^(\s*)(\d+)\.\s+(.*)$/.exec(rawLine)
+    // Reject tab-separated or 5+ space indented list markers per CommonMark §5.2
+    if (/^ {0,3}(?:[-*+]|\d+[.)])(?: *\t| {5,})/.test(rawLine)) {
+      return fail('unsupported_markdown_node', 'Tab-separated or over-indented list item markers are not allowed in Markdown')
+    }
+
+    // Ordered or unordered list with exact CommonMark §5.2 marker width (1..4 spaces after marker)
+    const unorderedMatch = /^( {0,3})([-*+])( {1,4})(.*)$/.exec(rawLine)
+    const orderedMatch = /^( {0,3})(\d+)\.( {1,4})(.*)$/.exec(rawLine)
     if (unorderedMatch || orderedMatch) {
       const ordered = Boolean(orderedMatch)
       const baseIndent = (orderedMatch ? orderedMatch[1]! : unorderedMatch![1]!).length
@@ -980,12 +1047,15 @@ function parseBlockMarkdown(
       while (i < lines.length) {
         const current = lines[i]!
         if (!current.trim()) break
-        const uMatch = /^(\s*)[-*+]\s+(.*)$/.exec(current)
-        const oMatch = /^(\s*)(\d+)\.\s+(.*)$/.exec(current)
+        if (/^ {0,3}(?:[-*+]|\d+[.)])(?: *\t| {5,})/.test(current)) break
+        const uMatch = /^( {0,3})([-*+])( {1,4})(.*)$/.exec(current)
+        const oMatch = /^( {0,3})(\d+)\.( {1,4})(.*)$/.exec(current)
         const match = ordered ? oMatch : uMatch
         if (!match || match[1]!.length !== baseIndent) break
-        const markerWidth = ordered ? oMatch![2]!.length + 2 : 2
-        const firstLine = ordered ? oMatch![3]! : uMatch![2]!
+        const markerWidth = ordered
+          ? oMatch![2]!.length + 1 + oMatch![3]!.length
+          : uMatch![2]!.length + uMatch![3]!.length
+        const firstLine = ordered ? oMatch![4]! : uMatch![4]!
         const itemLines = [firstLine]
         i++
         while (i < lines.length) {
@@ -995,8 +1065,9 @@ function parseBlockMarkdown(
             return fail('unsupported_markdown_node', 'Tab-indented list continuations are not allowed in Markdown')
           }
           const nextIndent = next.length - next.trimStart().length
-          if (nextIndent > baseIndent) {
-            itemLines.push(next.slice(Math.min(nextIndent, baseIndent + markerWidth)))
+          const requiredIndent = baseIndent + markerWidth
+          if (nextIndent >= requiredIndent) {
+            itemLines.push(next.slice(requiredIndent))
             i++
           }
           else {
@@ -1034,18 +1105,14 @@ function parseBlockMarkdown(
       if (LINK_REF_DEF_RE.test(next)) {
         return fail('unsafe_link', 'Reference-style link definitions are not allowed in Markdown')
       }
-      if (/^ {0,3}(?:`{3,}|~{3,}|:[a-zA-Z:]|#{1,6}(?:\s|$)|>\s?|[-*+]\s+|\d+\.\s+)/.test(next)) break
-      if (i + 1 < lines.length && nextTrimmed.includes('|')) {
-        const maybeHeader = splitTableRow(next)
-        if (
-          maybeHeader
-          && (
-            parseTableSeparator(lines[i + 1]!, maybeHeader.cells.length)
-            || (maybeHeader.pipeCrossesCodeSpan && parseTableSeparator(lines[i + 1]!) !== null)
-          )
-        ) {
-          break
-        }
+      if (
+        /^ {0,3}(?:`{3,}|~{3,}|:[a-zA-Z:]|#{1,6}(?:\s|$)|>\s?|[-*+]\s+|\d+[.)]\s+|<[a-zA-Z!/?])/.test(next)
+        || /^ {0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(next)
+      ) {
+        break
+      }
+      if (i + 1 < lines.length && detectTableStart(next, lines[i + 1]!) !== null) {
+        break
       }
       paragraphLines.push(next)
       i++
@@ -1802,6 +1869,21 @@ export function validateLearnRichContent(
   const claimOrdersUnion = [...claimUnion].sort((a, b) => a - b)
   if (options.requireNonEmptyClaims && claimOrdersUnion.length === 0) {
     return fail('missing_required_claims', 'Factual rich content requires at least one claim association')
+  }
+
+  // Enforce the shared accessible plain-text ceiling at publication validation time so
+  // no valid published candidate can ever overflow player projection (e.g. non-ASCII URL
+  // percent-encoding, deeply indented blockquote code blocks, or wide compact tables).
+  const projectedPlainText = validatedSegments.map(segment => (
+    segment.kind === 'markdown'
+      ? blockNodesToPlainText(segment.ast.children)
+      : segment.description
+  )).join('\n\n')
+  if (projectedPlainText.length > LEARN_RICH_CONTENT_LIMITS.maxPlainTextCodeUnits) {
+    return fail(
+      'code_unit_limit_exceeded',
+      `Rich content plain-text projection exceeds ${LEARN_RICH_CONTENT_LIMITS.maxPlainTextCodeUnits} UTF-16 code units`,
+    )
   }
 
   // Each body occupies 1 enclosing surface plus 1 additional coverage unit per Mermaid description.

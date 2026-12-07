@@ -130,7 +130,7 @@ export const learnPublicTeachingSurfaceSchema = z.strictObject({
   t1Attribution: learnPublicT1AttributionSchema.nullable(),
   richContentVersion: z.literal(LEARN_RICH_CONTENT_VERSION),
   body: learnRichContentDocumentSchema,
-  plainText: learnTextSchema(6_000),
+  plainText: learnTextSchema(LEARN_RICH_CONTENT_LIMITS.maxPlainTextCodeUnits),
   claimOrders: z.array(z.number().int().min(0).max(31)).max(8),
   comparisonGuide: learnPublicComparisonGuideSchema.nullable(),
   fadedPracticePrompt: learnPublicFadedPracticePromptSchema.nullable(),

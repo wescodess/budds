@@ -3,6 +3,7 @@ import { ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION } from './adaptive-controlled-f
 import { LEARN_V2_REMEDIAL_CAUSE_VERSION } from './learn-v2-mastery-v2'
 import { LEARN_V2_CALIBRATION_WORKLOAD_VERSION } from './learn-v2-scheduling'
 import {
+  LEARN_RICH_CONTENT_LIMITS,
   LEARN_RICH_CONTENT_VERSION,
   LEARN_RICH_RENDERING_CONTRACT,
   canonicalLearnRichContentText,
@@ -1944,5 +1945,91 @@ describe('Phase D3 Stage B Final Review regression suite', () => {
       omittedStepIndexes: [2],
       finalStepSummary: 'Final step \uD800 surrogate.',
     }).success).toBe(false)
+  })
+
+  test('Stage B R2 P1-1, P1-2, P3-1: closes blockquote/list/paragraph/1-col-table differentials, enforces shared 6000-unit plainText cap, and rejects empty ### ### headings', () => {
+    // P1-1(a): Blockquote >\t leaves leading tab and fails indented-code guard
+    expect(parseAndValidateLearnMarkdown('>\t```js\n>\t<script>alert(1)</script>\n>\t```').ok).toBe(false)
+    expect(parseAndValidateLearnMarkdown('>quote line').ok).toBe(true)
+
+    // P1-1(b): Exact CommonMark list marker width + rejection of tab / 5+ space markers
+    for (const badList of [
+      '- ```js\n <script>alert(1)</script>\n ```',
+      '1. ```js\n <script>alert(1)</script>\n ```',
+      '-   ```js\n  <script>alert(1)</script>\n  ```',
+      '-     ```js\n     code\n     ```',
+      '-\t   ```js\n     code\n     ```',
+    ]) {
+      expect(parseAndValidateLearnMarkdown(badList).ok).toBe(false)
+    }
+    expect(parseAndValidateLearnMarkdown('- parent\n  - nested').ok).toBe(true)
+    expect(parseAndValidateLearnMarkdown('1. first\n   continued').ok).toBe(true)
+
+    // P1-1(c): Paragraph continuation interrupts on HTML block starts, thematic breaks, and )-ordered lists
+    for (const badParagraphBreak of [
+      'Intro `\n<script>alert(1)</script>\n`',
+      'Intro `\n***\n<script>alert(1)</script>\n`',
+      'Intro `\n___\n<script>alert(1)</script>\n`',
+      'Intro `\n1) item\n<script>alert(1)</script>\n`',
+    ]) {
+      const res = parseAndValidateLearnMarkdown(badParagraphBreak)
+      expect(res.ok).toBe(false)
+      if (!res.ok) expect(res.code).toBe('raw_html_rejected')
+    }
+
+    // P1-1(d): GFM 1-column tables (both header-piped and separator-piped) & pipe-less continuation rejection
+    const oneColHeaderPiped = parseAndValidateLearnMarkdown('| Header |\n---\n| Cell |')
+    expect(oneColHeaderPiped.ok).toBe(true)
+    if (oneColHeaderPiped.ok) expect(oneColHeaderPiped.ast.children[0]!.type).toBe('table')
+
+    const oneColSepPiped = parseAndValidateLearnMarkdown('Header\n| - |\nCell')
+    expect(oneColSepPiped.ok).toBe(true)
+    if (oneColSepPiped.ok) expect(oneColSepPiped.ast.children[0]!.type).toBe('table')
+
+    expect(parseAndValidateLearnMarkdown('Header\n| - |\nfoo <script>alert(1)</script>').ok).toBe(false)
+    const oneColPipeCross = parseAndValidateLearnMarkdown('| `a | <script>alert(1)</script>` |\n-')
+    expect(oneColPipeCross.ok).toBe(false)
+    if (!oneColPipeCross.ok) expect(oneColPipeCross.code).toBe('invalid_table')
+
+    const twoColPipeLessRow = parseAndValidateLearnMarkdown('| a | b |\n| - | - |\n| 1 | 2 |\npipe-less continuation')
+    expect(twoColPipeLessRow.ok).toBe(false)
+    if (!twoColPipeLessRow.ok) expect(twoColPipeLessRow.code).toBe('invalid_table')
+
+    expect(parseAndValidateLearnMarkdown('| a | b |\n| - | - |\n| 1 | 2 |\n### Following heading').ok).toBe(true)
+
+    // P1-2: Shared maxPlainTextCodeUnits (6,000) enforced inside validateLearnRichContent at publication time
+    expect(LEARN_RICH_CONTENT_LIMITS.maxPlainTextCodeUnits).toBe(6_000)
+    // Case 1: Non-ASCII URL percent-encoding expansion (< 4,000 source chars, > 6,000 plainText chars)
+    const nonAsciiPath = 'é'.repeat(300) // encodes to 1,800 chars (%C3%A9 x 300)
+    const expandingLinksMarkdown = Array.from({ length: 4 }, (_, idx) => `[L${idx}](https://example.org/${nonAsciiPath})`).join(' ')
+    expect(expandingLinksMarkdown.length).toBeLessThan(4_000)
+    const expandingLinksCheck = validateLearnRichContent({
+      version: LEARN_RICH_CONTENT_VERSION,
+      segments: [{ kind: 'markdown', source: expandingLinksMarkdown, claimOrders: [0] }],
+    }, { allowedClaimOrders: [0] })
+    expect(expandingLinksCheck.ok).toBe(false)
+    if (!expandingLinksCheck.ok) expect(expandingLinksCheck.code).toBe('code_unit_limit_exceeded')
+
+    // Case 2: Deep blockquote wrapping a multi-line code fence expands prefix on every line past 6,000 plainText chars
+    const deepBlockquoteCode = [
+      '>>>>>>```',
+      ...Array.from({ length: 490 }, () => '>>>>>>a'),
+      '>>>>>>```',
+    ].join('\n')
+    expect(deepBlockquoteCode.length).toBeLessThan(4_000)
+    const deepQuoteCheck = validateLearnRichContent({
+      version: LEARN_RICH_CONTENT_VERSION,
+      segments: [{ kind: 'markdown', source: deepBlockquoteCode, claimOrders: [0] }],
+    }, { allowedClaimOrders: [0] })
+    expect(deepQuoteCheck.ok).toBe(false)
+    if (!deepQuoteCheck.ok) expect(deepQuoteCheck.code).toBe('code_unit_limit_exceeded')
+
+    // P3-1: Empty closing-hash ATX headings rejected cleanly; valid # inside heading text preserved
+    for (const emptyAtx of ['### ###', '#### ####', '###   ', '###']) {
+      const res = parseAndValidateLearnMarkdown(emptyAtx)
+      expect(res.ok).toBe(false)
+      if (!res.ok) expect(res.code).toBe('invalid_text')
+    }
+    expect(parseAndValidateLearnMarkdown('### #1 Priority').ok).toBe(true)
   })
 })

@@ -865,8 +865,13 @@ export function deriveFrozenBriefSnapshotInput(
     calibrationProofAttemptId: derivedCalibrationProofAttemptId,
     retrievalStatus: built.brief.retrievalTarget.status,
     retrievalMarker: derivedRetrievalMarker,
+    remediationRepairStrategy: built.brief.remediationDirective?.repairStrategy,
     staleContext: built.brief.remediationDirective?.staleContext ?? false,
     measurementContextWithheld: built.brief.remediationDirective?.measurementContextWithheld ?? false,
+    selectedPins: {
+      ...snapshot.selectedPins,
+      omissions: built.brief.omissions.slice(0, LEARN_TEACHING_BRIEF_STORAGE_LIMITS.maxOmissions),
+    },
     commandIntentDigest,
     briefDigest: built.digest,
     executionInputDigest,

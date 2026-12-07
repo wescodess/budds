@@ -1573,7 +1573,7 @@ describe('Phase D3 compact session state forwarding, export gating, Void deletio
         },
       },
       goal: {
-        voidTitle: 'Momentum',
+        voidTitle: 'Physics notes for secret@example.com',
         primaryObjective: {
           objectiveId: g.primaryObjectiveId,
           title: 'Conservation of momentum',
@@ -1603,6 +1603,7 @@ describe('Phase D3 compact session state forwarding, export gating, Void deletio
           workload: 'calibration_compact', // stale caller input must be overridden by built.brief
           effectiveScheduledMinutes: 15,
           calibrationProofAttemptId: proofAttemptId,
+          remediationRepairStrategy: 'contrast_cases', // stale caller input must be cleared for non-remediation
           retrievalStatus: 'not_applicable_no_prior_teaching',
           retrievalMarker: 'no_prior_target',
           staleContext: true,
@@ -1637,12 +1638,110 @@ describe('Phase D3 compact session state forwarding, export gating, Void deletio
       )
       expect(derivedInput.workload).toBe('standard')
       expect(derivedInput.calibrationProofAttemptId).toBeUndefined()
+      expect(derivedInput.remediationRepairStrategy).toBeUndefined()
       expect(derivedInput.staleContext).toBe(false)
       expect(derivedInput.measurementContextWithheld).toBe(false)
+      expect(derivedInput.selectedPins.omissions).toEqual(builtDowngraded.brief.omissions)
+      expect(derivedInput.selectedPins.omissions).toContainEqual({ field: 'goal_excerpt', reason: 'protected_content_omitted' })
       const persistedDowngraded = await t.run(ctx => recordLearnerBriefSnapshot(ctx, derivedInput))
       const savedRow = await t.run(ctx => ctx.db.get(persistedDowngraded.briefSnapshotId))
       expect(savedRow?.workload).toBe('standard')
       expect(savedRow?.calibrationProofAttemptId).toBeUndefined()
+      expect(savedRow?.remediationRepairStrategy).toBeUndefined()
+      expect(savedRow?.selectedPins.omissions).toEqual(builtDowngraded.brief.omissions)
+    }
+
+    const builtRemediation = buildLearnerBrief({
+      asOfUtcMs: NOW,
+      purpose: 'remediation',
+      followUpReason: 'scored_remediation',
+      workload: {
+        treatment: 'standard',
+        effectiveScheduledMinutes: 25,
+        calibrationProof: { status: 'none', policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION, reasonCode: 'none' },
+      },
+      goal: {
+        voidTitle: 'Momentum',
+        primaryObjective: {
+          objectiveId: g.primaryObjectiveId,
+          title: 'Conservation of momentum',
+          capability: 'Predict final velocity',
+          depth: 'working',
+        },
+      },
+      prerequisites: [],
+      observations: [],
+      retrievalTarget: { status: 'not_applicable_no_prior_teaching' },
+      remediation: {
+        basisIdentity: proofAttemptId,
+        cause: {
+          version: 'learn-v2.remedial-cause.v1',
+          kind: 'unassisted_application_failure',
+          attemptId: proofAttemptId,
+          scorePercent: 50,
+          assisted: false,
+          failedCriterionKeys: ['c1'],
+          misconceptionTags: ['confused_concepts'],
+          recordedAt: NOW - 5_000,
+        },
+        taxonomyVersion: 'learn-adaptive.misconception-taxonomy.v1',
+        scorerVersion: 'learn-v2.scorer.v1',
+        priorInstructionPin: null,
+        isMeasurementBasis: false,
+      },
+      allSourceSnapshotIds: [g.sourceSnapshotId],
+    })
+    expect(builtRemediation.ok).toBe(true)
+    if (builtRemediation.ok) {
+      const derivedRem = deriveFrozenBriefSnapshotInput(
+        OWNER.tokenIdentifier,
+        builtRemediation,
+        {
+          learningVoidId: g.learningVoidId,
+          blueprintRevisionId: g.blueprintRevisionId,
+          studyPlanRevisionId: g.studyPlanRevisionId,
+          studySessionId: g.studySessionId,
+          primaryObjectiveId: g.primaryObjectiveId,
+          asOfUtcMs: NOW,
+          purpose: 'remediation',
+          followUpReason: 'scored_remediation',
+          workload: 'standard',
+          effectiveScheduledMinutes: 25,
+          basisAttemptId: proofAttemptId,
+          remediationRepairStrategy: 'trace_steps', // stale caller input must be replaced by 'contrast_cases'
+          retrievalStatus: 'not_applicable_no_prior_teaching',
+          retrievalMarker: 'no_prior_target',
+          staleContext: true,
+          measurementContextWithheld: true,
+          catalogRevision: 1,
+          historyCoverageWatermark: 'wm-r2',
+          selectedPins: { sourceSnapshotPins: [], observationSubmissionIds: [], priorContentPins: [], preferencePins: [], omissions: [] },
+          now: NOW,
+        },
+        {
+          sourceManifestDigest: DIGEST_A,
+          primaryObjectiveDigest: DIGEST_A,
+          retrievalObjectiveDigest: null,
+          assessmentContractDigest: DIGEST_A,
+          voidRevision: 1,
+          blueprintRecordRevision: 1,
+          planRecordRevision: 1,
+          sessionRevision: 1,
+          responseVersionPinsDigest: DIGEST_A,
+          readinessProofDigest: DIGEST_A,
+          calibrationProofDigest: DIGEST_A,
+          preferenceRevisionDigest: DIGEST_A,
+          catalogRevision: 1,
+          historyCoverageWatermark: 'wm-r2',
+          treatmentEpochDigest: null,
+          generatorVersion: 'learn-v2.generator.v2',
+          schemaVersion: 'learn-v2.session-content.v2',
+          promptVersion: 'learn-v2.prompt.v1',
+          verifierVersion: 'learn-v2.prose-coverage.v1',
+          providerModel: 'test-model',
+        },
+      )
+      expect(derivedRem.remediationRepairStrategy).toBe('contrast_cases')
     }
 
     // First valid Brief freezes cleanly with admitted exposure
