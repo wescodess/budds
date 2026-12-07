@@ -666,23 +666,32 @@ export function deriveRemediationDirective(
   const ageMs = Math.max(0, input.asOfUtcMs - input.recordedAt)
   const staleContext = ageMs > LEARN_V2_LEARNER_BRIEF_LIMITS.recentWindowMs
 
-  const directive = parseLearnContract(learnRemediationDirectiveSchema, {
-    basisAlias: input.basisAlias,
-    failedCriterionKeys: safeFailedKeys,
-    errorTags: orderedAllowedTags,
-    taxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION,
-    scorerVersion: input.scorerVersion,
-    repairStrategy,
-    priorInstructionRef: input.isMeasurementBasis
-      ? (input.priorInstructionRef
-          ? { ...input.priorInstructionRef, failedCaseAlias: null }
-          : null)
-      : input.priorInstructionRef,
-    staleContext,
-    ageMs,
-    measurementContextWithheld: input.isMeasurementBasis,
-  })
-  return { ok: true, value: directive }
+  try {
+    const directive = parseLearnContract(learnRemediationDirectiveSchema, {
+      basisAlias: input.basisAlias,
+      failedCriterionKeys: safeFailedKeys,
+      errorTags: orderedAllowedTags,
+      taxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION,
+      scorerVersion: input.scorerVersion,
+      repairStrategy,
+      priorInstructionRef: input.isMeasurementBasis
+        ? (input.priorInstructionRef
+            ? { ...input.priorInstructionRef, failedCaseAlias: null }
+            : null)
+        : input.priorInstructionRef,
+      staleContext,
+      ageMs,
+      measurementContextWithheld: input.isMeasurementBasis,
+    })
+    return { ok: true, value: directive }
+  }
+  catch {
+    return {
+      ok: false,
+      errorCode: 'remediation_context_unavailable',
+      message: 'Remediation directive failed strict contract validation',
+    }
+  }
 }
 
 export type BriefRetrievalCandidateObjective = {

@@ -825,5 +825,19 @@ describe('D8 remediation cause ordering, measurement-leak canaries, and untruste
       }],
     }))
     expect(badCriterionKey).toMatchObject({ ok: false, errorCode: 'candidate_invalid' })
+
+    // R2 P3-3: deriveRemediationDirective returns structured failure instead of throwing ZodError on schema violations
+    const badDirective = deriveRemediationDirective({
+      basisAlias: 'INVALID ALIAS WITH SPACES!!!',
+      failedCriterionKeys: ['momentum_balance'],
+      misconceptionTags: ['confused_concepts'],
+      taxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION,
+      scorerVersion: 'learn-v2.scorer.v1',
+      priorInstructionRef: null,
+      recordedAt: AS_OF - 1_000,
+      asOfUtcMs: AS_OF,
+      isMeasurementBasis: false,
+    })
+    expect(badDirective).toMatchObject({ ok: false, errorCode: 'remediation_context_unavailable' })
   })
 })

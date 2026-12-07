@@ -1029,7 +1029,7 @@ export async function assertLearnerBriefCurrent(
       && calResponse.objectiveId === snapshot.primaryObjectiveId
       && calResponse.evidenceStatus === 'available'
       && calResponse.invalidatedAt === undefined
-      && calResponse.validitySnapshot.status === 'valid'
+      && effectiveResponseValidityStatus(calResponse) === 'valid'
       && calResponse.assistanceSnapshot.state === 'unassisted'
       && nowUtcMs < calResponse.acceptedAt + LEARN_V2_CALIBRATION_CREDIT_TTL_MS,
     )
@@ -1050,7 +1050,9 @@ export async function assertLearnerBriefCurrent(
     || studyPlanRevision.userId !== userId
     || studyPlanRevision.learningVoidId !== snapshot.learningVoidId
     || (studyPlanRevision.status !== 'active' && studyPlanRevision.status !== 'accepted')
-    || (studyPlan !== null && studyPlan.userId === userId && studyPlan.activeRevisionId !== undefined && studyPlan.activeRevisionId !== studyPlanRevision._id)
+    || !studyPlan
+    || studyPlan.userId !== userId
+    || (studyPlan.activeRevisionId !== undefined && studyPlan.activeRevisionId !== studyPlanRevision._id)
     || !studySession
     || studySession.userId !== userId
     || studySession.studyPlanRevisionId !== snapshot.studyPlanRevisionId
@@ -1254,6 +1256,76 @@ function binaryIdCompare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
 }
 
+function effectiveResponseValidityStatus(
+  response: Pick<Doc<'learnResponses'>, 'currentEligibility' | 'validitySnapshot'>,
+): 'valid' | 'excluded' | 'unknown' {
+  if (response.currentEligibility === 'excluded') return 'excluded'
+  if (response.currentEligibility === 'unknown') return 'unknown'
+  return response.validitySnapshot.status
+}
+
+/**
+ * Single authoritative detector for whether an attempt, submission, or assessment
+ * opportunity touches a reserved Measurement Item or measurement-scoped workflow.
+ */
+async function isMeasurementBoundAttemptOrOpportunity(
+  ctx: DatabaseCtx,
+  userId: string,
+  refs: {
+    attempt?: Doc<'masteryAttempts'> | null
+    submission?: Doc<'learnResponses'> | null
+    opportunity?: Doc<'learnAssessmentOpportunities'> | null
+  },
+): Promise<{
+  isMeasurement: boolean
+  opportunity: Doc<'learnAssessmentOpportunities'> | null
+  caseRow: Doc<'learnAssessmentCases'> | null
+}> {
+  const { attempt, submission } = refs
+  let opportunity = refs.opportunity && refs.opportunity.userId === userId ? refs.opportunity : null
+  if (!opportunity) {
+    const oppId = (submission && 'assessmentOpportunityId' in submission ? submission.assessmentOpportunityId : undefined)
+      ?? attempt?.assessmentOpportunityId
+    if (oppId) {
+      const loaded = await ctx.db.get(oppId)
+      if (loaded && loaded.userId === userId) {
+        opportunity = loaded
+      }
+    }
+  }
+
+  let caseRow: Doc<'learnAssessmentCases'> | null = null
+  const caseId = opportunity
+    ? (opportunity.assessmentPins.kind === 'measurement'
+        ? opportunity.assessmentPins.itemPins.caseId
+        : opportunity.assessmentPins.caseId)
+    : (submission && 'assessmentOpportunityId' in submission
+        ? (submission.assessmentPins.kind === 'measurement'
+            ? submission.assessmentPins.itemPins.caseId
+            : submission.assessmentPins.caseId)
+        : undefined)
+  if (caseId) {
+    const loadedCase = await ctx.db.get(caseId)
+    if (loadedCase && loadedCase.userId === userId) {
+      caseRow = loadedCase
+    }
+  }
+
+  const isMeasurement = Boolean(
+    attempt?.kind === 'measurement_cold'
+    || attempt?.kind === 'measurement_delayed'
+    || attempt?.measurementStorage !== undefined
+    || (submission && 'assessmentOpportunityId' in submission && submission.assessmentPins.kind === 'measurement')
+    || opportunity?.assessmentPins.kind === 'measurement'
+    || opportunity?.purpose.kind === 'measurement_cold'
+    || opportunity?.purpose.kind === 'measurement_delayed'
+    || caseRow?.usageClass === 'measurement_reserved'
+    || caseRow?.reservedAt !== undefined,
+  )
+
+  return { isMeasurement, opportunity, caseRow }
+}
+
 export type AuthorizedObjectiveSource = {
   snapshot: Doc<'learnSourceSnapshots'>
   excerpt: Doc<'learnSourceExcerpts'>
@@ -1393,7 +1465,7 @@ export async function hasLaterResolvingOutcomeForOwner(
         || response.userId !== userId
         || response.evidenceStatus !== 'available'
         || response.invalidatedAt !== undefined
-        || response.validitySnapshot.status !== 'valid'
+        || effectiveResponseValidityStatus(response) !== 'valid'
         || response.assistanceSnapshot.state !== 'unassisted'
       ) {
         return false
@@ -1580,7 +1652,7 @@ export async function readBriefPrerequisiteSummaryForOwner(
         : response
           ? response.evidenceStatus === 'available'
             && response.invalidatedAt === undefined
-            && response.validitySnapshot.status === 'valid'
+            && effectiveResponseValidityStatus(response) === 'valid'
           : true
       const evidenceAvailability = allSourcesAvailable && responseEvidenceAvailable ? 'available' : 'unavailable'
 
@@ -1821,7 +1893,7 @@ export async function readBriefCalibrationWorkloadForOwner(
             : 'unknown')
       : 'unknown'
     const validityStatus: 'valid' | 'excluded' | 'unknown' = hasAuthoritativeResponse && response
-      ? response.validitySnapshot.status
+      ? effectiveResponseValidityStatus(response)
       : 'unknown'
 
     let rubricMatchesCurrent = false
@@ -2316,10 +2388,10 @@ export async function computeScopedHistoryWatermarkForOwner(
 }> {
   const [
     catalog,
-    learningVoid,
-    blueprintRevision,
-    studyPlanRevision,
-    studySession,
+    rawLearningVoid,
+    rawBlueprintRevision,
+    rawStudyPlanRevision,
+    rawStudySession,
     primaryMastery,
     retrievalMastery,
     latestPrimaryAttempt,
@@ -2415,9 +2487,12 @@ export async function computeScopedHistoryWatermarkForOwner(
     readBlueprintObjectivesAndPrerequisites(ctx, userId, args.blueprintRevisionId),
   ])
 
-  const studyPlan = studyPlanRevision && studyPlanRevision.userId === userId
-    ? await ctx.db.get(studyPlanRevision.studyPlanId)
-    : null
+  const learningVoid = rawLearningVoid && rawLearningVoid.userId === userId ? rawLearningVoid : null
+  const blueprintRevision = rawBlueprintRevision && rawBlueprintRevision.userId === userId ? rawBlueprintRevision : null
+  const studyPlanRevision = rawStudyPlanRevision && rawStudyPlanRevision.userId === userId ? rawStudyPlanRevision : null
+  const studySession = rawStudySession && rawStudySession.userId === userId ? rawStudySession : null
+  const rawStudyPlan = studyPlanRevision ? await ctx.db.get(studyPlanRevision.studyPlanId) : null
+  const studyPlan = rawStudyPlan && rawStudyPlan.userId === userId ? rawStudyPlan : null
 
   const ancestorIds = collectTransitiveAncestorIds(args.primaryObjectiveId, blueprintGraph.edges)
   const ancestorMasteryPins: Array<{
@@ -2440,7 +2515,7 @@ export async function computeScopedHistoryWatermarkForOwner(
 
   let threadPin: unknown = null
   if (args.originatingThreadId) {
-    const [thread, prefs] = await Promise.all([
+    const [rawThread, prefs] = await Promise.all([
       ctx.db.get(args.originatingThreadId),
       ctx.db.query('learningThreadPreferences')
         .withIndex('by_userId_and_threadId_and_key', q => q
@@ -2448,6 +2523,7 @@ export async function computeScopedHistoryWatermarkForOwner(
           .eq('threadId', args.originatingThreadId!))
         .take(4),
     ])
+    const thread = rawThread && rawThread.userId === userId ? rawThread : null
     threadPin = {
       threadId: thread?._id ?? null,
       revision: thread?.revision ?? null,
@@ -2554,6 +2630,7 @@ export async function computeScopedHistoryWatermarkForOwner(
         acceptedAt: r.acceptedAt,
         bodyAvailability: r.bodyAvailability,
         evidenceStatus: r.evidenceStatus,
+        currentEligibility: r.currentEligibility,
         invalidatedAt: r.invalidatedAt ?? null,
       })),
     scopedExposures,
@@ -2857,7 +2934,7 @@ async function resolveRemediationContextForOwner(
       || basisSubmission.learningVoidId !== args.learningVoidId
       || basisSubmission.blueprintRevisionId !== args.blueprintRevisionId
       || basisSubmission.objectiveId !== args.primaryObjective._id
-      || basisSubmission.validitySnapshot.status !== 'valid'
+      || effectiveResponseValidityStatus(basisSubmission) !== 'valid'
       || basisSubmission.evidenceStatus !== 'available'
       || basisSubmission.invalidatedAt !== undefined
     ) {
@@ -2903,24 +2980,16 @@ async function resolveRemediationContextForOwner(
     }
   }
 
-  // Detect reserved Measurement Item origin from attempt kind, opportunity pins/purpose, or case usageClass.
-  let basisCase: Doc<'learnAssessmentCases'> | null = null
-  const oppCaseId = basisOpportunity
-    ? (basisOpportunity.assessmentPins.kind === 'measurement'
-        ? basisOpportunity.assessmentPins.itemPins.caseId
-        : basisOpportunity.assessmentPins.caseId)
-    : undefined
-  if (oppCaseId) {
-    basisCase = await ctx.db.get(oppCaseId)
-  }
-
-  const isMeasurementBasis = basisAttempt.kind === 'measurement_cold'
-    || basisAttempt.kind === 'measurement_delayed'
-    || basisOpportunity?.assessmentPins.kind === 'measurement'
-    || basisOpportunity?.purpose.kind === 'measurement_cold'
-    || basisOpportunity?.purpose.kind === 'measurement_delayed'
-    || basisCase?.usageClass === 'measurement_reserved'
-    || basisCase?.reservedAt !== undefined
+  // Detect reserved Measurement Item origin through the single unified detector.
+  const { isMeasurement: isMeasurementBasis, caseRow: basisCase } = await isMeasurementBoundAttemptOrOpportunity(
+    ctx,
+    userId,
+    {
+      attempt: basisAttempt,
+      submission: basisSubmission,
+      opportunity: basisOpportunity,
+    },
+  )
 
   // Resolve structured remedial cause (typed remedialCause preferred, falling back to scored execution/attempt fields).
   const pinnedExecutionId = basisAttempt.scoringExecutionId ?? basisAttempt.measurementStorage?.executionId
@@ -3175,6 +3244,7 @@ async function readBriefObservationsForOwner(
     retrievalObjective: Doc<'learnObjectives'> | null
     basisAttempt: Doc<'masteryAttempts'> | null
     basisSubmission: Doc<'learnResponses'> | null
+    basisIsMeasurement: boolean
   },
 ): Promise<{
   observations: BuildLearnerBriefInput['observations'][number][]
@@ -3246,27 +3316,15 @@ async function readBriefObservationsForOwner(
     if (validLinked) trackedSubmissionIds.add(validLinked._id)
 
     const stage = mapAttemptKindToObservationStage(attempt.kind)
-    let isMeasurement = Boolean(forceMeasurement)
-      || stage === 'measurement_cold'
-      || stage === 'measurement_delayed'
-      || attempt.measurementStorage !== undefined
-      || (validLinked !== null && 'assessmentOpportunityId' in validLinked && validLinked.assessmentPins.kind === 'measurement')
-    if (!isMeasurement && attempt.assessmentOpportunityId) {
-      const linkedOpp = await ctx.db.get(attempt.assessmentOpportunityId)
-      if (
-        linkedOpp
-        && linkedOpp.userId === userId
-        && (linkedOpp.assessmentPins.kind === 'measurement'
-          || linkedOpp.purpose.kind === 'measurement_cold'
-          || linkedOpp.purpose.kind === 'measurement_delayed')
-      ) {
-        isMeasurement = true
-      }
-    }
+    const { isMeasurement: detectedMeasurement } = await isMeasurementBoundAttemptOrOpportunity(ctx, userId, {
+      attempt,
+      submission: validLinked,
+    })
+    const isMeasurement = Boolean(forceMeasurement) || detectedMeasurement
     const rawCriteria = parseCriterionOutcomesFromJson(attempt.criterionResultsJson)
     const criterionOutcomes = filterAndOrderCriteria(rawCriteria, criteriaOrder, isMeasurement)
     const gradingStatus = typeof attempt.serverScorePercent === 'number' ? 'scored' as const : 'pending_score' as const
-    const validityStatus = validLinked ? validLinked.validitySnapshot.status : 'unknown' as const
+    const validityStatus = validLinked ? effectiveResponseValidityStatus(validLinked) : 'unknown' as const
     const assistanceAtSeal = validLinked
       ? validLinked.assistanceSnapshot.state
       : (attempt.usedHint === undefined || attempt.usedReveal === undefined
@@ -3291,11 +3349,12 @@ async function readBriefObservationsForOwner(
 
   // Always include the explicit causal basis directly even if older than the newest 8 rows or 30-day window.
   if (args.basisAttempt) {
-    await pushAttemptObservation(args.basisAttempt, 'primary', primaryCriteriaOrder, true)
+    await pushAttemptObservation(args.basisAttempt, 'primary', primaryCriteriaOrder, true, args.basisIsMeasurement)
   }
   for (const attempt of primaryAttempts) {
     const id = attempt.submissionId ? String(attempt.submissionId) : String(attempt._id)
-    await pushAttemptObservation(attempt, 'primary', primaryCriteriaOrder, basisIdentity === id)
+    const isBasis = basisIdentity === id
+    await pushAttemptObservation(attempt, 'primary', primaryCriteriaOrder, isBasis, isBasis && args.basisIsMeasurement)
   }
   for (const attempt of retrievalAttempts) {
     await pushAttemptObservation(attempt, 'retrieval', retrievalCriteriaOrder, false)
@@ -3363,7 +3422,7 @@ async function readBriefObservationsForOwner(
         stage: slot.stage,
         acceptedAt: response.acceptedAt,
         gradingStatus: 'ungraded_formative',
-        validityStatus: response.validitySnapshot.status,
+        validityStatus: effectiveResponseValidityStatus(response),
         assistanceAtSeal: response.assistanceSnapshot.state,
         criterionOutcomes: [],
         confidence: response.confidence ?? null,
@@ -3398,28 +3457,31 @@ async function readBriefObservationsForOwner(
 
       trackedSubmissionIds.add(response._id)
       const stage = mapOpportunityPurposeToObservationStage(opp.purpose.kind)
-      const isMeasurement = opp.assessmentPins.kind === 'measurement'
-        || response.assessmentPins.kind === 'measurement'
-        || stage === 'measurement_cold'
-        || stage === 'measurement_delayed'
       const attempt = opp.authoritativeAttemptId
         ? await ctx.db.get(opp.authoritativeAttemptId)
         : await ctx.db.query('masteryAttempts')
             .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', response._id))
             .first()
-      if (attempt && attempt.userId === userId) {
-        await pushAttemptObservation(attempt, targetRole, criteriaOrder, basisIdentity === String(response._id), isMeasurement)
+      const ownedAttempt = attempt && attempt.userId === userId ? attempt : null
+      const { isMeasurement } = await isMeasurementBoundAttemptOrOpportunity(ctx, userId, {
+        attempt: ownedAttempt,
+        submission: response,
+        opportunity: opp,
+      })
+      const isBasis = basisIdentity === String(response._id)
+      if (ownedAttempt) {
+        await pushAttemptObservation(ownedAttempt, targetRole, criteriaOrder, isBasis, isMeasurement || (isBasis && args.basisIsMeasurement))
         continue
       }
       observations.push({
         identity: String(response._id),
         targetRole,
-        isRemedialBasis: basisIdentity === String(response._id),
-        isMeasurementObservation: isMeasurement,
+        isRemedialBasis: isBasis,
+        isMeasurementObservation: isMeasurement || (isBasis && args.basisIsMeasurement),
         stage,
         acceptedAt: response.acceptedAt,
         gradingStatus: 'pending_score',
-        validityStatus: response.validitySnapshot.status,
+        validityStatus: effectiveResponseValidityStatus(response),
         assistanceAtSeal: response.assistanceSnapshot.state,
         criterionOutcomes: [],
         confidence: response.confidence ?? null,
@@ -3610,6 +3672,31 @@ export async function assembleLearnerBriefForOwner(
     throw new Error('Learner Brief assembly primary objective does not belong to the scoped blueprint revision')
   }
 
+  // Verify live authority state before assembly so freeze never persists an immediately-stale Brief or retrieval link.
+  const [liveVoidFolder, studyPlan] = await Promise.all([
+    getLiveFolder(ctx, userId, learningVoid.folderId),
+    ctx.db.get(studyPlanRevision.studyPlanId),
+  ])
+  if (
+    learningVoid.status === 'archived'
+    || learningVoid.status === 'failed'
+    || !liveVoidFolder
+    || (blueprintRevision.status !== 'active' && blueprintRevision.status !== 'accepted')
+    || (learningVoid.activeBlueprintRevisionId !== undefined && learningVoid.activeBlueprintRevisionId !== blueprintRevision._id)
+    || (studyPlanRevision.status !== 'active' && studyPlanRevision.status !== 'accepted')
+    || !studyPlan
+    || studyPlan.userId !== userId
+    || (studyPlan.activeRevisionId !== undefined && studyPlan.activeRevisionId !== studyPlanRevision._id)
+    || studySession.status === 'cancelled'
+    || studySession.status === 'missed'
+  ) {
+    return {
+      status: 'failed',
+      reasonCode: 'stale_brief_input',
+      message: 'Scoped Learning Void, blueprint, study plan, or session authority is not active',
+    }
+  }
+
   const assessmentContract = buildPublicAssessmentContract(primaryObjective)
   if (!assessmentContract) {
     return {
@@ -3744,6 +3831,7 @@ export async function assembleLearnerBriefForOwner(
     retrievalObjective,
     basisAttempt: remediationRes?.basisAttempt ?? null,
     basisSubmission: remediationRes?.basisSubmission ?? null,
+    basisIsMeasurement: remediationRes?.isMeasurementBasis ?? false,
   })
 
   // Bounded instructional-only case history (reserved measurement cases strictly excluded).
