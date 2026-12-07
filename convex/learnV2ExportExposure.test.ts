@@ -30,7 +30,7 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
 
 test('every audited content projection is in the inventory and every classified collection has a direct page', async () => {
-  expect(PERSONAL_EXPORT_COLLECTIONS).toHaveLength(136)
+  expect(PERSONAL_EXPORT_COLLECTIONS).toHaveLength(142)
   expect(PERSONAL_EXPORT_CONTENT_COLLECTIONS).toHaveLength(39)
   expect(LEARN_MEASUREMENT_COLLECTIONS).toHaveLength(39)
   expect(LEARN_MEASUREMENT_STORAGE_MANIFEST.find(entry => entry.table === 'learnMeasurementTodayWindowEvents')?.export).toBe('withheld')

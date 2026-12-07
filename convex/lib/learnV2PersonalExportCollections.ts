@@ -1,15 +1,27 @@
-import type { ADAPTIVE_LEARN_EXPORT_COLLECTIONS } from '../../shared/adaptive-learn-storage-manifest'
+import type { ADAPTIVE_LEARN_EXPORT_COLLECTIONS, LEARN_PROGRESSION_COLLECTIONS } from '../../shared/adaptive-learn-storage-manifest'
 import type { LEARN_MEASUREMENT_COLLECTIONS } from '../../shared/learn-v2-measurement-storage-manifest'
 import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
 
-type RegisteredCollection = typeof ADAPTIVE_LEARN_EXPORT_COLLECTIONS[number] | typeof LEARN_MEASUREMENT_COLLECTIONS[number]
+type RegisteredCollection =
+  | typeof ADAPTIVE_LEARN_EXPORT_COLLECTIONS[number]
+  | typeof LEARN_MEASUREMENT_COLLECTIONS[number]
+  | typeof LEARN_PROGRESSION_COLLECTIONS[number]
 type ContentKind = 'metadata' | 'content' | 'response_body' | 'legacy_response'
 
 export const PILOT_EXPORT_FLAGS = {
   learnSeparationProofs: 'hasPilotProofs',
   learnPilotStimulusExposures: 'hasPilotStimulusHistory',
 } as const satisfies Record<string, keyof Doc<'users'>>
+
+export const PROGRESSION_EXPORT_FLAGS = {
+  learnReadinessSnapshotSources: 'hasProgressionRecords',
+  learnReadinessSnapshots: 'hasProgressionRecords',
+  learnRevisionHandoffReceipts: 'hasProgressionRecords',
+  learnProtectedWorkLinks: 'hasProgressionRecords',
+  learnEarnedObligations: 'hasProgressionRecords',
+  learnVoidReplacementGuards: 'hasProgressionRecords',
+} as const satisfies Record<typeof LEARN_PROGRESSION_COLLECTIONS[number], keyof Doc<'users'>>
 
 export async function setPilotExportFlag(ctx: Pick<MutationCtx, 'db'>, userId: string, collection: keyof typeof PILOT_EXPORT_FLAGS, present: true | undefined) {
   const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
@@ -160,6 +172,12 @@ export const PERSONAL_EXPORT_COLLECTION_POLICY = {
   calendarReconciliationProposals: 'metadata',
   calendarWebhookReceipts: 'metadata',
   calendarWatchChannels: 'metadata',
+  learnReadinessSnapshotSources: 'metadata',
+  learnReadinessSnapshots: 'metadata',
+  learnRevisionHandoffReceipts: 'metadata',
+  learnProtectedWorkLinks: 'metadata',
+  learnEarnedObligations: 'metadata',
+  learnVoidReplacementGuards: 'metadata',
 } as const satisfies Record<RegisteredCollection, ContentKind> & Record<string, ContentKind>
 
 export type PersonalExportCollection = keyof typeof PERSONAL_EXPORT_COLLECTION_POLICY

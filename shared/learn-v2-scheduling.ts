@@ -1,6 +1,26 @@
 import { CalendarDate, CalendarDateTime, toZoned } from '@internationalized/date'
+import { v, type Infer } from 'convex/values'
+import { z } from 'zod'
 
 export const LEARN_V2_SCHEDULER_VERSION = 'learn-v2.scheduler.v1' as const
+export const LEARN_V2_CALIBRATION_WORKLOAD_VERSION = 'learn-v2.calibration-workload.v1' as const
+export const LEARN_V2_CALIBRATION_COMPACT_MINUTES = 15 as const
+export const LEARN_V2_CALIBRATION_MASTERY_THRESHOLD = 80 as const
+export const LEARN_V2_CALIBRATION_CREDIT_TTL_MS = 30 * 24 * 60 * 60 * 1000
+export const LEARN_V2_CALIBRATION_MIN_ITEMS = 3 as const
+export const LEARN_V2_CALIBRATION_MAX_ITEMS = 7 as const
+export const LEARN_V2_DELAYED_CHECK_DEFAULT_MINUTES = 30 as const
+export const LEARN_V2_SCHEDULER_V2_VERSION = 'learn-v2.scheduler.v2' as const
+export const LEARN_V2_SCHEDULE_INPUT_V2_VERSION = 'learn-v2.schedule-input.v2' as const
+export const LEARN_V2_SESSION_REFLOW_INPUT_V2_VERSION = 'learn-v2.session-reflow-input.v2' as const
+export const LEARN_V2_SESSION_REFLOW_V2_VERSION = 'learn-v2.session-reflow.v2' as const
+export const LEARN_V2_PUBLIC_WORKLOAD_PROJECTION_VERSION = 'learn-v2.public-workload.v1' as const
+
+export const learnWorkloadTreatmentValidator = v.union(
+  v.literal('standard'),
+  v.literal('calibration_compact'),
+)
+export type LearnWorkloadTreatment = Infer<typeof learnWorkloadTreatmentValidator>
 const MIN_SESSION_MINUTES = 15
 const MAX_SESSION_MINUTES = 60
 const BUFFER_PERCENT = 15
@@ -626,4 +646,904 @@ export function reflowFutureIncomplete(input: ReflowInput): ReflowResult {
     changedSessionIds: changed.map(row => row.id),
     preservedSessionIds: stable.filter(row => !changedIds.has(row.id)).map(row => row.id),
   }
+}
+
+const schedulingIdSchema = z.string().regex(/^[A-Za-z0-9._:-]{1,200}$/, 'Invalid scheduling identifier')
+const schedulingDigestSchema = z.string().regex(/^(?:sha256:)?[a-f0-9]{64}$/, 'Invalid proof digest')
+const schedulingTimestampSchema = z.number().int().min(0).max(8_640_000_000_000_000)
+const schedulingDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
+const schedulingTimeSchema = z.string().regex(/^\d{2}:\d{2}$/)
+const schedulingCodeSchema = z.string().regex(/^[a-z0-9][a-z0-9_:-]{0,95}$/)
+const schedulingMasteryStateSchema = z.enum([
+  'unseen',
+  'learning',
+  'guided',
+  'independent',
+  'retained',
+  'needs_review',
+  'blocked',
+  'provisionally_known',
+])
+
+export const learnCalibrationProofSchema = z.strictObject({
+  attemptId: schedulingIdSchema,
+  blueprintRevisionId: schedulingIdSchema,
+  objectiveId: schedulingIdSchema,
+  proofDigest: schedulingDigestSchema,
+  completedCalibrationItemCount: z.number().int().min(0).max(64),
+  scorePercent: z.number().finite().min(0).max(100),
+  serverScored: z.boolean(),
+  coversAssessmentContract: z.boolean(),
+  assisted: z.union([z.boolean(), z.literal('unknown')]),
+  priorExposure: z.enum(['unexposed', 'exposed', 'unknown']),
+  validityStatus: z.enum(['valid', 'excluded', 'unknown']),
+  acceptedT0EvidenceCurrent: z.boolean(),
+  rubricMatchesCurrent: z.boolean(),
+  acceptedAtUtcMs: schedulingTimestampSchema,
+})
+
+export const learnObjectiveWorkloadInputSchema = z.strictObject({
+  objectiveId: schedulingIdSchema,
+  blueprintRevisionId: schedulingIdSchema,
+  storedEstimateMinutes: z.number().int().min(MIN_SESSION_MINUTES).max(480).nullable().optional(),
+  preferredSessionMinutes: z.number().int().min(MIN_SESSION_MINUTES).max(MAX_SESSION_MINUTES),
+  asOfUtcMs: schedulingTimestampSchema,
+  masteryState: schedulingMasteryStateSchema,
+  schedulingPriorityHint: z.enum(['normal', 'deprioritized', 'remediation']).default('normal'),
+  hasProvenIndependentOrRetained: z.boolean().default(false),
+  hasStartedOrdinaryLearning: z.boolean().default(false),
+  completedLearningMinutesInBlueprint: z.number().int().min(0).max(10_000).default(0),
+  hasRevokingOutcome: z.boolean().default(false),
+  calibrationProof: learnCalibrationProofSchema.nullable().default(null),
+})
+
+export const learnObjectiveWorkloadResultSchema = z.strictObject({
+  policyVersion: z.literal(LEARN_V2_CALIBRATION_WORKLOAD_VERSION),
+  objectiveId: schedulingIdSchema,
+  blueprintRevisionId: schedulingIdSchema,
+  originalEstimatedMinutes: z.number().int().min(MIN_SESSION_MINUTES).max(480),
+  effectiveMinutes: z.number().int().min(0).max(480),
+  treatment: z.enum(['standard', 'calibration_compact']),
+  priority: z.enum(['prerequisite_remediation', 'new_learning', 'optional_enrichment']),
+  supersededByMastery: z.boolean(),
+  supportingAttemptId: schedulingIdSchema.nullable(),
+  proofDigest: schedulingDigestSchema.nullable(),
+  expiresAtUtcMs: schedulingTimestampSchema.nullable(),
+  delayedCheckDurationMinutes: z.number().int().min(MIN_SESSION_MINUTES).max(MAX_SESSION_MINUTES),
+  reasonCodes: z.array(schedulingCodeSchema).max(16),
+})
+
+export type LearnCalibrationProof = z.input<typeof learnCalibrationProofSchema>
+export type LearnObjectiveWorkloadInput = z.input<typeof learnObjectiveWorkloadInputSchema>
+export type LearnObjectiveWorkloadResult = z.infer<typeof learnObjectiveWorkloadResultSchema>
+
+export function deriveDelayedCheckBudgetMinutes(storedEstimateMinutes?: number | null): number {
+  const baseline = storedEstimateMinutes ?? LEARN_V2_DELAYED_CHECK_DEFAULT_MINUTES
+  if (!Number.isFinite(baseline)) return LEARN_V2_DELAYED_CHECK_DEFAULT_MINUTES
+  return Math.max(MIN_SESSION_MINUTES, Math.min(MAX_SESSION_MINUTES, Math.trunc(baseline)))
+}
+
+export function deriveCalibrationRestorationMinutes(
+  originalEstimatedMinutes: number,
+  completedLearningMinutesInBlueprint: number,
+): number {
+  if (!Number.isSafeInteger(originalEstimatedMinutes) || originalEstimatedMinutes < MIN_SESSION_MINUTES) {
+    throw new Error('Original estimated minutes must be at least 15 whole minutes')
+  }
+  if (!Number.isSafeInteger(completedLearningMinutesInBlueprint) || completedLearningMinutesInBlueprint < 0) {
+    throw new Error('Completed learning minutes must be a non-negative integer')
+  }
+  return Math.max(MIN_SESSION_MINUTES, originalEstimatedMinutes - completedLearningMinutesInBlueprint)
+}
+
+export function deriveObjectiveWorkload(input: LearnObjectiveWorkloadInput): LearnObjectiveWorkloadResult {
+  const value = learnObjectiveWorkloadInputSchema.parse(input)
+  const originalEstimatedMinutes = Math.max(
+    MIN_SESSION_MINUTES,
+    value.storedEstimateMinutes ?? value.preferredSessionMinutes,
+  )
+  const delayedCheckDurationMinutes = deriveDelayedCheckBudgetMinutes(value.storedEstimateMinutes)
+
+  // Proven independent/retained mastery supersedes calibration and leaves zero teaching budget.
+  if (value.hasProvenIndependentOrRetained && (value.masteryState === 'independent' || value.masteryState === 'retained')) {
+    return learnObjectiveWorkloadResultSchema.parse({
+      policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+      objectiveId: value.objectiveId,
+      blueprintRevisionId: value.blueprintRevisionId,
+      originalEstimatedMinutes,
+      effectiveMinutes: 0,
+      treatment: 'standard',
+      priority: 'new_learning',
+      supersededByMastery: true,
+      supportingAttemptId: null,
+      proofDigest: null,
+      expiresAtUtcMs: null,
+      delayedCheckDurationMinutes,
+      reasonCodes: ['mastery_supersedes_calibration'],
+    })
+  }
+
+  // Failed application, eligible delayed failure, or assisted compact outcome revokes credit
+  // and restores remaining uncompleted learning minutes at remediation priority.
+  if (value.hasRevokingOutcome) {
+    return learnObjectiveWorkloadResultSchema.parse({
+      policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+      objectiveId: value.objectiveId,
+      blueprintRevisionId: value.blueprintRevisionId,
+      originalEstimatedMinutes,
+      effectiveMinutes: deriveCalibrationRestorationMinutes(
+        originalEstimatedMinutes,
+        value.completedLearningMinutesInBlueprint,
+      ),
+      treatment: 'standard',
+      priority: 'prerequisite_remediation',
+      supersededByMastery: false,
+      supportingAttemptId: null,
+      proofDigest: null,
+      expiresAtUtcMs: null,
+      delayedCheckDurationMinutes,
+      reasonCodes: ['calibration_credit_revoked_restored'],
+    })
+  }
+
+  const nonQualifyingReasons: string[] = []
+  if (value.masteryState !== 'provisionally_known') nonQualifyingReasons.push('mastery_state_not_provisional')
+  if (value.schedulingPriorityHint === 'remediation') nonQualifyingReasons.push('scheduling_priority_remediation')
+  if (value.hasStartedOrdinaryLearning) nonQualifyingReasons.push('ordinary_teaching_already_started')
+
+  const proof = value.calibrationProof
+  if (!proof) {
+    nonQualifyingReasons.push('calibration_proof_missing')
+  }
+  else {
+    if (proof.blueprintRevisionId !== value.blueprintRevisionId || proof.objectiveId !== value.objectiveId) {
+      nonQualifyingReasons.push('calibration_scope_mismatch')
+    }
+    if (
+      proof.completedCalibrationItemCount < LEARN_V2_CALIBRATION_MIN_ITEMS
+      || proof.completedCalibrationItemCount > LEARN_V2_CALIBRATION_MAX_ITEMS
+    ) {
+      nonQualifyingReasons.push('calibration_item_count_invalid')
+    }
+    if (!proof.serverScored || !proof.coversAssessmentContract) {
+      nonQualifyingReasons.push('calibration_contract_unverified')
+    }
+    if (proof.scorePercent < LEARN_V2_CALIBRATION_MASTERY_THRESHOLD) {
+      nonQualifyingReasons.push('calibration_score_below_threshold')
+    }
+    if (proof.assisted !== false) {
+      nonQualifyingReasons.push('calibration_assisted_or_unknown')
+    }
+    if (proof.priorExposure !== 'unexposed') {
+      nonQualifyingReasons.push('calibration_prior_exposure')
+    }
+    if (proof.validityStatus !== 'valid') {
+      nonQualifyingReasons.push('calibration_validity_not_valid')
+    }
+    if (!proof.acceptedT0EvidenceCurrent || !proof.rubricMatchesCurrent) {
+      nonQualifyingReasons.push('calibration_evidence_or_rubric_changed')
+    }
+    const expiresAtUtcMs = proof.acceptedAtUtcMs + LEARN_V2_CALIBRATION_CREDIT_TTL_MS
+    if (value.asOfUtcMs >= expiresAtUtcMs) {
+      nonQualifyingReasons.push('calibration_credit_expired')
+    }
+  }
+
+  if (nonQualifyingReasons.length === 0 && proof !== null) {
+    const expiresAtUtcMs = proof.acceptedAtUtcMs + LEARN_V2_CALIBRATION_CREDIT_TTL_MS
+    return learnObjectiveWorkloadResultSchema.parse({
+      policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+      objectiveId: value.objectiveId,
+      blueprintRevisionId: value.blueprintRevisionId,
+      originalEstimatedMinutes,
+      effectiveMinutes: Math.min(originalEstimatedMinutes, LEARN_V2_CALIBRATION_COMPACT_MINUTES),
+      treatment: 'calibration_compact',
+      priority: 'new_learning',
+      supersededByMastery: false,
+      supportingAttemptId: proof.attemptId,
+      proofDigest: proof.proofDigest,
+      expiresAtUtcMs,
+      delayedCheckDurationMinutes,
+      reasonCodes: ['calibration_compact_qualified'],
+    })
+  }
+
+  const remainingMinutes = value.completedLearningMinutesInBlueprint > 0
+    ? deriveCalibrationRestorationMinutes(originalEstimatedMinutes, value.completedLearningMinutesInBlueprint)
+    : originalEstimatedMinutes
+
+  return learnObjectiveWorkloadResultSchema.parse({
+    policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+    objectiveId: value.objectiveId,
+    blueprintRevisionId: value.blueprintRevisionId,
+    originalEstimatedMinutes,
+    effectiveMinutes: remainingMinutes,
+    treatment: 'standard',
+    priority: value.schedulingPriorityHint === 'remediation' ? 'prerequisite_remediation' : 'new_learning',
+    supersededByMastery: false,
+    supportingAttemptId: null,
+    proofDigest: null,
+    expiresAtUtcMs: null,
+    delayedCheckDurationMinutes,
+    reasonCodes: [...new Set(nonQualifyingReasons)],
+  })
+}
+
+export type PlacementKindV2 = PlacementKind | 'contingent_delayed_reservation'
+export type ObligationKindV2 = 'learning' | 'review' | 'earned_retained_review' | 'contingent_delayed_reservation'
+
+export const learnObjectiveSchedulePinV2Schema = z.strictObject({
+  id: schedulingIdSchema,
+  order: z.number().int().min(0).max(14),
+  originalEstimatedMinutes: z.number().int().min(MIN_SESSION_MINUTES).max(480),
+  effectiveMinutes: z.number().int().min(0).max(480),
+  treatment: z.enum(['standard', 'calibration_compact']),
+  supersededByMastery: z.boolean().default(false),
+  supportingAttemptId: schedulingIdSchema.nullable(),
+  proofDigest: schedulingDigestSchema.nullable(),
+  expiresAtUtcMs: schedulingTimestampSchema.nullable(),
+  workloadPolicyVersion: z.literal(LEARN_V2_CALIBRATION_WORKLOAD_VERSION),
+  prerequisiteIds: z.array(schedulingIdSchema).max(14),
+  priority: z.enum(['prerequisite_remediation', 'new_learning', 'optional_enrichment']),
+  delayedCheckDurationMinutes: z.number().int().min(MIN_SESSION_MINUTES).max(MAX_SESSION_MINUTES).optional(),
+})
+
+function assertObjectiveSchedulePinV2(objective: z.output<typeof learnObjectiveSchedulePinV2Schema>) {
+  if (!objective.supersededByMastery && objective.effectiveMinutes < MIN_SESSION_MINUTES) {
+    throw new Error('Zero teaching budget requires proven mastery, never calibration alone')
+  }
+  if (objective.treatment === 'calibration_compact') {
+    if (objective.supersededByMastery) {
+      throw new Error('Superseded mastery cannot also use compact calibration treatment')
+    }
+    if (objective.effectiveMinutes !== LEARN_V2_CALIBRATION_COMPACT_MINUTES) {
+      throw new Error('Compact calibration treatment must use the 15-minute budget')
+    }
+    if (!objective.supportingAttemptId || !objective.proofDigest || objective.expiresAtUtcMs === null) {
+      throw new Error('Compact calibration treatment requires supporting attempt, digest, and expiry pins')
+    }
+  }
+}
+
+export const studyPlanSchedulingInputV2Schema = z.strictObject({
+  version: z.literal(LEARN_V2_SCHEDULE_INPUT_V2_VERSION),
+  nowUtcMs: schedulingTimestampSchema,
+  timezone: z.string().min(1).max(100),
+  startLocalDate: schedulingDateSchema,
+  targetLocalDate: schedulingDateSchema.nullable(),
+  sessionMinutes: z.number().int().min(MIN_SESSION_MINUTES).max(MAX_SESSION_MINUTES),
+  minRestMinutes: z.number().int().min(0).max(24 * 60),
+  availability: z.array(z.strictObject({
+    weekday: z.number().int().min(1).max(7),
+    start: schedulingTimeSchema,
+    end: schedulingTimeSchema,
+  })).min(1).max(49),
+  blackoutDates: z.array(schedulingDateSchema).max(365),
+  reviewIntervalsDays: z.array(z.number().int().min(1).max(365)).max(16),
+  objectives: z.array(learnObjectiveSchedulePinV2Schema).min(1).max(15),
+  // Earned retained reviews have a verified real firstIndependentLocalDate anchor; calibration never creates them.
+  retainedReviews: z.array(z.strictObject({
+    objectiveId: schedulingIdSchema,
+    independentLocalDate: schedulingDateSchema,
+    durationMinutes: z.number().int().min(MIN_SESSION_MINUTES).max(MAX_SESSION_MINUTES).optional(),
+  })).max(30),
+  // Contingent delayed obligations reserve future capacity against projected completion; they grant no eligibility.
+  contingentDelayedObligations: z.array(z.strictObject({
+    objectiveId: schedulingIdSchema,
+    horizonDays: z.number().int().min(7).max(60).default(7),
+    durationMinutes: z.number().int().min(MIN_SESSION_MINUTES).max(MAX_SESSION_MINUTES).optional(),
+  })).max(15).default([]),
+})
+
+export type StudyPlanSchedulingInputV2 = z.input<typeof studyPlanSchedulingInputV2Schema>
+export type ObjectiveWorkloadPinV2 = z.output<typeof learnObjectiveSchedulePinV2Schema>
+
+export type StudyPlacementV2 = {
+  id: string
+  kind: PlacementKindV2
+  obligationKind: ObligationKindV2
+  grantsEligibility: boolean
+  objectiveId: string
+  startUtcMs: number
+  endUtcMs: number
+  localDate: string
+  offsetMinutes: number
+  priority: SchedulingPriority
+  adjustment?: ScheduleAdjustment
+  workloadTreatment?: LearnWorkloadTreatment
+  originalEstimatedMinutes?: number
+  effectiveMinutes?: number
+  workloadExpiresAtUtcMs?: number | null
+}
+
+export type StudyPlanScheduleResultV2 = {
+  version: typeof LEARN_V2_SCHEDULER_V2_VERSION
+  status: 'feasible' | 'infeasible'
+  timezone: string
+  placements: StudyPlacementV2[]
+  bufferBlocks: BufferBlock[]
+  earliestCompletionLocalDate: string | null
+  capacity: {
+    requiredMinutes: number
+    totalAvailableMinutes: number
+    usableMinutesAfterBuffer: number
+    reservedBufferMinutes: number
+    unallocatedMinutes: number
+  }
+  workloadPins: ObjectiveWorkloadPinV2[]
+  droppedExpiredCompactObjectiveIds: string[]
+  reconciledContingentObjectiveIds: string[]
+  reasonCodes: string[]
+  alternatives: ScheduleAlternative[]
+}
+
+function toV1BaseInput(input: z.output<typeof studyPlanSchedulingInputV2Schema>): StudyPlanSchedulingInput {
+  return {
+    version: 'learn-v2.schedule-input.v1',
+    nowUtcMs: input.nowUtcMs,
+    timezone: input.timezone,
+    startLocalDate: input.startLocalDate,
+    targetLocalDate: input.targetLocalDate,
+    sessionMinutes: input.sessionMinutes,
+    minRestMinutes: input.minRestMinutes,
+    availability: input.availability,
+    blackoutDates: input.blackoutDates,
+    reviewIntervalsDays: input.reviewIntervalsDays,
+    objectives: input.objectives.map(objective => ({
+      id: objective.id,
+      order: objective.order,
+      estimatedMinutes: Math.max(MIN_SESSION_MINUTES, objective.effectiveMinutes),
+      prerequisiteIds: objective.prerequisiteIds,
+      priority: objective.priority,
+    })),
+    retainedReviews: input.retainedReviews,
+  }
+}
+
+function sortObjectivesV2(objectives: readonly ObjectiveWorkloadPinV2[]): ObjectiveWorkloadPinV2[] {
+  const byId = new Map(objectives.map(objective => [objective.id, objective]))
+  if (byId.size !== objectives.length || objectives.some(objective => !objective.id.trim())) {
+    throw new Error('Objective ids must be unique and non-empty')
+  }
+  for (const objective of objectives) {
+    for (const prerequisiteId of objective.prerequisiteIds) {
+      if (!byId.has(prerequisiteId) || prerequisiteId === objective.id) {
+        throw new Error('Objective prerequisite is invalid')
+      }
+    }
+  }
+  const pending = new Set(byId.keys())
+  const result: ObjectiveWorkloadPinV2[] = []
+  while (pending.size > 0) {
+    const ready = [...pending]
+      .map(id => byId.get(id)!)
+      .filter(row => row.prerequisiteIds.every(id => !pending.has(id)))
+      .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
+    if (ready.length === 0) throw new Error('Objective prerequisite graph must be acyclic')
+    for (const objective of ready) {
+      result.push(objective)
+      pending.delete(objective.id)
+    }
+  }
+  return result
+}
+
+function placeTaskV2(
+  task: {
+    id: string
+    kind: PlacementKindV2
+    obligationKind: ObligationKindV2
+    grantsEligibility: boolean
+    objectiveId: string
+    durationMinutes: number
+    earliestLocalDate: string
+    earliestUtcMs?: number
+    priority: SchedulingPriority
+    workloadTreatment?: LearnWorkloadTreatment
+    originalEstimatedMinutes?: number
+    effectiveMinutes?: number
+    workloadExpiresAtUtcMs?: number | null
+  },
+  segments: Segment[],
+  placements: StudyPlacementV2[],
+  baseInput: StudyPlanSchedulingInput,
+): StudyPlacementV2 | null {
+  for (const segment of segments) {
+    if (segment.localDate < task.earliestLocalDate) continue
+    const restMs = baseInput.minRestMinutes * MINUTE_MS
+    let startMs = Math.max(segment.startMs, baseInput.nowUtcMs, task.earliestUtcMs ?? Number.NEGATIVE_INFINITY)
+    const occupied = [...placements].sort((a, b) => a.startUtcMs - b.startUtcMs || a.id.localeCompare(b.id))
+    for (const existing of occupied) {
+      if (existing.endUtcMs + restMs <= startMs) continue
+      if (startMs + task.durationMinutes * MINUTE_MS <= existing.startUtcMs - restMs) break
+      startMs = Math.max(startMs, existing.endUtcMs + restMs)
+    }
+    const endMs = startMs + task.durationMinutes * MINUTE_MS
+    if (endMs > segment.usableEndMs) continue
+    const placement: StudyPlacementV2 = {
+      id: task.id,
+      kind: task.kind,
+      obligationKind: task.obligationKind,
+      grantsEligibility: task.grantsEligibility,
+      objectiveId: task.objectiveId,
+      startUtcMs: startMs,
+      endUtcMs: endMs,
+      localDate: segment.localDate,
+      offsetMinutes: offsetAt(startMs, baseInput.timezone),
+      priority: task.priority,
+      ...(startMs === segment.startMs && segment.startAdjustment ? { adjustment: segment.startAdjustment } : {}),
+      ...(task.workloadTreatment ? { workloadTreatment: task.workloadTreatment } : {}),
+      ...(task.originalEstimatedMinutes !== undefined ? { originalEstimatedMinutes: task.originalEstimatedMinutes } : {}),
+      ...(task.effectiveMinutes !== undefined ? { effectiveMinutes: task.effectiveMinutes } : {}),
+      ...(task.workloadExpiresAtUtcMs !== undefined ? { workloadExpiresAtUtcMs: task.workloadExpiresAtUtcMs } : {}),
+    }
+    placements.push(placement)
+    return placement
+  }
+  return null
+}
+
+function runSingleSchedulePassV2(
+  parsed: z.output<typeof studyPlanSchedulingInputV2Schema>,
+  activeObjectives: readonly ObjectiveWorkloadPinV2[],
+  includeAlternatives: boolean,
+  droppedExpiredCompactObjectiveIds: readonly string[],
+): StudyPlanScheduleResultV2 {
+  const baseInput = toV1BaseInput({ ...parsed, objectives: [...activeObjectives] })
+  const { startDate, targetDate, horizonEnd } = validateStudyPlanSchedulingInput(baseInput)
+  const { segments, buffers, totalAvailableMinutes, usableMinutesAfterBuffer } = planningSegments(baseInput, horizonEnd)
+  const objectives = sortObjectivesV2(activeObjectives)
+  const objectiveById = new Map(objectives.map(objective => [objective.id, objective]))
+  const placements: StudyPlacementV2[] = []
+  const completionByObjective = new Map<string, { localDate: string, endUtcMs: number }>()
+  const retainedObjectiveIds = new Set<string>()
+  const retainedKeys = new Set<string>()
+  let failed = false
+  let retainedCapacityFailed = false
+  let contingentCapacityFailed = false
+
+  // 1. Place earned retained reviews first (strictly anchored on real firstIndependentLocalDate).
+  for (const retained of [...parsed.retainedReviews].sort((a, b) => a.independentLocalDate.localeCompare(b.independentLocalDate) || a.objectiveId.localeCompare(b.objectiveId))) {
+    const objective = objectiveById.get(retained.objectiveId)
+    if (!objective) throw new Error('Retained review objective is invalid')
+    parseDate(retained.independentLocalDate, 'Retained review independent date')
+    const key = `${retained.objectiveId}:${retained.independentLocalDate}`
+    if (retainedKeys.has(key)) throw new Error('Retained review identities must be unique')
+    retainedKeys.add(key)
+    retainedObjectiveIds.add(retained.objectiveId)
+    const durationMinutes = retained.durationMinutes
+      ?? objective.delayedCheckDurationMinutes
+      ?? deriveDelayedCheckBudgetMinutes(objective.originalEstimatedMinutes)
+    const placed = placeTaskV2({
+      id: `retained-review:${key}`,
+      kind: 'retained_review',
+      obligationKind: 'earned_retained_review',
+      grantsEligibility: true,
+      objectiveId: retained.objectiveId,
+      durationMinutes,
+      earliestLocalDate: addDays(retained.independentLocalDate, 7),
+      priority: 'overdue_retained_review',
+    }, segments, placements, baseInput)
+    if (!placed) {
+      failed = true
+      retainedCapacityFailed = true
+    }
+  }
+
+  // Reconcile contingent delayed obligations against already-earned retained reviews so none are duplicated.
+  const contingentByObjective = new Map<string, { horizonDays: number, durationMinutes: number }>()
+  const seenContingentObjectiveIds = new Set<string>()
+  const reconciledContingentObjectiveIds: string[] = []
+  for (const contingent of parsed.contingentDelayedObligations) {
+    const objective = objectiveById.get(contingent.objectiveId)
+    if (!objective) throw new Error('Contingent delayed obligation objective is invalid')
+    if (seenContingentObjectiveIds.has(contingent.objectiveId)) {
+      throw new Error('Contingent delayed obligation identities must be unique')
+    }
+    seenContingentObjectiveIds.add(contingent.objectiveId)
+    if (retainedObjectiveIds.has(contingent.objectiveId) || (objective.supersededByMastery && objective.effectiveMinutes === 0)) {
+      reconciledContingentObjectiveIds.push(contingent.objectiveId)
+      continue
+    }
+    contingentByObjective.set(contingent.objectiveId, {
+      horizonDays: contingent.horizonDays,
+      durationMinutes: contingent.durationMinutes
+        ?? objective.delayedCheckDurationMinutes
+        ?? deriveDelayedCheckBudgetMinutes(objective.originalEstimatedMinutes),
+    })
+  }
+  reconciledContingentObjectiveIds.sort()
+
+  // 2. Place learning, reviews, and contingent delayed capacity reservations.
+  const learningPriority = new Map<SchedulingPriority, number>([
+    ['prerequisite_remediation', 0],
+    ['new_learning', 1],
+    ['optional_enrichment', 2],
+  ])
+  const chunksByObjective = new Map<string, number[]>()
+  for (const objective of objectives) {
+    if (objective.supersededByMastery && objective.effectiveMinutes === 0) {
+      chunksByObjective.set(objective.id, [])
+      completionByObjective.set(objective.id, { localDate: parsed.startLocalDate, endUtcMs: parsed.nowUtcMs })
+    }
+    else {
+      chunksByObjective.set(objective.id, splitDuration(objective.effectiveMinutes, parsed.sessionMinutes))
+    }
+  }
+  const nextChunk = new Map(objectives.map(objective => [objective.id, 0]))
+  const lastByObjective = new Map<string, StudyPlacementV2>()
+  const uniqueReviewIntervals = [...new Set(parsed.reviewIntervalsDays)].sort((a, b) => a - b)
+
+  while (!failed && completionByObjective.size < objectives.length) {
+    const ready = objectives
+      .filter(objective => !completionByObjective.has(objective.id)
+        && objective.prerequisiteIds.every(id => completionByObjective.has(id)))
+      .sort((a, b) => learningPriority.get(a.priority)! - learningPriority.get(b.priority)! || a.order - b.order || a.id.localeCompare(b.id))
+    if (ready.length === 0) throw new Error('Objective prerequisite graph must be acyclic')
+
+    for (const objective of ready) {
+      const chunks = chunksByObjective.get(objective.id)!
+      const index = nextChunk.get(objective.id)!
+      const prerequisiteCompletion = objective.prerequisiteIds
+        .map(id => completionByObjective.get(id)!)
+        .sort((a, b) => b.endUtcMs - a.endUtcMs)[0]
+      const last = lastByObjective.get(objective.id)
+      const priorEnd = Math.max(
+        prerequisiteCompletion?.endUtcMs ?? Number.NEGATIVE_INFINITY,
+        last?.endUtcMs ?? Number.NEGATIVE_INFINITY,
+      )
+      const placed = placeTaskV2({
+        id: `learning:${objective.id}:${index + 1}`,
+        kind: 'learning',
+        obligationKind: 'learning',
+        grantsEligibility: false,
+        objectiveId: objective.id,
+        durationMinutes: chunks[index]!,
+        earliestLocalDate: prerequisiteCompletion?.localDate ?? parsed.startLocalDate,
+        earliestUtcMs: Number.isFinite(priorEnd) ? priorEnd : undefined,
+        priority: objective.priority,
+        workloadTreatment: objective.treatment,
+        originalEstimatedMinutes: objective.originalEstimatedMinutes,
+        effectiveMinutes: objective.effectiveMinutes,
+        workloadExpiresAtUtcMs: objective.expiresAtUtcMs,
+      }, segments, placements, baseInput)
+      if (!placed) { failed = true; break }
+
+      lastByObjective.set(objective.id, placed)
+      nextChunk.set(objective.id, index + 1)
+
+      if (index + 1 === chunks.length) {
+        completionByObjective.set(objective.id, { localDate: placed.localDate, endUtcMs: placed.endUtcMs })
+        for (const days of uniqueReviewIntervals) {
+          const review = placeTaskV2({
+            id: `review:${objective.id}:${days}`,
+            kind: 'review',
+            obligationKind: 'review',
+            grantsEligibility: false,
+            objectiveId: objective.id,
+            durationMinutes: MIN_SESSION_MINUTES,
+            earliestLocalDate: addDays(placed.localDate, days),
+            priority: 'due_review',
+          }, segments, placements, baseInput)
+          if (!review) { failed = true; break }
+        }
+        if (failed) break
+
+        const contingent = contingentByObjective.get(objective.id)
+        if (contingent) {
+          const reservation = placeTaskV2({
+            id: `contingent-delayed:${objective.id}:${contingent.horizonDays}`,
+            kind: 'contingent_delayed_reservation',
+            obligationKind: 'contingent_delayed_reservation',
+            grantsEligibility: false,
+            objectiveId: objective.id,
+            durationMinutes: contingent.durationMinutes,
+            earliestLocalDate: addDays(placed.localDate, contingent.horizonDays),
+            priority: 'due_review',
+          }, segments, placements, baseInput)
+          if (!reservation) {
+            failed = true
+            contingentCapacityFailed = true
+            break
+          }
+        }
+      }
+      if (failed) break
+    }
+  }
+
+  const learningObjectivesCount = objectives.filter(objective => !(objective.supersededByMastery && objective.effectiveMinutes === 0)).length
+  const requiredMinutes = objectives.reduce((sum, row) => sum + row.effectiveMinutes, 0)
+    + learningObjectivesCount * uniqueReviewIntervals.length * MIN_SESSION_MINUTES
+    + parsed.retainedReviews.reduce((sum, row) => {
+      const objective = objectiveById.get(row.objectiveId)
+      return sum + (row.durationMinutes ?? objective?.delayedCheckDurationMinutes ?? deriveDelayedCheckBudgetMinutes(objective?.originalEstimatedMinutes))
+    }, 0)
+    + [...contingentByObjective.values()].reduce((sum, row) => sum + row.durationMinutes, 0)
+
+  placements.sort((a, b) => a.startUtcMs - b.startUtcMs || a.id.localeCompare(b.id))
+  const earliestCompletionLocalDate = placements.at(-1)?.localDate ?? null
+  const dayCount = targetDate ? targetDate.compare(startDate) + 1 : 0
+  const finalBufferStart = targetDate ? startDate.add({ days: Math.floor(dayCount * 0.9) }).toString() : null
+  const hasFinalBuffer = !targetDate || buffers.some(block => block.localDate >= finalBufferStart! && (block.endUtcMs - block.startUtcMs) / MINUTE_MS >= parsed.sessionMinutes)
+  const feasible = !failed && (placements.length > 0 || requiredMinutes === 0) && requiredMinutes <= usableMinutesAfterBuffer && hasFinalBuffer
+  const effectiveSegments = targetDate || !earliestCompletionLocalDate ? segments : segments.filter(segment => segment.localDate <= earliestCompletionLocalDate)
+  const effectiveBuffers = targetDate || !earliestCompletionLocalDate ? buffers : buffers.filter(block => block.localDate <= earliestCompletionLocalDate)
+  const effectiveCapacity = targetDate || !earliestCompletionLocalDate
+    ? { totalAvailableMinutes, usableMinutesAfterBuffer }
+    : capacityForSegments(effectiveSegments)
+  const reservedBufferMinutes = effectiveCapacity.totalAvailableMinutes - effectiveCapacity.usableMinutesAfterBuffer
+  const unallocatedMinutes = Math.max(0, effectiveCapacity.usableMinutesAfterBuffer - requiredMinutes) + reservedBufferMinutes
+
+  const reasonCodes = feasible
+    ? [
+        'capacity_available',
+        'prerequisites_ordered',
+        'reviews_spaced',
+        'buffer_reserved',
+        ...(droppedExpiredCompactObjectiveIds.length > 0 ? ['expired_compact_credit_dropped'] : []),
+      ]
+    : [
+        ...(failed || requiredMinutes > usableMinutesAfterBuffer ? ['insufficient_capacity'] : []),
+        ...(retainedCapacityFailed ? ['retained_review_capacity_unmet'] : []),
+        ...(contingentCapacityFailed ? ['contingent_delayed_capacity_unmet'] : []),
+        ...(!hasFinalBuffer ? ['final_buffer_missing'] : []),
+        ...(droppedExpiredCompactObjectiveIds.length > 0 ? ['expired_compact_credit_dropped'] : []),
+      ]
+
+  const extension = includeAlternatives && targetDate && !feasible
+    ? runSingleSchedulePassV2({ ...parsed, targetLocalDate: null }, activeObjectives, false, droppedExpiredCompactObjectiveIds)
+    : null
+  const fallbackCompletionDate = extension?.status === 'feasible' && extension.earliestCompletionLocalDate
+    ? extension.earliestCompletionLocalDate
+    : earliestCompletionLocalDate ?? startDate.add({ days: MAX_PLANNING_DAYS - 1 }).toString()
+
+  const alternatives: ScheduleAlternative[] = []
+  if (!feasible && includeAlternatives) {
+    if (targetDate) {
+      alternatives.push({ code: 'extend_deadline', earliestCompletionLocalDate: fallbackCompletionDate })
+    }
+    let bestAvailability: Extract<ScheduleAlternative, { code: 'add_availability' }> | null = null
+    for (const [windowIndex, window] of parsed.availability.entries()) {
+      for (let added = MIN_SESSION_MINUTES; added <= 12 * 60; added += MIN_SESSION_MINUTES) {
+        const end = addMinutesToTime(window.end, added)
+        if (!end) break
+        const availability = parsed.availability.map((candidate, index) => index === windowIndex ? { ...candidate, end } : candidate)
+        try {
+          const probe = runSingleSchedulePassV2({ ...parsed, availability }, activeObjectives, false, droppedExpiredCompactObjectiveIds)
+          if (probe.status !== 'feasible') continue
+          const candidate = {
+            code: 'add_availability' as const,
+            additionalMinutes: probe.capacity.totalAvailableMinutes - effectiveCapacity.totalAvailableMinutes,
+            weekday: window.weekday,
+            windowStart: window.start,
+            minutesPerOccurrence: added,
+          }
+          if (!bestAvailability || candidate.additionalMinutes < bestAvailability.additionalMinutes) {
+            bestAvailability = candidate
+          }
+          break
+        }
+        catch {
+          break
+        }
+      }
+    }
+    if (bestAvailability) alternatives.push(bestAvailability)
+    if (
+      parsed.sessionMinutes > MIN_SESSION_MINUTES
+      && runSingleSchedulePassV2({ ...parsed, sessionMinutes: MIN_SESSION_MINUTES }, activeObjectives, false, droppedExpiredCompactObjectiveIds).status === 'feasible'
+    ) {
+      alternatives.push({ code: 'shorten_sessions_increase_cadence', sessionMinutes: MIN_SESSION_MINUTES })
+    }
+  }
+
+  return {
+    version: LEARN_V2_SCHEDULER_V2_VERSION,
+    status: feasible ? 'feasible' : 'infeasible',
+    timezone: parsed.timezone,
+    placements,
+    bufferBlocks: effectiveBuffers,
+    earliestCompletionLocalDate,
+    capacity: { requiredMinutes, ...effectiveCapacity, reservedBufferMinutes, unallocatedMinutes },
+    workloadPins: activeObjectives.map(objective => ({ ...objective })),
+    droppedExpiredCompactObjectiveIds: [...droppedExpiredCompactObjectiveIds].sort(),
+    reconciledContingentObjectiveIds,
+    reasonCodes,
+    alternatives,
+  }
+}
+
+export function scheduleStudyPlanV2(input: StudyPlanSchedulingInputV2): StudyPlanScheduleResultV2 {
+  const parsed = studyPlanSchedulingInputV2Schema.parse(input)
+  for (const objective of parsed.objectives) assertObjectiveSchedulePinV2(objective)
+  let activeObjectives = parsed.objectives.map(objective => ({ ...objective }))
+  const droppedExpiredCompactObjectiveIds: string[] = []
+
+  // Monotonically drop any compact credit whose prospective compact start is at or after expiresAtUtcMs.
+  // Bounded by activeObjectives.length + 1 (<= 16 passes for the 15-objective ceiling).
+  for (let pass = 0; pass <= parsed.objectives.length; pass++) {
+    const result = runSingleSchedulePassV2(parsed, activeObjectives, true, droppedExpiredCompactObjectiveIds)
+    const expiredIds = new Set<string>()
+    for (const objective of activeObjectives) {
+      if (objective.treatment !== 'calibration_compact' || objective.expiresAtUtcMs === null) continue
+      const compactPlacement = result.placements.find(
+        placement => placement.kind === 'learning' && placement.objectiveId === objective.id,
+      )
+      if (
+        (compactPlacement && compactPlacement.startUtcMs >= objective.expiresAtUtcMs)
+        || (!compactPlacement && parsed.nowUtcMs >= objective.expiresAtUtcMs)
+      ) {
+        expiredIds.add(objective.id)
+      }
+    }
+
+    if (expiredIds.size === 0) {
+      return result
+    }
+
+    for (const expiredId of expiredIds) {
+      droppedExpiredCompactObjectiveIds.push(expiredId)
+    }
+    activeObjectives = activeObjectives.map((objective) => {
+      if (!expiredIds.has(objective.id)) return objective
+      return {
+        ...objective,
+        treatment: 'standard' as const,
+        effectiveMinutes: objective.originalEstimatedMinutes,
+        supportingAttemptId: null,
+        proofDigest: null,
+        expiresAtUtcMs: null,
+      }
+    })
+  }
+
+  return runSingleSchedulePassV2(parsed, activeObjectives, true, droppedExpiredCompactObjectiveIds)
+}
+
+export const studySessionReflowInputV2Schema = z.strictObject({
+  version: z.literal(LEARN_V2_SESSION_REFLOW_INPUT_V2_VERSION),
+  nowUtcMs: schedulingTimestampSchema,
+  schedulingInput: studyPlanSchedulingInputV2Schema,
+  hasUnresolvedProtectedWork: z.boolean().default(false),
+  existingSessions: z.array(z.strictObject({
+    id: schedulingIdSchema,
+    objectiveId: schedulingIdSchema,
+    status: z.enum([
+      'planned',
+      'ready',
+      'in_progress',
+      'completed',
+      'missed',
+      'cancelled',
+      'blocked',
+      'generation_failed',
+      'needs_reschedule',
+    ]),
+    hasUnresolvedScoring: z.boolean().default(false),
+    hasOpenAssessment: z.boolean().default(false),
+  })).max(600),
+})
+
+export type StudySessionReflowInputV2 = z.input<typeof studySessionReflowInputV2Schema>
+
+export type StudySessionReflowResultV2 =
+  | {
+    version: typeof LEARN_V2_SESSION_REFLOW_V2_VERSION
+    status: 'deferred'
+    code: 'revision_replacement_deferred'
+    reasonCodes: string[]
+    blockingSessionIds: string[]
+    activePlanPreserved: true
+  }
+  | {
+    version: typeof LEARN_V2_SESSION_REFLOW_V2_VERSION
+    status: 'infeasible'
+    reasonCodes: string[]
+    alternatives: ScheduleAlternative[]
+    droppedExpiredCompactObjectiveIds: string[]
+    activePlanPreserved: true
+  }
+  | {
+    version: typeof LEARN_V2_SESSION_REFLOW_V2_VERSION
+    status: 'feasible'
+    schedule: StudyPlanScheduleResultV2
+    retiredSessionIds: string[]
+    preservedCompletedSessionIds: string[]
+    workloadPins: ObjectiveWorkloadPinV2[]
+  }
+
+export function rebuildStudyPlanObligationsV2(input: StudySessionReflowInputV2): StudySessionReflowResultV2 {
+  const parsed = studySessionReflowInputV2Schema.parse(input)
+  const blockingSessions = parsed.existingSessions.filter(
+    session => session.status === 'in_progress' || session.hasUnresolvedScoring || session.hasOpenAssessment,
+  )
+
+  if (parsed.hasUnresolvedProtectedWork || blockingSessions.length > 0) {
+    const reasons: string[] = []
+    if (blockingSessions.some(session => session.status === 'in_progress')) reasons.push('in_progress_session_active')
+    if (blockingSessions.some(session => session.hasOpenAssessment)) reasons.push('opened_assessment_active')
+    if (blockingSessions.some(session => session.hasUnresolvedScoring)) reasons.push('sealed_submission_scoring_unresolved')
+    if (parsed.hasUnresolvedProtectedWork && reasons.length === 0) reasons.push('protected_work_unresolved')
+    return {
+      version: LEARN_V2_SESSION_REFLOW_V2_VERSION,
+      status: 'deferred',
+      code: 'revision_replacement_deferred',
+      reasonCodes: reasons,
+      blockingSessionIds: blockingSessions.map(session => session.id).sort(),
+      activePlanPreserved: true,
+    }
+  }
+
+  const schedule = scheduleStudyPlanV2({
+    ...parsed.schedulingInput,
+    nowUtcMs: parsed.nowUtcMs,
+  })
+
+  if (schedule.status === 'infeasible') {
+    return {
+      version: LEARN_V2_SESSION_REFLOW_V2_VERSION,
+      status: 'infeasible',
+      reasonCodes: schedule.reasonCodes,
+      alternatives: schedule.alternatives,
+      droppedExpiredCompactObjectiveIds: schedule.droppedExpiredCompactObjectiveIds,
+      activePlanPreserved: true,
+    }
+  }
+
+  const preservedCompletedSessionIds = parsed.existingSessions
+    .filter(session => session.status === 'completed' || session.status === 'cancelled')
+    .map(session => session.id)
+    .sort()
+  const retiredSessionIds = parsed.existingSessions
+    .filter(session => session.status !== 'completed' && session.status !== 'cancelled')
+    .map(session => session.id)
+    .sort()
+
+  return {
+    version: LEARN_V2_SESSION_REFLOW_V2_VERSION,
+    status: 'feasible',
+    schedule,
+    retiredSessionIds,
+    preservedCompletedSessionIds,
+    workloadPins: schedule.workloadPins,
+  }
+}
+
+export const learnPublicWorkloadSummarySchema = z.strictObject({
+  version: z.literal(LEARN_V2_PUBLIC_WORKLOAD_PROJECTION_VERSION),
+  policyVersion: z.literal(LEARN_V2_CALIBRATION_WORKLOAD_VERSION),
+  objectiveId: schedulingIdSchema,
+  originalEstimatedMinutes: z.number().int().min(MIN_SESSION_MINUTES).max(480),
+  effectiveMinutes: z.number().int().min(0).max(480),
+  treatment: z.enum(['standard', 'calibration_compact']),
+  status: z.enum(['feasible', 'deferred', 'infeasible']),
+  expiresAtUtcMs: schedulingTimestampSchema.nullable(),
+  reasonCodes: z.array(schedulingCodeSchema).max(16),
+})
+
+export type LearnPublicWorkloadSummary = z.infer<typeof learnPublicWorkloadSummarySchema>
+
+// Projects only safe learner-facing effective duration and defer/infeasible status;
+// never exposes evidence secrets, proof digests, rubrics, answer keys, or cross-user identifiers.
+export function projectSafeWorkloadSummary(input: {
+  workload: Pick<
+    LearnObjectiveWorkloadResult,
+    'policyVersion' | 'objectiveId' | 'originalEstimatedMinutes' | 'effectiveMinutes' | 'treatment' | 'expiresAtUtcMs' | 'reasonCodes'
+  >
+  status: 'feasible' | 'deferred' | 'infeasible'
+  extraReasonCodes?: readonly string[]
+}): LearnPublicWorkloadSummary {
+  const combinedReasons = [...new Set([...input.workload.reasonCodes, ...(input.extraReasonCodes ?? [])])].slice(0, 16)
+  return learnPublicWorkloadSummarySchema.parse({
+    version: LEARN_V2_PUBLIC_WORKLOAD_PROJECTION_VERSION,
+    policyVersion: input.workload.policyVersion,
+    objectiveId: input.workload.objectiveId,
+    originalEstimatedMinutes: input.workload.originalEstimatedMinutes,
+    effectiveMinutes: input.workload.effectiveMinutes,
+    treatment: input.workload.treatment,
+    status: input.status,
+    expiresAtUtcMs: input.workload.expiresAtUtcMs,
+    reasonCodes: combinedReasons,
+  })
 }

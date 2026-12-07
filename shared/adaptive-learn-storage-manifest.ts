@@ -11,6 +11,16 @@ import { ADAPTIVE_OVERRIDE_VERSION, ADAPTIVE_REASON_TEXT_VERSION, adaptiveAvaila
 import { ADAPTIVE_OVERRIDE_APPLICATION_VERSION } from './learn-adaptive-override-application'
 import { CLARIFICATION_TEMPLATE_VERSION, INITIAL_DECISION_VERSION } from './learn-adaptive-clarification'
 import { ADAPTIVE_ROUTER_VERSION } from './learn-adaptive-router'
+import {
+  LEARN_PROGRESSION_STORAGE_MANIFEST as PROGRESSION_STORAGE_MANIFEST,
+  LEARN_PROGRESSION_COLLECTIONS as PROGRESSION_COLLECTIONS,
+  LEARN_PROGRESSION_STORAGE_VERSION as PROGRESSION_STORAGE_VERSION,
+  LEARN_PROGRESSION_STORAGE_LIMITS as PROGRESSION_STORAGE_LIMITS,
+  LEARN_V2_REVISION_REPLACEMENT_VERSION as REVISION_REPLACEMENT_VERSION,
+  isLearnProgressionCollection as isProgressionCollection,
+  learnProgressionIndexName as progressionIndexName,
+  type LearnProgressionCollection,
+} from './learn-v2-progression-storage-manifest'
 
 export const ADAPTIVE_LEARN_STORAGE_MANIFEST = [
   {
@@ -519,3 +529,11 @@ export const commitAdaptiveActivityPlanValidator = v.object({
 
 // The shared response ledger owns standalone diagnostics as well as V2 work.
 export { LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_COLLECTIONS } from './learn-v2-measurement-storage-manifest'
+export const LEARN_PROGRESSION_STORAGE_MANIFEST = PROGRESSION_STORAGE_MANIFEST
+export const LEARN_PROGRESSION_COLLECTIONS = PROGRESSION_COLLECTIONS
+export const LEARN_PROGRESSION_STORAGE_VERSION = PROGRESSION_STORAGE_VERSION
+export const LEARN_PROGRESSION_STORAGE_LIMITS = PROGRESSION_STORAGE_LIMITS
+export const LEARN_V2_REVISION_REPLACEMENT_VERSION = REVISION_REPLACEMENT_VERSION
+export const isLearnProgressionCollection = isProgressionCollection
+export const learnProgressionIndexName = progressionIndexName
+export type { LearnProgressionCollection }

@@ -14,12 +14,15 @@ import { ADAPTIVE_LEARN_EXPORT_COLLECTIONS } from '../../../shared/adaptive-lear
 import { LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_COLLECTIONS, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, LEARN_V2_RESPONSE_TERMINALIZATION_VERSION } from '../../../shared/learn-v2-responses'
 import { deriveLearnAssessmentResponseContext } from '../../../shared/learn-v2-measurement'
-import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PILOT_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
 import { PERSONAL_EXPORT_CONTENT_CASES, measurementExportFixture, seedExportContent } from '../../../tests/fixtures/learn-v2-export-content'
 import { standaloneResponseFixture } from '../../../tests/fixtures/learn-v2-standalone-response'
 import { BACKING_SOURCE_CASES, BACKING_SOURCE_KINDS, backingResponseFixture, replaceBackingDocument, purgeBackingResponse } from '../../../tests/fixtures/learn-v2-backing-response'
 import { ACTIVITY_RESPONSE_CASES, LEGACY_ACTIVITY_CASES, activityResponseFixture, legacyActivityResponseFixture, exerciseActivityResponseLimit } from '../../../tests/fixtures/learn-v2-activity-responses'
 import { privacyHistoryFixture, tracePrivacyReads, invokePrivacyQuery, addDistinctActivitySources } from '../../../tests/fixtures/learn-v2-privacy-reads'
+import { LEARN_V2_PRIOR_INSTRUCTION_PIN_VERSION, LEARN_V2_REMEDIAL_CAUSE_VERSION } from '../../../shared/learn-v2-mastery-v2'
+import { LEARN_V2_PREREQUISITE_READINESS_VERSION, LEARN_V2_READINESS_SNAPSHOT_VERSION } from '../../../shared/learn-v2-prerequisites'
+import { recordReadinessAdmissionSnapshot } from '../../../convex/lib/learnV2RevisionReplacement'
 import { getUserDataPage as publicExportPage } from '../../../convex/dataExport'
 import * as privacyReads from '../../../convex/lib/learnV2PrivacyReadContext'
 
@@ -470,7 +473,9 @@ describe('GET /api/export/me', () => {
         else expect(rows[0]).toMatchObject({ bodyAvailability: 'available' })
       }
       expect(new Set(calls.map(row => row.collection))).toEqual(new Set(PERSONAL_EXPORT_COLLECTIONS
-        .filter(collection => collection !== 'learnResponseCommandReceipts' && !Object.hasOwn(PILOT_EXPORT_FLAGS, collection))))
+        .filter(collection => collection !== 'learnResponseCommandReceipts'
+          && !Object.hasOwn(PILOT_EXPORT_FLAGS, collection)
+          && !Object.hasOwn(PROGRESSION_EXPORT_FLAGS, collection))))
       expect(getResponseReceiptPageMock).toHaveBeenCalled()
     }
     finally { vi.restoreAllMocks() }
@@ -623,7 +628,7 @@ describe('GET /api/export/me', () => {
 
   test('ZIP and Convex share the classified collection inventory and preserve permitted work and withhold copies without source authority', async () => {
     expect(EXPORT_COLLECTIONS).toBe(PERSONAL_EXPORT_COLLECTIONS)
-    expect(EXPORT_COLLECTIONS).toHaveLength(136)
+    expect(EXPORT_COLLECTIONS).toHaveLength(142)
     expect(EXPORT_COLLECTIONS).toEqual(expect.arrayContaining(['learnMeasurementTodayLedgers', 'learnMeasurementTodayAuthorities', 'learnMeasurementTodayWindowEvents']))
     expect(EXPORT_COLLECTIONS).not.toContain('learnMeasurementTodayAvailability')
     expect(PERSONAL_EXPORT_CONTENT_COLLECTIONS).toHaveLength(39)
@@ -1154,5 +1159,90 @@ describe('GET /api/export/me', () => {
     })
     await expect(handler(makeEvent('fake-jwt'))).rejects.toThrow('personal_export_cursor_restart')
     expect(emittedCalls).toBe(2)
+  })
+
+  test('decoded ZIP withholds internal D2 mastery fields and learnReadinessSnapshotSources sourceSnapshotId', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'false')
+    const f = await folderBackedExportFixture(convexTest(schema, import.meta.glob('../../../convex/**/*.ts')), 'https://owner.example|zip-d2-redaction')
+    await f.t.run(async ctx => {
+      await ctx.db.patch(f.sourceSnapshotId, { status: 'user_accepted', effectiveStatus: 'user_accepted' })
+      await ctx.db.insert('masteryRecords', {
+        userId: f.userId,
+        blueprintRevisionId: f.scope.blueprintRevisionId,
+        objectiveId: f.scope.objectiveId,
+        scopeKey: 'zip-redaction-scope-key',
+        state: 'needs_review',
+        recordRevision: 1,
+        readinessAttemptId: f.attemptId,
+        remedialCause: {
+          version: LEARN_V2_REMEDIAL_CAUSE_VERSION,
+          kind: 'unassisted_application_failure',
+          attemptId: f.attemptId,
+          scorePercent: 55,
+          assisted: false,
+          failedCriterionKeys: ['zip-rubric-criterion-canary'],
+          misconceptionTags: ['zip-misconception-canary'],
+          recordedAt: f.base.createdAt,
+        },
+        priorInstructionPin: {
+          version: LEARN_V2_PRIOR_INSTRUCTION_PIN_VERSION,
+          studySessionId: f.scope.contextPins.studySessionId,
+          sessionContentId: f.scope.contextPins.sessionContentId,
+          contentRevision: 1,
+          blueprintRevisionId: f.scope.blueprintRevisionId,
+          objectiveId: f.scope.objectiveId,
+          teachingCaseRefs: ['zip-teaching-case-canary'],
+          applicationCaseRef: 'zip-application-case-canary',
+          pinnedAt: f.base.createdAt,
+        },
+        updatedAt: f.base.createdAt,
+      })
+      await recordReadinessAdmissionSnapshot(ctx, {
+        userId: f.userId,
+        snapshot: {
+          version: LEARN_V2_READINESS_SNAPSHOT_VERSION,
+          predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+          learningVoidId: f.learningVoidId,
+          blueprintRevisionId: f.scope.blueprintRevisionId,
+          blueprintRecordRevision: 1,
+          studyPlanRevisionId: f.scope.contextPins.studyPlanRevisionId,
+          studySessionId: f.scope.contextPins.studySessionId,
+          primaryObjectiveId: f.scope.objectiveId,
+          sessionContentId: f.scope.contextPins.sessionContentId,
+          contentRevision: 1,
+          graphDigest: `sha256:${'c'.repeat(64)}`,
+          observedAncestors: [],
+          sourceSnapshotIds: [f.sourceSnapshotId],
+          evidenceStatus: 'available',
+          admittedAt: f.base.createdAt,
+        },
+        now: f.base.createdAt,
+      })
+    })
+    authorizeExportMock.mockImplementation(args => f.owner.mutation(api.dataExport.authorizePersonalExport, args))
+    getExportMetadataMock.mockImplementation(() => f.owner.query(api.dataExport.getExportMetadata, {}))
+    getUserDataPageMock.mockImplementation(args => f.owner.query(api.dataExport.getUserDataPage, args))
+    getResponseReceiptPageMock.mockImplementation(args => f.owner.mutation(api.dataExport.getResponseReceiptPage, args))
+    getAttemptAnswersPageMock.mockImplementation(args => f.owner.query(api.dataExport.getAttemptAnswersPage, args))
+    getCourseSourceDocsPageMock.mockImplementation(args => f.owner.query(api.dataExport.getCourseSourceDocsPage, args))
+    getDocumentDownloadUrlMock.mockResolvedValue(null)
+
+    const entries = unzipSync(await handler(makeEvent('fixture-jwt')))
+    const masteryJson = strFromU8(entries['masteryRecords.json']!)
+    const masteryRows = JSON.parse(masteryJson) as Array<Record<string, unknown>>
+    expect(masteryRows).toHaveLength(1)
+    expect(masteryRows[0]).toMatchObject({ state: 'needs_review', recordRevision: 1 })
+    expect(masteryRows[0]).not.toHaveProperty('remedialCause')
+    expect(masteryRows[0]).not.toHaveProperty('priorInstructionPin')
+    expect(masteryRows[0]).not.toHaveProperty('readinessAttemptId')
+    expect(masteryJson).not.toContain('zip-rubric-criterion-canary')
+    expect(masteryJson).not.toContain('zip-teaching-case-canary')
+    expect(masteryJson).not.toContain(f.attemptId)
+
+    const snapshotSourcesJson = strFromU8(entries['learnReadinessSnapshotSources.json']!)
+    const snapshotSourceRows = JSON.parse(snapshotSourcesJson) as Array<Record<string, unknown>>
+    expect(snapshotSourceRows).toHaveLength(1)
+    expect(snapshotSourceRows[0]).not.toHaveProperty('sourceSnapshotId')
+    expect(snapshotSourcesJson).not.toContain(f.sourceSnapshotId)
   })
 })

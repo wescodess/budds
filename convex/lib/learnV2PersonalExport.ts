@@ -221,7 +221,7 @@ export const PERSONAL_METADATA = {
     'providerProductPolicyVersion', 'providerRollbackPolicyVersion', 'providerReservationAttempt', 'providerReservedMicroUsd', 'providerReservationStatus', 'providerAdmissionDenialCode', 'providerAdmissionDeniedAt'],
   studyPlans: ['learningVoidId', 'revision', 'activeRevisionId', 'createdAt'],
   studyPlanRevisions: ['learningVoidId', 'studyPlanId', 'blueprintRevisionId', 'revision', 'recordRevision', 'status', 'timezone', 'feasibility', 'createdAt', 'acceptedAt'],
-  studySessions: ['studyPlanRevisionId', 'primaryObjectiveId', 'assessmentOpportunityId', 'assessmentPurpose', 'status', 'revision', 'scheduledStartAt', 'scheduledEndAt', 'timezone', 'substantiveHintUsedAt', 'answerRevealedAt', 'assistanceRevision'],
+  studySessions: ['studyPlanRevisionId', 'primaryObjectiveId', 'assessmentOpportunityId', 'assessmentPurpose', 'status', 'revision', 'scheduledStartAt', 'scheduledEndAt', 'timezone', 'effectiveDurationMinutes', 'originalEstimatedMinutes', 'workloadTreatment', 'substantiveHintUsedAt', 'answerRevealedAt', 'assistanceRevision'],
   studySessionRetrievalObjectives: ['studySessionId', 'objectiveId', 'order'],
   sessionContent: ['studySessionId', 'studyPlanRevisionId', 'blueprintRevisionId', 'objectiveId', 'revision', 'status', 'createdAt', 'publishedAt'],
   sessionContentBlocks: ['sessionContentId', 'order', 'kind'],
@@ -233,6 +233,12 @@ export const PERSONAL_METADATA = {
   learningThreadContributions: ['threadId', 'sourceFeature', 'sourceIdentity', 'sourceRevision', 'contributionKind', 'sourceStatus', 'createdAt'],
   learnActivityDecisions: ['threadId', 'activityId', 'status', 'createdAt'],
   learnActivityEvidenceLinks: ['threadId', 'activityId', 'invalidatedAt', 'createdAt'],
+  learnVoidReplacementGuards: ['learningVoidId', 'guardRevision', 'trackingMode', 'lastEventKind', 'createdAt', 'updatedAt'],
+  learnProtectedWorkLinks: ['learningVoidId', 'blueprintRevisionId', 'studyPlanId', 'studyPlanRevisionId', 'workKind', 'status', 'terminalDisposition', 'studySessionId', 'assessmentOpportunityId', 'submissionId', 'scoringJobId', 'guardRevision', 'createdAt', 'updatedAt', 'terminalizedAt'],
+  learnEarnedObligations: ['learningVoidId', 'blueprintRevisionId', 'objectiveId', 'studyPlanId', 'obligationKind', 'status', 'terminalDisposition', 'basisAttemptId', 'assignmentId', 'assessmentOpportunityId', 'studySessionId', 'firstIndependentLocalDate', 'timezone', 'horizonDays', 'openAt', 'closeAt', 'guardRevision', 'createdAt', 'updatedAt', 'terminalizedAt'],
+  learnReadinessSnapshots: ['learningVoidId', 'blueprintRevisionId', 'blueprintRecordRevision', 'studyPlanRevisionId', 'studySessionId', 'primaryObjectiveId', 'sessionContentId', 'contentRevision', 'version', 'predicateVersion', 'evidenceStatus', 'invalidatedAt', 'admittedAt', 'createdAt'],
+  learnReadinessSnapshotSources: ['learningVoidId', 'snapshotId', 'invalidatedAt', 'createdAt'],
+  learnRevisionHandoffReceipts: ['learningVoidId', 'command', 'policyVersion', 'expectedGuardRevision', 'committedGuardRevision', 'previousBlueprintRevisionId', 'nextBlueprintRevisionId', 'previousPlanRevisionId', 'nextPlanRevisionId', 'createdAt'],
 } as const
 
 export function exportThread(row: Doc<'learningThreads'>) {

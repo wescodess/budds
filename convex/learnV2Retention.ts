@@ -20,6 +20,7 @@ import { activityResponseTargets, digestLegacyFingerprint, legacySourceIds, priv
 import { sourceSupportsGeneration } from './lib/learnV2BackingSource'
 import { appendLearnMeasurementFact, nextLearnMeasurementSourceSequence } from './lib/learnV2MeasurementFacts'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_PROGRESSION_COLLECTIONS } from '../shared/learn-v2-progression-storage-manifest'
 
 // This deliberately stays below the account-deletion batch. Folder deletion
 // only has live lifecycle producers today; later producers must add their
@@ -436,7 +437,28 @@ export const purgeExpiredResponseRejections = internalMutation({
   },
 })
 
-async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>, hasTodayAuthorities?: true) {
+async function deleteProgressionVoidBatch(
+  ctx: MutationCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+): Promise<boolean> {
+  for (const table of LEARN_PROGRESSION_COLLECTIONS) {
+    const rows = await ctx.db.query(table)
+      .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId))
+      .take(BATCH_SIZE)
+    if (await removeRows(ctx, rows)) return true
+  }
+  return false
+}
+
+async function deleteVoidFoundation(
+  ctx: MutationCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  hasTodayAuthorities?: true,
+  hasProgressionRecords?: boolean,
+) {
+  if (hasProgressionRecords && await deleteProgressionVoidBatch(ctx, userId, learningVoidId)) return true
   if (await deleteMeasurementVoidBatch(ctx, userId, learningVoidId, hasTodayAuthorities)) return true
 
   const reservations = await ctx.db.query('searchReservations')
@@ -685,7 +707,13 @@ export const deleteFolderFoundation = internalMutation({
         await ctx.scheduler.runAfter(60_000, internal.learnV2Retention.deleteFolderFoundation, args)
         return { deleted: 0, hasMore: true }
       }
-      await deleteVoidFoundation(ctx, args.userId, learningVoid._id, learningVoid.hasTodayAuthorities)
+      await deleteVoidFoundation(
+        ctx,
+        args.userId,
+        learningVoid._id,
+        learningVoid.hasTodayAuthorities,
+        learningVoid.hasProgressionRecords === true || learningVoid.replacementGuardRevision !== undefined,
+      )
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.deleteFolderFoundation, args)
       return { deleted: 1, hasMore: true }
     }
@@ -801,6 +829,27 @@ export const purgeSourceEvidence = internalMutation({
       return { pending: true }
     }
     for (const snapshot of snapshots) {
+      if (snapshot.hasReadinessSnapshots) {
+        const snapshotSources = await ctx.db.query('learnReadinessSnapshotSources')
+          .withIndex('by_userId_and_sourceSnapshotId_and_invalidatedAt', q => q
+            .eq('userId', args.userId).eq('sourceSnapshotId', snapshot._id).eq('invalidatedAt', undefined))
+          .take(BATCH_SIZE)
+        if (snapshotSources.length > 0) {
+          const invalidatedAt = Date.now()
+          for (const link of snapshotSources) {
+            const readinessSnapshot = await ctx.db.get(link.snapshotId)
+            if (readinessSnapshot && readinessSnapshot.userId === args.userId && readinessSnapshot.evidenceStatus !== 'evidence_unavailable') {
+              await ctx.db.patch(readinessSnapshot._id, {
+                evidenceStatus: 'evidence_unavailable',
+                invalidatedAt: readinessSnapshot.invalidatedAt ?? invalidatedAt,
+              })
+            }
+            await ctx.db.patch(link._id, { invalidatedAt })
+          }
+          await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
+          return { pending: true }
+        }
+      }
       if (await purgeResponseSourceBatch(ctx, args.userId, { kind: 'snapshot', id: snapshot._id })) {
         await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
         return { pending: true }

@@ -11,7 +11,7 @@ import { api, internal } from '../../convex/_generated/api'
 import type { Id, TableNames } from '../../convex/_generated/dataModel'
 import type { MutationCtx } from '../../convex/_generated/server'
 import { isPilotScopedTable, pilotStringTargets, retirementReferences, scopeFields } from '../../convex/lib/learnV2PilotReferences'
-import { retirementTablePolicy } from '../../convex/learnV2PilotRetirement'
+import { activationInventoryTables, retirementTablePolicy } from '../../convex/learnV2PilotRetirement'
 import schema from '../../convex/schema'
 import { seedMeasurementStorage } from '../../tests/fixtures/learn-v2-measurement-storage'
 import { signMessageProvenance } from '../../shared/learn-v2-message-provenance'
@@ -286,6 +286,7 @@ const retirementFixtures = {
   learnBlueprintRevisions: ['learningVoidId', 'learningVoids'],
   learnBlueprints: ['learningVoidId', 'learningVoids'],
   learnClaimSupports: ['sourceSnapshotId', 'learnSourceSnapshots'],
+  learnEarnedObligations: ['learningVoidId', 'learningVoids'],
   learnFolderSourceManifestEntries: ['folderId', 'folders'],
   learnFolderSourceManifestFolders: ['folderId', 'folders'],
   learnFolderSourceManifests: ['rootFolderId', 'folders'],
@@ -316,12 +317,16 @@ const retirementFixtures = {
   learnPostSealPracticeBindings: ['learningVoidId', 'learningVoids'],
   learnPostSealSourceLinks: ['dependency.folderId', 'folders'],
   learnPostSealTeachingSources: ['learningVoidId', 'learningVoids'],
+  learnProtectedWorkLinks: ['learningVoidId', 'learningVoids'],
+  learnReadinessSnapshotSources: ['learningVoidId', 'learningVoids'],
+  learnReadinessSnapshots: ['learningVoidId', 'learningVoids'],
   learnResponseBodies: ['learningVoidId', 'learningVoids'],
   learnResponseCommandReceipts: ['learningVoidId', 'learningVoids'],
   learnResponseEvidenceLinks: ['dependency.folderId', 'folders'],
   learnResponseIntegrityEvents: ['learningVoidId', 'learningVoids'],
   learnResponseSlots: ['learningVoidId', 'learningVoids'],
   learnResponses: ['learningVoidId', 'learningVoids'],
+  learnRevisionHandoffReceipts: ['learningVoidId', 'learningVoids'],
   learnScoringExecutions: ['learningVoidId', 'learningVoids'],
   learnSeparationProofs: ['pilotSpaceId', 'learningVoids'],
   learnSessionStates: ['sessionId', 'studySessions'],
@@ -331,6 +336,7 @@ const retirementFixtures = {
   learnSourceFetchRateEvents: ['learningVoidId', 'learningVoids'],
   learnSourceIdentities: ['learningVoidId', 'learningVoids'],
   learnSourceSnapshots: ['folderId', 'folders'],
+  learnVoidReplacementGuards: ['learningVoidId', 'learningVoids'],
   learningThreadActivities: ['learningVoidId', 'learningVoids'],
   learningThreadArtifacts: ['threadId', 'learningThreads'],
   learningThreadContributions: ['threadId', 'learningThreads'],
@@ -626,8 +632,11 @@ test('activation uses the content registry for every independently classified mi
   const t = convexTest({ schema, modules: registrations, transactionLimits: true })
   const pilotOwner = 'https://inventory.example|registry-pilot'
   const userId = 'https://inventory.example|registry-ordinary'
+  const activeInventoryTables = new Set<TableNames>(activationInventoryTables)
   const shapes: Array<Input & { table: TableNames, prefix?: string, fields?: Record<string, Value> }> = [
-    ...Object.entries(retirementFixtures).map(([table, [path, target]]) => ({ table: table as TableNames, path, target })),
+    ...Object.entries(retirementFixtures)
+      .filter(([table]) => activeInventoryTables.has(table as TableNames))
+      .map(([table, [path, target]]) => ({ table: table as TableNames, path, target })),
     ...Object.entries(secondaryRetirementFixtures).flatMap(([table, shapes]) => shapes.map(shape => ({ table: table as TableNames, ...shape }))),
     { table: 'folders', path: 'parentId', target: 'folders' },
     { table: 'folders', path: 'referenceScope.folderIds', target: 'folders' },
@@ -649,7 +658,7 @@ test('activation uses the content registry for every independently classified mi
     }
     return { markerId: roots.markerId, counts: [...counts] }
   })
-  const tables = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').map(([table]) => table)
+  const tables = activationInventoryTables
   const read = async (table: TableNames) => {
     const tableIndex = tables.indexOf(table)
     let next: InventoryNext = { tableIndex, cursor: null }
@@ -938,7 +947,7 @@ test('activation holds a missing or foreign content registration for any members
     await ctx.db.delete(rowId)
     return { markerId, rowId }
   })
-  const tableIndex = Object.values(retirementTablePolicy).filter(policy => policy.kind !== 'authority').length
+  const tableIndex = activationInventoryTables.indexOf('learnPilotRetirementRows')
   const read = () => t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
   const hold = { table: 'learnPilotRetirementRows', unresolvedRows: 1, rowsChecked: 5, next: null }
   expect(await read()).toMatchObject(hold)
@@ -1111,8 +1120,7 @@ test('activation inventory covers every table and detects stored links across ow
     return { rows, matches }
   }
   const clean = await scan()
-  expect([...clean.rows.keys()]).toEqual([...Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').map(([table]) => table),
-    'learnPilotRetirementRows'])
+  expect([...clean.rows.keys()]).toEqual([...activationInventoryTables])
   expect(clean.rows.get('tasks')).toBe(12)
   expect(Object.values(clean.matches).every(count => count === 0)).toBe(true)
 
@@ -1383,7 +1391,7 @@ test('registered retirement handles every scoped table and independent secondary
     const renderCleanup = () => t.run(ctx => ctx.db.query('pendingCleanup').withIndex('by_r2Key', q => q.eq('r2Key', rendering.r2Key)).unique())
     expect(await renderCleanup()).toBeNull()
     let checkedPendingCleanup = false
-    for (let batch = 0; batch < 512; batch++) {
+    for (let batch = 0; batch < 1024; batch++) {
       const marker = await t.run(ctx => ctx.db.get(markerId))
       if (!marker) break
       await t.mutation(internal.learnV2PilotRetirement.runBatch, { markerId, userId })
@@ -1480,7 +1488,7 @@ test('malformed membership holds activation and retirement clears it without fol
       await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'unknown_table', rowId: ordinaryDoc, deleted: false })
       return { markerId, learningVoidId, ordinaryFolder, ordinaryDoc }
     })
-    const tableIndex = Object.values(retirementTablePolicy).filter(policy => policy.kind !== 'authority').length
+    const tableIndex = activationInventoryTables.indexOf('learnPilotRetirementRows')
     expect(await t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null }))
       .toMatchObject({ table: 'learnPilotRetirementRows', rowsChecked: 5, unresolvedRows: 2, next: null })
 

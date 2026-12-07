@@ -1,5 +1,6 @@
 import { deriveMastery } from './learn-v2-mastery'
 import { LEARN_MEASUREMENT_STORAGE_MANIFEST, learnMeasurementIndexName } from './learn-v2-measurement-storage-manifest'
+import { LEARN_PROGRESSION_STORAGE_MANIFEST, learnProgressionIndexName } from './learn-v2-progression-storage-manifest'
 
 export type ContractIndex = {
   name: string
@@ -427,6 +428,11 @@ export const LEARN_V2_CONTRACT: LearnV2Contract = {
         entry.table, 'Inactive Phase C storage; bounded owner enumeration and explicit private payload policy.',
         entry.retention, entry.indexes.map(fields => ({ name: learnMeasurementIndexName(entry.table, fields), fields: [...fields] })),
         'parentField' in entry ? entry.parentField : undefined,
+      )),
+      ...LEARN_PROGRESSION_STORAGE_MANIFEST.map(entry => table(
+        entry.table, 'Phase D progression, readiness snapshot, and revision replacement guard storage; bounded owner/Void/reverse indexes and explicit metadata-only export policy.',
+        entry.retention, entry.indexes.map(fields => ({ name: learnProgressionIndexName(entry.table, fields), fields: [...fields] })),
+        entry.parentField,
       )),
     ],
   },

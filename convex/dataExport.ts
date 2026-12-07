@@ -9,7 +9,7 @@ import { personalExportResponseContext, privateFields } from './lib/learnV2Respo
 import { requireAuth } from './lib/auth'
 import { createLiveFolderChecker, filterLiveFolders, getLiveFolder } from './lib/folderAncestry'
 import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
-import { PERSONAL_EXPORT_COLLECTIONS, PILOT_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
 import { personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } from './lib/learnV2PersonalExportPage'
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
 import { publicTask } from './lib/publicTask'
@@ -64,10 +64,13 @@ export const getExportMetadata = pilotQuery({
     const pilotCollections = (Object.keys(PILOT_EXPORT_FLAGS) as (keyof typeof PILOT_EXPORT_FLAGS)[])
       .filter(collection => userRow?.[PILOT_EXPORT_FLAGS[collection]] === true
         && (collection !== 'learnSeparationProofs' || LEARN_MEASUREMENT_CAPABILITIES.responses))
+    const progressionCollections = (Object.keys(PROGRESSION_EXPORT_FLAGS) as (keyof typeof PROGRESSION_EXPORT_FLAGS)[])
+      .filter(collection => userRow?.[PROGRESSION_EXPORT_FLAGS[collection]] === true)
 
     return {
       userId,
       ...(pilotCollections.length ? { pilotCollections } : {}),
+      ...(progressionCollections.length ? { progressionCollections } : {}),
       user: userRow
         ? {
             name: userRow.name,
@@ -355,7 +358,18 @@ export const getUserDataPage = pilotQuery({
       case 'learnSourceExcerpts': { const result = await ordinaryPage('learnSourceExcerpts'); return { ...result, page: result.page.map(({ sourceSnapshotId: _sourceSnapshotId, locator: _locator, privateLocator: _privateLocator, excerpt: _excerpt, ...row }) => row) } }
       case 'learnObjectiveSources': return await ordinaryPage('learnObjectiveSources')
       case 'learnClaimSupports': { const result = await ordinaryPage('learnClaimSupports'); return { ...result, page: result.page.map(({ sessionContentClaimId: _claimId, sourceExcerptId: _excerptId, ...row }) => row) } }
-      case 'masteryRecords': return await ordinaryPage('masteryRecords')
+      case 'masteryRecords': {
+        const result = await ordinaryPage('masteryRecords')
+        return {
+          ...result,
+          page: result.page.map(({
+            remedialCause: _remedialCause,
+            priorInstructionPin: _priorInstructionPin,
+            readinessAttemptId: _readinessAttemptId,
+            ...row
+          }) => row),
+        }
+      }
       case 'studyPlans': {
         const result = await ordinaryPage('studyPlans')
         return { ...result, page: result.page.map(({ hasCarriedApplications: _carried, hasWorkPlanPins: _pinned,

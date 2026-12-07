@@ -20,7 +20,7 @@ import { deleteLearnCheckBatch } from './lib/learnV2DelayedDelivery'
 import { retireLearnPlanPinWork } from './lib/learnV2PlanPins'
 import { deleteLearnSession } from './lib/learnV2SessionStates'
 import { deleteMeasurementReportRunsBatch, invalidateMeasurementReportRowsBatch } from './lib/learnV2MeasurementRetention'
-import { ADAPTIVE_LEARN_ACCOUNT_DELETE_ORDER } from '../shared/adaptive-learn-storage-manifest'
+import { ADAPTIVE_LEARN_ACCOUNT_DELETE_ORDER, LEARN_PROGRESSION_COLLECTIONS } from '../shared/adaptive-learn-storage-manifest'
 import { privateAdaptiveArtifactR2Key, queueAdaptiveArtifactDeletion } from './lib/learnAdaptiveArtifacts'
 import { assertPilotCleanupAuthority } from './lib/learnV2PilotBoundary'
 
@@ -371,7 +371,42 @@ async function deleteDirectUserBatch(ctx: MutationCtx, table: DirectUserTable, u
   }
 }
 
+async function deleteProgressionVoidBatch(
+  ctx: MutationCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+): Promise<number> {
+  for (const table of LEARN_PROGRESSION_COLLECTIONS) {
+    const rows = await ctx.db.query(table)
+      .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId))
+      .take(DELETE_BATCH_SIZE)
+    if (rows.length > 0) return await deleteRows(ctx, rows)
+  }
+  return 0
+}
+
+async function deleteProgressionOwnerBatch(ctx: MutationCtx, userId: string): Promise<number> {
+  for (const table of LEARN_PROGRESSION_COLLECTIONS) {
+    const rows = await ctx.db.query(table)
+      .withIndex('by_userId', q => q.eq('userId', userId))
+      .take(DELETE_BATCH_SIZE)
+    if (rows.length > 0) return await deleteRows(ctx, rows)
+  }
+  return 0
+}
+
 async function deleteLearnV2Table<TableName extends LearnV2Table>(ctx: MutationCtx, table: TableName, userId: string) {
+  if (table === 'learningVoids') {
+    const voids = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
+    for (const learningVoid of voids) {
+      if (learningVoid.hasProgressionRecords || learningVoid.replacementGuardRevision !== undefined) {
+        const drained = await deleteProgressionVoidBatch(ctx, userId, learningVoid._id)
+        if (drained > 0) return drained
+      }
+      await ctx.db.delete(learningVoid._id)
+    }
+    return voids.length
+  }
   if (table === 'learnMeasurementDueWork') {
     const rows = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
     for (const row of rows) {
@@ -708,6 +743,13 @@ async function deleteUserRow(ctx: MutationCtx, job: AccountDeletionJob) {
     const rows = await ctx.db.query('learnPilotContentIds').withIndex('by_userId', q => q.eq('userId', job.userId)).take(DELETE_BATCH_SIZE)
     await deleteRows(ctx, rows)
     if (rows.length === DELETE_BATCH_SIZE) {
+      await continuePhase(ctx, job)
+      return
+    }
+  }
+  if (userRow?.hasProgressionRecords || userRow?.learnTeachingMembership !== undefined) {
+    const drained = await deleteProgressionOwnerBatch(ctx, job.userId)
+    if (drained > 0) {
       await continuePhase(ctx, job)
       return
     }

@@ -1,3 +1,13 @@
+import {
+  LEARN_V2_MASTERY_THRESHOLD,
+  LEARN_V2_MASTERY_TRANSITION_VERSION,
+} from '../../shared/learn-v2-mastery'
+import {
+  LEARN_V2_MASTERY_TRANSITION_V2_VERSION,
+  parseLearnMasteryPriorInstructionPin,
+  parseLearnMasteryRemedialCause,
+  type ReadinessAttemptAction,
+} from '../../shared/learn-v2-mastery-v2'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 
@@ -29,10 +39,72 @@ export async function getScopedMasteryRecord(
   return { record, scopeKey }
 }
 
+// Bounded proof lookup: reads only the scoped record and either readinessAttemptId or, for legacy
+// rows without readinessAttemptId, lastAttemptId directly. Never scans attempt history.
+export async function readScopedMasteryReadinessRecord(
+  ctx: DatabaseCtx,
+  userId: string,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+  objectiveId: Id<'learnObjectives'>,
+) {
+  const { record, scopeKey } = await getScopedMasteryRecord(ctx, userId, blueprintRevisionId, objectiveId)
+  if (!record) {
+    return {
+      scopeKey,
+      record: null,
+      proofAttempt: null,
+      proofSource: null as 'readiness_pointer' | 'legacy_last_attempt' | null,
+    }
+  }
+  if (record.readinessAttemptId) {
+    const attempt = await ctx.db.get(record.readinessAttemptId)
+    const scopedAttempt = attempt
+      && attempt.userId === userId
+      && attempt.blueprintRevisionId === blueprintRevisionId
+      && attempt.objectiveId === objectiveId
+      ? attempt
+      : null
+    return {
+      scopeKey,
+      record,
+      proofAttempt: scopedAttempt,
+      proofSource: 'readiness_pointer' as const,
+    }
+  }
+  if (record.lastAttemptId) {
+    const attempt = await ctx.db.get(record.lastAttemptId)
+    const scopedAttempt = attempt
+      && attempt.userId === userId
+      && attempt.blueprintRevisionId === blueprintRevisionId
+      && attempt.objectiveId === objectiveId
+      ? attempt
+      : null
+    return {
+      scopeKey,
+      record,
+      proofAttempt: scopedAttempt,
+      proofSource: 'legacy_last_attempt' as const,
+    }
+  }
+  return {
+    scopeKey,
+    record,
+    proofAttempt: null,
+    proofSource: null as 'readiness_pointer' | 'legacy_last_attempt' | null,
+  }
+}
+
 type MasteryTransition = Pick<Doc<'masteryRecords'>, 'state'> & Partial<Pick<Doc<'masteryRecords'>,
   'schedulingPriority' | 'recordRevision' | 'firstIndependentPassAt' | 'firstIndependentLocalDate' |
-  'firstIndependentTimezone' | 'lastAttemptAt' | 'lastAttemptId' | 'remediationAttemptId' |
-  'nextReviewAt' | 'updatedAt'>>
+  'firstIndependentTimezone' | 'lastAttemptAt' | 'lastAttemptId' | 'readinessAttemptId' | 'remediationAttemptId' |
+  'remedialCause' | 'priorInstructionPin' | 'nextReviewAt' | 'updatedAt'>>
+
+function isQualifyingReadinessAttempt(attempt: Doc<'masteryAttempts'>): boolean {
+  const qualifyingKind = attempt.kind === 'independent_application' || attempt.kind === 'retained_transfer'
+  const unassisted = attempt.usedHint === false && attempt.usedReveal === false
+  const passed = typeof attempt.serverScorePercent === 'number' && attempt.serverScorePercent >= LEARN_V2_MASTERY_THRESHOLD
+  return qualifyingKind && unassisted && passed
+}
 
 export async function transitionScopedMasteryRecord(
   ctx: MutationCtx,
@@ -42,17 +114,121 @@ export async function transitionScopedMasteryRecord(
     objectiveId: Id<'learnObjectives'>
     historyAttemptId: Id<'masteryAttempts'>
     transition: MasteryTransition
+    readinessAttemptAction?: ReadinessAttemptAction
   },
 ) {
   const { record, scopeKey } = await getScopedMasteryRecord(ctx, input.userId, input.blueprintRevisionId, input.objectiveId)
   const recordRevision = (record?.recordRevision ?? 0) + 1
   const history = await ctx.db.get(input.historyAttemptId)
+  const isV1History = history?.masteryTransitionVersion === LEARN_V2_MASTERY_TRANSITION_VERSION
+    && history?.masteryTransitionV2 === undefined
+  const isV2History = history?.masteryTransitionV2?.version === LEARN_V2_MASTERY_TRANSITION_V2_VERSION
+    && history?.masteryTransitionVersion === undefined
+  const supportedTransitionVersion = isV1History || isV2History
   if (!history || history.userId !== input.userId || history.blueprintRevisionId !== input.blueprintRevisionId || history.objectiveId !== input.objectiveId
     || history.masteryStateBefore !== (record?.state ?? 'unseen') || history.masteryStateAfter !== input.transition.state
-    || history.masteryTransitionVersion !== 'learn-v2.mastery-transition.v1' || history.masteryRecordRevision !== recordRevision) {
+    || !supportedTransitionVersion || history.masteryRecordRevision !== recordRevision) {
     throw new Error('Mastery transition history does not authorize the projection')
   }
-  const transition = { ...input.transition, recordRevision }
+
+  if (input.transition.remedialCause !== undefined) {
+    parseLearnMasteryRemedialCause(input.transition.remedialCause)
+  }
+  if (input.transition.priorInstructionPin !== undefined) {
+    const pin = parseLearnMasteryPriorInstructionPin(input.transition.priorInstructionPin)
+    if (pin.blueprintRevisionId !== input.blueprintRevisionId || pin.objectiveId !== input.objectiveId) {
+      throw new Error('Mastery prior-instruction pin does not match the scoped objective')
+    }
+  }
+
+  const nextStateQualifies = input.transition.state === 'independent' || input.transition.state === 'retained'
+  const explicitReadinessId = input.transition.readinessAttemptId
+  const historyAction = isV2History ? history.masteryTransitionV2!.readinessAttemptAction : undefined
+  if (historyAction !== undefined && input.readinessAttemptAction !== undefined && input.readinessAttemptAction !== historyAction) {
+    throw new Error('Readiness attempt action does not match the authorizing v2 transition history')
+  }
+  const effectiveAction = input.readinessAttemptAction ?? historyAction
+  let resolvedReadinessAttemptId: Id<'masteryAttempts'> | undefined = explicitReadinessId
+
+  if (effectiveAction === 'establish') {
+    if (!nextStateQualifies || !isQualifyingReadinessAttempt(history)) {
+      throw new Error('Only an unassisted qualifying application or retained transfer pass may establish readinessAttemptId')
+    }
+    if (explicitReadinessId !== undefined && explicitReadinessId !== input.historyAttemptId) {
+      throw new Error('Established readinessAttemptId must reference the authorizing history attempt')
+    }
+    resolvedReadinessAttemptId = input.historyAttemptId
+  }
+  else if (effectiveAction === 'preserve') {
+    if (!nextStateQualifies) {
+      throw new Error('Cannot preserve readinessAttemptId on a non-qualifying mastery state')
+    }
+    let existingPreservedId = record?.readinessAttemptId
+    if (existingPreservedId === undefined && record?.lastAttemptId !== undefined) {
+      const prior = await ctx.db.get(record.lastAttemptId)
+      if (
+        prior
+        && prior.userId === input.userId
+        && prior.blueprintRevisionId === input.blueprintRevisionId
+        && prior.objectiveId === input.objectiveId
+        && isQualifyingReadinessAttempt(prior)
+      ) {
+        existingPreservedId = prior._id
+      }
+    }
+    if ('readinessAttemptId' in input.transition && explicitReadinessId === undefined && existingPreservedId !== undefined) {
+      throw new Error('Cannot clear readinessAttemptId while preserving a qualifying mastery state')
+    }
+    if (explicitReadinessId !== undefined && explicitReadinessId !== existingPreservedId) {
+      throw new Error('Preserved readinessAttemptId must match the existing scoped readiness pointer')
+    }
+    resolvedReadinessAttemptId = existingPreservedId
+  }
+  else if (effectiveAction === 'clear') {
+    if (nextStateQualifies) {
+      throw new Error('Cannot clear readinessAttemptId while remaining in a qualifying mastery state')
+    }
+    if (explicitReadinessId !== undefined) {
+      throw new Error('Cannot set readinessAttemptId while clearing readiness')
+    }
+    resolvedReadinessAttemptId = undefined
+  }
+  else if ('readinessAttemptId' in input.transition && explicitReadinessId === undefined && nextStateQualifies && record?.readinessAttemptId !== undefined) {
+    throw new Error('Cannot clear an existing readinessAttemptId while remaining in a qualifying mastery state')
+  }
+  else if (explicitReadinessId !== undefined) {
+    if (!nextStateQualifies) {
+      throw new Error('Cannot retain readinessAttemptId on a non-qualifying mastery state')
+    }
+    if (explicitReadinessId === input.historyAttemptId) {
+      if (!isQualifyingReadinessAttempt(history)) {
+        throw new Error('Only an unassisted qualifying application or retained transfer pass may establish readinessAttemptId')
+      }
+    }
+    else if (explicitReadinessId !== record?.readinessAttemptId) {
+      throw new Error('Mastery readinessAttemptId must reference either the authorizing pass or the prior preserved pointer')
+    }
+  }
+  else if (!nextStateQualifies && record?.readinessAttemptId !== undefined) {
+    // Any failure or non-qualifying transition clears a previously stored readiness pointer.
+    resolvedReadinessAttemptId = undefined
+  }
+  else if (nextStateQualifies && record?.readinessAttemptId !== undefined && !('readinessAttemptId' in input.transition)) {
+    resolvedReadinessAttemptId = record.readinessAttemptId
+  }
+
+  const transition: MasteryTransition & { recordRevision: number } = {
+    ...input.transition,
+    recordRevision,
+  }
+  if (
+    effectiveAction !== undefined
+    || 'readinessAttemptId' in input.transition
+    || (!nextStateQualifies && record?.readinessAttemptId !== undefined)
+  ) {
+    transition.readinessAttemptId = resolvedReadinessAttemptId
+  }
+
   if (record) {
     await ctx.db.patch(record._id, transition)
     return record._id

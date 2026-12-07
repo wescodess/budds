@@ -2,8 +2,9 @@ import { definePilotRoute } from '../../utils/pilot-space-route'
 import { ConvexHttpClient } from 'convex/browser'
 import { ConvexError } from 'convex/values'
 import { Zip, ZipDeflate, ZipPassThrough } from 'fflate'
-import { PERSONAL_EXPORT_COLLECTIONS, PILOT_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_PROGRESSION_STORAGE_MANIFEST, LEARN_PROGRESSION_STORAGE_VERSION } from '../../../shared/learn-v2-progression-storage-manifest'
 import { api } from '../../../convex/_generated/api'
 import type { Id } from '../../../convex/_generated/dataModel'
 import { requireRateLimit } from '../../utils/rate-limit'
@@ -308,10 +309,13 @@ export default definePilotRoute(async (event) => {
     try {
       for (const collection of EXPORT_COLLECTIONS.filter(includeCollection)) {
         const pilotCollection = Object.hasOwn(PILOT_EXPORT_FLAGS, collection)
+        const progressionCollection = Object.hasOwn(PROGRESSION_EXPORT_FLAGS, collection)
         if (collection === 'learnSeparationProofs' && !LEARN_MEASUREMENT_CAPABILITIES.responses) continue
         if (pilotCollection && !metadata.pilotCollections?.some(table => table === collection)) continue
-        const count = await addJsonStream(`${collection}.json`, readCollection(collection), pilotCollection)
-        if (!pilotCollection || count > 0) counts[collection] = count
+        if (progressionCollection && !metadata.progressionCollections?.some(table => table === collection)) continue
+        const conditionalCollection = pilotCollection || progressionCollection
+        const count = await addJsonStream(`${collection}.json`, readCollection(collection), conditionalCollection)
+        if (!conditionalCollection || count > 0) counts[collection] = count
       }
 
       counts.attemptAnswers = await addJsonStream('attemptAnswers.json', readAttemptAnswers())
@@ -334,6 +338,16 @@ export default definePilotRoute(async (event) => {
             .map(entry => ({ collection: entry.table, projection: entry.export })),
           omitted: ['unseen_prompts', 'keys', 'private_rubrics', 'solutions', 'private_evidence', 'scorer_payloads', 'assignment_seeds', 'viewer_grants'],
         },
+        ...(LEARN_PROGRESSION_STORAGE_MANIFEST.some(entry => Object.hasOwn(counts, entry.table))
+          ? {
+              progressionStorage: {
+                version: LEARN_PROGRESSION_STORAGE_VERSION,
+                policies: LEARN_PROGRESSION_STORAGE_MANIFEST.filter(entry => Object.hasOwn(counts, entry.table))
+                  .map(entry => ({ collection: entry.table, projection: entry.export })),
+                omitted: ['teaching_epoch_pins', 'idempotency_key_hashes', 'request_digests', 'graph_digests', 'private_evidence'],
+              },
+            }
+          : {}),
         exportedAt: new Date().toISOString(),
         userId: metadata.userId,
         user: metadata.user,
