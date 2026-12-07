@@ -16,6 +16,7 @@ import {
 } from '@lucide/vue'
 import { useOnlineStatus } from '~/composables/useOnlineStatus'
 import {
+  hasAnyEntityId,
   resolveRevisionReplacementViewModel,
   type RevisionReplacementActionDetail,
   type RevisionReplacementBlockerItem,
@@ -71,8 +72,10 @@ const lockLineId = `${id}-accept-lock`
 const offlineNoticeId = `${id}-offline-notice`
 const dialogOfflineNoticeId = `${id}-dialog-offline-notice`
 const actionErrorId = `${id}-action-error`
+const dialogActionErrorId = `${id}-dialog-action-error`
 
 const seeAllOpen = ref(false)
+const cardSectionRef = ref<HTMLElement | null>(null)
 const seeAllTriggerRef = ref<HTMLButtonElement | null>(null)
 const dialogPanelRef = ref<HTMLElement | null>(null)
 const dialogCloseButtonRef = ref<HTMLButtonElement | null>(null)
@@ -108,9 +111,11 @@ const effectiveAcceptLabel = computed(() => props.acceptLabel?.trim() || viewMod
 const needsNetworkNotice = computed(() => {
   if (isOnline.value) return false
   if (viewModel.value.primaryAction !== null) return true
-  if (props.showDraftBar || (viewModel.value.mode === 'ready' && Boolean(props.onAccept))) return true
+  if (viewModel.value.mode === 'ready' && (props.showDraftBar || Boolean(props.onAccept))) return true
   return viewModel.value.blockers.some(item => item.actionKind !== null)
 })
+
+const visibleActionError = computed(() => (isOnline.value ? actionError.value : null))
 
 const offlineNoticeText = computed(() => {
   if (viewModel.value.mode === 'conflict') {
@@ -133,14 +138,14 @@ const focusRingClass = 'focus-visible:outline-none focus-visible:ring-2 focus-vi
 
 const primaryButtonClass = `inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl bg-primary px-5 py-2 text-center text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:pointer-events-none disabled:opacity-50 motion-reduce:transition-none ${focusRingClass}`
 
-const outlineButtonClass = `inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl border border-border bg-background px-5 py-2 text-center text-sm font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-50 dark:border-input dark:bg-input/30 dark:hover:bg-input/50 motion-reduce:transition-none ${focusRingClass}`
+const outlineButtonClass = `inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl border border-border bg-background px-5 py-2 text-center text-sm font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-50 dark:border-input motion-reduce:transition-none ${focusRingClass}`
 
 const inlineLinkClass = `inline-flex min-h-11 items-center gap-1.5 rounded-sm text-sm font-medium text-foreground underline decoration-border underline-offset-4 hover:decoration-primary ${focusRingClass}`
 
 const acceptButtonClasses = computed(() => {
   const base = `ml-auto inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl px-4 py-2 text-center text-sm font-medium transition-colors disabled:pointer-events-none disabled:opacity-50 motion-reduce:transition-none ${focusRingClass}`
   if (isBlocked.value) {
-    return `${base} border border-border bg-background text-foreground hover:bg-accent hover:text-accent-foreground dark:border-input dark:bg-input/30 dark:hover:bg-input/50`
+    return `${base} border border-border bg-background text-foreground hover:bg-accent hover:text-accent-foreground dark:border-input`
   }
   return `${base} bg-primary text-primary-foreground hover:bg-primary/90`
 })
@@ -148,14 +153,26 @@ const acceptButtonClasses = computed(() => {
 const acceptDescribedBy = computed(() => {
   const ids: string[] = []
   if (isBlocked.value && viewModel.value.barLockLine) ids.push(lockLineId)
-  if (!isOnline.value && needsNetworkNotice.value) ids.push(offlineNoticeId)
+  if (!isBlocked.value && !isOnline.value && needsNetworkNotice.value) ids.push(offlineNoticeId)
   return ids.length > 0 ? ids.join(' ') : undefined
 })
 
 const primaryActionDescribedBy = computed(() => {
   if (!isOnline.value && needsNetworkNotice.value) return offlineNoticeId
-  if (actionError.value) return actionErrorId
+  if (visibleActionError.value && !seeAllOpen.value) return actionErrorId
   return undefined
+})
+
+const dialogRowActionDescribedBy = computed(() => {
+  if (!isOnline.value && dialogHasActionableBlocker.value) return dialogOfflineNoticeId
+  if (visibleActionError.value && seeAllOpen.value) return dialogActionErrorId
+  return undefined
+})
+
+watch(isOnline, (online) => {
+  if (!online) {
+    actionError.value = null
+  }
 })
 
 watch(
@@ -164,8 +181,8 @@ watch(
     actionGeneration++
     activeActionKey.value = null
     actionError.value = null
-    if (viewModel.value.mode === 'ready' || viewModel.value.blockers.length <= 1) {
-      seeAllOpen.value = false
+    if (seeAllOpen.value && (viewModel.value.mode === 'ready' || viewModel.value.blockers.length <= 1)) {
+      closeSeeAll(true)
     }
   },
 )
@@ -183,17 +200,28 @@ function buildActionDetail(
   action: RevisionReplacementActionDetail['action'],
   blocker: RevisionReplacementBlockerItem | null,
 ): RevisionReplacementActionDetail {
+  const blockerHasOwnIdentity = blocker !== null && hasAnyEntityId(blocker.identity)
+  const matchesHostSession = blocker === null
+    || !blockerHasOwnIdentity
+    || (props.studySessionId !== null && blocker.identity.studySessionId === props.studySessionId)
+
   return {
     action,
     host: props.host,
     replacementKind: viewModel.value.replacementKind,
     learningVoidId: viewModel.value.learningVoidId,
     guardRevision: viewModel.value.guardRevision,
-    studySessionId: blocker?.identity.studySessionId ?? props.studySessionId ?? null,
-    sessionRevision: props.sessionRevision ?? null,
-    contentRevision: props.contentRevision ?? null,
-    assessmentOpportunityId: blocker?.identity.assessmentOpportunityId ?? props.assessmentOpportunityId ?? null,
-    submissionId: blocker?.identity.submissionId ?? props.submissionId ?? null,
+    studySessionId: blockerHasOwnIdentity
+      ? blocker.identity.studySessionId
+      : (blocker?.identity.studySessionId ?? props.studySessionId ?? null),
+    sessionRevision: matchesHostSession ? (props.sessionRevision ?? null) : null,
+    contentRevision: matchesHostSession ? (props.contentRevision ?? null) : null,
+    assessmentOpportunityId: blockerHasOwnIdentity
+      ? blocker.identity.assessmentOpportunityId
+      : (blocker?.identity.assessmentOpportunityId ?? props.assessmentOpportunityId ?? null),
+    submissionId: blockerHasOwnIdentity
+      ? blocker.identity.submissionId
+      : (blocker?.identity.submissionId ?? props.submissionId ?? null),
     blocker,
   }
 }
@@ -228,11 +256,19 @@ async function runAction(
     await handler(detail)
     if (disposed || generation !== actionGeneration) return
     if (seeAllOpen.value && (action === 'resume' || action === 'retry')) {
-      closeSeeAll(false)
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+      const focusInsideDialogOrBody = !activeEl
+        || activeEl === document.body
+        || Boolean(dialogPanelRef.value?.contains(activeEl))
+      closeSeeAll(focusInsideDialogOrBody)
     }
   }
   catch {
     if (disposed || generation !== actionGeneration) return
+    if (!isOnline.value) {
+      actionError.value = null
+      return
+    }
     actionError.value = action === 'resume'
       ? 'Couldn’t open that session right now. Try again.'
       : action === 'accept'
@@ -283,7 +319,12 @@ function closeSeeAll(restoreFocus = true) {
   seeAllOpen.value = false
   if (restoreFocus) {
     void nextTick(() => {
-      seeAllTriggerRef.value?.focus()
+      if (seeAllTriggerRef.value && seeAllTriggerRef.value.isConnected) {
+        seeAllTriggerRef.value.focus()
+      }
+      else {
+        cardSectionRef.value?.focus()
+      }
     })
   }
 }
@@ -354,10 +395,12 @@ function busyLabelFor(action: 'resume' | 'retry' | 'reload' | 'accept', defaultL
     </p>
 
     <section
+      ref="cardSectionRef"
+      tabindex="-1"
       :role="viewModel.mode === 'error' ? 'alert' : undefined"
       :aria-labelledby="cardTitleId"
       data-testid="learn-replacement-recovery-card"
-      class="rounded-xl border border-border bg-card p-4 sm:p-6 forced-colors:border-current"
+      :class="`rounded-xl border border-border bg-card p-4 sm:p-6 forced-colors:border-current ${focusRingClass}`"
     >
       <div class="flex items-start gap-3">
         <CircleCheck
@@ -440,14 +483,14 @@ function busyLabelFor(action: 'resume' | 'retry' | 'reload' | 'accept', defaultL
           </p>
 
           <p
-            v-if="actionError"
+            v-if="visibleActionError && !seeAllOpen"
             :id="actionErrorId"
             data-testid="learn-replacement-recovery-action-error"
             role="alert"
             class="mt-3 flex items-start gap-2 rounded-lg border border-border bg-background px-3 py-2 text-sm leading-6 text-foreground forced-colors:border-current"
           >
             <CircleAlert class="mt-1 size-4 shrink-0 text-destructive" aria-hidden="true" />
-            <span>{{ actionError }}</span>
+            <span>{{ visibleActionError }}</span>
           </p>
 
           <div
@@ -597,13 +640,14 @@ function busyLabelFor(action: 'resume' | 'retry' | 'reload' | 'accept', defaultL
         />
 
         <div class="flex shrink-0 items-start justify-between gap-3">
-          <h3
+          <component
+            :is="headingTag"
             :id="dialogTitleId"
             data-testid="learn-replacement-recovery-dialog-title"
             class="pt-2 font-dm-sans text-lg font-semibold text-foreground"
           >
             {{ viewModel.dialogHeading }}
-          </h3>
+          </component>
           <button
             ref="dialogCloseButtonRef"
             type="button"
@@ -632,6 +676,17 @@ function busyLabelFor(action: 'resume' | 'retry' | 'reload' | 'accept', defaultL
         >
           <WifiOff class="mt-1 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
           <span>You’re offline. Reconnect to act on these items. Nothing is lost.</span>
+        </p>
+
+        <p
+          v-if="visibleActionError"
+          :id="dialogActionErrorId"
+          data-testid="learn-replacement-recovery-dialog-action-error"
+          role="alert"
+          class="flex shrink-0 items-start gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm leading-6 text-foreground forced-colors:border-current"
+        >
+          <CircleAlert class="mt-1 size-4 shrink-0 text-destructive" aria-hidden="true" />
+          <span>{{ visibleActionError }}</span>
         </p>
 
         <div
@@ -696,7 +751,7 @@ function busyLabelFor(action: 'resume' | 'retry' | 'reload' | 'accept', defaultL
                     type="button"
                     :data-testid="`learn-replacement-recovery-item-action-${index}`"
                     :disabled="!isOnline || isBusy"
-                    :aria-describedby="!isOnline && dialogHasActionableBlocker ? dialogOfflineNoticeId : undefined"
+                    :aria-describedby="dialogRowActionDescribedBy"
                     :class="index === viewModel.leadIndex
                       ? `${primaryButtonClass} px-4`
                       : `${outlineButtonClass} px-4`"

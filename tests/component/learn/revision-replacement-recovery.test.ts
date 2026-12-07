@@ -254,7 +254,7 @@ describe('RevisionReplacementRecovery view-model parsing (D17 / #466)', () => {
       'booked_check',
       'booked_check',
       'open_session',
-      'unconfirmed_outcome',
+      'open_session',
     ])
     expect(vm.leadIndex).toBe(0)
     expect(vm.eyebrow).toBe('Your new map isn’t in use yet · 1 of 8')
@@ -319,6 +319,199 @@ describe('RevisionReplacementRecovery view-model parsing (D17 / #466)', () => {
     expect(vm.blockers).toHaveLength(1)
     expect(vm.blockers[0]?.kind).toBe('open_session')
     expect(vm.blockers[0]?.identity.studySessionId).toBe('sess_reflow_1')
+  })
+
+  it('resolves P1-2 classification invariants (unresolved reservation, scored/submitted opportunities, no sibling cross-contamination)', () => {
+    // scoring_job failed with active_unresolved_provider_reservation and no retryable reason -> unconfirmed_outcome
+    const unresolvedReservation = resolveRevisionReplacementViewModel({
+      payload: {
+        status: 'blocked',
+        code: 'revision_replacement_deferred',
+        reasonCodes: ['active_unresolved_provider_reservation'],
+        blockingReferences: [
+          { kind: 'scoring_job', scoringJobId: 'job_res_1', jobType: 'mastery_scoring', status: 'failed', submissionId: 'sub_res_1' },
+          { kind: 'scoring_job', scoringJobId: 'job_can_2', jobType: 'mastery_scoring', status: 'cancelled', submissionId: 'sub_can_2' },
+        ],
+      },
+    })
+    expect(unresolvedReservation.blockers.map(b => b.kind)).toEqual(['unconfirmed_outcome', 'unconfirmed_outcome'])
+    expect(unresolvedReservation.blockers.every(b => b.actionKind === null)).toBe(true)
+
+    // assessment_opportunity scored_pass / scored_fail / non-open with submissionId -> pending_result (never open_session / Resume)
+    const submittedOpps = resolveRevisionReplacementViewModel({
+      payload: {
+        status: 'blocked',
+        code: 'revision_replacement_deferred',
+        reasonCodes: ['scored_opportunity_missing_attempt', 'unresolved_submission_without_attempt'],
+        blockingReferences: [
+          {
+            kind: 'assessment_opportunity',
+            assessmentOpportunityId: 'opp_pass',
+            blueprintRevisionId: 'bp_1',
+            objectiveId: 'obj_1',
+            phase: 'scored_pass',
+            purposeKind: 'independent_application',
+            submissionId: 'sub_pass',
+          },
+          {
+            kind: 'assessment_opportunity',
+            assessmentOpportunityId: 'opp_fail',
+            blueprintRevisionId: 'bp_1',
+            objectiveId: 'obj_2',
+            phase: 'scored_fail',
+            purposeKind: 'independent_application',
+          },
+          {
+            kind: 'assessment_opportunity',
+            assessmentOpportunityId: 'opp_sub',
+            blueprintRevisionId: 'bp_1',
+            objectiveId: 'obj_3',
+            phase: 'awaiting_commit',
+            purposeKind: 'independent_application',
+            submissionId: 'sub_uncommitted',
+          },
+        ],
+      },
+    })
+    expect(submittedOpps.blockers.map(b => b.kind)).toEqual(['pending_result', 'pending_result', 'pending_result'])
+    expect(submittedOpps.blockers.every(b => b.actionKind === null)).toBe(true)
+
+    // Correlated siblings classify accurately without cross-contaminating unrelated siblings
+    const mixedSiblings = resolveRevisionReplacementViewModel({
+      payload: {
+        status: 'blocked',
+        code: 'revision_replacement_deferred',
+        reasonCodes: ['active_ambiguous_scoring_outcome', 'active_sealed_submission', 'active_plan_work_pin'],
+        blockingReferences: [
+          {
+            kind: 'assessment_opportunity',
+            assessmentOpportunityId: 'opp_reconcile',
+            blueprintRevisionId: 'bp_1',
+            objectiveId: 'obj_1',
+            phase: 'reconciliation_required',
+            purposeKind: 'independent_application',
+            submissionId: 'sub_reconcile',
+          },
+          {
+            kind: 'scoring_job',
+            scoringJobId: 'job_linked_to_reconcile',
+            jobType: 'mastery_scoring',
+            status: 'failed',
+            assessmentOpportunityId: 'opp_reconcile',
+            submissionId: 'sub_reconcile',
+          },
+          {
+            kind: 'protected_work',
+            linkId: 'link_unrelated_sealed',
+            workKind: 'sealed_submission',
+            submissionId: 'sub_unrelated_pending',
+          },
+          {
+            kind: 'plan_work_pin',
+            pinId: 'pin_session_only',
+            studySessionId: 'sess_pinned_open',
+          },
+        ],
+      },
+    })
+    expect(mixedSiblings.blockers.map(b => b.kind)).toEqual([
+      'unconfirmed_outcome',
+      'unconfirmed_outcome',
+      'pending_result',
+      'open_session',
+    ])
+  })
+
+  it('resolves P2-1 StudySessionReflowResultV2 feasible, partial displayByReference with blockingSessionIds, and protected_work_unresolved', () => {
+    const feasible = resolveRevisionReplacementViewModel({
+      payload: {
+        version: 'learn-v2.session-reflow.v2',
+        status: 'feasible',
+        retiredSessionIds: [],
+        preservedCompletedSessionIds: [],
+        workloadPins: [],
+      },
+    })
+    expect(feasible.mode).toBe('ready')
+    expect(feasible.subjectNoun).toBe('plan')
+    expect(feasible.defaultAcceptLabel).toBe('Accept study plan')
+
+    const partialReflow = resolveRevisionReplacementViewModel({
+      payload: {
+        decision: {
+          version: 'learn-v2.session-reflow.v2',
+          status: 'deferred',
+          code: 'revision_replacement_deferred',
+          reasonCodes: ['in_progress_session_active'],
+          blockingSessionIds: ['sess_a', 'sess_b'],
+          activePlanPreserved: true,
+        },
+        displayByReference: [
+          { studySessionId: 'sess_a', title: 'Session A title', startedLabel: 'Monday' },
+        ],
+      },
+      hostIdentity: {
+        studySessionId: 'host_sess',
+        assessmentOpportunityId: 'host_opp',
+        submissionId: 'host_sub',
+      },
+    })
+    expect(partialReflow.blockers).toHaveLength(2)
+    expect(partialReflow.blockers[0]?.identity.studySessionId).toBe('sess_a')
+    expect(partialReflow.blockers[0]?.identity.assessmentOpportunityId).toBeNull()
+    expect(partialReflow.blockers[0]?.listTitle).toBe('Session A title')
+    expect(partialReflow.blockers[1]?.identity.studySessionId).toBe('sess_b')
+    expect(partialReflow.blockers[1]?.identity.submissionId).toBeNull()
+
+    const genericProtected = resolveRevisionReplacementViewModel({
+      payload: {
+        version: 'learn-v2.session-reflow.v2',
+        status: 'deferred',
+        code: 'revision_replacement_deferred',
+        reasonCodes: ['protected_work_unresolved'],
+        blockingSessionIds: [],
+        activePlanPreserved: true,
+      },
+    })
+    expect(genericProtected.blockers).toHaveLength(1)
+    expect(genericProtected.blockers[0]?.kind).toBe('pending_result')
+    expect(genericProtected.blockers[0]?.actionKind).toBeNull()
+  })
+
+  it('resolves P3-1 display matching specificity order (referenceIndex first, then narrowest ID before studySessionId)', () => {
+    const vm = resolveRevisionReplacementViewModel({
+      payload: {
+        decision: {
+          status: 'blocked',
+          code: 'revision_replacement_deferred',
+          reasonCodes: ['active_in_progress_session', 'active_retryable_scoring_failure'],
+          blockingReferences: [
+            { kind: 'live_session', studySessionId: 'shared_sess', studyPlanRevisionId: 'plan_1', status: 'in_progress' },
+            {
+              kind: 'assessment_opportunity',
+              assessmentOpportunityId: 'opp_specific',
+              blueprintRevisionId: 'bp_1',
+              objectiveId: 'obj_1',
+              phase: 'retryable_failure',
+              purposeKind: 'independent_application',
+              studySessionId: 'shared_sess',
+              submissionId: 'sub_specific',
+            },
+          ],
+        },
+        displayByReference: [
+          // Broad studySessionId entry appears first in array
+          { studySessionId: 'shared_sess', title: 'Broad session display' },
+          // More specific submissionId entry appears later in array
+          { submissionId: 'sub_specific', title: 'Specific submission display' },
+          // Explicit referenceIndex override for index 0
+          { referenceIndex: 0, title: 'Indexed session display' },
+        ],
+      },
+    })
+
+    expect(vm.blockers[0]?.listTitle).toBe('Indexed session display')
+    expect(vm.blockers[1]?.listTitle).toBe('Specific submission display')
   })
 })
 
@@ -931,6 +1124,236 @@ describe('RevisionReplacementRecovery component (D17 / #466)', () => {
     assertLearnerSafeText(wrapper.text())
     assertNoDestructiveControls(wrapper)
     wrapper.unmount()
+  })
+
+  it('isolates foreign blocker entity identity and host revisions in multi-blocker callbacks (P1-1)', async () => {
+    const onResume = vi.fn()
+    const onRetry = vi.fn()
+
+    const wrapper = await mountSuspended(RevisionReplacementRecovery, {
+      attachTo: document.body,
+      props: {
+        host: 'today',
+        studySessionId: 'host_sess_99',
+        sessionRevision: 11,
+        contentRevision: 6,
+        assessmentOpportunityId: 'host_opp_99',
+        submissionId: 'host_sub_99',
+        payload: {
+          status: 'blocked',
+          code: 'revision_replacement_deferred',
+          replacementKind: 'blueprint_replacement',
+          guardRevision: 20,
+          reasonCodes: ['active_in_progress_session', 'active_retryable_scoring_failure'],
+          blockingReferences: [
+            { kind: 'live_session', studySessionId: 'foreign_sess_1', studyPlanRevisionId: 'plan_1', status: 'in_progress' },
+            {
+              kind: 'assessment_opportunity',
+              assessmentOpportunityId: 'foreign_opp_2',
+              blueprintRevisionId: 'bp_1',
+              objectiveId: 'obj_2',
+              phase: 'retryable_failure',
+              purposeKind: 'independent_application',
+              submissionId: 'foreign_sub_2',
+            },
+            { kind: 'live_session', studySessionId: 'host_sess_99', studyPlanRevisionId: 'plan_1', status: 'in_progress' },
+          ],
+        },
+        onResume,
+        onRetry,
+      },
+    })
+
+    // Lead blocker is foreign_sess_1 -> must NOT inherit host opp/sub or host sessionRevision/contentRevision
+    await wrapper.get('[data-testid="learn-replacement-recovery-action-resume"]').trigger('click')
+    await flushPromises()
+    expect(onResume).toHaveBeenCalledTimes(1)
+    const foreignSessionDetail = onResume.mock.calls[0]?.[0] as RevisionReplacementActionDetail
+    expect(foreignSessionDetail.studySessionId).toBe('foreign_sess_1')
+    expect(foreignSessionDetail.assessmentOpportunityId).toBeNull()
+    expect(foreignSessionDetail.submissionId).toBeNull()
+    expect(foreignSessionDetail.sessionRevision).toBeNull()
+    expect(foreignSessionDetail.contentRevision).toBeNull()
+
+    // Open See all -> test foreign retryable opportunity and matching host session
+    await wrapper.get('[data-testid="learn-replacement-recovery-see-all"]').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-testid="learn-replacement-recovery-item-action-1"]').trigger('click')
+    await flushPromises()
+    expect(onRetry).toHaveBeenCalledTimes(1)
+    const foreignRetryDetail = onRetry.mock.calls[0]?.[0] as RevisionReplacementActionDetail
+    expect(foreignRetryDetail.studySessionId).toBeNull()
+    expect(foreignRetryDetail.assessmentOpportunityId).toBe('foreign_opp_2')
+    expect(foreignRetryDetail.submissionId).toBe('foreign_sub_2')
+    expect(foreignRetryDetail.sessionRevision).toBeNull()
+    expect(foreignRetryDetail.contentRevision).toBeNull()
+
+    await wrapper.get('[data-testid="learn-replacement-recovery-see-all"]').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-testid="learn-replacement-recovery-item-action-2"]').trigger('click')
+    await flushPromises()
+    expect(onResume).toHaveBeenCalledTimes(2)
+    const hostSessionDetail = onResume.mock.calls[1]?.[0] as RevisionReplacementActionDetail
+    expect(hostSessionDetail.studySessionId).toBe('host_sess_99')
+    expect(hostSessionDetail.sessionRevision).toBe(11)
+    expect(hostSessionDetail.contentRevision).toBe(6)
+    expect(hostSessionDetail.assessmentOpportunityId).toBeNull()
+    expect(hostSessionDetail.submissionId).toBeNull()
+
+    wrapper.unmount()
+  })
+
+  it('suppresses false offline "try again" banner in non-actionable draft-bar states and shows it when ready (P1-3)', async () => {
+    isOnline.value = false
+
+    for (const payload of [
+      {
+        status: 'blocked',
+        code: 'revision_replacement_deferred',
+        reasonCodes: ['active_scoring_pending'],
+        blockingReferences: [{ kind: 'scoring_job', scoringJobId: 'job_p1', jobType: 'mastery_scoring', status: 'running' }],
+      },
+      {
+        status: 'blocked',
+        code: 'revision_replacement_deferred',
+        reasonCodes: ['active_ambiguous_scoring_outcome'],
+        blockingReferences: [{ kind: 'scoring_job', scoringJobId: 'job_u1', jobType: 'mastery_scoring', status: 'blocked' }],
+      },
+      {
+        status: 'blocked',
+        code: 'revision_replacement_deferred',
+        reasonCodes: ['outstanding_retained_check'],
+        blockingReferences: [{ kind: 'earned_obligation', obligationId: 'obl_b1', obligationKind: 'retained_check', status: 'materialized', blueprintRevisionId: 'bp_1', objectiveId: 'obj_1' }],
+      },
+    ]) {
+      const wrapper = await mountSuspended(RevisionReplacementRecovery, {
+        props: { showDraftBar: true, payload },
+      })
+      expect(wrapper.find('[data-testid="learn-replacement-recovery-offline"]').exists()).toBe(false)
+      const lockLineId = wrapper.get('[data-testid="learn-replacement-recovery-lock-line"]').attributes('id')
+      expect(wrapper.get('[data-testid="learn-replacement-recovery-accept"]').attributes('aria-describedby')).toBe(lockLineId)
+      wrapper.unmount()
+    }
+
+    const readyOffline = await mountSuspended(RevisionReplacementRecovery, {
+      props: {
+        showDraftBar: true,
+        payload: { status: 'allowed', replacementKind: 'blueprint_replacement', guardRevision: 12, reasonCodes: [], blockingReferences: [] },
+      },
+    })
+    const offlineNotice = readyOffline.get('[data-testid="learn-replacement-recovery-offline"]')
+    expect(offlineNotice.text()).toContain('You’re offline. Reconnect to accept your new map.')
+    expect(readyOffline.get('[data-testid="learn-replacement-recovery-accept"]').attributes('aria-describedby')).toBe(offlineNotice.attributes('id'))
+    readyOffline.unmount()
+  })
+
+  it('renders dialog row-action errors visibly inside See all, clears them offline, restores focus on settlement/retry, supports State 17 Keep studying, and respects headingTag (P1-4, P2-2, P3-1)', async () => {
+    const onRetry = vi.fn().mockRejectedValueOnce(new Error('temporary_failure')).mockResolvedValueOnce(undefined)
+
+    const wrapper = await mountSuspended(RevisionReplacementRecovery, {
+      attachTo: document.body,
+      props: {
+        headingTag: 'h4',
+        payload: {
+          decision: {
+            status: 'blocked',
+            code: 'revision_replacement_deferred',
+            replacementKind: 'blueprint_replacement',
+            guardRevision: 9,
+            reasonCodes: ['active_retryable_scoring_failure', 'active_scoring_pending'],
+            blockingReferences: [
+              {
+                kind: 'assessment_opportunity',
+                assessmentOpportunityId: 'opp_r1',
+                blueprintRevisionId: 'bp_1',
+                objectiveId: 'obj_1',
+                phase: 'retryable_failure',
+                purposeKind: 'independent_application',
+                submissionId: 'sub_r1',
+              },
+              {
+                kind: 'assessment_opportunity',
+                assessmentOpportunityId: 'opp_p2',
+                blueprintRevisionId: 'bp_1',
+                objectiveId: 'obj_2',
+                phase: 'scoring_pending',
+                purposeKind: 'independent_application',
+                submissionId: 'sub_p2',
+              },
+            ],
+          },
+          displayByReference: [
+            { assessmentOpportunityId: 'opp_r1', title: 'Retryable topic', startedLabel: 'Tuesday' },
+            { assessmentOpportunityId: 'opp_p2', title: 'Pending topic', startedLabel: 'Wednesday' },
+          ],
+        },
+        onRetry,
+      },
+    })
+
+    // P3-1: headingTag applies to both card heading and dialog heading
+    expect(wrapper.get('[data-testid="learn-replacement-recovery-heading"]').element.tagName).toBe('H4')
+
+    const seeAllBtn = wrapper.get('[data-testid="learn-replacement-recovery-see-all"]')
+    await seeAllBtn.trigger('click')
+    await nextTick()
+    expect(wrapper.get('[data-testid="learn-replacement-recovery-dialog-title"]').element.tagName).toBe('H4')
+
+    // P1-4: Row action rejection renders error alert inside dialog (not hidden behind backdrop)
+    const rowRetryBtn = wrapper.get('[data-testid="learn-replacement-recovery-item-action-0"]')
+    await rowRetryBtn.trigger('click')
+    await flushPromises()
+    const dialogErr = wrapper.get('[data-testid="learn-replacement-recovery-dialog-action-error"]')
+    expect(dialogErr.attributes('role')).toBe('alert')
+    expect(dialogErr.text()).toBe('Couldn’t check right now. Your saved work is safe. Try again.')
+    expect(rowRetryBtn.attributes('aria-describedby')).toBe(dialogErr.attributes('id'))
+    expect(wrapper.find('[data-testid="learn-replacement-recovery-action-error"]').exists()).toBe(false)
+
+    // P1-4: Going offline clears/suppresses the "Try again." error banner (Learn Standard #18)
+    isOnline.value = false
+    await nextTick()
+    expect(wrapper.find('[data-testid="learn-replacement-recovery-dialog-action-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="learn-replacement-recovery-dialog-offline"]').exists()).toBe(true)
+
+    // Back online -> second retry succeeds in-place -> closes dialog and restores focus to See all trigger (P2-2)
+    isOnline.value = true
+    await nextTick()
+    ;(rowRetryBtn.element as HTMLElement).focus()
+    await rowRetryBtn.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(wrapper.find('[data-testid="learn-replacement-recovery-dialog"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(seeAllBtn.element)
+
+    // P2-2: Open See all again, then payload settles to allowed (See all trigger unmounts) -> focus falls back to card section, not body
+    await seeAllBtn.trigger('click')
+    await nextTick()
+    await wrapper.setProps({
+      payload: { status: 'allowed', replacementKind: 'blueprint_replacement', guardRevision: 10, reasonCodes: [], blockingReferences: [] },
+    })
+    await nextTick()
+    await nextTick()
+    expect(wrapper.find('[data-testid="learn-replacement-recovery-dialog"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="learn-replacement-recovery-card"]').element)
+    wrapper.unmount()
+
+    // P2-2: State 17 (unconfirmed outcome) renders host-supplied Keep studying link (approved.html:897, 921)
+    const state17WithKeepStudying = await mountSuspended(RevisionReplacementRecovery, {
+      props: {
+        keepStudyingHref: '/app/learn/today',
+        payload: {
+          status: 'blocked',
+          code: 'revision_replacement_deferred',
+          reasonCodes: ['active_ambiguous_scoring_outcome'],
+          blockingReferences: [{ kind: 'scoring_job', scoringJobId: 'job_amb_ks', jobType: 'mastery_scoring', status: 'blocked' }],
+        },
+      },
+    })
+    const keepStudying = state17WithKeepStudying.get('[data-testid="learn-replacement-recovery-keep-studying"]')
+    expect(keepStudying.attributes('href')).toBe('/app/learn/today')
+    expect(keepStudying.text()).toBe('Keep studying')
+    expect(state17WithKeepStudying.find('[data-testid^="learn-replacement-recovery-action-"]').exists()).toBe(false)
+    state17WithKeepStudying.unmount()
   })
 })
 

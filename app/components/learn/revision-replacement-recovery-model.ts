@@ -106,9 +106,9 @@ export interface RevisionReplacementAllowedDecision {
 }
 
 export interface RevisionReplacementReflowDeferred {
-  status: 'deferred'
-  code: 'revision_replacement_deferred'
-  reasonCodes: readonly string[]
+  status: 'deferred' | 'feasible'
+  code?: 'revision_replacement_deferred'
+  reasonCodes?: readonly string[]
   blockingSessionIds?: readonly string[]
   activePlanPreserved?: boolean
 }
@@ -280,6 +280,7 @@ const PENDING_REASON_CODES = new Set([
   'scored_opportunity_missing_attempt',
   'unfenced_scoring_job',
   'scoring_pending',
+  'protected_work_unresolved',
 ])
 
 const OPEN_SESSION_REASON_CODES = new Set([
@@ -292,7 +293,6 @@ const OPEN_SESSION_REASON_CODES = new Set([
   'active_assessment_delivered',
   'active_today_admission',
   'active_plan_work_pin',
-  'protected_work_unresolved',
 ])
 
 const BOOKED_CHECK_REASON_CODES = new Set([
@@ -564,26 +564,82 @@ function referenceKey(ref: RevisionReplacementBlockerReference, index: number): 
   }
 }
 
+export function hasAnyEntityId(identity: RevisionReplacementBlockerIdentity): boolean {
+  return Boolean(
+    identity.studySessionId
+    || identity.assessmentOpportunityId
+    || identity.submissionId
+    || identity.scoringJobId
+    || identity.obligationId
+    || identity.assignmentId
+    || identity.linkId
+    || identity.pinId,
+  )
+}
+
+function emptyIdentity(): RevisionReplacementBlockerIdentity {
+  return {
+    studySessionId: null,
+    assessmentOpportunityId: null,
+    submissionId: null,
+    scoringJobId: null,
+    obligationId: null,
+    assignmentId: null,
+    linkId: null,
+    pinId: null,
+  }
+}
+
+function withHostFallbackIdentity(
+  identity: RevisionReplacementBlockerIdentity,
+  hostFallback: RevisionReplacementBlockerIdentity,
+): RevisionReplacementBlockerIdentity {
+  return hasAnyEntityId(identity) ? identity : hostFallback
+}
+
+const DISPLAY_ID_SPECIFICITY_ORDER = [
+  'linkId',
+  'obligationId',
+  'scoringJobId',
+  'assignmentId',
+  'pinId',
+  'submissionId',
+  'assessmentOpportunityId',
+  'studySessionId',
+] as const
+
 function matchDisplayForReference(
   ref: RevisionReplacementBlockerReference,
   index: number,
   displays: readonly RevisionReplacementBlockerDisplay[],
 ): RevisionReplacementBlockerDisplay | null {
-  const identity = extractIdentityFromReference(ref)
-  const idMatch = displays.find((item) => {
-    if (item.linkId && identity.linkId && item.linkId === identity.linkId) return true
-    if (item.obligationId && identity.obligationId && item.obligationId === identity.obligationId) return true
-    if (item.scoringJobId && identity.scoringJobId && item.scoringJobId === identity.scoringJobId) return true
-    if (item.assignmentId && identity.assignmentId && item.assignmentId === identity.assignmentId) return true
-    if (item.pinId && identity.pinId && item.pinId === identity.pinId) return true
-    if (item.submissionId && identity.submissionId && item.submissionId === identity.submissionId) return true
-    if (item.assessmentOpportunityId && identity.assessmentOpportunityId && item.assessmentOpportunityId === identity.assessmentOpportunityId) return true
-    if (item.studySessionId && identity.studySessionId && item.studySessionId === identity.studySessionId) return true
-    return false
-  })
-  if (idMatch) return idMatch
   const indexMatch = displays.find(item => item.referenceIndex === index)
   if (indexMatch) return indexMatch
+
+  const identity = extractIdentityFromReference(ref)
+  for (const field of DISPLAY_ID_SPECIFICITY_ORDER) {
+    const refVal = identity[field]
+    if (!refVal) continue
+    const match = displays.find(item => item[field] === refVal)
+    if (match) return match
+  }
+
+  const positional = displays[index]
+  if (positional && positional.referenceIndex === undefined && !hasAnyDisplayId(positional)) {
+    return positional
+  }
+  return null
+}
+
+function matchDisplayForSessionId(
+  sessionId: string,
+  index: number,
+  displays: readonly RevisionReplacementBlockerDisplay[],
+): RevisionReplacementBlockerDisplay | null {
+  const indexMatch = displays.find(item => item.referenceIndex === index)
+  if (indexMatch) return indexMatch
+  const idMatch = displays.find(item => item.studySessionId === sessionId)
+  if (idMatch) return idMatch
   const positional = displays[index]
   if (positional && positional.referenceIndex === undefined && !hasAnyDisplayId(positional)) {
     return positional
@@ -604,8 +660,121 @@ function hasAnyDisplayId(display: RevisionReplacementBlockerDisplay): boolean {
   )
 }
 
+function classifyAssessmentOpportunityRef(
+  ref: Extract<RevisionReplacementBlockerReference, { kind: 'assessment_opportunity' }>,
+): RevisionReplacementBlockerKind {
+  if (ref.phase === 'test_open') return 'open_session'
+  if (ref.phase === 'retryable_failure') return 'retryable_failure'
+  if (ref.phase === 'reconciliation_required') return 'unconfirmed_outcome'
+  if (
+    ref.phase === 'submitted_sealed'
+    || ref.phase === 'scoring_pending'
+    || ref.phase === 'scored_pass'
+    || ref.phase === 'scored_fail'
+    || Boolean(ref.submissionId)
+  ) {
+    return 'pending_result'
+  }
+  if (ref.purposeKind === 'retained_transfer' || ref.purposeKind === 'measurement_cold' || ref.purposeKind === 'measurement_delayed') {
+    return 'booked_check'
+  }
+  return 'open_session'
+}
+
+function findCorrelatedOpportunity(
+  allReferences: readonly RevisionReplacementBlockerReference[],
+  ids: { assessmentOpportunityId?: string, submissionId?: string },
+): Extract<RevisionReplacementBlockerReference, { kind: 'assessment_opportunity' }> | null {
+  if (ids.assessmentOpportunityId) {
+    const byOpp = allReferences.find(
+      (item): item is Extract<RevisionReplacementBlockerReference, { kind: 'assessment_opportunity' }> =>
+        item.kind === 'assessment_opportunity' && item.assessmentOpportunityId === ids.assessmentOpportunityId,
+    )
+    if (byOpp) return byOpp
+  }
+  if (ids.submissionId) {
+    const bySub = allReferences.find(
+      (item): item is Extract<RevisionReplacementBlockerReference, { kind: 'assessment_opportunity' }> =>
+        item.kind === 'assessment_opportunity' && item.submissionId === ids.submissionId,
+    )
+    if (bySub) return bySub
+  }
+  return null
+}
+
+function findCorrelatedScoringJob(
+  allReferences: readonly RevisionReplacementBlockerReference[],
+  ids: { scoringJobId?: string, submissionId?: string, assessmentOpportunityId?: string },
+): Extract<RevisionReplacementBlockerReference, { kind: 'scoring_job' }> | null {
+  if (ids.scoringJobId) {
+    const byJob = allReferences.find(
+      (item): item is Extract<RevisionReplacementBlockerReference, { kind: 'scoring_job' }> =>
+        item.kind === 'scoring_job' && item.scoringJobId === ids.scoringJobId,
+    )
+    if (byJob) return byJob
+  }
+  if (ids.submissionId) {
+    const bySub = allReferences.find(
+      (item): item is Extract<RevisionReplacementBlockerReference, { kind: 'scoring_job' }> =>
+        item.kind === 'scoring_job' && item.submissionId === ids.submissionId,
+    )
+    if (bySub) return bySub
+  }
+  if (ids.assessmentOpportunityId) {
+    const byOpp = allReferences.find(
+      (item): item is Extract<RevisionReplacementBlockerReference, { kind: 'scoring_job' }> =>
+        item.kind === 'scoring_job' && item.assessmentOpportunityId === ids.assessmentOpportunityId,
+    )
+    if (byOpp) return byOpp
+  }
+  return null
+}
+
+function classifyScoringJobRef(
+  ref: Extract<RevisionReplacementBlockerReference, { kind: 'scoring_job' }>,
+  allReferences: readonly RevisionReplacementBlockerReference[],
+  reasonCodes: readonly string[],
+): RevisionReplacementBlockerKind {
+  if (ref.status === 'blocked' || ref.status === 'cancelled') {
+    return 'unconfirmed_outcome'
+  }
+  const correlatedOpp = findCorrelatedOpportunity(allReferences, {
+    assessmentOpportunityId: ref.assessmentOpportunityId,
+    submissionId: ref.submissionId,
+  })
+  if (correlatedOpp) {
+    return classifyAssessmentOpportunityRef(correlatedOpp)
+  }
+  if (ref.status === 'failed') {
+    const hasUnresolvedReservation = reasonCodes.includes('active_unresolved_provider_reservation')
+    const hasRetryableReason = reasonCodes.some(code => RETRYABLE_REASON_CODES.has(code))
+    if (hasUnresolvedReservation && !hasRetryableReason) {
+      return 'unconfirmed_outcome'
+    }
+    return 'retryable_failure'
+  }
+  return 'pending_result'
+}
+
+function getExplainedSiblingCategories(
+  allReferences: readonly RevisionReplacementBlockerReference[],
+  reasonCodes: readonly string[],
+): Set<RevisionReplacementBlockerKind> {
+  const explained = new Set<RevisionReplacementBlockerKind>()
+  for (const item of allReferences) {
+    if (item.kind === 'assessment_opportunity') {
+      explained.add(classifyAssessmentOpportunityRef(item))
+    }
+    else if (item.kind === 'scoring_job') {
+      explained.add(classifyScoringJobRef(item, allReferences, reasonCodes))
+    }
+  }
+  return explained
+}
+
 function classifyReferenceKind(
   ref: RevisionReplacementBlockerReference,
+  allReferences: readonly RevisionReplacementBlockerReference[],
   reasonCodes: readonly string[],
   display: RevisionReplacementBlockerDisplay | null,
 ): RevisionReplacementBlockerKind {
@@ -617,33 +786,68 @@ function classifyReferenceKind(
     case 'earned_obligation':
     case 'measurement_assignment':
       return 'booked_check'
-    case 'assessment_opportunity': {
-      if (ref.phase === 'test_open') return 'open_session'
-      if (ref.phase === 'retryable_failure') return 'retryable_failure'
-      if (ref.phase === 'reconciliation_required') return 'unconfirmed_outcome'
-      if (ref.phase === 'submitted_sealed' || ref.phase === 'scoring_pending') return 'pending_result'
-      if (ref.purposeKind === 'retained_transfer' || ref.purposeKind === 'measurement_cold' || ref.purposeKind === 'measurement_delayed') {
-        return 'booked_check'
-      }
-      return 'open_session'
-    }
-    case 'scoring_job': {
-      if (ref.status === 'blocked') return 'unconfirmed_outcome'
-      if (ref.status === 'failed') return 'retryable_failure'
-      return 'pending_result'
-    }
+    case 'assessment_opportunity':
+      return classifyAssessmentOpportunityRef(ref)
+    case 'scoring_job':
+      return classifyScoringJobRef(ref, allReferences, reasonCodes)
     case 'protected_work': {
       if (ref.workKind === 'admitted_session' || ref.workKind === 'opened_assessment') {
         return 'open_session'
       }
-      if (reasonCodes.some(code => UNCONFIRMED_REASON_CODES.has(code))) return 'unconfirmed_outcome'
-      if (reasonCodes.some(code => RETRYABLE_REASON_CODES.has(code))) return 'retryable_failure'
+      const correlatedOpp = findCorrelatedOpportunity(allReferences, {
+        assessmentOpportunityId: ref.assessmentOpportunityId,
+        submissionId: ref.submissionId,
+      })
+      if (correlatedOpp) return classifyAssessmentOpportunityRef(correlatedOpp)
+
+      const correlatedJob = findCorrelatedScoringJob(allReferences, {
+        scoringJobId: ref.scoringJobId,
+        submissionId: ref.submissionId,
+        assessmentOpportunityId: ref.assessmentOpportunityId,
+      })
+      if (correlatedJob) return classifyScoringJobRef(correlatedJob, allReferences, reasonCodes)
+
+      const explainedBySiblings = getExplainedSiblingCategories(allReferences, reasonCodes)
+      if (!explainedBySiblings.has('unconfirmed_outcome') && reasonCodes.some(code => UNCONFIRMED_REASON_CODES.has(code))) {
+        return 'unconfirmed_outcome'
+      }
+      if (!explainedBySiblings.has('retryable_failure') && reasonCodes.some(code => RETRYABLE_REASON_CODES.has(code))) {
+        return 'retryable_failure'
+      }
       return 'pending_result'
     }
     case 'plan_work_pin': {
-      if (reasonCodes.some(code => UNCONFIRMED_REASON_CODES.has(code))) return 'unconfirmed_outcome'
-      if (reasonCodes.some(code => RETRYABLE_REASON_CODES.has(code))) return 'retryable_failure'
-      if (reasonCodes.some(code => PENDING_REASON_CODES.has(code))) return 'pending_result'
+      const correlatedOpp = findCorrelatedOpportunity(allReferences, {
+        assessmentOpportunityId: ref.assessmentOpportunityId,
+      })
+      if (correlatedOpp) return classifyAssessmentOpportunityRef(correlatedOpp)
+
+      const correlatedJob = findCorrelatedScoringJob(allReferences, {
+        assessmentOpportunityId: ref.assessmentOpportunityId,
+      })
+      if (correlatedJob) return classifyScoringJobRef(correlatedJob, allReferences, reasonCodes)
+
+      const correlatedLiveSession = ref.studySessionId
+        ? allReferences.find(item =>
+            (item.kind === 'live_session' || item.kind === 'today_admission') && item.studySessionId === ref.studySessionId,
+          )
+        : undefined
+      if (correlatedLiveSession) return 'open_session'
+
+      if (ref.studySessionId && !ref.assessmentOpportunityId) {
+        return 'open_session'
+      }
+
+      const explainedBySiblings = getExplainedSiblingCategories(allReferences, reasonCodes)
+      if (!explainedBySiblings.has('unconfirmed_outcome') && reasonCodes.some(code => UNCONFIRMED_REASON_CODES.has(code))) {
+        return 'unconfirmed_outcome'
+      }
+      if (!explainedBySiblings.has('retryable_failure') && reasonCodes.some(code => RETRYABLE_REASON_CODES.has(code))) {
+        return 'retryable_failure'
+      }
+      if (!explainedBySiblings.has('pending_result') && reasonCodes.some(code => PENDING_REASON_CODES.has(code))) {
+        return 'pending_result'
+      }
       return 'open_session'
     }
   }
@@ -882,6 +1086,14 @@ function buildBarLockLine(
   }
 }
 
+function isKnownDecisionRecord(value: Record<string, unknown>): boolean {
+  return value.code === 'revision_replacement_deferred'
+    || value.status === 'allowed'
+    || value.status === 'feasible'
+    || value.status === 'blocked'
+    || value.status === 'deferred'
+}
+
 function unwrapDecisionRecord(raw: unknown): {
   envelope: Record<string, unknown> | null
   decision: Record<string, unknown> | null
@@ -889,7 +1101,7 @@ function unwrapDecisionRecord(raw: unknown): {
   if (!isRecord(raw)) return { envelope: null, decision: null }
 
   // ConvexError-style `{ data: decision }`
-  if (isRecord(raw.data) && (raw.data.code === 'revision_replacement_deferred' || raw.data.status === 'allowed' || raw.data.status === 'blocked' || raw.data.status === 'deferred')) {
+  if (isRecord(raw.data) && isKnownDecisionRecord(raw.data)) {
     return { envelope: raw, decision: raw.data }
   }
 
@@ -899,7 +1111,7 @@ function unwrapDecisionRecord(raw: unknown): {
   }
 
   // Direct D6 decision or reflow result
-  if (raw.code === 'revision_replacement_deferred' || raw.status === 'allowed' || raw.status === 'blocked' || raw.status === 'deferred') {
+  if (isKnownDecisionRecord(raw)) {
     return { envelope: raw, decision: raw }
   }
 
@@ -922,7 +1134,7 @@ export function resolveRevisionReplacementViewModel(input: {
     cleanReplacementKind(input.replacementKind)
     ?? cleanReplacementKind(decision?.replacementKind)
     ?? cleanReplacementKind(envelope?.replacementKind)
-    ?? (decision?.status === 'deferred' ? 'plan_reflow' : 'blueprint_replacement')
+    ?? (decision?.status === 'deferred' || decision?.status === 'feasible' ? 'plan_reflow' : 'blueprint_replacement')
 
   const subjectNoun: 'map' | 'plan' = replacementKind === 'plan_reflow' ? 'plan' : 'map'
   const defaultAcceptLabel = replacementKind === 'plan_reflow' ? 'Accept study plan' : 'Accept learning map'
@@ -991,8 +1203,13 @@ export function resolveRevisionReplacementViewModel(input: {
     }
   }
 
-  // Ready / settled state (`status === 'allowed'`)
-  if (decision?.status === 'allowed' || explicitStatus === 'allowed') {
+  // Ready / settled state (`status === 'allowed'` or StudySessionReflowResultV2 `status === 'feasible'`)
+  if (
+    decision?.status === 'allowed'
+    || explicitStatus === 'allowed'
+    || decision?.status === 'feasible'
+    || explicitStatus === 'feasible'
+  ) {
     return {
       mode: 'ready',
       replacementKind,
@@ -1051,16 +1268,15 @@ export function resolveRevisionReplacementViewModel(input: {
   }
 
   const blockers: RevisionReplacementBlockerItem[] = []
+  const blockingSessionIds = cleanStringArray(decision?.blockingSessionIds ?? envelope?.blockingSessionIds)
 
   if (parsedReferences.length > 0) {
     // Preserve exact server order from D6 blockingReferences
     parsedReferences.forEach((ref, index) => {
       const display = matchDisplayForReference(ref, index, displays)
-      const kind = classifyReferenceKind(ref, reasonCodes, display)
-      const identity = mergeIdentity(
-        mergeIdentity(extractIdentityFromReference(ref), extractIdentityFromDisplay(display)),
-        hostFallbackIdentity,
-      )
+      const kind = classifyReferenceKind(ref, parsedReferences, reasonCodes, display)
+      const ownIdentity = mergeIdentity(extractIdentityFromReference(ref), extractIdentityFromDisplay(display))
+      const identity = withHostFallbackIdentity(ownIdentity, hostFallbackIdentity)
       blockers.push(buildBlockerItem({
         key: referenceKey(ref, index),
         index,
@@ -1077,12 +1293,39 @@ export function resolveRevisionReplacementViewModel(input: {
       }))
     })
   }
+  else if (blockingSessionIds.length > 0) {
+    // Handle StudySessionReflowResultV2 (`blockingSessionIds`) before displays-only fallback so partial displayByReference never drops sessions
+    const inferredKinds = classifyReasonCodesOnly(reasonCodes)
+    const defaultSessionKind = inferredKinds[0] ?? 'open_session'
+    blockingSessionIds.forEach((sessionId, index) => {
+      const display = matchDisplayForSessionId(sessionId, index, displays)
+      const kind = display?.kind ?? defaultSessionKind
+      const ownIdentity = mergeIdentity(
+        { ...emptyIdentity(), studySessionId: sessionId },
+        extractIdentityFromDisplay(display),
+      )
+      blockers.push(buildBlockerItem({
+        key: `session:${sessionId}:${index}`,
+        index,
+        kind,
+        subjectNoun,
+        title: display?.title ?? null,
+        topicLabel: display?.topicLabel ?? null,
+        startedLabel: display?.startedLabel ?? display?.savedDateLabel ?? null,
+        scheduledDateLabel: display?.scheduledDateLabel ?? null,
+        scheduledDateShortLabel: display?.scheduledDateShortLabel ?? null,
+        recheckLabel: display?.recheckLabel ?? topRecheckLabel,
+        reference: null,
+        identity: ownIdentity,
+      }))
+    })
+  }
   else if (displays.length > 0) {
     // Optional learner-safe blocker descriptors supplied directly without raw D6 references
     const fallbackKind = classifyReasonCodesOnly(reasonCodes)[0] ?? 'open_session'
     displays.forEach((display, index) => {
       const kind = display.kind ?? fallbackKind
-      const identity = mergeIdentity(extractIdentityFromDisplay(display), hostFallbackIdentity)
+      const identity = withHostFallbackIdentity(extractIdentityFromDisplay(display), hostFallbackIdentity)
       blockers.push(buildBlockerItem({
         key: `display:${index}:${identity.studySessionId ?? identity.assessmentOpportunityId ?? identity.submissionId ?? kind}`,
         index,
@@ -1100,8 +1343,7 @@ export function resolveRevisionReplacementViewModel(input: {
     })
   }
   else {
-    // Handle StudySessionReflowResultV2 (`blockingSessionIds`) or reasonCodes-only deferral
-    const blockingSessionIds = cleanStringArray(decision?.blockingSessionIds ?? envelope?.blockingSessionIds)
+    // Handle reasonCodes-only deferral or conflict
     const inferredKinds = classifyReasonCodesOnly(reasonCodes)
     const hasConflictOnly = inferredKinds.length === 0 && reasonCodes.some(code => CONFLICT_REASON_CODES.has(code))
 
@@ -1132,29 +1374,7 @@ export function resolveRevisionReplacementViewModel(input: {
       }
     }
 
-    if (blockingSessionIds.length > 0) {
-      const sessionKind = inferredKinds[0] ?? 'open_session'
-      blockingSessionIds.forEach((sessionId, index) => {
-        blockers.push(buildBlockerItem({
-          key: `session:${sessionId}:${index}`,
-          index,
-          kind: sessionKind,
-          subjectNoun,
-          title: null,
-          topicLabel: null,
-          startedLabel: null,
-          scheduledDateLabel: null,
-          scheduledDateShortLabel: null,
-          recheckLabel: topRecheckLabel,
-          reference: null,
-          identity: {
-            ...hostFallbackIdentity,
-            studySessionId: sessionId,
-          },
-        }))
-      })
-    }
-    else if (inferredKinds.length > 0) {
+    if (inferredKinds.length > 0) {
       inferredKinds.forEach((kind, index) => {
         blockers.push(buildBlockerItem({
           key: `reason:${kind}:${index}`,
@@ -1263,6 +1483,6 @@ export function resolveRevisionReplacementViewModel(input: {
     primaryAction,
     barLockLine: buildBarLockLine(blockers, leadBlocker),
     defaultAcceptLabel,
-    keepStudyingHref: leadBlocker.kind === 'booked_check' ? keepStudyingHref : null,
+    keepStudyingHref: (leadBlocker.kind === 'booked_check' || leadBlocker.kind === 'unconfirmed_outcome') ? keepStudyingHref : null,
   }
 }
