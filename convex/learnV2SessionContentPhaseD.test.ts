@@ -13,8 +13,12 @@ import {
   markSessionContentDispatchStartedInTx,
   markSessionContentVerifierDispatchStartedInTx,
   projectPhaseDV2SessionContentForOwner,
+  retrySessionContentGenerationInTx,
 } from './learnV2SessionContent'
-import type { InternalTeachingContinuationGuard } from './lib/learnV2TeachingSlice4Guards'
+import type {
+  InternalTeachingContinuationGuard,
+  VersionedTeachingTxGuard,
+} from './lib/learnV2TeachingSlice4Guards'
 import {
   LEARN_RICH_CONTENT_VERSION,
   type LearnRichContentBody,
@@ -3651,5 +3655,521 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
       expectedRevision: begunTx.revision,
       providerRequestDigest: pinnedReqDigest,
     }, treatmentGuard))).rejects.toThrow('Frozen candidate and verifier request digests are required')
+  })
+
+  test('17. Stage B P1-1: retrySessionContentGenerationInTx stays on Phase D for pre-Brief-freeze jobs and recoverExpiredSessionContentJobs never over-tags pilot/assessment jobs', async () => {
+    // Subcase A: Pre-Brief-freeze blocked treatment Phase D job (commandIntentDigest set, briefSnapshotId unset, attempts: 1).
+    const { t, graph } = await seedPhaseDGraph()
+    const treatmentStamp = {
+      version: 'learn-v2.teaching-execution.v1' as const,
+      kind: 'treatment' as const,
+      epochId: 'd11.test.epoch.v1',
+      digest: sha256LearnDigest({ epochId: 'd11.test.epoch.v1' }),
+    }
+    const versionedGuard: VersionedTeachingTxGuard = {
+      resolveContinue: () => ({ allowed: true, patch: { teachingExecutionRef: treatmentStamp } }),
+      hasPilotScope: () => false,
+    }
+    await t.run(async (ctx) => {
+      await ctx.db.patch(graph.voidId, { teachingExecutionRef: treatmentStamp })
+      await ctx.db.patch(graph.blueprintRevisionId, { teachingExecutionRef: treatmentStamp })
+      await ctx.db.patch(graph.planId, { teachingExecutionRef: treatmentStamp })
+      await ctx.db.patch(graph.planRevisionId, { teachingExecutionRef: treatmentStamp })
+      await ctx.db.patch(graph.sessionId, {
+        status: 'blocked',
+        revision: 2,
+        auditReasonCode: 'source_unavailable',
+        teachingExecutionRef: treatmentStamp,
+      })
+      await ctx.db.patch(graph.jobId, {
+        status: 'blocked',
+        attempts: 1,
+        terminalReason: 'source_unavailable',
+        teachingExecutionRef: treatmentStamp,
+      })
+    })
+    // Disable phaseDAdmission to verify commandIntentDigest alone keeps retrySessionContentGenerationInTx on Phase D!
+    phaseDControl.enabled = false
+    const retryRes = await t.run(ctx => retrySessionContentGenerationInTx(ctx, {
+      studySessionId: graph.sessionId,
+      expectedSessionRevision: 2,
+      idempotencyKey: 'sb-p11-pre-brief-retry-1',
+    }, OWNER.tokenIdentifier, versionedGuard))
+    expect(retryRes).not.toBeNull()
+    if (!retryRes) throw new Error('Expected treatment Phase D retry')
+    const afterRetry = await t.run(async (ctx) => ({
+      priorJob: (await ctx.db.get(graph.jobId))!,
+      newJob: (await ctx.db.get(retryRes.jobId))!,
+    }))
+    // Preserved shared 2-lease attempt counter (1, NOT reset to 0!), preserved commandIntentDigest, did NOT overwrite prior terminalReason with legacy shortcut!
+    expect(afterRetry.newJob.attempts).toBe(1)
+    expect(afterRetry.newJob.commandIntentDigest).toBeDefined()
+    expect(afterRetry.newJob.reconciliationState).toBe('not_required')
+    expect(afterRetry.priorJob.terminalReason).toBe('source_unavailable')
+
+    // Exhaust 2-lease budget on retry job -> second retry MUST reject with key_cannot_reset_budget (never reset attempts to 0)!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(graph.sessionId, { status: 'blocked', revision: 4 })
+      await ctx.db.patch(retryRes.jobId, { status: 'blocked', attempts: 2, terminalReason: 'source_unavailable' })
+    })
+    await expect(t.run(ctx => retrySessionContentGenerationInTx(ctx, {
+      studySessionId: graph.sessionId,
+      expectedSessionRevision: 4,
+      idempotencyKey: 'sb-p11-pre-brief-retry-exhausted',
+    }, OWNER.tokenIdentifier, versionedGuard))).rejects.toThrow('key_cannot_reset_budget')
+    phaseDControl.enabled = true
+
+    // Subcase B: recoverExpiredSessionContentJobs with Phase D active MUST NOT tag pilot or test-only assessment jobs with reconciliation_required!
+    const pilotSeed = await seedPhaseDGraph()
+    const assessSeed = await seedPhaseDGraph({ assessmentPurpose: 'measurement_cold' })
+    const expiredAt = BASE_NOW - 60_000
+    await pilotSeed.t.run(async (ctx) => {
+      await ctx.db.patch(pilotSeed.graph.sessionId, { pilotScoped: true })
+      await ctx.db.patch(pilotSeed.graph.jobId, {
+        pilotScoped: true,
+        status: 'running',
+        checkpoint: 'provider_dispatch_started',
+        leaseToken: 'pilot-lease',
+        leaseExpiresAt: expiredAt,
+        commandIntentDigest: undefined,
+      })
+    })
+    const pilotRec = await pilotSeed.t.mutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+    expect(pilotRec.blocked).toBe(1)
+    const pilotJobAfter = (await pilotSeed.t.run(ctx => ctx.db.get(pilotSeed.graph.jobId)))!
+    expect(pilotJobAfter.status).toBe('blocked')
+    expect(pilotJobAfter.terminalReason).toBe('provider_outcome_unknown')
+    expect(pilotJobAfter.reconciliationState).toBeUndefined()
+
+    await assessSeed.t.run(async (ctx) => {
+      await ctx.db.patch(assessSeed.graph.jobId, {
+        status: 'running',
+        checkpoint: 'provider_dispatch_started',
+        leaseToken: 'assess-lease',
+        leaseExpiresAt: expiredAt,
+      })
+    })
+    const assessRec = await assessSeed.t.mutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+    expect(assessRec.blocked).toBe(1)
+    const assessJobAfter = (await assessSeed.t.run(ctx => ctx.db.get(assessSeed.graph.jobId)))!
+    expect(assessJobAfter.status).toBe('blocked')
+    expect(assessJobAfter.terminalReason).toBe('provider_outcome_unknown')
+    expect(assessJobAfter.reconciliationState).toBeUndefined()
+  })
+
+  test('18. Stage B P1-2 & P2-6: stale inputs() race invalidates Brief & blocks planned session, and extended stale reasons invalidate Brief cleanly', async () => {
+    // Subcase A (P1-2): Concurrent Void revision bump causes inputs() to throw input_revision_conflict inside commitSessionContentCandidate -> block() invalidates Brief & blocks planned session!
+    const { t, graph } = await seedPhaseDGraph()
+    const lease = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      expectedRevision: 1,
+    })
+    if (lease.kind !== 'leased') throw new Error('Expected lease')
+    const begun = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      leaseToken: lease.leaseToken,
+      expectedRevision: lease.revision,
+    })
+    const briefId = (await t.run(ctx => ctx.db.get(graph.jobId)))!.briefSnapshotId!
+
+    // Concurrent Void revision bump invalidates inputs() BEFORE commitPhaseDV2SessionContentAtomically!
+    await t.run(ctx => ctx.db.patch(graph.voidId, { revision: 99 }))
+
+    const commitRes = await t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      leaseToken: lease.leaseToken,
+      expectedRevision: begun.revision,
+      candidateJson: '{}',
+      verifierDecisionsJson: '{}',
+    })
+    expect(commitRes).toEqual({ status: 'blocked' })
+
+    const afterRace = await t.run(async (ctx) => ({
+      job: (await ctx.db.get(graph.jobId))!,
+      session: (await ctx.db.get(graph.sessionId))!,
+      brief: (await ctx.db.get(briefId))!,
+      deps: await ctx.db.query('learnLearnerBriefDependencies')
+        .withIndex('by_userId_and_briefSnapshotId', q => q.eq('userId', OWNER.tokenIdentifier).eq('briefSnapshotId', briefId))
+        .take(32),
+    }))
+    expect(afterRace.job.status).toBe('blocked')
+    expect(afterRace.job.terminalReason).toBe('input_revision_conflict')
+    expect(afterRace.session.status).toBe('blocked')
+    expect(afterRace.session.auditReasonCode).toBe('input_revision_conflict')
+    expect(afterRace.brief.status).toBe('invalidated')
+    expect(afterRace.brief.invalidatedAt).toBeDefined()
+    expect(afterRace.brief.invalidationReason).toBe('authority_changed')
+    expect(afterRace.deps.every(d => d.invalidatedAt !== undefined)).toBe(true)
+
+    // Subcase B (P2-6): retrieval_evidence_unavailable -> source_dependency_purged; rubric_revision_conflict & remediation_context_unavailable -> authority_changed!
+    for (const tc of [
+      { reason: 'retrieval_evidence_unavailable', expectedInval: 'source_dependency_purged' },
+      { reason: 'rubric_revision_conflict', expectedInval: 'authority_changed' },
+      { reason: 'remediation_context_unavailable', expectedInval: 'authority_changed' },
+    ] as const) {
+      const s = await seedPhaseDGraph()
+      const l = await s.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: s.graph.jobId,
+        expectedRevision: 1,
+      })
+      if (l.kind !== 'leased') throw new Error('Expected lease')
+      const b = await s.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: s.graph.jobId,
+        leaseToken: l.leaseToken,
+        expectedRevision: l.revision,
+      })
+      const snapId = (await s.t.run(ctx => ctx.db.get(s.graph.jobId)))!.briefSnapshotId!
+      await s.t.mutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: s.graph.jobId,
+        leaseToken: l.leaseToken,
+        expectedRevision: b.revision,
+        reason: tc.reason,
+        sessionStatus: 'blocked',
+        reconciliationState: 'not_required',
+      })
+      const snap = (await s.t.run(ctx => ctx.db.get(snapId)))!
+      expect(snap.status, tc.reason).toBe('invalidated')
+      expect(snap.invalidationReason, tc.reason).toBe(tc.expectedInval)
+    }
+  })
+
+  test('19. Stage B P1-3: ready v2 projection strips raw Markdown/Mermaid DSL in plainText and blocks[].content and enforces D10 duplicate-role, claimOrdersUnion, and allowedTiers guards', async () => {
+    // Subcase A: Mermaid + Markdown explanation on a ready session strips raw syntax/DSL cleanly!
+    const { t, owner, graph } = await seedPhaseDGraph()
+    phaseDControl.generateCompletionMock.mockImplementation(async (params) => {
+      if (phaseDControl.generateCompletionMock.mock.calls.length === 1) {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return makeCompletionResponse('gen-sb13-1', 'openrouter/anthropic/claude-d11-gen', JSON.stringify(makeStandardV2Candidate({
+          purpose: 'first_lesson',
+          workload: 'standard',
+          primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+          primarySourceAlias: payload.primarySources[0]!.alias,
+          retrievalStatus: 'not_applicable_no_prior_teaching',
+          includeMermaid: true,
+          overrideExplanation: '### Core Law\nIn an **isolated** collision, internal impulses cancel so total momentum remains invariant.',
+          variantTag: 'sb13',
+        })))
+      }
+      return makeCompletionResponse('ver-sb13-1', 'openrouter/anthropic/claude-d11-ver', buildPassingVerifierContentFromRequest(params))
+    })
+
+    const pub = await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(pub).toMatchObject({ status: 'ready' })
+
+    // Mark session ready with no prediction_prompt? Wait: on ready session, explanation_body is withheld until prediction is answered if prediction_prompt exists.
+    // Let's also check prediction_prompt (which IS immediately released on a ready session without retrieval!) AND test an explanation_body release when no prediction_prompt is present.
+    const readyProj = await t.run(async (ctx) => {
+      const content = (await ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', graph.sessionId))
+        .unique())!
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', content._id))
+        .take(16)
+      // Remove prediction_prompt & unset verificationReceipt so explanation_body is immediately released at ready stage for Mermaid plainText check!
+      const predBlock = blocks.find(b => b.surfaceRole === 'prediction_prompt')
+      if (predBlock) await ctx.db.delete(predBlock._id)
+      await ctx.db.patch(content._id, {
+        verificationReceipt: undefined,
+        surfaceManifestDigest: undefined,
+        verifierRequestDigest: undefined,
+      })
+      return { contentId: content._id }
+    })
+    expect(readyProj.contentId).toBeDefined()
+
+    phaseDControl.enabled = false
+    phaseDControl.responses = false
+    const proj = await owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: graph.sessionId,
+    })
+    expect(proj?.status).toBe('published')
+    if (!proj || proj.status !== 'published' || !('surfaces' in proj)) {
+      throw new Error('Expected published v2 projection')
+    }
+    const explSurface = proj.surfaces?.find(s => s.role === 'explanation_body')
+    expect(explSurface).toBeDefined()
+    expect(explSurface!.plainText).not.toContain('flowchart LR')
+    expect(explSurface!.plainText).not.toContain('-->')
+    expect(explSurface!.plainText).not.toContain('**')
+    expect(explSurface!.plainText).not.toContain('### ')
+    expect(explSurface!.plainText).toContain('Flowchart showing initial momentum crossing the collision boundary unchanged into final momentum.')
+    const explBlock = proj.blocks.find(b => b.kind === 'explanation')
+    expect(explBlock).toBeDefined()
+    expect(explBlock!.content).toBe(explSurface!.plainText)
+    expect(explBlock!.content).not.toContain('flowchart LR')
+    expect(explBlock!.content).not.toContain('**')
+
+    // Subcase B: D10 fail-closed guards on ready sessions:
+    // 1. Mismatched claimOrders vs richBody.segments claimOrdersUnion -> explanation_body withheld!
+    await t.run(async (ctx) => {
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', readyProj.contentId))
+        .take(16)
+      const expl = blocks.find(b => b.surfaceRole === 'explanation_body')!
+      await ctx.db.patch(expl._id, { claimOrdersJson: JSON.stringify([0, 1]) })
+    })
+    const projBadClaimUnion = await owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: graph.sessionId,
+    })
+    if (!projBadClaimUnion || projBadClaimUnion.status !== 'published' || !('surfaces' in projBadClaimUnion)) {
+      throw new Error('Expected published projection for claimOrdersUnion check')
+    }
+    expect(projBadClaimUnion.surfaces?.some(s => s.role === 'explanation_body')).toBe(false)
+    expect(projBadClaimUnion.withheldSurfaces?.some(w => w.role === 'explanation_body' && w.reasonCode === 'unavailable')).toBe(true)
+
+    // 2. Duplicate surfaceRole blocks -> both withheld (neither leaked in surfaces or blocks)!
+    await t.run(async (ctx) => {
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', readyProj.contentId))
+        .take(16)
+      const expl = blocks.find(b => b.surfaceRole === 'explanation_body')!
+      await ctx.db.patch(expl._id, { claimOrdersJson: JSON.stringify([0]) })
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: OWNER.tokenIdentifier,
+        sessionContentId: readyProj.contentId,
+        order: 99,
+        kind: expl.kind,
+        content: expl.content,
+        claimOrdersJson: expl.claimOrdersJson,
+        surfaceId: 'surface_explanation_dup',
+        surfaceRole: 'explanation_body',
+        surfacePath: expl.surfacePath,
+        targetObjectiveId: expl.targetObjectiveId,
+        caseRole: 'none',
+        releaseBoundary: expl.releaseBoundary,
+        provenanceTier: 'T0_accepted_evidence',
+        richBodyJson: expl.richBodyJson,
+        canonicalTextDigest: expl.canonicalTextDigest,
+      })
+    })
+    const projDup = await owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: graph.sessionId,
+    })
+    if (!projDup || projDup.status !== 'published' || !('surfaces' in projDup)) {
+      throw new Error('Expected published projection for duplicate role check')
+    }
+    expect(projDup.surfaces?.some(s => s.role === 'explanation_body')).toBe(false)
+    expect(projDup.blocks.some(b => b.kind === 'explanation')).toBe(false)
+    expect(projDup.withheldSurfaces?.filter(w => w.role === 'explanation_body')).toHaveLength(1)
+
+    // 3. Disallowed provenanceTier (T2 on retrieval_prompt where only T0 is allowed) -> withheld!
+    await t.run(async (ctx) => {
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', readyProj.contentId))
+        .take(16)
+      const dup = blocks.find(b => b.surfaceId === 'surface_explanation_dup')
+      if (dup) await ctx.db.delete(dup._id)
+      await ctx.db.patch(readyProj.contentId, {
+        teachingAvailability: 'teaching_only_t1_t2',
+        retrievalApplicability: 'selected',
+      })
+      const retBody = makeMarkdownBody('Recall inertia principle.', [0])
+      const retCanon = canonicalLearnV2SurfaceText(retBody, null)
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: OWNER.tokenIdentifier,
+        sessionContentId: readyProj.contentId,
+        order: 100,
+        kind: 'retrieval',
+        content: retCanon,
+        claimOrdersJson: JSON.stringify([0]),
+        surfaceId: 'surface_retrieval_t2_illegal',
+        surfaceRole: 'retrieval_prompt',
+        surfacePath: 'surfaces.retrieval_prompt',
+        targetObjectiveId: graph.primaryObjectiveId,
+        caseRole: 'none',
+        releaseBoundary: 'immediate',
+        provenanceTier: 'T2_illustrative_synthesis',
+        richBodyJson: JSON.stringify(retBody),
+        canonicalTextDigest: sha256LearnDigest(retCanon),
+      })
+    })
+    const projBadTier = await owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: graph.sessionId,
+    })
+    if (!projBadTier || projBadTier.status !== 'published' || !('surfaces' in projBadTier)) {
+      throw new Error('Expected published projection for allowedTiers check')
+    }
+    expect(projBadTier.surfaces?.some(s => s.role === 'retrieval_prompt')).toBe(false)
+    expect(projBadTier.withheldSurfaces?.some(w => w.role === 'retrieval_prompt' && w.reasonCode === 'retrieval_evidence_unavailable')).toBe(true)
+    phaseDControl.enabled = true
+    phaseDControl.responses = true
+  })
+
+  test('20. Stage B P1-4 & P2-5: blocks prohibited folder_document excerpts & deleted backing docs in v2 evidence readiness, and handles empty verifier choices, compare() throw, and intermediate lease fences cleanly', async () => {
+    // Subcase A (P1-4): Published Phase D folder_document v2 session fails closed on prohibited excerpt AND on deleted backing document!
+    const folderSeed = await seedPhaseDGraph({ withFolderDocumentPrimarySource: true })
+    const fetchedText = 'Verified PDF notes: linear momentum is conserved in isolated collisions when net external force is zero.'
+    phaseDControl.retrieveFolderEvidenceMock.mockImplementation(async (args) => ({
+      ok: true,
+      primaryExcerpts: new Map([[args.primary.sources[0]!.alias, fetchedText]]),
+      retrievalExcerpts: new Map(),
+      totalCharsUsed: fetchedText.length,
+      queries: { primary: 'momentum', retrieval: null },
+    }))
+    phaseDControl.generateCompletionMock.mockImplementation(async (params) => {
+      if (phaseDControl.generateCompletionMock.mock.calls.length === 1) {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return makeCompletionResponse('gen-sb14-1', 'openrouter/anthropic/claude-d11-gen', JSON.stringify(makeStandardV2Candidate({
+          purpose: 'first_lesson',
+          workload: 'standard',
+          primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+          primarySourceAlias: payload.primarySources[0]!.alias,
+          retrievalStatus: 'not_applicable_no_prior_teaching',
+          variantTag: 'sb14',
+        })))
+      }
+      return makeCompletionResponse('ver-sb14-1', 'openrouter/anthropic/claude-d11-ver', buildPassingVerifierContentFromRequest(params))
+    })
+    const folderPub = await folderSeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: folderSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(folderPub).toMatchObject({ status: 'ready' })
+
+    const folderRows = await folderSeed.t.run(async (ctx) => {
+      const content = (await ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', folderSeed.graph.sessionId))
+        .unique())!
+      const snap = (await ctx.db.get(folderSeed.graph.primarySourceId))!
+      const identity = (await ctx.db.get(snap.sourceIdentityId))!
+      const session = (await ctx.db.get(folderSeed.graph.sessionId))!
+      return { content, folderDocId: identity.folderDocumentId!, session }
+    })
+
+    // 1. Prohibited folder_document excerpt -> isLearnV2ContentEvidenceReady(bound=false) returns false & startStudySession rejects!
+    await folderSeed.t.run(ctx => ctx.db.patch(folderSeed.graph.primaryExcerptId, { rightsStatus: 'prohibited' }))
+    expect(await folderSeed.t.run(ctx => isLearnV2ContentEvidenceReady(ctx, OWNER.tokenIdentifier, folderRows.content, folderSeed.graph.voidId))).toBe(false)
+    await expect(folderSeed.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: folderSeed.graph.sessionId,
+      expectedSessionRevision: folderRows.session.revision,
+      expectedContentRevision: folderRows.content.revision,
+      idempotencyKey: 'sb-p14-prohibited-folder-excerpt',
+    })).rejects.toThrow('Published session content evidence is unavailable')
+
+    // 2. Restore rightsStatus to 'unknown', then delete the backing documents row -> isLearnV2ContentEvidenceReady(bound=false) returns false & startStudySession rejects!
+    await folderSeed.t.run(async (ctx) => {
+      await ctx.db.patch(folderSeed.graph.primaryExcerptId, { rightsStatus: 'unknown' })
+      await ctx.db.delete(folderRows.folderDocId)
+    })
+    expect(await folderSeed.t.run(ctx => isLearnV2ContentEvidenceReady(ctx, OWNER.tokenIdentifier, folderRows.content, folderSeed.graph.voidId))).toBe(false)
+    await expect(folderSeed.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: folderSeed.graph.sessionId,
+      expectedSessionRevision: folderRows.session.revision,
+      expectedContentRevision: folderRows.content.revision,
+      idempotencyKey: 'sb-p14-deleted-backing-doc',
+    })).rejects.toThrow('Published session content evidence is unavailable')
+
+    // Subcase B1 (P2-5): Empty verifier choices[] terminalizes cleanly with reconciliation_required (NO uncaught TypeError)!
+    phaseDControl.generateCompletionMock.mockReset()
+    const emptyVer = await seedPhaseDGraph()
+    phaseDControl.generateCompletionMock.mockImplementation(async (params) => {
+      if (phaseDControl.generateCompletionMock.mock.calls.length === 1) {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return makeCompletionResponse('gen-sb25-empty', 'openrouter/anthropic/claude-d11-gen', JSON.stringify(makeStandardV2Candidate({
+          purpose: 'first_lesson',
+          workload: 'standard',
+          primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+          primarySourceAlias: payload.primarySources[0]!.alias,
+          retrievalStatus: 'not_applicable_no_prior_teaching',
+          variantTag: 'sb25empty',
+        })))
+      }
+      return {
+        id: 'ver-sb25-empty',
+        model: 'openrouter/anthropic/claude-d11-ver',
+        choices: [],
+        usage: { prompt_tokens: 10, completion_tokens: 0, total_tokens: 10 },
+      }
+    })
+    const emptyVerRes = await emptyVer.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: emptyVer.graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(emptyVerRes).toEqual({ status: 'blocked' })
+    const emptyVerJob = (await emptyVer.t.run(ctx => ctx.db.get(emptyVer.graph.jobId)))!
+    expect(emptyVerJob.status).toBe('blocked')
+    expect(emptyVerJob.terminalReason).toBe('reconciliation_required')
+    expect(emptyVerJob.reconciliationState).toBe('required')
+    expect(emptyVerJob.providerRequestDigest).toBeDefined()
+    expect(emptyVerJob.candidateDigest).toBeDefined()
+    expect(emptyVerJob.verifierRequestDigest).toBeDefined()
+
+    // Subcase B2 (P2-5): measurementItemAdapters.compare throwing fails closed cleanly (job blocked, not left running)!
+    phaseDControl.generateCompletionMock.mockReset()
+    const cmpFail = await seedPhaseDGraph({
+      withReservedCaseText: 'Reserved spring oscillator holdout problem.',
+    })
+    const cmpThrowSpy = vi.spyOn(measurementItemAdapters, 'compare').mockRejectedValueOnce(new Error('compare adapter unavailable'))
+    phaseDControl.generateCompletionMock.mockImplementationOnce(async (params) => {
+      const payload = JSON.parse(params.messages[1]!.content) as {
+        brief: { goal: { primaryObjective: { alias: string } } }
+        primarySources: Array<{ alias: string }>
+      }
+      return makeCompletionResponse('gen-sb25-cmp', 'openrouter/anthropic/claude-d11-gen', JSON.stringify(makeStandardV2Candidate({
+        purpose: 'first_lesson',
+        workload: 'standard',
+        primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+        primarySourceAlias: payload.primarySources[0]!.alias,
+        retrievalStatus: 'not_applicable_no_prior_teaching',
+        variantTag: 'sb25cmp',
+      })))
+    })
+    const cmpRes = await cmpFail.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: cmpFail.graph.jobId,
+      expectedRevision: 1,
+    })
+    cmpThrowSpy.mockRestore()
+    expect(cmpRes).toEqual({ status: 'blocked' })
+    const cmpJob = (await cmpFail.t.run(ctx => ctx.db.get(cmpFail.graph.jobId)))!
+    expect(cmpJob.status).toBe('blocked')
+    expect(cmpJob.terminalReason).toBe('candidate_invalid')
+
+    // Subcase B3 (P2-5): Intermediate callback fence (lease expired before recordSessionContentProviderResponse) returns { status: 'blocked' } cleanly without throwing!
+    phaseDControl.generateCompletionMock.mockReset()
+    const fenceMid = await seedPhaseDGraph()
+    phaseDControl.generateCompletionMock.mockImplementationOnce(async (params) => {
+      // Expire the job lease while provider call is in-flight!
+      await fenceMid.t.run(ctx => ctx.db.patch(fenceMid.graph.jobId, { leaseExpiresAt: BASE_NOW - 1_000 }))
+      const payload = JSON.parse(params.messages[1]!.content) as {
+        brief: { goal: { primaryObjective: { alias: string } } }
+        primarySources: Array<{ alias: string }>
+      }
+      return makeCompletionResponse('gen-sb25-fence', 'openrouter/anthropic/claude-d11-gen', JSON.stringify(makeStandardV2Candidate({
+        purpose: 'first_lesson',
+        workload: 'standard',
+        primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+        primarySourceAlias: payload.primarySources[0]!.alias,
+        retrievalStatus: 'not_applicable_no_prior_teaching',
+        variantTag: 'sb25fence',
+      })))
+    })
+    const fenceMidRes = await fenceMid.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: fenceMid.graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(fenceMidRes).toEqual({ status: 'blocked' })
   })
 })

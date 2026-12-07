@@ -149,10 +149,11 @@ export async function readLearnV2ContentEvidenceSources(
       if (!identity || identity.userId !== userId || identity.learningVoidId !== learningVoidId || identity.tombstonedAt !== undefined) return null
       const storedEvidence = source.rightsStatus === 'permitted' && excerpt.rightsStatus === 'permitted' && !!excerpt.excerpt?.trim()
       const folderLocator = identity.origin === 'folder_document' && !!identity.folderDocumentId
+        && source.rightsStatus !== 'prohibited' && excerpt.rightsStatus !== 'prohibited'
         && typeof source.contentHash === 'string' && !!source.contentHash.trim()
         && typeof source.sourceRevision === 'string' && !!source.sourceRevision.trim()
       if (!storedEvidence && !folderLocator) return null
-      if (bound && !sourceIds.has(source._id) && !await sourceBodyAvailable(ctx, userId, source._id)) return null
+      if ((bound || isV2) && !sourceIds.has(source._id) && !await sourceBodyAvailable(ctx, userId, source._id)) return null
       sourceIds.add(source._id)
       if (sourceIds.size > 64) return null
     }
