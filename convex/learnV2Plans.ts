@@ -3,7 +3,7 @@ import { getLiveFolder, isFolderAncestryLive } from './lib/folderAncestry'
 import { getLearnSession, legacyLearnSessionReads, patchLearnSession, promoteLearnSession, promoteReadLearnLegacySessions } from './lib/learnV2SessionStates'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
-import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, assertUnloadedPilotRoots, hasStoredPilotScope } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, assertUnloadedPilotRoots, hasStoredPilotScope, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
 import { finalizeExpiredPinnedCheck, finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
 import { hasStoredMeasurementPlanPin, resolveStoredMeasurementWork } from './lib/learnV2StoredWork'
 import { finalizePinnedPlanWork } from './lib/learnV2PlanWorkExpiry'
@@ -18,7 +18,7 @@ import { convertLegacyCarries, mayHaveLegacyWork, shouldConvertLegacyCarries } f
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
 import { readReflowSchedulingSnapshot } from './lib/learnV2SchedulingProjection'
-import { v, type Infer } from 'convex/values'
+import { ConvexError, v, type Infer } from 'convex/values'
 import { z } from 'zod'
 import { learnIdSchema } from '../shared/learn-v2-responses'
 import { internal } from './_generated/api'
@@ -35,6 +35,19 @@ import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
 import type { StoredLearnTeachingExecutionRef } from './lib/learnV2TeachingExecution'
 import type { VersionedTeachingTxGuard } from './lib/learnV2TeachingSlice4Guards'
+import {
+  assertRevisionReplacementQuiescent,
+  buildRevisionReplacementDeferredDecision,
+  digestRevisionHandoffRequest,
+  fenceSessionContentGenerationJobs,
+  hashRevisionHandoffIdempotencyKey,
+  isRevisionReplacementGuardActive,
+  materializeEarnedObligation,
+  readRevisionHandoffReceipt,
+  recordRevisionHandoffReceipt,
+  retireUnstartedPlanAuthority,
+  type RevisionReplacementBlockerReference,
+} from './lib/learnV2RevisionReplacement'
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128
 const MAX_OBJECTIVES = 15
@@ -43,6 +56,175 @@ const MAX_AVAILABILITY_WINDOWS = 28
 const MAX_BLACKOUT_DATES = 90
 const MAX_REVIEW_INTERVALS = 4
 const INITIAL_SESSION_GENERATION_FALLBACK_MS = 5 * 60_000
+const MAX_GUARDED_REFLOW_ANCESTORS = 8
+const TERMINAL_PIN_OPPORTUNITY_PHASES = new Set<Doc<'learnAssessmentOpportunities'>['phase']>([
+  'scored_pass',
+  'scored_fail',
+  'abandoned',
+  'cancelled',
+  'invalid',
+])
+
+function isMeasurementProtocolOpportunity(opportunity: Doc<'learnAssessmentOpportunities'> | null | undefined): boolean {
+  return opportunity?.purpose.kind === 'measurement_cold' || opportunity?.purpose.kind === 'measurement_delayed'
+}
+
+function inspectProtectedNonFixedPinWork(input: {
+  pin: Doc<'learnPlanWorkPins'>
+  session: Doc<'studySessions'> | null
+  opportunity: Doc<'learnAssessmentOpportunities'> | null
+}): { blocked: boolean, reasonCodes: string[], blockingReferences: RevisionReplacementBlockerReference[] } {
+  if (input.pin.fixed || isMeasurementProtocolOpportunity(input.opportunity)) {
+    return { blocked: false, reasonCodes: [], blockingReferences: [] }
+  }
+  const reasonCodes: string[] = []
+  const blockingReferences: RevisionReplacementBlockerReference[] = []
+  if (input.session?.status === 'in_progress') {
+    reasonCodes.push('active_in_progress_session')
+    blockingReferences.push({
+      kind: 'live_session',
+      studySessionId: input.session._id,
+      studyPlanRevisionId: input.session.studyPlanRevisionId,
+      status: input.session.status,
+    })
+  }
+  if (
+    input.opportunity
+    && (input.opportunity.phase === 'test_open' || input.opportunity.deliveryGrantId !== undefined)
+    && !TERMINAL_PIN_OPPORTUNITY_PHASES.has(input.opportunity.phase)
+  ) {
+    reasonCodes.push(input.opportunity.phase === 'test_open' ? 'active_assessment_open' : 'active_assessment_delivered')
+    blockingReferences.push({
+      kind: 'assessment_opportunity',
+      assessmentOpportunityId: input.opportunity._id,
+      blueprintRevisionId: input.opportunity.blueprintRevisionId,
+      objectiveId: input.opportunity.objectiveId,
+      phase: input.opportunity.phase,
+      purposeKind: input.opportunity.purpose.kind,
+      ...(input.opportunity.contextPins.kind === 'session' ? { studySessionId: input.opportunity.contextPins.studySessionId } : {}),
+      ...(input.opportunity.submissionId ? { submissionId: input.opportunity.submissionId } : {}),
+    })
+  }
+  return { blocked: reasonCodes.length > 0, reasonCodes, blockingReferences }
+}
+
+function preservedProgressionSessionFields(session: Doc<'studySessions'>) {
+  return {
+    ...(session.basisAttemptId !== undefined ? { basisAttemptId: session.basisAttemptId } : {}),
+    ...(session.teachingPurpose !== undefined ? { teachingPurpose: session.teachingPurpose } : {}),
+    ...(session.followUpReason !== undefined ? { followUpReason: session.followUpReason } : {}),
+    ...(session.effectiveDurationMinutes !== undefined ? { effectiveDurationMinutes: session.effectiveDurationMinutes } : {}),
+    ...(session.originalEstimatedMinutes !== undefined ? { originalEstimatedMinutes: session.originalEstimatedMinutes } : {}),
+    ...(session.workloadTreatment !== undefined ? { workloadTreatment: session.workloadTreatment } : {}),
+    ...(session.workloadProofAttemptId !== undefined ? { workloadProofAttemptId: session.workloadProofAttemptId } : {}),
+    ...(session.workloadExpiresAt !== undefined ? { workloadExpiresAt: session.workloadExpiresAt } : {}),
+  }
+}
+
+function assertRemappedObligationWindow(input: {
+  learningVoidId: Id<'learningVoids'>
+  expectedGuardRevision: number | undefined
+  obligation: Doc<'learnEarnedObligations'>
+  window: { startAt: number, endAt: number } | undefined
+}) {
+  const { obligation, window } = input
+  if (!window) return
+  if (
+    (obligation.openAt !== undefined && window.startAt < obligation.openAt)
+    || (obligation.closeAt !== undefined && (window.endAt > obligation.closeAt || window.startAt > obligation.closeAt))
+  ) {
+    throw new ConvexError(buildRevisionReplacementDeferredDecision({
+      learningVoidId: input.learningVoidId,
+      replacementKind: 'plan_reflow',
+      guardRevision: input.expectedGuardRevision ?? null,
+      reasonCodes: ['obligation_window_violation'],
+      blockingReferences: [{
+        kind: 'earned_obligation',
+        obligationId: obligation._id,
+        obligationKind: obligation.obligationKind,
+        status: obligation.status === 'earned_unmaterialized' ? 'earned_unmaterialized' : 'materialized',
+        blueprintRevisionId: obligation.blueprintRevisionId,
+        objectiveId: obligation.objectiveId,
+        ...(obligation.assessmentOpportunityId ? { assessmentOpportunityId: obligation.assessmentOpportunityId } : {}),
+        ...(obligation.assignmentId ? { assignmentId: obligation.assignmentId } : {}),
+      }],
+    }))
+  }
+}
+
+function resolveNextReflowAuthority(input: {
+  guardActive: boolean
+  hasUnopenedCheckShells: boolean
+  planRoot: Doc<'studyPlans'>
+  plan: Doc<'studyPlanRevisions'>
+  successorId: Id<'studyPlanRevisions'>
+  learningVoidId: Id<'learningVoids'>
+  expectedGuardRevision: number | undefined
+}): Doc<'studyPlans'>['reflowAuthority'] {
+  let nextReflowAuthority = advanceLearnReflowAuthority(input.planRoot, input.plan, input.successorId)
+  if (!input.guardActive) {
+    return nextReflowAuthority
+  }
+  if (!input.hasUnopenedCheckShells) {
+    if (
+      nextReflowAuthority
+      && (
+        nextReflowAuthority.ancestors.length > MAX_GUARDED_REFLOW_ANCESTORS
+        || nextReflowAuthority.legacyParentRevisionId !== undefined
+      )
+    ) {
+      throw new ConvexError(buildRevisionReplacementDeferredDecision({
+        learningVoidId: input.learningVoidId,
+        replacementKind: 'plan_reflow',
+        guardRevision: input.expectedGuardRevision ?? null,
+        reasonCodes: ['carried_session_tracking_overflow'],
+      }))
+    }
+    return nextReflowAuthority
+  }
+  if (
+    !nextReflowAuthority
+    && input.plan.blueprintRevisionId !== undefined
+    && input.plan.blueprintRecordRevision !== undefined
+    && input.plan.recordRevision !== undefined
+    && input.plan.acceptedAt !== undefined
+  ) {
+    const existing = input.planRoot.reflowAuthority
+    const existingMatches = existing !== undefined
+      && existing.headRevisionId === input.plan._id
+      && existing.blueprintRevisionId === input.plan.blueprintRevisionId
+      && existing.blueprintRecordRevision === input.plan.blueprintRecordRevision
+    const ancestors = [
+      ...(existingMatches ? existing.ancestors : []),
+      { id: input.plan._id, revision: input.plan.revision, acceptedRecordRevision: input.plan.recordRevision },
+    ]
+    const legacyParentRevisionId = existingMatches
+      ? existing.legacyParentRevisionId
+      : input.plan.changeReason === 'future_incomplete_reflow'
+        ? input.plan.parentRevisionId
+        : undefined
+    nextReflowAuthority = {
+      headRevisionId: input.successorId,
+      blueprintRevisionId: input.plan.blueprintRevisionId,
+      blueprintRecordRevision: input.plan.blueprintRecordRevision,
+      ancestors,
+      legacyParentRevisionId,
+    }
+  }
+  if (
+    !nextReflowAuthority
+    || nextReflowAuthority.ancestors.length > MAX_GUARDED_REFLOW_ANCESTORS
+    || nextReflowAuthority.legacyParentRevisionId !== undefined
+  ) {
+    throw new ConvexError(buildRevisionReplacementDeferredDecision({
+      learningVoidId: input.learningVoidId,
+      replacementKind: 'plan_reflow',
+      guardRevision: input.expectedGuardRevision ?? null,
+      reasonCodes: ['unopened_check_reflow_authority_unavailable'],
+    }))
+  }
+  return nextReflowAuthority
+}
 const schedulingReceipt = v.object({
   _id: v.optional(v.union(v.id('studyPlanRevisions'), v.id('studySessions'))), status: v.optional(disclosureLiterals(['draft', 'accepted', 'missed', 'unavailable'])),
   reasonCode: v.optional(disclosureLiterals(['evidence_unavailable', 'live_measurement_work'])),
@@ -267,6 +449,121 @@ async function planForVoid(ctx: MutationCtx, userId: string, learningVoidId: Id<
   if (existing.length > 1) throw new Error('Study plan identity is ambiguous')
   return existing[0] ?? { _id: await ctx.db.insert('studyPlans', { userId, learningVoidId, revision: 1, ...(teachingExecutionRef ? { teachingExecutionRef } : {}), createdAt: now }) }
 }
+
+async function resolvePlanPreviewRoot(
+  ctx: MutationCtx,
+  params: {
+    userId: string
+    learningVoid: Doc<'learningVoids'>
+    blueprint: Doc<'learnBlueprintRevisions'>
+    now: number
+    teachingExecutionRef?: StoredLearnTeachingExecutionRef
+    guard?: VersionedTeachingTxGuard
+  },
+): Promise<{
+  unavailable?: true
+  studyPlanId?: Id<'studyPlans'>
+  revision?: number
+  parentRevisionId?: Id<'studyPlanRevisions'>
+  progressionChangeReason?: 'blueprint_replacement'
+}> {
+  const existingPlans = await ctx.db.query('studyPlans')
+    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', params.userId).eq('learningVoidId', params.learningVoid._id))
+    .take(2)
+  if (existingPlans.length > 1) throw new Error('Study plan identity is ambiguous')
+  if (!params.guard) {
+    if (existingPlans.some(row => !isLegacyTeachingAllowed([row.teachingExecutionRef]))) {
+      throw new Error('Learning Void not found')
+    }
+  }
+  else if (existingPlans.length === 1) {
+    const planDecision = params.guard.resolveContinue({
+      rawRefs: [existingPlans[0]!.teachingExecutionRef, params.learningVoid.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(existingPlans[0]!),
+    })
+    if (!planDecision.allowed) return { unavailable: true }
+  }
+  if (existingPlans.length === 0) {
+    const plan = await planForVoid(ctx, params.userId, params.learningVoid._id, params.now, params.teachingExecutionRef)
+    const latest = await ctx.db.query('studyPlanRevisions')
+      .withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', params.userId).eq('studyPlanId', plan._id))
+      .order('desc')
+      .first()
+    return {
+      studyPlanId: plan._id,
+      revision: (latest?.revision ?? 0) + 1,
+    }
+  }
+  const existingPlan = existingPlans[0]!
+  const latest = await ctx.db.query('studyPlanRevisions')
+    .withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', params.userId).eq('studyPlanId', existingPlan._id))
+    .order('desc')
+    .first()
+  if (
+    existingPlan.activeRevisionId === undefined
+    && (!latest || (latest.status === 'superseded' && latest.blueprintRevisionId !== params.blueprint._id))
+  ) {
+    return {
+      studyPlanId: existingPlan._id,
+      revision: (latest?.revision ?? 0) + 1,
+      ...(latest ? { parentRevisionId: latest._id, progressionChangeReason: 'blueprint_replacement' as const } : {}),
+    }
+  }
+  throw new Error('Initial plan preview already exists; use editPlanPreview')
+}
+
+async function readActiveEarnedObligationsForReflow(
+  ctx: MutationCtx,
+  userId: string,
+  learningVoid: Doc<'learningVoids'>,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'> | undefined,
+): Promise<Doc<'learnEarnedObligations'>[]> {
+  if (!blueprintRevisionId) return []
+  const limit = 64
+  const [unmaterialized, materialized] = await Promise.all([
+    ctx.db.query('learnEarnedObligations')
+      .withIndex('by_userId_and_blueprintRevisionId_and_status', q =>
+        q.eq('userId', userId).eq('blueprintRevisionId', blueprintRevisionId).eq('status', 'earned_unmaterialized'))
+      .take(limit + 1),
+    ctx.db.query('learnEarnedObligations')
+      .withIndex('by_userId_and_blueprintRevisionId_and_status', q =>
+        q.eq('userId', userId).eq('blueprintRevisionId', blueprintRevisionId).eq('status', 'materialized'))
+      .take(limit + 1),
+  ])
+  if (unmaterialized.length > limit || materialized.length > limit) {
+    throw new ConvexError(buildRevisionReplacementDeferredDecision({
+      learningVoidId: learningVoid._id,
+      replacementKind: 'plan_reflow',
+      guardRevision: learningVoid.replacementGuardRevision ?? null,
+      reasonCodes: ['earned_obligation_tracking_overflow'],
+    }))
+  }
+  return [...unmaterialized, ...materialized].filter(row => row.learningVoidId === learningVoid._id)
+}
+
+function mergeObligationRetainedReviews(
+  storedInput: StudyPlanSchedulingInput,
+  obligations: Doc<'learnEarnedObligations'>[],
+): StudyPlanSchedulingInput {
+  const byObjective = new Map<string, string>()
+  for (const row of storedInput.retainedReviews ?? []) {
+    byObjective.set(row.objectiveId, row.independentLocalDate)
+  }
+  for (const obligation of obligations) {
+    if (obligation.obligationKind !== 'retained_check' || !obligation.firstIndependentLocalDate) continue
+    const key = String(obligation.objectiveId)
+    if (!byObjective.has(key)) {
+      byObjective.set(key, obligation.firstIndependentLocalDate)
+    }
+  }
+  if (byObjective.size === (storedInput.retainedReviews?.length ?? 0)) return storedInput
+  return {
+    ...storedInput,
+    retainedReviews: [...byObjective.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([objectiveId, independentLocalDate]) => ({ objectiveId, independentLocalDate })),
+  }
+}
 async function buildSchedulingInput(ctx: MutationCtx, userId: string, blueprint: Doc<'learnBlueprintRevisions'>, input: Omit<StudyPlanSchedulingInput, 'objectives'>): Promise<StudyPlanSchedulingInput> {
   const objectives = await ctx.db.query('learnObjectives').withIndex('by_userId_and_blueprintRevisionId_and_order', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id)).take(MAX_OBJECTIVES + 1)
   if (objectives.length === 0 || objectives.length > MAX_OBJECTIVES) throw new Error('Blueprint objectives are outside the bounded plan contract')
@@ -310,15 +607,20 @@ export const createPlanPreview = mutation({
     assertSchedulingPreferences(args.schedulingInput)
     const schedulingInput = await buildSchedulingInput(ctx, userId, blueprint, { ...args.schedulingInput, nowUtcMs: now, retainedReviews: [] })
     const result = scheduleStudyPlan(schedulingInput)
-    const existingPlans = await ctx.db.query('studyPlans').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoid._id)).take(2)
-    if (existingPlans.some(row => !isLegacyTeachingAllowed([row.teachingExecutionRef]))) throw new Error('Learning Void not found')
-    if (existingPlans.length > 0) throw new Error('Initial plan preview already exists; use editPlanPreview')
-    const plan = await planForVoid(ctx, userId, learningVoid._id, now)
-    const latest = await ctx.db.query('studyPlanRevisions').withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', plan._id)).order('desc').first()
-    const revision = (latest?.revision ?? 0) + 1
-    const id = await ctx.db.insert('studyPlanRevisions', { userId, studyPlanId: plan._id, learningVoidId: learningVoid._id, revision, recordRevision: 1, status: 'draft', blueprintRevisionId: blueprint._id, blueprintRecordRevision: blueprint.recordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: schedulingInput.timezone, inputSnapshot: JSON.stringify(schedulingInput), resultSnapshot: JSON.stringify(result), feasibility: result.status, createdAt: now, updatedAt: now })
+    const resolvedRoot = await resolvePlanPreviewRoot(ctx, { userId, learningVoid, blueprint, now })
+    const studyPlanId = resolvedRoot.studyPlanId!
+    const revision = resolvedRoot.revision!
+    const id = await ctx.db.insert('studyPlanRevisions', {
+      userId, studyPlanId, learningVoidId: learningVoid._id, revision, recordRevision: 1, status: 'draft',
+      ...(resolvedRoot.parentRevisionId ? { parentRevisionId: resolvedRoot.parentRevisionId } : {}),
+      ...(resolvedRoot.progressionChangeReason ? { progressionChangeReason: resolvedRoot.progressionChangeReason } : {}),
+      ...(learningVoid.replacementGuardRevision !== undefined ? { replacementGuardRevision: learningVoid.replacementGuardRevision } : {}),
+      blueprintRevisionId: blueprint._id, blueprintRecordRevision: blueprint.recordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION,
+      timezone: schedulingInput.timezone, inputSnapshot: JSON.stringify(schedulingInput), resultSnapshot: JSON.stringify(result),
+      feasibility: result.status, createdAt: now, updatedAt: now,
+    })
     const response = { _id: id, status: 'draft' as const, revision, recordRevision: 1, feasibility: result.status, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, reasonCodes: result.reasonCodes }
-    await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: id, reasonCode: result.status === 'feasible' ? 'preview_feasible' : 'preview_infeasible', details: { schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: schedulingInput.timezone, offsetPolicy: 'placement_pinned', reasonCodes: result.reasonCodes }, nowUtcMs: now })
+    await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: id, reasonCode: result.status === 'feasible' ? 'preview_feasible' : 'preview_infeasible', details: { schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: schedulingInput.timezone, offsetPolicy: 'placement_pinned', reasonCodes: result.reasonCodes, ...(resolvedRoot.progressionChangeReason ? { progressionChangeReason: resolvedRoot.progressionChangeReason } : {}) }, nowUtcMs: now })
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'createPlanPreview', requestFingerprint, response, nowUtcMs: now })
     return response
   },
@@ -352,7 +654,15 @@ export const editPlanPreview = mutation({
     assertSchedulingPreferences(args.schedulingInput)
     const now = Date.now(); const schedulingInput = await buildSchedulingInput(ctx, userId, blueprint, { ...args.schedulingInput, nowUtcMs: now, retainedReviews: [] }); const result = scheduleStudyPlan(schedulingInput)
     await ctx.db.patch(source._id, { status: 'superseded', recordRevision: (source.recordRevision ?? 0) + 1, updatedAt: now })
-    const id = await ctx.db.insert('studyPlanRevisions', { userId, studyPlanId: source.studyPlanId, learningVoidId: learningVoid._id, revision: source.revision + 1, recordRevision: 1, status: 'draft', parentRevisionId: source._id, changeReason: args.changeReason, blueprintRevisionId: blueprint._id, blueprintRecordRevision: blueprint.recordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: schedulingInput.timezone, inputSnapshot: JSON.stringify(schedulingInput), resultSnapshot: JSON.stringify(result), feasibility: result.status, createdAt: now, updatedAt: now })
+    const id = await ctx.db.insert('studyPlanRevisions', {
+      userId, studyPlanId: source.studyPlanId, learningVoidId: learningVoid._id, revision: source.revision + 1, recordRevision: 1, status: 'draft',
+      parentRevisionId: source._id, changeReason: args.changeReason,
+      ...(source.progressionChangeReason ? { progressionChangeReason: source.progressionChangeReason } : {}),
+      ...(learningVoid.replacementGuardRevision !== undefined ? { replacementGuardRevision: learningVoid.replacementGuardRevision } : {}),
+      blueprintRevisionId: blueprint._id, blueprintRecordRevision: blueprint.recordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION,
+      timezone: schedulingInput.timezone, inputSnapshot: JSON.stringify(schedulingInput), resultSnapshot: JSON.stringify(result),
+      feasibility: result.status, createdAt: now, updatedAt: now,
+    })
     const response = { _id: id, status: 'draft' as const, revision: source.revision + 1, recordRevision: 1, feasibility: result.status, parentRevisionId: source._id }
     await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: id, reasonCode: 'preview_edited', details: { parentRevisionId: source._id, changeReason: args.changeReason, schedulerVersion: LEARN_V2_SCHEDULER_VERSION }, nowUtcMs: now })
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'editPlanPreview', requestFingerprint, response, nowUtcMs: now })
@@ -393,7 +703,79 @@ export const acceptPlanPreview = mutation({
     if (result.status !== 'feasible' || !Array.isArray(result.placements) || result.placements.length > MAX_SESSIONS) throw new Error('Plan preview result is invalid')
     const now = Date.now()
     if (result.placements.some(placement => placement.startUtcMs <= now)) throw new Error('Plan preview contains a past placement')
-    await ctx.db.patch(planRevision._id, { status: 'accepted', recordRevision: (planRevision.recordRevision ?? 0) + 1, acceptedAt: now, updatedAt: now })
+    let acceptedGuardRevision: number | undefined
+    if (isRevisionReplacementGuardActive(learningVoid)) {
+      const guardDecision = await assertRevisionReplacementQuiescent(ctx, {
+        userId,
+        learningVoidId: learningVoid._id,
+        replacementKind: 'plan_reflow',
+        activeBlueprintRevisionId: blueprint._id,
+        now,
+      })
+      acceptedGuardRevision = guardDecision.guardRevision
+      const studyPlan = await ctx.db.get(planRevision.studyPlanId)
+      if (studyPlan?.activeRevisionId && studyPlan.activeRevisionId !== planRevision._id) {
+        const previousPlan = await ctx.db.get(studyPlan.activeRevisionId)
+        if (previousPlan && previousPlan.userId === userId && previousPlan.learningVoidId === learningVoid._id) {
+          const handoffKeyHash = await hashRevisionHandoffIdempotencyKey('plan_reflow', args.idempotencyKey)
+          const handoffRequestDigest = await digestRevisionHandoffRequest({
+            command: 'plan_reflow',
+            learningVoidId: String(learningVoid._id),
+            studyPlanRevisionId: String(planRevision._id),
+            previousPlanRevisionId: String(previousPlan._id),
+            expectedVoidRevision: args.expectedVoidRevision,
+            expectedPlanRecordRevision: args.expectedPlanRecordRevision,
+          })
+          await retireUnstartedPlanAuthority(ctx, {
+            userId,
+            learningVoidId: learningVoid._id,
+            planRevision: previousPlan,
+            retirementStatus: 'cancelled',
+            reason: 'plan_reflow',
+            auditReasonCode: 'plan_superseded',
+            now,
+          })
+          await ctx.db.patch(previousPlan._id, { status: 'superseded', recordRevision: (previousPlan.recordRevision ?? 0) + 1, updatedAt: now })
+          const pilotCtx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
+          const handoff = await recordRevisionHandoffReceipt(pilotCtx, {
+            userId,
+            learningVoidId: learningVoid._id,
+            command: 'plan_reflow',
+            idempotencyKeyHash: handoffKeyHash,
+            requestDigest: handoffRequestDigest,
+            expectedGuardRevision: guardDecision.guardRevision,
+            ...(planRevision.blueprintRevisionId
+              ? {
+                  previousBlueprintRevisionId: previousPlan.blueprintRevisionId ?? planRevision.blueprintRevisionId,
+                  nextBlueprintRevisionId: planRevision.blueprintRevisionId,
+                }
+              : {}),
+            previousPlanRevisionId: previousPlan._id,
+            nextPlanRevisionId: planRevision._id,
+            ...(learningVoid.teachingExecutionRef ? { teachingEpochPin: learningVoid.teachingExecutionRef } : {}),
+            now,
+          })
+          if (handoff.status === 'conflict') {
+            throw new ConvexError(buildRevisionReplacementDeferredDecision({
+              learningVoidId: learningVoid._id,
+              replacementKind: 'plan_reflow',
+              guardRevision: guardDecision.guardRevision,
+              reasonCodes: [handoff.code],
+            }))
+          }
+          acceptedGuardRevision = handoff.status === 'committed'
+            ? handoff.committedGuardRevision
+            : handoff.receipt.committedGuardRevision
+        }
+      }
+    }
+    await ctx.db.patch(planRevision._id, {
+      status: 'accepted',
+      recordRevision: (planRevision.recordRevision ?? 0) + 1,
+      ...(acceptedGuardRevision !== undefined ? { replacementGuardRevision: acceptedGuardRevision } : {}),
+      acceptedAt: now,
+      updatedAt: now,
+    })
     await ctx.db.patch(learningVoid._id, { status: 'scheduled', revision: learningVoid.revision + 1, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
     if (learningVoid.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [planRevision.studyPlanId], now)
     await ctx.db.patch(planRevision.studyPlanId, { activeRevisionId: planRevision._id, reflowAuthority: undefined, hasCarriedApplications: undefined, updatedAt: now })
@@ -508,9 +890,22 @@ const bulkExpiryOperation = {
       }
     }
     const pinnedSessions = new Set<Id<'studySessions'>>()
+    const expiryGuardActive = isRevisionReplacementGuardActive(learningVoid)
     if (hasPins) for await (const pin of activeLearnVoidPlanPins(ctx, userId, learningVoid._id)) {
       if (pin.studySessionId) pinnedSessions.add(pin.studySessionId)
-      if (await finalizePinnedPlanWork(ctx, pin, now) === 'missed' && pin.studySessionId) missedSessionIds.push(pin.studySessionId)
+      let pinnedSession: Doc<'studySessions'> | null = null
+      let pinnedOpportunity: Doc<'learnAssessmentOpportunities'> | null = null
+      if (expiryGuardActive && !pin.fixed) {
+        pinnedSession = pin.studySessionId ? await getLearnSession(ctx, pin.studySessionId) : null
+        pinnedOpportunity = pin.assessmentOpportunityId ? await ctx.db.get(pin.assessmentOpportunityId) : null
+        if (inspectProtectedNonFixedPinWork({ pin, session: pinnedSession, opportunity: pinnedOpportunity }).blocked) {
+          continue
+        }
+      }
+      if (await finalizePinnedPlanWork(ctx, pin, now, {
+        ...(pinnedSession ? { session: pinnedSession } : {}),
+        ...(pinnedOpportunity ? { assessment: pinnedOpportunity } : {}),
+      }) === 'missed' && pin.studySessionId) missedSessionIds.push(pin.studySessionId)
     }
     const currentSessions = await readLearnOrdinaryPlanSessions(ctx, userId, revision._id, MAX_SESSIONS)
     if (currentSessions.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
@@ -530,7 +925,9 @@ const bulkExpiryOperation = {
     for (const session of sessions) {
       if (pinnedSessions.has(session._id) || !isLegacyTeachingAllowed([session.teachingExecutionRef])) continue
       if (carriedIds.has(session._id)) {
-        await expireCarriedSession(ctx, userId, learningVoid._id, session, now)
+        if (!isRevisionReplacementGuardActive(learningVoid)) {
+          await expireCarriedSession(ctx, userId, learningVoid._id, session, now)
+        }
         continue
       }
       if (shouldResolveFixedExpiry(session)
@@ -678,6 +1075,20 @@ const sessionExpiryOperation = {
       if (session.revision !== args.expectedSessionRevision) throw new Error('Study Session revision conflict')
       if (pinnedAssessment ? now < pinnedAssessment.closeAt : now <= (session.scheduledEndAt ?? session.scheduledStartAt))
         throw new Error('Future Study Session cannot be marked missed')
+      const pinLearningVoid = await ctx.db.get(pin.learningVoidId)
+      if (pinLearningVoid && pinLearningVoid.userId === userId && isRevisionReplacementGuardActive(pinLearningVoid)) {
+        const pinOpportunity = pinnedAssessment ?? (pin.assessmentOpportunityId ? await ctx.db.get(pin.assessmentOpportunityId) : null)
+        const protection = inspectProtectedNonFixedPinWork({ pin, session, opportunity: pinOpportunity })
+        if (protection.blocked) {
+          throw new ConvexError(buildRevisionReplacementDeferredDecision({
+            learningVoidId: pinLearningVoid._id,
+            replacementKind: 'plan_reflow',
+            guardRevision: pinLearningVoid.replacementGuardRevision ?? null,
+            reasonCodes: protection.reasonCodes,
+            blockingReferences: protection.blockingReferences,
+          }))
+        }
+      }
       const expired = await finalizePinnedPlanWork(ctx, pin, now, { session, assessment: pinnedAssessment ?? undefined })
       if (!expired) return schedulingUnavailable
       const response = expired === 'missed' ? { _id: session._id, status: 'missed' as const, revision: session.revision } : schedulingUnavailable
@@ -717,6 +1128,20 @@ const sessionExpiryOperation = {
     if (todayAdmission ? now < todayAdmission.closeAt : (session.scheduledEndAt ?? session.scheduledStartAt) >= now)
       throw new Error('Future Study Session cannot be marked missed')
     if (carried) {
+      if (isRevisionReplacementGuardActive(learningVoid)) {
+        throw new ConvexError(buildRevisionReplacementDeferredDecision({
+          learningVoidId: learningVoid._id,
+          replacementKind: 'plan_reflow',
+          guardRevision: learningVoid.replacementGuardRevision ?? null,
+          reasonCodes: ['active_in_progress_session'],
+          blockingReferences: [{
+            kind: 'live_session',
+            studySessionId: session._id,
+            studyPlanRevisionId: session.studyPlanRevisionId,
+            status: session.status,
+          }],
+        }))
+      }
       await expireCarriedSession(ctx, userId, learningVoid._id, session, now)
       return await unavailable()
     }
@@ -771,16 +1196,60 @@ const reflow = {
     }
     const learningVoid = await requireLiveVoid(ctx, userId, plan.learningVoidId)
     if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) throw new Error('Learning Void not found')
+    const guardActive = isRevisionReplacementGuardActive(learningVoid)
+    let handoffKeyHash: string | undefined
+    let handoffRequestDigest: string | undefined
+    if (guardActive) {
+      handoffKeyHash = await hashRevisionHandoffIdempotencyKey('plan_reflow', args.idempotencyKey)
+      handoffRequestDigest = await digestRevisionHandoffRequest({
+        command: 'plan_reflow',
+        learningVoidId: String(learningVoid._id),
+        studyPlanRevisionId: String(plan._id),
+        expectedPlanRecordRevision: args.expectedPlanRecordRevision,
+      })
+      const handoffReplay = await readRevisionHandoffReceipt(ctx, {
+        userId,
+        learningVoidId: learningVoid._id,
+        command: 'plan_reflow',
+        idempotencyKeyHash: handoffKeyHash,
+        requestDigest: handoffRequestDigest,
+      })
+      if (handoffReplay.status === 'conflict') {
+        throw new Error('Idempotency key was already used for a different request')
+      }
+      if (handoffReplay.status === 'replay') {
+        if (!isLegacyTeachingAllowed([handoffReplay.receipt.teachingEpochPin])) throw new Error('Study-plan revision not found')
+        return {
+          ...(handoffReplay.receipt.nextPlanRevisionId ? { successorPlanRevisionId: handoffReplay.receipt.nextPlanRevisionId } : {}),
+          changedSessionIds: [],
+          preservedSessionIds: [],
+          recordRevision: 1,
+        }
+      }
+    }
     if (plan.recordRevision !== args.expectedPlanRecordRevision || !['accepted', 'active'].includes(plan.status)) throw new Error('Study-plan revision conflict')
     const planRoot = await ctx.db.get(plan.studyPlanId)
     if (!planRoot || planRoot.userId !== userId || planRoot.learningVoidId !== learningVoid._id
       || planRoot.activeRevisionId !== plan._id || !isLegacyTeachingAllowed([planRoot.teachingExecutionRef])) throw new Error('Study-plan revision is not current')
     const hasPins = learningVoid.hasWorkPlanPins === true || planRoot.hasWorkPlanPins === true
     const resumingConversion = !planRoot.legacyCarriesConverted && planRoot.legacyCarryConversion?.headRevisionId === plan._id
-    if (learningVoid.status === 'archived' && (LEARN_MEASUREMENT_CAPABILITIES.responses || hasPins || learningVoid.hasTodayAuthorities))
+    if (learningVoid.status === 'archived' && (guardActive || LEARN_MEASUREMENT_CAPABILITIES.responses || hasPins || learningVoid.hasTodayAuthorities))
       throw new Error('Learning Void is archived')
-    if (!resumingConversion && await hasStoredMeasurementPlanPin(learnReadContext(ctx), userId, learningVoid, planRoot)) return reflowDeferred
-    if (learningVoid.hasTodayAuthorities) {
+    let expectedGuardRevision: number | undefined
+    let activeObligations: Doc<'learnEarnedObligations'>[] = []
+    if (guardActive) {
+      const guardDecision = await assertRevisionReplacementQuiescent(ctx, {
+        userId,
+        learningVoidId: learningVoid._id,
+        replacementKind: 'plan_reflow',
+        activeBlueprintRevisionId: plan.blueprintRevisionId,
+        now,
+      })
+      expectedGuardRevision = guardDecision.guardRevision
+      activeObligations = await readActiveEarnedObligationsForReflow(ctx, userId, learningVoid, plan.blueprintRevisionId)
+    }
+    if (!guardActive && !resumingConversion && await hasStoredMeasurementPlanPin(learnReadContext(ctx), userId, learningVoid, planRoot)) return reflowDeferred
+    if (!guardActive && learningVoid.hasTodayAuthorities) {
       const ledger = await readTodayAdmissionLedger(learnReadContext(ctx), userId)
       if (ledger?.entries.some(entry => entry.learningVoidId === learningVoid._id)) return reflowDeferred
     }
@@ -795,7 +1264,7 @@ const reflow = {
     }
     let inventory: Doc<'studySessions'>[] | undefined
     let conversionPatch: { legacyCarriesConverted?: true, legacyCarryConversion: undefined } | undefined
-    if (!planRoot.legacyCarriesConverted && (LEARN_MEASUREMENT_CAPABILITIES.responses
+    if (!guardActive && !planRoot.legacyCarriesConverted && (LEARN_MEASUREMENT_CAPABILITIES.responses
       || shouldConvertLegacyCarries(planRoot, plan, hasStoredCanvasEntitlement)
       || storedInput && mayHaveLegacyWork(plan, inventory = await readInventory()))) {
       const conversion = await convertLegacyCarries(ctx, planRoot, plan, now)
@@ -813,48 +1282,141 @@ const reflow = {
     }
     inventory ??= await readInventory()
     if (inventory.some(session => !isLegacyTeachingAllowed([session.teachingExecutionRef]))) throw new Error('Study-plan revision not found')
+    if (guardActive && inventory.some(session => session.status === 'in_progress')) {
+      throw new ConvexError(buildRevisionReplacementDeferredDecision({
+        learningVoidId: learningVoid._id,
+        replacementKind: 'plan_reflow',
+        guardRevision: expectedGuardRevision ?? null,
+        reasonCodes: ['active_in_progress_session'],
+      }))
+    }
     // Verified live work defers reflow before scheduling.
     const sessions = inventory.filter(session => !isStoredDedicatedLearnCheck(session)
       && (session.status === 'completed' || !session.assessmentOpportunityId && !session.workPlanPinId))
+    const effectiveSchedulingInput = guardActive
+      ? mergeObligationRetainedReviews(storedInput, activeObligations)
+      : storedInput
     const validPriorities = new Set<SchedulingPriority>(['overdue_retained_review', 'prerequisite_remediation', 'due_review', 'new_learning', 'optional_enrichment'])
     const reflow = rescheduleStudySessions({
       version: 'learn-v2.session-reflow-input.v1',
       nowUtcMs: now,
-      schedulingInput: storedInput,
-      ...(measurementPlan || sessions.length !== inventory.length ? { preserveAcceptedReviewTiming: true } : {}),
+      schedulingInput: effectiveSchedulingInput,
+      ...(guardActive || measurementPlan || sessions.length !== inventory.length ? { preserveAcceptedReviewTiming: true } : {}),
       sessions: sessions.map((session, index) => {
         if (!session.placementId || !session.scheduledEndAt || !session.placementKind || !session.schedulingPriority || !validPriorities.has(session.schedulingPriority as SchedulingPriority)) throw new Error('Study Session is missing its scheduling pin')
         return { id: String(session._id), placementId: session.placementId, objectiveId: String(session.primaryObjectiveId), objectiveOrder: index, kind: session.placementKind, priority: session.schedulingPriority as SchedulingPriority, status: session.status, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt }
       }),
     })
+    const carriedStatuses = guardActive
+      ? new Set(['planned', 'ready', 'blocked', 'generation_failed', 'needs_reschedule'])
+      : new Set(['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', 'needs_reschedule'])
+    const carriedPreservedSessions = reflow.preservedSessionIds
+      .map(sessionId => sessions.find(row => String(row._id) === sessionId))
+      .filter((session): session is Doc<'studySessions'> =>
+        session !== undefined && session.scheduledEndAt !== undefined && session.scheduledEndAt > now && carriedStatuses.has(session.status))
+    if (guardActive && reflow.replacedSessionIds.length + carriedPreservedSessions.length > MAX_SESSIONS) {
+      throw new ConvexError(buildRevisionReplacementDeferredDecision({
+        learningVoidId: learningVoid._id,
+        replacementKind: 'plan_reflow',
+        guardRevision: expectedGuardRevision ?? null,
+        reasonCodes: ['session_inventory_overflow'],
+      }))
+    }
     await observePilotTodayRouteLoss(ctx, userId)
+    const retiredSessionIds = new Set<Id<'studySessions'>>()
     for (const sessionId of reflow.replacedSessionIds) {
       const session = sessions.find(row => String(row._id) === sessionId)
       if (!session) throw new Error('Reflow session disappeared')
       if (session.status !== 'missed') await patchLearnSession(ctx, session, { status: 'needs_reschedule', revision: session.revision + 1, auditReasonCode: 'future_incomplete_reflow' })
+      retiredSessionIds.add(session._id)
       await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: plan._id, studySessionId: session._id, reasonCode: session.status === 'missed' ? 'missed_session_replacement' : 'future_incomplete_reflow', details: { priorStatus: session.status, scheduledStartAt: session.scheduledStartAt }, nowUtcMs: now })
     }
-    const successorId = await ctx.db.insert('studyPlanRevisions', { userId, studyPlanId: plan.studyPlanId, learningVoidId: learningVoid._id, revision: plan.revision + 1, recordRevision: 1, status: 'accepted', parentRevisionId: plan._id, changeReason: 'future_incomplete_reflow', blueprintRevisionId: plan.blueprintRevisionId, blueprintRecordRevision: plan.blueprintRecordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: storedInput.timezone, inputSnapshot: JSON.stringify({ ...storedInput, nowUtcMs: now }), resultSnapshot: JSON.stringify(reflow), feasibility: 'feasible', createdAt: now, acceptedAt: now, updatedAt: now })
+    const successorId = await ctx.db.insert('studyPlanRevisions', { userId, studyPlanId: plan.studyPlanId, learningVoidId: learningVoid._id, revision: plan.revision + 1, recordRevision: 1, status: 'accepted', parentRevisionId: plan._id, changeReason: 'future_incomplete_reflow', ...(expectedGuardRevision !== undefined ? { replacementGuardRevision: expectedGuardRevision } : {}), blueprintRevisionId: plan.blueprintRevisionId, blueprintRecordRevision: plan.blueprintRecordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: effectiveSchedulingInput.timezone, inputSnapshot: JSON.stringify({ ...effectiveSchedulingInput, nowUtcMs: now }), resultSnapshot: JSON.stringify(reflow), feasibility: 'feasible', createdAt: now, acceptedAt: now, updatedAt: now })
     const generationCandidates: Array<{ id: Id<'studySessions'>, objectiveId: Id<'learnObjectives'>, revision: number, scheduledStartAt: number }> = []
+    const sessionIdRemap = new Map<Id<'studySessions'>, Id<'studySessions'>>()
+    const remappedSessionWindows = new Map<Id<'studySessions'>, { startAt: number, endAt: number }>()
     for (const sessionId of reflow.replacedSessionIds) {
       const session = sessions.find(row => String(row._id) === sessionId)
       if (!session) throw new Error('Reflow session disappeared')
       const placement = reflow.replacements.find(row => row.id === session.placementId)
       if (!placement) throw new Error('Future incomplete session has no replacement placement')
-      const successorSessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: successorId, primaryObjectiveId: session.primaryObjectiveId, placementId: placement.id, status: 'planned', revision: 1, scheduledStartAt: placement.startUtcMs, scheduledEndAt: placement.endUtcMs, timezone: storedInput.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind, schedulingPriority: placement.priority, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, auditReasonCode: 'future_incomplete_reflow' })
+      const successorSessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: successorId, primaryObjectiveId: session.primaryObjectiveId, placementId: placement.id, status: 'planned', revision: 1, scheduledStartAt: placement.startUtcMs, scheduledEndAt: placement.endUtcMs, timezone: effectiveSchedulingInput.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind, schedulingPriority: placement.priority, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, auditReasonCode: 'future_incomplete_reflow', ...preservedProgressionSessionFields(session) })
+      sessionIdRemap.set(session._id, successorSessionId)
+      remappedSessionWindows.set(successorSessionId, { startAt: placement.startUtcMs, endAt: placement.endUtcMs })
       generationCandidates.push({ id: successorSessionId, objectiveId: session.primaryObjectiveId, revision: 1, scheduledStartAt: placement.startUtcMs })
     }
-    const carriedStatuses = new Set(['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', 'needs_reschedule'])
-    for (const sessionId of reflow.preservedSessionIds) {
-      const session = sessions.find(row => String(row._id) === sessionId)
-      if (!session || session.scheduledEndAt === undefined || session.scheduledEndAt <= now || !carriedStatuses.has(session.status)) continue
+    for (const session of carriedPreservedSessions) {
       // Content belongs to the immutable old session identity. A successor
       // shell must regenerate rather than exposing `ready` without content.
       const retainedBlock = LEARN_MEASUREMENT_CAPABILITIES.responses && session.status === 'blocked'
         && session.assessmentPurpose === 'retained_transfer' && !session.assessmentOpportunityId
       const successorSessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: successorId, primaryObjectiveId: session.primaryObjectiveId, placementId: session.placementId, status: session.status === 'ready' ? 'planned' : session.status, revision: session.status === 'ready' ? 1 : session.revision, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt, timezone: session.timezone, offsetMinutes: session.offsetMinutes, placementKind: session.placementKind, schedulingPriority: session.schedulingPriority, schedulerVersion: session.schedulerVersion, auditReasonCode: session.status === 'ready' ? 'ready_content_regeneration_required' : retainedBlock ? session.auditReasonCode : 'preserved_during_reflow',
-        ...(retainedBlock ? { assessmentPurpose: session.assessmentPurpose } : {}) })
+        ...(retainedBlock ? { assessmentPurpose: session.assessmentPurpose } : {}),
+        ...preservedProgressionSessionFields(session) })
+      sessionIdRemap.set(session._id, successorSessionId)
+      remappedSessionWindows.set(successorSessionId, { startAt: session.scheduledStartAt, endAt: session.scheduledEndAt ?? session.scheduledStartAt })
+      if (guardActive) {
+        await patchLearnSession(ctx, session, { status: 'cancelled', revision: session.revision + 1, auditReasonCode: 'plan_superseded' })
+        retiredSessionIds.add(session._id)
+      }
       if (session.status === 'ready' || session.status === 'planned') generationCandidates.push({ id: successorSessionId, objectiveId: session.primaryObjectiveId, revision: session.status === 'ready' ? 1 : session.revision, scheduledStartAt: session.scheduledStartAt })
+    }
+    if (guardActive) {
+      const supersededSessionIds = new Set(sessions.map(session => session._id))
+      for (const session of sessions) {
+        if (retiredSessionIds.has(session._id)) continue
+        if (!carriedStatuses.has(session.status)) continue
+        await patchLearnSession(ctx, session, { status: 'cancelled', revision: session.revision + 1, auditReasonCode: 'plan_superseded' })
+        retiredSessionIds.add(session._id)
+      }
+      await fenceSessionContentGenerationJobs(ctx, {
+        userId,
+        learningVoidId: learningVoid._id,
+        blueprintRevisionId: plan.blueprintRevisionId,
+        studyPlanRevisionId: plan._id,
+        retiredSessionIds,
+        reason: 'plan_reflow',
+        now,
+      })
+      const pilotCtx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
+      for (const obligation of activeObligations) {
+        if (obligation.status !== 'materialized' || !obligation.studySessionId) continue
+        const remappedSessionId = sessionIdRemap.get(obligation.studySessionId)
+        if (!remappedSessionId) {
+          if (supersededSessionIds.has(obligation.studySessionId)) {
+            throw new ConvexError(buildRevisionReplacementDeferredDecision({
+              learningVoidId: learningVoid._id,
+              replacementKind: 'plan_reflow',
+              guardRevision: expectedGuardRevision ?? null,
+              reasonCodes: ['obligation_remapping_unavailable'],
+              blockingReferences: [{
+                kind: 'earned_obligation',
+                obligationId: obligation._id,
+                obligationKind: obligation.obligationKind,
+                status: 'materialized',
+                blueprintRevisionId: obligation.blueprintRevisionId,
+                objectiveId: obligation.objectiveId,
+                ...(obligation.assessmentOpportunityId ? { assessmentOpportunityId: obligation.assessmentOpportunityId } : {}),
+                ...(obligation.assignmentId ? { assignmentId: obligation.assignmentId } : {}),
+              }],
+            }))
+          }
+          continue
+        }
+        assertRemappedObligationWindow({
+          learningVoidId: learningVoid._id,
+          expectedGuardRevision,
+          obligation,
+          window: remappedSessionWindows.get(remappedSessionId),
+        })
+        const rebound = await materializeEarnedObligation(pilotCtx, {
+          userId,
+          obligationId: obligation._id,
+          studySessionId: remappedSessionId,
+          now,
+        })
+        expectedGuardRevision = rebound.guardRevision
+      }
     }
     if (plan.blueprintRevisionId) {
       const ordered = generationCandidates.sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || String(a.id).localeCompare(String(b.id))).slice(0, 2)
@@ -874,11 +1436,47 @@ const reflow = {
         })),
       })
     }
+    const nextReflowAuthority = resolveNextReflowAuthority({
+      guardActive,
+      hasUnopenedCheckShells: sessions.length !== inventory.length,
+      planRoot,
+      plan,
+      successorId,
+      learningVoidId: learningVoid._id,
+      expectedGuardRevision,
+    })
     await ctx.db.patch(plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
     await ctx.db.patch(planRoot._id, { activeRevisionId: successorId,
       ...conversionPatch,
-      reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId),
+      reflowAuthority: nextReflowAuthority,
       updatedAt: now })
+    if (guardActive) {
+      const pilotCtx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
+      const handoff = await recordRevisionHandoffReceipt(pilotCtx, {
+        userId,
+        learningVoidId: learningVoid._id,
+        command: 'plan_reflow',
+        idempotencyKeyHash: handoffKeyHash!,
+        requestDigest: handoffRequestDigest!,
+        expectedGuardRevision: expectedGuardRevision!,
+        ...(plan.blueprintRevisionId ? { previousBlueprintRevisionId: plan.blueprintRevisionId, nextBlueprintRevisionId: plan.blueprintRevisionId } : {}),
+        previousPlanRevisionId: plan._id,
+        nextPlanRevisionId: successorId,
+        ...(learningVoid.teachingExecutionRef ? { teachingEpochPin: learningVoid.teachingExecutionRef } : {}),
+        now,
+      })
+      if (handoff.status === 'conflict') {
+        throw new ConvexError(buildRevisionReplacementDeferredDecision({
+          learningVoidId: learningVoid._id,
+          replacementKind: 'plan_reflow',
+          guardRevision: expectedGuardRevision ?? null,
+          reasonCodes: [handoff.code],
+        }))
+      }
+      if (handoff.status === 'committed') {
+        await ctx.db.patch(successorId, { replacementGuardRevision: handoff.committedGuardRevision })
+      }
+    }
     await observePilotTodayRouteLoss(ctx, userId)
     const response = { successorPlanRevisionId: successorId, changedSessionIds: reflow.replacedSessionIds,
       preservedSessionIds: reflow.preservedSessionIds, recordRevision: 1 }
@@ -964,19 +1562,21 @@ export async function createPlanPreviewInTx(
   assertSchedulingPreferences(args.schedulingInput)
   const schedulingInput = await buildSchedulingInput(ctx, userId, blueprint, { ...args.schedulingInput, nowUtcMs: now, retainedReviews: [] })
   const result = scheduleStudyPlan(schedulingInput)
-  const existingPlans = await ctx.db.query('studyPlans').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoid._id)).take(2)
-  if (existingPlans.length > 0) throw new Error('Initial plan preview already exists; use editPlanPreview')
-  const plan = await planForVoid(ctx, userId, learningVoid._id, now, teachingExecutionRef)
-  const latest = await ctx.db.query('studyPlanRevisions').withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', plan._id)).order('desc').first()
-  const revision = (latest?.revision ?? 0) + 1
+  const resolvedRoot = await resolvePlanPreviewRoot(ctx, { userId, learningVoid, blueprint, now, teachingExecutionRef, guard })
+  if (resolvedRoot.unavailable) return null
+  const studyPlanId = resolvedRoot.studyPlanId!
+  const revision = resolvedRoot.revision!
   const id = await ctx.db.insert('studyPlanRevisions', {
-    userId, studyPlanId: plan._id, learningVoidId: learningVoid._id, revision, recordRevision: 1, status: 'draft',
+    userId, studyPlanId, learningVoidId: learningVoid._id, revision, recordRevision: 1, status: 'draft',
+    ...(resolvedRoot.parentRevisionId ? { parentRevisionId: resolvedRoot.parentRevisionId } : {}),
+    ...(resolvedRoot.progressionChangeReason ? { progressionChangeReason: resolvedRoot.progressionChangeReason } : {}),
+    ...(learningVoid.replacementGuardRevision !== undefined ? { replacementGuardRevision: learningVoid.replacementGuardRevision } : {}),
     blueprintRevisionId: blueprint._id, blueprintRecordRevision: blueprint.recordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION,
     timezone: schedulingInput.timezone, inputSnapshot: JSON.stringify(schedulingInput), resultSnapshot: JSON.stringify(result),
     feasibility: result.status, teachingExecutionRef, createdAt: now, updatedAt: now,
   })
   const response = { _id: id, status: 'draft' as const, revision, recordRevision: 1, feasibility: result.status, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, reasonCodes: result.reasonCodes }
-  await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: id, reasonCode: result.status === 'feasible' ? 'preview_feasible' : 'preview_infeasible', details: { schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: schedulingInput.timezone, offsetPolicy: 'placement_pinned', reasonCodes: result.reasonCodes }, nowUtcMs: now })
+  await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: id, reasonCode: result.status === 'feasible' ? 'preview_feasible' : 'preview_infeasible', details: { schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: schedulingInput.timezone, offsetPolicy: 'placement_pinned', reasonCodes: result.reasonCodes, ...(resolvedRoot.progressionChangeReason ? { progressionChangeReason: resolvedRoot.progressionChangeReason } : {}) }, nowUtcMs: now })
   await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'createPlanPreview', requestFingerprint, response, nowUtcMs: now, teachingExecutionRef })
   return response
 }
@@ -1033,7 +1633,10 @@ export async function editPlanPreviewInTx(
   await ctx.db.patch(source._id, { status: 'superseded', recordRevision: (source.recordRevision ?? 0) + 1, updatedAt: now })
   const id = await ctx.db.insert('studyPlanRevisions', {
     userId, studyPlanId: source.studyPlanId, learningVoidId: learningVoid._id, revision: source.revision + 1, recordRevision: 1, status: 'draft',
-    parentRevisionId: source._id, changeReason: args.changeReason, blueprintRevisionId: blueprint._id, blueprintRecordRevision: blueprint.recordRevision,
+    parentRevisionId: source._id, changeReason: args.changeReason,
+    ...(source.progressionChangeReason ? { progressionChangeReason: source.progressionChangeReason } : {}),
+    ...(learningVoid.replacementGuardRevision !== undefined ? { replacementGuardRevision: learningVoid.replacementGuardRevision } : {}),
+    blueprintRevisionId: blueprint._id, blueprintRecordRevision: blueprint.recordRevision,
     schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: schedulingInput.timezone, inputSnapshot: JSON.stringify(schedulingInput),
     resultSnapshot: JSON.stringify(result), feasibility: result.status, teachingExecutionRef, createdAt: now, updatedAt: now,
   })
@@ -1093,7 +1696,78 @@ export async function acceptPlanPreviewInTx(
   if (result.status !== 'feasible' || !Array.isArray(result.placements) || result.placements.length > MAX_SESSIONS) throw new Error('Plan preview result is invalid')
   const now = Date.now()
   if (result.placements.some(placement => placement.startUtcMs <= now)) throw new Error('Plan preview contains a past placement')
-  await ctx.db.patch(planRevision._id, { status: 'accepted', recordRevision: (planRevision.recordRevision ?? 0) + 1, acceptedAt: now, updatedAt: now })
+  let acceptedGuardRevision: number | undefined
+  if (isRevisionReplacementGuardActive(learningVoid)) {
+    const guardDecision = await assertRevisionReplacementQuiescent(ctx, {
+      userId,
+      learningVoidId: learningVoid._id,
+      replacementKind: 'plan_reflow',
+      activeBlueprintRevisionId: blueprint._id,
+      now,
+    })
+    acceptedGuardRevision = guardDecision.guardRevision
+    if (studyPlan.activeRevisionId && studyPlan.activeRevisionId !== planRevision._id) {
+      const previousPlan = await ctx.db.get(studyPlan.activeRevisionId)
+      if (previousPlan && previousPlan.userId === userId && previousPlan.learningVoidId === learningVoid._id) {
+        const handoffKeyHash = await hashRevisionHandoffIdempotencyKey('plan_reflow', args.idempotencyKey)
+        const handoffRequestDigest = await digestRevisionHandoffRequest({
+          command: 'plan_reflow',
+          learningVoidId: String(learningVoid._id),
+          studyPlanRevisionId: String(planRevision._id),
+          previousPlanRevisionId: String(previousPlan._id),
+          expectedVoidRevision: args.expectedVoidRevision,
+          expectedPlanRecordRevision: args.expectedPlanRecordRevision,
+        })
+        await retireUnstartedPlanAuthority(ctx, {
+          userId,
+          learningVoidId: learningVoid._id,
+          planRevision: previousPlan,
+          retirementStatus: 'cancelled',
+          reason: 'plan_reflow',
+          auditReasonCode: 'plan_superseded',
+          now,
+        })
+        await ctx.db.patch(previousPlan._id, { status: 'superseded', recordRevision: (previousPlan.recordRevision ?? 0) + 1, updatedAt: now })
+        const pilotCtx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
+        const handoff = await recordRevisionHandoffReceipt(pilotCtx, {
+          userId,
+          learningVoidId: learningVoid._id,
+          command: 'plan_reflow',
+          idempotencyKeyHash: handoffKeyHash,
+          requestDigest: handoffRequestDigest,
+          expectedGuardRevision: guardDecision.guardRevision,
+          ...(planRevision.blueprintRevisionId
+            ? {
+                previousBlueprintRevisionId: previousPlan.blueprintRevisionId ?? planRevision.blueprintRevisionId,
+                nextBlueprintRevisionId: planRevision.blueprintRevisionId,
+              }
+            : {}),
+          previousPlanRevisionId: previousPlan._id,
+          nextPlanRevisionId: planRevision._id,
+          teachingEpochPin: teachingExecutionRef,
+          now,
+        })
+        if (handoff.status === 'conflict') {
+          throw new ConvexError(buildRevisionReplacementDeferredDecision({
+            learningVoidId: learningVoid._id,
+            replacementKind: 'plan_reflow',
+            guardRevision: guardDecision.guardRevision,
+            reasonCodes: [handoff.code],
+          }))
+        }
+        acceptedGuardRevision = handoff.status === 'committed'
+          ? handoff.committedGuardRevision
+          : handoff.receipt.committedGuardRevision
+      }
+    }
+  }
+  await ctx.db.patch(planRevision._id, {
+    status: 'accepted',
+    recordRevision: (planRevision.recordRevision ?? 0) + 1,
+    ...(acceptedGuardRevision !== undefined ? { replacementGuardRevision: acceptedGuardRevision } : {}),
+    acceptedAt: now,
+    updatedAt: now,
+  })
   await ctx.db.patch(learningVoid._id, { status: 'scheduled', revision: learningVoid.revision + 1, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
   if (learningVoid.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [planRevision.studyPlanId], now)
   await ctx.db.patch(planRevision.studyPlanId, { activeRevisionId: planRevision._id, reflowAuthority: undefined, hasCarriedApplications: undefined, updatedAt: now })
@@ -1262,9 +1936,57 @@ export async function reflowFutureIncompleteInTx(
   })
   if (!decision.allowed || !('teachingExecutionRef' in decision.patch)) return null
   const teachingExecutionRef = decision.patch.teachingExecutionRef
+  const guardActive = isRevisionReplacementGuardActive(learningVoid)
+  let handoffKeyHash: string | undefined
+  let handoffRequestDigest: string | undefined
+  if (guardActive) {
+    handoffKeyHash = await hashRevisionHandoffIdempotencyKey('plan_reflow', args.idempotencyKey)
+    handoffRequestDigest = await digestRevisionHandoffRequest({
+      command: 'plan_reflow',
+      learningVoidId: String(learningVoid._id),
+      studyPlanRevisionId: String(plan._id),
+      expectedPlanRecordRevision: args.expectedPlanRecordRevision,
+    })
+    const handoffReplay = await readRevisionHandoffReceipt(ctx, {
+      userId,
+      learningVoidId: learningVoid._id,
+      command: 'plan_reflow',
+      idempotencyKeyHash: handoffKeyHash,
+      requestDigest: handoffRequestDigest,
+    })
+    if (handoffReplay.status === 'conflict') {
+      throw new Error('Idempotency key was already used for a different request')
+    }
+    if (handoffReplay.status === 'replay') {
+      const replayDecision = guard.resolveContinue({
+        rawRefs: [handoffReplay.receipt.teachingEpochPin],
+        pilotAllows: !hasStoredPilotScope(handoffReplay.receipt),
+      })
+      if (!replayDecision.allowed) return null
+      return {
+        ...(handoffReplay.receipt.nextPlanRevisionId ? { successorPlanRevisionId: handoffReplay.receipt.nextPlanRevisionId } : {}),
+        changedSessionIds: [],
+        preservedSessionIds: [],
+        recordRevision: 1,
+      }
+    }
+  }
   if (learningVoid.status === 'archived') throw new Error('Learning Void is archived')
   if (plan.recordRevision !== args.expectedPlanRecordRevision || !['accepted', 'active'].includes(plan.status)) throw new Error('Study-plan revision conflict')
   if (planRoot.activeRevisionId !== plan._id) throw new Error('Study-plan revision is not current')
+  let expectedGuardRevision: number | undefined
+  let activeObligations: Doc<'learnEarnedObligations'>[] = []
+  if (guardActive) {
+    const guardDecision = await assertRevisionReplacementQuiescent(ctx, {
+      userId,
+      learningVoidId: learningVoid._id,
+      replacementKind: 'plan_reflow',
+      activeBlueprintRevisionId: plan.blueprintRevisionId,
+      now,
+    })
+    expectedGuardRevision = guardDecision.guardRevision
+    activeObligations = await readActiveEarnedObligationsForReflow(ctx, userId, learningVoid, plan.blueprintRevisionId)
+  }
   const storedInput = readReflowSchedulingSnapshot(plan.inputSnapshot)
   if (!storedInput) return schedulingUnavailable
   await requireLearnActiveWorkPlan(ctx, userId, plan)
@@ -1275,14 +1997,25 @@ export async function reflowFutureIncompleteInTx(
     pilotAllows: inventory.every(session => !hasStoredPilotScope(session)),
   })
   if (!sessionDecision.allowed) return null
+  if (guardActive && inventory.some(session => session.status === 'in_progress')) {
+    throw new ConvexError(buildRevisionReplacementDeferredDecision({
+      learningVoidId: learningVoid._id,
+      replacementKind: 'plan_reflow',
+      guardRevision: expectedGuardRevision ?? null,
+      reasonCodes: ['active_in_progress_session'],
+    }))
+  }
   const sessions = inventory.filter(session => !isStoredDedicatedLearnCheck(session)
     && (session.status === 'completed' || !session.assessmentOpportunityId && !session.workPlanPinId))
+  const effectiveSchedulingInput = guardActive
+    ? mergeObligationRetainedReviews(storedInput, activeObligations)
+    : storedInput
   const validPriorities = new Set<SchedulingPriority>(['overdue_retained_review', 'prerequisite_remediation', 'due_review', 'new_learning', 'optional_enrichment'])
   const reflowResult = rescheduleStudySessions({
     version: 'learn-v2.session-reflow-input.v1',
     nowUtcMs: now,
-    schedulingInput: storedInput,
-    ...(sessions.length !== inventory.length ? { preserveAcceptedReviewTiming: true } : {}),
+    schedulingInput: effectiveSchedulingInput,
+    ...(guardActive || sessions.length !== inventory.length ? { preserveAcceptedReviewTiming: true } : {}),
     sessions: sessions.map((session, index) => {
       if (!session.placementId || !session.scheduledEndAt || !session.placementKind || !session.schedulingPriority || !validPriorities.has(session.schedulingPriority as SchedulingPriority)) {
         throw new Error('Study Session is missing its scheduling pin')
@@ -1290,21 +2023,41 @@ export async function reflowFutureIncompleteInTx(
       return { id: String(session._id), placementId: session.placementId, objectiveId: String(session.primaryObjectiveId), objectiveOrder: index, kind: session.placementKind, priority: session.schedulingPriority as SchedulingPriority, status: session.status, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt }
     }),
   })
+  const carriedStatuses = guardActive
+    ? new Set(['planned', 'ready', 'blocked', 'generation_failed', 'needs_reschedule'])
+    : new Set(['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', 'needs_reschedule'])
+  const carriedPreservedSessions = reflowResult.preservedSessionIds
+    .map(sessionId => sessions.find(row => String(row._id) === sessionId))
+    .filter((session): session is Doc<'studySessions'> =>
+      session !== undefined && session.scheduledEndAt !== undefined && session.scheduledEndAt > now && carriedStatuses.has(session.status))
+  if (guardActive && reflowResult.replacedSessionIds.length + carriedPreservedSessions.length > MAX_SESSIONS) {
+    throw new ConvexError(buildRevisionReplacementDeferredDecision({
+      learningVoidId: learningVoid._id,
+      replacementKind: 'plan_reflow',
+      guardRevision: expectedGuardRevision ?? null,
+      reasonCodes: ['session_inventory_overflow'],
+    }))
+  }
+  const retiredSessionIds = new Set<Id<'studySessions'>>()
   for (const sessionId of reflowResult.replacedSessionIds) {
     const session = sessions.find(row => String(row._id) === sessionId)
     if (!session) throw new Error('Reflow session disappeared')
     if (session.status !== 'missed') await patchLearnSession(ctx, session, { status: 'needs_reschedule', revision: session.revision + 1, auditReasonCode: 'future_incomplete_reflow' })
+    retiredSessionIds.add(session._id)
     await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: plan._id, studySessionId: session._id, reasonCode: session.status === 'missed' ? 'missed_session_replacement' : 'future_incomplete_reflow', details: { priorStatus: session.status, scheduledStartAt: session.scheduledStartAt }, nowUtcMs: now })
   }
   const successorId = await ctx.db.insert('studyPlanRevisions', {
     userId, studyPlanId: plan.studyPlanId, learningVoidId: learningVoid._id, revision: plan.revision + 1, recordRevision: 1,
     status: 'accepted', parentRevisionId: plan._id, changeReason: 'future_incomplete_reflow',
+    ...(expectedGuardRevision !== undefined ? { replacementGuardRevision: expectedGuardRevision } : {}),
     blueprintRevisionId: plan.blueprintRevisionId, blueprintRecordRevision: plan.blueprintRecordRevision,
-    schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: storedInput.timezone,
-    inputSnapshot: JSON.stringify({ ...storedInput, nowUtcMs: now }), resultSnapshot: JSON.stringify(reflowResult),
+    schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: effectiveSchedulingInput.timezone,
+    inputSnapshot: JSON.stringify({ ...effectiveSchedulingInput, nowUtcMs: now }), resultSnapshot: JSON.stringify(reflowResult),
     feasibility: 'feasible', teachingExecutionRef, createdAt: now, acceptedAt: now, updatedAt: now,
   })
   const generationCandidates: Array<{ id: Id<'studySessions'>, objectiveId: Id<'learnObjectives'>, revision: number, scheduledStartAt: number }> = []
+  const sessionIdRemap = new Map<Id<'studySessions'>, Id<'studySessions'>>()
+  const remappedSessionWindows = new Map<Id<'studySessions'>, { startAt: number, endAt: number }>()
   for (const sessionId of reflowResult.replacedSessionIds) {
     const session = sessions.find(row => String(row._id) === sessionId)
     if (!session) throw new Error('Reflow session disappeared')
@@ -1313,27 +2066,94 @@ export async function reflowFutureIncompleteInTx(
     const successorSessionId = await ctx.db.insert('studySessions', {
       userId, studyPlanRevisionId: successorId, primaryObjectiveId: session.primaryObjectiveId, placementId: placement.id,
       status: 'planned', revision: 1, scheduledStartAt: placement.startUtcMs, scheduledEndAt: placement.endUtcMs,
-      timezone: storedInput.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind,
+      timezone: effectiveSchedulingInput.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind,
       schedulingPriority: placement.priority, schedulerVersion: LEARN_V2_SCHEDULER_VERSION,
       auditReasonCode: 'future_incomplete_reflow', teachingExecutionRef,
+      ...preservedProgressionSessionFields(session),
     })
+    sessionIdRemap.set(session._id, successorSessionId)
+    remappedSessionWindows.set(successorSessionId, { startAt: placement.startUtcMs, endAt: placement.endUtcMs })
     generationCandidates.push({ id: successorSessionId, objectiveId: session.primaryObjectiveId, revision: 1, scheduledStartAt: placement.startUtcMs })
   }
-  const carriedStatuses = new Set(['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', 'needs_reschedule'])
-  for (const sessionId of reflowResult.preservedSessionIds) {
-    const session = sessions.find(row => String(row._id) === sessionId)
-    if (!session || session.scheduledEndAt === undefined || session.scheduledEndAt <= now || !carriedStatuses.has(session.status)) continue
+  for (const session of carriedPreservedSessions) {
+    const retainedBlock = LEARN_MEASUREMENT_CAPABILITIES.responses && session.status === 'blocked'
+      && session.assessmentPurpose === 'retained_transfer' && !session.assessmentOpportunityId
     const successorSessionId = await ctx.db.insert('studySessions', {
       userId, studyPlanRevisionId: successorId, primaryObjectiveId: session.primaryObjectiveId, placementId: session.placementId,
       status: session.status === 'ready' ? 'planned' : session.status, revision: session.status === 'ready' ? 1 : session.revision,
       scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt, timezone: session.timezone,
       offsetMinutes: session.offsetMinutes, placementKind: session.placementKind, schedulingPriority: session.schedulingPriority,
       schedulerVersion: session.schedulerVersion,
-      auditReasonCode: session.status === 'ready' ? 'ready_content_regeneration_required' : 'preserved_during_reflow',
+      auditReasonCode: session.status === 'ready' ? 'ready_content_regeneration_required' : retainedBlock ? session.auditReasonCode : 'preserved_during_reflow',
+      ...(retainedBlock ? { assessmentPurpose: session.assessmentPurpose } : {}),
+      ...preservedProgressionSessionFields(session),
       teachingExecutionRef,
     })
+    sessionIdRemap.set(session._id, successorSessionId)
+    remappedSessionWindows.set(successorSessionId, { startAt: session.scheduledStartAt, endAt: session.scheduledEndAt ?? session.scheduledStartAt })
+    if (guardActive) {
+      await patchLearnSession(ctx, session, { status: 'cancelled', revision: session.revision + 1, auditReasonCode: 'plan_superseded' })
+      retiredSessionIds.add(session._id)
+    }
     if (session.status === 'ready' || session.status === 'planned') {
       generationCandidates.push({ id: successorSessionId, objectiveId: session.primaryObjectiveId, revision: session.status === 'ready' ? 1 : session.revision, scheduledStartAt: session.scheduledStartAt })
+    }
+  }
+  if (guardActive) {
+    const supersededSessionIds = new Set(sessions.map(session => session._id))
+    for (const session of sessions) {
+      if (retiredSessionIds.has(session._id)) continue
+      if (!carriedStatuses.has(session.status)) continue
+      await patchLearnSession(ctx, session, { status: 'cancelled', revision: session.revision + 1, auditReasonCode: 'plan_superseded' })
+      retiredSessionIds.add(session._id)
+    }
+    await fenceSessionContentGenerationJobs(ctx, {
+      userId,
+      learningVoidId: learningVoid._id,
+      blueprintRevisionId: plan.blueprintRevisionId,
+      studyPlanRevisionId: plan._id,
+      retiredSessionIds,
+      reason: 'plan_reflow',
+      now,
+    })
+    const pilotCtx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
+    for (const obligation of activeObligations) {
+      if (obligation.status !== 'materialized' || !obligation.studySessionId) continue
+      const remappedSessionId = sessionIdRemap.get(obligation.studySessionId)
+      if (!remappedSessionId) {
+        if (supersededSessionIds.has(obligation.studySessionId)) {
+          throw new ConvexError(buildRevisionReplacementDeferredDecision({
+            learningVoidId: learningVoid._id,
+            replacementKind: 'plan_reflow',
+            guardRevision: expectedGuardRevision ?? null,
+            reasonCodes: ['obligation_remapping_unavailable'],
+            blockingReferences: [{
+              kind: 'earned_obligation',
+              obligationId: obligation._id,
+              obligationKind: obligation.obligationKind,
+              status: 'materialized',
+              blueprintRevisionId: obligation.blueprintRevisionId,
+              objectiveId: obligation.objectiveId,
+              ...(obligation.assessmentOpportunityId ? { assessmentOpportunityId: obligation.assessmentOpportunityId } : {}),
+              ...(obligation.assignmentId ? { assignmentId: obligation.assignmentId } : {}),
+            }],
+          }))
+        }
+        continue
+      }
+      assertRemappedObligationWindow({
+        learningVoidId: learningVoid._id,
+        expectedGuardRevision,
+        obligation,
+        window: remappedSessionWindows.get(remappedSessionId),
+      })
+      const rebound = await materializeEarnedObligation(pilotCtx, {
+        userId,
+        obligationId: obligation._id,
+        studySessionId: remappedSessionId,
+        now,
+      })
+      expectedGuardRevision = rebound.guardRevision
     }
   }
   if (plan.blueprintRevisionId) {
@@ -1355,12 +2175,48 @@ export async function reflowFutureIncompleteInTx(
       })),
     })
   }
+  const nextReflowAuthority = resolveNextReflowAuthority({
+    guardActive,
+    hasUnopenedCheckShells: sessions.length !== inventory.length,
+    planRoot,
+    plan,
+    successorId,
+    learningVoidId: learningVoid._id,
+    expectedGuardRevision,
+  })
   await ctx.db.patch(plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
   await ctx.db.patch(planRoot._id, {
     activeRevisionId: successorId,
-    reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId),
+    reflowAuthority: nextReflowAuthority,
     updatedAt: now,
   })
+  if (guardActive) {
+    const pilotCtx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
+    const handoff = await recordRevisionHandoffReceipt(pilotCtx, {
+      userId,
+      learningVoidId: learningVoid._id,
+      command: 'plan_reflow',
+      idempotencyKeyHash: handoffKeyHash!,
+      requestDigest: handoffRequestDigest!,
+      expectedGuardRevision: expectedGuardRevision!,
+      ...(plan.blueprintRevisionId ? { previousBlueprintRevisionId: plan.blueprintRevisionId, nextBlueprintRevisionId: plan.blueprintRevisionId } : {}),
+      previousPlanRevisionId: plan._id,
+      nextPlanRevisionId: successorId,
+      teachingEpochPin: teachingExecutionRef,
+      now,
+    })
+    if (handoff.status === 'conflict') {
+      throw new ConvexError(buildRevisionReplacementDeferredDecision({
+        learningVoidId: learningVoid._id,
+        replacementKind: 'plan_reflow',
+        guardRevision: expectedGuardRevision ?? null,
+        reasonCodes: [handoff.code],
+      }))
+    }
+    if (handoff.status === 'committed') {
+      await ctx.db.patch(successorId, { replacementGuardRevision: handoff.committedGuardRevision })
+    }
+  }
   const response = {
     successorPlanRevisionId: successorId,
     changedSessionIds: reflowResult.replacedSessionIds,
