@@ -1,0 +1,658 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
+import { flushPromises } from '@vue/test-utils'
+import { ref } from 'vue'
+import { getFunctionName } from 'convex/server'
+import {
+  LEARN_V2_PREREQUISITE_LIMITS,
+  LEARN_V2_PREREQUISITE_READINESS_VERSION,
+} from '#shared/learn-v2-prerequisites'
+import {
+  parsePrerequisiteRecoveryModel,
+  safePrerequisiteRecoveryHref,
+  type PrerequisiteSkipAheadController,
+} from '~/components/learn/prerequisite-recovery-model'
+import { FIXTURE_IDS, buildAllTeachingApiFixtures } from '../../fixtures/learn-v2-teaching-contracts'
+
+const isOnline = ref(true)
+
+mockNuxtImport('useOnlineStatus', () => () => ({ isOnline }))
+mockNuxtImport('useConvexMutation', () => () => ({ mutate: vi.fn() }))
+mockNuxtImport('useConvexAction', () => () => ({ mutate: vi.fn() }))
+mockNuxtImport('useConvexQuery', () => (reference: unknown) => {
+  const name = getFunctionName(reference as never) ?? ''
+  return name.includes('getSessionContent')
+    ? { data: ref(null), error: ref(null), refresh: vi.fn() }
+    : { data: ref(null), error: ref(null), refresh: vi.fn() }
+})
+
+let PrerequisiteRecovery: typeof import('~/components/learn/PrerequisiteRecovery.vue')['default']
+let TodaySession: typeof import('~/components/learn-v2/TodaySession.vue')['default']
+let ReadySessionCanvas: typeof import('~/components/learn-adaptive/ReadySessionCanvas.vue')['default']
+
+beforeAll(async () => {
+  PrerequisiteRecovery = (await import('~/components/learn/PrerequisiteRecovery.vue')).default
+  TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+  ReadySessionCanvas = (await import('~/components/learn-adaptive/ReadySessionCanvas.vue')).default
+})
+
+const makeBlockedD5Payload = (
+  blockers: Array<{
+    objectiveId: string
+    state: 'unseen' | 'learning' | 'guided' | 'independent' | 'retained' | 'needs_review' | 'blocked' | 'provisionally_known'
+    reason: 'state_insufficient' | 'proof_unavailable' | 'evidence_unavailable'
+  }>,
+) => ({
+  status: 'blocked' as const,
+  code: 'prerequisites_not_ready' as const,
+  predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+  studySessionId: 'study_session_d16_1',
+  blueprintRevisionId: 'blueprint_rev_d16_1',
+  blockingPrerequisites: blockers,
+  canRetryGeneration: false as const,
+})
+
+describe('prerequisite-recovery-model', () => {
+  it('validates relative hrefs strictly and rejects unsafe or external schemes to null', () => {
+    expect(safePrerequisiteRecoveryHref('/app/learn/void-1/session-2')).toBe('/app/learn/void-1/session-2')
+    expect(safePrerequisiteRecoveryHref('/app/learn?tab=sources#section-1')).toBe('/app/learn?tab=sources#section-1')
+    expect(safePrerequisiteRecoveryHref('javascript:alert(1)')).toBeNull()
+    expect(safePrerequisiteRecoveryHref('data:text/html,<script>alert(1)</script>')).toBeNull()
+    expect(safePrerequisiteRecoveryHref('https://evil.example/app/learn')).toBeNull()
+    expect(safePrerequisiteRecoveryHref('//evil.example/app/learn')).toBeNull()
+    expect(safePrerequisiteRecoveryHref('/\\evil.example/app/learn')).toBeNull()
+    expect(safePrerequisiteRecoveryHref('/app/learn/../../etc/passwd')).toBeNull()
+    expect(safePrerequisiteRecoveryHref('/app/learn/%2f..')).toBeNull()
+    expect(safePrerequisiteRecoveryHref('/app/learn\nInjected')).toBeNull()
+    expect(safePrerequisiteRecoveryHref('app/learn')).toBeNull()
+    expect(safePrerequisiteRecoveryHref('')).toBeNull()
+    expect(safePrerequisiteRecoveryHref(null)).toBeNull()
+  })
+
+  it('preserves exact server order, bounds blockers to D5 limit, and never leaks raw IDs or internal codes', () => {
+    const serverOrder = [
+      { objectiveId: 'obj_z_last_alpha', state: 'needs_review' as const, reason: 'state_insufficient' as const },
+      { objectiveId: 'obj_a_first_alpha', state: 'learning' as const, reason: 'state_insufficient' as const },
+      { objectiveId: 'obj_m_mid_alpha', state: 'independent' as const, reason: 'proof_unavailable' as const },
+    ]
+    const parsed = parsePrerequisiteRecoveryModel({
+      host: 'today',
+      payload: makeBlockedD5Payload(serverOrder),
+      objectiveTitles: {
+        obj_z_last_alpha: 'Explain what randomisation protects a trial against',
+        obj_a_first_alpha: 'Explain relative and absolute risk',
+        // Deliberately omit obj_m_mid_alpha title so we verify no raw objectiveId leaks.
+      },
+      studyTargets: {
+        obj_z_last_alpha: '/app/learn/void-1/session-rand',
+        obj_a_first_alpha: 'javascript:alert(1)',
+      },
+    })
+
+    expect(parsed.kind).toBe('blocked')
+    if (parsed.kind !== 'blocked') return
+    expect(parsed.blockers.map(item => item.objectiveId)).toEqual([
+      'obj_z_last_alpha',
+      'obj_a_first_alpha',
+      'obj_m_mid_alpha',
+    ])
+    expect(parsed.blockers[0]!.stateLabel).toBe('Slipped in your last check.')
+    expect(parsed.blockers[0]!.studyHref).toBe('/app/learn/void-1/session-rand')
+    expect(parsed.blockers[0]!.canStudy).toBe(true)
+    expect(parsed.blockers[0]!.canCheck).toBe(false)
+    expect(parsed.blockers[1]!.stateLabel).toBe('Not shown on your own yet.')
+    expect(parsed.blockers[1]!.studyHref).toBeNull()
+    expect(parsed.blockers[1]!.canStudy).toBe(false)
+    expect(parsed.blockers[2]!.title).not.toContain('obj_m_mid_alpha')
+    expect(parsed.blockers[2]!.title).toBe('Earlier topic 3')
+
+    // Bounds check: overflow array is capped at D5 maximumAncestors
+    const oversized = Array.from({ length: LEARN_V2_PREREQUISITE_LIMITS.maximumAncestors + 5 }, (_, index) => ({
+      objectiveId: `obj_${index}`,
+      state: 'unseen' as const,
+      reason: 'state_insufficient' as const,
+    }))
+    const bounded = parsePrerequisiteRecoveryModel({
+      host: 'today',
+      payload: {
+        status: 'blocked',
+        code: 'prerequisites_not_ready',
+        blockingPrerequisites: oversized,
+      },
+    })
+    expect(bounded.kind).toBe('blocked')
+    if (bounded.kind === 'blocked') {
+      expect(bounded.blockers).toHaveLength(LEARN_V2_PREREQUISITE_LIMITS.maximumAncestors)
+    }
+  })
+
+  it('keeps already-admitted pinned work resumable even if blockers are present', () => {
+    const parsed = parsePrerequisiteRecoveryModel({
+      host: 'today',
+      payload: {
+        alreadyAdmitted: true,
+        sessionTitle: 'Interpret a hazard ratio',
+        resumeHref: '/app/learn/void-1/session-active',
+        admission: makeBlockedD5Payload([
+          { objectiveId: 'obj_1', state: 'needs_review', reason: 'state_insufficient' },
+        ]),
+      },
+    })
+    expect(parsed.kind).toBe('already_admitted')
+    if (parsed.kind === 'already_admitted') {
+      expect(parsed.resumeHref).toBe('/app/learn/void-1/session-active')
+      expect(parsed.canResume).toBe(true)
+    }
+  })
+
+  it('maps D5 admission block codes to stale_conflict, source_loss, and read_error fail-closed states', () => {
+    const stale = parsePrerequisiteRecoveryModel({
+      host: 'today',
+      payload: {
+        status: 'blocked',
+        code: 'stale_brief_input',
+        predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+        studySessionId: 'study_session_1',
+        blueprintRevisionId: 'blueprint_rev_1',
+        blockingPrerequisites: [],
+        staleReasonCodes: ['source_dependency_changed'],
+        canRetryGeneration: false,
+      },
+    })
+    expect(stale.kind).toBe('stale_conflict')
+
+    const sourceLoss = parsePrerequisiteRecoveryModel({
+      host: 'today',
+      payload: {
+        status: 'blocked',
+        code: 'admission_authority_invalid',
+        predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+        studySessionId: 'study_session_1',
+        blueprintRevisionId: 'blueprint_rev_1',
+        blockingPrerequisites: [],
+        authorityReasonCodes: ['own_evidence_unavailable'],
+        canRetryGeneration: false,
+      },
+    })
+    expect(sourceLoss.kind).toBe('source_loss')
+
+    const graphInvalid = parsePrerequisiteRecoveryModel({
+      host: 'today',
+      payload: {
+        status: 'blocked',
+        code: 'prerequisite_graph_invalid',
+        predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+        studySessionId: 'study_session_1',
+        blueprintRevisionId: 'blueprint_rev_1',
+        blockingPrerequisites: [],
+        graphReasonCodes: ['cycle_detected'],
+        canRetryGeneration: false,
+      },
+    })
+    expect(graphInvalid.kind).toBe('read_error')
+  })
+})
+
+describe('PrerequisiteRecovery.vue', () => {
+  beforeEach(() => {
+    isOnline.value = true
+    vi.useRealTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('fails closed when no authorized skip-ahead controller or study target is provided', async () => {
+    const wrapper = await mountSuspended(PrerequisiteRecovery, {
+      props: {
+        host: 'today',
+        sessionTitle: 'Interpret a hazard ratio and its confidence interval',
+        voidTitle: 'Read and interpret clinical trial results',
+        estimatedMinutes: 25,
+        payload: makeBlockedD5Payload([
+          { objectiveId: 'obj_ci_99', state: 'needs_review', reason: 'state_insufficient' },
+        ]),
+        objectiveTitles: { obj_ci_99: 'Read a confidence interval' },
+        studyTargets: { obj_ci_99: 'https://evil.example/session' },
+      },
+      attachTo: document.body,
+    })
+
+    expect(wrapper.get('[data-testid="prerequisite-recovery-caption"]').text()).toBe('Next topic to review')
+    expect(wrapper.get('[data-testid="prerequisite-recovery-lead-title"]').text()).toBe('Read a confidence interval')
+    expect(wrapper.get('[data-testid="prerequisite-recovery-lead-reason"]').text()).toBe(
+      'Today’s session builds on this, and it slipped in your last check.',
+    )
+    expect(wrapper.find('[data-testid="prerequisite-recovery-study-lead"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="prerequisite-recovery-check-lead"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('obj_ci_99')
+    expect(wrapper.text()).not.toContain('state_insufficient')
+    expect(wrapper.text()).not.toContain('needs_review')
+    expect(wrapper.text()).not.toContain('prerequisites_not_ready')
+    wrapper.unmount()
+  })
+
+  it('renders multi-blocker count, See all dialog in exact server order, scoped errors, and focus restoration', async () => {
+    const onStudy = vi.fn().mockRejectedValueOnce(new Error('network'))
+    const wrapper = await mountSuspended(PrerequisiteRecovery, {
+      props: {
+        host: 'today',
+        sessionTitle: 'Interpret a hazard ratio and its confidence interval',
+        payload: makeBlockedD5Payload([
+          { objectiveId: 'obj_rand', state: 'needs_review', reason: 'state_insufficient' },
+          { objectiveId: 'obj_risk', state: 'learning', reason: 'state_insufficient' },
+          { objectiveId: 'obj_ci', state: 'needs_review', reason: 'state_insufficient' },
+        ]),
+        objectiveTitles: {
+          obj_rand: 'Explain what randomisation protects a trial against',
+          obj_risk: 'Explain relative and absolute risk',
+          obj_ci: 'Read a confidence interval',
+        },
+        throughTitles: {
+          obj_rand: 'relative and absolute risk',
+        },
+        onStudyPrerequisite: onStudy,
+      },
+      attachTo: document.body,
+    })
+
+    expect(wrapper.get('[data-testid="prerequisite-recovery-caption"]').text()).toBe('Next topic to review · 1 of 3')
+    expect(wrapper.get('[data-testid="prerequisite-recovery-see-all-row"]').text()).toContain(
+      'Start with this one. You can do the other 2 in any order.',
+    )
+
+    const seeAllButton = wrapper.get('[data-testid="prerequisite-recovery-see-all"]')
+    ;(seeAllButton.element as HTMLButtonElement).focus()
+    await seeAllButton.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="prerequisite-see-all-dialog"]').attributes('role')).toBe('dialog')
+    expect(wrapper.get('[data-testid="prerequisite-see-all-item-0"]').text()).toContain('Up next. Slipped in your last check.')
+    expect(wrapper.get('[data-testid="prerequisite-see-all-item-1"]').text()).toContain('Explain relative and absolute risk')
+    expect(wrapper.get('[data-testid="prerequisite-see-all-item-2"]').text()).toContain('Read a confidence interval')
+
+    // Trigger failing row action inside dialog: error must stay scoped inside dialog and never bleed onto card
+    const rowStudy = wrapper.get('[data-testid="prerequisite-see-all-study-1"]')
+    ;(rowStudy.element as HTMLButtonElement).focus()
+    await rowStudy.trigger('click')
+    await flushPromises()
+
+    expect(onStudy).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="prerequisite-see-all-error"]').attributes('role')).toBe('alert')
+    expect(wrapper.find('[data-testid="prerequisite-recovery-card-error"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="prerequisite-see-all-dialog"]').element.contains(document.activeElement)).toBe(true)
+
+    // Close dialog via Done: dialog error clears and focus restores to See all trigger
+    await wrapper.get('[data-testid="prerequisite-see-all-done"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="prerequisite-see-all-dialog"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="prerequisite-recovery-card-error"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(seeAllButton.element)
+
+    // Re-open dialog: previous error stays cleared
+    await seeAllButton.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="prerequisite-see-all-error"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('offers ONLY Review sources on evidence_unavailable and never offers a check', async () => {
+    const controller: PrerequisiteSkipAheadController = {
+      authorized: true,
+      loadQuestion: vi.fn(),
+      submitCheck: vi.fn(),
+    }
+    const onReviewSources = vi.fn()
+    const wrapper = await mountSuspended(PrerequisiteRecovery, {
+      props: {
+        host: 'today',
+        payload: makeBlockedD5Payload([
+          { objectiveId: 'obj_ci', state: 'independent', reason: 'evidence_unavailable' },
+        ]),
+        objectiveTitles: { obj_ci: 'Read a confidence interval' },
+        skipAheadCheck: controller,
+        onReviewSources,
+      },
+      attachTo: document.body,
+    })
+
+    expect(wrapper.get('[data-testid="prerequisite-recovery-lead-reason"]').text()).toContain('removed from your Void')
+    expect(wrapper.get('[data-testid="prerequisite-recovery-review-sources"]').text()).toContain('Review sources')
+    expect(wrapper.find('[data-testid="prerequisite-recovery-check-lead"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="prerequisite-recovery-study-lead"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="prerequisite-recovery-lock-line"]').text()).toBe(
+      'Today’s session opens once this has a source again.',
+    )
+
+    await wrapper.get('[data-testid="prerequisite-recovery-review-sources"]').trigger('click')
+    await flushPromises()
+    expect(onReviewSources).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('runs the full authorized skip-ahead check flow including pending, retryable, unconfirmed, pass-to-next, pass-to-ready, and fail states', async () => {
+    const loadQuestion = vi.fn().mockImplementation((objectiveId: string) => ({
+      objectiveId,
+      checkId: `chk_${objectiveId}`,
+      prompt: `Explain ${objectiveId === 'obj_1' ? 'randomisation' : 'confidence intervals'} in your own words.`,
+    }))
+    const submitCheck = vi.fn()
+      // 1st submit on obj_1 -> retryable failure
+      .mockResolvedValueOnce({
+        status: 'retryable_failure',
+        submissionId: 'sub_1',
+        savedWhenLabel: 'Tuesday',
+      })
+      // 2nd submit on obj_2 -> failed ("Not yet")
+      .mockResolvedValueOnce({
+        status: 'failed',
+        submissionId: 'sub_2',
+        feedback: 'The interval gives a range of likely effects, not certainty.',
+        sourceLine: 'Source 1 · Trial statistics primer',
+      })
+    const retryResult = vi.fn()
+      // Retry saved sub_1 -> passed with remaining blocker obj_2
+      .mockResolvedValueOnce({
+        status: 'passed',
+        submissionId: 'sub_1',
+        nextBlock: makeBlockedD5Payload([
+          { objectiveId: 'obj_2', state: 'learning', reason: 'state_insufficient' },
+        ]),
+      })
+
+    const controller: PrerequisiteSkipAheadController = {
+      authorized: true,
+      loadQuestion,
+      submitCheck,
+      retryResult,
+    }
+
+    const wrapper = await mountSuspended(PrerequisiteRecovery, {
+      props: {
+        host: 'today',
+        sessionTitle: 'Interpret a hazard ratio and its confidence interval',
+        payload: makeBlockedD5Payload([
+          { objectiveId: 'obj_1', state: 'needs_review', reason: 'state_insufficient' },
+          { objectiveId: 'obj_2', state: 'learning', reason: 'state_insufficient' },
+        ]),
+        objectiveTitles: {
+          obj_1: 'Randomisation',
+          obj_2: 'Read a confidence interval',
+        },
+        studyTargets: {
+          obj_1: '/app/learn/void-1/rand',
+          obj_2: '/app/learn/void-1/ci',
+        },
+        skipAheadCheck: controller,
+      },
+      attachTo: document.body,
+    })
+
+    // Start check on obj_1
+    await wrapper.get('[data-testid="prerequisite-recovery-check-lead"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="prerequisite-check-card"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="prerequisite-check-answer"]').classes()).toContain('field-sizing-content')
+    expect(wrapper.text()).toContain('How sure are you of this answer?')
+    expect(wrapper.text()).toContain('1 · Not sure')
+    expect(wrapper.text()).toContain('5 · Very sure')
+
+    // Blank submission validates locally and does not call submitCheck
+    await wrapper.get('[data-testid="prerequisite-check-submit"]').trigger('click')
+    expect(wrapper.get('[data-testid="prerequisite-check-validation-error"]').text()).toContain('Write your answer')
+    expect(submitCheck).not.toHaveBeenCalled()
+
+    // Answer without confidence validates locally
+    await wrapper.get('[data-testid="prerequisite-check-answer"]').setValue('Randomisation balances known and unknown confounders.')
+    await wrapper.get('[data-testid="prerequisite-check-submit"]').trigger('click')
+    expect(wrapper.get('[data-testid="prerequisite-check-validation-error"]').text()).toContain('Choose how sure')
+    expect(submitCheck).not.toHaveBeenCalled()
+
+    // Select confidence 4 and submit -> retryable failure
+    await wrapper.get('[data-testid="prerequisite-check-confidence-4"]').trigger('change')
+    await wrapper.get('[data-testid="prerequisite-check-submit"]').trigger('click')
+    await flushPromises()
+    expect(submitCheck).toHaveBeenCalledTimes(1)
+    expect(submitCheck.mock.calls[0]![0]).toMatchObject({
+      objectiveId: 'obj_1',
+      checkId: 'chk_obj_1',
+      confidence: 4,
+    })
+    // Never emits skip/bypass booleans
+    expect('skip' in submitCheck.mock.calls[0]![0]).toBe(false)
+    expect('bypass' in submitCheck.mock.calls[0]![0]).toBe(false)
+    expect(wrapper.get('[data-testid="prerequisite-check-retryable"]').text()).toContain('The result is taking longer than usual')
+
+    // Retry saved result -> passes obj_1 and moves automatically to obj_2 (State 7)
+    await wrapper.get('[data-testid="prerequisite-check-retry-result"]').trigger('click')
+    await flushPromises()
+    expect(retryResult).toHaveBeenCalledWith({ objectiveId: 'obj_1', submissionId: 'sub_1' })
+    expect(wrapper.get('[data-testid="prerequisite-recovery-passed-banner"]').text()).toContain('Randomisation held in today’s check.')
+    expect(wrapper.get('[data-testid="prerequisite-recovery-caption"]').text()).toBe('Next topic to review · 2 of 2')
+    expect(wrapper.get('[data-testid="prerequisite-recovery-lead-title"]').text()).toBe('Read a confidence interval')
+
+    // Check obj_2 -> fails ("Not yet", State 8)
+    await wrapper.get('[data-testid="prerequisite-recovery-check-lead"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="prerequisite-check-answer"]').setValue('It works for 82% of patients.')
+    await wrapper.get('[data-testid="prerequisite-check-confidence-2"]').trigger('change')
+    await wrapper.get('[data-testid="prerequisite-check-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="prerequisite-check-failed"]').text()).toContain('Not yet')
+    expect(wrapper.get('[data-testid="prerequisite-check-failed"]').text()).toContain('range of likely effects')
+    expect(wrapper.get('[data-testid="prerequisite-recovery-study-lead"]').attributes('href')).toBe('/app/learn/void-1/ci')
+    expect(wrapper.find('[data-testid="prerequisite-recovery-check-lead"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('handles pending, unconfirmed, and passed-ready check outcomes without client-inferred readiness', async () => {
+    const onStartSession = vi.fn()
+    const submitCheck = vi.fn()
+      .mockResolvedValueOnce({ status: 'pending', submissionId: 'sub_p', savedWhenLabel: 'Monday' })
+    const retryResult = vi.fn()
+      .mockResolvedValueOnce({ status: 'unconfirmed', submissionId: 'sub_p', recheckAtLabel: 'Friday at 9:00' })
+    const controller: PrerequisiteSkipAheadController = {
+      authorized: true,
+      loadQuestion: objectiveId => ({ objectiveId, checkId: 'chk_1', prompt: 'Explain the interval.' }),
+      submitCheck,
+      retryResult,
+    }
+
+    const wrapper = await mountSuspended(PrerequisiteRecovery, {
+      props: {
+        host: 'canvas',
+        payload: makeBlockedD5Payload([{ objectiveId: 'obj_1', state: 'needs_review', reason: 'state_insufficient' }]),
+        objectiveTitles: { obj_1: 'Read a confidence interval' },
+        skipAheadCheck: controller,
+        onStartSession,
+      },
+      attachTo: document.body,
+    })
+
+    await wrapper.get('[data-testid="prerequisite-recovery-check-lead"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="prerequisite-check-answer"]').setValue('Range of plausible effects.')
+    await wrapper.get('[data-testid="prerequisite-check-confidence-5"]').trigger('change')
+    await wrapper.get('[data-testid="prerequisite-check-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="prerequisite-check-pending"]').text()).toContain('Your answer from Monday is saved')
+    expect(wrapper.get('[data-testid="prerequisite-check-pending"]').text()).toContain('Its result isn’t in yet.')
+
+    await wrapper.get('[data-testid="prerequisite-check-retry-result"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="prerequisite-check-unconfirmed"]').text()).toContain('Budds couldn’t confirm your result')
+    expect(wrapper.get('[data-testid="prerequisite-check-unconfirmed"]').text()).toContain('Look again Friday at 9:00.')
+    expect(wrapper.find('[data-testid="prerequisite-check-retry-result"]').exists()).toBe(false)
+    wrapper.unmount()
+
+    // Separate passed-ready flow -> calls onStartSession (asks server again)
+    const readyController: PrerequisiteSkipAheadController = {
+      authorized: true,
+      loadQuestion: objectiveId => ({ objectiveId, checkId: 'chk_2', prompt: 'Explain the interval.' }),
+      submitCheck: vi.fn().mockResolvedValue({
+        status: 'passed',
+        submissionId: 'sub_ok',
+        feedback: 'You read the interval as a range of likely effects.',
+        admissionReady: true,
+        readySummary: 'Six short parts on hazard ratios.',
+      }),
+    }
+    const readyWrapper = await mountSuspended(PrerequisiteRecovery, {
+      props: {
+        host: 'today',
+        payload: makeBlockedD5Payload([{ objectiveId: 'obj_1', state: 'needs_review', reason: 'state_insufficient' }]),
+        objectiveTitles: { obj_1: 'Read a confidence interval' },
+        skipAheadCheck: readyController,
+        onStartSession,
+      },
+      attachTo: document.body,
+    })
+    await readyWrapper.get('[data-testid="prerequisite-recovery-check-lead"]').trigger('click')
+    await flushPromises()
+    await readyWrapper.get('[data-testid="prerequisite-check-answer"]').setValue('Interval stays below 1.')
+    await readyWrapper.get('[data-testid="prerequisite-check-confidence-4"]').trigger('change')
+    await readyWrapper.get('[data-testid="prerequisite-check-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(readyWrapper.get('[data-testid="prerequisite-check-passed"]').text()).toContain('That holds')
+    expect(readyWrapper.get('[data-testid="prerequisite-check-ready-card"]').text()).toContain('Today’s session is ready')
+    await readyWrapper.get('[data-testid="prerequisite-recovery-start-session"]').trigger('click')
+    await flushPromises()
+    expect(onStartSession).toHaveBeenCalledTimes(1)
+    readyWrapper.unmount()
+  })
+
+  it('resets polite live region after settlement so repeated actions re-announce cleanly (Learn Standard #16) and respects dynamic headingTag', async () => {
+    vi.useFakeTimers()
+    const onRetry = vi.fn().mockResolvedValue(undefined)
+    const wrapper = await mountSuspended(PrerequisiteRecovery, {
+      props: {
+        host: 'today',
+        headingTag: 'h3',
+        payload: { status: 'error' },
+        onRetry,
+      },
+      attachTo: document.body,
+    })
+
+    expect(wrapper.find('h3').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="prerequisite-recovery-error"]').text()).toContain(
+      'Couldn’t check what this session builds on',
+    )
+
+    const retryBtn = wrapper.get('[data-testid="prerequisite-recovery-retry"]')
+    await retryBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="prerequisite-recovery-live"]').text()).toBe('Checked what this session builds on.')
+
+    // Settle timer resets live region to empty string
+    vi.advanceTimersByTime(1_050)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="prerequisite-recovery-live"]').text()).toBe('')
+
+    // Second click re-announces cleanly
+    await retryBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="prerequisite-recovery-live"]').text()).toBe('Checked what this session builds on.')
+    expect(onRetry).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('mounts identically through D14 TodaySession and ReadySessionCanvas host seams', async () => {
+    const fixtures = buildAllTeachingApiFixtures()
+    const sharedPayload = {
+      admission: makeBlockedD5Payload([
+        { objectiveId: 'obj_risk', state: 'learning', reason: 'state_insufficient' },
+        { objectiveId: 'obj_ci', state: 'needs_review', reason: 'state_insufficient' },
+      ]),
+      sessionTitle: 'Interpret a hazard ratio and its confidence interval',
+      voidTitle: 'Read and interpret clinical trial results',
+      estimatedMinutes: 25,
+      objectiveTitles: {
+        obj_risk: 'Explain relative and absolute risk',
+        obj_ci: 'Read a confidence interval',
+      },
+      studyTargets: {
+        obj_risk: '/app/learn/void-1/risk',
+        obj_ci: '/app/learn/void-1/ci',
+      },
+    }
+
+    const todayWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: {
+          studySessionId: FIXTURE_IDS.studySessionId,
+          sessionRevision: 2,
+          contentRevision: 1,
+          planRecordRevision: 3,
+          blueprintRecordRevision: 4,
+          objectiveTitle: 'Interpret a hazard ratio and its confidence interval',
+          estimatedMinutes: 25,
+          scheduledStartAt: 0,
+          timezone: 'UTC',
+          reason: 'due',
+          progress: { retained: 0, independent: 0, total: 1 },
+        },
+        teachingProjection: fixtures.today.beforeResponses,
+        prerequisiteRecovery: {
+          active: true,
+          payload: sharedPayload,
+          component: PrerequisiteRecovery,
+        },
+      },
+      attachTo: document.body,
+    })
+
+    const canvasWrapper = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: {
+          ownerId: 'owner_1',
+          status: 'ready',
+          thread: { id: 'thread_1', outcome: 'Interpret a hazard ratio', intent: 'understand', revision: 1 },
+          activity: {
+            id: 'act_1',
+            status: 'ready',
+            purpose: 'Understand hazard ratios',
+            reasonCode: 'next_step',
+            primitive: null,
+            fallback: { title: 'Fallback', body: 'Body', testId: 'fallback', primaryAction: { label: 'Leave' } },
+            requiredAction: { kind: 'continue', label: 'Continue' },
+          },
+          session: {
+            studySessionId: FIXTURE_IDS.studySessionId,
+            revision: 2,
+            contentRevision: 1,
+            planRecordRevision: 3,
+            blueprintRecordRevision: 4,
+            scheduledStartAt: 0,
+            scheduledEndAt: null,
+            timezone: 'UTC',
+          },
+          responsePrompt: null,
+        },
+        teachingProjection: fixtures.canvas.directIndependentApplication,
+        prerequisiteRecovery: {
+          active: true,
+          payload: sharedPayload,
+          component: PrerequisiteRecovery,
+        },
+      },
+      attachTo: document.body,
+    })
+
+    expect(todayWrapper.get('[data-testid="prerequisite-recovery"]').attributes('data-recovery-host')).toBe('today')
+    expect(canvasWrapper.get('[data-testid="prerequisite-recovery"]').attributes('data-recovery-host')).toBe('canvas')
+    expect(todayWrapper.get('[data-testid="prerequisite-recovery-caption"]').text()).toBe('Next topic to review · 1 of 2')
+    expect(canvasWrapper.get('[data-testid="prerequisite-recovery-caption"]').text()).toBe('Next topic to review · 1 of 2')
+    expect(todayWrapper.get('[data-testid="prerequisite-recovery-lead-title"]').text()).toBe('Explain relative and absolute risk')
+    expect(canvasWrapper.get('[data-testid="prerequisite-recovery-lead-title"]').text()).toBe('Explain relative and absolute risk')
+
+    todayWrapper.unmount()
+    canvasWrapper.unmount()
+  })
+})
