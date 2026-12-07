@@ -1,0 +1,1049 @@
+import { describe, expect, test } from 'vitest'
+import { ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION } from './adaptive-controlled-feedback'
+import { LEARN_V2_REMEDIAL_CAUSE_VERSION } from './learn-v2-mastery-v2'
+import { LEARN_V2_CALIBRATION_WORKLOAD_VERSION } from './learn-v2-scheduling'
+import {
+  LEARN_RICH_CONTENT_VERSION,
+  canonicalLearnRichContentText,
+  learnRichContentToPlainText,
+  parseAndValidateLearnMarkdown,
+  validateLearnLink,
+  validateLearnMermaid,
+  validateLearnRichContent,
+} from './learn-rich-content'
+import {
+  LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+  LEARN_V2_LEARNER_BRIEF_LIMITS,
+  LEARN_V2_PUBLIC_TEACHING_UNAVAILABLE_REASONS,
+  buildLearnerBrief,
+  computeFrozenGenerationInputDigest,
+  computeGenerationCommandIntentDigest,
+  deriveRemediationDirective,
+  evaluateGenerationReconciliationPolicy,
+  evaluateLearnerBriefFreshness,
+  learnBriefWorkloadSchema,
+  learnExecutionPurposeBranchSchema,
+  sha256LearnDigest,
+  validateLearnGenerationProviderPayload,
+} from './learn-v2-learner-brief'
+import {
+  LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+  canReleaseSurfaceAtStage,
+  learnFormativeSlotTargetPinsSchema,
+  learnSessionStageDeliveryStateSchema,
+  resolveFormativeStageReadiness,
+} from './learn-v2-formative'
+import {
+  LEARN_V2_OBSOLETE_GENERATED_KINDS,
+  LEARN_V2_PROSE_COVERAGE_VERSION,
+  LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+  LEARN_V2_SESSION_CONTENT_VERSION,
+  computeSurfaceManifestDigest,
+  learnV2TeachingCandidateFailureReason,
+  normalizeLearnV2SessionContentV2ProviderOutput,
+  validateLearnV2PublicationVerification,
+  validateLearnV2SessionContentCandidate,
+  validateLearnV2TeachingCandidateV2,
+  validateLearnV2Utf16RangePartition,
+} from './learn-v2-session-content'
+import {
+  learnCanvasTeachingProjectionSchema,
+  learnTodayTeachingProjectionSchema,
+} from './learn-v2-teaching-api'
+import { validateAdaptiveActivityPrimitive } from './learn-adaptive-activity-registry'
+import {
+  ADAPTIVE_ACTIVITY_RICH_CONTRACT_VERSION,
+  ADAPTIVE_ACTIVITY_RICH_RENDERER_VERSION,
+  resolveRichAdaptiveActivityRenderer,
+  validateRichAdaptiveActivityPrimitive,
+  validateRichAdaptiveActivityPrimitiveSequence,
+} from './learn-adaptive-rich-activity'
+import {
+  FIXTURE_IDS,
+  buildAllTeachingApiFixtures,
+  createLegacyBaselineCandidateV1,
+  createPassingVerificationEnvelope,
+  createRichT0TeachingCandidateV2,
+  createTeachingOnlyLowerTierCandidateV2,
+} from '../tests/fixtures/learn-v2-teaching-contracts'
+import type { Id } from '../convex/_generated/dataModel'
+
+describe('Phase D3 rich content validator and deterministic plain-text projection', () => {
+  test('accepts allowed Markdown constructs, tables, code fences, and safe external links', () => {
+    const body = {
+      version: LEARN_RICH_CONTENT_VERSION,
+      segments: [
+        {
+          kind: 'markdown' as const,
+          source: [
+            '### Conservation Summary',
+            '',
+            'Momentum uses **mass** and *velocity* (`p = m * v`).',
+            '',
+            '- Closed boundary',
+            '- Zero net external force',
+            '',
+            '| Quantity | Unit |',
+            '| --- | --- |',
+            '| Mass | kg |',
+            '| Velocity | m/s |',
+            '',
+            '```python',
+            'p = m * v',
+            '```',
+            '',
+            '```unknownlang',
+            'plain fallback text',
+            '```',
+            '',
+            'See [NIST reference](https://physics.nist.gov/cuu/Units/).',
+          ].join('\n'),
+          claimOrders: [0],
+        },
+        {
+          kind: 'mermaid' as const,
+          source: 'sequenceDiagram\n  participant A as Glider A\n  participant B as Glider B\n  A->>B: Transfers momentum',
+          description: 'Sequence diagram showing Glider A transferring momentum to Glider B during contact.',
+          claimOrders: [0],
+        },
+      ],
+    }
+
+    const result = validateLearnRichContent(body, {
+      allowedClaimOrders: [0],
+      forbiddenOrigins: ['https://app.budds.example'],
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.stats.diagramCount).toBe(1)
+    expect(result.stats.claimOrdersUnion).toEqual([0])
+
+    const canonical = canonicalLearnRichContentText(result.value)
+    const plain = learnRichContentToPlainText(result.value)
+    expect(canonical).toContain('### Conservation Summary')
+    expect(canonical).toContain('sequenceDiagram')
+    expect(plain).not.toContain('###')
+    expect(plain).not.toContain('sequenceDiagram')
+    expect(plain).toContain('Conservation Summary')
+    expect(plain).toContain('Glider A transferring momentum to Glider B')
+    expect(plain).toContain('p = m * v')
+    expect(plain).toContain('https://physics.nist.gov/cuu/Units/')
+  })
+
+  test('rejects unsafe Markdown constructs (HTML, MDC, bindings, frontmatter, images, H1/H2, depth > 8)', () => {
+    const cases: Array<[string, string]> = [
+      ['raw HTML', '<script>alert(1)</script>'],
+      ['inline HTML', 'Hello <img src=x onerror=alert(1)>'],
+      ['markdown image', '![diagram](https://example.com/a.png)'],
+      ['MDC component', '::callout\nInjected\n::'],
+      ['inline MDC', ':badge[danger]'],
+      ['Vue binding', 'Result is {{ secretKey }}'],
+      ['attribute extension', 'Paragraph text {.danger #x}'],
+      ['frontmatter', '---\ntitle: injected\n---\nBody'],
+      ['H1 heading', '# Top level heading'],
+      ['H2 heading', '## Page section heading'],
+      ['unclosed fence', '```js\nconst a = 1'],
+      ['deep blockquotes > 8', '> > > > > > > > > too deep'],
+    ]
+    for (const [label, source] of cases) {
+      const parsed = parseAndValidateLearnMarkdown(source)
+      expect(parsed.ok, label).toBe(false)
+    }
+  })
+
+  test('rejects unsafe, relative, credentialed, encoded, and same-origin links', () => {
+    const badUrls = [
+      'javascript:alert(1)',
+      'vbscript:msgbox(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'blob:https://example.com/123',
+      'file:///etc/passwd',
+      'java&#x73;cript:alert(1)',
+      '%6aavascript:alert(1)',
+      '/internal/route',
+      '//protocol-relative.example/path',
+      '#local-fragment',
+      'https://user:pass@example.com/doc',
+      'https://app.budds.example/learn',
+      'https://example.com/\u0007bell',
+    ]
+    for (const url of badUrls) {
+      const res = validateLearnLink(url, { forbiddenOrigins: ['https://app.budds.example'] })
+      expect(res.ok, url).toBe(false)
+    }
+    expect(validateLearnLink('https://example.org/docs?q=1', { forbiddenOrigins: ['https://app.budds.example'] }).ok).toBe(true)
+  })
+
+  test('validates static Mermaid grammar and rejects directives, clicks, styles, HTML, unsupported families, and limits', () => {
+    expect(validateLearnMermaid('flowchart TD\n  A[Input] --> B[Output]', 'Flowchart from Input to Output.').ok).toBe(true)
+
+    const invalidMermaid: Array<[string, string, string | undefined]> = [
+      ['unsupported family', 'gantt\n  title Plan', 'A gantt chart.'],
+      ['init directive', '%%{init: {"securityLevel": "loose"}}%%\nflowchart LR\n  A --> B', 'Init directive.'],
+      ['YAML frontmatter', '---\nconfig:\n  theme: dark\n---\nflowchart LR\n  A --> B', 'Frontmatter.'],
+      ['click callback', 'flowchart LR\n  A --> B\n  click A "https://evil.example"', 'Click handler.'],
+      ['style statement', 'flowchart LR\n  A --> B\n  style A fill:#f00', 'Authored style.'],
+      ['classDef statement', 'flowchart LR\n  classDef red fill:#f00\n  A --> B', 'ClassDef.'],
+      ['HTML label', 'flowchart LR\n  A[<b>Bold</b>] --> B[End]', 'HTML label.'],
+      ['missing description', 'flowchart LR\n  A --> B', '   '],
+      ['unbalanced subgraph', 'flowchart LR\n  subgraph One\n  A --> B', 'Unclosed subgraph.'],
+    ]
+    for (const [label, source, description] of invalidMermaid) {
+      const res = validateLearnMermaid(source, description)
+      expect(res.ok, label).toBe(false)
+    }
+
+    // Entity limit (> 32)
+    const tooManyEntities = ['flowchart LR', ...Array.from({ length: 33 }, (_, i) => `  N${i}[Node ${i}]`)].join('\n')
+    expect(validateLearnMermaid(tooManyEntities, 'Too many nodes.').ok).toBe(false)
+
+    // Edge limit (> 64)
+    const tooManyEdges = ['flowchart LR', ...Array.from({ length: 65 }, (_, i) => `  N${i % 10} --> N${(i + 1) % 10}`)].join('\n')
+    expect(validateLearnMermaid(tooManyEdges, 'Too many edges.').ok).toBe(false)
+
+    // Diagram count ceiling (> 2 per body, > 4 per session)
+    const diagram = {
+      kind: 'mermaid' as const,
+      source: 'flowchart LR\n  A[One] --> B[Two]',
+      description: 'Flow from One to Two.',
+      claimOrders: [],
+    }
+    expect(validateLearnRichContent({ version: LEARN_RICH_CONTENT_VERSION, segments: [diagram, diagram, diagram] }).ok).toBe(false)
+    expect(validateLearnRichContent(
+      { version: LEARN_RICH_CONTENT_VERSION, segments: [diagram, diagram] },
+      { existingSessionDiagramCount: 3 },
+    ).ok).toBe(false)
+
+    // Unpaired surrogate & prohibited control characters
+    expect(validateLearnRichContent({
+      version: LEARN_RICH_CONTENT_VERSION,
+      segments: [{ kind: 'markdown', source: 'Bad \uD800 surrogate', claimOrders: [] }],
+    }).ok).toBe(false)
+    expect(validateLearnRichContent({
+      version: LEARN_RICH_CONTENT_VERSION,
+      segments: [{ kind: 'markdown', source: 'Bidi override \u202E text', claimOrders: [] }],
+    }).ok).toBe(false)
+  })
+})
+
+describe('Phase D3 Learner Brief, remediation precedence, generation allowlist, freshness, and reconciliation', () => {
+  const baseBriefInput = () => ({
+    asOfUtcMs: 1_800_000_000_000,
+    purpose: 'remediation' as const,
+    followUpReason: 'scored_remediation' as const,
+    workload: {
+      treatment: 'standard' as const,
+      effectiveScheduledMinutes: 25,
+      calibrationProof: {
+        status: 'none' as const,
+        policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+        reasonCode: 'standard_workload',
+      },
+    },
+    goal: {
+      desiredOutcome: 'Build strong transfer across collision problems.',
+      voidTitle: 'Classical Mechanics',
+      mode: 'apply' as const,
+      desiredDepth: 'working' as const,
+      primaryObjective: {
+        objectiveId: FIXTURE_IDS.primaryObjectiveId,
+        title: 'Apply conservation of momentum',
+        capability: 'Compute shared velocity in isolated collisions.',
+        depth: 'working' as const,
+      },
+      originatingThread: null,
+    },
+    prerequisites: [
+      {
+        objectiveId: FIXTURE_IDS.retrievalObjectiveId,
+        state: 'independent' as const,
+        proofAvailability: 'available' as const,
+        proofRevision: 1,
+        lastPerformanceAt: 1_799_000_000_000,
+      },
+    ],
+    observations: [
+      {
+        identity: FIXTURE_IDS.applicationSubmissionId,
+        targetRole: 'primary' as const,
+        isRemedialBasis: true,
+        stage: 'application' as const,
+        acceptedAt: 1_799_900_000_000,
+        gradingStatus: 'scored' as const,
+        validityStatus: 'valid' as const,
+        assistanceAtSeal: 'unassisted' as const,
+        criterionOutcomes: [{ key: 'application', awarded: false }],
+        confidence: 3,
+      },
+    ],
+    retrievalTarget: {
+      status: 'selected' as const,
+      selectionMode: 'explicit_link' as const,
+      objectiveId: FIXTURE_IDS.retrievalObjectiveId,
+      title: 'Impulse and Momentum Change',
+      capability: 'Relate net force duration to momentum change.',
+      depth: 'foundational' as const,
+      priorDeliveryExposureId: FIXTURE_IDS.priorExposureId,
+      priorDeliveredAt: 1_799_000_000_000,
+      sourceSnapshotIds: [FIXTURE_IDS.retrievalSourceId],
+    },
+    remediation: {
+      basisIdentity: FIXTURE_IDS.priorAttemptId,
+      cause: {
+        version: LEARN_V2_REMEDIAL_CAUSE_VERSION,
+        kind: 'unassisted_application_failure' as const,
+        attemptId: FIXTURE_IDS.priorAttemptId,
+        scorePercent: 50,
+        assisted: false,
+        failedCriterionKeys: ['application'],
+        misconceptionTags: ['calculation_or_unit_error', 'missing_required_step'],
+        recordedAt: 1_799_900_000_000,
+      },
+      taxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION,
+      scorerVersion: 'learn-v2.scorer.v1',
+      priorInstructionPin: null,
+      priorContentDigest: sha256LearnDigest('prior-content'),
+      priorTeachingMoveRef: 'worked_example_1',
+      isMeasurementBasis: false,
+      excerpts: {
+        causalAnswer: { text: 'I multiplied masses instead of adding them.', sourceDigest: sha256LearnDigest('ans') },
+        causalPrompt: { text: 'Find final velocity of coupled railcars.', sourceDigest: sha256LearnDigest('prm') },
+        priorExplanation: { text: 'Total momentum stays constant in isolated systems.', sourceDigest: sha256LearnDigest('exp') },
+        priorWorkedExample: { text: 'Worked example with two gliders.', sourceDigest: sha256LearnDigest('wrk') },
+      },
+    },
+    preferences: {
+      originatingThreadId: FIXTURE_IDS.threadId,
+      entries: [
+        { key: 'practice_style' as const, value: 'Show step checklists before algebra.', state: 'active' as const, revision: 1 },
+        { key: 'representation' as const, value: 'Prefer concise flowcharts.', state: 'active' as const, revision: 2 },
+      ],
+    },
+    caseHistory: [
+      {
+        caseId: 'case_prior_failed_z',
+        digest: sha256LearnDigest('case_prior_failed_z'),
+        role: 'causal_failed' as const,
+        exposedAt: 1_799_900_000_000,
+      },
+    ],
+    allSourceSnapshotIds: [FIXTURE_IDS.primarySourceId, FIXTURE_IDS.retrievalSourceId],
+  })
+
+  test('derives remediation repair strategy in exact taxonomy order and withholds Measurement Item content', () => {
+    const standard = deriveRemediationDirective({
+      basisAlias: 'att_01',
+      failedCriterionKeys: ['application'],
+      misconceptionTags: ['calculation_or_unit_error', 'missing_required_step'],
+      taxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION,
+      scorerVersion: 'learn-v2.scorer.v1',
+      priorInstructionRef: null,
+      recordedAt: 1_799_900_000_000,
+      asOfUtcMs: 1_800_000_000_000,
+      isMeasurementBasis: false,
+    })
+    expect(standard.ok).toBe(true)
+    if (!standard.ok) return
+    // missing_required_step outranks calculation_or_unit_error in ADAPTIVE_MISCONCEPTION_TAGS -> trace_steps
+    expect(standard.value.repairStrategy).toBe('trace_steps')
+    expect(standard.value.measurementContextWithheld).toBe(false)
+
+    const withheld = deriveRemediationDirective({
+      basisAlias: 'att_02',
+      failedCriterionKeys: ['invariant'],
+      misconceptionTags: ['confused_concepts'],
+      taxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION,
+      scorerVersion: 'learn-v2.scorer.v1',
+      priorInstructionRef: {
+        contentDigest: sha256LearnDigest('c'),
+        contentRevision: 1,
+        failedCaseAlias: 'case_01',
+        teachingMoveRef: 'move_1',
+      },
+      recordedAt: 1_799_900_000_000,
+      asOfUtcMs: 1_800_000_000_000,
+      isMeasurementBasis: true,
+    })
+    expect(withheld.ok).toBe(true)
+    if (!withheld.ok) return
+    expect(withheld.value.repairStrategy).toBe('contrast_cases')
+    expect(withheld.value.measurementContextWithheld).toBe(true)
+    expect(withheld.value.priorInstructionRef?.failedCaseAlias).toBeNull()
+
+    // Brief builder must NEVER include causal answer/prompt text when remediation originates from a Measurement Item
+    const input = baseBriefInput()
+    input.remediation.isMeasurementBasis = true
+    const built = buildLearnerBrief(input)
+    expect(built.ok).toBe(true)
+    if (!built.ok) return
+    expect(built.brief.remediationDirective?.measurementContextWithheld).toBe(true)
+    expect(built.brief.excerpts.causalAnswer).toBeNull()
+    expect(built.brief.excerpts.causalPrompt).toBeNull()
+    expect(JSON.stringify(built.brief)).not.toContain('I multiplied masses')
+    expect(JSON.stringify(built.brief)).not.toContain('coupled railcars')
+  })
+
+  test('enforces byte ceiling with exact shedding order (prior_lesson_excerpts -> preference_text -> goal_excerpt)', () => {
+    const input = baseBriefInput()
+    input.goal.desiredOutcome = 'G'.repeat(550)
+    input.remediation.excerpts.priorExplanation = { text: 'E'.repeat(350), sourceDigest: sha256LearnDigest('exp') }
+    input.remediation.excerpts.priorWorkedExample = { text: 'W'.repeat(350), sourceDigest: sha256LearnDigest('wrk') }
+    const full = buildLearnerBrief(input)
+    expect(full.ok).toBe(true)
+    if (!full.ok) return
+
+    // Tighten ceiling just below full size so prior_lesson_excerpts sheds first
+    const tight1 = buildLearnerBrief(input, { maxBriefUtf8Bytes: full.utf8Bytes - 100 })
+    expect(tight1.ok).toBe(true)
+    if (tight1.ok) {
+      expect(tight1.brief.omissions.map(o => o.field)).toContain('prior_lesson_excerpts')
+      expect(tight1.brief.excerpts.priorExplanation).toBeNull()
+      expect(tight1.brief.excerpts.priorWorkedExample).toBeNull()
+      expect(tight1.brief.preferences.entries.length).toBeGreaterThan(0)
+      expect(tight1.brief.goal.desiredOutcome.status).toBe('explicit')
+    }
+
+    // Tighten further so preference_text sheds second, then goal_excerpt third
+    const tight2 = buildLearnerBrief(input, { maxBriefUtf8Bytes: full.utf8Bytes - 1_100 })
+    expect(tight2.ok).toBe(true)
+    if (tight2.ok) {
+      expect(tight2.brief.omissions.map(o => o.field)).toEqual(['prior_lesson_excerpts', 'preference_text', 'goal_excerpt'])
+      expect(tight2.brief.preferences.entries).toEqual([])
+      expect(tight2.brief.goal.desiredOutcome).toEqual({ status: 'omitted', reason: 'byte_budget_overflow' })
+    }
+
+    // Impossibly tiny ceiling fails closed with generation_input_too_large
+    const impossible = buildLearnerBrief(input, { maxBriefUtf8Bytes: 128 })
+    expect(impossible.ok).toBe(false)
+    if (!impossible.ok) expect(impossible.errorCode).toBe('generation_input_too_large')
+
+    // Workload separation & purpose separation: calibration_compact requires valid_compact proof; test-only branch forbids teaching brief
+    expect(() => learnBriefWorkloadSchema.parse({
+      treatment: 'calibration_compact',
+      effectiveScheduledMinutes: 15,
+      calibrationProof: { status: 'none', policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION, reasonCode: 'missing' },
+    })).toThrow()
+    expect(() => learnExecutionPurposeBranchSchema.parse({
+      branch: 'assessment_test_only',
+      purpose: { kind: 'calibration' },
+      teachingBriefSupplied: true,
+    })).toThrow()
+  })
+
+  test('blocks protected content in generation payload allowlist and enforces 48,000-byte ceiling', () => {
+    const built = buildLearnerBrief(baseBriefInput())
+    expect(built.ok).toBe(true)
+    if (!built.ok) return
+
+    const primaryAlias = built.sourceAliases[FIXTURE_IDS.primarySourceId]!
+    const retrievalAlias = built.sourceAliases[FIXTURE_IDS.retrievalSourceId]!
+    const validPayload = {
+      policyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+      purpose: 'remediation' as const,
+      workload: 'standard' as const,
+      brief: built.brief,
+      primarySources: [
+        {
+          alias: primaryAlias,
+          excerpt: 'Total linear momentum remains constant in a closed system.',
+          excerptDigest: sha256LearnDigest('Total linear momentum remains constant in a closed system.'),
+        },
+      ],
+      retrievalSources: [
+        {
+          alias: retrievalAlias,
+          excerpt: 'Impulse equals net force multiplied by contact duration.',
+          excerptDigest: sha256LearnDigest('Impulse equals net force multiplied by contact duration.'),
+        },
+      ],
+      assessmentContract: {
+        version: 'learn-v2.assessment.v1' as const,
+        kind: 'bounded_rubric' as const,
+        responseFormat: 'short_text' as const,
+        instructions: 'Explain momentum conservation.',
+        passingScorePercent: 80 as const,
+        criteriaKeys: ['c1'],
+      },
+    }
+
+    const ok = validateLearnGenerationProviderPayload(validPayload)
+    expect(ok.allowed).toBe(true)
+
+    // Protected content (email) is rejected
+    const withEmail = {
+      ...validPayload,
+      primarySources: [{
+        ...validPayload.primarySources[0]!,
+        excerpt: 'Contact learner@private.example for solutions.',
+      }],
+    }
+    const blockedEmail = validateLearnGenerationProviderPayload(withEmail)
+    expect(blockedEmail.allowed).toBe(false)
+    if (!blockedEmail.allowed) expect(blockedEmail.code).toBe('protected_payload_blocked')
+
+    // Exceeding 32,000-char source excerpt / 48,000-byte ceiling is rejected
+    const oversized = {
+      ...validPayload,
+      primarySources: Array.from({ length: 14 }, (_, i) => ({
+        alias: `src_${String(i + 1).padStart(2, '0')}`,
+        excerpt: 'X'.repeat(3_900),
+        excerptDigest: sha256LearnDigest(`X-${i}`),
+      })),
+    }
+    const blockedSize = validateLearnGenerationProviderPayload(oversized)
+    expect(blockedSize.allowed).toBe(false)
+    if (!blockedSize.allowed) expect(blockedSize.code).toBe('generation_input_too_large')
+  })
+
+  test('separates command-intent digest from frozen execution input digest and enforces freshness & reconciliation', () => {
+    const intentA = computeGenerationCommandIntentDigest({
+      studySessionId: FIXTURE_IDS.studySessionId,
+      blueprintRevisionId: FIXTURE_IDS.blueprintRevisionId,
+      studyPlanRevisionId: FIXTURE_IDS.studyPlanRevisionId,
+      primaryObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      purpose: 'continuing_lesson',
+      followUpReason: 'continuation',
+      basisAttemptId: null,
+      originatingThreadId: null,
+    })
+    const d = sha256LearnDigest('pin')
+    const exec1 = computeFrozenGenerationInputDigest({
+      briefDigest: sha256LearnDigest('brief-1'),
+      sourceManifestDigest: d,
+      primaryObjectiveDigest: d,
+      retrievalObjectiveDigest: null,
+      assessmentContractDigest: d,
+      voidRevision: 1,
+      blueprintRecordRevision: 1,
+      planRecordRevision: 1,
+      sessionRevision: 1,
+      responseVersionPinsDigest: d,
+      readinessProofDigest: d,
+      calibrationProofDigest: d,
+      preferenceRevisionDigest: d,
+      catalogRevision: 1,
+      historyCoverageWatermark: 'wm-1',
+      treatmentEpochDigest: null,
+      generatorVersion: 'gen.v2',
+      schemaVersion: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+      promptVersion: 'prompt.v2',
+      verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+      providerModel: 'openrouter/model-a',
+      payloadPolicyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+    })
+    const exec2 = computeFrozenGenerationInputDigest({
+      briefDigest: sha256LearnDigest('brief-2'),
+      sourceManifestDigest: d,
+      primaryObjectiveDigest: d,
+      retrievalObjectiveDigest: null,
+      assessmentContractDigest: d,
+      voidRevision: 1,
+      blueprintRecordRevision: 1,
+      planRecordRevision: 1,
+      sessionRevision: 1,
+      responseVersionPinsDigest: d,
+      readinessProofDigest: d,
+      calibrationProofDigest: d,
+      preferenceRevisionDigest: d,
+      catalogRevision: 1,
+      historyCoverageWatermark: 'wm-1',
+      treatmentEpochDigest: null,
+      generatorVersion: 'gen.v2',
+      schemaVersion: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+      promptVersion: 'prompt.v2',
+      verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+      providerModel: 'openrouter/model-a',
+      payloadPolicyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+    })
+    expect(intentA).toMatch(/^sha256:[a-f0-9]{64}$/)
+    expect(exec1).not.toBe(exec2)
+
+    const stale = evaluateLearnerBriefFreshness({
+      snapshotStatus: 'frozen',
+      purpose: 'remediation',
+      frozenCatalogRevision: 1,
+      currentCatalogRevision: 2,
+      frozenHistoryWatermark: 'wm-1',
+      currentHistoryWatermark: 'wm-2',
+      authorityCurrent: true,
+      remediationResolvedLater: true,
+      dependencyCount: 2,
+      dependencies: [
+        { dependencyKind: 'source_snapshot', invalidated: true, purged: true, revisionMatches: false, digestMatches: false },
+        { dependencyKind: 'response', invalidated: true, purged: true, revisionMatches: false, digestMatches: false },
+      ],
+    })
+    expect(stale.status).toBe('stale')
+    expect(stale.reasonCodes).toEqual(expect.arrayContaining([
+      'catalog_revision_changed',
+      'history_watermark_changed',
+      'remediation_obsolete',
+      'source_dependency_purged',
+      'response_dependency_purged',
+    ]))
+
+    // Legacy provider_outcome_reviewed_no_candidate shortcut is strictly forbidden without reconciliation record
+    const shortcut = evaluateGenerationReconciliationPolicy({
+      stage: 'generator_dispatched',
+      outcome: 'unknown_outcome',
+      attemptsUsed: 1,
+      reconciliationRecordDigest: null,
+      requestedNewIdempotencyKey: false,
+      requestedShortcutReason: 'provider_outcome_reviewed_no_candidate',
+    })
+    expect(shortcut).toMatchObject({ action: 'block_terminal', reasonCode: 'shortcut_forbidden' })
+
+    // Unknown post-dispatch outcome requires reconciliation
+    const needsReconcile = evaluateGenerationReconciliationPolicy({
+      stage: 'verifier_dispatched',
+      outcome: 'unknown_outcome',
+      attemptsUsed: 1,
+      reconciliationRecordDigest: null,
+      requestedNewIdempotencyKey: false,
+      requestedShortcutReason: null,
+    })
+    expect(needsReconcile).toMatchObject({ action: 'block_reconciliation_required', reasonCode: 'reconciliation_required' })
+
+    // New idempotency key cannot reset exhausted attempt budget
+    const budget = evaluateGenerationReconciliationPolicy({
+      stage: 'pre_dispatch',
+      outcome: 'definitive_failure',
+      attemptsUsed: LEARN_V2_LEARNER_BRIEF_LIMITS.maxLeaseAttempts,
+      reconciliationRecordDigest: null,
+      requestedNewIdempotencyKey: true,
+      requestedShortcutReason: null,
+    })
+    expect(budget).toMatchObject({ action: 'block_terminal', reasonCode: 'key_cannot_reset_budget' })
+  })
+})
+
+describe('Phase D3 formative practice contracts and response-gated release boundaries', () => {
+  test('enforces ungraded reference_comparison/not_evaluated pins and teach_back seal invariant', () => {
+    const validPin = learnFormativeSlotTargetPinsSchema.parse({
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      stage: 'teach_back',
+      slotKey: 'teach-back-1',
+      blockId: 'block-tb-1',
+      targetObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      targetRole: 'primary_objective',
+      promptSurfaceRole: 'teach_back_prompt',
+      guideSurfaceRole: 'teach_back_guide',
+      promptDigest: sha256LearnDigest('prompt'),
+      promptRevision: 1,
+      guideDigest: sha256LearnDigest('guide'),
+      guideRevision: 1,
+      responseFormatVersion: 'learn-v2.response-format.v1',
+      deliveryExposureId: FIXTURE_IDS.priorExposureId,
+      revision: 1,
+      feedbackMode: 'reference_comparison',
+      evaluationStatus: 'not_evaluated',
+      confidenceRequested: false,
+      requiresApplicationSealedBeforeGuide: true,
+    })
+    expect(validPin.feedbackMode).toBe('reference_comparison')
+
+    // Rejects teach_back pin with requiresApplicationSealedBeforeGuide: false
+    expect(() => learnFormativeSlotTargetPinsSchema.parse({
+      ...validPin,
+      requiresApplicationSealedBeforeGuide: false,
+    })).toThrow()
+
+    // Rejects grading attempt on formative stage
+    expect(() => learnFormativeSlotTargetPinsSchema.parse({
+      ...validPin,
+      evaluationStatus: 'graded',
+    })).toThrow()
+
+    // Rejects releasing teach_back guide before independent application is sealed
+    expect(() => learnSessionStageDeliveryStateSchema.parse({
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      currentStage: 'teach_back',
+      retrievalApplicability: 'not_applicable_no_prior_teaching',
+      activeTestOpen: false,
+      applicationSealed: false,
+      stages: {
+        retrieval: { status: 'not_applicable' },
+        prediction: { status: 'pending_delivery' },
+        practice: { status: 'pending_delivery' },
+        teach_back: {
+          status: 'response_accepted_guide_released',
+          responseSlotId: FIXTURE_IDS.teachBackSlotId,
+          submissionId: FIXTURE_IDS.teachBackSubmissionId,
+          guideReleasedAt: 1_800_000_050_000,
+        },
+      },
+    })).toThrow()
+
+    // No-prior-teaching creates no retrieval task; unknown history remains unknown
+    const noPrior = resolveFormativeStageReadiness({
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      currentStage: 'prediction',
+      retrievalApplicability: 'not_applicable_no_prior_teaching',
+      activeTestOpen: false,
+      applicationSealed: false,
+      stages: {
+        retrieval: { status: 'not_applicable' },
+        prediction: { status: 'delivered_awaiting_response', responseSlotId: FIXTURE_IDS.predictionSlotId },
+        practice: { status: 'pending_delivery' },
+        teach_back: { status: 'awaiting_application_seal' },
+      },
+    }, 'retrieval')
+    expect(noPrior).toMatchObject({ kind: 'not_applicable', guideReleased: false, reasonCode: 'retrieval_not_applicable' })
+
+    const unknown = resolveFormativeStageReadiness({
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      currentStage: 'prediction',
+      retrievalApplicability: 'retrieval_target_unknown',
+      activeTestOpen: false,
+      applicationSealed: false,
+      stages: {
+        retrieval: { status: 'blocked_unknown_target' },
+        prediction: { status: 'delivered_awaiting_response', responseSlotId: FIXTURE_IDS.predictionSlotId },
+        practice: { status: 'pending_delivery' },
+        teach_back: { status: 'awaiting_application_seal' },
+      },
+    }, 'retrieval')
+    expect(unknown).toMatchObject({ kind: 'blocked', guideReleased: false, reasonCode: 'retrieval_target_unknown' })
+
+    expect(canReleaseSurfaceAtStage('explanation_body', {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      currentStage: 'independent_application',
+      retrievalApplicability: 'selected',
+      activeTestOpen: true,
+      applicationSealed: false,
+      stages: {
+        retrieval: { status: 'withheld_test_open' },
+        prediction: { status: 'withheld_test_open' },
+        practice: { status: 'withheld_test_open' },
+        teach_back: { status: 'withheld_test_open' },
+      },
+    })).toEqual({ allowed: false, reasonCode: 'test_open' })
+  })
+})
+
+describe('Phase D3 composed session-content.v2, UTF-16 partitions, obsolete kinds, tiers, and verification', () => {
+  test('stops obsolete generated kinds in v2 while retaining strict v1', () => {
+    // Strict v1 still requires all 10 blocks including objective, misconception_feedback, next_review
+    const v1 = createLegacyBaselineCandidateV1()
+    expect(v1.version).toBe(LEARN_V2_SESSION_CONTENT_VERSION)
+    expect(v1.blocks.map(b => b.kind)).toEqual(expect.arrayContaining([...LEARN_V2_OBSOLETE_GENERATED_KINDS]))
+    expect(() => validateLearnV2SessionContentCandidate({
+      ...v1,
+      blocks: v1.blocks.filter(b => b.kind !== 'objective'),
+    }, [FIXTURE_IDS.primarySourceId])).toThrow()
+
+    // v2 explicitly rejects all three obsolete kinds in normalization and validation
+    for (const obsolete of LEARN_V2_OBSOLETE_GENERATED_KINDS) {
+      expect(() => normalizeLearnV2SessionContentV2ProviderOutput(
+        { surfaces: [{ role: obsolete }] },
+        {},
+        null,
+      )).toThrow(/Obsolete generated kind/)
+      try {
+        normalizeLearnV2SessionContentV2ProviderOutput({ blocks: [{ kind: obsolete }] }, {}, null)
+      }
+      catch (error) {
+        expect(learnV2TeachingCandidateFailureReason(error)).toBe('obsolete_generated_kind_forbidden')
+      }
+    }
+  })
+
+  test('enforces complete UTF-16 range partitions with zero gaps, overlaps, or split surrogate pairs', () => {
+    const emojiText = 'Rocket 🚀 launches.'
+    // 'Rocket ' = 7 units, 🚀 = 2 UTF-16 code units (indices 7..9), ' launches.' = 10 units -> total 19
+    expect(emojiText.length).toBe(19)
+    expect(validateLearnV2Utf16RangePartition(emojiText, [
+      { startCodeUnit: 0, endCodeUnit: 9, kind: 'nonfactual_instruction', claimOrders: [] },
+      { startCodeUnit: 9, endCodeUnit: 19, kind: 'assertion', claimOrders: [0] },
+    ], { maxClaimOrder: 0 })).toHaveLength(2)
+
+    // Splitting 🚀 at code unit 8 fails closed
+    expect(() => validateLearnV2Utf16RangePartition(emojiText, [
+      { startCodeUnit: 0, endCodeUnit: 8, kind: 'nonfactual_instruction', claimOrders: [] },
+      { startCodeUnit: 8, endCodeUnit: 19, kind: 'assertion', claimOrders: [0] },
+    ], { maxClaimOrder: 0 })).toThrow(/splits a UTF-16 surrogate pair/)
+
+    // Gap fails closed
+    expect(() => validateLearnV2Utf16RangePartition('Hello world', [
+      { startCodeUnit: 0, endCodeUnit: 5, kind: 'nonfactual_instruction', claimOrders: [] },
+      { startCodeUnit: 6, endCodeUnit: 11, kind: 'nonfactual_instruction', claimOrders: [] },
+    ], { maxClaimOrder: 0 })).toThrow(/gap or overlap/)
+
+    // Assertion with empty claims or instruction with non-empty claims fails closed
+    expect(() => validateLearnV2Utf16RangePartition('Fact.', [
+      { startCodeUnit: 0, endCodeUnit: 5, kind: 'assertion', claimOrders: [] },
+    ], { maxClaimOrder: 0 })).toThrow()
+    expect(() => validateLearnV2Utf16RangePartition('Read.', [
+      { startCodeUnit: 0, endCodeUnit: 5, kind: 'nonfactual_instruction', claimOrders: [0] },
+    ], { maxClaimOrder: 0 })).toThrow()
+  })
+
+  test('rejects mixed-tier laundering, failed-case reuse on remediation, and leaked faded practice final step', () => {
+    const candidate = createRichT0TeachingCandidateV2({ purpose: 'remediation', retrievalMode: 'selected' })
+    expect(candidate.version).toBe(LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION)
+
+    // Reuse failed case alias -> rejected
+    const reusedFailedCase = structuredClone(candidate)
+    reusedFailedCase.surfaces.find(s => s.role === 'worked_example_body')!.caseAlias = 'case_prior_failed_z'
+    reusedFailedCase.surfaceManifestDigest = computeSurfaceManifestDigest(reusedFailedCase.surfaces)
+    expect(() => validateLearnV2TeachingCandidateV2(reusedFailedCase, {
+      primaryObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      acceptedPrimarySourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+      acceptedRetrievalSourceSnapshotIds: [FIXTURE_IDS.retrievalSourceId],
+      retrievalTargetObjectiveId: FIXTURE_IDS.retrievalObjectiveId,
+      failedCaseAlias: 'case_prior_failed_z',
+    })).toThrow(/failed case alias/)
+
+    // Mixed-tier laundering: T0 explanation referencing a T2 claim -> rejected
+    const mixedTier = structuredClone(candidate)
+    mixedTier.claims[1] = {
+      ...mixedTier.claims[1]!,
+      provenanceTier: 'T2_illustrative_synthesis',
+      supportSourceSnapshotIds: [],
+      t1Attribution: null,
+    }
+    expect(() => validateLearnV2TeachingCandidateV2(mixedTier, {
+      primaryObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      acceptedPrimarySourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+      acceptedRetrievalSourceSnapshotIds: [FIXTURE_IDS.retrievalSourceId],
+      retrievalTargetObjectiveId: FIXTURE_IDS.retrievalObjectiveId,
+      failedCaseAlias: 'case_prior_failed_z',
+    })).toThrow(/tier_policy_failed/)
+
+    // Lower-tier teaching-only candidate is valid with assessmentEligibility: ineligible_no_t0
+    const lowerTier = createTeachingOnlyLowerTierCandidateV2()
+    expect(lowerTier.teachingAvailability).toBe('teaching_only_t1_t2')
+    expect(lowerTier.assessmentEligibility).toBe('ineligible_no_t0')
+    expect(lowerTier.assessmentRubric).toBeNull()
+  })
+
+  test('validates composed publication verification receipt and rejects unknown, sub-0.8, stale, and oversized verifier requests', () => {
+    const candidate = createRichT0TeachingCandidateV2({ purpose: 'remediation', retrievalMode: 'selected' })
+    const primaryExcerptDigest = sha256LearnDigest('primary-excerpt')
+    const retrievalExcerptDigest = sha256LearnDigest('retrieval-excerpt')
+    const evidence = new Map<string, { sourceExcerptId: string, excerptDigest: string }>([
+      [FIXTURE_IDS.primarySourceId, { sourceExcerptId: FIXTURE_IDS.primaryExcerptId, excerptDigest: primaryExcerptDigest }],
+      [FIXTURE_IDS.retrievalSourceId, { sourceExcerptId: FIXTURE_IDS.retrievalExcerptId, excerptDigest: retrievalExcerptDigest }],
+    ])
+    const requestDigest = sha256LearnDigest('frozen-verifier-request')
+    const envelope = createPassingVerificationEnvelope(candidate, { verifierRequestDigest: requestDigest, evidence })
+
+    const receipt = validateLearnV2PublicationVerification(envelope, candidate, {
+      evidence,
+      expectedVerifierRequestDigest: requestDigest,
+      verifierRequestUtf8Bytes: 12_000,
+    })
+    expect(receipt.version).toBe(LEARN_V2_PROSE_COVERAGE_VERSION)
+    expect(receipt.retrievalTargetVerified).toBe(true)
+    expect(receipt.remediationChangeVerified).toBe(true)
+    expect(receipt.surfaceVerdictCount).toBe(candidate.surfaces.length)
+
+    // Oversized verifier request (> 48,000 bytes)
+    expect(() => validateLearnV2PublicationVerification(envelope, candidate, {
+      evidence,
+      expectedVerifierRequestDigest: requestDigest,
+      verifierRequestUtf8Bytes: 48_001,
+    })).toThrow(/verification_input_too_large/)
+
+    // Unknown coverage verdict blocks with prose_coverage_unverified
+    const unknownEnvelope = structuredClone(envelope)
+    unknownEnvelope.surfaceVerdicts[0]!.decision = 'unknown'
+    try {
+      validateLearnV2PublicationVerification(unknownEnvelope, candidate, {
+        evidence,
+        expectedVerifierRequestDigest: requestDigest,
+        verifierRequestUtf8Bytes: 12_000,
+      })
+      expect.unreachable()
+    }
+    catch (error) {
+      expect(learnV2TeachingCandidateFailureReason(error)).toBe('prose_coverage_unverified')
+    }
+
+    // Sub-0.8 coverage confidence fails with prose_coverage_failed
+    const lowConf = structuredClone(envelope)
+    lowConf.surfaceVerdicts[0]!.confidence = 0.79
+    try {
+      validateLearnV2PublicationVerification(lowConf, candidate, {
+        evidence,
+        expectedVerifierRequestDigest: requestDigest,
+        verifierRequestUtf8Bytes: 12_000,
+      })
+      expect.unreachable()
+    }
+    catch (error) {
+      expect(learnV2TeachingCandidateFailureReason(error)).toBe('prose_coverage_failed')
+    }
+
+    // Failed remediation change verdict fails with remediation_change_unverified
+    const failedRem = structuredClone(envelope)
+    failedRem.remediationChangeVerdict = { decision: 'reject', basisAttemptId: FIXTURE_IDS.priorAttemptId, confidence: 0.9 }
+    try {
+      validateLearnV2PublicationVerification(failedRem, candidate, {
+        evidence,
+        expectedVerifierRequestDigest: requestDigest,
+        verifierRequestUtf8Bytes: 12_000,
+      })
+      expect.unreachable()
+    }
+    catch (error) {
+      expect(learnV2TeachingCandidateFailureReason(error)).toBe('remediation_change_unverified')
+    }
+  })
+})
+
+describe('Phase D3 rich adaptive activity registry & renderer contract preserve v1 isolation', () => {
+  const evidence = { s1: { integrityState: 'accepted' as const } }
+  const richExplanation = {
+    version: LEARN_RICH_CONTENT_VERSION,
+    segments: [
+      { kind: 'markdown' as const, source: 'Momentum is **conserved** in isolated collisions.', claimOrders: [] },
+      { kind: 'mermaid' as const, source: 'flowchart LR\n  Before[Before] --> After[After]', description: 'Before equals After.', claimOrders: [] },
+    ],
+  }
+
+  test('admits versioned rich primitives while v1 remains strict plain-text only', () => {
+    // v1 rejects rich body objects
+    const v1Attempt = validateAdaptiveActivityPrimitive({
+      type: 'cited_explanation',
+      action: 'continue',
+      props: { heading: 'Momentum', explanation: richExplanation, sourceRefs: ['s1'] },
+    }, evidence)
+    expect(v1Attempt.ok).toBe(false)
+
+    // Rich v1 validates and resolves through resolveRichAdaptiveActivityRenderer
+    const rich = validateRichAdaptiveActivityPrimitive({
+      type: 'cited_explanation',
+      action: 'continue',
+      props: { heading: 'Momentum', explanation: richExplanation, sourceRefs: ['s1'] },
+    }, evidence)
+    expect(rich.ok).toBe(true)
+    if (!rich.ok) return
+    expect(rich.value.contractVersion).toBe(ADAPTIVE_ACTIVITY_RICH_CONTRACT_VERSION)
+    expect(rich.value.rendererVersion).toBe(ADAPTIVE_ACTIVITY_RICH_RENDERER_VERSION)
+
+    const resolved = resolveRichAdaptiveActivityRenderer(rich.value, 'ready_session', evidence)
+    expect(resolved.ok).toBe(true)
+
+    // Sequence rejects > 4 total diagrams across primitives
+    const twoDiagramBody = {
+      version: LEARN_RICH_CONTENT_VERSION,
+      segments: [
+        { kind: 'mermaid' as const, source: 'flowchart LR\n  A --> B', description: 'A to B.', claimOrders: [] },
+        { kind: 'mermaid' as const, source: 'flowchart LR\n  C --> D', description: 'C to D.', claimOrders: [] },
+      ],
+    }
+    const overCap = validateRichAdaptiveActivityPrimitiveSequence([
+      { type: 'cited_explanation', action: 'continue', props: { heading: 'One', explanation: twoDiagramBody, sourceRefs: ['s1'] } },
+      { type: 'cited_explanation', action: 'continue', props: { heading: 'Two', explanation: twoDiagramBody, sourceRefs: ['s1'] } },
+      { type: 'diagnostic_prompt', action: 'submit_response', props: { prompt: richExplanation, responseFormat: 'short_text', assistance: 'none' } },
+    ], evidence)
+    expect(overCap.ok).toBe(false)
+    if (!overCap.ok) expect(overCap.error.code).toBe('oversized_prop')
+  })
+})
+
+describe('Phase D3 exact API fixtures for Today and Canvas players', () => {
+  test('every fixture parses cleanly through strict player schemas and enforces response-gated body & claim withholding', () => {
+    const fixtures = buildAllTeachingApiFixtures()
+
+    // Parse all Today fixtures strictly
+    for (const fixture of [
+      fixtures.today.beforeResponses,
+      fixtures.today.afterRetrievalAccepted,
+      fixtures.today.afterAllGuidesReleased,
+      fixtures.today.noPriorTeaching,
+      fixtures.today.unknownHistory,
+      fixtures.today.activeTestOpen,
+      fixtures.today.remediation,
+      fixtures.today.teachingOnlyLowerTier,
+      fixtures.today.legacyBaseline,
+      ...Object.values(fixtures.today.unavailableByReason),
+    ]) {
+      expect(() => learnTodayTeachingProjectionSchema.parse(fixture)).not.toThrow()
+    }
+
+    // Parse all Canvas fixtures strictly
+    for (const fixture of [
+      fixtures.canvas.beforeResponses,
+      fixtures.canvas.afterRetrievalAccepted,
+      fixtures.canvas.afterAllGuidesReleased,
+      fixtures.canvas.noPriorTeaching,
+      fixtures.canvas.teachingOnlyLowerTier,
+      fixtures.canvas.legacyBaseline,
+      ...Object.values(fixtures.canvas.unavailableByReason),
+    ]) {
+      expect(() => learnCanvasTeachingProjectionSchema.parse(fixture)).not.toThrow()
+    }
+
+    // All 19 unavailable reasons covered for both players
+    expect(Object.keys(fixtures.today.unavailableByReason)).toEqual([...LEARN_V2_PUBLIC_TEACHING_UNAVAILABLE_REASONS])
+    expect(Object.keys(fixtures.canvas.unavailableByReason)).toEqual([...LEARN_V2_PUBLIC_TEACHING_UNAVAILABLE_REASONS])
+
+    // Before responses: all 4 guides withheld AND claims unique to guides (2, 3) are NOT leaked!
+    const before = fixtures.today.beforeResponses
+    expect(before.status).toBe('available')
+    if (before.status !== 'available') return
+    expect(before.withheldSurfaces.map(s => s.role)).toEqual([
+      'retrieval_guide',
+      'prediction_guide',
+      'practice_guide',
+      'teach_back_guide',
+    ])
+    expect(before.claims.map(c => c.order)).toEqual([0, 1])
+    const practicePrompt = before.surfaces.find(s => s.role === 'practice_prompt')
+    expect(practicePrompt?.fadedPracticePrompt).toEqual({ totalSteps: 2, suppliedStepCount: 1, omittedStepIndexes: [1] })
+    expect(practicePrompt?.fadedPracticeGuide).toBeNull()
+    expect(JSON.stringify(before)).not.toContain('Divide combined momentum 12 kg*m/s by combined mass 6 kg to obtain 2 m/s.')
+
+    // After retrieval accepted: retrieval_guide and claim 3 appear while other 3 guides stay withheld
+    const afterRet = fixtures.today.afterRetrievalAccepted
+    expect(afterRet.status).toBe('available')
+    if (afterRet.status !== 'available') return
+    expect(afterRet.surfaces.some(s => s.role === 'retrieval_guide')).toBe(true)
+    expect(afterRet.withheldSurfaces.map(s => s.role)).toEqual(['prediction_guide', 'practice_guide', 'teach_back_guide'])
+    expect(afterRet.claims.map(c => c.order)).toEqual([0, 1, 3])
+
+    // After application sealed + all responses accepted: all 4 guides & all 4 claims released
+    const afterAll = fixtures.today.afterAllGuidesReleased
+    expect(afterAll.status).toBe('available')
+    if (afterAll.status !== 'available') return
+    expect(afterAll.withheldSurfaces).toEqual([])
+    expect(afterAll.claims.map(c => c.order)).toEqual([0, 1, 2, 3])
+
+    // Active open test-only check: zero surfaces and zero claims released
+    const openTest = fixtures.today.activeTestOpen
+    expect(openTest.status).toBe('available')
+    if (openTest.status !== 'available') return
+    expect(openTest.surfaces).toEqual([])
+    expect(openTest.claims).toEqual([])
+    expect(openTest.withheldSurfaces.every(w => w.reasonCode === 'test_open')).toBe(true)
+
+    // No prior teaching preserves Brief marker with zero retrieval task
+    const noPrior = fixtures.today.noPriorTeaching
+    expect(noPrior.status).toBe('available')
+    if (noPrior.status !== 'available') return
+    expect(noPrior.retrievalState).toEqual({ status: 'not_applicable_no_prior_teaching', briefMarker: 'no_prior_target' })
+    expect(noPrior.surfaces.some(s => s.role === 'retrieval_prompt' || s.role === 'retrieval_guide')).toBe(false)
+
+    // Legacy baseline replay explicitly marks proseCoverageVerified: false
+    expect(fixtures.today.legacyBaseline).toMatchObject({ status: 'legacy_baseline', proseCoverageVerified: false })
+    expect(fixtures.canvas.legacyBaseline).toMatchObject({ status: 'legacy_baseline', proseCoverageVerified: false })
+  })
+
+  test('strict API schema rejects leaked hidden-guide claims without widening validators', () => {
+    const fixtures = buildAllTeachingApiFixtures()
+    const before = structuredClone(fixtures.today.beforeResponses)
+    if (before.status !== 'available') return
+    before.claims.push({
+      order: 3,
+      claim: 'Leaked retrieval guide claim',
+      provenanceTier: 'T0_accepted_evidence',
+      evidenceGroup: 'retrieval',
+      targetObjectiveId: FIXTURE_IDS.retrievalObjectiveId as Id<'learnObjectives'>,
+      sourceCount: 1,
+      t1Attribution: null,
+    })
+    expect(() => learnTodayTeachingProjectionSchema.parse(before)).toThrow(/hidden-guide claim leak/)
+  })
+})

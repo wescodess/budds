@@ -318,6 +318,8 @@ const retirementFixtures = {
   learnPostSealSourceLinks: ['dependency.folderId', 'folders'],
   learnPostSealTeachingSources: ['learningVoidId', 'learningVoids'],
   learnProtectedWorkLinks: ['learningVoidId', 'learningVoids'],
+  learnLearnerBriefDependencies: ['learningVoidId', 'learningVoids'],
+  learnLearnerBriefSnapshots: ['learningVoidId', 'learningVoids'],
   learnReadinessSnapshotSources: ['learningVoidId', 'learningVoids'],
   learnReadinessSnapshots: ['learningVoidId', 'learningVoids'],
   learnResponseBodies: ['learningVoidId', 'learningVoids'],

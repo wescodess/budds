@@ -38,7 +38,7 @@ const metadataFields = {
   learnMeasurementAssignments: ['learningVoidId', 'epoch', 'flow', 'entryPoint', 'status', 'protocolStatus', 'historyStatus', 'enrollmentAt', 'evidenceStatus'],
   learnAssessmentOpportunities: ['learningVoidId', 'assignmentId', 'horizonDays', 'phase', 'revision', 'operationalEligibility', 'dueAt', 'openAt', 'closeAt', 'eligibleAt', 'submissionId', 'authoritativeAttemptId', 'checkSequence', 'originalSlot', 'deliveryPins', 'evidenceStatus'],
   learnAssessmentExposures: ['purpose', 'status', 'serverTime', 'observedAt', 'assessmentOpportunityId', 'policyVersion'],
-  learnResponseSlots: ['learningVoidId', 'threadId', 'stage', 'revision', 'status', 'submissionId', 'confidenceRequested', 'evidenceStatus'],
+  learnResponseSlots: ['learningVoidId', 'threadId', 'stage', 'revision', 'status', 'submissionId', 'confidenceRequested', 'feedbackMode', 'evaluationStatus', 'evidenceStatus'],
   learnResponses: ['learningVoidId', 'threadId', 'assessmentOpportunityId', 'responseSlotId', 'acceptedAt', 'confidence', 'responseContractVersion', 'responseContextVersion', 'flow', 'baselineEpoch', 'measurementContext', 'disclosurePolicyVersion', 'bodyAvailability', 'bodyUnavailableReason', 'bodyPurgedAt', 'currentEligibility', 'evidenceStatus'],
   learnResponseBodies: [],
   learnResponseEvidenceLinks: ['submissionId', 'evidenceStatus', 'invalidatedAt'],

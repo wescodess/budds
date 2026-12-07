@@ -221,11 +221,11 @@ export const PERSONAL_METADATA = {
     'providerProductPolicyVersion', 'providerRollbackPolicyVersion', 'providerReservationAttempt', 'providerReservedMicroUsd', 'providerReservationStatus', 'providerAdmissionDenialCode', 'providerAdmissionDeniedAt'],
   studyPlans: ['learningVoidId', 'revision', 'activeRevisionId', 'createdAt'],
   studyPlanRevisions: ['learningVoidId', 'studyPlanId', 'blueprintRevisionId', 'revision', 'recordRevision', 'status', 'timezone', 'feasibility', 'createdAt', 'acceptedAt'],
-  studySessions: ['studyPlanRevisionId', 'primaryObjectiveId', 'assessmentOpportunityId', 'assessmentPurpose', 'status', 'revision', 'scheduledStartAt', 'scheduledEndAt', 'timezone', 'effectiveDurationMinutes', 'originalEstimatedMinutes', 'workloadTreatment', 'substantiveHintUsedAt', 'answerRevealedAt', 'assistanceRevision'],
-  studySessionRetrievalObjectives: ['studySessionId', 'objectiveId', 'order'],
-  sessionContent: ['studySessionId', 'studyPlanRevisionId', 'blueprintRevisionId', 'objectiveId', 'revision', 'status', 'createdAt', 'publishedAt'],
-  sessionContentBlocks: ['sessionContentId', 'order', 'kind'],
-  sessionContentClaims: ['sessionContentId', 'order'],
+  studySessions: ['studyPlanRevisionId', 'primaryObjectiveId', 'assessmentOpportunityId', 'assessmentPurpose', 'status', 'revision', 'scheduledStartAt', 'scheduledEndAt', 'timezone', 'effectiveDurationMinutes', 'originalEstimatedMinutes', 'workloadTreatment', 'teachingPurpose', 'followUpReason', 'substantiveHintUsedAt', 'answerRevealedAt', 'assistanceRevision'],
+  studySessionRetrievalObjectives: ['studySessionId', 'objectiveId', 'order', 'selectionMode'],
+  sessionContent: ['studySessionId', 'studyPlanRevisionId', 'blueprintRevisionId', 'objectiveId', 'revision', 'status', 'contentVersion', 'teachingAvailability', 'assessmentEligibility', 'retrievalApplicability', 'createdAt', 'publishedAt'],
+  sessionContentBlocks: ['sessionContentId', 'order', 'kind', 'surfaceRole', 'provenanceTier', 'feedbackMode', 'evaluationStatus'],
+  sessionContentClaims: ['sessionContentId', 'order', 'provenanceTier', 'evidenceGroup'],
   learnLifecycleReceipts: ['learningVoidId', 'command', 'revision', 'status', 'blueprintRevisionId', 'createdAt'],
   learnPlanAuditEvents: ['learningVoidId', 'studyPlanRevisionId', 'studySessionId', 'reasonCode', 'createdAt'],
   learningThreads: ['learningVoidId', 'authorityKind', 'originalNeed', 'outcome', 'outcomeProvenance', 'intent', 'availableTime', 'evidenceState', 'lifecycle', 'revision', 'createdAt', 'updatedAt'],
@@ -239,6 +239,8 @@ export const PERSONAL_METADATA = {
   learnReadinessSnapshots: ['learningVoidId', 'blueprintRevisionId', 'blueprintRecordRevision', 'studyPlanRevisionId', 'studySessionId', 'primaryObjectiveId', 'sessionContentId', 'contentRevision', 'version', 'predicateVersion', 'evidenceStatus', 'invalidatedAt', 'admittedAt', 'createdAt'],
   learnReadinessSnapshotSources: ['learningVoidId', 'snapshotId', 'invalidatedAt', 'createdAt'],
   learnRevisionHandoffReceipts: ['learningVoidId', 'command', 'policyVersion', 'expectedGuardRevision', 'committedGuardRevision', 'previousBlueprintRevisionId', 'nextBlueprintRevisionId', 'previousPlanRevisionId', 'nextPlanRevisionId', 'createdAt'],
+  learnLearnerBriefSnapshots: ['learningVoidId', 'blueprintRevisionId', 'blueprintRecordRevision', 'studyPlanRevisionId', 'studySessionId', 'primaryObjectiveId', 'generationJobId', 'sessionContentId', 'version', 'asOfUtcMs', 'recentWindowCutoffUtcMs', 'purpose', 'followUpReason', 'workload', 'effectiveScheduledMinutes', 'retrievalStatus', 'retrievalMarker', 'staleContext', 'measurementContextWithheld', 'catalogRevision', 'status', 'invalidationReason', 'invalidatedAt', 'createdAt', 'updatedAt'],
+  learnLearnerBriefDependencies: ['learningVoidId', 'briefSnapshotId', 'studySessionId', 'dependencyKind', 'pinnedRevision', 'invalidatedAt', 'invalidationReason', 'createdAt'],
 } as const
 
 export function exportThread(row: Doc<'learningThreads'>) {

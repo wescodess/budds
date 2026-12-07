@@ -21,6 +21,15 @@ import {
   learnProgressionIndexName as progressionIndexName,
   type LearnProgressionCollection,
 } from './learn-v2-progression-storage-manifest'
+import {
+  LEARN_TEACHING_BRIEF_STORAGE_MANIFEST as TEACHING_BRIEF_STORAGE_MANIFEST,
+  LEARN_TEACHING_BRIEF_COLLECTIONS as TEACHING_BRIEF_COLLECTIONS,
+  LEARN_TEACHING_BRIEF_STORAGE_VERSION as TEACHING_BRIEF_STORAGE_VERSION,
+  LEARN_TEACHING_BRIEF_STORAGE_LIMITS as TEACHING_BRIEF_STORAGE_LIMITS,
+  isLearnTeachingBriefCollection as isTeachingBriefCollection,
+  learnTeachingBriefIndexName as teachingBriefIndexName,
+  type LearnTeachingBriefCollection,
+} from './learn-v2-teaching-storage-manifest'
 
 export const ADAPTIVE_LEARN_STORAGE_MANIFEST = [
   {
@@ -288,6 +297,7 @@ export const learningThreadFields = {
     resolvedAt: v.optional(v.number()),
   })),
   deletionStartedAt: v.optional(v.number()),
+  hasLearnerBriefDependencies: v.optional(v.literal(true)),
   createdAt: v.number(),
   updatedAt: v.number(),
 }
@@ -420,6 +430,7 @@ export const learningThreadPreferenceFields = {
   value: v.union(v.string(), v.null()),
   state: v.union(v.literal('active'), v.literal('disabled')),
   revision: v.number(),
+  hasLearnerBriefDependencies: v.optional(v.literal(true)),
   createdAt: v.number(),
   updatedAt: v.number(),
 }
@@ -537,3 +548,11 @@ export const LEARN_V2_REVISION_REPLACEMENT_VERSION = REVISION_REPLACEMENT_VERSIO
 export const isLearnProgressionCollection = isProgressionCollection
 export const learnProgressionIndexName = progressionIndexName
 export type { LearnProgressionCollection }
+
+export const LEARN_TEACHING_BRIEF_STORAGE_MANIFEST = TEACHING_BRIEF_STORAGE_MANIFEST
+export const LEARN_TEACHING_BRIEF_COLLECTIONS = TEACHING_BRIEF_COLLECTIONS
+export const LEARN_TEACHING_BRIEF_STORAGE_VERSION = TEACHING_BRIEF_STORAGE_VERSION
+export const LEARN_TEACHING_BRIEF_STORAGE_LIMITS = TEACHING_BRIEF_STORAGE_LIMITS
+export const isLearnTeachingBriefCollection = isTeachingBriefCollection
+export const learnTeachingBriefIndexName = teachingBriefIndexName
+export type { LearnTeachingBriefCollection }

@@ -8,6 +8,7 @@ import {
   learnReportFirstSlotStratumValidator, learnReportCapturedMasteryStateValidator,
 } from './learnV2MeasurementReportContract'
 import { LEARN_V2_RESPONSE_CONTEXT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, LEARN_V2_RESPONSE_TERMINALIZATION_VERSION } from '../../shared/learn-v2-responses'
+import { learnSurfaceRoleValidator } from '../../shared/learn-v2-teaching-storage-manifest'
 
 export { postSealTeachingSourceValidator, postSealPracticeBindingFields, postSealHelpReceiptFields, postSealSourceLinkFields } from './learnV2PostSealStorageContract'
 
@@ -345,6 +346,17 @@ const slotBase = {
   status: v.union(v.literal('open'), v.literal('accepted'), v.literal('terminal')),
   confidenceRequested: v.optional(v.boolean()),
   terminalReason: v.optional(v.string()), submissionId: v.optional(v.id('learnResponses')),
+  targetObjectiveId: v.optional(v.id('learnObjectives')),
+  targetRole: v.optional(v.union(v.literal('prior_objective'), v.literal('primary_objective'))),
+  promptSurfaceRole: v.optional(learnSurfaceRoleValidator),
+  guideSurfaceRole: v.optional(learnSurfaceRoleValidator),
+  guideDigest: v.optional(v.string()),
+  guideRevision: v.optional(v.number()),
+  feedbackMode: v.optional(v.literal('reference_comparison')),
+  evaluationStatus: v.optional(v.literal('not_evaluated')),
+  feedbackEligibleAt: v.optional(v.number()),
+  feedbackDeliveryExposureId: v.optional(v.id('learnAssessmentExposures')),
+  formativePolicyVersion: v.optional(v.string()),
   teachingExecutionRef: teachingExecutionRefField,
 }
 export const responseSlotValidator = v.union(
@@ -358,6 +370,7 @@ const responseBase = {
   ...base, ...evidenceState, acceptedAt: v.number(), payloadDigest: v.string(), confidence: v.optional(v.number()),
   assistanceSnapshot, validitySnapshot, ...currentResponseState,
   responseContractVersion: v.string(), disclosurePolicyVersion: v.string(), receiptId: v.id('learnResponseCommandReceipts'),
+  hasLearnerBriefDependencies: v.optional(v.literal(true)),
   teachingExecutionRef: teachingExecutionRefField,
 }
 const assessmentResponseFields = {

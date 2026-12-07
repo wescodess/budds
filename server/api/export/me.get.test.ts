@@ -14,7 +14,9 @@ import { ADAPTIVE_LEARN_EXPORT_COLLECTIONS } from '../../../shared/adaptive-lear
 import { LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_COLLECTIONS, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, LEARN_V2_RESPONSE_TERMINALIZATION_VERSION } from '../../../shared/learn-v2-responses'
 import { deriveLearnAssessmentResponseContext } from '../../../shared/learn-v2-measurement'
-import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { recordLearnerBriefSnapshot } from '../../../convex/lib/learnV2LearnerBrief'
+import { LEARN_TEACHING_BRIEF_STORAGE_VERSION } from '../../../shared/learn-v2-teaching-storage-manifest'
 import { PERSONAL_EXPORT_CONTENT_CASES, measurementExportFixture, seedExportContent } from '../../../tests/fixtures/learn-v2-export-content'
 import { standaloneResponseFixture } from '../../../tests/fixtures/learn-v2-standalone-response'
 import { BACKING_SOURCE_CASES, BACKING_SOURCE_KINDS, backingResponseFixture, replaceBackingDocument, purgeBackingResponse } from '../../../tests/fixtures/learn-v2-backing-response'
@@ -475,7 +477,8 @@ describe('GET /api/export/me', () => {
       expect(new Set(calls.map(row => row.collection))).toEqual(new Set(PERSONAL_EXPORT_COLLECTIONS
         .filter(collection => collection !== 'learnResponseCommandReceipts'
           && !Object.hasOwn(PILOT_EXPORT_FLAGS, collection)
-          && !Object.hasOwn(PROGRESSION_EXPORT_FLAGS, collection))))
+          && !Object.hasOwn(PROGRESSION_EXPORT_FLAGS, collection)
+          && !Object.hasOwn(TEACHING_BRIEF_EXPORT_FLAGS, collection))))
       expect(getResponseReceiptPageMock).toHaveBeenCalled()
     }
     finally { vi.restoreAllMocks() }
@@ -628,7 +631,7 @@ describe('GET /api/export/me', () => {
 
   test('ZIP and Convex share the classified collection inventory and preserve permitted work and withhold copies without source authority', async () => {
     expect(EXPORT_COLLECTIONS).toBe(PERSONAL_EXPORT_COLLECTIONS)
-    expect(EXPORT_COLLECTIONS).toHaveLength(142)
+    expect(EXPORT_COLLECTIONS).toHaveLength(144)
     expect(EXPORT_COLLECTIONS).toEqual(expect.arrayContaining(['learnMeasurementTodayLedgers', 'learnMeasurementTodayAuthorities', 'learnMeasurementTodayWindowEvents']))
     expect(EXPORT_COLLECTIONS).not.toContain('learnMeasurementTodayAvailability')
     expect(PERSONAL_EXPORT_CONTENT_COLLECTIONS).toHaveLength(39)
@@ -1244,5 +1247,149 @@ describe('GET /api/export/me', () => {
     expect(snapshotSourceRows).toHaveLength(1)
     expect(snapshotSourceRows[0]).not.toHaveProperty('sourceSnapshotId')
     expect(snapshotSourcesJson).not.toContain(f.sourceSnapshotId)
+  })
+
+  test('decoded ZIP exports D3 Brief metadata when present and withholds hidden guides, digests, receipts, and source IDs', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'false')
+    const f = await folderBackedExportFixture(convexTest(schema, import.meta.glob('../../../convex/**/*.ts')), 'https://owner.example|zip-d3-redaction')
+    const hiddenGuideCanary = 'HIDDEN-GUIDE-SOLUTION-KEY-CANARY-999'
+    const digestCanary = `sha256:${'d'.repeat(64)}`
+    await f.t.run(async ctx => {
+      await ctx.db.patch(f.sourceSnapshotId, { status: 'user_accepted', effectiveStatus: 'user_accepted', recordRevision: 1 })
+      const excerpt = await ctx.db.query('learnSourceExcerpts')
+        .withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', f.userId).eq('sourceSnapshotId', f.sourceSnapshotId))
+        .first()
+      const excerptId = excerpt?._id ?? await ctx.db.insert('learnSourceExcerpts', {
+        userId: f.userId,
+        sourceSnapshotId: f.sourceSnapshotId,
+        locator: 'https://source.example.org/doc#p1',
+        excerpt: 'Grounded excerpt text',
+        rightsStatus: 'permitted',
+      })
+      await ctx.db.patch(f.scope.contextPins.sessionContentId, {
+        contentVersion: 'learn-v2.session-content.v2',
+        teachingAvailability: 't0_backed',
+        assessmentEligibility: 'eligible_t0',
+        surfaceManifestDigest: digestCanary,
+        verifierRequestDigest: digestCanary,
+        verificationReceipt: {
+          version: 'learn-v2.prose-coverage.v1',
+          verifierVersion: 'learn-v2.prose-coverage.v1',
+          verifierModel: 'openrouter/verifier-canary',
+          verifierRequestDigest: digestCanary,
+          verifierResponseId: 'verif-resp-canary',
+          verifiedAt: f.base.createdAt,
+          entailmentPairCount: 1,
+          surfaceVerdictCount: 1,
+          retrievalTargetVerified: false,
+          remediationChangeVerified: false,
+          receiptDigest: digestCanary,
+        },
+      })
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: f.userId,
+        sessionContentId: f.scope.contextPins.sessionContentId,
+        order: 99,
+        kind: 'faded_example',
+        surfaceRole: 'practice_guide',
+        provenanceTier: 'T0_accepted_evidence',
+        feedbackMode: 'reference_comparison',
+        evaluationStatus: 'not_evaluated',
+        richBodyJson: JSON.stringify({ hidden: hiddenGuideCanary }),
+        bindingManifestJson: JSON.stringify({ manifest: hiddenGuideCanary }),
+        fadedPracticeJson: JSON.stringify({ finalStepSummary: hiddenGuideCanary }),
+        canonicalTextDigest: digestCanary,
+      })
+      await recordLearnerBriefSnapshot(ctx, {
+        userId: f.userId,
+        learningVoidId: f.learningVoidId,
+        blueprintRevisionId: f.scope.blueprintRevisionId,
+        studyPlanRevisionId: f.scope.contextPins.studyPlanRevisionId,
+        studySessionId: f.scope.contextPins.studySessionId,
+        primaryObjectiveId: f.scope.objectiveId,
+        sessionContentId: f.scope.contextPins.sessionContentId,
+        asOfUtcMs: f.base.createdAt,
+        purpose: 'continuing_lesson',
+        followUpReason: 'continuation',
+        workload: 'standard',
+        effectiveScheduledMinutes: 25,
+        retrievalStatus: 'not_applicable_no_prior_teaching',
+        retrievalMarker: 'no_prior_target',
+        staleContext: false,
+        measurementContextWithheld: false,
+        catalogRevision: 1,
+        historyCoverageWatermark: 'watermark-secret-canary',
+        selectedPins: {
+          sourceSnapshotPins: [{
+            sourceSnapshotId: f.sourceSnapshotId,
+            sourceSnapshotRevision: 1,
+            sourceRecordRevision: 1,
+            excerptId,
+            excerptDigest: digestCanary,
+          }],
+          observationSubmissionIds: [],
+          priorContentPins: [],
+          preferencePins: [],
+          omissions: [],
+        },
+        commandIntentDigest: digestCanary,
+        briefDigest: digestCanary,
+        executionInputDigest: digestCanary,
+        providerRequestDigest: digestCanary,
+        now: f.base.createdAt,
+      })
+    })
+    authorizeExportMock.mockImplementation(args => f.owner.mutation(api.dataExport.authorizePersonalExport, args))
+    getExportMetadataMock.mockImplementation(() => f.owner.query(api.dataExport.getExportMetadata, {}))
+    getUserDataPageMock.mockImplementation(args => f.owner.query(api.dataExport.getUserDataPage, args))
+    getResponseReceiptPageMock.mockImplementation(args => f.owner.mutation(api.dataExport.getResponseReceiptPage, args))
+    getAttemptAnswersPageMock.mockImplementation(args => f.owner.query(api.dataExport.getAttemptAnswersPage, args))
+    getCourseSourceDocsPageMock.mockImplementation(args => f.owner.query(api.dataExport.getCourseSourceDocsPage, args))
+    getDocumentDownloadUrlMock.mockResolvedValue(null)
+
+    const entries = unzipSync(await handler(makeEvent('fixture-jwt')))
+    const manifest = JSON.parse(strFromU8(entries['manifest.json']!)) as Record<string, unknown>
+    expect(manifest.teachingBriefStorage).toMatchObject({
+      version: LEARN_TEACHING_BRIEF_STORAGE_VERSION,
+      policies: expect.arrayContaining([
+        { collection: 'learnLearnerBriefSnapshots', projection: 'metadata_only' },
+        { collection: 'learnLearnerBriefDependencies', projection: 'metadata_only' },
+      ]),
+    })
+
+    const snapshotsJson = strFromU8(entries['learnLearnerBriefSnapshots.json']!)
+    const snapshotRows = JSON.parse(snapshotsJson) as Array<Record<string, unknown>>
+    expect(snapshotRows).toHaveLength(1)
+    expect(snapshotRows[0]).toMatchObject({
+      purpose: 'continuing_lesson',
+      retrievalStatus: 'not_applicable_no_prior_teaching',
+      retrievalMarker: 'no_prior_target',
+      status: 'frozen',
+    })
+    for (const privateField of ['selectedPins', 'commandIntentDigest', 'briefDigest', 'executionInputDigest', 'providerRequestDigest', 'historyCoverageWatermark', 'teachingEpochPin']) {
+      expect(snapshotRows[0]).not.toHaveProperty(privateField)
+    }
+    expect(snapshotsJson).not.toContain(digestCanary)
+    expect(snapshotsJson).not.toContain('watermark-secret-canary')
+
+    const depsJson = strFromU8(entries['learnLearnerBriefDependencies.json']!)
+    const depRows = JSON.parse(depsJson) as Array<Record<string, unknown>>
+    expect(depRows.length).toBeGreaterThan(0)
+    for (const row of depRows) {
+      expect(row).not.toHaveProperty('sourceSnapshotId')
+      expect(row).not.toHaveProperty('sourceExcerptId')
+      expect(row).not.toHaveProperty('pinnedDigest')
+    }
+    expect(depsJson).not.toContain(f.sourceSnapshotId)
+    expect(depsJson).not.toContain(digestCanary)
+
+    // Verify hidden guides, manifests, and verification receipts never leak in any JSON file
+    for (const [name, bytes] of Object.entries(entries)) {
+      if (!name.endsWith('.json')) continue
+      const content = strFromU8(bytes)
+      expect(content, name).not.toContain(hiddenGuideCanary)
+      expect(content, name).not.toContain('verif-resp-canary')
+      expect(content, name).not.toContain(digestCanary)
+    }
   })
 })
