@@ -1306,12 +1306,40 @@ describe('D1 Slice 6 Stage A Round 1 regression guards (P1 #1-#2, P2 #4-#6)', ()
         .withIndex('by_userId_and_assessmentOpportunityId_and_status', q =>
           q.eq('userId', deliveryIdentity.tokenIdentifier).eq('assessmentOpportunityId', f.opportunity._id).eq('status', 'granted'))
         .collect()
+      const requestedDenied = await ctx.db.query('learnAssessmentExposures')
+        .withIndex('by_userId_and_assessmentOpportunityId_and_status', q =>
+          q.eq('userId', deliveryIdentity.tokenIdentifier).eq('assessmentOpportunityId', f.opportunity._id).eq('status', 'requested_denied'))
+        .collect()
       const session = (await getLearnSession(ctx, f.graph.studySessionId))!
-      return { teachingGrantedCount: granted.filter(row => row.purpose === 'teaching').length, session }
+      return {
+        teachingGrantedCount: granted.filter(row => row.purpose === 'teaching').length,
+        requestedDeniedCount: requestedDenied.length,
+        session,
+      }
     })
     expect(afterOpenCheck.teachingGrantedCount).toBe(0)
+    expect(afterOpenCheck.requestedDeniedCount).toBe(0)
     expect(afterOpenCheck.session.assistanceRevision).toBe(sessionBefore.assistanceRevision)
     expect(afterOpenCheck.session.substantiveHintUsedAt).toBe(sessionBefore.substantiveHintUsedAt)
+
+    // R2 P2 #1: legacy admitHelp directly targeting stamped voidA while non-test-only stamped oppB is open
+    // MUST deny with `unavailable` and MUST NOT insert cross-cohort `requested_denied` exposures on oppB.
+    const legacyCrossDenied = await f.owner.mutation(api.learnV2Assistance.admitHelp, {
+      version: LEARN_HELP_ADMISSION_VERSION,
+      kind: 'chat',
+      scope: { references: [{ kind: 'learning_void', id: voidAId }] },
+      idempotencyKey: 'slice6_r2_legacy_nontest_denied_01',
+    })
+    expect(legacyCrossDenied).toEqual({
+      version: LEARN_HELP_ADMISSION_VERSION,
+      status: 'denied',
+      reasonCode: 'unavailable',
+    })
+    const deniedAfterLegacy = await f.t.run(ctx => ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_assessmentOpportunityId_and_status', q =>
+        q.eq('userId', deliveryIdentity.tokenIdentifier).eq('assessmentOpportunityId', f.opportunity._id).eq('status', 'requested_denied'))
+      .collect())
+    expect(deniedAfterLegacy).toHaveLength(0)
 
     // 1c. Single-anchor epochA deliverHelp overlapping epochB's future unopened check via shared folder
     // MUST NOT insert an epochB intervening-learning exposure.
@@ -1747,6 +1775,63 @@ describe('D1 Slice 6 Stage A Round 1 regression guards (P1 #1-#2, P2 #4-#6)', ()
 
     const splitReplay = await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startArgs)
     expect(splitReplay).toEqual({ kind: 'not_admitted', reasonCode: 'disclosure_unknown', observations: 'no_observations' })
+
+    // R2 P2 #2: unstamp coldGrant and verify canvasAssessmentScope rejects split-stamped content, opportunity, and session
+    // on both startCanvasSession replay and getCanvas (even with responses=false).
+    const replayRefs = await f.t.run(async (ctx) => {
+      const cold = (await ctx.db.get(coldOpp._id))!
+      await ctx.db.patch(cold.deliveryGrantId!, { teachingExecutionRef: undefined })
+      if (firstStart.kind !== 'attached') throw new Error('Expected attached thread')
+      const thread = (await ctx.db.get(firstStart.threadId))!
+      const activity = (await ctx.db.get(thread.currentActivityId!))!
+      const appContent = (await ctx.db.get(activity.sessionContentId!))!
+      const appSession = (await getLearnSession(ctx, appContent.studySessionId))!
+      const appOppId = appSession.assessmentOpportunityId ?? appContent.assessmentOpportunityId
+      if (!appOppId) throw new Error('Expected application opportunity')
+      return {
+        threadId: thread._id,
+        appContentId: appContent._id,
+        appSessionId: appSession._id,
+        appOppId,
+      }
+    })
+    const stampA = refFor(treatmentEpochA)
+
+    // Split-stamp ONLY scope.content -> startCanvasSession replay AND getCanvas (responses=false) fail closed.
+    await f.t.run(ctx => ctx.db.patch(replayRefs.appContentId, { teachingExecutionRef: stampA }))
+    expect(await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startArgs))
+      .toEqual({ kind: 'not_admitted', reasonCode: 'session_unavailable', observations: 'no_observations' })
+    setMeasurementCaps({ delivery: true, responses: false, enrollment: true, scoring: true, dueWork: true })
+    expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: replayRefs.threadId })).toBeNull()
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: true, dueWork: true })
+    await f.t.run(ctx => ctx.db.patch(replayRefs.appContentId, { teachingExecutionRef: undefined }))
+
+    // Split-stamp ONLY scope.opportunity -> startCanvasSession replay AND getCanvas (responses=false) fail closed.
+    await f.t.run(ctx => ctx.db.patch(replayRefs.appOppId, { teachingExecutionRef: stampA }))
+    expect(await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, startArgs))
+      .toEqual({ kind: 'not_admitted', reasonCode: 'session_unavailable', observations: 'no_observations' })
+    setMeasurementCaps({ delivery: true, responses: false, enrollment: true, scoring: true, dueWork: true })
+    expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: replayRefs.threadId })).toBeNull()
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: true, dueWork: true })
+    await f.t.run(ctx => ctx.db.patch(replayRefs.appOppId, { teachingExecutionRef: undefined }))
+
+    // Split-stamp ONLY scope.session (both studySessions and its compact learnSessionStates row) -> getCanvas (responses=false) fails closed.
+    await f.t.run(async (ctx) => {
+      await ctx.db.patch(replayRefs.appSessionId, { teachingExecutionRef: stampA })
+      const state = await ctx.db.query('learnSessionStates')
+        .withIndex('by_sessionId', q => q.eq('sessionId', replayRefs.appSessionId))
+        .unique()
+      if (state) await ctx.db.patch(state._id, { teachingExecutionRef: stampA })
+    })
+    setMeasurementCaps({ delivery: true, responses: false, enrollment: true, scoring: true, dueWork: true })
+    expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: replayRefs.threadId })).toBeNull()
+    await f.t.run(async (ctx) => {
+      await ctx.db.patch(replayRefs.appSessionId, { teachingExecutionRef: undefined })
+      const state = await ctx.db.query('learnSessionStates')
+        .withIndex('by_sessionId', q => q.eq('sessionId', replayRefs.appSessionId))
+        .unique()
+      if (state) await ctx.db.patch(state._id, { teachingExecutionRef: undefined })
+    })
   })
 
   test('P2 #6: authorizePostSealPractice rejects cross-epoch (assessmentOpportunityId, responseSlotId) pairs even when responses=false', async () => {
@@ -1852,5 +1937,436 @@ describe('D1 Slice 6 Stage A Round 1 regression guards (P1 #1-#2, P2 #4-#6)', ()
       contract: CONTRACT,
       authorization: { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'denied', reasonCode: 'disabled' },
     })
+  })
+
+  test('R2 P1 #1 + P2 #1: learnV2Teaching.recordAssistanceUse pins guard to Session A epoch and never grants, denies, mutates, or records intervening learning on Epoch B checks', async () => {
+    const f = await seedStampedPostSealFixture({
+      epoch: treatmentEpochB,
+      openCheck: true,
+      extraEpochs: [treatmentEpochA],
+    })
+    const stampA = refFor(treatmentEpochA)
+    const userId = deliveryIdentity.tokenIdentifier
+
+    // Convert Epoch B's open check into a non-test-only open check (`independent_application`, `test_open`)
+    // and seed a complete Epoch A learningVoid + plan + in_progress session + content sharing the exact same folder.
+    const { sessionAId } = await f.t.run(async (ctx) => {
+      await ctx.db.patch(f.opportunity._id, {
+        purpose: { kind: 'independent_application' },
+        phase: 'test_open',
+        revision: f.opportunity.revision + 1,
+      })
+      const voidB = (await ctx.db.get(f.graph.learningVoidId))!
+      const objB = (await ctx.db.get(f.graph.objectiveId))!
+
+      const voidAId = await ctx.db.insert('learningVoids', {
+        userId,
+        folderId: voidB.folderId,
+        title: 'Epoch A Void For RecordAssistanceUse',
+        status: 'active',
+        revision: 1,
+        teachingExecutionRef: stampA,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      const bpAId = await ctx.db.insert('learnBlueprints', {
+        userId,
+        learningVoidId: voidAId,
+        revision: 1,
+        createdAt: BASE_NOW,
+      })
+      const bpRevAId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId,
+        learningVoidId: voidAId,
+        blueprintId: bpAId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'accepted',
+        acceptedAt: BASE_NOW,
+        teachingExecutionRef: stampA,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(voidAId, { activeBlueprintRevisionId: bpRevAId })
+      const objAId = await ctx.db.insert('learnObjectives', {
+        userId,
+        blueprintRevisionId: bpRevAId,
+        order: 0,
+        title: 'Epoch A Objective',
+        depth: 'working',
+        assessmentContract: objB.assessmentContract,
+      })
+      const planAId = await ctx.db.insert('studyPlans', {
+        userId,
+        learningVoidId: voidAId,
+        revision: 1,
+        teachingExecutionRef: stampA,
+        createdAt: BASE_NOW,
+      })
+      const planRevAId = await ctx.db.insert('studyPlanRevisions', {
+        userId,
+        learningVoidId: voidAId,
+        studyPlanId: planAId,
+        revision: 1,
+        recordRevision: 1,
+        blueprintRevisionId: bpRevAId,
+        blueprintRecordRevision: 1,
+        status: 'accepted',
+        acceptedAt: BASE_NOW,
+        timezone: 'UTC',
+        teachingExecutionRef: stampA,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(planAId, { activeRevisionId: planRevAId })
+      const sessionAId = await ctx.db.insert('studySessions', {
+        userId,
+        studyPlanRevisionId: planRevAId,
+        primaryObjectiveId: objAId,
+        status: 'in_progress',
+        revision: 1,
+        scheduledStartAt: BASE_NOW,
+        teachingExecutionRef: stampA,
+      })
+      const contentAId = await ctx.db.insert('sessionContent', {
+        userId,
+        studySessionId: sessionAId,
+        studyPlanRevisionId: planRevAId,
+        blueprintRevisionId: bpRevAId,
+        objectiveId: objAId,
+        revision: 1,
+        status: 'published',
+        inputDigest: `sha256:${'c'.repeat(64)}`,
+        generatorVersion: 'slice6.r2.v1',
+        teachingExecutionRef: stampA,
+        createdAt: BASE_NOW,
+        publishedAt: BASE_NOW,
+      })
+      await ctx.db.patch(sessionAId, {
+        startedSessionContentId: contentAId,
+        startedSessionContentRevision: 1,
+      })
+      await ctx.db.insert('sessionContentBlocks', {
+        userId,
+        sessionContentId: contentAId,
+        order: 0,
+        kind: 'faded_example',
+        content: 'Epoch A hint content for recordAssistanceUse.',
+      })
+      const srcIdentityAId = await ctx.db.insert('learnSourceIdentities', {
+        userId,
+        learningVoidId: voidAId,
+        origin: 'user_url',
+        externalKey: 'slice6-r2-void-a-source',
+      })
+      const snapAId = await ctx.db.insert('learnSourceSnapshots', {
+        userId,
+        sourceIdentityId: srcIdentityAId,
+        learningVoidId: voidAId,
+        blueprintRevisionId: bpRevAId,
+        folderId: voidB.folderId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        conflictStatus: 'clear',
+        contentHash: 'd'.repeat(64),
+        sourceRevision: 'source-a.v1',
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      const excerptAId = await ctx.db.insert('learnSourceExcerpts', {
+        userId,
+        sourceSnapshotId: snapAId,
+        locator: 'epoch-a:1',
+        excerpt: 'Epoch A source excerpt.',
+        rightsStatus: 'permitted',
+      })
+      const claimAId = await ctx.db.insert('sessionContentClaims', {
+        userId,
+        sessionContentId: contentAId,
+        order: 0,
+        claim: 'Epoch A claim for teaching scope resolution.',
+      })
+      await ctx.db.insert('learnClaimSupports', {
+        userId,
+        sessionContentClaimId: claimAId,
+        sourceExcerptId: excerptAId,
+        sourceSnapshotId: snapAId,
+        verifierVersion: 'slice6.r2.verifier.v1',
+        entailment: 'entailed',
+        conflictStatus: 'clear',
+      })
+      return { sessionAId }
+    })
+
+    // 1. Overlapping open non-test-only Epoch B check -> recordAssistanceUse MUST deny with `unavailable`,
+    // MUST NOT grant teaching exposures, MUST NOT insert requested_denied on Epoch B, and MUST NOT mutate Epoch B's session.
+    const sessionBBefore = (await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId)))!
+    const deniedAssist = await f.owner.mutation(api.learnV2Teaching.recordAssistanceUse, {
+      contract: CONTRACT,
+      studySessionId: sessionAId,
+      expectedSessionRevision: 1,
+      kind: 'substantive_hint',
+    })
+    expect(deniedAssist).toEqual({
+      status: 'ok',
+      contract: CONTRACT,
+      result: {
+        admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' },
+        value: null,
+      },
+    })
+    const epochBStateAfterDenied = await f.t.run(async (ctx) => {
+      const exposures = await ctx.db.query('learnAssessmentExposures')
+        .withIndex('by_userId', q => q.eq('userId', userId))
+        .collect()
+      const oppBExposures = exposures.filter(row => row.assessmentOpportunityId === f.opportunity._id)
+      const sessionB = (await getLearnSession(ctx, f.graph.studySessionId))!
+      return {
+        teachingGranted: oppBExposures.filter(row => row.purpose === 'teaching').length,
+        requestedDenied: oppBExposures.filter(row => row.status === 'requested_denied').length,
+        sessionB,
+      }
+    })
+    expect(epochBStateAfterDenied.teachingGranted).toBe(0)
+    expect(epochBStateAfterDenied.requestedDenied).toBe(0)
+    expect(epochBStateAfterDenied.sessionB.assistanceRevision).toBe(sessionBBefore.assistanceRevision)
+    expect(epochBStateAfterDenied.sessionB.substantiveHintUsedAt).toBe(sessionBBefore.substantiveHintUsedAt)
+
+    // 2. Overlapping future unopened Epoch B check -> recordAssistanceUse on Session A records on Session A
+    // and MUST NOT insert any intervening-learning exposure on Epoch B.
+    await f.t.run(ctx => ctx.db.patch(f.opportunity._id, {
+      phase: 'ready',
+      openAt: BASE_NOW + 3_600_000,
+      closeAt: BASE_NOW + 7_200_000,
+      revision: f.opportunity.revision + 2,
+    }))
+    const recordedAssist = await f.owner.mutation(api.learnV2Teaching.recordAssistanceUse, {
+      contract: CONTRACT,
+      studySessionId: sessionAId,
+      expectedSessionRevision: 1,
+      kind: 'substantive_hint',
+    })
+    expect(recordedAssist).toMatchObject({
+      status: 'ok',
+      contract: CONTRACT,
+      result: { status: 'recorded', replayed: false },
+    })
+    const interveningOnEpochB = await f.t.run(async (ctx) => {
+      const all = await ctx.db.query('learnAssessmentExposures')
+        .withIndex('by_userId', q => q.eq('userId', userId))
+        .collect()
+      return all.filter(row =>
+        row.learningVoidId === f.graph.learningVoidId && row.provenanceVersion === 'learn-v2.intervening-learning.v1')
+    })
+    expect(interveningOnEpochB).toHaveLength(0)
+  })
+
+  test('R2 P1 #2: Today gate outage denies treatment calls and refused legacy calls on stamped anchors without mutating legacy Today interruption journals', async () => {
+    disableEpochs()
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: true, dueWork: true })
+    const f = await assessmentDeliveryFixture({ transactionLimits: true })
+    const contentId = await publishDeliveryTeaching(f)
+    const blocks = await f.t.run(ctx => ctx.db.query('sessionContentBlocks')
+      .withIndex('by_userId_and_sessionContentId_and_order', q =>
+        q.eq('userId', deliveryIdentity.tokenIdentifier).eq('sessionContentId', contentId))
+      .take(16))
+    await f.owner.run(ctx => prepareAndRegisterInstructionalArtifactsForOwner(ctx, deliveryIdentity.tokenIdentifier, {
+      artifacts: blocks.map(block => ({
+        artifact: { kind: 'session_block', id: block._id },
+        key: 'whole',
+        origins: [],
+        sources: [{
+          kind: 'excerpt',
+          sourceSnapshotId: f.graph.sourceSnapshotId,
+          sourceExcerptId: f.graph.sourceExcerptId,
+          revision: 1,
+          recordRevision: 1,
+          contentHash: f.graph.support.sourceContentHash,
+        }],
+      })),
+    }))
+    const startedToday = await f.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: f.graph.studySessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 'slice6_r2_today_start_01',
+      entryPoint: 'today',
+    })
+    expect(startedToday).toMatchObject({ status: 'assessment' })
+    if (startedToday.status !== 'assessment') throw new Error('Expected assessment start')
+
+    const userId = deliveryIdentity.tokenIdentifier
+    const stampA = refFor(treatmentEpochA)
+
+    // Seed an active ordinary Today admission ledger + authority on the unstamped opportunity,
+    // plus a D-stamped voidA in the exact same folder.
+    const { ordinaryVoidId, ordinaryOppId, stampedVoidId } = await f.t.run(async (ctx) => {
+      const opp = (await ctx.db.query('learnAssessmentOpportunities').take(16))
+        .find(row => row.purpose.kind === 'measurement_cold' && row.learningVoidId === f.graph.learningVoidId)!
+      const assignmentId = opp.assignmentId ?? (await ctx.db.query('learnMeasurementAssignments')
+        .withIndex('by_userId', q => q.eq('userId', userId))
+        .first())!._id
+      const ordinaryVoid = (await ctx.db.get(f.graph.learningVoidId))!
+      const user = (await ctx.db.query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
+        .unique())!
+      await ctx.db.patch(user._id, {
+        hasTodayAdmissions: true,
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'treatment',
+          epochId: treatmentEpochA.epochId,
+          digest: treatmentEpochA.digest,
+          boundAt: BASE_NOW,
+        },
+      })
+      const sessionPins = {
+        kind: 'session' as const,
+        studyPlanId: f.graph.studyPlanId,
+        studyPlanRevisionId: f.graph.studyPlanRevisionId,
+        planRevision: 1,
+        planRecordRevision: 1,
+        studySessionId: f.graph.studySessionId,
+        sessionContentId: contentId,
+        sessionRevision: 2,
+        contentRevision: 1,
+        contentInputDigest: `sha256:${'a'.repeat(64)}`,
+        generatorVersion: 'synthetic.teaching.v1',
+      }
+      await ctx.db.patch(opp._id, {
+        assignmentId,
+        contextPins: sessionPins,
+        todayAdmission: 'open',
+        openAt: BASE_NOW - 60_000,
+        closeAt: BASE_NOW + 3_600_000,
+      })
+      const authorityId = await ctx.db.insert('learnMeasurementTodayAuthorities', {
+        userId,
+        storageVersion: opp.storageVersion,
+        createdAt: BASE_NOW,
+        learningVoidId: f.graph.learningVoidId,
+        opportunityId: opp._id,
+        revision: 1,
+        dependencyKeys: [],
+        studyPlanId: f.graph.studyPlanId,
+        activePlanRevisionId: f.graph.studyPlanRevisionId,
+        planDistance: 0,
+        teachingScope: { folders: [String(ordinaryVoid.folderId)], ancestors: [String(ordinaryVoid.folderId)], sourceDigests: [] },
+      })
+      await ctx.db.insert('learnMeasurementTodayLedgers', {
+        userId,
+        storageVersion: opp.storageVersion,
+        createdAt: BASE_NOW,
+        revision: 1,
+        entries: [{
+          opportunityId: opp._id,
+          assignmentId,
+          authorityId,
+          authorityRevision: 1,
+          revision: 1,
+          learningVoidId: f.graph.learningVoidId,
+          objectiveId: opp.objectiveId,
+          studySessionId: sessionPins.studySessionId,
+          sessionContentId: sessionPins.sessionContentId,
+          sessionRevision: sessionPins.sessionRevision,
+          surface: 'today',
+          bindingDigest: `sha256:${'1'.repeat(64)}`,
+          openAt: BASE_NOW - 60_000,
+          closeAt: BASE_NOW + 3_600_000,
+          admittedAt: BASE_NOW - 60_000,
+          minimumPlayableMs: 60_000,
+          protocolDigest: `sha256:${'2'.repeat(64)}`,
+          playableUntil: BASE_NOW + 3_600_000,
+        }],
+      })
+      const stampedVoidId = await ctx.db.insert('learningVoids', {
+        userId,
+        folderId: ordinaryVoid.folderId,
+        title: 'Stamped Void Sharing Today Folder',
+        status: 'active',
+        revision: 1,
+        teachingExecutionRef: stampA,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      return { ordinaryVoidId: f.graph.learningVoidId, ordinaryOppId: opp._id, stampedVoidId }
+    })
+
+    // Enable D1 epochs + trigger Today delivery gate outage (responses=false while delivery/enrollment/dueWork stay on).
+    enableEpochs([treatmentEpochA])
+    setMeasurementCaps({ delivery: true, responses: false, enrollment: true, scoring: true, dueWork: true })
+
+    const readTodayInterruptions = () => f.t.run(async (ctx) => {
+      const dueWork = await ctx.db.query('learnMeasurementDueWork')
+        .withIndex('by_userId', q => q.eq('userId', userId))
+        .collect()
+      const events = await ctx.db.query('learnMeasurementTodayWindowEvents')
+        .withIndex('by_userId_and_opportunityId_and_kind_and_effectiveAt', q =>
+          q.eq('userId', userId).eq('opportunityId', ordinaryOppId).eq('kind', 'interrupted'))
+        .collect()
+      return {
+        interruptedDueWork: dueWork.filter(row => row.todayDeliveryInterrupted === true).length,
+        interruptedEvents: events.length,
+      }
+    })
+    expect(await readTodayInterruptions()).toEqual({ interruptedDueWork: 0, interruptedEvents: 0 })
+
+    // Trigger A: treatment admitHelp + deliverHelp on stampedVoidId MUST deny with `unavailable`
+    // WITHOUT writing any Today gate interruption onto the ordinary legacy Today check!
+    for (const fn of [api.learnV2Teaching.admitHelp, api.learnV2Teaching.deliverHelp] as const) {
+      const res = await f.owner.mutation(fn, {
+        contract: CONTRACT,
+        version: LEARN_HELP_ADMISSION_VERSION,
+        kind: 'chat',
+        scope: { references: [{ kind: 'learning_void', id: stampedVoidId }] },
+        idempotencyKey: 'slice6_r2_today_treat_no_mutate_01',
+      })
+      expect(res).toEqual({
+        status: 'ok',
+        contract: CONTRACT,
+        admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' },
+      })
+      expect(await readTodayInterruptions()).toEqual({ interruptedDueWork: 0, interruptedEvents: 0 })
+    }
+
+    // Trigger B: refused legacy admitHelp + deliverHelp targeting stampedVoidId (alone or mixed with ordinaryVoidId)
+    // MUST deny with `unavailable` WITHOUT mutating the ordinary legacy Today interruption journals!
+    for (const refs of [
+      [{ kind: 'learning_void' as const, id: stampedVoidId }],
+      [{ kind: 'learning_void' as const, id: ordinaryVoidId }, { kind: 'learning_void' as const, id: stampedVoidId }],
+    ]) {
+      const legacyRes = await f.owner.mutation(api.learnV2Assistance.admitHelp, {
+        version: LEARN_HELP_ADMISSION_VERSION,
+        kind: 'chat',
+        scope: { references: refs },
+        idempotencyKey: `slice6_r2_today_legacy_refused_${refs.length}`,
+      })
+      expect(legacyRes).toEqual({
+        version: LEARN_HELP_ADMISSION_VERSION,
+        status: 'denied',
+        reasonCode: 'unavailable',
+      })
+      expect(await readTodayInterruptions()).toEqual({ interruptedDueWork: 0, interruptedEvents: 0 })
+    }
+
+    // Control: an ordinary legacy call targeting ONLY unstamped ordinaryVoidId genuinely triggers the active Today gate
+    // and records its interruption cleanly.
+    const ordinaryControl = await f.owner.mutation(api.learnV2Assistance.admitHelp, {
+      version: LEARN_HELP_ADMISSION_VERSION,
+      kind: 'chat',
+      scope: { references: [{ kind: 'learning_void', id: ordinaryVoidId }] },
+      idempotencyKey: 'slice6_r2_today_ordinary_control_01',
+    })
+    expect(ordinaryControl).toEqual({
+      version: LEARN_HELP_ADMISSION_VERSION,
+      status: 'denied',
+      reasonCode: 'unavailable',
+    })
+    const afterControl = await readTodayInterruptions()
+    expect(afterControl.interruptedDueWork).toBe(1)
+    expect(afterControl.interruptedEvents).toBe(1)
   })
 })

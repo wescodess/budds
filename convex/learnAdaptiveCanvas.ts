@@ -1347,6 +1347,12 @@ async function canvasAssessmentScope(ctx: QueryCtx | MutationCtx, userId: string
   if (legacy.incomplete !== priorIncomplete) throwLearnReadBudgetExceeded()
   const opportunityId = session?.assessmentOpportunityId ?? content?.assessmentOpportunityId
   const opportunity = opportunityId ? await ctx.db.get(opportunityId) : null
+  if ((content?.userId === userId && !isLegacyTeachingAllowed([content.teachingExecutionRef], { surface: 'canvas' }))
+    || (session?.userId === userId && !isLegacyTeachingAllowed([session.teachingExecutionRef], { surface: 'canvas' }))
+    || (opportunity?.userId === userId && !isLegacyTeachingAllowed([opportunity.teachingExecutionRef], { surface: 'canvas' }))) {
+    onTeachingWithheld?.()
+    return null
+  }
   const endedAfterSeal = opportunity?.userId === userId && thread?.userId === userId && thread.lifecycle === 'ended'
     && scoringSubmissionId !== undefined && opportunity.submissionId === scoringSubmissionId
     && matchesEndedSealedCanvasThread(opportunity, thread, await ctx.db.get(scoringSubmissionId))

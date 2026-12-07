@@ -30,6 +30,7 @@ import { LearnTeachingUnavailableError, requireTreatmentTeachingRef, sameStoredT
 import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
 import {
   extractTeachingRef,
+  pinTeachingTxGuard,
   resolveTeachingGuardDecision,
   type InternalTeachingContinuationGuard,
   type TeachingGuardDecision,
@@ -173,21 +174,6 @@ export async function authorizeTreatmentAssistanceInTx(
   }
 }
 
-function pinVersionedTeachingTxGuard(
-  guard: VersionedTeachingTxGuard,
-  expectedRef: StoredLearnTeachingExecutionRef,
-): VersionedTeachingTxGuard {
-  return {
-    resolveContinue(args): TeachingGuardDecision {
-      const decision = guard.resolveContinue(args)
-      if (!decision.allowed || !('teachingExecutionRef' in decision.patch)) return { allowed: false }
-      if (!sameStoredTeachingRef(decision.patch.teachingExecutionRef, expectedRef)) return { allowed: false }
-      return decision
-    },
-    hasPilotScope: row => guard.hasPilotScope(row),
-  }
-}
-
 export async function admitTreatmentHelpInTx(
   ctx: MutationCtx,
   userId: string,
@@ -256,7 +242,7 @@ export async function admitTreatmentHelpInTx(
     expectedRef = ref
   }
   if (!expectedRef) return null
-  const pinnedGuard = pinVersionedTeachingTxGuard(guard, expectedRef)
+  const pinnedGuard = pinTeachingTxGuard(guard, expectedRef)
   return await admitLearnHelpForOwner(ctx, userId, parsed, delivery, null, pinnedGuard)
 }
 
