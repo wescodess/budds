@@ -383,8 +383,8 @@ export function deriveInitialViewStep(
   if (stageState.applicationSealed) {
     return 'submitted'
   }
-  if (applicationGrant && getSurfaceByRole(projection, 'independent_application_prompt')) {
-    return 'case'
+  if (applicationGrant) {
+    return getSurfaceByRole(projection, 'independent_application_prompt') ? 'case' : 'opening'
   }
 
   const studySteps = resolveApplicableStudySteps(projection)

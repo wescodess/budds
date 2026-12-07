@@ -199,6 +199,9 @@ let meaningfulStartRetryTimer: ReturnType<typeof setTimeout> | undefined
 let meaningfulStartDisposed = false
 let meaningfulStartOperableSeen = false
 
+watch(() => props.canvas.session.studySessionId, () => {
+  sessionRevision.value = props.canvas.session.revision
+})
 watch(() => props.canvas.session.revision, value => { sessionRevision.value = Math.max(sessionRevision.value, value) })
 watch([() => props.canvas.thread.revision, () => props.authoritativeRevision], ([canvasRevision, authoritativeRevision]) => {
   threadRevision.value = Math.max(threadRevision.value, canvasRevision, authoritativeRevision ?? 0)
@@ -265,26 +268,30 @@ const replacementRecoveryContext = computed<LearnSessionReplacementRecoveryConte
   onRetry: () => { void props.flowCommands?.refreshProjection?.() },
   onLeave: () => emit('leave'),
 }))
-const ReplacementSeamFrame = defineComponent({
-  name: 'CanvasReplacementSeamFrame',
+const CanvasLegacySectionHost = defineComponent({
+  name: 'CanvasLegacySectionHost',
   setup(_, { slots: frameSlots }) {
     return () => {
       const content = frameSlots.default?.() ?? []
-      if (!isReplacementRecoveryActive()) {
-        return content.length === 1 ? content[0] : content
-      }
-      const ctx = replacementRecoveryContext.value
-      const seamNode = slots['replacement-recovery']
-        ? slots['replacement-recovery'](ctx)
-        : (props.replacementRecovery?.component ? h(props.replacementRecovery.component, ctx) : null)
-      return h('div', { class: 'w-full' }, [
-        h('div', {
-          'data-host-seam': 'replacement-recovery',
-          'data-testid': 'learn-host-seam-replacement-recovery',
-          'class': 'mb-4',
-        }, seamNode ?? undefined),
-        ...content,
-      ])
+      const children = isReplacementRecoveryActive()
+        ? [
+            h('div', {
+              'key': 'replacement-recovery',
+              'data-host-seam': 'replacement-recovery',
+              'data-testid': 'learn-host-seam-replacement-recovery',
+              'class': 'mb-4',
+            }, (slots['replacement-recovery']
+              ? slots['replacement-recovery'](replacementRecoveryContext.value)
+              : (props.replacementRecovery?.component ? h(props.replacementRecovery.component, replacementRecoveryContext.value) : null)) ?? undefined),
+            ...content,
+          ]
+        : content
+      return h('section', {
+        'class': 'w-full',
+        'data-testid': 'learn-adaptive-canvas',
+        'aria-labelledby': props.showHeader ? 'learn-canvas-title' : undefined,
+        'aria-label': props.showHeader ? undefined : 'Current activity',
+      }, children)
     }
   },
 })
@@ -616,48 +623,69 @@ async function submitWithValidation() {
 </script>
 
 <template>
-  <ReplacementSeamFrame>
-    <LearnAdaptiveCanvasCheck v-if="checkBinding" :key="checkIdentity ?? undefined" :announce-on-mount="checkReplaced" :owner-id="canvas.ownerId" :thread-id="canvas.thread.id" :outcome="canvas.thread.outcome" :intent="canvas.thread.intent" :binding="checkBinding" :show-header="showHeader" :active="active" @leave="emit('leave')" @today="emit('today')" @inspect-citation="(origin, request) => emit('inspectCitation', origin, request)" />
-    <section v-else-if="isPrerequisiteRecoveryActive()" class="w-full" data-testid="learn-adaptive-canvas" aria-label="Session recovery">
-      <div
-        data-host-seam="prerequisite-recovery"
-        data-testid="learn-host-seam-prerequisite-recovery"
-      >
-        <slot name="prerequisite-recovery" v-bind="prerequisiteRecoveryContext">
-          <component
-            :is="prerequisiteRecovery!.component"
-            v-if="prerequisiteRecovery?.active && prerequisiteRecovery.component"
-            v-bind="prerequisiteRecoveryContext"
-          />
-        </slot>
-      </div>
-    </section>
-    <section v-else-if="phaseDCanvasProjection" class="w-full" data-testid="learn-adaptive-canvas" :aria-labelledby="showHeader ? 'learn-canvas-title' : undefined" :aria-label="showHeader ? undefined : 'Current activity'">
-      <LearnV2SessionFlowPlayer
-        :key="`${canvas.session.studySessionId}:${canvas.activity.id}`"
-        host="canvas"
-        :projection="phaseDCanvasProjection"
-        :study-session-id="canvas.session.studySessionId"
-        :assessment-opportunity-id="canvas.assessment?.assessmentOpportunityId ?? null"
-        :session-revision="sessionRevision"
-        :owner-id="canvas.ownerId"
-        :show-header="showHeader"
-        :canvas-intent="canvas.thread.intent"
-        :canvas-outcome="canvas.thread.outcome"
-        :initial-application-grant="initialApplicationGrant"
-        :initial-assistance-state="initialAssistanceState"
-        :commands="flowCommands"
-        :teaching-epoch-id="teachingEpochId"
-        :forbidden-link-origins="forbiddenLinkOrigins"
-        :plain-text-fallback-only="plainTextFallbackOnly"
-        :active="active"
-        @leave="emit('leave')"
-        @completed="emit('completed')"
-        @citation-select="emit('citationSelect', $event)"
-        @delivery-change="emit('deliveryChange', $event)"
-      />
-    </section>
-    <section v-else class="w-full" data-testid="learn-adaptive-canvas" :aria-labelledby="showHeader ? 'learn-canvas-title' : undefined" :aria-label="showHeader ? undefined : 'Current activity'">
+  <LearnAdaptiveCanvasCheck v-if="checkBinding" :key="checkIdentity ?? undefined" :announce-on-mount="checkReplaced" :owner-id="canvas.ownerId" :thread-id="canvas.thread.id" :outcome="canvas.thread.outcome" :intent="canvas.thread.intent" :binding="checkBinding" :show-header="showHeader" :active="active" @leave="emit('leave')" @today="emit('today')" @inspect-citation="(origin, request) => emit('inspectCitation', origin, request)" />
+  <section
+    v-else-if="isPrerequisiteRecoveryActive() || phaseDCanvasProjection"
+    class="w-full"
+    data-testid="learn-adaptive-canvas"
+    :aria-labelledby="isPrerequisiteRecoveryActive() ? undefined : (showHeader ? 'learn-canvas-title' : undefined)"
+    :aria-label="isPrerequisiteRecoveryActive() ? 'Session recovery' : (showHeader ? undefined : 'Current activity')"
+  >
+    <div
+      v-if="isReplacementRecoveryActive()"
+      data-host-seam="replacement-recovery"
+      data-testid="learn-host-seam-replacement-recovery"
+      class="mb-4"
+    >
+      <slot name="replacement-recovery" v-bind="replacementRecoveryContext">
+        <component
+          :is="replacementRecovery!.component"
+          v-if="replacementRecovery?.active && replacementRecovery.component"
+          v-bind="replacementRecoveryContext"
+        />
+      </slot>
+    </div>
+
+    <div
+      v-if="isPrerequisiteRecoveryActive()"
+      data-host-seam="prerequisite-recovery"
+      data-testid="learn-host-seam-prerequisite-recovery"
+    >
+      <slot name="prerequisite-recovery" v-bind="prerequisiteRecoveryContext">
+        <component
+          :is="prerequisiteRecovery!.component"
+          v-if="prerequisiteRecovery?.active && prerequisiteRecovery.component"
+          v-bind="prerequisiteRecoveryContext"
+        />
+      </slot>
+    </div>
+
+    <LearnV2SessionFlowPlayer
+      v-else
+      :key="`${canvas.session.studySessionId}:${canvas.activity.id}`"
+      host="canvas"
+      :projection="phaseDCanvasProjection!"
+      :study-session-id="canvas.session.studySessionId"
+      :assessment-opportunity-id="canvas.assessment?.assessmentOpportunityId ?? null"
+      :session-revision="sessionRevision"
+      :owner-id="canvas.ownerId"
+      :show-header="showHeader"
+      :canvas-intent="canvas.thread.intent"
+      :canvas-outcome="canvas.thread.outcome"
+      :initial-application-grant="initialApplicationGrant"
+      :initial-assistance-state="initialAssistanceState"
+      :commands="flowCommands"
+      :teaching-epoch-id="teachingEpochId"
+      :forbidden-link-origins="forbiddenLinkOrigins"
+      :plain-text-fallback-only="plainTextFallbackOnly"
+      :active="active"
+      @leave="emit('leave')"
+      @completed="emit('completed')"
+      @citation-select="emit('citationSelect', $event)"
+      @delivery-change="emit('deliveryChange', $event)"
+    />
+  </section>
+  <CanvasLegacySectionHost v-else>
     <p v-if="showHeader" class="text-xs font-medium uppercase tracking-wide text-primary">Void · {{ canvas.thread.intent }}</p>
     <h1 v-if="showHeader" id="learn-canvas-title" class="mt-2 font-dm-sans text-3xl font-bold">{{ canvas.thread.outcome }}</h1>
     <p class="mt-2 text-sm text-muted-foreground">{{ canvas.activity.purpose }}</p>
@@ -759,6 +787,5 @@ async function submitWithValidation() {
         </div>
       </div>
     </div>
-    </section>
-  </ReplacementSeamFrame>
+  </CanvasLegacySectionHost>
 </template>

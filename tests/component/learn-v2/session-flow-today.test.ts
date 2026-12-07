@@ -998,4 +998,318 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     expect((keyedWrapper.get('[data-testid="learn-session-retrieval-input"]').element as HTMLTextAreaElement).value).toBe('')
     keyedWrapper.unmount()
   })
+
+  it('drops in-flight help resolution when projection becomes unavailable (P1-1), preserves player instance across replacementRecovery toggles (P1-2), and refreshes expectedApplicationRevision + host sessionRevision (P1-3)', async () => {
+    // P1-1: In-flight help request resolves AFTER projection becomes unavailable (test_open)
+    let resolveHelp!: (value: unknown) => void
+    const requestApplicationHelp = vi.fn().mockImplementation(() => new Promise((resolve) => {
+      resolveHelp = resolve
+    }))
+
+    const helpRaceWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate,
+        teachingProjection: fixtures.today.afterPracticeAccepted,
+        initialApplicationGrant: openedGrant,
+        flowCommands: { requestApplicationHelp },
+      },
+      attachTo: document.body,
+    })
+
+    await helpRaceWrapper.get('[data-testid="learn-session-help-button"]').trigger('click')
+    await helpRaceWrapper.get('[data-testid="learn-session-help-pick-hint"]').trigger('click')
+    expect(requestApplicationHelp).toHaveBeenCalledTimes(1)
+
+    // Projection flips to unavailable (test_open) while help is still in flight
+    await helpRaceWrapper.setProps({
+      teachingProjection: fixtures.today.unavailableByReason.test_open,
+    })
+    await flushPromises()
+
+    // Now the stale in-flight help response resolves: MUST NOT set Had help or re-open drawer
+    resolveHelp({
+      result: {
+        status: 'delivered',
+        version: 'learn-v2.assistance-delivery.v1',
+        policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+        assessmentOpportunityId: openedGrant.assessmentOpportunityId,
+        deliveryExposureId: 'exp_stale_01',
+        supportKind: 'progressive_hint',
+        assistanceState: 'assisted',
+        assistanceRevision: 9,
+        deliveredAt: 1_800_000_090_000,
+        contaminated: false,
+        replayed: false,
+      },
+      content: { kind: 'progressive_hint', plainText: 'Stale hint text' },
+    })
+    await flushPromises()
+
+    // Restore available projection -> Had help must remain absent and drawer closed
+    await helpRaceWrapper.setProps({
+      teachingProjection: fixtures.today.afterPracticeAccepted,
+    })
+    await flushPromises()
+    expect(helpRaceWrapper.find('[data-testid="learn-session-had-help"]').exists()).toBe(false)
+    expect(helpRaceWrapper.find('[data-testid="learn-session-help-drawer"]').exists()).toBe(false)
+    helpRaceWrapper.unmount()
+
+    // P1-2: Runtime toggle of replacementRecovery.active preserves mounted player & learner draft (zero remount)
+    const FakeBanner = defineComponent({
+      setup() {
+        return () => h('div', { 'data-testid': 'toggle-d17-banner' }, 'Deferred replacement notice')
+      },
+    })
+    const toggleWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate,
+        teachingProjection: fixtures.today.beforeResponses,
+        replacementRecovery: { active: false, payload: {}, component: FakeBanner },
+      },
+    })
+    const flowElBefore = toggleWrapper.get('[data-testid="learn-session-flow"]').element
+    await toggleWrapper.get('[data-testid="learn-session-retrieval-input"]').setValue('Keep this draft across D17 toggle')
+    await toggleWrapper.setProps({
+      replacementRecovery: { active: true, payload: {}, component: FakeBanner },
+    })
+    await flushPromises()
+    expect(toggleWrapper.get('[data-host-seam="replacement-recovery"]').text()).toContain('Deferred replacement notice')
+    expect(toggleWrapper.get('[data-testid="learn-session-flow"]').element).toBe(flowElBefore)
+    expect((toggleWrapper.get('[data-testid="learn-session-retrieval-input"]').element as HTMLTextAreaElement).value).toBe('Keep this draft across D17 toggle')
+
+    await toggleWrapper.setProps({
+      replacementRecovery: { active: false, payload: {}, component: FakeBanner },
+    })
+    await flushPromises()
+    expect(toggleWrapper.find('[data-host-seam="replacement-recovery"]').exists()).toBe(false)
+    expect(toggleWrapper.get('[data-testid="learn-session-flow"]').element).toBe(flowElBefore)
+    expect((toggleWrapper.get('[data-testid="learn-session-retrieval-input"]').element as HTMLTextAreaElement).value).toBe('Keep this draft across D17 toggle')
+    toggleWrapper.unmount()
+
+    // P1-3: expectedApplicationRevision updates from readResponseState (even with work: null) after help & conflict refresh,
+    // and host sessionRevision resets cleanly when studySessionId changes to a lower revision
+    const baseAfterPractice = fixtures.today.afterPracticeAccepted
+    const withTeachBackSlot: LearnTodayTeachingProjection = baseAfterPractice.status === 'available'
+      ? {
+          ...baseAfterPractice,
+          stageState: {
+            ...baseAfterPractice.stageState,
+            stages: {
+              ...baseAfterPractice.stageState.stages,
+              teach_back: { status: 'delivered_awaiting_response', responseSlotId: FIXTURE_IDS.teachBackSlotId },
+            },
+          },
+        }
+      : baseAfterPractice
+
+    const readResponseState = vi.fn().mockResolvedValue({
+      version: 'learn-v2.public-api.v1',
+      status: 'available',
+      target: { assessmentOpportunityId: openedGrant.assessmentOpportunityId },
+      revision: 7,
+      state: 'open',
+      work: null,
+    })
+    const submitFinalBundle = vi.fn().mockResolvedValue({
+      kind: 'accepted',
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      target: { assessmentOpportunityId: openedGrant.assessmentOpportunityId },
+      submissionId: FIXTURE_IDS.applicationSubmissionId,
+      acceptedAt: 1_800_000_099_000,
+      revision: 8,
+      phase: 'submitted_sealed',
+      bodyAvailability: 'available',
+    })
+    const deliverHelp = vi.fn().mockResolvedValue({
+      result: {
+        status: 'delivered',
+        version: 'learn-v2.assistance-delivery.v1',
+        policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+        assessmentOpportunityId: openedGrant.assessmentOpportunityId,
+        deliveryExposureId: 'exp_rev_01',
+        supportKind: 'progressive_hint',
+        assistanceState: 'assisted',
+        assistanceRevision: 4,
+        deliveredAt: 1_800_000_091_000,
+        contaminated: false,
+        replayed: false,
+      },
+      content: { kind: 'progressive_hint', plainText: 'Use p = m*v.' },
+    })
+
+    const revWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, sessionRevision: 5 },
+        teachingProjection: withTeachBackSlot,
+        initialApplicationGrant: openedGrant,
+        flowCommands: { readResponseState, submitFinalBundle, requestApplicationHelp: deliverHelp },
+      },
+    })
+    await flushPromises()
+    await revWrapper.get('[data-testid="learn-session-help-button"]').trigger('click')
+    await revWrapper.get('[data-testid="learn-session-help-pick-hint"]').trigger('click')
+    await flushPromises()
+    await revWrapper.get('[data-testid="learn-session-help-close"]').trigger('click')
+
+    await revWrapper.get('[data-testid="learn-session-answer"]').setValue('Momentum is 20 kg m/s.')
+    await revWrapper.get('[data-testid="learn-session-teach-back"]').setValue('No net external force.')
+    await revWrapper.get('[data-testid="learn-session-confidence-4"]').setValue()
+    await revWrapper.get('[data-testid="learn-session-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(submitFinalBundle).toHaveBeenCalledWith(expect.objectContaining({
+      application: expect.objectContaining({
+        expectedRevision: 7,
+      }),
+    }))
+
+    // Switching studySessionId resets sessionRevision cleanly instead of retaining higher revision from previous session
+    const commitSecondSession = vi.fn().mockResolvedValue({
+      kind: 'accepted',
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      target: { responseSlotId: FIXTURE_IDS.retrievalSlotId },
+      submissionId: FIXTURE_IDS.retrievalSubmissionId,
+      acceptedAt: 1_800_000_100_000,
+      revision: 2,
+      phase: 'accepted',
+      bodyAvailability: 'available',
+    })
+    await revWrapper.setProps({
+      candidate: { ...candidate, studySessionId: 'sess_fresh_low_rev', sessionRevision: 1 },
+      teachingProjection: fixtures.today.beforeResponses,
+      initialApplicationGrant: null,
+      flowCommands: { commitFormativeResponse: commitSecondSession },
+    })
+    await flushPromises()
+    await revWrapper.get('[data-testid="learn-session-retrieval-input"]').setValue('Fresh session answer')
+    await revWrapper.get('[data-testid="learn-session-retrieval-commit"]').trigger('click')
+    await flushPromises()
+    expect(commitSecondSession).toHaveBeenCalledWith(expect.objectContaining({
+      response: expect.objectContaining({ expectedRevision: 1 }),
+    }))
+    revWrapper.unmount()
+  })
+
+  it('still runs scoring if post-seal refreshProjection throws (P2-1), shows Refresh session on missing-slot error & non-invalidating unavailable score (P2-3), and enforces explanation h2 + drawer aria-labelledby/summary focus trap (P2-4)', async () => {
+    const baseAfterPractice = fixtures.today.afterPracticeAccepted
+    if (baseAfterPractice.status !== 'available') throw new Error('Expected available projection')
+
+    // P2-3a: Missing teachBackSlotId error banner renders enabled Refresh session button when online
+    const missingSlotRefresh = vi.fn()
+    const missingSlotWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate,
+        teachingProjection: baseAfterPractice,
+        initialApplicationGrant: openedGrant,
+        flowCommands: { submitFinalBundle: vi.fn(), refreshProjection: missingSlotRefresh },
+      },
+    })
+    await missingSlotWrapper.get('[data-testid="learn-session-answer"]').setValue('Answer text')
+    await missingSlotWrapper.get('[data-testid="learn-session-teach-back"]').setValue('Teach-back text')
+    await missingSlotWrapper.get('[data-testid="learn-session-confidence-3"]').setValue()
+    await missingSlotWrapper.get('[data-testid="learn-session-submit"]').trigger('click')
+    await flushPromises()
+    const refreshBtn = missingSlotWrapper.get('[data-testid="learn-session-conflict-refresh"]')
+    expect(refreshBtn.text()).toContain('Refresh session')
+    await refreshBtn.trigger('click')
+    expect(missingSlotRefresh).toHaveBeenCalledTimes(1)
+    missingSlotWrapper.unmount()
+
+    // P2-1 + P2-3b: refreshProjection rejection after seal does NOT skip runScoring, and status 'unavailable' does NOT claim invalid
+    const withTeachBackSlot: LearnTodayTeachingProjection = {
+      ...baseAfterPractice,
+      stageState: {
+        ...baseAfterPractice.stageState,
+        stages: {
+          ...baseAfterPractice.stageState.stages,
+          teach_back: { status: 'delivered_awaiting_response', responseSlotId: FIXTURE_IDS.teachBackSlotId },
+        },
+      },
+    }
+    const submitFinalBundle = vi.fn().mockResolvedValue({
+      kind: 'accepted',
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      target: { assessmentOpportunityId: openedGrant.assessmentOpportunityId },
+      submissionId: FIXTURE_IDS.applicationSubmissionId,
+      acceptedAt: 1_800_000_050_000,
+      revision: 4,
+      phase: 'submitted_sealed',
+      bodyAvailability: 'available',
+    })
+    const scoreSubmission = vi.fn().mockResolvedValue({
+      status: 'unavailable',
+      submissionId: FIXTURE_IDS.applicationSubmissionId,
+      reasonCodes: ['scoring_paused'],
+    })
+    const failingRefresh = vi.fn().mockRejectedValue(new Error('transient refresh error'))
+
+    const postSealWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate,
+        teachingProjection: withTeachBackSlot,
+        initialApplicationGrant: openedGrant,
+        flowCommands: { submitFinalBundle, scoreSubmission, refreshProjection: failingRefresh },
+      },
+    })
+    await postSealWrapper.get('[data-testid="learn-session-answer"]').setValue('Shared velocity is 2.5 m/s.')
+    await postSealWrapper.get('[data-testid="learn-session-teach-back"]').setValue('Closed system momentum is conserved.')
+    await postSealWrapper.get('[data-testid="learn-session-confidence-4"]').setValue()
+    await postSealWrapper.get('[data-testid="learn-session-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(postSealWrapper.get('[data-testid="learn-session-submitted"]').exists()).toBe(true)
+    expect(scoreSubmission).toHaveBeenCalledTimes(1)
+    const statusEl = postSealWrapper.get('[data-testid="learn-session-score-status"]')
+    expect(statusEl.attributes('data-score-state')).toBe('unavailable')
+    expect(statusEl.text()).toContain('hasn’t been excluded')
+    postSealWrapper.unmount()
+
+    // P2-4a: Explanation card has an <h2> heading (no skipped heading level)
+    const afterPred = fixtures.today.afterPredictionAccepted
+    if (afterPred.status !== 'available') throw new Error('Expected available projection')
+    const explanationWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate,
+        teachingProjection: {
+          ...afterPred,
+          stageState: { ...afterPred.stageState, currentStage: 'explanation' },
+        },
+      },
+    })
+    const explanationCard = explanationWrapper.get('[data-testid="learn-session-stage-explanation"]')
+    expect(explanationCard.get('h2').text().trim().length).toBeGreaterThan(0)
+    explanationWrapper.unmount()
+
+    // P2-4b: Help Drawer heading is an <h2> wired via aria-labelledby and traps Tab including <summary> while skipping closed <details> descendants
+    const drawerWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate,
+        teachingProjection: fixtures.today.afterPracticeAccepted,
+        initialApplicationGrant: openedGrant,
+      },
+      attachTo: document.body,
+    })
+    await drawerWrapper.get('[data-testid="learn-session-help-button"]').trigger('click')
+    await flushPromises()
+    const drawer = drawerWrapper.get('[data-testid="learn-session-help-drawer"]')
+    const heading = drawerWrapper.get('[data-testid="learn-session-help-heading"]')
+    expect(heading.element.tagName).toBe('H2')
+    expect(drawer.attributes('aria-labelledby')).toBe(heading.attributes('id'))
+
+    // Inject a closed <details><summary> + inner <button> into drawer to verify Tab focus trap includes <summary> and skips hidden inner button
+    const details = document.createElement('details')
+    const summary = document.createElement('summary')
+    summary.textContent = 'Source details'
+    const hiddenBtn = document.createElement('button')
+    hiddenBtn.textContent = 'Hidden inside closed details'
+    details.append(summary, hiddenBtn)
+    drawer.element.appendChild(details)
+
+    summary.focus()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }))
+    await flushPromises()
+    // Wrapping from last focusable (<summary>) must jump to first focusable (Close button), never into hiddenBtn!
+    expect(document.activeElement).toBe(drawerWrapper.get('[data-testid="learn-session-help-close"]').element)
+    drawerWrapper.unmount()
+  })
 })

@@ -60,11 +60,13 @@ type SubmitErrorState = {
   kind: 'offline' | 'request' | 'conflict' | 'rejected'
   title: string
   body: string
+  canRefresh?: boolean
 }
 type ScoreUiState =
   | { kind: 'pending' }
   | { kind: 'retryable_failure' }
   | { kind: 'reconciliation_required' }
+  | { kind: 'unavailable' }
   | { kind: 'invalid' }
   | { kind: 'scored', passed: boolean, assisted: boolean }
 
@@ -123,6 +125,7 @@ const effectiveCommands = computed<LearnSessionFlowCommands>(() => ({
 }))
 
 let flowGeneration = 0
+let helpGeneration = 0
 let isDisposed = false
 function isFlowActive(generation: number): boolean {
   return !isDisposed && generation === flowGeneration
@@ -130,9 +133,11 @@ function isFlowActive(generation: number): boolean {
 onScopeDispose(() => {
   isDisposed = true
   flowGeneration++
+  helpGeneration++
 })
 watch(() => props.studySessionId, () => {
   flowGeneration++
+  helpGeneration++
 })
 
 const availableProjection = computed<LearnAvailableTeachingProjection | null>(() =>
@@ -148,8 +153,12 @@ watch(() => props.sessionRevision, (rev) => {
 })
 
 const applicationGrant = shallowRef<LearnSessionApplicationGrant | null>(props.initialApplicationGrant ?? null)
+const applicationRevision = ref<number | null>(props.initialApplicationGrant?.revision ?? null)
 watch(() => props.initialApplicationGrant, (grant) => {
-  if (grant) applicationGrant.value = grant
+  if (grant) {
+    applicationGrant.value = grant
+    applicationRevision.value = Math.max(applicationRevision.value ?? 0, grant.revision)
+  }
 })
 
 // Monotonic client mirror of server-recorded assistance. Never downgraded to unassisted.
@@ -328,12 +337,10 @@ function normalizeComparisonText(value: string): string {
   return value.replace(/^#{1,6}\s+/, '').replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '').replace(/[*_`…]/g, '').replace(/\s+/g, ' ').trim().toLowerCase()
 }
 
-const workedExampleHeadingText = computed(() => {
-  const surface = workedExampleSurface.value
-  const title = workedExampleTitle.value
-  if (!surface) return title
+function surfaceHeadingText(surface: typeof workedExampleSurface.value, title: string, fallbackHeading: string): string {
+  if (!surface) return fallbackHeading
   const normalizedTitle = normalizeComparisonText(title)
-  if (!normalizedTitle) return 'Worked example'
+  if (!normalizedTitle) return fallbackHeading
   const firstSegment = surface.body.segments[0]
   if (firstSegment?.kind === 'markdown') {
     const firstNonEmpty = firstSegment.source
@@ -341,7 +348,7 @@ const workedExampleHeadingText = computed(() => {
       .map(line => line.trim())
       .find(Boolean)
     if (firstNonEmpty && normalizeComparisonText(firstNonEmpty).startsWith(normalizedTitle)) {
-      return 'Worked example'
+      return fallbackHeading
     }
   }
   const firstPlainLine = surface.plainText
@@ -349,10 +356,20 @@ const workedExampleHeadingText = computed(() => {
     .map(line => line.trim())
     .find(Boolean)
   if (firstPlainLine && normalizeComparisonText(firstPlainLine).startsWith(normalizedTitle)) {
-    return 'Worked example'
+    return fallbackHeading
   }
   return title
-})
+}
+
+const workedExampleHeadingText = computed(() =>
+  surfaceHeadingText(workedExampleSurface.value, workedExampleTitle.value, 'Worked example'),
+)
+const explanationTitle = computed(() =>
+  extractSafeSurfaceTitle(explanationSurface.value, 'Explanation'),
+)
+const explanationHeadingText = computed(() =>
+  surfaceHeadingText(explanationSurface.value, explanationTitle.value, 'Explanation'),
+)
 
 const retrievalHonestNotice = computed(() => {
   const proj = availableProjection.value
@@ -442,7 +459,7 @@ function loadCaseDraft() {
     if (typeof parsed.confidence === 'number' && Number.isInteger(parsed.confidence) && parsed.confidence >= 1 && parsed.confidence <= 5 && confidence.value === null) {
       confidence.value = parsed.confidence
     }
-    draftRestored.value = hadAny
+    if (hadAny) draftRestored.value = true
   }
   catch {
     try { sessionStorage.removeItem(key) } catch { /* ignore */ }
@@ -496,6 +513,8 @@ async function focusElement(target: HTMLElement | null | undefined) {
 }
 
 function purgeHelpDrawer() {
+  helpGeneration++
+  helpLoading.value = false
   helpDrawerOpen.value = false
   helpDrawerMode.value = 'options'
   helpError.value = null
@@ -599,37 +618,58 @@ async function hydrateCanonicalResponses() {
         target: { assessmentOpportunityId: oppId },
       })
       if (!isFlowActive(gen)) return
-      if (res?.status === 'available' && res.work) {
-        if (res.work.assistanceSnapshot.state === 'assisted') {
-          markAssistedFromServer()
+      if (res?.status === 'available') {
+        if (typeof res.revision === 'number') {
+          applicationRevision.value = Math.max(applicationRevision.value ?? 0, res.revision)
         }
-        else if (res.work.assistanceSnapshot.state === 'unknown' && assistanceState.value === 'unassisted') {
-          assistanceState.value = 'unknown'
-        }
-        if (res.state === 'accepted' || proj.stageState.applicationSealed) {
-          localApplicationSealed.value = true
-          sealedSubmissionId.value = res.work.submissionId
-          sealedApplicationBody.value = {
-            bodyAvailability: res.work.body.bodyAvailability,
-            text: res.work.body.bodyAvailability === 'available' && res.work.body.payload.kind === 'text'
-              ? res.work.body.payload.text
-              : null,
-            submissionId: res.work.submissionId,
+        if (res.work) {
+          if (res.work.assistanceSnapshot.state === 'assisted') {
+            markAssistedFromServer()
           }
-          clearCaseDraft()
-          if (res.work.result) {
-            scoreUi.value = resolveScoreUiFromResult({
-              feedbackCodes: res.work.result.feedbackCodes,
-              currentEligibility: res.work.currentEligibility,
-              validityStatus: res.work.validitySnapshot.status,
-            })
+          else if (res.work.assistanceSnapshot.state === 'unknown' && assistanceState.value === 'unassisted') {
+            assistanceState.value = 'unknown'
           }
-          viewStep.value = 'submitted'
+          if (res.state === 'accepted' || proj.stageState.applicationSealed) {
+            localApplicationSealed.value = true
+            sealedSubmissionId.value = res.work.submissionId
+            sealedApplicationBody.value = {
+              bodyAvailability: res.work.body.bodyAvailability,
+              text: res.work.body.bodyAvailability === 'available' && res.work.body.payload.kind === 'text'
+                ? res.work.body.payload.text
+                : null,
+              submissionId: res.work.submissionId,
+            }
+            clearCaseDraft()
+            if (res.work.result) {
+              scoreUi.value = resolveScoreUiFromResult({
+                feedbackCodes: res.work.result.feedbackCodes,
+                currentEligibility: res.work.currentEligibility,
+                validityStatus: res.work.validitySnapshot.status,
+              })
+            }
+            viewStep.value = 'submitted'
+          }
         }
       }
     }
     catch { /* ignore */ }
   }
+}
+
+async function syncApplicationRevisionFromServer(gen: number, oppId: string) {
+  const reader = effectiveCommands.value.readResponseState
+  if (!reader) return
+  try {
+    const res = await reader({
+      version: LEARN_SESSION_PUBLIC_API_VERSION,
+      target: { assessmentOpportunityId: oppId },
+    })
+    if (!isFlowActive(gen)) return
+    if (res?.status === 'available' && typeof res.revision === 'number') {
+      applicationRevision.value = Math.max(applicationRevision.value ?? 0, res.revision)
+    }
+  }
+  catch { /* non-fatal revision sync */ }
 }
 
 onMounted(() => {
@@ -649,6 +689,9 @@ watch(
       purgeHelpDrawer()
     }
     if (proj.stageState.applicationSealed) {
+      if (!localApplicationSealed.value) {
+        purgeHelpDrawer()
+      }
       localApplicationSealed.value = true
       if (proj.stageState.applicationSubmissionId) {
         sealedSubmissionId.value = proj.stageState.applicationSubmissionId
@@ -658,10 +701,21 @@ watch(
         viewStep.value = 'submitted'
       }
     }
-    else if (grant && !proj.stageState.activeTestOpen && applicationPromptSurface.value && viewStep.value === 'opening') {
-      loadCaseDraft()
-      viewStep.value = 'case'
-      notice.value = 'New case ready.'
+    else if (grant && !proj.stageState.activeTestOpen) {
+      if (
+        applicationPromptSurface.value
+        && (viewStep.value === 'opening' || viewStep.value === 'threshold' || viewStep.value === 'look_back')
+      ) {
+        loadCaseDraft()
+        viewStep.value = 'case'
+        notice.value = 'New case ready.'
+      }
+      else if (
+        !applicationPromptSurface.value
+        && (viewStep.value === 'threshold' || viewStep.value === 'look_back')
+      ) {
+        viewStep.value = 'opening'
+      }
     }
     if (prev !== undefined) {
       void hydrateCanonicalResponses()
@@ -788,7 +842,8 @@ async function commitFormative(stage: FormativeStageKey) {
     formativeErrors[stage] = {
       kind: 'rejected',
       title: 'Your response wasn’t saved',
-      body: 'This step isn’t ready to save right now. Try reloading this session.',
+      body: 'This step isn’t ready to save right now. Refresh the session and try again.',
+      canRefresh: true,
     }
     return
   }
@@ -861,7 +916,10 @@ async function commitFormative(stage: FormativeStageKey) {
     }
     formativeKeys[stage] = null
     notice.value = 'Answer saved. Read the source-backed guide next to yours.'
-    await effectiveCommands.value.refreshProjection?.()
+    try {
+      await effectiveCommands.value.refreshProjection?.()
+    }
+    catch { /* non-fatal post-commit refresh */ }
     if (!isFlowActive(gen)) return
     await nextTick()
     if (!isFlowActive(gen)) return
@@ -918,10 +976,14 @@ async function startNewCase() {
     if (!isFlowActive(gen)) return
     if (result.status === 'opened') {
       applicationGrant.value = result
+      applicationRevision.value = Math.max(applicationRevision.value ?? 0, result.revision)
       localSessionRevision.value = Math.max(localSessionRevision.value, result.revision)
       openCaseKey.value = null
       if (!applicationPromptSurface.value) {
-        await effectiveCommands.value.refreshProjection?.()
+        try {
+          await effectiveCommands.value.refreshProjection?.()
+        }
+        catch { /* non-fatal post-grant refresh */ }
         if (!isFlowActive(gen)) return
         await nextTick()
         if (!isFlowActive(gen)) return
@@ -937,7 +999,10 @@ async function startNewCase() {
     openCaseKey.value = null
     if (result.status === 'blocked') {
       if (result.code === 'already_sealed') {
-        await effectiveCommands.value.refreshProjection?.()
+        try {
+          await effectiveCommands.value.refreshProjection?.()
+        }
+        catch { /* non-fatal post-seal refresh */ }
         if (!isFlowActive(gen)) return
         await hydrateCanonicalResponses()
         if (!isFlowActive(gen)) return
@@ -1038,6 +1103,14 @@ async function requestHelpFromServer(supportKind: 'worked_example' | 'progressiv
   }
 
   const gen = flowGeneration
+  const hGen = helpGeneration
+  const helpRequestStale = () =>
+    !isFlowActive(gen)
+    || hGen !== helpGeneration
+    || !availableProjection.value
+    || availableProjection.value.stageState.activeTestOpen
+    || isApplicationSealed.value
+
   helpLoading.value = true
   helpError.value = null
   try {
@@ -1048,7 +1121,7 @@ async function requestHelpFromServer(supportKind: 'worked_example' | 'progressiv
       supportKind,
       idempotencyKey: createSessionCommandKey(`learn-help-${supportKind}`),
     })
-    if (!isFlowActive(gen) || availableProjection.value?.stageState.activeTestOpen) return
+    if (helpRequestStale()) return
 
     if (response.result.status !== 'delivered') {
       // Denied or unavailable help NEVER adds the "Had help" marker!
@@ -1080,13 +1153,14 @@ async function requestHelpFromServer(supportKind: 'worked_example' | 'progressiv
       }
       helpDrawerMode.value = 'hint'
     }
+    void syncApplicationRevisionFromServer(gen, grant.assessmentOpportunityId)
   }
   catch {
-    if (!isFlowActive(gen)) return
+    if (helpRequestStale()) return
     helpError.value = 'Could not load support. Try again.'
   }
   finally {
-    if (isFlowActive(gen)) helpLoading.value = false
+    if (isFlowActive(gen) && hGen === helpGeneration) helpLoading.value = false
   }
 }
 
@@ -1134,8 +1208,11 @@ async function runScoring(submissionId: string) {
     else if (outcome.status === 'reconciliation_required') {
       scoreUi.value = { kind: 'reconciliation_required' }
     }
-    else {
+    else if (outcome.status === 'invalid') {
       scoreUi.value = { kind: 'invalid' }
+    }
+    else {
+      scoreUi.value = { kind: 'unavailable' }
     }
   }
   catch {
@@ -1188,7 +1265,8 @@ async function submitCase() {
     applicationSubmitError.value = {
       kind: 'rejected',
       title: 'Your answer wasn’t submitted',
-      body: 'It’s still here on this device. Refresh and try again.',
+      body: 'It’s still here on this device. Refresh the session and try again.',
+      canRefresh: true,
     }
     return
   }
@@ -1199,6 +1277,7 @@ async function submitCase() {
       kind: 'rejected',
       title: 'Your answer wasn’t submitted',
       body: 'This session isn’t ready to save your explanation yet. Your draft is still here on this device. Refresh the session and try again.',
+      canRefresh: true,
     }
     return
   }
@@ -1216,7 +1295,7 @@ async function submitCase() {
     const submission = buildFinalApplicationSubmission({
       idempotencyKey: applicationSubmitKey.value,
       assessmentOpportunityId: grant.assessmentOpportunityId,
-      expectedApplicationRevision: grant.revision,
+      expectedApplicationRevision: applicationRevision.value ?? grant.revision,
       applicationText: trimmedAnswer,
       confidence: confidence.value!,
       teachBack: teachBackApplicable.value && teachBackSlotId
@@ -1270,12 +1349,15 @@ async function submitCase() {
       sealedTeachBackBody.value = { bodyAvailability: 'available', text: trimmedTeachBack }
     }
     applicationSubmitKey.value = null
-    helpDrawerOpen.value = false
+    purgeHelpDrawer()
     clearCaseDraft()
     viewStep.value = 'submitted'
     notice.value = 'Answer submitted and locked.'
     emit('completed')
-    await effectiveCommands.value.refreshProjection?.()
+    try {
+      await effectiveCommands.value.refreshProjection?.()
+    }
+    catch { /* non-fatal post-seal refresh */ }
     if (!isFlowActive(gen)) return
     await runScoring(receipt.submissionId)
   }
@@ -1299,7 +1381,10 @@ async function refreshSession() {
   formativeErrors.retrieval = null
   formativeErrors.prediction = null
   formativeErrors.practice = null
-  await effectiveCommands.value.refreshProjection?.()
+  try {
+    await effectiveCommands.value.refreshProjection?.()
+  }
+  catch { /* allow canonical response recovery even if projection refresh fails */ }
   if (!isFlowActive(gen)) return
   await hydrateCanonicalResponses()
 }
@@ -1324,7 +1409,7 @@ const unavailableCopy = computed(() => {
   if (u.retryable) {
     return {
       title: 'This session isn’t ready yet',
-      body: 'Nothing was lost. Try loading it again.',
+      body: isOnline.value ? 'Nothing was lost. Try loading it again.' : 'Nothing was lost. Reconnect to try again.',
       canRetry: true,
     }
   }
@@ -1464,10 +1549,10 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
         <p class="mt-2 text-[15px] leading-7 text-foreground">{{ unavailableCopy.body }}</p>
         <div class="mt-6 flex flex-wrap gap-3">
           <button
-            v-if="unavailableCopy.canRetry"
+            v-if="unavailableCopy.canRetry && isOnline"
             type="button"
             data-testid="learn-session-unavailable-retry"
-            :disabled="!isOnline || busy"
+            :disabled="busy"
             :class="primaryButtonClass"
             @click="refreshSession"
           >
@@ -1477,7 +1562,7 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
           <button
             type="button"
             data-testid="learn-session-unavailable-leave"
-            :class="unavailableCopy.canRetry ? secondaryButtonClass : primaryButtonClass"
+            :class="unavailableCopy.canRetry && isOnline ? secondaryButtonClass : primaryButtonClass"
             @click="emit('leave')"
           >
             <ArrowLeft class="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -1537,129 +1622,155 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
             {{ formativeFieldMeta(activeFormativeStage).heading }}
           </h2>
 
-          <div v-if="activeFormativePrompt" class="mt-3" data-testid="learn-session-stage-prompt">
-            <LearnRichContent
-              :body="activeFormativePrompt.body"
-              :claims="claimsForSurface(availableProjection, activeFormativePrompt)"
-              :allowed-claim-orders="activeFormativePrompt.claimOrders"
-              :surface-id="activeFormativePrompt.surfaceId"
-              :content-revision="availableProjection.contentRevision"
-              :teaching-epoch-id="teachingEpochId"
-              :forbidden-link-origins="forbiddenLinkOrigins"
-              :plain-text-fallback-only="plainTextFallbackOnly"
-              @citation-select="emit('citationSelect', $event)"
-              @delivery-change="emit('deliveryChange', $event)"
-            />
-          </div>
-
-          <p
-            v-if="activeFormativeStage === 'practice' && activeFormativePrompt?.fadedPracticePrompt"
-            data-testid="learn-session-faded-step-cue"
-            class="mt-3 font-inter text-xs font-medium text-muted-foreground"
-          >
-            {{ activeFormativePrompt.fadedPracticePrompt.suppliedStepCount }} of {{ activeFormativePrompt.fadedPracticePrompt.totalSteps }} steps shown. Finish the remaining step.
-          </p>
-
-          <!-- Before commit: text input + Save and compare -->
-          <template v-if="!isFormativeCommitted(activeFormativeStage)">
-            <div class="mt-5">
-              <label :for="`${id}-${activeFormativeStage}`" class="block text-sm font-medium text-foreground">
-                {{ formativeFieldMeta(activeFormativeStage).label }}
-              </label>
-              <p :id="`${id}-${activeFormativeStage}-hint`" class="mt-1 text-sm leading-6 text-muted-foreground">
-                Writing “I’m not sure” is fine.
-              </p>
-              <textarea
-                :id="`${id}-${activeFormativeStage}`"
-                :ref="(el) => {
-                  const target = el as HTMLTextAreaElement | null
-                  if (activeFormativeStage === 'practice') practiceFieldRef = target
-                  else if (activeFormativeStage === 'prediction') predictionFieldRef = target
-                  else retrievalFieldRef = target
-                }"
-                v-model="formativeDrafts[activeFormativeStage]"
-                :data-testid="`learn-session-${activeFormativeStage}-input`"
-                rows="4"
-                :maxlength="MAX_RESPONSE_CODE_UNITS"
-                :aria-invalid="formativeMissing[activeFormativeStage] || undefined"
-                :aria-describedby="formativeMissing[activeFormativeStage] ? `${id}-${activeFormativeStage}-hint ${id}-${activeFormativeStage}-error` : `${id}-${activeFormativeStage}-hint`"
-                :class="[
-                  'mt-2 w-full rounded-lg border bg-background px-3 py-3 text-sm leading-6 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background',
-                  formativeMissing[activeFormativeStage] ? 'border-destructive' : 'border-input',
-                ]"
-              />
-              <p
-                v-if="formativeMissing[activeFormativeStage]"
-                :id="`${id}-${activeFormativeStage}-error`"
-                :data-testid="`learn-session-${activeFormativeStage}-missing`"
-                class="mt-2 flex items-start gap-2 text-sm font-medium text-foreground"
-              >
-                <CircleAlert class="mt-0.5 h-4 w-4 shrink-0 text-destructive" aria-hidden="true" />
-                {{ formativeFieldMeta(activeFormativeStage).missingError }}
-              </p>
-            </div>
-
+          <template v-if="!activeFormativePrompt && !isFormativeCommitted(activeFormativeStage)">
             <div
-              v-if="formativeErrors[activeFormativeStage]"
-              role="alert"
-              :data-testid="`learn-session-${activeFormativeStage}-save-error`"
-              class="mt-4 flex items-start gap-3 border-t border-border pt-4"
+              role="status"
+              data-testid="learn-session-step-unavailable"
+              class="mt-4 space-y-4"
             >
-              <WifiOff v-if="formativeErrors[activeFormativeStage]!.kind === 'offline'" class="mt-0.5 h-5 w-5 shrink-0 text-destructive" aria-hidden="true" />
-              <CircleAlert v-else class="mt-0.5 h-5 w-5 shrink-0 text-destructive" aria-hidden="true" />
-              <div class="min-w-0">
-                <p class="font-medium text-foreground">{{ formativeErrors[activeFormativeStage]!.title }}</p>
-                <p class="mt-1 text-sm leading-6 text-muted-foreground">{{ formativeErrors[activeFormativeStage]!.body }}</p>
-                <button
-                  v-if="formativeErrors[activeFormativeStage]!.kind === 'conflict'"
-                  type="button"
-                  data-testid="learn-session-conflict-refresh"
-                  :class="[secondaryButtonClass, 'mt-3']"
-                  @click="refreshSession"
-                >
-                  <RotateCw class="h-4 w-4 shrink-0" aria-hidden="true" />
-                  Refresh session
-                </button>
-              </div>
-            </div>
-
-            <div class="mt-6">
+              <p class="text-[15px] leading-7 text-foreground">
+                {{ isOnline ? 'This step is still loading. Refresh the session to continue.' : 'This step isn’t loaded yet. Reconnect to try again.' }}
+              </p>
               <button
+                v-if="isOnline"
                 type="button"
-                :data-testid="`learn-session-${activeFormativeStage}-commit`"
-                :aria-disabled="busy || undefined"
-                :class="[primaryButtonClass, busy && 'cursor-not-allowed opacity-50']"
-                @click="commitFormative(activeFormativeStage)"
+                data-testid="learn-session-step-refresh"
+                :disabled="busy"
+                :class="secondaryButtonClass"
+                @click="refreshSession"
               >
-                {{ busy ? 'Saving…' : 'Save and compare' }}
-                <ChevronRight v-if="!busy" class="h-4 w-4 shrink-0" aria-hidden="true" />
+                <RotateCw class="h-4 w-4 shrink-0" aria-hidden="true" />
+                Refresh session
               </button>
             </div>
           </template>
-
-          <!-- After commit: locked quote + reference-comparison guide (never graded!) -->
           <template v-else>
-            <figure class="mt-4" :data-testid="`learn-session-${activeFormativeStage}-saved`">
-              <figcaption class="font-inter text-xs font-medium text-muted-foreground">Your answer</figcaption>
-              <blockquote
-                v-if="formativeSaved[activeFormativeStage]?.bodyAvailability === 'available' && formativeSaved[activeFormativeStage]?.text"
-                class="mt-2 whitespace-pre-wrap break-words border-l-2 border-border pl-4 text-[15px] leading-7 text-foreground"
+            <div v-if="activeFormativePrompt" class="mt-3" data-testid="learn-session-stage-prompt">
+              <LearnRichContent
+                :body="activeFormativePrompt.body"
+                :claims="claimsForSurface(availableProjection, activeFormativePrompt)"
+                :allowed-claim-orders="activeFormativePrompt.claimOrders"
+                :surface-id="activeFormativePrompt.surfaceId"
+                :content-revision="availableProjection.contentRevision"
+                :teaching-epoch-id="teachingEpochId"
+                :forbidden-link-origins="forbiddenLinkOrigins"
+                :plain-text-fallback-only="plainTextFallbackOnly"
+                @citation-select="emit('citationSelect', $event)"
+                @delivery-change="emit('deliveryChange', $event)"
+              />
+            </div>
+
+            <p
+              v-if="activeFormativeStage === 'practice' && activeFormativePrompt?.fadedPracticePrompt"
+              data-testid="learn-session-faded-step-cue"
+              class="mt-3 font-inter text-xs font-medium text-muted-foreground"
+            >
+              {{ activeFormativePrompt.fadedPracticePrompt.suppliedStepCount }} of {{ activeFormativePrompt.fadedPracticePrompt.totalSteps }} steps shown. Finish the remaining {{ Math.max(1, activeFormativePrompt.fadedPracticePrompt.totalSteps - activeFormativePrompt.fadedPracticePrompt.suppliedStepCount) === 1 ? 'step' : `${activeFormativePrompt.fadedPracticePrompt.totalSteps - activeFormativePrompt.fadedPracticePrompt.suppliedStepCount} steps` }}.
+            </p>
+
+            <!-- Before commit: text input + Save and compare -->
+            <template v-if="!isFormativeCommitted(activeFormativeStage)">
+              <div class="mt-5">
+                <label :for="`${id}-${activeFormativeStage}`" class="block text-sm font-medium text-foreground">
+                  {{ formativeFieldMeta(activeFormativeStage).label }}
+                </label>
+                <p :id="`${id}-${activeFormativeStage}-hint`" class="mt-1 text-sm leading-6 text-muted-foreground">
+                  Writing “I’m not sure” is fine.
+                </p>
+                <textarea
+                  :id="`${id}-${activeFormativeStage}`"
+                  :ref="(el) => {
+                    const target = el as HTMLTextAreaElement | null
+                    if (activeFormativeStage === 'practice') practiceFieldRef = target
+                    else if (activeFormativeStage === 'prediction') predictionFieldRef = target
+                    else retrievalFieldRef = target
+                  }"
+                  v-model="formativeDrafts[activeFormativeStage]"
+                  :data-testid="`learn-session-${activeFormativeStage}-input`"
+                  rows="4"
+                  :maxlength="MAX_RESPONSE_CODE_UNITS"
+                  :aria-invalid="formativeMissing[activeFormativeStage] || undefined"
+                  :aria-describedby="formativeMissing[activeFormativeStage] ? `${id}-${activeFormativeStage}-hint ${id}-${activeFormativeStage}-error` : `${id}-${activeFormativeStage}-hint`"
+                  :class="[
+                    'mt-2 w-full rounded-lg border bg-background px-3 py-3 text-sm leading-6 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background',
+                    formativeMissing[activeFormativeStage] ? 'border-destructive' : 'border-input',
+                  ]"
+                />
+                <p
+                  v-if="formativeMissing[activeFormativeStage]"
+                  :id="`${id}-${activeFormativeStage}-error`"
+                  :data-testid="`learn-session-${activeFormativeStage}-missing`"
+                  class="mt-2 flex items-start gap-2 text-sm font-medium text-foreground"
+                >
+                  <CircleAlert class="mt-0.5 h-4 w-4 shrink-0 text-destructive" aria-hidden="true" />
+                  {{ formativeFieldMeta(activeFormativeStage).missingError }}
+                </p>
+              </div>
+
+              <div
+                v-if="formativeErrors[activeFormativeStage]"
+                role="alert"
+                :data-testid="`learn-session-${activeFormativeStage}-save-error`"
+                class="mt-4 flex items-start gap-3 border-t border-border pt-4"
               >
-                {{ formativeSaved[activeFormativeStage]!.text }}
-              </blockquote>
-              <p
-                v-else-if="formativeSaved[activeFormativeStage]"
-                class="mt-2 text-sm leading-6 text-muted-foreground"
-              >
-                Your saved answer isn’t available to display right now.
-              </p>
-              <blockquote
-                v-else-if="formativeDrafts[activeFormativeStage].trim()"
-                class="mt-2 whitespace-pre-wrap break-words border-l-2 border-border pl-4 text-[15px] leading-7 text-foreground"
-              >
-                {{ formativeDrafts[activeFormativeStage].trim() }}
-              </blockquote>
-            </figure>
+                <WifiOff v-if="formativeErrors[activeFormativeStage]!.kind === 'offline'" class="mt-0.5 h-5 w-5 shrink-0 text-destructive" aria-hidden="true" />
+                <CircleAlert v-else class="mt-0.5 h-5 w-5 shrink-0 text-destructive" aria-hidden="true" />
+                <div class="min-w-0">
+                  <p class="font-medium text-foreground">{{ formativeErrors[activeFormativeStage]!.title }}</p>
+                  <p class="mt-1 text-sm leading-6 text-muted-foreground">{{ formativeErrors[activeFormativeStage]!.body }}</p>
+                  <button
+                    v-if="(formativeErrors[activeFormativeStage]!.kind === 'conflict' || formativeErrors[activeFormativeStage]!.canRefresh) && isOnline"
+                    type="button"
+                    data-testid="learn-session-conflict-refresh"
+                    :class="[secondaryButtonClass, 'mt-3']"
+                    @click="refreshSession"
+                  >
+                    <RotateCw class="h-4 w-4 shrink-0" aria-hidden="true" />
+                    Refresh session
+                  </button>
+                </div>
+              </div>
+
+              <div class="mt-6">
+                <button
+                  type="button"
+                  :data-testid="`learn-session-${activeFormativeStage}-commit`"
+                  :aria-disabled="busy || undefined"
+                  :class="[primaryButtonClass, busy && 'cursor-not-allowed opacity-50']"
+                  @click="commitFormative(activeFormativeStage)"
+                >
+                  {{ busy ? 'Saving…' : 'Save and compare' }}
+                  <ChevronRight v-if="!busy" class="h-4 w-4 shrink-0" aria-hidden="true" />
+                </button>
+              </div>
+            </template>
+
+            <!-- After commit: locked quote + reference-comparison guide (never graded!) -->
+            <template v-else>
+              <figure class="mt-4" :data-testid="`learn-session-${activeFormativeStage}-saved`">
+                <figcaption class="font-inter text-xs font-medium text-muted-foreground">Your answer</figcaption>
+                <blockquote
+                  v-if="formativeSaved[activeFormativeStage]?.bodyAvailability === 'available' && formativeSaved[activeFormativeStage]?.text"
+                  class="mt-2 whitespace-pre-wrap break-words border-l-2 border-border pl-4 text-[15px] leading-7 text-foreground"
+                >
+                  {{ formativeSaved[activeFormativeStage]!.text }}
+                </blockquote>
+                <p
+                  v-else-if="formativeSaved[activeFormativeStage]"
+                  class="mt-2 text-sm leading-6 text-muted-foreground"
+                >
+                  Your saved answer isn’t available to display right now.
+                </p>
+                <blockquote
+                  v-else-if="formativeDrafts[activeFormativeStage].trim()"
+                  class="mt-2 whitespace-pre-wrap break-words border-l-2 border-border pl-4 text-[15px] leading-7 text-foreground"
+                >
+                  {{ formativeDrafts[activeFormativeStage].trim() }}
+                </blockquote>
+                <p v-else class="mt-2 text-sm leading-6 text-muted-foreground">
+                  Your saved answer is recorded.
+                </p>
+              </figure>
 
             <div
               v-if="activeFormativeGuide"
@@ -1722,6 +1833,7 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
                 <ChevronRight class="h-4 w-4 shrink-0" aria-hidden="true" />
               </button>
             </div>
+            </template>
           </template>
         </section>
 
@@ -1737,24 +1849,43 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
               {{ surfaceProvenanceCaption(explanationSurface).text }}
             </span>
           </p>
-          <div v-if="explanationSurface" class="mt-3">
-            <LearnRichContent
-              :body="explanationSurface.body"
-              :claims="claimsForSurface(availableProjection, explanationSurface)"
-              :allowed-claim-orders="explanationSurface.claimOrders"
-              :surface-id="explanationSurface.surfaceId"
-              :content-revision="availableProjection.contentRevision"
-              :teaching-epoch-id="teachingEpochId"
-              :forbidden-link-origins="forbiddenLinkOrigins"
-              :plain-text-fallback-only="plainTextFallbackOnly"
-              @citation-select="emit('citationSelect', $event)"
-              @delivery-change="emit('deliveryChange', $event)"
-            />
-          </div>
-          <div class="mt-6">
-            <button type="button" data-testid="learn-session-continue" :class="primaryButtonClass" @click="advanceStudyStep">
-              Continue
-              <ChevronRight class="h-4 w-4 shrink-0" aria-hidden="true" />
+          <h2 class="mt-2 font-dm-sans text-xl font-semibold text-foreground">{{ explanationHeadingText }}</h2>
+          <template v-if="explanationSurface">
+            <div class="mt-3">
+              <LearnRichContent
+                :body="explanationSurface.body"
+                :claims="claimsForSurface(availableProjection, explanationSurface)"
+                :allowed-claim-orders="explanationSurface.claimOrders"
+                :surface-id="explanationSurface.surfaceId"
+                :content-revision="availableProjection.contentRevision"
+                :teaching-epoch-id="teachingEpochId"
+                :forbidden-link-origins="forbiddenLinkOrigins"
+                :plain-text-fallback-only="plainTextFallbackOnly"
+                @citation-select="emit('citationSelect', $event)"
+                @delivery-change="emit('deliveryChange', $event)"
+              />
+            </div>
+            <div class="mt-6">
+              <button type="button" data-testid="learn-session-continue" :class="primaryButtonClass" @click="advanceStudyStep">
+                Continue
+                <ChevronRight class="h-4 w-4 shrink-0" aria-hidden="true" />
+              </button>
+            </div>
+          </template>
+          <div v-else role="status" data-testid="learn-session-step-unavailable" class="mt-4 space-y-4">
+            <p class="text-[15px] leading-7 text-foreground">
+              {{ isOnline ? 'This explanation is still loading. Refresh the session to continue.' : 'This explanation isn’t loaded yet. Reconnect to try again.' }}
+            </p>
+            <button
+              v-if="isOnline"
+              type="button"
+              data-testid="learn-session-step-refresh"
+              :disabled="busy"
+              :class="secondaryButtonClass"
+              @click="refreshSession"
+            >
+              <RotateCw class="h-4 w-4 shrink-0" aria-hidden="true" />
+              Refresh session
             </button>
           </div>
         </section>
@@ -1772,24 +1903,42 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
             </span>
           </p>
           <h2 class="mt-2 font-dm-sans text-xl font-semibold text-foreground">{{ workedExampleHeadingText }}</h2>
-          <div v-if="workedExampleSurface" class="mt-3">
-            <LearnRichContent
-              :body="workedExampleSurface.body"
-              :claims="claimsForSurface(availableProjection, workedExampleSurface)"
-              :allowed-claim-orders="workedExampleSurface.claimOrders"
-              :surface-id="workedExampleSurface.surfaceId"
-              :content-revision="availableProjection.contentRevision"
-              :teaching-epoch-id="teachingEpochId"
-              :forbidden-link-origins="forbiddenLinkOrigins"
-              :plain-text-fallback-only="plainTextFallbackOnly"
-              @citation-select="emit('citationSelect', $event)"
-              @delivery-change="emit('deliveryChange', $event)"
-            />
-          </div>
-          <div class="mt-6">
-            <button type="button" data-testid="learn-session-continue" :class="primaryButtonClass" @click="advanceStudyStep">
-              Continue
-              <ChevronRight class="h-4 w-4 shrink-0" aria-hidden="true" />
+          <template v-if="workedExampleSurface">
+            <div class="mt-3">
+              <LearnRichContent
+                :body="workedExampleSurface.body"
+                :claims="claimsForSurface(availableProjection, workedExampleSurface)"
+                :allowed-claim-orders="workedExampleSurface.claimOrders"
+                :surface-id="workedExampleSurface.surfaceId"
+                :content-revision="availableProjection.contentRevision"
+                :teaching-epoch-id="teachingEpochId"
+                :forbidden-link-origins="forbiddenLinkOrigins"
+                :plain-text-fallback-only="plainTextFallbackOnly"
+                @citation-select="emit('citationSelect', $event)"
+                @delivery-change="emit('deliveryChange', $event)"
+              />
+            </div>
+            <div class="mt-6">
+              <button type="button" data-testid="learn-session-continue" :class="primaryButtonClass" @click="advanceStudyStep">
+                Continue
+                <ChevronRight class="h-4 w-4 shrink-0" aria-hidden="true" />
+              </button>
+            </div>
+          </template>
+          <div v-else role="status" data-testid="learn-session-step-unavailable" class="mt-4 space-y-4">
+            <p class="text-[15px] leading-7 text-foreground">
+              {{ isOnline ? 'This worked example is still loading. Refresh the session to continue.' : 'This worked example isn’t loaded yet. Reconnect to try again.' }}
+            </p>
+            <button
+              v-if="isOnline"
+              type="button"
+              data-testid="learn-session-step-refresh"
+              :disabled="busy"
+              :class="secondaryButtonClass"
+              @click="refreshSession"
+            >
+              <RotateCw class="h-4 w-4 shrink-0" aria-hidden="true" />
+              Refresh session
             </button>
           </div>
         </section>
@@ -2256,7 +2405,7 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
               <p class="font-medium text-foreground">{{ applicationSubmitError.title }}</p>
               <p class="mt-1 text-sm leading-6 text-muted-foreground">{{ applicationSubmitError.body }}</p>
               <button
-                v-if="applicationSubmitError.kind === 'conflict'"
+                v-if="(applicationSubmitError.kind === 'conflict' || applicationSubmitError.canRefresh) && isOnline"
                 type="button"
                 data-testid="learn-session-conflict-refresh"
                 :class="[secondaryButtonClass, 'mt-3']"
@@ -2292,10 +2441,10 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
             <span>This case isn’t available right now</span>
           </h2>
           <p class="mt-2 text-[15px] leading-7 text-foreground">
-            Nothing was lost. Try reloading this session, or return later.
+            {{ isOnline ? 'Nothing was lost. Try reloading this session, or return later.' : 'Nothing was lost. Reconnect to try again.' }}
           </p>
           <div class="mt-6 flex flex-wrap gap-3">
-            <button type="button" data-testid="learn-session-case-retry" :disabled="!isOnline || busy" :class="primaryButtonClass" @click="refreshSession">
+            <button v-if="isOnline" type="button" data-testid="learn-session-case-retry" :disabled="busy" :class="primaryButtonClass" @click="refreshSession">
               <RotateCw class="h-4 w-4 shrink-0" aria-hidden="true" />
               Try again
             </button>
@@ -2356,6 +2505,24 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
                 <Clock class="mt-1 h-4 w-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
                 <span class="min-w-0">We couldn’t confirm your result. Budds won’t guess. Your saved answer will be checked again and the result will appear here. You don’t need to answer again.</span>
               </p>
+
+              <div v-else-if="scoreUi.kind === 'unavailable'" role="status" class="space-y-3">
+                <p class="flex items-start gap-2 text-sm leading-6 text-foreground">
+                  <Clock class="mt-1 h-4 w-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+                  <span class="min-w-0">Scoring isn’t available right now. Your answer is saved and hasn’t been excluded. Check back later.</span>
+                </p>
+                <button
+                  v-if="activeSubmissionId && isOnline"
+                  type="button"
+                  data-testid="learn-session-retry-score"
+                  :disabled="scoreBusy"
+                  :class="secondaryButtonClass"
+                  @click="runScoring(activeSubmissionId)"
+                >
+                  <RotateCw class="h-4 w-4 shrink-0" aria-hidden="true" />
+                  Try scoring again
+                </button>
+              </div>
 
               <p v-else-if="scoreUi.kind === 'invalid'" role="status" class="flex items-start gap-2 text-sm leading-6 text-foreground">
                 <TriangleAlert class="mt-1 h-4 w-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />

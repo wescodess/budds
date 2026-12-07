@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { BookOpen, CircleAlert, Lightbulb, LoaderCircle, X } from '@lucide/vue'
 import LearnRichContent from '~/components/learn/RichContent.vue'
 import type { LearnRichContentBody } from '#shared/learn-rich-content'
@@ -56,11 +56,7 @@ const emit = defineEmits<{
 const drawerRef = ref<HTMLElement | null>(null)
 const headingRef = ref<HTMLElement | null>(null)
 const closeButtonRef = ref<HTMLButtonElement | null>(null)
-
-const dialogLabel = computed(() => {
-  if (props.postSealFreeReopen) return 'Worked example'
-  return 'Help with this case'
-})
+const headingId = `${useId()}-help-heading`
 
 const headingText = computed(() => {
   if (props.mode === 'worked_example') return 'Worked example'
@@ -77,9 +73,15 @@ const closeAriaLabel = computed(() => {
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(
     container.querySelectorAll<HTMLElement>(
-      'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      'a[href], button:not([disabled]), summary, textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
     ),
-  ).filter(el => el.getAttribute('aria-hidden') !== 'true')
+  ).filter((el) => {
+    if (el.getAttribute('aria-hidden') === 'true') return false
+    const closedDetails = el.closest('details:not([open])')
+    if (!closedDetails) return true
+    if (el.tagName !== 'SUMMARY' || el.parentElement !== closedDetails) return false
+    return !closedDetails.parentElement?.closest('details:not([open])')
+  })
 }
 
 function onKeydown(event: KeyboardEvent) {
@@ -151,20 +153,21 @@ onBeforeUnmount(() => {
       ref="drawerRef"
       role="dialog"
       aria-modal="true"
-      :aria-label="dialogLabel"
+      :aria-labelledby="headingId"
       data-testid="learn-session-help-drawer"
       :data-help-mode="mode"
       class="fixed inset-x-0 bottom-0 z-50 max-h-[75dvh] overflow-y-auto rounded-t-2xl border-t border-border bg-card p-5 shadow-lg sm:inset-x-auto sm:inset-y-0 sm:right-0 sm:max-h-none sm:w-96 sm:rounded-none sm:border-l sm:border-t-0"
     >
       <div class="flex items-start justify-between gap-3">
-        <p
+        <h2
+          :id="headingId"
           ref="headingRef"
           tabindex="-1"
           data-testid="learn-session-help-heading"
           class="font-dm-sans text-lg font-semibold text-foreground focus:outline-none"
         >
           {{ headingText }}
-        </p>
+        </h2>
         <button
           ref="closeButtonRef"
           type="button"

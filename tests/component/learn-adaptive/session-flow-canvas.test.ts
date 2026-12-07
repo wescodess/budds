@@ -326,4 +326,80 @@ describe('ReadySessionCanvas Phase D approved session flow (D14)', () => {
     expect((practiceWrapper.get('[data-testid="learn-session-practice-input"]').element as HTMLTextAreaElement).value).toBe('')
     practiceWrapper.unmount()
   })
+
+  it('preserves mounted Canvas player and draft across runtime replacementRecovery toggles (P1-2), resets sessionRevision on session switch (P1-3), and enters case on async initialApplicationGrant arrival (P2-2)', async () => {
+    const FakeBanner = defineComponent({
+      setup() {
+        return () => h('div', { 'data-testid': 'canvas-d17-toggle' }, 'Canvas deferred replacement')
+      },
+    })
+
+    const toggleWrapper = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: baseCanvas,
+        teachingProjection: fixtures.canvas.beforeResponses,
+        replacementRecovery: { active: false, payload: {}, component: FakeBanner },
+      },
+    })
+    const flowElBefore = toggleWrapper.get('[data-testid="learn-session-flow"]').element
+    await toggleWrapper.get('[data-testid="learn-session-practice-input"]').setValue('Keep Canvas practice draft')
+
+    await toggleWrapper.setProps({
+      replacementRecovery: { active: true, payload: {}, component: FakeBanner },
+    })
+    await flushPromises()
+    expect(toggleWrapper.get('[data-host-seam="replacement-recovery"]').text()).toContain('Canvas deferred replacement')
+    expect(toggleWrapper.get('[data-testid="learn-session-flow"]').element).toBe(flowElBefore)
+    expect((toggleWrapper.get('[data-testid="learn-session-practice-input"]').element as HTMLTextAreaElement).value).toBe('Keep Canvas practice draft')
+
+    await toggleWrapper.setProps({
+      replacementRecovery: { active: false, payload: {}, component: FakeBanner },
+    })
+    await flushPromises()
+    expect(toggleWrapper.find('[data-host-seam="replacement-recovery"]').exists()).toBe(false)
+    expect(toggleWrapper.get('[data-testid="learn-session-flow"]').element).toBe(flowElBefore)
+    toggleWrapper.unmount()
+
+    // P2-2: Async initialApplicationGrant arriving after mount on Canvas threshold enters 'case' automatically
+    const asyncGrantWrapper = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: { ...baseCanvas, session: { ...baseCanvas.session, revision: 6 } },
+        teachingProjection: fixtures.canvas.directIndependentApplication,
+        initialApplicationGrant: null,
+      },
+    })
+    expect(asyncGrantWrapper.get('[data-testid="learn-session-threshold"]').exists()).toBe(true)
+    await asyncGrantWrapper.setProps({ initialApplicationGrant: canvasGrant })
+    await flushPromises()
+    expect(asyncGrantWrapper.get('[data-testid="learn-session-case"]').exists()).toBe(true)
+
+    // P1-3: Switching studySessionId resets host sessionRevision cleanly to the new session's revision
+    const commitPractice = vi.fn().mockResolvedValue({
+      kind: 'accepted',
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      target: { responseSlotId: FIXTURE_IDS.practiceSlotId },
+      submissionId: FIXTURE_IDS.practiceSubmissionId,
+      acceptedAt: 1_800_000_050_000,
+      revision: 2,
+      phase: 'accepted',
+      bodyAvailability: 'available',
+    })
+    await asyncGrantWrapper.setProps({
+      canvas: {
+        ...baseCanvas,
+        session: { ...baseCanvas.session, studySessionId: 'sess_canvas_new_02', revision: 1 },
+      },
+      teachingProjection: fixtures.canvas.beforeResponses,
+      initialApplicationGrant: null,
+      flowCommands: { commitFormativeResponse: commitPractice },
+    })
+    await flushPromises()
+    await asyncGrantWrapper.get('[data-testid="learn-session-practice-input"]').setValue('New session practice response')
+    await asyncGrantWrapper.get('[data-testid="learn-session-practice-commit"]').trigger('click')
+    await flushPromises()
+    expect(commitPractice).toHaveBeenCalledWith(expect.objectContaining({
+      response: expect.objectContaining({ expectedRevision: 1 }),
+    }))
+    asyncGrantWrapper.unmount()
+  })
 })
