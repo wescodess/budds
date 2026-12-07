@@ -244,6 +244,7 @@ export type LearnerBriefOwnerInputs = {
   }>
   sourcesOverflow: boolean
   originatingThread: Doc<'learningThreads'> | null
+  originatingActivity: Doc<'learningThreadActivities'> | null
   activePreferences: Doc<'learningThreadPreferences'>[]
   priorContents: Array<{
     content: Doc<'sessionContent'>
@@ -320,6 +321,7 @@ export async function readLearnerBriefInputsForOwner(
 
   // Single pinned originating Canvas thread & at most 3 preferences
   let originatingThread: Doc<'learningThreads'> | null = null
+  let originatingActivity: Doc<'learningThreadActivities'> | null = null
   let activePreferences: Doc<'learningThreadPreferences'>[] = []
   if (args.originatingThreadId) {
     const thread = await ctx.db.get(args.originatingThreadId)
@@ -336,6 +338,16 @@ export async function readLearnerBriefInputsForOwner(
     activePreferences = prefs
       .filter(pref => pref.state === 'active' && pref.value !== null)
       .slice(0, LEARN_V2_LEARNER_BRIEF_LIMITS.maxPreferences)
+  }
+  if (args.originatingActivityId) {
+    if (!originatingThread) {
+      throw new Error('Learner Brief originatingActivityId requires a pinned originatingThreadId')
+    }
+    const activity = await ctx.db.get(args.originatingActivityId)
+    if (!activity || activity.userId !== userId || activity.threadId !== originatingThread._id) {
+      throw new Error('Learner Brief originating activity does not belong to the scoped originating thread')
+    }
+    originatingActivity = activity
   }
 
   // Bounded prior published session contents on the same session (up to 4)
@@ -363,6 +375,7 @@ export async function readLearnerBriefInputsForOwner(
     acceptedSources,
     sourcesOverflow,
     originatingThread,
+    originatingActivity,
     activePreferences,
     priorContents,
   }
@@ -451,8 +464,14 @@ export async function recordLearnerBriefSnapshot(
   let generationJob: Doc<'learnJobs'> | null = null
   if (input.generationJobId) {
     generationJob = await ctx.db.get(input.generationJobId)
-    if (!generationJob || generationJob.userId !== input.userId || generationJob.learningVoidId !== learningVoid._id) {
-      throw new Error('Learner Brief generation job does not belong to the scoped Learning Void')
+    if (
+      !generationJob
+      || generationJob.userId !== input.userId
+      || generationJob.learningVoidId !== learningVoid._id
+      || generationJob.studySessionId !== studySession._id
+      || (generationJob.blueprintRevisionId !== undefined && generationJob.blueprintRevisionId !== blueprintRevision._id)
+    ) {
+      throw new Error('Learner Brief generation job does not belong to the scoped study session and blueprint revision')
     }
     assertTeachingBriefEpochPinMatchesParent(input.teachingEpochPin, generationJob.teachingExecutionRef, 'Learner Brief generationJob')
   }
@@ -498,11 +517,17 @@ export async function recordLearnerBriefSnapshot(
     if (!exposure || exposure.userId !== input.userId) {
       throw new Error('Learner Brief retrievalPriorExposureId is not owned by the authenticated user')
     }
-    if (exposure.learningVoidId && exposure.learningVoidId !== learningVoid._id) {
+    if (exposure.learningVoidId !== learningVoid._id) {
       throw new Error('Learner Brief retrievalPriorExposureId does not belong to the scoped Learning Void')
     }
-    if (input.retrievalObjectiveId && exposure.objectiveId && exposure.objectiveId !== input.retrievalObjectiveId) {
+    if (input.retrievalObjectiveId === undefined || exposure.objectiveId !== input.retrievalObjectiveId) {
       throw new Error('Learner Brief retrievalPriorExposureId does not match retrievalObjectiveId')
+    }
+    if (exposure.policyVersion === 'learn-v2.personal-export.v1') {
+      throw new Error('Learner Brief retrievalPriorExposureId cannot reference a personal export exposure record')
+    }
+    if (exposure.status === 'requested_denied' || exposure.status === 'unknown') {
+      throw new Error('Learner Brief retrievalPriorExposureId must reference an admitted prior exposure')
     }
   }
   if (input.basisAttemptId) {
@@ -758,6 +783,17 @@ export async function recordLearnerBriefSnapshot(
   }
   await markOwnerHasTeachingBriefRecords(ctx, input.userId)
 
+  // Supersede any prior frozen Brief pinned on this session before switching activeBriefSnapshotId
+  if (studySession.activeBriefSnapshotId && studySession.activeBriefSnapshotId !== briefSnapshotId) {
+    const priorBrief = await ctx.db.get(studySession.activeBriefSnapshotId)
+    if (priorBrief && priorBrief.userId === input.userId && priorBrief.status === 'frozen') {
+      await ctx.db.patch(priorBrief._id, {
+        status: 'superseded',
+        updatedAt: input.now,
+      })
+    }
+  }
+
   // Pin activeBriefSnapshotId on session and generation job
   await patchLearnSession(ctx, studySession._id, { activeBriefSnapshotId: briefSnapshotId })
   if (generationJob) {
@@ -886,6 +922,7 @@ export async function assertLearnerBriefCurrent(
     || studySession.userId !== userId
     || studySession.studyPlanRevisionId !== snapshot.studyPlanRevisionId
     || studySession.primaryObjectiveId !== snapshot.primaryObjectiveId
+    || (studySession.activeBriefSnapshotId !== undefined && studySession.activeBriefSnapshotId !== snapshot._id)
     || studySession.status === 'cancelled'
     || studySession.status === 'missed'
 

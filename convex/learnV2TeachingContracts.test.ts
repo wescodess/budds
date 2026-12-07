@@ -8,6 +8,7 @@ import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { LEARN_V2_CONTRACT } from '../shared/learn-v2-contract'
 import { LEARN_V2_CALIBRATION_WORKLOAD_VERSION } from '../shared/learn-v2-scheduling'
 import { LEARN_V2_FORMATIVE_PRACTICE_VERSION } from '../shared/learn-v2-formative'
+import { composeAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
 import {
   LEARN_V2_LEARNER_BRIEF_VERSION,
   sha256LearnDigest,
@@ -1264,6 +1265,282 @@ describe('Phase D3 compact session state forwarding, export gating, Void deletio
     }))
     expect(archivedCheck.status).toBe('stale')
     expect(archivedCheck.reasonCodes).toContain('authority_changed')
+  })
+
+  test('P1-3 & P3-2: enforces generationJob/exposure scoping, supersedes prior frozen Brief, and validates readLearnerBriefInputsForOwner activity scoping', async () => {
+    const t = convexTest(schema, modules)
+    const g = await seedD3Graph(t, OWNER.tokenIdentifier, 'R2BriefIntegrity')
+    const otherVoid = await seedD3Graph(t, OWNER.tokenIdentifier, 'R2OtherVoid')
+
+    const {
+      otherSessionJobId,
+      wrongBlueprintJobId,
+      validActivityId,
+      otherThreadActivityId,
+      deniedExposureId,
+      unknownExposureId,
+      exportExposureId,
+      wrongVoidExposureId,
+      wrongObjectiveExposureId,
+      validExposureId,
+    } = await t.run(async (ctx) => {
+      const secondSessionId = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: g.studyPlanRevisionId,
+        primaryObjectiveId: g.primaryObjectiveId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: NOW + 10_000,
+      })
+      const otherSessionJobId = await ctx.db.insert('learnJobs', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: g.learningVoidId,
+        blueprintRevisionId: g.blueprintRevisionId,
+        studyPlanRevisionId: g.studyPlanRevisionId,
+        studySessionId: secondSessionId,
+        type: 'session_content_generation',
+        status: 'queued',
+        revision: 1,
+        idempotencyKey: 'r2-other-session-job',
+      })
+      const wrongBlueprintJobId = await ctx.db.insert('learnJobs', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: g.learningVoidId,
+        blueprintRevisionId: otherVoid.blueprintRevisionId,
+        studyPlanRevisionId: g.studyPlanRevisionId,
+        studySessionId: g.studySessionId,
+        type: 'session_content_generation',
+        status: 'queued',
+        revision: 1,
+        idempotencyKey: 'r2-wrong-blueprint-job',
+      })
+      const insertActivity = async (threadId: typeof g.threadId, activityId: string) => {
+        const composed = await composeAdaptiveActivityPlan({
+          activityId,
+          threadId: String(threadId),
+          boundaryOrdinal: 1,
+          planRevision: 1,
+          activityClass: 'non_factual',
+          intent: 'understand',
+          objectiveId: null,
+          purpose: 'Check prior understanding.',
+          reasonCode: 'standalone_diagnostic',
+          primitiveSequence: [{ type: 'diagnostic_prompt', action: 'submit_response', props: { prompt: 'Summarize momentum.', responseFormat: 'short_text', assistance: 'none' } }],
+          requiredAction: { kind: 'submit_response', label: 'Save response' },
+          evaluationContract: { version: 'learn-adaptive.evaluation.v1', kind: 'learner_response', responseFormat: 'short_text', passingScorePercent: null },
+          accessibilityMetadata: { heading: 'Starting point', instructions: 'Write a short summary.', focusTargetTestId: 'learn-primitive-diagnostic-prompt', liveRegionMode: 'polite' },
+          pins: { learningVoidId: null, blueprintRevisionId: null, objectiveId: null, sessionContentId: null },
+          evidenceReferences: [],
+          generationInputs: { sessionContentRevision: null, sessionContentInputDigest: null, generatorVersion: null },
+          decisionInputs: {
+            intentRevision: 1,
+            routerVersion: 'learn-adaptive.router.v1',
+            availableTime: '15',
+            sourceState: 'none',
+            sourceInputs: [],
+            priorActivityId: null,
+            priorAttemptId: null,
+            priorOutcome: null,
+            assistance: 'none',
+            confidence: null,
+          },
+        })
+        return await ctx.db.insert('learningThreadActivities', {
+          userId: OWNER.tokenIdentifier,
+          threadId,
+          activityId,
+          boundaryOrdinal: 1,
+          planRevision: 1,
+          activityClass: 'non_factual',
+          status: 'eligible',
+          planVersion: composed.planVersion,
+          replayVersion: composed.replayVersion,
+          contractVersion: composed.contractVersion,
+          rendererVersion: composed.rendererVersion,
+          validationVersion: composed.validationVersion,
+          sequenceValidationVersion: composed.sequenceValidationVersion,
+          fallbackVersion: composed.fallbackVersion,
+          intent: composed.intent,
+          objectiveId: null,
+          purpose: composed.purpose,
+          reasonCode: composed.reasonCode,
+          primitivePlan: composed.primitivePlan,
+          requiredAction: composed.requiredAction,
+          evaluationContract: composed.evaluationContract,
+          fallback: composed.fallback,
+          accessibilityMetadata: composed.accessibilityMetadata,
+          learningVoidId: null,
+          blueprintRevisionId: null,
+          sessionContentId: null,
+          evidenceReferences: [],
+          generationInputs: composed.generationInputs,
+          decisionInputs: composed.decisionInputs,
+          replacesActivityId: null,
+          canonicalInputSnapshot: composed.canonicalInputSnapshot,
+          inputDigest: composed.inputDigest,
+          createdAt: NOW,
+          updatedAt: NOW,
+        })
+      }
+      const validActivityId = await insertActivity(g.threadId, 'act-valid-1')
+      const otherThreadActivityId = await insertActivity(otherVoid.threadId, 'act-other-1')
+      const baseExposure = {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1' as const,
+        createdAt: NOW,
+        learningVoidId: g.learningVoidId,
+        objectiveId: g.retrievalObjectiveId,
+        purpose: 'teaching' as const,
+        status: 'acknowledged' as const,
+        projectionDigest: DIGEST_A,
+        deliveryReceiptHash: DIGEST_B,
+        serverTime: NOW,
+        policyVersion: 'learn-v2.teaching-delivery.v1',
+        provenanceVersion: 'learn-v2.provenance.v1',
+      }
+      const deniedExposureId = await ctx.db.insert('learnAssessmentExposures', { ...baseExposure, status: 'requested_denied' })
+      const unknownExposureId = await ctx.db.insert('learnAssessmentExposures', { ...baseExposure, status: 'unknown' })
+      const exportExposureId = await ctx.db.insert('learnAssessmentExposures', { ...baseExposure, policyVersion: 'learn-v2.personal-export.v1' })
+      const wrongVoidExposureId = await ctx.db.insert('learnAssessmentExposures', { ...baseExposure, learningVoidId: otherVoid.learningVoidId })
+      const wrongObjectiveExposureId = await ctx.db.insert('learnAssessmentExposures', { ...baseExposure, objectiveId: g.primaryObjectiveId })
+      const validExposureId = await ctx.db.insert('learnAssessmentExposures', baseExposure)
+      return {
+        otherSessionJobId,
+        wrongBlueprintJobId,
+        validActivityId,
+        otherThreadActivityId,
+        deniedExposureId,
+        unknownExposureId,
+        exportExposureId,
+        wrongVoidExposureId,
+        wrongObjectiveExposureId,
+        validExposureId,
+      }
+    })
+
+    const baseRecordArgs = {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: g.learningVoidId,
+      blueprintRevisionId: g.blueprintRevisionId,
+      studyPlanRevisionId: g.studyPlanRevisionId,
+      studySessionId: g.studySessionId,
+      primaryObjectiveId: g.primaryObjectiveId,
+      asOfUtcMs: NOW,
+      purpose: 'first_lesson' as const,
+      followUpReason: 'initial_sequence' as const,
+      workload: 'standard' as const,
+      effectiveScheduledMinutes: 25,
+      retrievalStatus: 'not_applicable_no_prior_teaching' as const,
+      retrievalMarker: 'no_prior_target' as const,
+      staleContext: false,
+      measurementContextWithheld: false,
+      catalogRevision: 1,
+      historyCoverageWatermark: 'wm-r2',
+      selectedPins: { sourceSnapshotPins: [], observationSubmissionIds: [], priorContentPins: [], preferencePins: [], omissions: [] },
+      commandIntentDigest: DIGEST_A,
+      briefDigest: DIGEST_A,
+      executionInputDigest: DIGEST_A,
+      now: NOW,
+    }
+
+    // Cross-session and wrong-blueprint generationJobId are rejected
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, { ...baseRecordArgs, generationJobId: otherSessionJobId })))
+      .rejects.toThrow(/generation job does not belong to the scoped study session/)
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, { ...baseRecordArgs, generationJobId: wrongBlueprintJobId })))
+      .rejects.toThrow(/generation job does not belong to the scoped study session/)
+
+    // Invalid retrievalPriorExposureId combinations are rejected
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...baseRecordArgs,
+      retrievalPriorExposureId: validExposureId,
+    }))).rejects.toThrow(/does not match retrievalObjectiveId/)
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...baseRecordArgs,
+      retrievalObjectiveId: g.retrievalObjectiveId,
+      retrievalPriorExposureId: wrongVoidExposureId,
+    }))).rejects.toThrow(/does not belong to the scoped Learning Void/)
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...baseRecordArgs,
+      retrievalObjectiveId: g.retrievalObjectiveId,
+      retrievalPriorExposureId: wrongObjectiveExposureId,
+    }))).rejects.toThrow(/does not match retrievalObjectiveId/)
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...baseRecordArgs,
+      retrievalObjectiveId: g.retrievalObjectiveId,
+      retrievalPriorExposureId: exportExposureId,
+    }))).rejects.toThrow(/personal export exposure/)
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...baseRecordArgs,
+      retrievalObjectiveId: g.retrievalObjectiveId,
+      retrievalPriorExposureId: deniedExposureId,
+    }))).rejects.toThrow(/admitted prior exposure/)
+    await expect(t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...baseRecordArgs,
+      retrievalObjectiveId: g.retrievalObjectiveId,
+      retrievalPriorExposureId: unknownExposureId,
+    }))).rejects.toThrow(/admitted prior exposure/)
+
+    // First valid Brief freezes cleanly with admitted exposure
+    const first = await t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...baseRecordArgs,
+      retrievalStatus: 'selected',
+      retrievalMarker: undefined,
+      retrievalObjectiveId: g.retrievalObjectiveId,
+      retrievalPriorExposureId: validExposureId,
+    }))
+    // Recording a second Brief on the same session supersedes the first and invalidates it via authority_changed
+    const second = await t.run(ctx => recordLearnerBriefSnapshot(ctx, {
+      ...baseRecordArgs,
+      briefDigest: DIGEST_B,
+      now: NOW + 1_000,
+    }))
+    const [firstRow, secondRow] = await t.run(async ctx => [
+      await ctx.db.get(first.briefSnapshotId),
+      await ctx.db.get(second.briefSnapshotId),
+    ] as const)
+    expect(firstRow?.status).toBe('superseded')
+    expect(secondRow?.status).toBe('frozen')
+
+    const firstFreshness = await t.run(ctx => assertLearnerBriefCurrent(ctx, OWNER.tokenIdentifier, first.briefSnapshotId, {
+      catalogRevision: 1,
+      historyCoverageWatermark: 'wm-r2',
+    }))
+    expect(firstFreshness.status).toBe('stale')
+    expect(firstFreshness.reasonCodes).toContain('authority_changed')
+
+    const secondFreshness = await t.run(ctx => assertLearnerBriefCurrent(ctx, OWNER.tokenIdentifier, second.briefSnapshotId, {
+      catalogRevision: 1,
+      historyCoverageWatermark: 'wm-r2',
+    }))
+    expect(secondFreshness.status).toBe('current')
+
+    // P3-2: readLearnerBriefInputsForOwner validates originatingActivityId against originatingThread
+    await expect(t.run(ctx => readLearnerBriefInputsForOwner(ctx, OWNER.tokenIdentifier, {
+      learningVoidId: g.learningVoidId,
+      blueprintRevisionId: g.blueprintRevisionId,
+      studyPlanRevisionId: g.studyPlanRevisionId,
+      studySessionId: g.studySessionId,
+      originatingActivityId: validActivityId,
+    }))).rejects.toThrow(/originatingActivityId requires a pinned originatingThreadId/)
+
+    await expect(t.run(ctx => readLearnerBriefInputsForOwner(ctx, OWNER.tokenIdentifier, {
+      learningVoidId: g.learningVoidId,
+      blueprintRevisionId: g.blueprintRevisionId,
+      studyPlanRevisionId: g.studyPlanRevisionId,
+      studySessionId: g.studySessionId,
+      originatingThreadId: g.threadId,
+      originatingActivityId: otherThreadActivityId,
+    }))).rejects.toThrow(/originating activity does not belong to the scoped originating thread/)
+
+    const scopedInputs = await t.run(ctx => readLearnerBriefInputsForOwner(ctx, OWNER.tokenIdentifier, {
+      learningVoidId: g.learningVoidId,
+      blueprintRevisionId: g.blueprintRevisionId,
+      studyPlanRevisionId: g.studyPlanRevisionId,
+      studySessionId: g.studySessionId,
+      originatingThreadId: g.threadId,
+      originatingActivityId: validActivityId,
+    }))
+    expect(scopedInputs.originatingActivity?._id).toBe(validActivityId)
   })
 
   test('presence-flagged export metadata omits D3 collections on baseline owners and exposes metadata-only with flags off when present', async () => {

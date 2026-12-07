@@ -190,6 +190,15 @@ export const learnSessionStageDeliveryStateSchema = z.strictObject({
   if (state.retrievalApplicability === 'not_applicable_no_prior_teaching' && state.stages.retrieval.status !== 'not_applicable') {
     ctx.addIssue({ code: 'custom', message: 'No prior teaching must mark retrieval stage as not_applicable with no task' })
   }
+  if (
+    state.retrievalApplicability === 'selected'
+    && (state.stages.retrieval.status === 'not_applicable' || state.stages.retrieval.status === 'blocked_unknown_target')
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'Selected retrieval target cannot mark retrieval stage as not_applicable or blocked_unknown_target',
+    })
+  }
   if (state.retrievalApplicability === 'retrieval_target_unknown' && state.stages.retrieval.status !== 'blocked_unknown_target') {
     ctx.addIssue({ code: 'custom', message: 'Unknown retrieval history must keep retrieval blocked_unknown_target' })
   }
@@ -307,7 +316,6 @@ export function canReleaseSurfaceAtStage(
   }
   const retrievalSatisfied =
     state.retrievalApplicability !== 'selected'
-    || state.stages.retrieval.status === 'not_applicable'
     || state.stages.retrieval.status === 'response_accepted_guide_released'
   const predictionSatisfied =
     state.stages.prediction.status === 'not_applicable'

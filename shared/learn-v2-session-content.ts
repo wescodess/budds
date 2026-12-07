@@ -16,6 +16,9 @@ import {
   LEARN_RICH_CONTENT_LIMITS,
   LEARN_RICH_CONTENT_VERSION,
   canonicalLearnRichContentText,
+  hasProhibitedRichTextChars,
+  hasUnpairedUtf16Surrogate,
+  normalizeLineEndings,
   validateLearnLink,
   validateLearnRichContent,
   type LearnLinkValidationOptions,
@@ -667,7 +670,7 @@ export function canonicalLearnV2SurfaceText(
 ): string {
   const bodyText = canonicalLearnRichContentText(body, options)
   if (!comparisonGuide || comparisonGuide.essentialPoints.length === 0) return bodyText
-  return `${bodyText}\n\n${comparisonGuide.essentialPoints.join('\n')}`
+  return `${bodyText}\n\n${comparisonGuide.essentialPoints.map(normalizeLineEndings).join('\n')}`
 }
 
 export function computeSurfaceManifestDigest(
@@ -687,8 +690,18 @@ export function computeSurfaceManifestDigest(
       canonicalTextDigest: surface.canonicalTextDigest,
       ranges: surface.ranges,
       claimOrders: surface.claimOrders,
-      comparisonGuide: surface.comparisonGuide,
-      fadedPractice: surface.fadedPractice,
+      comparisonGuide: surface.comparisonGuide
+        ? {
+            ...surface.comparisonGuide,
+            essentialPoints: surface.comparisonGuide.essentialPoints.map(normalizeLineEndings),
+          }
+        : null,
+      fadedPractice: surface.fadedPractice
+        ? {
+            ...surface.fadedPractice,
+            finalStepSummary: normalizeLineEndings(surface.fadedPractice.finalStepSummary),
+          }
+        : null,
     })),
   })
 }
@@ -1120,7 +1133,14 @@ export function validateLearnV2TeachingCandidateV2(
       ) {
         throw new LearnInputValidationError(`Surface '${role}' comparisonGuide requires 1 to 4 essential points`)
       }
-      const essentialPoints = guide.essentialPoints.map((pt, pIdx) => string(pt, `Surface '${role}' essential point ${pIdx}`, 800))
+      const essentialPoints = guide.essentialPoints.map((pt, pIdx) => {
+        const rawPoint = string(pt, `Surface '${role}' essential point ${pIdx}`, 800)
+        const normalizedPoint = normalizeLineEndings(rawPoint)
+        if (hasUnpairedUtf16Surrogate(normalizedPoint) || hasProhibitedRichTextChars(normalizedPoint)) {
+          throw new LearnInputValidationError(`Surface '${role}' essential point ${pIdx} contains prohibited control, format, or unpaired surrogate characters`)
+        }
+        return normalizedPoint
+      })
       comparisonGuide = {
         feedbackMode: 'reference_comparison',
         evaluationStatus: 'not_evaluated',
@@ -1240,7 +1260,11 @@ export function validateLearnV2TeachingCandidateV2(
       ) {
         throw new LearnInputValidationError(`Surface '${role}' fadedPractice omittedStepIndexes must exactly equal ${suppliedStepCount}..${totalSteps - 1}`)
       }
-      const finalStepSummary = string(fp.finalStepSummary, `Surface '${role}' finalStepSummary`, 400)
+      const rawFinalStepSummary = string(fp.finalStepSummary, `Surface '${role}' finalStepSummary`, 400)
+      const finalStepSummary = normalizeLineEndings(rawFinalStepSummary)
+      if (hasUnpairedUtf16Surrogate(finalStepSummary) || hasProhibitedRichTextChars(finalStepSummary)) {
+        throw new LearnInputValidationError(`Surface '${role}' finalStepSummary contains prohibited control, format, or unpaired surrogate characters`)
+      }
       const normalizeForLeakCheck = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim()
       const normalizedSurfaceText = normalizeForLeakCheck(expectedCanonical)
       const normalizedFinalStep = normalizeForLeakCheck(finalStepSummary)
@@ -1486,7 +1510,6 @@ export function validateLearnV2PublicationVerification(
     evidence: ReadonlyMap<string, { sourceExcerptId: string, excerptDigest: string }>
     expectedVerifierRequestDigest: string
     verifierRequestUtf8Bytes: number
-    generatorModel?: string
   },
 ): LearnV2VerificationReceipt {
   if (context.verifierRequestUtf8Bytes > LEARN_V2_CONTENT_V2_LIMITS.maxVerifierRequestBytes) {

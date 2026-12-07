@@ -9,6 +9,7 @@ import {
   learnRichContentToPlainText,
   parseAndValidateLearnMarkdown,
   validateLearnLink,
+  validateLearnMarkdownAst,
   validateLearnMermaid,
   validateLearnRichContent,
 } from './learn-rich-content'
@@ -19,12 +20,14 @@ import {
   buildLearnerBrief,
   computeFrozenGenerationInputDigest,
   computeGenerationCommandIntentDigest,
+  containsProtectedGenerationContent,
   deriveRemediationDirective,
   evaluateGenerationReconciliationPolicy,
   evaluateLearnerBriefFreshness,
   learnBriefWorkloadSchema,
   learnExecutionPurposeBranchSchema,
   learnLearnerBriefSchema,
+  learnTeachingPurposeBranchSchema,
   sha256LearnDigest,
   validateLearnGenerationProviderPayload,
 } from './learn-v2-learner-brief'
@@ -51,6 +54,11 @@ import {
 } from './learn-v2-session-content'
 import {
   learnCanvasTeachingProjectionSchema,
+  learnPublicClaimSchema,
+  learnPublicFadedPracticeGuideSchema,
+  learnPublicFadedPracticePromptSchema,
+  learnPublicTeachingSurfaceSchema,
+  learnPublicWithheldSurfaceSchema,
   learnTodayTeachingProjectionSchema,
 } from './learn-v2-teaching-api'
 import { validateAdaptiveActivityPrimitive } from './learn-adaptive-activity-registry'
@@ -1490,5 +1498,323 @@ describe('Phase D3 adversarial review regression suite (Round 1 fixes)', () => {
       badT1Url.surfaces[0]!.t1Attribution!.canonicalLocator = 'javascript:alert(1)'
       expect(learnTodayTeachingProjectionSchema.safeParse(badT1Url).success).toBe(false)
     }
+  })
+})
+
+describe('Phase D3 adversarial review regression suite (Round 2 fixes)', () => {
+  test('P1-1 & P2-5: closes escaped-backtick, link-vs-code, blockquote, GFM table, MDC, Setext, tab-list, nested-link, and empty-heading bypasses', () => {
+    // Escaped backticks never open a code span to conceal raw HTML (top-level and inside emphasis)
+    expect(parseAndValidateLearnMarkdown('\\`<script>alert(1)</script>`').ok).toBe(false)
+    expect(parseAndValidateLearnMarkdown('**bold \\`code` <script>alert(1)</script>**').ok).toBe(false)
+    expect(parseAndValidateLearnMarkdown('*em \\`code` <script>alert(1)</script>*').ok).toBe(false)
+    // Escaped backslash before an unescaped backtick still opens a valid CommonMark code span
+    expect(parseAndValidateLearnMarkdown('Literal backslash then \\\\`code`').ok).toBe(true)
+
+    // Link bracket scanner skips exact code spans so a bracket inside inline code cannot split the span
+    expect(parseAndValidateLearnMarkdown('[`x](https://example.com)` <script>alert(1)</script>`').ok).toBe(false)
+    expect(parseAndValidateLearnMarkdown('[`foo()`](https://example.com/docs)').ok).toBe(true)
+
+    // 4-space indented blockquote continuation cannot smuggle a fenced code block
+    const bqLazy = '> quote\n    > ~~~\n    > <script>alert(1)</script>\n    > ~~~'
+    expect(parseAndValidateLearnMarkdown(bqLazy).ok).toBe(false)
+    expect(parseAndValidateLearnMarkdown('> quote\n> continued').ok).toBe(true)
+
+    // GFM table escaped pipe \| does not split cells; unescaped pipe crossing a code span is rejected
+    const tableEscapedPipeXss = '| h1 | h2 |\n| --- | --- |\n| `a \\| ` <script>alert(1)</script> ` | ok |'
+    expect(parseAndValidateLearnMarkdown(tableEscapedPipeXss).ok).toBe(false)
+    const tableCrossCodeSpanPipe = '| h1 | h2 | h3 |\n| --- | --- |\n| `a | ` <script>alert(1)</script> ` | ok |'
+    expect(parseAndValidateLearnMarkdown(tableCrossCodeSpanPipe).ok).toBe(false)
+    const tableValidEscapedPipe = '| Expr | Meaning |\n| --- | --- |\n| a \\| b | alternation |'
+    expect(parseAndValidateLearnMarkdown(tableValidEscapedPipe).ok).toBe(true)
+
+    // Broadened MDC inline/container directives, short Setext underlines, and tab list continuations
+    expect(parseAndValidateLearnMarkdown('":alert[hi]"').ok).toBe(false)
+    expect(parseAndValidateLearnMarkdown('hello\n    ::alert\n    body\n    ::').ok).toBe(false)
+    expect(parseAndValidateLearnMarkdown('Heading\n=').ok).toBe(false)
+    expect(parseAndValidateLearnMarkdown('Heading\n--').ok).toBe(false)
+    expect(parseAndValidateLearnMarkdown('- item\n\tcontinuation').ok).toBe(false)
+    expect(parseAndValidateLearnMarkdown('- item\n  \tcontinuation').ok).toBe(false)
+
+    // P2-5: Nested links rejected in parser and AST validator; empty # / ## ATX headings rejected
+    expect(parseAndValidateLearnMarkdown('[outer [inner](https://a.example)](https://b.example)').ok).toBe(false)
+    expect(parseAndValidateLearnMarkdown('[outer **[inner](https://a.example)**](https://b.example)').ok).toBe(false)
+    const nestedAst = validateLearnMarkdownAst({
+      type: 'root',
+      children: [{
+        type: 'paragraph',
+        children: [{
+          type: 'link',
+          url: 'https://b.example',
+          children: [{
+            type: 'strong',
+            children: [{
+              type: 'link',
+              url: 'https://a.example',
+              children: [{ type: 'text', value: 'inner' }],
+            }],
+          }],
+        }],
+      }],
+    })
+    expect(nestedAst.ok).toBe(false)
+    if (!nestedAst.ok) expect(nestedAst.code).toBe('malformed_link')
+
+    for (const emptyHeading of ['#', '##', '#   ', '##   ']) {
+      const res = parseAndValidateLearnMarkdown(emptyHeading)
+      expect(res.ok).toBe(false)
+      if (!res.ok) expect(res.code).toBe('unsupported_heading_depth')
+    }
+  })
+
+  test('P1-2: blocks Mermaid double-hyphen/subgraph DoS, FA v6 icons, and HTML in %% comments while keeping single-hyphen IDs', () => {
+    // Double-hyphen and trailing-hyphen IDs rejected; single-hyphen IDs preserved
+    for (const badIdDiagram of [
+      'flowchart LR\n  n0a---n0b',
+      'flowchart LR\n  a--oB',
+      'flowchart LR\n  a--xB',
+      'flowchart LR\n  node- --> B',
+      'sequenceDiagram\n  participant a--b\n  a--b->>c: hello',
+    ]) {
+      expect(validateLearnMermaid(badIdDiagram).ok).toBe(false)
+    }
+    expect(validateLearnMermaid('flowchart LR\n  step-1[Input] --> step-2[Output]').ok).toBe(true)
+
+    // Subgraph entity cap enforced (33 subgraphs > 32 entity ceiling)
+    const manySubgraphs = ['flowchart LR', ...Array.from({ length: 33 }, (_, i) => `  subgraph sg_${i}\n  end`)].join('\n')
+    const sgRes = validateLearnMermaid(manySubgraphs)
+    expect(sgRes.ok).toBe(false)
+    if (!sgRes.ok) expect(sgRes.code).toBe('mermaid_entity_limit_exceeded')
+
+    // FA v6 icon prefixes rejected
+    for (const prefix of ['fat', 'fass', 'fasr', 'fasl', 'fast', 'fak']) {
+      const iconRes = validateLearnMermaid(`flowchart LR\n  A[${prefix}:fa-home Home] --> B[End]`)
+      expect(iconRes.ok).toBe(false)
+      if (!iconRes.ok) expect(iconRes.code).toBe('mermaid_unsafe_syntax')
+    }
+
+    // HTML inside %% comments rejected while safe comments pass
+    const commentXss = validateLearnMermaid('flowchart LR\n  %% <script>alert(1)</script>\n  A[Start] --> B[End]')
+    expect(commentXss.ok).toBe(false)
+    if (!commentXss.ok) expect(commentXss.code).toBe('mermaid_unsafe_syntax')
+    expect(validateLearnMermaid('flowchart LR\n  %% Conservation flow\n  A[Start] --> B[End]').ok).toBe(true)
+  })
+
+  test('P1-4, P2-1, P2-2: allows final-attempt reconciled_candidate, prioritizes causal_failed in caseHistory, and tightens purpose/path guards', () => {
+    // P1-4: Final-attempt reconciled_candidate succeeds even at maxLeaseAttempts
+    const finalCandidate = evaluateGenerationReconciliationPolicy({
+      stage: 'generator_dispatched',
+      outcome: 'reconciled_candidate',
+      attemptsUsed: LEARN_V2_LEARNER_BRIEF_LIMITS.maxLeaseAttempts,
+      reconciliationRecordDigest: sha256LearnDigest('final-attempt-ok'),
+      requestedNewIdempotencyKey: false,
+      requestedShortcutReason: null,
+    })
+    expect(finalCandidate.action).toBe('consume_reconciled_candidate')
+    expect(finalCandidate.reasonCode).toBe('reconciled_candidate_ready')
+
+    // Exhausted budget still blocks retries and linked replacements
+    const exhaustedNoCandidate = evaluateGenerationReconciliationPolicy({
+      stage: 'generator_dispatched',
+      outcome: 'reconciled_no_candidate',
+      attemptsUsed: LEARN_V2_LEARNER_BRIEF_LIMITS.maxLeaseAttempts,
+      reconciliationRecordDigest: sha256LearnDigest('final-attempt-none'),
+      requestedNewIdempotencyKey: false,
+      requestedShortcutReason: null,
+    })
+    expect(exhaustedNoCandidate.action).toBe('block_terminal')
+    expect(exhaustedNoCandidate.reasonCode).toBe('attempt_budget_exhausted')
+
+    // P2-1: causal_failed wins over recent_instructional regardless of newer exposedAt or input order
+    const asOf = 1_775_000_000_000
+    const caseA = { caseId: 'case_shared_1', digest: sha256LearnDigest('causal'), role: 'causal_failed' as const, exposedAt: asOf - 50_000 }
+    const caseB = { caseId: 'case_shared_1', digest: sha256LearnDigest('newer-inst'), role: 'recent_instructional' as const, exposedAt: asOf - 1_000 }
+    const baseInput = {
+      asOfUtcMs: asOf,
+      purpose: 'first_lesson' as const,
+      followUpReason: 'initial_sequence' as const,
+      workload: {
+        treatment: 'standard' as const,
+        effectiveScheduledMinutes: 25,
+        calibrationProof: {
+          status: 'none' as const,
+          policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+          reasonCode: 'none',
+        },
+      },
+      goal: {
+        voidTitle: 'Momentum',
+        primaryObjective: {
+          objectiveId: FIXTURE_IDS.primaryObjectiveId,
+          title: 'Linear Momentum',
+          capability: 'Apply momentum conservation',
+          depth: 'working' as const,
+        },
+      },
+      prerequisites: [],
+      observations: [],
+      retrievalTarget: { status: 'not_applicable_no_prior_teaching' as const },
+      allSourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+    }
+    const order1 = buildLearnerBrief({ ...baseInput, caseHistory: [caseA, caseB] })
+    const order2 = buildLearnerBrief({ ...baseInput, caseHistory: [caseB, caseA] })
+    expect(order1.ok).toBe(true)
+    expect(order2.ok).toBe(true)
+    if (order1.ok && order2.ok) {
+      expect(order1.brief.caseHistory).toHaveLength(1)
+      expect(order1.brief.caseHistory[0]!.role).toBe('causal_failed')
+      expect(order1.digest).toBe(order2.digest)
+    }
+
+    // P2-2: learnTeachingPurposeBranchSchema enforces full purpose/followUp matrix and basisAttemptId constraints
+    expect(learnTeachingPurposeBranchSchema.safeParse({
+      branch: 'teaching',
+      purpose: 'first_lesson',
+      followUpReason: 'scheduled_review',
+      basisAttemptId: null,
+    }).success).toBe(false)
+    expect(learnTeachingPurposeBranchSchema.safeParse({
+      branch: 'teaching',
+      purpose: 'first_lesson',
+      followUpReason: 'initial_sequence',
+      basisAttemptId: FIXTURE_IDS.priorAttemptId,
+    }).success).toBe(false)
+    expect(learnTeachingPurposeBranchSchema.safeParse({
+      branch: 'teaching',
+      purpose: 'continuing_lesson',
+      followUpReason: 'none',
+      basisAttemptId: FIXTURE_IDS.priorAttemptId,
+    }).success).toBe(false)
+    expect(learnTeachingPurposeBranchSchema.safeParse({
+      branch: 'teaching',
+      purpose: 'first_lesson',
+      followUpReason: 'initial_sequence',
+      basisAttemptId: null,
+    }).success).toBe(true)
+
+    // P2-2: Protected path detector catches extensionless/quoted Unix paths and Windows drive paths
+    expect(containsProtectedGenerationContent('Read /etc/passwd now')).toBe(true)
+    expect(containsProtectedGenerationContent('Located at "/Users/alice/notes.txt"')).toBe(true)
+    expect(containsProtectedGenerationContent('Saved to C:\\Users\\alice\\notes.txt')).toBe(true)
+    expect(containsProtectedGenerationContent('Section C: overview and/or 1 / 2 / 3')).toBe(false)
+  })
+
+  test('P2-3, P2-4, P3-1: enforces retrievalApplicability consistency, public player schema invariants, and safe guide/faded text', () => {
+    const fixtures = buildAllTeachingApiFixtures()
+
+    // P2-4: retrievalApplicability === 'selected' forbids not_applicable / blocked_unknown_target
+    const invalidSelected = structuredClone(
+      fixtures.today.beforeResponses.status === 'available' ? fixtures.today.beforeResponses.stageState : null,
+    )!
+    invalidSelected.retrievalApplicability = 'selected'
+    invalidSelected.stages.retrieval = { status: 'not_applicable' }
+    expect(learnSessionStageDeliveryStateSchema.safeParse(invalidSelected).success).toBe(false)
+    invalidSelected.stages.retrieval = { status: 'blocked_unknown_target' }
+    expect(learnSessionStageDeliveryStateSchema.safeParse(invalidSelected).success).toBe(false)
+
+    // P2-3: Public faded-practice schemas enforce exact suppliedStepCount..totalSteps - 1 partition
+    expect(learnPublicFadedPracticePromptSchema.safeParse({
+      totalSteps: 3,
+      suppliedStepCount: 2,
+      omittedStepIndexes: [0],
+    }).success).toBe(false)
+    expect(learnPublicFadedPracticeGuideSchema.safeParse({
+      totalSteps: 3,
+      suppliedStepCount: 2,
+      omittedStepIndexes: [1, 2],
+      finalStepSummary: 'Compute v = 2 m/s.',
+    }).success).toBe(false)
+
+    // P2-3: Public claim schema enforces T0/T1/T2 sourceCount and t1Attribution consistency
+    expect(learnPublicClaimSchema.safeParse({
+      order: 0,
+      claim: 'T0 claim with zero sources',
+      provenanceTier: 'T0_accepted_evidence',
+      evidenceGroup: 'primary',
+      targetObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      sourceCount: 0,
+      t1Attribution: null,
+    }).success).toBe(false)
+    expect(learnPublicClaimSchema.safeParse({
+      order: 0,
+      claim: 'T1 claim with nonzero sourceCount',
+      provenanceTier: 'T1_fetched_attributed',
+      evidenceGroup: 'primary',
+      targetObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      sourceCount: 1,
+      t1Attribution: { canonicalLocator: 'https://openstax.org/books/physics', attributionLabel: 'OpenStax' },
+    }).success).toBe(false)
+    expect(learnPublicClaimSchema.safeParse({
+      order: 0,
+      claim: 'T2 claim with attribution',
+      provenanceTier: 'T2_illustrative_synthesis',
+      evidenceGroup: 'primary',
+      targetObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      sourceCount: 0,
+      t1Attribution: { canonicalLocator: 'https://openstax.org/books/physics', attributionLabel: 'OpenStax' },
+    }).success).toBe(false)
+
+    // P2-3: Public surface schema enforces unique claimOrders matching body segments union
+    if (fixtures.today.afterPredictionAccepted.status === 'available') {
+      const dupClaimSurface = structuredClone(fixtures.today.afterPredictionAccepted.surfaces.find(s => s.role === 'explanation_body')!)
+      dupClaimSurface.claimOrders = [1, 1]
+      expect(learnPublicTeachingSurfaceSchema.safeParse(dupClaimSurface).success).toBe(false)
+
+      const mismatchClaimSurface = structuredClone(fixtures.today.afterPredictionAccepted.surfaces.find(s => s.role === 'explanation_body')!)
+      mismatchClaimSurface.claimOrders = [2]
+      expect(learnPublicTeachingSurfaceSchema.safeParse(mismatchClaimSurface).success).toBe(false)
+
+      // P2-3: Withheld releaseBoundary must match surface registry
+      expect(learnPublicWithheldSurfaceSchema.safeParse({
+        role: 'practice_guide',
+        releaseBoundary: 'immediate',
+        reasonCode: 'not_delivered',
+      }).success).toBe(false)
+
+      // P2-3: Evidence group mismatch between surface and referenced claim is rejected
+      const badGroupProj = structuredClone(fixtures.today.afterPredictionAccepted)
+      const expClaim = badGroupProj.claims.find(c => c.order === 1)!
+      expClaim.evidenceGroup = 'retrieval'
+      expect(learnTodayTeachingProjectionSchema.safeParse(badGroupProj).success).toBe(false)
+    }
+
+    // P3-1: comparisonGuide.essentialPoints & fadedPractice.finalStepSummary reject bidi/control/unpaired surrogates and normalize CRLF
+    const candidate = createRichT0TeachingCandidateV2()
+    const badBidiPoint = structuredClone(candidate)
+    const retGuide = badBidiPoint.surfaces.find(s => s.role === 'retrieval_guide')!
+    retGuide.comparisonGuide!.essentialPoints = ['Impulse equals force times time\u202E.']
+    expect(() => validateLearnV2TeachingCandidateV2(badBidiPoint, {
+      primaryObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      acceptedPrimarySourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+      acceptedRetrievalSourceSnapshotIds: [FIXTURE_IDS.retrievalSourceId],
+      retrievalTargetObjectiveId: FIXTURE_IDS.retrievalObjectiveId,
+      failedCaseAlias: 'case_prior_failed_z',
+    })).toThrow(/prohibited control, format, or unpaired surrogate/)
+
+    const badSurrogateFinal = structuredClone(candidate)
+    const pracGuide = badSurrogateFinal.surfaces.find(s => s.role === 'practice_guide')!
+    pracGuide.fadedPractice!.finalStepSummary = 'Final step \uD800 summary.'
+    expect(() => validateLearnV2TeachingCandidateV2(badSurrogateFinal, {
+      primaryObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      acceptedPrimarySourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+      acceptedRetrievalSourceSnapshotIds: [FIXTURE_IDS.retrievalSourceId],
+      retrievalTargetObjectiveId: FIXTURE_IDS.retrievalObjectiveId,
+      failedCaseAlias: 'case_prior_failed_z',
+    })).toThrow(/prohibited control, format, or unpaired surrogate/)
+
+    const crlfGuide = structuredClone(candidate)
+    const crlfRetGuide = crlfGuide.surfaces.find(s => s.role === 'retrieval_guide')!
+    crlfRetGuide.comparisonGuide!.essentialPoints = ['Line one\r\nLine two.']
+    crlfRetGuide.canonicalText = canonicalLearnV2SurfaceText(crlfRetGuide.body, crlfRetGuide.comparisonGuide)
+    crlfRetGuide.canonicalTextDigest = sha256LearnDigest(crlfRetGuide.canonicalText)
+    crlfRetGuide.ranges = [{ startCodeUnit: 0, endCodeUnit: crlfRetGuide.canonicalText.length, kind: 'assertion', claimOrders: [...crlfRetGuide.claimOrders] }]
+    crlfGuide.surfaceManifestDigest = computeSurfaceManifestDigest(crlfGuide.surfaces)
+    const validatedCrlf = validateLearnV2TeachingCandidateV2(crlfGuide, {
+      primaryObjectiveId: FIXTURE_IDS.primaryObjectiveId,
+      acceptedPrimarySourceSnapshotIds: [FIXTURE_IDS.primarySourceId],
+      acceptedRetrievalSourceSnapshotIds: [FIXTURE_IDS.retrievalSourceId],
+      retrievalTargetObjectiveId: FIXTURE_IDS.retrievalObjectiveId,
+      failedCaseAlias: 'case_prior_failed_z',
+    })
+    expect(validatedCrlf.surfaces.find(s => s.role === 'retrieval_guide')!.comparisonGuide!.essentialPoints).toEqual(['Line one\nLine two.'])
   })
 })

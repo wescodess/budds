@@ -72,18 +72,38 @@ export const learnPublicComparisonGuideSchema = z.strictObject({
   essentialPoints: z.array(learnTextSchema(800)).min(1).max(4),
 })
 
+function refineFadedPracticeSteps(
+  fp: { totalSteps: number, suppliedStepCount: number, omittedStepIndexes: number[] },
+  ctx: z.RefinementCtx,
+) {
+  if (fp.suppliedStepCount >= fp.totalSteps) {
+    ctx.addIssue({ code: 'custom', message: 'Faded practice suppliedStepCount must be less than totalSteps' })
+    return
+  }
+  const expectedOmitted = Array.from({ length: fp.totalSteps - fp.suppliedStepCount }, (_, offset) => fp.suppliedStepCount + offset)
+  if (
+    fp.suppliedStepCount + fp.omittedStepIndexes.length !== fp.totalSteps
+    || fp.omittedStepIndexes.some((stepIdx, idx) => stepIdx !== expectedOmitted[idx])
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      message: `Faded practice omittedStepIndexes must exactly equal ${fp.suppliedStepCount}..${fp.totalSteps - 1}`,
+    })
+  }
+}
+
 export const learnPublicFadedPracticePromptSchema = z.strictObject({
   totalSteps: z.number().int().min(2).max(8),
   suppliedStepCount: z.number().int().min(1).max(7),
   omittedStepIndexes: z.array(z.number().int().min(0).max(7)).min(1).max(7),
-})
+}).superRefine(refineFadedPracticeSteps)
 
 export const learnPublicFadedPracticeGuideSchema = z.strictObject({
   totalSteps: z.number().int().min(2).max(8),
   suppliedStepCount: z.number().int().min(1).max(7),
   omittedStepIndexes: z.array(z.number().int().min(0).max(7)).min(1).max(7),
   finalStepSummary: learnTextSchema(400),
-})
+}).superRefine(refineFadedPracticeSteps)
 
 export const learnPublicTeachingSurfaceSchema = z.strictObject({
   surfaceId: learnTextSchema(128),
@@ -151,6 +171,14 @@ export const learnPublicTeachingSurfaceSchema = z.strictObject({
   if (surface.plainText !== learnRichContentToPlainText(surface.body)) {
     ctx.addIssue({ code: 'custom', message: 'Public surface plainText must equal deterministic accessible plain-text projection' })
   }
+  const surfaceClaimSet = new Set(surface.claimOrders)
+  if (surfaceClaimSet.size !== surface.claimOrders.length) {
+    ctx.addIssue({ code: 'custom', message: `Surface ${surface.role} claimOrders must be unique` })
+  }
+  const segmentClaimSet = new Set(surface.body.segments.flatMap(segment => segment.claimOrders))
+  if (segmentClaimSet.size !== surfaceClaimSet.size || [...segmentClaimSet].some(id => !surfaceClaimSet.has(id))) {
+    ctx.addIssue({ code: 'custom', message: `Surface ${surface.role} claimOrders must exactly match body segment claimOrders union` })
+  }
 })
 export type LearnPublicTeachingSurface = z.infer<typeof learnPublicTeachingSurfaceSchema>
 
@@ -164,6 +192,11 @@ export const learnPublicWithheldSurfaceSchema = z.strictObject({
     'after_application_sealed_and_teach_back_response',
   ]),
   reasonCode: z.enum(['test_open', 'not_delivered', 'retrieval_target_unknown', 'retrieval_evidence_unavailable', 'unavailable']),
+}).superRefine((withheld, ctx) => {
+  const expectedBoundary = LEARN_V2_SURFACE_REGISTRY[withheld.role].releaseBoundary
+  if (withheld.releaseBoundary !== expectedBoundary) {
+    ctx.addIssue({ code: 'custom', message: `Withheld surface ${withheld.role} releaseBoundary must match registry ${expectedBoundary}` })
+  }
 })
 export type LearnPublicWithheldSurface = z.infer<typeof learnPublicWithheldSurfaceSchema>
 
@@ -175,6 +208,31 @@ export const learnPublicClaimSchema = z.strictObject({
   targetObjectiveId: learnIdSchema<'learnObjectives'>(),
   sourceCount: z.number().int().min(0).max(8),
   t1Attribution: learnPublicT1AttributionSchema.nullable(),
+}).superRefine((claim, ctx) => {
+  if (claim.provenanceTier === 'T0_accepted_evidence') {
+    if (claim.sourceCount < 1) {
+      ctx.addIssue({ code: 'custom', message: 'T0_accepted_evidence claim requires sourceCount >= 1' })
+    }
+    if (claim.t1Attribution !== null) {
+      ctx.addIssue({ code: 'custom', message: 'T0_accepted_evidence claim must not include t1Attribution' })
+    }
+  }
+  else if (claim.provenanceTier === 'T1_fetched_attributed') {
+    if (claim.sourceCount !== 0) {
+      ctx.addIssue({ code: 'custom', message: 'T1_fetched_attributed claim must have sourceCount 0' })
+    }
+    if (claim.t1Attribution === null) {
+      ctx.addIssue({ code: 'custom', message: 'T1_fetched_attributed claim requires t1Attribution' })
+    }
+  }
+  else {
+    if (claim.sourceCount !== 0) {
+      ctx.addIssue({ code: 'custom', message: 'T2_illustrative_synthesis claim must have sourceCount 0' })
+    }
+    if (claim.t1Attribution !== null) {
+      ctx.addIssue({ code: 'custom', message: 'T2_illustrative_synthesis claim must not include t1Attribution' })
+    }
+  }
 })
 export type LearnPublicClaim = z.infer<typeof learnPublicClaimSchema>
 
@@ -272,6 +330,10 @@ function refineAvailableProjection(
 
   const seenWithheldRoles = new Set<LearnTeachingSurfaceRole>()
   for (const withheld of projection.withheldSurfaces) {
+    const expectedBoundary = LEARN_V2_SURFACE_REGISTRY[withheld.role].releaseBoundary
+    if (withheld.releaseBoundary !== expectedBoundary) {
+      ctx.addIssue({ code: 'custom', message: `Withheld surface ${withheld.role} releaseBoundary must match registry ${expectedBoundary}` })
+    }
     if (releasedRoles.has(withheld.role)) {
       ctx.addIssue({ code: 'custom', message: `Surface ${withheld.role} cannot be both released and withheld` })
     }
@@ -292,17 +354,23 @@ function refineAvailableProjection(
     }
   }
 
-  // Claims MUST ONLY belong to released surfaces, every surface claimOrder must resolve, and tiers must match.
+  // Claims MUST ONLY belong to released surfaces, every surface claimOrder must resolve, and tier & evidenceGroup must match.
   const releasedClaimOrders = new Set<number>()
   for (const surface of projection.surfaces) {
+    const expectedEvidenceGroup = LEARN_V2_SURFACE_REGISTRY[surface.role].evidenceGroup
     for (const claimOrder of surface.claimOrders) {
       releasedClaimOrders.add(claimOrder)
       const claim = claimsByOrder.get(claimOrder)
       if (!claim) {
         ctx.addIssue({ code: 'custom', message: `Surface ${surface.role} references dangling claim order ${claimOrder}` })
       }
-      else if (claim.provenanceTier !== surface.provenanceTier) {
-        ctx.addIssue({ code: 'custom', message: `Surface ${surface.role} (${surface.provenanceTier}) cannot reference claim ${claimOrder} (${claim.provenanceTier})` })
+      else {
+        if (claim.provenanceTier !== surface.provenanceTier) {
+          ctx.addIssue({ code: 'custom', message: `Surface ${surface.role} (${surface.provenanceTier}) cannot reference claim ${claimOrder} (${claim.provenanceTier})` })
+        }
+        if (claim.evidenceGroup !== expectedEvidenceGroup) {
+          ctx.addIssue({ code: 'custom', message: `Surface ${surface.role} (${expectedEvidenceGroup}) cannot reference claim ${claimOrder} from ${claim.evidenceGroup} evidence group` })
+        }
       }
     }
   }

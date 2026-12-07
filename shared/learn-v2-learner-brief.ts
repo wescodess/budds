@@ -257,11 +257,19 @@ export function sha256LearnDigest(value: unknown): string {
 const PROTECTED_GENERATION_CONTENT_PATTERNS = [
   /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i,
   /\b(?:file|ftp):\/\/\S+/i,
-  /(?:^|\s)(?:\/[\w.-]+){2,}(?:\/|\.[a-z0-9]{1,8}\b)/i,
+  /(?:^|[\s"'([=])(?:\/[\w.-]+){2,}(?:\/|[\s"')\].,:;!?]|$)/i,
+  /(?:^|[\s"'([=])[a-z]:(?:\\|\/)[\w.-]+(?:(?:\\|\/)[\w.-]+)*/i,
   /\b[\w.-]+\.(?:pdf|docx?|pptx?|xlsx?|csv|json|env|pem|key)\b/i,
   /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/i,
   /\b(?:bearer\s+|api[_-]?key\s*[:=]|token\s*[:=]|secret\s*[:=]|sk-)[A-Za-z0-9._~+/-]{8,}/i,
 ] as const
+
+const ALLOWED_FOLLOW_UPS_BY_PURPOSE: Readonly<Record<LearnV2TeachingPurpose, readonly LearnV2FollowUpReason[]>> = {
+  first_lesson: ['none', 'initial_sequence'],
+  continuing_lesson: ['none', 'continuation'],
+  review: ['scheduled_review', 'guided_review'],
+  remediation: ['scored_remediation', 'prerequisite_remediation'],
+}
 
 export function containsProtectedGenerationContent(text: string): boolean {
   return PROTECTED_GENERATION_CONTENT_PATTERNS.some(pattern => pattern.test(text))
@@ -305,10 +313,26 @@ export const learnTeachingPurposeBranchSchema = z.strictObject({
   purpose: z.enum(LEARN_V2_TEACHING_PURPOSES),
   followUpReason: z.enum(LEARN_V2_FOLLOW_UP_REASONS),
   basisAttemptId: learnIdSchema<'masteryAttempts'>().nullable(),
-}).refine(
-  value => value.purpose !== 'remediation' || (value.basisAttemptId !== null && (value.followUpReason === 'scored_remediation' || value.followUpReason === 'prerequisite_remediation')),
-  'Remediation teaching purpose requires a typed remedial followUpReason and basisAttemptId',
-)
+}).superRefine((value, ctx) => {
+  if (!ALLOWED_FOLLOW_UPS_BY_PURPOSE[value.purpose].includes(value.followUpReason)) {
+    ctx.addIssue({
+      code: 'custom',
+      message: `Teaching purpose ${value.purpose} is incompatible with followUpReason ${value.followUpReason}`,
+    })
+  }
+  if (value.purpose === 'remediation' && value.basisAttemptId === null) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'Remediation teaching purpose requires a typed basisAttemptId',
+    })
+  }
+  if ((value.purpose === 'first_lesson' || value.followUpReason === 'none') && value.basisAttemptId !== null) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'first_lesson and none follow-up branches cannot carry a basisAttemptId',
+    })
+  }
+})
 
 export const learnAssessmentPurposeBranchSchema = z.strictObject({
   branch: z.literal('assessment_test_only'),
@@ -494,13 +518,7 @@ export const learnLearnerBriefSchema = z.strictObject({
   if (brief.recentWindowCutoffUtcMs !== Math.max(0, brief.asOfUtcMs - LEARN_V2_LEARNER_BRIEF_LIMITS.recentWindowMs)) {
     ctx.addIssue({ code: 'custom', message: 'Brief recentWindowCutoffUtcMs must match the 30-day window from asOfUtcMs' })
   }
-  const allowedFollowUpsByPurpose: Readonly<Record<LearnV2TeachingPurpose, readonly LearnV2FollowUpReason[]>> = {
-    first_lesson: ['none', 'initial_sequence'],
-    continuing_lesson: ['none', 'continuation'],
-    review: ['scheduled_review', 'guided_review'],
-    remediation: ['scored_remediation', 'prerequisite_remediation'],
-  }
-  if (!allowedFollowUpsByPurpose[brief.purpose].includes(brief.followUpReason)) {
+  if (!ALLOWED_FOLLOW_UPS_BY_PURPOSE[brief.purpose].includes(brief.followUpReason)) {
     ctx.addIssue({
       code: 'custom',
       message: `Teaching purpose ${brief.purpose} is incompatible with followUpReason ${brief.followUpReason}`,
@@ -938,11 +956,26 @@ export function buildLearnerBrief(
   }
 
   // Case history: causal case first, plus up to 8 deduplicated newest-first instructional cases.
+  // causal_failed always takes precedence over recent_instructional regardless of exposedAt or input order.
   const caseMap = new Map<string, NonNullable<BuildLearnerBriefInput['caseHistory']>[number]>()
   for (const item of input.caseHistory ?? []) {
     const existing = caseMap.get(item.caseId)
-    if (!existing || item.role === 'causal_failed' || item.exposedAt > existing.exposedAt) {
+    if (!existing) {
       caseMap.set(item.caseId, item)
+      continue
+    }
+    const itemCausal = item.role === 'causal_failed'
+    const existingCausal = existing.role === 'causal_failed'
+    if (itemCausal && !existingCausal) {
+      caseMap.set(item.caseId, item)
+    }
+    else if (itemCausal === existingCausal) {
+      if (
+        item.exposedAt > existing.exposedAt
+        || (item.exposedAt === existing.exposedAt && binaryCompare(canonicalLearnJson(item), canonicalLearnJson(existing)) < 0)
+      ) {
+        caseMap.set(item.caseId, item)
+      }
     }
   }
   const caseAliases = buildStableAliases([...caseMap.keys()], 'case')
@@ -1506,6 +1539,16 @@ export function evaluateGenerationReconciliationPolicy(
     }
   }
 
+  // A final-attempt provider call that succeeded and was reconciled to a candidate
+  // must still be consumable even when attemptsUsed === maxLeaseAttempts.
+  if (value.stage !== 'pre_dispatch' && value.outcome === 'reconciled_candidate' && value.reconciliationRecordDigest !== null) {
+    return {
+      version: LEARN_V2_GENERATION_RECONCILIATION_VERSION,
+      action: 'consume_reconciled_candidate',
+      reasonCode: 'reconciled_candidate_ready',
+    }
+  }
+
   if (value.attemptsUsed >= LEARN_V2_LEARNER_BRIEF_LIMITS.maxLeaseAttempts) {
     return {
       version: LEARN_V2_GENERATION_RECONCILIATION_VERSION,
@@ -1519,14 +1562,6 @@ export function evaluateGenerationReconciliationPolicy(
       version: LEARN_V2_GENERATION_RECONCILIATION_VERSION,
       action: 'retry_same_frozen_input',
       reasonCode: 'pre_dispatch_retry_allowed',
-    }
-  }
-
-  if (value.outcome === 'reconciled_candidate' && value.reconciliationRecordDigest !== null) {
-    return {
-      version: LEARN_V2_GENERATION_RECONCILIATION_VERSION,
-      action: 'consume_reconciled_candidate',
-      reasonCode: 'reconciled_candidate_ready',
     }
   }
 

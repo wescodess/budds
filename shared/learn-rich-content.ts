@@ -244,11 +244,13 @@ const HTML_TAG_RE = /<[a-zA-Z!/?]/
 const RAW_HTML_ENTITY_RE = /&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]{1,31};)/
 const VUE_INTERPOLATION_RE = /\{\{|\}\}/
 const VUE_BINDING_RE = /(?:^|[\s(>])(?:v-(?:html|bind|on|slot|model|if|else|for|show|text|pre|cloak)|@[a-zA-Z][\w.-]*\s*=|:[a-zA-Z][\w.-]*\s*=|\bon[a-z]+\s*=)/i
-const MDC_INLINE_COMPONENT_RE = /(?:^|[\s(]):[a-zA-Z][a-zA-Z0-9_-]*(?:\[|\{)/
+const MDC_INLINE_COMPONENT_RE = /(?:^|[^a-zA-Z0-9_:]):[a-zA-Z][a-zA-Z0-9_-]*(?:\[|\{)/
 const MDC_BLOCK_DIRECTIVE_RE = /^\s{0,3}:[a-zA-Z:]/
 const MDC_BLOCK_DIRECTIVE_MULTILINE_RE = /^\s{0,3}:[a-zA-Z:]/m
+const MDC_CONTAINER_DIRECTIVE_MULTILINE_RE = /^\s*::/m
 const MDC_SLOT_RE = /^\s{0,3}#[a-zA-Z][\w-]*\s*$/
 const MDC_SLOT_MULTILINE_RE = /^\s{0,3}#[a-zA-Z][\w-]*\s*$/m
+const COMMONMARK_ESCAPABLE_RE = /[\\`*_{}[\]()#+\-.!~<>:|]/
 const MDC_ATTRIBUTE_EXT_RE = /[\])*_`]\s*\{[^}]*\}|\{(?:\s*[.#:]|\s*[a-zA-Z_][\w-]*\s*=)[^}]*\}/
 const LINK_REF_DEF_RE = /^\s{0,3}\[[^\]]+\]:(?:\s|$)/
 const LINK_REF_DEF_MULTILINE_RE = /^\s{0,3}\[[^\]]+\]:(?:\s|$)/m
@@ -296,6 +298,10 @@ export function hasUnpairedUtf16Surrogate(value: string): boolean {
 
 export function normalizeLineEndings(value: string): string {
   return value.replace(/\r\n?/g, '\n')
+}
+
+export function hasProhibitedRichTextChars(value: string): boolean {
+  return PROHIBITED_CHAR_RE.test(value)
 }
 
 function checkTextSafety(value: string, label: string): LearnRichValidationFailure | null {
@@ -390,7 +396,12 @@ function scanNonCodeMarkdownSecurity(line: string): LearnRichValidationFailure |
   if (MDC_ATTRIBUTE_EXT_RE.test(line)) {
     return fail('attribute_extension_rejected', 'Attribute extensions are not allowed in Markdown')
   }
-  if (MDC_INLINE_COMPONENT_RE.test(line) || MDC_BLOCK_DIRECTIVE_MULTILINE_RE.test(line) || MDC_SLOT_MULTILINE_RE.test(line)) {
+  if (
+    MDC_INLINE_COMPONENT_RE.test(line)
+    || MDC_BLOCK_DIRECTIVE_MULTILINE_RE.test(line)
+    || MDC_CONTAINER_DIRECTIVE_MULTILINE_RE.test(line)
+    || MDC_SLOT_MULTILINE_RE.test(line)
+  ) {
     return fail('mdc_directive_rejected', 'MDC components and directives are not allowed in Markdown')
   }
   if (LINK_REF_DEF_MULTILINE_RE.test(line)) {
@@ -404,6 +415,7 @@ function parseInlineMarkdown(
   options: LearnLinkValidationOptions,
   depth: number,
   nodeCounter: { count: number },
+  insideLink = false,
 ): { ok: true, nodes: LearnMarkdownInlineNode[] } | LearnRichValidationFailure {
   if (depth > LEARN_RICH_CONTENT_LIMITS.maxMarkdownDepth) {
     return fail('markdown_depth_exceeded', 'Markdown tree exceeds the maximum allowed depth')
@@ -447,6 +459,14 @@ function parseInlineMarkdown(
       }
       nodes.push({ type: 'break' })
       i += 3
+      continue
+    }
+
+    // Backslash escape before ASCII punctuation (CommonMark §2.4): emit as literal text
+    // so escaped delimiters like \` or \* cannot open inline code spans or emphasis.
+    if (input[i] === '\\' && i + 1 < input.length && COMMONMARK_ESCAPABLE_RE.test(input[i + 1]!)) {
+      textBuffer += input[i]! + input[i + 1]!
+      i += 2
       continue
     }
 
@@ -498,6 +518,9 @@ function parseInlineMarkdown(
             if (input[closeParen + 1] === '{') {
               return fail('attribute_extension_rejected', 'Link attribute extensions are not allowed in Markdown')
             }
+            if (insideLink) {
+              return fail('malformed_link', 'Nested links are not allowed in Markdown')
+            }
             const err = flushText()
             if (err) return err
             const labelRaw = input.slice(i + 1, closeBracket)
@@ -507,7 +530,7 @@ function parseInlineMarkdown(
             }
             const linkCheck = validateLearnLink(destRaw, options)
             if (!linkCheck.ok) return linkCheck
-            const childResult = parseInlineMarkdown(labelRaw, options, depth + 1, nodeCounter)
+            const childResult = parseInlineMarkdown(labelRaw, options, depth + 1, nodeCounter, true)
             if (!childResult.ok) return childResult
             nodeCounter.count++
             if (nodeCounter.count > LEARN_RICH_CONTENT_LIMITS.maxMarkdownNodes) {
@@ -533,7 +556,7 @@ function parseInlineMarkdown(
         if (inner.trim().length > 0 && !inner.startsWith(' ') && !inner.endsWith(' ')) {
           const err = flushText()
           if (err) return err
-          const childResult = parseInlineMarkdown(inner, options, depth + 1, nodeCounter)
+          const childResult = parseInlineMarkdown(inner, options, depth + 1, nodeCounter, insideLink)
           if (!childResult.ok) return childResult
           nodeCounter.count++
           if (nodeCounter.count > LEARN_RICH_CONTENT_LIMITS.maxMarkdownNodes) {
@@ -558,7 +581,7 @@ function parseInlineMarkdown(
         if (inner.trim().length > 0 && !inner.startsWith(' ') && !inner.endsWith(' ')) {
           const err = flushText()
           if (err) return err
-          const childResult = parseInlineMarkdown(inner, options, depth + 1, nodeCounter)
+          const childResult = parseInlineMarkdown(inner, options, depth + 1, nodeCounter, insideLink)
           if (!childResult.ok) return childResult
           nodeCounter.count++
           if (nodeCounter.count > LEARN_RICH_CONTENT_LIMITS.maxMarkdownNodes) {
@@ -583,8 +606,19 @@ function parseInlineMarkdown(
 function findMatchingBracket(input: string, openIndex: number): number {
   let depth = 0
   for (let i = openIndex; i < input.length; i++) {
-    if (input[i] === '\\' && i + 1 < input.length) {
+    if (input[i] === '\\' && i + 1 < input.length && COMMONMARK_ESCAPABLE_RE.test(input[i + 1]!)) {
       i++
+      continue
+    }
+    if (input[i] === '`') {
+      let ticks = 1
+      while (i + ticks < input.length && input[i + ticks] === '`') ticks++
+      const end = findExactCodeSpanClose(input, i + ticks, ticks)
+      if (end !== -1) {
+        i = end + ticks - 1
+        continue
+      }
+      i += ticks - 1
       continue
     }
     if (input[i] === '[') depth++
@@ -626,6 +660,10 @@ function findExactCodeSpanClose(input: string, start: number, ticks: number): nu
 function findStrongEmphasisClose(input: string, start: number, marker: '**' | '__'): number {
   const ch = marker[0]!
   for (let i = start; i < input.length - 1; i++) {
+    if (input[i] === '\\' && i + 1 < input.length && COMMONMARK_ESCAPABLE_RE.test(input[i + 1]!)) {
+      i++
+      continue
+    }
     if (input[i] === '`') {
       let ticks = 1
       while (i + ticks < input.length && input[i + ticks] === '`') ticks++
@@ -646,6 +684,10 @@ function findStrongEmphasisClose(input: string, start: number, marker: '**' | '_
 
 function findSingleEmphasisClose(input: string, start: number, marker: string): number {
   for (let i = start; i < input.length; i++) {
+    if (input[i] === '\\' && i + 1 < input.length && COMMONMARK_ESCAPABLE_RE.test(input[i + 1]!)) {
+      i++
+      continue
+    }
     if (input[i] === '`') {
       let ticks = 1
       while (i + ticks < input.length && input[i + ticks] === '`') ticks++
@@ -665,17 +707,69 @@ function findSingleEmphasisClose(input: string, start: number, marker: string): 
   return -1
 }
 
-function splitTableRow(line: string): string[] | null {
-  const trimmed = line.trim()
-  if (!trimmed.includes('|')) return null
-  const stripped = trimmed.replace(/^\|/, '').replace(/\|$/, '')
-  const cells = stripped.split('|').map(cell => cell.trim())
-  return cells.length >= 1 ? cells : null
+function isEscapedAt(input: string, index: number): boolean {
+  let backslashes = 0
+  for (let i = index - 1; i >= 0 && input[i] === '\\'; i--) backslashes++
+  return backslashes % 2 === 1
 }
 
-function parseTableSeparator(line: string, expectedCols: number): Array<'left' | 'center' | 'right' | null> | null {
-  const cells = splitTableRow(line)
-  if (!cells || cells.length !== expectedCols) return null
+function splitTableRow(line: string): { cells: string[], pipeCrossesCodeSpan: boolean } | null {
+  const trimmed = line.trim()
+  if (!trimmed.includes('|')) return null
+
+  // Collect positions of all unescaped pipes while flagging any pipe crossing a backtick code span.
+  const codeSpanRanges: Array<{ start: number, end: number }> = []
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === '\\' && i + 1 < trimmed.length && COMMONMARK_ESCAPABLE_RE.test(trimmed[i + 1]!)) {
+      i++
+      continue
+    }
+    if (trimmed[i] === '`') {
+      let ticks = 1
+      while (i + ticks < trimmed.length && trimmed[i + ticks] === '`') ticks++
+      const closeIndex = findExactCodeSpanClose(trimmed, i + ticks, ticks)
+      if (closeIndex !== -1) {
+        codeSpanRanges.push({ start: i, end: closeIndex + ticks })
+        i = closeIndex + ticks - 1
+      }
+      else {
+        i += ticks - 1
+      }
+    }
+  }
+
+  let start = 0
+  let end = trimmed.length
+  if (trimmed[0] === '|') start = 1
+  if (end > start && trimmed[end - 1] === '|' && !isEscapedAt(trimmed, end - 1)) end--
+
+  const cells: string[] = []
+  let current = ''
+  let pipeCrossesCodeSpan = false
+  let sawUnescapedPipe = start === 1 || end < trimmed.length
+
+  for (let i = start; i < end; i++) {
+    if (trimmed[i] === '|' && !isEscapedAt(trimmed, i)) {
+      sawUnescapedPipe = true
+      if (codeSpanRanges.some(range => i > range.start && i < range.end)) {
+        pipeCrossesCodeSpan = true
+      }
+      cells.push(current.trim())
+      current = ''
+      continue
+    }
+    current += trimmed[i]!
+  }
+  if (!sawUnescapedPipe) return null
+  cells.push(current.trim())
+  return cells.length >= 1 ? { cells, pipeCrossesCodeSpan } : null
+}
+
+function parseTableSeparator(line: string, expectedCols?: number): Array<'left' | 'center' | 'right' | null> | null {
+  const parsed = splitTableRow(line)
+  if (!parsed || parsed.pipeCrossesCodeSpan) return null
+  const { cells } = parsed
+  if (expectedCols !== undefined && cells.length !== expectedCols) return null
   const aligns: Array<'left' | 'center' | 'right' | null> = []
   for (const cell of cells) {
     if (!/^:?-{3,}:?$/.test(cell)) return null
@@ -784,7 +878,10 @@ function parseBlockMarkdown(
       continue
     }
 
-    // ATX Headings: ONLY depth 3..6 (strictly below page h1 and section h2)
+    // ATX Headings: ONLY depth 3..6 (strictly below page h1 and section h2), including empty # / ##
+    if (/^#{1,2}(?:\s|$)/.test(trimmed)) {
+      return fail('unsupported_heading_depth', 'Headings must be level 3 through 6 below page and section headings')
+    }
     const headingMatch = /^(#{1,6})\s+(.+?)\s*#*$/.exec(trimmed)
     if (headingMatch) {
       const headingDepth = headingMatch[1]!.length
@@ -801,11 +898,11 @@ function parseBlockMarkdown(
       continue
     }
 
-    // Blockquote
-    if (/^\s*>\s?/.test(rawLine)) {
+    // Blockquote: strictly 0..3 leading spaces per CommonMark §5.1 (never 4-space lazy continuation)
+    if (/^ {0,3}>\s?/.test(rawLine)) {
       const quoteLines: string[] = []
-      while (i < lines.length && /^\s*>\s?/.test(lines[i]!)) {
-        quoteLines.push(lines[i]!.replace(/^\s*>\s?/, ''))
+      while (i < lines.length && /^ {0,3}>\s?/.test(lines[i]!)) {
+        quoteLines.push(lines[i]!.replace(/^ {0,3}>\s?/, ''))
         i++
       }
       const inner = parseBlockMarkdown(quoteLines, options, depth + 1, nodeCounter)
@@ -818,9 +915,13 @@ function parseBlockMarkdown(
 
     // Simple Markdown table (header + separator + data rows)
     if (i + 1 < lines.length && trimmed.includes('|')) {
-      const headerCells = splitTableRow(rawLine)
-      const aligns = headerCells ? parseTableSeparator(lines[i + 1]!, headerCells.length) : null
-      if (headerCells && aligns) {
+      const headerParsed = splitTableRow(rawLine)
+      const aligns = headerParsed ? parseTableSeparator(lines[i + 1]!, headerParsed.cells.length) : null
+      if (headerParsed && aligns) {
+        if (headerParsed.pipeCrossesCodeSpan) {
+          return fail('invalid_table', 'Table pipe separators cannot cross inline code spans')
+        }
+        const headerCells = headerParsed.cells
         if (headerCells.length > LEARN_RICH_CONTENT_LIMITS.maxTableColumns) {
           return fail('invalid_table', 'Table exceeds maximum column count')
         }
@@ -835,8 +936,12 @@ function parseBlockMarkdown(
         i += 2
         const rows: LearnMarkdownTableCellNode[][] = []
         while (i < lines.length && lines[i]!.trim().includes('|') && lines[i]!.trim().length > 0) {
-          const rowCells = splitTableRow(lines[i]!)
-          if (!rowCells || rowCells.length !== headerCells.length) {
+          const rowParsed = splitTableRow(lines[i]!)
+          if (!rowParsed || rowParsed.pipeCrossesCodeSpan) {
+            return fail('invalid_table', 'Table row is malformed or contains a pipe crossing an inline code span')
+          }
+          const rowCells = rowParsed.cells
+          if (rowCells.length !== headerCells.length) {
             return fail('invalid_table', 'Table row column count must match the header')
           }
           if (rows.length >= LEARN_RICH_CONTENT_LIMITS.maxTableRows) {
@@ -858,6 +963,9 @@ function parseBlockMarkdown(
         nodes.push({ type: 'table', align: aligns, headers, rows })
         continue
       }
+      if (headerParsed?.pipeCrossesCodeSpan && parseTableSeparator(lines[i + 1]!) !== null) {
+        return fail('invalid_table', 'Table header pipe separators cannot cross inline code spans')
+      }
     }
 
     // Ordered or unordered list
@@ -876,15 +984,19 @@ function parseBlockMarkdown(
         const oMatch = /^(\s*)(\d+)\.\s+(.*)$/.exec(current)
         const match = ordered ? oMatch : uMatch
         if (!match || match[1]!.length !== baseIndent) break
+        const markerWidth = ordered ? oMatch![2]!.length + 2 : 2
         const firstLine = ordered ? oMatch![3]! : uMatch![2]!
         const itemLines = [firstLine]
         i++
         while (i < lines.length) {
           const next = lines[i]!
           if (!next.trim()) break
+          if (/^ *\t/.test(next)) {
+            return fail('unsupported_markdown_node', 'Tab-indented list continuations are not allowed in Markdown')
+          }
           const nextIndent = next.length - next.trimStart().length
           if (nextIndent > baseIndent) {
-            itemLines.push(next.slice(Math.min(nextIndent, baseIndent + 2)))
+            itemLines.push(next.slice(Math.min(nextIndent, baseIndent + markerWidth)))
             i++
           }
           else {
@@ -903,29 +1015,29 @@ function parseBlockMarkdown(
       continue
     }
 
-    // Paragraph (reject Setext heading underlines === or --- immediately under text)
+    // Paragraph (reject Setext heading underlines === or --- indented 0..3 spaces immediately under text)
     const paragraphLines: string[] = [rawLine]
     i++
     while (i < lines.length) {
       const next = lines[i]!
       const nextTrimmed = next.trim()
       if (!nextTrimmed) break
-      if (/^={3,}$/.test(nextTrimmed)) {
+      if (/^ {0,3}=+\s*$/.test(next)) {
         return fail('unsupported_heading_depth', 'Setext level-1 headings are not allowed')
       }
-      if (/^-{3,}$/.test(nextTrimmed)) {
+      if (/^ {0,3}-+\s*$/.test(next)) {
         return fail('unsupported_heading_depth', 'Setext level-2 headings are not allowed')
       }
-      if (MDC_BLOCK_DIRECTIVE_RE.test(next) || MDC_SLOT_RE.test(next)) {
+      if (MDC_BLOCK_DIRECTIVE_RE.test(next) || MDC_CONTAINER_DIRECTIVE_MULTILINE_RE.test(next) || MDC_SLOT_RE.test(next)) {
         return fail('mdc_directive_rejected', 'MDC directives and named slots are not allowed in Markdown')
       }
       if (LINK_REF_DEF_RE.test(next)) {
         return fail('unsafe_link', 'Reference-style link definitions are not allowed in Markdown')
       }
-      if (/^ {0,3}(?:`{3,}|~{3,}|:[a-zA-Z:]|#{1,6}\s+|>\s?|[-*+]\s+|\d+\.\s+)/.test(next)) break
+      if (/^ {0,3}(?:`{3,}|~{3,}|:[a-zA-Z:]|#{1,6}(?:\s|$)|>\s?|[-*+]\s+|\d+\.\s+)/.test(next)) break
       if (i + 1 < lines.length && nextTrimmed.includes('|')) {
         const maybeHeader = splitTableRow(next)
-        if (maybeHeader && parseTableSeparator(lines[i + 1]!, maybeHeader.length)) break
+        if (maybeHeader && parseTableSeparator(lines[i + 1]!, maybeHeader.cells.length)) break
       }
       paragraphLines.push(next)
       i++
@@ -990,7 +1102,7 @@ export function validateLearnMarkdownAst(
   let nodeCount = 0
   let maxDepth = 0
 
-  const visitInline = (node: unknown, depth: number): { ok: true, value: LearnMarkdownInlineNode } | LearnRichValidationFailure => {
+  const visitInline = (node: unknown, depth: number, insideLink = false): { ok: true, value: LearnMarkdownInlineNode } | LearnRichValidationFailure => {
     if (depth > LEARN_RICH_CONTENT_LIMITS.maxMarkdownDepth) {
       return fail('markdown_depth_exceeded', 'Markdown AST exceeds maximum depth')
     }
@@ -1033,13 +1145,16 @@ export function validateLearnMarkdownAst(
         }
         const children: LearnMarkdownInlineNode[] = []
         for (const child of node.children) {
-          const checked = visitInline(child, depth + 1)
+          const checked = visitInline(child, depth + 1, insideLink)
           if (!checked.ok) return checked
           children.push(checked.value)
         }
         return { ok: true, value: { type: node.type, children } }
       }
       case 'link': {
+        if (insideLink) {
+          return fail('malformed_link', 'Nested links are not allowed in Markdown')
+        }
         if (!hasExactKeys(node, ['type', 'url', 'children']) || !Array.isArray(node.children)) {
           return fail('unsupported_markdown_node', 'Invalid Markdown link node')
         }
@@ -1047,7 +1162,7 @@ export function validateLearnMarkdownAst(
         if (!linkCheck.ok) return linkCheck
         const children: LearnMarkdownInlineNode[] = []
         for (const child of node.children) {
-          const checked = visitInline(child, depth + 1)
+          const checked = visitInline(child, depth + 1, true)
           if (!checked.ok) return checked
           children.push(checked.value)
         }
@@ -1235,10 +1350,12 @@ export function validateLearnMarkdownAst(
   return { ok: true, value: { type: 'root', children }, nodeCount, maxDepth }
 }
 
-const MERMAID_ALWAYS_FORBIDDEN_RE = /(?:%%\{|^\s*---|:::|\bfa[bsrld]?:|https?:\/\/|javascript:|vbscript:|data:|file:|blob:|url\s*\(|@import|<[a-zA-Z!/?]|&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]{1,31};)|"`|`"|@@)/i
+const MERMAID_ALWAYS_FORBIDDEN_RE = /(?:%%\{|^\s*---|:::|\bfa[bsrld]?:|\bfa[a-z]*:fa-|https?:\/\/|javascript:|vbscript:|data:|file:|blob:|url\s*\(|@import|<[a-zA-Z!/?]|&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]{1,31};)|"`|`"|@@)/i
 const MERMAID_FORBIDDEN_STATEMENT_RE = /^(?:click|href|linkStyle|classDef|class|style|callback|call|accTitle|accDescr)(?:\s|:|$)/i
 const MERMAID_CONNECTOR_TOKEN_RE = /(?:---|~~~|-->|-\.->|==>|[ox]--[ox])/
-const MERMAID_ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,47}$/
+// Forbids consecutive hyphens (`--`) and trailing hyphens so connectors like `a---b`, `a--oB`,
+// and `a--xB` can never be smuggled inside a single Mermaid identifier.
+const MERMAID_ID_RE = /^(?:[A-Za-z](?:[A-Za-z0-9_]|-(?!-)){0,46}[A-Za-z0-9_]|[A-Za-z])$/
 const MERMAID_PLAIN_LABEL_RE = /^[^<>`{}[\]|;\\()"&]+$/
 
 function isSafeMermaidLabel(label: string): boolean {
@@ -1260,6 +1377,7 @@ function parseFlowchartNodeExpr(expr: string): { id: string } | null {
   const match = /^([A-Za-z][A-Za-z0-9_-]{0,47})\s*(?:\[\[([^\]]+)\]\]|\(\[([^\]]+)\]\)|\(\(([^)]+)\)\)|\[([^\]]+)\]|\(([^)]+)\)|\{([^}]+)\})$/.exec(trimmed)
   if (!match) return null
   const id = match[1]!
+  if (!MERMAID_ID_RE.test(id)) return null
   const rawLabel = (match[2] ?? match[3] ?? match[4] ?? match[5] ?? match[6] ?? match[7] ?? '').trim()
   const unquoted = rawLabel.length >= 2 && rawLabel.startsWith('"') && rawLabel.endsWith('"')
     ? rawLabel.slice(1, -1).trim()
@@ -1340,8 +1458,11 @@ export function validateLearnMermaid(source: unknown, description?: unknown): Le
     if (trimmed === '---') {
       return fail('mermaid_directive_rejected', 'Mermaid YAML frontmatter is rejected')
     }
+    if (HTML_TAG_RE.test(trimmed) || MERMAID_ALWAYS_FORBIDDEN_RE.test(trimmed)) {
+      return fail('mermaid_unsafe_syntax', 'Mermaid source contains disallowed styling, links, HTML, or directives')
+    }
     if (trimmed.startsWith('%%')) continue
-    if (MERMAID_ALWAYS_FORBIDDEN_RE.test(trimmed) || MERMAID_FORBIDDEN_STATEMENT_RE.test(trimmed)) {
+    if (MERMAID_FORBIDDEN_STATEMENT_RE.test(trimmed)) {
       return fail('mermaid_unsafe_syntax', 'Mermaid source contains disallowed styling, links, HTML, or directives')
     }
     nonEmptyLines.push(trimmed)
@@ -1367,8 +1488,16 @@ export function validateLearnMermaid(source: unknown, description?: unknown): Le
       }
       const subgraphMatch = /^subgraph\s+([A-Za-z][A-Za-z0-9_-]{0,47})(?:\s+\[([^\]]+)\])?$/.exec(line)
       if (subgraphMatch) {
+        const subgraphId = subgraphMatch[1]!
+        if (!MERMAID_ID_RE.test(subgraphId)) {
+          return fail('unsupported_mermaid_statement', `Unsupported static flowchart statement: ${line.slice(0, 60)}`)
+        }
         if (subgraphMatch[2] !== undefined && !isSafeMermaidLabel(subgraphMatch[2])) {
           return fail('mermaid_unsafe_syntax', 'Subgraph label contains disallowed characters')
+        }
+        entities.add(subgraphId)
+        if (entities.size > LEARN_RICH_CONTENT_LIMITS.maxMermaidEntities) {
+          return fail('mermaid_entity_limit_exceeded', 'Mermaid diagram exceeds 32 entities')
         }
         subgraphDepth++
         if (subgraphDepth > LEARN_RICH_CONTENT_LIMITS.maxMermaidSubgraphDepth) {
@@ -1430,6 +1559,9 @@ export function validateLearnMermaid(source: unknown, description?: unknown): Le
       }
       const participantMatch = /^(?:participant|actor)\s+([A-Za-z][A-Za-z0-9_-]{0,47})(?:\s+as\s+(.+))?$/.exec(line)
       if (participantMatch) {
+        if (!MERMAID_ID_RE.test(participantMatch[1]!)) {
+          return fail('unsupported_mermaid_statement', `Unsupported static sequence statement: ${line.slice(0, 60)}`)
+        }
         if (participantMatch[2] !== undefined && !isSafeMermaidLabel(participantMatch[2])) {
           return fail('mermaid_unsafe_syntax', 'Participant label contains disallowed characters')
         }
@@ -1467,6 +1599,9 @@ export function validateLearnMermaid(source: unknown, description?: unknown): Le
           return fail('mermaid_unsafe_syntax', 'Sequence note contains disallowed characters')
         }
         const firstId = noteMatch[2] ?? noteMatch[3]!
+        if (!MERMAID_ID_RE.test(firstId) || (noteMatch[4] !== undefined && !MERMAID_ID_RE.test(noteMatch[4]))) {
+          return fail('unsupported_mermaid_statement', `Unsupported static sequence statement: ${line.slice(0, 60)}`)
+        }
         entities.add(firstId)
         if (noteMatch[4]) entities.add(noteMatch[4])
         if (entities.size > LEARN_RICH_CONTENT_LIMITS.maxMermaidEntities) {
@@ -1478,6 +1613,9 @@ export function validateLearnMermaid(source: unknown, description?: unknown): Le
       if (messageMatch) {
         const fromId = messageMatch[1]!
         const toId = messageMatch[2]!
+        if (!MERMAID_ID_RE.test(fromId) || !MERMAID_ID_RE.test(toId)) {
+          return fail('unsupported_mermaid_statement', `Unsupported static sequence statement: ${line.slice(0, 60)}`)
+        }
         const msgText = messageMatch[3]!
         if (!isSafeMermaidLabel(msgText)) {
           return fail('mermaid_unsafe_syntax', 'Sequence message contains disallowed characters')
