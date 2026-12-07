@@ -1,8 +1,8 @@
-import { hasRevokedPilotEvidence } from './lib/learnV2SeparationEvidence'
+import { hasRevokedPilotEvidence, readPilotSeparationChecks } from './lib/learnV2SeparationEvidence'
 import { createArtifactLineageReadContext, pilotLessonEvidenceStatus, pilotCheckSeparationStatus } from './lib/learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
-import { hasStoredPilotScope, ownerPilotMarker, PILOT_SPACE_TITLE, potentiallyDeliverablePilot, retiringPilotMarkerForObservedScope } from './lib/learnV2PilotBoundary'
+import { hasStoredPilotScope, ownerPilotMarker, PILOT_SPACE_TITLE, potentiallyDeliverablePilot, readPilotSpace, retiringPilotMarkerForObservedScope } from './lib/learnV2PilotBoundary'
 import { makeFunctionReference, type IndexRange, type IndexRangeBuilder } from 'convex/server'
 import { getLiveFolder } from './lib/folderAncestry'
 import { getLearnSession, legacyLearnSessionReads } from './lib/learnV2SessionStates'
@@ -17,19 +17,19 @@ import { localDateAt } from '../shared/learn-v2-mastery'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { getScopedMasteryRecord, masteryScopeKey } from './lib/learnV2MasteryScope'
 import { isTestOnlyMeasurementSession } from './lib/learnV2MeasurementItems'
-import { enrollLearnMeasurementForOwner, learnMeasurementInstructionBlock, type AdmittedAssignment } from './lib/learnV2Measurement'
+import { enrollLearnMeasurementForOwner, learnMeasurementInstructionBlock, measurementCaseExposed, measurementFlowReason, measurementItemReason, measurementScopeReason, type AdmittedAssignment, type MeasurementScope } from './lib/learnV2Measurement'
 import { readLessonDisclosureChecks } from './lib/learnV2LessonDisclosure'
 import { isLearnAssessmentTestOnly } from '../shared/learn-v2-delayed-check'
-import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
+import { getFrozenLearnMeasurementProtocol, learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment'
 import { closeUnplayableLearnCheck, reconcileTodayAdmissions } from './lib/learnV2MeasurementDueWork'
 import { learnCheckUsesCanvasSurface, learnDelayedCheckBindingBlock } from './lib/learnV2DelayedDelivery'
-import { readPilotCheckDisposition } from './lib/learnV2PilotStimulusExposure'
+import { pilotStimulusExposureStatus, readPilotCheckDisposition } from './lib/learnV2PilotStimulusExposure'
 import { readLearnCheckActionability } from './lib/learnV2CheckActionability'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { readLearnAssessmentStateForOwner } from './lib/learnV2AssessmentDelivery'
 import type { LearnV2AssessmentState } from './lib/learnV2PublicContract'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { ACTIVE_LEARN_SESSION_STATUSES, LEARN_DELAYED_DELIVERY_VERSION, readLearnSessionPlanAuthority, isDedicatedLearnCheck, isStoredDedicatedLearnCheck, readLearnFixedStatusSessions, readLearnOrdinaryStatusSessions,
+import { ACTIVE_LEARN_SESSION_STATUSES, LEARN_DELAYED_DELIVERY_VERSION, readLearnSessionPlanAuthority, isDedicatedLearnCheck, isStoredDedicatedLearnCheck, readLearnDedicatedCheckCapacity, readLearnFixedStatusSessions, readLearnOrdinaryPlanSessions, readLearnOrdinaryStatusSessions,
   readLearnTodayCarriedSessions, MAX_LEARN_DEDICATED_CHECKS } from './lib/learnV2FixedChecks'
 import { CURRENT_V2_FALLBACK_ROUTE, hasAdaptiveExperienceAccess } from './lib/adaptiveLearnAccess'
 import { prepareCanvasSessionForOwner, projectVerifiedTodayCanvasCheckPointer, readCanvasCheckPointerForOwner } from './learnAdaptiveCanvas'
@@ -38,7 +38,9 @@ import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
 import { todayCheckPointersValidator } from './lib/learnV2PublicContract'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../shared/learn-adaptive-activity-plan'
-import { LEARN_CHECK_SURFACE_VERSION } from '../shared/learn-v2-measurement'
+import { evaluateLearnMeasurementAdmission, LEARN_CHECK_SURFACE_VERSION, learnMeasurementItemPinsSchema } from '../shared/learn-v2-measurement'
+import { learnTimezoneSchema } from '../shared/learn-v2-responses'
+import { isEqualGroupsRenderer } from './lib/learnV2EqualGroupsPack'
 import { isInvalidPaginationCursor, openOwnerCursor, sealOwnerCursor } from './lib/ownerCursor'
 import { messageSigningSecret } from './lib/learnV2MessageProvenance'
 import { hasTodayReadRoom, MAX_TODAY_ADMISSIONS, queueTodayDeliveryInterruption, readTodayAdmissionInventory, readTodayAdmissionLedger, readTodayPreparationRows,
@@ -47,6 +49,7 @@ import { budgetLearnMutation, isLearnReadIncomplete, throwLearnReadBudgetExceede
 import {
   evaluateSessionAdmissionForOwner,
   isAdmittedSessionContinuationValid,
+  isMeasurementOnlyPurpose,
   resolveEffectiveSessionDurationMinutes,
 } from './lib/learnV2PrerequisiteReadiness'
 import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
@@ -1077,35 +1080,277 @@ export async function pilotTodayRouteCoverage(ctx: QueryCtx | MutationCtx, row: 
   }
 }
 
-export async function hasAvailableMeasurementFamily(
-  ctx: QueryCtx,
+const PRIOR_OBJECTIVE_TEACHING_SESSION_LIMIT = 128
+const PRIOR_OBJECTIVE_TEACHING_PLAN_LIMIT = 32
+
+async function priorObjectiveTeachingReadOnly(
+  ctx: QueryCtx | MutationCtx,
   userId: string,
-  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
-  objectiveId: Id<'learnObjectives'>,
+  session: Doc<'studySessions'>,
+): Promise<'returning' | 'unknown' | null> {
+  let remaining = PRIOR_OBJECTIVE_TEACHING_SESSION_LIMIT
+  const seen = new Set<string>()
+  let plan = await ctx.db.get(session.studyPlanRevisionId)
+  while (plan) {
+    if (plan.userId !== userId || seen.has(plan._id) || seen.size === PRIOR_OBJECTIVE_TEACHING_PLAN_LIMIT) return 'unknown'
+    seen.add(plan._id)
+    const planId = plan._id
+    const rows = await readLearnOrdinaryPlanSessions(ctx, userId, planId, remaining)
+    if (rows.length > remaining) return 'unknown'
+    remaining -= rows.length
+    if (rows.some(row => row._id !== session._id && row.primaryObjectiveId === session.primaryObjectiveId
+      && row.assessmentOpportunityId === undefined && row.assessmentPurpose === undefined
+      && (row.startedSessionContentId !== undefined || ['in_progress', 'completed'].includes(row.status)))) {
+      return 'returning'
+    }
+    if (plan.changeReason !== 'future_incomplete_reflow' || !plan.parentRevisionId) return null
+    plan = await ctx.db.get(plan.parentRevisionId)
+  }
+  return null
+}
+
+export async function canEnrollTodayMeasurementColdCheck(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  args: {
+    session: Doc<'studySessions'>
+    blueprint: Doc<'learnBlueprintRevisions'>
+    objective: Doc<'learnObjectives'>
+    plan: Doc<'studyPlanRevisions'>
+    learningVoid: Doc<'learningVoids'>
+  },
 ): Promise<boolean> {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.enrollment) return false
+  const supplied = getFrozenLearnMeasurementProtocol()
+  if (!supplied) return false
+  const parsedProtocol = learnMeasurementProtocolSchema.safeParse(supplied)
+  if (!parsedProtocol.success) return false
+  const protocol = parsedProtocol.data
+
+  const { session, blueprint, objective, plan, learningVoid } = args
+  const now = Date.now()
+  if (now < protocol.enrollmentStartAt || now >= protocol.enrollmentEndAt) return false
+  if (!['planned', 'ready'].includes(session.status)) return false
+  if (!objective.depth || !objective.assessmentContract || typeof objective.assessmentContract === 'string') return false
+  if (!learnTimezoneSchema.safeParse(plan.timezone).success) return false
+
+  ctx = measurementReadContext(ctx, userId)
+  const [rootPlan, folder] = await Promise.all([
+    ctx.db.get(plan.studyPlanId),
+    getLiveFolder(ctx, userId, learningVoid.folderId),
+  ])
+  if (
+    !rootPlan
+    || !folder
+    || [session, plan, rootPlan, learningVoid, objective, blueprint, folder].some(row => row.userId !== userId)
+    || !isLegacyTeachingAllowed([
+      session.teachingExecutionRef,
+      plan.teachingExecutionRef,
+      rootPlan.teachingExecutionRef,
+      learningVoid.teachingExecutionRef,
+      blueprint.teachingExecutionRef,
+    ])
+    || plan.learningVoidId !== learningVoid._id
+    || blueprint.learningVoidId !== learningVoid._id
+    || objective.blueprintRevisionId !== blueprint._id
+  ) {
+    return false
+  }
+
+  const inPilot = hasStoredPilotScope(learningVoid)
+  const pilot = inPilot ? await readPilotSpace(ctx, userId, learningVoid._id) : null
+  if (inPilot && pilot?.objectiveId !== objective._id) return false
+  const pilotSpaceId = pilot?.space._id
+  if (pilotSpaceId && await hasRevokedPilotEvidence(ctx, userId, pilotSpaceId)) return false
+
+  const assignmentKey = await privacyDigest([
+    'learn-v2.measurement-episode.v1',
+    await masteryScopeKey(userId, blueprint._id, objective._id),
+    protocol.epoch,
+  ])
+  const existing = await ctx.db.query('learnMeasurementAssignments')
+    .withIndex('by_userId_and_assignmentKey', q => q.eq('userId', userId).eq('assignmentKey', assignmentKey))
+    .unique()
+  if (existing) {
+    return existing.status === 'admitted'
+      && existing.pilotSpaceId === pilotSpaceId
+      && existing.learningVoidId === learningVoid._id
+  }
+
   const families = await ctx.db.query('learnMeasurementFamilies')
     .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q =>
-      q.eq('userId', userId).eq('blueprintRevisionId', blueprintRevisionId).eq('objectiveId', objectiveId))
+      q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id).eq('objectiveId', objective._id))
     .take(7)
   const available = families.filter(row =>
     ['provisional_equivalent', 'empirically_supported'].includes(row.status)
     && row.evidenceStatus === 'available'
     && row.invalidatedAt === undefined)
-  return families.length <= 6 && available.length === 1
+  if (families.length > 6 || available.length !== 1) return false
+  const family = available[0]!
+  if (
+    family.userId !== userId
+    || family.learningVoidId !== learningVoid._id
+    || family.objectiveId !== objective._id
+    || family.blueprintRevisionId !== blueprint._id
+  ) {
+    return false
+  }
+
+  const items = await ctx.db.query('learnMeasurementItems')
+    .withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q =>
+      q.eq('userId', userId).eq('familyId', family._id).eq('familyRevision', family.revision))
+    .take(7)
+  if (pilotSpaceId) {
+    const prior = await ctx.db.query('learnMeasurementAssignments')
+      .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', pilotSpaceId))
+      .first()
+    const checks = await readPilotSeparationChecks(ctx, userId, pilotSpaceId)
+    if (
+      checks === 'incomplete'
+      || prior
+      || checks?.length !== items.length
+      || !checks?.length
+      || checks.some(check => check.pins.familyId !== family._id)
+    ) {
+      return false
+    }
+  }
+  else if (items.some(item => isEqualGroupsRenderer(item.generatorVersion))) {
+    return false
+  }
+
+  const core = items.filter(item => !item.reserve)
+  if (items.length > 6 || core.length !== family.coreFormCount || items.length !== family.totalFormCount) return false
+  if (
+    (family.coreFormCount === 3 && protocol.windows.length !== 2)
+    || (family.coreFormCount === 2 && protocol.windows.length !== 1)
+  ) {
+    return false
+  }
+  if (new Set(core.map(item => item.responseSpec.kind)).size > 1) return false
+
+  const checkSurface = todayCanvasChecksEnabled() ? TODAY_CANVAS_CHECK_SURFACE : undefined
+  const flow = 'v2_today' as const
+  const scope: MeasurementScope = {
+    learningVoidId: learningVoid._id,
+    blueprintRevisionId: blueprint._id,
+    objectiveId: objective._id,
+    blueprintRecordRevision: blueprint.recordRevision,
+    assessmentContractVersion: objective.assessmentContract.version,
+    assessmentContractDigest: await privacyDigest(objective.assessmentContract),
+    depth: objective.depth,
+    contextPins: {
+      kind: 'planned_measurement',
+      studyPlanId: rootPlan._id,
+      studyPlanRevisionId: plan._id,
+      planRevision: plan.revision,
+      planRecordRevision: plan.recordRevision ?? 1,
+      ...(checkSurface ? { checkSurface } : {}),
+    },
+  }
+
+  const catalog = await ctx.db.query('learnAssessmentCatalogs')
+    .withIndex('by_userId', q => q.eq('userId', userId))
+    .unique()
+  if (
+    !catalog
+    || catalog.measurementCapability?.enabled !== true
+    || catalog.historyCompleteness !== 'prospective_complete'
+    || !catalog.historyBasisVersion
+    || !catalog.historyCoverageWatermark
+    || !catalog.instrumentationEpoch
+    || session._creationTime < catalog.createdAt
+  ) {
+    return false
+  }
+
+  const exposures = await ctx.db.query('learnAssessmentExposures')
+    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoid._id))
+    .take(65)
+  if (
+    exposures.length > 64
+    || exposures.some(row => row.status === 'unknown' || row.status === 'possible')
+    || exposures.some(row => row.status !== 'requested_denied' && row.blueprintRevisionId !== blueprint._id)
+    || session.startedSessionContentId !== undefined
+    || ['in_progress', 'completed', 'missed'].includes(session.status)
+    || exposures.some(row => row.status !== 'requested_denied' && row.objectiveId === objective._id)
+  ) {
+    return false
+  }
+
+  if (checkSurface) {
+    if (!await hasAdaptiveExperienceAccess(ctx, userId)) return false
+    if (await priorObjectiveTeachingReadOnly(ctx, userId, session) !== null) return false
+  }
+
+  const scopeReason = await measurementScopeReason(ctx, userId, scope)
+  if (scopeReason) return false
+  if (checkSurface) {
+    const capacity = await readLearnDedicatedCheckCapacity(ctx, userId, plan)
+    if (capacity !== 'available') return false
+  }
+  const flowReason = await measurementFlowReason(ctx, userId, flow, scope, protocol)
+  if (flowReason) return false
+
+  for (const item of core) {
+    const caseRow = await ctx.db.get(item.caseId)
+    const parsed = learnMeasurementItemPinsSchema.safeParse({
+      itemId: item._id,
+      itemRevision: item.revision,
+      promptDigest: item.promptDigest,
+      caseId: item.caseId,
+      familyId: item.familyId,
+      familyRevision: item.familyRevision,
+      formLabel: item.formLabel,
+      equivalenceVersion: family.equivalenceVersion,
+      noveltyPolicyVersion: caseRow?.identityPolicyVersion,
+      scoringSpecId: item.scoringSpecId,
+      scoringSpecRevision: item.scoringSpecRevision,
+      scoringSpecDigest: item.scoringSpecDigest,
+      supportManifestDigest: item.supportManifestDigest,
+      publicationValidationId: item.publicationValidationId,
+    })
+    if (!parsed.success) return false
+    const itemReason = await measurementItemReason(ctx, userId, parsed.data, scope, protocol.scoringBinding)
+    if (itemReason) return false
+    if (await measurementCaseExposed(ctx, userId, parsed.data.caseId)) return false
+    if (pilot && caseRow) {
+      const exposure = await pilotStimulusExposureStatus(ctx, userId, caseRow.scenarioFingerprint)
+      if (exposure !== 'unseen') return false
+    }
+  }
+
+  const admission = evaluateLearnMeasurementAdmission({
+    protocolFrozen: true,
+    flowAdmitted: true,
+    acceptedT0: true,
+    evidenceAvailable: true,
+    historyStatus: 'prospectively_unexposed',
+    historyBasisVersion: catalog.historyBasisVersion,
+    historyCoverageWatermark: catalog.historyCoverageWatermark,
+    inventoryNovel: 'yes',
+    familyStatus: family.status,
+    pinsMatch: true,
+  })
+  return admission.admitted && admission.reasonCodes.length === 0
 }
 
 export async function isPendingMeasurementCheckDelivery(
   ctx: QueryCtx,
   userId: string,
-  session: Doc<'studySessions'>,
-  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
-  objectiveId: Id<'learnObjectives'>,
+  args: {
+    session: Doc<'studySessions'>
+    blueprint: Doc<'learnBlueprintRevisions'>
+    objective: Doc<'learnObjectives'>
+    plan: Doc<'studyPlanRevisions'>
+    learningVoid: Doc<'learningVoids'>
+  },
 ): Promise<boolean> {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return false
-  const { assessment } = await resolveTodayLesson(ctx, userId, session)
-  if (assessment.kind === 'check') return true
+  const { assessment } = await resolveTodayLesson(ctx, userId, args.session)
+  if (assessment.kind === 'check') return isMeasurementOnlyPurpose(assessment.opportunity.purpose.kind)
   if (assessment.kind === 'unprepared') {
-    return await hasAvailableMeasurementFamily(ctx, userId, blueprintRevisionId, objectiveId)
+    return await canEnrollTodayMeasurementColdCheck(ctx, userId, args)
   }
   return false
 }
@@ -1132,14 +1377,99 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
     const projectedEstimatedMinutes = phaseDEnabled
       ? resolveEffectiveSessionDurationMinutes(candidate.session, candidate.objective)
       : (candidate.objective.estimatedMinutes ?? null)
-    if (assessment.kind === 'check') return { status: 'ready' as const, sessionId: candidate.session._id, sessionRevision: candidate.session.revision,
-      scheduledStartAt: candidate.session.scheduledStartAt, scheduledEndAt: candidate.session.scheduledEndAt ?? null,
-      timezone: candidate.session.timezone ?? candidate.plan.timezone ?? 'UTC', placementKind: candidate.session.placementKind ?? 'learning',
-      objective: { id: candidate.objective._id, title: candidate.pilot ? PILOT_SPACE_TITLE : candidate.objective.title, capability: candidate.pilot ? null : candidate.objective.capability ?? null, estimatedMinutes: projectedEstimatedMinutes },
-      mastery: { state: candidate.record?.state ?? 'unseen', nextReviewAt: candidate.record?.nextReviewAt ?? null },
-      content: { id: content._id, revision: content.revision, assessmentRubricVersion: null },
-      plan: { revisionId: candidate.plan._id, recordRevision: candidate.planRecordRevision!, blueprintRevisionId: candidate.blueprint._id, blueprintRecordRevision: candidate.blueprint.recordRevision },
-      assessment: todayAssessmentSummary(assessment), nextScheduledAt }
+    if (assessment.kind === 'check') {
+      if (phaseDEnabled && !isMeasurementOnlyPurpose(assessment.opportunity.purpose.kind)) {
+        const remotePins = assessment.opportunity.contextPins.kind === 'session'
+          && assessment.opportunity.contextPins.studySessionId !== candidate.session._id
+          ? assessment.opportunity.contextPins
+          : null
+        const checkSession = remotePins
+          ? await getLearnSession(ctx, remotePins.studySessionId)
+          : candidate.session
+        const checkContent = remotePins
+          ? await ctx.db.get(remotePins.sessionContentId)
+          : content
+        const checkPlan = remotePins
+          ? (checkSession ? await ctx.db.get(checkSession.studyPlanRevisionId) : null)
+          : candidate.plan
+        const checkRoot = remotePins
+          ? (checkPlan ? await ctx.db.get(checkPlan.studyPlanId) : null)
+          : candidate.root
+        const checkVoid = remotePins
+          ? (checkPlan ? await ctx.db.get(checkPlan.learningVoidId) : null)
+          : candidate.voidRow
+        const checkBlueprint = remotePins
+          ? (checkPlan?.blueprintRevisionId ? await ctx.db.get(checkPlan.blueprintRevisionId) : null)
+          : candidate.blueprint
+        const checkObjective = remotePins
+          ? (checkSession ? await ctx.db.get(checkSession.primaryObjectiveId) : null)
+          : candidate.objective
+        if (
+          !checkSession || !checkContent || !checkPlan || !checkRoot || !checkVoid || !checkBlueprint || !checkObjective
+          || checkSession.userId !== userId || checkContent.userId !== userId || checkPlan.userId !== userId
+          || checkRoot.userId !== userId || checkVoid.userId !== userId || checkBlueprint.userId !== userId
+          || checkObjective.userId !== userId || checkObjective.blueprintRevisionId !== checkBlueprint._id
+        ) {
+          return {
+            status: 'blocked' as const,
+            reason: 'content_evidence_unavailable',
+            sessionId: candidate.session._id,
+            sessionRevision: candidate.session.revision,
+            canRetryGeneration: false as const,
+            nextScheduledAt,
+          }
+        }
+        if (checkSession.status === 'ready') {
+          const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+            flow: assessment.flow === 'canvas' ? 'canvas' : 'today',
+            learningVoid: checkVoid,
+            blueprintRevision: checkBlueprint,
+            studyPlan: checkRoot,
+            studyPlanRevision: checkPlan,
+            studySession: checkSession,
+            primaryObjective: checkObjective,
+            sessionContent: checkContent,
+            expectedTeachingExecutionRef: checkSession.teachingExecutionRef,
+          })
+          if (admission.status === 'blocked') {
+            return {
+              ...admission.block,
+              reason: admission.block.code,
+              sessionId: candidate.session._id,
+              sessionRevision: candidate.session.revision,
+              nextScheduledAt,
+            }
+          }
+        }
+        else if (checkSession.status === 'in_progress') {
+          if (!await isAdmittedSessionContinuationValid(ctx, userId, {
+            learningVoid: checkVoid,
+            blueprintRevision: checkBlueprint,
+            studyPlan: checkRoot,
+            studyPlanRevision: checkPlan,
+            studySession: checkSession,
+            sessionContent: checkContent,
+          })) {
+            return {
+              status: 'blocked' as const,
+              reason: 'content_evidence_unavailable',
+              sessionId: candidate.session._id,
+              sessionRevision: candidate.session.revision,
+              canRetryGeneration: false as const,
+              nextScheduledAt,
+            }
+          }
+        }
+      }
+      return { status: 'ready' as const, sessionId: candidate.session._id, sessionRevision: candidate.session.revision,
+        scheduledStartAt: candidate.session.scheduledStartAt, scheduledEndAt: candidate.session.scheduledEndAt ?? null,
+        timezone: candidate.session.timezone ?? candidate.plan.timezone ?? 'UTC', placementKind: candidate.session.placementKind ?? 'learning',
+        objective: { id: candidate.objective._id, title: candidate.pilot ? PILOT_SPACE_TITLE : candidate.objective.title, capability: candidate.pilot ? null : candidate.objective.capability ?? null, estimatedMinutes: projectedEstimatedMinutes },
+        mastery: { state: candidate.record?.state ?? 'unseen', nextReviewAt: candidate.record?.nextReviewAt ?? null },
+        content: { id: content._id, revision: content.revision, assessmentRubricVersion: null },
+        plan: { revisionId: candidate.plan._id, recordRevision: candidate.planRecordRevision!, blueprintRevisionId: candidate.blueprint._id, blueprintRecordRevision: candidate.blueprint.recordRevision },
+        assessment: todayAssessmentSummary(assessment), nextScheduledAt }
+    }
     if (!candidate.pilot) {
       const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(MAX_CLAIMS + 1)
       if (!claims.length || claims.length > MAX_CLAIMS) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
@@ -1164,7 +1494,13 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
     if (!Number.isSafeInteger(candidate.planRecordRevision)) return { status: 'blocked' as const, reason: 'plan_revision_unavailable', nextScheduledAt }
     const pendingColdCheck = phaseDEnabled
       && assessment.kind === 'unprepared'
-      && await hasAvailableMeasurementFamily(ctx, userId, candidate.blueprint._id, candidate.objective._id)
+      && await canEnrollTodayMeasurementColdCheck(ctx, userId, {
+        session: candidate.session,
+        blueprint: candidate.blueprint,
+        objective: candidate.objective,
+        plan: candidate.plan,
+        learningVoid: candidate.voidRow,
+      })
     if (phaseDEnabled && !pendingColdCheck) {
       if (candidate.session.status === 'ready') {
         const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {

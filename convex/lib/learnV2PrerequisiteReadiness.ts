@@ -89,6 +89,18 @@ function sameOptionalTeachingRef(
     && left.digest === right.digest
 }
 
+export function isMeasurementOnlyPurpose(purpose: string | undefined): boolean {
+  return purpose === 'measurement_cold'
+    || purpose === 'measurement_delayed'
+    || purpose === 'calibration'
+}
+
+export function isMeasurementOnlySession(
+  session: Pick<Doc<'studySessions'>, 'assessmentPurpose'>,
+): boolean {
+  return isMeasurementOnlyPurpose(session.assessmentPurpose)
+}
+
 function parseRubricObject(value: unknown): { version: string, passingScorePercent: number } | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const record = value as Record<string, unknown>
@@ -551,6 +563,220 @@ async function inspectPinnedSessionContentEvidence(
   }
 }
 
+type PinnedMeasurementItemRef = {
+  itemId: Id<'learnMeasurementItems'>
+  itemRevision: number
+  scoringSpecId: Id<'learnMeasurementScoringSpecs'>
+  scoringSpecRevision: number
+  promptDigest: string
+  scoringSpecDigest: string
+  supportManifestDigest: string
+}
+
+function sameMeasurementItemPins(
+  left: PinnedMeasurementItemRef,
+  right: PinnedMeasurementItemRef,
+): boolean {
+  return left.itemId === right.itemId
+    && left.itemRevision === right.itemRevision
+    && left.scoringSpecId === right.scoringSpecId
+    && left.scoringSpecRevision === right.scoringSpecRevision
+    && left.promptDigest === right.promptDigest
+    && left.scoringSpecDigest === right.scoringSpecDigest
+    && left.supportManifestDigest === right.supportManifestDigest
+}
+
+async function inspectPinnedMeasurementItemEvidence(
+  ctx: DatabaseCtx,
+  memo: ReadMemo,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+  objectiveId: Id<'learnObjectives'>,
+  itemPins: PinnedMeasurementItemRef,
+): Promise<{
+  ok: boolean
+  overflow: boolean
+  availability: EvidenceAvailability
+  claimCount: number
+  maxSupportsPerClaim: number
+  sourceSnapshotIds: Set<Id<'learnSourceSnapshots'>>
+}> {
+  const [item, spec] = await Promise.all([
+    ctx.db.get(itemPins.itemId),
+    ctx.db.get(itemPins.scoringSpecId),
+  ])
+  if (
+    !item
+    || item.userId !== userId
+    || item.learningVoidId !== learningVoidId
+    || item.blueprintRevisionId !== blueprintRevisionId
+    || item.objectiveId !== objectiveId
+    || item.revision !== itemPins.itemRevision
+    || item.scoringSpecId !== itemPins.scoringSpecId
+    || item.scoringSpecRevision !== itemPins.scoringSpecRevision
+    || item.promptDigest !== itemPins.promptDigest
+    || item.scoringSpecDigest !== itemPins.scoringSpecDigest
+    || item.supportManifestDigest !== itemPins.supportManifestDigest
+    || item.evidenceStatus !== 'available'
+    || item.invalidatedAt !== undefined
+    || !spec
+    || spec.userId !== userId
+    || spec.learningVoidId !== learningVoidId
+    || spec.blueprintRevisionId !== blueprintRevisionId
+    || spec.objectiveId !== objectiveId
+    || spec.itemId !== item._id
+    || spec.revision !== itemPins.scoringSpecRevision
+    || spec.digest !== itemPins.scoringSpecDigest
+    || spec.evidenceStatus !== 'available'
+    || spec.invalidatedAt !== undefined
+  ) {
+    return {
+      ok: false,
+      overflow: false,
+      availability: 'unavailable',
+      claimCount: 0,
+      maxSupportsPerClaim: 0,
+      sourceSnapshotIds: new Set(),
+    }
+  }
+
+  const claims = await ctx.db.query('learnMeasurementClaims')
+    .withIndex('by_userId_and_itemId_and_order', q => q.eq('userId', userId).eq('itemId', item._id))
+    .take(LEARN_V2_PREREQUISITE_LIMITS.maximumClaimsPerProof + 1)
+
+  if (claims.length > LEARN_V2_PREREQUISITE_LIMITS.maximumClaimsPerProof) {
+    return {
+      ok: false,
+      overflow: true,
+      availability: 'unavailable',
+      claimCount: claims.length,
+      maxSupportsPerClaim: 0,
+      sourceSnapshotIds: new Set(),
+    }
+  }
+  if (claims.length === 0) {
+    return {
+      ok: false,
+      overflow: false,
+      availability: 'unavailable',
+      claimCount: 0,
+      maxSupportsPerClaim: 0,
+      sourceSnapshotIds: new Set(),
+    }
+  }
+
+  let maxSupportsPerClaim = 0
+  let availability: EvidenceAvailability = 'available'
+  const sourceSnapshotIds = new Set<Id<'learnSourceSnapshots'>>()
+
+  for (const claim of claims) {
+    if (
+      claim.userId !== userId
+      || claim.itemId !== item._id
+      || claim.scoringSpecId !== spec._id
+      || claim.learningVoidId !== learningVoidId
+      || claim.blueprintRevisionId !== blueprintRevisionId
+      || claim.objectiveId !== objectiveId
+      || claim.evidenceStatus !== 'available'
+      || claim.invalidatedAt !== undefined
+    ) {
+      availability = worstAvailability(availability, 'unavailable')
+      continue
+    }
+
+    const supports = await ctx.db.query('learnMeasurementSupports')
+      .withIndex('by_userId_and_claimId', q => q.eq('userId', userId).eq('claimId', claim._id))
+      .take(LEARN_V2_PREREQUISITE_LIMITS.maximumSupportsPerClaim + 1)
+
+    if (supports.length > LEARN_V2_PREREQUISITE_LIMITS.maximumSupportsPerClaim) {
+      return {
+        ok: false,
+        overflow: true,
+        availability: 'unavailable',
+        claimCount: claims.length,
+        maxSupportsPerClaim: supports.length,
+        sourceSnapshotIds,
+      }
+    }
+    if (supports.length === 0) {
+      availability = worstAvailability(availability, 'unavailable')
+      continue
+    }
+    if (supports.length > maxSupportsPerClaim) {
+      maxSupportsPerClaim = supports.length
+    }
+
+    for (const support of supports) {
+      if (
+        support.userId !== userId
+        || support.claimId !== claim._id
+        || support.itemId !== item._id
+        || support.scoringSpecId !== spec._id
+        || support.learningVoidId !== learningVoidId
+        || support.blueprintRevisionId !== blueprintRevisionId
+        || support.objectiveId !== objectiveId
+        || support.evidenceStatus !== 'available'
+        || support.invalidatedAt !== undefined
+        || support.entailment !== 'entailed'
+        || support.conflictStatus !== 'none'
+        || support.rightsStatus !== 'permitted'
+        || support.accessStatus !== 'available'
+        || !support.verifierVersion.trim()
+      ) {
+        availability = worstAvailability(availability, 'unavailable')
+        continue
+      }
+
+      const excerpt = await getCachedExcerpt(ctx, memo, support.sourceExcerptId)
+      if (!excerpt || excerpt.userId !== userId || excerpt.sourceSnapshotId !== support.sourceSnapshotId) {
+        availability = worstAvailability(availability, 'unavailable')
+        continue
+      }
+      if (excerpt.evidencePurgedAt !== undefined) {
+        availability = worstAvailability(availability, 'purged')
+        continue
+      }
+
+      sourceSnapshotIds.add(support.sourceSnapshotId)
+      if (sourceSnapshotIds.size > LEARN_V2_PREREQUISITE_LIMITS.maximumSourceSnapshotsPerProof) {
+        return {
+          ok: false,
+          overflow: true,
+          availability: 'unavailable',
+          claimCount: claims.length,
+          maxSupportsPerClaim,
+          sourceSnapshotIds,
+        }
+      }
+
+      const live = await inspectLiveSourceSnapshot(ctx, memo, userId, learningVoidId, support.sourceSnapshotId)
+      if (live.availability !== 'available' || !live.source || !live.identity) {
+        availability = worstAvailability(availability, live.availability)
+        continue
+      }
+      if (
+        live.source.revision !== support.sourceSnapshotRevision
+        || (live.source.recordRevision ?? 1) !== support.sourceRecordRevision
+        || live.source.contentHash !== support.sourceContentHash
+        || live.source.sourceRevision !== support.sourceRevision
+        || !isExcerptLiveForSource(excerpt, live.source, live.identity)
+      ) {
+        availability = worstAvailability(availability, 'unavailable')
+      }
+    }
+  }
+
+  return {
+    ok: availability === 'available' && sourceSnapshotIds.size > 0,
+    overflow: false,
+    availability: sourceSnapshotIds.size > 0 ? availability : 'unavailable',
+    claimCount: claims.length,
+    maxSupportsPerClaim,
+    sourceSnapshotIds,
+  }
+}
+
 async function inspectProofEvidence(
   ctx: DatabaseCtx,
   memo: ReadMemo,
@@ -743,13 +969,26 @@ async function inspectProofEvidence(
     }
   }
 
-  // 2. Validate Phase C/D canonical submission evidence links (+ pinned sessionContent when contentRevisionPinsJson is absent).
+  // 2. Validate Phase C/D canonical submission evidence links (+ pinned measurement item or sessionContent).
+  if (
+    attempt.submissionId === undefined
+    && (
+      attempt.kind === 'measurement_delayed'
+      || attempt.kind === 'measurement_cold'
+      || attempt.measurementStorage !== undefined
+    )
+  ) {
+    hasAnyEvidencePin = true
+    availability = worstAvailability(availability, 'unavailable')
+  }
+
   if (attempt.submissionId !== undefined) {
     hasAnyEvidencePin = true
     if (!response || response.evidenceStatus !== 'available' || response.invalidatedAt !== undefined) {
       availability = worstAvailability(availability, 'unavailable')
     }
     else {
+      const linkSnapshotIds = new Set<Id<'learnSourceSnapshots'>>()
       const links = await ctx.db.query('learnResponseEvidenceLinks')
         .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', response._id))
         .take(LEARN_V2_PREREQUISITE_LIMITS.maximumSourceSnapshotsPerProof + 1)
@@ -780,6 +1019,7 @@ async function inspectProofEvidence(
         }
         const dep = link.dependency
         if (dep.kind === 'snapshot') {
+          linkSnapshotIds.add(dep.sourceSnapshotId)
           combinedSourceIds.add(dep.sourceSnapshotId)
           const live = await inspectLiveSourceSnapshot(ctx, memo, userId, learningVoidId, dep.sourceSnapshotId)
           if (live.availability !== 'available' || !live.source) {
@@ -814,7 +1054,82 @@ async function inspectProofEvidence(
         }
       }
 
-      if (attempt.contentRevisionPinsJson === undefined && attempt.sessionContentId !== undefined) {
+      const responseAssessmentPins = 'assessmentPins' in response ? response.assessmentPins : null
+      const isMeasurementProof = attempt.kind === 'measurement_delayed'
+        || attempt.kind === 'measurement_cold'
+        || responseAssessmentPins?.kind === 'measurement'
+        || attempt.measurementStorage !== undefined
+
+      if (isMeasurementProof) {
+        const responseItemPins = responseAssessmentPins?.kind === 'measurement'
+          ? responseAssessmentPins.itemPins
+          : null
+        const storageItemPins = attempt.measurementStorage?.itemPins ?? null
+        const attemptAssessmentItemPins = attempt.assessmentPins?.kind === 'measurement'
+          ? attempt.assessmentPins.itemPins
+          : null
+
+        if (
+          !responseItemPins
+          || (storageItemPins !== null && !sameMeasurementItemPins(storageItemPins, responseItemPins))
+          || (attempt.assessmentPins !== undefined && (!attemptAssessmentItemPins || !sameMeasurementItemPins(attemptAssessmentItemPins, responseItemPins)))
+        ) {
+          availability = worstAvailability(availability, 'unavailable')
+        }
+        else {
+          if (attempt.sessionContentId !== undefined) {
+            const expectedContentRevision = attempt.contentRevision
+              ?? (response.contextPins.kind === 'session' ? response.contextPins.contentRevision : undefined)
+            const content = await ctx.db.get(attempt.sessionContentId)
+            if (
+              !content
+              || content.userId !== userId
+              || content.status !== 'published'
+              || (content.blueprintRevisionId !== undefined && content.blueprintRevisionId !== blueprintRevisionId)
+              || (content.objectiveId !== undefined && content.objectiveId !== objectiveId)
+              || (expectedContentRevision !== undefined && content.revision !== expectedContentRevision)
+            ) {
+              availability = worstAvailability(availability, 'unavailable')
+            }
+          }
+
+          const itemEvidence = await inspectPinnedMeasurementItemEvidence(
+            ctx,
+            memo,
+            userId,
+            learningVoidId,
+            blueprintRevisionId,
+            objectiveId,
+            responseItemPins,
+          )
+          claimCount = Math.max(claimCount, itemEvidence.claimCount)
+          maxSupportsPerClaim = Math.max(maxSupportsPerClaim, itemEvidence.maxSupportsPerClaim)
+          for (const sourceId of itemEvidence.sourceSnapshotIds) {
+            combinedSourceIds.add(sourceId)
+          }
+          if (itemEvidence.overflow) {
+            return {
+              acceptedT0: false,
+              contentEvidenceReady: false,
+              evidenceAvailability: 'unavailable',
+              claimCount,
+              maxSupportsPerClaim,
+              sourceSnapshotIds: [...combinedSourceIds].slice(0, LEARN_V2_PREREQUISITE_LIMITS.maximumSourceSnapshotsPerProof + 1),
+            }
+          }
+          if (!itemEvidence.ok) {
+            availability = worstAvailability(availability, itemEvidence.availability)
+          }
+          if (
+            itemEvidence.sourceSnapshotIds.size === 0
+            || itemEvidence.sourceSnapshotIds.size !== linkSnapshotIds.size
+            || [...itemEvidence.sourceSnapshotIds].some(id => !linkSnapshotIds.has(id))
+          ) {
+            availability = worstAvailability(availability, 'unavailable')
+          }
+        }
+      }
+      else if (attempt.contentRevisionPinsJson === undefined && attempt.sessionContentId !== undefined) {
         const expectedContentRevision = attempt.contentRevision
           ?? (response.contextPins.kind === 'session' ? response.contextPins.contentRevision : undefined)
         const contentEvidence = await inspectPinnedSessionContentEvidence(
@@ -1392,12 +1707,25 @@ async function verifyCalibrationProofEvidenceCurrent(
   const attempt = await ctx.db.get(attemptId)
   if (!attempt || attempt.userId !== userId) return false
   const memo = createReadMemo()
+  let verifiedLiveEvidence = false
 
   if (attempt.submissionId !== undefined) {
+    const response = await ctx.db.get(attempt.submissionId)
+    if (
+      !response
+      || response.userId !== userId
+      || response.scopeKind !== 'v2'
+      || response.learningVoidId !== learningVoidId
+      || response.evidenceStatus !== 'available'
+      || response.invalidatedAt !== undefined
+      || response.currentEligibility !== 'eligible'
+    ) {
+      return false
+    }
     const links = await ctx.db.query('learnResponseEvidenceLinks')
       .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', attempt.submissionId!))
       .take(LEARN_V2_PREREQUISITE_LIMITS.maximumSourceSnapshotsPerProof + 1)
-    if (links.length > LEARN_V2_PREREQUISITE_LIMITS.maximumSourceSnapshotsPerProof) return false
+    if (links.length === 0 || links.length > LEARN_V2_PREREQUISITE_LIMITS.maximumSourceSnapshotsPerProof) return false
     for (const link of links) {
       if (link.userId !== userId || link.evidenceStatus !== 'available' || link.invalidatedAt !== undefined) return false
       const dep = link.dependency
@@ -1411,6 +1739,7 @@ async function verifyCalibrationProofEvidenceCurrent(
         ) {
           return false
         }
+        verifiedLiveEvidence = true
       }
       else if (dep.kind === 'document') {
         const doc = await getCachedDocument(ctx, memo, dep.documentId)
@@ -1418,9 +1747,11 @@ async function verifyCalibrationProofEvidenceCurrent(
         if (!doc || doc.userId !== userId || doc.status !== 'success' || !documentHasCurrentRevision(doc, dep.sourceRevision) || !folderLive) {
           return false
         }
+        verifiedLiveEvidence = true
       }
       else {
         if (!await isCachedFolderLive(ctx, memo, userId, dep.folderId)) return false
+        verifiedLiveEvidence = true
       }
     }
   }
@@ -1431,10 +1762,11 @@ async function verifyCalibrationProofEvidenceCurrent(
     for (const sourceId of parsedIds.ids) {
       const live = await inspectLiveSourceSnapshot(ctx, memo, userId, learningVoidId, sourceId)
       if (live.availability !== 'available') return false
+      verifiedLiveEvidence = true
     }
   }
 
-  return true
+  return verifiedLiveEvidence
 }
 
 export type SessionAdmissionEvaluation =
@@ -1733,6 +2065,20 @@ export async function evaluateSessionAdmissionForOwner(
 
     if (briefWorkload.workloadResult.treatment !== 'calibration_compact') {
       compactReasons.push(...briefWorkload.workloadResult.reasonCodes)
+    }
+    const resolvedDuration = resolveEffectiveSessionDurationMinutes(studySession, primaryObjective)
+    if (
+      studySession.workloadTreatment !== 'calibration_compact'
+      || resolvedDuration !== briefWorkload.workloadResult.effectiveMinutes
+      || (
+        loadedBriefSnapshot !== null
+        && (
+          loadedBriefSnapshot.workload !== 'calibration_compact'
+          || loadedBriefSnapshot.effectiveScheduledMinutes !== briefWorkload.workloadResult.effectiveMinutes
+        )
+      )
+    ) {
+      compactReasons.push('compact_workload_not_qualified')
     }
     if (briefWorkload.workloadResult.expiresAtUtcMs === null || now >= briefWorkload.workloadResult.expiresAtUtcMs) {
       compactReasons.push('calibration_credit_expired')

@@ -26,11 +26,11 @@ import {
 import { assessmentDeliveryValidator } from './lib/learnV2PublicContract'
 import { sanitizePublicSourceLocator } from './lib/learnV2SourceSanitization'
 import { learnSessionAdmissionBlockValidator, type LearnSessionAdmissionBlock } from '../shared/learn-v2-prerequisites'
-import { isTestOnlyMeasurementSession } from './lib/learnV2MeasurementItems'
 import { isPendingMeasurementCheckDelivery } from './learnV2Today'
 import {
   evaluateSessionAdmissionForOwner,
   isAdmittedSessionContinuationValid,
+  isMeasurementOnlySession,
   readSessionPrerequisiteReadiness,
   resolveEffectiveSessionDurationMinutes,
 } from './lib/learnV2PrerequisiteReadiness'
@@ -442,10 +442,16 @@ export const getSessionCandidate = query({
     const phaseDEnabled = isPhaseDProgressionEnabled('today')
     let exposeContent = contentIsPinned
     let readinessBlock: LearnSessionAdmissionBlock | undefined
-    const pendingMeasurementCheck = phaseDEnabled && !isTestOnlyMeasurementSession(session)
+    const pendingMeasurementCheck = phaseDEnabled && !isMeasurementOnlySession(session)
       && LEARN_MEASUREMENT_CAPABILITIES.responses
-      && await isPendingMeasurementCheckDelivery(ctx, userId, session, blueprint._id, objective._id)
-    if (phaseDEnabled && !isTestOnlyMeasurementSession(session) && !pendingMeasurementCheck) {
+      && await isPendingMeasurementCheckDelivery(ctx, userId, {
+        session,
+        blueprint,
+        objective,
+        plan,
+        learningVoid: owned.row,
+      })
+    if (phaseDEnabled && !isMeasurementOnlySession(session) && !pendingMeasurementCheck) {
       if (session.status === 'ready') {
         if (contentIsPinned && content) {
           const studyPlan = await ctx.db.get(plan.studyPlanId)

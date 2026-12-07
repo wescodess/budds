@@ -82,6 +82,7 @@ import {
 import {
   evaluateSessionAdmissionForOwner,
   isAdmittedSessionContinuationValid,
+  isMeasurementOnlyPurpose,
   persistAdmittedSessionFacts,
   resolveEffectiveSessionDurationMinutes,
   type SessionAdmissionEvaluation,
@@ -812,7 +813,7 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
   } | null = null
   if (
     isPhaseDProgressionEnabled('canvas')
-    && opportunity.purpose.kind === 'independent_application'
+    && !isMeasurementOnlyPurpose(opportunity.purpose.kind)
   ) {
     const planRev = await ctx.db.get(session.studyPlanRevisionId)
     const stablePlan = planRev ? await ctx.db.get(planRev.studyPlanId) : null
@@ -2069,7 +2070,7 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
   let continuationBlocked = false
   if (
     isPhaseDProgressionEnabled('canvas')
-    && opportunity.purpose.kind === 'independent_application'
+    && !isMeasurementOnlyPurpose(opportunity.purpose.kind)
   ) {
     const planRev = await ctx.db.get(session.studyPlanRevisionId)
     const stablePlan = planRev ? await ctx.db.get(planRev.studyPlanId) : null

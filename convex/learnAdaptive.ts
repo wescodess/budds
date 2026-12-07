@@ -41,10 +41,11 @@ import { createResponsePrivacyReadContext, privacyRead } from './lib/learnV2Priv
 import { adaptiveActivityStatus, adaptiveActivitySummary, adaptiveFallback, adaptiveIntent, adaptiveLifecycle,
   adaptiveThreadSummary, canReadActivityTeaching, disclosureLiterals, nonFactualPrimitive, pageFields, projectFields,
   projectNonFactualPayload, projectSourceScope, resolveAssessmentDisclosureContext } from './lib/learnV2AssessmentDisclosure'
-import { isTestOnlyMeasurementSession } from './lib/learnV2MeasurementItems'
 import {
   evaluateSessionAdmissionForOwner,
   isAdmittedSessionContinuationValid,
+  isMeasurementOnlyPurpose,
+  isMeasurementOnlySession,
 } from './lib/learnV2PrerequisiteReadiness'
 import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
 
@@ -1183,13 +1184,13 @@ export const resumeThread = mutation({
         retryable: false,
       }
     }
-    if (isTestOnlyMeasurementSession(session)) return null
+    if (isMeasurementOnlySession(session)) return null
     if (session.assessmentOpportunityId) {
       const opportunity = await ctx.db.get(session.assessmentOpportunityId)
       if (
         opportunity
         && opportunity.userId === userId
-        && (opportunity.purpose.kind === 'measurement_cold' || opportunity.purpose.kind === 'measurement_delayed')
+        && isMeasurementOnlyPurpose(opportunity.purpose.kind)
       ) {
         return null
       }

@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
+import { makeFunctionReference } from 'convex/server'
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
@@ -27,12 +28,14 @@ import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { canvasFamilyFixture } from '../tests/fixtures/learn-v2-canvas'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
-import { learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment'
+import { learnMeasurementProtocolSchema, measurementClock } from './lib/learnV2MeasurementAssignment'
+import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../shared/learn-v2-assessment-disclosure'
 import { instructionalReservationSemanticAdapter, prepareAndRegisterInstructionalArtifactsForOwner } from './lib/learnV2ArtifactLineage'
 import { publishInstructionalSessionCases, sessionMeasurementScope } from './lib/learnV2MeasurementItems'
 import { bindSessionApplication } from './lib/learnV2SessionApplication'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../shared/adaptive-v2-pilot-policy'
+import { ADAPTIVE_ASSESSMENT_PLAN_VERSION, composeAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
 
 const modules = import.meta.glob('./**/*.ts')
 const OWNER = { tokenIdentifier: 'https://auth.example.com|d5-owner' }
@@ -482,6 +485,7 @@ async function seedMasteryProof(
     validityStatus?: 'valid' | 'excluded'
     masteryEligible?: boolean
     useCanonicalSubmission?: boolean
+    useTestOnlyMeasurementSessionContent?: boolean
     laterAssistedLastAttempt?: boolean
   } = {},
 ) {
@@ -507,6 +511,27 @@ async function seedMasteryProof(
     let submissionId: Id<'learnResponses'> | undefined
     let opportunityId: Id<'learnAssessmentOpportunities'> | undefined
     let measurementStorageField: Record<string, unknown> | undefined
+    let measurementAssessmentPins: Record<string, unknown> | undefined
+    let measurementClaimId: Id<'learnMeasurementClaims'> | undefined
+    let measurementSupportId: Id<'learnMeasurementSupports'> | undefined
+    let proofSessionContentId: Id<'sessionContent'> = contentMeta.contentId
+    if (options.useTestOnlyMeasurementSessionContent) {
+      proofSessionContentId = await ctx.db.insert('sessionContent', {
+        userId,
+        studySessionId: sessionId,
+        studyPlanRevisionId: graph.studyPlanRevisionId,
+        blueprintRevisionId: targetBpId,
+        objectiveId,
+        revision: 2,
+        status: 'published',
+        inputDigest: `sha256:testonly-${objectiveName.toLowerCase().padEnd(55, '0').slice(0, 55)}`,
+        generatorVersion: 'learn-v2.delayed-delivery.v1',
+        assessmentPurpose: kind === 'measurement_cold' ? 'measurement_cold' : 'measurement_delayed',
+        createdAt: BASE_NOW - 8_000,
+        publishedAt: BASE_NOW - 8_000,
+      })
+    }
+    const proofContentRevision = options.useTestOnlyMeasurementSessionContent ? 2 : 1
     if (options.useCanonicalSubmission || kind === 'measurement_cold' || kind === 'measurement_delayed') {
       const capability = {
         learningVoidId: graph.learningVoidId,
@@ -525,10 +550,10 @@ async function seedMasteryProof(
         planRecordRevision: 1,
         studySessionId: sessionId,
         sessionRevision: 2,
-        sessionContentId: contentMeta.contentId,
-        contentRevision: 1,
+        sessionContentId: proofSessionContentId,
+        contentRevision: proofContentRevision,
         contentInputDigest: `sha256:${objectiveName.toLowerCase().padEnd(64, '0').slice(0, 64)}`,
-        generatorVersion: 'learn-v2.session-content.v1',
+        generatorVersion: options.useTestOnlyMeasurementSessionContent ? 'learn-v2.delayed-delivery.v1' : 'learn-v2.session-content.v1',
       }
       const caseId = await ctx.db.insert('learnAssessmentCases', {
         ...base,
@@ -749,6 +774,42 @@ async function seedMasteryProof(
         await ctx.db.patch(caseId, { usageClass: 'measurement_reserved', identityValidationId: validationId, reservedAt: BASE_NOW - 10_000 })
         await ctx.db.patch(familyId, { status: 'provisional_equivalent', validationId })
         await ctx.db.patch(itemId, { scoringSpecId, publicationValidationId: validationId, status: 'published' })
+        measurementClaimId = await ctx.db.insert('learnMeasurementClaims', {
+          ...base,
+          ...capability,
+          evidenceStatus: 'available',
+          itemId,
+          scoringSpecId,
+          order: 0,
+          part: 'stimulus',
+          claim: `${objectiveName}: Energy is conserved in isolated systems.`,
+          claimDigest: `claim-digest-${objectiveName}`,
+          revision: 1,
+        })
+        measurementSupportId = await ctx.db.insert('learnMeasurementSupports', {
+          ...base,
+          ...capability,
+          evidenceStatus: 'available',
+          claimId: measurementClaimId,
+          itemId,
+          scoringSpecId,
+          sourceSnapshotId: graph.sourceSnapshotId,
+          sourceSnapshotRevision: 1,
+          sourceRecordRevision: 1,
+          sourceContentHash: 'sha256:doc-energy-v1',
+          sourceRevision: 'doc-rev-1',
+          sourceExcerptId: graph.sourceExcerptId,
+          excerptDigest: 'excerpt-digest',
+          locatorDigest: 'locator-digest',
+          supportRevision: 1,
+          supportDigest: 'support-digest',
+          rightsStatus: 'permitted',
+          accessStatus: 'available',
+          conflictStatus: 'none',
+          entailment: 'entailed',
+          verifierVersion: 'learn-v2.entailment.v2',
+          verifierModel: 'fixture-verifier',
+        })
         const itemPins = {
           itemId,
           itemRevision: 1,
@@ -765,6 +826,9 @@ async function seedMasteryProof(
           supportManifestDigest: 'support-hash',
           publicationValidationId: validationId,
         }
+        measurementAssessmentPins = { kind: 'measurement', itemPins }
+        await ctx.db.patch(oppId, { assessmentPins: { kind: 'measurement', itemPins } })
+        await ctx.db.patch(submissionId, { assessmentPins: { kind: 'measurement', itemPins } })
         const executionId = await ctx.db.insert('learnScoringExecutions', {
           ...base,
           ...capability,
@@ -835,11 +899,12 @@ async function seedMasteryProof(
       blueprintRevisionId: targetBpId,
       objectiveId,
       studySessionId: sessionId,
-      sessionContentId: contentMeta.contentId,
+      sessionContentId: proofSessionContentId,
       studyPlanRevisionId: graph.studyPlanRevisionId,
       kind,
       ...(kind === 'measurement_delayed' ? { horizonDays: 7 as const } : {}),
       ...(measurementStorageField ? { measurementStorage: measurementStorageField } : {}),
+      ...(measurementAssessmentPins ? { assessmentPins: measurementAssessmentPins } : {}),
       ...(opportunityId ? { assessmentOpportunityId: opportunityId } : {}),
       attemptedAt: BASE_NOW - 5_000,
       idempotencyKey: `proof-${objectiveName}-${recordRevision}-${Math.random().toString(36).slice(2, 8)}`,
@@ -861,7 +926,7 @@ async function seedMasteryProof(
             sourceSnapshotIdsJson: JSON.stringify(options.overrideSourceSnapshotIds ?? [String(graph.sourceSnapshotId)]),
             contentRevisionPinsJson: JSON.stringify(options.overrideContentRevisionPins ?? defaultPins),
           }),
-      contentRevision: 1,
+      contentRevision: proofContentRevision,
       masteryStateBefore: 'unseen',
       masteryStateAfter: options.masteryStateAfter ?? state,
       ...(options.readinessAttemptAction
@@ -952,7 +1017,7 @@ async function seedMasteryProof(
       scopeKey,
       ...recordPatch,
     })
-    return { attemptId, recordId, submissionId }
+    return { attemptId, recordId, submissionId, measurementClaimId, measurementSupportId, proofSessionContentId }
   })
 }
 
@@ -3864,5 +3929,1208 @@ describe('Phase D5: Prerequisite readiness & live session admission', () => {
       Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, originalManifest)
       vi.unstubAllEnvs()
     }
+  })
+
+  test('accepts real measurement_delayed proof backed by learnMeasurementClaims/learnMeasurementSupports with zero sessionContentClaims, and fails closed on support invalidation, link mismatch, or purged source (Stage B P1-1)', async () => {
+    enablePhaseD(true)
+
+    // 1. Valid real measurement_delayed proof: test-only sessionContent has ZERO sessionContentClaims;
+    // claims and supports live in learnMeasurementClaims / learnMeasurementSupports and match learnResponseEvidenceLinks.
+    const validGraph = await seedGraph({ objectiveNames: ['A', 'B'], edges: [['B', 'A']] })
+    const validProof = await seedMasteryProof(validGraph, 'A', {
+      state: 'retained',
+      kind: 'measurement_delayed',
+      scorePercent: 84,
+      useCanonicalSubmission: true,
+      useTestOnlyMeasurementSessionContent: true,
+      readinessAttemptAction: 'establish',
+      masteryStateAfter: 'retained',
+      validityStatus: 'valid',
+      masteryEligible: true,
+      rubricSnapshot: null,
+    })
+
+    // Confirm test-only measurement sessionContent truly has ZERO sessionContentClaims.
+    const testOnlyClaims = await validGraph.t.run(ctx =>
+      ctx.db.query('sessionContentClaims')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', validProof.proofSessionContentId!))
+        .collect(),
+    )
+    expect(testOnlyClaims).toHaveLength(0)
+
+    const admitted = await validGraph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: validGraph.sessions.B!,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 'stage-b-p1-1-valid-measurement-delayed',
+    })
+    expect(admitted).toMatchObject({ status: 'in_progress' })
+
+    const snapshots = await validGraph.t.run(ctx => ctx.db.query('learnReadinessSnapshots').collect())
+    expect(snapshots).toHaveLength(1)
+    expect(snapshots[0]).toMatchObject({
+      studySessionId: validGraph.sessions.B,
+      observedAncestors: [{ objectiveId: validGraph.objectives.A, proofAttemptId: validProof.attemptId }],
+      sourceSnapshotIds: [validGraph.sourceSnapshotId],
+    })
+
+    // 2. Invalidating learnMeasurementSupports fails closed with proof_evidence_unavailable.
+    const invalidSupportGraph = await seedGraph({ objectiveNames: ['A', 'B'], edges: [['B', 'A']] })
+    const invalidSupportProof = await seedMasteryProof(invalidSupportGraph, 'A', {
+      state: 'retained',
+      kind: 'measurement_delayed',
+      scorePercent: 84,
+      useCanonicalSubmission: true,
+      useTestOnlyMeasurementSessionContent: true,
+      readinessAttemptAction: 'establish',
+      masteryStateAfter: 'retained',
+      validityStatus: 'valid',
+      masteryEligible: true,
+      rubricSnapshot: null,
+    })
+    await invalidSupportGraph.t.run(ctx =>
+      ctx.db.patch(invalidSupportProof.measurementSupportId!, {
+        evidenceStatus: 'evidence_unavailable',
+        invalidatedAt: BASE_NOW - 500,
+      }),
+    )
+    expect(await invalidSupportGraph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: invalidSupportGraph.sessions.B!,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 'stage-b-p1-1-invalidated-support',
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'prerequisites_not_ready',
+      blockingPrerequisites: [{ objectiveId: invalidSupportGraph.objectives.A, reason: 'evidence_unavailable' }],
+    })
+
+    // 3. Mismatched learnResponseEvidenceLinks (extra unverified snapshot link not in measurement item supports) fails closed.
+    const mismatchLinkGraph = await seedGraph({ objectiveNames: ['A', 'B'], edges: [['B', 'A']] })
+    const mismatchProof = await seedMasteryProof(mismatchLinkGraph, 'A', {
+      state: 'retained',
+      kind: 'measurement_delayed',
+      scorePercent: 84,
+      useCanonicalSubmission: true,
+      useTestOnlyMeasurementSessionContent: true,
+      readinessAttemptAction: 'establish',
+      masteryStateAfter: 'retained',
+      validityStatus: 'valid',
+      masteryEligible: true,
+      rubricSnapshot: null,
+    })
+    await mismatchLinkGraph.t.run(async (ctx) => {
+      const extraIdentity = await ctx.db.insert('learnSourceIdentities', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: mismatchLinkGraph.learningVoidId,
+        origin: 'user_url',
+        externalKey: 'extra-unpinned-source',
+      })
+      const extraSnap = await ctx.db.insert('learnSourceSnapshots', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: mismatchLinkGraph.learningVoidId,
+        blueprintRevisionId: mismatchLinkGraph.blueprintRevisionId,
+        sourceIdentityId: extraIdentity,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        conflictStatus: 'clear',
+        contentHash: 'sha256:extra',
+        sourceRevision: 'extra-rev-1',
+        createdAt: BASE_NOW,
+      })
+      await ctx.db.insert('learnResponseEvidenceLinks', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: BASE_NOW - 5_000,
+        evidenceStatus: 'available',
+        submissionId: mismatchProof.submissionId!,
+        learningVoidId: mismatchLinkGraph.learningVoidId,
+        aggregate: { learningVoidId: mismatchLinkGraph.learningVoidId },
+        dependency: {
+          kind: 'snapshot',
+          sourceSnapshotId: extraSnap,
+          sourceSnapshotRevision: 1,
+          sourceRecordRevision: 1,
+          supportManifestDigest: 'extra-hash',
+        },
+      })
+    })
+    expect(await mismatchLinkGraph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: mismatchLinkGraph.sessions.B!,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 'stage-b-p1-1-link-mismatch',
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'prerequisites_not_ready',
+      blockingPrerequisites: [{ objectiveId: mismatchLinkGraph.objectives.A, reason: 'evidence_unavailable' }],
+    })
+
+    // 4. Purging the source snapshot backing learnMeasurementSupports fails closed.
+    const purgedGraph = await seedGraph({ objectiveNames: ['A', 'B'], edges: [['B', 'A']] })
+    await seedMasteryProof(purgedGraph, 'A', {
+      state: 'retained',
+      kind: 'measurement_delayed',
+      scorePercent: 84,
+      useCanonicalSubmission: true,
+      useTestOnlyMeasurementSessionContent: true,
+      readinessAttemptAction: 'establish',
+      masteryStateAfter: 'retained',
+      validityStatus: 'valid',
+      masteryEligible: true,
+      rubricSnapshot: null,
+    })
+    await purgedGraph.t.run(async (ctx) => {
+      // Give B its own intact source so B's own evidence stays live while A's measurement source is purged.
+      const bIdentity = await ctx.db.insert('learnSourceIdentities', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: purgedGraph.learningVoidId,
+        origin: 'user_url',
+        externalKey: 'b-intact-source-p1-1',
+      })
+      const bSnap = await ctx.db.insert('learnSourceSnapshots', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: purgedGraph.learningVoidId,
+        blueprintRevisionId: purgedGraph.blueprintRevisionId,
+        sourceIdentityId: bIdentity,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        conflictStatus: 'clear',
+        contentHash: 'sha256:b-intact',
+        sourceRevision: 'b-rev-1',
+        createdAt: BASE_NOW,
+      })
+      const bExcerpt = await ctx.db.insert('learnSourceExcerpts', {
+        userId: OWNER.tokenIdentifier,
+        sourceSnapshotId: bSnap,
+        locator: 'p.2',
+        excerpt: 'Intact B source excerpt.',
+        rightsStatus: 'permitted',
+      })
+      await ctx.db.patch(purgedGraph.contents.B!.supportId, {
+        sourceSnapshotId: bSnap,
+        sourceExcerptId: bExcerpt,
+      })
+      await ctx.db.patch(purgedGraph.sourceSnapshotId, { evidencePurgedAt: BASE_NOW })
+    })
+    expect(await purgedGraph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: purgedGraph.sessions.B!,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 'stage-b-p1-1-purged-source',
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'prerequisites_not_ready',
+      blockingPrerequisites: [{ objectiveId: purgedGraph.objectives.A, reason: 'evidence_unavailable' }],
+    })
+  })
+
+  test('gates retained_transfer / retained_review on live prerequisites across Today, Journey, Canvas, and resumeThread while preserving measurement_delayed delivery (Stage B P1-2)', async () => {
+    enablePhaseD(true)
+    flags.responses = true
+    flags.delivery = true
+    flags.enrollment = true
+    flags.scoring = true
+
+    const measNow = BASE_NOW
+    const protocol = learnMeasurementProtocolSchema.parse(syntheticDeliveryProtocol(measNow))
+    flags.protocol = protocol
+    const scorerDef = {
+      configurationId: 'canvas.retained.synthetic',
+      configurationVersion: 'canvas.retained.synthetic.v1',
+      kind: 'legacy_baseline' as const,
+      requestedModel: 'synthetic/model',
+      endpoint: null,
+      identity: {
+        mappingVersion: 'synthetic.identity.v1',
+        canonicalModel: 'synthetic/model',
+        family: 'synthetic',
+        snapshotAssurance: 'unknown' as const,
+        verifiedReturnedModels: [],
+      },
+    }
+    const savedScorer = await sealLearnScorerConfiguration(scorerDef)
+    const scorerRegistry = await createLearnScorerRegistry({
+      epoch: 'synthetic.epoch.v1',
+      configurations: [{ definition: scorerDef, expectedDigest: savedScorer.binding.configurationDigest }],
+      legacyAllowlist: [scorerDef.configurationId],
+      prospectiveConfigurationId: null,
+    })
+    flags.scorer = { registry: scorerRegistry, saved: savedScorer }
+
+    const originalManifest = { ...ADAPTIVE_V2_PILOT_MANIFEST }
+    vi.stubEnv('LEARN_ADAPTIVE_V2_PILOT_MANIFEST', ADAPTIVE_V2_PILOT_MANIFEST.version)
+    vi.stubEnv('OPENROUTER_API_KEY', 'test-key')
+    vi.stubEnv('CF_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, {
+      rolloutEnabled: true,
+      allowedModels: ['synthetic/model'],
+      allowedLearnerHashes: [await privacyDigest(['adaptive-v2-pilot-cohort.v1', OWNER.tokenIdentifier])],
+      rolloutWindow: { startAtUtcMs: measNow - 86_400_000, endAtUtcMs: measNow + 30 * 86_400_000 },
+    })
+
+    try {
+      const graph = await seedGraph({
+        objectiveNames: ['A', 'B'],
+        edges: [['B', 'A']],
+        sessionConfigs: {
+          A: { scheduledStartAt: measNow + 24 * 60 * 60_000, scheduledEndAt: measNow + 25 * 60 * 60_000 },
+          B: { scheduledStartAt: measNow - 60_000, scheduledEndAt: measNow + 30 * 60_000, secretText: true },
+        },
+      })
+
+      const { bSourceId, retainedOppId } = await graph.t.run(async (ctx) => {
+        const userId = OWNER.tokenIdentifier
+        const base = { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: measNow - 10_000 }
+        await ctx.db.patch(graph.objectives.A!, { depth: 'working' })
+        await ctx.db.patch(graph.objectives.B!, { depth: 'working' })
+        await ctx.db.insert('learnAssessmentCatalogs', {
+          ...base,
+          catalogRevision: 1,
+          instrumentationEpoch: 'synthetic.epoch.v1',
+          historyCompleteness: 'prospective_complete',
+          historyBasisVersion: 'synthetic.history.v1',
+          historyCoverageWatermark: 'synthetic.coverage.v1',
+          measurementCapability: { enabled: true },
+        })
+        const bIdentity = await ctx.db.insert('learnSourceIdentities', {
+          userId,
+          learningVoidId: graph.learningVoidId,
+          origin: 'user_url',
+          externalKey: 'retained-b-own-source',
+        })
+        const bSnap = await ctx.db.insert('learnSourceSnapshots', {
+          userId,
+          learningVoidId: graph.learningVoidId,
+          blueprintRevisionId: graph.blueprintRevisionId,
+          sourceIdentityId: bIdentity,
+          revision: 1,
+          recordRevision: 1,
+          status: 'user_accepted',
+          effectiveStatus: 'user_accepted',
+          rightsStatus: 'permitted',
+          conflictStatus: 'clear',
+          contentHash: 'sha256:retained-b',
+          sourceRevision: 'retained-b-rev-1',
+          createdAt: measNow,
+        })
+        const bExcerpt = await ctx.db.insert('learnSourceExcerpts', {
+          userId,
+          sourceSnapshotId: bSnap,
+          locator: 'p.4',
+          excerpt: 'B transfer evidence text.',
+          rightsStatus: 'permitted',
+        })
+        await ctx.db.patch(graph.contents.B!.supportId, {
+          sourceSnapshotId: bSnap,
+          sourceExcerptId: bExcerpt,
+        })
+        const existingBBlocks = await ctx.db.query('sessionContentBlocks')
+          .withIndex('by_userId_and_sessionContentId_and_order', q =>
+            q.eq('userId', userId).eq('sessionContentId', graph.contents.B!.contentId))
+          .collect()
+        for (const blk of existingBBlocks) {
+          if (blk.kind === 'independent_application') {
+            await ctx.db.delete(blk._id)
+          }
+        }
+        await ctx.db.insert('sessionContentBlocks', {
+          userId,
+          sessionContentId: graph.contents.B!.contentId,
+          order: 10,
+          kind: 'transfer_challenge',
+          content: SECRET_DEPENDENT_APPLICATION,
+          claimOrdersJson: '[0]',
+        })
+
+        // Seed B's prior independent mastery + retained_transfer check opportunity.
+        const basisAttemptId = await ctx.db.insert('masteryAttempts', {
+          userId,
+          blueprintRevisionId: graph.blueprintRevisionId,
+          objectiveId: graph.objectives.B!,
+          attemptedAt: measNow - 7 * 86_400_000,
+          idempotencyKey: 'b-basis-independent-for-retained',
+          serverScorePercent: 90,
+          kind: 'independent_application',
+        })
+        await ctx.db.insert('masteryRecords', {
+          userId,
+          blueprintRevisionId: graph.blueprintRevisionId,
+          objectiveId: graph.objectives.B!,
+          scopeKey: await masteryScopeKey(userId, graph.blueprintRevisionId, graph.objectives.B!),
+          state: 'independent',
+          recordRevision: 1,
+          firstIndependentPassAt: measNow - 7 * 86_400_000,
+          firstIndependentLocalDate: '2027-04-05',
+          firstIndependentTimezone: 'UTC',
+        })
+
+        const caseId = await ctx.db.insert('learnAssessmentCases', {
+          ...base,
+          caseKey: 'retained-b-case-1',
+          scenarioFingerprint: 'r'.repeat(64),
+          solutionFingerprint: 's'.repeat(64),
+          identityPolicyVersion: 'identity.v1',
+          usageClass: 'unknown',
+        })
+        const validationId = await ctx.db.insert('learnMeasurementValidations', {
+          ...base,
+          learningVoidId: graph.learningVoidId,
+          blueprintRevisionId: graph.blueprintRevisionId,
+          objectiveId: graph.objectives.B!,
+          blueprintRecordRevision: 1,
+          assessmentContractVersion: 'learn-v2.assessment.v1',
+          assessmentContractDigest: await privacyDigest(ASSESSMENT_CONTRACT),
+          depth: 'working',
+          evidenceStatus: 'available',
+          subject: { kind: 'case', caseId },
+          subjectRevision: 1,
+          subjectDigest: 'case-digest',
+          check: 'same_case_novelty',
+          decision: 'pass',
+          reasonCode: 'fixture',
+          validatorVersion: 'validator.v1',
+          validatorModel: null,
+          promptVersion: 'prompt.v1',
+          harnessArtifactDigest: 'harness',
+          comparedCatalogRevision: 1,
+          corpusDigest: 'corpus',
+          coverageWatermark: 'synthetic.coverage.v1',
+        })
+        await ctx.db.patch(caseId, { usageClass: 'instructional', identityValidationId: validationId })
+
+        const bSupport = (await ctx.db.get(graph.contents.B!.supportId))!
+        const clock = measurementClock(protocol, { at: measNow - 7 * 86_400_000, eventId: basisAttemptId }, 'UTC', 7)
+        const contentB = (await ctx.db.get(graph.contents.B!.contentId))!
+        const oppId = await ctx.db.insert('learnAssessmentOpportunities', {
+          ...base,
+          scopeKind: 'v2',
+          learningVoidId: graph.learningVoidId,
+          blueprintRevisionId: graph.blueprintRevisionId,
+          objectiveId: graph.objectives.B!,
+          blueprintRecordRevision: 1,
+          assessmentContractVersion: 'learn-v2.assessment.v1',
+          assessmentContractDigest: await privacyDigest(ASSESSMENT_CONTRACT),
+          depth: 'working',
+          contextPins: {
+            kind: 'session',
+            studyPlanId: graph.studyPlanId,
+            studyPlanRevisionId: graph.studyPlanRevisionId,
+            planRevision: 1,
+            planRecordRevision: 1,
+            studySessionId: graph.sessions.B!,
+            sessionRevision: 2,
+            sessionContentId: graph.contents.B!.contentId,
+            contentRevision: 1,
+            contentInputDigest: contentB.inputDigest!,
+            generatorVersion: contentB.generatorVersion!,
+          },
+          evidenceStatus: 'available',
+          delayedCheckId: 'retained-transfer-b-1',
+          purpose: { kind: 'retained_transfer', basisAttemptId, clock },
+          assessmentPins: {
+            kind: 'session_application',
+            caseId,
+            promptDigest: await privacyDigest(SECRET_DEPENDENT_APPLICATION),
+            rubricVersion: 'learn-v2.assessment.v1',
+            rubricDigest: await privacyDigest(ASSESSMENT_CONTRACT),
+            supportManifestDigest: await privacyDigest([bSupport]),
+          },
+          scoringBinding: savedScorer.binding,
+          phase: 'ready',
+          revision: 1,
+          eligibilityPolicyVersion: 'learn-v2.session-application.v1',
+          operationalEligibility: 'eligible',
+          dueAt: clock.dueAt,
+          openAt: clock.openAt,
+          closeAt: clock.closeAt,
+          checkSequence: 1,
+          originalSlot: true,
+        })
+        await ctx.db.patch(graph.sessions.B!, {
+          placementKind: 'retained_review',
+          assessmentPurpose: 'retained_transfer',
+          assessmentOpportunityId: oppId,
+        })
+        await ctx.db.patch(graph.contents.B!.contentId, {
+          assessmentPurpose: 'retained_transfer',
+          assessmentOpportunityId: oppId,
+          providerModel: 'synthetic/model',
+        })
+        return { bSourceId: bSnap, retainedOppId: oppId }
+      })
+
+      // 1. While prerequisite A is unseen, EVERY surface MUST block retained_transfer with prerequisites_not_ready and zero prompt leaks!
+      // Verify getToday directly when the retained_review session resolves its retained_transfer opportunity via contextPins.studySessionId (without session.assessmentOpportunityId).
+      await graph.t.run(ctx => ctx.db.patch(graph.sessions.B!, { assessmentOpportunityId: undefined }))
+      const todayBlocked = await graph.owner.query(api.learnV2Today.getToday, {})
+      expect(todayBlocked).toMatchObject({
+        status: 'blocked',
+        code: 'prerequisites_not_ready',
+        canRetryGeneration: false,
+      })
+      expect(JSON.stringify(todayBlocked)).not.toContain(SECRET_DEPENDENT_APPLICATION)
+      await graph.t.run(ctx => ctx.db.patch(graph.sessions.B!, { assessmentOpportunityId: retainedOppId }))
+
+      const journeyBlocked = await graph.owner.query(api.learnV2Journey.getSessionCandidate, {
+        learningVoidId: graph.learningVoidId,
+        studySessionId: graph.sessions.B!,
+      })
+      expect(journeyBlocked).toMatchObject({
+        content: null,
+        readiness: { status: 'blocked', code: 'prerequisites_not_ready' },
+      })
+
+      const contentBlocked = await graph.owner.query(api.learnV2SessionContent.getSessionContent, {
+        studySessionId: graph.sessions.B!,
+      })
+      expect(contentBlocked).toMatchObject({
+        status: 'blocked',
+        code: 'prerequisites_not_ready',
+        blocks: [],
+        claims: [],
+        supports: [],
+      })
+      expect(JSON.stringify(contentBlocked)).not.toContain(SECRET_DEPENDENT_APPLICATION)
+
+      const startBlocked = await graph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+        studySessionId: graph.sessions.B!,
+        expectedSessionRevision: 2,
+        expectedContentRevision: 1,
+        idempotencyKey: 'stage-b-p1-2-retained-start-blocked',
+      })
+      expect(startBlocked).toMatchObject({
+        status: 'blocked',
+        code: 'prerequisites_not_ready',
+        canRetryGeneration: false,
+      })
+
+      const attachBlocked = await graph.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+        studySessionId: graph.sessions.B!,
+        expectedSessionRevision: 2,
+        assessmentOpportunityId: retainedOppId,
+        idempotencyKey: 'stage-b-p1-2-retained-attach-blocked',
+      })
+      expect(attachBlocked).toMatchObject({
+        kind: 'blocked',
+        status: 'blocked',
+        code: 'prerequisites_not_ready',
+        canRetryGeneration: false,
+      })
+
+      // Zero writes (exposures, snapshots, protected-work links, threads) while blocked!
+      expect(await graph.t.run(async ctx => ({
+        exposures: (await ctx.db.query('learnAssessmentExposures').collect()).length,
+        snapshots: (await ctx.db.query('learnReadinessSnapshots').collect()).length,
+        links: (await ctx.db.query('learnProtectedWorkLinks').collect()).length,
+        threads: (await ctx.db.query('learningThreads').collect()).length,
+        sessionStatus: (await ctx.db.get(graph.sessions.B!))?.status,
+      }))).toEqual({
+        exposures: 0,
+        snapshots: 0,
+        links: 0,
+        threads: 0,
+        sessionStatus: 'ready',
+      })
+
+      // 2. Pre-attached ready Canvas thread for retained_transfer MUST block on BOTH getCanvas AND resumeThread!
+      const preparedThreadId = await graph.t.run(async (ctx) => {
+        const userId = OWNER.tokenIdentifier
+        const contentB = (await ctx.db.get(graph.contents.B!.contentId))!
+        const opp = (await ctx.db.get(retainedOppId))!
+        const threadId = await ctx.db.insert('learningThreads', {
+          userId,
+          originalNeed: 'Complete the assigned check.',
+          outcome: 'Assigned check',
+          outcomeProvenance: 'explicit',
+          intent: 'master',
+          availableTime: '15',
+          authorityKind: 'v2_mission',
+          learningVoidId: graph.learningVoidId,
+          sourceScope: { kind: 'none' },
+          evidenceState: 'ready',
+          lifecycle: 'paused',
+          lifecycleBeforePause: 'ready',
+          revision: 2,
+          createdAt: measNow,
+          updatedAt: measNow,
+        })
+        const evidenceReferences = [{
+          claimId: graph.contents.B!.claimId,
+          supportId: graph.contents.B!.supportId,
+          sourceSnapshotId: bSourceId,
+          sourceSnapshotRevision: 1,
+          sourceRecordRevision: 1,
+          sourceEffectiveStatus: 'user_accepted' as const,
+          verifierVersion: 'learn-v2.entailment.v2',
+          integrityState: 'accepted' as const,
+        }]
+        const composed = await composeAdaptiveActivityPlan({
+          activityId: `assessment:${String(opp._id)}`,
+          threadId: String(threadId),
+          boundaryOrdinal: 1,
+          planRevision: 1,
+          activityClass: 'factual',
+          intent: 'master',
+          objectiveId: String(graph.objectives.B!),
+          purpose: 'Complete the assigned check.',
+          reasonCode: 'assessment_check',
+          primitiveSequence: [{
+            type: 'independent_application',
+            action: 'submit_response',
+            props: { prompt: 'Complete the assigned application.', responseFormat: 'short_text', draftPersistence: false },
+          }],
+          requiredAction: { kind: 'submit_response', label: 'Submit response' },
+          evaluationContract: { version: 'learn-adaptive.evaluation.v1', kind: 'server_scored', responseFormat: 'short_text', passingScorePercent: 80 },
+          accessibilityMetadata: { heading: 'Assigned check', instructions: 'Submit your response.', focusTargetTestId: 'learn-primitive-independent-application', liveRegionMode: 'polite' },
+          pins: { learningVoidId: String(graph.learningVoidId), blueprintRevisionId: String(graph.blueprintRevisionId), objectiveId: String(graph.objectives.B!), sessionContentId: String(contentB._id) },
+          evidenceReferences,
+          generationInputs: { sessionContentRevision: contentB.revision, sessionContentInputDigest: contentB.inputDigest!, generatorVersion: contentB.generatorVersion! },
+          decisionInputs: { intentRevision: 1, routerVersion: ADAPTIVE_ASSESSMENT_PLAN_VERSION, availableTime: '15', sourceState: 'ready', sourceInputs: [{ sourceSnapshotId: String(bSourceId), effectiveStatus: 'user_accepted' as const, recordRevision: 1 }], priorActivityId: null, priorAttemptId: null, priorOutcome: null, assistance: 'none', confidence: null },
+        })
+        const { pins: _pins, threadId: _tid, objectiveId: _oid, evidenceReferences: _refs, ...fields } = composed
+        const activityId = await ctx.db.insert('learningThreadActivities', {
+          ...fields,
+          userId,
+          threadId,
+          status: 'eligible',
+          objectiveId: graph.objectives.B!,
+          learningVoidId: graph.learningVoidId,
+          blueprintRevisionId: graph.blueprintRevisionId,
+          sessionContentId: contentB._id,
+          evidenceReferences,
+          createdAt: measNow,
+          updatedAt: measNow,
+        })
+        await ctx.db.patch(threadId, { currentActivityId: activityId })
+        if (opp.contextPins.kind === 'session') {
+          await ctx.db.patch(retainedOppId, {
+            contextPins: {
+              ...opp.contextPins,
+              canvas: {
+                threadId,
+                threadRevision: 2,
+                activityId,
+                activityRevision: 1,
+                planVersion: composed.planVersion,
+                replayVersion: composed.replayVersion,
+                rendererVersion: composed.rendererVersion,
+                evaluationVersion: composed.evaluationContract.version,
+                pilotConfigurationVersion: ADAPTIVE_V2_PILOT_MANIFEST.version,
+              },
+            },
+          })
+        }
+        return threadId
+      })
+
+      const canvasBlocked = await graph.owner.query(api.learnAdaptiveCanvas.getCanvas, {
+        threadId: preparedThreadId,
+      })
+      expect(canvasBlocked).toMatchObject({
+        status: 'blocked',
+        responsePrompt: null,
+        readiness: { status: 'blocked', code: 'prerequisites_not_ready' },
+      })
+      expect(JSON.stringify(canvasBlocked)).not.toContain(SECRET_DEPENDENT_APPLICATION)
+
+      const resumeBlocked = await graph.owner.mutation(api.learnAdaptive.resumeThread, {
+        threadId: preparedThreadId,
+        expectedRevision: 2,
+        idempotencyKey: 'stage-b-p1-2-retained-resume-blocked',
+      })
+      expect(resumeBlocked).toMatchObject({
+        kind: 'blocked',
+        status: 'blocked',
+        code: 'prerequisites_not_ready',
+      })
+
+      // Remove temporary canvas pin so we can test Today admission end-to-end on the same retained_transfer session.
+      await graph.t.run(async (ctx) => {
+        const opp = (await ctx.db.get(retainedOppId))!
+        if (opp.contextPins.kind === 'session') {
+          const { canvas: _canvas, ...todayPins } = opp.contextPins
+          await ctx.db.patch(retainedOppId, { contextPins: todayPins })
+        }
+      })
+
+      // 3. Master prerequisite A -> retained_transfer admits cleanly and persists readiness snapshot + protected-work guard!
+      const proofA = await seedMasteryProof(graph, 'A', { state: 'independent', scorePercent: 92 })
+      await graph.t.run(ctx => ctx.db.patch(graph.sessions.B!, { assessmentOpportunityId: undefined }))
+      expect(await graph.owner.query(api.learnV2Today.getToday, {})).toMatchObject({
+        status: 'ready',
+        sessionId: graph.sessions.B,
+        assessment: { kind: 'check' },
+      })
+      await graph.t.run(ctx => ctx.db.patch(graph.sessions.B!, { assessmentOpportunityId: retainedOppId }))
+
+      const startedRetained = await graph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+        studySessionId: graph.sessions.B!,
+        expectedSessionRevision: 2,
+        expectedContentRevision: 1,
+        idempotencyKey: 'stage-b-p1-2-retained-start-admitted',
+      })
+      expect(startedRetained).toMatchObject({
+        status: 'assessment',
+        assessment: { kind: 'check' },
+        deliveryGrant: { status: 'granted' },
+      })
+
+      const persisted = await graph.t.run(async ctx => ({
+        session: await ctx.db.get(graph.sessions.B!),
+        snapshots: await ctx.db.query('learnReadinessSnapshots').collect(),
+        links: await ctx.db.query('learnProtectedWorkLinks').collect(),
+      }))
+      expect(persisted.session?.status).toBe('in_progress')
+      expect(persisted.session?.readinessSnapshotId).toBeDefined()
+      expect(persisted.snapshots).toHaveLength(1)
+      expect(persisted.snapshots[0]).toMatchObject({
+        _id: persisted.session?.readinessSnapshotId,
+        studySessionId: graph.sessions.B,
+        observedAncestors: [{ objectiveId: graph.objectives.A, proofAttemptId: proofA.attemptId }],
+      })
+      expect(persisted.links).toHaveLength(1)
+      expect(persisted.links[0]).toMatchObject({
+        workKind: 'admitted_session',
+        status: 'active',
+        studySessionId: graph.sessions.B,
+      })
+
+      // 4. Regress A AFTER admission -> in_progress retained_transfer continuation remains allowed!
+      await seedMasteryProof(graph, 'A', { state: 'needs_review', scorePercent: 45, recordRevision: 2 })
+      expect(await graph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+        studySessionId: graph.sessions.B!,
+        expectedSessionRevision: 2,
+        expectedContentRevision: 1,
+        idempotencyKey: 'stage-b-p1-2-retained-start-admitted',
+      })).toMatchObject({
+        status: 'assessment',
+        deliveryGrant: { status: 'granted' },
+      })
+
+      // 5. Purge B's own source -> in_progress retained_transfer continuation blocks!
+      await graph.t.run(ctx => ctx.db.patch(bSourceId, { evidencePurgedAt: measNow + 1_000 }))
+      await graph.t.run(ctx => ctx.db.patch(graph.sessions.B!, { assessmentOpportunityId: undefined }))
+      expect(await graph.owner.query(api.learnV2Today.getToday, {})).toMatchObject({
+        status: 'blocked',
+        reason: 'content_evidence_unavailable',
+      })
+      await graph.t.run(ctx => ctx.db.patch(graph.sessions.B!, { assessmentOpportunityId: retainedOppId }))
+      expect(await graph.owner.query(api.learnV2SessionContent.getSessionContent, {
+        studySessionId: graph.sessions.B!,
+      })).toBeNull()
+      await expect(graph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+        studySessionId: graph.sessions.B!,
+        expectedSessionRevision: 3,
+        expectedContentRevision: 1,
+        idempotencyKey: 'stage-b-p1-2-retained-own-purged',
+      })).rejects.toThrow('Study session is not ready')
+
+      // 6. Measurement-only cold AND delayed checks on a dependent objective with unmastered prerequisite remain deliverable without readiness snapshots!
+      const delayedFixture = await assessmentDeliveryFixture()
+      await delayedFixture.t.withIdentity(deliveryIdentity).mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+      await publishDeliveryTeaching(delayedFixture, {
+        claims: 1,
+        supports: 1,
+        blockContents: { explanation: SECRET_DEPENDENT_EXPLANATION },
+      })
+      await delayedFixture.t.run(async (ctx) => {
+        const prereqObjId = await ctx.db.insert('learnObjectives', {
+          userId: deliveryIdentity.tokenIdentifier,
+          blueprintRevisionId: delayedFixture.graph.blueprintRevisionId,
+          order: 1,
+          title: 'Unmastered Prereq For Delayed Measurement',
+          capability: 'Master prereq first',
+          estimatedMinutes: 30,
+          assessmentContract: ASSESSMENT_CONTRACT,
+        })
+        await ctx.db.insert('learnObjectivePrerequisites', {
+          userId: deliveryIdentity.tokenIdentifier,
+          blueprintRevisionId: delayedFixture.graph.blueprintRevisionId,
+          objectiveId: delayedFixture.graph.objectiveId,
+          prerequisiteObjectiveId: prereqObjId,
+        })
+      })
+      const startedMeasCold = await delayedFixture.owner.mutation(api.learnV2SessionContent.startStudySession, {
+        studySessionId: delayedFixture.graph.studySessionId,
+        expectedSessionRevision: 2,
+        expectedContentRevision: 1,
+        entryPoint: 'today',
+        idempotencyKey: 'stage-b-p1-2-meas-cold-still-delivers',
+      })
+      expect(startedMeasCold).toMatchObject({
+        status: 'assessment',
+        assessment: { kind: 'check' },
+        deliveryGrant: { status: 'granted' },
+      })
+      const coldOpp = await delayedFixture.t.run(async (ctx) => {
+        const opps = await ctx.db.query('learnAssessmentOpportunities').collect()
+        return opps.find(row => row.purpose.kind === 'measurement_cold')!
+      })
+      const sealedCold = await delayedFixture.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+        submission: {
+          version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+          idempotencyKey: 'stage-b-p1-2-meas-cold-seal',
+          response: {
+            target: { assessmentOpportunityId: coldOpp._id },
+            expectedRevision: coldOpp.revision,
+            payload: { kind: 'numeric', value: 0, unit: 'members' },
+          },
+        },
+      })
+      expect(sealedCold).toMatchObject({ kind: 'accepted' })
+      if (sealedCold.kind !== 'accepted') throw new Error(JSON.stringify(sealedCold))
+      await delayedFixture.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+        version: LEARN_V2_PUBLIC_API_VERSION,
+        submissionId: sealedCold.submissionId,
+        idempotencyKey: 'stage-b-p1-2-meas-cold-score',
+      })
+      const day7Opp = await delayedFixture.t.run(async (ctx) => {
+        const opps = await ctx.db.query('learnAssessmentOpportunities').collect()
+        return opps.find(row => row.horizonDays === 7)!
+      })
+      vi.setSystemTime(day7Opp.openAt + 1_000)
+      const materializeDelayedCheckEligibility = makeFunctionReference<'mutation', { userId: string, through?: number }>(
+        'learnV2MeasurementDueWork:materializeDelayedCheckEligibility',
+      )
+      await delayedFixture.t.mutation(materializeDelayedCheckEligibility, {
+        userId: deliveryIdentity.tokenIdentifier,
+        through: Date.now(),
+      })
+      const todayDelayed = await delayedFixture.owner.query(api.learnV2Today.getToday, {})
+      expect(todayDelayed).toMatchObject({
+        status: 'ready',
+        assessment: { kind: 'check', state: { assessmentOpportunityId: day7Opp._id } },
+      })
+      if (todayDelayed.status !== 'ready') throw new Error(JSON.stringify(todayDelayed))
+      expect(await delayedFixture.owner.query(api.learnV2Journey.getSessionCandidate, {
+        learningVoidId: delayedFixture.graph.learningVoidId,
+        studySessionId: todayDelayed.sessionId,
+      })).toMatchObject({
+        studySessionId: todayDelayed.sessionId,
+        content: { revision: todayDelayed.content.revision },
+      })
+      const startedMeasDelayed = await delayedFixture.owner.mutation(api.learnV2SessionContent.startStudySession, {
+        studySessionId: todayDelayed.sessionId,
+        expectedSessionRevision: todayDelayed.sessionRevision,
+        expectedContentRevision: todayDelayed.content.revision,
+        entryPoint: 'today',
+        idempotencyKey: 'stage-b-p1-2-meas-delayed-still-delivers',
+      })
+      expect(startedMeasDelayed).toMatchObject({
+        status: 'assessment',
+        assessment: { kind: 'check' },
+        deliveryGrant: { status: 'granted' },
+      })
+      expect(await delayedFixture.t.run(async ctx => (await ctx.db.query('learnReadinessSnapshots').collect()).length)).toBe(0)
+    }
+    finally {
+      Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, originalManifest)
+      vi.unstubAllEnvs()
+    }
+  })
+
+  test('blocks unprepared dependent session when a measurement family exists but enrollment would not admit (returning history or expired window) with zero writes, and preserves reused idempotency conflict (Stage B P2-1 + Stage A R2 P3)', async () => {
+    enablePhaseD(true)
+    flags.responses = true
+    flags.delivery = true
+    flags.enrollment = true
+    flags.scoring = true
+
+    const measNow = BASE_NOW
+    flags.protocol = syntheticDeliveryProtocol(measNow)
+    const scorerDef = {
+      configurationId: 'p21.delivery.synthetic',
+      configurationVersion: 'p21.delivery.synthetic.v1',
+      kind: 'legacy_baseline' as const,
+      requestedModel: 'synthetic/model',
+      endpoint: null,
+      identity: {
+        mappingVersion: 'synthetic.identity.v1',
+        canonicalModel: 'synthetic/model',
+        family: 'synthetic',
+        snapshotAssurance: 'unknown' as const,
+        verifiedReturnedModels: [],
+      },
+    }
+    const savedScorer = await sealLearnScorerConfiguration(scorerDef)
+    const scorerRegistry = await createLearnScorerRegistry({
+      epoch: 'synthetic.epoch.v1',
+      configurations: [{ definition: scorerDef, expectedDigest: savedScorer.binding.configurationDigest }],
+      legacyAllowlist: [scorerDef.configurationId],
+      prospectiveConfigurationId: null,
+    })
+    flags.scorer = { registry: scorerRegistry, saved: savedScorer }
+
+    // Case 1: Published measurement family exists for dependent objective, but returning exposure history makes enrollment non-admitted.
+    const returningFixture = await assessmentDeliveryFixture()
+    await returningFixture.t.withIdentity(deliveryIdentity).mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+    await publishDeliveryTeaching(returningFixture, {
+      claims: 1,
+      supports: 1,
+      blockContents: { explanation: SECRET_DEPENDENT_EXPLANATION },
+    })
+    const deliveryUserId = deliveryIdentity.tokenIdentifier
+    await returningFixture.t.run(async (ctx) => {
+      const prereqObjId = await ctx.db.insert('learnObjectives', {
+        userId: deliveryUserId,
+        blueprintRevisionId: returningFixture.graph.blueprintRevisionId,
+        order: 1,
+        title: 'Unmastered Prerequisite A',
+        capability: 'Master A first',
+        estimatedMinutes: 30,
+        assessmentContract: ASSESSMENT_CONTRACT,
+      })
+      await ctx.db.insert('learnObjectivePrerequisites', {
+        userId: deliveryUserId,
+        blueprintRevisionId: returningFixture.graph.blueprintRevisionId,
+        objectiveId: returningFixture.graph.objectiveId,
+        prerequisiteObjectiveId: prereqObjId,
+      })
+      // Prior non-denied exposure for this objective -> enrollmentHistory returns 'returning' -> enrollment would write not_admitted!
+      await ctx.db.insert('learnAssessmentExposures', {
+        userId: deliveryUserId,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: measNow - 5_000,
+        learningVoidId: returningFixture.graph.learningVoidId,
+        blueprintRevisionId: returningFixture.graph.blueprintRevisionId,
+        objectiveId: returningFixture.graph.objectiveId,
+        purpose: 'teaching',
+        status: 'granted',
+        projectionDigest: 'prior-teaching-proj',
+        deliveryReceiptHash: 'prior-teaching-receipt-p2-1',
+        serverTime: measNow - 5_000,
+        policyVersion: 'disclosure.v1',
+        provenanceVersion: 'grant.v1',
+      })
+    })
+
+    expect(await returningFixture.owner.query(api.learnV2Today.getToday, {})).toMatchObject({
+      status: 'blocked',
+      code: 'prerequisites_not_ready',
+      canRetryGeneration: false,
+    })
+    expect(await returningFixture.owner.query(api.learnV2Journey.getSessionCandidate, {
+      learningVoidId: returningFixture.graph.learningVoidId,
+      studySessionId: returningFixture.graph.studySessionId,
+    })).toMatchObject({
+      content: null,
+      readiness: { status: 'blocked', code: 'prerequisites_not_ready' },
+    })
+    expect(await returningFixture.owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: returningFixture.graph.studySessionId,
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'prerequisites_not_ready',
+      blocks: [],
+    })
+    expect(await returningFixture.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: returningFixture.graph.studySessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      entryPoint: 'today',
+      idempotencyKey: 'stage-b-p2-1-returning-history-start',
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'prerequisites_not_ready',
+      canRetryGeneration: false,
+    })
+
+    expect(await returningFixture.t.run(async ctx => ({
+      assignments: (await ctx.db.query('learnMeasurementAssignments').collect()).length,
+      reportFacts: (await ctx.db.query('learnMeasurementReportFacts').collect()).length,
+      receipts: (await ctx.db.query('learnPlanCommandReceipts').collect()).length,
+      snapshots: (await ctx.db.query('learnReadinessSnapshots').collect()).length,
+      links: (await ctx.db.query('learnProtectedWorkLinks').collect()).length,
+      sessionStatus: (await ctx.db.get(returningFixture.graph.studySessionId))?.status,
+    }))).toEqual({
+      assignments: 0,
+      reportFacts: 0,
+      receipts: 0,
+      snapshots: 0,
+      links: 0,
+      sessionStatus: 'ready',
+    })
+
+    // Case 2: Published measurement family exists, but enrollment window is expired.
+    const expiredWindowFixture = await assessmentDeliveryFixture()
+    await expiredWindowFixture.t.withIdentity(deliveryIdentity).mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+    await publishDeliveryTeaching(expiredWindowFixture, {
+      claims: 1,
+      supports: 1,
+      blockContents: { explanation: SECRET_DEPENDENT_EXPLANATION },
+    })
+    await expiredWindowFixture.t.run(async (ctx) => {
+      const prereqObjId = await ctx.db.insert('learnObjectives', {
+        userId: deliveryUserId,
+        blueprintRevisionId: expiredWindowFixture.graph.blueprintRevisionId,
+        order: 1,
+        title: 'Unmastered Prerequisite A2',
+        capability: 'Master A2 first',
+        estimatedMinutes: 30,
+        assessmentContract: ASSESSMENT_CONTRACT,
+      })
+      await ctx.db.insert('learnObjectivePrerequisites', {
+        userId: deliveryUserId,
+        blueprintRevisionId: expiredWindowFixture.graph.blueprintRevisionId,
+        objectiveId: expiredWindowFixture.graph.objectiveId,
+        prerequisiteObjectiveId: prereqObjId,
+      })
+    })
+    flags.protocol = {
+      ...syntheticDeliveryProtocol(measNow),
+      enrollmentStartAt: measNow - 60_000,
+      enrollmentEndAt: measNow - 1_000,
+    }
+    expect(await expiredWindowFixture.owner.query(api.learnV2Today.getToday, {})).toMatchObject({
+      status: 'blocked',
+      code: 'prerequisites_not_ready',
+      canRetryGeneration: false,
+    })
+    expect(await expiredWindowFixture.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: expiredWindowFixture.graph.studySessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      entryPoint: 'today',
+      idempotencyKey: 'stage-b-p2-1-expired-window-start',
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'prerequisites_not_ready',
+      canRetryGeneration: false,
+    })
+    expect(await expiredWindowFixture.t.run(async ctx => ({
+      assignments: (await ctx.db.query('learnMeasurementAssignments').collect()).length,
+      reportFacts: (await ctx.db.query('learnMeasurementReportFacts').collect()).length,
+      sessionStatus: (await ctx.db.get(expiredWindowFixture.graph.studySessionId))?.status,
+    }))).toEqual({
+      assignments: 0,
+      reportFacts: 0,
+      sessionStatus: 'ready',
+    })
+
+    // Case 3 (Stage A R2 P3): Reused idempotency key on an unprepared no-family session throws idempotency conflict instead of returning { assessment: { kind: 'unprepared' } }.
+    flags.protocol = syntheticDeliveryProtocol(measNow)
+    const conflictGraph = await seedGraph({
+      objectiveNames: ['A', 'B'],
+      edges: [['B', 'A']],
+      sessionConfigs: {
+        A: { scheduledStartAt: measNow - 120_000, scheduledEndAt: measNow + 30 * 60_000 },
+        B: { scheduledStartAt: measNow - 60_000, scheduledEndAt: measNow + 30 * 60_000 },
+      },
+    })
+    // Start root A first (creates receipt for key 'reused-key-unprepared-p3'), then enable measurement catalog without family so B is 'unprepared'.
+    const startedA = await conflictGraph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: conflictGraph.sessions.A!,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 'reused-key-unprepared-p3',
+    })
+    expect(startedA).toMatchObject({ status: 'in_progress' })
+
+    await conflictGraph.t.run(async (ctx) => {
+      await ctx.db.insert('learnAssessmentCatalogs', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: measNow - 10_000,
+        catalogRevision: 1,
+        instrumentationEpoch: 'synthetic.epoch.v1',
+        historyCompleteness: 'prospective_complete',
+        historyBasisVersion: 'synthetic.history.v1',
+        historyCoverageWatermark: 'synthetic.coverage.v1',
+        measurementCapability: { enabled: true },
+      })
+    })
+    await expect(conflictGraph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: conflictGraph.sessions.B!,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 'reused-key-unprepared-p3',
+    })).rejects.toThrow('Idempotency key was already used for a different request')
+  })
+
+  test('fails closed when calibration proof has zero evidence links or when compact Brief is paired with standard treatment or mismatched duration (Stage B P2-2)', async () => {
+    enablePhaseD(true)
+
+    // Case 1: Calibration proof with zero learnResponseEvidenceLinks (and no sourceSnapshotIdsJson) fails closed!
+    const zeroLinkGraph = await seedGraph({
+      objectiveNames: ['A', 'B', 'C'],
+      edges: [],
+      estimatedMinutes: { A: 90, B: 60, C: 60 },
+      sessionConfigs: {
+        A: {
+          scheduledStartAt: BASE_NOW - 60_000,
+          scheduledEndAt: BASE_NOW + 14 * 60_000,
+          effectiveDurationMinutes: 15,
+          originalEstimatedMinutes: 90,
+          workloadTreatment: 'calibration_compact',
+        },
+        B: { scheduledStartAt: BASE_NOW + 4 * 60 * 60_000, scheduledEndAt: BASE_NOW + 5 * 60 * 60_000 },
+        C: { scheduledStartAt: BASE_NOW + 6 * 60 * 60_000, scheduledEndAt: BASE_NOW + 7 * 60 * 60_000 },
+      },
+    })
+    const zeroLinkCal = await seedValidCalibrationCredit(zeroLinkGraph, 'A', { acceptedAt: BASE_NOW - 12 * 60 * 60_000 })
+    await zeroLinkGraph.t.run(async (ctx) => {
+      await ctx.db.patch(zeroLinkGraph.sessions.A!, {
+        workloadProofAttemptId: zeroLinkCal.attemptId,
+        workloadExpiresAt: zeroLinkCal.expiresAt,
+      })
+      await ctx.db.patch(zeroLinkCal.attemptId, { sourceSnapshotIdsJson: undefined })
+      const links = await ctx.db.query('learnResponseEvidenceLinks')
+        .withIndex('by_userId_and_submissionId', q => q.eq('userId', OWNER.tokenIdentifier).eq('submissionId', zeroLinkCal.responseId))
+        .collect()
+      for (const link of links) {
+        await ctx.db.delete(link._id)
+      }
+    })
+    expect(await zeroLinkGraph.owner.query(api.learnV2Today.getToday, {})).toMatchObject({
+      status: 'blocked',
+      code: 'compact_workload_invalid',
+      reasonCodes: expect.arrayContaining(['calibration_evidence_or_rubric_changed']),
+      canRetryGeneration: false,
+    })
+    expect(await zeroLinkGraph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: zeroLinkGraph.sessions.A!,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 'stage-b-p2-2-zero-links',
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'compact_workload_invalid',
+      reasonCodes: expect.arrayContaining(['calibration_evidence_or_rubric_changed']),
+      canRetryGeneration: false,
+    })
+
+    // Case 2: Valid calibration proof + compact Brief paired with a standard 30-min session OR mismatched duration fails closed with compact_workload_not_qualified!
+    const mismatchGraph = await seedGraph({
+      objectiveNames: ['A', 'B', 'C'],
+      edges: [],
+      estimatedMinutes: { A: 90, B: 60, C: 60 },
+      sessionConfigs: {
+        A: {
+          scheduledStartAt: BASE_NOW - 60_000,
+          scheduledEndAt: BASE_NOW + 29 * 60_000,
+          effectiveDurationMinutes: 30,
+          originalEstimatedMinutes: 90,
+          workloadTreatment: 'standard',
+          contentVersion: 'learn-v2.session-content.v2',
+        },
+        B: { scheduledStartAt: BASE_NOW + 4 * 60 * 60_000, scheduledEndAt: BASE_NOW + 5 * 60 * 60_000 },
+        C: { scheduledStartAt: BASE_NOW + 6 * 60 * 60_000, scheduledEndAt: BASE_NOW + 7 * 60 * 60_000 },
+      },
+    })
+    const mismatchCal = await seedValidCalibrationCredit(mismatchGraph, 'A', { acceptedAt: BASE_NOW - 12 * 60 * 60_000 })
+    await mismatchGraph.t.run(async (ctx) => {
+      const watermark = await computeScopedHistoryWatermarkForOwner(ctx, OWNER.tokenIdentifier, {
+        learningVoidId: mismatchGraph.learningVoidId,
+        blueprintRevisionId: mismatchGraph.blueprintRevisionId,
+        studyPlanRevisionId: mismatchGraph.studyPlanRevisionId,
+        studySessionId: mismatchGraph.sessions.A!,
+        primaryObjectiveId: mismatchGraph.objectives.A!,
+      })
+      const excerpt = (await ctx.db.get(mismatchGraph.sourceExcerptId))!
+      const excerptDigest = sha256LearnDigest({ excerptId: excerpt._id, locator: excerpt.locator, excerpt: excerpt.excerpt ?? null })
+      const recorded = await recordLearnerBriefSnapshot(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: mismatchGraph.learningVoidId,
+        blueprintRevisionId: mismatchGraph.blueprintRevisionId,
+        studyPlanRevisionId: mismatchGraph.studyPlanRevisionId,
+        studySessionId: mismatchGraph.sessions.A!,
+        primaryObjectiveId: mismatchGraph.objectives.A!,
+        sessionContentId: mismatchGraph.contents.A!.contentId,
+        asOfUtcMs: BASE_NOW,
+        purpose: 'first_lesson',
+        followUpReason: 'none',
+        workload: 'calibration_compact',
+        effectiveScheduledMinutes: 15,
+        calibrationProofAttemptId: mismatchCal.attemptId,
+        retrievalStatus: 'not_applicable_no_prior_teaching',
+        staleContext: false,
+        measurementContextWithheld: false,
+        catalogRevision: watermark.catalogRevision,
+        historyCoverageWatermark: watermark.historyCoverageWatermark,
+        selectedPins: {
+          sourceSnapshotPins: [{
+            sourceSnapshotId: mismatchGraph.sourceSnapshotId,
+            sourceSnapshotRevision: 1,
+            sourceRecordRevision: 1,
+            excerptId: mismatchGraph.sourceExcerptId,
+            excerptDigest,
+          }],
+          observationSubmissionIds: [],
+          priorContentPins: [],
+          preferencePins: [],
+          omissions: [],
+        },
+        commandIntentDigest: sha256LearnDigest({ intent: 'compact-brief-mismatch' }),
+        briefDigest: sha256LearnDigest({ version: LEARN_V2_LEARNER_BRIEF_VERSION, workload: 'calibration_compact' }),
+        executionInputDigest: sha256LearnDigest({ exec: 'compact-brief-mismatch' }),
+        now: BASE_NOW,
+      })
+      await ctx.db.patch(mismatchGraph.sessions.A!, {
+        activeBriefSnapshotId: recorded.briefSnapshotId,
+        workloadProofAttemptId: mismatchCal.attemptId,
+        workloadExpiresAt: mismatchCal.expiresAt,
+      })
+      await ctx.db.patch(mismatchGraph.contents.A!.contentId, {
+        briefSnapshotId: recorded.briefSnapshotId,
+      })
+    })
+
+    // 2a. Standard treatment + 30-min session paired with compact Brief -> blocked!
+    expect(await mismatchGraph.owner.query(api.learnV2Today.getToday, {})).toMatchObject({
+      status: 'blocked',
+      code: 'compact_workload_invalid',
+      reasonCodes: expect.arrayContaining(['compact_workload_not_qualified']),
+      canRetryGeneration: false,
+    })
+    expect(await mismatchGraph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: mismatchGraph.sessions.A!,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 'stage-b-p2-2-standard-treatment-mismatch',
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'compact_workload_invalid',
+      reasonCodes: expect.arrayContaining(['compact_workload_not_qualified']),
+      canRetryGeneration: false,
+    })
+
+    // 2b. Compact treatment but mismatched 30-min duration (expected 15) -> still blocked!
+    await mismatchGraph.t.run(ctx =>
+      ctx.db.patch(mismatchGraph.sessions.A!, { workloadTreatment: 'calibration_compact' }),
+    )
+    expect(await mismatchGraph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: mismatchGraph.sessions.A!,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 'stage-b-p2-2-duration-mismatch',
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'compact_workload_invalid',
+      reasonCodes: expect.arrayContaining(['compact_workload_not_qualified']),
+      canRetryGeneration: false,
+    })
+
+    // 2c. Aligning session duration to 15 min -> admits cleanly!
+    await mismatchGraph.t.run(ctx =>
+      ctx.db.patch(mismatchGraph.sessions.A!, {
+        effectiveDurationMinutes: 15,
+        scheduledEndAt: BASE_NOW + 14 * 60_000,
+      }),
+    )
+    expect(await mismatchGraph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: mismatchGraph.sessions.A!,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 'stage-b-p2-2-aligned-compact-admits',
+    })).toMatchObject({ status: 'in_progress' })
   })
 })
