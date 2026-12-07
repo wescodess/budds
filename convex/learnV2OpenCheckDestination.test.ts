@@ -402,6 +402,49 @@ test('rejects D1-stamped, deleted-folder, archived-void, thread-mismatched, pilo
   expect(await pilotRow.t.run(ctx => resolveOpenCheckDestinationForOwner(ctx, HELP_OWNER.tokenIdentifier))).toBeNull()
 })
 
+test('excludes ended and rollback Canvas threads and does not let them mask a live Canvas check', async () => {
+  for (const lifecycle of ['ended', 'rollback'] as const) {
+    const s = await canvasOpenCheckFixture()
+    const liveHref = `/app/learn/void/${encodeURIComponent(s.threadId)}?check=${encodeURIComponent(s.delayedCheckId)}`
+
+    // Standalone ended/rollback thread -> omitted
+    await s.t.run(ctx => ctx.db.patch(s.threadId, { lifecycle }))
+    expect(await s.t.run(ctx => resolveOpenCheckDestinationForOwner(ctx, HELP_OWNER.tokenIdentifier))).toBeNull()
+
+    // Restore live thread and add an earlier-closing opportunity bound to a second ended/rollback thread
+    await s.t.run(async ctx => {
+      await ctx.db.patch(s.threadId, { lifecycle: 'active' })
+      const liveThread = (await ctx.db.get(s.threadId))!
+      const liveOpp = (await ctx.db.get(s.f.rows.learnAssessmentOpportunities))!
+      const { _id: _threadId, _creationTime: _threadCreation, ...threadFields } = liveThread
+      const deadThreadId = await ctx.db.insert('learningThreads', {
+        ...threadFields,
+        lifecycle,
+      })
+      const { _id: _oppId, _creationTime: _oppCreation, ...oppFields } = liveOpp
+      if (!('canvas' in oppFields.contextPins) || !oppFields.contextPins.canvas) {
+        throw new Error('Expected canvas contextPins on live opportunity')
+      }
+      await ctx.db.insert('learnAssessmentOpportunities', {
+        ...oppFields,
+        delayedCheckId: `chk_${lifecycle}_dead`,
+        closeAt: liveOpp.closeAt - 10_000,
+        contextPins: {
+          ...oppFields.contextPins,
+          canvas: {
+            ...oppFields.contextPins.canvas,
+            threadId: deadThreadId,
+          },
+        },
+      })
+    })
+    expect(await s.t.run(ctx => resolveOpenCheckDestinationForOwner(ctx, HELP_OWNER.tokenIdentifier))).toEqual({
+      href: liveHref,
+      topicLabel: LEARNER_SAFE_TOPIC,
+    })
+  }
+})
+
 test('catches real PrivacyReadBudgetExceeded and LearnAuthorityReadLimit errors (default Error.name) and returns null', async () => {
   const s = await canvasOpenCheckFixture()
   for (const budgetError of [new PrivacyReadBudgetExceeded('budget'), new LearnAuthorityReadLimit('limit')]) {

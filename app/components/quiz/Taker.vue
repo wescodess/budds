@@ -95,7 +95,10 @@ watch(
       hydrateFromAttempt()
       return
     }
-    if (state.value === 'results') return
+    if (state.value === 'results' || scoreSummary.value !== null) {
+      state.value = 'results'
+      return
+    }
     state.value = 'answering'
   },
   { immediate: true },

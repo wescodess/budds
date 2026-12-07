@@ -35,10 +35,12 @@ const { data: v2PlaybackData } = v2PlaybackQuery
 const readQueries = [overviewQuery, turnUrlQuery, v2PlaybackQuery]
 const readFailure = computed(() => readQueries.map(query => query.failure.value).find(Boolean) ?? null)
 const readBlocked = computed(() => Boolean(readFailure.value))
-const userSession = typeof useUserSession === 'function' ? useUserSession() : null
+const userSession = LEARN_MEASUREMENT_CAPABILITIES.responses && typeof useUserSession === 'function'
+  ? useUserSession()
+  : null
 const isAnonymousVisitor = computed(() => {
-  if (!userSession) return false
-  return !userSession.loggedIn?.value && !userSession.user?.value
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !userSession) return false
+  return userSession.loggedIn?.value !== true && !userSession.user?.value
 })
 function retryRead() {
   for (const query of readQueries) if (query.failure.value) void query.refresh?.()
@@ -272,7 +274,8 @@ const ringMiddleStyle = computed(() => ({
   <div
     v-else-if="loading"
     data-testid="public-audio-loading"
-    class="flex min-h-[60vh] flex-1 items-center justify-center p-6 text-muted-foreground"
+    class="flex min-h-[60vh] flex-1 items-center justify-center text-muted-foreground"
+    :class="LEARN_MEASUREMENT_CAPABILITIES.responses ? 'p-6' : undefined"
   >
     <LearnTeachingLoadingState
       v-if="LEARN_MEASUREMENT_CAPABILITIES.responses"

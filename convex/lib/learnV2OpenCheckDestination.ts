@@ -108,6 +108,7 @@ export async function resolveOpenCheckDestinationForOwner(
         !thread
         || thread.userId !== userId
         || thread.deletionStartedAt !== undefined
+        || ['ended', 'rollback'].includes(thread.lifecycle)
         || thread.authorityKind !== 'v2_mission'
         || thread.learningVoidId !== row.learningVoidId
       ) {

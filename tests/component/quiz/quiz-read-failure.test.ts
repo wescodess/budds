@@ -361,6 +361,13 @@ describe('quiz teaching-read failures', () => {
     expect(wrapper.find('[data-testid="quiz-taker-loading"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('Loading quiz…')
     expect(wrapper.text()).not.toContain('Quiz not found')
+
+    // Once retry succeeds, the prior results summary returns instead of resetting to answering mode
+    teachingData.value = quiz
+    await flushPromises()
+    expect(wrapper.text()).toContain('Your score')
+    expect(wrapper.find('[data-testid="quiz-taker-retake"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="quiz-submit-button"]').exists()).toBe(false)
   })
 
 })

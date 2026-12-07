@@ -111,9 +111,9 @@ describe('audio teaching read failures with responses on', () => {
       const paused = wrapper.get('[data-testid="audio-read-paused"]')
       expect(paused.text()).toContain('This audio overview isn’t available right now')
       expect(paused.text()).not.toContain('Paused while your check is open')
-      expect(paused.text()).not.toContain('Open check')
+      expect(paused.text()).not.toContain('Go to your check')
       expect(paused.text()).not.toContain('Open Today')
-      expect(paused.find('[data-testid="open-check-action-primary"]').exists()).toBe(false)
+      expect(paused.find('[data-testid="open-check-action-check"]').exists()).toBe(false)
       expect(paused.find('[data-testid="open-check-action-today"]').exists()).toBe(false)
     })
 

@@ -99,5 +99,21 @@ describe('audio reads while responses are off match dev', () => {
       expect(wrapper.find('[data-testid="audio-read-error"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="audio-read-paused"]').exists()).toBe(false)
     })
+
+    it('keeps capability-off parity on PublicAudioShell: skips useUserSession and matches dev loading container classes', async () => {
+      const useUserSessionSpy = vi.fn(() => ({ loggedIn: ref(false), user: ref(null) }))
+      vi.stubGlobal('useUserSession', useUserSessionSpy)
+      queries = Object.fromEntries(names.map(name => [name, { data: ref(undefined), error: ref(null) }]))
+      vi.stubGlobal('useConvexQuery', (reference: unknown) => queries[getFunctionName(reference as never)] ?? { data: ref(undefined), error: ref(null) })
+
+      const Component = (await import('~/components/audio-overview/PublicAudioShell.vue')).default
+      const wrapper = mount(Component, { props: { token: 'share-token' } })
+      await flushPromises()
+
+      expect(useUserSessionSpy).not.toHaveBeenCalled()
+      const loading = wrapper.get('[data-testid="public-audio-loading"]')
+      expect(loading.classes()).not.toContain('p-6')
+      expect(loading.find('p').text()).toBe('Loading audio overview…')
+    })
   })
 })

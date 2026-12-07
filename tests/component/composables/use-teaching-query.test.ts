@@ -300,7 +300,7 @@ describe('useTeachingQuery', () => {
     expect(read.pending.value).toBe(false)
     expect(read.status.value).toBe('success')
 
-    subscriptions[0]!.onError(deliveryRequired('mid-session'))
+    subscriptions[0]!.onError(deliveryRequired())
     await nextTick()
     expect(read.data.value).toBeNull()
     expect(read.pending.value).toBe(true)
