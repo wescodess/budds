@@ -195,6 +195,7 @@ export function classifyOpportunityTerminality(
 
   const hasSealed = value.hasSealedSubmission === true
     || ['submitted_sealed', 'scoring_pending', 'retryable_failure', 'reconciliation_required'].includes(value.phase)
+    || (value.scoringState !== undefined && value.scoringState !== 'not_submitted')
 
   if (value.scoringState && NON_TERMINAL_SCORING_SET.has(value.scoringState)) {
     reasons.push(`scoring_${value.scoringState}`)
@@ -494,6 +495,16 @@ export function deriveApplicationAssistance(
   })
   const assistingDeliveryRefs = preSealAssistingEvents.map(event => event.deliveryRef)
 
+  // Missing legacy fields or unknown policy always remain unknown, never unassisted.
+  const missingLegacyFlags = value.policyVersion === LEARN_V2_ASSISTANCE_LEGACY_POLICY_VERSION
+    && value.legacySessionHelpFlags === null
+  // Legacy session-wide v1 policy preserves legacy session-wide help flags without upgrading or reinterpreting.
+  const legacySessionAssisted = value.policyVersion === LEARN_V2_ASSISTANCE_LEGACY_POLICY_VERSION
+    && value.legacySessionHelpFlags !== null
+    && (value.legacySessionHelpFlags.substantiveHintUsedAt !== null
+      || value.legacySessionHelpFlags.answerRevealedAt !== null)
+  const deliveredAssistance = assistingDeliveryRefs.length > 0 || legacySessionAssisted
+
   if (value.phase === 'invalid') {
     return learnDerivedApplicationAssistanceSchema.parse({
       policyVersion: value.policyVersion,
@@ -516,9 +527,9 @@ export function deriveApplicationAssistance(
     return learnDerivedApplicationAssistanceSchema.parse({
       policyVersion: value.policyVersion,
       classification: 'abandoned_preserved',
-      assistanceState: !value.historyComplete || value.policyVersion === 'unknown'
+      assistanceState: !value.historyComplete || value.policyVersion === 'unknown' || missingLegacyFlags
         ? 'unknown'
-        : assistingDeliveryRefs.length > 0 ? 'assisted' : 'unassisted',
+        : deliveredAssistance ? 'assisted' : 'unassisted',
       independentCreditEligible: false,
       guidedCreditEligible: false,
       measurementEligible: false,
@@ -572,9 +583,9 @@ export function deriveApplicationAssistance(
     return learnDerivedApplicationAssistanceSchema.parse({
       policyVersion: value.policyVersion,
       classification: 'ineligible_unknown',
-      assistanceState: !value.historyComplete || value.policyVersion === 'unknown'
+      assistanceState: !value.historyComplete || value.policyVersion === 'unknown' || missingLegacyFlags
         ? 'unknown'
-        : assistingDeliveryRefs.length > 0 ? 'assisted' : 'unassisted',
+        : deliveredAssistance ? 'assisted' : 'unassisted',
       independentCreditEligible: false,
       guidedCreditEligible: false,
       measurementEligible: false,
@@ -588,9 +599,6 @@ export function deriveApplicationAssistance(
     })
   }
 
-  // Missing legacy fields or unknown policy always remain unknown, never unassisted.
-  const missingLegacyFlags = value.policyVersion === LEARN_V2_ASSISTANCE_LEGACY_POLICY_VERSION
-    && value.legacySessionHelpFlags === null
   if (!value.historyComplete || value.policyVersion === 'unknown' || missingLegacyFlags) {
     return learnDerivedApplicationAssistanceSchema.parse({
       policyVersion: value.policyVersion,
@@ -616,14 +624,6 @@ export function deriveApplicationAssistance(
   const isTestOnly = value.opportunityPurpose === 'retained_transfer'
     || value.opportunityPurpose === 'measurement_cold'
     || value.opportunityPurpose === 'measurement_delayed'
-
-  // Legacy session-wide v1 policy preserves legacy session-wide help flags without upgrading or reinterpreting.
-  const legacySessionAssisted = value.policyVersion === LEARN_V2_ASSISTANCE_LEGACY_POLICY_VERSION
-    && value.legacySessionHelpFlags !== null
-    && (value.legacySessionHelpFlags.substantiveHintUsedAt !== null
-      || value.legacySessionHelpFlags.answerRevealedAt !== null)
-
-  const deliveredAssistance = assistingDeliveryRefs.length > 0 || legacySessionAssisted
 
   if (isTestOnly) {
     if (deliveredAssistance) {

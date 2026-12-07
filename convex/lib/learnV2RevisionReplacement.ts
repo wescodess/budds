@@ -160,7 +160,10 @@ function assertTeachingEpochPinMatchesParent(
   parentRef: LearnTeachingExecutionRef | undefined,
   label: string,
 ) {
-  if (!pin || !parentRef) return
+  if (!parentRef) return
+  if (!pin) {
+    throw new Error(`${label} requires a matching teachingEpochPin for parent teachingExecutionRef`)
+  }
   if (
     pin.version !== parentRef.version
     || pin.kind !== parentRef.kind
@@ -428,7 +431,7 @@ export async function registerProtectedWorkLink(
     assertTeachingEpochPinMatchesParent(input.teachingEpochPin, planRevision.teachingExecutionRef, 'Protected work study plan revision')
   }
   if (input.studySessionId) {
-    const { planRevision } = await requireScopedStudySession(
+    const { session, planRevision } = await requireScopedStudySession(
       ctx,
       input.userId,
       input.learningVoidId,
@@ -440,6 +443,7 @@ export async function registerProtectedWorkLink(
         blueprintRevisionId: input.blueprintRevisionId,
       },
     )
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, session.teachingExecutionRef, 'Protected work study session')
     assertTeachingEpochPinMatchesParent(input.teachingEpochPin, planRevision.teachingExecutionRef, 'Protected work session plan revision')
   }
   if (input.assessmentOpportunityId) {
@@ -474,8 +478,12 @@ export async function registerProtectedWorkLink(
       || scoringJob.userId !== input.userId
       || scoringJob.learningVoidId !== input.learningVoidId
       || (scoringJob.blueprintRevisionId !== undefined && scoringJob.blueprintRevisionId !== input.blueprintRevisionId)
+      || (input.studyPlanRevisionId !== undefined && scoringJob.studyPlanRevisionId !== undefined && scoringJob.studyPlanRevisionId !== input.studyPlanRevisionId)
+      || (input.studySessionId !== undefined && scoringJob.studySessionId !== undefined && scoringJob.studySessionId !== input.studySessionId)
+      || (input.assessmentOpportunityId !== undefined && scoringJob.assessmentOpportunityId !== undefined && scoringJob.assessmentOpportunityId !== input.assessmentOpportunityId)
+      || (input.submissionId !== undefined && scoringJob.submissionId !== undefined && scoringJob.submissionId !== input.submissionId)
     ) {
-      throw new Error('Protected work scoring job does not belong to the scoped Learning Void')
+      throw new Error('Protected work scoring job does not match the scoped Learning Void work references')
     }
     assertTeachingEpochPinMatchesParent(input.teachingEpochPin, scoringJob.teachingExecutionRef, 'Protected work scoring job')
   }
@@ -618,10 +626,17 @@ export async function registerEarnedObligation(
       'Earned obligation',
       { blueprintRevisionId: input.blueprintRevisionId, objectiveId: input.objectiveId },
     )
+    if (
+      input.assignmentId !== undefined
+      && opportunity.assignmentId !== undefined
+      && opportunity.assignmentId !== input.assignmentId
+    ) {
+      throw new Error('Earned obligation assessment opportunity does not match the scoped assignment')
+    }
     assertTeachingEpochPinMatchesParent(input.teachingEpochPin, opportunity.teachingExecutionRef, 'Earned obligation assessment opportunity')
   }
   if (input.studySessionId) {
-    const { planRevision } = await requireScopedStudySession(
+    const { session, planRevision } = await requireScopedStudySession(
       ctx,
       input.userId,
       input.learningVoidId,
@@ -632,6 +647,7 @@ export async function registerEarnedObligation(
         blueprintRevisionId: input.blueprintRevisionId,
       },
     )
+    assertTeachingEpochPinMatchesParent(input.teachingEpochPin, session.teachingExecutionRef, 'Earned obligation study session')
     assertTeachingEpochPinMatchesParent(input.teachingEpochPin, planRevision.teachingExecutionRef, 'Earned obligation session plan revision')
   }
   const { guardRevision } = await bumpVoidReplacementGuardRevision(ctx, {
@@ -696,7 +712,7 @@ export async function materializeEarnedObligation(
     assertTeachingEpochPinMatchesParent(obligation.teachingEpochPin, opportunity.teachingExecutionRef, 'Materialized earned obligation assessment opportunity')
   }
   if (input.studySessionId) {
-    const { planRevision } = await requireScopedStudySession(
+    const { session, planRevision } = await requireScopedStudySession(
       ctx,
       input.userId,
       obligation.learningVoidId,
@@ -707,6 +723,7 @@ export async function materializeEarnedObligation(
         blueprintRevisionId: obligation.blueprintRevisionId,
       },
     )
+    assertTeachingEpochPinMatchesParent(obligation.teachingEpochPin, session.teachingExecutionRef, 'Materialized earned obligation study session')
     assertTeachingEpochPinMatchesParent(obligation.teachingEpochPin, planRevision.teachingExecutionRef, 'Materialized earned obligation session plan revision')
   }
   const { guardRevision } = await bumpVoidReplacementGuardRevision(ctx, {
@@ -825,7 +842,7 @@ export async function recordReadinessAdmissionSnapshot(
   ) {
     throw new Error('Readiness admission snapshot primary objective does not belong to the scoped blueprint revision')
   }
-  await requireScopedStudySession(
+  const { session: studySession } = await requireScopedStudySession(
     ctx,
     input.userId,
     input.snapshot.learningVoidId,
@@ -852,6 +869,7 @@ export async function recordReadinessAdmissionSnapshot(
   assertTeachingEpochPinMatchesParent(input.teachingEpochPin, learningVoid.teachingExecutionRef, 'Readiness admission snapshot Learning Void')
   assertTeachingEpochPinMatchesParent(input.teachingEpochPin, blueprintRevision.teachingExecutionRef, 'Readiness admission snapshot blueprint revision')
   assertTeachingEpochPinMatchesParent(input.teachingEpochPin, planRevision.teachingExecutionRef, 'Readiness admission snapshot plan revision')
+  assertTeachingEpochPinMatchesParent(input.teachingEpochPin, studySession.teachingExecutionRef, 'Readiness admission snapshot study session')
   assertTeachingEpochPinMatchesParent(input.teachingEpochPin, sessionContent.teachingExecutionRef, 'Readiness admission snapshot session content')
 
   for (const ancestor of input.snapshot.observedAncestors) {
@@ -885,9 +903,14 @@ export async function recordReadinessAdmissionSnapshot(
     const effectiveSourceStatus = sourceSnapshot.effectiveStatus ?? sourceSnapshot.status
     if (
       parsed.evidenceStatus === 'available'
-      && (sourceSnapshot.evidencePurgedAt !== undefined || effectiveSourceStatus !== 'user_accepted')
+      && (
+        sourceSnapshot.evidencePurgedAt !== undefined
+        || effectiveSourceStatus !== 'user_accepted'
+        || sourceSnapshot.rightsStatus === 'prohibited'
+        || sourceSnapshot.conflictStatus === 'unresolved'
+      )
     ) {
-      throw new Error('Readiness admission snapshot cannot mark purged or unaccepted source evidence as available')
+      throw new Error('Readiness admission snapshot cannot mark purged, unaccepted, prohibited, or conflicted source evidence as available')
     }
     if (!sourceSnapshot.hasReadinessSnapshots) {
       await ctx.db.patch(sourceSnapshot._id, { hasReadinessSnapshots: true })

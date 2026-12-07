@@ -5,6 +5,7 @@ import { api, internal } from './_generated/api'
 import { ConvexError, type GenericValidator } from 'convex/values'
 import schema from './schema'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { LEARN_V2_MASTERY_TRANSITION_VERSION } from '../shared/learn-v2-mastery'
 import {
   LEARN_V2_MASTERY_TRANSITION_V2_VERSION,
@@ -22,6 +23,7 @@ import {
   LEARN_V2_REVISION_REPLACEMENT_VERSION,
 } from '../shared/learn-v2-progression-storage-manifest'
 import {
+  masteryScopeKey,
   readScopedMasteryReadinessRecord,
   transitionScopedMasteryRecord,
 } from './lib/learnV2MasteryScope'
@@ -441,7 +443,7 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
         historyAttemptId: forgedClearId,
         readinessAttemptAction: 'clear',
         transition: { state: 'independent', lastAttemptId: forgedClearId, lastAttemptAt: NOW + 2_000 },
-      })).rejects.toThrow(/cannot clear an existing readinessAttemptId/i)
+      })).rejects.toThrow(/cannot clear readinessAttemptId/i)
 
       await transitionScopedMasteryRecord(ctx, {
         userId: OWNER.tokenIdentifier,
@@ -556,6 +558,122 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
         transition: { state: 'independent' },
       })).rejects.toThrow(/does not authorize/i)
     })
+
+    // 4. Legacy v1 independent record without readinessAttemptId backfills from qualifying lastAttemptId on v2 preserve,
+    //    and clear on independent/retained throws unconditionally even when record.readinessAttemptId is undefined.
+    await t.run(async (ctx) => {
+      const legacyObjId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: g.blueprintRevisionId,
+        order: 1,
+        title: 'Legacy objective',
+      })
+      const legacyPassId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: g.blueprintRevisionId,
+        objectiveId: legacyObjId,
+        kind: 'independent_application',
+        attemptedAt: NOW + 5_000,
+        idempotencyKey: 'legacy-v1-pass',
+        serverScorePercent: 88,
+        usedHint: false,
+        usedReveal: false,
+        masteryStateBefore: 'unseen',
+        masteryStateAfter: 'independent',
+        masteryTransitionVersion: LEARN_V2_MASTERY_TRANSITION_VERSION,
+        masteryRecordRevision: 1,
+      })
+      const legacyScopeKey = await masteryScopeKey(OWNER.tokenIdentifier, g.blueprintRevisionId, legacyObjId)
+      await ctx.db.insert('masteryRecords', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: g.blueprintRevisionId,
+        objectiveId: legacyObjId,
+        scopeKey: legacyScopeKey,
+        state: 'independent',
+        recordRevision: 1,
+        lastAttemptId: legacyPassId,
+        lastAttemptAt: NOW + 5_000,
+        firstIndependentPassAt: NOW + 5_000,
+        firstIndependentLocalDate: '2026-11-06',
+        firstIndependentTimezone: 'America/Toronto',
+        updatedAt: NOW + 5_000,
+      })
+
+      // Unconditional clear guard rejects clear on qualifying state even while readinessAttemptId is undefined.
+      const clearOnLegacyId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: g.blueprintRevisionId,
+        objectiveId: legacyObjId,
+        kind: 'independent_application',
+        attemptedAt: NOW + 5_500,
+        idempotencyKey: 'legacy-v1-forged-clear',
+        serverScorePercent: 50,
+        usedHint: true,
+        usedReveal: false,
+        masteryStateBefore: 'independent',
+        masteryStateAfter: 'independent',
+        masteryTransitionV2: {
+          version: LEARN_V2_MASTERY_TRANSITION_V2_VERSION,
+          event: 'assisted_application_fail',
+          reason: 'assisted_mastery_preserved',
+          readinessAttemptAction: 'clear',
+          revokesReadiness: false,
+        },
+        masteryRecordRevision: 2,
+      })
+      await expect(transitionScopedMasteryRecord(ctx, {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: g.blueprintRevisionId,
+        objectiveId: legacyObjId,
+        historyAttemptId: clearOnLegacyId,
+        readinessAttemptAction: 'clear',
+        transition: { state: 'independent', lastAttemptId: clearOnLegacyId, lastAttemptAt: NOW + 5_500 },
+      })).rejects.toThrow(/cannot clear readinessAttemptId while remaining in a qualifying mastery state/i)
+
+      // V2 assisted_application_fail (preserve) backfills readinessAttemptId from legacy qualifying lastAttemptId.
+      const assistedFailId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: g.blueprintRevisionId,
+        objectiveId: legacyObjId,
+        kind: 'independent_application',
+        attemptedAt: NOW + 6_000,
+        idempotencyKey: 'legacy-v2-assisted-fail',
+        serverScorePercent: 50,
+        usedHint: true,
+        usedReveal: false,
+        masteryStateBefore: 'independent',
+        masteryStateAfter: 'independent',
+        masteryTransitionV2: {
+          version: LEARN_V2_MASTERY_TRANSITION_V2_VERSION,
+          event: 'assisted_application_fail',
+          reason: 'assisted_mastery_preserved',
+          readinessAttemptAction: 'preserve',
+          revokesReadiness: false,
+        },
+        masteryRecordRevision: 2,
+      })
+      await expect(transitionScopedMasteryRecord(ctx, {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: g.blueprintRevisionId,
+        objectiveId: legacyObjId,
+        historyAttemptId: assistedFailId,
+        readinessAttemptAction: 'preserve',
+        transition: { state: 'independent', lastAttemptId: assistedFailId, lastAttemptAt: NOW + 6_000, readinessAttemptId: undefined },
+      })).rejects.toThrow(/cannot clear readinessAttemptId while preserving/i)
+
+      await transitionScopedMasteryRecord(ctx, {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: g.blueprintRevisionId,
+        objectiveId: legacyObjId,
+        historyAttemptId: assistedFailId,
+        transition: { state: 'independent', lastAttemptId: assistedFailId, lastAttemptAt: NOW + 6_000 },
+      })
+      const backfilled = await readScopedMasteryReadinessRecord(ctx, OWNER.tokenIdentifier, g.blueprintRevisionId, legacyObjId)
+      expect(backfilled.proofSource).toBe('readiness_pointer')
+      expect(backfilled.record?.readinessAttemptId).toBe(legacyPassId)
+      expect(backfilled.proofAttempt?._id).toBe(legacyPassId)
+      expect(backfilled.record?.lastAttemptId).toBe(assistedFailId)
+    })
   })
 
   test('revision replacement guard enforces indexed protected-work, earned obligations, overflow fail-closed, cross-Void lineage checks, and idempotent handoff receipts', async () => {
@@ -666,6 +784,38 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
         now: NOW + 50,
       })).rejects.toThrow(/teachingEpochPin does not match parent/i)
 
+      // Unpinned write under a treatment-stamped parent is rejected (cannot strip epoch isolation).
+      await expect(registerProtectedWorkLink(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: g.learningVoidId,
+        blueprintRevisionId: g.blueprintRevisionId,
+        workKind: 'admitted_session',
+        now: NOW + 50,
+      })).rejects.toThrow(/requires a matching teachingEpochPin/i)
+
+      // A study session stamped with a mismatched teachingExecutionRef is rejected across protected-work and snapshot writes.
+      await ctx.db.patch(g.studySessionId, { teachingExecutionRef: mismatchedEpoch })
+      await expect(registerProtectedWorkLink(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: g.learningVoidId,
+        blueprintRevisionId: g.blueprintRevisionId,
+        studySessionId: g.studySessionId,
+        workKind: 'admitted_session',
+        teachingEpochPin: EPOCH_PIN,
+        now: NOW + 55,
+      })).rejects.toThrow(/study session teachingEpochPin does not match parent/i)
+      await expect(registerEarnedObligation(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: g.learningVoidId,
+        blueprintRevisionId: g.blueprintRevisionId,
+        objectiveId: g.objectiveId,
+        studySessionId: g.studySessionId,
+        obligationKind: 'retained_check',
+        teachingEpochPin: EPOCH_PIN,
+        now: NOW + 55,
+      })).rejects.toThrow(/study session teachingEpochPin does not match parent/i)
+      await ctx.db.patch(g.studySessionId, { teachingExecutionRef: EPOCH_PIN })
+
       // Active protected work blocks BOTH plan_reflow and blueprint_replacement.
       const work = await registerProtectedWorkLink(ctx, {
         userId: OWNER.tokenIdentifier,
@@ -754,6 +904,15 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
         studySessionId: other.studySessionId,
         now: NOW + 350,
       })).rejects.toThrow(/does not belong to the owned Learning Void/i)
+
+      await ctx.db.patch(g.studySessionId, { teachingExecutionRef: mismatchedEpoch })
+      await expect(materializeEarnedObligation(ctx, {
+        userId: OWNER.tokenIdentifier,
+        obligationId: obligation.obligationId,
+        studySessionId: g.studySessionId,
+        now: NOW + 360,
+      })).rejects.toThrow(/study session teachingEpochPin does not match parent/i)
+      await ctx.db.patch(g.studySessionId, { teachingExecutionRef: EPOCH_PIN })
 
       await materializeEarnedObligation(ctx, {
         userId: OWNER.tokenIdentifier,
@@ -863,8 +1022,83 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
         },
         teachingEpochPin: EPOCH_PIN,
         now: NOW + 576,
-      })).rejects.toThrow(/purged or unaccepted source evidence/i)
+      })).rejects.toThrow(/purged, unaccepted, prohibited, or conflicted source evidence/i)
       await ctx.db.patch(g.sourceSnapshotId, { evidencePurgedAt: undefined })
+
+      // Rights-prohibited and conflict-unresolved source snapshots also cannot be admitted as available.
+      await ctx.db.patch(g.sourceSnapshotId, { rightsStatus: 'prohibited' })
+      await expect(recordReadinessAdmissionSnapshot(ctx, {
+        userId: OWNER.tokenIdentifier,
+        snapshot: {
+          version: LEARN_V2_READINESS_SNAPSHOT_VERSION,
+          predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+          learningVoidId: g.learningVoidId,
+          blueprintRevisionId: g.blueprintRevisionId,
+          blueprintRecordRevision: 1,
+          studyPlanRevisionId: g.studyPlanRevisionId,
+          studySessionId: g.studySessionId,
+          primaryObjectiveId: g.objectiveId,
+          sessionContentId: g.sessionContentId,
+          contentRevision: 1,
+          graphDigest: DIGEST_B,
+          observedAncestors: [],
+          sourceSnapshotIds: [g.sourceSnapshotId],
+          evidenceStatus: 'available',
+          admittedAt: NOW + 576,
+        },
+        teachingEpochPin: EPOCH_PIN,
+        now: NOW + 576,
+      })).rejects.toThrow(/purged, unaccepted, prohibited, or conflicted source evidence/i)
+      await ctx.db.patch(g.sourceSnapshotId, { rightsStatus: 'permitted', conflictStatus: 'unresolved' })
+      await expect(recordReadinessAdmissionSnapshot(ctx, {
+        userId: OWNER.tokenIdentifier,
+        snapshot: {
+          version: LEARN_V2_READINESS_SNAPSHOT_VERSION,
+          predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+          learningVoidId: g.learningVoidId,
+          blueprintRevisionId: g.blueprintRevisionId,
+          blueprintRecordRevision: 1,
+          studyPlanRevisionId: g.studyPlanRevisionId,
+          studySessionId: g.studySessionId,
+          primaryObjectiveId: g.objectiveId,
+          sessionContentId: g.sessionContentId,
+          contentRevision: 1,
+          graphDigest: DIGEST_B,
+          observedAncestors: [],
+          sourceSnapshotIds: [g.sourceSnapshotId],
+          evidenceStatus: 'available',
+          admittedAt: NOW + 576,
+        },
+        teachingEpochPin: EPOCH_PIN,
+        now: NOW + 576,
+      })).rejects.toThrow(/purged, unaccepted, prohibited, or conflicted source evidence/i)
+      await ctx.db.patch(g.sourceSnapshotId, { conflictStatus: 'clear' })
+
+      // Readiness admission snapshot also rejects a session with a mismatched teachingExecutionRef.
+      await ctx.db.patch(g.studySessionId, { teachingExecutionRef: mismatchedEpoch })
+      await expect(recordReadinessAdmissionSnapshot(ctx, {
+        userId: OWNER.tokenIdentifier,
+        snapshot: {
+          version: LEARN_V2_READINESS_SNAPSHOT_VERSION,
+          predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
+          learningVoidId: g.learningVoidId,
+          blueprintRevisionId: g.blueprintRevisionId,
+          blueprintRecordRevision: 1,
+          studyPlanRevisionId: g.studyPlanRevisionId,
+          studySessionId: g.studySessionId,
+          primaryObjectiveId: g.objectiveId,
+          sessionContentId: g.sessionContentId,
+          contentRevision: 1,
+          graphDigest: DIGEST_B,
+          observedAncestors: [],
+          sourceSnapshotIds: [g.sourceSnapshotId],
+          evidenceStatus: 'available',
+          admittedAt: NOW + 576,
+        },
+        teachingEpochPin: EPOCH_PIN,
+        now: NOW + 576,
+      })).rejects.toThrow(/study session teachingEpochPin does not match parent/i)
+      await ctx.db.patch(g.studySessionId, { teachingExecutionRef: EPOCH_PIN })
 
       const foreignProofAttemptId = await ctx.db.insert('masteryAttempts', {
         userId: OWNER.tokenIdentifier,
@@ -959,6 +1193,118 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
       })
       expect(overflow.status).toBe('blocked')
       expect(overflow.reasonCodes).toContain('protected_work_tracking_overflow')
+    })
+  })
+
+  test('enforces same-Void sibling foreign-key agreement for scoring jobs and assignment-scoped opportunities', async () => {
+    const t = convexTest(schema, modules)
+    await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, OWNER.tokenIdentifier)
+      const secondPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanId: m.studyPlanId,
+        learningVoidId: m.learningVoidId,
+        blueprintRevisionId: m.scope.blueprintRevisionId,
+        revision: 2,
+        recordRevision: 1,
+        status: 'draft',
+        createdAt: NOW,
+      })
+      const secondSessionId = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: secondPlanRevisionId,
+        primaryObjectiveId: m.scope.objectiveId,
+        status: 'ready',
+        revision: 1,
+        scheduledStartAt: NOW + 1_000,
+      })
+      const jobDoc = await ctx.db.insert('learnJobs', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: m.learningVoidId,
+        blueprintRevisionId: m.scope.blueprintRevisionId,
+        studyPlanRevisionId: m.studyPlanRevisionId,
+        studySessionId: m.studySessionId,
+        assessmentOpportunityId: m.rows.learnAssessmentOpportunities,
+        submissionId: m.rows.learnResponses,
+        type: 'score_submission',
+        status: 'queued',
+        revision: 1,
+        idempotencyKey: 'sibling-fk-scoring-job',
+      })
+
+      // Same-Void scoringJobId whose studyPlanRevisionId, studySessionId, or assessmentOpportunityId disagrees with input is rejected.
+      await expect(registerProtectedWorkLink(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: m.learningVoidId,
+        blueprintRevisionId: m.scope.blueprintRevisionId,
+        studyPlanRevisionId: secondPlanRevisionId,
+        studySessionId: secondSessionId,
+        scoringJobId: jobDoc,
+        workKind: 'sealed_submission',
+        now: NOW + 100,
+      })).rejects.toThrow(/scoring job does not match/i)
+
+      const existingOpportunity = (await ctx.db.get(m.rows.learnAssessmentOpportunities))!
+      const { _id: _omitOppId, _creationTime: _omitOppCreated, ...oppFields } = existingOpportunity
+      const secondOpportunityId = await ctx.db.insert('learnAssessmentOpportunities', {
+        ...oppFields,
+        delayedCheckId: 'fixture-opportunity-second',
+      })
+      await expect(registerProtectedWorkLink(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: m.learningVoidId,
+        blueprintRevisionId: m.scope.blueprintRevisionId,
+        assessmentOpportunityId: secondOpportunityId,
+        scoringJobId: jobDoc,
+        workKind: 'sealed_submission',
+        now: NOW + 105,
+      })).rejects.toThrow(/scoring job does not match/i)
+
+      // Matching sibling references succeed.
+      const matchedLink = await registerProtectedWorkLink(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: m.learningVoidId,
+        blueprintRevisionId: m.scope.blueprintRevisionId,
+        studyPlanRevisionId: m.studyPlanRevisionId,
+        studySessionId: m.studySessionId,
+        assessmentOpportunityId: m.rows.learnAssessmentOpportunities,
+        submissionId: m.rows.learnResponses,
+        scoringJobId: jobDoc,
+        workKind: 'sealed_submission',
+        now: NOW + 110,
+      })
+      expect(matchedLink.linkId).toBeDefined()
+
+      // Same-Void assignmentId that disagrees with opportunity.assignmentId is rejected.
+      const existingAssignment = (await ctx.db.get(m.rows.learnMeasurementAssignments))!
+      const { _id: _omitId, _creationTime: _omitCreated, ...assignmentFields } = existingAssignment
+      const secondAssignmentId = await ctx.db.insert('learnMeasurementAssignments', {
+        ...assignmentFields,
+        assignmentKey: 'episode-second',
+      })
+      await expect(registerEarnedObligation(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: m.learningVoidId,
+        blueprintRevisionId: m.scope.blueprintRevisionId,
+        objectiveId: m.scope.objectiveId,
+        assignmentId: secondAssignmentId,
+        assessmentOpportunityId: m.rows.learnAssessmentOpportunities,
+        obligationKind: 'measurement_day7',
+        now: NOW + 120,
+      })).rejects.toThrow(/assessment opportunity does not match the scoped assignment/i)
+
+      // Matching assignmentId + assessmentOpportunityId succeeds.
+      const matchedObligation = await registerEarnedObligation(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: m.learningVoidId,
+        blueprintRevisionId: m.scope.blueprintRevisionId,
+        objectiveId: m.scope.objectiveId,
+        assignmentId: m.rows.learnMeasurementAssignments,
+        assessmentOpportunityId: m.rows.learnAssessmentOpportunities,
+        obligationKind: 'measurement_day7',
+        now: NOW + 130,
+      })
+      expect(matchedObligation.obligationId).toBeDefined()
     })
   })
 

@@ -163,17 +163,30 @@ export async function transitionScopedMasteryRecord(
     if (!nextStateQualifies) {
       throw new Error('Cannot preserve readinessAttemptId on a non-qualifying mastery state')
     }
-    if ('readinessAttemptId' in input.transition && explicitReadinessId === undefined && record?.readinessAttemptId !== undefined) {
+    let existingPreservedId = record?.readinessAttemptId
+    if (existingPreservedId === undefined && record?.lastAttemptId !== undefined) {
+      const prior = await ctx.db.get(record.lastAttemptId)
+      if (
+        prior
+        && prior.userId === input.userId
+        && prior.blueprintRevisionId === input.blueprintRevisionId
+        && prior.objectiveId === input.objectiveId
+        && isQualifyingReadinessAttempt(prior)
+      ) {
+        existingPreservedId = prior._id
+      }
+    }
+    if ('readinessAttemptId' in input.transition && explicitReadinessId === undefined && existingPreservedId !== undefined) {
       throw new Error('Cannot clear readinessAttemptId while preserving a qualifying mastery state')
     }
-    if (explicitReadinessId !== undefined && explicitReadinessId !== record?.readinessAttemptId) {
+    if (explicitReadinessId !== undefined && explicitReadinessId !== existingPreservedId) {
       throw new Error('Preserved readinessAttemptId must match the existing scoped readiness pointer')
     }
-    resolvedReadinessAttemptId = record?.readinessAttemptId
+    resolvedReadinessAttemptId = existingPreservedId
   }
   else if (effectiveAction === 'clear') {
-    if (nextStateQualifies && record?.readinessAttemptId !== undefined) {
-      throw new Error('Cannot clear an existing readinessAttemptId while remaining in a qualifying mastery state')
+    if (nextStateQualifies) {
+      throw new Error('Cannot clear readinessAttemptId while remaining in a qualifying mastery state')
     }
     if (explicitReadinessId !== undefined) {
       throw new Error('Cannot set readinessAttemptId while clearing readiness')

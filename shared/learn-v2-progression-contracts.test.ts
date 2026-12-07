@@ -800,6 +800,33 @@ describe('D2 opportunity-scoped assistance, clean opening, and typed terminality
       reasonCodes: ['legacy_assistance_flags_missing'],
     })
 
+    // Legacy v1 early-return phases ('abandoned', 'cancelled', 'teaching', 'ready') honor missing/assisted legacy flags.
+    for (const phase of ['abandoned', 'cancelled', 'teaching', 'ready'] as const) {
+      expect(deriveApplicationAssistance({
+        policyVersion: LEARN_V2_ASSISTANCE_LEGACY_POLICY_VERSION,
+        opportunityPurpose: 'independent_application',
+        phase,
+        caseNovelty: 'distinct_unexposed',
+        historyComplete: true,
+        legacySessionHelpFlags: null,
+      }), `legacy missing flags in ${phase}`).toMatchObject({
+        assistanceState: 'unknown',
+        independentCreditEligible: false,
+      })
+
+      expect(deriveApplicationAssistance({
+        policyVersion: LEARN_V2_ASSISTANCE_LEGACY_POLICY_VERSION,
+        opportunityPurpose: 'independent_application',
+        phase,
+        caseNovelty: 'distinct_unexposed',
+        historyComplete: true,
+        legacySessionHelpFlags: { substantiveHintUsedAt: 1_500, answerRevealedAt: null },
+      }), `legacy assisted flags in ${phase}`).toMatchObject({
+        assistanceState: 'assisted',
+        independentCreditEligible: false,
+      })
+    }
+
     // 11. Invalid or not-yet-opened ('teaching' / 'ready') phases fail closed and never grant credit.
     expect(deriveApplicationAssistance({
       policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
@@ -916,6 +943,25 @@ describe('D2 opportunity-scoped assistance, clean opening, and typed terminality
         blocksRevisionReplacement: false,
       })
     }
+    // final_unscored_excluded without explicit hasSealedSubmission still implies a scoring pipeline entry and requires callbacksFenced: true.
+    expect(classifyOpportunityTerminality({
+      phase: 'scored_fail',
+      scoringState: 'final_unscored_excluded',
+    })).toMatchObject({
+      isTerminal: false,
+      disposition: null,
+      blocksRevisionReplacement: true,
+      reasonCodes: ['callbacks_not_fenced'],
+    })
+    expect(classifyOpportunityTerminality({
+      phase: 'scored_fail',
+      scoringState: 'final_unscored_excluded',
+      callbacksFenced: true,
+    })).toMatchObject({
+      isTerminal: true,
+      disposition: 'final_unscored_excluded',
+      blocksRevisionReplacement: false,
+    })
     expect(classifyOpportunityTerminality({
       phase: 'scoring_pending',
       scoringState: 'final_unscored_excluded',
@@ -1293,6 +1339,39 @@ describe('D2 calibration workload, v2 scheduling/reflow, and safe public project
     const retainedPlacement = omittedDurationAndSuperseded.placements[0]!
     expect((retainedPlacement.endUtcMs - retainedPlacement.startUtcMs) / 60_000).toBe(45)
     expect(omittedDurationAndSuperseded.capacity.requiredMinutes).toBe(45)
+
+    // Duplicate contingentDelayedObligations are rejected even when reconciled by retainedReviews or supersededByMastery.
+    expect(() => scheduleStudyPlanV2({
+      version: LEARN_V2_SCHEDULE_INPUT_V2_VERSION,
+      nowUtcMs: NOV_6_UTC,
+      timezone: 'America/Toronto',
+      startLocalDate: '2026-11-06',
+      targetLocalDate: null,
+      sessionMinutes: 30,
+      minRestMinutes: 5,
+      availability: dailyAvailability,
+      blackoutDates: [],
+      reviewIntervalsDays: [1, 3],
+      objectives: [{
+        id: 'obj_a',
+        order: 0,
+        originalEstimatedMinutes: 90,
+        effectiveMinutes: 0,
+        treatment: 'standard',
+        supersededByMastery: true,
+        supportingAttemptId: null,
+        proofDigest: null,
+        expiresAtUtcMs: null,
+        workloadPolicyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+        prerequisiteIds: [],
+        priority: 'new_learning',
+      }],
+      retainedReviews: [{ objectiveId: 'obj_a', independentLocalDate: '2026-11-06', durationMinutes: 30 }],
+      contingentDelayedObligations: [
+        { objectiveId: 'obj_a', horizonDays: 7, durationMinutes: 30 },
+        { objectiveId: 'obj_a', horizonDays: 7, durationMinutes: 30 },
+      ],
+    })).toThrow(/identities must be unique/i)
 
     // Zero teaching budget without supersededByMastery is rejected.
     expect(() => scheduleStudyPlanV2({

@@ -1132,13 +1132,15 @@ function runSingleSchedulePassV2(
 
   // Reconcile contingent delayed obligations against already-earned retained reviews so none are duplicated.
   const contingentByObjective = new Map<string, { horizonDays: number, durationMinutes: number }>()
+  const seenContingentObjectiveIds = new Set<string>()
   const reconciledContingentObjectiveIds: string[] = []
   for (const contingent of parsed.contingentDelayedObligations) {
     const objective = objectiveById.get(contingent.objectiveId)
     if (!objective) throw new Error('Contingent delayed obligation objective is invalid')
-    if (contingentByObjective.has(contingent.objectiveId)) {
+    if (seenContingentObjectiveIds.has(contingent.objectiveId)) {
       throw new Error('Contingent delayed obligation identities must be unique')
     }
+    seenContingentObjectiveIds.add(contingent.objectiveId)
     if (retainedObjectiveIds.has(contingent.objectiveId) || (objective.supersededByMastery && objective.effectiveMinutes === 0)) {
       reconciledContingentObjectiveIds.push(contingent.objectiveId)
       continue
