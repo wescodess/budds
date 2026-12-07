@@ -75,6 +75,7 @@ const actionErrorId = `${id}-action-error`
 const dialogActionErrorId = `${id}-dialog-action-error`
 
 const seeAllOpen = ref(false)
+const rootRef = ref<HTMLElement | null>(null)
 const cardSectionRef = ref<HTMLElement | null>(null)
 const seeAllTriggerRef = ref<HTMLButtonElement | null>(null)
 const dialogPanelRef = ref<HTMLElement | null>(null)
@@ -83,7 +84,11 @@ const dialogCloseButtonRef = ref<HTMLButtonElement | null>(null)
 const activeActionKey = ref<string | null>(null)
 const actionError = ref<string | null>(null)
 const announcement = ref('')
+const pendingFocusOriginTestId = ref<string | null>(null)
+const focusTrackedInside = ref(false)
 let actionGeneration = 0
+let announceToken = 0
+let focusTrackingToken = 0
 let disposed = false
 
 const viewModel = computed(() =>
@@ -154,6 +159,7 @@ const acceptDescribedBy = computed(() => {
   const ids: string[] = []
   if (isBlocked.value && viewModel.value.barLockLine) ids.push(lockLineId)
   if (!isBlocked.value && !isOnline.value && needsNetworkNotice.value) ids.push(offlineNoticeId)
+  if (!isBlocked.value && Boolean(visibleActionError.value) && !seeAllOpen.value) ids.push(actionErrorId)
   return ids.length > 0 ? ids.join(' ') : undefined
 })
 
@@ -169,29 +175,155 @@ const dialogRowActionDescribedBy = computed(() => {
   return undefined
 })
 
-watch(isOnline, (online) => {
-  if (!online) {
-    actionError.value = null
+function clearAnnouncement(expectedToken?: number) {
+  if (expectedToken !== undefined && expectedToken !== announceToken) return
+  announceToken++
+  announcement.value = ''
+}
+
+function announce(message: string): number {
+  const token = ++announceToken
+  announcement.value = ''
+  void nextTick(() => {
+    if (disposed || token !== announceToken) return
+    announcement.value = message
+  })
+  return token
+}
+
+function clearFocusTracking(expectedToken?: number) {
+  if (expectedToken !== undefined && expectedToken !== focusTrackingToken) return
+  pendingFocusOriginTestId.value = null
+  focusTrackedInside.value = false
+}
+
+function isElementDisabled(el: HTMLElement): boolean {
+  return el.hasAttribute('disabled') || ('disabled' in el && Boolean((el as HTMLButtonElement).disabled))
+}
+
+function findUsableByTestId(container: HTMLElement | null, testId: string | null): HTMLElement | null {
+  if (!container || !testId) return null
+  const el = container.querySelector<HTMLElement>(`[data-testid="${testId}"]`)
+  if (!el || !el.isConnected || isElementDisabled(el)) return null
+  return el
+}
+
+function isFocusInsideRoot(): boolean {
+  if (typeof document === 'undefined' || !rootRef.value) return false
+  const active = document.activeElement
+  return Boolean(active && rootRef.value.contains(active))
+}
+
+async function restoreFocusIfDropped(options?: {
+  originTestId?: string | null
+  preferSeeAllTrigger?: boolean
+  clearToken?: number
+}) {
+  await nextTick()
+  if (disposed || typeof document === 'undefined') return
+
+  const originTestId = options?.originTestId ?? pendingFocusOriginTestId.value
+  const active = document.activeElement as HTMLElement | null
+  const inDialog = Boolean(seeAllOpen.value && active && dialogPanelRef.value?.contains(active))
+  const dropped = !active
+    || !active.isConnected
+    || active === document.body
+    || active === document.documentElement
+    || (Boolean(rootRef.value?.contains(active)) && isElementDisabled(active))
+    || (seeAllOpen.value && !inDialog)
+
+  if (dropped) {
+    if (seeAllOpen.value) {
+      const dialogOrigin = findUsableByTestId(dialogPanelRef.value, originTestId)
+      if (dialogOrigin) {
+        dialogOrigin.focus()
+      }
+      else {
+        dialogCloseButtonRef.value?.focus()
+      }
+    }
+    else if (
+      options?.preferSeeAllTrigger
+      && seeAllTriggerRef.value
+      && seeAllTriggerRef.value.isConnected
+      && !isElementDisabled(seeAllTriggerRef.value)
+    ) {
+      seeAllTriggerRef.value.focus()
+    }
+    else {
+      const cardOrigin = findUsableByTestId(rootRef.value, originTestId)
+      if (cardOrigin) {
+        cardOrigin.focus()
+      }
+      else if (viewModel.value.mode === 'ready') {
+        const readyAccept = findUsableByTestId(rootRef.value, 'learn-replacement-recovery-accept')
+          ?? findUsableByTestId(rootRef.value, 'learn-replacement-recovery-accept-inline')
+        if (readyAccept) {
+          readyAccept.focus()
+        }
+        else {
+          cardSectionRef.value?.focus()
+        }
+      }
+      else {
+        cardSectionRef.value?.focus()
+      }
+    }
   }
-})
+
+  if (options?.clearToken !== undefined) {
+    clearFocusTracking(options.clearToken)
+  }
+}
+
+watch(
+  isOnline,
+  (online) => {
+    if (!online) {
+      const hadFocus = focusTrackedInside.value || isFocusInsideRoot()
+      const originTestId = pendingFocusOriginTestId.value
+      actionError.value = null
+      if (hadFocus) {
+        void restoreFocusIfDropped({ originTestId })
+      }
+    }
+  },
+  { flush: 'pre' },
+)
 
 watch(
   () => [props.payload, props.studySessionId, props.assessmentOpportunityId, props.submissionId] as const,
   () => {
+    const hadFocus = focusTrackedInside.value || isFocusInsideRoot()
+    const savedOrigin = pendingFocusOriginTestId.value
     actionGeneration++
     activeActionKey.value = null
     actionError.value = null
+    clearFocusTracking()
+
     if (seeAllOpen.value && (viewModel.value.mode === 'ready' || viewModel.value.blockers.length <= 1)) {
-      closeSeeAll(true)
+      const active = typeof document !== 'undefined' ? document.activeElement : null
+      const focusOutsideElsewhere = Boolean(
+        active
+        && active !== document.body
+        && active !== document.documentElement
+        && !rootRef.value?.contains(active),
+      )
+      closeSeeAll(hadFocus || !focusOutsideElsewhere)
+      return
+    }
+    if (hadFocus) {
+      void restoreFocusIfDropped({ originTestId: savedOrigin })
     }
   },
+  { flush: 'pre' },
 )
 
 watch(
   () => viewModel.value.mode,
   (nextMode, prevMode) => {
     if (nextMode === 'ready' && prevMode && prevMode !== 'ready') {
-      announcement.value = viewModel.value.heading
+      announce(viewModel.value.heading)
     }
   },
 )
@@ -230,6 +362,7 @@ async function runAction(
   actionKey: string,
   action: RevisionReplacementActionDetail['action'],
   blocker: RevisionReplacementBlockerItem | null,
+  originTestId: string,
 ) {
   if (!isOnline.value || isBusy.value) return
   const detail = buildActionDetail(action, blocker)
@@ -244,13 +377,19 @@ async function runAction(
   if (!handler) return
 
   const generation = ++actionGeneration
+  const focusToken = ++focusTrackingToken
+  pendingFocusOriginTestId.value = originTestId
+  focusTrackedInside.value = true
   activeActionKey.value = actionKey
   actionError.value = null
-  announcement.value = action === 'resume'
-    ? 'Opening your unfinished session.'
-    : action === 'accept'
-      ? `Checking if your new ${viewModel.value.subjectNoun} can be accepted.`
-      : 'Checking status.'
+  const actionAnnounceToken = announce(
+    action === 'resume'
+      ? 'Opening your unfinished session.'
+      : action === 'accept'
+        ? `Checking if your new ${viewModel.value.subjectNoun} can be accepted.`
+        : 'Checking status.',
+  )
+  let closedDialogFromAction = false
 
   try {
     await handler(detail)
@@ -260,11 +399,13 @@ async function runAction(
       const focusInsideDialogOrBody = !activeEl
         || activeEl === document.body
         || Boolean(dialogPanelRef.value?.contains(activeEl))
+      closedDialogFromAction = true
       closeSeeAll(focusInsideDialogOrBody)
     }
   }
   catch {
     if (disposed || generation !== actionGeneration) return
+    clearAnnouncement(actionAnnounceToken)
     if (!isOnline.value) {
       actionError.value = null
       return
@@ -278,6 +419,13 @@ async function runAction(
   finally {
     if (!disposed && generation === actionGeneration) {
       activeActionKey.value = null
+      clearAnnouncement(actionAnnounceToken)
+      if (closedDialogFromAction) {
+        clearFocusTracking(focusToken)
+      }
+      else {
+        void restoreFocusIfDropped({ originTestId, clearToken: focusToken })
+      }
     }
   }
 }
@@ -285,17 +433,27 @@ async function runAction(
 function handleCardPrimaryAction() {
   const primary = viewModel.value.primaryAction
   if (!primary) return
-  void runAction(`card:${primary.kind}`, primary.kind, viewModel.value.leadBlocker)
+  void runAction(
+    `card:${primary.kind}`,
+    primary.kind,
+    viewModel.value.leadBlocker,
+    `learn-replacement-recovery-action-${primary.kind}`,
+  )
 }
 
-function handleBlockerRowAction(blocker: RevisionReplacementBlockerItem) {
+function handleBlockerRowAction(blocker: RevisionReplacementBlockerItem, index: number) {
   if (!blocker.actionKind) return
-  void runAction(`row:${blocker.key}`, blocker.actionKind, blocker)
+  void runAction(
+    `row:${blocker.key}`,
+    blocker.actionKind,
+    blocker,
+    `learn-replacement-recovery-item-action-${index}`,
+  )
 }
 
-function handleAccept() {
+function handleAccept(originTestId: string) {
   if (isBlocked.value) return
-  void runAction('bar:accept', 'accept', null)
+  void runAction('bar:accept', 'accept', null, originTestId)
 }
 
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
@@ -308,8 +466,11 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
 
 async function openSeeAll() {
   if (viewModel.value.blockers.length <= 1) return
+  if (!isBusy.value) {
+    actionError.value = null
+  }
   seeAllOpen.value = true
-  announcement.value = `${viewModel.value.dialogHeading}. ${viewModel.value.blockers.length} items.`
+  announce(`${viewModel.value.dialogHeading}. ${viewModel.value.blockers.length} items.`)
   await nextTick()
   dialogCloseButtonRef.value?.focus()
 }
@@ -317,15 +478,11 @@ async function openSeeAll() {
 function closeSeeAll(restoreFocus = true) {
   if (!seeAllOpen.value) return
   seeAllOpen.value = false
+  if (!isBusy.value) {
+    actionError.value = null
+  }
   if (restoreFocus) {
-    void nextTick(() => {
-      if (seeAllTriggerRef.value && seeAllTriggerRef.value.isConnected) {
-        seeAllTriggerRef.value.focus()
-      }
-      else {
-        cardSectionRef.value?.focus()
-      }
-    })
+    void restoreFocusIfDropped({ preferSeeAllTrigger: true })
   }
 }
 
@@ -384,6 +541,7 @@ function busyLabelFor(action: 'resume' | 'retry' | 'reload' | 'accept', defaultL
 
 <template>
   <div
+    ref="rootRef"
     data-testid="learn-replacement-recovery"
     :data-recovery-mode="viewModel.mode"
     :data-recovery-kind="viewModel.icon"
@@ -558,7 +716,7 @@ function busyLabelFor(action: 'resume' | 'retry' | 'reload' | 'accept', defaultL
               :disabled="!isOnline || isBusy"
               :aria-describedby="primaryActionDescribedBy"
               :class="primaryButtonClass"
-              @click="handleAccept"
+              @click="handleAccept('learn-replacement-recovery-accept-inline')"
             >
               <LoaderCircle
                 v-if="activeActionKey === 'bar:accept'"
@@ -606,7 +764,7 @@ function busyLabelFor(action: 'resume' | 'retry' | 'reload' | 'accept', defaultL
           :disabled="isBlocked || !isOnline || isBusy"
           :aria-describedby="acceptDescribedBy"
           :class="acceptButtonClasses"
-          @click="handleAccept"
+          @click="handleAccept('learn-replacement-recovery-accept')"
         >
           <LoaderCircle
             v-if="activeActionKey === 'bar:accept'"
@@ -755,7 +913,7 @@ function busyLabelFor(action: 'resume' | 'retry' | 'reload' | 'accept', defaultL
                     :class="index === viewModel.leadIndex
                       ? `${primaryButtonClass} px-4`
                       : `${outlineButtonClass} px-4`"
-                    @click="handleBlockerRowAction(blocker)"
+                    @click="handleBlockerRowAction(blocker, index)"
                   >
                     <LoaderCircle
                       v-if="activeActionKey === `row:${blocker.key}`"

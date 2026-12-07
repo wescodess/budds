@@ -46,6 +46,10 @@ globalThis.__mountRecovery = (props) => {
   })
   app.mount(root)
 }
+
+globalThis.__updateRecoveryProps = (nextProps) => {
+  state.props = { ...state.props, ...nextProps }
+}
 \`
 
 const built = await build({
@@ -425,6 +429,278 @@ describe('RevisionReplacementRecovery real Chromium & WCAG 2.1/2.2 AA browser au
     await page.keyboard.press('Escape')
     expect(await page.locator('[data-testid="learn-replacement-recovery-dialog"]').isVisible()).toBe(false)
     expect(await page.evaluate(() => document.activeElement?.getAttribute('data-testid'))).toBe('learn-replacement-recovery-see-all')
+    expect(pageErrors).toEqual([])
+  }, 30_000)
+
+  it('preserves focus handoff across async rejections, payload settlements, and offline transitions without dropping to document.body (Stage B P2-2)', async () => {
+    await page.setViewportSize({ width: 1280, height: 832 })
+
+    // 1. Clicking a See all row action whose handler rejects keeps focus inside the dialog (never document.body)
+    await page.evaluate(() => {
+      const win = window as unknown as {
+        __setRecoveryOnline: (value: boolean) => void
+        __mountRecovery: (p: unknown) => void
+      }
+      win.__setRecoveryOnline(true)
+      win.__mountRecovery({
+        showDraftBar: true,
+        onRetry: () => new Promise<void>((_, reject) => {
+          setTimeout(() => reject(new Error('row_retry_failed')), 20)
+        }),
+        payload: {
+          decision: {
+            status: 'blocked',
+            code: 'revision_replacement_deferred',
+            replacementKind: 'blueprint_replacement',
+            guardRevision: 9,
+            reasonCodes: ['active_retryable_scoring_failure', 'active_scoring_pending'],
+            blockingReferences: [
+              {
+                kind: 'assessment_opportunity',
+                assessmentOpportunityId: 'opp_r1',
+                blueprintRevisionId: 'bp_1',
+                objectiveId: 'obj_1',
+                phase: 'retryable_failure',
+                purposeKind: 'independent_application',
+                submissionId: 'sub_r1',
+              },
+              {
+                kind: 'assessment_opportunity',
+                assessmentOpportunityId: 'opp_p2',
+                blueprintRevisionId: 'bp_1',
+                objectiveId: 'obj_2',
+                phase: 'scoring_pending',
+                purposeKind: 'independent_application',
+                submissionId: 'sub_p2',
+              },
+            ],
+          },
+          displayByReference: [
+            { assessmentOpportunityId: 'opp_r1', title: 'Retryable topic', startedLabel: 'Tuesday' },
+            { assessmentOpportunityId: 'opp_p2', title: 'Pending topic', startedLabel: 'Wednesday' },
+          ],
+        },
+      })
+    })
+
+    await page.locator('[data-testid="learn-replacement-recovery-see-all"]').click()
+    await page.locator('[data-testid="learn-replacement-recovery-item-action-0"]').click()
+    await page.locator('[data-testid="learn-replacement-recovery-dialog-action-error"]').waitFor({ state: 'visible' })
+    const afterDialogReject = await page.evaluate(() => {
+      const active = document.activeElement
+      const dialog = document.querySelector('[data-testid="learn-replacement-recovery-dialog"]')
+      return {
+        tagName: active?.tagName ?? null,
+        testId: active?.getAttribute('data-testid') ?? null,
+        insideDialog: Boolean(active && dialog?.contains(active)),
+      }
+    })
+    expect(afterDialogReject.tagName).not.toBe('BODY')
+    expect(afterDialogReject.insideDialog).toBe(true)
+    expect(afterDialogReject.testId).toBe('learn-replacement-recovery-item-action-0')
+
+    // 2. Clicking card Try again whose handler rejects restores focus to Try again button (never document.body)
+    await page.evaluate(() => {
+      const win = window as unknown as {
+        __setRecoveryOnline: (value: boolean) => void
+        __mountRecovery: (p: unknown) => void
+      }
+      win.__setRecoveryOnline(true)
+      win.__mountRecovery({
+        showDraftBar: true,
+        onRetry: () => new Promise<void>((_, reject) => {
+          setTimeout(() => reject(new Error('card_retry_failed')), 20)
+        }),
+        payload: {
+          status: 'blocked',
+          code: 'revision_replacement_deferred',
+          replacementKind: 'blueprint_replacement',
+          guardRevision: 6,
+          reasonCodes: ['active_retryable_scoring_failure'],
+          blockingReferences: [
+            {
+              kind: 'assessment_opportunity',
+              assessmentOpportunityId: 'opp_slow_1',
+              blueprintRevisionId: 'bp_1',
+              objectiveId: 'obj_1',
+              phase: 'retryable_failure',
+              purposeKind: 'independent_application',
+              submissionId: 'sub_slow_1',
+            },
+          ],
+        },
+      })
+    })
+
+    await page.locator('[data-testid="learn-replacement-recovery-action-retry"]').click()
+    await page.locator('[data-testid="learn-replacement-recovery-action-error"]').waitFor({ state: 'visible' })
+    const afterCardReject = await page.evaluate(() => ({
+      tagName: document.activeElement?.tagName ?? null,
+      testId: document.activeElement?.getAttribute('data-testid') ?? null,
+    }))
+    expect(afterCardReject.tagName).not.toBe('BODY')
+    expect(afterCardReject.testId).toBe('learn-replacement-recovery-action-retry')
+
+    // 3. Clicking card Try again when payload settles from State 16 -> State 15 (button unmounts) hands focus to card section
+    await page.evaluate(() => {
+      const win = window as unknown as {
+        __setRecoveryOnline: (value: boolean) => void
+        __mountRecovery: (p: unknown) => void
+        __updateRecoveryProps: (p: unknown) => void
+      }
+      win.__setRecoveryOnline(true)
+      win.__mountRecovery({
+        showDraftBar: true,
+        onRetry: () => new Promise<void>((resolve) => {
+          setTimeout(() => {
+            win.__updateRecoveryProps({
+              payload: {
+                status: 'blocked',
+                code: 'revision_replacement_deferred',
+                replacementKind: 'blueprint_replacement',
+                guardRevision: 7,
+                reasonCodes: ['active_scoring_pending'],
+                blockingReferences: [
+                  {
+                    kind: 'assessment_opportunity',
+                    assessmentOpportunityId: 'opp_slow_1',
+                    blueprintRevisionId: 'bp_1',
+                    objectiveId: 'obj_1',
+                    phase: 'scoring_pending',
+                    purposeKind: 'independent_application',
+                    submissionId: 'sub_slow_1',
+                  },
+                ],
+              },
+            })
+            resolve()
+          }, 20)
+        }),
+        payload: {
+          status: 'blocked',
+          code: 'revision_replacement_deferred',
+          replacementKind: 'blueprint_replacement',
+          guardRevision: 6,
+          reasonCodes: ['active_retryable_scoring_failure'],
+          blockingReferences: [
+            {
+              kind: 'assessment_opportunity',
+              assessmentOpportunityId: 'opp_slow_1',
+              blueprintRevisionId: 'bp_1',
+              objectiveId: 'obj_1',
+              phase: 'retryable_failure',
+              purposeKind: 'independent_application',
+              submissionId: 'sub_slow_1',
+            },
+          ],
+        },
+      })
+    })
+
+    await page.locator('[data-testid="learn-replacement-recovery-action-retry"]').click()
+    await page.locator('[data-testid="learn-replacement-recovery-action-retry"]').waitFor({ state: 'detached' })
+    const afterState15 = await page.evaluate(() => ({
+      tagName: document.activeElement?.tagName ?? null,
+      testId: document.activeElement?.getAttribute('data-testid') ?? null,
+    }))
+    expect(afterState15.tagName).not.toBe('BODY')
+    expect(afterState15.testId).toBe('learn-replacement-recovery-card')
+
+    // 4. Clicking card Try again when payload settles from State 16 -> State 19 (ready with showDraftBar) hands focus to enabled Accept button
+    await page.evaluate(() => {
+      const win = window as unknown as {
+        __setRecoveryOnline: (value: boolean) => void
+        __mountRecovery: (p: unknown) => void
+        __updateRecoveryProps: (p: unknown) => void
+      }
+      win.__setRecoveryOnline(true)
+      win.__mountRecovery({
+        showDraftBar: true,
+        onRetry: () => new Promise<void>((resolve) => {
+          setTimeout(() => {
+            win.__updateRecoveryProps({
+              payload: {
+                status: 'allowed',
+                replacementKind: 'blueprint_replacement',
+                guardRevision: 8,
+                reasonCodes: [],
+                blockingReferences: [],
+              },
+            })
+            resolve()
+          }, 20)
+        }),
+        payload: {
+          status: 'blocked',
+          code: 'revision_replacement_deferred',
+          replacementKind: 'blueprint_replacement',
+          guardRevision: 6,
+          reasonCodes: ['active_retryable_scoring_failure'],
+          blockingReferences: [
+            {
+              kind: 'assessment_opportunity',
+              assessmentOpportunityId: 'opp_slow_1',
+              blueprintRevisionId: 'bp_1',
+              objectiveId: 'obj_1',
+              phase: 'retryable_failure',
+              purposeKind: 'independent_application',
+              submissionId: 'sub_slow_1',
+            },
+          ],
+        },
+      })
+    })
+
+    await page.locator('[data-testid="learn-replacement-recovery-action-retry"]').click()
+    await page.locator('[data-testid="learn-replacement-recovery-accept"]:not([disabled])').waitFor({ state: 'visible' })
+    const afterState19 = await page.evaluate(() => ({
+      tagName: document.activeElement?.tagName ?? null,
+      testId: document.activeElement?.getAttribute('data-testid') ?? null,
+    }))
+    expect(afterState19.tagName).not.toBe('BODY')
+    expect(afterState19.testId).toBe('learn-replacement-recovery-accept')
+
+    // 5. Going offline while focus is on an enabled action button moves focus to card section (never document.body)
+    await page.evaluate(() => {
+      const win = window as unknown as {
+        __setRecoveryOnline: (value: boolean) => void
+        __mountRecovery: (p: unknown) => void
+      }
+      win.__setRecoveryOnline(true)
+      win.__mountRecovery({
+        showDraftBar: true,
+        payload: {
+          status: 'blocked',
+          code: 'revision_replacement_deferred',
+          replacementKind: 'blueprint_replacement',
+          guardRevision: 6,
+          reasonCodes: ['active_retryable_scoring_failure'],
+          blockingReferences: [
+            {
+              kind: 'assessment_opportunity',
+              assessmentOpportunityId: 'opp_slow_1',
+              blueprintRevisionId: 'bp_1',
+              objectiveId: 'obj_1',
+              phase: 'retryable_failure',
+              purposeKind: 'independent_application',
+              submissionId: 'sub_slow_1',
+            },
+          ],
+        },
+      })
+    })
+    await page.locator('[data-testid="learn-replacement-recovery-action-retry"]').focus()
+    await page.evaluate(() => {
+      ;(window as unknown as { __setRecoveryOnline: (value: boolean) => void }).__setRecoveryOnline(false)
+    })
+    await page.locator('[data-testid="learn-replacement-recovery-offline"]').waitFor({ state: 'visible' })
+    const afterOffline = await page.evaluate(() => ({
+      tagName: document.activeElement?.tagName ?? null,
+      testId: document.activeElement?.getAttribute('data-testid') ?? null,
+    }))
+    expect(afterOffline.tagName).not.toBe('BODY')
+    expect(afterOffline.testId).toBe('learn-replacement-recovery-card')
+
     expect(pageErrors).toEqual([])
   }, 30_000)
 })

@@ -241,6 +241,8 @@ const CONFLICT_REASON_CODES = new Set([
   'active_plan_pointer_invalid',
   'unverified_guard_tracking',
   'direct_supersession_forbidden',
+  'idempotency_conflict',
+  'unopened_check_reflow_authority_unavailable',
   'protected_work_tracking_overflow',
   'earned_obligation_tracking_overflow',
   'carried_session_tracking_overflow',
@@ -305,6 +307,9 @@ const BOOKED_CHECK_REASON_CODES = new Set([
   'unmaterialized_measurement_day7',
   'outstanding_measurement_day30',
   'unmaterialized_measurement_day30',
+  'outstanding_measurement_delayed',
+  'obligation_window_violation',
+  'obligation_remapping_unavailable',
 ])
 
 const VALID_BLOCKER_KINDS = new Set<RevisionReplacementBlockerKind>([
@@ -317,6 +322,30 @@ const VALID_BLOCKER_KINDS = new Set<RevisionReplacementBlockerKind>([
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+const SAFE_HREF_ORIGIN = 'https://budds.invalid'
+
+function hasControlOrBackslash(value: string): boolean {
+  for (const character of value) {
+    const code = character.charCodeAt(0)
+    if (code <= 0x1F || code === 0x7F || character === '\\') return true
+  }
+  return false
+}
+
+function cleanSafeRelativeHref(value: unknown): string | null {
+  if (typeof value !== 'string' || hasControlOrBackslash(value)) return null
+  const trimmed = value.trim()
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return null
+  try {
+    const url = new URL(trimmed, SAFE_HREF_ORIGIN)
+    if (url.origin !== SAFE_HREF_ORIGIN || url.username || url.password) return null
+    return `${url.pathname}${url.search}${url.hash}`
+  }
+  catch {
+    return null
+  }
 }
 
 function cleanText(value: unknown): string | null {
@@ -608,6 +637,29 @@ const DISPLAY_ID_SPECIFICITY_ORDER = [
   'studySessionId',
 ] as const
 
+function isDisplayCompatibleForField(
+  identity: RevisionReplacementBlockerIdentity,
+  item: RevisionReplacementBlockerDisplay,
+  fieldIndex: number,
+  referenceIndex: number,
+): boolean {
+  if (item.referenceIndex !== undefined && item.referenceIndex !== referenceIndex) {
+    return false
+  }
+  for (let idx = 0; idx < DISPLAY_ID_SPECIFICITY_ORDER.length; idx++) {
+    const otherField = DISPLAY_ID_SPECIFICITY_ORDER[idx]!
+    const identityVal = identity[otherField]
+    const itemVal = item[otherField]
+    if (identityVal && itemVal && identityVal !== itemVal) {
+      return false
+    }
+    if (idx < fieldIndex && itemVal && identityVal !== itemVal) {
+      return false
+    }
+  }
+  return true
+}
+
 function matchDisplayForReference(
   ref: RevisionReplacementBlockerReference,
   index: number,
@@ -617,10 +669,13 @@ function matchDisplayForReference(
   if (indexMatch) return indexMatch
 
   const identity = extractIdentityFromReference(ref)
-  for (const field of DISPLAY_ID_SPECIFICITY_ORDER) {
+  for (let fieldIndex = 0; fieldIndex < DISPLAY_ID_SPECIFICITY_ORDER.length; fieldIndex++) {
+    const field = DISPLAY_ID_SPECIFICITY_ORDER[fieldIndex]!
     const refVal = identity[field]
     if (!refVal) continue
-    const match = displays.find(item => item[field] === refVal)
+    const match = displays.find(
+      item => item[field] === refVal && isDisplayCompatibleForField(identity, item, fieldIndex, index),
+    )
     if (match) return match
   }
 
@@ -638,7 +693,16 @@ function matchDisplayForSessionId(
 ): RevisionReplacementBlockerDisplay | null {
   const indexMatch = displays.find(item => item.referenceIndex === index)
   if (indexMatch) return indexMatch
-  const idMatch = displays.find(item => item.studySessionId === sessionId)
+  const identity: RevisionReplacementBlockerIdentity = {
+    ...emptyIdentity(),
+    studySessionId: sessionId,
+  }
+  const sessionFieldIndex = DISPLAY_ID_SPECIFICITY_ORDER.indexOf('studySessionId')
+  const idMatch = displays.find(
+    item =>
+      item.studySessionId === sessionId
+      && isDisplayCompatibleForField(identity, item, sessionFieldIndex, index),
+  )
   if (idMatch) return idMatch
   const positional = displays[index]
   if (positional && positional.referenceIndex === undefined && !hasAnyDisplayId(positional)) {
@@ -746,9 +810,7 @@ function classifyScoringJobRef(
     return classifyAssessmentOpportunityRef(correlatedOpp)
   }
   if (ref.status === 'failed') {
-    const hasUnresolvedReservation = reasonCodes.includes('active_unresolved_provider_reservation')
-    const hasRetryableReason = reasonCodes.some(code => RETRYABLE_REASON_CODES.has(code))
-    if (hasUnresolvedReservation && !hasRetryableReason) {
+    if (reasonCodes.includes('active_unresolved_provider_reservation')) {
       return 'unconfirmed_outcome'
     }
     return 'retryable_failure'
@@ -1141,7 +1203,7 @@ export function resolveRevisionReplacementViewModel(input: {
   const learningVoidId = cleanText(decision?.learningVoidId) ?? cleanText(envelope?.learningVoidId)
   const guardRevision = cleanGuardRevision(decision?.guardRevision) ?? cleanGuardRevision(envelope?.guardRevision)
   const topRecheckLabel = cleanText(envelope?.recheckLabel)
-  const keepStudyingHref = cleanText(input.keepStudyingHref) ?? cleanText(envelope?.keepStudyingHref)
+  const keepStudyingHref = cleanSafeRelativeHref(input.keepStudyingHref) ?? cleanSafeRelativeHref(envelope?.keepStudyingHref)
   const dialogHeading = `What’s holding your new ${subjectNoun}`
   const dialogDescription = 'Your changes are kept as a draft. Accept again once these are settled.'
 

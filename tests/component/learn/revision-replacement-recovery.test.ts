@@ -513,6 +513,155 @@ describe('RevisionReplacementRecovery view-model parsing (D17 / #466)', () => {
     expect(vm.blockers[0]?.listTitle).toBe('Indexed session display')
     expect(vm.blockers[1]?.listTitle).toBe('Specific submission display')
   })
+
+  it('fails closed for uncorrelated failed scoring jobs with active_unresolved_provider_reservation alongside retryable siblings (Stage B P1-1)', () => {
+    const vm = resolveRevisionReplacementViewModel({
+      payload: {
+        status: 'blocked',
+        code: 'revision_replacement_deferred',
+        reasonCodes: ['active_unresolved_provider_reservation', 'active_retryable_scoring_failure'],
+        blockingReferences: [
+          {
+            kind: 'scoring_job',
+            scoringJobId: 'job_uncorrelated_failed',
+            jobType: 'mastery_scoring',
+            status: 'failed',
+            submissionId: 'sub_unresolved',
+          },
+          {
+            kind: 'assessment_opportunity',
+            assessmentOpportunityId: 'opp_retryable_sibling',
+            blueprintRevisionId: 'bp_1',
+            objectiveId: 'obj_2',
+            phase: 'retryable_failure',
+            purposeKind: 'independent_application',
+            submissionId: 'sub_retryable_sibling',
+          },
+        ],
+      },
+    })
+
+    expect(vm.blockers.map(b => b.kind)).toEqual(['unconfirmed_outcome', 'retryable_failure'])
+    expect(vm.blockers[0]?.actionKind).toBeNull()
+    expect(vm.blockers[1]?.actionKind).toBe('retry')
+  })
+
+  it('maps D6 conflict and booked-check reason codes accurately (Stage B P1-2)', () => {
+    for (const conflictCode of ['idempotency_conflict', 'unopened_check_reflow_authority_unavailable']) {
+      const vm = resolveRevisionReplacementViewModel({
+        payload: {
+          status: 'blocked',
+          code: 'revision_replacement_deferred',
+          replacementKind: 'plan_reflow',
+          reasonCodes: [conflictCode],
+          blockingReferences: [],
+        },
+      })
+      expect(vm.mode, conflictCode).toBe('conflict')
+      expect(vm.primaryAction?.kind, conflictCode).toBe('reload')
+      expect(vm.primaryAction?.label, conflictCode).toBe('Reload')
+    }
+
+    for (const bookedCode of [
+      'outstanding_measurement_delayed',
+      'obligation_window_violation',
+      'obligation_remapping_unavailable',
+    ]) {
+      const vm = resolveRevisionReplacementViewModel({
+        payload: {
+          status: 'blocked',
+          code: 'revision_replacement_deferred',
+          replacementKind: 'blueprint_replacement',
+          reasonCodes: [bookedCode],
+          blockingReferences: [],
+        },
+      })
+      expect(vm.mode, bookedCode).toBe('blocked')
+      expect(vm.blockers.map(b => b.kind), bookedCode).toEqual(['booked_check'])
+      expect(vm.blockers[0]?.actionKind, bookedCode).toBeNull()
+    }
+  })
+
+  it('prevents narrower-scoped display entries from binding onto broader or sibling references sharing studySessionId (Stage B P2-1)', () => {
+    const vm = resolveRevisionReplacementViewModel({
+      payload: {
+        decision: {
+          status: 'blocked',
+          code: 'revision_replacement_deferred',
+          reasonCodes: ['active_in_progress_session', 'active_retryable_scoring_failure'],
+          blockingReferences: [
+            { kind: 'live_session', studySessionId: 'sess_1', studyPlanRevisionId: 'plan_1', status: 'in_progress' },
+            {
+              kind: 'assessment_opportunity',
+              assessmentOpportunityId: 'opp_B',
+              blueprintRevisionId: 'bp_1',
+              objectiveId: 'obj_B',
+              phase: 'retryable_failure',
+              purposeKind: 'independent_application',
+              studySessionId: 'sess_1',
+              submissionId: 'sub_B',
+            },
+            {
+              kind: 'assessment_opportunity',
+              assessmentOpportunityId: 'opp_A',
+              blueprintRevisionId: 'bp_1',
+              objectiveId: 'obj_A',
+              phase: 'retryable_failure',
+              purposeKind: 'independent_application',
+              studySessionId: 'sess_1',
+              submissionId: 'sub_A',
+            },
+          ],
+        },
+        displayByReference: [
+          {
+            studySessionId: 'sess_1',
+            assessmentOpportunityId: 'opp_A',
+            submissionId: 'sub_A',
+            title: 'Opp A',
+          },
+        ],
+      },
+    })
+
+    expect(vm.blockers[0]?.title).toBeNull()
+    expect(vm.blockers[0]?.listTitle).toBe('Unfinished session')
+    expect(vm.blockers[1]?.title).toBeNull()
+    expect(vm.blockers[1]?.listTitle).toBe('Saved answer')
+    expect(vm.blockers[2]?.title).toBe('Opp A')
+    expect(vm.blockers[2]?.listTitle).toBe('Opp A')
+  })
+
+  it('validates keepStudyingHref strictly as a safe relative path (Stage B P3-1)', () => {
+    const basePayload = {
+      status: 'blocked',
+      code: 'revision_replacement_deferred',
+      reasonCodes: ['active_ambiguous_scoring_outcome'],
+      blockingReferences: [{ kind: 'scoring_job', scoringJobId: 'job_ks', jobType: 'mastery_scoring', status: 'blocked' }],
+    }
+
+    expect(resolveRevisionReplacementViewModel({
+      payload: basePayload,
+      keepStudyingHref: '/app/learn/today',
+    }).keepStudyingHref).toBe('/app/learn/today')
+
+    for (const unsafeHref of [
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      '//evil.example/x',
+      'https://evil.example/x',
+      '/foo\\bar',
+      '/foo\nbar',
+    ]) {
+      expect(
+        resolveRevisionReplacementViewModel({
+          payload: basePayload,
+          keepStudyingHref: unsafeHref,
+        }).keepStudyingHref,
+        unsafeHref,
+      ).toBeNull()
+    }
+  })
 })
 
 describe('RevisionReplacementRecovery component (D17 / #466)', () => {
@@ -1354,6 +1503,155 @@ describe('RevisionReplacementRecovery component (D17 / #466)', () => {
     expect(keepStudying.text()).toBe('Keep studying')
     expect(state17WithKeepStudying.find('[data-testid^="learn-replacement-recovery-action-"]').exists()).toBe(false)
     state17WithKeepStudying.unmount()
+  })
+
+  it('scopes action errors across dialog open/close, wires draft-bar Accept aria-describedby, rejects unsafe keepStudyingHref, and resets polite live announcements on repeated actions (Stage B P3-1, P3-2)', async () => {
+    // P3-1: Unsafe keepStudyingHref renders no link in DOM
+    const unsafeHrefWrapper = await mountSuspended(RevisionReplacementRecovery, {
+      props: {
+        keepStudyingHref: 'javascript:alert(1)',
+        payload: {
+          status: 'blocked',
+          code: 'revision_replacement_deferred',
+          reasonCodes: ['active_ambiguous_scoring_outcome'],
+          blockingReferences: [{ kind: 'scoring_job', scoringJobId: 'job_unsafe', jobType: 'mastery_scoring', status: 'blocked' }],
+        },
+      },
+    })
+    expect(unsafeHrefWrapper.find('[data-testid="learn-replacement-recovery-keep-studying"]').exists()).toBe(false)
+    unsafeHrefWrapper.unmount()
+
+    // P3-2a: Opening/closing See all clears card/dialog action errors so they never migrate across surfaces
+    const onRetry = vi.fn().mockRejectedValue(new Error('temporary_failure'))
+    const scopedWrapper = await mountSuspended(RevisionReplacementRecovery, {
+      attachTo: document.body,
+      props: {
+        payload: {
+          decision: {
+            status: 'blocked',
+            code: 'revision_replacement_deferred',
+            reasonCodes: ['active_retryable_scoring_failure', 'active_scoring_pending'],
+            blockingReferences: [
+              {
+                kind: 'assessment_opportunity',
+                assessmentOpportunityId: 'opp_scope_1',
+                blueprintRevisionId: 'bp_1',
+                objectiveId: 'obj_1',
+                phase: 'retryable_failure',
+                purposeKind: 'independent_application',
+                submissionId: 'sub_scope_1',
+              },
+              {
+                kind: 'assessment_opportunity',
+                assessmentOpportunityId: 'opp_scope_2',
+                blueprintRevisionId: 'bp_1',
+                objectiveId: 'obj_2',
+                phase: 'scoring_pending',
+                purposeKind: 'independent_application',
+                submissionId: 'sub_scope_2',
+              },
+            ],
+          },
+        },
+        onRetry,
+      },
+    })
+
+    // Trigger card failure -> open See all -> dialog must NOT show leaked card error
+    await scopedWrapper.get('[data-testid="learn-replacement-recovery-action-retry"]').trigger('click')
+    await flushPromises()
+    expect(scopedWrapper.find('[data-testid="learn-replacement-recovery-action-error"]').exists()).toBe(true)
+
+    await scopedWrapper.get('[data-testid="learn-replacement-recovery-see-all"]').trigger('click')
+    await nextTick()
+    expect(scopedWrapper.find('[data-testid="learn-replacement-recovery-dialog-action-error"]').exists()).toBe(false)
+
+    // Trigger dialog row failure -> close See all -> card must NOT show leaked dialog error
+    await scopedWrapper.get('[data-testid="learn-replacement-recovery-item-action-0"]').trigger('click')
+    await flushPromises()
+    expect(scopedWrapper.find('[data-testid="learn-replacement-recovery-dialog-action-error"]').exists()).toBe(true)
+
+    await scopedWrapper.get('[data-testid="learn-replacement-recovery-dialog-close"]').trigger('click')
+    await nextTick()
+    expect(scopedWrapper.find('[data-testid="learn-replacement-recovery-action-error"]').exists()).toBe(false)
+    scopedWrapper.unmount()
+
+    // P3-2b: Draft-bar Accept includes actionErrorId in aria-describedby when ready accept fails
+    const onAcceptFail = vi.fn().mockRejectedValueOnce(new Error('accept_failed'))
+    const draftAcceptWrapper = await mountSuspended(RevisionReplacementRecovery, {
+      props: {
+        showDraftBar: true,
+        payload: {
+          status: 'allowed',
+          replacementKind: 'blueprint_replacement',
+          guardRevision: 12,
+          reasonCodes: [],
+          blockingReferences: [],
+        },
+        onAccept: onAcceptFail,
+      },
+    })
+    const draftAcceptBtn = draftAcceptWrapper.get('[data-testid="learn-replacement-recovery-accept"]')
+    await draftAcceptBtn.trigger('click')
+    await flushPromises()
+    const cardAlert = draftAcceptWrapper.get('[data-testid="learn-replacement-recovery-action-error"]')
+    expect(draftAcceptBtn.attributes('aria-describedby')).toBe(cardAlert.attributes('id'))
+    draftAcceptWrapper.unmount()
+
+    // P3-2c: Repeated identical actions reset and re-announce polite live region
+    let rejectFirst!: (err: Error) => void
+    let resolveSecond!: () => void
+    const stagedRetry = vi.fn()
+      .mockImplementationOnce(() => new Promise<void>((_, reject) => {
+        rejectFirst = reject
+      }))
+      .mockImplementationOnce(() => new Promise<void>((resolve) => {
+        resolveSecond = resolve
+      }))
+
+    const liveWrapper = await mountSuspended(RevisionReplacementRecovery, {
+      props: {
+        payload: {
+          status: 'blocked',
+          code: 'revision_replacement_deferred',
+          reasonCodes: ['active_retryable_scoring_failure'],
+          blockingReferences: [
+            {
+              kind: 'assessment_opportunity',
+              assessmentOpportunityId: 'opp_live_1',
+              blueprintRevisionId: 'bp_1',
+              objectiveId: 'obj_1',
+              phase: 'retryable_failure',
+              purposeKind: 'independent_application',
+              submissionId: 'sub_live_1',
+            },
+          ],
+        },
+        onRetry: stagedRetry,
+      },
+    })
+
+    const liveRegion = liveWrapper.get('[data-testid="learn-replacement-recovery-live"]')
+    await liveWrapper.get('[data-testid="learn-replacement-recovery-action-retry"]').trigger('click')
+    await nextTick()
+    await nextTick()
+    expect(liveRegion.text()).toBe('Checking status.')
+
+    rejectFirst(new Error('retry_1_failed'))
+    await flushPromises()
+    await nextTick()
+    expect(liveRegion.text()).toBe('')
+
+    await liveWrapper.get('[data-testid="learn-replacement-recovery-action-retry"]').trigger('click')
+    await nextTick()
+    await nextTick()
+    expect(liveRegion.text()).toBe('Checking status.')
+
+    resolveSecond()
+    await flushPromises()
+    await nextTick()
+    expect(liveRegion.text()).toBe('')
+    liveWrapper.unmount()
   })
 })
 
