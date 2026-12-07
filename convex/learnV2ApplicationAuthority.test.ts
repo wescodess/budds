@@ -18,7 +18,9 @@ import {
 import { LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, LEARN_V2_VALIDITY_POLICY_VERSION } from '../shared/learn-v2-responses'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../shared/learn-v2-assessment-disclosure'
+import { ADAPTIVE_V2_PILOT_MANIFEST } from '../shared/adaptive-v2-pilot-policy'
 import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../shared/learn-v2-session-content'
+import { readLearnV2ContentEvidenceSources } from './lib/learnV2ContentEvidenceReady'
 import {
   masteryScopeKey,
   readScopedCalibrationRevocationState,
@@ -30,7 +32,11 @@ import {
   readRevisionReplacementBlockers,
 } from './lib/learnV2RevisionReplacement'
 import {
+  defaultFollowUpWorkloadCapacityHook,
   registerCalibrationScoringProtectedWork,
+  registerSessionAdmittedProtectedWork,
+  routeScoredFollowUpObligation,
+  sealPhaseDSubmissionAuthority,
   settleCalibrationScoringProtectedWork,
 } from './learnV2Mastery'
 import { normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
@@ -47,11 +53,26 @@ const flags = vi.hoisted(() => ({
   responses: false,
   scoring: false,
   delivery: false,
+  frozenProtocol: null as null | {
+    epoch: string
+    baselineSha: string
+    cohortVersion: string
+    enrollmentStartAt: number
+    enrollmentEndAt: number
+  },
   scorer: null as { registry: Awaited<ReturnType<typeof createLearnScorerRegistry>>, saved: Awaited<ReturnType<typeof sealLearnScorerConfiguration>> | null } | null,
 }))
 
+vi.mock('./lib/learnV2MeasurementAssignment', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./lib/learnV2MeasurementAssignment')>()
+  return {
+    ...actual,
+    getFrozenLearnMeasurementProtocol: () => flags.frozenProtocol,
+  }
+})
+
 vi.mock('./lib/learnV2MeasurementScorerInventory', () => ({
-  getLearnMeasurementScorer: async () => {
+  getLearnMeasurementScorer: async (binding?: { kind?: string, scorerVersion?: string }) => {
     if (!flags.scorer) {
       const def = {
         configurationId: 'd4.test.scorer.v1',
@@ -75,6 +96,22 @@ vi.mock('./lib/learnV2MeasurementScorerInventory', () => ({
         prospectiveConfigurationId: null,
       })
       flags.scorer = { registry, saved: sealed }
+    }
+    if (binding?.kind === 'model' && binding.scorerVersion === 'learn-v2.calibration-scorer.v1' && flags.scorer.saved) {
+      const calSaved = {
+        ...flags.scorer.saved,
+        binding: {
+          ...flags.scorer.saved.binding,
+          scorerVersion: 'learn-v2.calibration-scorer.v1',
+        },
+      }
+      return {
+        registry: {
+          ...flags.scorer.registry,
+          verifySaved: async () => calSaved,
+        },
+        saved: calSaved,
+      }
     }
     return flags.scorer
   },
@@ -166,6 +203,34 @@ function enablePhaseD(canvas = true) {
   flags.delivery = true
 }
 
+const ORIGINAL_PILOT_MANIFEST = structuredClone(ADAPTIVE_V2_PILOT_MANIFEST)
+const DEFAULT_PLAN_INPUT_SNAPSHOT = JSON.stringify({
+  timezone: TIMEZONE,
+  targetLocalDate: null,
+  minRestMinutes: 15,
+  availability: [1, 2, 3, 4, 5, 6, 7].map(weekday => ({
+    weekday,
+    start: '08:00',
+    end: '22:00',
+  })),
+  blackoutDates: [],
+})
+
+async function approveSyntheticCanvasPilot(model = 'openai/gpt-4o-mini') {
+  const learnerHash = await privacyDigest(['adaptive-v2-pilot-cohort.v1', OWNER.tokenIdentifier])
+  const ownerHash = await privacyDigest(['adaptive-v2-rollback-owner.tokenIdentifier-sha256.v1', OWNER.tokenIdentifier])
+  Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, {
+    pilotApproved: true,
+    startsAt: new Date(NOW - 86_400_000).toISOString(),
+    endsAt: new Date(NOW + 30 * 86_400_000).toISOString(),
+    cohort: { ...ORIGINAL_PILOT_MANIFEST.cohort, subjectHashes: [learnerHash] },
+    modelPolicies: [{ model, inputUsdPerMillionTokens: 0.1, outputUsdPerMillionTokens: 0.1 }],
+    productControls: { ...ORIGINAL_PILOT_MANIFEST.productControls, maxDispatchesPerHour: 10, maxDispatchesPerDay: 24, maxConcurrent: 4, maxReservedMicroUsdPerDay: 500_000 },
+    rollback: { ...ORIGINAL_PILOT_MANIFEST.rollback, enabled: false, ownerSubjectHash: ownerHash },
+  })
+  vi.stubEnv('LEARN_ADAPTIVE_V2_PILOT_MANIFEST', ADAPTIVE_V2_PILOT_MANIFEST.version)
+}
+
 function disablePhaseD() {
   flags.hasEpochs = false
   flags.phaseDAdmission = false
@@ -173,10 +238,12 @@ function disablePhaseD() {
   flags.responses = false
   flags.scoring = false
   flags.delivery = false
+  flags.frozenProtocol = null
 }
 
 afterEach(() => {
   disablePhaseD()
+  Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, ORIGINAL_PILOT_MANIFEST)
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
@@ -193,7 +260,9 @@ type SeedOptions = {
   initialFirstIndependentLocalDate?: string
   initialReadinessQualified?: boolean
   workloadTreatment?: 'standard' | 'calibration_compact'
+  objectiveEstimatedMinutes?: number
   planFeasibility?: 'feasible' | 'infeasible'
+  omitInputSnapshot?: boolean
   includeCanvasActivity?: boolean
   applicationPrompt?: string
   caseKeyB?: string
@@ -262,7 +331,7 @@ async function seedPhaseDFixture(options: SeedOptions = {}) {
       order: 1,
       title: 'Equal Groups Mastery',
       depth: 'working',
-      estimatedMinutes: 30,
+      estimatedMinutes: options.objectiveEstimatedMinutes ?? 30,
       assessmentContract: ASSESSMENT_CONTRACT,
     })
 
@@ -362,6 +431,7 @@ async function seedPhaseDFixture(options: SeedOptions = {}) {
       status: 'accepted',
       feasibility: options.planFeasibility ?? 'feasible',
       timezone: TIMEZONE,
+      ...(options.omitInputSnapshot ? {} : { inputSnapshot: DEFAULT_PLAN_INPUT_SNAPSHOT }),
       createdAt: NOW,
     })
     await ctx.db.patch(planId, { activeRevisionId: planRevisionId })
@@ -379,8 +449,8 @@ async function seedPhaseDFixture(options: SeedOptions = {}) {
       assistanceRevision: 0,
       ...(options.workloadTreatment ? {
         workloadTreatment: options.workloadTreatment,
-        originalEstimatedMinutes: 30,
-        effectiveDurationMinutes: options.workloadTreatment === 'calibration_compact' ? 15 : 30,
+        originalEstimatedMinutes: options.objectiveEstimatedMinutes ?? 30,
+        effectiveDurationMinutes: options.workloadTreatment === 'calibration_compact' ? 15 : (options.objectiveEstimatedMinutes ?? 30),
       } : {}),
       ...(prospective ? {
         formativeStageState: {
@@ -469,6 +539,14 @@ async function seedPhaseDFixture(options: SeedOptions = {}) {
       sourceSnapshotId: sourceId,
       coverage: 'strong',
     })
+    if (prereqObjectiveId) {
+      await ctx.db.insert('learnObjectiveSources', {
+        userId: OWNER.tokenIdentifier,
+        objectiveId: prereqObjectiveId,
+        sourceSnapshotId: sourceId,
+        coverage: 'strong',
+      })
+    }
     const excerptId = await ctx.db.insert('learnSourceExcerpts', {
       userId: OWNER.tokenIdentifier,
       sourceSnapshotId: sourceId,
@@ -495,6 +573,129 @@ async function seedPhaseDFixture(options: SeedOptions = {}) {
       conflictStatus: 'clear',
       evidenceStatus: 'evidence_available',
     })
+
+    if (prospective && options.formativeCommitted !== false) {
+      const practiceExposureId = await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW - 5_000,
+        serverTime: NOW - 5_000,
+        learningVoidId: voidId,
+        blueprintRevisionId,
+        objectiveId,
+        studySessionId: sessionId,
+        purpose: 'practice',
+        status: 'granted',
+        projectionDigest: await canonicalDigest(FADED_PRACTICE_P),
+        deliveryReceiptHash: await canonicalDigest(['practice-slot-delivery', sessionId]),
+        policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+        provenanceVersion: 'learn-v2.formative-practice.v1',
+      })
+      const practiceSlotId = await ctx.db.insert('learnResponseSlots', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW - 5_000,
+        evidenceStatus: 'available',
+        scopeKind: 'v2',
+        learningVoidId: voidId,
+        blueprintRevisionId,
+        objectiveId,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+        assessmentContractDigest: await canonicalDigest(ASSESSMENT_CONTRACT),
+        depth: 'working',
+        contextPins: {
+          kind: 'session',
+          studyPlanId: planId,
+          studyPlanRevisionId: planRevisionId,
+          planRevision: 1,
+          planRecordRevision: 3,
+          studySessionId: sessionId,
+          sessionRevision: 4,
+          sessionContentId: contentId,
+          contentRevision: 5,
+          contentInputDigest,
+          generatorVersion,
+        },
+        stage: 'practice',
+        slotKey: `practice:${sessionId}:1`,
+        blockId: 'block:practice:1',
+        promptDigest: await canonicalDigest(FADED_PRACTICE_P),
+        promptRevision: 1,
+        responseFormatVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        deliveryExposureId: practiceExposureId,
+        revision: 2,
+        status: 'accepted',
+      })
+      const practiceReceiptId = await ctx.db.insert('learnResponseCommandReceipts', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW - 4_000,
+        learningVoidId: voidId,
+        idempotencyKeyHash: await canonicalDigest(['practice-receipt', sessionId]),
+        requestDigest: await canonicalDigest(['practice-submission', sessionId]),
+        commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        target: { responseSlotId: practiceSlotId },
+        result: { kind: 'rejected', reasonCode: 'unavailable' },
+        expiresAt: NOW + 86_400_000,
+      })
+      const practiceSubmissionId = await ctx.db.insert('learnResponses', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW - 4_000,
+        evidenceStatus: 'available',
+        acceptedAt: NOW - 4_000,
+        payloadDigest: await canonicalDigest('5 * 3 = 15 tulips'),
+        assistanceSnapshot: {
+          policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+          state: 'unassisted',
+          assistanceRevision: 0,
+          substantiveHintUsedAt: null,
+          answerRevealedAt: null,
+          priorExposure: 'prospectively_unexposed',
+          outsideHelp: 'not_reported',
+          pasteObserved: false,
+          focusLossObserved: false,
+          instrumentationVersion: 'learn-v2.instrumentation.v1',
+          instrumentationProvenance: 'client_observation.v1',
+        },
+        validitySnapshot: {
+          policyVersion: LEARN_V2_VALIDITY_POLICY_VERSION,
+          status: 'excluded',
+          measurementEligible: false,
+          masteryEligible: false,
+          exclusionReasons: ['formative'],
+        },
+        bodyAvailability: 'available',
+        currentEligibility: 'excluded',
+        responseContractVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        disclosurePolicyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+        receiptId: practiceReceiptId,
+        scopeKind: 'v2',
+        learningVoidId: voidId,
+        blueprintRevisionId,
+        objectiveId,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+        assessmentContractDigest: await canonicalDigest(ASSESSMENT_CONTRACT),
+        depth: 'working',
+        contextPins: {
+          kind: 'session',
+          studyPlanId: planId,
+          studyPlanRevisionId: planRevisionId,
+          planRevision: 1,
+          planRecordRevision: 3,
+          studySessionId: sessionId,
+          sessionRevision: 4,
+          sessionContentId: contentId,
+          contentRevision: 5,
+          contentInputDigest,
+          generatorVersion,
+        },
+        responseSlotId: practiceSlotId,
+      })
+      await ctx.db.patch(practiceSlotId, { submissionId: practiceSubmissionId })
+    }
 
     const catalogId = await ctx.db.insert('learnAssessmentCatalogs', {
       userId: OWNER.tokenIdentifier,
@@ -689,6 +890,7 @@ async function seedPhaseDFixture(options: SeedOptions = {}) {
       planRevisionId,
       sessionId,
       contentId,
+      sourceIdentityId,
       sourceId,
       excerptId,
       claimId,
@@ -1012,7 +1214,9 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
     if (opened.status !== 'opened') throw new Error('Expected opened')
     expect(opened.replayed).toBe(false)
     expect(opened.policyVersion).toBe(LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION)
-    expect(opened.priorTeachingExposureIds).toHaveLength(1)
+    if (teachingA.status !== 'teaching_exposure_only') throw new Error('Expected teaching_exposure_only')
+    expect(opened.priorTeachingExposureIds).toHaveLength(2)
+    expect(opened.priorTeachingExposureIds).toContain(teachingA.teachingExposureId)
 
     // Replay returns same opportunity and delivery grant with zero duplicate side effects.
     const replayedOpen = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
@@ -1219,9 +1423,9 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
 
   test('redisplaying substantive support during open B marks B assisted, caps mastery at Guided, and serializes help/submit races + two tabs', async () => {
     enablePhaseD()
-    const { t, owner, ids } = await seedPhaseDFixture({ includeCanvasActivity: true })
+    const { t, owner, ids } = await seedPhaseDFixture()
 
-    // Two routes (Today vs Canvas) racing openIndependentApplication serialize cleanly:
+    // Two tabs racing openIndependentApplication on the same session serialize cleanly:
     const openToday = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
       version: LEARN_V2_OPEN_APPLICATION_VERSION,
       idempotencyKey: 'race_open_today1',
@@ -1235,31 +1439,31 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
     expect(openToday.status).toBe('opened')
     if (openToday.status !== 'opened') throw new Error('Expected opened')
 
-    // Second tab (Canvas) with stale revision is blocked cleanly (zero second opportunity).
-    const openCanvasStale = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+    // Second tab with stale revision is blocked cleanly (zero second opportunity).
+    const openSecondTabStale = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
       version: LEARN_V2_OPEN_APPLICATION_VERSION,
-      idempotencyKey: 'race_open_canvas',
+      idempotencyKey: 'race_open_today2',
       studySessionId: ids.sessionId,
       expectedSessionRevision: 4,
       expectedContentRevision: 5,
       teachingEpisodeId: 'ep:1',
       candidateCaseRef: ids.caseKeyB,
-      flow: 'canvas',
+      flow: 'today',
     })
-    expect(openCanvasStale).toMatchObject({ status: 'blocked', code: 'stale_revision' })
+    expect(openSecondTabStale).toMatchObject({ status: 'blocked', code: 'stale_revision' })
 
     // Even with updated session revision (5), an open opportunity already exists -> blocked cleanly.
-    const openCanvasDup = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+    const openSecondTabDup = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
       version: LEARN_V2_OPEN_APPLICATION_VERSION,
-      idempotencyKey: 'race_open_canva2',
+      idempotencyKey: 'race_open_today3',
       studySessionId: ids.sessionId,
       expectedSessionRevision: 5,
       expectedContentRevision: 5,
       teachingEpisodeId: 'ep:1',
       candidateCaseRef: ids.caseKeyB,
-      flow: 'canvas',
+      flow: 'today',
     })
-    expect(openCanvasDup).toMatchObject({ status: 'blocked', code: 'stale_revision' })
+    expect(openSecondTabDup).toMatchObject({ status: 'blocked', code: 'stale_revision' })
 
     // Race 1: Help wins before seal (redisplaying worked example A while B is open!).
     const helpDelivered = await owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
@@ -2300,6 +2504,7 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
 
   test('Canvas flow binds adaptive thread/activity on open and records linked assistance activity events', async () => {
     enablePhaseD(true)
+    await approveSyntheticCanvasPilot()
     const { t, owner, ids } = await seedPhaseDFixture({ includeCanvasActivity: true })
 
     const openedCanvas = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
@@ -2318,6 +2523,7 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
     const opp = await t.run(ctx => ctx.db.get(openedCanvas.assessmentOpportunityId))
     expect(opp?.contextPins.kind === 'session' && opp.contextPins.canvas?.threadId).toBe(ids.canvasThreadId)
     expect(opp?.contextPins.kind === 'session' && opp.contextPins.canvas?.activityId).toBe(ids.canvasActivityId)
+    expect(opp?.contextPins.kind === 'session' && opp.contextPins.canvas?.pilotConfigurationVersion).toBe(ADAPTIVE_V2_PILOT_MANIFEST.version)
 
     const deliveredCanvas = await owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
       version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
@@ -2335,5 +2541,1566 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
         q.eq('userId', OWNER.tokenIdentifier).eq('threadId', ids.canvasThreadId!))
       .take(10))
     expect(events.some(e => e.eventType === 'assistance' && e.reasonCode === 'progressive_hint')).toBe(true)
+  })
+
+  test('Regression P0 #1: terminalization settles adaptive provider guardrail reservation and fences beginSealedMasteryScoring + failSealedMasteryScoring', async () => {
+    enablePhaseD()
+    const { t, owner, ids } = await seedPhaseDFixture()
+
+    const opened = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p0_1_open_01',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:reg1',
+      candidateCaseRef: ids.caseKeyB,
+      flow: 'today',
+    })
+    if (opened.status !== 'opened') throw new Error('Expected opened')
+
+    const accepted = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'reg_p0_1_sub__01',
+        response: {
+          target: { assessmentOpportunityId: opened.assessmentOpportunityId },
+          expectedRevision: opened.revision,
+          payload: { kind: 'text', text: '7 trays * 9 vials = 63 vials.' },
+          confidence: 4,
+        },
+      },
+    })
+    expect(accepted.kind).toBe('accepted')
+    if (accepted.kind !== 'accepted') throw new Error('Expected accepted')
+
+    const begin = await owner.mutation(internal.learnV2Mastery.beginSealedMasteryScoring, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: accepted.submissionId,
+    })
+    expect(begin.kind).toBe('acquired')
+    if (begin.kind !== 'acquired') throw new Error('Expected acquired')
+
+    // Simulate an outstanding adaptive provider guardrail reservation on the leased job.
+    const guardrailId = await t.run(async (ctx) => {
+      const opp = (await ctx.db.get(opened.assessmentOpportunityId))!
+      const job = (await ctx.db.get(opp.scoringJobId!))!
+      await ctx.db.patch(job._id, {
+        status: 'running',
+        providerProductPolicyVersion: 'adaptive-v2-product-budget.utc-hour-day.v1',
+        providerReservationStatus: 'outstanding',
+      })
+      return await ctx.db.insert('learnAdaptiveProviderBudgets', {
+        scope: 'guardrail',
+        periodStart: 0,
+        policyVersion: 'adaptive-v2-product-budget.utc-hour-day.v1',
+        rollbackVersion: 'adaptive-v2-provider-rollback.v1',
+        dispatches: 1,
+        reservedMicroUsd: 1000,
+        outstanding: 1,
+        eligibleStarts: 200,
+        ambiguousOutcomes: 0,
+        budgetDenials: 0,
+        rollbackLatched: false,
+        updatedAt: NOW,
+      })
+    })
+
+    const oppBeforeTerm = await t.run(ctx => ctx.db.get(opened.assessmentOpportunityId))
+    const term = await owner.mutation(api.learnV2Mastery.terminalizeOpportunityAuthority, {
+      assessmentOpportunityId: opened.assessmentOpportunityId,
+      expectedRevision: oppBeforeTerm!.revision,
+      disposition: 'invalid',
+      reasonCode: 'operator_cancel_dispatched',
+      idempotencyKey: 'reg_p0_1_term_01',
+      flow: 'today',
+    })
+    expect(term).toMatchObject({ status: 'terminalized', phase: 'invalid', callbacksFenced: true, replayed: false })
+
+    // Reservation was settled as ambiguous and job cancelled.
+    const [guardrailAfter, jobAfter, oppAfter] = await t.run(async (ctx) => {
+      const opp = (await ctx.db.get(opened.assessmentOpportunityId))!
+      return [
+        await ctx.db.get(guardrailId),
+        await ctx.db.get(opp.scoringJobId!),
+        opp,
+      ] as const
+    })
+    expect(guardrailAfter?.ambiguousOutcomes).toBe(1)
+    expect(jobAfter?.providerReservationStatus).toBe('ambiguous')
+    expect(jobAfter?.status).toBe('cancelled')
+    expect(oppAfter.phase).toBe('invalid')
+
+    // Late beginSealedMasteryScoring is fenced before reserveSavedLearnScoring and cannot resurrect job/phase.
+    const lateBegin = await owner.mutation(internal.learnV2Mastery.beginSealedMasteryScoring, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: accepted.submissionId,
+    })
+    expect(lateBegin).toEqual({ kind: 'blocked' })
+
+    // Late failSealedMasteryScoring with the pre-terminalization leaseToken cleanly no-ops without overwriting phase/job.
+    await expect(owner.mutation(internal.learnV2Mastery.failSealedMasteryScoring, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: accepted.submissionId,
+      leaseToken: begin.leaseToken,
+    })).resolves.toBeNull()
+
+    const [jobFinal, oppFinal] = await t.run(async (ctx) => {
+      const opp = (await ctx.db.get(opened.assessmentOpportunityId))!
+      return [await ctx.db.get(opp.scoringJobId!), opp] as const
+    })
+    expect(jobFinal?.status).toBe('cancelled')
+    expect(oppFinal.phase).toBe('invalid')
+  })
+
+  test('Regression P0 #2: Phase D first-Independent commit succeeds when frozen measurement protocol epoch is active', async () => {
+    enablePhaseD()
+    flags.frozenProtocol = {
+      epoch: 'd4.test.epoch.v1',
+      baselineSha: 'deadbeef00000000000000000000000000000000',
+      cohortVersion: 'v1',
+      enrollmentStartAt: NOW - 86_400_000,
+      enrollmentEndAt: NOW + 86_400_000,
+    }
+    const { t, owner, ids } = await seedPhaseDFixture()
+
+    const opened = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p0_2_open_01',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:reg2',
+      candidateCaseRef: ids.caseKeyB,
+      flow: 'today',
+    })
+    if (opened.status !== 'opened') throw new Error('Expected opened')
+
+    const { attemptId } = await sealAndScoreOpportunity(t, owner, opened.assessmentOpportunityId, {
+      expectedRevision: opened.revision,
+      scorePercent: 95,
+    })
+
+    const proof = await t.run(ctx => readScopedMasteryProofStatus(ctx, OWNER.tokenIdentifier, ids.blueprintRevisionId, ids.objectiveId))
+    expect(proof.satisfied).toBe(true)
+    expect(proof.record?.state).toBe('independent')
+    expect(proof.record?.readinessAttemptId).toBe(attemptId)
+
+    const scoreFacts = await t.run(ctx => ctx.db.query('learnMeasurementReportFacts')
+      .withIndex('by_userId_and_fact_kind_and_sequence', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('fact.kind', 'score'))
+      .take(10))
+    expect(scoreFacts.some(row => row.fact.kind === 'score' && row.fact.attemptId === attemptId)).toBe(true)
+  })
+
+  test('Regression P0 #3: rejects measurement_reserved case, fingerprint mismatch, stale validation watermark/catalog, and sibling-fingerprint exposure before seal', async () => {
+    enablePhaseD()
+
+    // 3a: measurement_reserved case cannot be used for instructional independent application.
+    const reservedSetup = await seedPhaseDFixture()
+    await reservedSetup.t.run(ctx => ctx.db.patch(reservedSetup.ids.caseBId, { usageClass: 'measurement_reserved', reservedAt: NOW }))
+    expect(await reservedSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p0_3a_res_01',
+      studySessionId: reservedSetup.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:3a',
+      candidateCaseRef: reservedSetup.ids.caseKeyB,
+      flow: 'today',
+    })).toMatchObject({ status: 'unavailable', code: 'novel_case_unavailable' })
+
+    // 3b: candidateCaseRef whose fingerprint does not match the session's independent_application block is rejected.
+    const mismatchSetup = await seedPhaseDFixture()
+    await mismatchSetup.t.run(ctx => ctx.db.patch(mismatchSetup.ids.caseBId, { scenarioFingerprint: 'fp:tampered-different-prompt' }))
+    expect(await mismatchSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p0_3b_mis_01',
+      studySessionId: mismatchSetup.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:3b',
+      candidateCaseRef: mismatchSetup.ids.caseKeyB,
+      flow: 'today',
+    })).toMatchObject({ status: 'unavailable', code: 'novel_case_unavailable' })
+
+    // 3c: stale comparedCatalogRevision / coverageWatermark against current catalog fails closed.
+    const staleValSetup = await seedPhaseDFixture()
+    await staleValSetup.t.run(ctx => ctx.db.patch(staleValSetup.ids.catalogId, {
+      catalogRevision: 2,
+      historyCoverageWatermark: 'watermark:d4:v2',
+    }))
+    expect(await staleValSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p0_3c_stl_01',
+      studySessionId: staleValSetup.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:3c',
+      candidateCaseRef: staleValSetup.ids.caseKeyB,
+      flow: 'today',
+    })).toMatchObject({ status: 'blocked', code: 'novelty_uncertain' })
+
+    // 3d: sibling case sharing scenarioFingerprint exposed between open and seal excludes sealed submission (paraphrase_exposed).
+    const siblingSetup = await seedPhaseDFixture()
+    const opened = await siblingSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p0_3d_opn_01',
+      studySessionId: siblingSetup.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:3d',
+      candidateCaseRef: siblingSetup.ids.caseKeyB,
+      flow: 'today',
+    })
+    if (opened.status !== 'opened') throw new Error('Expected opened')
+
+    await siblingSetup.t.run(async (ctx) => {
+      const caseB = (await ctx.db.get(siblingSetup.ids.caseBId))!
+      const siblingCaseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        caseKey: 'case:sibling-paraphrase-b',
+        usageClass: 'unknown',
+        scenarioFingerprint: caseB.scenarioFingerprint,
+        solutionFingerprint: 'fp:other-solution',
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        createdAt: NOW + 500,
+      })
+      await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW + 600,
+        serverTime: NOW + 600,
+        learningVoidId: siblingSetup.ids.voidId,
+        blueprintRevisionId: siblingSetup.ids.blueprintRevisionId,
+        objectiveId: siblingSetup.ids.objectiveId,
+        studySessionId: siblingSetup.ids.sessionId,
+        caseId: siblingCaseId,
+        purpose: 'teaching',
+        status: 'granted',
+        projectionDigest: await canonicalDigest('sibling-proj'),
+        deliveryReceiptHash: await canonicalDigest('sibling-receipt'),
+        policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+        provenanceVersion: 'learn-v2.sibling-leak.v1',
+      })
+    })
+
+    vi.setSystemTime(NOW + 1_000)
+    const sealed = await siblingSetup.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'reg_p0_3d_sub_01',
+        response: {
+          target: { assessmentOpportunityId: opened.assessmentOpportunityId },
+          expectedRevision: opened.revision,
+          payload: { kind: 'text', text: '7 * 9 = 63 vials' },
+          confidence: 5,
+        },
+      },
+    })
+    expect(sealed.kind).toBe('accepted')
+    if (sealed.kind !== 'accepted') throw new Error('Expected accepted')
+
+    const responseRow = await siblingSetup.t.run(ctx => ctx.db.get(sealed.submissionId))
+    expect(responseRow?.validitySnapshot.status).toBe('excluded')
+    expect(responseRow?.validitySnapshot.masteryEligible).toBe(false)
+    expect(responseRow?.validitySnapshot.exclusionReasons).toContain('case_novelty_paraphrase_exposed')
+  })
+
+  test('Regression P0 #4 & P2 #14: Canvas kill-switch cannot be bypassed by spoofing flow today, enforces live Canvas pilot manifest, and public endpoints reject D1-stamped rows', async () => {
+    enablePhaseD(false) // Today ON, Canvas OFF!
+    const { owner, ids } = await seedPhaseDFixture({ includeCanvasActivity: true })
+
+    // 4a: Spoofing flow: 'today' on a Canvas-bound session returns phase_d_progression_disabled across all 4 endpoints!
+    expect(await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p0_4a_opn_01',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:4a',
+      candidateCaseRef: ids.caseKeyB,
+      flow: 'today',
+    })).toMatchObject({ status: 'unavailable', code: 'phase_d_progression_disabled' })
+
+    expect(await owner.query(api.learnV2Mastery.getIndependentApplicationPrompt, {
+      studySessionId: ids.sessionId,
+      flow: 'today',
+    })).toMatchObject({ status: 'unavailable', reasonCode: 'phase_d_progression_disabled' })
+
+    expect(await owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'reg_p0_4a_hlp_01',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 4,
+      supportKind: 'worked_example',
+      caseRef: ids.caseKeyA,
+      flow: 'today',
+    })).toMatchObject({ status: 'unavailable', reasonCode: 'phase_d_progression_disabled' })
+
+    // Open a real Canvas opportunity while Canvas is enabled, then flip Canvas OFF and try terminalize with flow: 'today'.
+    enablePhaseD(true)
+    await approveSyntheticCanvasPilot()
+    const openedCanvas = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p0_4a_cnv_01',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:4a',
+      candidateCaseRef: ids.caseKeyB,
+      flow: 'canvas',
+    })
+    expect(openedCanvas.status).toBe('opened')
+    if (openedCanvas.status !== 'opened') throw new Error('Expected opened')
+
+    // While Canvas is ON, passing flow: 'today' for a Canvas session fails closed!
+    expect(await owner.query(api.learnV2Mastery.getIndependentApplicationPrompt, {
+      studySessionId: ids.sessionId,
+      assessmentOpportunityId: openedCanvas.assessmentOpportunityId,
+      flow: 'today',
+    })).toMatchObject({ status: 'unavailable', reasonCode: 'session_unavailable' })
+
+    // Flip Canvas OFF -> terminalize with spoofed flow: 'today' returns phase_d_progression_disabled!
+    flags.phaseDCanvasAdmission = false
+    expect(await owner.mutation(api.learnV2Mastery.terminalizeOpportunityAuthority, {
+      assessmentOpportunityId: openedCanvas.assessmentOpportunityId,
+      expectedRevision: openedCanvas.revision,
+      disposition: 'abandoned',
+      reasonCode: 'spoof_attempt',
+      idempotencyKey: 'reg_p0_4a_trm_01',
+      flow: 'today',
+    })).toMatchObject({ status: 'unavailable', reasonCode: 'phase_d_progression_disabled' })
+
+    // 4b: Missing LEARN_ADAPTIVE_V2_PILOT_MANIFEST blocks Canvas open; Today-only session rejects flow: 'canvas'.
+    enablePhaseD(true)
+    const noManifestSetup = await seedPhaseDFixture({ includeCanvasActivity: true })
+    delete process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST
+    expect(await noManifestSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p0_4b_man_01',
+      studySessionId: noManifestSetup.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:4b',
+      candidateCaseRef: noManifestSetup.ids.caseKeyB,
+      flow: 'canvas',
+    })).toMatchObject({ status: 'blocked', code: 'evidence_unavailable', reasonCodes: ['pilot_manifest_missing'] })
+
+    const todayOnlySetup = await seedPhaseDFixture({ includeCanvasActivity: false })
+    await approveSyntheticCanvasPilot()
+    expect(await todayOnlySetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p0_4b_noc_01',
+      studySessionId: todayOnlySetup.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:4b2',
+      candidateCaseRef: todayOnlySetup.ids.caseKeyB,
+      flow: 'canvas',
+    })).toMatchObject({ status: 'blocked', code: 'evidence_unavailable', reasonCodes: ['canvas_activity_unavailable'] })
+
+    // 4c: Public Phase D endpoints fail closed on D1-stamped teachingExecutionRef rows.
+    const stampedSetup = await seedPhaseDFixture()
+    await stampedSetup.t.run(ctx => ctx.db.patch(stampedSetup.ids.sessionId, {
+      teachingExecutionRef: {
+        version: 'learn-v2.teaching-execution.v1',
+        kind: 'treatment',
+        epochId: 'd1-epoch-1',
+        digest: 'sha256:d1-test-digest',
+      },
+    }))
+    expect(await stampedSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p0_4c_d1s_01',
+      studySessionId: stampedSetup.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:4c',
+      candidateCaseRef: stampedSetup.ids.caseKeyB,
+      flow: 'today',
+    })).toMatchObject({ status: 'blocked', code: 'evidence_unavailable' })
+    expect(await stampedSetup.owner.query(api.learnV2Mastery.getIndependentApplicationPrompt, {
+      studySessionId: stampedSetup.ids.sessionId,
+      flow: 'today',
+    })).toMatchObject({ status: 'unavailable', reasonCode: 'session_unavailable' })
+  })
+
+  test('Regression P0 #5: supportManifestDigest matches readLearnV2ContentEvidenceSources, multi-application blocks fail closed, and pilot-scoped writes tag new rows', async () => {
+    enablePhaseD()
+
+    // 5a: supportManifestDigest matches readLearnV2ContentEvidenceSources bit-for-bit.
+    const { t, owner, ids } = await seedPhaseDFixture()
+    const opened = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p0_5a_opn_01',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:5a',
+      candidateCaseRef: ids.caseKeyB,
+      flow: 'today',
+    })
+    if (opened.status !== 'opened') throw new Error('Expected opened')
+
+    const evidenceCheck = await t.run(async (ctx) => {
+      const opp = (await ctx.db.get(opened.assessmentOpportunityId))!
+      const content = (await ctx.db.get(ids.contentId))!
+      if (opp.assessmentPins.kind !== 'session_application') throw new Error('Expected session_application pins')
+      const res = await readLearnV2ContentEvidenceSources(
+        ctx,
+        OWNER.tokenIdentifier,
+        content,
+        ids.voidId,
+        opp.assessmentPins.supportManifestDigest,
+      )
+      return { ready: res !== null && res.has(ids.sourceId) }
+    })
+    expect(evidenceCheck.ready).toBe(true)
+
+    // 5b: Multiple independent_application / transfer_challenge blocks fail closed.
+    const multiBlockSetup = await seedPhaseDFixture()
+    await multiBlockSetup.t.run(ctx => ctx.db.insert('sessionContentBlocks', {
+      userId: OWNER.tokenIdentifier,
+      sessionContentId: multiBlockSetup.ids.contentId,
+      order: 9,
+      kind: 'transfer_challenge',
+      content: 'Second application prompt violating single-block invariant.',
+    }))
+    expect(await multiBlockSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p0_5b_dup_01',
+      studySessionId: multiBlockSetup.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:5b',
+      candidateCaseRef: multiBlockSetup.ids.caseKeyB,
+      flow: 'today',
+    })).toMatchObject({ status: 'unavailable', code: 'novel_case_unavailable', reasonCodes: ['candidate_application_block_missing'] })
+
+    // 5c: Pilot-scoped writes propagate pilot membership tags across open, assistance, and terminalization.
+    const pilotSetup = await seedPhaseDFixture()
+    await pilotSetup.t.run(async (ctx) => {
+      await ctx.db.insert('learnPilotFolderTombstones', {
+        userId: OWNER.tokenIdentifier,
+        folderId: pilotSetup.ids.folderId,
+        learningVoidId: pilotSetup.ids.voidId,
+      })
+      const user = await ctx.db.query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER.tokenIdentifier))
+        .unique()
+      if (user) {
+        await ctx.db.patch(user._id, { hasPilotAuthority: true, pilotLearningVoidId: pilotSetup.ids.voidId })
+      }
+      await ctx.db.patch(pilotSetup.ids.folderId, { pilotSpaceId: pilotSetup.ids.voidId })
+      await ctx.db.patch(pilotSetup.ids.voidId, { pilotScoped: true })
+      await ctx.db.patch(pilotSetup.ids.planId, { pilotScoped: true })
+      await ctx.db.patch(pilotSetup.ids.planRevisionId, { pilotScoped: true })
+      await ctx.db.patch(pilotSetup.ids.sessionId, { pilotScoped: true })
+      await ctx.db.patch(pilotSetup.ids.contentId, { pilotSpaceId: pilotSetup.ids.voidId })
+      await ctx.db.patch(pilotSetup.ids.caseBId, { pilotSpaceId: pilotSetup.ids.voidId })
+    })
+
+    const pilotOpen = await pilotSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p0_5c_opn_01',
+      studySessionId: pilotSetup.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:5c',
+      candidateCaseRef: pilotSetup.ids.caseKeyB,
+      flow: 'today',
+    })
+    expect(pilotOpen.status).toBe('opened')
+    if (pilotOpen.status !== 'opened') throw new Error('Expected opened')
+    const pilotOpp = await pilotSetup.t.run(ctx => ctx.db.get(pilotOpen.assessmentOpportunityId))
+    expect(pilotOpp?.pilotScoped).toBe(true)
+
+    const pilotHelp = await pilotSetup.owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'reg_p0_5c_hlp_01',
+      studySessionId: pilotSetup.ids.sessionId,
+      expectedSessionRevision: 5,
+      assessmentOpportunityId: pilotOpen.assessmentOpportunityId,
+      supportKind: 'progressive_hint',
+      flow: 'today',
+    })
+    expect(pilotHelp).toMatchObject({ status: 'delivered', assistanceState: 'assisted' })
+
+    const pilotOppAfterHelp = await pilotSetup.t.run(ctx => ctx.db.get(pilotOpen.assessmentOpportunityId))
+    const pilotTerm = await pilotSetup.owner.mutation(api.learnV2Mastery.terminalizeOpportunityAuthority, {
+      assessmentOpportunityId: pilotOpen.assessmentOpportunityId,
+      expectedRevision: pilotOppAfterHelp!.revision,
+      disposition: 'abandoned',
+      reasonCode: 'pilot_abandoned',
+      idempotencyKey: 'reg_p0_5c_trm_01',
+      flow: 'today',
+    })
+    expect(pilotTerm).toMatchObject({ status: 'terminalized', phase: 'abandoned', callbacksFenced: true })
+  })
+
+  test('Regression P1 #6: transitive prerequisite chain A -> B -> C enforces root readiness, live T0 proof evidence, and fails closed on cycles', async () => {
+    enablePhaseD()
+    const { t, owner, ids } = await seedPhaseDFixture({ withPrerequisite: 'independent_unassisted' })
+
+    // Add root ancestor A -> B (prereqObjectiveId) -> C (objectiveId), with A in needs_review.
+    const { rootObjId, rootSourceId, rootAttemptId } = await t.run(async (ctx) => {
+      const rootSourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: ids.voidId,
+        origin: 'user_url',
+        externalKey: 'manual:root-prereq',
+      })
+      const rSourceId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: OWNER.tokenIdentifier,
+        sourceIdentityId: rootSourceIdentityId,
+        learningVoidId: ids.voidId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        conflictStatus: 'clear',
+        createdAt: NOW,
+      })
+      const rObjId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        order: 0,
+        title: 'Count objects accurately',
+        capability: 'Count discrete objects accurately.',
+        depth: 'working',
+        estimatedMinutes: 10,
+        assessmentContract: ASSESSMENT_CONTRACT,
+      })
+      await ctx.db.insert('learnObjectiveSources', {
+        userId: OWNER.tokenIdentifier,
+        objectiveId: rObjId,
+        sourceSnapshotId: rSourceId,
+        coverage: 'strong',
+      })
+      await ctx.db.insert('learnObjectivePrerequisites', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.prereqObjectiveId!,
+        prerequisiteObjectiveId: rObjId,
+      })
+      const rAttemptId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: rObjId,
+        kind: 'independent_application',
+        attemptedAt: NOW - 30_000,
+        idempotencyKey: 'root-prereq-attempt',
+        requestFingerprint: await canonicalDigest('root-prereq'),
+        serverScorePercent: 55,
+        usedHint: false,
+        usedReveal: false,
+        masteryStateBefore: 'independent',
+        masteryStateAfter: 'needs_review',
+        masteryRecordRevision: 2,
+        result: 'needs_review',
+      })
+      await ctx.db.insert('masteryRecords', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: rObjId,
+        scopeKey: await masteryScopeKey(OWNER.tokenIdentifier, ids.blueprintRevisionId, rObjId),
+        state: 'needs_review',
+        recordRevision: 2,
+        lastAttemptId: rAttemptId,
+        lastAttemptAt: NOW - 30_000,
+        updatedAt: NOW - 30_000,
+      })
+      return { rootObjId: rObjId, rootSourceId: rSourceId, rootAttemptId: rAttemptId }
+    })
+
+    // 6a: B is independent, but transitive ancestor A regressed -> C is blocked!
+    expect(await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p1_6a_trn_01',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:6a',
+      candidateCaseRef: ids.caseKeyB,
+      flow: 'today',
+    })).toMatchObject({ status: 'blocked', code: 'prerequisites_not_ready' })
+
+    // 6b: Satisfy A, then purge A's T0 source snapshot -> C is still blocked!
+    await t.run(async (ctx) => {
+      const rec = await ctx.db.query('masteryRecords')
+        .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('blueprintRevisionId', ids.blueprintRevisionId).eq('objectiveId', rootObjId))
+        .unique()
+      await ctx.db.patch(rootAttemptId, { serverScorePercent: 95, masteryStateAfter: 'independent', result: 'independent' })
+      await ctx.db.patch(rec!._id, { state: 'independent', readinessAttemptId: rootAttemptId })
+      await ctx.db.patch(rootSourceId, { evidencePurgedAt: NOW })
+    })
+    expect(await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p1_6b_prg_01',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:6b',
+      candidateCaseRef: ids.caseKeyB,
+      flow: 'today',
+    })).toMatchObject({ status: 'blocked', code: 'prerequisites_not_ready' })
+
+    // 6c: Restore A's source, then introduce a self-edge on C -> fails closed with prerequisites_not_ready.
+    await t.run(async (ctx) => {
+      await ctx.db.patch(rootSourceId, { evidencePurgedAt: undefined })
+      await ctx.db.insert('learnObjectivePrerequisites', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        prerequisiteObjectiveId: ids.objectiveId,
+      })
+    })
+    expect(await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p1_6c_cyc_01',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:6c',
+      candidateCaseRef: ids.caseKeyB,
+      flow: 'today',
+    })).toMatchObject({ status: 'blocked', code: 'prerequisites_not_ready' })
+  })
+
+  test('Regression P1 #7 & P2 #15: cross-session opportunity denied, teaching revision checked, recordAssistanceUse replay returns replayed true, help replay preserves original assistanceRevision, and denial audit is idempotent', async () => {
+    enablePhaseD()
+    const setupA = await seedPhaseDFixture()
+    const setupB = await seedPhaseDFixture()
+
+    const openedB = await setupB.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p1_7_opnb_01',
+      studySessionId: setupB.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:7b',
+      candidateCaseRef: setupB.ids.caseKeyB,
+      flow: 'today',
+    })
+    if (openedB.status !== 'opened') throw new Error('Expected opened')
+
+    // 7a: Cross-session assessmentOpportunityId is rejected cleanly on another session in the same DB.
+    const otherSessionId = await setupB.t.run(async (ctx) => {
+      const s = (await ctx.db.get(setupB.ids.sessionId))!
+      const { _id, _creationTime, ...rest } = s
+      const sid = await ctx.db.insert('studySessions', { ...rest, assessmentOpportunityId: undefined, revision: 4 })
+      const c = (await ctx.db.get(setupB.ids.contentId))!
+      const { _id: _cid, _creationTime: _ct, ...crest } = c
+      const newCid = await ctx.db.insert('sessionContent', { ...crest, studySessionId: sid })
+      await ctx.db.patch(sid, { startedSessionContentId: newCid, startedSessionContentRevision: crest.revision })
+      return sid
+    })
+    await expect(setupB.owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'reg_p1_7a_xsn_01',
+      studySessionId: otherSessionId,
+      expectedSessionRevision: 4,
+      assessmentOpportunityId: openedB.assessmentOpportunityId,
+      supportKind: 'progressive_hint',
+      flow: 'today',
+    })).rejects.toThrow('Assessment opportunity not found')
+
+    // 7b: Teaching-phase stale expectedSessionRevision throws, and recordAssistanceUse replay returns replayed: true!
+    await expect(setupA.owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'reg_p1_7b_stl_01',
+      studySessionId: setupA.ids.sessionId,
+      expectedSessionRevision: 99,
+      supportKind: 'worked_example',
+      caseRef: setupA.ids.caseKeyA,
+      flow: 'today',
+    })).rejects.toThrow('Study session revision conflict')
+
+    const teachFirst = await setupA.owner.mutation(api.learnV2Mastery.recordAssistanceUse, {
+      studySessionId: setupA.ids.sessionId,
+      expectedSessionRevision: 4,
+      kind: 'substantive_hint',
+    })
+    expect(teachFirst).toMatchObject({ replayed: false })
+    const teachReplay = await setupA.owner.mutation(api.learnV2Mastery.recordAssistanceUse, {
+      studySessionId: setupA.ids.sessionId,
+      expectedSessionRevision: 4,
+      kind: 'substantive_hint',
+    })
+    expect(teachReplay).toMatchObject({ replayed: true })
+
+    // 7c: Opportunity assistance replay preserves original assistanceRevision (1) even after a second help event bumps it to 2!
+    const help1 = await setupB.owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'reg_p1_7c_hlp_01',
+      studySessionId: setupB.ids.sessionId,
+      expectedSessionRevision: 5,
+      assessmentOpportunityId: openedB.assessmentOpportunityId,
+      supportKind: 'progressive_hint',
+      flow: 'today',
+    })
+    expect(help1).toMatchObject({ status: 'delivered', assistanceRevision: 1, replayed: false })
+
+    const help2 = await setupB.owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'reg_p1_7c_hlp_02',
+      studySessionId: setupB.ids.sessionId,
+      expectedSessionRevision: 6,
+      assessmentOpportunityId: openedB.assessmentOpportunityId,
+      supportKind: 'answer_reveal',
+      flow: 'today',
+    })
+    expect(help2).toMatchObject({ status: 'delivered', assistanceRevision: 2, replayed: false })
+
+    const help1Replay = await setupB.owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'reg_p1_7c_hlp_01',
+      studySessionId: setupB.ids.sessionId,
+      expectedSessionRevision: 7,
+      assessmentOpportunityId: openedB.assessmentOpportunityId,
+      supportKind: 'progressive_hint',
+      flow: 'today',
+    })
+    expect(help1Replay).toMatchObject({ status: 'delivered', assistanceRevision: 1, replayed: true })
+
+    // 7d: Idempotent requested_denied audit row on already_sealed without mutating sealed snapshot.
+    const oppNow = await setupB.t.run(ctx => ctx.db.get(openedB.assessmentOpportunityId))
+    const sealedB = await setupB.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'reg_p1_7d_sub_01',
+        response: {
+          target: { assessmentOpportunityId: openedB.assessmentOpportunityId },
+          expectedRevision: oppNow!.revision,
+          payload: { kind: 'text', text: 'Answer' },
+          confidence: 3,
+        },
+      },
+    })
+    expect(sealedB.kind).toBe('accepted')
+
+    const denied1 = await setupB.owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'reg_p1_7d_den_01',
+      studySessionId: setupB.ids.sessionId,
+      expectedSessionRevision: 7,
+      assessmentOpportunityId: openedB.assessmentOpportunityId,
+      supportKind: 'progressive_hint',
+      flow: 'today',
+    })
+    expect(denied1).toMatchObject({ status: 'denied', reasonCode: 'already_sealed', assistancePenaltyApplied: false })
+
+    const denied2 = await setupB.owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'reg_p1_7d_den_01',
+      studySessionId: setupB.ids.sessionId,
+      expectedSessionRevision: 7,
+      assessmentOpportunityId: openedB.assessmentOpportunityId,
+      supportKind: 'progressive_hint',
+      flow: 'today',
+    })
+    expect(denied2).toMatchObject({ status: 'denied', reasonCode: 'already_sealed', assistancePenaltyApplied: false })
+
+    const deniedExposures = await setupB.t.run(ctx => ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_assessmentOpportunityId', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('assessmentOpportunityId', openedB.assessmentOpportunityId))
+      .take(20))
+    expect(deniedExposures.filter(e => e.status === 'requested_denied')).toHaveLength(1)
+  })
+
+  test('Regression P1 #8: outsideHelp reported marks assisted, replay never re-seals, same-tx response report fact matches v2 snapshot, and valid measurement_delayed preserves retained_promotion_ineligible', async () => {
+    enablePhaseD()
+    flags.frozenProtocol = {
+      epoch: 'd4.test.epoch.v1',
+      baselineSha: 'deadbeef00000000000000000000000000000000',
+      cohortVersion: 'v1',
+      enrollmentStartAt: NOW - 86_400_000,
+      enrollmentEndAt: NOW + 86_400_000,
+    }
+    const { t, owner, ids } = await seedPhaseDFixture()
+
+    const opened = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p1_8_open_01',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:8',
+      candidateCaseRef: ids.caseKeyB,
+      flow: 'today',
+    })
+    if (opened.status !== 'opened') throw new Error('Expected opened')
+
+    const subPayload = {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'reg_p1_8_sub__01',
+        response: {
+          target: { assessmentOpportunityId: opened.assessmentOpportunityId },
+          expectedRevision: opened.revision,
+          payload: { kind: 'text' as const, text: '63 vials cleanly submitted.' },
+          confidence: 4,
+        },
+      },
+    }
+    const sealed = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, subPayload)
+    expect(sealed.kind).toBe('accepted')
+    if (sealed.kind !== 'accepted') throw new Error('Expected accepted')
+
+    const responseRow = await t.run(ctx => ctx.db.get(sealed.submissionId))
+    expect(responseRow?.assistanceSnapshot.state).toBe('unassisted')
+    expect(responseRow?.assistanceSnapshot.policyVersion).toBe(LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION)
+
+    // Same-transaction learnMeasurementReportFacts response fact carries updated v2 policyVersion + state!
+    const responseFacts = await t.run(ctx => ctx.db.query('learnMeasurementReportFacts')
+      .withIndex('by_userId_and_fact_kind_and_sequence', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('fact.kind', 'response'))
+      .take(10))
+    const matchedFact = responseFacts.find(row => row.fact.kind === 'response' && row.fact.submissionId === sealed.submissionId)
+    expect(matchedFact?.fact.kind === 'response' && matchedFact.fact.assistanceSnapshot.state).toBe('unassisted')
+    expect(matchedFact?.fact.kind === 'response' && matchedFact.fact.assistanceSnapshot.policyVersion).toBe(LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION)
+
+    // Replay of acceptMasterySubmission does NOT re-seal or mutate snapshots even if a late exposure appears afterward!
+    await t.run(async (ctx) => ctx.db.insert('learnAssessmentExposures', {
+      userId: OWNER.tokenIdentifier,
+      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+      createdAt: NOW + 50,
+      serverTime: NOW + 50,
+      learningVoidId: ids.voidId,
+      blueprintRevisionId: ids.blueprintRevisionId,
+      objectiveId: ids.objectiveId,
+      studySessionId: ids.sessionId,
+      assessmentOpportunityId: opened.assessmentOpportunityId,
+      caseId: ids.caseBId,
+      purpose: 'teaching',
+      status: 'granted',
+      projectionDigest: await canonicalDigest('late-hint-projection'),
+      deliveryReceiptHash: await canonicalDigest('late-hint-receipt'),
+      policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+      provenanceVersion: 'learn-v2.opportunity-assistance.progressive_hint.r1.v1',
+    }))
+    const replayed = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, subPayload)
+    expect(replayed).toMatchObject({ kind: 'accepted', submissionId: sealed.submissionId })
+    const afterReplay = await t.run(ctx => ctx.db.get(sealed.submissionId))
+    expect(afterReplay?.assistanceSnapshot.state).toBe('unassisted')
+
+    // Self-reported outsideHelp === 'reported' marks sealed response assisted and updates same-tx response report fact!
+    await t.run(async (ctx) => {
+      const opp = (await ctx.db.get(opened.assessmentOpportunityId))!
+      const resp = (await ctx.db.get(sealed.submissionId))!
+      const session = (await ctx.db.get(ids.sessionId))!
+      const patchedResp = {
+        ...resp,
+        assistanceSnapshot: { ...resp.assistanceSnapshot, outsideHelp: 'reported' as const },
+      }
+      await ctx.db.patch(sealed.submissionId, {
+        assistanceSnapshot: patchedResp.assistanceSnapshot,
+      })
+      const sealedReported = await sealPhaseDSubmissionAuthority(ctx, OWNER.tokenIdentifier, {
+        opportunity: opp,
+        response: patchedResp,
+        session,
+        now: NOW,
+      })
+      expect(sealedReported.assistanceSnapshot.state).toBe('assisted')
+      expect(sealedReported.assistanceSnapshot.outsideHelp).toBe('reported')
+      const factsAfter = await ctx.db.query('learnMeasurementReportFacts')
+        .withIndex('by_userId_and_fact_kind_and_sequence', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('fact.kind', 'response'))
+        .take(10)
+      const factAfter = factsAfter.find(row => row.fact.kind === 'response' && row.fact.submissionId === sealed.submissionId)
+      expect(factAfter?.fact.kind === 'response' && factAfter.fact.assistanceSnapshot.state).toBe('assisted')
+    })
+
+    // Verify valid-but-non-mastery measurement_delayed preserves retained_promotion_ineligible.
+    await t.run(async (ctx) => {
+      const opp = (await ctx.db.get(opened.assessmentOpportunityId))!
+      const resp = (await ctx.db.get(sealed.submissionId))!
+      const assignmentId = await ctx.db.insert('learnMeasurementAssignments', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW - 86_400_000,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+        assessmentContractDigest: await canonicalDigest(ASSESSMENT_CONTRACT),
+        depth: 'working',
+        evidenceStatus: 'available',
+        assignmentKey: 'assign:delayed-nonmastery',
+        epoch: 'd4.test.epoch.v1',
+        baselineSha: 'deadbeef',
+        flow: 'v2_today',
+        entryPoint: 'today',
+        cohortVersion: 'v1',
+        historyStatus: 'prospectively_unexposed',
+        historyBasisVersion: 'learn-v2.history-basis.v1',
+        instrumentationEpoch: 'd4-test-epoch.v1',
+        exclusionReasons: [],
+        status: 'considered',
+        protocolStatus: 'protocol_not_frozen',
+        reasonCode: 'test_nonmastery',
+      })
+      const fpDel = await normalizedInstructionalCaseFingerprints('Delayed fresh non-mastery case.', 'Delayed fresh non-mastery case.')
+      const delayedCaseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        caseKey: 'case:delayed-fresh-nonmastery',
+        usageClass: 'unknown',
+        scenarioFingerprint: fpDel.scenarioFingerprint,
+        solutionFingerprint: fpDel.solutionFingerprint,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        createdAt: NOW,
+      })
+      const delayedValId = await ctx.db.insert('learnMeasurementValidations', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+        assessmentContractDigest: await canonicalDigest(ASSESSMENT_CONTRACT),
+        depth: 'working',
+        subject: { kind: 'case', caseId: delayedCaseId },
+        subjectRevision: 1,
+        subjectDigest: fpDel.scenarioFingerprint,
+        check: 'same_case_novelty',
+        decision: 'pass',
+        reasonCode: 'novel',
+        validatorVersion: 'novelty.v1',
+        validatorModel: null,
+        promptVersion: 'novelty-prompt.v1',
+        harnessArtifactDigest: fpDel.solutionFingerprint,
+        comparedCatalogRevision: 1,
+        corpusDigest: fpDel.scenarioFingerprint,
+        coverageWatermark: 'watermark:d4:v1',
+        evidenceStatus: 'available',
+        createdAt: NOW,
+      })
+      await ctx.db.patch(delayedCaseId, { identityValidationId: delayedValId, usageClass: 'instructional' })
+      const { _id: _oid, _creationTime: _oct, ...oppFields } = opp
+      const delayedOppId = await ctx.db.insert('learnAssessmentOpportunities', {
+        ...oppFields,
+        assessmentPins: opp.assessmentPins.kind === 'session_application'
+          ? { ...opp.assessmentPins, caseId: delayedCaseId }
+          : opp.assessmentPins,
+        purpose: {
+          kind: 'measurement_delayed',
+          assignmentId,
+          horizonDays: 7,
+          clock: {
+            protocolVersion: 'learn-v2.delayed-check.v1',
+            schedulingPolicyVersion: 'learn-v2.calendar.v1',
+            anchorKind: 'first_independent',
+            anchorEventId: 'anchor:1',
+            anchorAt: NOW - 86_400_000,
+            horizonDays: 7,
+            timezone: TIMEZONE,
+            dueLocalDate: addCalendarDays(localDateAt(NOW, TIMEZONE), 6),
+            dueAt: NOW + 6 * 86_400_000,
+            openAt: NOW - 1000,
+            closeAt: NOW + 86_400_000,
+          },
+        },
+        delayedCheckId: 'delayed-nonmastery-test',
+        submissionId: undefined,
+        scoringJobId: undefined,
+      })
+      if (resp.scopeKind !== 'v2' || !('assessmentOpportunityId' in resp)) throw new Error('Expected v2 assessment response')
+      const { _id: _rid, _creationTime: _rct, ...respFields } = resp
+      const delayedRespId = await ctx.db.insert('learnResponses', {
+        ...respFields,
+        assessmentOpportunityId: delayedOppId,
+        assistanceSnapshot: {
+          ...resp.assistanceSnapshot,
+          outsideHelp: 'not_reported',
+          state: 'unassisted',
+          substantiveHintUsedAt: null,
+        },
+        validitySnapshot: {
+          policyVersion: LEARN_V2_VALIDITY_POLICY_VERSION,
+          status: 'valid',
+          measurementEligible: true,
+          masteryEligible: false,
+          exclusionReasons: ['retained_promotion_ineligible'],
+        },
+      })
+      await ctx.db.patch(delayedOppId, { submissionId: delayedRespId })
+      const delayedOppDoc = (await ctx.db.get(delayedOppId))!
+      const delayedRespDoc = (await ctx.db.get(delayedRespId))!
+      const sealedDelayed = await sealPhaseDSubmissionAuthority(ctx, OWNER.tokenIdentifier, {
+        opportunity: delayedOppDoc,
+        response: delayedRespDoc,
+        session: null,
+        now: NOW,
+      })
+      expect(sealedDelayed.validitySnapshot.status).toBe('valid')
+      expect(sealedDelayed.validitySnapshot.measurementEligible).toBe(true)
+      expect(sealedDelayed.validitySnapshot.masteryEligible).toBe(false)
+      expect(sealedDelayed.validitySnapshot.exclusionReasons).toContain('retained_promotion_ineligible')
+    })
+  })
+
+  test('Regression P1 #9: re-terminalization rejected, admitted_session link stays active while session in_progress, and scoring_attempt_limit settles protected work', async () => {
+    enablePhaseD()
+
+    // 9a: admitted_session link stays active on opportunity terminalization while session is in_progress, and re-terminalization is rejected.
+    const setup9a = await seedPhaseDFixture()
+    const admittedLink = await setup9a.t.run(ctx => registerSessionAdmittedProtectedWork(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup9a.ids.voidId,
+      blueprintRevisionId: setup9a.ids.blueprintRevisionId,
+      studyPlanId: setup9a.ids.planId,
+      studyPlanRevisionId: setup9a.ids.planRevisionId,
+      studySessionId: setup9a.ids.sessionId,
+      now: NOW,
+    }))
+    const opened9a = await setup9a.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p1_9a_opn_01',
+      studySessionId: setup9a.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:9a',
+      candidateCaseRef: setup9a.ids.caseKeyB,
+      flow: 'today',
+    })
+    if (opened9a.status !== 'opened') throw new Error('Expected opened')
+
+    const term1 = await setup9a.owner.mutation(api.learnV2Mastery.terminalizeOpportunityAuthority, {
+      assessmentOpportunityId: opened9a.assessmentOpportunityId,
+      expectedRevision: opened9a.revision,
+      disposition: 'abandoned',
+      reasonCode: 'learner_left',
+      idempotencyKey: 'reg_p1_9a_trm_01',
+      flow: 'today',
+    })
+    expect(term1).toMatchObject({ status: 'terminalized', phase: 'abandoned' })
+
+    // admitted_session link must STILL be active because session is still in_progress!
+    const admittedAfter = await setup9a.t.run(ctx => ctx.db.get(admittedLink.linkId))
+    expect(admittedAfter?.status).toBe('active')
+
+    // Second terminalization with a new idempotencyKey is rejected!
+    const term2 = await setup9a.owner.mutation(api.learnV2Mastery.terminalizeOpportunityAuthority, {
+      assessmentOpportunityId: opened9a.assessmentOpportunityId,
+      expectedRevision: term1.status === 'terminalized' ? term1.revision : 99,
+      disposition: 'cancelled',
+      reasonCode: 'duplicate_term',
+      idempotencyKey: 'reg_p1_9a_trm_02',
+      flow: 'today',
+    })
+    expect(term2).toMatchObject({ status: 'rejected', reasonCode: 'opportunity_unavailable' })
+
+    // 9b: scoring_attempt_limit in beginSealedMasteryScoring settles protected work!
+    const setup9b = await seedPhaseDFixture()
+    const opened9b = await setup9b.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p1_9b_opn_01',
+      studySessionId: setup9b.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:9b',
+      candidateCaseRef: setup9b.ids.caseKeyB,
+      flow: 'today',
+    })
+    if (opened9b.status !== 'opened') throw new Error('Expected opened')
+
+    const accepted9b = await setup9b.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'reg_p1_9b_sub_01',
+        response: {
+          target: { assessmentOpportunityId: opened9b.assessmentOpportunityId },
+          expectedRevision: opened9b.revision,
+          payload: { kind: 'text', text: 'Exhausted retries answer' },
+          confidence: 3,
+        },
+      },
+    })
+    if (accepted9b.kind !== 'accepted') throw new Error('Expected accepted')
+
+    // Exhaust retry attempts on the scoring job so reserveSavedLearnScoring hits scoring_attempt_limit.
+    await setup9b.t.run(async (ctx) => {
+      const opp = (await ctx.db.get(opened9b.assessmentOpportunityId))!
+      await ctx.db.patch(opp.scoringJobId!, { attempts: 3, status: 'queued' })
+    })
+    const beginLimit = await setup9b.owner.mutation(internal.learnV2Mastery.beginSealedMasteryScoring, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: accepted9b.submissionId,
+    })
+    expect(beginLimit.kind).toBe('blocked')
+
+    const blockersAfterLimit = await setup9b.t.run(ctx => readRevisionReplacementBlockers(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup9b.ids.voidId,
+      replacementKind: 'plan_reflow',
+    }))
+    expect(blockersAfterLimit.status).toBe('allowed')
+  })
+
+  test('Regression P1 #10: 75m calibration restoration schedules full 75m across feasible chunks (60+15), infeasible records requiredMinutes 75 with zero sessions, missing inputSnapshot fails closed, custom capacityHook works, and calibration pass sets deprioritized', async () => {
+    enablePhaseD()
+
+    // 10a: Feasible 75m restoration (90m original - 15m compact = 75m restoreMinutes) -> TWO sessions summing to 75m (NOT clamped to 60m!).
+    const feasible75 = await seedPhaseDFixture({
+      initialMasteryState: 'provisionally_known',
+      objectiveEstimatedMinutes: 90,
+      workloadTreatment: 'calibration_compact',
+    })
+    const opened75 = await feasible75.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p1_10a_opn_1',
+      studySessionId: feasible75.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:10a',
+      candidateCaseRef: feasible75.ids.caseKeyB,
+      flow: 'today',
+    })
+    if (opened75.status !== 'opened') throw new Error('Expected opened')
+    await sealAndScoreOpportunity(feasible75.t, feasible75.owner, opened75.assessmentOpportunityId, {
+      expectedRevision: opened75.revision,
+      scorePercent: 50,
+    })
+
+    const restoredSessions = await feasible75.t.run(async (ctx) => {
+      const all = await ctx.db.query('studySessions')
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', feasible75.ids.planRevisionId))
+        .take(20)
+      return all.filter(s => s._id !== feasible75.ids.sessionId)
+    })
+    expect(restoredSessions).toHaveLength(2)
+    expect(restoredSessions.map(s => s.effectiveDurationMinutes ?? Math.round(((s.scheduledEndAt ?? s.scheduledStartAt) - s.scheduledStartAt) / 60_000)).sort((a, b) => b - a)).toEqual([60, 15])
+
+    // 10b: Infeasible 75m restoration (single 65m availability window before targetDate: 60m fits, 15m does NOT!) -> zero sessions inserted, pending obligation audit records requiredMinutes: 75!
+    const infeasible75 = await seedPhaseDFixture({
+      initialMasteryState: 'provisionally_known',
+      objectiveEstimatedMinutes: 90,
+      workloadTreatment: 'calibration_compact',
+    })
+    await infeasible75.t.run(ctx => ctx.db.patch(infeasible75.ids.planRevisionId, {
+      inputSnapshot: JSON.stringify({
+        timezone: TIMEZONE,
+        targetLocalDate: localDateAt(NOW, TIMEZONE),
+        minRestMinutes: 15,
+        availability: [1, 2, 3, 4, 5, 6, 7].map(weekday => ({
+          weekday,
+          start: '09:00',
+          end: '10:05',
+        })),
+        blackoutDates: [],
+      }),
+    }))
+    const openedInf75 = await infeasible75.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p1_10b_opn_1',
+      studySessionId: infeasible75.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:10b',
+      candidateCaseRef: infeasible75.ids.caseKeyB,
+      flow: 'today',
+    })
+    if (openedInf75.status !== 'opened') throw new Error('Expected opened')
+    await sealAndScoreOpportunity(infeasible75.t, infeasible75.owner, openedInf75.assessmentOpportunityId, {
+      expectedRevision: openedInf75.revision,
+      scorePercent: 45,
+    })
+
+    const [infSessions, infAudits] = await infeasible75.t.run(async (ctx) => {
+      const sessions = await ctx.db.query('studySessions')
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', infeasible75.ids.planRevisionId))
+        .take(20)
+      const audits = await ctx.db.query('learnPlanAuditEvents')
+        .withIndex('by_userId_and_learningVoidId', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('learningVoidId', infeasible75.ids.voidId))
+        .take(20)
+      return [sessions.filter(s => s._id !== infeasible75.ids.sessionId), audits] as const
+    })
+    expect(infSessions).toHaveLength(0)
+    const pendingEvent = infAudits.find(e => e.reasonCode === 'followup_obligation_pending_capacity')
+    expect(pendingEvent).toBeDefined()
+    expect(JSON.parse(pendingEvent!.details).requiredMinutes).toBe(75)
+
+    // 10c: Missing inputSnapshot fails closed, and custom injectable capacityHook overrides default scheduling.
+    const hookSetup = await seedPhaseDFixture()
+    const missingSnapResult = await hookSetup.t.run(async (ctx) => {
+      await ctx.db.patch(hookSetup.ids.planRevisionId, { inputSnapshot: undefined })
+      const plan = (await ctx.db.get(hookSetup.ids.planRevisionId))!
+      const objective = (await ctx.db.get(hookSetup.ids.objectiveId))!
+      const blueprint = (await ctx.db.get(hookSetup.ids.blueprintRevisionId))!
+      const voidRow = (await ctx.db.get(hookSetup.ids.voidId))!
+      return await defaultFollowUpWorkloadCapacityHook(ctx, {
+        userId: OWNER.tokenIdentifier,
+        kind: 'review',
+        followUpReason: 'remediation',
+        plan,
+        objective,
+        blueprint,
+        voidRow,
+        earliestStartAt: NOW + 3_600_000,
+        earliestLocalDate: localDateAt(NOW + 3_600_000, TIMEZONE),
+        durationMinutes: 25,
+        timezone: TIMEZONE,
+        now: NOW,
+      })
+    })
+    expect(missingSnapResult).toEqual({ feasible: false, reasonCodes: ['plan_scheduling_snapshot_unavailable'] })
+
+    const customRouted = await hookSetup.t.run(async (ctx) => {
+      const plan = (await ctx.db.get(hookSetup.ids.planRevisionId))!
+      const objective = (await ctx.db.get(hookSetup.ids.objectiveId))!
+      const blueprint = (await ctx.db.get(hookSetup.ids.blueprintRevisionId))!
+      const voidRow = (await ctx.db.get(hookSetup.ids.voidId))!
+      const fakeAttempt = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: hookSetup.ids.blueprintRevisionId,
+        objectiveId: hookSetup.ids.objectiveId,
+        kind: 'independent_application',
+        attemptedAt: NOW,
+        idempotencyKey: 'custom-hook-attempt',
+        requestFingerprint: await canonicalDigest('custom-hook'),
+        serverScorePercent: 50,
+        usedHint: false,
+        usedReveal: false,
+        masteryStateBefore: 'learning',
+        masteryStateAfter: 'needs_review',
+        masteryRecordRevision: 1,
+        result: 'needs_review',
+      })
+      return await routeScoredFollowUpObligation(ctx, {
+        userId: OWNER.tokenIdentifier,
+        plan,
+        objective,
+        blueprint,
+        voidRow,
+        attemptId: fakeAttempt,
+        outcome: { state: 'needs_review', remediation: true, setFirstIndependent: false },
+        calibrationRevocation: { invalidated: false, reasonCode: 'none', restoreMinutes: 0, originalEstimatedMinutes: 25, completedCompactMinutes: 0 },
+        now: NOW,
+        timezone: TIMEZONE,
+        capacityHook: async () => ({
+          feasible: true,
+          startUtcMs: NOW + 7_200_000,
+          endUtcMs: NOW + 7_200_000 + 25 * 60_000,
+          durationMinutes: 25,
+          reasonCodes: ['custom_d7_slot'],
+        }),
+      })
+    })
+    expect(customRouted).toMatchObject({ status: 'placed', scheduledStartAt: NOW + 7_200_000 })
+
+    // 10d: Calibration pass sets schedulingPriority: 'deprioritized'.
+    const calSetup = await seedPhaseDFixture()
+    const calOppId = await calSetup.t.run(async (ctx) => {
+      await ctx.db.patch(calSetup.ids.voidId, { status: 'calibration' })
+      const { registry } = await getLearnMeasurementScorer()
+      const { binding } = registry.resolveNew({
+        kind: 'legacy_published',
+        publishedContent: {
+          providerModel: 'openai/gpt-4o-mini',
+          requestSettingsDigest: (await baselineMasteryScoringArtifacts()).requestSettingsDigest,
+        },
+      })
+      const fpCal = await normalizedInstructionalCaseFingerprints('Calibration prompt for deprioritized check.', 'Calibration prompt for deprioritized check.')
+      const calCaseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        caseKey: 'case:cal-deprioritize-1',
+        usageClass: 'unknown',
+        scenarioFingerprint: fpCal.scenarioFingerprint,
+        solutionFingerprint: fpCal.solutionFingerprint,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        createdAt: NOW,
+      })
+      const calValId = await ctx.db.insert('learnMeasurementValidations', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        learningVoidId: calSetup.ids.voidId,
+        blueprintRevisionId: calSetup.ids.blueprintRevisionId,
+        objectiveId: calSetup.ids.objectiveId,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+        assessmentContractDigest: await canonicalDigest(ASSESSMENT_CONTRACT),
+        depth: 'working',
+        subject: { kind: 'case', caseId: calCaseId },
+        subjectRevision: 1,
+        subjectDigest: fpCal.scenarioFingerprint,
+        check: 'same_case_novelty',
+        decision: 'pass',
+        reasonCode: 'novel',
+        validatorVersion: 'novelty.v1',
+        validatorModel: null,
+        promptVersion: 'novelty-prompt.v1',
+        harnessArtifactDigest: fpCal.solutionFingerprint,
+        comparedCatalogRevision: 1,
+        corpusDigest: fpCal.scenarioFingerprint,
+        coverageWatermark: 'watermark:d4:v1',
+        evidenceStatus: 'available',
+        createdAt: NOW,
+      })
+      await ctx.db.patch(calCaseId, { identityValidationId: calValId, usageClass: 'instructional' })
+      const calOppIdInner = await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW,
+        scopeKind: 'v2',
+        learningVoidId: calSetup.ids.voidId,
+        blueprintRevisionId: calSetup.ids.blueprintRevisionId,
+        objectiveId: calSetup.ids.objectiveId,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+        assessmentContractDigest: await canonicalDigest(ASSESSMENT_CONTRACT),
+        depth: 'working',
+        contextPins: { kind: 'calibration', origin: 'today' },
+        evidenceStatus: 'available',
+        delayedCheckId: 'cal-deprioritize-opp-1',
+        purpose: { kind: 'calibration' },
+        assessmentPins: {
+          kind: 'calibration',
+          caseId: calCaseId,
+          promptDigest: await canonicalDigest('Calibration prompt'),
+          assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+          assessmentContractDigest: await canonicalDigest(ASSESSMENT_CONTRACT),
+          supportManifestDigest: await canonicalDigest([calSetup.ids.supportId]),
+        },
+        scoringBinding: {
+          ...binding,
+          scorerVersion: 'learn-v2.calibration-scorer.v1',
+        },
+        phase: 'test_open',
+        revision: 1,
+        eligibilityPolicyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+        operationalEligibility: 'eligible',
+        openAt: NOW,
+        closeAt: NOW + 86_400_000,
+        checkSequence: 0,
+        originalSlot: true,
+        deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true },
+      })
+      const calGrantId = await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW,
+        serverTime: NOW,
+        learningVoidId: calSetup.ids.voidId,
+        blueprintRevisionId: calSetup.ids.blueprintRevisionId,
+        objectiveId: calSetup.ids.objectiveId,
+        assessmentOpportunityId: calOppIdInner,
+        caseId: calCaseId,
+        purpose: 'calibration',
+        status: 'granted',
+        projectionDigest: await canonicalDigest('Calibration prompt'),
+        deliveryReceiptHash: await canonicalDigest('cal-grant-receipt-1'),
+        policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+        provenanceVersion: 'learn-v2.calibration-delivery.v1',
+      })
+      await ctx.db.patch(calOppIdInner, { deliveryGrantId: calGrantId })
+      return calOppIdInner
+    })
+    await sealAndScoreOpportunity(calSetup.t, calSetup.owner, calOppId, {
+      expectedRevision: 1,
+      scorePercent: 95,
+    })
+    const calProof = await calSetup.t.run(ctx => readScopedMasteryProofStatus(ctx, OWNER.tokenIdentifier, calSetup.ids.blueprintRevisionId, calSetup.ids.objectiveId))
+    expect(calProof.record?.state).toBe('provisionally_known')
+    expect(calProof.record?.schedulingPriority).toBe('deprioritized')
+  })
+
+  test('Regression P1 #12 & P2 #13: high historical Void counts do not lock out open, O(1) uncertain exposure blocks, retrieval na cannot bypass retrieval_target_unknown, and open replay returns live revision and re-validates scope', async () => {
+    enablePhaseD()
+
+    // 12a: >32 historical completed Void opportunities + >64 historical Void exposures do NOT lock out openIndependentApplication!
+    const highHistory = await seedPhaseDFixture()
+    await highHistory.t.run(async (ctx) => {
+      const { registry } = await getLearnMeasurementScorer()
+      const { binding } = registry.resolveNew({
+        kind: 'legacy_published',
+        publishedContent: {
+          providerModel: 'openai/gpt-4o-mini',
+          requestSettingsDigest: (await baselineMasteryScoringArtifacts()).requestSettingsDigest,
+        },
+      })
+      const fpHist = await normalizedInstructionalCaseFingerprints('Historical finished case.', 'Historical finished case.')
+      const histCaseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        caseKey: 'case:hist-completed-1',
+        usageClass: 'unknown',
+        scenarioFingerprint: fpHist.scenarioFingerprint,
+        solutionFingerprint: fpHist.solutionFingerprint,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        createdAt: NOW - 100_000,
+      })
+      const contractDigest = await canonicalDigest(ASSESSMENT_CONTRACT)
+      for (let i = 0; i < 35; i++) {
+        await ctx.db.insert('learnAssessmentOpportunities', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: NOW - 100_000 + i,
+          scopeKind: 'v2',
+          learningVoidId: highHistory.ids.voidId,
+          blueprintRevisionId: highHistory.ids.blueprintRevisionId,
+          objectiveId: highHistory.ids.objectiveId,
+          blueprintRecordRevision: 2,
+          assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+          assessmentContractDigest: contractDigest,
+          depth: 'working',
+          contextPins: { kind: 'calibration', origin: 'today' },
+          evidenceStatus: 'available',
+          delayedCheckId: `hist-cal-opp-${i}`,
+          purpose: { kind: 'calibration' },
+          assessmentPins: {
+            kind: 'calibration',
+            caseId: histCaseId,
+            promptDigest: fpHist.scenarioFingerprint,
+            assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+            assessmentContractDigest: contractDigest,
+            supportManifestDigest: fpHist.solutionFingerprint,
+          },
+          scoringBinding: binding,
+          phase: 'scored_pass',
+          revision: 2,
+          eligibilityPolicyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+          operationalEligibility: 'eligible',
+          openAt: NOW - 100_000,
+          closeAt: NOW - 50_000,
+          checkSequence: i,
+          originalSlot: true,
+        })
+      }
+      for (let i = 0; i < 70; i++) {
+        await ctx.db.insert('learnAssessmentExposures', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: NOW - 90_000 + i,
+          serverTime: NOW - 90_000 + i,
+          learningVoidId: highHistory.ids.voidId,
+          blueprintRevisionId: highHistory.ids.blueprintRevisionId,
+          objectiveId: highHistory.ids.objectiveId,
+          caseId: histCaseId,
+          purpose: 'teaching',
+          status: 'granted',
+          projectionDigest: await canonicalDigest(`hist-proj:${i}`),
+          deliveryReceiptHash: await canonicalDigest(`hist-receipt:${i}`),
+          policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+          provenanceVersion: `hist:${i}`,
+        })
+      }
+    })
+
+    const openedHigh = await highHistory.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p1_12a_hi_01',
+      studySessionId: highHistory.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:12a',
+      candidateCaseRef: highHistory.ids.caseKeyB,
+      flow: 'today',
+    })
+    expect(openedHigh.status).toBe('opened')
+    if (openedHigh.status !== 'opened') throw new Error('Expected opened')
+
+    // 13: Deliver help (bumps opportunity revision 1 -> 2), then replay open -> returns LIVE revision 2!
+    await highHistory.owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'reg_p2_13_hlp_01',
+      studySessionId: highHistory.ids.sessionId,
+      expectedSessionRevision: 5,
+      assessmentOpportunityId: openedHigh.assessmentOpportunityId,
+      supportKind: 'progressive_hint',
+      flow: 'today',
+    })
+    const replayedLive = await highHistory.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p1_12a_hi_01',
+      studySessionId: highHistory.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:12a',
+      candidateCaseRef: highHistory.ids.caseKeyB,
+      flow: 'today',
+    })
+    expect(replayedLive).toMatchObject({ status: 'opened', replayed: true, revision: 2 })
+
+    // Archiving the Void causes replay of openIndependentApplication to fail closed (not return stale cached receipt)!
+    await highHistory.t.run(ctx => ctx.db.patch(highHistory.ids.voidId, { status: 'archived' }))
+    expect(await highHistory.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p1_12a_hi_01',
+      studySessionId: highHistory.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:12a',
+      candidateCaseRef: highHistory.ids.caseKeyB,
+      flow: 'today',
+    })).toMatchObject({ status: 'blocked', code: 'evidence_unavailable' })
+
+    // 12b: O(1) uncertain exposure detection blocks even with >64 historical delivered exposures.
+    const uncertainSetup = await seedPhaseDFixture()
+    await uncertainSetup.t.run(async (ctx) => ctx.db.insert('learnAssessmentExposures', {
+      userId: OWNER.tokenIdentifier,
+      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+      createdAt: NOW - 10_000,
+      serverTime: NOW - 10_000,
+      learningVoidId: uncertainSetup.ids.voidId,
+      blueprintRevisionId: uncertainSetup.ids.blueprintRevisionId,
+      objectiveId: uncertainSetup.ids.objectiveId,
+      caseId: uncertainSetup.ids.caseAId,
+      purpose: 'teaching',
+      status: 'possible',
+      projectionDigest: await canonicalDigest('uncertain-proj'),
+      deliveryReceiptHash: await canonicalDigest('uncertain-receipt'),
+      policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+      provenanceVersion: 'uncertain:1',
+    }))
+    expect(await uncertainSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p1_12b_un_01',
+      studySessionId: uncertainSetup.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:12b',
+      candidateCaseRef: uncertainSetup.ids.caseKeyB,
+      flow: 'today',
+    })).toMatchObject({ status: 'blocked', code: 'novelty_uncertain' })
+
+    // 12c: stageState.retrieval === 'na' cannot bypass content.retrievalApplicability === retrieval_target_unknown!
+    const retrievalBypass = await seedPhaseDFixture()
+    await retrievalBypass.t.run(async (ctx) => {
+      await ctx.db.patch(retrievalBypass.ids.sessionId, {
+        formativeStageState: {
+          stage: 'practice',
+          sealed: false,
+          retrieval: 'na',
+          prediction: 'na',
+          practice: 'released',
+          teachBack: 'seal_wait',
+        },
+      })
+      await ctx.db.patch(retrievalBypass.ids.contentId, {
+        retrievalApplicability: 'retrieval_target_unknown',
+      })
+    })
+    expect(await retrievalBypass.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'reg_p1_12c_rt_01',
+      studySessionId: retrievalBypass.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:12c',
+      candidateCaseRef: retrievalBypass.ids.caseKeyB,
+      flow: 'today',
+    })).toMatchObject({ status: 'blocked', code: 'teaching_not_closed' })
   })
 })

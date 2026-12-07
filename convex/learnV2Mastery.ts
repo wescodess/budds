@@ -48,7 +48,7 @@ import {
   transitionScopedMasteryRecord,
 } from './lib/learnV2MasteryScope'
 import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
-import { LEARN_V2_ASSISTANCE_DELIVERY_VERSION, LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION } from '../shared/learn-v2-assistance'
+import { LEARN_V2_ASSISTANCE_DELIVERY_VERSION } from '../shared/learn-v2-assistance'
 import {
   buildPriorInstructionPin,
   buildTypedRemedialCause,
@@ -56,6 +56,7 @@ import {
   deliverOpportunityAssistanceArgs,
   deliverOpportunityAssistanceForOwner,
   deliverOpportunityAssistanceResultValidator,
+  deliverOpportunityAssistanceWithMeta,
   derivePhaseDScoredMasteryOutcome,
   evaluateCalibrationCreditRevocation,
   getIndependentApplicationPromptArgs,
@@ -70,6 +71,7 @@ import {
   registerCalibrationScoringProtectedWork,
   registerSessionAdmittedProtectedWork,
   resolveOpportunityAssistancePolicyVersion,
+  resolveOpportunityFlow,
   routeScoredFollowUpObligation,
   sealPhaseDSubmissionAuthority,
   settleCalibrationScoringProtectedWork,
@@ -81,6 +83,7 @@ import {
   type FollowUpPlacementCapacityDecision,
   type FollowUpPlacementCapacityRequest,
   type FollowUpWorkloadCapacityHook,
+  type PhaseDFollowUpCapacityResolver,
 } from './lib/learnV2ApplicationAuthority'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision, validateAdaptiveProviderPayload } from '../shared/adaptive-v2-pilot-policy'
 import {
@@ -844,11 +847,17 @@ const recordAssistanceUseTeaching = defineTeachingMutation({
     const matches = blocks.filter(block => block.kind === blockKind && block.content?.trim())
     if (matches.length !== 1) throw new Error('Requested assistance is unavailable')
     const assistance = { kind: args.kind, content: matches[0]!.content! }
-    if (isPhaseDProgressionEnabled('today') && isProspectivePhaseDSession(scope.session, scope.content)) {
+    if ((isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')) && isProspectivePhaseDSession(scope.session, scope.content)) {
       if (assessments.some(row => row?.submissionId && isLiveLearnPlanWork(row))) return assistanceDenied(scope.session.revision)
       const openApp = assessments.find((row): row is Doc<'learnAssessmentOpportunities'> =>
         !!row && !row.submissionId && row.purpose.kind === 'independent_application' && row.phase === 'test_open' && isLiveLearnPlanWork(row))
-      const delivered = await deliverOpportunityAssistanceForOwner(ctx, userId, {
+      let effectiveFlow = openApp ? resolveOpportunityFlow(openApp, 'today') : 'today' as const
+      if (effectiveFlow === 'today') {
+        const linkedCanvas = await linkedAdaptiveActivityForSession(ctx, userId, scope.content._id)
+        if (linkedCanvas) effectiveFlow = 'canvas'
+      }
+      if (!isPhaseDProgressionEnabled(effectiveFlow)) return assistanceDenied(scope.session.revision)
+      const delivered = await deliverOpportunityAssistanceWithMeta(ctx, userId, {
         version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
         studySessionId: scope.session._id,
         expectedSessionRevision: args.expectedSessionRevision,
@@ -856,14 +865,14 @@ const recordAssistanceUseTeaching = defineTeachingMutation({
         supportKind: args.kind === 'answer_reveal' ? 'answer_reveal' : 'faded_example',
         caseRef: matches[0]!.caseAlias ?? matches[0]!.surfaceId ?? undefined,
         idempotencyKey: `legacy-assistance:${scope.session._id}:${openApp?._id ?? 'teaching'}:${args.kind}:${args.expectedSessionRevision}`,
-        flow: 'today',
+        flow: effectiveFlow,
       })
-      if (delivered.status === 'delivered') {
+      if (delivered.result.status === 'delivered') {
         const latestSession = await getLearnSession(ctx, scope.session._id)
-        return { status: 'recorded' as const, revision: latestSession?.revision ?? scope.session.revision, replayed: delivered.replayed, assistance }
+        return { status: 'recorded' as const, revision: latestSession?.revision ?? scope.session.revision, replayed: delivered.result.replayed, assistance }
       }
-      if (delivered.status === 'teaching_exposure_only') {
-        return { status: 'recorded' as const, revision: scope.session.revision, replayed: false, assistance }
+      if (delivered.result.status === 'teaching_exposure_only') {
+        return { status: 'recorded' as const, revision: scope.session.revision, replayed: delivered.teachingExposureReplayed, assistance }
       }
       return assistanceDenied(scope.session.revision)
     }
@@ -1525,22 +1534,23 @@ async function acceptMasteryResponse(
     await ctx.db.patch(response._id, { masteryAtAcceptance: { performanceTimezone, opportunityRevision: ('response' in request.submission ? request.submission.response : request.submission.application).expectedRevision, state: record?.state ?? 'unseen', recordRevision: record?.recordRevision ?? 0,
       firstIndependentLocalDate: record?.firstIndependentLocalDate ?? null, firstIndependentTimezone: record?.firstIndependentTimezone ?? null } })
   }
-  const phaseDFlow = response.contextPins.kind === 'session' && response.contextPins.canvas ? 'canvas' as const : 'today' as const
-  if (
-    isPhaseDProgressionEnabled(phaseDFlow)
-    && isProspectivePhaseDOpportunity(opportunity)
-    && (!existed || response.assistanceSnapshot.policyVersion !== LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION)
-  ) {
-    const session = response.contextPins.kind === 'session' ? await getLearnSession(ctx, response.contextPins.studySessionId) : null
-    const sealed = await sealPhaseDSubmissionAuthority(ctx, tokenIdentifier, {
-      opportunity,
-      response,
-      session,
-      now: response.acceptedAt,
-    })
-    response.assistanceSnapshot = sealed.assistanceSnapshot
-    response.validitySnapshot = sealed.validitySnapshot
-    response.currentEligibility = sealed.currentEligibility
+  const phaseDFlow = resolveOpportunityFlow(opportunity, 'today')
+  if (!existed && isPhaseDProgressionEnabled(phaseDFlow)) {
+    const [session, learningVoid] = await Promise.all([
+      response.contextPins.kind === 'session' ? getLearnSession(ctx, response.contextPins.studySessionId) : Promise.resolve(null),
+      ctx.db.get(response.learningVoidId),
+    ])
+    if (isProspectivePhaseDOpportunity(opportunity, response, session, learningVoid)) {
+      const sealed = await sealPhaseDSubmissionAuthority(ctx, tokenIdentifier, {
+        opportunity,
+        response,
+        session,
+        now: response.acceptedAt,
+      })
+      response.assistanceSnapshot = sealed.assistanceSnapshot
+      response.validitySnapshot = sealed.validitySnapshot
+      response.currentEligibility = sealed.currentEligibility
+    }
   }
   const protocol = getFrozenLearnMeasurementProtocol()
   if (!response.masteryAtAcceptance && !opportunity.assignmentId && protocol) await writeLearnResponseAcceptanceFact(ctx, tokenIdentifier, response, protocol.epoch)
@@ -1636,12 +1646,49 @@ const sealedScoringArgs = { tokenIdentifier: v.string(), submissionId: v.id('lea
 export const beginSealedMasteryScoring = pilotInternalMutation({
   args: sealedScoringArgs,
   handler: async (ctx, args) => {
+    if (isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')) {
+      const preResponse = await ctx.db.get(args.submissionId)
+      const preOpportunity = preResponse && preResponse.userId === args.tokenIdentifier && 'assessmentOpportunityId' in preResponse
+        ? await ctx.db.get(preResponse.assessmentOpportunityId)
+        : null
+      if (preOpportunity && preOpportunity.userId === args.tokenIdentifier && isPhaseDProgressionEnabled(resolveOpportunityFlow(preOpportunity, 'today'))) {
+        const preJob = preOpportunity.scoringJobId ? await ctx.db.get(preOpportunity.scoringJobId) : null
+        const ownedPreJob = preJob && preJob.userId === args.tokenIdentifier ? preJob : null
+        if (isScoringCallbackFenced(preOpportunity, ownedPreJob)) {
+          return { kind: 'blocked' as const }
+        }
+      }
+    }
     const result = await reserveSavedLearnScoring(ctx, args.tokenIdentifier, args.submissionId)
     if (result.kind === 'blocked') {
       const response = await ctx.db.get(args.submissionId)
       const opportunity = response && 'assessmentOpportunityId' in response ? await ctx.db.get(response.assessmentOpportunityId) : null
       const job = opportunity?.scoringJobId ? await ctx.db.get(opportunity.scoringJobId) : null
-      if (job?.terminalReason === 'provider_outcome_requires_reconciliation') await settleAdaptiveProductReservation(ctx, job, true, Date.now())
+      const now = Date.now()
+      if (job?.terminalReason === 'provider_outcome_requires_reconciliation') await settleAdaptiveProductReservation(ctx, job, true, now)
+      if (
+        job?.terminalReason === 'scoring_attempt_limit'
+        && response
+        && response.scopeKind === 'v2'
+        && opportunity
+        && opportunity.userId === args.tokenIdentifier
+        && isPhaseDProgressionEnabled(resolveOpportunityFlow(opportunity, 'today'))
+      ) {
+        const [session, learningVoid] = await Promise.all([
+          response.contextPins.kind === 'session' ? getLearnSession(ctx, response.contextPins.studySessionId) : Promise.resolve(null),
+          ctx.db.get(opportunity.learningVoidId),
+        ])
+        if (isProspectivePhaseDOpportunity(opportunity, response, session, learningVoid)) {
+          await settleOpportunityProtectedWorkAndObligations(ctx, {
+            userId: args.tokenIdentifier,
+            opportunity,
+            submissionId: response._id,
+            sessionContentId: response.contextPins.kind === 'session' ? response.contextPins.sessionContentId : undefined,
+            terminalDisposition: 'invalid',
+            now,
+          })
+        }
+      }
     }
     return result
   },
@@ -1658,7 +1705,7 @@ export const registerSealedMasteryScoring = pilotInternalMutation({
   handler: async (ctx, args) => {
     if (!LEARN_MEASUREMENT_CAPABILITIES.scoring || args.receiptJson.length > 128_000) throw new Error('Learn scoring unavailable')
     const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId)
-    const registerPhaseDFlow = input.response.contextPins.kind === 'session' && input.response.contextPins.canvas ? 'canvas' as const : 'today' as const
+    const registerPhaseDFlow = resolveOpportunityFlow(input.opportunity, 'today')
     if (isPhaseDProgressionEnabled(registerPhaseDFlow) && isScoringCallbackFenced(input.opportunity, input.job)) {
       throw new Error('Learn scoring opportunity terminalized')
     }
@@ -1694,7 +1741,13 @@ export const recordMasteryScoringReceipt = pilotInternalMutation({
           ctx.db.get(pendingExecution.assessmentOpportunityId),
           ctx.db.get(pendingExecution.jobId),
         ])
-        if (pendingOpportunity && isScoringCallbackFenced(pendingOpportunity, pendingJob)) {
+        const ownedPendingOpportunity = pendingOpportunity && pendingOpportunity.userId === args.tokenIdentifier ? pendingOpportunity : null
+        const ownedPendingJob = pendingJob && pendingJob.userId === args.tokenIdentifier ? pendingJob : null
+        if (
+          ownedPendingOpportunity
+          && isPhaseDProgressionEnabled(resolveOpportunityFlow(ownedPendingOpportunity, 'today'))
+          && isScoringCallbackFenced(ownedPendingOpportunity, ownedPendingJob)
+        ) {
           throw new Error('Learn scoring opportunity terminalized')
         }
       }
@@ -1711,8 +1764,20 @@ export const recordMasteryScoringReceipt = pilotInternalMutation({
 export const failSealedMasteryScoring = pilotInternalMutation({
   args: { ...sealedScoringArgs, leaseToken: v.string() },
   handler: async (ctx, args) => {
+    if (isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')) {
+      const preResponse = await ctx.db.get(args.submissionId)
+      const preOpportunity = preResponse && preResponse.userId === args.tokenIdentifier && 'assessmentOpportunityId' in preResponse
+        ? await ctx.db.get(preResponse.assessmentOpportunityId)
+        : null
+      if (preOpportunity && preOpportunity.userId === args.tokenIdentifier && isPhaseDProgressionEnabled(resolveOpportunityFlow(preOpportunity, 'today'))) {
+        const preJob = preOpportunity.scoringJobId ? await ctx.db.get(preOpportunity.scoringJobId) : null
+        const ownedPreJob = preJob && preJob.userId === args.tokenIdentifier ? preJob : null
+        if (TERMINAL_RECOVERY_OPPORTUNITY_PHASES.has(preOpportunity.phase) || isScoringCallbackFenced(preOpportunity, ownedPreJob)) return
+      }
+    }
     const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId)
     const { job, opportunity } = input
+    if (TERMINAL_RECOVERY_OPPORTUNITY_PHASES.has(opportunity.phase) || isScoringCallbackFenced(opportunity, job)) return
     if (job.leaseToken !== args.leaseToken || !['leased', 'running'].includes(job.status)) return
     const dispatched = job.status === 'running'
     await settleAdaptiveProductReservation(ctx, job, dispatched, Date.now())
@@ -1830,7 +1895,7 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
     if (!LEARN_MEASUREMENT_CAPABILITIES.scoring) throw new Error('Learn scoring disabled')
     const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId)
     const { response, opportunity, job } = input
-    const commitPhaseDFlow = response.contextPins.kind === 'session' && response.contextPins.canvas ? 'canvas' as const : 'today' as const
+    const commitPhaseDFlow = resolveOpportunityFlow(opportunity, 'today')
     const phaseDEnabled = isPhaseDProgressionEnabled(commitPhaseDFlow)
     if (phaseDEnabled && isScoringCallbackFenced(opportunity, job)) {
       throw new Error('Learn scoring opportunity terminalized')
@@ -1850,6 +1915,9 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
         .withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', `submission:${response._id}`))
         .unique()
       if (existingBySubmission) {
+        if (existingBySubmission.submissionId !== response._id || existingBySubmission.assessmentOpportunityId !== opportunity._id) {
+          throw new Error('Learn submission attempt binding mismatch')
+        }
         if (execution.authoritativeAttemptId && execution.authoritativeAttemptId !== existingBySubmission._id) {
           throw new Error('Learn receipt already consumed')
         }
@@ -1889,7 +1957,14 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
       && isLearnRetainedPromotionTimeEligible({ previousState, acceptedAt: response.acceptedAt,
         firstIndependentLocalDate: record?.firstIndependentLocalDate ?? null, firstIndependentTimezone: record?.firstIndependentTimezone ?? null })
     const masteryEligible = clean && response.validitySnapshot.masteryEligible && retainedEligible
-    const phaseDActive = phaseDEnabled && isProspectivePhaseDOpportunity(opportunity)
+    const pins = response.contextPins
+    const [phaseDSession, phaseDVoid] = phaseDEnabled
+      ? await Promise.all([
+          pins.kind === 'session' ? getLearnSession(ctx, pins.studySessionId) : Promise.resolve(null),
+          ctx.db.get(response.learningVoidId),
+        ])
+      : [null, null]
+    const phaseDActive = phaseDEnabled && isProspectivePhaseDOpportunity(opportunity, response, phaseDSession, phaseDVoid)
     const phaseDOutcome = phaseDActive
       ? derivePhaseDScoredMasteryOutcome({
           kind,
@@ -1916,9 +1991,7 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
     const outcome = phaseDActive ? phaseDOutcome : legacyOutcome
     const now = Date.now()
     const masteryRecordRevision = outcome ? (record?.recordRevision ?? 0) + 1 : record?.recordRevision ?? 0
-    const pins = response.contextPins
     const identity = receipt.observedIdentity
-    const phaseDSession = phaseDActive && pins.kind === 'session' ? await getLearnSession(ctx, pins.studySessionId) : null
     const phaseDObjective = phaseDActive ? await ctx.db.get(response.objectiveId) : null
     const priorInstructionPin = phaseDActive && pins.kind === 'session'
       ? await buildPriorInstructionPin(ctx, args.tokenIdentifier, {
@@ -2087,7 +2160,11 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
         transition: {
           state: outcome.state,
           recordRevision: masteryRecordRevision,
-          schedulingPriority: (outcome.remediation || Boolean(calibrationRevocation?.invalidated)) ? 'remediation' : 'standard',
+          schedulingPriority: (outcome.remediation || Boolean(calibrationRevocation?.invalidated))
+            ? 'remediation'
+            : outcome.state === 'provisionally_known'
+              ? 'deprioritized'
+              : 'standard',
           nextReviewAt: followUp?.scheduledStartAt,
           remediationAttemptId: (outcome.remediation || Boolean(calibrationRevocation?.invalidated)) ? attemptId : undefined,
           ...(phaseDActive ? { remedialCause: requiresPhaseDRemediation ? remedialCause : undefined } : {}),
@@ -2133,7 +2210,11 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
             measurementEligible: clean && response.validitySnapshot.measurementEligible, masteryEligible,
             evidenceAvailable: true, pasteObserved: response.assistanceSnapshot.pasteObserved, focusLossObserved: response.assistanceSnapshot.focusLossObserved,
             instrumentationVersion: response.assistanceSnapshot.instrumentationVersion, masteryStateBefore: previousState, masteryStateAfter: outcome?.state ?? previousState } } })
-      if (outcome?.setFirstIndependent && response.assistanceSnapshot.state === 'unassisted') await freezeFirstIndependentClaimForOwner(ctx, args.tokenIdentifier, { basisAttemptId: attemptId,
+      // freezeFirstIndependentClaimForOwner (learnV2Measurement.ts) and downstream
+      // postSealSessionRevisionMatches (learnV2AssessmentDisclosure.ts) enforce v1-only basis pins
+      // (masteryTransitionVersion === 'learn-v2.mastery-transition.v1' and session-wide assistance v1),
+      // so prospective Phase D v2 attempts skip v1 claim freezing here.
+      if (!phaseDActive && outcome?.setFirstIndependent && response.assistanceSnapshot.state === 'unassisted') await freezeFirstIndependentClaimForOwner(ctx, args.tokenIdentifier, { basisAttemptId: attemptId,
         ...(assignment?.status === 'admitted' ? { assignmentId: assignment._id } : {}) })
       await writeMeasurementOpportunityFact(ctx, { userId: args.tokenIdentifier, epoch, learningVoidId: response.learningVoidId }, (await ctx.db.get(opportunity._id))!)
     }
@@ -2292,11 +2373,17 @@ export async function recordAssistanceUseInTx(
     const matches = blocks.filter(block => block.kind === blockKind && block.content?.trim())
     if (matches.length !== 1) throw new Error('Requested assistance is unavailable')
     const assistance = { kind: args.kind, content: matches[0]!.content! }
-    if (isPhaseDProgressionEnabled('today') && isProspectivePhaseDSession(scope.session, scope.content)) {
+    if ((isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')) && isProspectivePhaseDSession(scope.session, scope.content)) {
       if (assessments.some(row => row?.submissionId && isLiveLearnPlanWork(row))) return assistanceDenied(scope.session.revision)
       const openApp = assessments.find((row): row is Doc<'learnAssessmentOpportunities'> =>
         !!row && !row.submissionId && row.purpose.kind === 'independent_application' && row.phase === 'test_open' && isLiveLearnPlanWork(row))
-      const delivered = await deliverOpportunityAssistanceForOwner(ctx, userId, {
+      let effectiveFlow = openApp ? resolveOpportunityFlow(openApp, 'today') : 'today' as const
+      if (effectiveFlow === 'today') {
+        const linkedCanvas = await linkedAdaptiveActivityForSession(ctx, userId, scope.content._id)
+        if (linkedCanvas) effectiveFlow = 'canvas'
+      }
+      if (!isPhaseDProgressionEnabled(effectiveFlow)) return assistanceDenied(scope.session.revision)
+      const delivered = await deliverOpportunityAssistanceWithMeta(ctx, userId, {
         version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
         studySessionId: scope.session._id,
         expectedSessionRevision: args.expectedSessionRevision,
@@ -2304,14 +2391,14 @@ export async function recordAssistanceUseInTx(
         supportKind: args.kind === 'answer_reveal' ? 'answer_reveal' : 'faded_example',
         caseRef: matches[0]!.caseAlias ?? matches[0]!.surfaceId ?? undefined,
         idempotencyKey: `legacy-assistance:${scope.session._id}:${openApp?._id ?? 'teaching'}:${args.kind}:${args.expectedSessionRevision}`,
-        flow: 'today',
+        flow: effectiveFlow,
       }, guard)
-      if (delivered.status === 'delivered') {
+      if (delivered.result.status === 'delivered') {
         const latestSession = await getLearnSession(ctx, scope.session._id)
-        return { status: 'recorded' as const, revision: latestSession?.revision ?? scope.session.revision, replayed: delivered.replayed, assistance }
+        return { status: 'recorded' as const, revision: latestSession?.revision ?? scope.session.revision, replayed: delivered.result.replayed, assistance }
       }
-      if (delivered.status === 'teaching_exposure_only') {
-        return { status: 'recorded' as const, revision: scope.session.revision, replayed: false, assistance }
+      if (delivered.result.status === 'teaching_exposure_only') {
+        return { status: 'recorded' as const, revision: scope.session.revision, replayed: delivered.teachingExposureReplayed, assistance }
       }
       return assistanceDenied(scope.session.revision)
     }
@@ -2848,19 +2935,20 @@ export async function acceptTreatmentMasterySubmissionInTx(
         },
       })
     }
-    const treatmentPhaseDFlow = response.contextPins.kind === 'session' && response.contextPins.canvas ? 'canvas' as const : 'today' as const
-    if (
-      isPhaseDProgressionEnabled(treatmentPhaseDFlow)
-      && isProspectivePhaseDOpportunity(opportunity)
-      && (!existed || response.assistanceSnapshot.policyVersion !== LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION)
-    ) {
-      const session = response.contextPins.kind === 'session' ? await getLearnSession(ctx, response.contextPins.studySessionId) : null
-      await sealPhaseDSubmissionAuthority(ctx, userId, {
-        opportunity,
-        response,
-        session,
-        now: response.acceptedAt,
-      })
+    const treatmentPhaseDFlow = resolveOpportunityFlow(opportunity, 'today')
+    if (!existed && isPhaseDProgressionEnabled(treatmentPhaseDFlow)) {
+      const [session, learningVoid] = await Promise.all([
+        response.contextPins.kind === 'session' ? getLearnSession(ctx, response.contextPins.studySessionId) : Promise.resolve(null),
+        ctx.db.get(response.learningVoidId),
+      ])
+      if (isProspectivePhaseDOpportunity(opportunity, response, session, learningVoid)) {
+        await sealPhaseDSubmissionAuthority(ctx, userId, {
+          opportunity,
+          response,
+          session,
+          now: response.acceptedAt,
+        })
+      }
     }
     return receipt
   }
@@ -2937,6 +3025,19 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
   try {
     if (args.action === 'begin') {
       if (!args.submissionId) return { kind: 'unavailable' as const }
+      if (isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')) {
+        const preResponse = await ctx.db.get(args.submissionId)
+        const preOpportunity = preResponse && preResponse.userId === args.tokenIdentifier && 'assessmentOpportunityId' in preResponse
+          ? await ctx.db.get(preResponse.assessmentOpportunityId)
+          : null
+        if (preOpportunity && preOpportunity.userId === args.tokenIdentifier && isPhaseDProgressionEnabled(resolveOpportunityFlow(preOpportunity, 'today'))) {
+          const preJob = preOpportunity.scoringJobId ? await ctx.db.get(preOpportunity.scoringJobId) : null
+          const ownedPreJob = preJob && preJob.userId === args.tokenIdentifier ? preJob : null
+          if (isScoringCallbackFenced(preOpportunity, ownedPreJob)) {
+            return { kind: 'blocked' as const, reasonCode: preOpportunity.reasonCode ?? 'blocked' }
+          }
+        }
+      }
       const result = await reserveSavedLearnScoring(ctx, args.tokenIdentifier, args.submissionId, guard)
       if (result.kind === 'disabled') return { kind: 'unavailable' as const }
       if (result.kind === 'completed') {
@@ -2951,7 +3052,31 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
         const response = await ctx.db.get(args.submissionId)
         const opportunity = response && 'assessmentOpportunityId' in response ? await ctx.db.get(response.assessmentOpportunityId) : null
         const job = opportunity?.scoringJobId ? await ctx.db.get(opportunity.scoringJobId) : null
-        if (job?.terminalReason === 'provider_outcome_requires_reconciliation') await settleAdaptiveProductReservation(ctx, job, true, Date.now())
+        const now = Date.now()
+        if (job?.terminalReason === 'provider_outcome_requires_reconciliation') await settleAdaptiveProductReservation(ctx, job, true, now)
+        if (
+          job?.terminalReason === 'scoring_attempt_limit'
+          && response
+          && response.scopeKind === 'v2'
+          && opportunity
+          && opportunity.userId === args.tokenIdentifier
+          && isPhaseDProgressionEnabled(resolveOpportunityFlow(opportunity, 'today'))
+        ) {
+          const [session, learningVoid] = await Promise.all([
+            response.contextPins.kind === 'session' ? getLearnSession(ctx, response.contextPins.studySessionId) : Promise.resolve(null),
+            ctx.db.get(opportunity.learningVoidId),
+          ])
+          if (isProspectivePhaseDOpportunity(opportunity, response, session, learningVoid)) {
+            await settleOpportunityProtectedWorkAndObligations(ctx, {
+              userId: args.tokenIdentifier,
+              opportunity,
+              submissionId: response._id,
+              sessionContentId: response.contextPins.kind === 'session' ? response.contextPins.sessionContentId : undefined,
+              terminalDisposition: 'invalid',
+              now,
+            })
+          }
+        }
         return { kind: 'blocked' as const, reasonCode: opportunity?.reasonCode ?? 'blocked' }
       }
       const response = await ctx.db.get(args.submissionId)
@@ -2964,7 +3089,7 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
         return { kind: 'unavailable' as const }
       }
       const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId, undefined, guard)
-      const txRegisterFlow = input.response.contextPins.kind === 'session' && input.response.contextPins.canvas ? 'canvas' as const : 'today' as const
+      const txRegisterFlow = resolveOpportunityFlow(input.opportunity, 'today')
       if (isPhaseDProgressionEnabled(txRegisterFlow) && isScoringCallbackFenced(input.opportunity, input.job)) {
         throw new Error('Learn scoring opportunity terminalized')
       }
@@ -3017,7 +3142,13 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
             ctx.db.get(pendingExecution.assessmentOpportunityId),
             ctx.db.get(pendingExecution.jobId),
           ])
-          if (pendingOpportunity && isScoringCallbackFenced(pendingOpportunity, pendingJob)) {
+          const ownedPendingOpportunity = pendingOpportunity && pendingOpportunity.userId === args.tokenIdentifier ? pendingOpportunity : null
+          const ownedPendingJob = pendingJob && pendingJob.userId === args.tokenIdentifier ? pendingJob : null
+          if (
+            ownedPendingOpportunity
+            && isPhaseDProgressionEnabled(resolveOpportunityFlow(ownedPendingOpportunity, 'today'))
+            && isScoringCallbackFenced(ownedPendingOpportunity, ownedPendingJob)
+          ) {
             throw new Error('Learn scoring opportunity terminalized')
           }
         }
@@ -3032,8 +3163,24 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
     }
     if (args.action === 'fail') {
       if (!args.submissionId || !args.leaseToken) return { kind: 'unavailable' as const }
+      if (isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')) {
+        const preResponse = await ctx.db.get(args.submissionId)
+        const preOpportunity = preResponse && preResponse.userId === args.tokenIdentifier && 'assessmentOpportunityId' in preResponse
+          ? await ctx.db.get(preResponse.assessmentOpportunityId)
+          : null
+        if (preOpportunity && preOpportunity.userId === args.tokenIdentifier && isPhaseDProgressionEnabled(resolveOpportunityFlow(preOpportunity, 'today'))) {
+          const preJob = preOpportunity.scoringJobId ? await ctx.db.get(preOpportunity.scoringJobId) : null
+          const ownedPreJob = preJob && preJob.userId === args.tokenIdentifier ? preJob : null
+          if (TERMINAL_RECOVERY_OPPORTUNITY_PHASES.has(preOpportunity.phase) || isScoringCallbackFenced(preOpportunity, ownedPreJob)) {
+            return { kind: 'failed' as const }
+          }
+        }
+      }
       const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId, undefined, guard)
       const { job, opportunity } = input
+      if (TERMINAL_RECOVERY_OPPORTUNITY_PHASES.has(opportunity.phase) || isScoringCallbackFenced(opportunity, job)) {
+        return { kind: 'failed' as const }
+      }
       if (job.leaseToken !== args.leaseToken || !['leased', 'running'].includes(job.status)) return { kind: 'failed' as const }
       if (await hasUncommittedValidatedScoringExecution(ctx, args.tokenIdentifier, job._id)) {
         return { kind: 'failed' as const }
@@ -3061,7 +3208,7 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
     const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId, undefined, guard)
     const { response, opportunity, job, teachingRef } = input
     if (!teachingRef) return { kind: 'unavailable' as const }
-    const txCommitPhaseDFlow = response.contextPins.kind === 'session' && response.contextPins.canvas ? 'canvas' as const : 'today' as const
+    const txCommitPhaseDFlow = resolveOpportunityFlow(opportunity, 'today')
     const txPhaseDEnabled = isPhaseDProgressionEnabled(txCommitPhaseDFlow)
     if (txPhaseDEnabled && isScoringCallbackFenced(opportunity, job)) {
       throw new Error('Learn scoring opportunity terminalized')
@@ -3094,6 +3241,9 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
         .withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', `submission:${response._id}`))
         .unique()
       if (existingBySubmission) {
+        if (existingBySubmission.submissionId !== response._id || existingBySubmission.assessmentOpportunityId !== opportunity._id) {
+          throw new Error('Learn submission attempt binding mismatch')
+        }
         requireTreatmentTeachingRef(guard, {
           rawRefs: [teachingRef, existingBySubmission.teachingExecutionRef],
           pilotAllows: !hasStoredPilotScope(existingBySubmission),
@@ -3142,7 +3292,14 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       && isLearnRetainedPromotionTimeEligible({ previousState, acceptedAt: response.acceptedAt,
         firstIndependentLocalDate: record?.firstIndependentLocalDate ?? null, firstIndependentTimezone: record?.firstIndependentTimezone ?? null })
     const masteryEligible = clean && response.validitySnapshot.masteryEligible && retainedEligible
-    const txPhaseDActive = txPhaseDEnabled && isProspectivePhaseDOpportunity(opportunity)
+    const pins = response.contextPins
+    const [txPhaseDSession, txPhaseDVoid] = txPhaseDEnabled
+      ? await Promise.all([
+          pins.kind === 'session' ? getLearnSession(ctx, pins.studySessionId) : Promise.resolve(null),
+          ctx.db.get(response.learningVoidId),
+        ])
+      : [null, null]
+    const txPhaseDActive = txPhaseDEnabled && isProspectivePhaseDOpportunity(opportunity, response, txPhaseDSession, txPhaseDVoid)
     const txPhaseDOutcome = txPhaseDActive
       ? derivePhaseDScoredMasteryOutcome({
           kind,
@@ -3169,9 +3326,7 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
     const outcome = txPhaseDActive ? txPhaseDOutcome : txLegacyOutcome
     const now = Date.now()
     const masteryRecordRevision = outcome ? (record?.recordRevision ?? 0) + 1 : record?.recordRevision ?? 0
-    const pins = response.contextPins
     const identity = receipt.observedIdentity
-    const txPhaseDSession = txPhaseDActive && pins.kind === 'session' ? await getLearnSession(ctx, pins.studySessionId) : null
     const txPhaseDObjective = txPhaseDActive ? await ctx.db.get(response.objectiveId) : null
     const txPriorInstructionPin = txPhaseDActive && pins.kind === 'session'
       ? await buildPriorInstructionPin(ctx, args.tokenIdentifier, {
@@ -3308,6 +3463,31 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       const sourceIds = links.flatMap(row => row.dependency.kind === 'snapshot' ? [row.dependency.sourceSnapshotId] : [])
       if (txPhaseDActive && txPhaseDOutcome && txCalibrationRevocation) {
         const activePlan = await requireLearnActiveWorkPlan(ctx, args.tokenIdentifier, plan, opportunity)
+        const reflowedStudyPlan = activePlan._id !== plan._id ? await ctx.db.get(activePlan.studyPlanId) : null
+        const folder = await getLiveFolder(ctx, args.tokenIdentifier, voidRow.folderId)
+        if (
+          !folder
+          || (activePlan._id !== plan._id
+            && (!reflowedStudyPlan || reflowedStudyPlan.userId !== args.tokenIdentifier || reflowedStudyPlan.learningVoidId !== voidRow._id))
+        ) {
+          throw new LearnTeachingUnavailableError()
+        }
+        requireTreatmentTeachingRef(guard, {
+          rawRefs: [
+            teachingRef,
+            activePlan.teachingExecutionRef,
+            ...(reflowedStudyPlan ? [reflowedStudyPlan.teachingExecutionRef] : []),
+            plan.teachingExecutionRef,
+            blueprint.teachingExecutionRef,
+            voidRow.teachingExecutionRef,
+          ],
+          pilotAllows: !hasStoredPilotScope(activePlan)
+            && (!reflowedStudyPlan || !hasStoredPilotScope(reflowedStudyPlan))
+            && !hasStoredPilotScope(folder)
+            && !hasStoredPilotScope(plan)
+            && !hasStoredPilotScope(blueprint)
+            && !hasStoredPilotScope(voidRow),
+        })
         const routed = await routeScoredFollowUpObligation(ctx, {
           userId: args.tokenIdentifier,
           plan: activePlan,
@@ -3356,7 +3536,11 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
         ...(txPhaseDActive && txPhaseDOutcome ? { readinessAttemptAction: txPhaseDOutcome.readinessAttemptAction } : {}),
         transition: {
           state: outcome.state, recordRevision: masteryRecordRevision,
-          schedulingPriority: (outcome.remediation || Boolean(txCalibrationRevocation?.invalidated)) ? 'remediation' : 'standard',
+          schedulingPriority: (outcome.remediation || Boolean(txCalibrationRevocation?.invalidated))
+            ? 'remediation'
+            : outcome.state === 'provisionally_known'
+              ? 'deprioritized'
+              : 'standard',
           nextReviewAt: followUp?.scheduledStartAt,
           remediationAttemptId: (outcome.remediation || Boolean(txCalibrationRevocation?.invalidated)) ? attemptId : undefined,
           ...(txPhaseDActive ? { remedialCause: txRequiresRemediation ? txRemedialCause : undefined } : {}),
@@ -3447,7 +3631,9 @@ export const terminalizeOpportunityAuthority = pilotMutation({
         reasonCode: 'phase_d_progression_disabled' as const,
       }
     }
-    return await terminalizeOpportunityForOwner(ctx, await requireAuth(ctx), args)
+    return await terminalizeOpportunityForOwner(ctx, await requireAuth(ctx), args, undefined, {
+      settleJobReservation: settleAdaptiveProductReservation,
+    })
   },
 })
 
@@ -3469,6 +3655,7 @@ export {
   readScopedMasteryProofStatus,
   registerCalibrationScoringProtectedWork,
   registerSessionAdmittedProtectedWork,
+  resolveOpportunityFlow,
   routeScoredFollowUpObligation,
   sealPhaseDSubmissionAuthority,
   settleCalibrationScoringProtectedWork,
@@ -3478,4 +3665,5 @@ export {
   type FollowUpPlacementCapacityDecision,
   type FollowUpPlacementCapacityRequest,
   type FollowUpWorkloadCapacityHook,
+  type PhaseDFollowUpCapacityResolver,
 }
