@@ -36569,6 +36569,1257 @@
           "tokenIdentifier": "https://fixture.invalid|d1-slice-5-learner"
         }
       }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "admission": {
+              "status": "ordinary",
+              "version": "learn-v2.help-admission.v1"
+            },
+            "value": {
+              "_creationTime": 1790856000000.0088,
+              "_id": "000000000000010009sessionContent",
+              "assessmentRubricSnapshot": "{\"version\":\"learn-v2.assessment.v1\",\"kind\":\"machine_checkable\",\"responseFormat\":\"short_text\",\"instructions\":\"Explain from the evidence.\",\"passingScorePercent\":80,\"criteria\":[{\"key\":\"accuracy\",\"description\":\"Accurate explanation.\",\"weightPercent\":100}]}",
+              "blocks": [
+                {
+                  "_creationTime": 1790856000000.0098,
+                  "_id": "000000010010sessionContentBlocks",
+                  "claimOrdersJson": "[0]",
+                  "content": "Gravity attracts masses.",
+                  "kind": "explanation",
+                  "order": 0,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                },
+                {
+                  "_creationTime": 1790856000000.0107,
+                  "_id": "000000010011sessionContentBlocks",
+                  "claimOrdersJson": "[0,1]",
+                  "content": "Explain why an apple falls.",
+                  "kind": "independent_application",
+                  "order": 1,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              ],
+              "blueprintRevisionId": "000010004learnBlueprintRevisions",
+              "claims": [
+                {
+                  "_creationTime": 1790856000000.0176,
+                  "_id": "000000010018sessionContentClaims",
+                  "claim": "Gravity attracts masses.",
+                  "confidence": 0.95,
+                  "order": 0,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                },
+                {
+                  "_creationTime": 1790856000000.0234,
+                  "_id": "000000010024sessionContentClaims",
+                  "claim": "Earth attracts nearby apples.",
+                  "confidence": 0.95,
+                  "order": 1,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                }
+              ],
+              "createdAt": 1790856000000,
+              "generatorVersion": "learn-v2.session-content.v1",
+              "inputDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "objectiveId": "00000000000010005learnObjectives",
+              "providerModel": "test/mastery-model",
+              "publishedAt": 1790856000000,
+              "revision": 1,
+              "status": "published",
+              "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+              "studySessionId": "0000000000000010008studySessions",
+              "supports": [
+                {
+                  "_creationTime": 1790856000000.0186,
+                  "_id": "00000000010019learnClaimSupports",
+                  "confidence": 0.95,
+                  "conflictStatus": "clear",
+                  "entailment": "entailed",
+                  "evidenceStatus": "evidence_available",
+                  "sessionContentClaimId": "000000010018sessionContentClaims",
+                  "sourceSnapshotId": "000000010015learnSourceSnapshots",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                },
+                {
+                  "_creationTime": 1790856000000.0244,
+                  "_id": "00000000010025learnClaimSupports",
+                  "confidence": 0.95,
+                  "conflictStatus": "clear",
+                  "entailment": "entailed",
+                  "evidenceStatus": "evidence_available",
+                  "sessionContentClaimId": "000000010024sessionContentClaims",
+                  "sourceSnapshotId": "000000010021learnSourceSnapshots",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                }
+              ],
+              "userId": "https://fixture.invalid|d1-slice-5-learner"
+            }
+          }
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 1051,
+            "component": "",
+            "documents": 4,
+            "range": true,
+            "source": "sessionContentBlocks.by_userId_and_sessionContentId_and_order"
+          },
+          {
+            "bytes": 166,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_id"
+          },
+          {
+            "bytes": 251,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "studyPlans.by_id"
+          },
+          {
+            "bytes": 260,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 306,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "learnBlueprintRevisions.by_id"
+          },
+          {
+            "bytes": 306,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "learnBlueprintRevisions.by_id"
+          },
+          {
+            "bytes": 311,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "learningVoids.by_id"
+          },
+          {
+            "bytes": 317,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "studySessions.by_id"
+          },
+          {
+            "bytes": 394,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "studyPlanRevisions.by_id"
+          },
+          {
+            "bytes": 409,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "learnClaimSupports.by_userId_and_sessionContentClaimId"
+          },
+          {
+            "bytes": 409,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "learnClaimSupports.by_userId_and_sessionContentClaimId"
+          },
+          {
+            "bytes": 549,
+            "component": "",
+            "documents": 2,
+            "range": true,
+            "source": "sessionContentClaims.by_userId_and_sessionContentId_and_order"
+          },
+          {
+            "bytes": 837,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "sessionContent.by_userId_and_studySessionId_and_revision"
+          }
+        ],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2SessionContent:getSessionContentDelivery",
+        "id": "session-get-content-delivery",
+        "inertWhileOff": {
+          "reason": "Ordinary session content delivery returns the ordinary envelope without writing while responses are off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "disabled-response"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.0244,
+            "nextDocId": 10026,
+            "nextQueryId": 2,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Slice 4 canvas sources",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learnBlueprintRevisions": {
+                "000010004learnBlueprintRevisions": {
+                  "_creationTime": 1790856000000.004,
+                  "_id": "000010004learnBlueprintRevisions",
+                  "blueprintId": "00000000000010003learnBlueprints",
+                  "createdAt": 1790856000000,
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "recordRevision": 3,
+                  "revision": 1,
+                  "status": "accepted",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learnBlueprints": {
+                "00000000000010003learnBlueprints": {
+                  "_creationTime": 1790856000000.003,
+                  "_id": "00000000000010003learnBlueprints",
+                  "createdAt": 1790856000000,
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "revision": 1,
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learnClaimSupports": {
+                "00000000010019learnClaimSupports": {
+                  "_creationTime": 1790856000000.0186,
+                  "_id": "00000000010019learnClaimSupports",
+                  "confidence": 0.95,
+                  "conflictStatus": "clear",
+                  "entailment": "entailed",
+                  "evidenceStatus": "evidence_available",
+                  "sessionContentClaimId": "000000010018sessionContentClaims",
+                  "sourceExcerptId": "0000000010017learnSourceExcerpts",
+                  "sourceSnapshotId": "000000010015learnSourceSnapshots",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                },
+                "00000000010025learnClaimSupports": {
+                  "_creationTime": 1790856000000.0244,
+                  "_id": "00000000010025learnClaimSupports",
+                  "confidence": 0.95,
+                  "conflictStatus": "clear",
+                  "entailment": "entailed",
+                  "evidenceStatus": "evidence_available",
+                  "sessionContentClaimId": "000000010024sessionContentClaims",
+                  "sourceExcerptId": "0000000010023learnSourceExcerpts",
+                  "sourceSnapshotId": "000000010021learnSourceSnapshots",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                }
+              },
+              "learnObjectiveSources": {
+                "00000010016learnObjectiveSources": {
+                  "_creationTime": 1790856000000.0156,
+                  "_id": "00000010016learnObjectiveSources",
+                  "coverage": "strong",
+                  "objectiveId": "00000000000010005learnObjectives",
+                  "sourceSnapshotId": "000000010015learnSourceSnapshots",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                },
+                "00000010022learnObjectiveSources": {
+                  "_creationTime": 1790856000000.0215,
+                  "_id": "00000010022learnObjectiveSources",
+                  "coverage": "strong",
+                  "objectiveId": "00000000000010005learnObjectives",
+                  "sourceSnapshotId": "000000010021learnSourceSnapshots",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learnObjectives": {
+                "00000000000010005learnObjectives": {
+                  "_creationTime": 1790856000000.005,
+                  "_id": "00000000000010005learnObjectives",
+                  "assessmentContract": {
+                    "criteria": [
+                      {
+                        "description": "Accurate explanation.",
+                        "key": "accuracy",
+                        "weightPercent": 100
+                      }
+                    ],
+                    "instructions": "Explain from the evidence.",
+                    "kind": "machine_checkable",
+                    "passingScorePercent": 80,
+                    "responseFormat": "short_text",
+                    "version": "learn-v2.assessment.v1"
+                  },
+                  "blueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "order": 0,
+                  "title": "Explain gravity",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learnSourceExcerpts": {
+                "0000000010017learnSourceExcerpts": {
+                  "_creationTime": 1790856000000.0166,
+                  "_id": "0000000010017learnSourceExcerpts",
+                  "excerpt": "Gravity attracts masses.",
+                  "locator": "p:1",
+                  "rightsStatus": "permitted",
+                  "sourceSnapshotId": "000000010015learnSourceSnapshots",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                },
+                "0000000010023learnSourceExcerpts": {
+                  "_creationTime": 1790856000000.0225,
+                  "_id": "0000000010023learnSourceExcerpts",
+                  "excerpt": "Earth attracts nearby apples.",
+                  "locator": "p:2",
+                  "rightsStatus": "permitted",
+                  "sourceSnapshotId": "000000010021learnSourceSnapshots",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learnSourceIdentities": {
+                "00000010014learnSourceIdentities": {
+                  "_creationTime": 1790856000000.0137,
+                  "_id": "00000010014learnSourceIdentities",
+                  "externalKey": "gravity-source",
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "origin": "user_url",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                },
+                "00000010020learnSourceIdentities": {
+                  "_creationTime": 1790856000000.0195,
+                  "_id": "00000010020learnSourceIdentities",
+                  "externalKey": "apple-source",
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "origin": "user_url",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learnSourceSnapshots": {
+                "000000010015learnSourceSnapshots": {
+                  "_creationTime": 1790856000000.0146,
+                  "_id": "000000010015learnSourceSnapshots",
+                  "blueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "conflictStatus": "clear",
+                  "createdAt": 1790856000000,
+                  "effectiveStatus": "user_accepted",
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "recordRevision": 1,
+                  "revision": 1,
+                  "rightsStatus": "permitted",
+                  "sourceIdentityId": "00000010014learnSourceIdentities",
+                  "status": "user_accepted",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                },
+                "000000010021learnSourceSnapshots": {
+                  "_creationTime": 1790856000000.0205,
+                  "_id": "000000010021learnSourceSnapshots",
+                  "blueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "conflictStatus": "clear",
+                  "createdAt": 1790856000000,
+                  "effectiveStatus": "user_accepted",
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "recordRevision": 1,
+                  "revision": 1,
+                  "rightsStatus": "permitted",
+                  "sourceIdentityId": "00000010020learnSourceIdentities",
+                  "status": "user_accepted",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learningVoids": {
+                "0000000000000010002learningVoids": {
+                  "_creationTime": 1790856000000.002,
+                  "_id": "0000000000000010002learningVoids",
+                  "activeBlueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "createdAt": 1790856000000,
+                  "folderId": "0000000000000000000010001folders",
+                  "revision": 1,
+                  "status": "active",
+                  "title": "Explain gravity",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "sessionContent": {
+                "000000000000010009sessionContent": {
+                  "_creationTime": 1790856000000.0088,
+                  "_id": "000000000000010009sessionContent",
+                  "assessmentRubricSnapshot": "{\"version\":\"learn-v2.assessment.v1\",\"kind\":\"machine_checkable\",\"responseFormat\":\"short_text\",\"instructions\":\"Explain from the evidence.\",\"passingScorePercent\":80,\"criteria\":[{\"key\":\"accuracy\",\"description\":\"Accurate explanation.\",\"weightPercent\":100}]}",
+                  "blueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "createdAt": 1790856000000,
+                  "generatorVersion": "learn-v2.session-content.v1",
+                  "inputDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "objectiveId": "00000000000010005learnObjectives",
+                  "providerModel": "test/mastery-model",
+                  "publishedAt": 1790856000000,
+                  "revision": 1,
+                  "status": "published",
+                  "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+                  "studySessionId": "0000000000000010008studySessions",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "sessionContentBlocks": {
+                "000000010010sessionContentBlocks": {
+                  "_creationTime": 1790856000000.0098,
+                  "_id": "000000010010sessionContentBlocks",
+                  "claimOrdersJson": "[0]",
+                  "content": "Gravity attracts masses.",
+                  "kind": "explanation",
+                  "order": 0,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                },
+                "000000010011sessionContentBlocks": {
+                  "_creationTime": 1790856000000.0107,
+                  "_id": "000000010011sessionContentBlocks",
+                  "claimOrdersJson": "[0,1]",
+                  "content": "Explain why an apple falls.",
+                  "kind": "independent_application",
+                  "order": 1,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                },
+                "000000010012sessionContentBlocks": {
+                  "_creationTime": 1790856000000.0117,
+                  "_id": "000000010012sessionContentBlocks",
+                  "claimOrdersJson": "[0]",
+                  "content": "The apple accelerates toward Earth.",
+                  "kind": "worked_example",
+                  "order": 2,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                },
+                "000000010013sessionContentBlocks": {
+                  "_creationTime": 1790856000000.0127,
+                  "_id": "000000010013sessionContentBlocks",
+                  "claimOrdersJson": "[0]",
+                  "content": "Think about mass and distance.",
+                  "kind": "faded_example",
+                  "order": 3,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "sessionContentClaims": {
+                "000000010018sessionContentClaims": {
+                  "_creationTime": 1790856000000.0176,
+                  "_id": "000000010018sessionContentClaims",
+                  "claim": "Gravity attracts masses.",
+                  "confidence": 0.95,
+                  "order": 0,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                },
+                "000000010024sessionContentClaims": {
+                  "_creationTime": 1790856000000.0234,
+                  "_id": "000000010024sessionContentClaims",
+                  "claim": "Earth attracts nearby apples.",
+                  "confidence": 0.95,
+                  "order": 1,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                }
+              },
+              "studyPlanRevisions": {
+                "00000000010007studyPlanRevisions": {
+                  "_creationTime": 1790856000000.0068,
+                  "_id": "00000000010007studyPlanRevisions",
+                  "acceptedAt": 1790856000000,
+                  "blueprintRecordRevision": 3,
+                  "blueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "createdAt": 1790856000000,
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "recordRevision": 5,
+                  "revision": 1,
+                  "status": "accepted",
+                  "studyPlanId": "0000000000000000010006studyPlans",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "studyPlans": {
+                "0000000000000000010006studyPlans": {
+                  "_creationTime": 1790856000000.0059,
+                  "_id": "0000000000000000010006studyPlans",
+                  "activeRevisionId": "00000000010007studyPlanRevisions",
+                  "createdAt": 1790856000000,
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "revision": 1,
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "studySessions": {
+                "0000000000000010008studySessions": {
+                  "_creationTime": 1790856000000.0078,
+                  "_id": "0000000000000010008studySessions",
+                  "primaryObjectiveId": "00000000000010005learnObjectives",
+                  "revision": 2,
+                  "scheduledEndAt": 1790857800000,
+                  "scheduledStartAt": 1790855999000,
+                  "status": "ready",
+                  "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+                  "timezone": "UTC",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnAdaptiveExperienceEntitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "idempotencyKey": "s4_session_delivery_01",
+          "studySessionId": "0000000000000010008studySessions"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|d1-slice-5-learner"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "admission": {
+              "reasonCode": "unavailable",
+              "status": "denied",
+              "version": "learn-v2.help-admission.v1"
+            },
+            "value": null
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2SessionContent:deliverStudyWithinBudget",
+        "id": "session-deliver-study-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted study delivery internal mutation is statically read-only while responses are off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "idempotencyKey": "s4_budget_study_deliver_01",
+          "studySessionId": "19999studySessions"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "admission": {
+              "reasonCode": "unavailable",
+              "status": "denied",
+              "version": "learn-v2.help-admission.v1"
+            },
+            "value": null
+          }
+        },
+        "queue": [],
+        "reads": [],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "scheduled:convex:learnV2SessionContent:deliverStudyWithinBudget",
+        "id": "scheduled-session-deliver-study-within-budget",
+        "inertWhileOff": {
+          "reason": "Budgeted study delivery internal mutation is statically read-only while responses are off"
+        },
+        "mode": "success"
+      },
+      "inert": {
+        "kind": "read-only-call-graph"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "idempotencyKey": "s4_budget_study_deliver_01",
+          "studySessionId": "19999studySessions"
+        }
+      }
+    },
+    {
+      "base": {
+        "fields": [],
+        "outbound": [],
+        "outcome": {
+          "kind": "return",
+          "value": {
+            "_creationTime": 1790856000000.0088,
+            "_id": "000000000000010009sessionContent",
+            "assessmentRubricSnapshot": "{\"version\":\"learn-v2.assessment.v1\",\"kind\":\"machine_checkable\",\"responseFormat\":\"short_text\",\"instructions\":\"Explain from the evidence.\",\"passingScorePercent\":80,\"criteria\":[{\"key\":\"accuracy\",\"description\":\"Accurate explanation.\",\"weightPercent\":100}]}",
+            "blocks": [
+              {
+                "_creationTime": 1790856000000.0098,
+                "_id": "000000010010sessionContentBlocks",
+                "claimOrdersJson": "[0]",
+                "content": "Gravity attracts masses.",
+                "kind": "explanation",
+                "order": 0,
+                "sessionContentId": "000000000000010009sessionContent",
+                "userId": "https://fixture.invalid|d1-slice-5-learner"
+              },
+              {
+                "_creationTime": 1790856000000.0107,
+                "_id": "000000010011sessionContentBlocks",
+                "claimOrdersJson": "[0,1]",
+                "content": "Explain why an apple falls.",
+                "kind": "independent_application",
+                "order": 1,
+                "sessionContentId": "000000000000010009sessionContent",
+                "userId": "https://fixture.invalid|d1-slice-5-learner"
+              }
+            ],
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "claims": [
+              {
+                "_creationTime": 1790856000000.0176,
+                "_id": "000000010018sessionContentClaims",
+                "claim": "Gravity attracts masses.",
+                "confidence": 0.95,
+                "order": 0,
+                "sessionContentId": "000000000000010009sessionContent",
+                "userId": "https://fixture.invalid|d1-slice-5-learner",
+                "verifierVersion": "learn-v2.entailment.v2"
+              },
+              {
+                "_creationTime": 1790856000000.0234,
+                "_id": "000000010024sessionContentClaims",
+                "claim": "Earth attracts nearby apples.",
+                "confidence": 0.95,
+                "order": 1,
+                "sessionContentId": "000000000000010009sessionContent",
+                "userId": "https://fixture.invalid|d1-slice-5-learner",
+                "verifierVersion": "learn-v2.entailment.v2"
+              }
+            ],
+            "createdAt": 1790856000000,
+            "generatorVersion": "learn-v2.session-content.v1",
+            "inputDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "objectiveId": "00000000000010005learnObjectives",
+            "providerModel": "test/mastery-model",
+            "publishedAt": 1790856000000,
+            "revision": 1,
+            "status": "published",
+            "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+            "studySessionId": "0000000000000010008studySessions",
+            "supports": [
+              {
+                "_creationTime": 1790856000000.0186,
+                "_id": "00000000010019learnClaimSupports",
+                "confidence": 0.95,
+                "conflictStatus": "clear",
+                "entailment": "entailed",
+                "evidenceStatus": "evidence_available",
+                "sessionContentClaimId": "000000010018sessionContentClaims",
+                "sourceSnapshotId": "000000010015learnSourceSnapshots",
+                "userId": "https://fixture.invalid|d1-slice-5-learner",
+                "verifierVersion": "learn-v2.entailment.v2"
+              },
+              {
+                "_creationTime": 1790856000000.0244,
+                "_id": "00000000010025learnClaimSupports",
+                "confidence": 0.95,
+                "conflictStatus": "clear",
+                "entailment": "entailed",
+                "evidenceStatus": "evidence_available",
+                "sessionContentClaimId": "000000010024sessionContentClaims",
+                "sourceSnapshotId": "000000010021learnSourceSnapshots",
+                "userId": "https://fixture.invalid|d1-slice-5-learner",
+                "verifierVersion": "learn-v2.entailment.v2"
+              }
+            ],
+            "userId": "https://fixture.invalid|d1-slice-5-learner"
+          }
+        },
+        "queue": [],
+        "reads": [
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 1051,
+            "component": "",
+            "documents": 4,
+            "range": true,
+            "source": "sessionContentBlocks.by_userId_and_sessionContentId_and_order"
+          },
+          {
+            "bytes": 166,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "folders.by_id"
+          },
+          {
+            "bytes": 251,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "studyPlans.by_id"
+          },
+          {
+            "bytes": 260,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 306,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "learnBlueprintRevisions.by_id"
+          },
+          {
+            "bytes": 306,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "learnBlueprintRevisions.by_id"
+          },
+          {
+            "bytes": 311,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "learningVoids.by_id"
+          },
+          {
+            "bytes": 317,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "studySessions.by_id"
+          },
+          {
+            "bytes": 394,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "studyPlanRevisions.by_id"
+          },
+          {
+            "bytes": 409,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "learnClaimSupports.by_userId_and_sessionContentClaimId"
+          },
+          {
+            "bytes": 409,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "learnClaimSupports.by_userId_and_sessionContentClaimId"
+          },
+          {
+            "bytes": 549,
+            "component": "",
+            "documents": 2,
+            "range": true,
+            "source": "sessionContentClaims.by_userId_and_sessionContentId_and_order"
+          },
+          {
+            "bytes": 837,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "sessionContent.by_userId_and_studySessionId_and_revision"
+          }
+        ],
+        "scheduled": 0,
+        "writes": 0
+      },
+      "definition": {
+        "entry": "convex:learnV2SessionContent:getSessionContent",
+        "id": "session-get-content",
+        "mode": "success"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000.0244,
+            "nextDocId": 10026,
+            "nextQueryId": 2,
+            "storage": {},
+            "tables": {
+              "folders": {
+                "0000000000000000000010001folders": {
+                  "_creationTime": 1790856000000.001,
+                  "_id": "0000000000000000000010001folders",
+                  "documentCount": 0,
+                  "name": "Slice 4 canvas sources",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learnBlueprintRevisions": {
+                "000010004learnBlueprintRevisions": {
+                  "_creationTime": 1790856000000.004,
+                  "_id": "000010004learnBlueprintRevisions",
+                  "blueprintId": "00000000000010003learnBlueprints",
+                  "createdAt": 1790856000000,
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "recordRevision": 3,
+                  "revision": 1,
+                  "status": "accepted",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learnBlueprints": {
+                "00000000000010003learnBlueprints": {
+                  "_creationTime": 1790856000000.003,
+                  "_id": "00000000000010003learnBlueprints",
+                  "createdAt": 1790856000000,
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "revision": 1,
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learnClaimSupports": {
+                "00000000010019learnClaimSupports": {
+                  "_creationTime": 1790856000000.0186,
+                  "_id": "00000000010019learnClaimSupports",
+                  "confidence": 0.95,
+                  "conflictStatus": "clear",
+                  "entailment": "entailed",
+                  "evidenceStatus": "evidence_available",
+                  "sessionContentClaimId": "000000010018sessionContentClaims",
+                  "sourceExcerptId": "0000000010017learnSourceExcerpts",
+                  "sourceSnapshotId": "000000010015learnSourceSnapshots",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                },
+                "00000000010025learnClaimSupports": {
+                  "_creationTime": 1790856000000.0244,
+                  "_id": "00000000010025learnClaimSupports",
+                  "confidence": 0.95,
+                  "conflictStatus": "clear",
+                  "entailment": "entailed",
+                  "evidenceStatus": "evidence_available",
+                  "sessionContentClaimId": "000000010024sessionContentClaims",
+                  "sourceExcerptId": "0000000010023learnSourceExcerpts",
+                  "sourceSnapshotId": "000000010021learnSourceSnapshots",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                }
+              },
+              "learnObjectiveSources": {
+                "00000010016learnObjectiveSources": {
+                  "_creationTime": 1790856000000.0156,
+                  "_id": "00000010016learnObjectiveSources",
+                  "coverage": "strong",
+                  "objectiveId": "00000000000010005learnObjectives",
+                  "sourceSnapshotId": "000000010015learnSourceSnapshots",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                },
+                "00000010022learnObjectiveSources": {
+                  "_creationTime": 1790856000000.0215,
+                  "_id": "00000010022learnObjectiveSources",
+                  "coverage": "strong",
+                  "objectiveId": "00000000000010005learnObjectives",
+                  "sourceSnapshotId": "000000010021learnSourceSnapshots",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learnObjectives": {
+                "00000000000010005learnObjectives": {
+                  "_creationTime": 1790856000000.005,
+                  "_id": "00000000000010005learnObjectives",
+                  "assessmentContract": {
+                    "criteria": [
+                      {
+                        "description": "Accurate explanation.",
+                        "key": "accuracy",
+                        "weightPercent": 100
+                      }
+                    ],
+                    "instructions": "Explain from the evidence.",
+                    "kind": "machine_checkable",
+                    "passingScorePercent": 80,
+                    "responseFormat": "short_text",
+                    "version": "learn-v2.assessment.v1"
+                  },
+                  "blueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "order": 0,
+                  "title": "Explain gravity",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learnSourceExcerpts": {
+                "0000000010017learnSourceExcerpts": {
+                  "_creationTime": 1790856000000.0166,
+                  "_id": "0000000010017learnSourceExcerpts",
+                  "excerpt": "Gravity attracts masses.",
+                  "locator": "p:1",
+                  "rightsStatus": "permitted",
+                  "sourceSnapshotId": "000000010015learnSourceSnapshots",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                },
+                "0000000010023learnSourceExcerpts": {
+                  "_creationTime": 1790856000000.0225,
+                  "_id": "0000000010023learnSourceExcerpts",
+                  "excerpt": "Earth attracts nearby apples.",
+                  "locator": "p:2",
+                  "rightsStatus": "permitted",
+                  "sourceSnapshotId": "000000010021learnSourceSnapshots",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learnSourceIdentities": {
+                "00000010014learnSourceIdentities": {
+                  "_creationTime": 1790856000000.0137,
+                  "_id": "00000010014learnSourceIdentities",
+                  "externalKey": "gravity-source",
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "origin": "user_url",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                },
+                "00000010020learnSourceIdentities": {
+                  "_creationTime": 1790856000000.0195,
+                  "_id": "00000010020learnSourceIdentities",
+                  "externalKey": "apple-source",
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "origin": "user_url",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learnSourceSnapshots": {
+                "000000010015learnSourceSnapshots": {
+                  "_creationTime": 1790856000000.0146,
+                  "_id": "000000010015learnSourceSnapshots",
+                  "blueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "conflictStatus": "clear",
+                  "createdAt": 1790856000000,
+                  "effectiveStatus": "user_accepted",
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "recordRevision": 1,
+                  "revision": 1,
+                  "rightsStatus": "permitted",
+                  "sourceIdentityId": "00000010014learnSourceIdentities",
+                  "status": "user_accepted",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                },
+                "000000010021learnSourceSnapshots": {
+                  "_creationTime": 1790856000000.0205,
+                  "_id": "000000010021learnSourceSnapshots",
+                  "blueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "conflictStatus": "clear",
+                  "createdAt": 1790856000000,
+                  "effectiveStatus": "user_accepted",
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "recordRevision": 1,
+                  "revision": 1,
+                  "rightsStatus": "permitted",
+                  "sourceIdentityId": "00000010020learnSourceIdentities",
+                  "status": "user_accepted",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "learningVoids": {
+                "0000000000000010002learningVoids": {
+                  "_creationTime": 1790856000000.002,
+                  "_id": "0000000000000010002learningVoids",
+                  "activeBlueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "createdAt": 1790856000000,
+                  "folderId": "0000000000000000000010001folders",
+                  "revision": 1,
+                  "status": "active",
+                  "title": "Explain gravity",
+                  "updatedAt": 1790856000000,
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "sessionContent": {
+                "000000000000010009sessionContent": {
+                  "_creationTime": 1790856000000.0088,
+                  "_id": "000000000000010009sessionContent",
+                  "assessmentRubricSnapshot": "{\"version\":\"learn-v2.assessment.v1\",\"kind\":\"machine_checkable\",\"responseFormat\":\"short_text\",\"instructions\":\"Explain from the evidence.\",\"passingScorePercent\":80,\"criteria\":[{\"key\":\"accuracy\",\"description\":\"Accurate explanation.\",\"weightPercent\":100}]}",
+                  "blueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "createdAt": 1790856000000,
+                  "generatorVersion": "learn-v2.session-content.v1",
+                  "inputDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "objectiveId": "00000000000010005learnObjectives",
+                  "providerModel": "test/mastery-model",
+                  "publishedAt": 1790856000000,
+                  "revision": 1,
+                  "status": "published",
+                  "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+                  "studySessionId": "0000000000000010008studySessions",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "sessionContentBlocks": {
+                "000000010010sessionContentBlocks": {
+                  "_creationTime": 1790856000000.0098,
+                  "_id": "000000010010sessionContentBlocks",
+                  "claimOrdersJson": "[0]",
+                  "content": "Gravity attracts masses.",
+                  "kind": "explanation",
+                  "order": 0,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                },
+                "000000010011sessionContentBlocks": {
+                  "_creationTime": 1790856000000.0107,
+                  "_id": "000000010011sessionContentBlocks",
+                  "claimOrdersJson": "[0,1]",
+                  "content": "Explain why an apple falls.",
+                  "kind": "independent_application",
+                  "order": 1,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                },
+                "000000010012sessionContentBlocks": {
+                  "_creationTime": 1790856000000.0117,
+                  "_id": "000000010012sessionContentBlocks",
+                  "claimOrdersJson": "[0]",
+                  "content": "The apple accelerates toward Earth.",
+                  "kind": "worked_example",
+                  "order": 2,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                },
+                "000000010013sessionContentBlocks": {
+                  "_creationTime": 1790856000000.0127,
+                  "_id": "000000010013sessionContentBlocks",
+                  "claimOrdersJson": "[0]",
+                  "content": "Think about mass and distance.",
+                  "kind": "faded_example",
+                  "order": 3,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "sessionContentClaims": {
+                "000000010018sessionContentClaims": {
+                  "_creationTime": 1790856000000.0176,
+                  "_id": "000000010018sessionContentClaims",
+                  "claim": "Gravity attracts masses.",
+                  "confidence": 0.95,
+                  "order": 0,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                },
+                "000000010024sessionContentClaims": {
+                  "_creationTime": 1790856000000.0234,
+                  "_id": "000000010024sessionContentClaims",
+                  "claim": "Earth attracts nearby apples.",
+                  "confidence": 0.95,
+                  "order": 1,
+                  "sessionContentId": "000000000000010009sessionContent",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner",
+                  "verifierVersion": "learn-v2.entailment.v2"
+                }
+              },
+              "studyPlanRevisions": {
+                "00000000010007studyPlanRevisions": {
+                  "_creationTime": 1790856000000.0068,
+                  "_id": "00000000010007studyPlanRevisions",
+                  "acceptedAt": 1790856000000,
+                  "blueprintRecordRevision": 3,
+                  "blueprintRevisionId": "000010004learnBlueprintRevisions",
+                  "createdAt": 1790856000000,
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "recordRevision": 5,
+                  "revision": 1,
+                  "status": "accepted",
+                  "studyPlanId": "0000000000000000010006studyPlans",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "studyPlans": {
+                "0000000000000000010006studyPlans": {
+                  "_creationTime": 1790856000000.0059,
+                  "_id": "0000000000000000010006studyPlans",
+                  "activeRevisionId": "00000000010007studyPlanRevisions",
+                  "createdAt": 1790856000000,
+                  "learningVoidId": "0000000000000010002learningVoids",
+                  "revision": 1,
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "studySessions": {
+                "0000000000000010008studySessions": {
+                  "_creationTime": 1790856000000.0078,
+                  "_id": "0000000000000010008studySessions",
+                  "primaryObjectiveId": "00000000000010005learnObjectives",
+                  "revision": 2,
+                  "scheduledEndAt": 1790857800000,
+                  "scheduledStartAt": 1790855999000,
+                  "status": "ready",
+                  "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+                  "timezone": "UTC",
+                  "userId": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              },
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnAdaptiveExperienceEntitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|d1-slice-5-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "studySessionId": "0000000000000010008studySessions"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|d1-slice-5-learner"
+        }
+      }
     }
   ],
   "environment": "c7f420bc698b4b6d9a256d5d9300358762fd65e0039f72013dafdd76a7f96647",

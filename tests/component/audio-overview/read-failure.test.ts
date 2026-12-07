@@ -100,6 +100,23 @@ describe('audio teaching read failures with responses on', () => {
       expect(paused.find('[data-testid="open-check-action-today"]').exists()).toBe(false)
     })
 
+    it('fails closed to neutral anonymous notice when useUserSession loggedIn is undefined pre-hydration', async () => {
+      vi.stubGlobal('useUserSession', () => ({ loggedIn: ref(undefined), user: ref(null) }))
+      stubQueries(names)
+      queries['audioOverviews:getByShareToken']!.error.value = denied('test_open', {
+        href: '/app/learn/void/thread_1?check=chk_1',
+        topicLabel: 'Cell respiration',
+      })
+      const wrapper = await mountShell()
+      const paused = wrapper.get('[data-testid="audio-read-paused"]')
+      expect(paused.text()).toContain('This audio overview isn’t available right now')
+      expect(paused.text()).not.toContain('Paused while your check is open')
+      expect(paused.text()).not.toContain('Open check')
+      expect(paused.text()).not.toContain('Open Today')
+      expect(paused.find('[data-testid="open-check-action-primary"]').exists()).toBe(false)
+      expect(paused.find('[data-testid="open-check-action-today"]').exists()).toBe(false)
+    })
+
     it('shows the calm loading state while pending instead of flashing not-found, then shows not-found when confirmed null', async () => {
       resetTeachingReads()
       queries = Object.fromEntries(names.map(name => [name, teachingRead(name)]))

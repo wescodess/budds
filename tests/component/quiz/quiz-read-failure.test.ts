@@ -336,4 +336,31 @@ describe('quiz teaching-read failures', () => {
     toastError.mockRestore()
   })
 
+  it('renders TeachingLoadingState in Taker when retrying a transient error after hydratedFromAttempt was set', async () => {
+    teachingData.value = quiz
+    attemptsData.value = [{
+      _id: 'attempt_hydrated',
+      score: 1,
+      total: 1,
+      answers: [{ questionId: 'q_1', response: 'True', isCorrect: true }],
+    }]
+    const wrapper = await mount('Taker')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Your score')
+
+    // Non-revoking transient error (revoked: false -> hydratedFromAttempt stays true)
+    teachingData.value = undefined
+    teachingError.value = new Error('Network failed')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="quiz-read-error"]').exists()).toBe(true)
+
+    // User retries while delivery/query is pending: data is null, failure is null, pending is true
+    teachingError.value = null
+    await wrapper.get('[data-testid="quiz-read-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="quiz-taker-loading"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('Loading quiz…')
+    expect(wrapper.text()).not.toContain('Quiz not found')
+  })
+
 })

@@ -6,6 +6,9 @@ import { HELP_OWNER, helpConsumerFixture } from '../tests/fixtures/learn-v2-help
 import { seedTeachingReads } from '../tests/fixtures/learn-v2-teaching-reads'
 import { STORAGE_CANARIES, seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { isTeachingMutationDenied } from '../shared/learn-v2-teaching-mutation'
+import { LearnAuthorityReadLimit } from './lib/learnV2AuthorityReads'
+import { resolveOpenCheckDestinationForOwner } from './lib/learnV2OpenCheckDestination'
+import { PrivacyReadBudgetExceeded } from './lib/learnV2PrivacyReadContext'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 
 const policy = vi.hoisted(() => ({ responses: true }))
@@ -299,4 +302,120 @@ test('does zero extra work and returns ordinary content unchanged when responses
     value: quiz,
   })
   expect(delivery).not.toHaveProperty('checkDestination')
+})
+
+test('skips expired, invalidated, and not-yet-open Canvas checks even when >= 8 expired rows precede a live check', async () => {
+  const s = await canvasOpenCheckFixture()
+  const now = Date.now()
+  const expectedHref = `/app/learn/void/${encodeURIComponent(s.threadId)}?check=${encodeURIComponent(s.delayedCheckId)}`
+
+  await s.t.run(async ctx => {
+    const live = (await ctx.db.get(s.f.rows.learnAssessmentOpportunities))!
+    const { _id: _omitId, _creationTime: _omitTime, ...template } = live
+    for (let i = 0; i < 9; i++) {
+      await ctx.db.insert('learnAssessmentOpportunities', {
+        ...template,
+        delayedCheckId: `expired-canvas-check-${i}`,
+        openAt: now - 10_000 - i * 100,
+        closeAt: now - 1_000 - i * 100,
+      })
+    }
+    await ctx.db.insert('learnAssessmentOpportunities', {
+      ...template,
+      delayedCheckId: 'invalidated-canvas-check',
+      openAt: now - 500,
+      closeAt: now + 200,
+      invalidatedAt: now - 10,
+    })
+    await ctx.db.insert('learnAssessmentOpportunities', {
+      ...template,
+      delayedCheckId: 'unopened-canvas-check',
+      openAt: now + 50,
+      closeAt: now + 250,
+    })
+  })
+
+  const resolved = await s.t.run(ctx => resolveOpenCheckDestinationForOwner(ctx, HELP_OWNER.tokenIdentifier))
+  expect(resolved).toEqual({ href: expectedHref, topicLabel: LEARNER_SAFE_TOPIC })
+
+  // If the only live check is non-Canvas while expired Canvas checks remain un-swept, return null (State 2 fallback)
+  await s.t.run(ctx => ctx.db.patch(s.f.rows.learnAssessmentOpportunities, {
+    contextPins: {
+      kind: 'planned_measurement',
+      studyPlanId: s.f.scope.contextPins.studyPlanId,
+      studyPlanRevisionId: s.f.scope.contextPins.studyPlanRevisionId,
+      planRevision: 1,
+      planRecordRevision: 1,
+    },
+  }))
+  const onlyExpiredCanvas = await s.t.run(ctx => resolveOpenCheckDestinationForOwner(ctx, HELP_OWNER.tokenIdentifier))
+  expect(onlyExpiredCanvas).toBeNull()
+})
+
+test('rejects D1-stamped, deleted-folder, archived-void, thread-mismatched, pilot-scoped, and unverified todayAdmission open checks', async () => {
+  // 1) D1 teachingExecutionRef on opportunity -> omitted on legacy read
+  const d1 = await canvasOpenCheckFixture()
+  await d1.t.run(ctx => ctx.db.patch(d1.f.rows.learnAssessmentOpportunities, {
+    teachingExecutionRef: {
+      version: 'learn-v2.teaching-execution.v1',
+      kind: 'treatment',
+      epochId: 'epoch_d1',
+      digest: 'a'.repeat(64),
+    },
+  }))
+  expect(await d1.t.run(ctx => resolveOpenCheckDestinationForOwner(ctx, HELP_OWNER.tokenIdentifier))).toBeNull()
+
+  // 2) Deleted folder -> omitted even when todayAdmission === 'open'
+  const deletedFolder = await canvasOpenCheckFixture()
+  await deletedFolder.t.run(async ctx => {
+    await ctx.db.patch(deletedFolder.f.rows.learnAssessmentOpportunities, { todayAdmission: 'open' })
+    await ctx.db.delete(deletedFolder.f.folderId)
+  })
+  expect(await deletedFolder.t.run(ctx => resolveOpenCheckDestinationForOwner(ctx, HELP_OWNER.tokenIdentifier))).toBeNull()
+
+  // 3) Archived learningVoid -> omitted even when todayAdmission === 'open'
+  const archivedVoid = await canvasOpenCheckFixture()
+  await archivedVoid.t.run(async ctx => {
+    await ctx.db.patch(archivedVoid.f.rows.learnAssessmentOpportunities, { todayAdmission: 'open' })
+    await ctx.db.patch(archivedVoid.f.learningVoidId, { status: 'archived' })
+  })
+  expect(await archivedVoid.t.run(ctx => resolveOpenCheckDestinationForOwner(ctx, HELP_OWNER.tokenIdentifier))).toBeNull()
+
+  // 4) Unaccepted blueprint with todayAdmission === 'open' -> does not leak topicLabel
+  const unacceptedBlueprint = await canvasOpenCheckFixture()
+  await unacceptedBlueprint.t.run(async ctx => {
+    await ctx.db.patch(unacceptedBlueprint.f.rows.learnAssessmentOpportunities, { todayAdmission: 'open' })
+    await ctx.db.patch(unacceptedBlueprint.f.scope.blueprintRevisionId, { status: 'draft' })
+  })
+  expect(await unacceptedBlueprint.t.run(ctx => resolveOpenCheckDestinationForOwner(ctx, HELP_OWNER.tokenIdentifier))).toEqual({
+    href: `/app/learn/void/${encodeURIComponent(unacceptedBlueprint.threadId)}?check=${encodeURIComponent(unacceptedBlueprint.delayedCheckId)}`,
+  })
+
+  // 5) Thread authorityKind / learningVoid mismatch -> omitted
+  const badThread = await canvasOpenCheckFixture()
+  await badThread.t.run(ctx => ctx.db.patch(badThread.f.threadId, { authorityKind: 'standalone' }))
+  expect(await badThread.t.run(ctx => resolveOpenCheckDestinationForOwner(ctx, HELP_OWNER.tokenIdentifier))).toBeNull()
+
+  // 6) Pilot-scoped row on ordinary read -> omitted
+  const pilotRow = await canvasOpenCheckFixture()
+  await pilotRow.t.run(ctx => ctx.db.patch(pilotRow.f.rows.learnAssessmentOpportunities, { pilotScoped: true }))
+  expect(await pilotRow.t.run(ctx => resolveOpenCheckDestinationForOwner(ctx, HELP_OWNER.tokenIdentifier))).toBeNull()
+})
+
+test('catches real PrivacyReadBudgetExceeded and LearnAuthorityReadLimit errors (default Error.name) and returns null', async () => {
+  const s = await canvasOpenCheckFixture()
+  for (const budgetError of [new PrivacyReadBudgetExceeded('budget'), new LearnAuthorityReadLimit('limit')]) {
+    expect(budgetError.name).toBe('Error')
+    const result = await s.t.run(async ctx => {
+      const throwingCtx = {
+        ...ctx,
+        db: {
+          ...ctx.db,
+          query: () => { throw budgetError },
+        },
+      }
+      return await resolveOpenCheckDestinationForOwner(throwingCtx as never, HELP_OWNER.tokenIdentifier)
+    })
+    expect(result).toBeNull()
+  }
 })

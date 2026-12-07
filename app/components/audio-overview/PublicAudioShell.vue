@@ -38,7 +38,7 @@ const readBlocked = computed(() => Boolean(readFailure.value))
 const userSession = typeof useUserSession === 'function' ? useUserSession() : null
 const isAnonymousVisitor = computed(() => {
   if (!userSession) return false
-  return userSession.loggedIn?.value === false && !userSession.user?.value
+  return !userSession.loggedIn?.value && !userSession.user?.value
 })
 function retryRead() {
   for (const query of readQueries) if (query.failure.value) void query.refresh?.()

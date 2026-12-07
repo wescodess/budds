@@ -7,7 +7,6 @@ import { TEACHING_MUTATION_FAILURE_VERSION, TEACHING_MUTATION_NAMES, teachingMut
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, helpAdmissionKey, helpAdmissionValidator, type LearnHelpAdmission, type LearnHelpRequest } from './learnV2HelpContract'
 import { getOptionalAuthUserId, requireAuth } from './auth'
 import { admitLearnHelpForOwner, admitLearnHelpWithObservedDenialsForOwner, hasOpenLearnHelp, inspectLearnHelpForOwner, recordObservedLearnHelpDenialsForOwner, uncancelledLearnCheckPhase } from './learnV2HelpAdmission'
-import { isOpenCheckReadIncomplete, resolveOpenCheckDestinationFromRows } from './learnV2OpenCheckDestination'
 import type { OpenCheckDestination } from '../../shared/learn-open-check-destination'
 import { canonicalPrivacyJson, privacyDigest } from './learnV2ResponsePrivacy'
 import { createResponsePrivacyReadContext, responsePrivacyReadContext } from './learnV2PrivacyReadContext'
@@ -56,15 +55,8 @@ function reject(admission: LearnHelpAdmission, revision?: string, checkDestinati
 
 async function resolveOpenCheckDestination(ctx: QueryCtx | MutationCtx, userId: string, pilotScoped?: true): Promise<OpenCheckDestination | null> {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !userId) return null
-  try {
-    const rows = await uncancelledLearnCheckPhase(ctx, userId, 'test_open', pilotScoped)
-      .take(LEARN_HELP_LIMITS.openOpportunities)
-    return await resolveOpenCheckDestinationFromRows(ctx, userId, rows, LEARN_HELP_LIMITS.openOpportunities)
-  }
-  catch (error) {
-    if (isOpenCheckReadIncomplete(error)) return null
-    throw error
-  }
+  const { resolveOpenCheckDestinationForOwner } = await import('./learnV2OpenCheckDestination')
+  return await resolveOpenCheckDestinationForOwner(ctx, userId, pilotScoped)
 }
 
 async function deliveryRevision(ctx: QueryCtx, userId: string, name: string, args: unknown, scope: ReadScope, value: unknown, pilotScoped?: true) {

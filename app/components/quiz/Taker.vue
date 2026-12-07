@@ -78,8 +78,12 @@ watch(
   [quizData, attemptsData, quizPending, quizFailure],
   ([quizVal, attemptsVal, pendingVal, failureVal]) => {
     if (state.value === 'submitting') return
-    if (quizVal === undefined || (LEARN_MEASUREMENT_CAPABILITIES.responses && pendingVal && quizVal === null)) {
+    if (quizVal === undefined) {
       if (!hydratedFromAttempt.value) state.value = 'loading'
+      return
+    }
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && pendingVal && quizVal === null) {
+      state.value = 'loading'
       return
     }
     if (quizVal === null) {

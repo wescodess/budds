@@ -1017,5 +1017,34 @@
     "inertWhileOff": {
       "reason": "Ordinary teaching delivery returns the ordinary envelope without writing while responses are off"
     }
+  },
+  {
+    "id": "session-get-content-delivery",
+    "entry": "convex:learnV2SessionContent:getSessionContentDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Ordinary session content delivery returns the ordinary envelope without writing while responses are off"
+    }
+  },
+  {
+    "id": "session-deliver-study-within-budget",
+    "entry": "convex:learnV2SessionContent:deliverStudyWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted study delivery internal mutation is statically read-only while responses are off"
+    }
+  },
+  {
+    "id": "scheduled-session-deliver-study-within-budget",
+    "entry": "scheduled:convex:learnV2SessionContent:deliverStudyWithinBudget",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Budgeted study delivery internal mutation is statically read-only while responses are off"
+    }
+  },
+  {
+    "id": "session-get-content",
+    "entry": "convex:learnV2SessionContent:getSessionContent",
+    "mode": "success"
   }
 ]

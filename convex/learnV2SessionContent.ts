@@ -3083,7 +3083,11 @@ const studyDelivery = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFun
     const result = await getSessionContentRead.delivery.handler(ctx, args, gate.pilotScoped);
     if (gate.kind !== 'teach') return result;
     if (result.admission.status !== 'denied' && result.value) await recordTodayInstruction(ctx, gate.userId, gate.content, gate.assessment);
-    return { admission: result.admission, value: todayTeachingProjection(result.value) };
+    return {
+      admission: result.admission,
+      value: todayTeachingProjection(result.value),
+      ...('checkDestination' in result && result.checkDestination ? { checkDestination: result.checkDestination } : {}),
+    };
   },
 }, { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied' as const, reasonCode: 'unavailable' as const }, value: null },
 async (ctx, args, result, error) => {

@@ -114,6 +114,9 @@ export function useTeachingQuery<Q extends Query>(query: Q, args: MaybeRefOrGett
       const receiptRevision = ++revision
       data.value = null
       if (!String(cause).includes('help_delivery_required')) { fail(cause); return }
+      pending.value = true
+      status.value = 'pending'
+      error.value = null
       const superseded = () => current !== generation || receiptRevision !== revision
       try {
         const result = await client.mutation(delivery, { ...input, idempotencyKey })

@@ -289,4 +289,35 @@ describe('useTeachingQuery', () => {
     await nextTick()
     expect(read.failure.value).toEqual({ reason: 'unavailable', retryable: true, revoked: true, message: null })
   })
+
+  it('sets pending and status=pending during mid-session help_delivery_required adjudication so surfaces never flash not-found', async () => {
+    let resolveDelivery!: (value: unknown) => void
+    mutation.mockImplementationOnce(() => new Promise(resolve => { resolveDelivery = resolve }))
+    const read = await setup()
+
+    subscriptions[0]!.onValue({ revision: 1, title: 'Loaded quiz' })
+    expect(read.data.value).toEqual({ revision: 1, title: 'Loaded quiz' })
+    expect(read.pending.value).toBe(false)
+    expect(read.status.value).toBe('success')
+
+    subscriptions[0]!.onError(deliveryRequired('mid-session'))
+    await nextTick()
+    expect(read.data.value).toBeNull()
+    expect(read.pending.value).toBe(true)
+    expect(read.status.value).toBe('pending')
+    expect(read.error.value).toBeNull()
+    expect(read.failure.value).toBeNull()
+
+    resolveDelivery({
+      admission: { version: 'v', status: 'denied', reasonCode: 'test_open' },
+      value: null,
+      checkDestination: { href: '/app/learn/void/thread_mid?check=chk_mid', topicLabel: 'Cell transport' },
+    })
+    await vi.waitFor(() => expect(read.status.value).toBe('error'))
+    expect(read.pending.value).toBe(false)
+    expect(read.failure.value).toMatchObject({
+      reason: 'test_open',
+      checkDestination: { href: '/app/learn/void/thread_mid?check=chk_mid', topicLabel: 'Cell transport' },
+    })
+  })
 })
