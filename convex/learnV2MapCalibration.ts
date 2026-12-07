@@ -2,7 +2,7 @@ import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { getLiveFolder } from './lib/folderAncestry'
 import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
 import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
-import { v, type Infer } from 'convex/values'
+import { ConvexError, v, type Infer } from 'convex/values'
 import type { Doc, Id } from './_generated/dataModel'
 import { action, internalMutation, internalQuery, mutation, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
@@ -17,12 +17,31 @@ import { digestLegacyFingerprint, matchesLegacyFingerprint, sourceBodyAvailable,
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION } from '../shared/learn-v2-responses'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
-import { acceptMasterySubmissionForOwner, scoreMasterySubmissionForOwner } from './learnV2Mastery'
+import {
+  acceptMasterySubmissionForOwner,
+  registerCalibrationScoringProtectedWork,
+  scoreMasterySubmissionForOwner,
+  settleCalibrationScoringProtectedWork,
+} from './learnV2Mastery'
 import { requireAuth } from './lib/auth'
+import { withStoredPilotMembership } from './lib/learnV2PilotBoundary'
 import { observePilotTodayRouteLoss } from './lib/learnV2PilotDeliveryWindow'
+import {
+  assertRevisionReplacementQuiescent,
+  buildRevisionReplacementDeferredDecision,
+  digestRevisionHandoffRequest,
+  ensureInitialVoidReplacementGuard,
+  hashRevisionHandoffIdempotencyKey,
+  isPhaseDProgressionEnabled,
+  isRevisionReplacementGuardActive,
+  readRevisionHandoffReceipt,
+  recordRevisionHandoffReceipt,
+  retirePlanForBlueprintReplacement,
+} from './lib/learnV2RevisionReplacement'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { LearnTeachingUnavailableError, requireTreatmentTeachingRef } from './lib/learnV2TeachingErrors'
 import type { TeachingTxPatch, VersionedTeachingTxGuard, InternalTeachingContinuationGuard } from './lib/learnV2TeachingSlice4Guards'
+import type { StoredLearnTeachingExecutionRef } from './lib/learnV2TeachingExecution'
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128
 const MIN_CALIBRATION_ITEMS = 3
@@ -255,7 +274,12 @@ export async function replaceDraftMapInTx(
     blueprint = rawBlueprint
     learningVoid = rawVoid
   }
-  if (!['draft', 'map_review'].includes(blueprint.status) || learningVoid.status !== 'map_review') throw new Error('Blueprint draft is not ready for map editing')
+  const guardActive = isRevisionReplacementGuardActive(learningVoid)
+  const preserveLiveVoidAuthority = guardActive
+    && learningVoid.activeBlueprintRevisionId !== undefined
+    && learningVoid.activeBlueprintRevisionId !== blueprint._id
+    && ['plan_review', 'scheduled', 'active'].includes(learningVoid.status)
+  if (!['draft', 'map_review'].includes(blueprint.status) || (learningVoid.status !== 'map_review' && !preserveLiveVoidAuthority)) throw new Error('Blueprint draft is not ready for map editing')
   if (blueprint.recordRevision !== args.expectedRecordRevision || learningVoid.revision !== args.expectedVoidRevision) rejectStaleMapEdit()
   const sources = await scopedSources(ctx, userId, blueprint._id)
   const supportingSourceIds = []
@@ -283,7 +307,9 @@ export async function replaceDraftMapInTx(
   const now = Date.now()
   const recordRevision = blueprint.recordRevision + 1
   await ctx.db.patch(blueprint._id, { status: 'map_review', recordRevision, generatorVersion: candidate.generatorVersion, updatedAt: now })
-  await ctx.db.patch(learningVoid._id, { revision: learningVoid.revision + 1, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
+  if (!preserveLiveVoidAuthority) {
+    await ctx.db.patch(learningVoid._id, { revision: learningVoid.revision + 1, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
+  }
   await ctx.db.insert('learnLifecycleReceipts', { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'replaceDraftMap', requestFingerprint, revision: recordRevision, status: 'map_review', blueprintRevisionId: blueprint._id, blueprintRevisionOrdinal: blueprint.revision, blueprintRecordRevision: recordRevision, ...teachingPatch, createdAt: now })
   return { _id: blueprint._id, status: 'map_review' as const, revision: blueprint.revision, recordRevision }
 }
@@ -401,7 +427,47 @@ export async function acceptBlueprintMapInTx(
     blueprint = rawBlueprint
     learningVoid = rawVoid
   }
-  if (blueprint.status !== 'map_review' || learningVoid.status !== 'map_review') throw new Error('Blueprint map is not ready for acceptance')
+  const guardActive = isRevisionReplacementGuardActive(learningVoid)
+  let handoffKeyHash: string | undefined
+  let handoffRequestDigest: string | undefined
+  if (guardActive) {
+    handoffKeyHash = await hashRevisionHandoffIdempotencyKey('blueprint_replacement', args.idempotencyKey)
+    handoffRequestDigest = await digestRevisionHandoffRequest({
+      command: 'blueprint_replacement',
+      learningVoidId: String(learningVoid._id),
+      blueprintRevisionId: String(blueprint._id),
+      expectedRecordRevision: args.expectedRecordRevision,
+      expectedVoidRevision: args.expectedVoidRevision,
+    })
+    const handoffReplay = await readRevisionHandoffReceipt(ctx, {
+      userId,
+      learningVoidId: learningVoid._id,
+      command: 'blueprint_replacement',
+      idempotencyKeyHash: handoffKeyHash,
+      requestDigest: handoffRequestDigest,
+    })
+    if (handoffReplay.status === 'conflict') {
+      throw new Error('Idempotency key was already used for a different request')
+    }
+    if (handoffReplay.status === 'replay') {
+      if (!guard) {
+        if (!isLegacyTeachingAllowed([handoffReplay.receipt.teachingEpochPin])) return null
+      }
+      else {
+        const replayDecision = guard.resolveContinue({
+          rawRefs: [handoffReplay.receipt.teachingEpochPin],
+          pilotAllows: !guard.hasPilotScope(handoffReplay.receipt),
+        })
+        if (!replayDecision.allowed) return null
+      }
+      return { _id: blueprint._id, status: 'accepted' as const, revision: blueprint.revision, recordRevision: args.expectedRecordRevision + 1 }
+    }
+  }
+  const canAcceptReplacementFromVoidStatus = guardActive
+    && learningVoid.activeBlueprintRevisionId !== undefined
+    && learningVoid.activeBlueprintRevisionId !== blueprint._id
+    && ['calibration', 'plan_review', 'scheduled', 'active'].includes(learningVoid.status)
+  if (blueprint.status !== 'map_review' || (learningVoid.status !== 'map_review' && !canAcceptReplacementFromVoidStatus)) throw new Error('Blueprint map is not ready for acceptance')
   if (blueprint.recordRevision !== args.expectedRecordRevision || learningVoid.revision !== args.expectedVoidRevision) throw new Error('Blueprint revision conflict')
   await validateStoredMap(ctx, userId, blueprint)
   const now = Date.now()
@@ -427,11 +493,59 @@ export async function acceptBlueprintMapInTx(
   }
   if (previousActive && previousActive._id !== blueprint._id) {
     if (previousActive.status !== 'accepted' && previousActive.status !== 'active') throw new Error('Active Blueprint pointer is stale')
+    if (guardActive) {
+      const guardDecision = await assertRevisionReplacementQuiescent(ctx, {
+        userId,
+        learningVoidId: learningVoid._id,
+        replacementKind: 'blueprint_replacement',
+        activeBlueprintRevisionId: previousActive._id,
+        now,
+      })
+      const retired = await retirePlanForBlueprintReplacement(ctx, {
+        userId,
+        learningVoid,
+        previousBlueprintRevisionId: previousActive._id,
+        now,
+      })
+      if (learningVoid.hasTodayAuthorities) {
+        await invalidateTodayAuthority(ctx, userId, [previousActive._id, ...(retired.studyPlanId ? [retired.studyPlanId] : [])], now)
+      }
+      await ctx.db.patch(previousActive._id, { status: 'superseded', recordRevision: previousActive.recordRevision + 1, updatedAt: now })
+      await ctx.db.patch(blueprint._id, { status: 'accepted', recordRevision, acceptedAt: now, updatedAt: now })
+      await ctx.db.patch(learningVoid._id, { status: 'calibration', activeBlueprintRevisionId: blueprint._id, revision: voidRevision, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
+      const pilotCtx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
+      const handoff = await recordRevisionHandoffReceipt(pilotCtx, {
+        userId,
+        learningVoidId: learningVoid._id,
+        command: 'blueprint_replacement',
+        idempotencyKeyHash: handoffKeyHash!,
+        requestDigest: handoffRequestDigest!,
+        expectedGuardRevision: guardDecision.guardRevision,
+        previousBlueprintRevisionId: previousActive._id,
+        nextBlueprintRevisionId: blueprint._id,
+        ...(retired.previousPlanRevisionId ? { previousPlanRevisionId: retired.previousPlanRevisionId } : {}),
+        ...(learningVoid.teachingExecutionRef ? { teachingEpochPin: learningVoid.teachingExecutionRef } : {}),
+        now,
+      })
+      if (handoff.status === 'conflict') {
+        throw new ConvexError(buildRevisionReplacementDeferredDecision({
+          learningVoidId: learningVoid._id,
+          replacementKind: 'blueprint_replacement',
+          guardRevision: guardDecision.guardRevision,
+          reasonCodes: [handoff.code],
+        }))
+      }
+      await ctx.db.insert('learnLifecycleReceipts', { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'acceptBlueprintMap', requestFingerprint, revision: voidRevision, status: 'accepted', blueprintRevisionId: blueprint._id, blueprintRevisionOrdinal: blueprint.revision, blueprintRecordRevision: recordRevision, ...teachingPatch, createdAt: now })
+      return { _id: blueprint._id, status: 'accepted' as const, revision: blueprint.revision, recordRevision }
+    }
     if (learningVoid.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [previousActive._id], now)
     await ctx.db.patch(previousActive._id, { status: 'superseded', recordRevision: previousActive.recordRevision + 1, updatedAt: now })
   }
   await ctx.db.patch(blueprint._id, { status: 'accepted', recordRevision, acceptedAt: now, updatedAt: now })
   await ctx.db.patch(learningVoid._id, { status: 'calibration', activeBlueprintRevisionId: blueprint._id, revision: voidRevision, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
+  if (!previousActive && isPhaseDProgressionEnabled('today')) {
+    await ensureInitialVoidReplacementGuard(ctx, { userId, learningVoidId: learningVoid._id, now })
+  }
   await ctx.db.insert('learnLifecycleReceipts', { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'acceptBlueprintMap', requestFingerprint, revision: voidRevision, status: 'accepted', blueprintRevisionId: blueprint._id, blueprintRevisionOrdinal: blueprint.revision, blueprintRecordRevision: recordRevision, ...teachingPatch, createdAt: now })
   return { _id: blueprint._id, status: 'accepted' as const, revision: blueprint.revision, recordRevision }
 }
@@ -448,6 +562,35 @@ export const acceptBlueprintMap = mutation({
     return outcome
   },
 })
+
+async function ensureActiveCalibrationProtectedWorkLink(
+  ctx: MutationCtx,
+  input: {
+    userId: string
+    learningVoid: Doc<'learningVoids'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    scoringJobId: Id<'learnJobs'>
+    teachingEpochPin?: StoredLearnTeachingExecutionRef
+    now: number
+  },
+) {
+  if (!isRevisionReplacementGuardActive(input.learningVoid)) return
+  const existingLinks = await ctx.db.query('learnProtectedWorkLinks')
+    .withIndex('by_userId_and_learningVoidId_and_status', q =>
+      q.eq('userId', input.userId).eq('learningVoidId', input.learningVoid._id).eq('status', 'active'))
+    .take(65)
+  if (existingLinks.some(link => link.workKind === 'calibration_scoring' && link.scoringJobId === input.scoringJobId)) {
+    return
+  }
+  await registerCalibrationScoringProtectedWork(ctx, {
+    userId: input.userId,
+    learningVoidId: input.learningVoid._id,
+    blueprintRevisionId: input.blueprintRevisionId,
+    scoringJobId: input.scoringJobId,
+    ...(input.teachingEpochPin ? { teachingEpochPin: input.teachingEpochPin } : {}),
+    now: input.now,
+  })
+}
 
 async function requireLegacyCalibrationScope(ctx: MutationCtx | QueryCtx, userId: string, objectiveId: Id<'learnObjectives'>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
@@ -489,6 +632,17 @@ export const reserveCalibrationScoring = internalMutation({
       }
       const leaseToken = crypto.randomUUID()
       await ctx.db.patch(existing._id, { status: 'leased', requestFingerprint, checkpoint: JSON.stringify({ objectiveId: args.objectiveId }), leaseToken, leaseExpiresAt: now + CALIBRATION_LEASE_MS, revision: existing.revision + 1, updatedAt: now })
+      const existingVoid = await requireLiveVoid(ctx, args.tokenIdentifier, existing.learningVoidId)
+      if (existing.blueprintRevisionId) {
+        await ensureActiveCalibrationProtectedWorkLink(ctx, {
+          userId: args.tokenIdentifier,
+          learningVoid: existingVoid,
+          blueprintRevisionId: existing.blueprintRevisionId,
+          scoringJobId: existing._id,
+          teachingEpochPin: existingVoid.teachingExecutionRef,
+          now,
+        })
+      }
       return { kind: 'acquired' as const, jobId: existing._id, leaseToken, revision: existing.revision + 1 }
     }
     const blueprint = await requireCurrentBlueprint(ctx, args.tokenIdentifier, args.blueprintRevisionId)
@@ -497,6 +651,14 @@ export const reserveCalibrationScoring = internalMutation({
     const jobId = await ctx.db.insert('learnJobs', { userId: args.tokenIdentifier, learningVoidId: learningVoid._id, blueprintRevisionId: blueprint._id, type: CALIBRATION_JOB_TYPE, status: 'leased', revision: 1, checkpoint: JSON.stringify({ objectiveId: args.objectiveId }), idempotencyKey: args.idempotencyKey, requestFingerprint, expectedVoidRevision: args.expectedVoidRevision, expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision, attempts: 0, providerEnabled: true, providerModel: process.env.LEARN_V2_CALIBRATION_MODEL?.trim() || process.env.LEARN_V2_MASTERY_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.calibration-provider.v1', leaseToken: crypto.randomUUID(), leaseExpiresAt: now + CALIBRATION_LEASE_MS, createdAt: now, updatedAt: now })
     const job = await ctx.db.get(jobId)
     if (!job || !job.leaseToken) throw new Error('Unable to reserve calibration scoring')
+    await ensureActiveCalibrationProtectedWorkLink(ctx, {
+      userId: args.tokenIdentifier,
+      learningVoid,
+      blueprintRevisionId: blueprint._id,
+      scoringJobId: jobId,
+      teachingEpochPin: learningVoid.teachingExecutionRef,
+      now,
+    })
     return { kind: 'acquired' as const, jobId, leaseToken: job.leaseToken, revision: job.revision }
   },
 })
@@ -628,6 +790,15 @@ export async function recordLegacyCalibrationAttemptForOwner(ctx: MutationCtx, a
     await transitionScopedMasteryRecord(ctx, { userId: args.tokenIdentifier, blueprintRevisionId: blueprint._id, objectiveId: objective._id, historyAttemptId: attemptId, transition: { state: result, schedulingPriority, recordRevision: masteryRecordRevision, updatedAt: now } })
     await observePilotTodayRouteLoss(ctx, args.tokenIdentifier)
     if (scoringJob && args.scoringLeaseToken) await ctx.db.patch(scoringJob._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: 'recorded', providerResponseId: args.providerResponseId, providerResponseModel: args.scorerModel, revision: scoringJob.revision + 1, updatedAt: now })
+    if (isRevisionReplacementGuardActive(learningVoid)) {
+      await settleCalibrationScoringProtectedWork(ctx, {
+        userId: args.tokenIdentifier,
+        learningVoidId: learningVoid._id,
+        ...(scoringJob ? { scoringJobId: scoringJob._id } : {}),
+        terminalDisposition: result === 'provisionally_known' ? 'scored_pass' : 'scored_fail',
+        now,
+      })
+    }
     return { attemptId, result, schedulingPriority, replayed: false }
 }
 
@@ -917,6 +1088,14 @@ export async function reserveTreatmentCalibrationScoringInTx(
       }
       const leaseToken = crypto.randomUUID()
       await ctx.db.patch(existing._id, { status: 'leased', requestFingerprint, checkpoint: JSON.stringify({ objectiveId: args.objectiveId }), leaseToken, leaseExpiresAt: now + CALIBRATION_LEASE_MS, revision: existing.revision + 1, updatedAt: now })
+      await ensureActiveCalibrationProtectedWorkLink(ctx, {
+        userId: args.tokenIdentifier,
+        learningVoid,
+        blueprintRevisionId: blueprint._id,
+        scoringJobId: existing._id,
+        teachingEpochPin: teachingRef,
+        now,
+      })
       return { kind: 'acquired' as const, jobId: existing._id, leaseToken, revision: existing.revision + 1 }
     }
     const leaseToken = crypto.randomUUID()
@@ -928,6 +1107,14 @@ export async function reserveTreatmentCalibrationScoringInTx(
       providerModel: process.env.LEARN_V2_CALIBRATION_MODEL?.trim() || process.env.LEARN_V2_MASTERY_MODEL?.trim() || undefined,
       providerPolicyVersion: 'learn-v2.calibration-provider.v1', leaseToken, leaseExpiresAt: now + CALIBRATION_LEASE_MS,
       teachingExecutionRef: teachingRef, createdAt: now, updatedAt: now,
+    })
+    await ensureActiveCalibrationProtectedWorkLink(ctx, {
+      userId: args.tokenIdentifier,
+      learningVoid,
+      blueprintRevisionId: blueprint._id,
+      scoringJobId: jobId,
+      teachingEpochPin: teachingRef,
+      now,
     })
     return { kind: 'acquired' as const, jobId, leaseToken, revision: 1 }
   }
@@ -1126,6 +1313,15 @@ export async function recordTreatmentCalibrationAttemptInTx(
     })
     await transitionScopedMasteryRecord(ctx, { userId: args.tokenIdentifier, blueprintRevisionId: blueprint._id, objectiveId: objective._id, historyAttemptId: attemptId, transition: { state: result, schedulingPriority, recordRevision: masteryRecordRevision, updatedAt: now } })
     await ctx.db.patch(scoringJob._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: 'recorded', providerResponseId: args.providerResponseId, providerResponseModel: args.scorerModel, revision: scoringJob.revision + 1, updatedAt: now })
+    if (isRevisionReplacementGuardActive(learningVoid)) {
+      await settleCalibrationScoringProtectedWork(ctx, {
+        userId: args.tokenIdentifier,
+        learningVoidId: learningVoid._id,
+        scoringJobId: scoringJob._id,
+        terminalDisposition: result === 'provisionally_known' ? 'scored_pass' : 'scored_fail',
+        now,
+      })
+    }
     return { kind: 'recorded' as const, attemptId, result, schedulingPriority, replayed: false }
   }
   catch (error) {

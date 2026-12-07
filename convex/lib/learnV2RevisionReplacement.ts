@@ -1,6 +1,7 @@
 import { ConvexError } from 'convex/values'
 import {
   LEARN_V2_OPEN_APPLICATION_VERSION,
+  LEARN_V2_TERMINAL_ASSESSMENT_PHASES,
   type LearnOpenIndependentApplicationResult,
   type LearnTerminalDisposition,
 } from '../../shared/learn-v2-assistance'
@@ -16,11 +17,43 @@ import {
 import { LEARN_V2_CALIBRATION_WORKLOAD_VERSION } from '../../shared/learn-v2-scheduling'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
+import { getLiveFolder } from './folderAncestry'
+import { readLearnOrdinaryPlanSessions } from './learnV2FixedChecks'
+import { withStoredPilotMembership } from './learnV2PilotBoundary'
+import { patchLearnSession } from './learnV2SessionStates'
 import type { LearnTeachingExecutionRef } from './learnV2TeachingEpochContract'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './learnV2TeachingEpochFlag'
 import { LEARN_TEACHING_ADMISSION_CONTROLS } from './learnV2TeachingEpochRegistry'
+import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
+import { MAX_TODAY_ADMISSIONS, readTodayAdmissionLedger } from './learnV2TodayAdmission'
 
 type DatabaseCtx = MutationCtx | QueryCtx
+
+const MAX_GUARD_SESSION_SCAN = 600
+const MAX_GUARD_OPPORTUNITIES_READ = 128
+const MAX_GUARD_JOBS_PER_BUCKET_READ = 64
+const MAX_GUARD_ASSIGNMENTS_READ = 64
+const MAX_GUARD_PLAN_PINS_READ = 64
+const MAX_HISTORY_BLUEPRINTS_READ = 32
+const MAX_HISTORY_PLANS_READ = 16
+const MAX_HISTORY_ATTEMPTS_PER_BLUEPRINT_READ = 64
+const ACTIVE_GENERATION_JOB_STATUSES = ['queued', 'leased', 'running', 'awaiting_approval'] as const
+const ACTIVE_SCORING_JOB_STATUSES = ['queued', 'leased', 'running', 'awaiting_approval', 'blocked'] as const
+const TERMINAL_OPPORTUNITY_PHASES = new Set<Doc<'learnAssessmentOpportunities'>['phase']>(LEARN_V2_TERMINAL_ASSESSMENT_PHASES)
+const ACTIVE_OPPORTUNITY_PHASE_REASONS: Partial<Record<Doc<'learnAssessmentOpportunities'>['phase'], string>> = {
+  test_open: 'active_assessment_open',
+  submitted_sealed: 'active_sealed_submission',
+  scoring_pending: 'active_scoring_pending',
+  retryable_failure: 'active_retryable_scoring_failure',
+  reconciliation_required: 'active_ambiguous_scoring_outcome',
+}
+const RETIREABLE_UNSTARTED_SESSION_STATUSES = new Set<Doc<'studySessions'>['status']>([
+  'planned',
+  'ready',
+  'blocked',
+  'generation_failed',
+  'needs_reschedule',
+])
 
 export type RevisionReplacementKind = 'blueprint_replacement' | 'plan_reflow'
 export type ReplacementGuardEventKind = Doc<'learnVoidReplacementGuards'>['lastEventKind']
@@ -46,6 +79,48 @@ export type RevisionReplacementBlockerReference =
     objectiveId: Id<'learnObjectives'>
     assessmentOpportunityId?: Id<'learnAssessmentOpportunities'>
     assignmentId?: Id<'learnMeasurementAssignments'>
+  }
+  | {
+    kind: 'live_session'
+    studySessionId: Id<'studySessions'>
+    studyPlanRevisionId: Id<'studyPlanRevisions'>
+    status: Doc<'studySessions'>['status']
+  }
+  | {
+    kind: 'assessment_opportunity'
+    assessmentOpportunityId: Id<'learnAssessmentOpportunities'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    objectiveId: Id<'learnObjectives'>
+    phase: Doc<'learnAssessmentOpportunities'>['phase']
+    purposeKind: Doc<'learnAssessmentOpportunities'>['purpose']['kind']
+    studySessionId?: Id<'studySessions'>
+    submissionId?: Id<'learnResponses'>
+  }
+  | {
+    kind: 'scoring_job'
+    scoringJobId: Id<'learnJobs'>
+    jobType: 'mastery_scoring' | 'calibration_scoring'
+    status: Doc<'learnJobs'>['status']
+    assessmentOpportunityId?: Id<'learnAssessmentOpportunities'>
+    submissionId?: Id<'learnResponses'>
+  }
+  | {
+    kind: 'measurement_assignment'
+    assignmentId: Id<'learnMeasurementAssignments'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    objectiveId: Id<'learnObjectives'>
+    horizon: 'cold' | 'day7' | 'day30'
+  }
+  | {
+    kind: 'plan_work_pin'
+    pinId: Id<'learnPlanWorkPins'>
+    studySessionId?: Id<'studySessions'>
+    assessmentOpportunityId?: Id<'learnAssessmentOpportunities'>
+  }
+  | {
+    kind: 'today_admission'
+    assessmentOpportunityId: Id<'learnAssessmentOpportunities'>
+    studySessionId: Id<'studySessions'>
   }
 
 export type RevisionReplacementDecision =
@@ -88,6 +163,75 @@ export function isPhaseDProgressionEnabled(flow: 'today' | 'canvas' = 'today'): 
 
 export function isAnyPhaseDProgressionEnabled(): boolean {
   return isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')
+}
+
+// Guard activation is sticky for any Void that already recorded Phase D progression state
+// so rollback (disabling phaseDAdmission) never exposes in-flight work to unguarded swaps,
+// while leaving baseline default-off Voids with zero extra reads or writes.
+export function isRevisionReplacementGuardActive(
+  learningVoid: Pick<Doc<'learningVoids'>, 'hasProgressionRecords' | 'replacementGuardRevision'>,
+): boolean {
+  return isPhaseDProgressionEnabled('today')
+    || learningVoid.hasProgressionRecords === true
+    || learningVoid.replacementGuardRevision !== undefined
+}
+
+function canonicalHandoffJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalHandoffJson).join(',')}]`
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    return `{${Object.keys(record).sort().filter(key => record[key] !== undefined).map(key => `${JSON.stringify(key)}:${canonicalHandoffJson(record[key])}`).join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
+async function sha256HandoffHex(value: string): Promise<string> {
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)))
+  return `sha256:${[...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')}`
+}
+
+export async function hashRevisionHandoffIdempotencyKey(
+  command: RevisionReplacementKind,
+  idempotencyKey: string,
+): Promise<string> {
+  return await sha256HandoffHex(`learn-v2.revision-handoff-key:${command}:${idempotencyKey}`)
+}
+
+export async function digestRevisionHandoffRequest(payload: Record<string, unknown>): Promise<string> {
+  return await sha256HandoffHex(canonicalHandoffJson(payload))
+}
+
+export function buildRevisionReplacementDeferredDecision(input: {
+  learningVoidId: Id<'learningVoids'>
+  replacementKind: RevisionReplacementKind
+  guardRevision: number | null
+  reasonCodes: string[]
+  blockingReferences?: RevisionReplacementBlockerReference[]
+}): Extract<RevisionReplacementDecision, { status: 'blocked' }> {
+  return {
+    status: 'blocked',
+    code: 'revision_replacement_deferred',
+    policyVersion: LEARN_V2_REVISION_REPLACEMENT_VERSION,
+    learningVoidId: input.learningVoidId,
+    replacementKind: input.replacementKind,
+    guardRevision: input.guardRevision,
+    reasonCodes: [...new Set(input.reasonCodes)].sort(),
+    blockingReferences: input.blockingReferences ?? [],
+  }
+}
+
+export function throwDirectSupersessionBlocked(
+  learningVoid: Pick<Doc<'learningVoids'>, '_id' | 'replacementGuardRevision'>,
+  extraReasonCodes: string[] = [],
+  blockingReferences: RevisionReplacementBlockerReference[] = [],
+): never {
+  throw new ConvexError(buildRevisionReplacementDeferredDecision({
+    learningVoidId: learningVoid._id,
+    replacementKind: 'blueprint_replacement',
+    guardRevision: learningVoid.replacementGuardRevision ?? null,
+    reasonCodes: ['direct_supersession_forbidden', ...extraReasonCodes],
+    blockingReferences,
+  }))
 }
 
 export function resolvePhaseDAdmissionGate(flow: 'today' | 'canvas' = 'today'):
@@ -350,6 +494,7 @@ export async function bumpVoidReplacementGuardRevision(
   },
 ) {
   const learningVoid = await requireOwnedVoid(ctx, input.userId, input.learningVoidId)
+  ctx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
   const existing = await ctx.db.query('learnVoidReplacementGuards')
     .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', input.userId).eq('learningVoidId', input.learningVoidId))
     .unique()
@@ -387,6 +532,62 @@ export async function bumpVoidReplacementGuardRevision(
   })
   await markOwnerHasProgressionRecords(ctx, input.userId)
   return { guardId, guardRevision: nextRevision, trackingMode }
+}
+
+// Safely initializes indexed_v1 tracking on a brand-new Void entering its first accepted
+// Blueprint while Phase D progression is enabled. Never retroactively blesses a Void that
+// already has legacy_unverified tracking or pre-existing study plans / assessments / work.
+export async function ensureInitialVoidReplacementGuard(
+  ctx: MutationCtx,
+  input: {
+    userId: string
+    learningVoidId: Id<'learningVoids'>
+    now: number
+  },
+): Promise<{ initialized: boolean, guardRevision: number | null, trackingMode: 'indexed_v1' | 'legacy_unverified' | null }> {
+  if (!isPhaseDProgressionEnabled('today')) {
+    return { initialized: false, guardRevision: null, trackingMode: null }
+  }
+  const learningVoid = await requireOwnedVoid(ctx, input.userId, input.learningVoidId)
+  const existing = await ctx.db.query('learnVoidReplacementGuards')
+    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', input.userId).eq('learningVoidId', input.learningVoidId))
+    .unique()
+  if (existing) {
+    return { initialized: false, guardRevision: existing.guardRevision, trackingMode: existing.trackingMode }
+  }
+  if (learningVoid.replacementGuardRevision !== undefined) {
+    return { initialized: false, guardRevision: learningVoid.replacementGuardRevision, trackingMode: null }
+  }
+  const [plans, opportunities, links, obligations, assignments] = await Promise.all([
+    ctx.db.query('studyPlans')
+      .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', input.userId).eq('learningVoidId', input.learningVoidId))
+      .take(1),
+    ctx.db.query('learnAssessmentOpportunities')
+      .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', input.userId).eq('learningVoidId', input.learningVoidId))
+      .take(1),
+    ctx.db.query('learnProtectedWorkLinks')
+      .withIndex('by_userId_and_learningVoidId_and_status', q =>
+        q.eq('userId', input.userId).eq('learningVoidId', input.learningVoidId).eq('status', 'active'))
+      .take(1),
+    ctx.db.query('learnEarnedObligations')
+      .withIndex('by_userId_and_learningVoidId_and_status', q =>
+        q.eq('userId', input.userId).eq('learningVoidId', input.learningVoidId).eq('status', 'earned_unmaterialized'))
+      .take(1),
+    ctx.db.query('learnMeasurementAssignments')
+      .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', input.userId).eq('learningVoidId', input.learningVoidId))
+      .take(1),
+  ])
+  if (plans.length > 0 || opportunities.length > 0 || links.length > 0 || obligations.length > 0 || assignments.length > 0) {
+    return { initialized: false, guardRevision: null, trackingMode: null }
+  }
+  const result = await bumpVoidReplacementGuardRevision(ctx, {
+    userId: input.userId,
+    learningVoidId: input.learningVoidId,
+    eventKind: 'initialized',
+    trackingMode: 'indexed_v1',
+    now: input.now,
+  })
+  return { initialized: true, guardRevision: result.guardRevision, trackingMode: result.trackingMode }
 }
 
 export async function registerProtectedWorkLink(
@@ -495,6 +696,7 @@ export async function registerProtectedWorkLink(
     eventKind: 'protected_work_registered',
     now: input.now,
   })
+  ctx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
   const linkId = await ctx.db.insert('learnProtectedWorkLinks', {
     userId: input.userId,
     learningVoidId: input.learningVoidId,
@@ -542,6 +744,7 @@ export async function settleProtectedWorkLink(
     eventKind: 'protected_work_settled',
     now: input.now,
   })
+  ctx = await withStoredPilotMembership(ctx, link)
   await ctx.db.patch(link._id, {
     status: 'terminal',
     terminalDisposition: input.terminalDisposition,
@@ -658,6 +861,7 @@ export async function registerEarnedObligation(
     eventKind: 'obligation_registered',
     now: input.now,
   })
+  ctx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
   const obligationId = await ctx.db.insert('learnEarnedObligations', {
     userId: input.userId,
     learningVoidId: input.learningVoidId,
@@ -741,6 +945,7 @@ export async function materializeEarnedObligation(
     eventKind: 'obligation_materialized',
     now: input.now,
   })
+  ctx = await withStoredPilotMembership(ctx, obligation)
   await ctx.db.patch(obligation._id, {
     status: 'materialized',
     ...(input.assessmentOpportunityId ? { assessmentOpportunityId: input.assessmentOpportunityId } : {}),
@@ -780,6 +985,7 @@ export async function settleEarnedObligation(
     eventKind: 'obligation_settled',
     now: input.now,
   })
+  ctx = await withStoredPilotMembership(ctx, obligation)
   await ctx.db.patch(obligation._id, {
     status: 'terminal',
     terminalDisposition: input.terminalDisposition,
@@ -1261,6 +1467,7 @@ export async function recordRevisionHandoffReceipt(
     now: input.now,
   })
 
+  ctx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
   const receiptId = await ctx.db.insert('learnRevisionHandoffReceipts', {
     userId: input.userId,
     learningVoidId: input.learningVoidId,
@@ -1278,4 +1485,783 @@ export async function recordRevisionHandoffReceipt(
     createdAt: input.now,
   })
   return { status: 'committed', receiptId, committedGuardRevision }
+}
+
+function isTerminalizedCancelledJob(job: Doc<'learnJobs'>): boolean {
+  return job.status === 'cancelled'
+    && typeof job.terminalReason === 'string'
+    && job.terminalReason.startsWith('terminalized_')
+}
+
+function scoringJobBlockerReason(job: Doc<'learnJobs'>): string {
+  if (job.type === 'calibration_scoring') {
+    return job.status === 'blocked' ? 'active_ambiguous_calibration_scoring' : 'active_calibration_scoring'
+  }
+  return job.status === 'blocked' ? 'active_ambiguous_scoring_outcome' : 'active_mastery_scoring'
+}
+
+// Comprehensive transactional quiescence guard called by every blueprint/plan-displacing
+// mutation. Combines the indexed D2/D4 guard & link tables with bounded indexed live-state
+// verification across sessions, opportunities, scoring jobs, frozen measurement assignments,
+// plan pins, and Today admissions. Never trusts a cached counter alone and fails closed on
+// overflow, unverified tracking, or ambiguous/unsettled work.
+export async function evaluateRevisionReplacementGuard(
+  ctx: DatabaseCtx,
+  input: {
+    userId: string
+    learningVoidId: Id<'learningVoids'>
+    replacementKind: RevisionReplacementKind
+    activeBlueprintRevisionId?: Id<'learnBlueprintRevisions'>
+    expectedGuardRevision?: number
+    now?: number
+  },
+): Promise<RevisionReplacementDecision> {
+  const baseDecision = await readRevisionReplacementBlockers(ctx, {
+    userId: input.userId,
+    learningVoidId: input.learningVoidId,
+    replacementKind: input.replacementKind,
+    activeBlueprintRevisionId: input.activeBlueprintRevisionId,
+    expectedGuardRevision: input.expectedGuardRevision,
+  })
+
+  const learningVoid = await requireOwnedVoid(ctx, input.userId, input.learningVoidId)
+  const reasonCodes: string[] = [...baseDecision.reasonCodes]
+  const blockingReferences: RevisionReplacementBlockerReference[] = [...baseDecision.blockingReferences]
+  const targetBlueprintId = input.activeBlueprintRevisionId ?? learningVoid.activeBlueprintRevisionId
+
+  // 1. Active study plan & live in-progress sessions (including sessions past scheduledEndAt).
+  const plans = await ctx.db.query('studyPlans')
+    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', input.userId).eq('learningVoidId', input.learningVoidId))
+    .take(2)
+  if (plans.length > 1) {
+    reasonCodes.push('study_plan_identity_ambiguous')
+  }
+  const planRoot = plans.length === 1 ? plans[0]! : null
+  if (planRoot?.activeRevisionId) {
+    const activePlan = await ctx.db.get(planRoot.activeRevisionId)
+    if (!activePlan || activePlan.userId !== input.userId || activePlan.learningVoidId !== input.learningVoidId) {
+      reasonCodes.push('active_plan_pointer_invalid')
+    }
+    else {
+      const planSessions = await readLearnOrdinaryPlanSessions(ctx, input.userId, activePlan._id, MAX_GUARD_SESSION_SCAN, false)
+      if (planSessions.length > MAX_GUARD_SESSION_SCAN) {
+        reasonCodes.push('session_inventory_overflow')
+      }
+      for (const session of planSessions.slice(0, MAX_GUARD_SESSION_SCAN)) {
+        if (session.status === 'in_progress') {
+          reasonCodes.push('active_in_progress_session')
+          blockingReferences.push({
+            kind: 'live_session',
+            studySessionId: session._id,
+            studyPlanRevisionId: activePlan._id,
+            status: session.status,
+          })
+        }
+      }
+      if (planRoot.hasCarriedApplications && planRoot.reflowAuthority) {
+        const ancestors = planRoot.reflowAuthority.ancestors.slice(0, 8)
+        for (const ancestor of ancestors) {
+          const carried = await ctx.db.query('studySessions')
+            .withIndex('by_userId_status_carriedPlanRevisionId_schedulerVersion', q =>
+              q.eq('userId', input.userId).eq('status', 'in_progress').eq('carriedPlanRevisionId', ancestor.id))
+            .take(17)
+          if (carried.length > 16) {
+            reasonCodes.push('carried_session_tracking_overflow')
+          }
+          for (const session of carried.slice(0, 16)) {
+            reasonCodes.push('active_in_progress_session')
+            blockingReferences.push({
+              kind: 'live_session',
+              studySessionId: session._id,
+              studyPlanRevisionId: session.studyPlanRevisionId,
+              status: session.status,
+            })
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Bounded indexed scan of assessment opportunities on this Void.
+  const opportunities = await ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', input.userId).eq('learningVoidId', input.learningVoidId))
+    .take(MAX_GUARD_OPPORTUNITIES_READ + 1)
+  if (opportunities.length > MAX_GUARD_OPPORTUNITIES_READ) {
+    reasonCodes.push('assessment_opportunity_tracking_overflow')
+  }
+  const boundedOpportunities = opportunities.slice(0, MAX_GUARD_OPPORTUNITIES_READ)
+  const opportunitiesById = new Map<Id<'learnAssessmentOpportunities'>, Doc<'learnAssessmentOpportunities'>>()
+  const checkedJobIds = new Set<Id<'learnJobs'>>()
+
+  for (const opp of boundedOpportunities) {
+    opportunitiesById.set(opp._id, opp)
+    const oppRef: RevisionReplacementBlockerReference = {
+      kind: 'assessment_opportunity',
+      assessmentOpportunityId: opp._id,
+      blueprintRevisionId: opp.blueprintRevisionId,
+      objectiveId: opp.objectiveId,
+      phase: opp.phase,
+      purposeKind: opp.purpose.kind,
+      ...(opp.contextPins.kind === 'session' ? { studySessionId: opp.contextPins.studySessionId } : {}),
+      ...(opp.submissionId ? { submissionId: opp.submissionId } : {}),
+    }
+    const activePhaseReason = ACTIVE_OPPORTUNITY_PHASE_REASONS[opp.phase]
+    if (activePhaseReason) {
+      reasonCodes.push(activePhaseReason)
+      blockingReferences.push(oppRef)
+    }
+    else if (opp.submissionId !== undefined && opp.authoritativeAttemptId === undefined && !TERMINAL_OPPORTUNITY_PHASES.has(opp.phase)) {
+      reasonCodes.push('unresolved_submission_without_attempt')
+      blockingReferences.push(oppRef)
+    }
+    else if ((opp.phase === 'scored_pass' || opp.phase === 'scored_fail') && !opp.authoritativeAttemptId) {
+      reasonCodes.push('scored_opportunity_missing_attempt')
+      blockingReferences.push(oppRef)
+    }
+    else if (
+      input.replacementKind === 'blueprint_replacement'
+      && targetBlueprintId !== undefined
+      && opp.blueprintRevisionId === targetBlueprintId
+      && (opp.purpose.kind === 'retained_transfer' || opp.purpose.kind === 'measurement_cold' || opp.purpose.kind === 'measurement_delayed')
+      && !TERMINAL_OPPORTUNITY_PHASES.has(opp.phase)
+    ) {
+      reasonCodes.push(`outstanding_${opp.purpose.kind}`)
+      blockingReferences.push(oppRef)
+    }
+
+    // Verify any scoring job referenced by an opportunity (even on terminalized opportunities!)
+    // is fenced and not still live or holding an unresolved provider reservation.
+    if (opp.scoringJobId && !checkedJobIds.has(opp.scoringJobId)) {
+      checkedJobIds.add(opp.scoringJobId)
+      const job = await ctx.db.get(opp.scoringJobId)
+      if (job && job.userId === input.userId && (job.type === 'mastery_scoring' || job.type === 'calibration_scoring')) {
+        const jobRef: RevisionReplacementBlockerReference = {
+          kind: 'scoring_job',
+          scoringJobId: job._id,
+          jobType: job.type,
+          status: job.status,
+          ...(job.assessmentOpportunityId ? { assessmentOpportunityId: job.assessmentOpportunityId } : {}),
+          ...(job.submissionId ? { submissionId: job.submissionId } : {}),
+        }
+        if ((ACTIVE_SCORING_JOB_STATUSES as readonly string[]).includes(job.status)) {
+          reasonCodes.push(TERMINAL_OPPORTUNITY_PHASES.has(opp.phase) ? 'unfenced_scoring_job' : scoringJobBlockerReason(job))
+          blockingReferences.push(jobRef)
+        }
+        else if (
+          (job.providerReservationStatus === 'outstanding' || job.providerReservationStatus === 'ambiguous')
+          && !isTerminalizedCancelledJob(job)
+          && job.status !== 'succeeded'
+        ) {
+          reasonCodes.push('active_unresolved_provider_reservation')
+          blockingReferences.push(jobRef)
+        }
+        else if (job.status === 'failed' && !TERMINAL_OPPORTUNITY_PHASES.has(opp.phase)) {
+          reasonCodes.push('active_failed_unsettled_scoring_job')
+          blockingReferences.push(jobRef)
+        }
+      }
+    }
+  }
+
+  // 3. Bounded indexed scan of live/failed scoring jobs (mastery_scoring & calibration_scoring).
+  const inspectScoringJob = async (job: Doc<'learnJobs'>) => {
+    if (checkedJobIds.has(job._id)) return
+    checkedJobIds.add(job._id)
+    if (job.type !== 'mastery_scoring' && job.type !== 'calibration_scoring') return
+    const jobRef: RevisionReplacementBlockerReference = {
+      kind: 'scoring_job',
+      scoringJobId: job._id,
+      jobType: job.type,
+      status: job.status,
+      ...(job.assessmentOpportunityId ? { assessmentOpportunityId: job.assessmentOpportunityId } : {}),
+      ...(job.submissionId ? { submissionId: job.submissionId } : {}),
+    }
+    if ((ACTIVE_SCORING_JOB_STATUSES as readonly string[]).includes(job.status)) {
+      reasonCodes.push(scoringJobBlockerReason(job))
+      blockingReferences.push(jobRef)
+      return
+    }
+    if (
+      (job.providerReservationStatus === 'outstanding' || job.providerReservationStatus === 'ambiguous')
+      && !isTerminalizedCancelledJob(job)
+      && job.status !== 'succeeded'
+    ) {
+      reasonCodes.push('active_unresolved_provider_reservation')
+      blockingReferences.push(jobRef)
+      return
+    }
+    if (job.status === 'failed') {
+      if (job.assessmentOpportunityId) {
+        const opp = opportunitiesById.get(job.assessmentOpportunityId) ?? await ctx.db.get(job.assessmentOpportunityId)
+        if (!opp || opp.userId !== input.userId || !TERMINAL_OPPORTUNITY_PHASES.has(opp.phase)) {
+          reasonCodes.push('active_failed_unsettled_scoring_job')
+          blockingReferences.push(jobRef)
+        }
+      }
+      else if (job.type === 'calibration_scoring' && !job.terminalReason?.startsWith('terminalized_')) {
+        reasonCodes.push('active_failed_unsettled_calibration_job')
+        blockingReferences.push(jobRef)
+      }
+    }
+  }
+
+  if (targetBlueprintId) {
+    const scoringStatuses: Array<Doc<'learnJobs'>['status']> = [...ACTIVE_SCORING_JOB_STATUSES, 'failed']
+    for (const jobType of ['mastery_scoring', 'calibration_scoring'] as const) {
+      for (const status of scoringStatuses) {
+        const rows = await ctx.db.query('learnJobs')
+          .withIndex('by_userId_and_blueprintRevisionId_and_type_and_status', q =>
+            q.eq('userId', input.userId).eq('blueprintRevisionId', targetBlueprintId).eq('type', jobType).eq('status', status))
+          .take(MAX_GUARD_JOBS_PER_BUCKET_READ + 1)
+        if (rows.length > MAX_GUARD_JOBS_PER_BUCKET_READ) {
+          reasonCodes.push('scoring_job_tracking_overflow')
+        }
+        for (const job of rows.slice(0, MAX_GUARD_JOBS_PER_BUCKET_READ)) {
+          if (job.learningVoidId !== input.learningVoidId) continue
+          await inspectScoringJob(job)
+        }
+      }
+    }
+  }
+  else {
+    for (const jobType of ['mastery_scoring', 'calibration_scoring'] as const) {
+      const rows = await ctx.db.query('learnJobs')
+        .withIndex('by_userId_and_learningVoidId_and_type', q =>
+          q.eq('userId', input.userId).eq('learningVoidId', input.learningVoidId).eq('type', jobType))
+        .take(MAX_GUARD_OPPORTUNITIES_READ + 1)
+      if (rows.length > MAX_GUARD_OPPORTUNITIES_READ) {
+        reasonCodes.push('scoring_job_tracking_overflow')
+      }
+      for (const job of rows.slice(0, MAX_GUARD_OPPORTUNITIES_READ)) {
+        await inspectScoringJob(job)
+      }
+    }
+  }
+
+  // 4. Cross-blueprint swap also checks frozen admitted measurement assignments across all
+  // allocated horizons (cold, day7, day30). A day-7 miss/failure does NOT waive day-30.
+  // Contingent/unadmitted capacity reservations are NOT blockers.
+  if (input.replacementKind === 'blueprint_replacement' && targetBlueprintId) {
+    const assignments = await ctx.db.query('learnMeasurementAssignments')
+      .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', input.userId).eq('learningVoidId', input.learningVoidId))
+      .take(MAX_GUARD_ASSIGNMENTS_READ + 1)
+    if (assignments.length > MAX_GUARD_ASSIGNMENTS_READ) {
+      reasonCodes.push('measurement_assignment_tracking_overflow')
+    }
+    for (const assignment of assignments.slice(0, MAX_GUARD_ASSIGNMENTS_READ)) {
+      if (
+        assignment.blueprintRevisionId !== targetBlueprintId
+        || assignment.status !== 'admitted'
+        || assignment.protocolStatus !== 'frozen'
+        || assignment.invalidatedAt !== undefined
+      ) {
+        continue
+      }
+      const assignmentOpps = boundedOpportunities.filter(opp => opp.assignmentId === assignment._id)
+      const requiredHorizons: Array<'cold' | 'day7' | 'day30'> = assignment.allocation.kind === 'three_case'
+        ? ['cold', 'day7', 'day30']
+        : ['cold', assignment.allocation.horizonDays === 7 ? 'day7' : 'day30']
+
+      for (const horizon of requiredHorizons) {
+        const matching = assignmentOpps.filter(opp =>
+          horizon === 'cold'
+            ? opp.purpose.kind === 'measurement_cold'
+            : opp.purpose.kind === 'measurement_delayed' && opp.horizonDays === (horizon === 'day7' ? 7 : 30))
+        const hasTerminal = matching.some(opp => TERMINAL_OPPORTUNITY_PHASES.has(opp.phase))
+        if (!hasTerminal) {
+          reasonCodes.push(matching.length > 0 ? `outstanding_measurement_${horizon}` : `unmaterialized_measurement_${horizon}`)
+          blockingReferences.push({
+            kind: 'measurement_assignment',
+            assignmentId: assignment._id,
+            blueprintRevisionId: assignment.blueprintRevisionId,
+            objectiveId: assignment.objectiveId,
+            horizon,
+          })
+        }
+      }
+    }
+  }
+
+  // 5. Plan work pins & Today admission ledger entries.
+  if (learningVoid.hasWorkPlanPins === true || planRoot?.hasWorkPlanPins === true) {
+    const activePins = await ctx.db.query('learnPlanWorkPins')
+      .withIndex('by_userId_and_learningVoidId_and_releasedAt', q =>
+        q.eq('userId', input.userId).eq('learningVoidId', input.learningVoidId).eq('releasedAt', undefined))
+      .take(MAX_GUARD_PLAN_PINS_READ + 1)
+    if (activePins.length > MAX_GUARD_PLAN_PINS_READ) {
+      reasonCodes.push('plan_work_pin_tracking_overflow')
+    }
+    for (const pin of activePins.slice(0, MAX_GUARD_PLAN_PINS_READ)) {
+      reasonCodes.push('active_plan_work_pin')
+      blockingReferences.push({
+        kind: 'plan_work_pin',
+        pinId: pin._id,
+        ...(pin.studySessionId ? { studySessionId: pin.studySessionId } : {}),
+        ...(pin.assessmentOpportunityId ? { assessmentOpportunityId: pin.assessmentOpportunityId } : {}),
+      })
+    }
+  }
+
+  if (learningVoid.hasTodayAuthorities) {
+    const ledger = await readTodayAdmissionLedger(ctx, input.userId)
+    if (ledger && ledger.entries.length > MAX_TODAY_ADMISSIONS) {
+      reasonCodes.push('today_admission_tracking_overflow')
+    }
+    for (const entry of ledger?.entries ?? []) {
+      if (entry.learningVoidId !== input.learningVoidId) continue
+      reasonCodes.push('active_today_admission')
+      blockingReferences.push({
+        kind: 'today_admission',
+        assessmentOpportunityId: entry.opportunityId,
+        studySessionId: entry.studySessionId,
+      })
+    }
+  }
+
+  if (reasonCodes.length > 0 || blockingReferences.length > 0 || baseDecision.status !== 'allowed') {
+    return buildRevisionReplacementDeferredDecision({
+      learningVoidId: input.learningVoidId,
+      replacementKind: input.replacementKind,
+      guardRevision: baseDecision.guardRevision,
+      reasonCodes,
+      blockingReferences,
+    })
+  }
+
+  return baseDecision
+}
+
+export async function assertRevisionReplacementQuiescent(
+  ctx: DatabaseCtx,
+  input: Parameters<typeof evaluateRevisionReplacementGuard>[1],
+): Promise<Extract<RevisionReplacementDecision, { status: 'allowed' }>> {
+  const decision = await evaluateRevisionReplacementGuard(ctx, input)
+  if (decision.status !== 'allowed') {
+    throw new ConvexError(decision)
+  }
+  return decision
+}
+
+// Fences queued, leased, running, or awaiting_approval session_content_generation jobs
+// belonging to a superseded plan or blueprint revision. Preserves dispatch accounting
+// (attempts, provider reservation fields) and never touches scoring jobs.
+export async function fenceSessionContentGenerationJobs(
+  ctx: MutationCtx,
+  input: {
+    userId: string
+    learningVoidId: Id<'learningVoids'>
+    blueprintRevisionId?: Id<'learnBlueprintRevisions'>
+    studyPlanRevisionId?: Id<'studyPlanRevisions'>
+    retiredSessionIds?: Set<Id<'studySessions'>>
+    reason: RevisionReplacementKind
+    now: number
+  },
+): Promise<{ fencedJobIds: Id<'learnJobs'>[] }> {
+  const learningVoid = await requireOwnedVoid(ctx, input.userId, input.learningVoidId)
+  ctx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
+  const jobsToFence = new Map<Id<'learnJobs'>, Doc<'learnJobs'>>()
+
+  const matchesScope = (job: Doc<'learnJobs'>) => {
+    if (job.learningVoidId !== input.learningVoidId || job.type !== 'session_content_generation') return false
+    if (input.studyPlanRevisionId && job.studyPlanRevisionId === input.studyPlanRevisionId) return true
+    if (input.retiredSessionIds && job.studySessionId && input.retiredSessionIds.has(job.studySessionId)) return true
+    if (!input.studyPlanRevisionId && input.blueprintRevisionId && job.blueprintRevisionId === input.blueprintRevisionId) return true
+    return false
+  }
+
+  if (input.blueprintRevisionId) {
+    for (const status of ACTIVE_GENERATION_JOB_STATUSES) {
+      const rows = await ctx.db.query('learnJobs')
+        .withIndex('by_userId_and_blueprintRevisionId_and_type_and_status', q =>
+          q.eq('userId', input.userId).eq('blueprintRevisionId', input.blueprintRevisionId!).eq('type', 'session_content_generation').eq('status', status))
+        .take(MAX_GUARD_JOBS_PER_BUCKET_READ + 1)
+      if (rows.length > MAX_GUARD_JOBS_PER_BUCKET_READ) {
+        throw new ConvexError(buildRevisionReplacementDeferredDecision({
+          learningVoidId: input.learningVoidId,
+          replacementKind: input.reason,
+          guardRevision: learningVoid.replacementGuardRevision ?? null,
+          reasonCodes: ['generation_job_fencing_overflow'],
+        }))
+      }
+      for (const job of rows) {
+        if (matchesScope(job)) jobsToFence.set(job._id, job)
+      }
+    }
+  }
+  else if (input.retiredSessionIds) {
+    for (const sessionId of input.retiredSessionIds) {
+      for (const status of ACTIVE_GENERATION_JOB_STATUSES) {
+        const rows = await ctx.db.query('learnJobs')
+          .withIndex('by_userId_and_studySessionId_and_type_and_status', q =>
+            q.eq('userId', input.userId).eq('studySessionId', sessionId).eq('type', 'session_content_generation').eq('status', status))
+          .take(5)
+        if (rows.length > 4) {
+          throw new ConvexError(buildRevisionReplacementDeferredDecision({
+            learningVoidId: input.learningVoidId,
+            replacementKind: input.reason,
+            guardRevision: learningVoid.replacementGuardRevision ?? null,
+            reasonCodes: ['generation_job_fencing_overflow'],
+          }))
+        }
+        for (const job of rows) {
+          if (matchesScope(job)) jobsToFence.set(job._id, job)
+        }
+      }
+    }
+  }
+
+  const terminalReason = input.reason === 'blueprint_replacement' ? 'blueprint_replaced' : 'plan_superseded'
+  const fencedJobIds: Id<'learnJobs'>[] = []
+  for (const job of jobsToFence.values()) {
+    if (job.fallbackScheduledId) {
+      try {
+        await ctx.scheduler.cancel(job.fallbackScheduledId)
+      }
+      catch {
+        // Already executed or removed before retirement.
+      }
+    }
+    await ctx.db.patch(job._id, {
+      status: 'cancelled',
+      leaseToken: undefined,
+      leaseExpiresAt: undefined,
+      followUpJobId: undefined,
+      fallbackScheduledId: undefined,
+      terminalReason,
+      revision: job.revision + 1,
+      updatedAt: input.now,
+    })
+    fencedJobIds.push(job._id)
+  }
+
+  return { fencedJobIds }
+}
+
+// Retires ONLY unstarted shells on a superseded plan revision and fences their generation
+// authority. Never touches completed or cancelled sessions and fails closed if any
+// in_progress session is encountered.
+export async function retireUnstartedPlanAuthority(
+  ctx: MutationCtx,
+  input: {
+    userId: string
+    learningVoidId: Id<'learningVoids'>
+    planRevision: Doc<'studyPlanRevisions'>
+    sessions?: Doc<'studySessions'>[]
+    retirementStatus: 'cancelled' | 'needs_reschedule'
+    reason: RevisionReplacementKind
+    auditReasonCode: string
+    skipSessionIds?: Set<Id<'studySessions'>>
+    now: number
+  },
+): Promise<{ retiredSessionIds: Id<'studySessions'>[], fencedJobIds: Id<'learnJobs'>[] }> {
+  const learningVoid = await requireOwnedVoid(ctx, input.userId, input.learningVoidId)
+  ctx = await withStoredPilotMembership(ctx, { ...learningVoid, learningVoidId: learningVoid._id })
+  const sessions = input.sessions
+    ?? await readLearnOrdinaryPlanSessions(ctx, input.userId, input.planRevision._id, MAX_GUARD_SESSION_SCAN, false)
+  if (sessions.length > MAX_GUARD_SESSION_SCAN) {
+    throw new ConvexError(buildRevisionReplacementDeferredDecision({
+      learningVoidId: input.learningVoidId,
+      replacementKind: input.reason,
+      guardRevision: learningVoid.replacementGuardRevision ?? null,
+      reasonCodes: ['session_inventory_overflow'],
+    }))
+  }
+
+  for (const session of sessions) {
+    if (session.status === 'in_progress') {
+      throw new ConvexError(buildRevisionReplacementDeferredDecision({
+        learningVoidId: input.learningVoidId,
+        replacementKind: input.reason,
+        guardRevision: learningVoid.replacementGuardRevision ?? null,
+        reasonCodes: ['active_in_progress_session'],
+        blockingReferences: [{
+          kind: 'live_session',
+          studySessionId: session._id,
+          studyPlanRevisionId: input.planRevision._id,
+          status: session.status,
+        }],
+      }))
+    }
+  }
+
+  const retiredSessionIds: Id<'studySessions'>[] = []
+  for (const session of sessions) {
+    if (input.skipSessionIds?.has(session._id)) continue
+    if (!RETIREABLE_UNSTARTED_SESSION_STATUSES.has(session.status)) continue
+    await patchLearnSession(ctx, session, {
+      status: input.retirementStatus,
+      revision: session.revision + 1,
+      auditReasonCode: input.auditReasonCode,
+    })
+    retiredSessionIds.push(session._id)
+  }
+
+  const { fencedJobIds } = await fenceSessionContentGenerationJobs(ctx, {
+    userId: input.userId,
+    learningVoidId: input.learningVoidId,
+    blueprintRevisionId: input.planRevision.blueprintRevisionId,
+    studyPlanRevisionId: input.planRevision._id,
+    retiredSessionIds: new Set(retiredSessionIds),
+    reason: input.reason,
+    now: input.now,
+  })
+
+  return { retiredSessionIds, fencedJobIds }
+}
+
+// Retires an active or draft study plan belonging to a replaced blueprint, fences all
+// pending generation authority on that blueprint, supersedes old plan revisions, and clears
+// studyPlans.activeRevisionId so the new blueprint calibrates cleanly and later reuses the
+// same stable studyPlans root.
+export async function retirePlanForBlueprintReplacement(
+  ctx: MutationCtx,
+  input: {
+    userId: string
+    learningVoid: Doc<'learningVoids'>
+    previousBlueprintRevisionId: Id<'learnBlueprintRevisions'>
+    now: number
+  },
+): Promise<{
+  studyPlanId?: Id<'studyPlans'>
+  previousPlanRevisionId?: Id<'studyPlanRevisions'>
+  retiredSessionIds: Id<'studySessions'>[]
+  fencedJobIds: Id<'learnJobs'>[]
+}> {
+  ctx = await withStoredPilotMembership(ctx, { ...input.learningVoid, learningVoidId: input.learningVoid._id })
+  const plans = await ctx.db.query('studyPlans')
+    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', input.userId).eq('learningVoidId', input.learningVoid._id))
+    .take(2)
+  if (plans.length > 1) {
+    throw new ConvexError(buildRevisionReplacementDeferredDecision({
+      learningVoidId: input.learningVoid._id,
+      replacementKind: 'blueprint_replacement',
+      guardRevision: input.learningVoid.replacementGuardRevision ?? null,
+      reasonCodes: ['study_plan_identity_ambiguous'],
+    }))
+  }
+
+  const retiredSessionIds: Id<'studySessions'>[] = []
+  const fencedJobIds: Id<'learnJobs'>[] = []
+  let previousPlanRevisionId: Id<'studyPlanRevisions'> | undefined
+  const planRoot = plans[0]
+
+  if (planRoot) {
+    if (planRoot.activeRevisionId) {
+      const activePlan = await ctx.db.get(planRoot.activeRevisionId)
+      if (!activePlan || activePlan.userId !== input.userId || activePlan.learningVoidId !== input.learningVoid._id) {
+        throw new ConvexError(buildRevisionReplacementDeferredDecision({
+          learningVoidId: input.learningVoid._id,
+          replacementKind: 'blueprint_replacement',
+          guardRevision: input.learningVoid.replacementGuardRevision ?? null,
+          reasonCodes: ['active_plan_pointer_invalid'],
+        }))
+      }
+      const retired = await retireUnstartedPlanAuthority(ctx, {
+        userId: input.userId,
+        learningVoidId: input.learningVoid._id,
+        planRevision: activePlan,
+        retirementStatus: 'cancelled',
+        reason: 'blueprint_replacement',
+        auditReasonCode: 'blueprint_replaced',
+        now: input.now,
+      })
+      retiredSessionIds.push(...retired.retiredSessionIds)
+      fencedJobIds.push(...retired.fencedJobIds)
+      await ctx.db.patch(activePlan._id, {
+        status: 'superseded',
+        recordRevision: (activePlan.recordRevision ?? 0) + 1,
+        updatedAt: input.now,
+      })
+      await ctx.db.patch(planRoot._id, {
+        activeRevisionId: undefined,
+        reflowAuthority: undefined,
+        hasCarriedApplications: undefined,
+        revision: planRoot.revision + 1,
+        updatedAt: input.now,
+      })
+      previousPlanRevisionId = activePlan._id
+    }
+
+    const latestPlanRevision = await ctx.db.query('studyPlanRevisions')
+      .withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', input.userId).eq('studyPlanId', planRoot._id))
+      .order('desc')
+      .first()
+    if (
+      latestPlanRevision
+      && latestPlanRevision.status === 'draft'
+      && latestPlanRevision.blueprintRevisionId === input.previousBlueprintRevisionId
+    ) {
+      await ctx.db.patch(latestPlanRevision._id, {
+        status: 'superseded',
+        recordRevision: (latestPlanRevision.recordRevision ?? 0) + 1,
+        updatedAt: input.now,
+      })
+    }
+  }
+
+  // Fence any remaining generation jobs pinned to the superseded blueprint (e.g. from older plan revisions).
+  const remainingFenced = await fenceSessionContentGenerationJobs(ctx, {
+    userId: input.userId,
+    learningVoidId: input.learningVoid._id,
+    blueprintRevisionId: input.previousBlueprintRevisionId,
+    reason: 'blueprint_replacement',
+    now: input.now,
+  })
+  for (const jobId of remainingFenced.fencedJobIds) {
+    if (!fencedJobIds.includes(jobId)) fencedJobIds.push(jobId)
+  }
+
+  return {
+    ...(planRoot ? { studyPlanId: planRoot._id } : {}),
+    ...(previousPlanRevisionId ? { previousPlanRevisionId } : {}),
+    retiredSessionIds,
+    fencedJobIds,
+  }
+}
+
+// Bounded, owner-scoped read-only historical projection across superseded blueprints and
+// study plans. Never grants execution authority and never leaks rubrics, criterion keys,
+// or internal teaching epoch pins.
+export async function readCompletedHistoryProjection(
+  ctx: DatabaseCtx,
+  input: {
+    userId: string
+    learningVoidId: Id<'learningVoids'>
+    expectedTeachingExecutionRef?: LearnTeachingExecutionRef
+    maxPlanRevisions?: number
+    maxSessionsPerPlan?: number
+    maxAttemptsPerBlueprint?: number
+  },
+) {
+  const learningVoid = await ctx.db.get(input.learningVoidId)
+  if (!learningVoid || learningVoid.userId !== input.userId) return null
+  if (input.expectedTeachingExecutionRef) {
+    const actual = learningVoid.teachingExecutionRef
+    if (
+      !actual
+      || actual.version !== input.expectedTeachingExecutionRef.version
+      || actual.kind !== input.expectedTeachingExecutionRef.kind
+      || actual.epochId !== input.expectedTeachingExecutionRef.epochId
+      || actual.digest !== input.expectedTeachingExecutionRef.digest
+    ) {
+      return null
+    }
+  }
+  else if (!isLegacyTeachingAllowed([learningVoid.teachingExecutionRef])) {
+    return null
+  }
+  const folder = await getLiveFolder(ctx, input.userId, learningVoid.folderId)
+  if (!folder) return null
+
+  const maxPlans = Math.min(MAX_HISTORY_PLANS_READ, Math.max(1, input.maxPlanRevisions ?? MAX_HISTORY_PLANS_READ))
+  const maxSessions = Math.min(MAX_GUARD_SESSION_SCAN, Math.max(1, input.maxSessionsPerPlan ?? 128))
+  const maxAttempts = Math.min(MAX_HISTORY_ATTEMPTS_PER_BLUEPRINT_READ, Math.max(1, input.maxAttemptsPerBlueprint ?? MAX_HISTORY_ATTEMPTS_PER_BLUEPRINT_READ))
+
+  const blueprintRevisions = await ctx.db.query('learnBlueprintRevisions')
+    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', input.userId).eq('learningVoidId', learningVoid._id))
+    .take(MAX_HISTORY_BLUEPRINTS_READ)
+
+  const plans = await ctx.db.query('studyPlans')
+    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', input.userId).eq('learningVoidId', learningVoid._id))
+    .take(2)
+  const planRoot = plans.length === 1 ? plans[0]! : null
+  const planRevisions = planRoot
+    ? await ctx.db.query('studyPlanRevisions')
+        .withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', input.userId).eq('studyPlanId', planRoot._id))
+        .order('desc')
+        .take(maxPlans)
+    : []
+
+  const completedSessions: Array<{
+    studySessionId: Id<'studySessions'>
+    studyPlanRevisionId: Id<'studyPlanRevisions'>
+    blueprintRevisionId?: Id<'learnBlueprintRevisions'>
+    primaryObjectiveId: Id<'learnObjectives'>
+    scheduledStartAt: number
+    scheduledEndAt?: number
+    startedSessionContentId?: Id<'sessionContent'>
+    startedSessionContentRevision?: number
+    isActivePlanRevision: boolean
+    executionAuthority: 'read_only_history'
+  }> = []
+
+  for (const planRev of planRevisions) {
+    const rows = await readLearnOrdinaryPlanSessions(ctx, input.userId, planRev._id, maxSessions, false)
+    for (const session of rows.slice(0, maxSessions)) {
+      if (session.status !== 'completed') continue
+      completedSessions.push({
+        studySessionId: session._id,
+        studyPlanRevisionId: planRev._id,
+        ...(planRev.blueprintRevisionId ? { blueprintRevisionId: planRev.blueprintRevisionId } : {}),
+        primaryObjectiveId: session.primaryObjectiveId,
+        scheduledStartAt: session.scheduledStartAt,
+        ...(session.scheduledEndAt !== undefined ? { scheduledEndAt: session.scheduledEndAt } : {}),
+        ...(session.startedSessionContentId ? { startedSessionContentId: session.startedSessionContentId } : {}),
+        ...(session.startedSessionContentRevision !== undefined ? { startedSessionContentRevision: session.startedSessionContentRevision } : {}),
+        isActivePlanRevision: planRoot?.activeRevisionId === planRev._id,
+        executionAuthority: 'read_only_history',
+      })
+    }
+  }
+
+  const attempts: Array<{
+    attemptId: Id<'masteryAttempts'>
+    blueprintRevisionId?: Id<'learnBlueprintRevisions'>
+    objectiveId: Id<'learnObjectives'>
+    kind: Doc<'masteryAttempts'>['kind']
+    attemptedAt: number
+    serverScorePercent?: number
+    masteryStateAfter?: Doc<'masteryAttempts'>['masteryStateAfter']
+    isActiveBlueprintRevision: boolean
+    executionAuthority: 'read_only_history'
+  }> = []
+
+  for (const bp of blueprintRevisions) {
+    const bpAttempts = await ctx.db.query('masteryAttempts')
+      .withIndex('by_userId_and_blueprintRevisionId', q => q.eq('userId', input.userId).eq('blueprintRevisionId', bp._id))
+      .take(maxAttempts)
+    for (const attempt of bpAttempts) {
+      attempts.push({
+        attemptId: attempt._id,
+        blueprintRevisionId: attempt.blueprintRevisionId,
+        objectiveId: attempt.objectiveId,
+        kind: attempt.kind,
+        attemptedAt: attempt.attemptedAt,
+        ...(attempt.serverScorePercent !== undefined ? { serverScorePercent: attempt.serverScorePercent } : {}),
+        ...(attempt.masteryStateAfter !== undefined ? { masteryStateAfter: attempt.masteryStateAfter } : {}),
+        isActiveBlueprintRevision: learningVoid.activeBlueprintRevisionId === bp._id,
+        executionAuthority: 'read_only_history',
+      })
+    }
+  }
+
+  return {
+    learningVoidId: learningVoid._id,
+    activeBlueprintRevisionId: learningVoid.activeBlueprintRevisionId ?? null,
+    studyPlanId: planRoot?._id ?? null,
+    activeStudyPlanRevisionId: planRoot?.activeRevisionId ?? null,
+    executionAuthority: 'read_only_history' as const,
+    blueprintRevisions: blueprintRevisions.map(bp => ({
+      blueprintRevisionId: bp._id,
+      revision: bp.revision,
+      status: bp.status,
+      isActive: learningVoid.activeBlueprintRevisionId === bp._id,
+      acceptedAt: bp.acceptedAt ?? null,
+      executionAuthority: 'read_only_history' as const,
+    })),
+    planRevisions: planRevisions.map(planRev => ({
+      studyPlanRevisionId: planRev._id,
+      revision: planRev.revision,
+      status: planRev.status,
+      parentRevisionId: planRev.parentRevisionId ?? null,
+      blueprintRevisionId: planRev.blueprintRevisionId ?? null,
+      progressionChangeReason: planRev.progressionChangeReason ?? null,
+      replacementGuardRevision: planRev.replacementGuardRevision ?? null,
+      isActive: planRoot?.activeRevisionId === planRev._id,
+      acceptedAt: planRev.acceptedAt ?? null,
+      executionAuthority: 'read_only_history' as const,
+    })),
+    completedSessions,
+    attempts,
+  }
 }

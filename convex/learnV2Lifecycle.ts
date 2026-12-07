@@ -13,6 +13,12 @@ import { cloneBlueprintChildren } from './lib/learnV2BlueprintClone'
 import { matchesLegacyFingerprint } from './lib/learnV2ResponsePrivacy'
 import { blueprintSummary, pageFields, projectFields, voidSummary } from './lib/learnV2AssessmentDisclosure'
 import { rejectStaleMapEdit } from './lib/learnV2MapEdit'
+import {
+  assertRevisionReplacementQuiescent,
+  evaluateRevisionReplacementGuard,
+  isRevisionReplacementGuardActive,
+  throwDirectSupersessionBlocked,
+} from './lib/learnV2RevisionReplacement'
 
 const voidStatus = v.union(v.literal('draft'), v.literal('sourcing'), v.literal('source_review'), v.literal('map_review'), v.literal('calibration'), v.literal('plan_review'), v.literal('scheduled'), v.literal('active'), v.literal('completed'), v.literal('paused'), v.literal('needs_attention'), v.literal('failed'), v.literal('archived'))
 const blueprintStatus = v.union(v.literal('draft'), v.literal('source_review'), v.literal('map_review'), v.literal('accepted'), v.literal('active'), v.literal('superseded'))
@@ -388,9 +394,22 @@ export async function forkBlueprintDraftInTx(
   if (!latest) throw new Error('Blueprint revision not found')
   if (latest._id !== source._id) rejectStaleMapEdit()
   if (!['draft', 'source_review', 'map_review', 'accepted', 'active'].includes(source.status)) throw new Error('Blueprint revision cannot be edited')
-  if (!['draft', 'source_review', 'map_review', 'calibration'].includes(learningVoid.status)) throw new Error('Learning Void is not ready for a Blueprint edit')
+  const guardActive = isRevisionReplacementGuardActive(learningVoid)
+  const allowedForkVoidStatuses = guardActive
+    ? ['draft', 'source_review', 'map_review', 'calibration', 'plan_review', 'scheduled', 'active']
+    : ['draft', 'source_review', 'map_review', 'calibration']
+  if (!allowedForkVoidStatuses.includes(learningVoid.status)) throw new Error('Learning Void is not ready for a Blueprint edit')
   const teachingExecutionRef = decision.kind === 'treatment' ? toStoredLearnTeachingExecutionRef(decision.ref) : undefined
   const now = Date.now()
+  if (guardActive && learningVoid.status === 'calibration') {
+    await assertRevisionReplacementQuiescent(ctx, {
+      userId,
+      learningVoidId: learningVoid._id,
+      replacementKind: 'blueprint_replacement',
+      activeBlueprintRevisionId: learningVoid.activeBlueprintRevisionId,
+      now,
+    })
+  }
   const ordinal = latest.revision + 1
   const id = await ctx.db.insert('learnBlueprintRevisions', {
     userId,
@@ -419,11 +438,14 @@ export async function forkBlueprintDraftInTx(
     return cloneId
   }) : undefined
   if (generationSupportingSourceSnapshotIds) await ctx.db.patch(id, { generationSupportingSourceSnapshotIds })
-  await ctx.db.patch(learningVoid._id, {
-    status: learningVoid.status === 'calibration' ? 'map_review' : learningVoid.status,
-    revision: learningVoid.revision + 1,
-    updatedAt: now,
-  })
+  const preserveLiveVoidAuthority = guardActive && ['plan_review', 'scheduled', 'active'].includes(learningVoid.status)
+  if (!preserveLiveVoidAuthority) {
+    await ctx.db.patch(learningVoid._id, {
+      status: learningVoid.status === 'calibration' ? 'map_review' : learningVoid.status,
+      revision: learningVoid.revision + 1,
+      updatedAt: now,
+    })
+  }
   await persistReceipt(ctx, {
     userId,
     learningVoidId: learningVoid._id,
@@ -474,9 +496,24 @@ export const transitionBlueprintRevision = mutation({
     assertUnguardedTransition('blueprintRevision', row.status, args.status)
     const learningVoid = await requireLiveOwnedVoid(ctx, userId, row.learningVoidId)
     if (!isLegacyTeachingAllowed([row.teachingExecutionRef, learningVoid.teachingExecutionRef])) throw new Error('Blueprint revision is unavailable')
+    if (args.status === 'superseded') {
+      if (isRevisionReplacementGuardActive(learningVoid)) {
+        const decision = await evaluateRevisionReplacementGuard(ctx, {
+          userId,
+          learningVoidId: learningVoid._id,
+          replacementKind: 'blueprint_replacement',
+          activeBlueprintRevisionId: learningVoid.activeBlueprintRevisionId,
+        })
+        throwDirectSupersessionBlocked(
+          learningVoid,
+          decision.status === 'blocked' ? decision.reasonCodes : [],
+          decision.status === 'blocked' ? decision.blockingReferences : [],
+        )
+      }
+      throwDirectSupersessionBlocked(learningVoid)
+    }
     const now = Date.now()
     const recordRevision = row.recordRevision + 1
-    if (args.status === 'superseded' && learningVoid.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [row._id], now)
     if (args.status === 'active') {
       if (args.expectedVoidRevision === undefined) throw new Error('Activation requires an expected Learning Void revision')
       if (learningVoid.revision !== args.expectedVoidRevision) throw new Error('Learning Void revision conflict')
