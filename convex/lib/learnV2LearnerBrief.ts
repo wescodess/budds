@@ -4,24 +4,64 @@ import {
   LEARN_V2_GENERATION_RECONCILIATION_VERSION,
   LEARN_V2_LEARNER_BRIEF_LIMITS,
   LEARN_V2_LEARNER_BRIEF_VERSION,
+  buildLearnGenerationPromptEnvelope,
+  buildLearnGenerationProviderPayload,
   buildLearnerBrief,
+  canonicalLearnerBriefDigest,
   computeFrozenGenerationInputDigest,
   computeGenerationCommandIntentDigest,
   evaluateLearnerBriefFreshness,
+  selectBriefRetrievalTarget,
   sha256LearnDigest,
+  sha256LearnHex,
+  type BriefPriorTeachingExposure,
+  type BuildLearnerBriefInput,
   type BuildLearnerBriefResult,
+  type LearnGenerationPromptEnvelope,
+  type LearnGenerationProviderPayload,
+  type LearnLearnerBrief,
   type LearnV2FollowUpReason,
+  type LearnV2GenerationFailureReason,
+  type LearnV2PreferenceKey,
   type LearnV2TeachingPurpose,
+  type SelectBriefRetrievalTargetResult,
 } from '../../shared/learn-v2-learner-brief'
-import { ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION } from '../../shared/adaptive-controlled-feedback'
+import { ADAPTIVE_MISCONCEPTION_TAGS, ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION } from '../../shared/adaptive-controlled-feedback'
 import { LEARN_RICH_CONTENT_VERSION } from '../../shared/learn-rich-content'
+import {
+  LEARN_V2_MASTERY_THRESHOLD,
+} from '../../shared/learn-v2-mastery'
+import {
+  LEARN_V2_PRIOR_INSTRUCTION_PIN_VERSION,
+  LEARN_V2_REMEDIAL_CAUSE_VERSION,
+  type MasteryPriorInstructionPin,
+  type MasteryRemedialCause,
+} from '../../shared/learn-v2-mastery-v2'
+import {
+  LEARN_V2_PREREQUISITE_LIMITS,
+  evaluatePrerequisiteReadiness,
+  type LearnPrerequisiteReadinessInput,
+  type LearnPrerequisiteReadinessResult,
+} from '../../shared/learn-v2-prerequisites'
+import {
+  LEARN_V2_CALIBRATION_CREDIT_TTL_MS,
+  LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+  deriveObjectiveWorkload,
+  type LearnObjectiveWorkloadResult,
+  type LearnWorkloadTreatment,
+} from '../../shared/learn-v2-scheduling'
 import { LEARN_TEACHING_BRIEF_STORAGE_LIMITS } from '../../shared/learn-v2-teaching-storage-manifest'
-import type { LearnWorkloadTreatment } from '../../shared/learn-v2-scheduling'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { getLiveFolder } from './folderAncestry'
-import { retainedSourceExcerpt, sourceBodyAvailable } from './learnV2ResponsePrivacy'
-import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
+import { getScopedMasteryRecord, readScopedMasteryReadinessRecord } from './learnV2MasteryScope'
+import {
+  legacySourceIds,
+  retainedResponsePayload,
+  retainedSourceExcerpt,
+  sourceBodyAvailable,
+} from './learnV2ResponsePrivacy'
+import { getLearnSession, patchLearnSession, readLearnSessionFromOriginal } from './learnV2SessionStates'
 import type { LearnTeachingExecutionRef } from './learnV2TeachingEpochContract'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './learnV2TeachingEpochFlag'
 import { LEARN_TEACHING_ADMISSION_CONTROLS } from './learnV2TeachingEpochRegistry'
@@ -290,15 +330,16 @@ export async function readLearnerBriefInputsForOwner(
     throw new Error('Learner Brief primary objective does not belong to the scoped blueprint revision')
   }
 
-  // Bounded retrieval links with overflow sentinel (limit 16 + 1)
+  // Bounded retrieval links with overflow sentinel (limit 15 + 1 = 16)
+  const maxRetrievalLinks = LEARN_V2_LEARNER_BRIEF_LIMITS.maxAncestors + 1
   const rawRetrievalLinks = await ctx.db.query('studySessionRetrievalObjectives')
     .withIndex('by_userId_and_studySessionId_and_order', q => q
       .eq('userId', userId)
       .eq('studySessionId', studySession._id))
-    .take(LEARN_V2_LEARNER_BRIEF_LIMITS.maxRetrievalLinksRead + 1)
-  const retrievalLinksOverflow = rawRetrievalLinks.length > LEARN_V2_LEARNER_BRIEF_LIMITS.maxRetrievalLinksRead
+    .take(LEARN_V2_LEARNER_BRIEF_LIMITS.maxRetrievalLinksRead)
+  const retrievalLinksOverflow = rawRetrievalLinks.length > maxRetrievalLinks
   const retrievalLinks = retrievalLinksOverflow
-    ? rawRetrievalLinks.slice(0, LEARN_V2_LEARNER_BRIEF_LIMITS.maxRetrievalLinksRead)
+    ? rawRetrievalLinks.slice(0, maxRetrievalLinks)
     : rawRetrievalLinks
 
   // Bounded accepted source snapshots for the blueprint revision (64 + 1 overflow sentinel)
@@ -940,6 +981,7 @@ export async function assertLearnerBriefCurrent(
     catalogRevision: number
     historyCoverageWatermark: string
     remediationResolved?: boolean
+    nowUtcMs?: number
   },
 ) {
   const snapshot = await ctx.db.get(briefSnapshotId)
@@ -954,9 +996,44 @@ export async function assertLearnerBriefCurrent(
     getLearnSession(ctx, snapshot.studySessionId),
   ])
 
-  const liveVoidFolder = learningVoid && learningVoid.userId === userId
-    ? await getLiveFolder(ctx, userId, learningVoid.folderId)
-    : null
+  const [liveVoidFolder, studyPlan] = await Promise.all([
+    learningVoid && learningVoid.userId === userId
+      ? getLiveFolder(ctx, userId, learningVoid.folderId)
+      : Promise.resolve(null),
+    studyPlanRevision && studyPlanRevision.userId === userId
+      ? ctx.db.get(studyPlanRevision.studyPlanId)
+      : Promise.resolve(null),
+  ])
+
+  let calibrationCompactCurrent = true
+  if (snapshot.workload === 'calibration_compact') {
+    const nowUtcMs = current.nowUtcMs ?? Date.now()
+    const calAttempt = snapshot.calibrationProofAttemptId
+      ? await ctx.db.get(snapshot.calibrationProofAttemptId)
+      : null
+    const calResponse = calAttempt?.submissionId
+      ? await ctx.db.get(calAttempt.submissionId)
+      : null
+    calibrationCompactCurrent = Boolean(
+      calAttempt
+      && calAttempt.userId === userId
+      && calAttempt.objectiveId === snapshot.primaryObjectiveId
+      && (calAttempt.blueprintRevisionId === undefined || calAttempt.blueprintRevisionId === snapshot.blueprintRevisionId)
+      && calAttempt.kind === 'calibration'
+      && typeof calAttempt.serverScorePercent === 'number'
+      && calAttempt.serverScorePercent >= LEARN_V2_MASTERY_THRESHOLD
+      && calResponse
+      && calResponse.userId === userId
+      && calResponse.scopeKind === 'v2'
+      && calResponse.blueprintRevisionId === snapshot.blueprintRevisionId
+      && calResponse.objectiveId === snapshot.primaryObjectiveId
+      && calResponse.evidenceStatus === 'available'
+      && calResponse.invalidatedAt === undefined
+      && effectiveResponseValidityStatus(calResponse) === 'valid'
+      && calResponse.assistanceSnapshot.state === 'unassisted'
+      && nowUtcMs < calResponse.acceptedAt + LEARN_V2_CALIBRATION_CREDIT_TTL_MS,
+    )
+  }
 
   const authorityChanged = !learningVoid
     || learningVoid.userId !== userId
@@ -966,12 +1043,16 @@ export async function assertLearnerBriefCurrent(
     || !blueprintRevision
     || blueprintRevision.userId !== userId
     || blueprintRevision.learningVoidId !== snapshot.learningVoidId
-    || blueprintRevision.status === 'superseded'
+    || (blueprintRevision.status !== 'active' && blueprintRevision.status !== 'accepted')
+    || (learningVoid.activeBlueprintRevisionId !== undefined && learningVoid.activeBlueprintRevisionId !== blueprintRevision._id)
     || blueprintRevision.recordRevision !== snapshot.blueprintRecordRevision
     || !studyPlanRevision
     || studyPlanRevision.userId !== userId
     || studyPlanRevision.learningVoidId !== snapshot.learningVoidId
-    || studyPlanRevision.status === 'superseded'
+    || (studyPlanRevision.status !== 'active' && studyPlanRevision.status !== 'accepted')
+    || !studyPlan
+    || studyPlan.userId !== userId
+    || (studyPlan.activeRevisionId !== undefined && studyPlan.activeRevisionId !== studyPlanRevision._id)
     || !studySession
     || studySession.userId !== userId
     || studySession.studyPlanRevisionId !== snapshot.studyPlanRevisionId
@@ -979,6 +1060,7 @@ export async function assertLearnerBriefCurrent(
     || (studySession.activeBriefSnapshotId !== undefined && studySession.activeBriefSnapshotId !== snapshot._id)
     || studySession.status === 'cancelled'
     || studySession.status === 'missed'
+    || !calibrationCompactCurrent
 
   const deps = await ctx.db.query('learnLearnerBriefDependencies')
     .withIndex('by_userId_and_briefSnapshotId', q => q.eq('userId', userId).eq('briefSnapshotId', snapshot._id))
@@ -1014,7 +1096,17 @@ export async function assertLearnerBriefCurrent(
       case 'source_snapshot': {
         const row = dep.sourceSnapshotId ? await ctx.db.get(dep.sourceSnapshotId) : null
         const available = row && await sourceBodyAvailable(ctx, userId, row._id)
-        if (!row || !available || row.rightsStatus !== 'permitted') {
+        const identity = row ? await ctx.db.get(row.sourceIdentityId) : null
+        const isLiveFolderSource = Boolean(
+          row
+          && identity
+          && identity.userId === userId
+          && identity.learningVoidId === snapshot.learningVoidId
+          && identity.origin === 'folder_document'
+          && identity.folderDocumentId !== undefined
+          && row.rightsStatus !== 'prohibited',
+        )
+        if (!row || !available || (!isLiveFolderSource && row.rightsStatus !== 'permitted')) {
           purged = true
         }
         else if ((row.recordRevision ?? 1) !== dep.pinnedRevision) {
@@ -1025,7 +1117,23 @@ export async function assertLearnerBriefCurrent(
       case 'source_excerpt': {
         const row = dep.sourceExcerptId ? await ctx.db.get(dep.sourceExcerptId) : null
         const retained = row && row.userId === userId ? await retainedSourceExcerpt(ctx, userId, row.sourceSnapshotId) : null
-        if (!row || !retained || retained._id !== row._id) {
+        let validFolderExcerpt = false
+        if (!retained && row && row.userId === userId && row.evidencePurgedAt === undefined && row.rightsStatus !== 'prohibited') {
+          const src = await ctx.db.get(row.sourceSnapshotId)
+          const identity = src ? await ctx.db.get(src.sourceIdentityId) : null
+          if (
+            src
+            && identity
+            && identity.userId === userId
+            && identity.learningVoidId === snapshot.learningVoidId
+            && identity.origin === 'folder_document'
+            && identity.folderDocumentId !== undefined
+            && await sourceBodyAvailable(ctx, userId, src._id)
+          ) {
+            validFolderExcerpt = true
+          }
+        }
+        if (!row || (!retained && !validFolderExcerpt) || (retained && retained._id !== row._id)) {
           purged = true
         }
         else if (dep.pinnedDigest && computeLearnerBriefExcerptDigest(row) !== dep.pinnedDigest) {
@@ -1035,7 +1143,18 @@ export async function assertLearnerBriefCurrent(
       }
       case 'response': {
         const row = dep.submissionId ? await ctx.db.get(dep.submissionId) : null
-        if (!row || row.userId !== userId || row.bodyAvailability === 'purged' || row.evidenceStatus !== 'available') {
+        const isBasisSubmission = snapshot.basisSubmissionId !== undefined
+          && dep.submissionId === snapshot.basisSubmissionId
+        const bodyPinned = snapshot.selectedPins.causalAnswerRange !== undefined
+          && isBasisSubmission
+        if (
+          !row
+          || row.userId !== userId
+          || row.evidenceStatus !== 'available'
+          || row.invalidatedAt !== undefined
+          || (isBasisSubmission && effectiveResponseValidityStatus(row) !== 'valid')
+          || (bodyPinned && row.bodyAvailability === 'purged')
+        ) {
           purged = true
         }
         else if (dep.pinnedDigest && row.payloadDigest !== dep.pinnedDigest) {
@@ -1089,6 +1208,18 @@ export async function assertLearnerBriefCurrent(
       ? 'stale' as const
       : snapshot.status
 
+  const remediationResolvedLater = current.remediationResolved !== undefined
+    ? current.remediationResolved
+    : (snapshot.purpose === 'remediation' && snapshot.basisAttemptId !== undefined
+        ? await hasLaterResolvingOutcomeForOwner(
+            ctx,
+            userId,
+            snapshot.blueprintRevisionId,
+            snapshot.primaryObjectiveId,
+            snapshot.basisAttemptId,
+          )
+        : false)
+
   return evaluateLearnerBriefFreshness({
     snapshotStatus: mappedStatus,
     purpose: snapshot.purpose,
@@ -1097,9 +1228,3385 @@ export async function assertLearnerBriefCurrent(
     frozenHistoryWatermark: snapshot.historyCoverageWatermark,
     currentHistoryWatermark: current.historyCoverageWatermark,
     authorityCurrent: !authorityChanged,
-    remediationResolvedLater: current.remediationResolved ?? false,
+    remediationResolvedLater,
     dependencyCount: deps.length,
     maxDependencies: LEARN_TEACHING_BRIEF_STORAGE_LIMITS.maxDependenciesPerBrief,
     dependencies,
   })
+}
+
+// ============================================================================
+// Phase D8: Bounded Learner Brief Assembly, Retrieval Writer & Reconstruction
+// ============================================================================
+
+const MAX_EXPOSURES_PER_STATUS_SCAN = 64
+const MAX_AMBIGUITY_EXPOSURES_SCAN = 16
+const MAX_VOID_RESPONSES_SCAN = 32
+const MAX_PLAN_SESSIONS_SCAN = 64
+const ALLOWED_MISCONCEPTION_TAG_SET = new Set<string>(ADAPTIVE_MISCONCEPTION_TAGS)
+const PREFERENCE_KEY_SET = new Set<string>(['representation', 'pace', 'practice_style'])
+const CRITERION_KEY_PATTERN = /^[a-z0-9][a-z0-9._:-]{0,63}$/
+const SHA256_DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/
+const REMEDIATION_TRANSITION_V2_REASONS = new Set<string>([
+  'calibration_learning',
+  'failed_check_needs_review',
+  'eligible_delayed_failure_needs_review',
+  'unassisted_failure_needs_review',
+  'assisted_failure_needs_review',
+])
+
+function binaryIdCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function effectiveResponseValidityStatus(
+  response: Pick<Doc<'learnResponses'>, 'currentEligibility' | 'validitySnapshot'>,
+): 'valid' | 'excluded' | 'unknown' {
+  if (response.currentEligibility === 'excluded') return 'excluded'
+  if (response.currentEligibility === 'unknown') return 'unknown'
+  return response.validitySnapshot.status
+}
+
+/**
+ * Single authoritative detector for whether an attempt, submission, or assessment
+ * opportunity touches a reserved Measurement Item or measurement-scoped workflow.
+ */
+async function isMeasurementBoundAttemptOrOpportunity(
+  ctx: DatabaseCtx,
+  userId: string,
+  refs: {
+    attempt?: Doc<'masteryAttempts'> | null
+    submission?: Doc<'learnResponses'> | null
+    opportunity?: Doc<'learnAssessmentOpportunities'> | null
+  },
+): Promise<{
+  isMeasurement: boolean
+  opportunity: Doc<'learnAssessmentOpportunities'> | null
+  caseRow: Doc<'learnAssessmentCases'> | null
+}> {
+  const { attempt, submission } = refs
+  let opportunity = refs.opportunity && refs.opportunity.userId === userId ? refs.opportunity : null
+  if (!opportunity) {
+    const oppId = (submission && 'assessmentOpportunityId' in submission ? submission.assessmentOpportunityId : undefined)
+      ?? attempt?.assessmentOpportunityId
+    if (oppId) {
+      const loaded = await ctx.db.get(oppId)
+      if (loaded && loaded.userId === userId) {
+        opportunity = loaded
+      }
+    }
+  }
+
+  let caseRow: Doc<'learnAssessmentCases'> | null = null
+  const caseId = opportunity
+    ? (opportunity.assessmentPins.kind === 'measurement'
+        ? opportunity.assessmentPins.itemPins.caseId
+        : opportunity.assessmentPins.caseId)
+    : (submission && 'assessmentOpportunityId' in submission
+        ? (submission.assessmentPins.kind === 'measurement'
+            ? submission.assessmentPins.itemPins.caseId
+            : submission.assessmentPins.caseId)
+        : (attempt?.assessmentPins
+            ? (attempt.assessmentPins.kind === 'measurement'
+                ? attempt.assessmentPins.itemPins.caseId
+                : attempt.assessmentPins.caseId)
+            : undefined))
+  if (caseId) {
+    const loadedCase = await ctx.db.get(caseId)
+    if (loadedCase && loadedCase.userId === userId) {
+      caseRow = loadedCase
+    }
+  }
+
+  const isMeasurement = Boolean(
+    attempt?.kind === 'measurement_cold'
+    || attempt?.kind === 'measurement_delayed'
+    || attempt?.measurementStorage !== undefined
+    || attempt?.assessmentPins?.kind === 'measurement'
+    || (submission && 'assessmentOpportunityId' in submission && submission.assessmentPins.kind === 'measurement')
+    || opportunity?.assessmentPins.kind === 'measurement'
+    || opportunity?.purpose.kind === 'measurement_cold'
+    || opportunity?.purpose.kind === 'measurement_delayed'
+    || caseRow?.usageClass === 'measurement_reserved'
+    || caseRow?.reservedAt !== undefined,
+  )
+
+  return { isMeasurement, opportunity, caseRow }
+}
+
+async function isBriefAuthorityLiveForOwner(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: {
+    learningVoid: Doc<'learningVoids'>
+    blueprintRevision: Doc<'learnBlueprintRevisions'>
+    studyPlanRevision: Doc<'studyPlanRevisions'>
+    studySession: Doc<'studySessions'>
+  },
+): Promise<boolean> {
+  const [liveVoidFolder, studyPlan] = await Promise.all([
+    getLiveFolder(ctx, userId, args.learningVoid.folderId),
+    ctx.db.get(args.studyPlanRevision.studyPlanId),
+  ])
+  return !(
+    args.learningVoid.status === 'archived'
+    || args.learningVoid.status === 'failed'
+    || !liveVoidFolder
+    || (args.blueprintRevision.status !== 'active' && args.blueprintRevision.status !== 'accepted')
+    || (args.learningVoid.activeBlueprintRevisionId !== undefined && args.learningVoid.activeBlueprintRevisionId !== args.blueprintRevision._id)
+    || (args.studyPlanRevision.status !== 'active' && args.studyPlanRevision.status !== 'accepted')
+    || !studyPlan
+    || studyPlan.userId !== userId
+    || (studyPlan.activeRevisionId !== undefined && studyPlan.activeRevisionId !== args.studyPlanRevision._id)
+    || args.studySession.status === 'cancelled'
+    || args.studySession.status === 'missed'
+  )
+}
+
+export type AuthorizedObjectiveSource = {
+  snapshot: Doc<'learnSourceSnapshots'>
+  excerpt: Doc<'learnSourceExcerpts'>
+  excerptDigest: string
+  storedExcerpt: string | null
+  folderEvidence: {
+    documentId: string
+    contentHash: string
+    sourceRevision: string
+  } | null
+}
+
+/**
+ * Target-specific source authorization via `learnObjectiveSources` (max 64 + 1 overflow sentinel).
+ * Enforces owner, Void, current Blueprint revision, user_accepted, live rights/documents, and non-gap coverage.
+ */
+export async function readAuthorizedObjectiveSourcesForOwner(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: {
+    learningVoidId: Id<'learningVoids'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    objectiveId: Id<'learnObjectives'>
+  },
+): Promise<{ sources: AuthorizedObjectiveSource[], overflow: boolean }> {
+  const rawLinks = await ctx.db.query('learnObjectiveSources')
+    .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q
+      .eq('userId', userId)
+      .eq('objectiveId', args.objectiveId))
+    .take(LEARN_V2_LEARNER_BRIEF_LIMITS.maxSources + 1)
+
+  const overflow = rawLinks.length > LEARN_V2_LEARNER_BRIEF_LIMITS.maxSources
+  const links = overflow ? rawLinks.slice(0, LEARN_V2_LEARNER_BRIEF_LIMITS.maxSources) : rawLinks
+  const sources: AuthorizedObjectiveSource[] = []
+  const seenSnapshotIds = new Set<string>()
+
+  for (const link of links) {
+    if (link.coverage === 'gap') continue
+    const snapshotKey = String(link.sourceSnapshotId)
+    if (seenSnapshotIds.has(snapshotKey)) continue
+    seenSnapshotIds.add(snapshotKey)
+
+    const snapshot = await ctx.db.get(link.sourceSnapshotId)
+    if (
+      !snapshot
+      || snapshot.userId !== userId
+      || snapshot.learningVoidId !== args.learningVoidId
+      || snapshot.blueprintRevisionId !== args.blueprintRevisionId
+      || snapshot.status !== 'user_accepted'
+      || (snapshot.effectiveStatus ?? snapshot.status) !== 'user_accepted'
+      || snapshot.conflictStatus !== 'clear'
+      || snapshot.evidencePurgedAt !== undefined
+    ) {
+      continue
+    }
+    if (!await sourceBodyAvailable(ctx, userId, snapshot._id)) continue
+
+    const retained = await retainedSourceExcerpt(ctx, userId, snapshot._id)
+    if (retained && retained.excerpt?.trim()) {
+      sources.push({
+        snapshot,
+        excerpt: retained,
+        excerptDigest: computeLearnerBriefExcerptDigest(retained),
+        storedExcerpt: retained.excerpt,
+        folderEvidence: null,
+      })
+      continue
+    }
+
+    const identity = await ctx.db.get(snapshot.sourceIdentityId)
+    if (
+      identity
+      && identity.userId === userId
+      && identity.learningVoidId === args.learningVoidId
+      && identity.origin === 'folder_document'
+      && identity.folderDocumentId !== undefined
+      && typeof snapshot.contentHash === 'string'
+      && typeof snapshot.sourceRevision === 'string'
+      && snapshot.rightsStatus !== 'prohibited'
+    ) {
+      const folderExcerpt = await ctx.db.query('learnSourceExcerpts')
+        .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q => q
+          .eq('userId', userId)
+          .eq('sourceSnapshotId', snapshot._id)
+          .eq('evidencePurgedAt', undefined))
+        .first()
+      if (folderExcerpt && folderExcerpt.rightsStatus !== 'prohibited') {
+        sources.push({
+          snapshot,
+          excerpt: folderExcerpt,
+          excerptDigest: computeLearnerBriefExcerptDigest(folderExcerpt),
+          storedExcerpt: null,
+          folderEvidence: {
+            documentId: String(identity.folderDocumentId),
+            contentHash: snapshot.contentHash,
+            sourceRevision: snapshot.sourceRevision,
+          },
+        })
+      }
+    }
+  }
+
+  sources.sort((a, b) => binaryIdCompare(String(a.snapshot._id), String(b.snapshot._id)))
+  return { sources, overflow }
+}
+
+/**
+ * Checks whether a valid later unassisted qualifying outcome (independent_application or
+ * retained_transfer pass >= 80%) has resolved the primary objective after `basisAttemptId`.
+ */
+export async function hasLaterResolvingOutcomeForOwner(
+  ctx: DatabaseCtx,
+  userId: string,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+  objectiveId: Id<'learnObjectives'>,
+  basisAttemptId: Id<'masteryAttempts'>,
+): Promise<boolean> {
+  const basisAttempt = await ctx.db.get(basisAttemptId)
+  if (
+    !basisAttempt
+    || basisAttempt.userId !== userId
+    || basisAttempt.objectiveId !== objectiveId
+    || (basisAttempt.blueprintRevisionId !== undefined && basisAttempt.blueprintRevisionId !== blueprintRevisionId)
+  ) {
+    return false
+  }
+
+  const isQualifyingPassAttempt = async (attempt: Doc<'masteryAttempts'>): Promise<boolean> => {
+    if (attempt._id === basisAttempt._id || attempt.attemptedAt <= basisAttempt.attemptedAt) return false
+    if (attempt.kind !== 'independent_application' && attempt.kind !== 'retained_transfer') return false
+    if (typeof attempt.serverScorePercent !== 'number' || attempt.serverScorePercent < LEARN_V2_MASTERY_THRESHOLD) return false
+    if (attempt.usedHint === true || attempt.usedReveal === true) return false
+    if (attempt.submissionId) {
+      const response = await ctx.db.get(attempt.submissionId)
+      if (
+        !response
+        || response.userId !== userId
+        || response.evidenceStatus !== 'available'
+        || response.invalidatedAt !== undefined
+        || effectiveResponseValidityStatus(response) !== 'valid'
+        || response.assistanceSnapshot.state !== 'unassisted'
+      ) {
+        return false
+      }
+      return response.acceptedAt > basisAttempt.attemptedAt || attempt.attemptedAt > basisAttempt.attemptedAt
+    }
+    return attempt.usedHint === false && attempt.usedReveal === false
+  }
+
+  const { record } = await getScopedMasteryRecord(ctx, userId, blueprintRevisionId, objectiveId)
+  if (record?.readinessAttemptId) {
+    const readinessAttempt = await ctx.db.get(record.readinessAttemptId)
+    if (
+      readinessAttempt
+      && readinessAttempt.userId === userId
+      && readinessAttempt.objectiveId === objectiveId
+      && (readinessAttempt.blueprintRevisionId === undefined || readinessAttempt.blueprintRevisionId === blueprintRevisionId)
+      && await isQualifyingPassAttempt(readinessAttempt)
+    ) {
+      return true
+    }
+  }
+
+  const recentAttempts = await ctx.db.query('masteryAttempts')
+    .withIndex('by_userId_blueprintRevisionId_objectiveId_attemptedAt', q => q
+      .eq('userId', userId)
+      .eq('blueprintRevisionId', blueprintRevisionId)
+      .eq('objectiveId', objectiveId))
+    .order('desc')
+    .take(LEARN_V2_LEARNER_BRIEF_LIMITS.maxResponseMetadataInspectionPerTarget)
+
+  for (const attempt of recentAttempts) {
+    if (await isQualifyingPassAttempt(attempt)) return true
+  }
+  return false
+}
+
+async function readBlueprintObjectivesAndPrerequisites(
+  ctx: DatabaseCtx,
+  userId: string,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+) {
+  const rawObjectives = await ctx.db.query('learnObjectives')
+    .withIndex('by_userId_and_blueprintRevisionId_and_order', q => q
+      .eq('userId', userId)
+      .eq('blueprintRevisionId', blueprintRevisionId))
+    .take(LEARN_V2_PREREQUISITE_LIMITS.objectiveReadTakeLimit)
+
+  const objectivesOverflow = rawObjectives.length > LEARN_V2_PREREQUISITE_LIMITS.maximumObjectives
+  const objectives = objectivesOverflow
+    ? rawObjectives.slice(0, LEARN_V2_PREREQUISITE_LIMITS.maximumObjectives)
+    : rawObjectives
+
+  const edges: Doc<'learnObjectivePrerequisites'>[] = []
+  let edgesOverflow = false
+  for (const objective of objectives) {
+    const objEdges = await ctx.db.query('learnObjectivePrerequisites')
+      .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q => q
+        .eq('userId', userId)
+        .eq('blueprintRevisionId', blueprintRevisionId)
+        .eq('objectiveId', objective._id))
+      .take(LEARN_V2_PREREQUISITE_LIMITS.maximumAncestors + 1)
+    if (objEdges.length > LEARN_V2_PREREQUISITE_LIMITS.maximumAncestors) {
+      edgesOverflow = true
+    }
+    for (const edge of objEdges) {
+      if (edges.length >= LEARN_V2_PREREQUISITE_LIMITS.maximumPrerequisiteEdges) {
+        edgesOverflow = true
+        break
+      }
+      edges.push(edge)
+    }
+    if (edgesOverflow) break
+  }
+
+  return { objectives, objectivesOverflow, edges, edgesOverflow }
+}
+
+function collectTransitiveAncestorIds(
+  primaryObjectiveId: Id<'learnObjectives'>,
+  edges: ReadonlyArray<Doc<'learnObjectivePrerequisites'>>,
+): Id<'learnObjectives'>[] {
+  const parentsByObjective = new Map<string, Id<'learnObjectives'>[]>()
+  for (const edge of edges) {
+    const key = String(edge.objectiveId)
+    const list = parentsByObjective.get(key) ?? []
+    list.push(edge.prerequisiteObjectiveId)
+    parentsByObjective.set(key, list)
+  }
+  const visited = new Set<string>()
+  const ancestors: Id<'learnObjectives'>[] = []
+  const queue: Id<'learnObjectives'>[] = [...(parentsByObjective.get(String(primaryObjectiveId)) ?? [])]
+  while (queue.length > 0 && ancestors.length <= LEARN_V2_PREREQUISITE_LIMITS.maximumAncestors) {
+    const current = queue.shift()!
+    const currentKey = String(current)
+    if (currentKey === String(primaryObjectiveId) || visited.has(currentKey)) continue
+    visited.add(currentKey)
+    ancestors.push(current)
+    for (const parent of parentsByObjective.get(currentKey) ?? []) {
+      if (!visited.has(String(parent))) queue.push(parent)
+    }
+  }
+  ancestors.sort((a, b) => binaryIdCompare(String(a), String(b)))
+  return ancestors.slice(0, LEARN_V2_PREREQUISITE_LIMITS.maximumAncestors)
+}
+
+export async function readBriefPrerequisiteSummaryForOwner(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: {
+    learningVoidId: Id<'learningVoids'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    studySessionId: Id<'studySessions'>
+    primaryObjectiveId: Id<'learnObjectives'>
+  },
+): Promise<{
+  objectives: Doc<'learnObjectives'>[]
+  objectivesOverflow: boolean
+  edgesOverflow: boolean
+  readinessResult: LearnPrerequisiteReadinessResult
+  prerequisites: BuildLearnerBriefInput['prerequisites']
+  readinessProofDigest: string
+}> {
+  const { objectives, objectivesOverflow, edges, edgesOverflow } = await readBlueprintObjectivesAndPrerequisites(
+    ctx,
+    userId,
+    args.blueprintRevisionId,
+  )
+  const ancestorIds = collectTransitiveAncestorIds(args.primaryObjectiveId, edges)
+  const readinessRecords: LearnPrerequisiteReadinessInput['records'] = []
+  const prerequisites: Array<BuildLearnerBriefInput['prerequisites'][number]> = []
+
+  for (const ancestorId of ancestorIds) {
+    const { record, proofAttempt, proofSource } = await readScopedMasteryReadinessRecord(
+      ctx,
+      userId,
+      args.blueprintRevisionId,
+      ancestorId,
+    )
+    let proof: LearnPrerequisiteReadinessInput['records'][number]['proof'] = null
+    let proofAvailability: 'available' | 'unavailable' | 'unknown' = 'unavailable'
+    let proofRevision: number | null = null
+
+    if (proofAttempt && proofSource) {
+      const rawResponse = proofAttempt.submissionId ? await ctx.db.get(proofAttempt.submissionId) : null
+      const response = rawResponse
+        && rawResponse.userId === userId
+        && rawResponse.scopeKind === 'v2'
+        && rawResponse.blueprintRevisionId === args.blueprintRevisionId
+        ? rawResponse
+        : null
+      const missingPinnedResponse = proofAttempt.submissionId !== undefined && response === null
+      const assisted: boolean | 'unknown' = missingPinnedResponse
+        ? 'unknown'
+        : response
+          ? (response.assistanceSnapshot.state === 'unassisted'
+              ? false
+              : response.assistanceSnapshot.state === 'assisted'
+                ? true
+                : 'unknown')
+          : (proofAttempt.usedHint === undefined || proofAttempt.usedReveal === undefined
+              ? 'unknown'
+              : Boolean(proofAttempt.usedHint || proofAttempt.usedReveal))
+
+      const rawSourceIds = legacySourceIds(ctx, proofAttempt.sourceSnapshotIdsJson)
+      let sourceIds: Id<'learnSourceSnapshots'>[] = []
+      let allSourcesAvailable = false
+      if (rawSourceIds !== null) {
+        sourceIds = rawSourceIds
+        if (sourceIds.length === 0) {
+          const objSources = await readAuthorizedObjectiveSourcesForOwner(ctx, userId, {
+            learningVoidId: args.learningVoidId,
+            blueprintRevisionId: args.blueprintRevisionId,
+            objectiveId: ancestorId,
+          })
+          sourceIds = objSources.sources.map(entry => entry.snapshot._id)
+        }
+        allSourcesAvailable = sourceIds.length > 0
+        for (const sourceId of sourceIds) {
+          if (!await sourceBodyAvailable(ctx, userId, sourceId)) {
+            allSourcesAvailable = false
+            break
+          }
+        }
+      }
+      const responseEvidenceAvailable = missingPinnedResponse
+        ? false
+        : response
+          ? response.evidenceStatus === 'available'
+            && response.invalidatedAt === undefined
+            && effectiveResponseValidityStatus(response) === 'valid'
+          : true
+      const evidenceAvailability = allSourcesAvailable && responseEvidenceAvailable ? 'available' : 'unavailable'
+
+      const attemptKind = proofAttempt.kind === 'calibration'
+        || proofAttempt.kind === 'independent_application'
+        || proofAttempt.kind === 'retained_transfer'
+        || proofAttempt.kind === 'measurement_cold'
+        || proofAttempt.kind === 'measurement_delayed'
+        ? proofAttempt.kind
+        : 'guided_application'
+
+      proof = {
+        attemptId: proofAttempt._id,
+        blueprintRevisionId: proofAttempt.blueprintRevisionId ?? args.blueprintRevisionId,
+        objectiveId: proofAttempt.objectiveId,
+        kind: attemptKind,
+        scorePercent: typeof proofAttempt.serverScorePercent === 'number' ? proofAttempt.serverScorePercent : 0,
+        passingScorePercent: LEARN_V2_MASTERY_THRESHOLD,
+        assisted,
+        serverScored: typeof proofAttempt.serverScorePercent === 'number',
+        rubricPinned: Boolean(proofAttempt.rubricVersion || proofAttempt.rubricSnapshot),
+        scorerPinned: Boolean(proofAttempt.scorerVersion),
+        acceptedT0: allSourcesAvailable,
+        contentEvidenceReady: evidenceAvailability === 'available',
+        evidenceAvailability,
+        claimCount: 0,
+        maxSupportsPerClaim: 0,
+        sourceSnapshotIds: sourceIds,
+        proofSource,
+        proofRevision: Math.max(1, proofAttempt.masteryRecordRevision ?? record?.recordRevision ?? 1),
+      }
+      const isQualifyingKind = attemptKind === 'independent_application' || attemptKind === 'retained_transfer'
+      if (isQualifyingKind && assisted === 'unknown') {
+        proofAvailability = 'unknown'
+      }
+      else if (
+        isQualifyingKind
+        && assisted === false
+        && proof.serverScored
+        && proof.scorePercent >= LEARN_V2_MASTERY_THRESHOLD
+        && evidenceAvailability === 'available'
+      ) {
+        proofAvailability = 'available'
+        proofRevision = proof.proofRevision
+      }
+      else {
+        proofAvailability = 'unavailable'
+      }
+    }
+    else if (record && (record.state === 'independent' || record.state === 'retained')) {
+      proofAvailability = 'unknown'
+    }
+
+    if (record) {
+      readinessRecords.push({
+        objectiveId: ancestorId,
+        blueprintRevisionId: args.blueprintRevisionId,
+        recordRevision: record.recordRevision ?? 0,
+        state: record.state,
+        readinessAttemptId: record.readinessAttemptId ?? null,
+        lastAttemptId: record.lastAttemptId ?? null,
+        proof,
+      })
+    }
+
+    prerequisites.push({
+      objectiveId: ancestorId,
+      state: record?.state ?? 'unseen',
+      proofAvailability,
+      proofRevision,
+      lastPerformanceAt: record?.lastAttemptAt ?? proofAttempt?.attemptedAt ?? null,
+    })
+  }
+
+  const readinessResult = evaluatePrerequisiteReadiness({
+    studySessionId: args.studySessionId,
+    learningVoidId: args.learningVoidId,
+    blueprintRevisionId: args.blueprintRevisionId,
+    primaryObjectiveId: args.primaryObjectiveId,
+    objectivesOverflowed: objectivesOverflow,
+    edgesOverflowed: edgesOverflow,
+    objectives: objectives.map(obj => ({
+      objectiveId: obj._id,
+      blueprintRevisionId: obj.blueprintRevisionId,
+    })),
+    edges: edges.map(edge => ({
+      objectiveId: edge.objectiveId,
+      prerequisiteObjectiveId: edge.prerequisiteObjectiveId,
+      blueprintRevisionId: edge.blueprintRevisionId,
+    })),
+    records: readinessRecords,
+  })
+
+  // Reflect authoritative readiness evaluation back onto proofAvailability for any blocked ancestor.
+  if (readinessResult.status === 'blocked' && readinessResult.code === 'prerequisites_not_ready') {
+    const blockerById = new Map(readinessResult.blockingPrerequisites.map(b => [String(b.objectiveId), b]))
+    for (const prereq of prerequisites) {
+      const blocker = blockerById.get(String(prereq.objectiveId))
+      if (!blocker) continue
+      if (blocker.reason === 'evidence_unavailable') {
+        prereq.proofAvailability = 'unavailable'
+        prereq.proofRevision = null
+      }
+      else if (blocker.reason === 'proof_unavailable') {
+        if (prereq.proofAvailability === 'available') {
+          prereq.proofAvailability = 'unavailable'
+        }
+        prereq.proofRevision = null
+      }
+    }
+  }
+
+  const readinessProofDigest = sha256LearnDigest({
+    readinessResult,
+    prerequisites,
+  })
+
+  return {
+    objectives,
+    objectivesOverflow,
+    edgesOverflow,
+    readinessResult,
+    prerequisites,
+    readinessProofDigest,
+  }
+}
+
+export async function readBriefCalibrationWorkloadForOwner(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: {
+    blueprintRevision: Doc<'learnBlueprintRevisions'>
+    studyPlanRevision: Doc<'studyPlanRevisions'>
+    studySession: Doc<'studySessions'>
+    primaryObjective: Doc<'learnObjectives'>
+    primaryMasteryRecord: Doc<'masteryRecords'> | null
+    primarySourcesAvailable: boolean
+    asOfUtcMs: number
+    purpose: LearnV2TeachingPurpose
+  },
+): Promise<{
+  workload: BuildLearnerBriefInput['workload']
+  workloadResult: LearnObjectiveWorkloadResult
+  calibrationProofAttemptId?: Id<'masteryAttempts'>
+  calibrationProofDigest: string
+}> {
+  const calAttempts = await ctx.db.query('masteryAttempts')
+    .withIndex('by_userId_and_blueprintRevisionId_and_kind', q => q
+      .eq('userId', userId)
+      .eq('blueprintRevisionId', args.blueprintRevision._id)
+      .eq('kind', 'calibration'))
+    .take(LEARN_V2_PREREQUISITE_LIMITS.objectiveReadTakeLimit)
+
+  const distinctCalibratedObjectives = new Set(calAttempts.map(a => String(a.objectiveId)))
+  const primaryCalAttempts = calAttempts
+    .filter(a => a.objectiveId === args.primaryObjective._id)
+    .sort((a, b) => b.attemptedAt - a.attemptedAt || binaryIdCompare(String(a._id), String(b._id)))
+  const latestCalAttempt = primaryCalAttempts[0] ?? null
+
+  // Scan completed & in_progress sessions across current and prior plan revisions of this blueprint,
+  // projecting compact learnSessionStates rows before reading status/placement/duration.
+  const [completedRaw, inProgressRaw] = await Promise.all([
+    ctx.db.query('studySessions')
+      .withIndex('by_userId_and_status_and_primaryObjectiveId', q => q
+        .eq('userId', userId)
+        .eq('status', 'completed')
+        .eq('primaryObjectiveId', args.primaryObjective._id))
+      .take(MAX_PLAN_SESSIONS_SCAN),
+    ctx.db.query('studySessions')
+      .withIndex('by_userId_and_status_and_primaryObjectiveId', q => q
+        .eq('userId', userId)
+        .eq('status', 'in_progress')
+        .eq('primaryObjectiveId', args.primaryObjective._id))
+      .take(MAX_PLAN_SESSIONS_SCAN),
+  ])
+
+  const planRevisionCache = new Map<Id<'studyPlanRevisions'>, Doc<'studyPlanRevisions'> | null>([
+    [args.studyPlanRevision._id, args.studyPlanRevision],
+  ])
+  const seenSessionIds = new Set<string>()
+  let completedLearningMinutes = 0
+  let hasStartedOrdinaryLearning = false
+  for (const raw of [...completedRaw, ...inProgressRaw]) {
+    const sessKey = String(raw._id)
+    if (seenSessionIds.has(sessKey)) continue
+    seenSessionIds.add(sessKey)
+    const sess = await readLearnSessionFromOriginal(ctx, raw)
+    if (!sess || sess.userId !== userId || sess._id === args.studySession._id) continue
+    if (sess.primaryObjectiveId !== args.primaryObjective._id) continue
+    let sessPlanRev = planRevisionCache.get(sess.studyPlanRevisionId)
+    if (sessPlanRev === undefined) {
+      sessPlanRev = await ctx.db.get(sess.studyPlanRevisionId)
+      planRevisionCache.set(sess.studyPlanRevisionId, sessPlanRev)
+    }
+    if (!sessPlanRev || sessPlanRev.userId !== userId || sessPlanRev.blueprintRevisionId !== args.blueprintRevision._id) {
+      continue
+    }
+    const isLearning = sess.placementKind === undefined || sess.placementKind === 'learning'
+    if (!isLearning) continue
+    if (sess.status === 'in_progress' || sess.status === 'completed') {
+      hasStartedOrdinaryLearning = true
+    }
+    if (sess.status === 'completed') {
+      const duration = sess.effectiveDurationMinutes
+        ?? (sess.scheduledEndAt !== undefined
+          ? Math.max(15, Math.round((sess.scheduledEndAt - sess.scheduledStartAt) / 60_000))
+          : 15)
+      completedLearningMinutes += Math.max(0, duration)
+    }
+  }
+
+  let calibrationProof: Parameters<typeof deriveObjectiveWorkload>[0]['calibrationProof'] = null
+  let proofSubmissionAcceptedAt: number | null = null
+  if (latestCalAttempt) {
+    const response = latestCalAttempt.submissionId ? await ctx.db.get(latestCalAttempt.submissionId) : null
+    // Legacy hardcoded usedHint: false without a canonical Phase C submission is NOT an authoritative calibration proof (#369).
+    const hasAuthoritativeResponse = Boolean(
+      response
+      && response.userId === userId
+      && response.scopeKind === 'v2'
+      && response.blueprintRevisionId === args.blueprintRevision._id
+      && response.objectiveId === args.primaryObjective._id
+      && response.evidenceStatus === 'available'
+      && response.invalidatedAt === undefined,
+    )
+    const assisted: boolean | 'unknown' = hasAuthoritativeResponse && response
+      ? (response.assistanceSnapshot.state === 'unassisted'
+          ? false
+          : response.assistanceSnapshot.state === 'assisted'
+            ? true
+            : 'unknown')
+      : 'unknown'
+    const priorExposure: 'unexposed' | 'exposed' | 'unknown' = hasAuthoritativeResponse && response
+      ? (response.assistanceSnapshot.priorExposure === 'prospectively_unexposed'
+          ? 'unexposed'
+          : response.assistanceSnapshot.priorExposure === 'known'
+            ? 'exposed'
+            : 'unknown')
+      : 'unknown'
+    const validityStatus: 'valid' | 'excluded' | 'unknown' = hasAuthoritativeResponse && response
+      ? effectiveResponseValidityStatus(response)
+      : 'unknown'
+
+    let rubricMatchesCurrent = false
+    if (latestCalAttempt.rubricSnapshot && args.primaryObjective.assessmentContract) {
+      try {
+        const parsedSnap = JSON.parse(latestCalAttempt.rubricSnapshot) as unknown
+        rubricMatchesCurrent = sha256LearnDigest(parsedSnap) === sha256LearnDigest(args.primaryObjective.assessmentContract)
+      }
+      catch {
+        rubricMatchesCurrent = false
+      }
+    }
+    proofSubmissionAcceptedAt = hasAuthoritativeResponse && response ? response.acceptedAt : latestCalAttempt.attemptedAt
+    calibrationProof = {
+      attemptId: String(latestCalAttempt._id),
+      blueprintRevisionId: String(args.blueprintRevision._id),
+      objectiveId: String(args.primaryObjective._id),
+      proofDigest: sha256LearnDigest({
+        attemptId: latestCalAttempt._id,
+        submissionId: latestCalAttempt.submissionId ?? null,
+        scorePercent: latestCalAttempt.serverScorePercent ?? null,
+        acceptedAt: proofSubmissionAcceptedAt,
+      }),
+      completedCalibrationItemCount: distinctCalibratedObjectives.size,
+      scorePercent: typeof latestCalAttempt.serverScorePercent === 'number' ? latestCalAttempt.serverScorePercent : 0,
+      serverScored: typeof latestCalAttempt.serverScorePercent === 'number',
+      coversAssessmentContract: rubricMatchesCurrent,
+      assisted,
+      priorExposure,
+      validityStatus,
+      acceptedT0EvidenceCurrent: args.primarySourcesAvailable,
+      rubricMatchesCurrent,
+      acceptedAtUtcMs: proofSubmissionAcceptedAt,
+    }
+  }
+
+  const preferredSessionMinutes = Math.min(60, Math.max(15, args.blueprintRevision.sessionMinutes ?? 30))
+  const storedEstimateMinutes = args.primaryObjective.estimatedMinutes !== undefined
+    ? Math.min(480, Math.max(15, Math.trunc(args.primaryObjective.estimatedMinutes)))
+    : null
+  const schedulingPriorityHint = args.primaryMasteryRecord?.schedulingPriority === 'deprioritized'
+    ? 'deprioritized' as const
+    : args.primaryMasteryRecord?.schedulingPriority === 'remediation'
+      ? 'remediation' as const
+      : 'normal' as const
+  const hasProvenIndependentOrRetained = Boolean(
+    args.primaryMasteryRecord
+    && (args.primaryMasteryRecord.state === 'independent' || args.primaryMasteryRecord.state === 'retained')
+    && args.primaryMasteryRecord.readinessAttemptId !== undefined,
+  )
+  const hasRevokingOutcome = args.purpose === 'remediation'
+    || args.primaryMasteryRecord?.remediationAttemptId !== undefined
+    || args.primaryMasteryRecord?.state === 'needs_review'
+
+  const workloadResult = deriveObjectiveWorkload({
+    objectiveId: String(args.primaryObjective._id),
+    blueprintRevisionId: String(args.blueprintRevision._id),
+    storedEstimateMinutes,
+    preferredSessionMinutes,
+    asOfUtcMs: args.asOfUtcMs,
+    masteryState: args.primaryMasteryRecord?.state ?? 'unseen',
+    schedulingPriorityHint,
+    hasProvenIndependentOrRetained,
+    hasStartedOrdinaryLearning,
+    completedLearningMinutesInBlueprint: completedLearningMinutes,
+    hasRevokingOutcome,
+    calibrationProof,
+  })
+
+  const scheduledDuration = args.studySession.effectiveDurationMinutes
+    ?? (args.studySession.scheduledEndAt !== undefined
+      ? Math.round((args.studySession.scheduledEndAt - args.studySession.scheduledStartAt) / 60_000)
+      : preferredSessionMinutes)
+  const effectiveScheduledMinutes = workloadResult.treatment === 'calibration_compact'
+    ? 15
+    : Math.min(60, Math.max(15, scheduledDuration))
+
+  let briefCalibrationProof: BuildLearnerBriefInput['workload']['calibrationProof']
+  let calibrationProofAttemptId: Id<'masteryAttempts'> | undefined
+  if (
+    workloadResult.treatment === 'calibration_compact'
+    && latestCalAttempt
+    && proofSubmissionAcceptedAt !== null
+    && workloadResult.expiresAtUtcMs !== null
+  ) {
+    calibrationProofAttemptId = latestCalAttempt._id
+    briefCalibrationProof = {
+      status: 'valid_compact',
+      policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+      proofAttemptAlias: `cal_${sha256LearnHex(String(latestCalAttempt._id)).slice(0, 12)}`,
+      acceptedAt: proofSubmissionAcceptedAt,
+      expiresAt: workloadResult.expiresAtUtcMs,
+      assisted: false,
+      validityStatus: 'valid',
+    }
+  }
+  else {
+    const reasons = new Set(workloadResult.reasonCodes)
+    const status = args.purpose === 'remediation' || reasons.has('calibration_credit_revoked_restored')
+      ? 'invalidated_by_remediation' as const
+      : reasons.has('calibration_credit_expired')
+        ? 'expired' as const
+        : reasons.has('calibration_assisted_or_unknown')
+          ? (calibrationProof?.assisted === true ? 'assisted_ineligible' as const : 'unknown' as const)
+          : reasons.has('calibration_validity_not_valid')
+            ? 'unknown' as const
+            : 'none' as const
+    briefCalibrationProof = {
+      status,
+      policyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+      reasonCode: workloadResult.reasonCodes[0] ?? 'standard_workload',
+    }
+  }
+
+  return {
+    workload: {
+      treatment: workloadResult.treatment,
+      effectiveScheduledMinutes,
+      calibrationProof: briefCalibrationProof,
+    },
+    workloadResult,
+    calibrationProofAttemptId,
+    calibrationProofDigest: sha256LearnDigest(workloadResult),
+  }
+}
+
+async function readExposureHistoryForBlueprint(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: {
+    learningVoidId: Id<'learningVoids'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    excludeStudySessionId: Id<'studySessions'>
+    explicitLinks: ReadonlyArray<Doc<'studySessionRetrievalObjectives'>>
+  },
+): Promise<{
+  catalog: Doc<'learnAssessmentCatalogs'> | null
+  historyStatus: 'prospective_complete' | 'unknown' | 'incomplete' | 'ambiguous'
+  priorTeachingExposures: BriefPriorTeachingExposure[]
+}> {
+  const catalog = await ctx.db.query('learnAssessmentCatalogs')
+    .withIndex('by_userId', q => q.eq('userId', userId))
+    .unique()
+
+  const catalogComplete = Boolean(
+    catalog
+    && catalog.historyCompleteness === 'prospective_complete'
+    && catalog.historyBasisVersion.trim().length > 0
+    && catalog.historyCoverageWatermark.trim().length > 0,
+  )
+
+  const [unknownRows, possibleRows, grantedRows, acknowledgedRows, knownRows] = await Promise.all([
+    ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_learningVoidId_and_status', q => q
+        .eq('userId', userId)
+        .eq('learningVoidId', args.learningVoidId)
+        .eq('status', 'unknown'))
+      .order('desc')
+      .take(MAX_AMBIGUITY_EXPOSURES_SCAN + 1),
+    ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_learningVoidId_and_status', q => q
+        .eq('userId', userId)
+        .eq('learningVoidId', args.learningVoidId)
+        .eq('status', 'possible'))
+      .order('desc')
+      .take(MAX_AMBIGUITY_EXPOSURES_SCAN + 1),
+    ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_learningVoidId_and_status', q => q
+        .eq('userId', userId)
+        .eq('learningVoidId', args.learningVoidId)
+        .eq('status', 'granted'))
+      .order('desc')
+      .take(MAX_EXPOSURES_PER_STATUS_SCAN + 1),
+    ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_learningVoidId_and_status', q => q
+        .eq('userId', userId)
+        .eq('learningVoidId', args.learningVoidId)
+        .eq('status', 'acknowledged'))
+      .order('desc')
+      .take(MAX_EXPOSURES_PER_STATUS_SCAN + 1),
+    ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_learningVoidId_and_status', q => q
+        .eq('userId', userId)
+        .eq('learningVoidId', args.learningVoidId)
+        .eq('status', 'known'))
+      .order('desc')
+      .take(MAX_EXPOSURES_PER_STATUS_SCAN + 1),
+  ])
+
+  const isBlueprintInstructionalExposure = (row: Doc<'learnAssessmentExposures'>): boolean =>
+    row.userId === userId
+    && row.learningVoidId === args.learningVoidId
+    && row.blueprintRevisionId === args.blueprintRevisionId
+    && row.objectiveId !== undefined
+    && row.policyVersion !== 'learn-v2.personal-export.v1'
+    && (row.purpose === 'teaching' || row.purpose === 'practice')
+    && row.studySessionId !== args.excludeStudySessionId
+
+  const unknownOverflow = unknownRows.length > MAX_AMBIGUITY_EXPOSURES_SCAN
+  const possibleOverflow = possibleRows.length > MAX_AMBIGUITY_EXPOSURES_SCAN
+  const hasUnknown = unknownOverflow || unknownRows.slice(0, MAX_AMBIGUITY_EXPOSURES_SCAN).some(row =>
+    row.userId === userId
+    && row.learningVoidId === args.learningVoidId
+    && (row.blueprintRevisionId === undefined || row.blueprintRevisionId === args.blueprintRevisionId)
+    && (row.purpose === 'teaching' || row.purpose === 'practice'),
+  )
+  const hasPossible = possibleOverflow || possibleRows.slice(0, MAX_AMBIGUITY_EXPOSURES_SCAN).some(row =>
+    row.userId === userId
+    && row.learningVoidId === args.learningVoidId
+    && (row.blueprintRevisionId === undefined || row.blueprintRevisionId === args.blueprintRevisionId)
+    && (row.purpose === 'teaching' || row.purpose === 'practice'),
+  )
+  const statusOverflow = grantedRows.length > MAX_EXPOSURES_PER_STATUS_SCAN
+    || acknowledgedRows.length > MAX_EXPOSURES_PER_STATUS_SCAN
+    || knownRows.length > MAX_EXPOSURES_PER_STATUS_SCAN
+
+  let historyStatus: 'prospective_complete' | 'unknown' | 'incomplete' | 'ambiguous'
+  if (!catalogComplete || hasUnknown) {
+    historyStatus = 'unknown'
+  }
+  else if (hasPossible) {
+    historyStatus = 'ambiguous'
+  }
+  else if (statusOverflow) {
+    historyStatus = 'incomplete'
+  }
+  else {
+    historyStatus = 'prospective_complete'
+  }
+
+  const exposuresById = new Map<string, BriefPriorTeachingExposure>()
+  const addExposureIfValid = (row: Doc<'learnAssessmentExposures'>) => {
+    if (!isBlueprintInstructionalExposure(row)) return
+    if (row.status !== 'granted' && row.status !== 'acknowledged' && row.status !== 'known') return
+    exposuresById.set(String(row._id), {
+      exposureId: String(row._id),
+      objectiveId: String(row.objectiveId!),
+      blueprintRevisionId: String(row.blueprintRevisionId!),
+      purpose: row.purpose as 'teaching' | 'practice',
+      status: row.status,
+      deliveredAt: row.serverTime,
+    })
+  }
+
+  for (const row of grantedRows.slice(0, MAX_EXPOSURES_PER_STATUS_SCAN)) addExposureIfValid(row)
+  for (const row of acknowledgedRows.slice(0, MAX_EXPOSURES_PER_STATUS_SCAN)) addExposureIfValid(row)
+  for (const row of knownRows.slice(0, MAX_EXPOSURES_PER_STATUS_SCAN)) addExposureIfValid(row)
+
+  // Always resolve explicitly pinned priorDeliveryExposureId via direct O(1) get.
+  for (const link of args.explicitLinks) {
+    if (!link.priorDeliveryExposureId) continue
+    const pinned = await ctx.db.get(link.priorDeliveryExposureId)
+    if (pinned) addExposureIfValid(pinned)
+  }
+
+  return {
+    catalog,
+    historyStatus,
+    priorTeachingExposures: [...exposuresById.values()],
+  }
+}
+
+export type ResolvedRetrievalTargetForOwner = {
+  selection: SelectBriefRetrievalTargetResult
+  historyStatus: 'prospective_complete' | 'unknown' | 'incomplete' | 'ambiguous'
+  catalog: Doc<'learnAssessmentCatalogs'> | null
+  primarySources: AuthorizedObjectiveSource[]
+  primarySourcesOverflow: boolean
+  retrievalSources: AuthorizedObjectiveSource[]
+  retrievalSourcesOverflow: boolean
+  persistedLinkId: Id<'studySessionRetrievalObjectives'> | null
+}
+
+/**
+ * Bounded read-only resolution of the single retrieval target and target-specific
+ * authorized sources (`learnObjectiveSources`) for a study session.
+ */
+export async function resolveRetrievalTargetForOwner(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: {
+    learningVoidId: Id<'learningVoids'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    studyPlanRevisionId: Id<'studyPlanRevisions'>
+    studySessionId: Id<'studySessions'>
+  },
+): Promise<ResolvedRetrievalTargetForOwner> {
+  const learningVoid = await requireOwnedVoid(ctx, userId, args.learningVoidId)
+  const blueprintRevision = await requireScopedBlueprintRevision(
+    ctx,
+    userId,
+    learningVoid._id,
+    args.blueprintRevisionId,
+    'Retrieval target',
+  )
+  const studyPlanRevision = await requireScopedStudyPlanRevision(
+    ctx,
+    userId,
+    learningVoid._id,
+    args.studyPlanRevisionId,
+    blueprintRevision._id,
+    'Retrieval target',
+  )
+  const studySession = await getLearnSession(ctx, args.studySessionId)
+  if (!studySession || studySession.userId !== userId || studySession.studyPlanRevisionId !== studyPlanRevision._id) {
+    throw new Error('Retrieval target study session does not belong to the scoped study plan revision')
+  }
+
+  const rawObjectives = await ctx.db.query('learnObjectives')
+    .withIndex('by_userId_and_blueprintRevisionId_and_order', q => q
+      .eq('userId', userId)
+      .eq('blueprintRevisionId', blueprintRevision._id))
+    .take(LEARN_V2_PREREQUISITE_LIMITS.objectiveReadTakeLimit)
+  const objectives = rawObjectives.slice(0, LEARN_V2_PREREQUISITE_LIMITS.maximumObjectives)
+
+  const maxLinks = LEARN_V2_LEARNER_BRIEF_LIMITS.maxAncestors + 1
+  const rawLinks = await ctx.db.query('studySessionRetrievalObjectives')
+    .withIndex('by_userId_and_studySessionId_and_order', q => q
+      .eq('userId', userId)
+      .eq('studySessionId', studySession._id))
+    .take(LEARN_V2_LEARNER_BRIEF_LIMITS.maxRetrievalLinksRead)
+  const explicitLinksOverflow = rawLinks.length > maxLinks
+  const explicitLinks = explicitLinksOverflow
+    ? rawLinks.slice(0, maxLinks)
+    : rawLinks
+
+  const { catalog, historyStatus, priorTeachingExposures } = await readExposureHistoryForBlueprint(ctx, userId, {
+    learningVoidId: learningVoid._id,
+    blueprintRevisionId: blueprintRevision._id,
+    excludeStudySessionId: studySession._id,
+    explicitLinks,
+  })
+
+  // Load primary objective authorized sources.
+  const primarySourceRes = await readAuthorizedObjectiveSourcesForOwner(ctx, userId, {
+    learningVoidId: learningVoid._id,
+    blueprintRevisionId: blueprintRevision._id,
+    objectiveId: studySession.primaryObjectiveId,
+  })
+
+  // Determine which single candidate retrieval objective needs target-specific source authorization.
+  const objectiveIdSet = new Set(objectives.map(o => String(o._id)))
+  const candidateObjectiveIds = new Set<Id<'learnObjectives'>>([studySession.primaryObjectiveId])
+  if (explicitLinks.length > 0 && !explicitLinksOverflow) {
+    const sortedLinks = [...explicitLinks].sort((a, b) => a.order - b.order || binaryIdCompare(String(a.objectiveId), String(b.objectiveId)))
+    const firstObj = objectives.find(o => o._id === sortedLinks[0]!.objectiveId)
+    if (firstObj) candidateObjectiveIds.add(firstObj._id)
+  }
+  else if (historyStatus === 'prospective_complete') {
+    const otherExposures = priorTeachingExposures
+      .filter(exp => exp.objectiveId !== String(studySession.primaryObjectiveId) && objectiveIdSet.has(exp.objectiveId))
+      .sort((a, b) => b.deliveredAt - a.deliveredAt || binaryIdCompare(a.objectiveId, b.objectiveId))
+    const winnerId = otherExposures[0]?.objectiveId
+    if (winnerId) {
+      const winnerObj = objectives.find(o => String(o._id) === winnerId)
+      if (winnerObj) candidateObjectiveIds.add(winnerObj._id)
+    }
+  }
+
+  const sourcesByObjectiveId = new Map<string, { sources: AuthorizedObjectiveSource[], overflow: boolean }>()
+  sourcesByObjectiveId.set(String(studySession.primaryObjectiveId), primarySourceRes)
+  for (const objectiveId of candidateObjectiveIds) {
+    if (sourcesByObjectiveId.has(String(objectiveId))) continue
+    sourcesByObjectiveId.set(
+      String(objectiveId),
+      await readAuthorizedObjectiveSourcesForOwner(ctx, userId, {
+        learningVoidId: learningVoid._id,
+        blueprintRevisionId: blueprintRevision._id,
+        objectiveId,
+      }),
+    )
+  }
+
+  const authorizedSourceSnapshotIdsByObjectiveId: Record<string, string[]> = {}
+  for (const [objId, entry] of sourcesByObjectiveId) {
+    authorizedSourceSnapshotIdsByObjectiveId[objId] = entry.sources.map(s => String(s.snapshot._id))
+  }
+
+  const selection = selectBriefRetrievalTarget({
+    primaryObjectiveId: String(studySession.primaryObjectiveId),
+    blueprintRevisionId: String(blueprintRevision._id),
+    objectives: objectives.map(obj => ({
+      objectiveId: String(obj._id),
+      blueprintRevisionId: String(obj.blueprintRevisionId),
+      title: obj.title,
+      capability: obj.capability ?? obj.title,
+      depth: obj.depth ?? 'working',
+    })),
+    explicitLinks: explicitLinks.map(link => ({
+      objectiveId: String(link.objectiveId),
+      order: link.order,
+      blueprintRevisionId: link.blueprintRevisionId ? String(link.blueprintRevisionId) : null,
+      priorDeliveryExposureId: link.priorDeliveryExposureId ? String(link.priorDeliveryExposureId) : null,
+      persistedSelectionMode: link.selectionMode ?? null,
+    })),
+    explicitLinksOverflow,
+    historyStatus,
+    priorTeachingExposures,
+    authorizedSourceSnapshotIdsByObjectiveId,
+  })
+
+  const retrievalEntry = selection.status === 'selected'
+    ? sourcesByObjectiveId.get(selection.objectiveId)
+    : undefined
+  const existingLink = selection.status === 'selected' && !selection.shouldPersistLink
+    ? explicitLinks.find(link => String(link.objectiveId) === selection.objectiveId) ?? null
+    : null
+
+  return {
+    selection,
+    historyStatus,
+    catalog,
+    primarySources: primarySourceRes.sources,
+    primarySourcesOverflow: primarySourceRes.overflow,
+    retrievalSources: retrievalEntry?.sources ?? [],
+    retrievalSourcesOverflow: retrievalEntry?.overflow ?? false,
+    persistedLinkId: existingLink?._id ?? null,
+  }
+}
+
+/**
+ * Production writer for `studySessionRetrievalObjectives` (#371 + #389):
+ * Runs the bounded prior-delivery selection algorithm and persists the one normalized
+ * retrieval link before freezing when a prior-delivered target is selected without an
+ * existing link. Creates NO row for `not_applicable_no_prior_teaching`,
+ * `retrieval_target_unknown`, or `retrieval_evidence_unavailable`.
+ */
+export async function selectAndPersistRetrievalTargetForOwner(
+  ctx: MutationCtx,
+  userId: string,
+  args: {
+    learningVoidId: Id<'learningVoids'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    studyPlanRevisionId: Id<'studyPlanRevisions'>
+    studySessionId: Id<'studySessions'>
+  },
+): Promise<ResolvedRetrievalTargetForOwner> {
+  const resolved = await resolveRetrievalTargetForOwner(ctx, userId, args)
+  if (resolved.selection.status !== 'selected' || !resolved.selection.shouldPersistLink) {
+    return resolved
+  }
+
+  const [learningVoid, blueprintRevision, studyPlanRevision, studySession] = await Promise.all([
+    requireOwnedVoid(ctx, userId, args.learningVoidId),
+    requireScopedBlueprintRevision(ctx, userId, args.learningVoidId, args.blueprintRevisionId, 'Retrieval target'),
+    requireScopedStudyPlanRevision(ctx, userId, args.learningVoidId, args.studyPlanRevisionId, args.blueprintRevisionId, 'Retrieval target'),
+    getLearnSession(ctx, args.studySessionId),
+  ])
+  if (
+    !studySession
+    || studySession.userId !== userId
+    || studySession.studyPlanRevisionId !== studyPlanRevision._id
+    || !await isBriefAuthorityLiveForOwner(ctx, userId, {
+      learningVoid,
+      blueprintRevision,
+      studyPlanRevision,
+      studySession,
+    })
+  ) {
+    throw new Error('Cannot persist retrieval target on an inactive Learning Void, blueprint, study plan, or study session')
+  }
+
+  // Re-verify idempotency before writing so concurrent/repeated calls never create duplicate links.
+  const existing = await ctx.db.query('studySessionRetrievalObjectives')
+    .withIndex('by_userId_and_studySessionId_and_order', q => q
+      .eq('userId', userId)
+      .eq('studySessionId', args.studySessionId))
+    .take(1)
+  if (existing.length > 0) {
+    return { ...resolved, persistedLinkId: existing[0]!._id }
+  }
+
+  const objectiveId = ctx.db.normalizeId('learnObjectives', resolved.selection.objectiveId)
+  const priorDeliveryExposureId = ctx.db.normalizeId('learnAssessmentExposures', resolved.selection.priorDeliveryExposureId)
+  if (!objectiveId || !priorDeliveryExposureId) {
+    throw new Error('Selected retrieval target references an invalid owned identifier')
+  }
+
+  const persistedLinkId = await ctx.db.insert('studySessionRetrievalObjectives', {
+    userId,
+    studySessionId: args.studySessionId,
+    objectiveId,
+    order: 0,
+    selectionMode: 'prior_exposure',
+    priorDeliveryExposureId,
+    blueprintRevisionId: args.blueprintRevisionId,
+  })
+  return { ...resolved, persistedLinkId }
+}
+
+/**
+ * Computes a deterministic scoped history coverage watermark covering catalog revision,
+ * active authority revisions, scoped mastery revisions, newest primary/retrieval attempts,
+ * newest Void responses, admitted blueprint teaching exposures, and pinned thread preferences.
+ */
+export async function computeScopedHistoryWatermarkForOwner(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: {
+    learningVoidId: Id<'learningVoids'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    studyPlanRevisionId: Id<'studyPlanRevisions'>
+    studySessionId: Id<'studySessions'>
+    primaryObjectiveId: Id<'learnObjectives'>
+    retrievalObjectiveId?: Id<'learnObjectives'>
+    originatingThreadId?: Id<'learningThreads'>
+  },
+): Promise<{
+  catalogRevision: number
+  historyCoverageWatermark: string
+  catalogHistoryStatus: 'prospective_complete' | 'unknown'
+}> {
+  const [
+    catalog,
+    rawLearningVoid,
+    rawBlueprintRevision,
+    rawStudyPlanRevision,
+    rawStudySession,
+    primaryMastery,
+    retrievalMastery,
+    latestPrimaryAttempt,
+    latestRetrievalAttempt,
+    recentVoidResponses,
+    latestGrantedExposures,
+    latestAckExposures,
+    latestKnownExposures,
+    latestUnknownExposures,
+    latestPossibleExposures,
+    primaryObjectiveSourcesRaw,
+    retrievalObjectiveSourcesRaw,
+    blueprintGraph,
+  ] = await Promise.all([
+    ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).unique(),
+    ctx.db.get(args.learningVoidId),
+    ctx.db.get(args.blueprintRevisionId),
+    ctx.db.get(args.studyPlanRevisionId),
+    getLearnSession(ctx, args.studySessionId),
+    getScopedMasteryRecord(ctx, userId, args.blueprintRevisionId, args.primaryObjectiveId),
+    args.retrievalObjectiveId && args.retrievalObjectiveId !== args.primaryObjectiveId
+      ? getScopedMasteryRecord(ctx, userId, args.blueprintRevisionId, args.retrievalObjectiveId)
+      : Promise.resolve({ record: null, scopeKey: '' }),
+    ctx.db.query('masteryAttempts')
+      .withIndex('by_userId_blueprintRevisionId_objectiveId_attemptedAt', q => q
+        .eq('userId', userId)
+        .eq('blueprintRevisionId', args.blueprintRevisionId)
+        .eq('objectiveId', args.primaryObjectiveId))
+      .order('desc')
+      .take(1),
+    args.retrievalObjectiveId && args.retrievalObjectiveId !== args.primaryObjectiveId
+      ? ctx.db.query('masteryAttempts')
+          .withIndex('by_userId_blueprintRevisionId_objectiveId_attemptedAt', q => q
+            .eq('userId', userId)
+            .eq('blueprintRevisionId', args.blueprintRevisionId)
+            .eq('objectiveId', args.retrievalObjectiveId!))
+          .order('desc')
+          .take(1)
+      : Promise.resolve([]),
+    ctx.db.query('learnResponses')
+      .withIndex('by_userId_and_learningVoidId', q => q
+        .eq('userId', userId)
+        .eq('learningVoidId', args.learningVoidId))
+      .order('desc')
+      .take(MAX_VOID_RESPONSES_SCAN),
+    ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_learningVoidId_and_status', q => q
+        .eq('userId', userId)
+        .eq('learningVoidId', args.learningVoidId)
+        .eq('status', 'granted'))
+      .order('desc')
+      .take(8),
+    ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_learningVoidId_and_status', q => q
+        .eq('userId', userId)
+        .eq('learningVoidId', args.learningVoidId)
+        .eq('status', 'acknowledged'))
+      .order('desc')
+      .take(8),
+    ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_learningVoidId_and_status', q => q
+        .eq('userId', userId)
+        .eq('learningVoidId', args.learningVoidId)
+        .eq('status', 'known'))
+      .order('desc')
+      .take(8),
+    ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_learningVoidId_and_status', q => q
+        .eq('userId', userId)
+        .eq('learningVoidId', args.learningVoidId)
+        .eq('status', 'unknown'))
+      .order('desc')
+      .take(MAX_AMBIGUITY_EXPOSURES_SCAN + 1),
+    ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_learningVoidId_and_status', q => q
+        .eq('userId', userId)
+        .eq('learningVoidId', args.learningVoidId)
+        .eq('status', 'possible'))
+      .order('desc')
+      .take(MAX_AMBIGUITY_EXPOSURES_SCAN + 1),
+    ctx.db.query('learnObjectiveSources')
+      .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q
+        .eq('userId', userId)
+        .eq('objectiveId', args.primaryObjectiveId))
+      .take(LEARN_V2_LEARNER_BRIEF_LIMITS.maxSources + 1),
+    args.retrievalObjectiveId && args.retrievalObjectiveId !== args.primaryObjectiveId
+      ? ctx.db.query('learnObjectiveSources')
+          .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q
+            .eq('userId', userId)
+            .eq('objectiveId', args.retrievalObjectiveId!))
+          .take(LEARN_V2_LEARNER_BRIEF_LIMITS.maxSources + 1)
+      : Promise.resolve([]),
+    readBlueprintObjectivesAndPrerequisites(ctx, userId, args.blueprintRevisionId),
+  ])
+
+  const learningVoid = rawLearningVoid && rawLearningVoid.userId === userId ? rawLearningVoid : null
+  const blueprintRevision = rawBlueprintRevision && rawBlueprintRevision.userId === userId ? rawBlueprintRevision : null
+  const studyPlanRevision = rawStudyPlanRevision && rawStudyPlanRevision.userId === userId ? rawStudyPlanRevision : null
+  const studySession = rawStudySession && rawStudySession.userId === userId ? rawStudySession : null
+  const rawStudyPlan = studyPlanRevision ? await ctx.db.get(studyPlanRevision.studyPlanId) : null
+  const studyPlan = rawStudyPlan && rawStudyPlan.userId === userId ? rawStudyPlan : null
+
+  const ancestorIds = collectTransitiveAncestorIds(args.primaryObjectiveId, blueprintGraph.edges)
+  const ancestorMasteryPins: Array<{
+    id: Id<'learnObjectives'>
+    state: string | null
+    rev: number
+    readinessAttemptId: Id<'masteryAttempts'> | null
+    lastAttemptId: Id<'masteryAttempts'> | null
+  }> = []
+  for (const ancestorId of ancestorIds) {
+    const { record } = await getScopedMasteryRecord(ctx, userId, args.blueprintRevisionId, ancestorId)
+    ancestorMasteryPins.push({
+      id: ancestorId,
+      state: record?.state ?? null,
+      rev: record?.recordRevision ?? 0,
+      readinessAttemptId: record?.readinessAttemptId ?? null,
+      lastAttemptId: record?.lastAttemptId ?? null,
+    })
+  }
+
+  let threadPin: unknown = null
+  if (args.originatingThreadId) {
+    const [rawThread, prefs] = await Promise.all([
+      ctx.db.get(args.originatingThreadId),
+      ctx.db.query('learningThreadPreferences')
+        .withIndex('by_userId_and_threadId_and_key', q => q
+          .eq('userId', userId)
+          .eq('threadId', args.originatingThreadId!))
+        .take(4),
+    ])
+    const thread = rawThread && rawThread.userId === userId ? rawThread : null
+    threadPin = {
+      threadId: thread?._id ?? null,
+      revision: thread?.revision ?? null,
+      lifecycle: thread?.lifecycle ?? null,
+      deletionStartedAt: thread?.deletionStartedAt ?? null,
+      prefs: prefs
+        .sort((a, b) => binaryIdCompare(a.key, b.key))
+        .map(p => ({ id: p._id, key: p.key, state: p.state, revision: p.revision, digest: computeLearnerBriefPreferenceDigest(p) })),
+    }
+  }
+
+  const scopedExposures = [...latestGrantedExposures, ...latestAckExposures, ...latestKnownExposures]
+    .filter(e =>
+      e.blueprintRevisionId === args.blueprintRevisionId
+      && e.policyVersion !== 'learn-v2.personal-export.v1'
+      && (e.purpose === 'teaching' || e.purpose === 'practice'),
+    )
+    .sort((a, b) => b.serverTime - a.serverTime || binaryIdCompare(String(a._id), String(b._id)))
+    .slice(0, 8)
+    .map(e => ({ id: e._id, objectiveId: e.objectiveId ?? null, serverTime: e.serverTime, status: e.status }))
+
+  const ambiguityExposures = {
+    unknownOverflow: latestUnknownExposures.length > MAX_AMBIGUITY_EXPOSURES_SCAN,
+    possibleOverflow: latestPossibleExposures.length > MAX_AMBIGUITY_EXPOSURES_SCAN,
+    items: [
+      ...latestUnknownExposures.slice(0, MAX_AMBIGUITY_EXPOSURES_SCAN),
+      ...latestPossibleExposures.slice(0, MAX_AMBIGUITY_EXPOSURES_SCAN),
+    ]
+      .filter(e =>
+        (e.blueprintRevisionId === undefined || e.blueprintRevisionId === args.blueprintRevisionId)
+        && (e.purpose === 'teaching' || e.purpose === 'practice'),
+      )
+      .sort((a, b) => b.serverTime - a.serverTime || binaryIdCompare(String(a._id), String(b._id)))
+      .slice(0, MAX_AMBIGUITY_EXPOSURES_SCAN)
+      .map(e => ({ id: e._id, status: e.status, serverTime: e.serverTime, objectiveId: e.objectiveId ?? null })),
+  }
+
+  const pinObjectiveSources = (rows: ReadonlyArray<Doc<'learnObjectiveSources'>>) => ({
+    overflow: rows.length > LEARN_V2_LEARNER_BRIEF_LIMITS.maxSources,
+    links: rows
+      .slice(0, LEARN_V2_LEARNER_BRIEF_LIMITS.maxSources)
+      .map(link => ({ id: link._id, sourceSnapshotId: link.sourceSnapshotId, coverage: link.coverage }))
+      .sort((a, b) => binaryIdCompare(String(a.sourceSnapshotId), String(b.sourceSnapshotId)) || binaryIdCompare(String(a.id), String(b.id))),
+  })
+
+  const catalogRevision = catalog?.catalogRevision ?? 0
+  const catalogHistoryStatus = catalog?.historyCompleteness === 'prospective_complete'
+    && Boolean(catalog.historyBasisVersion)
+    && Boolean(catalog.historyCoverageWatermark)
+    ? 'prospective_complete' as const
+    : 'unknown' as const
+
+  const retrievalLinks = await ctx.db.query('studySessionRetrievalObjectives')
+    .withIndex('by_userId_and_studySessionId_and_order', q => q
+      .eq('userId', userId)
+      .eq('studySessionId', args.studySessionId))
+    .take(LEARN_V2_LEARNER_BRIEF_LIMITS.maxRetrievalLinksRead)
+
+  const watermark = sha256LearnDigest({
+    v: 2,
+    catalogRevision,
+    catalogWatermark: catalog?.historyCoverageWatermark ?? 'unknown',
+    catalogCompleteness: catalog?.historyCompleteness ?? 'unknown',
+    voidRev: learningVoid?.revision ?? null,
+    activeBlueprintRevisionId: learningVoid?.activeBlueprintRevisionId ?? null,
+    bpRev: blueprintRevision?.recordRevision ?? null,
+    bpStatus: blueprintRevision?.status ?? null,
+    planRev: studyPlanRevision?.recordRevision ?? null,
+    planStatus: studyPlanRevision?.status ?? null,
+    activeStudyPlanRevisionId: studyPlan?.activeRevisionId ?? null,
+    sessionRev: studySession?.revision ?? null,
+    retrievalLinks: retrievalLinks.map(link => ({
+      id: link._id,
+      objectiveId: link.objectiveId,
+      order: link.order,
+      selectionMode: link.selectionMode ?? null,
+      priorDeliveryExposureId: link.priorDeliveryExposureId ?? null,
+    })),
+    primarySources: pinObjectiveSources(primaryObjectiveSourcesRaw),
+    retrievalSources: pinObjectiveSources(retrievalObjectiveSourcesRaw),
+    ancestorMasteryPins,
+    primaryMastery: primaryMastery.record
+      ? {
+          state: primaryMastery.record.state,
+          rev: primaryMastery.record.recordRevision ?? 0,
+          readinessAttemptId: primaryMastery.record.readinessAttemptId ?? null,
+          remediationAttemptId: primaryMastery.record.remediationAttemptId ?? null,
+        }
+      : null,
+    retrievalMastery: retrievalMastery.record
+      ? {
+          state: retrievalMastery.record.state,
+          rev: retrievalMastery.record.recordRevision ?? 0,
+        }
+      : null,
+    latestPrimaryAttemptId: latestPrimaryAttempt[0]?._id ?? null,
+    latestPrimaryAttemptAt: latestPrimaryAttempt[0]?.attemptedAt ?? null,
+    latestRetrievalAttemptId: latestRetrievalAttempt[0]?._id ?? null,
+    latestRetrievalAttemptAt: latestRetrievalAttempt[0]?.attemptedAt ?? null,
+    recentResponses: recentVoidResponses
+      .filter(r => r.scopeKind === 'v2' && r.blueprintRevisionId === args.blueprintRevisionId)
+      .map(r => ({
+        id: r._id,
+        acceptedAt: r.acceptedAt,
+        bodyAvailability: r.bodyAvailability,
+        evidenceStatus: r.evidenceStatus,
+        currentEligibility: r.currentEligibility,
+        invalidatedAt: r.invalidatedAt ?? null,
+      })),
+    scopedExposures,
+    ambiguityExposures,
+    threadPin,
+  })
+
+  return {
+    catalogRevision,
+    historyCoverageWatermark: watermark,
+    catalogHistoryStatus,
+  }
+}
+
+function extractCanonicalResponseText(payload: NonNullable<Awaited<ReturnType<typeof retainedResponsePayload>>>): string {
+  switch (payload.kind) {
+    case 'text':
+      return payload.text
+    case 'keyed':
+      return payload.keys.join(', ')
+    case 'numeric':
+      return `${payload.value} ${payload.unit}`.trim()
+    case 'ordered':
+      return payload.entries.join(' -> ')
+    case 'source_comparison':
+      return payload.comparison
+  }
+}
+
+function parseCriterionOutcomesFromJson(raw: string | undefined): Array<{ key: string, awarded: boolean }> {
+  if (!raw) return []
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const out: Array<{ key: string, awarded: boolean }> = []
+    for (const item of parsed) {
+      if (
+        item
+        && typeof item === 'object'
+        && typeof (item as { key?: unknown }).key === 'string'
+        && typeof (item as { awarded?: unknown }).awarded === 'boolean'
+      ) {
+        out.push({ key: (item as { key: string }).key, awarded: (item as { awarded: boolean }).awarded })
+      }
+    }
+    return out
+  }
+  catch {
+    return []
+  }
+}
+
+function parseStringArrayJson(raw: string | undefined): string[] | null {
+  if (!raw) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed) || parsed.some(item => typeof item !== 'string')) return null
+    return parsed as string[]
+  }
+  catch {
+    return null
+  }
+}
+
+function getPublicObjectiveCriteriaOrder(objective: Doc<'learnObjectives'>): string[] {
+  if (!objective.assessmentContract || typeof objective.assessmentContract === 'string') return []
+  return objective.assessmentContract.criteria.map(c => c.key)
+}
+
+function filterAndOrderCriteria(
+  outcomes: ReadonlyArray<{ key: string, awarded: boolean }>,
+  pinnedOrder: readonly string[],
+  restrictToPinned: boolean,
+): Array<{ key: string, awarded: boolean }> {
+  const byKey = new Map<string, boolean>()
+  const validOutcomes: Array<{ key: string, awarded: boolean }> = []
+  for (const item of outcomes) {
+    if (!CRITERION_KEY_PATTERN.test(item.key)) continue
+    if (!byKey.has(item.key)) {
+      byKey.set(item.key, item.awarded)
+      validOutcomes.push(item)
+    }
+  }
+  if (pinnedOrder.length === 0) {
+    return restrictToPinned ? [] : validOutcomes.slice(0, 8)
+  }
+  const ordered: Array<{ key: string, awarded: boolean }> = []
+  const seen = new Set<string>()
+  for (const key of pinnedOrder) {
+    if (!byKey.has(key) || seen.has(key)) continue
+    seen.add(key)
+    ordered.push({ key, awarded: byKey.get(key)! })
+  }
+  if (!restrictToPinned) {
+    for (const item of validOutcomes) {
+      if (seen.has(item.key)) continue
+      seen.add(item.key)
+      ordered.push(item)
+    }
+  }
+  return ordered.slice(0, 8)
+}
+
+function mapAttemptKindToObservationStage(
+  kind: Doc<'masteryAttempts'>['kind'] | undefined,
+): BuildLearnerBriefInput['observations'][number]['stage'] {
+  switch (kind) {
+    case 'calibration':
+      return 'calibration'
+    case 'retained_transfer':
+      return 'retained_transfer'
+    case 'measurement_cold':
+      return 'measurement_cold'
+    case 'measurement_delayed':
+      return 'measurement_delayed'
+    default:
+      return 'application'
+  }
+}
+
+function mapOpportunityPurposeToObservationStage(
+  purposeKind: Doc<'learnAssessmentOpportunities'>['purpose']['kind'],
+): BuildLearnerBriefInput['observations'][number]['stage'] {
+  switch (purposeKind) {
+    case 'calibration':
+      return 'calibration'
+    case 'retained_transfer':
+      return 'retained_transfer'
+    case 'measurement_cold':
+      return 'measurement_cold'
+    case 'measurement_delayed':
+      return 'measurement_delayed'
+    default:
+      return 'application'
+  }
+}
+
+async function readPriorInstructionalExcerpts(
+  ctx: DatabaseCtx,
+  userId: string,
+  sessionContentId: Id<'sessionContent'>,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+  objectiveId: Id<'learnObjectives'>,
+  includeCausalPrompt: boolean,
+): Promise<{
+  content: Doc<'sessionContent'> | null
+  contentDigest: string | null
+  causalPrompt: { text: string, sourceDigest: string } | null
+  priorExplanation: { text: string, sourceDigest: string } | null
+  priorWorkedExample: { text: string, sourceDigest: string } | null
+  instructionalCaseIds: string[]
+}> {
+  const content = await ctx.db.get(sessionContentId)
+  if (
+    !content
+    || content.userId !== userId
+    || content.blueprintRevisionId !== blueprintRevisionId
+    || content.objectiveId !== objectiveId
+    || (content.status !== 'published' && content.status !== 'superseded')
+    || content.assessmentPurpose !== undefined
+  ) {
+    return {
+      content: null,
+      contentDigest: null,
+      causalPrompt: null,
+      priorExplanation: null,
+      priorWorkedExample: null,
+      instructionalCaseIds: [],
+    }
+  }
+
+  const blocks = await ctx.db.query('sessionContentBlocks')
+    .withIndex('by_userId_and_sessionContentId_and_order', q => q
+      .eq('userId', userId)
+      .eq('sessionContentId', content._id))
+    .take(16)
+
+  let causalPrompt: { text: string, sourceDigest: string } | null = null
+  let priorExplanation: { text: string, sourceDigest: string } | null = null
+  let priorWorkedExample: { text: string, sourceDigest: string } | null = null
+  const instructionalCaseIds: string[] = []
+
+  for (const block of blocks) {
+    if (block.caseAlias) instructionalCaseIds.push(block.caseAlias)
+    const text = block.content?.trim()
+    if (!text) continue
+    if (
+      includeCausalPrompt
+      && !causalPrompt
+      && (block.kind === 'independent_application' || block.kind === 'transfer_challenge' || block.surfaceRole === 'independent_application_prompt')
+    ) {
+      causalPrompt = { text, sourceDigest: sha256LearnDigest(text) }
+    }
+    if (!priorExplanation && (block.kind === 'explanation' || block.surfaceRole === 'explanation_body')) {
+      priorExplanation = { text, sourceDigest: sha256LearnDigest(text) }
+    }
+    if (!priorWorkedExample && (block.kind === 'worked_example' || block.surfaceRole === 'worked_example_body')) {
+      priorWorkedExample = { text, sourceDigest: sha256LearnDigest(text) }
+    }
+  }
+
+  return {
+    content,
+    contentDigest: computeLearnerBriefContentDigest(content),
+    causalPrompt,
+    priorExplanation,
+    priorWorkedExample,
+    instructionalCaseIds,
+  }
+}
+
+type ResolvedRemediationContext =
+  | {
+    ok: true
+    basisAttempt: Doc<'masteryAttempts'>
+    basisSubmission: Doc<'learnResponses'> | null
+    priorContent: Doc<'sessionContent'> | null
+    priorContentDigest: string | null
+    isMeasurementBasis: boolean
+    remediationInput: NonNullable<BuildLearnerBriefInput['remediation']>
+    causalCase: { caseId: string, digest: string, exposedAt: number, usageClass: 'instructional' } | null
+  }
+  | {
+    ok: false
+    errorCode: 'remediation_context_unavailable' | 'stale_brief_input'
+    message: string
+  }
+
+async function resolveRemediationContextForOwner(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: {
+    learningVoidId: Id<'learningVoids'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    studySession: Doc<'studySessions'>
+    primaryObjective: Doc<'learnObjectives'>
+    primaryMasteryRecord: Doc<'masteryRecords'> | null
+    explicitBasisAttemptId?: Id<'masteryAttempts'>
+  },
+): Promise<ResolvedRemediationContext> {
+  const basisAttemptId = args.explicitBasisAttemptId
+    ?? args.studySession.basisAttemptId
+    ?? args.primaryMasteryRecord?.remediationAttemptId
+    ?? args.primaryMasteryRecord?.remedialCause?.attemptId
+
+  if (!basisAttemptId) {
+    return {
+      ok: false,
+      errorCode: 'remediation_context_unavailable',
+      message: 'No authoritative scored remedial basis attempt is pinned',
+    }
+  }
+
+  const basisAttempt = await ctx.db.get(basisAttemptId)
+  if (
+    !basisAttempt
+    || basisAttempt.userId !== userId
+    || basisAttempt.objectiveId !== args.primaryObjective._id
+    || (basisAttempt.blueprintRevisionId !== undefined && basisAttempt.blueprintRevisionId !== args.blueprintRevisionId)
+  ) {
+    return {
+      ok: false,
+      errorCode: 'remediation_context_unavailable',
+      message: 'Remedial basis attempt is missing or outside scoped objective',
+    }
+  }
+
+  if (typeof basisAttempt.serverScorePercent !== 'number') {
+    return {
+      ok: false,
+      errorCode: 'remediation_context_unavailable',
+      message: 'Remedial basis attempt is not server-scored',
+    }
+  }
+
+  if (
+    (basisAttempt.masteryTransitionV2 !== undefined
+      && !REMEDIATION_TRANSITION_V2_REASONS.has(basisAttempt.masteryTransitionV2.reason))
+    || (basisAttempt.masteryTransitionReason !== undefined
+      && !REMEDIATION_TRANSITION_V2_REASONS.has(basisAttempt.masteryTransitionReason))
+  ) {
+    return {
+      ok: false,
+      errorCode: 'remediation_context_unavailable',
+      message: 'Basis attempt transition preserved mastery or did not request remediation',
+    }
+  }
+
+  // Check if a later unassisted qualifying outcome already resolved this failure.
+  if (await hasLaterResolvingOutcomeForOwner(ctx, userId, args.blueprintRevisionId, args.primaryObjective._id, basisAttempt._id)) {
+    return {
+      ok: false,
+      errorCode: 'stale_brief_input',
+      message: 'Unstarted remediation is obsolete because a later qualifying pass resolved this objective',
+    }
+  }
+
+  const basisSubmission = basisAttempt.submissionId ? await ctx.db.get(basisAttempt.submissionId) : null
+  if (basisSubmission) {
+    if (
+      basisSubmission.userId !== userId
+      || basisSubmission.scopeKind !== 'v2'
+      || basisSubmission.learningVoidId !== args.learningVoidId
+      || basisSubmission.blueprintRevisionId !== args.blueprintRevisionId
+      || basisSubmission.objectiveId !== args.primaryObjective._id
+      || effectiveResponseValidityStatus(basisSubmission) !== 'valid'
+      || basisSubmission.evidenceStatus !== 'available'
+      || basisSubmission.invalidatedAt !== undefined
+    ) {
+      return {
+        ok: false,
+        errorCode: 'remediation_context_unavailable',
+        message: 'Remedial basis submission is invalid, foreign, invalidated, or unavailable',
+      }
+    }
+  }
+  else if (basisAttempt.submissionId !== undefined) {
+    return {
+      ok: false,
+      errorCode: 'remediation_context_unavailable',
+      message: 'Remedial basis submission is missing',
+    }
+  }
+
+  const basisOpportunityId = basisSubmission && 'assessmentOpportunityId' in basisSubmission
+    ? basisSubmission.assessmentOpportunityId
+    : basisAttempt.assessmentOpportunityId
+  const basisOpportunity = basisOpportunityId ? await ctx.db.get(basisOpportunityId) : null
+  if (basisOpportunityId) {
+    if (
+      !basisOpportunity
+      || basisOpportunity.userId !== userId
+      || basisOpportunity.learningVoidId !== args.learningVoidId
+      || basisOpportunity.blueprintRevisionId !== args.blueprintRevisionId
+      || basisOpportunity.objectiveId !== args.primaryObjective._id
+    ) {
+      return {
+        ok: false,
+        errorCode: 'remediation_context_unavailable',
+        message: 'Remedial basis opportunity is missing, foreign, or outside scoped objective',
+      }
+    }
+    if (basisOpportunity.phase !== 'scored_fail') {
+      return {
+        ok: false,
+        errorCode: 'remediation_context_unavailable',
+        message: 'Remedial basis opportunity does not have a valid scored failure outcome',
+      }
+    }
+  }
+
+  // Detect reserved Measurement Item origin through the single unified detector.
+  const { isMeasurement: isMeasurementBasis, caseRow: basisCase } = await isMeasurementBoundAttemptOrOpportunity(
+    ctx,
+    userId,
+    {
+      attempt: basisAttempt,
+      submission: basisSubmission,
+      opportunity: basisOpportunity,
+    },
+  )
+
+  // Resolve structured remedial cause (typed remedialCause preferred, falling back to scored execution/attempt fields).
+  const pinnedExecutionId = basisAttempt.scoringExecutionId ?? basisAttempt.measurementStorage?.executionId
+  let validatedExecution: Doc<'learnScoringExecutions'> | null = null
+  if (pinnedExecutionId) {
+    const exec = await ctx.db.get(pinnedExecutionId)
+    if (
+      exec
+      && exec.userId === userId
+      && exec.outcome === 'validated'
+      && exec.verdict !== undefined
+      && (!basisSubmission || exec.submissionId === basisSubmission._id)
+      && (exec.authoritativeAttemptId === undefined || exec.authoritativeAttemptId === basisAttempt._id)
+    ) {
+      validatedExecution = exec
+    }
+  }
+  else if (basisSubmission) {
+    const scoringExecutions = await ctx.db.query('learnScoringExecutions')
+      .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', basisSubmission._id))
+      .take(4)
+    validatedExecution = scoringExecutions.find(e =>
+      e.outcome === 'validated'
+      && e.verdict !== undefined
+      && (e.authoritativeAttemptId === undefined || e.authoritativeAttemptId === basisAttempt._id),
+    ) ?? null
+  }
+
+  const publicCriteriaOrder = getPublicObjectiveCriteriaOrder(args.primaryObjective)
+  const storedCause = basisAttempt.remedialCause
+    ?? (args.primaryMasteryRecord?.remedialCause?.attemptId === basisAttempt._id
+      ? args.primaryMasteryRecord.remedialCause
+      : undefined)
+
+  const requestsRemediation = Boolean(
+    storedCause
+    || basisAttempt.masteryStateAfter === 'needs_review'
+    || basisAttempt.serverScorePercent < LEARN_V2_MASTERY_THRESHOLD,
+  )
+  if (!requestsRemediation) {
+    return {
+      ok: false,
+      errorCode: 'remediation_context_unavailable',
+      message: 'Basis attempt did not request remediation under the pinned transition policy',
+    }
+  }
+
+  const rawCriterionResults = validatedExecution?.verdict?.criterionResults
+    ?? parseCriterionOutcomesFromJson(basisAttempt.criterionResultsJson)
+  const rawFailedKeys = storedCause?.failedCriterionKeys
+    ?? rawCriterionResults.filter(c => !c.awarded).map(c => c.key)
+
+  let rawTags: string[]
+  if (storedCause?.misconceptionTags !== undefined) {
+    rawTags = storedCause.misconceptionTags
+  }
+  else if (validatedExecution?.verdict?.misconceptionTags !== undefined) {
+    rawTags = validatedExecution.verdict.misconceptionTags
+  }
+  else if (basisAttempt.misconceptionTagsJson !== undefined) {
+    const parsedTags = parseStringArrayJson(basisAttempt.misconceptionTagsJson)
+    if (parsedTags === null) {
+      return {
+        ok: false,
+        errorCode: 'remediation_context_unavailable',
+        message: 'Remedial basis contains malformed misconceptionTagsJson',
+      }
+    }
+    rawTags = parsedTags
+  }
+  else {
+    rawTags = []
+  }
+
+  // Reject unknown taxonomy versions or tags outside the allowlist.
+  const taxonomyVersion = basisAttempt.misconceptionTaxonomyVersion ?? ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION
+  if (taxonomyVersion !== ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION) {
+    return {
+      ok: false,
+      errorCode: 'remediation_context_unavailable',
+      message: 'Remedial basis uses an unsupported misconception taxonomy version',
+    }
+  }
+  if (rawTags.some(tag => !ALLOWED_MISCONCEPTION_TAG_SET.has(tag))) {
+    return {
+      ok: false,
+      errorCode: 'remediation_context_unavailable',
+      message: 'Remedial basis contains an unrecognized misconception tag',
+    }
+  }
+
+  // For measurement bases, strip any private measurement criterion keys not present in the public objective contract.
+  const publicCriteriaSet = new Set(publicCriteriaOrder)
+  const safeFailedCriterionKeys = isMeasurementBasis
+    ? [...new Set(rawFailedKeys)].filter(key => publicCriteriaSet.has(key))
+    : [...new Set(rawFailedKeys)].filter(key => CRITERION_KEY_PATTERN.test(key))
+  const uniqueTags = [...new Set(rawTags)]
+
+  if (safeFailedCriterionKeys.length === 0 && uniqueTags.length === 0) {
+    return {
+      ok: false,
+      errorCode: 'remediation_context_unavailable',
+      message: 'No safe capability-level failed criterion or allowlisted error tag is available',
+    }
+  }
+
+  if (!storedCause && basisSubmission && basisSubmission.assistanceSnapshot.state === 'unknown') {
+    return {
+      ok: false,
+      errorCode: 'remediation_context_unavailable',
+      message: 'Remedial basis Phase C submission has unknown assistance without an authoritative remedial cause',
+    }
+  }
+  const assisted = storedCause
+    ? storedCause.assisted
+    : basisSubmission
+      ? basisSubmission.assistanceSnapshot.state === 'assisted'
+      : Boolean(basisAttempt.usedHint || basisAttempt.usedReveal)
+  const inferredKind: MasteryRemedialCause['kind'] = storedCause?.kind ?? (
+    basisAttempt.kind === 'calibration'
+      ? 'calibration_nonqualifying'
+      : basisAttempt.kind === 'retained_transfer' || basisAttempt.kind === 'measurement_delayed'
+        ? (assisted ? 'assisted_application_failure' : 'eligible_delayed_failure')
+        : (assisted ? 'assisted_application_failure' : 'unassisted_application_failure')
+  )
+
+  const remedialCause: MasteryRemedialCause = {
+    version: LEARN_V2_REMEDIAL_CAUSE_VERSION,
+    kind: inferredKind,
+    attemptId: basisAttempt._id,
+    ...(basisOpportunity ? { assessmentOpportunityId: basisOpportunity._id } : {}),
+    ...(basisSubmission ? { submissionId: basisSubmission._id } : {}),
+    scorePercent: basisAttempt.serverScorePercent,
+    assisted,
+    failedCriterionKeys: safeFailedCriterionKeys.slice(0, 8),
+    ...(uniqueTags.length > 0 ? { misconceptionTags: uniqueTags.slice(0, 8) } : {}),
+    recordedAt: storedCause?.recordedAt ?? basisSubmission?.acceptedAt ?? basisAttempt.attemptedAt,
+  }
+
+  // Resolve prior instructional teaching pin & safe excerpts (NEVER from a Measurement Item).
+  const storedPriorPin = basisAttempt.priorInstructionPin
+    ?? args.primaryMasteryRecord?.priorInstructionPin
+    ?? null
+  const priorContentId = storedPriorPin?.sessionContentId
+    ?? (!isMeasurementBasis ? basisAttempt.sessionContentId : undefined)
+
+  let priorContent: Doc<'sessionContent'> | null = null
+  let priorContentDigest: string | null = null
+  let causalPrompt: { text: string, sourceDigest: string } | null = null
+  let priorExplanation: { text: string, sourceDigest: string } | null = null
+  let priorWorkedExample: { text: string, sourceDigest: string } | null = null
+
+  if (priorContentId) {
+    const prior = await readPriorInstructionalExcerpts(
+      ctx,
+      userId,
+      priorContentId,
+      args.blueprintRevisionId,
+      args.primaryObjective._id,
+      !isMeasurementBasis,
+    )
+    priorContent = prior.content
+    priorContentDigest = prior.contentDigest
+    causalPrompt = isMeasurementBasis ? null : prior.causalPrompt
+    priorExplanation = prior.priorExplanation
+    priorWorkedExample = prior.priorWorkedExample
+  }
+
+  // Canonical learner answer excerpt ONLY for authorized, unpurged, non-measurement instructional causes.
+  let causalAnswer: { text: string, sourceDigest: string } | null = null
+  if (!isMeasurementBasis && basisSubmission) {
+    const canonicalBody = await retainedResponsePayload(ctx, userId, basisSubmission)
+    if (canonicalBody) {
+      const text = extractCanonicalResponseText(canonicalBody).trim()
+      if (text) {
+        causalAnswer = {
+          text,
+          sourceDigest: basisSubmission.payloadDigest,
+        }
+      }
+    }
+  }
+
+  const effectivePriorPin: MasteryPriorInstructionPin | null = priorContent
+    ? (storedPriorPin && storedPriorPin.sessionContentId === priorContent._id
+        ? storedPriorPin
+        : {
+            version: LEARN_V2_PRIOR_INSTRUCTION_PIN_VERSION,
+            studySessionId: priorContent.studySessionId,
+            sessionContentId: priorContent._id,
+            contentRevision: priorContent.revision,
+            blueprintRevisionId: args.blueprintRevisionId,
+            objectiveId: args.primaryObjective._id,
+            ...(basisCase && !isMeasurementBasis && basisCase.usageClass === 'instructional'
+              ? { applicationCaseRef: basisCase.caseKey }
+              : {}),
+            pinnedAt: priorContent.publishedAt ?? priorContent.createdAt,
+          })
+    : null
+
+  const causalCase = !isMeasurementBasis && basisCase && basisCase.usageClass === 'instructional' && basisCase.reservedAt === undefined
+    ? {
+        caseId: basisCase.caseKey,
+        digest: sha256LearnDigest({ caseKey: basisCase.caseKey, scenarioFingerprint: basisCase.scenarioFingerprint }),
+        exposedAt: basisSubmission?.acceptedAt ?? basisAttempt.attemptedAt,
+        usageClass: 'instructional' as const,
+      }
+    : null
+
+  const scorerVersion = basisAttempt.scorerVersion
+    ?? (validatedExecution?.scoringBinding.kind === 'model'
+      ? validatedExecution.scoringBinding.scorerVersion
+      : validatedExecution?.scoringBinding.engineVersion)
+    ?? 'learn-v2.scorer.v1'
+
+  return {
+    ok: true,
+    basisAttempt,
+    basisSubmission,
+    priorContent,
+    priorContentDigest,
+    isMeasurementBasis,
+    causalCase,
+    remediationInput: {
+      basisIdentity: basisSubmission ? String(basisSubmission._id) : String(basisAttempt._id),
+      cause: remedialCause,
+      pinnedRubricCriterionOrder: publicCriteriaOrder,
+      taxonomyVersion,
+      scorerVersion,
+      priorInstructionPin: effectivePriorPin,
+      priorContentDigest,
+      priorTeachingMoveRef: priorContent?.generatorVersion ?? 'learn-v2.teaching-move.v1',
+      isMeasurementBasis,
+      criterionRevealsReservedSolution: false,
+      excerpts: {
+        causalAnswer,
+        causalPrompt,
+        priorExplanation,
+        priorWorkedExample,
+      },
+    },
+  }
+}
+
+async function readBriefObservationsForOwner(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: {
+    learningVoidId: Id<'learningVoids'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    primaryObjective: Doc<'learnObjectives'>
+    retrievalObjective: Doc<'learnObjectives'> | null
+    basisAttempt: Doc<'masteryAttempts'> | null
+    basisSubmission: Doc<'learnResponses'> | null
+    basisIsMeasurement: boolean
+  },
+): Promise<{
+  observations: BuildLearnerBriefInput['observations'][number][]
+  observationSubmissionIds: Id<'learnResponses'>[]
+  windowLimitedHint: boolean
+}> {
+  const limitPerTarget = LEARN_V2_LEARNER_BRIEF_LIMITS.maxResponseMetadataInspectionPerTarget
+  const primaryCriteriaOrder = getPublicObjectiveCriteriaOrder(args.primaryObjective)
+  const retrievalCriteriaOrder = args.retrievalObjective ? getPublicObjectiveCriteriaOrder(args.retrievalObjective) : []
+
+  const [primaryAttemptsRaw, retrievalAttemptsRaw, voidResponsesRaw] = await Promise.all([
+    ctx.db.query('masteryAttempts')
+      .withIndex('by_userId_blueprintRevisionId_objectiveId_attemptedAt', q => q
+        .eq('userId', userId)
+        .eq('blueprintRevisionId', args.blueprintRevisionId)
+        .eq('objectiveId', args.primaryObjective._id))
+      .order('desc')
+      .take(limitPerTarget + 1),
+    args.retrievalObjective && args.retrievalObjective._id !== args.primaryObjective._id
+      ? ctx.db.query('masteryAttempts')
+          .withIndex('by_userId_blueprintRevisionId_objectiveId_attemptedAt', q => q
+            .eq('userId', userId)
+            .eq('blueprintRevisionId', args.blueprintRevisionId)
+            .eq('objectiveId', args.retrievalObjective!._id))
+          .order('desc')
+          .take(limitPerTarget + 1)
+      : Promise.resolve([]),
+    ctx.db.query('learnResponses')
+      .withIndex('by_userId_and_learningVoidId', q => q
+        .eq('userId', userId)
+        .eq('learningVoidId', args.learningVoidId))
+      .order('desc')
+      .take(MAX_VOID_RESPONSES_SCAN + 1),
+  ])
+
+  const voidResponsesOverflow = voidResponsesRaw.length > MAX_VOID_RESPONSES_SCAN
+  const voidResponses = voidResponsesOverflow ? voidResponsesRaw.slice(0, MAX_VOID_RESPONSES_SCAN) : voidResponsesRaw
+  let windowLimitedHint = primaryAttemptsRaw.length > limitPerTarget
+    || retrievalAttemptsRaw.length > limitPerTarget
+    || voidResponsesOverflow
+  const primaryAttempts = primaryAttemptsRaw.slice(0, limitPerTarget)
+  const retrievalAttempts = retrievalAttemptsRaw.slice(0, limitPerTarget)
+
+  const observations: BuildLearnerBriefInput['observations'][number][] = []
+  const trackedSubmissionIds = new Set<Id<'learnResponses'>>()
+  const basisIdentity = args.basisSubmission
+    ? String(args.basisSubmission._id)
+    : (args.basisAttempt ? String(args.basisAttempt._id) : null)
+
+  const pushAttemptObservation = async (
+    attempt: Doc<'masteryAttempts'>,
+    targetRole: 'primary' | 'retrieval',
+    criteriaOrder: readonly string[],
+    isBasis: boolean,
+    forceMeasurement = false,
+  ) => {
+    const linkedResponse = attempt.submissionId ? await ctx.db.get(attempt.submissionId) : null
+    const validLinked = linkedResponse
+      && linkedResponse.userId === userId
+      && linkedResponse.scopeKind === 'v2'
+      && linkedResponse.blueprintRevisionId === args.blueprintRevisionId
+      && linkedResponse.evidenceStatus === 'available'
+      && linkedResponse.invalidatedAt === undefined
+      ? linkedResponse
+      : null
+    if (attempt.submissionId !== undefined && !validLinked) {
+      return
+    }
+    if (validLinked) trackedSubmissionIds.add(validLinked._id)
+
+    const stage = mapAttemptKindToObservationStage(attempt.kind)
+    const { isMeasurement: detectedMeasurement } = await isMeasurementBoundAttemptOrOpportunity(ctx, userId, {
+      attempt,
+      submission: validLinked,
+    })
+    const isMeasurement = Boolean(forceMeasurement) || detectedMeasurement
+    const rawCriteria = parseCriterionOutcomesFromJson(attempt.criterionResultsJson)
+    const criterionOutcomes = filterAndOrderCriteria(rawCriteria, criteriaOrder, isMeasurement)
+    const gradingStatus = typeof attempt.serverScorePercent === 'number' ? 'scored' as const : 'pending_score' as const
+    const validityStatus = validLinked ? effectiveResponseValidityStatus(validLinked) : 'unknown' as const
+    const assistanceAtSeal = validLinked
+      ? validLinked.assistanceSnapshot.state
+      : (attempt.usedHint === undefined || attempt.usedReveal === undefined
+          ? 'unknown' as const
+          : (attempt.usedHint || attempt.usedReveal ? 'assisted' as const : 'unassisted' as const))
+    const confidence = validLinked?.confidence ?? attempt.confidence ?? null
+
+    observations.push({
+      identity: validLinked ? String(validLinked._id) : String(attempt._id),
+      targetRole,
+      isRemedialBasis: isBasis,
+      isMeasurementObservation: isMeasurement,
+      stage,
+      acceptedAt: validLinked?.acceptedAt ?? attempt.attemptedAt,
+      gradingStatus,
+      validityStatus,
+      assistanceAtSeal,
+      criterionOutcomes,
+      confidence,
+    })
+  }
+
+  // Always include the explicit causal basis directly even if older than the newest 8 rows or 30-day window.
+  if (args.basisAttempt) {
+    await pushAttemptObservation(args.basisAttempt, 'primary', primaryCriteriaOrder, true, args.basisIsMeasurement)
+  }
+  for (const attempt of primaryAttempts) {
+    const id = attempt.submissionId ? String(attempt.submissionId) : String(attempt._id)
+    const isBasis = basisIdentity === id
+    await pushAttemptObservation(attempt, 'primary', primaryCriteriaOrder, isBasis, isBasis && args.basisIsMeasurement)
+  }
+  for (const attempt of retrievalAttempts) {
+    await pushAttemptObservation(attempt, 'retrieval', retrievalCriteriaOrder, false)
+  }
+
+  // Inspect at most 8 newest response metadata rows per target from canonical learnResponses
+  // (capturing ungraded formative slots and pending_score assessment submissions).
+  let primaryResponseCount = 0
+  let retrievalResponseCount = 0
+  for (const response of voidResponses) {
+    if (
+      response.scopeKind !== 'v2'
+      || response.blueprintRevisionId !== args.blueprintRevisionId
+      || response.evidenceStatus !== 'available'
+      || response.invalidatedAt !== undefined
+    ) {
+      continue
+    }
+
+    if ('responseSlotId' in response) {
+      const slot = await ctx.db.get(response.responseSlotId)
+      if (!slot || slot.userId !== userId || slot.scopeKind !== 'v2' || slot.stage === 'diagnostic') continue
+      const effectiveObjectiveId = slot.targetObjectiveId ?? response.objectiveId
+      const isSameObjectiveRetrievalSlot = Boolean(
+        args.retrievalObjective
+        && args.retrievalObjective._id === args.primaryObjective._id
+        && effectiveObjectiveId === args.primaryObjective._id
+        && (slot.stage === 'retrieval' || slot.targetRole === 'prior_objective'),
+      )
+
+      let targetRole: 'primary' | 'retrieval'
+      if (isSameObjectiveRetrievalSlot) {
+        if (retrievalResponseCount >= limitPerTarget) {
+          windowLimitedHint = true
+          continue
+        }
+        retrievalResponseCount++
+        targetRole = 'retrieval'
+      }
+      else if (args.retrievalObjective && args.retrievalObjective._id !== args.primaryObjective._id && effectiveObjectiveId === args.retrievalObjective._id) {
+        if (retrievalResponseCount >= limitPerTarget) {
+          windowLimitedHint = true
+          continue
+        }
+        retrievalResponseCount++
+        targetRole = 'retrieval'
+      }
+      else if (effectiveObjectiveId === args.primaryObjective._id) {
+        if (primaryResponseCount >= limitPerTarget) {
+          windowLimitedHint = true
+          continue
+        }
+        primaryResponseCount++
+        targetRole = 'primary'
+      }
+      else {
+        continue
+      }
+
+      trackedSubmissionIds.add(response._id)
+      observations.push({
+        identity: String(response._id),
+        targetRole,
+        isRemedialBasis: false,
+        stage: slot.stage,
+        acceptedAt: response.acceptedAt,
+        gradingStatus: 'ungraded_formative',
+        validityStatus: effectiveResponseValidityStatus(response),
+        assistanceAtSeal: response.assistanceSnapshot.state,
+        criterionOutcomes: [],
+        confidence: response.confidence ?? null,
+      })
+    }
+    else {
+      const opp = await ctx.db.get(response.assessmentOpportunityId)
+      if (!opp || opp.userId !== userId) continue
+      let targetRole: 'primary' | 'retrieval'
+      let criteriaOrder: readonly string[]
+      if (response.objectiveId === args.primaryObjective._id) {
+        if (primaryResponseCount >= limitPerTarget) {
+          windowLimitedHint = true
+          continue
+        }
+        primaryResponseCount++
+        targetRole = 'primary'
+        criteriaOrder = primaryCriteriaOrder
+      }
+      else if (args.retrievalObjective && response.objectiveId === args.retrievalObjective._id) {
+        if (retrievalResponseCount >= limitPerTarget) {
+          windowLimitedHint = true
+          continue
+        }
+        retrievalResponseCount++
+        targetRole = 'retrieval'
+        criteriaOrder = retrievalCriteriaOrder
+      }
+      else {
+        continue
+      }
+
+      trackedSubmissionIds.add(response._id)
+      const stage = mapOpportunityPurposeToObservationStage(opp.purpose.kind)
+      const attempt = opp.authoritativeAttemptId
+        ? await ctx.db.get(opp.authoritativeAttemptId)
+        : await ctx.db.query('masteryAttempts')
+            .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', response._id))
+            .first()
+      const ownedAttempt = attempt && attempt.userId === userId ? attempt : null
+      const { isMeasurement } = await isMeasurementBoundAttemptOrOpportunity(ctx, userId, {
+        attempt: ownedAttempt,
+        submission: response,
+        opportunity: opp,
+      })
+      const isBasis = basisIdentity === String(response._id)
+      if (ownedAttempt) {
+        await pushAttemptObservation(ownedAttempt, targetRole, criteriaOrder, isBasis, isMeasurement || (isBasis && args.basisIsMeasurement))
+        continue
+      }
+      observations.push({
+        identity: String(response._id),
+        targetRole,
+        isRemedialBasis: isBasis,
+        isMeasurementObservation: isMeasurement || (isBasis && args.basisIsMeasurement),
+        stage,
+        acceptedAt: response.acceptedAt,
+        gradingStatus: 'pending_score',
+        validityStatus: effectiveResponseValidityStatus(response),
+        assistanceAtSeal: response.assistanceSnapshot.state,
+        criterionOutcomes: [],
+        confidence: response.confidence ?? null,
+      })
+    }
+  }
+
+  return {
+    observations,
+    observationSubmissionIds: [...trackedSubmissionIds].sort((a, b) => binaryIdCompare(String(a), String(b))),
+    windowLimitedHint,
+  }
+}
+
+async function readInstructionalCaseHistoryForOwner(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: {
+    learningVoidId: Id<'learningVoids'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    causalCase: { caseId: string, digest: string, exposedAt: number, usageClass: 'instructional' } | null
+  },
+): Promise<NonNullable<BuildLearnerBriefInput['caseHistory']>[number][]> {
+  const history: NonNullable<BuildLearnerBriefInput['caseHistory']>[number][] = []
+  if (args.causalCase) {
+    history.push({
+      caseId: args.causalCase.caseId,
+      digest: args.causalCase.digest,
+      role: 'causal_failed',
+      exposedAt: args.causalCase.exposedAt,
+      usageClass: 'instructional',
+    })
+  }
+
+  // Read bounded admitted exposures (granted, acknowledged, known) in this Void and resolve
+  // only deduplicated strictly instructional (non-reserved) cases sorted by serverTime desc, _id asc.
+  const [grantedExposures, ackExposures, knownExposures] = await Promise.all([
+    ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_learningVoidId_and_status', q => q
+        .eq('userId', userId)
+        .eq('learningVoidId', args.learningVoidId)
+        .eq('status', 'granted'))
+      .order('desc')
+      .take(24),
+    ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_learningVoidId_and_status', q => q
+        .eq('userId', userId)
+        .eq('learningVoidId', args.learningVoidId)
+        .eq('status', 'acknowledged'))
+      .order('desc')
+      .take(24),
+    ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_learningVoidId_and_status', q => q
+        .eq('userId', userId)
+        .eq('learningVoidId', args.learningVoidId)
+        .eq('status', 'known'))
+      .order('desc')
+      .take(24),
+  ])
+
+  const exposures = [...grantedExposures, ...ackExposures, ...knownExposures]
+    .filter(exp =>
+      exp.blueprintRevisionId === args.blueprintRevisionId
+      && exp.policyVersion !== 'learn-v2.personal-export.v1'
+      && (exp.purpose === 'teaching' || exp.purpose === 'practice')
+      && exp.caseId !== undefined,
+    )
+    .sort((a, b) => b.serverTime - a.serverTime || binaryIdCompare(String(a._id), String(b._id)))
+
+  const seenCaseKeys = new Set<string>(args.causalCase ? [args.causalCase.caseId] : [])
+  let addedInstructional = 0
+  for (const exp of exposures) {
+    if (addedInstructional >= LEARN_V2_LEARNER_BRIEF_LIMITS.maxRecentInstructionalCases) break
+    const caseRow = await ctx.db.get(exp.caseId!)
+    if (
+      !caseRow
+      || caseRow.userId !== userId
+      || caseRow.usageClass !== 'instructional'
+      || caseRow.reservedAt !== undefined
+      || seenCaseKeys.has(caseRow.caseKey)
+    ) {
+      continue
+    }
+    seenCaseKeys.add(caseRow.caseKey)
+    history.push({
+      caseId: caseRow.caseKey,
+      digest: sha256LearnDigest({ caseKey: caseRow.caseKey, scenarioFingerprint: caseRow.scenarioFingerprint }),
+      role: 'recent_instructional',
+      exposedAt: exp.serverTime,
+      usageClass: 'instructional',
+    })
+    addedInstructional++
+  }
+
+  return history
+}
+
+export type AssembleLearnerBriefArgs = {
+  learningVoidId: Id<'learningVoids'>
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>
+  studyPlanRevisionId: Id<'studyPlanRevisions'>
+  studySessionId: Id<'studySessions'>
+  generationJobId?: Id<'learnJobs'>
+  purpose: LearnV2TeachingPurpose
+  followUpReason: LearnV2FollowUpReason
+  basisAttemptId?: Id<'masteryAttempts'>
+  originatingThreadId?: Id<'learningThreads'>
+  originatingActivityId?: Id<'learningThreadActivities'>
+  asOfUtcMs: number
+  generatorVersion: string
+  schemaVersion: string
+  promptVersion: string
+  verifierVersion: string
+  providerModel: string
+  teachingEpochPin?: LearnTeachingExecutionRef
+  maxBriefUtf8Bytes?: number
+  now?: number
+}
+
+export type AssembleLearnerBriefResult =
+  | {
+    status: 'failed'
+    reasonCode: LearnV2GenerationFailureReason
+    message: string
+  }
+  | {
+    status: 'assembled'
+    built: Extract<BuildLearnerBriefResult, { ok: true }>
+    snapshotInput: RecordLearnerBriefSnapshotInput
+    primarySources: AuthorizedObjectiveSource[]
+    retrievalSources: AuthorizedObjectiveSource[]
+    assessmentContract: LearnGenerationProviderPayload['assessmentContract']
+    retrievalResolution: ResolvedRetrievalTargetForOwner
+  }
+
+function buildPublicAssessmentContract(
+  objective: Doc<'learnObjectives'>,
+): LearnGenerationProviderPayload['assessmentContract'] | null {
+  if (!objective.assessmentContract || typeof objective.assessmentContract === 'string') return null
+  const criteriaKeys = objective.assessmentContract.criteria.map(c => c.key).slice(0, 8)
+  if (criteriaKeys.length === 0) return null
+  return {
+    version: objective.assessmentContract.version,
+    kind: objective.assessmentContract.kind,
+    responseFormat: objective.assessmentContract.responseFormat,
+    instructions: objective.assessmentContract.instructions,
+    passingScorePercent: objective.assessmentContract.passingScorePercent,
+    criteriaKeys,
+  }
+}
+
+/**
+ * Full bounded owner-scoped assembly of a Learner Brief and its strictly non-prose
+ * snapshot + dependency manifest from authoritative Convex tables.
+ */
+export async function assembleLearnerBriefForOwner(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: AssembleLearnerBriefArgs,
+): Promise<AssembleLearnerBriefResult> {
+  const now = args.now ?? args.asOfUtcMs
+  const learningVoid = await requireOwnedVoid(ctx, userId, args.learningVoidId)
+  const blueprintRevision = await requireScopedBlueprintRevision(
+    ctx,
+    userId,
+    learningVoid._id,
+    args.blueprintRevisionId,
+    'Learner Brief assembly',
+  )
+  const studyPlanRevision = await requireScopedStudyPlanRevision(
+    ctx,
+    userId,
+    learningVoid._id,
+    args.studyPlanRevisionId,
+    blueprintRevision._id,
+    'Learner Brief assembly',
+  )
+  const studySession = await getLearnSession(ctx, args.studySessionId)
+  if (!studySession || studySession.userId !== userId || studySession.studyPlanRevisionId !== studyPlanRevision._id) {
+    throw new Error('Learner Brief assembly study session does not belong to the scoped study plan revision')
+  }
+  const primaryObjective = await ctx.db.get(studySession.primaryObjectiveId)
+  if (
+    !primaryObjective
+    || primaryObjective.userId !== userId
+    || primaryObjective.blueprintRevisionId !== blueprintRevision._id
+  ) {
+    throw new Error('Learner Brief assembly primary objective does not belong to the scoped blueprint revision')
+  }
+
+  // Verify live authority state before assembly so freeze never persists an immediately-stale Brief or retrieval link.
+  if (!await isBriefAuthorityLiveForOwner(ctx, userId, {
+    learningVoid,
+    blueprintRevision,
+    studyPlanRevision,
+    studySession,
+  })) {
+    return {
+      status: 'failed',
+      reasonCode: 'stale_brief_input',
+      message: 'Scoped Learning Void, blueprint, study plan, or session authority is not active',
+    }
+  }
+
+  const assessmentContract = buildPublicAssessmentContract(primaryObjective)
+  if (!assessmentContract) {
+    return {
+      status: 'failed',
+      reasonCode: 'candidate_invalid',
+      message: 'Primary objective is missing a structured v1 assessment contract',
+    }
+  }
+
+  // Validate single pinned originating thread & optional activity (never pick latest thread sharing Void/folder).
+  let originatingThread: Doc<'learningThreads'> | null = null
+  let originatingActivity: Doc<'learningThreadActivities'> | null = null
+  let activePreferences: Doc<'learningThreadPreferences'>[] = []
+  if (args.originatingThreadId) {
+    const thread = await ctx.db.get(args.originatingThreadId)
+    if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined || thread.lifecycle === 'ended' || thread.lifecycle === 'rollback') {
+      throw new Error('Learner Brief originating thread is not owned or not live')
+    }
+    if (thread.learningVoidId && thread.learningVoidId !== learningVoid._id) {
+      throw new Error('Learner Brief originating thread does not belong to the scoped Learning Void')
+    }
+    originatingThread = thread
+    const rawPrefs = await ctx.db.query('learningThreadPreferences')
+      .withIndex('by_userId_and_threadId_and_key', q => q.eq('userId', userId).eq('threadId', thread._id))
+      .take(LEARN_V2_LEARNER_BRIEF_LIMITS.maxPreferences + 1)
+    activePreferences = rawPrefs
+      .filter(pref => pref.state === 'active' && pref.value !== null && pref.value.trim().length > 0 && PREFERENCE_KEY_SET.has(pref.key))
+      .slice(0, LEARN_V2_LEARNER_BRIEF_LIMITS.maxPreferences)
+  }
+  if (args.originatingActivityId) {
+    if (!originatingThread) {
+      throw new Error('Learner Brief originatingActivityId requires a pinned originatingThreadId')
+    }
+    const activity = await ctx.db.get(args.originatingActivityId)
+    if (!activity || activity.userId !== userId || activity.threadId !== originatingThread._id) {
+      throw new Error('Learner Brief originating activity does not belong to the scoped originating thread')
+    }
+    originatingActivity = activity
+  }
+
+  // Resolve target-specific sources & retrieval target via bounded prior-delivery algorithm.
+  const retrievalResolution = await resolveRetrievalTargetForOwner(ctx, userId, {
+    learningVoidId: learningVoid._id,
+    blueprintRevisionId: blueprintRevision._id,
+    studyPlanRevisionId: studyPlanRevision._id,
+    studySessionId: studySession._id,
+  })
+  if (retrievalResolution.primarySourcesOverflow || retrievalResolution.retrievalSourcesOverflow) {
+    return {
+      status: 'failed',
+      reasonCode: 'generation_input_too_large',
+      message: 'Objective authorized sources exceed 64 ceiling',
+    }
+  }
+  if (retrievalResolution.primarySources.length === 0) {
+    return {
+      status: 'failed',
+      reasonCode: 'source_unavailable',
+      message: 'Primary objective has no live authorized source support',
+    }
+  }
+  if (retrievalResolution.selection.status === 'retrieval_evidence_unavailable') {
+    return {
+      status: 'failed',
+      reasonCode: 'retrieval_evidence_unavailable',
+      message: `Retrieval target evidence unavailable (${retrievalResolution.selection.reasonCode})`,
+    }
+  }
+
+  const retrievalObjectiveId = retrievalResolution.selection.status === 'selected'
+    ? ctx.db.normalizeId('learnObjectives', retrievalResolution.selection.objectiveId) ?? undefined
+    : undefined
+  const retrievalObjective = retrievalObjectiveId ? await ctx.db.get(retrievalObjectiveId) : null
+  const retrievalPriorExposureId = retrievalResolution.selection.status === 'selected'
+    ? ctx.db.normalizeId('learnAssessmentExposures', retrievalResolution.selection.priorDeliveryExposureId) ?? undefined
+    : undefined
+
+  // Prerequisites & readiness summary.
+  const prereqSummary = await readBriefPrerequisiteSummaryForOwner(ctx, userId, {
+    learningVoidId: learningVoid._id,
+    blueprintRevisionId: blueprintRevision._id,
+    studySessionId: studySession._id,
+    primaryObjectiveId: primaryObjective._id,
+  })
+  if (prereqSummary.objectivesOverflow || prereqSummary.edgesOverflow) {
+    return {
+      status: 'failed',
+      reasonCode: 'generation_input_too_large',
+      message: 'Blueprint prerequisite graph exceeds bounded objective/edge ceilings',
+    }
+  }
+
+  // Primary mastery record & calibration workload proof.
+  const primaryMasteryRecord = (await getScopedMasteryRecord(ctx, userId, blueprintRevision._id, primaryObjective._id)).record
+  const workloadRes = await readBriefCalibrationWorkloadForOwner(ctx, userId, {
+    blueprintRevision,
+    studyPlanRevision,
+    studySession,
+    primaryObjective,
+    primaryMasteryRecord,
+    primarySourcesAvailable: retrievalResolution.primarySources.length > 0,
+    asOfUtcMs: args.asOfUtcMs,
+    purpose: args.purpose,
+  })
+
+  // Scored authoritative remedial cause (when purpose === 'remediation').
+  let remediationRes: Extract<ResolvedRemediationContext, { ok: true }> | null = null
+  if (args.purpose === 'remediation') {
+    const resolved = await resolveRemediationContextForOwner(ctx, userId, {
+      learningVoidId: learningVoid._id,
+      blueprintRevisionId: blueprintRevision._id,
+      studySession,
+      primaryObjective,
+      primaryMasteryRecord,
+      explicitBasisAttemptId: args.basisAttemptId,
+    })
+    if (!resolved.ok) {
+      return {
+        status: 'failed',
+        reasonCode: resolved.errorCode,
+        message: resolved.message,
+      }
+    }
+    remediationRes = resolved
+  }
+
+  // Bounded observations (max 8 inspected per target + direct causal basis outside window).
+  const observationRes = await readBriefObservationsForOwner(ctx, userId, {
+    learningVoidId: learningVoid._id,
+    blueprintRevisionId: blueprintRevision._id,
+    primaryObjective,
+    retrievalObjective,
+    basisAttempt: remediationRes?.basisAttempt ?? null,
+    basisSubmission: remediationRes?.basisSubmission ?? null,
+    basisIsMeasurement: remediationRes?.isMeasurementBasis ?? false,
+  })
+
+  // Bounded instructional-only case history (reserved measurement cases strictly excluded).
+  const caseHistory = await readInstructionalCaseHistoryForOwner(ctx, userId, {
+    learningVoidId: learningVoid._id,
+    blueprintRevisionId: blueprintRevision._id,
+    causalCase: remediationRes?.causalCase ?? null,
+  })
+
+  // Combine unique authorized source snapshot IDs across primary + retrieval targets.
+  const combinedSourceMap = new Map<string, AuthorizedObjectiveSource>()
+  for (const s of [...retrievalResolution.primarySources, ...retrievalResolution.retrievalSources]) {
+    combinedSourceMap.set(String(s.snapshot._id), s)
+  }
+  if (combinedSourceMap.size > LEARN_V2_LEARNER_BRIEF_LIMITS.maxSources) {
+    return {
+      status: 'failed',
+      reasonCode: 'generation_input_too_large',
+      message: 'Combined primary and retrieval sources exceed 64 ceiling',
+    }
+  }
+  const allSourceSnapshotIds = [...combinedSourceMap.keys()].sort(binaryIdCompare)
+
+  const briefRetrievalTarget: BuildLearnerBriefInput['retrievalTarget'] = retrievalResolution.selection.status === 'selected'
+    ? {
+        status: 'selected',
+        selectionMode: retrievalResolution.selection.selectionMode,
+        objectiveId: retrievalResolution.selection.objectiveId,
+        title: retrievalResolution.selection.title,
+        capability: retrievalResolution.selection.capability,
+        depth: retrievalResolution.selection.depth,
+        priorDeliveryExposureId: retrievalResolution.selection.priorDeliveryExposureId,
+        priorDeliveredAt: retrievalResolution.selection.priorDeliveredAt,
+        sourceSnapshotIds: retrievalResolution.selection.sourceSnapshotIds,
+      }
+    : retrievalResolution.selection.status === 'not_applicable_no_prior_teaching'
+      ? { status: 'not_applicable_no_prior_teaching' }
+      : { status: 'retrieval_target_unknown', reasonCode: retrievalResolution.selection.reasonCode }
+
+  const briefInput: BuildLearnerBriefInput = {
+    asOfUtcMs: args.asOfUtcMs,
+    purpose: args.purpose,
+    followUpReason: args.followUpReason,
+    workload: workloadRes.workload,
+    goal: {
+      desiredOutcome: blueprintRevision.desiredOutcome ?? null,
+      voidTitle: learningVoid.title,
+      mode: blueprintRevision.mode ?? 'unknown',
+      desiredDepth: blueprintRevision.desiredDepth ?? 'unknown',
+      primaryObjective: {
+        objectiveId: String(primaryObjective._id),
+        title: primaryObjective.title,
+        capability: primaryObjective.capability ?? primaryObjective.title,
+        depth: primaryObjective.depth ?? 'working',
+      },
+      originatingThread: originatingThread
+        ? {
+            threadId: String(originatingThread._id),
+            threadRevision: originatingThread.revision,
+            intent: originatingThread.intent,
+            outcome: originatingThread.outcome ?? null,
+          }
+        : null,
+    },
+    prerequisites: prereqSummary.prerequisites,
+    observations: observationRes.observations,
+    windowLimitedHint: observationRes.windowLimitedHint,
+    retrievalTarget: briefRetrievalTarget,
+    remediation: remediationRes?.remediationInput ?? null,
+    preferences: originatingThread
+      ? {
+          originatingThreadId: String(originatingThread._id),
+          entries: activePreferences.map(pref => ({
+            key: pref.key as LearnV2PreferenceKey,
+            value: pref.value,
+            state: pref.state,
+            revision: pref.revision,
+          })),
+        }
+      : null,
+    caseHistory,
+    allSourceSnapshotIds,
+  }
+
+  const built = buildLearnerBrief(briefInput, { maxBriefUtf8Bytes: args.maxBriefUtf8Bytes })
+  if (!built.ok) {
+    return {
+      status: 'failed',
+      reasonCode: built.errorCode,
+      message: built.message,
+    }
+  }
+
+  // Compute scoped history watermark & execution digest pins.
+  const watermarkRes = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
+    learningVoidId: learningVoid._id,
+    blueprintRevisionId: blueprintRevision._id,
+    studyPlanRevisionId: studyPlanRevision._id,
+    studySessionId: studySession._id,
+    primaryObjectiveId: primaryObjective._id,
+    retrievalObjectiveId,
+    originatingThreadId: originatingThread?._id,
+  })
+
+  // Keep only the preferences that actually survived into built.brief (omitted/protected preferences are excluded).
+  const includedPrefKeys = new Set(built.brief.preferences.entries.map(e => e.key))
+  const preferencePins = activePreferences
+    .filter(pref => includedPrefKeys.has(pref.key as LearnV2PreferenceKey))
+    .sort((a, b) => binaryIdCompare(a.key, b.key))
+    .map(pref => ({
+      preferenceId: pref._id,
+      key: pref.key as LearnV2PreferenceKey,
+      revision: pref.revision,
+      valueDigest: computeLearnerBriefPreferenceDigest(pref),
+    }))
+
+  const sourceSnapshotPins = allSourceSnapshotIds.map((id) => {
+    const entry = combinedSourceMap.get(id)!
+    return {
+      sourceSnapshotId: entry.snapshot._id,
+      sourceSnapshotRevision: entry.snapshot.revision,
+      sourceRecordRevision: entry.snapshot.recordRevision ?? 1,
+      excerptId: entry.excerpt._id,
+      excerptDigest: entry.excerptDigest,
+    }
+  })
+
+  const priorContentPins = remediationRes?.priorContent && remediationRes.priorContentDigest
+    ? [{
+        sessionContentId: remediationRes.priorContent._id,
+        contentRevision: remediationRes.priorContent.revision,
+        contentDigest: remediationRes.priorContentDigest,
+      }]
+    : []
+
+  const toRangePin = (excerpt: LearnLearnerBrief['excerpts'][keyof LearnLearnerBrief['excerpts']]) =>
+    excerpt
+      ? {
+          startCodeUnit: excerpt.startCodeUnit,
+          endCodeUnit: excerpt.endCodeUnit,
+          sourceDigest: excerpt.sourceDigest,
+          truncated: excerpt.truncated,
+        }
+      : undefined
+
+  const goalRange = built.brief.goal.desiredOutcome.status === 'explicit' && blueprintRevision.desiredOutcome?.trim()
+    ? {
+        startCodeUnit: 0,
+        endCodeUnit: built.brief.goal.desiredOutcome.excerpt.length,
+        sourceDigest: sha256LearnDigest(blueprintRevision.desiredOutcome.trim()),
+        truncated: built.brief.goal.desiredOutcome.truncated,
+      }
+    : undefined
+
+  const selectedIdentitySet = new Set(built.selectedObservationIdentities)
+  const selectedObservationSubmissionIds = observationRes.observationSubmissionIds
+    .filter(id => selectedIdentitySet.has(String(id)))
+    .slice(0, LEARN_TEACHING_BRIEF_STORAGE_LIMITS.maxObservations)
+
+  const selectedPins: Doc<'learnLearnerBriefSnapshots'>['selectedPins'] = {
+    sourceSnapshotPins,
+    observationSubmissionIds: selectedObservationSubmissionIds,
+    priorContentPins,
+    preferencePins,
+    ...(built.brief.excerpts.causalAnswer ? { causalAnswerRange: toRangePin(built.brief.excerpts.causalAnswer) } : {}),
+    ...(built.brief.excerpts.causalPrompt ? { causalPromptRange: toRangePin(built.brief.excerpts.causalPrompt) } : {}),
+    ...(built.brief.excerpts.priorExplanation ? { priorExplanationRange: toRangePin(built.brief.excerpts.priorExplanation) } : {}),
+    ...(built.brief.excerpts.priorWorkedExample ? { priorWorkedExampleRange: toRangePin(built.brief.excerpts.priorWorkedExample) } : {}),
+    ...(goalRange ? { goalRange } : {}),
+    omissions: built.brief.omissions.slice(0, LEARN_TEACHING_BRIEF_STORAGE_LIMITS.maxOmissions),
+  }
+
+  const snapshotInput = deriveFrozenBriefSnapshotInput(
+    userId,
+    built,
+    {
+      learningVoidId: learningVoid._id,
+      blueprintRevisionId: blueprintRevision._id,
+      studyPlanRevisionId: studyPlanRevision._id,
+      studySessionId: studySession._id,
+      primaryObjectiveId: primaryObjective._id,
+      generationJobId: args.generationJobId,
+      asOfUtcMs: args.asOfUtcMs,
+      purpose: built.brief.purpose,
+      followUpReason: built.brief.followUpReason,
+      workload: built.brief.workload.treatment,
+      effectiveScheduledMinutes: built.brief.workload.effectiveScheduledMinutes,
+      calibrationProofAttemptId: workloadRes.calibrationProofAttemptId,
+      calibrationPolicyVersion: LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
+      retrievalStatus: built.brief.retrievalTarget.status,
+      retrievalObjectiveId,
+      retrievalPriorExposureId,
+      retrievalMarker: built.brief.retrievalTarget.status === 'not_applicable_no_prior_teaching'
+        ? built.brief.retrievalTarget.marker
+        : undefined,
+      basisAttemptId: remediationRes?.basisAttempt._id,
+      basisSubmissionId: remediationRes?.basisSubmission?._id,
+      remediationRepairStrategy: built.brief.remediationDirective?.repairStrategy,
+      staleContext: built.brief.remediationDirective?.staleContext ?? false,
+      measurementContextWithheld: built.brief.remediationDirective?.measurementContextWithheld ?? false,
+      originatingThreadId: originatingThread?._id,
+      originatingThreadRevision: originatingThread?.revision,
+      originatingActivityId: originatingActivity?._id,
+      catalogRevision: watermarkRes.catalogRevision,
+      historyCoverageWatermark: watermarkRes.historyCoverageWatermark,
+      selectedPins,
+      teachingEpochPin: args.teachingEpochPin,
+      now,
+    },
+    {
+      sourceManifestDigest: sha256LearnDigest({
+        primary: retrievalResolution.primarySources.map(s => ({ id: s.snapshot._id, rev: s.snapshot.recordRevision ?? 1, digest: s.excerptDigest })),
+        retrieval: retrievalResolution.retrievalSources.map(s => ({ id: s.snapshot._id, rev: s.snapshot.recordRevision ?? 1, digest: s.excerptDigest })),
+      }),
+      primaryObjectiveDigest: sha256LearnDigest({
+        id: primaryObjective._id,
+        title: primaryObjective.title,
+        capability: primaryObjective.capability ?? null,
+        depth: primaryObjective.depth ?? 'working',
+      }),
+      retrievalObjectiveDigest: retrievalObjective
+        ? sha256LearnDigest({
+            id: retrievalObjective._id,
+            title: retrievalObjective.title,
+            capability: retrievalObjective.capability ?? null,
+            depth: retrievalObjective.depth ?? 'working',
+          })
+        : null,
+      assessmentContractDigest: sha256LearnDigest(primaryObjective.assessmentContract),
+      voidRevision: learningVoid.revision,
+      blueprintRecordRevision: blueprintRevision.recordRevision,
+      planRecordRevision: studyPlanRevision.recordRevision ?? 1,
+      sessionRevision: studySession.revision,
+      responseVersionPinsDigest: sha256LearnDigest({
+        observations: built.brief.recentObservations,
+        basisAttemptId: remediationRes?.basisAttempt._id ?? null,
+        basisSubmissionId: remediationRes?.basisSubmission?._id ?? null,
+      }),
+      readinessProofDigest: prereqSummary.readinessProofDigest,
+      calibrationProofDigest: workloadRes.calibrationProofDigest,
+      preferenceRevisionDigest: sha256LearnDigest(preferencePins),
+      catalogRevision: watermarkRes.catalogRevision,
+      historyCoverageWatermark: watermarkRes.historyCoverageWatermark,
+      treatmentEpochDigest: args.teachingEpochPin?.digest ?? null,
+      generatorVersion: args.generatorVersion,
+      schemaVersion: args.schemaVersion,
+      promptVersion: args.promptVersion,
+      verifierVersion: args.verifierVersion,
+      providerModel: args.providerModel,
+    },
+  )
+
+  return {
+    status: 'assembled',
+    built,
+    snapshotInput,
+    primarySources: retrievalResolution.primarySources,
+    retrievalSources: retrievalResolution.retrievalSources,
+    assessmentContract,
+    retrievalResolution,
+  }
+}
+
+export type FreezeAssembledBriefResult =
+  | {
+    status: 'failed'
+    reasonCode: LearnV2GenerationFailureReason
+    message: string
+  }
+  | {
+    status: 'frozen'
+    briefSnapshotId: Id<'learnLearnerBriefSnapshots'>
+    dependencyCount: number
+    persistedRetrievalLinkId: Id<'studySessionRetrievalObjectives'> | null
+    built: Extract<BuildLearnerBriefResult, { ok: true }>
+    snapshotInput: RecordLearnerBriefSnapshotInput
+    primarySources: AuthorizedObjectiveSource[]
+    retrievalSources: AuthorizedObjectiveSource[]
+    assessmentContract: LearnGenerationProviderPayload['assessmentContract']
+  }
+
+/**
+ * Transactional owner-scoped freeze: persists the selected retrieval link (if absent
+ * and a prior target was selected), assembles the bounded Brief, and freezes non-prose
+ * snapshot + normalized reverse-invalidation dependencies once.
+ */
+export async function freezeAssembledLearnerBriefForOwner(
+  ctx: MutationCtx,
+  userId: string,
+  args: AssembleLearnerBriefArgs,
+): Promise<FreezeAssembledBriefResult> {
+  // Pure read-only assembly first so failed freezes write ZERO studySessionRetrievalObjectives rows.
+  const precheck = await assembleLearnerBriefForOwner(ctx, userId, args)
+  if (precheck.status !== 'assembled') return precheck
+
+  let persistedRetrievalLinkId = precheck.retrievalResolution.persistedLinkId
+  let assembled = precheck
+  if (precheck.retrievalResolution.selection.status === 'selected' && precheck.retrievalResolution.selection.shouldPersistLink) {
+    const persistedRetrieval = await selectAndPersistRetrievalTargetForOwner(ctx, userId, {
+      learningVoidId: args.learningVoidId,
+      blueprintRevisionId: args.blueprintRevisionId,
+      studyPlanRevisionId: args.studyPlanRevisionId,
+      studySessionId: args.studySessionId,
+    })
+    persistedRetrievalLinkId = persistedRetrieval.persistedLinkId
+    // Re-assemble after persisting the link so watermark and executionInputDigest pin the exact stored link.
+    const postPersist = await assembleLearnerBriefForOwner(ctx, userId, args)
+    if (postPersist.status !== 'assembled') return postPersist
+    assembled = postPersist
+  }
+
+  const recorded = await recordLearnerBriefSnapshot(ctx, assembled.snapshotInput)
+  return {
+    status: 'frozen',
+    briefSnapshotId: recorded.briefSnapshotId,
+    dependencyCount: recorded.dependencyCount,
+    persistedRetrievalLinkId,
+    built: assembled.built,
+    snapshotInput: assembled.snapshotInput,
+    primarySources: assembled.primarySources,
+    retrievalSources: assembled.retrievalSources,
+    assessmentContract: assembled.assessmentContract,
+  }
+}
+
+/**
+ * Default-off Phase D gated entrypoint for selecting/persisting the retrieval target
+ * and freezing a complete bounded Learner Brief for a generation job.
+ */
+export async function freezeLearnerBriefForSessionJob(
+  ctx: MutationCtx,
+  userId: string,
+  args: AssembleLearnerBriefArgs & { flow: 'today' | 'canvas' },
+): Promise<PhaseDTeachingUnavailable | FreezeAssembledBriefResult> {
+  const gate = resolvePhaseDTeachingGate(args.flow)
+  if (gate.status !== 'enabled') return gate
+  return await freezeAssembledLearnerBriefForOwner(ctx, userId, args)
+}
+
+export type ReconstructFrozenBriefResult =
+  | {
+    status: 'stale'
+    reasonCodes: string[]
+    message: string
+  }
+  | {
+    status: 'blocked'
+    reasonCode: 'generation_input_too_large' | 'protected_payload_blocked' | 'retrieval_evidence_unavailable' | 'source_unavailable' | 'candidate_invalid'
+    message: string
+  }
+  | {
+    status: 'ready'
+    brief: LearnLearnerBrief
+    briefDigest: string
+    payload: LearnGenerationProviderPayload
+    envelope: LearnGenerationPromptEnvelope
+    requestBytes: number
+    providerRequestDigest: string
+    totalSourceExcerptChars: number
+  }
+
+/**
+ * Reconstructs ONLY exact permitted canonical text for a previously frozen Learner Brief
+ * snapshot without ever rebuilding the Brief from new history. Asserts live authority,
+ * catalogRevision, historyCoverageWatermark, non-obsolete remediation, intact dependencies,
+ * exact canonical briefDigest match, and generation-specific payload admission.
+ */
+export async function reconstructFrozenLearnerBriefPayloadForOwner(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: {
+    briefSnapshotId: Id<'learnLearnerBriefSnapshots'>
+    generatorVersion: string
+    schemaVersion: string
+    promptVersion: string
+    verifierVersion: string
+    providerModel: string
+    nowUtcMs?: number
+    transientFolderExcerpts?: {
+      primary?: ReadonlyMap<string, string>
+      retrieval?: ReadonlyMap<string, string>
+    }
+    maxBriefUtf8Bytes?: number
+    maxRequestBytes?: number
+  },
+): Promise<ReconstructFrozenBriefResult> {
+  const snapshot = await ctx.db.get(args.briefSnapshotId)
+  if (!snapshot || snapshot.userId !== userId) {
+    throw new Error('Learner Brief snapshot is not owned by the authenticated user')
+  }
+
+  // Step 1: Assert live authority, catalog revision, scoped history watermark, obsolete remediation & dependencies.
+  const watermarkRes = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
+    learningVoidId: snapshot.learningVoidId,
+    blueprintRevisionId: snapshot.blueprintRevisionId,
+    studyPlanRevisionId: snapshot.studyPlanRevisionId,
+    studySessionId: snapshot.studySessionId,
+    primaryObjectiveId: snapshot.primaryObjectiveId,
+    retrievalObjectiveId: snapshot.retrievalObjectiveId,
+    originatingThreadId: snapshot.originatingThreadId,
+  })
+  const freshness = await assertLearnerBriefCurrent(ctx, userId, snapshot._id, {
+    catalogRevision: watermarkRes.catalogRevision,
+    historyCoverageWatermark: watermarkRes.historyCoverageWatermark,
+    nowUtcMs: args.nowUtcMs ?? Date.now(),
+  })
+  if (freshness.status !== 'current') {
+    return {
+      status: 'stale',
+      reasonCodes: freshness.reasonCodes,
+      message: `Frozen Learner Brief is stale: ${freshness.reasonCodes.join(', ')}`,
+    }
+  }
+
+  // Step 2: Re-verify every frozen excerpt range against canonical tables (never read prose copies from snapshots/jobs).
+  if (snapshot.measurementContextWithheld) {
+    if (snapshot.selectedPins.causalAnswerRange || snapshot.selectedPins.causalPromptRange) {
+      return {
+        status: 'stale',
+        reasonCodes: ['snapshot_invalidated'],
+        message: 'Measurement-withheld Brief snapshot cannot carry causal answer or prompt ranges',
+      }
+    }
+  }
+
+  if (snapshot.selectedPins.causalAnswerRange) {
+    if (!snapshot.basisSubmissionId) {
+      return {
+        status: 'stale',
+        reasonCodes: ['response_dependency_purged'],
+        message: 'Causal answer range is missing its canonical basis submission reference',
+      }
+    }
+    const basisResponse = await ctx.db.get(snapshot.basisSubmissionId)
+    const canonicalBody = basisResponse ? await retainedResponsePayload(ctx, userId, basisResponse) : null
+    if (!basisResponse || !canonicalBody || basisResponse.payloadDigest !== snapshot.selectedPins.causalAnswerRange.sourceDigest) {
+      return {
+        status: 'stale',
+        reasonCodes: ['response_dependency_purged'],
+        message: 'Canonical causal response body is unavailable or no longer matches frozen digest',
+      }
+    }
+    const text = extractCanonicalResponseText(canonicalBody).trim()
+    const range = snapshot.selectedPins.causalAnswerRange
+    if (range.endCodeUnit > text.length || range.startCodeUnit < 0 || range.endCodeUnit <= range.startCodeUnit) {
+      return {
+        status: 'stale',
+        reasonCodes: ['response_dependency_purged'],
+        message: 'Canonical causal response text no longer matches frozen excerpt range',
+      }
+    }
+  }
+
+  if (snapshot.selectedPins.goalRange) {
+    const bp = await ctx.db.get(snapshot.blueprintRevisionId)
+    const desired = bp?.desiredOutcome?.trim() ?? ''
+    if (!desired || sha256LearnDigest(desired) !== snapshot.selectedPins.goalRange.sourceDigest) {
+      return {
+        status: 'stale',
+        reasonCodes: ['authority_changed'],
+        message: 'Canonical Blueprint desiredOutcome no longer matches frozen goal digest',
+      }
+    }
+  }
+
+  if (
+    snapshot.selectedPins.causalPromptRange
+    || snapshot.selectedPins.priorExplanationRange
+    || snapshot.selectedPins.priorWorkedExampleRange
+  ) {
+    const priorPin = snapshot.selectedPins.priorContentPins[0]
+    if (!priorPin) {
+      return {
+        status: 'stale',
+        reasonCodes: ['content_dependency_changed'],
+        message: 'Prior lesson excerpt range is missing its pinned prior sessionContent dependency',
+      }
+    }
+    const prior = await readPriorInstructionalExcerpts(
+      ctx,
+      userId,
+      priorPin.sessionContentId,
+      snapshot.blueprintRevisionId,
+      snapshot.primaryObjectiveId,
+      !snapshot.measurementContextWithheld,
+    )
+    if (!prior.content || prior.content.revision !== priorPin.contentRevision || prior.contentDigest !== priorPin.contentDigest) {
+      return {
+        status: 'stale',
+        reasonCodes: ['content_dependency_changed'],
+        message: 'Pinned prior sessionContent no longer matches frozen revision or digest',
+      }
+    }
+    const verifyBlockRange = (
+      range: { startCodeUnit: number, endCodeUnit: number, sourceDigest: string } | undefined,
+      block: { text: string, sourceDigest: string } | null,
+    ) => !range || (
+      block !== null
+      && block.sourceDigest === range.sourceDigest
+      && range.startCodeUnit >= 0
+      && range.endCodeUnit > range.startCodeUnit
+      && range.endCodeUnit <= block.text.length
+    )
+    if (
+      !verifyBlockRange(snapshot.selectedPins.causalPromptRange, prior.causalPrompt)
+      || !verifyBlockRange(snapshot.selectedPins.priorExplanationRange, prior.priorExplanation)
+      || !verifyBlockRange(snapshot.selectedPins.priorWorkedExampleRange, prior.priorWorkedExample)
+    ) {
+      return {
+        status: 'stale',
+        reasonCodes: ['content_dependency_changed'],
+        message: 'Canonical prior lesson block text no longer matches frozen excerpt range or digest',
+      }
+    }
+  }
+
+  // Step 3: Reconstruct the Brief deterministically at the frozen asOfUtcMs and verify exact briefDigest match.
+  const reconstructed = await assembleLearnerBriefForOwner(ctx, userId, {
+    learningVoidId: snapshot.learningVoidId,
+    blueprintRevisionId: snapshot.blueprintRevisionId,
+    studyPlanRevisionId: snapshot.studyPlanRevisionId,
+    studySessionId: snapshot.studySessionId,
+    generationJobId: snapshot.generationJobId,
+    purpose: snapshot.purpose,
+    followUpReason: snapshot.followUpReason,
+    basisAttemptId: snapshot.basisAttemptId,
+    originatingThreadId: snapshot.originatingThreadId,
+    originatingActivityId: snapshot.originatingActivityId,
+    asOfUtcMs: snapshot.asOfUtcMs,
+    generatorVersion: args.generatorVersion,
+    schemaVersion: args.schemaVersion,
+    promptVersion: args.promptVersion,
+    verifierVersion: args.verifierVersion,
+    providerModel: args.providerModel,
+    teachingEpochPin: snapshot.teachingEpochPin,
+    maxBriefUtf8Bytes: args.maxBriefUtf8Bytes,
+    now: snapshot.createdAt,
+  })
+  if (reconstructed.status !== 'assembled') {
+    return {
+      status: 'stale',
+      reasonCodes: ['snapshot_invalidated'],
+      message: `Unable to reconstruct frozen Brief: ${reconstructed.message}`,
+    }
+  }
+
+  const reconstructedDigest = canonicalLearnerBriefDigest(reconstructed.built.brief)
+  if (reconstructedDigest !== snapshot.briefDigest) {
+    return {
+      status: 'stale',
+      reasonCodes: ['snapshot_invalidated'],
+      message: 'Reconstructed canonical Learner Brief digest does not match frozen briefDigest',
+    }
+  }
+  if (reconstructed.snapshotInput.executionInputDigest !== snapshot.executionInputDigest) {
+    return {
+      status: 'stale',
+      reasonCodes: ['snapshot_invalidated'],
+      message: 'Reconstructed executionInputDigest does not match frozen executionInputDigest',
+    }
+  }
+
+  // Verify every pinned source snapshot is still exactly accounted for.
+  const pinnedSourceMap = new Map(snapshot.selectedPins.sourceSnapshotPins.map(pin => [String(pin.sourceSnapshotId), pin]))
+  const buildSourceEnvelope = (
+    sources: ReadonlyArray<AuthorizedObjectiveSource>,
+    folderMap: ReadonlyMap<string, string> | undefined,
+    isRetrieval: boolean,
+  ): { ok: true, entries: LearnGenerationProviderPayload['primarySources'] } | { ok: false, code: 'retrieval_evidence_unavailable' | 'source_unavailable', message: string } => {
+    const entries: LearnGenerationProviderPayload['primarySources'] = []
+    for (const src of sources) {
+      const id = String(src.snapshot._id)
+      const pin = pinnedSourceMap.get(id)
+      if (!pin || pin.excerptDigest !== src.excerptDigest || pin.sourceRecordRevision !== (src.snapshot.recordRevision ?? 1)) {
+        return {
+          ok: false,
+          code: isRetrieval ? 'retrieval_evidence_unavailable' : 'source_unavailable',
+          message: `Source snapshot ${id} no longer matches frozen digest or revision`,
+        }
+      }
+      const alias = reconstructed.built.sourceAliases[id]
+      if (!alias) {
+        return {
+          ok: false,
+          code: isRetrieval ? 'retrieval_evidence_unavailable' : 'source_unavailable',
+          message: `Source snapshot ${id} is missing a deterministic alias`,
+        }
+      }
+      const excerptText = src.storedExcerpt?.trim() || folderMap?.get(alias)?.trim() || ''
+      if (!excerptText) {
+        return {
+          ok: false,
+          code: isRetrieval ? 'retrieval_evidence_unavailable' : 'source_unavailable',
+          message: `Missing authorized excerpt text for ${alias}`,
+        }
+      }
+      entries.push({
+        alias,
+        excerpt: excerptText,
+        excerptDigest: src.storedExcerpt ? src.excerptDigest : sha256LearnDigest(excerptText),
+      })
+    }
+    return { ok: true, entries }
+  }
+
+  const primaryEnvelope = buildSourceEnvelope(reconstructed.primarySources, args.transientFolderExcerpts?.primary, false)
+  if (!primaryEnvelope.ok) {
+    return { status: 'blocked', reasonCode: primaryEnvelope.code, message: primaryEnvelope.message }
+  }
+  const retrievalEnvelope = buildSourceEnvelope(reconstructed.retrievalSources, args.transientFolderExcerpts?.retrieval, true)
+  if (!retrievalEnvelope.ok) {
+    return { status: 'blocked', reasonCode: retrievalEnvelope.code, message: retrievalEnvelope.message }
+  }
+
+  // Step 4: Validate generation-specific provider payload & construct untrusted-data envelope.
+  const payloadDecision = buildLearnGenerationProviderPayload({
+    brief: reconstructed.built.brief,
+    primarySources: primaryEnvelope.entries,
+    retrievalSources: retrievalEnvelope.entries,
+    assessmentContract: reconstructed.assessmentContract,
+  }, { maxRequestBytes: args.maxRequestBytes })
+
+  if (!payloadDecision.allowed) {
+    return {
+      status: 'blocked',
+      reasonCode: payloadDecision.code,
+      message: payloadDecision.message,
+    }
+  }
+
+  if (snapshot.providerRequestDigest !== undefined && payloadDecision.providerRequestDigest !== snapshot.providerRequestDigest) {
+    return {
+      status: 'stale',
+      reasonCodes: ['source_dependency_changed'],
+      message: 'Reconstructed providerRequestDigest does not match previously pinned providerRequestDigest',
+    }
+  }
+
+  return {
+    status: 'ready',
+    brief: reconstructed.built.brief,
+    briefDigest: reconstructedDigest,
+    payload: payloadDecision.payload,
+    envelope: buildLearnGenerationPromptEnvelope(payloadDecision.payload),
+    requestBytes: payloadDecision.requestBytes,
+    providerRequestDigest: payloadDecision.providerRequestDigest,
+    totalSourceExcerptChars: payloadDecision.totalSourceExcerptChars,
+  }
+}
+
+/**
+ * Pins the final serialized `providerRequestDigest` on a current frozen Brief snapshot
+ * (and its generation job, if present) immediately before provider dispatch, after
+ * verifying the snapshot is still fresh.
+ */
+export async function pinBriefProviderRequestDigestForOwner(
+  ctx: MutationCtx,
+  userId: string,
+  args: {
+    briefSnapshotId: Id<'learnLearnerBriefSnapshots'>
+    providerRequestDigest: string
+    providerRequestBytes?: number
+    now?: number
+    nowUtcMs?: number
+  },
+): Promise<{ status: 'pinned', providerRequestDigest: string } | { status: 'stale', reasonCodes: string[] }> {
+  if (!SHA256_DIGEST_PATTERN.test(args.providerRequestDigest)) {
+    throw new Error('Invalid providerRequestDigest: expected sha256:<64 lowercase hex>')
+  }
+  if (
+    args.providerRequestBytes !== undefined
+    && (!Number.isInteger(args.providerRequestBytes)
+      || args.providerRequestBytes <= 0
+      || args.providerRequestBytes > LEARN_V2_LEARNER_BRIEF_LIMITS.maxSerializedRequestBytes)
+  ) {
+    throw new Error('Invalid providerRequestBytes')
+  }
+  const snapshot = await ctx.db.get(args.briefSnapshotId)
+  if (!snapshot || snapshot.userId !== userId) {
+    throw new Error('Learner Brief snapshot is not owned by the authenticated user')
+  }
+  if (snapshot.status !== 'frozen') {
+    return { status: 'stale', reasonCodes: ['snapshot_invalidated'] }
+  }
+  if (snapshot.providerRequestDigest !== undefined && snapshot.providerRequestDigest !== args.providerRequestDigest) {
+    return { status: 'stale', reasonCodes: ['snapshot_invalidated'] }
+  }
+  const nowUtcMs = args.nowUtcMs ?? args.now ?? Date.now()
+  const watermarkRes = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
+    learningVoidId: snapshot.learningVoidId,
+    blueprintRevisionId: snapshot.blueprintRevisionId,
+    studyPlanRevisionId: snapshot.studyPlanRevisionId,
+    studySessionId: snapshot.studySessionId,
+    primaryObjectiveId: snapshot.primaryObjectiveId,
+    retrievalObjectiveId: snapshot.retrievalObjectiveId,
+    originatingThreadId: snapshot.originatingThreadId,
+  })
+  const freshness = await assertLearnerBriefCurrent(ctx, userId, snapshot._id, {
+    catalogRevision: watermarkRes.catalogRevision,
+    historyCoverageWatermark: watermarkRes.historyCoverageWatermark,
+    nowUtcMs,
+  })
+  if (freshness.status !== 'current') {
+    return { status: 'stale', reasonCodes: freshness.reasonCodes }
+  }
+  // Idempotent no-op when already pinned with the exact same providerRequestDigest.
+  if (snapshot.providerRequestDigest === args.providerRequestDigest) {
+    return { status: 'pinned', providerRequestDigest: snapshot.providerRequestDigest }
+  }
+  const now = args.now ?? nowUtcMs
+  await ctx.db.patch(snapshot._id, {
+    providerRequestDigest: args.providerRequestDigest,
+    updatedAt: now,
+  })
+  if (snapshot.generationJobId) {
+    const job = await ctx.db.get(snapshot.generationJobId)
+    if (job && job.userId === userId) {
+      await ctx.db.patch(job._id, {
+        providerRequestDigest: args.providerRequestDigest,
+        ...(args.providerRequestBytes !== undefined ? { providerRequestBytes: args.providerRequestBytes } : {}),
+        updatedAt: now,
+      })
+    }
+  }
+  return { status: 'pinned', providerRequestDigest: args.providerRequestDigest }
 }
