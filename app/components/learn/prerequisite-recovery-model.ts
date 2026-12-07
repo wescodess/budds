@@ -3,6 +3,7 @@ import {
   LEARN_V2_PREREQUISITE_BLOCK_REASONS,
   LEARN_V2_PREREQUISITE_LIMITS,
   learnPrerequisiteAdmissionEnvelopeSchema,
+  learnPrerequisiteReadinessReadySchema,
   learnSessionAdmissionBlockSchema,
   type LearnPrerequisiteBlockReason,
 } from '#shared/learn-v2-prerequisites'
@@ -106,6 +107,8 @@ export interface PrerequisiteRecoveryHeaderInfo {
 
 export interface PrerequisiteRecoveryPayloadMetadata {
   header: PrerequisiteRecoveryHeaderInfo
+  estimatedMinutes: number | null
+  hideTimeGuidance: boolean
   reviewSourcesHref: string | null
   resumeHref: string | null
   studyTargets: Record<string, string | null>
@@ -438,7 +441,7 @@ export function formatSessionLockLine(
     : `${subject} opens after this.`
 }
 
-function formatHeaderInfo(options: {
+export function formatHeaderInfo(options: {
   host: PrerequisiteRecoveryHost
   sessionTitle: string | null
   voidTitle: string | null
@@ -466,20 +469,29 @@ function formatHeaderInfo(options: {
   }
 }
 
+function ownLookup<T>(map: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(map, key) ? map[key] : undefined
+}
+
+function createNullRecord<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>
+}
+
 function readStringMap(raw: unknown): Record<string, string> {
-  if (!isPlainRecord(raw)) return {}
-  const result: Record<string, string> = {}
-  for (const [key, value] of Object.entries(raw)) {
-    const cleaned = sanitizePrerequisiteLearnerText(value, MAX_TITLE_LENGTH)
+  const result = createNullRecord<string>()
+  if (!isPlainRecord(raw)) return result
+  for (const key of Object.keys(raw)) {
+    const cleaned = sanitizePrerequisiteLearnerText(raw[key], MAX_TITLE_LENGTH)
     if (cleaned) result[key] = cleaned
   }
   return result
 }
 
 function readHrefMap(raw: unknown): Record<string, string | null> {
-  if (!isPlainRecord(raw)) return {}
-  const result: Record<string, string | null> = {}
-  for (const [key, value] of Object.entries(raw)) {
+  const result = createNullRecord<string | null>()
+  if (!isPlainRecord(raw)) return result
+  for (const key of Object.keys(raw)) {
+    const value = raw[key]
     if (typeof value === 'string') {
       result[key] = safePrerequisiteRecoveryHref(value)
     }
@@ -491,6 +503,16 @@ function readHrefMap(raw: unknown): Record<string, string | null> {
     }
   }
   return result
+}
+
+function mergeNullRecords<T>(...sources: Array<Record<string, T>>): Record<string, T> {
+  const merged = createNullRecord<T>()
+  for (const source of sources) {
+    for (const key of Object.keys(source)) {
+      merged[key] = source[key]!
+    }
+  }
+  return merged
 }
 
 export function extractPayloadMetadata(
@@ -510,16 +532,22 @@ export function extractPayloadMetadata(
   },
 ): PrerequisiteRecoveryPayloadMetadata {
   const record = isPlainRecord(payload) ? payload : null
+  const objectiveRecord = record && isPlainRecord(record.objective) ? record.objective : null
+  const threadRecord = record && isPlainRecord(record.thread) ? record.thread : null
 
   const sessionTitle = sanitizePrerequisiteLearnerText(
-    overrides?.sessionTitle ?? record?.sessionTitle ?? record?.objectiveTitle,
+    overrides?.sessionTitle
+    ?? record?.sessionTitle
+    ?? record?.objectiveTitle
+    ?? objectiveRecord?.title
+    ?? threadRecord?.outcome,
     MAX_TITLE_LENGTH,
   )
   const voidTitle = sanitizePrerequisiteLearnerText(
     overrides?.voidTitle ?? record?.voidTitle ?? record?.workspaceTitle,
     MAX_TITLE_LENGTH,
   )
-  const rawMinutes = overrides?.estimatedMinutes ?? record?.estimatedMinutes
+  const rawMinutes = overrides?.estimatedMinutes ?? record?.estimatedMinutes ?? objectiveRecord?.estimatedMinutes
   const estimatedMinutes = typeof rawMinutes === 'number' && Number.isFinite(rawMinutes) && rawMinutes > 0
     ? Math.round(rawMinutes)
     : null
@@ -532,18 +560,18 @@ export function extractPayloadMetadata(
     overrides?.resumeHref ?? record?.resumeHref,
   )
 
-  const studyTargets: Record<string, string | null> = {
-    ...readHrefMap(record?.studyTargets),
-    ...readHrefMap(overrides?.studyTargets),
-  }
-  const objectiveTitles: Record<string, string> = {
-    ...readStringMap(record?.objectiveTitles),
-    ...readStringMap(overrides?.objectiveTitles),
-  }
-  const throughTitles: Record<string, string> = {
-    ...readStringMap(record?.throughTitles),
-    ...readStringMap(overrides?.throughTitles),
-  }
+  const studyTargets = mergeNullRecords(
+    readHrefMap(record?.studyTargets),
+    readHrefMap(overrides?.studyTargets),
+  )
+  const objectiveTitles = mergeNullRecords(
+    readStringMap(record?.objectiveTitles),
+    readStringMap(overrides?.objectiveTitles),
+  )
+  const throughTitles = mergeNullRecords(
+    readStringMap(record?.throughTitles),
+    readStringMap(overrides?.throughTitles),
+  )
 
   const candidateController = overrides?.skipAheadCheck ?? record?.skipAheadCheck
   const skipAheadCheck = isAuthorizedSkipAheadController(candidateController)
@@ -574,6 +602,8 @@ export function extractPayloadMetadata(
       estimatedMinutes,
       hideTimeGuidance,
     }),
+    estimatedMinutes,
+    hideTimeGuidance,
     reviewSourcesHref,
     resumeHref,
     studyTargets,
@@ -608,25 +638,32 @@ function normalizeBlockerList(
     skipAheadCheck: PrerequisiteSkipAheadController | null
   },
 ): PrerequisiteRecoveryBlockerItem[] {
-  // Preserve exact server order and enforce D5 bound; never re-sort client-side.
-  const bounded = rawList.slice(0, MAX_BLOCKERS)
-  const needsIndexedFallback = bounded.length > 1
+  // Preserve exact server order, deduplicate by objectiveId, and enforce D5 bound; never re-sort client-side.
+  const seen = new Set<string>()
+  const deduped: RawBlockerInput[] = []
+  for (const entry of rawList) {
+    if (seen.has(entry.objectiveId)) continue
+    seen.add(entry.objectiveId)
+    deduped.push(entry)
+    if (deduped.length >= MAX_BLOCKERS) break
+  }
+  const needsIndexedFallback = deduped.length > 1
 
-  return bounded.map((entry, index) => {
+  return deduped.map((entry, index) => {
     const title = sanitizeObjectiveTitle(
-      entry.title ?? options.metadata.objectiveTitles[entry.objectiveId],
+      entry.title ?? ownLookup(options.metadata.objectiveTitles, entry.objectiveId),
       entry.objectiveId,
       needsIndexedFallback ? index : undefined,
     )
     const throughTitle = sanitizePrerequisiteLearnerText(
-      entry.throughTitle ?? options.metadata.throughTitles[entry.objectiveId],
+      entry.throughTitle ?? ownLookup(options.metadata.throughTitles, entry.objectiveId),
       MAX_TITLE_LENGTH,
     )
     const isSourceLoss = entry.reason === 'evidence_unavailable'
     const studyHref = isSourceLoss
       ? null
       : (safePrerequisiteRecoveryHref(entry.studyHref)
-        ?? options.metadata.studyTargets[entry.objectiveId]
+        ?? ownLookup(options.metadata.studyTargets, entry.objectiveId)
         ?? null)
     const reviewSourcesHref = isSourceLoss
       ? (safePrerequisiteRecoveryHref(entry.reviewSourcesHref) ?? options.metadata.reviewSourcesHref)
@@ -660,8 +697,9 @@ function normalizeBlockerList(
 
 function extractRawBlockersArray(value: unknown): RawBlockerInput[] | null {
   if (!Array.isArray(value) || value.length === 0) return null
+  const seen = new Set<string>()
   const items: RawBlockerInput[] = []
-  for (const entry of value.slice(0, MAX_BLOCKERS)) {
+  for (const entry of value) {
     if (!isPlainRecord(entry)) return null
     const objectiveId = typeof entry.objectiveId === 'string' && entry.objectiveId.trim().length > 0
       ? entry.objectiveId.trim()
@@ -673,6 +711,8 @@ function extractRawBlockersArray(value: unknown): RawBlockerInput[] | null {
       ? (entry.reason as LearnPrerequisiteBlockReason)
       : null
     if (!objectiveId || !state || !reason) return null
+    if (seen.has(objectiveId)) continue
+    seen.add(objectiveId)
     items.push({
       objectiveId,
       state,
@@ -682,8 +722,88 @@ function extractRawBlockersArray(value: unknown): RawBlockerInput[] | null {
       studyHref: entry.studyHref ?? entry.href,
       reviewSourcesHref: entry.reviewSourcesHref ?? entry.sourcesHref,
     })
+    if (items.length >= MAX_BLOCKERS) break
   }
   return items.length > 0 ? items : null
+}
+
+function unwrapCandidateBlock(payload: Record<string, unknown>): unknown {
+  let current: unknown = payload
+  for (let depth = 0; depth < 3; depth++) {
+    if (!isPlainRecord(current)) return current
+    if (isPlainRecord(current.data)) {
+      current = current.data
+      continue
+    }
+    if (isPlainRecord(current.readiness)) {
+      current = current.readiness
+      continue
+    }
+    if (isPlainRecord(current.admission)) {
+      current = current.admission
+      continue
+    }
+    if (isPlainRecord(current.block)) {
+      current = current.block
+      continue
+    }
+    if (isPlainRecord(current.result)) {
+      current = current.result
+      continue
+    }
+    break
+  }
+  return current
+}
+
+function pickD5AdmissionBlockFields(candidate: Record<string, unknown>): Record<string, unknown> | null {
+  if (candidate.status !== 'blocked' || typeof candidate.code !== 'string') return null
+  const base = {
+    status: candidate.status,
+    code: candidate.code,
+    predicateVersion: candidate.predicateVersion,
+    studySessionId: candidate.studySessionId,
+    blueprintRevisionId: candidate.blueprintRevisionId,
+    blockingPrerequisites: candidate.blockingPrerequisites,
+    canRetryGeneration: candidate.canRetryGeneration,
+  }
+  switch (candidate.code) {
+    case 'prerequisites_not_ready':
+      return base
+    case 'prerequisite_graph_invalid':
+      return { ...base, graphReasonCodes: candidate.graphReasonCodes }
+    case 'compact_workload_invalid':
+      return { ...base, reasonCodes: candidate.reasonCodes }
+    case 'stale_brief_input':
+      return { ...base, staleReasonCodes: candidate.staleReasonCodes }
+    case 'admission_authority_invalid':
+      return { ...base, authorityReasonCodes: candidate.authorityReasonCodes }
+    default:
+      return null
+  }
+}
+
+function pickD5ReadyFields(candidate: Record<string, unknown>): Record<string, unknown> | null {
+  if (candidate.status !== 'ready') return null
+  return {
+    status: candidate.status,
+    predicateVersion: candidate.predicateVersion,
+    studySessionId: candidate.studySessionId,
+    blueprintRevisionId: candidate.blueprintRevisionId,
+    primaryObjectiveId: candidate.primaryObjectiveId,
+    ancestorObjectiveIds: candidate.ancestorObjectiveIds,
+    observedAncestors: candidate.observedAncestors,
+    sourceSnapshotIds: candidate.sourceSnapshotIds,
+  }
+}
+
+const EXPLICIT_READY_ALLOWED_KEYS = new Set(['status', 'readySummary', 'readinessReady'])
+
+function isExplicitMinimalReadyEnvelope(candidate: Record<string, unknown>): boolean {
+  if (candidate.status !== 'ready') return false
+  const keys = Object.keys(candidate)
+  if (keys.length === 0) return false
+  return keys.every(key => EXPLICIT_READY_ALLOWED_KEYS.has(key))
 }
 
 export function parsePrerequisiteRecoveryModel(
@@ -763,19 +883,17 @@ export function parsePrerequisiteRecoveryModel(
     }
   }
 
-  // Unwrap host envelope if present (e.g. { admission, block, result, ... }).
-  const candidateBlock: unknown = isPlainRecord(payload.admission)
-    ? payload.admission
-    : isPlainRecord(payload.block)
-      ? payload.block
-      : isPlainRecord(payload.result)
-        ? payload.result
-        : payload
+  // Unwrap host, live query, and ConvexError envelopes (data, readiness, admission, block, result).
+  const candidateBlock: unknown = unwrapCandidateBlock(payload)
 
-  // Explicit stale conflict / read error markers on wrapper or unwrapped payload
+  // Explicit stale conflict / source loss / read error markers on wrapper or unwrapped payload.
   const topCode = typeof payload.code === 'string' ? payload.code : null
   const innerCode = isPlainRecord(candidateBlock) && typeof candidateBlock.code === 'string'
     ? candidateBlock.code
+    : null
+  const topReason = typeof payload.reason === 'string' ? payload.reason : null
+  const innerReason = isPlainRecord(candidateBlock) && typeof candidateBlock.reason === 'string'
+    ? candidateBlock.reason
     : null
   const topStatus = typeof payload.status === 'string' ? payload.status : null
   const innerStatus = isPlainRecord(candidateBlock) && typeof candidateBlock.status === 'string'
@@ -795,8 +913,11 @@ export function parsePrerequisiteRecoveryModel(
     return buildReadError()
   }
 
-  // Try strict D5 union schemas first (exact contract from shared/learn-v2-prerequisites.ts).
-  const strictBlock = learnSessionAdmissionBlockSchema.safeParse(candidateBlock)
+  // Try strict D5 union schemas (both exact objects and live Convex spread envelopes carrying extra metadata).
+  const strictCandidate = isPlainRecord(candidateBlock)
+    ? (pickD5AdmissionBlockFields(candidateBlock) ?? candidateBlock)
+    : candidateBlock
+  const strictBlock = learnSessionAdmissionBlockSchema.safeParse(strictCandidate)
   if (strictBlock.success) {
     const block = strictBlock.data
     switch (block.code) {
@@ -841,7 +962,7 @@ export function parsePrerequisiteRecoveryModel(
     }
   }
 
-  // Try D5 admission envelope (ready / unavailable).
+  // Try strict D5 admission envelope / ready schema (including spread ready envelopes).
   const strictEnvelope = learnPrerequisiteAdmissionEnvelopeSchema.safeParse(candidateBlock)
   if (strictEnvelope.success) {
     if (strictEnvelope.data.status === 'ready') {
@@ -856,6 +977,49 @@ export function parsePrerequisiteRecoveryModel(
       }
     }
     return buildReadError()
+  }
+
+  if (isPlainRecord(candidateBlock)) {
+    const pickedReady = pickD5ReadyFields(candidateBlock)
+    if (pickedReady && learnPrerequisiteReadinessReadySchema.safeParse(pickedReady).success) {
+      const readySummary = sanitizePrerequisiteLearnerText(
+        candidateBlock.readySummary ?? payload.readySummary,
+        MAX_BODY_LENGTH,
+      ) ?? 'Everything this session builds on holds.'
+      return {
+        kind: 'ready',
+        host,
+        header: metadata.header,
+        title: host === 'canvas' ? 'This session is ready' : 'Today’s session is ready',
+        summary: readySummary,
+      }
+    }
+  }
+
+  // Fallback for live Convex spread admission_authority_invalid blocks (extra fields fail z.strictObject).
+  if (
+    isPlainRecord(candidateBlock)
+    && candidateBlock.status === 'blocked'
+    && candidateBlock.code === 'admission_authority_invalid'
+    && Array.isArray(candidateBlock.authorityReasonCodes)
+  ) {
+    const codes = candidateBlock.authorityReasonCodes.filter((code): code is string => typeof code === 'string')
+    if (codes.some(code => SOURCE_LOSS_AUTHORITY_CODES.has(code))) {
+      return buildSourceLoss()
+    }
+    if (codes.some(code => STALE_AUTHORITY_CODES.has(code))) {
+      return buildStaleConflict()
+    }
+    return buildReadError()
+  }
+
+  // Live Convex evidence-unavailable blocked envelopes ({ status: 'blocked', reason: 'content_evidence_unavailable' }
+  // and { status: 'blocked', code: 'evidence_unavailable' }).
+  if (
+    (innerStatus === 'blocked' && (innerReason === 'content_evidence_unavailable' || innerReason === 'evidence_unavailable' || innerCode === 'evidence_unavailable'))
+    || (topStatus === 'blocked' && (topReason === 'content_evidence_unavailable' || topReason === 'evidence_unavailable' || topCode === 'evidence_unavailable'))
+  ) {
+    return buildSourceLoss()
   }
 
   // Support host-enriched blocked payloads where each blocker may carry title / studyHref alongside D5 fields.
@@ -891,7 +1055,8 @@ export function parsePrerequisiteRecoveryModel(
     }
   }
 
-  if (isPlainRecord(candidateBlock) && candidateBlock.status === 'ready') {
+  // Only allow explicit minimal ready envelopes with no block/session-status fields (never fail open on learnV2Journey { status: 'ready', ... }).
+  if (isPlainRecord(candidateBlock) && isExplicitMinimalReadyEnvelope(candidateBlock)) {
     const readySummary = sanitizePrerequisiteLearnerText(
       candidateBlock.readySummary ?? payload.readySummary,
       MAX_BODY_LENGTH,

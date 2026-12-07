@@ -16,6 +16,7 @@ import {
 import {
   createRecoveryIdempotencyKey,
   extractPayloadMetadata,
+  formatHeaderInfo,
   parsePrerequisiteRecoveryModel,
   safePrerequisiteRecoveryHref,
   sanitizePrerequisiteLearnerText,
@@ -180,8 +181,20 @@ async function announce(message: string) {
   }, 1_000)
 }
 
-const payloadMetadata = computed(() =>
-  extractPayloadMetadata(props.payload, props.host, {
+function mergeNullMaps<T>(...maps: Array<Readonly<Record<string, T>> | null | undefined>): Record<string, T> {
+  const result = Object.create(null) as Record<string, T>
+  for (const map of maps) {
+    if (!map) continue
+    for (const key of Object.keys(map)) {
+      result[key] = map[key]!
+    }
+  }
+  return result
+}
+
+const basePayloadMetadata = computed(() => extractPayloadMetadata(props.payload, props.host))
+const propsOverrideMetadata = computed(() =>
+  extractPayloadMetadata(null, props.host, {
     sessionTitle: props.sessionTitle,
     voidTitle: props.voidTitle,
     estimatedMinutes: props.estimatedMinutes,
@@ -195,12 +208,48 @@ const payloadMetadata = computed(() =>
   }),
 )
 
+function buildMergedMetadata(overrideSource: unknown) {
+  const base = basePayloadMetadata.value
+  const override = overrideSource !== undefined ? extractPayloadMetadata(overrideSource, props.host) : null
+  const explicit = propsOverrideMetadata.value
+  const sessionTitle = explicit.header.sessionTitle ?? override?.header.sessionTitle ?? base.header.sessionTitle
+  const voidTitle = explicit.header.voidTitle ?? override?.header.voidTitle ?? base.header.voidTitle
+  const estimatedMinutes = explicit.estimatedMinutes ?? override?.estimatedMinutes ?? base.estimatedMinutes
+  const hideTimeGuidance = props.hideTimeGuidance || (override?.hideTimeGuidance ?? false) || base.hideTimeGuidance
+  return {
+    header: formatHeaderInfo({
+      host: props.host,
+      sessionTitle,
+      voidTitle,
+      estimatedMinutes,
+      hideTimeGuidance,
+    }),
+    estimatedMinutes,
+    hideTimeGuidance,
+    reviewSourcesHref: explicit.reviewSourcesHref ?? override?.reviewSourcesHref ?? base.reviewSourcesHref,
+    resumeHref: explicit.resumeHref ?? override?.resumeHref ?? base.resumeHref,
+    studyTargets: mergeNullMaps(base.studyTargets, override?.studyTargets, explicit.studyTargets),
+    objectiveTitles: mergeNullMaps(base.objectiveTitles, override?.objectiveTitles, explicit.objectiveTitles),
+    throughTitles: mergeNullMaps(base.throughTitles, override?.throughTitles, explicit.throughTitles),
+    skipAheadCheck: explicit.skipAheadCheck ?? override?.skipAheadCheck ?? base.skipAheadCheck,
+    onStudyPrerequisite: props.onStudyPrerequisite ?? override?.onStudyPrerequisite ?? base.onStudyPrerequisite,
+    onReviewSources: props.onReviewSources ?? override?.onReviewSources ?? base.onReviewSources,
+    onReload: props.onReload ?? override?.onReload ?? base.onReload,
+    onResumeSession: props.onResumeSession ?? override?.onResumeSession ?? base.onResumeSession,
+    onStartSession: props.onStartSession ?? override?.onStartSession ?? base.onStartSession,
+  }
+}
+
+const payloadMetadata = computed(() => buildMergedMetadata(serverOverridePayload.value))
+
 const effectiveSkipAhead = computed(() => payloadMetadata.value.skipAheadCheck)
-const effectiveStudyCallback = computed(() => props.onStudyPrerequisite ?? payloadMetadata.value.onStudyPrerequisite)
-const effectiveReviewSourcesCallback = computed(() => props.onReviewSources ?? payloadMetadata.value.onReviewSources)
-const effectiveReloadCallback = computed(() => props.onReload ?? payloadMetadata.value.onReload ?? props.onRetry)
-const effectiveResumeCallback = computed(() => props.onResumeSession ?? payloadMetadata.value.onResumeSession ?? props.onRetry)
-const effectiveStartCallback = computed(() => props.onStartSession ?? payloadMetadata.value.onStartSession ?? props.onRetry)
+const effectiveStudyCallback = computed(() => payloadMetadata.value.onStudyPrerequisite)
+const effectiveReviewSourcesCallback = computed(() => payloadMetadata.value.onReviewSources)
+const effectiveReloadCallback = computed(() => payloadMetadata.value.onReload ?? props.onRetry)
+const explicitResumeCallback = computed(() => payloadMetadata.value.onResumeSession)
+const fallbackResumeCallback = computed(() => props.onRetry)
+const effectiveResumeCallback = computed(() => explicitResumeCallback.value ?? fallbackResumeCallback.value)
+const effectiveStartCallback = computed(() => payloadMetadata.value.onStartSession ?? props.onRetry)
 
 const effectivePayload = computed(() =>
   serverOverridePayload.value !== undefined ? serverOverridePayload.value : props.payload,
@@ -221,8 +270,8 @@ const model = computed(() =>
     throughTitles: payloadMetadata.value.throughTitles,
     sessionTitle: payloadMetadata.value.header.sessionTitle,
     voidTitle: payloadMetadata.value.header.voidTitle,
-    estimatedMinutes: props.estimatedMinutes,
-    hideTimeGuidance: props.hideTimeGuidance,
+    estimatedMinutes: payloadMetadata.value.estimatedMinutes,
+    hideTimeGuidance: payloadMetadata.value.hideTimeGuidance,
   }),
 )
 
@@ -236,6 +285,9 @@ const dialogHeadingTag = computed(() => cardHeadingTag.value)
 const blockedStepCaption = computed(() => {
   if (model.value.kind !== 'blocked') return 'Next topic to review'
   const remaining = model.value.totalCount
+  if (remaining <= 1 && completedStepCount.value === 0) {
+    return 'Next topic to review'
+  }
   const total = Math.max(remaining + completedStepCount.value, initialTotalBlockers.value ?? remaining)
   if (total <= 1) return 'Next topic to review'
   const currentStep = Math.min(total, completedStepCount.value + 1)
@@ -301,10 +353,25 @@ watch(() => model.value.kind, async (kind) => {
   }
 }, { flush: 'pre' })
 
+watch(() => props.active, (isActive) => {
+  if (!isActive && seeAllOpen.value) {
+    void closeSeeAll(false)
+  }
+})
+
 function isFocusInsideRoot(): boolean {
   if (typeof document === 'undefined' || !rootRef.value) return false
   const active = document.activeElement as HTMLElement | null
   return Boolean(active && rootRef.value.contains(active))
+}
+
+function isFocusOwnedOrLost(): boolean {
+  if (typeof document === 'undefined') return false
+  const active = document.activeElement as HTMLElement | null
+  return !active
+    || active === document.body
+    || active === document.documentElement
+    || Boolean(rootRef.value?.contains(active))
 }
 
 function isFocusLostOrOutsideDuringTransition(): boolean {
@@ -390,11 +457,18 @@ function ensureSafeFocus(preferredTestId?: string | null) {
   }
 }
 
-async function focusElement(target: HTMLElement | null | undefined) {
+async function focusElement(
+  resolveTarget: () => HTMLElement | null | undefined,
+  hadOwnedFocus = isFocusOwnedOrLost(),
+) {
   await nextTick()
-  if (!disposed && props.active && target?.isConnected) {
+  if (disposed || !props.active || !hadOwnedFocus || !isFocusOwnedOrLost()) return
+  const target = resolveTarget()
+  if (target?.isConnected && isUsableFocusable(target)) {
     target.focus()
+    return
   }
+  ensureSafeFocus()
 }
 
 async function runBoundedAction(options: {
@@ -452,7 +526,7 @@ async function runBoundedAction(options: {
     if (!disposed && generation === actionGeneration) {
       busy.value = false
       await nextTick()
-      if (!disposed && focusWasOwned && props.active) {
+      if (!disposed && focusWasOwned && props.active && isFocusOwnedOrLost()) {
         ensureSafeFocus(originTestId)
       }
     }
@@ -498,7 +572,7 @@ async function closeSeeAll(restoreFocus = true) {
 }
 
 function handleKeydown(event: KeyboardEvent) {
-  if (!seeAllOpen.value || !dialogRef.value) return
+  if (!props.active || !seeAllOpen.value || !dialogRef.value) return
   if (event.key === 'Escape') {
     event.preventDefault()
     if (!busy.value) {
@@ -684,6 +758,7 @@ async function startSkipAheadCheck(
   })
   if (!ok || !loadedQuestion) return
 
+  const hadOwnedFocus = isFocusOwnedOrLost()
   if (seeAllOpen.value) {
     await closeSeeAll(false)
   }
@@ -706,7 +781,7 @@ async function startSkipAheadCheck(
     readySummary: null,
   }
   void announce(`Check opened for ${blocker.title}.`)
-  await focusElement(checkHeadingRef.value ?? checkTextareaRef.value)
+  await focusElement(() => checkHeadingRef.value ?? checkTextareaRef.value, hadOwnedFocus)
 }
 
 function sanitizeCitations(
@@ -727,15 +802,20 @@ async function applySkipAheadOutcome(
   current: ActiveCheckState,
   outcome: PrerequisiteSkipAheadSubmissionOutcome,
 ) {
+  const hadOwnedFocus = isFocusOwnedOrLost()
+
   if (outcome.status === 'stale_conflict') {
     activeCheck.value = null
     serverOverridePayload.value = { status: 'stale_conflict', code: 'stale_plan' }
     void announce('Your plan changed while this page was open. Reload to see what’s next.')
-    await focusElement(cardHeadingRef.value)
+    await focusElement(() => cardHeadingRef.value, hadOwnedFocus)
     return
   }
 
   if (outcome.status === 'evidence_unavailable') {
+    initialTotalBlockers.value = null
+    completedStepCount.value = 0
+    recentPassedMessage.value = null
     activeCheck.value = null
     serverOverridePayload.value = {
       status: 'blocked',
@@ -748,7 +828,7 @@ async function applySkipAheadOutcome(
       }],
     }
     void announce('A source this was taught from was removed. Review sources.')
-    await focusElement(cardHeadingRef.value)
+    await focusElement(() => cardHeadingRef.value, hadOwnedFocus)
     return
   }
 
@@ -760,7 +840,7 @@ async function applySkipAheadOutcome(
       savedWhenLabel: sanitizePrerequisiteLearnerText(outcome.savedWhenLabel, 60),
     }
     void announce('Your answer is saved. Its result isn’t in yet.')
-    await focusElement(checkHeadingRef.value)
+    await focusElement(() => checkHeadingRef.value, hadOwnedFocus)
     return
   }
 
@@ -772,7 +852,7 @@ async function applySkipAheadOutcome(
       savedWhenLabel: sanitizePrerequisiteLearnerText(outcome.savedWhenLabel, 60),
     }
     void announce('The result is taking longer than usual. Try again to fetch its result.')
-    await focusElement(checkHeadingRef.value)
+    await focusElement(() => checkHeadingRef.value, hadOwnedFocus)
     return
   }
 
@@ -785,7 +865,7 @@ async function applySkipAheadOutcome(
       recheckAtLabel: sanitizePrerequisiteLearnerText(outcome.recheckAtLabel, 80),
     }
     void announce('Budds couldn’t confirm your result. Your answer is saved.')
-    await focusElement(checkHeadingRef.value)
+    await focusElement(() => checkHeadingRef.value, hadOwnedFocus)
     return
   }
 
@@ -803,7 +883,7 @@ async function applySkipAheadOutcome(
       citations: sanitizeCitations(outcome.citations),
     }
     void announce(`Not yet for ${current.blocker.title}.`)
-    await focusElement(checkHeadingRef.value)
+    await focusElement(() => checkHeadingRef.value, hadOwnedFocus)
     return
   }
 
@@ -812,31 +892,82 @@ async function applySkipAheadOutcome(
   // outcome.status === 'passed'
   // Never infer readiness client-side: only advance based on server's updated nextBlock or explicit admissionReady.
   if (outcome.nextBlock !== undefined) {
+    const mergedMeta = buildMergedMetadata(outcome.nextBlock)
     const parsedNext = parsePrerequisiteRecoveryModel({
       host: props.host,
       payload: outcome.nextBlock,
-      hasStudyCallback: Boolean(effectiveStudyCallback.value),
-      hasReviewSourcesCallback: Boolean(effectiveReviewSourcesCallback.value),
-      hasResumeCallback: Boolean(effectiveResumeCallback.value),
-      skipAheadCheck: effectiveSkipAhead.value,
-      reviewSourcesHref: payloadMetadata.value.reviewSourcesHref,
-      resumeHref: payloadMetadata.value.resumeHref,
-      studyTargets: payloadMetadata.value.studyTargets,
-      objectiveTitles: payloadMetadata.value.objectiveTitles,
-      throughTitles: payloadMetadata.value.throughTitles,
-      sessionTitle: payloadMetadata.value.header.sessionTitle,
-      voidTitle: payloadMetadata.value.header.voidTitle,
-      estimatedMinutes: props.estimatedMinutes,
-      hideTimeGuidance: props.hideTimeGuidance,
+      hasStudyCallback: Boolean(mergedMeta.onStudyPrerequisite),
+      hasReviewSourcesCallback: Boolean(mergedMeta.onReviewSources),
+      hasResumeCallback: Boolean(mergedMeta.onResumeSession ?? props.onRetry),
+      skipAheadCheck: mergedMeta.skipAheadCheck,
+      reviewSourcesHref: mergedMeta.reviewSourcesHref,
+      resumeHref: mergedMeta.resumeHref,
+      studyTargets: mergedMeta.studyTargets,
+      objectiveTitles: mergedMeta.objectiveTitles,
+      throughTitles: mergedMeta.throughTitles,
+      sessionTitle: mergedMeta.header.sessionTitle,
+      voidTitle: mergedMeta.header.voidTitle,
+      estimatedMinutes: mergedMeta.estimatedMinutes,
+      hideTimeGuidance: mergedMeta.hideTimeGuidance,
     })
-    if (parsedNext.kind === 'blocked') {
-      completedStepCount.value += 1
-      recentPassedMessage.value = `${current.blocker.title} held in today’s check.`
-      serverOverridePayload.value = outcome.nextBlock
-      activeCheck.value = null
-      void announce(`${current.blocker.title} held in today’s check. Next topic to review: ${parsedNext.lead.title}.`)
-      await focusElement(cardHeadingRef.value)
-      return
+    switch (parsedNext.kind) {
+      case 'blocked': {
+        completedStepCount.value += 1
+        recentPassedMessage.value = `${current.blocker.title} held in today’s check.`
+        serverOverridePayload.value = outcome.nextBlock
+        activeCheck.value = null
+        void announce(`${current.blocker.title} held in today’s check. Next topic to review: ${parsedNext.lead.title}.`)
+        await focusElement(() => cardHeadingRef.value, hadOwnedFocus)
+        return
+      }
+      case 'ready': {
+        serverOverridePayload.value = outcome.nextBlock
+        activeCheck.value = {
+          ...current,
+          stage: 'passed_ready',
+          submissionId: outcome.submissionId,
+          feedback: sanitizePrerequisiteLearnerText(outcome.feedback, 600)
+            ?? 'Your answer held on its own.',
+          sourceLine: sanitizePrerequisiteLearnerText(outcome.sourceLine, 200),
+          citations: sanitizeCitations(outcome.citations),
+          readySummary: sanitizePrerequisiteLearnerText(outcome.readySummary, 240)
+            ?? parsedNext.summary,
+        }
+        void announce(`That holds. ${sessionWordCap.value} is ready.`)
+        await focusElement(() => checkHeadingRef.value, hadOwnedFocus)
+        return
+      }
+      case 'stale_conflict': {
+        serverOverridePayload.value = outcome.nextBlock
+        activeCheck.value = null
+        void announce('Your plan changed while this page was open. Reload to see what’s next.')
+        await focusElement(() => cardHeadingRef.value, hadOwnedFocus)
+        return
+      }
+      case 'source_loss': {
+        initialTotalBlockers.value = null
+        completedStepCount.value = 0
+        recentPassedMessage.value = null
+        serverOverridePayload.value = outcome.nextBlock
+        activeCheck.value = null
+        void announce('A source this was taught from was removed. Review sources.')
+        await focusElement(() => cardHeadingRef.value, hadOwnedFocus)
+        return
+      }
+      case 'already_admitted': {
+        serverOverridePayload.value = outcome.nextBlock
+        activeCheck.value = null
+        void announce('Your session is ready to resume.')
+        await focusElement(() => cardHeadingRef.value, hadOwnedFocus)
+        return
+      }
+      case 'read_error': {
+        serverOverridePayload.value = outcome.nextBlock
+        activeCheck.value = null
+        void announce('Couldn’t check what this session builds on. Try again in a moment.')
+        await focusElement(() => cardHeadingRef.value, hadOwnedFocus)
+        return
+      }
     }
   }
 
@@ -853,7 +984,7 @@ async function applySkipAheadOutcome(
         ?? 'Everything this session builds on holds.',
     }
     void announce(`That holds. ${sessionWordCap.value} is ready.`)
-    await focusElement(checkHeadingRef.value)
+    await focusElement(() => checkHeadingRef.value, hadOwnedFocus)
     return
   }
 
@@ -865,7 +996,7 @@ async function applySkipAheadOutcome(
     await props.onRetry()
   }
   void announce(`${current.blocker.title} held in today’s check.`)
-  await focusElement(cardHeadingRef.value)
+  await focusElement(() => cardHeadingRef.value, hadOwnedFocus)
 }
 
 async function submitSkipAheadCheck() {
@@ -877,13 +1008,13 @@ async function submitSkipAheadCheck() {
   if (!trimmedAnswer) {
     checkValidationError.value = 'Write your answer before submitting.'
     void announce('Write your answer before submitting.')
-    await focusElement(checkTextareaRef.value)
+    await focusElement(() => checkTextareaRef.value)
     return
   }
   if (trimmedAnswer.length > checkMaxLength.value) {
     checkValidationError.value = `Shorten your answer to ${checkMaxLength.value.toLocaleString()} characters or fewer.`
     void announce(checkValidationError.value)
-    await focusElement(checkTextareaRef.value)
+    await focusElement(() => checkTextareaRef.value)
     return
   }
   if (current.confidence === null) {
@@ -919,6 +1050,9 @@ async function retrySavedCheckResult() {
   const current = activeCheck.value
   if (!controller || !current || !current.submissionId) return
   if (current.stage !== 'pending' && current.stage !== 'retryable_failure') return
+  const hasRetryHandler = typeof controller.retryResult === 'function'
+  // Fail closed: never fabricate a confidence score when retrying via submitCheck.
+  if (!hasRetryHandler && current.confidence === null) return
 
   let outcome: PrerequisiteSkipAheadSubmissionOutcome | null = null
   const ok = await runBoundedAction({
@@ -926,8 +1060,8 @@ async function retrySavedCheckResult() {
     sourceTestId: 'prerequisite-check-retry-result',
     fallbackError: 'Still couldn’t fetch your result. Your answer is saved — try again in a moment.',
     run: async () => {
-      if (typeof controller.retryResult === 'function') {
-        outcome = await controller.retryResult({
+      if (hasRetryHandler) {
+        outcome = await controller.retryResult!({
           objectiveId: current.blocker.objectiveId,
           submissionId: current.submissionId!,
         })
@@ -937,7 +1071,7 @@ async function retrySavedCheckResult() {
           objectiveId: current.blocker.objectiveId,
           checkId: current.question.checkId,
           answer: current.answer,
-          confidence: current.confidence ?? 3,
+          confidence: current.confidence!,
           idempotencyKey: current.idempotencyKey,
         })
       }
@@ -949,14 +1083,18 @@ async function retrySavedCheckResult() {
 
 async function exitCheckToBlockerCard() {
   if (busy.value) return
+  const hadOwnedFocus = isFocusOwnedOrLost()
   activeCheck.value = null
   cardActionError.value = null
   checkValidationError.value = null
-  await focusElement(cardHeadingRef.value)
+  await focusElement(() => cardHeadingRef.value, hadOwnedFocus)
 }
 
 function setCheckConfidence(value: 1 | 2 | 3 | 4 | 5) {
   if (!activeCheck.value) return
+  if (activeCheck.value.stage === 'question' && activeCheck.value.confidence !== value) {
+    activeCheck.value.idempotencyKey = createRecoveryIdempotencyKey('prereq_check')
+  }
   activeCheck.value.confidence = value
   if (checkValidationError.value && activeCheck.value.answer.trim()) {
     checkValidationError.value = null
@@ -966,6 +1104,9 @@ function setCheckConfidence(value: 1 | 2 | 3 | 4 | 5) {
 function onCheckAnswerInput(event: Event) {
   if (!activeCheck.value) return
   const target = event.target as HTMLTextAreaElement
+  if (activeCheck.value.stage === 'question' && activeCheck.value.answer !== target.value) {
+    activeCheck.value.idempotencyKey = createRecoveryIdempotencyKey('prereq_check')
+  }
   activeCheck.value.answer = target.value
   if (checkValidationError.value && target.value.trim()) {
     checkValidationError.value = null
@@ -1784,7 +1925,7 @@ function onCheckAnswerInput(event: Event) {
               </p>
               <div v-if="model.canResume" class="mt-5 flex flex-wrap items-center gap-3">
                 <button
-                  v-if="effectiveResumeCallback"
+                  v-if="explicitResumeCallback"
                   type="button"
                   data-testid="prerequisite-recovery-resume"
                   :disabled="busy"
@@ -1803,6 +1944,17 @@ function onCheckAnswerInput(event: Event) {
                   <span>Resume session</span>
                   <ChevronRight class="size-4 shrink-0" aria-hidden="true" />
                 </a>
+                <button
+                  v-else-if="fallbackResumeCallback"
+                  type="button"
+                  data-testid="prerequisite-recovery-resume"
+                  :disabled="busy"
+                  :class="primaryButtonClass"
+                  @click="handleResumeSession"
+                >
+                  <span>Resume session</span>
+                  <ChevronRight class="size-4 shrink-0" aria-hidden="true" />
+                </button>
               </div>
             </div>
           </div>

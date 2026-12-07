@@ -754,6 +754,30 @@ describe('PrerequisiteRecovery real Chromium + WCAG AA + approved.html verificat
       document.activeElement?.getAttribute('data-testid') === 'prerequisite-recovery-retry',
     )
     expect(focusRestoredAfterRetryFail).toBe(true)
+
+    // 3. P1-4: Focus moved outside component during async Retry is never stolen on settlement
+    await page.evaluate(() => {
+      const btn = document.createElement('button')
+      btn.id = 'external-focus-target'
+      btn.type = 'button'
+      btn.textContent = 'External navigation'
+      document.body.appendChild(btn)
+    })
+    await page.evaluate(opts => window.__prereqRecoveryTest.mount(opts), {
+      host: 'today',
+      sessionTitle: 'Interpret a hazard ratio and its confidence interval',
+      payload: { status: 'error' },
+      enableRetry: true,
+      retryDelayMs: 80,
+      retryFails: false,
+    })
+    await page.getByTestId('prerequisite-recovery-retry').focus()
+    await page.getByTestId('prerequisite-recovery-retry').click()
+    await page.locator('#external-focus-target').focus()
+    await page.waitForTimeout(140)
+    const externalFocusPreserved = await page.evaluate(() => document.activeElement?.id === 'external-focus-target')
+    expect(externalFocusPreserved).toBe(true)
+    await page.evaluate(() => document.getElementById('external-focus-target')?.remove())
   })
 
   it('runs authorized skip-ahead check end-to-end and fails closed when unauthorized', async () => {
@@ -786,13 +810,27 @@ describe('PrerequisiteRecovery real Chromium + WCAG AA + approved.html verificat
       enableStartCallback: true,
     })
 
+    await page.getByTestId('prerequisite-recovery-check-lead').focus()
     await page.getByTestId('prerequisite-recovery-check-lead').click()
     await page.getByTestId('prerequisite-check-card').waitFor({ state: 'visible' })
+    // P1-3: focus lands inside the newly mounted check view (never drops to document.body)
+    const focusInCheckOnOpen = await page.evaluate(() => {
+      const card = document.querySelector('[data-testid="prerequisite-check-card"]')
+      return Boolean(card && document.activeElement && card.contains(document.activeElement) && document.activeElement !== document.body)
+    })
+    expect(focusInCheckOnOpen).toBe(true)
+
     await page.getByTestId('prerequisite-check-answer').fill('Randomisation prevents selection bias by balancing confounders.')
     await page.getByTestId('prerequisite-check-confidence-4').click({ force: true })
     await page.getByTestId('prerequisite-check-submit').click()
 
     await page.getByTestId('prerequisite-recovery-passed-banner').waitFor({ state: 'visible' })
+    // P1-3: after State 7 advance, focus lands inside the newly mounted blocker card (never document.body)
+    const focusInCardAfterAdvance = await page.evaluate(() => {
+      const card = document.querySelector('[data-testid="prerequisite-recovery-card"]')
+      return Boolean(card && document.activeElement && card.contains(document.activeElement) && document.activeElement !== document.body)
+    })
+    expect(focusInCardAfterAdvance).toBe(true)
     expect(await page.getByTestId('prerequisite-recovery-caption').textContent()).toContain('Next topic to review · 2 of 3')
     expect(await page.getByTestId('prerequisite-recovery-lead-title').textContent()).toContain('Explain relative and absolute risk')
 
@@ -804,11 +842,35 @@ describe('PrerequisiteRecovery real Chromium + WCAG AA + approved.html verificat
     await page.getByTestId('prerequisite-check-submit').click()
 
     await page.getByTestId('prerequisite-check-passed').waitFor({ state: 'visible' })
+    // P1-3: after passing to State 6, focus lands inside the newly mounted passed card
+    const focusInPassedCard = await page.evaluate(() => {
+      const card = document.querySelector('[data-testid="prerequisite-check-passed"]')
+      return Boolean(card && document.activeElement && card.contains(document.activeElement) && document.activeElement !== document.body)
+    })
+    expect(focusInPassedCard).toBe(true)
     expect(await runAxeAudit(page)).toEqual([])
     await page.getByTestId('prerequisite-recovery-start-session').click()
     const log = await page.evaluate(() => window.__prereqRecoveryTest.getLog())
     expect(log.checkSubmits).toHaveLength(2)
     expect(log.starts).toBe(1)
+
+    // P1-3: clicking Back from check view hands focus cleanly to the restored blocker card heading
+    await page.evaluate(opts => window.__prereqRecoveryTest.mount(opts), {
+      host: 'today',
+      sessionTitle: 'Interpret a hazard ratio and its confidence interval',
+      payload: SINGLE_GAP_PAYLOAD,
+      objectiveTitles: SHARED_TITLES,
+      skipAheadMode: 'authorized_flow',
+    })
+    await page.getByTestId('prerequisite-recovery-check-lead').click()
+    await page.getByTestId('prerequisite-check-card').waitFor({ state: 'visible' })
+    await page.getByTestId('prerequisite-check-back').click()
+    await page.getByTestId('prerequisite-recovery-card').waitFor({ state: 'visible' })
+    const focusAfterBack = await page.evaluate(() => {
+      const card = document.querySelector('[data-testid="prerequisite-recovery-card"]')
+      return Boolean(card && document.activeElement && card.contains(document.activeElement) && document.activeElement !== document.body)
+    })
+    expect(focusAfterBack).toBe(true)
 
     // Pending -> retryable -> unconfirmed check outcomes with 0 axe violations
     await page.evaluate(opts => window.__prereqRecoveryTest.mount(opts), {
