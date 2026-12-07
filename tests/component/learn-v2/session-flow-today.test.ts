@@ -1312,4 +1312,62 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     expect(document.activeElement).toBe(drawerWrapper.get('[data-testid="learn-session-help-close"]').element)
     drawerWrapper.unmount()
   })
+
+  it('does not double-increment sessionRevision when reactive candidate.sessionRevision advances while startStudySession is in flight', async () => {
+    let resolveStart!: (value: { sessionContentRevision: number }) => void
+    startMutation.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveStart = resolve
+    }))
+    submitAction.mockResolvedValueOnce({
+      status: 'completed',
+      scorePercent: 90,
+      state: 'independent',
+      nextReviewAt: null,
+      feedback: {
+        criterionResults: [{ key: 'c1', label: 'Core idea', awarded: true, message: 'Clear explanation.' }],
+        misconceptionFeedback: [],
+      },
+    })
+    queryContent.value = {
+      revision: 1,
+      blocks: [
+        { kind: 'retrieval', content: 'Recall prior idea.', order: 1 },
+        { kind: 'cold_attempt', content: 'Predict what happens.', order: 2 },
+        { kind: 'explanation', content: 'Here is the explanation.', order: 3 },
+        { kind: 'independent_application', content: 'Apply to a new case.', order: 4 },
+        { kind: 'confidence_teach_back', content: 'Explain it in your own words.', order: 5 },
+      ],
+    }
+
+    const legacyCandidate = { ...candidate, sessionRevision: 1 }
+    const wrapper = await mountSuspended(TodaySession, {
+      props: { candidate: legacyCandidate },
+    })
+
+    await wrapper.get('[data-testid="learn-v2-start"]').trigger('click')
+    expect(startMutation).toHaveBeenCalledWith(expect.objectContaining({ expectedSessionRevision: 1 }))
+
+    // Simulate live reactive Convex query pushing candidate.sessionRevision = 2 BEFORE startStudySession resolves
+    await wrapper.setProps({ candidate: { ...legacyCandidate, sessionRevision: 2 } })
+    resolveStart({ sessionContentRevision: 1 })
+    await flushPromises()
+
+    // Advance through legacy flow: retrieval -> prediction -> teaching -> fading -> transfer -> confidence
+    await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
+    await wrapper.get('textarea[aria-label="Your prediction"]').setValue('My prediction')
+    await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
+    await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
+    await wrapper.get('textarea[aria-label="Your faded-practice response"]').setValue('My faded practice')
+    await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
+    await wrapper.get('textarea[aria-label="Your transfer response"]').setValue('My transfer answer')
+    await wrapper.get('[data-testid="learn-v2-continue"]').trigger('click')
+    await wrapper.get('textarea[aria-label="Teach it back"]').setValue('My teach-back')
+    await wrapper.get('[data-testid="learn-v2-confidence-4"] input').setValue()
+    await wrapper.get('[data-testid="learn-v2-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(submitAction).toHaveBeenCalledWith(expect.objectContaining({ expectedSessionRevision: 2 }))
+    expect(wrapper.get('[data-testid="learn-v2-feedback"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
 })

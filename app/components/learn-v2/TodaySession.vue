@@ -371,8 +371,9 @@ async function start() {
   busy.value = true; error.value = null
   startKey.value ??= makeKey('learn-v2-start')
   const requestedVersion = authoritativeVersion
+  const dispatchedRevision = sessionRevision.value
   try {
-    const result = await startMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: sessionRevision.value, expectedContentRevision: contentRevision.value, idempotencyKey: startKey.value, ...assessmentAddress(assessmentOpportunityId.value) }) as { sessionContentRevision?: number, status?: string, assessment?: { kind?: string, check?: unknown }, deliveryGrant?: { status: string, assessmentOpportunityId?: string } | null }
+    const result = await startMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: dispatchedRevision, expectedContentRevision: contentRevision.value, idempotencyKey: startKey.value, ...assessmentAddress(assessmentOpportunityId.value) }) as { sessionContentRevision?: number, status?: string, assessment?: { kind?: string, check?: unknown }, deliveryGrant?: { status: string, assessmentOpportunityId?: string } | null }
     const lock = canvasLock(result)
     if (lock) {
       startKey.value = null
@@ -381,7 +382,7 @@ async function start() {
       notice.value = 'Your check comes first. Today’s session opens after your check.'
       return
     }
-    sessionRevision.value += 1
+    sessionRevision.value = Math.max(sessionRevision.value, dispatchedRevision + 1)
     contentRevision.value = result.sessionContentRevision ?? contentRevision.value
     if (result.deliveryGrant?.status === 'granted') grantedAssessmentId.value = result.deliveryGrant.assessmentOpportunityId ?? null
     started.value = true
@@ -399,7 +400,7 @@ async function assistance(kind: 'substantive_hint' | 'answer_reveal') {
     if (!result || ('status' in result && result.status === 'denied')) {
       throw new Error('Could not load that support. Try again.')
     }
-    sessionRevision.value = result.revision
+    sessionRevision.value = Math.max(sessionRevision.value, result.revision)
     if (generation !== contentGeneration || contentRevoked.value) return
     if (kind === 'substantive_hint') hint.value = result.assistance.content
     else reveal.value = result.assistance.content
