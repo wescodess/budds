@@ -1143,13 +1143,16 @@ export async function assertLearnerBriefCurrent(
       }
       case 'response': {
         const row = dep.submissionId ? await ctx.db.get(dep.submissionId) : null
-        const bodyPinned = snapshot.selectedPins.causalAnswerRange !== undefined
+        const isBasisSubmission = snapshot.basisSubmissionId !== undefined
           && dep.submissionId === snapshot.basisSubmissionId
+        const bodyPinned = snapshot.selectedPins.causalAnswerRange !== undefined
+          && isBasisSubmission
         if (
           !row
           || row.userId !== userId
           || row.evidenceStatus !== 'available'
           || row.invalidatedAt !== undefined
+          || (isBasisSubmission && effectiveResponseValidityStatus(row) !== 'valid')
           || (bodyPinned && row.bodyAvailability === 'purged')
         ) {
           purged = true
@@ -1303,7 +1306,11 @@ async function isMeasurementBoundAttemptOrOpportunity(
         ? (submission.assessmentPins.kind === 'measurement'
             ? submission.assessmentPins.itemPins.caseId
             : submission.assessmentPins.caseId)
-        : undefined)
+        : (attempt?.assessmentPins
+            ? (attempt.assessmentPins.kind === 'measurement'
+                ? attempt.assessmentPins.itemPins.caseId
+                : attempt.assessmentPins.caseId)
+            : undefined))
   if (caseId) {
     const loadedCase = await ctx.db.get(caseId)
     if (loadedCase && loadedCase.userId === userId) {
@@ -1315,6 +1322,7 @@ async function isMeasurementBoundAttemptOrOpportunity(
     attempt?.kind === 'measurement_cold'
     || attempt?.kind === 'measurement_delayed'
     || attempt?.measurementStorage !== undefined
+    || attempt?.assessmentPins?.kind === 'measurement'
     || (submission && 'assessmentOpportunityId' in submission && submission.assessmentPins.kind === 'measurement')
     || opportunity?.assessmentPins.kind === 'measurement'
     || opportunity?.purpose.kind === 'measurement_cold'
@@ -1324,6 +1332,35 @@ async function isMeasurementBoundAttemptOrOpportunity(
   )
 
   return { isMeasurement, opportunity, caseRow }
+}
+
+async function isBriefAuthorityLiveForOwner(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: {
+    learningVoid: Doc<'learningVoids'>
+    blueprintRevision: Doc<'learnBlueprintRevisions'>
+    studyPlanRevision: Doc<'studyPlanRevisions'>
+    studySession: Doc<'studySessions'>
+  },
+): Promise<boolean> {
+  const [liveVoidFolder, studyPlan] = await Promise.all([
+    getLiveFolder(ctx, userId, args.learningVoid.folderId),
+    ctx.db.get(args.studyPlanRevision.studyPlanId),
+  ])
+  return !(
+    args.learningVoid.status === 'archived'
+    || args.learningVoid.status === 'failed'
+    || !liveVoidFolder
+    || (args.blueprintRevision.status !== 'active' && args.blueprintRevision.status !== 'accepted')
+    || (args.learningVoid.activeBlueprintRevisionId !== undefined && args.learningVoid.activeBlueprintRevisionId !== args.blueprintRevision._id)
+    || (args.studyPlanRevision.status !== 'active' && args.studyPlanRevision.status !== 'accepted')
+    || !studyPlan
+    || studyPlan.userId !== userId
+    || (studyPlan.activeRevisionId !== undefined && studyPlan.activeRevisionId !== args.studyPlanRevision._id)
+    || args.studySession.status === 'cancelled'
+    || args.studySession.status === 'missed'
+  )
 }
 
 export type AuthorizedObjectiveSource = {
@@ -1631,20 +1668,24 @@ export async function readBriefPrerequisiteSummaryForOwner(
               : Boolean(proofAttempt.usedHint || proofAttempt.usedReveal))
 
       const rawSourceIds = legacySourceIds(ctx, proofAttempt.sourceSnapshotIdsJson)
-      let sourceIds: Id<'learnSourceSnapshots'>[] = rawSourceIds ?? []
-      if (sourceIds.length === 0) {
-        const objSources = await readAuthorizedObjectiveSourcesForOwner(ctx, userId, {
-          learningVoidId: args.learningVoidId,
-          blueprintRevisionId: args.blueprintRevisionId,
-          objectiveId: ancestorId,
-        })
-        sourceIds = objSources.sources.map(entry => entry.snapshot._id)
-      }
-      let allSourcesAvailable = sourceIds.length > 0
-      for (const sourceId of sourceIds) {
-        if (!await sourceBodyAvailable(ctx, userId, sourceId)) {
-          allSourcesAvailable = false
-          break
+      let sourceIds: Id<'learnSourceSnapshots'>[] = []
+      let allSourcesAvailable = false
+      if (rawSourceIds !== null) {
+        sourceIds = rawSourceIds
+        if (sourceIds.length === 0) {
+          const objSources = await readAuthorizedObjectiveSourcesForOwner(ctx, userId, {
+            learningVoidId: args.learningVoidId,
+            blueprintRevisionId: args.blueprintRevisionId,
+            objectiveId: ancestorId,
+          })
+          sourceIds = objSources.sources.map(entry => entry.snapshot._id)
+        }
+        allSourcesAvailable = sourceIds.length > 0
+        for (const sourceId of sourceIds) {
+          if (!await sourceBodyAvailable(ctx, userId, sourceId)) {
+            allSourcesAvailable = false
+            break
+          }
         }
       }
       const responseEvidenceAvailable = missingPinnedResponse
@@ -2336,6 +2377,26 @@ export async function selectAndPersistRetrievalTargetForOwner(
     return resolved
   }
 
+  const [learningVoid, blueprintRevision, studyPlanRevision, studySession] = await Promise.all([
+    requireOwnedVoid(ctx, userId, args.learningVoidId),
+    requireScopedBlueprintRevision(ctx, userId, args.learningVoidId, args.blueprintRevisionId, 'Retrieval target'),
+    requireScopedStudyPlanRevision(ctx, userId, args.learningVoidId, args.studyPlanRevisionId, args.blueprintRevisionId, 'Retrieval target'),
+    getLearnSession(ctx, args.studySessionId),
+  ])
+  if (
+    !studySession
+    || studySession.userId !== userId
+    || studySession.studyPlanRevisionId !== studyPlanRevision._id
+    || !await isBriefAuthorityLiveForOwner(ctx, userId, {
+      learningVoid,
+      blueprintRevision,
+      studyPlanRevision,
+      studySession,
+    })
+  ) {
+    throw new Error('Cannot persist retrieval target on an inactive Learning Void, blueprint, study plan, or study session')
+  }
+
   // Re-verify idempotency before writing so concurrent/repeated calls never create duplicate links.
   const existing = await ctx.db.query('studySessionRetrievalObjectives')
     .withIndex('by_userId_and_studySessionId_and_order', q => q
@@ -2436,7 +2497,7 @@ export async function computeScopedHistoryWatermarkForOwner(
         .eq('userId', userId)
         .eq('learningVoidId', args.learningVoidId))
       .order('desc')
-      .take(8),
+      .take(MAX_VOID_RESPONSES_SCAN),
     ctx.db.query('learnAssessmentExposures')
       .withIndex('by_userId_and_learningVoidId_and_status', q => q
         .eq('userId', userId)
@@ -2907,8 +2968,10 @@ async function resolveRemediationContextForOwner(
   }
 
   if (
-    basisAttempt.masteryTransitionV2 !== undefined
-    && !REMEDIATION_TRANSITION_V2_REASONS.has(basisAttempt.masteryTransitionV2.reason)
+    (basisAttempt.masteryTransitionV2 !== undefined
+      && !REMEDIATION_TRANSITION_V2_REASONS.has(basisAttempt.masteryTransitionV2.reason))
+    || (basisAttempt.masteryTransitionReason !== undefined
+      && !REMEDIATION_TRANSITION_V2_REASONS.has(basisAttempt.masteryTransitionReason))
   ) {
     return {
       ok: false,
@@ -3673,23 +3736,12 @@ export async function assembleLearnerBriefForOwner(
   }
 
   // Verify live authority state before assembly so freeze never persists an immediately-stale Brief or retrieval link.
-  const [liveVoidFolder, studyPlan] = await Promise.all([
-    getLiveFolder(ctx, userId, learningVoid.folderId),
-    ctx.db.get(studyPlanRevision.studyPlanId),
-  ])
-  if (
-    learningVoid.status === 'archived'
-    || learningVoid.status === 'failed'
-    || !liveVoidFolder
-    || (blueprintRevision.status !== 'active' && blueprintRevision.status !== 'accepted')
-    || (learningVoid.activeBlueprintRevisionId !== undefined && learningVoid.activeBlueprintRevisionId !== blueprintRevision._id)
-    || (studyPlanRevision.status !== 'active' && studyPlanRevision.status !== 'accepted')
-    || !studyPlan
-    || studyPlan.userId !== userId
-    || (studyPlan.activeRevisionId !== undefined && studyPlan.activeRevisionId !== studyPlanRevision._id)
-    || studySession.status === 'cancelled'
-    || studySession.status === 'missed'
-  ) {
+  if (!await isBriefAuthorityLiveForOwner(ctx, userId, {
+    learningVoid,
+    blueprintRevision,
+    studyPlanRevision,
+    studySession,
+  })) {
     return {
       status: 'failed',
       reasonCode: 'stale_brief_input',

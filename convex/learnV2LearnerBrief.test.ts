@@ -5215,4 +5215,571 @@ describe('Phase D8 authenticated Convex Learner Brief, retrieval writer, measure
     expect(deletedPlanCheck.status).toBe('stale')
     expect(deletedPlanCheck.reasonCodes).toContain('authority_changed')
   })
+
+  test('Stage B P1-1, P1-2, P2-3, P2-4 & P3-5: retroactive basisSubmission exclusion beyond 8 newer responses, V1 masteryTransitionReason guard, attempt.assessmentPins measurement isolation, retrieval writer authority gate, and corrupt sourceSnapshotIdsJson', async () => {
+    const t = convexTest(schema, modules)
+    const w = await seedD8Workspace(t, { name: 'StageBHardening' })
+    const ATT_PINS_CANARY = 'private_attempt_pins_canary'
+
+    // 1. P1-1: Freeze remediation Brief with >= 9 newer Void responses after basisSubmission, then retroactively exclude basisSubmission!
+    const stageBSeed = await t.run(async (ctx) => {
+      const priorContentId = await ctx.db.insert('sessionContent', {
+        userId: OWNER,
+        studySessionId: w.priorSessionAId,
+        studyPlanRevisionId: w.studyPlanRevisionId,
+        blueprintRevisionId: w.blueprintRevisionId,
+        objectiveId: w.objectiveBId,
+        revision: 1,
+        status: 'published',
+        inputDigest: DIGEST_1,
+        candidateDigest: DIGEST_2,
+        generatorVersion: 'learn-v2.session-generator.v2',
+        createdAt: NOW - 15 * DAY_MS,
+        publishedAt: NOW - 15 * DAY_MS,
+      })
+      const instrCaseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: NOW - 14 * DAY_MS,
+        caseKey: 'sb-instr-case',
+        scenarioFingerprint: DIGEST_1,
+        solutionFingerprint: DIGEST_2,
+        identityPolicyVersion: 'v1',
+        usageClass: 'unknown',
+      })
+      const reservedCaseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: NOW - 14 * DAY_MS,
+        caseKey: 'sb-reserved-pins-case',
+        scenarioFingerprint: sha256LearnDigest('sb-res-sc'),
+        solutionFingerprint: sha256LearnDigest('sb-res-sol'),
+        identityPolicyVersion: 'v1',
+        usageClass: 'unknown',
+      })
+      const valId = await ctx.db.insert('learnMeasurementValidations', {
+        userId: OWNER,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: NOW - 14 * DAY_MS,
+        learningVoidId: w.learningVoidId,
+        blueprintRevisionId: w.blueprintRevisionId,
+        objectiveId: w.objectiveBId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: DIGEST_1,
+        depth: 'working',
+        evidenceStatus: 'available',
+        subject: { kind: 'case', caseId: reservedCaseId },
+        subjectRevision: 1,
+        subjectDigest: DIGEST_1,
+        check: 'publication',
+        decision: 'pass',
+        reasonCode: 'ok',
+        validatorVersion: 'v1',
+        validatorModel: null,
+        promptVersion: 'p1',
+        harnessArtifactDigest: DIGEST_1,
+        comparedCatalogRevision: 3,
+        corpusDigest: DIGEST_1,
+        coverageWatermark: 'coverage-wm-v1',
+      })
+      await ctx.db.patch(reservedCaseId, {
+        usageClass: 'measurement_reserved',
+        identityValidationId: valId,
+        reservedAt: NOW - 14 * DAY_MS,
+      })
+      await ctx.db.patch(instrCaseId, {
+        usageClass: 'instructional',
+        identityValidationId: valId,
+      })
+
+      const grantId = await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: NOW - 14 * DAY_MS,
+        learningVoidId: w.learningVoidId,
+        blueprintRevisionId: w.blueprintRevisionId,
+        objectiveId: w.objectiveBId,
+        purpose: 'teaching',
+        status: 'granted',
+        projectionDigest: DIGEST_1,
+        deliveryReceiptHash: sha256LearnDigest('sb-grant'),
+        serverTime: NOW - 14 * DAY_MS,
+        policyVersion: 'learn-v2.assessment-disclosure.v1',
+        provenanceVersion: 'learn-v2.exposure.v1',
+      })
+      const oppId = await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: OWNER,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: NOW - 14 * DAY_MS,
+        learningVoidId: w.learningVoidId,
+        blueprintRevisionId: w.blueprintRevisionId,
+        objectiveId: w.objectiveBId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: DIGEST_1,
+        depth: 'working',
+        scopeKind: 'v2',
+        evidenceStatus: 'available',
+        contextPins: {
+          kind: 'session',
+          studyPlanId: w.studyPlanId,
+          studyPlanRevisionId: w.studyPlanRevisionId,
+          planRevision: 1,
+          planRecordRevision: 1,
+          studySessionId: w.priorSessionAId,
+          sessionRevision: 2,
+          sessionContentId: priorContentId,
+          contentRevision: 1,
+          contentInputDigest: DIGEST_1,
+          generatorVersion: 'learn-v2.session-generator.v2',
+        },
+        delayedCheckId: sha256LearnDigest('sb-opp'),
+        purpose: { kind: 'independent_application' },
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: instrCaseId,
+          promptDigest: DIGEST_1,
+          rubricVersion: 'learn-v2.assessment.v1',
+          rubricDigest: DIGEST_1,
+          supportManifestDigest: DIGEST_1,
+        },
+        scoringBinding: {
+          kind: 'deterministic',
+          engineVersion: 'det.v1',
+          thresholdVersion: 't.v1',
+          thresholdPercent: 80,
+          transitionVersion: 'learn-v2.mastery-transition.v1',
+        },
+        phase: 'scored_fail',
+        revision: 2,
+        eligibilityPolicyVersion: 'e.v1',
+        operationalEligibility: 'eligible',
+        openAt: NOW - 15 * DAY_MS,
+        closeAt: NOW,
+        deliveryGrantId: grantId,
+        checkSequence: 0,
+        originalSlot: true,
+      })
+      const receiptId = await ctx.db.insert('learnResponseCommandReceipts', {
+        userId: OWNER,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: NOW - 14 * DAY_MS,
+        learningVoidId: w.learningVoidId,
+        idempotencyKeyHash: sha256LearnDigest('sb-rcpt'),
+        requestDigest: DIGEST_1,
+        commandVersion: 'learn-v2.responses.v1',
+        result: { kind: 'rejected', reasonCode: 'unavailable' },
+        expiresAt: NOW,
+      })
+      const basisSubId = await ctx.db.insert('learnResponses', {
+        userId: OWNER,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: NOW - 14 * DAY_MS,
+        evidenceStatus: 'available',
+        scopeKind: 'v2',
+        learningVoidId: w.learningVoidId,
+        blueprintRevisionId: w.blueprintRevisionId,
+        objectiveId: w.objectiveBId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: DIGEST_1,
+        depth: 'working',
+        contextPins: {
+          kind: 'session',
+          studyPlanId: w.studyPlanId,
+          studyPlanRevisionId: w.studyPlanRevisionId,
+          planRevision: 1,
+          planRecordRevision: 1,
+          studySessionId: w.priorSessionAId,
+          sessionRevision: 2,
+          sessionContentId: priorContentId,
+          contentRevision: 1,
+          contentInputDigest: DIGEST_1,
+          generatorVersion: 'learn-v2.session-generator.v2',
+        },
+        assessmentOpportunityId: oppId,
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: instrCaseId,
+          promptDigest: DIGEST_1,
+          rubricVersion: 'learn-v2.assessment.v1',
+          rubricDigest: DIGEST_1,
+          supportManifestDigest: DIGEST_1,
+        },
+        scoringBinding: {
+          kind: 'deterministic',
+          engineVersion: 'det.v1',
+          thresholdVersion: 't.v1',
+          thresholdPercent: 80,
+          transitionVersion: 'learn-v2.mastery-transition.v1',
+        },
+        deliveryGrantId: grantId,
+        baselineEpoch: 'b1',
+        flow: 'v2_today',
+        acceptedAt: NOW - 14 * DAY_MS,
+        payloadDigest: DIGEST_2,
+        assistanceSnapshot: {
+          policyVersion: 'learn-v2.assistance.session-wide.v1',
+          state: 'unassisted',
+          assistanceRevision: 0,
+          substantiveHintUsedAt: null,
+          answerRevealedAt: null,
+          priorExposure: 'prospectively_unexposed',
+          outsideHelp: 'not_reported',
+          pasteObserved: false,
+          focusLossObserved: false,
+          instrumentationVersion: 'v1',
+          instrumentationProvenance: 'client',
+        },
+        validitySnapshot: {
+          policyVersion: 'learn-v2.assessment-validity.v1',
+          status: 'valid',
+          measurementEligible: false,
+          masteryEligible: true,
+          exclusionReasons: [],
+        },
+        bodyAvailability: 'available',
+        currentEligibility: 'eligible',
+        responseContractVersion: 'learn-v2.responses.v1',
+        disclosurePolicyVersion: 'learn-v2.assessment-disclosure.v1',
+        receiptId,
+      })
+      const basisAttemptId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER,
+        blueprintRevisionId: w.blueprintRevisionId,
+        objectiveId: w.objectiveBId,
+        kind: 'independent_application',
+        attemptedAt: NOW - 14 * DAY_MS,
+        idempotencyKey: 'sb-basis-att',
+        serverScorePercent: 45,
+        criterionResultsJson: JSON.stringify([{ key: 'momentum_balance', awarded: false }]),
+        misconceptionTagsJson: JSON.stringify(['confused_concepts']),
+        misconceptionTaxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION,
+        usedHint: false,
+        usedReveal: false,
+        submissionId: basisSubId,
+        assessmentOpportunityId: oppId,
+      })
+
+      // Insert 10 newer Void practice responses so basisSubId sits BEYOND the old 8-row watermark slice!
+      const slotId = await ctx.db.insert('learnResponseSlots', {
+        userId: OWNER,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: NOW - 10 * DAY_MS,
+        evidenceStatus: 'available',
+        scopeKind: 'v2',
+        learningVoidId: w.learningVoidId,
+        blueprintRevisionId: w.blueprintRevisionId,
+        objectiveId: w.objectiveBId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: DIGEST_1,
+        depth: 'working',
+        contextPins: {
+          kind: 'session',
+          studyPlanId: w.studyPlanId,
+          studyPlanRevisionId: w.studyPlanRevisionId,
+          planRevision: 1,
+          planRecordRevision: 1,
+          studySessionId: w.priorSessionAId,
+          sessionRevision: 2,
+          sessionContentId: priorContentId,
+          contentRevision: 1,
+          contentInputDigest: DIGEST_1,
+          generatorVersion: 'learn-v2.session-generator.v2',
+        },
+        stage: 'practice',
+        slotKey: 'sb-practice-slot',
+        blockId: 'surf_prac',
+        promptDigest: DIGEST_1,
+        promptRevision: 1,
+        responseFormatVersion: 'v1',
+        deliveryExposureId: grantId,
+        revision: 1,
+        status: 'accepted',
+      })
+      for (let i = 1; i <= 10; i++) {
+        await ctx.db.insert('learnResponses', {
+          userId: OWNER,
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          createdAt: NOW - (11 - i) * DAY_MS,
+          evidenceStatus: 'available',
+          scopeKind: 'v2',
+          learningVoidId: w.learningVoidId,
+          blueprintRevisionId: w.blueprintRevisionId,
+          objectiveId: w.objectiveBId,
+          blueprintRecordRevision: 1,
+          assessmentContractVersion: 'learn-v2.assessment.v1',
+          assessmentContractDigest: DIGEST_1,
+          depth: 'working',
+          contextPins: {
+            kind: 'session',
+            studyPlanId: w.studyPlanId,
+            studyPlanRevisionId: w.studyPlanRevisionId,
+            planRevision: 1,
+            planRecordRevision: 1,
+            studySessionId: w.priorSessionAId,
+            sessionRevision: 2,
+            sessionContentId: priorContentId,
+            contentRevision: 1,
+            contentInputDigest: DIGEST_1,
+            generatorVersion: 'learn-v2.session-generator.v2',
+          },
+          responseSlotId: slotId,
+          acceptedAt: NOW - (11 - i) * DAY_MS,
+          payloadDigest: DIGEST_1,
+          assistanceSnapshot: {
+            policyVersion: 'learn-v2.assistance.session-wide.v1',
+            state: 'unassisted',
+            assistanceRevision: 0,
+            substantiveHintUsedAt: null,
+            answerRevealedAt: null,
+            priorExposure: 'prospectively_unexposed',
+            outsideHelp: 'not_reported',
+            pasteObserved: false,
+            focusLossObserved: false,
+            instrumentationVersion: 'v1',
+            instrumentationProvenance: 'client',
+          },
+          validitySnapshot: {
+            policyVersion: 'learn-v2.assessment-validity.v1',
+            status: 'valid',
+            measurementEligible: false,
+            masteryEligible: false,
+            exclusionReasons: [],
+          },
+          bodyAvailability: 'available',
+          currentEligibility: 'eligible',
+          responseContractVersion: 'learn-v2.responses.v1',
+          disclosurePolicyVersion: 'learn-v2.assessment-disclosure.v1',
+          receiptId,
+        })
+      }
+
+      // 2. P1-2: V1 masteryTransitionReason preserved-mastery attempts (no masteryTransitionV2)
+      const v1AssistedPreservedId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER,
+        blueprintRevisionId: w.blueprintRevisionId,
+        objectiveId: w.objectiveBId,
+        kind: 'independent_application',
+        attemptedAt: NOW - 16 * DAY_MS,
+        idempotencyKey: 'sb-v1-assisted-preserved',
+        serverScorePercent: 50,
+        criterionResultsJson: JSON.stringify([{ key: 'momentum_balance', awarded: false }]),
+        usedHint: true,
+        usedReveal: false,
+        masteryTransitionReason: 'assisted_mastery_preserved',
+      })
+      const v1RetainedPreservedId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER,
+        blueprintRevisionId: w.blueprintRevisionId,
+        objectiveId: w.objectiveBId,
+        kind: 'independent_application',
+        attemptedAt: NOW - 17 * DAY_MS,
+        idempotencyKey: 'sb-v1-retained-preserved',
+        serverScorePercent: 50,
+        criterionResultsJson: JSON.stringify([{ key: 'momentum_balance', awarded: false }]),
+        usedHint: false,
+        usedReveal: false,
+        masteryTransitionReason: 'retained_mastery_preserved',
+      })
+
+      // 3. P2-3: Attempt with ONLY attempt.assessmentPins referencing measurement_reserved case (no opp/submission/measurementStorage)
+      const attemptPinsReservedId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER,
+        blueprintRevisionId: w.blueprintRevisionId,
+        objectiveId: w.objectiveBId,
+        kind: 'independent_application',
+        attemptedAt: NOW - 18 * DAY_MS,
+        idempotencyKey: 'sb-att-pins-reserved',
+        serverScorePercent: 40,
+        criterionResultsJson: JSON.stringify([
+          { key: ATT_PINS_CANARY, awarded: false },
+          { key: 'momentum_balance', awarded: false },
+        ]),
+        misconceptionTagsJson: JSON.stringify(['confused_concepts']),
+        misconceptionTaxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION,
+        usedHint: false,
+        usedReveal: false,
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: reservedCaseId,
+          promptDigest: DIGEST_1,
+          rubricVersion: 'learn-v2.assessment.v1',
+          rubricDigest: DIGEST_1,
+          supportManifestDigest: DIGEST_1,
+        },
+      })
+
+      // 5. P3-5: Prerequisite proofAttempt with corrupt sourceSnapshotIdsJson must NOT fall back to live objective sources
+      const corruptSrcAttemptId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER,
+        blueprintRevisionId: w.blueprintRevisionId,
+        objectiveId: w.objectiveAId,
+        kind: 'independent_application',
+        attemptedAt: NOW - 5 * DAY_MS,
+        idempotencyKey: 'sb-corrupt-src-json',
+        serverScorePercent: 95,
+        usedHint: false,
+        usedReveal: false,
+        sourceSnapshotIdsJson: '{corrupt-not-json-array',
+      })
+      const scopeA = await masteryScopeKey(OWNER, w.blueprintRevisionId, w.objectiveAId)
+      await ctx.db.insert('masteryRecords', {
+        userId: OWNER,
+        blueprintRevisionId: w.blueprintRevisionId,
+        objectiveId: w.objectiveAId,
+        scopeKey: scopeA,
+        state: 'independent',
+        recordRevision: 1,
+        lastAttemptAt: NOW - 5 * DAY_MS,
+        lastAttemptId: corruptSrcAttemptId,
+        readinessAttemptId: corruptSrcAttemptId,
+      })
+
+      return { basisSubId, basisAttemptId, v1AssistedPreservedId, v1RetainedPreservedId, attemptPinsReservedId }
+    })
+
+    // Freeze Brief on basisAttemptId with 10 newer Void responses present
+    const frozen = await t.run(ctx => freezeAssembledLearnerBriefForOwner(ctx, OWNER, {
+      learningVoidId: w.learningVoidId,
+      blueprintRevisionId: w.blueprintRevisionId,
+      studyPlanRevisionId: w.studyPlanRevisionId,
+      studySessionId: w.sessionBId,
+      purpose: 'remediation',
+      followUpReason: 'scored_remediation',
+      basisAttemptId: stageBSeed.basisAttemptId,
+      asOfUtcMs: NOW,
+      ...DEFAULT_GEN_PINS,
+    }))
+    expect(frozen.status).toBe('frozen')
+    if (frozen.status !== 'frozen') return
+    const frozenSnap = (await t.run(ctx => ctx.db.get(frozen.briefSnapshotId)))!
+
+    // Retroactively exclude basisSubmission -> watermark changes (within 32-row window), AND assertLearnerBriefCurrent + pinBriefProviderRequestDigestForOwner BOTH return stale!
+    const wmBefore = await t.run(ctx => computeScopedHistoryWatermarkForOwner(ctx, OWNER, {
+      learningVoidId: w.learningVoidId,
+      blueprintRevisionId: w.blueprintRevisionId,
+      studyPlanRevisionId: w.studyPlanRevisionId,
+      studySessionId: w.sessionBId,
+      primaryObjectiveId: w.objectiveBId,
+    }))
+    await t.run(ctx => ctx.db.patch(stageBSeed.basisSubId, { currentEligibility: 'excluded' }))
+    const wmAfter = await t.run(ctx => computeScopedHistoryWatermarkForOwner(ctx, OWNER, {
+      learningVoidId: w.learningVoidId,
+      blueprintRevisionId: w.blueprintRevisionId,
+      studyPlanRevisionId: w.studyPlanRevisionId,
+      studySessionId: w.sessionBId,
+      primaryObjectiveId: w.objectiveBId,
+    }))
+    expect(wmAfter.historyCoverageWatermark).not.toBe(wmBefore.historyCoverageWatermark)
+
+    // Even if called with the old watermark directly, assertLearnerBriefCurrent catches basisSubmission exclusion via case 'response'!
+    const currentCheck = await t.run(ctx => assertLearnerBriefCurrent(ctx, OWNER, frozen.briefSnapshotId, {
+      catalogRevision: frozenSnap.catalogRevision,
+      historyCoverageWatermark: frozenSnap.historyCoverageWatermark,
+    }))
+    expect(currentCheck.status).toBe('stale')
+    expect(currentCheck.reasonCodes).toContain('response_dependency_purged')
+
+    const pinAfterExclude = await t.run(ctx => pinBriefProviderRequestDigestForOwner(ctx, OWNER, {
+      briefSnapshotId: frozen.briefSnapshotId,
+      providerRequestDigest: DIGEST_1,
+      nowUtcMs: NOW + 1_000,
+    }))
+    expect(pinAfterExclude.status).toBe('stale')
+    if (pinAfterExclude.status === 'stale') {
+      expect(pinAfterExclude.reasonCodes).toContain('response_dependency_purged')
+    }
+
+    // P1-2: V1 masteryTransitionReason preserved-mastery attempts fail closed with remediation_context_unavailable
+    for (const v1Id of [stageBSeed.v1AssistedPreservedId, stageBSeed.v1RetainedPreservedId]) {
+      const v1Res = await t.run(ctx => assembleLearnerBriefForOwner(ctx, OWNER, {
+        learningVoidId: w.learningVoidId,
+        blueprintRevisionId: w.blueprintRevisionId,
+        studyPlanRevisionId: w.studyPlanRevisionId,
+        studySessionId: w.sessionBId,
+        purpose: 'remediation',
+        followUpReason: 'scored_remediation',
+        basisAttemptId: v1Id,
+        asOfUtcMs: NOW,
+        ...DEFAULT_GEN_PINS,
+      }))
+      expect(v1Res).toMatchObject({ status: 'failed', reasonCode: 'remediation_context_unavailable' })
+    }
+
+    // P2-3: Attempt with ONLY attempt.assessmentPins pointing to reserved case withholds private rubric canary
+    const pinsRes = await t.run(ctx => assembleLearnerBriefForOwner(ctx, OWNER, {
+      learningVoidId: w.learningVoidId,
+      blueprintRevisionId: w.blueprintRevisionId,
+      studyPlanRevisionId: w.studyPlanRevisionId,
+      studySessionId: w.sessionBId,
+      purpose: 'remediation',
+      followUpReason: 'scored_remediation',
+      basisAttemptId: stageBSeed.attemptPinsReservedId,
+      asOfUtcMs: NOW,
+      ...DEFAULT_GEN_PINS,
+    }))
+    expect(pinsRes.status).toBe('assembled')
+    if (pinsRes.status === 'assembled') {
+      expect(canonicalLearnJson(pinsRes.built.brief)).not.toContain(ATT_PINS_CANARY)
+      expect(pinsRes.built.brief.remediationDirective?.measurementContextWithheld).toBe(true)
+    }
+
+    // P3-5: Corrupt proofAttempt.sourceSnapshotIdsJson results in proofAvailability: 'unavailable' (never falls back to live objective sources)
+    const prereqCorrupt = await t.run(ctx => readBriefPrerequisiteSummaryForOwner(ctx, OWNER, {
+      learningVoidId: w.learningVoidId,
+      blueprintRevisionId: w.blueprintRevisionId,
+      studySessionId: w.sessionBId,
+      primaryObjectiveId: w.objectiveBId,
+    }))
+    expect(prereqCorrupt.prerequisites).toEqual([
+      expect.objectContaining({
+        objectiveId: w.objectiveAId,
+        proofAvailability: 'unavailable',
+        proofRevision: null,
+      }),
+    ])
+
+    // P2-4: Direct selectAndPersistRetrievalTargetForOwner rejects inactive authority and writes ZERO studySessionRetrievalObjectives rows
+    const freshSessionId = await t.run(async (ctx) => {
+      await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: NOW - 2 * DAY_MS,
+        learningVoidId: w.learningVoidId,
+        blueprintRevisionId: w.blueprintRevisionId,
+        objectiveId: w.objectiveAId,
+        purpose: 'teaching',
+        status: 'granted',
+        projectionDigest: DIGEST_1,
+        deliveryReceiptHash: sha256LearnDigest('sb-inactive-ret-exp'),
+        serverTime: NOW - 2 * DAY_MS,
+        policyVersion: 'learn-v2.assessment-disclosure.v1',
+        provenanceVersion: 'learn-v2.exposure.v1',
+      })
+      const sessId = await insertLearnSession(ctx, {
+        userId: OWNER,
+        studyPlanRevisionId: w.studyPlanRevisionId,
+        primaryObjectiveId: w.objectiveBId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: NOW + 7_200_000,
+        scheduledEndAt: NOW + 9_000_000,
+      })
+      await ctx.db.patch(w.blueprintRevisionId, { status: 'draft' })
+      return sessId
+    })
+    await expect(t.run(ctx => selectAndPersistRetrievalTargetForOwner(ctx, OWNER, {
+      learningVoidId: w.learningVoidId,
+      blueprintRevisionId: w.blueprintRevisionId,
+      studyPlanRevisionId: w.studyPlanRevisionId,
+      studySessionId: freshSessionId,
+    }))).rejects.toThrow(/inactive/)
+    const persistedAfterInactive = await t.run(ctx => ctx.db.query('studySessionRetrievalObjectives')
+      .withIndex('by_userId_and_studySessionId_and_order', q => q.eq('userId', OWNER).eq('studySessionId', freshSessionId))
+      .take(4))
+    expect(persistedAfterInactive).toHaveLength(0)
+  })
 })
