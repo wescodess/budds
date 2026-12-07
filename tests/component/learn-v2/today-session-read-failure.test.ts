@@ -29,7 +29,7 @@ const path = ['~', 'components', 'learn-v2', 'TodaySession.vue'].join('/')
 const candidate = { studySessionId: 'session_1', sessionRevision: 1, contentRevision: 2, planRecordRevision: 3, blueprintRecordRevision: 4, objectiveTitle: 'Explain gravity', estimatedMinutes: 12, scheduledStartAt: 0, timezone: 'America/Toronto', reason: 'due', progress: { retained: 0, independent: 0, total: 1 } }
 const blocks = ['retrieval', 'objective', 'cold_attempt', 'explanation', 'worked_example', 'faded_example', 'independent_application', 'confidence_teach_back'].map((kind, order) => ({ kind, order, content: `${kind} content` }))
 const adaptivePresentation = { purpose: 'Read the supported explanation and continue.', reasonCode: 'accepted_evidence_explanation', requiredAction: { kind: 'continue', label: 'Continue' }, composition: { type: 'cited_explanation', testId: 'learn-primitive-cited-explanation', heading: 'Supported concept', explanation: 'The accepted evidence supports this explanation.' } }
-const pausedCopy = 'This is paused while you have a check open. Finish the check, then come back.'
+const pausedHeadline = 'Paused while your check is open'
 
 describe('LearnV2TodaySession with responses on', () => {
   beforeEach(() => {
@@ -47,7 +47,7 @@ describe('LearnV2TodaySession with responses on', () => {
     const wrapper = await mount(); await startSession(wrapper)
     const paused = wrapper.get('[data-testid="learn-v2-content-paused"]')
     expect(paused.attributes('role')).toBe('status')
-    expect(paused.text()).toBe(pausedCopy)
+    expect(paused.text()).toContain(pausedHeadline)
     expect(paused.find('svg').classes()).toContain('text-[var(--learn-attention)]')
     expect(wrapper.find('[data-testid="learn-v2-content-retry"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Preparing the supported material')
@@ -111,7 +111,7 @@ describe('LearnV2TodaySession with responses on', () => {
   it('says plainly when disclosure is unknown', async () => {
     content.error.value = deniedRead('disclosure_unknown')
     const wrapper = await mount(); await startSession(wrapper)
-    expect(wrapper.get('[data-testid="learn-v2-content-paused"]').text()).toBe('This isn’t available right now.')
+    expect(wrapper.get('[data-testid="learn-v2-content-paused"]').text()).toContain('Can’t confirm your check status right now')
     expect(wrapper.find('[data-testid="learn-v2-content-retry"]').exists()).toBe(false)
   })
 

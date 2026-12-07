@@ -79,7 +79,8 @@ describe('quiz teaching-read failures', () => {
         const wrapper = await mount(name)
         const paused = wrapper.get('[data-testid="quiz-read-paused"]')
         expect(paused.attributes('role')).toBe('status')
-        expect(paused.text()).toContain('This is paused while you have a check open. Finish the check, then come back.')
+        expect(paused.text()).toContain('Paused while your check is open')
+        expect(paused.find('[data-testid="open-check-action-today"]').exists()).toBe(true)
         expect(wrapper.find('[data-testid="quiz-read-retry"]').exists()).toBe(false)
         expect(wrapper.text()).not.toContain('Loading')
         expect(wrapper.text()).not.toContain('Quiz not found')
@@ -88,7 +89,9 @@ describe('quiz teaching-read failures', () => {
       it('says the content is unavailable when disclosure is unknown', async () => {
         teachingError.value = denied('disclosure_unknown')
         const wrapper = await mount(name)
-        expect(wrapper.get('[data-testid="quiz-read-paused"]').text()).toContain('This isn’t available right now.')
+        const paused = wrapper.get('[data-testid="quiz-read-paused"]')
+        expect(paused.text()).toContain(name === 'QuizBlock' ? 'Check status couldn’t be confirmed' : 'Can’t confirm your check status right now')
+        expect(paused.find('[data-testid="open-check-action-today"]').exists()).toBe(name !== 'QuizBlock')
         expect(wrapper.find('[data-testid="quiz-read-retry"]').exists()).toBe(false)
       })
 
@@ -125,12 +128,27 @@ describe('quiz teaching-read failures', () => {
     it(`${name} shows the paused state and the retryable error`, async () => {
       teachingError.value = denied('test_open')
       const wrapper = await mount(name)
-      expect(wrapper.get('[data-testid="quiz-read-paused"]').text()).toContain('This is paused while you have a check open.')
+      expect(wrapper.get('[data-testid="quiz-read-paused"]').text()).toContain('Paused while your check is open')
       teachingError.value = new Error('Network down')
       await flushPromises()
       const before = subscriptions()
       await wrapper.get('[data-testid="quiz-read-retry"]').trigger('click')
       expect(subscriptions()).toBe(before + 1)
+    })
+  }
+
+  for (const [name, loadingTestId] of [['Taker', 'quiz-taker-loading'], ['Editor', 'quiz-editor-loading']] as const) {
+    it(`${name} shows calm loading state while pending instead of flashing Quiz not found, then shows not found on confirmed null`, async () => {
+      teachingData.value = undefined
+      const wrapper = await mount(name)
+      expect(wrapper.find(`[data-testid="${loadingTestId}"]`).exists()).toBe(true)
+      expect(wrapper.get(`[data-testid="${loadingTestId}"]`).text()).toContain('Loading quiz…')
+      expect(wrapper.text()).not.toContain('Quiz not found')
+
+      teachingData.value = null
+      await flushPromises()
+      expect(wrapper.find(`[data-testid="${loadingTestId}"]`).exists()).toBe(false)
+      expect(wrapper.text()).toContain('Quiz not found')
     })
   }
 
@@ -149,7 +167,7 @@ describe('quiz teaching-read failures', () => {
       teachingError.value = denied(reason)
       teachingData.value = null
       await flushPromises()
-      expect(wrapper.get(`[data-testid="quiz-read-${reason === 'unavailable' ? 'error' : 'paused'}"]`).text()).toContain(reason === 'test_open' ? 'This is paused while you have a check open.' : 'Could not load')
+      expect(wrapper.get(`[data-testid="quiz-read-${reason === 'unavailable' ? 'error' : 'paused'}"]`).text()).toContain(reason === 'test_open' ? 'Paused while your check is open' : 'Could not load')
       expect(wrapper.text()).not.toContain('Cells have membranes.')
       expect(wrapper.find('[data-testid="quiz-result-incorrect"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="quiz-results-score"]').exists()).toBe(false)
@@ -192,7 +210,7 @@ describe('quiz teaching-read failures', () => {
       teachingError.value = denied(reason)
       teachingData.value = null
       await flushPromises()
-      expect(wrapper.get(`[data-testid="quiz-read-${reason === 'unavailable' ? 'error' : 'paused'}"]`).text()).toContain(reason === 'disclosure_unknown' ? 'This isn’t available right now.' : 'Could not load')
+      expect(wrapper.get(`[data-testid="quiz-read-${reason === 'unavailable' ? 'error' : 'paused'}"]`).text()).toContain(reason === 'disclosure_unknown' ? 'Can’t confirm your check status right now' : 'Could not load')
       expect(wrapper.text()).not.toContain('Cells have membranes.')
     })
   })

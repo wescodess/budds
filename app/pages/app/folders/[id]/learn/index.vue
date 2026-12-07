@@ -1,7 +1,5 @@
 <script setup lang="ts">
 import { useTeachingQuery } from '~/composables/useTeachingQuery'
-
-import { CircleAlert } from '@lucide/vue'
 import { api } from '#convex/api'
 import { injectFolderContext } from '~/composables/useFolderPageContext'
 
@@ -44,7 +42,7 @@ function goToCreate() {
       />
 
       <template v-if="coursesFailure">
-        <p v-if="!coursesFailure.retryable" role="status" data-testid="folder-learn-read-paused" class="flex items-start gap-2 rounded-lg border border-border px-4 py-3 text-sm leading-6 text-foreground"><CircleAlert class="mt-1 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ coursesFailure.message }}</span></p>
+        <LearnOpenCheckNotice v-if="!coursesFailure.retryable" :failure="coursesFailure" density="page" data-testid="folder-learn-read-paused" />
         <div v-else role="alert" data-testid="folder-learn-read-error" class="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm leading-6 text-destructive"><p>Could not load Voids.</p><button type="button" data-testid="folder-learn-read-retry" class="mt-2 font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="coursesQuery.refresh?.()">Try again</button></div>
       </template>
 

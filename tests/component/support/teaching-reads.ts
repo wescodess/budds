@@ -23,7 +23,13 @@ export function resetTeachingReads() {
   }
 }
 
-export const deniedRead = (reasonCode: string) => Object.assign(new Error('denied'), { data: { admission: { status: 'denied', reasonCode } } })
+export const deniedRead = (reasonCode: string, checkDestination?: { href: string, topicLabel?: string | null } | null) =>
+  Object.assign(new Error('denied'), {
+    data: {
+      admission: { status: 'denied', reasonCode },
+      ...(checkDestination !== undefined ? { checkDestination } : {}),
+    },
+  })
 
 export const teachingClient = {
   onUpdate: vi.fn((query: never, _args: unknown, onValue: (value: unknown) => void, onError?: (cause: Error) => void) => {

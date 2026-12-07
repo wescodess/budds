@@ -1,7 +1,5 @@
 <script setup lang="ts">
 import { useTeachingQuery } from '~/composables/useTeachingQuery'
-
-import { CircleAlert } from '@lucide/vue'
 import { api } from '#convex/api'
 import type { Id } from '../../../convex/_generated/dataModel'
 
@@ -26,7 +24,7 @@ function truncate(text: string, max = 120): string {
 
 <template>
   <div class="border-t bg-muted/30 p-4" data-testid="quiz-card-preview">
-    <p v-if="previewFailure && !previewFailure.retryable" role="status" data-testid="quiz-read-paused" class="flex items-start gap-2 text-xs text-foreground"><CircleAlert class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ previewFailure.message }}</span></p>
+    <LearnOpenCheckNotice v-if="previewFailure && !previewFailure.retryable" :failure="previewFailure" density="embedded" class="border-t-0 pt-0" data-testid="quiz-read-paused" />
     <div v-else-if="previewFailure" role="alert" data-testid="quiz-read-error" class="text-xs text-foreground">
       Could not load the preview.
       <button type="button" data-testid="quiz-read-retry" class="ml-1 font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="previewQuery.refresh?.()">Try again</button>

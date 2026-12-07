@@ -4,7 +4,7 @@ import { toast } from 'vue-sonner'
 import { getErrorMessage } from '~~/shared/errors'
 import { isTeachingMutationDeniedError, unwrapTeachingMutationResult } from '#shared/learn-v2-teaching-mutation'
 
-import { Pencil, Trash2, Plus, Sparkles, Check, X, CircleAlert } from '@lucide/vue'
+import { Pencil, Trash2, Plus, Sparkles, Check, X } from '@lucide/vue'
 import { api } from '#convex/api'
 import type { Doc, Id } from '../../../convex/_generated/dataModel'
 import { createSsrMutationStub } from '~/utils/convexSsrMutation'
@@ -107,8 +107,8 @@ function typeBadge(type: string) {
 </script>
 
 <template>
-  <div v-if="quizFailure && !quizFailure.retryable" role="status" data-testid="quiz-read-paused" class="p-6">
-    <p class="flex items-start gap-2 rounded-md border p-6 text-sm font-medium text-foreground"><CircleAlert class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ quizFailure.message }}</span></p>
+  <div v-if="quizFailure && !quizFailure.retryable" class="p-6">
+    <LearnOpenCheckNotice :failure="quizFailure" density="page" data-testid="quiz-read-paused" />
   </div>
 
   <div v-else-if="quizFailure" role="alert" data-testid="quiz-read-error" class="p-6">

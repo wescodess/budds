@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useTeachingQuery } from '~/composables/useTeachingQuery'
 
-import { Check, X, HelpCircle, Flag, CircleAlert } from '@lucide/vue'
+import { Check, X, HelpCircle, Flag } from '@lucide/vue'
 import { api } from '#convex/api'
 import type { Id } from '../../../convex/_generated/dataModel'
 
@@ -184,7 +184,7 @@ async function saveFlag(questionId: string) {
       <span v-if="isOffline" class="ml-auto text-xs text-amber-400">Offline</span>
     </div>
 
-    <p v-if="quizFailure && !quizFailure.retryable" role="status" data-testid="quiz-read-paused" class="flex items-start justify-center gap-2 py-8 text-sm text-foreground"><CircleAlert class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ quizFailure.message }}</span></p>
+    <LearnOpenCheckNotice v-if="quizFailure && !quizFailure.retryable" :failure="quizFailure" density="embedded" data-testid="quiz-read-paused" />
     <div v-else-if="quizFailure" role="alert" data-testid="quiz-read-error" class="py-8 text-center text-sm text-foreground">
       <p>Could not load these questions.</p>
       <button type="button" data-testid="quiz-read-retry" class="mt-2 font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="quizQuery.refresh()">Try again</button>

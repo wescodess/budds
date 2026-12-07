@@ -7,6 +7,8 @@ import { TEACHING_MUTATION_FAILURE_VERSION, TEACHING_MUTATION_NAMES, teachingMut
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, helpAdmissionKey, helpAdmissionValidator, type LearnHelpAdmission, type LearnHelpRequest } from './learnV2HelpContract'
 import { getOptionalAuthUserId, requireAuth } from './auth'
 import { admitLearnHelpForOwner, admitLearnHelpWithObservedDenialsForOwner, hasOpenLearnHelp, inspectLearnHelpForOwner, recordObservedLearnHelpDenialsForOwner, uncancelledLearnCheckPhase } from './learnV2HelpAdmission'
+import { isOpenCheckReadIncomplete, resolveOpenCheckDestinationFromRows } from './learnV2OpenCheckDestination'
+import type { OpenCheckDestination } from '../../shared/learn-open-check-destination'
 import { canonicalPrivacyJson, privacyDigest } from './learnV2ResponsePrivacy'
 import { createResponsePrivacyReadContext, responsePrivacyReadContext } from './learnV2PrivacyReadContext'
 import { requireAudioOverviewOrchestrationCredential } from './audioOverviewOrchestrationAuth'
@@ -44,8 +46,25 @@ function readOnlyTeachingContext(ctx: MutationCtx): QueryCtx {
   return new Proxy(ctx, { get: (target, key) => key === 'db' ? db : Reflect.get(target, key) })
 }
 
-function reject(admission: LearnHelpAdmission, revision?: string): never {
-  throw new ConvexError({ admission, ...(revision ? { code: 'help_delivery_required', revision } : {}) })
+function reject(admission: LearnHelpAdmission, revision?: string, checkDestination?: OpenCheckDestination | null): never {
+  throw new ConvexError({
+    admission,
+    ...(revision ? { code: 'help_delivery_required', revision } : {}),
+    ...(checkDestination ? { checkDestination } : {}),
+  })
+}
+
+async function resolveOpenCheckDestination(ctx: QueryCtx | MutationCtx, userId: string, pilotScoped?: true): Promise<OpenCheckDestination | null> {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !userId) return null
+  try {
+    const rows = await uncancelledLearnCheckPhase(ctx, userId, 'test_open', pilotScoped)
+      .take(LEARN_HELP_LIMITS.openOpportunities)
+    return await resolveOpenCheckDestinationFromRows(ctx, userId, rows, LEARN_HELP_LIMITS.openOpportunities)
+  }
+  catch (error) {
+    if (isOpenCheckReadIncomplete(error)) return null
+    throw error
+  }
 }
 
 async function deliveryRevision(ctx: QueryCtx, userId: string, name: string, args: unknown, scope: ReadScope, value: unknown, pilotScoped?: true) {
@@ -102,7 +121,14 @@ export function defineTeachingRead<Args extends PropertyValidators, Result>(defi
       const admission = contextual && authorization.userId && authorization.input
         ? await inspectLearnHelpForOwner(ctx, authorization.userId, authorization.input, authorization.baselineSessionContent)
         : { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }
-      if (admission.status === 'denied') return await metadata(ctx, args) ?? reject(admission)
+      if (admission.status === 'denied') {
+        const fallback = await metadata(ctx, args)
+        if (fallback !== null) return fallback
+        const checkDestination = authorization.userId && admission.reasonCode === 'test_open'
+          ? await resolveOpenCheckDestination(ctx, authorization.userId, pilotScoped)
+          : null
+        return reject(admission, undefined, checkDestination)
+      }
       let value: Result
       try { value = await definition.handler(ctx, args) }
       catch (error) {
@@ -134,9 +160,13 @@ export function defineTeachingRead<Args extends PropertyValidators, Result>(defi
     const admission = contextual && authorization.userId && authorization.input
       ? await admitLearnHelpForOwner(ctx, authorization.userId, authorization.input, false, authorization.baselineSessionContent)
       : { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }
-    const withhold = async (admission: LearnHelpAdmission) => {
+    const withhold = async (denied: LearnHelpAdmission) => {
       const value = await metadata(readCtx, args)
-      return { admission: value === null ? admission : ordinary, value }
+      if (value !== null) return { admission: ordinary, value }
+      const checkDestination = owner && denied.status === 'denied' && denied.reasonCode === 'test_open'
+        ? await resolveOpenCheckDestination(readCtx, owner, pilotScoped)
+        : null
+      return { admission: denied, value, ...(checkDestination ? { checkDestination } : {}) }
     }
     if (admission.status === 'denied') return await withhold(admission)
     let result: Result
@@ -158,9 +188,13 @@ export function defineTeachingRead<Args extends PropertyValidators, Result>(defi
     return { admission, value: result }
   }
 
+  const destinationValidator = v.object({
+    href: v.string(),
+    topicLabel: v.optional(v.union(v.string(), v.null())),
+  })
   const delivery = {
     args: { ...definition.args, idempotencyKey: v.string(), orchestrationToken: v.optional(v.string()) },
-    ...(definition.returns ? { returns: v.object({ admission: helpAdmissionValidator, value: v.union(definition.returns, v.null()) }) } : {}),
+    ...(definition.returns ? { returns: v.object({ admission: helpAdmissionValidator, value: v.union(definition.returns, v.null()), checkDestination: v.optional(v.union(destinationValidator, v.null())) }) } : {}),
     handler: async (ctx: MutationCtx, input: ObjectType<Args> & { idempotencyKey: string, orchestrationToken?: string }, pilotScoped?: true) => {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && definition.metadataPreparation
         && (!definition.anonymousShare || await getOptionalAuthUserId(ctx))) requireAudioOverviewOrchestrationCredential(input.orchestrationToken ?? '')
@@ -169,7 +203,7 @@ export function defineTeachingRead<Args extends PropertyValidators, Result>(defi
   }
   const preparation = {
     args: { ...definition.args, idempotencyKey: v.string() },
-    ...(definition.returns ? { returns: v.object({ admission: helpAdmissionValidator, value: v.union(definition.returns, v.null()) }) } : {}),
+    ...(definition.returns ? { returns: v.object({ admission: helpAdmissionValidator, value: v.union(definition.returns, v.null()), checkDestination: v.optional(v.union(destinationValidator, v.null())) }) } : {}),
     handler: async (ctx: MutationCtx, input: ObjectType<Args> & { idempotencyKey: string }) => {
       if (!definition.metadataPreparation) throw new Error('Content preparation is unavailable')
       return await deliver(ctx, readArgs(input), input.idempotencyKey, false)
@@ -369,5 +403,10 @@ export async function assertOrdinaryTeachingRead(ctx: QueryCtx, userId: string, 
   if (!isCurrentTeachingReadScope(resolved)) reject({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' })
   const admission = await inspectLearnHelpForOwner(ctx, userId, { version: LEARN_HELP_ADMISSION_VERSION,
     kind: 'replay', scope: resolved, ordinaryOnly: true, idempotencyKey: 'server_teaching_input_read' })
-  if (admission.status !== 'ordinary') reject(admission)
+  if (admission.status !== 'ordinary') {
+    const checkDestination = admission.status === 'denied' && admission.reasonCode === 'test_open'
+      ? await resolveOpenCheckDestination(ctx, userId)
+      : null
+    reject(admission, undefined, checkDestination)
+  }
 }

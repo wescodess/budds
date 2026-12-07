@@ -232,4 +232,61 @@ describe('useTeachingQuery', () => {
     expect(read.failure.value).toBeNull()
     expect(read.data.value).toEqual({ revision: 2, blocks: [] })
   })
+
+  it('preserves a validated checkDestination on test_open from query or delivery and drops unsafe or non-test_open destinations', async () => {
+    const valid = { href: '/app/learn/void/thread_1?check=chk_1', topicLabel: 'Enzymes and temperature' }
+    mutation.mockResolvedValueOnce({
+      admission: { version: 'v', status: 'denied', reasonCode: 'test_open' },
+      value: null,
+      checkDestination: valid,
+    })
+    const read = await setup()
+    subscriptions[0]!.onError(deliveryRequired())
+    await vi.waitFor(() => expect(read.status.value).toBe('error'))
+    expect(read.failure.value).toEqual({
+      reason: 'test_open',
+      retryable: false,
+      revoked: true,
+      message: 'This is paused while you have a check open. Finish the check, then come back.',
+      checkDestination: valid,
+    })
+
+    for (const unsafeHref of [
+      '/app/learn-evil/check',
+      '//evil.example/app/learn/void/thread_1',
+      '/app/learn/%2f..%2fadmin',
+      '/app/learn/void\\evil',
+      '/app/learn/void/thread_1\nX',
+      'https://evil.example/app/learn/void/thread_1',
+    ]) {
+      subscriptions[0]!.onError(Object.assign(new Error('denied'), {
+        data: {
+          admission: { status: 'denied', reasonCode: 'test_open' },
+          checkDestination: { href: unsafeHref, topicLabel: 'Ignored' },
+        },
+      }))
+      await nextTick()
+      expect(read.failure.value?.reason).toBe('test_open')
+      expect(read.failure.value?.checkDestination).toBeUndefined()
+    }
+
+    subscriptions[0]!.onError(Object.assign(new Error('denied'), {
+      data: {
+        admission: { status: 'denied', reasonCode: 'disclosure_unknown' },
+        checkDestination: valid,
+      },
+    }))
+    await nextTick()
+    expect(read.failure.value?.reason).toBe('disclosure_unknown')
+    expect(read.failure.value?.checkDestination).toBeUndefined()
+
+    subscriptions[0]!.onError(Object.assign(new Error('denied'), {
+      data: {
+        admission: { status: 'denied', reasonCode: 'unavailable' },
+        checkDestination: valid,
+      },
+    }))
+    await nextTick()
+    expect(read.failure.value).toEqual({ reason: 'unavailable', retryable: true, revoked: true, message: null })
+  })
 })

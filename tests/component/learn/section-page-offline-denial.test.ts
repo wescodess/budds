@@ -73,7 +73,7 @@ describe('section page offline copy after a denial, responses on', () => {
 
     section.error.value = deniedRead('test_open')
     await vi.waitFor(() => expect(wrapper.find('[data-testid="section-page-read-paused"]').exists()).toBe(true))
-    expect(wrapper.get('[data-testid="section-page-read-paused"]').text()).toBe('This is paused while you have a check open. Finish the check, then come back.')
+    expect(wrapper.get('[data-testid="section-page-read-paused"]').text()).toContain('Paused while your check is open')
     expect(wrapper.text()).not.toContain('Cached explanation of inertia')
     expect(wrapper.text()).not.toContain('Cached forces')
     expect(forgetCachedCourse).toHaveBeenCalledWith('course_1')
@@ -89,7 +89,7 @@ describe('section page offline copy after a denial, responses on', () => {
     await nextTick()
     await flushPromises()
     expect(getCachedSection).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="section-page-read-paused"]').text()).toBe('This isn’t available right now.')
+    expect(wrapper.get('[data-testid="section-page-read-paused"]').text()).toContain('Can’t confirm your check status right now')
     expect(wrapper.text()).not.toContain('Cached explanation of inertia')
   })
 

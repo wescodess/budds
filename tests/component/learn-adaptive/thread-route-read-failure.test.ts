@@ -29,7 +29,7 @@ mockNuxtImport('useConvexQuery', () => (reference: never) => {
 })
 
 const path = ['~', 'pages', 'app', 'learn', 'void', '[threadId].vue'].join('/')
-const pausedCopy = 'This is paused while you have a check open. Finish the check, then come back.'
+const pausedHeadline = 'Paused while your check is open'
 
 describe('adaptive thread route reads with responses on', () => {
   beforeEach(() => {
@@ -44,7 +44,7 @@ describe('adaptive thread route reads with responses on', () => {
     const Page = await import(path)
     const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
     const shell = wrapper.get('[data-testid="learn-adaptive-thread-shell"]')
-    expect(shell.get('[data-testid="learn-adaptive-canvas-read-paused"]').text()).toBe(pausedCopy)
+    expect(shell.get('[data-testid="learn-adaptive-canvas-read-paused"]').text()).toContain(pausedHeadline)
     expect(shell.find('[data-testid="learn-adaptive-canvas-read-retry"]').exists()).toBe(false)
     expect(shell.find('[data-testid="learn-adaptive-canvas-fallback"]').exists()).toBe(false)
     wrapper.unmount()

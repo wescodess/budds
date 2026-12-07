@@ -3,7 +3,7 @@ import { useTeachingQuery } from '~/composables/useTeachingQuery'
 
 import { toast } from 'vue-sonner'
 import { getErrorMessage } from '~~/shared/errors'
-import { CircleAlert, History, Pencil, Play, Sparkles, Loader2 } from '@lucide/vue'
+import { History, Pencil, Play, Sparkles, Loader2 } from '@lucide/vue'
 import { api } from '#convex/api'
 import type { Id } from '../../../convex/_generated/dataModel'
 import { createSsrMutationStub } from '~/utils/convexSsrMutation'
@@ -185,7 +185,7 @@ async function handleConfirmDelete() {
 
     <div class="min-h-0 flex-1 overflow-y-auto">
       <div v-if="roomFailure" class="p-5">
-        <p v-if="roomFailure && !roomFailure.retryable" role="status" data-testid="flashcards-read-paused" class="flex items-start gap-2 rounded-lg border border-border px-4 py-3 text-sm leading-6 text-foreground forced-colors:border-current"><CircleAlert class="mt-1 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ roomFailure.message }}</span></p>
+        <LearnOpenCheckNotice v-if="roomFailure && !roomFailure.retryable" :failure="roomFailure" density="page" data-testid="flashcards-read-paused" />
         <div v-else-if="roomFailure" role="alert" data-testid="flashcards-read-error" class="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm leading-6 text-destructive forced-colors:border-current"><p>Could not load these flashcards.</p><button type="button" data-testid="flashcards-read-retry" class="mt-2 font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="roomQuery.refresh?.()">Try again</button></div>
       </div>
       <FlashcardsRoomEditor

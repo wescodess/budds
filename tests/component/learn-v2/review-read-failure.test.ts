@@ -14,7 +14,7 @@ const due = teachingRead('reviewItems:listDueWithContext')
 const submitReview = vi.fn()
 const completeSession = vi.fn()
 const queueCompletion = vi.fn()
-const pausedCopy = 'This is paused while you have a check open. Finish the check, then come back.'
+const pausedHeadline = 'Paused while your check is open'
 const item = (id: string, prompt: string, answer: string) => ({ _id: id, prompt, answer, courseId: 'c1', sectionId: 's1', courseTitle: 'Physics', sectionTitle: 'Motion', sectionOrder: 0, flagged: false })
 
 mockNuxtImport('useConvex', () => () => teachingClient)
@@ -92,7 +92,7 @@ describe('Review reads with responses on', () => {
     due.error.value = deniedRead('test_open')
     const Page = await import(path)
     const wrapper = await mountSuspended(Page.default)
-    expect(wrapper.get('[data-testid="review-read-paused"]').text()).toBe(pausedCopy)
+    expect(wrapper.get('[data-testid="review-read-paused"]').text()).toContain(pausedHeadline)
     expect(wrapper.find('[data-testid="review-read-retry"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Loading review items')
   })

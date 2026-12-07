@@ -11,7 +11,7 @@ const forgetCachedCourse = vi.fn()
 const coursesByFolder = teachingRead('courses:listByFolder')
 const course = teachingRead('courses:get')
 const sections = teachingRead('courseSections:listByCourse')
-const pausedCopy = 'This is paused while you have a check open. Finish the check, then come back.'
+const pausedHeadline = 'Paused while your check is open'
 
 mockNuxtImport('useConvex', () => () => teachingClient)
 mockNuxtImport('useConvexQuery', () => () => ({ data: ref(null) }))
@@ -40,7 +40,7 @@ describe('course surfaces with responses on', () => {
       const wrapper = await mountSuspended(Comp.default)
       const paused = wrapper.get('[data-testid="folder-learn-read-paused"]')
       expect(paused.attributes('role')).toBe('status')
-      expect(paused.text()).toBe(pausedCopy)
+      expect(paused.text()).toContain(pausedHeadline)
       expect(paused.find('svg').classes()).toContain('text-[var(--learn-attention)]')
       expect(wrapper.find('[data-testid="folder-learn-read-retry"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="folder-learn-empty"]').exists()).toBe(false)
@@ -50,7 +50,7 @@ describe('course surfaces with responses on', () => {
       coursesByFolder.error.value = deniedRead('disclosure_unknown')
       const Comp = await import(folderLearnPath)
       const wrapper = await mountSuspended(Comp.default)
-      expect(wrapper.get('[data-testid="folder-learn-read-paused"]').text()).toBe('This isn’t available right now.')
+      expect(wrapper.get('[data-testid="folder-learn-read-paused"]').text()).toContain('Can’t confirm your check status right now')
       expect(wrapper.find('[data-testid="folder-learn-read-retry"]').exists()).toBe(false)
     })
 
@@ -97,7 +97,7 @@ describe('course surfaces with responses on', () => {
 
       sections.error.value = deniedRead('test_open')
       await vi.waitFor(() => expect(wrapper.find('[data-testid="course-view-read-paused"]').exists()).toBe(true))
-      expect(wrapper.get('[data-testid="course-view-read-paused"]').text()).toBe(pausedCopy)
+      expect(wrapper.get('[data-testid="course-view-read-paused"]').text()).toContain(pausedHeadline)
       expect(wrapper.text()).not.toContain('Functional Groups')
       expect(wrapper.find('[data-testid="course-view-read-retry"]').exists()).toBe(false)
       expect(forgetCachedCourse).toHaveBeenCalledWith('course_1')

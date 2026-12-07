@@ -4,7 +4,6 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-sto
 
 import { getErrorMessage } from '~~/shared/errors'
 import type { Doc, Id } from '~~/convex/_generated/dataModel'
-import { CircleAlert } from '@lucide/vue'
 import { api } from '#convex/api'
 import { toast } from 'vue-sonner'
 import { injectFolderContext } from '~/composables/useFolderPageContext'
@@ -282,7 +281,7 @@ const isNotReady = computed(() => {
 <template>
   <div class="flex min-h-0 w-full flex-1 flex-col overflow-y-auto bg-background">
     <div v-if="readFailure" class="mx-auto w-full max-w-3xl px-4 py-8">
-      <p v-if="!readFailure.retryable" role="status" data-testid="section-page-read-paused" class="flex items-start gap-2 rounded-lg border border-border px-4 py-3 text-sm leading-6 text-foreground"><CircleAlert class="mt-1 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ readFailure.message }}</span></p>
+      <LearnOpenCheckNotice v-if="!readFailure.retryable" :failure="readFailure" density="page" data-testid="section-page-read-paused" />
       <div v-else role="alert" data-testid="section-page-read-error" class="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm leading-6 text-destructive"><p>Could not load this section.</p><button type="button" data-testid="section-page-read-retry" class="mt-2 font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="retryRead">Try again</button></div>
     </div>
 

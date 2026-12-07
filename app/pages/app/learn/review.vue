@@ -2,7 +2,7 @@
 import { useTeachingQuery } from '~/composables/useTeachingQuery'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
-import { Flag, ArrowLeft, CheckCircle, CircleAlert, Zap, Flame } from '@lucide/vue'
+import { Flag, ArrowLeft, CheckCircle, Zap, Flame } from '@lucide/vue'
 import { api } from '#convex/api'
 import type { Id } from '../../../../convex/_generated/dataModel'
 import { toast } from 'vue-sonner'
@@ -348,7 +348,7 @@ function navigateBack() {
     </div>
 
     <div v-if="!sessionStarted && !sessionComplete && dueFailure" class="flex flex-1 items-center justify-center px-4">
-      <p v-if="!dueFailure.retryable" role="status" data-testid="review-read-paused" class="flex max-w-md items-start gap-2 rounded-lg border border-border px-4 py-3 text-sm leading-6 text-foreground forced-colors:border-current"><CircleAlert class="mt-1 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ dueFailure.message }}</span></p>
+      <LearnOpenCheckNotice v-if="!dueFailure.retryable" :failure="dueFailure" density="page" class="w-full max-w-xl" data-testid="review-read-paused" />
       <div v-else role="alert" data-testid="review-read-error" class="max-w-md rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm leading-6 text-destructive forced-colors:border-current"><p>Could not load your review items.</p><button type="button" data-testid="review-read-retry" class="mt-2 font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="dueQuery.refresh?.()">Try again</button></div>
     </div>
 

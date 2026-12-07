@@ -644,7 +644,7 @@ function goToday() { void router.push('/app/learn/today') }
             <h2 class="font-dm-sans text-lg font-semibold">Loading current activity…</h2>
             <p class="mt-2 text-sm text-muted-foreground">Your Void and history are available while the activity loads.</p>
           </div>
-          <div v-else-if="detailFailure && !detailFailure.retryable" data-testid="learn-adaptive-canvas-read-paused" class="flex items-start gap-2 rounded-lg border border-border p-5 text-sm leading-6 text-foreground" role="status"><CircleAlert class="mt-1 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ detailFailure.message }}</span></div>
+          <LearnOpenCheckNotice v-else-if="detailFailure && !detailFailure.retryable" :failure="detailFailure" density="page" data-testid="learn-adaptive-canvas-read-paused" />
           <div v-else-if="detailFailure" data-testid="learn-adaptive-canvas-read-error" class="rounded-lg border border-border p-5" role="alert">
             <h2 class="flex items-center gap-2 font-dm-sans text-lg font-semibold"><CircleAlert class="size-4 shrink-0 text-[var(--learn-error)]" aria-hidden="true" />Could not load the current activity</h2>
             <p class="mt-2 text-sm text-muted-foreground">Your Void and activity history are saved.</p>

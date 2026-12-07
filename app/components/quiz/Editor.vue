@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { useTeachingQuery } from '~/composables/useTeachingQuery'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
 import { toast } from 'vue-sonner'
 import { getErrorMessage } from '~~/shared/errors'
 import { unwrapTeachingMutationResult } from '#shared/learn-v2-teaching-mutation'
-import { ArrowLeft, CircleAlert, Pencil, Plus, X } from '@lucide/vue'
+import { ArrowLeft, Pencil, Plus, X } from '@lucide/vue'
 import { api } from '#convex/api'
 import type { Id } from '../../../convex/_generated/dataModel'
 import { createSsrMutationStub } from '~/utils/convexSsrMutation'
@@ -44,6 +45,7 @@ const quizQuery = useTeachingQuery(
   computed(() => ({ id: props.quizId })),
 )
 const quizData = quizQuery.data
+const quizPending = computed(() => Boolean(quizQuery.pending?.value))
 const quizFailure = computed(() => quizQuery.failure.value)
 const quizRevoked = computed(() => quizFailure.value?.revoked === true)
 
@@ -67,13 +69,14 @@ const quiz = computed(() => quizData.value?.quiz ?? null)
 const questions = computed<Question[]>(() => (quizData.value?.questions ?? []) as Question[])
 
 watch(
-  quizData,
-  (val) => {
-    if (val === undefined) {
+  [quizData, quizPending, quizFailure],
+  ([val, pendingVal, failureVal]) => {
+    if (val === undefined || (LEARN_MEASUREMENT_CAPABILITIES.responses && pendingVal && val === null)) {
       state.value = 'loading'
       return
     }
     if (val === null) {
+      if (LEARN_MEASUREMENT_CAPABILITIES.responses && failureVal) return
       state.value = 'error'
       return
     }
@@ -233,12 +236,14 @@ function handleBack() {
 
 <template>
   <div data-testid="quiz-editor">
-    <div v-if="quizFailure && !quizFailure.retryable" role="status" data-testid="quiz-read-paused" class="rounded-md border p-6 text-center">
-      <p class="flex items-start justify-center gap-2 text-left text-sm font-medium text-foreground"><CircleAlert class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" /><span class="min-w-0">{{ quizFailure.message }}</span></p>
-      <UiButton class="mt-4" variant="outline" data-testid="quiz-editor-back" @click="handleBack">
-        <ArrowLeft class="mr-1.5 h-4 w-4" />
-        Back
-      </UiButton>
+    <div v-if="quizFailure && !quizFailure.retryable" class="space-y-4">
+      <LearnOpenCheckNotice :failure="quizFailure" density="page" data-testid="quiz-read-paused" />
+      <div>
+        <UiButton variant="outline" data-testid="quiz-editor-back" @click="handleBack">
+          <ArrowLeft class="mr-1.5 h-4 w-4" />
+          Back
+        </UiButton>
+      </div>
     </div>
 
     <div v-else-if="quizFailure" role="alert" data-testid="quiz-read-error" class="rounded-md border p-6 text-center">
@@ -251,7 +256,10 @@ function handleBack() {
     </div>
 
     <div v-else-if="state === 'loading'" class="space-y-3" data-testid="quiz-editor-loading">
-      <UiSkeleton v-for="i in 3" :key="i" class="h-32 w-full rounded-md animate-pulse" />
+      <LearnTeachingLoadingState v-if="LEARN_MEASUREMENT_CAPABILITIES.responses" label="Loading quiz…" />
+      <template v-else>
+        <UiSkeleton v-for="i in 3" :key="i" class="h-32 w-full rounded-md animate-pulse" />
+      </template>
     </div>
 
     <div v-else-if="state === 'error'" class="rounded-md border p-6 text-center">
