@@ -710,6 +710,9 @@ learnV2PostSealTeaching
 learnV2Responses
   acceptResponse [specific authority]: idempotencyKey -> identifier or key, response.target.assessmentOpportunityId -> learnAssessmentOpportunities, response.target.responseSlotId -> learnResponseSlots
   acceptResponseWithinBudget [specific authority]: idempotencyKey -> identifier or key, response.target.assessmentOpportunityId -> learnAssessmentOpportunities, response.target.responseSlotId -> learnResponseSlots
+  deliverFormativeFeedback [specific authority]: idempotencyKey -> identifier or key, responseSlotId -> learnResponseSlots
+  getFormativeFeedback [specific authority]: responseSlotId -> learnResponseSlots
+  getFormativeStageState [specific authority]: studySessionId -> studySessions
   getResponseState [specific authority]: target.assessmentOpportunityId -> learnAssessmentOpportunities, target.responseSlotId -> learnResponseSlots
   terminalizeResponse [specific authority]: idempotencyKey -> identifier or key, target.assessmentOpportunityId -> learnAssessmentOpportunities, target.responseSlotId -> learnResponseSlots
   terminalizeResponseWithinBudget [specific authority]: idempotencyKey -> identifier or key, target.assessmentOpportunityId -> learnAssessmentOpportunities, target.responseSlotId -> learnResponseSlots

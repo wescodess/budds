@@ -8,14 +8,36 @@ import {
   type LearnV2AcceptResponseCommand, type LearnV2ResponseState, type LearnV2Terminalization,
 } from './lib/learnV2PublicContract'
 import type { LearnResponseReceipt } from '../shared/learn-v2-responses'
+import { LEARN_V2_FORMATIVE_FEEDBACK_VERSION, LEARN_V2_FORMATIVE_PRACTICE_VERSION } from '../shared/learn-v2-formative'
 import { acceptLearnResponseForOwner, getLearnResponseStateForOwner, terminalizeLearnResponseForOwner } from './lib/learnV2Responses'
 import { budgetLearnMutation } from './lib/learnV2AuthorityReads'
+import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
+import {
+  acceptPhaseDFormativeResponseForOwner,
+  deliverFormativeFeedbackArgs,
+  deliverFormativeFeedbackResultValidator,
+  evaluatePreApplicationFormativeReadiness,
+  getFormativeFeedbackArgs,
+  getFormativeFeedbackResultValidator,
+  getFormativeStageStateArgs,
+  getFormativeStageStateResultValidator,
+  grantFormativeFeedbackForOwner,
+  readFormativeFeedbackForOwner,
+  readFormativeStageStateForOwner,
+} from './lib/learnV2FormativeFeedback'
 import type { AnyTeachingTxGuard } from './lib/learnV2TeachingSlice5Guards'
 
 export async function acceptResponseForOwner(
   ctx: MutationCtx, tokenIdentifier: string, input: LearnV2AcceptResponseCommand, teachingGuard?: AnyTeachingTxGuard,
 ): Promise<LearnResponseReceipt> {
-  return await acceptLearnResponseForOwner(ctx, tokenIdentifier, input, teachingGuard)
+  return await acceptPhaseDFormativeResponseForOwner(ctx, tokenIdentifier, input, acceptLearnResponseForOwner, teachingGuard)
+}
+
+export {
+  evaluatePreApplicationFormativeReadiness,
+  grantFormativeFeedbackForOwner,
+  readFormativeFeedbackForOwner,
+  readFormativeStageStateForOwner,
 }
 
 const slotResponse = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Responses:acceptResponseWithinBudget'), args), {
@@ -49,3 +71,52 @@ const terminalization = budgetLearnMutation((ctx, args) => ctx.runMutation(makeF
 
 export const terminalizeResponseWithinBudget = internalMutation({ ...terminalization.internal, returns: terminalizeResponseValidator })
 export const terminalizeResponse = mutation({ ...terminalization.public, returns: terminalizeResponseValidator })
+
+export const deliverFormativeFeedback = mutation({
+  args: deliverFormativeFeedbackArgs,
+  returns: deliverFormativeFeedbackResultValidator,
+  handler: async (ctx, args) => {
+    if (!isPhaseDProgressionEnabled(args.flow)) {
+      return {
+        status: 'unavailable' as const,
+        version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+        responseSlotId: args.responseSlotId,
+        reasonCode: 'phase_d_teaching_disabled' as const,
+      }
+    }
+    return await grantFormativeFeedbackForOwner(ctx, await requireAuth(ctx), args)
+  },
+})
+
+export const getFormativeFeedback = query({
+  args: getFormativeFeedbackArgs,
+  returns: getFormativeFeedbackResultValidator,
+  handler: async (ctx, args) => {
+    if (!isPhaseDProgressionEnabled(args.flow)) {
+      return {
+        status: 'unavailable' as const,
+        version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+        responseSlotId: args.responseSlotId,
+        reasonCode: 'phase_d_teaching_disabled' as const,
+        retainedWork: null,
+      }
+    }
+    return await readFormativeFeedbackForOwner(ctx, await requireAuth(ctx), args)
+  },
+})
+
+export const getFormativeStageState = query({
+  args: getFormativeStageStateArgs,
+  returns: getFormativeStageStateResultValidator,
+  handler: async (ctx, args) => {
+    if (!isPhaseDProgressionEnabled(args.flow)) {
+      return {
+        status: 'unavailable' as const,
+        version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+        studySessionId: args.studySessionId,
+        reasonCode: 'phase_d_teaching_disabled' as const,
+      }
+    }
+    return await readFormativeStageStateForOwner(ctx, await requireAuth(ctx), args)
+  },
+})

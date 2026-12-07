@@ -1,0 +1,2801 @@
+import { v, type Infer, type ObjectType } from 'convex/values'
+import { z } from 'zod'
+import type { Doc, Id } from '../_generated/dataModel'
+import type { MutationCtx, QueryCtx } from '../_generated/server'
+import {
+  LEARN_RICH_CONTENT_VERSION,
+  canonicalLearnRichContentText,
+  learnRichContentToPlainText,
+  validateLearnRichContent,
+  type LearnRichContentBody,
+} from '../../shared/learn-rich-content'
+import { learnCasePromptsMatch, normalizeLearnCasePrompt } from '../../shared/learn-v2-case-prompt'
+import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
+import { LearnInputValidationError } from '../../shared/learn-v2-errors'
+import {
+  LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+  LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+  LEARN_V2_FORMATIVE_STAGE_SURFACES,
+  LEARN_V2_FORMATIVE_STAGES,
+  canReleaseSurfaceAtStage,
+  expandCompactFormativeStageStatus,
+  learnFormativeFeedbackGrantReceiptSchema,
+  learnFormativeSlotTargetPinsSchema,
+  learnSessionStageDeliveryStateSchema,
+  type LearnFormativeFeedbackGrantReceipt,
+  type LearnFormativeStageDeliveryEntry,
+  type LearnSessionStageDeliveryState,
+  type LearnTeachingSurfaceRole,
+  type LearnV2FormativeStage,
+} from '../../shared/learn-v2-formative'
+import { sha256LearnDigest } from '../../shared/learn-v2-learner-brief'
+import {
+  LEARN_MEASUREMENT_CAPABILITIES,
+  LEARN_MEASUREMENT_STORAGE_VERSION,
+} from '../../shared/learn-v2-measurement-storage-manifest'
+import {
+  LEARN_V2_RESPONSE_CONTRACT_VERSION,
+  LEARN_V2_RESPONSE_LIMITS,
+  isExpiredLearnRejectionReceipt,
+  learnResponseIdempotencyKeySchema,
+  learnRevisionSchema,
+  learnSerializedBytes,
+  parseLearnContract,
+  type LEARN_V2_RESPONSE_REJECTION_CODES,
+  type LearnResponseReceipt,
+} from '../../shared/learn-v2-responses'
+import {
+  LEARN_V2_CONTENT_V2_LIMITS,
+  LEARN_V2_SURFACE_REGISTRY,
+  canonicalLearnV2SurfaceText,
+  type LearnV2ComparisonGuideMetadata,
+  type LearnV2FadedPracticeMetadata,
+} from '../../shared/learn-v2-session-content'
+import {
+  learnPublicComparisonGuideSchema,
+  learnPublicFadedPracticeGuideSchema,
+  learnPublicFadedPracticePromptSchema,
+} from '../../shared/learn-v2-teaching-api'
+import {
+  learnClaimEvidenceGroupValidator,
+  learnClaimProvenanceTierValidator,
+  learnCompactFormativeStageStatusValidator,
+  learnFormativeStageNameValidator,
+  learnRetrievalStatusValidator,
+  learnSurfaceCaseRoleValidator,
+  learnSurfaceReleaseBoundaryValidator,
+  learnSurfaceRoleValidator,
+} from '../../shared/learn-v2-teaching-storage-manifest'
+import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
+import { getLiveFolder } from './folderAncestry'
+import { findCurrentAdaptiveActivityForSessionContent } from './learnAdaptiveEvents'
+import { hasLearnV2Access } from './learnV2Access'
+import {
+  deliverOpportunityAssistanceForOwner,
+  isProspectivePhaseDSession,
+} from './learnV2ApplicationAuthority'
+import { documentMatchesSnapshot } from './learnV2BackingSource'
+import { requireActiveBlueprint } from './learnV2BlueprintAuthority'
+import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
+import { readLearnSessionPlanAuthority } from './learnV2FixedChecks'
+import { hasStoredPilotScope, isRetiringPilot, withPilotMembership, withStoredPilotMembership } from './learnV2PilotBoundary'
+import {
+  disabledResponseReceipt,
+  type LearnV2AcceptResponseCommand,
+} from './learnV2PublicContract'
+import {
+  liveResponseAggregate,
+  privacyDigest,
+  retainedResponsePayload,
+  sourceBodyAvailable,
+  threadSourceAvailable,
+} from './learnV2ResponsePrivacy'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './learnV2TeachingEpochFlag'
+import { isAnyPhaseDProgressionEnabled, isPhaseDProgressionEnabled } from './learnV2RevisionReplacement'
+import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
+import { LearnTeachingUnavailableError, requireTreatmentTeachingRef, sameStoredTeachingRef } from './learnV2TeachingErrors'
+import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
+import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
+import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
+
+type ReadCtx = QueryCtx | MutationCtx
+type Flow = 'today' | 'canvas'
+type ResponseRejectionCode = typeof LEARN_V2_RESPONSE_REJECTION_CODES[number]
+type CompactStageState = NonNullable<Doc<'studySessions'>['formativeStageState']>
+
+const DELIVER_FEEDBACK_COMMAND = 'deliverFormativeFeedback'
+const REJECTION_RETENTION_MS = LEARN_V2_RESPONSE_LIMITS.rejectionRetentionDays * 86_400_000
+const MAX_FORMATIVE_SLOTS_READ = 16
+const MAX_SESSION_BLOCKS_READ = 16
+const MAX_SESSION_CLAIMS_READ = 32
+const MAX_SUPPORTS_PER_CLAIM = 8
+const MAX_RETRIEVAL_LINKS_READ = 8
+const MAX_OBJECTIVE_SOURCES_READ = 64
+const MAX_SESSION_OPPORTUNITIES_READ = 8
+const MAX_OPEN_TEST_ONLY_READ = 32
+const MAX_OPPORTUNITY_EXPOSURES_READ = 32
+
+const FORMATIVE_STAGE_SET = new Set<string>(LEARN_V2_FORMATIVE_STAGES)
+
+const guideSurfaceRoleValidator = v.union(
+  v.literal('retrieval_guide'),
+  v.literal('prediction_guide'),
+  v.literal('practice_guide'),
+  v.literal('teach_back_guide'),
+)
+
+const learnRichContentSegmentValidator = v.union(
+  v.object({
+    kind: v.literal('markdown'),
+    source: v.string(),
+    claimOrders: v.array(v.number()),
+  }),
+  v.object({
+    kind: v.literal('mermaid'),
+    source: v.string(),
+    description: v.string(),
+    claimOrders: v.array(v.number()),
+  }),
+)
+
+const learnRichContentBodyValidator = v.object({
+  version: v.literal(LEARN_RICH_CONTENT_VERSION),
+  segments: v.array(learnRichContentSegmentValidator),
+})
+
+const comparisonGuideValidator = v.object({
+  feedbackMode: v.literal('reference_comparison'),
+  evaluationStatus: v.literal('not_evaluated'),
+  essentialPoints: v.array(v.string()),
+})
+
+const fadedPracticePromptValidator = v.object({
+  totalSteps: v.number(),
+  suppliedStepCount: v.number(),
+  omittedStepIndexes: v.array(v.number()),
+})
+
+const fadedPracticeGuideValidator = v.object({
+  totalSteps: v.number(),
+  suppliedStepCount: v.number(),
+  omittedStepIndexes: v.array(v.number()),
+  finalStepSummary: v.string(),
+})
+
+const safeGuideClaimValidator = v.object({
+  order: v.number(),
+  claim: v.string(),
+  provenanceTier: learnClaimProvenanceTierValidator,
+  evidenceGroup: learnClaimEvidenceGroupValidator,
+  targetObjectiveId: v.id('learnObjectives'),
+  sourceCount: v.number(),
+})
+
+const retainedWorkValidator = v.object({
+  submissionId: v.id('learnResponses'),
+  acceptedAt: v.number(),
+  bodyAvailability: v.union(v.literal('available'), v.literal('purged'), v.literal('unavailable')),
+  submittedText: v.optional(v.string()),
+})
+
+export const deliverFormativeFeedbackArgs = {
+  version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
+  idempotencyKey: v.string(),
+  responseSlotId: v.id('learnResponseSlots'),
+  expectedSlotRevision: v.number(),
+  flow: v.union(v.literal('today'), v.literal('canvas')),
+}
+
+const deliverFormativeFeedbackRequestSchema = z.strictObject({
+  version: z.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
+  idempotencyKey: learnResponseIdempotencyKeySchema,
+  responseSlotId: z.string().min(1).max(200),
+  expectedSlotRevision: learnRevisionSchema,
+  flow: z.enum(['today', 'canvas']),
+})
+
+export const deliverFormativeFeedbackResultValidator = v.union(
+  v.object({
+    status: v.literal('granted'),
+    receipt: v.object({
+      version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
+      stage: learnFormativeStageNameValidator,
+      responseSlotId: v.id('learnResponseSlots'),
+      submissionId: v.id('learnResponses'),
+      guideSurfaceRole: guideSurfaceRoleValidator,
+      guideDigest: v.string(),
+      guideRevision: v.number(),
+      feedbackMode: v.literal('reference_comparison'),
+      evaluationStatus: v.literal('not_evaluated'),
+      deliveryExposureId: v.id('learnAssessmentExposures'),
+      releasedAt: v.number(),
+    }),
+    assistedOpportunityId: v.union(v.id('learnAssessmentOpportunities'), v.null()),
+    assistanceDeliveryExposureId: v.union(v.id('learnAssessmentExposures'), v.null()),
+    replayed: v.boolean(),
+  }),
+  v.object({
+    status: v.literal('denied'),
+    version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
+    responseSlotId: v.id('learnResponseSlots'),
+    reasonCode: v.union(
+      v.literal('response_required_before_guide'),
+      v.literal('application_not_sealed'),
+      v.literal('guide_withheld_test_open'),
+      v.literal('guide_pins_mismatch'),
+      v.literal('retrieval_not_applicable'),
+      v.literal('retrieval_target_unknown'),
+      v.literal('retrieval_evidence_unavailable'),
+      v.literal('stage_not_delivered'),
+      v.literal('stale_stage_state'),
+      v.literal('idempotency_conflict'),
+      v.literal('unauthorized'),
+    ),
+  }),
+  v.object({
+    status: v.literal('unavailable'),
+    version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
+    responseSlotId: v.id('learnResponseSlots'),
+    reasonCode: v.union(
+      v.literal('phase_d_teaching_disabled'),
+      v.literal('feedback_unavailable'),
+      v.literal('evidence_unavailable'),
+      v.literal('retrieval_evidence_unavailable'),
+      v.literal('legacy_session_frozen'),
+    ),
+  }),
+)
+export type DeliverFormativeFeedbackResult = Infer<typeof deliverFormativeFeedbackResultValidator>
+
+export const getFormativeFeedbackArgs = {
+  version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
+  responseSlotId: v.id('learnResponseSlots'),
+  flow: v.union(v.literal('today'), v.literal('canvas')),
+}
+
+export const getFormativeFeedbackResultValidator = v.union(
+  v.object({
+    status: v.literal('available'),
+    version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
+    stage: learnFormativeStageNameValidator,
+    responseSlotId: v.id('learnResponseSlots'),
+    submissionId: v.id('learnResponses'),
+    deliveryExposureId: v.id('learnAssessmentExposures'),
+    releasedAt: v.number(),
+    feedbackMode: v.literal('reference_comparison'),
+    evaluationStatus: v.literal('not_evaluated'),
+    guide: v.object({
+      surfaceId: v.string(),
+      role: guideSurfaceRoleValidator,
+      targetObjectiveId: v.id('learnObjectives'),
+      caseRole: learnSurfaceCaseRoleValidator,
+      provenanceTier: v.literal('T0_accepted_evidence'),
+      provenanceLabel: v.literal('source_checked'),
+      guideDigest: v.string(),
+      guideRevision: v.number(),
+      richContentVersion: v.literal(LEARN_RICH_CONTENT_VERSION),
+      body: learnRichContentBodyValidator,
+      plainText: v.string(),
+      comparisonGuide: comparisonGuideValidator,
+      fadedPracticeGuide: v.union(fadedPracticeGuideValidator, v.null()),
+      claimOrders: v.array(v.number()),
+    }),
+    claims: v.array(safeGuideClaimValidator),
+    retainedWork: retainedWorkValidator,
+  }),
+  v.object({
+    status: v.literal('withheld'),
+    version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
+    responseSlotId: v.id('learnResponseSlots'),
+    reasonCode: v.union(
+      v.literal('response_required_before_guide'),
+      v.literal('application_not_sealed'),
+      v.literal('guide_withheld_test_open'),
+      v.literal('stage_not_delivered'),
+      v.literal('guide_pins_mismatch'),
+      v.literal('retrieval_not_applicable'),
+      v.literal('retrieval_target_unknown'),
+      v.literal('unauthorized'),
+    ),
+    retainedWork: v.union(retainedWorkValidator, v.null()),
+  }),
+  v.object({
+    status: v.literal('unavailable'),
+    version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
+    responseSlotId: v.id('learnResponseSlots'),
+    reasonCode: v.union(
+      v.literal('phase_d_teaching_disabled'),
+      v.literal('feedback_unavailable'),
+      v.literal('evidence_unavailable'),
+      v.literal('retrieval_evidence_unavailable'),
+      v.literal('legacy_session_frozen'),
+    ),
+    retainedWork: v.union(retainedWorkValidator, v.null()),
+  }),
+)
+export type GetFormativeFeedbackResult = Infer<typeof getFormativeFeedbackResultValidator>
+
+export const getFormativeStageStateArgs = {
+  version: v.literal(LEARN_V2_FORMATIVE_PRACTICE_VERSION),
+  studySessionId: v.id('studySessions'),
+  flow: v.union(v.literal('today'), v.literal('canvas')),
+}
+
+const projectedFormativeSurfaceValidator = v.object({
+  surfaceId: v.string(),
+  role: learnSurfaceRoleValidator,
+  targetObjectiveId: v.id('learnObjectives'),
+  caseRole: learnSurfaceCaseRoleValidator,
+  releaseBoundary: learnSurfaceReleaseBoundaryValidator,
+  provenanceTier: learnClaimProvenanceTierValidator,
+  provenanceLabel: v.union(v.literal('source_checked'), v.literal('fetched_attributed'), v.literal('not_source_checked')),
+  richContentVersion: v.literal(LEARN_RICH_CONTENT_VERSION),
+  body: learnRichContentBodyValidator,
+  plainText: v.string(),
+  claimOrders: v.array(v.number()),
+  comparisonGuide: v.union(comparisonGuideValidator, v.null()),
+  fadedPracticePrompt: v.union(fadedPracticePromptValidator, v.null()),
+  fadedPracticeGuide: v.union(fadedPracticeGuideValidator, v.null()),
+})
+
+const withheldFormativeSurfaceValidator = v.object({
+  role: learnSurfaceRoleValidator,
+  releaseBoundary: learnSurfaceReleaseBoundaryValidator,
+  reasonCode: v.union(
+    v.literal('test_open'),
+    v.literal('not_delivered'),
+    v.literal('retrieval_target_unknown'),
+    v.literal('retrieval_evidence_unavailable'),
+    v.literal('unavailable'),
+  ),
+})
+
+export const getFormativeStageStateResultValidator = v.union(
+  v.object({
+    status: v.literal('available'),
+    version: v.literal(LEARN_V2_FORMATIVE_PRACTICE_VERSION),
+    studySessionId: v.id('studySessions'),
+    sessionContentId: v.id('sessionContent'),
+    contentRevision: v.number(),
+    retrievalApplicability: learnRetrievalStatusValidator,
+    applicationReady: v.boolean(),
+    applicationBlockingReasons: v.array(v.string()),
+    applicationSealed: v.boolean(),
+    activeTestOpen: v.boolean(),
+    compactStageState: v.object({
+      stage: v.union(
+        v.literal('retrieval'),
+        v.literal('prediction'),
+        v.literal('explanation'),
+        v.literal('worked_example'),
+        v.literal('practice'),
+        v.literal('independent_application'),
+        v.literal('teach_back'),
+        v.literal('completed'),
+      ),
+      sealed: v.boolean(),
+      retrieval: learnCompactFormativeStageStatusValidator,
+      prediction: learnCompactFormativeStageStatusValidator,
+      practice: learnCompactFormativeStageStatusValidator,
+      teachBack: learnCompactFormativeStageStatusValidator,
+    }),
+    surfaces: v.array(projectedFormativeSurfaceValidator),
+    withheldSurfaces: v.array(withheldFormativeSurfaceValidator),
+    claims: v.array(safeGuideClaimValidator),
+  }),
+  v.object({
+    status: v.literal('unavailable'),
+    version: v.literal(LEARN_V2_FORMATIVE_PRACTICE_VERSION),
+    studySessionId: v.id('studySessions'),
+    reasonCode: v.union(
+      v.literal('phase_d_teaching_disabled'),
+      v.literal('legacy_session_frozen'),
+      v.literal('evidence_unavailable'),
+      v.literal('session_unavailable'),
+    ),
+  }),
+)
+export type GetFormativeStageStateResult = Infer<typeof getFormativeStageStateResultValidator>
+
+function rejectedReceipt(reasonCode: ResponseRejectionCode): LearnResponseReceipt {
+  return {
+    kind: 'rejected',
+    version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+    reasonCode,
+  }
+}
+
+function isFormativeStage(stage: string): stage is LearnV2FormativeStage {
+  return FORMATIVE_STAGE_SET.has(stage)
+}
+
+function parseJsonSafe(raw: string | undefined): unknown {
+  if (!raw) return null
+  try {
+    return JSON.parse(raw) as unknown
+  }
+  catch {
+    return null
+  }
+}
+
+function parseBlockClaimOrders(block: Doc<'sessionContentBlocks'>): number[] | null {
+  if (!block.claimOrdersJson) return []
+  const parsed = parseJsonSafe(block.claimOrdersJson)
+  if (!Array.isArray(parsed) || parsed.length > LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSurface) return null
+  const result: number[] = []
+  const seen = new Set<number>()
+  for (const item of parsed) {
+    if (typeof item !== 'number' || !Number.isSafeInteger(item) || item < 0 || item >= LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSession) {
+      return null
+    }
+    if (seen.has(item)) return null
+    seen.add(item)
+    result.push(item)
+  }
+  return result
+}
+
+function parseBlockRichBody(block: Doc<'sessionContentBlocks'>): LearnRichContentBody | null {
+  const parsed = parseJsonSafe(block.richBodyJson)
+  if (!parsed) return null
+  const validated = validateLearnRichContent(parsed)
+  if (!validated.ok) return null
+  return validated.value
+}
+
+function parseBlockComparisonGuide(block: Doc<'sessionContentBlocks'>): LearnV2ComparisonGuideMetadata | null {
+  if (block.feedbackMode !== 'reference_comparison' || block.evaluationStatus !== 'not_evaluated') {
+    return null
+  }
+  const manifest = parseJsonSafe(block.bindingManifestJson)
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return null
+  const record = manifest as Record<string, unknown>
+  const candidate = record.comparisonGuide && typeof record.comparisonGuide === 'object' && !Array.isArray(record.comparisonGuide)
+    ? record.comparisonGuide
+    : Array.isArray(record.essentialPoints)
+      ? {
+          feedbackMode: block.feedbackMode,
+          evaluationStatus: block.evaluationStatus,
+          essentialPoints: record.essentialPoints,
+        }
+      : null
+  if (!candidate) return null
+  const parsed = learnPublicComparisonGuideSchema.safeParse(candidate)
+  if (!parsed.success) return null
+  return parsed.data
+}
+
+function parseBlockFadedPractice(block: Doc<'sessionContentBlocks'>): LearnV2FadedPracticeMetadata | null {
+  const raw = parseJsonSafe(block.fadedPracticeJson)
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const parsed = learnPublicFadedPracticeGuideSchema.safeParse(raw)
+  if (!parsed.success) return null
+  return parsed.data
+}
+
+function promptLeaksFinalStep(
+  promptBody: LearnRichContentBody,
+  promptContent: string | undefined,
+  finalStepSummary: string,
+): boolean {
+  const normalizedFinal = normalizeLearnCasePrompt(finalStepSummary)
+  if (!normalizedFinal) return true
+  const canonicalText = normalizeLearnCasePrompt(canonicalLearnRichContentText(promptBody))
+  if (canonicalText.includes(normalizedFinal)) return true
+  if (promptContent && normalizeLearnCasePrompt(promptContent).includes(normalizedFinal)) return true
+  if (learnCasePromptsMatch(canonicalLearnRichContentText(promptBody), finalStepSummary)) return true
+  return false
+}
+
+function provenanceLabelForTier(
+  tier: 'T0_accepted_evidence' | 'T1_fetched_attributed' | 'T2_illustrative_synthesis',
+): 'source_checked' | 'fetched_attributed' | 'not_source_checked' {
+  if (tier === 'T0_accepted_evidence') return 'source_checked'
+  if (tier === 'T1_fetched_attributed') return 'fetched_attributed'
+  return 'not_source_checked'
+}
+
+async function resolveLinkedLiveCanvasActivity(
+  ctx: ReadCtx,
+  userId: string,
+  contentId: Id<'sessionContent'>,
+  learningVoidId: Id<'learningVoids'>,
+) {
+  const linked = await findCurrentAdaptiveActivityForSessionContent(ctx, userId, contentId)
+  if (!linked) return null
+  if (
+    linked.thread.userId !== userId
+    || linked.thread.deletionStartedAt !== undefined
+    || linked.thread.lifecycle === 'ended'
+    || linked.thread.lifecycle === 'rollback'
+    || linked.thread.learningVoidId !== learningVoidId
+  ) {
+    return { status: 'invalid' as const, linked }
+  }
+  return { status: 'live' as const, linked }
+}
+
+async function hasOpenTestOnlyCheck(
+  ctx: ReadCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  studySessionId: Id<'studySessions'>,
+): Promise<{ blocked: false } | { blocked: true, opportunity: Doc<'learnAssessmentOpportunities'> | null, reasonCode: string }> {
+  const sessionOpportunities = await ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('by_userId_and_contextPins_studySessionId', q =>
+      q.eq('userId', userId).eq('contextPins.studySessionId', studySessionId))
+    .take(MAX_SESSION_OPPORTUNITIES_READ + 1)
+  if (sessionOpportunities.length > MAX_SESSION_OPPORTUNITIES_READ) {
+    return { blocked: true, opportunity: null, reasonCode: 'open_check_scan_overflow' }
+  }
+  for (const row of sessionOpportunities) {
+    if (!row.submissionId && row.phase === 'test_open' && isLearnAssessmentTestOnly(row.purpose)) {
+      return { blocked: true, opportunity: row, reasonCode: 'open_test_only_check' }
+    }
+  }
+  const openOpportunities = await ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('by_userId_and_phase', q =>
+      q.eq('userId', userId).eq('phase', 'test_open'))
+    .take(MAX_OPEN_TEST_ONLY_READ + 1)
+  if (openOpportunities.length > MAX_OPEN_TEST_ONLY_READ) {
+    return { blocked: true, opportunity: null, reasonCode: 'open_check_scan_overflow' }
+  }
+  for (const row of openOpportunities) {
+    if (row.learningVoidId === learningVoidId && !row.submissionId && isLearnAssessmentTestOnly(row.purpose)) {
+      return { blocked: true, opportunity: row, reasonCode: 'open_test_only_check' }
+    }
+  }
+  return { blocked: false }
+}
+
+async function inspectSessionApplications(
+  ctx: ReadCtx,
+  userId: string,
+  studySessionId: Id<'studySessions'>,
+): Promise<{
+  overflow: boolean
+  openOrdinary: Doc<'learnAssessmentOpportunities'> | null
+  sealedOrdinary: Doc<'learnAssessmentOpportunities'> | null
+}> {
+  const rows = await ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('by_userId_and_contextPins_studySessionId', q =>
+      q.eq('userId', userId).eq('contextPins.studySessionId', studySessionId))
+    .take(MAX_SESSION_OPPORTUNITIES_READ + 1)
+  if (rows.length > MAX_SESSION_OPPORTUNITIES_READ) {
+    return { overflow: true, openOrdinary: null, sealedOrdinary: null }
+  }
+  let openOrdinary: Doc<'learnAssessmentOpportunities'> | null = null
+  let sealedOrdinary: Doc<'learnAssessmentOpportunities'> | null = null
+  for (const row of rows) {
+    if (row.purpose.kind !== 'independent_application') continue
+    if (row.submissionId !== undefined) {
+      sealedOrdinary ??= row
+    }
+    else if (row.phase === 'test_open' && row.pilotLearnerCancelledAt === undefined) {
+      openOrdinary ??= row
+    }
+  }
+  return { overflow: false, openOrdinary, sealedOrdinary }
+}
+
+async function hasGrantedOpportunityAssistance(
+  ctx: ReadCtx,
+  userId: string,
+  opportunity: Doc<'learnAssessmentOpportunities'>,
+): Promise<boolean> {
+  const exposures = await ctx.db.query('learnAssessmentExposures')
+    .withIndex('by_userId_and_assessmentOpportunityId_and_status', q =>
+      q.eq('userId', userId).eq('assessmentOpportunityId', opportunity._id).eq('status', 'granted'))
+    .take(MAX_OPPORTUNITY_EXPOSURES_READ + 1)
+  if (exposures.length > MAX_OPPORTUNITY_EXPOSURES_READ) return false
+  return exposures.some(exposure =>
+    exposure._id !== opportunity.deliveryGrantId
+    && exposure.purpose !== 'assistance_requested_denied'
+    && ['teaching', 'practice', 'feedback'].includes(exposure.purpose),
+  )
+}
+
+async function verifyLiveT0SourceForClaims(
+  ctx: ReadCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  contentId: Id<'sessionContent'>,
+  claimOrders: readonly number[],
+  options: {
+    expectedEvidenceGroup?: 'primary' | 'retrieval'
+    expectedTargetObjectiveId?: Id<'learnObjectives'>
+    requireObjectiveSourceLink?: boolean
+  } = {},
+): Promise<{
+  ok: true
+  claims: Array<{
+    order: number
+    claim: string
+    provenanceTier: 'T0_accepted_evidence'
+    evidenceGroup: 'primary' | 'retrieval'
+    targetObjectiveId: Id<'learnObjectives'>
+    sourceCount: number
+  }>
+  sourceSnapshotIds: Id<'learnSourceSnapshots'>[]
+} | { ok: false, reasonCode: 'evidence_unavailable' | 'retrieval_evidence_unavailable' | 'guide_pins_mismatch' }> {
+  const failEvidence = options.expectedEvidenceGroup === 'retrieval'
+    ? 'retrieval_evidence_unavailable' as const
+    : 'evidence_unavailable' as const
+
+  const allClaims = await ctx.db.query('sessionContentClaims')
+    .withIndex('by_userId_and_sessionContentId_and_order', q =>
+      q.eq('userId', userId).eq('sessionContentId', contentId))
+    .take(MAX_SESSION_CLAIMS_READ + 1)
+  if (!allClaims.length || allClaims.length > MAX_SESSION_CLAIMS_READ) {
+    return { ok: false, reasonCode: failEvidence }
+  }
+  const byOrder = new Map<number, Doc<'sessionContentClaims'>>()
+  for (const row of allClaims) {
+    if (row.userId !== userId || row.sessionContentId !== contentId) {
+      return { ok: false, reasonCode: failEvidence }
+    }
+    byOrder.set(row.order, row)
+  }
+
+  let authorizedObjectiveSources: Set<Id<'learnSourceSnapshots'>> | null = null
+  if (options.requireObjectiveSourceLink && options.expectedTargetObjectiveId) {
+    const links = await ctx.db.query('learnObjectiveSources')
+      .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q =>
+        q.eq('userId', userId).eq('objectiveId', options.expectedTargetObjectiveId!))
+      .take(MAX_OBJECTIVE_SOURCES_READ + 1)
+    if (!links.length || links.length > MAX_OBJECTIVE_SOURCES_READ) {
+      return { ok: false, reasonCode: failEvidence }
+    }
+    authorizedObjectiveSources = new Set<Id<'learnSourceSnapshots'>>()
+    for (const link of links) {
+      if (link.coverage !== 'gap') {
+        authorizedObjectiveSources.add(link.sourceSnapshotId)
+      }
+    }
+    if (!authorizedObjectiveSources.size) {
+      return { ok: false, reasonCode: failEvidence }
+    }
+  }
+
+  const verifiedClaims: Array<{
+    order: number
+    claim: string
+    provenanceTier: 'T0_accepted_evidence'
+    evidenceGroup: 'primary' | 'retrieval'
+    targetObjectiveId: Id<'learnObjectives'>
+    sourceCount: number
+  }> = []
+  const verifiedSourceIds = new Set<Id<'learnSourceSnapshots'>>()
+
+  for (const claimOrder of claimOrders) {
+    const claim = byOrder.get(claimOrder)
+    if (!claim) {
+      return { ok: false, reasonCode: 'guide_pins_mismatch' }
+    }
+    if (claim.provenanceTier && claim.provenanceTier !== 'T0_accepted_evidence') {
+      return { ok: false, reasonCode: 'guide_pins_mismatch' }
+    }
+    const evidenceGroup = claim.evidenceGroup ?? (options.expectedEvidenceGroup ?? 'primary')
+    if (options.expectedEvidenceGroup && evidenceGroup !== options.expectedEvidenceGroup) {
+      return { ok: false, reasonCode: 'guide_pins_mismatch' }
+    }
+    const targetObjectiveId = claim.targetObjectiveId ?? options.expectedTargetObjectiveId
+    if (!targetObjectiveId || (options.expectedTargetObjectiveId && targetObjectiveId !== options.expectedTargetObjectiveId)) {
+      return { ok: false, reasonCode: 'guide_pins_mismatch' }
+    }
+
+    const supports = await ctx.db.query('learnClaimSupports')
+      .withIndex('by_userId_and_sessionContentClaimId', q =>
+        q.eq('userId', userId).eq('sessionContentClaimId', claim._id))
+      .take(MAX_SUPPORTS_PER_CLAIM + 1)
+    if (!supports.length || supports.length > MAX_SUPPORTS_PER_CLAIM) {
+      return { ok: false, reasonCode: failEvidence }
+    }
+    const claimSources = new Set<Id<'learnSourceSnapshots'>>()
+    for (const support of supports) {
+      const excerpt = await ctx.db.get(support.sourceExcerptId)
+      const sourceId = support.sourceSnapshotId ?? excerpt?.sourceSnapshotId
+      const source = sourceId ? await ctx.db.get(sourceId) : null
+      if (
+        !excerpt
+        || excerpt.userId !== userId
+        || excerpt.evidencePurgedAt !== undefined
+        || !source
+        || source.userId !== userId
+        || source.learningVoidId !== learningVoidId
+        || excerpt.sourceSnapshotId !== source._id
+        || (support.sourceSnapshotId !== undefined && support.sourceSnapshotId !== source._id)
+        || source.status !== 'user_accepted'
+        || source.effectiveStatus !== 'user_accepted'
+        || source.conflictStatus !== 'clear'
+        || source.evidencePurgedAt !== undefined
+        || source.rightsStatus === 'prohibited'
+        || support.userId !== userId
+        || support.sessionContentClaimId !== claim._id
+        || support.entailment !== 'entailed'
+        || support.conflictStatus !== 'clear'
+        || support.evidenceStatus !== 'evidence_available'
+        || !support.verifierVersion?.trim()
+        || (support.confidence ?? 0) < 0.8
+      ) {
+        return { ok: false, reasonCode: failEvidence }
+      }
+      const identity = await ctx.db.get(source.sourceIdentityId)
+      if (!identity || identity.userId !== userId || identity.learningVoidId !== learningVoidId || identity.tombstonedAt !== undefined) {
+        return { ok: false, reasonCode: failEvidence }
+      }
+      if (identity.folderDocumentId) {
+        const document = await ctx.db.get(identity.folderDocumentId)
+        const folder = document && await getLiveFolder(ctx, userId, document.folderId)
+        if (!document || document.userId !== userId || document.status !== 'success' || !folder || !documentMatchesSnapshot(document, source)) {
+          return { ok: false, reasonCode: failEvidence }
+        }
+      }
+      if (!await sourceBodyAvailable(ctx, userId, source._id)) {
+        return { ok: false, reasonCode: failEvidence }
+      }
+      if (authorizedObjectiveSources && !authorizedObjectiveSources.has(source._id)) {
+        return { ok: false, reasonCode: failEvidence }
+      }
+      claimSources.add(source._id)
+      verifiedSourceIds.add(source._id)
+    }
+
+    verifiedClaims.push({
+      order: claim.order,
+      claim: claim.claim,
+      provenanceTier: 'T0_accepted_evidence',
+      evidenceGroup,
+      targetObjectiveId,
+      sourceCount: claimSources.size,
+    })
+  }
+
+  if (claimOrders.length > 0 && verifiedSourceIds.size === 0) {
+    return { ok: false, reasonCode: failEvidence }
+  }
+
+  return {
+    ok: true,
+    claims: verifiedClaims,
+    sourceSnapshotIds: [...verifiedSourceIds],
+  }
+}
+
+async function verifySessionAuthority(
+  ctx: ReadCtx,
+  userId: string,
+  studySessionId: Id<'studySessions'>,
+  flow: Flow,
+  teachingGuard?: AnyTeachingTxGuard,
+) {
+  const session = await getLearnSession(ctx, studySessionId)
+  if (!session || session.userId !== userId) return null
+  const plan = await ctx.db.get(session.studyPlanRevisionId)
+  const root = plan && await ctx.db.get(plan.studyPlanId)
+  const blueprint = plan?.blueprintRevisionId ? await ctx.db.get(plan.blueprintRevisionId) : null
+  const objective = await ctx.db.get(session.primaryObjectiveId)
+  const voidRow = plan ? await ctx.db.get(plan.learningVoidId) : null
+  const folder = voidRow ? await getLiveFolder(ctx, userId, voidRow.folderId) : null
+  const content = session.startedSessionContentId ? await ctx.db.get(session.startedSessionContentId) : null
+  if (
+    !plan || !root || !blueprint || !objective || !voidRow || !folder || !content
+    || plan.userId !== userId || root.userId !== userId || blueprint.userId !== userId
+    || objective.userId !== userId || voidRow.userId !== userId || folder.userId !== userId || content.userId !== userId
+    || voidRow.status === 'archived'
+  ) {
+    return null
+  }
+  if (hasStoredPilotScope(voidRow) && await isRetiringPilot(ctx, { learningVoidId: voidRow._id }, userId)) {
+    return null
+  }
+
+  const rawRefs = [
+    session.teachingExecutionRef,
+    plan.teachingExecutionRef,
+    root.teachingExecutionRef,
+    content.teachingExecutionRef,
+    blueprint.teachingExecutionRef,
+    voidRow.teachingExecutionRef,
+  ]
+  let teachingRef: StoredLearnTeachingExecutionRef | undefined
+  if (teachingGuard) {
+    teachingRef = requireTreatmentTeachingRef(teachingGuard, {
+      rawRefs,
+      pilotAllows: !hasStoredPilotScope(session) && !hasStoredPilotScope(plan) && !hasStoredPilotScope(root)
+        && !hasStoredPilotScope(content) && !hasStoredPilotScope(blueprint)
+        && !hasStoredPilotScope(voidRow) && !hasStoredPilotScope(folder),
+      surface: flow === 'canvas' ? 'canvas' : 'other',
+    })
+  }
+  else if (!isLegacyTeachingAllowed(rawRefs, { surface: flow === 'canvas' ? 'canvas' : 'other' })) {
+    return null
+  }
+
+  try {
+    await requireActiveBlueprint(ctx, userId, voidRow, blueprint._id)
+  }
+  catch {
+    return null
+  }
+  const authority = await readLearnSessionPlanAuthority(ctx, userId, session, plan, root)
+  if (
+    !authority
+    || typeof authority.recordRevision !== 'number'
+    || !['accepted', 'active'].includes(blueprint.status)
+    || (plan.blueprintRecordRevision !== undefined && plan.blueprintRecordRevision !== blueprint.recordRevision)
+    || objective.blueprintRevisionId !== blueprint._id
+    || content.status !== 'published'
+    || content.studySessionId !== session._id
+    || content.blueprintRevisionId !== blueprint._id
+    || content.objectiveId !== objective._id
+    || content.studyPlanRevisionId !== plan._id
+    || session.startedSessionContentRevision !== content.revision
+  ) {
+    return null
+  }
+
+  return {
+    session,
+    plan,
+    root,
+    blueprint,
+    objective,
+    voidRow,
+    folder,
+    content,
+    teachingRef,
+  }
+}
+
+type SessionSlotCanvasPins = Extract<
+  Extract<Doc<'learnResponseSlots'>, { scopeKind: 'v2' }>['contextPins'],
+  { kind: 'session' }
+>['canvas']
+
+async function verifyCanvasAccessIfRequired(
+  ctx: ReadCtx,
+  userId: string,
+  contentId: Id<'sessionContent'>,
+  learningVoidId: Id<'learningVoids'>,
+  flow: Flow,
+  slotCanvas: SessionSlotCanvasPins,
+  teachingRef: StoredLearnTeachingExecutionRef | undefined,
+  teachingGuard?: AnyTeachingTxGuard,
+): Promise<{
+  ok: true
+  canvasPins: { threadId: Id<'learningThreads'>, activityId: Id<'learningThreadActivities'> } | null
+} | { ok: false, reasonCode: 'unauthorized' | 'evidence_unavailable' | 'phase_d_teaching_disabled' }> {
+  if (flow === 'canvas') {
+    if (!isPhaseDProgressionEnabled('canvas')) {
+      return { ok: false, reasonCode: 'phase_d_teaching_disabled' }
+    }
+    if (!await hasAdaptiveExperienceAccess(ctx, userId)) {
+      return { ok: false, reasonCode: 'unauthorized' }
+    }
+    const lookup = await resolveLinkedLiveCanvasActivity(ctx, userId, contentId, learningVoidId)
+    if (!lookup || lookup.status !== 'live') {
+      return { ok: false, reasonCode: 'evidence_unavailable' }
+    }
+    const { thread, activity } = lookup.linked
+    if (teachingGuard) {
+      requireTreatmentTeachingRef(teachingGuard, {
+        rawRefs: [teachingRef, thread.teachingExecutionRef, activity.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(thread) && !hasStoredPilotScope(activity),
+        surface: 'canvas',
+      })
+    }
+    else if (!isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' })) {
+      return { ok: false, reasonCode: 'unauthorized' }
+    }
+    if (thread.lifecycle === 'paused' || ['ended', 'replaced', 'blocked'].includes(activity.status)) {
+      return { ok: false, reasonCode: 'evidence_unavailable' }
+    }
+    if (!await threadSourceAvailable(ctx, userId, thread)) {
+      return { ok: false, reasonCode: 'evidence_unavailable' }
+    }
+    if (slotCanvas) {
+      if (
+        slotCanvas.threadId !== thread._id
+        || slotCanvas.activityId !== activity._id
+        || !matchesLearnCanvasThreadRevision(thread, slotCanvas)
+        || activity.planRevision !== slotCanvas.activityRevision
+      ) {
+        return { ok: false, reasonCode: 'evidence_unavailable' }
+      }
+    }
+    return { ok: true, canvasPins: { threadId: thread._id, activityId: activity._id } }
+  }
+
+  if (slotCanvas) {
+    const thread = await ctx.db.get(slotCanvas.threadId)
+    if (thread && !await threadSourceAvailable(ctx, userId, thread)) {
+      return { ok: false, reasonCode: 'evidence_unavailable' }
+    }
+  }
+  return { ok: true, canvasPins: null }
+}
+
+async function verifyRetrievalTargetAuthority(
+  ctx: ReadCtx,
+  userId: string,
+  input: {
+    session: Doc<'studySessions'>
+    blueprint: Doc<'learnBlueprintRevisions'>
+    voidRow: Doc<'learningVoids'>
+    content: Doc<'sessionContent'>
+    slot: Doc<'learnResponseSlots'>
+    teachingRef: StoredLearnTeachingExecutionRef | undefined
+  },
+): Promise<{ ok: true } | { ok: false, reasonCode: 'retrieval_not_applicable' | 'retrieval_target_unknown' | 'retrieval_evidence_unavailable' | 'guide_pins_mismatch' }> {
+  const applicability = input.content.retrievalApplicability
+  if (applicability === 'not_applicable_no_prior_teaching') {
+    return { ok: false, reasonCode: 'retrieval_not_applicable' }
+  }
+  if (applicability === 'retrieval_target_unknown') {
+    return { ok: false, reasonCode: 'retrieval_target_unknown' }
+  }
+  if (applicability === 'retrieval_evidence_unavailable') {
+    return { ok: false, reasonCode: 'retrieval_evidence_unavailable' }
+  }
+  if (applicability !== 'selected') {
+    return { ok: false, reasonCode: 'retrieval_target_unknown' }
+  }
+  if (input.slot.scopeKind !== 'v2' || !input.slot.targetObjectiveId || input.slot.objectiveId !== input.slot.targetObjectiveId) {
+    return { ok: false, reasonCode: 'guide_pins_mismatch' }
+  }
+
+  const retrievalLinks = await ctx.db.query('studySessionRetrievalObjectives')
+    .withIndex('by_userId_and_studySessionId_and_order', q =>
+      q.eq('userId', userId).eq('studySessionId', input.session._id))
+    .take(MAX_RETRIEVAL_LINKS_READ + 1)
+  if (!retrievalLinks.length || retrievalLinks.length > MAX_RETRIEVAL_LINKS_READ) {
+    return { ok: false, reasonCode: 'retrieval_target_unknown' }
+  }
+
+  // Consume the first eligible link in its pinned order (#389).
+  let selectedLink: Doc<'studySessionRetrievalObjectives'> | null = null
+  for (const link of retrievalLinks) {
+    if (link.userId !== userId) continue
+    if (link.blueprintRevisionId !== undefined && link.blueprintRevisionId !== input.blueprint._id) continue
+    const targetObj = await ctx.db.get(link.objectiveId)
+    if (!targetObj || targetObj.userId !== userId || targetObj.blueprintRevisionId !== input.blueprint._id) continue
+    if (!link.priorDeliveryExposureId) continue
+    const priorExposure = await ctx.db.get(link.priorDeliveryExposureId)
+    if (
+      !priorExposure
+      || priorExposure.userId !== userId
+      || priorExposure.learningVoidId !== input.voidRow._id
+      || priorExposure.objectiveId !== link.objectiveId
+      || !['granted', 'acknowledged', 'known'].includes(priorExposure.status)
+      || !['teaching', 'practice', 'feedback'].includes(priorExposure.purpose)
+      || priorExposure.serverTime >= input.slot.createdAt
+      || !sameStoredTeachingRef(input.teachingRef, priorExposure.teachingExecutionRef)
+    ) {
+      continue
+    }
+    selectedLink = link
+    break
+  }
+
+  if (!selectedLink || selectedLink.objectiveId !== input.slot.targetObjectiveId) {
+    return { ok: false, reasonCode: 'guide_pins_mismatch' }
+  }
+  return { ok: true }
+}
+
+async function resolveInstructionalCaseId(
+  ctx: ReadCtx,
+  userId: string,
+  content: Doc<'sessionContent'>,
+  caseAlias: string | undefined,
+): Promise<{ ok: true, caseId: Id<'learnAssessmentCases'> | undefined } | { ok: false }> {
+  if (!caseAlias) return { ok: true, caseId: undefined }
+  const caseRow = await ctx.db.query('learnAssessmentCases')
+    .withIndex('by_userId_and_caseKey', q => q.eq('userId', userId).eq('caseKey', caseAlias))
+    .unique()
+  if (!caseRow) return { ok: true, caseId: undefined }
+  if (
+    caseRow.userId !== userId
+    || caseRow.pilotSpaceId !== content.pilotSpaceId
+    || caseRow.usageClass === 'measurement_reserved'
+    || caseRow.reservedAt !== undefined
+    || caseRow.usageClass !== 'instructional'
+  ) {
+    return { ok: false }
+  }
+  return { ok: true, caseId: caseRow._id }
+}
+
+async function loadSessionFormativeSlots(
+  ctx: ReadCtx,
+  userId: string,
+  studySessionId: Id<'studySessions'>,
+): Promise<Doc<'learnResponseSlots'>[] | null> {
+  const slots = await ctx.db.query('learnResponseSlots')
+    .withIndex('by_userId_and_contextPins_studySessionId', q =>
+      q.eq('userId', userId).eq('contextPins.studySessionId', studySessionId))
+    .take(MAX_FORMATIVE_SLOTS_READ + 1)
+  if (slots.length > MAX_FORMATIVE_SLOTS_READ) return null
+  return slots.filter(slot => isFormativeStage(slot.stage) && !slot.slotKey.startsWith('post-seal:'))
+}
+
+function findBlockByRole(
+  blocks: readonly Doc<'sessionContentBlocks'>[],
+  role: LearnTeachingSurfaceRole,
+): Doc<'sessionContentBlocks'> | null {
+  const matches = blocks.filter(block => block.surfaceRole === role)
+  return matches.length === 1 ? matches[0]! : null
+}
+
+function stageAppliesInSession(
+  stage: LearnV2FormativeStage,
+  content: Doc<'sessionContent'>,
+  blocks: readonly Doc<'sessionContentBlocks'>[],
+  slotsByStage: ReadonlyMap<LearnV2FormativeStage, Doc<'learnResponseSlots'>[]>,
+): boolean {
+  if (stage === 'retrieval') {
+    return content.retrievalApplicability === 'selected'
+  }
+  const promptRole = LEARN_V2_FORMATIVE_STAGE_SURFACES[stage].prompt
+  if (findBlockByRole(blocks, promptRole) !== null) return true
+  return (slotsByStage.get(stage)?.length ?? 0) > 0
+}
+
+export async function evaluatePreApplicationFormativeReadiness(
+  ctx: ReadCtx,
+  userId: string,
+  session: Doc<'studySessions'>,
+  content: Doc<'sessionContent'>,
+  blocks: readonly Doc<'sessionContentBlocks'>[],
+): Promise<{
+  ready: boolean
+  blockingReasons: string[]
+  slotsByStage: Map<LearnV2FormativeStage, Doc<'learnResponseSlots'>[]>
+}> {
+  const slots = await loadSessionFormativeSlots(ctx, userId, session._id)
+  const slotsByStage = new Map<LearnV2FormativeStage, Doc<'learnResponseSlots'>[]>()
+  if (!slots) {
+    return { ready: false, blockingReasons: ['formative_slot_limit_exceeded'], slotsByStage }
+  }
+  for (const slot of slots) {
+    if (!isFormativeStage(slot.stage)) continue
+    const list = slotsByStage.get(slot.stage) ?? []
+    list.push(slot)
+    slotsByStage.set(slot.stage, list)
+  }
+
+  const reasons: string[] = []
+  const applicability = content.retrievalApplicability
+  if (applicability === 'retrieval_target_unknown' || applicability === 'retrieval_evidence_unavailable') {
+    reasons.push(applicability)
+  }
+  if (applicability === 'selected') {
+    const retrievalSlots = slotsByStage.get('retrieval') ?? []
+    if (!retrievalSlots.length) {
+      reasons.push('formative_stage_uncommitted_retrieval')
+    }
+  }
+
+  for (const stage of ['retrieval', 'prediction', 'practice'] as const) {
+    const stageSlots = slotsByStage.get(stage) ?? []
+    for (const slot of stageSlots) {
+      if (slot.status !== 'accepted' || !slot.submissionId) {
+        reasons.push(`formative_slot_uncommitted_${stage}`)
+      }
+      else {
+        const committed = await ctx.db.get(slot.submissionId)
+        if (!committed || committed.userId !== userId || committed.evidenceStatus !== 'available') {
+          reasons.push(`formative_submission_unavailable_${stage}`)
+        }
+      }
+    }
+    const promptRole = LEARN_V2_FORMATIVE_STAGE_SURFACES[stage].prompt
+    const hasPromptBlock = findBlockByRole(blocks, promptRole) !== null
+    if (hasPromptBlock && stageSlots.length === 0) {
+      reasons.push(`formative_stage_uncommitted_${stage}`)
+    }
+  }
+
+  return {
+    ready: reasons.length === 0,
+    blockingReasons: [...new Set(reasons)],
+    slotsByStage,
+  }
+}
+
+async function verifyPriorStagesCommittedForStage(
+  ctx: ReadCtx,
+  userId: string,
+  stage: LearnV2FormativeStage,
+  session: Doc<'studySessions'>,
+  content: Doc<'sessionContent'>,
+  blocks: readonly Doc<'sessionContentBlocks'>[],
+): Promise<{ ok: true } | { ok: false, reasonCode: 'stale_stage_state' | 'retrieval_target_unknown' }> {
+  if (stage === 'retrieval') return { ok: true }
+  const slots = await loadSessionFormativeSlots(ctx, userId, session._id)
+  if (!slots) return { ok: false, reasonCode: 'stale_stage_state' }
+  const slotsByStage = new Map<LearnV2FormativeStage, Doc<'learnResponseSlots'>[]>()
+  for (const slot of slots) {
+    if (!isFormativeStage(slot.stage)) continue
+    const list = slotsByStage.get(slot.stage) ?? []
+    list.push(slot)
+    slotsByStage.set(slot.stage, list)
+  }
+
+  const requiredPriorStages: LearnV2FormativeStage[] =
+    stage === 'prediction' ? ['retrieval']
+      : stage === 'practice' ? ['retrieval', 'prediction']
+        : ['retrieval', 'prediction', 'practice']
+
+  for (const prior of requiredPriorStages) {
+    if (!stageAppliesInSession(prior, content, blocks, slotsByStage)) {
+      continue
+    }
+    const priorSlots = slotsByStage.get(prior) ?? []
+    if (!priorSlots.length) {
+      return { ok: false, reasonCode: 'stale_stage_state' }
+    }
+    for (const priorSlot of priorSlots) {
+      if (priorSlot.status !== 'accepted' || !priorSlot.submissionId) {
+        return { ok: false, reasonCode: 'stale_stage_state' }
+      }
+      const response = await ctx.db.get(priorSlot.submissionId)
+      if (!response || response.userId !== userId || response.evidenceStatus !== 'available') {
+        return { ok: false, reasonCode: 'stale_stage_state' }
+      }
+    }
+  }
+
+  return { ok: true }
+}
+
+function buildCompactStageStateForSession(
+  session: Doc<'studySessions'>,
+  content: Doc<'sessionContent'>,
+  blocks: readonly Doc<'sessionContentBlocks'>[],
+  slotsByStage: ReadonlyMap<LearnV2FormativeStage, Doc<'learnResponseSlots'>[]>,
+  sealed: boolean,
+  activeTestOpen: boolean,
+): CompactStageState {
+  const statusFor = (stage: LearnV2FormativeStage): CompactStageState['retrieval'] => {
+    if (stage === 'retrieval') {
+      if (content.retrievalApplicability === 'not_applicable_no_prior_teaching') return 'na'
+      if (content.retrievalApplicability === 'retrieval_target_unknown') return 'blocked'
+      if (content.retrievalApplicability === 'retrieval_evidence_unavailable') return 'blocked'
+    }
+    if (activeTestOpen) return 'withheld'
+    const stageSlots = slotsByStage.get(stage) ?? []
+    const applies = stageAppliesInSession(stage, content, blocks, slotsByStage)
+    if (!applies) return 'na'
+    if (!stageSlots.length) return 'pending'
+    const slot = stageSlots[0]!
+    if (slot.status === 'accepted' && slot.submissionId) {
+      if (stage === 'teach_back' && !sealed) return 'seal_wait'
+      return 'released'
+    }
+    return 'open'
+  }
+
+  const retrieval = statusFor('retrieval')
+  const prediction = statusFor('prediction')
+  const practice = statusFor('practice')
+  const teachBack = statusFor('teach_back')
+
+  let stage: CompactStageState['stage']
+  if (retrieval === 'open' || retrieval === 'pending') stage = 'retrieval'
+  else if (prediction === 'open' || prediction === 'pending') stage = 'prediction'
+  else if (practice === 'open' || practice === 'pending') stage = 'practice'
+  else if (!sealed) stage = 'independent_application'
+  else if (teachBack === 'open' || teachBack === 'pending' || teachBack === 'seal_wait') stage = 'teach_back'
+  else stage = 'completed'
+
+  return {
+    stage: session.formativeStageState?.stage === 'explanation' && prediction === 'released' && practice === 'open'
+      ? 'explanation'
+      : stage,
+    sealed,
+    retrieval,
+    prediction,
+    practice,
+    teachBack,
+  }
+}
+
+function buildDeliveryStateForProjection(
+  compact: CompactStageState,
+  content: Doc<'sessionContent'>,
+  slotsByStage: ReadonlyMap<LearnV2FormativeStage, Doc<'learnResponseSlots'>[]>,
+  sealedOpportunity: Doc<'learnAssessmentOpportunities'> | null,
+  activeTestOpen: boolean,
+): LearnSessionStageDeliveryState {
+  const entryFor = (stage: LearnV2FormativeStage, compactStatus: CompactStageState['retrieval']): LearnFormativeStageDeliveryEntry => {
+    const status = expandCompactFormativeStageStatus(compactStatus)
+    if (status === 'not_applicable' || status === 'blocked_unknown_target') {
+      return { status }
+    }
+    const slot = (slotsByStage.get(stage) ?? [])[0]
+    if (status === 'response_accepted_guide_released' && slot?.submissionId) {
+      return {
+        status: 'response_accepted_guide_released',
+        responseSlotId: slot._id,
+        submissionId: slot.submissionId,
+        guideReleasedAt: slot.feedbackEligibleAt ?? slot.createdAt,
+        ...(slot.feedbackDeliveryExposureId ? { guideDeliveryExposureId: slot.feedbackDeliveryExposureId } : {}),
+      }
+    }
+    return {
+      status,
+      ...(slot ? { responseSlotId: slot._id } : {}),
+      ...(slot?.submissionId ? { submissionId: slot.submissionId } : {}),
+    }
+  }
+
+  const retrievalApplicability = content.retrievalApplicability ?? 'not_applicable_no_prior_teaching'
+  return parseLearnContract(learnSessionStageDeliveryStateSchema, {
+    version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+    currentStage: compact.stage,
+    retrievalApplicability,
+    activeTestOpen,
+    applicationSealed: compact.sealed && sealedOpportunity?.submissionId !== undefined,
+    ...(compact.sealed && sealedOpportunity?.submissionId ? { applicationSubmissionId: sealedOpportunity.submissionId } : {}),
+    stages: {
+      retrieval: entryFor('retrieval', compact.retrieval),
+      prediction: entryFor('prediction', compact.prediction),
+      practice: entryFor('practice', compact.practice),
+      teach_back: entryFor('teach_back', compact.teachBack),
+    },
+  })
+}
+
+async function buildRetainedWorkProjection(
+  ctx: ReadCtx,
+  userId: string,
+  response: Doc<'learnResponses'>,
+): Promise<Infer<typeof retainedWorkValidator>> {
+  if (response.bodyAvailability === 'purged') {
+    return {
+      submissionId: response._id,
+      acceptedAt: response.acceptedAt,
+      bodyAvailability: 'purged',
+    }
+  }
+  const payload = await retainedResponsePayload(ctx, userId, response)
+  if (!payload || payload.kind !== 'text') {
+    return {
+      submissionId: response._id,
+      acceptedAt: response.acceptedAt,
+      bodyAvailability: 'unavailable',
+    }
+  }
+  return {
+    submissionId: response._id,
+    acceptedAt: response.acceptedAt,
+    bodyAvailability: 'available',
+    submittedText: payload.text,
+  }
+}
+
+async function validateFormativeSlotAndBlocks(
+  ctx: ReadCtx,
+  userId: string,
+  input: {
+    slot: Doc<'learnResponseSlots'>
+    session: Doc<'studySessions'>
+    blueprint: Doc<'learnBlueprintRevisions'>
+    voidRow: Doc<'learningVoids'>
+    content: Doc<'sessionContent'>
+    blocks: readonly Doc<'sessionContentBlocks'>[]
+    teachingRef: StoredLearnTeachingExecutionRef | undefined
+  },
+): Promise<{
+  ok: true
+  stage: LearnV2FormativeStage
+  promptBlock: Doc<'sessionContentBlocks'>
+  guideBlock: Doc<'sessionContentBlocks'>
+  guideBody: LearnRichContentBody
+  guideComparison: LearnV2ComparisonGuideMetadata
+  guideFadedPractice: LearnV2FadedPracticeMetadata | null
+  guideClaimOrders: number[]
+  guideClaims: Array<{
+    order: number
+    claim: string
+    provenanceTier: 'T0_accepted_evidence'
+    evidenceGroup: 'primary' | 'retrieval'
+    targetObjectiveId: Id<'learnObjectives'>
+    sourceCount: number
+  }>
+  caseId: Id<'learnAssessmentCases'> | undefined
+} | {
+  ok: false
+  reasonCode:
+    | 'guide_pins_mismatch'
+    | 'evidence_unavailable'
+    | 'retrieval_not_applicable'
+    | 'retrieval_target_unknown'
+    | 'retrieval_evidence_unavailable'
+}> {
+  const { slot, session, blueprint, voidRow, content, blocks, teachingRef } = input
+  if (!isFormativeStage(slot.stage)) {
+    return { ok: false, reasonCode: 'guide_pins_mismatch' }
+  }
+  const stage = slot.stage
+
+  if (
+    slot.formativePolicyVersion !== LEARN_V2_FORMATIVE_PRACTICE_VERSION
+    || slot.feedbackMode !== 'reference_comparison'
+    || slot.evaluationStatus !== 'not_evaluated'
+    || slot.confidenceRequested === true
+    || !slot.targetObjectiveId
+    || !slot.targetRole
+    || !slot.promptSurfaceRole
+    || !slot.guideSurfaceRole
+    || !slot.guideDigest
+    || slot.guideRevision === undefined
+  ) {
+    return { ok: false, reasonCode: 'guide_pins_mismatch' }
+  }
+
+  const pinsParsed = learnFormativeSlotTargetPinsSchema.safeParse({
+    version: slot.formativePolicyVersion,
+    stage,
+    slotKey: slot.slotKey,
+    blockId: slot.blockId,
+    targetObjectiveId: slot.targetObjectiveId,
+    targetRole: slot.targetRole,
+    promptSurfaceRole: slot.promptSurfaceRole,
+    guideSurfaceRole: slot.guideSurfaceRole,
+    promptDigest: slot.promptDigest,
+    promptRevision: slot.promptRevision,
+    guideDigest: slot.guideDigest,
+    guideRevision: slot.guideRevision,
+    responseFormatVersion: slot.responseFormatVersion,
+    deliveryExposureId: slot.deliveryExposureId,
+    revision: slot.revision,
+    feedbackMode: slot.feedbackMode,
+    evaluationStatus: slot.evaluationStatus,
+    confidenceRequested: false,
+    requiresApplicationSealedBeforeGuide: stage === 'teach_back',
+  })
+  if (!pinsParsed.success) {
+    return { ok: false, reasonCode: 'guide_pins_mismatch' }
+  }
+
+  if (stage === 'retrieval') {
+    const retrievalCheck = await verifyRetrievalTargetAuthority(ctx, userId, {
+      session,
+      blueprint,
+      voidRow,
+      content,
+      slot,
+      teachingRef,
+    })
+    if (!retrievalCheck.ok) return retrievalCheck
+  }
+  else if (slot.targetObjectiveId !== session.primaryObjectiveId || (slot.scopeKind === 'v2' && slot.objectiveId !== session.primaryObjectiveId)) {
+    return { ok: false, reasonCode: 'guide_pins_mismatch' }
+  }
+
+  const expectedSurfaces = LEARN_V2_FORMATIVE_STAGE_SURFACES[stage]
+  const promptBlock = findBlockByRole(blocks, expectedSurfaces.prompt)
+  const guideBlock = findBlockByRole(blocks, expectedSurfaces.guide)
+  if (!promptBlock || !guideBlock) {
+    return { ok: false, reasonCode: 'guide_pins_mismatch' }
+  }
+
+  if (
+    promptBlock.surfaceId !== slot.blockId
+    || promptBlock.targetObjectiveId !== slot.targetObjectiveId
+    || promptBlock.canonicalTextDigest !== slot.promptDigest
+  ) {
+    return { ok: false, reasonCode: 'guide_pins_mismatch' }
+  }
+  const promptBody = parseBlockRichBody(promptBlock)
+  if (!promptBody) {
+    return { ok: false, reasonCode: 'evidence_unavailable' }
+  }
+  const computedPromptDigest = sha256LearnDigest(canonicalLearnV2SurfaceText(promptBody, null))
+  if (computedPromptDigest !== slot.promptDigest) {
+    return { ok: false, reasonCode: 'guide_pins_mismatch' }
+  }
+
+  if (
+    guideBlock.targetObjectiveId !== slot.targetObjectiveId
+    || guideBlock.provenanceTier !== 'T0_accepted_evidence'
+    || guideBlock.canonicalTextDigest !== slot.guideDigest
+    || guideBlock.feedbackMode !== 'reference_comparison'
+    || guideBlock.evaluationStatus !== 'not_evaluated'
+  ) {
+    return { ok: false, reasonCode: 'guide_pins_mismatch' }
+  }
+  const guideBody = parseBlockRichBody(guideBlock)
+  const guideComparison = parseBlockComparisonGuide(guideBlock)
+  if (!guideBody || !guideComparison) {
+    return { ok: false, reasonCode: 'evidence_unavailable' }
+  }
+  const computedGuideDigest = sha256LearnDigest(canonicalLearnV2SurfaceText(guideBody, guideComparison))
+  if (computedGuideDigest !== slot.guideDigest) {
+    return { ok: false, reasonCode: 'guide_pins_mismatch' }
+  }
+
+  let guideFadedPractice: LearnV2FadedPracticeMetadata | null = null
+  if (stage === 'practice') {
+    const promptFaded = parseBlockFadedPractice(promptBlock)
+    const guideFaded = parseBlockFadedPractice(guideBlock)
+    if (
+      !promptFaded
+      || !guideFaded
+      || promptBlock.caseRole !== 'faded_practice_p'
+      || guideBlock.caseRole !== 'faded_practice_p'
+      || promptFaded.totalSteps !== guideFaded.totalSteps
+      || promptFaded.suppliedStepCount !== guideFaded.suppliedStepCount
+      || promptFaded.omittedStepIndexes.join(',') !== guideFaded.omittedStepIndexes.join(',')
+      || promptFaded.finalStepSummary !== guideFaded.finalStepSummary
+    ) {
+      return { ok: false, reasonCode: 'guide_pins_mismatch' }
+    }
+    if (promptLeaksFinalStep(promptBody, promptBlock.content, promptFaded.finalStepSummary)) {
+      return { ok: false, reasonCode: 'guide_pins_mismatch' }
+    }
+    guideFadedPractice = guideFaded
+  }
+
+  const promptClaimOrders = parseBlockClaimOrders(promptBlock)
+  const guideClaimOrders = parseBlockClaimOrders(guideBlock)
+  if (!promptClaimOrders || !guideClaimOrders || !guideClaimOrders.length) {
+    return { ok: false, reasonCode: 'guide_pins_mismatch' }
+  }
+  const guideSegmentClaims = new Set(guideBody.segments.flatMap(segment => segment.claimOrders))
+  if (
+    guideSegmentClaims.size !== guideClaimOrders.length
+    || guideClaimOrders.some(order => !guideSegmentClaims.has(order))
+  ) {
+    return { ok: false, reasonCode: 'guide_pins_mismatch' }
+  }
+
+  const evidenceGroup = stage === 'retrieval' ? 'retrieval' as const : 'primary' as const
+  if (stage === 'retrieval') {
+    if (!promptClaimOrders.length) {
+      return { ok: false, reasonCode: 'retrieval_evidence_unavailable' }
+    }
+    const promptEvidence = await verifyLiveT0SourceForClaims(ctx, userId, voidRow._id, content._id, promptClaimOrders, {
+      expectedEvidenceGroup: 'retrieval',
+      expectedTargetObjectiveId: slot.targetObjectiveId,
+      requireObjectiveSourceLink: true,
+    })
+    if (!promptEvidence.ok) return promptEvidence
+  }
+
+  const guideEvidence = await verifyLiveT0SourceForClaims(ctx, userId, voidRow._id, content._id, guideClaimOrders, {
+    expectedEvidenceGroup: evidenceGroup,
+    expectedTargetObjectiveId: slot.targetObjectiveId,
+    requireObjectiveSourceLink: stage === 'retrieval',
+  })
+  if (!guideEvidence.ok) return guideEvidence
+
+  const caseLookup = await resolveInstructionalCaseId(ctx, userId, content, guideBlock.caseAlias ?? promptBlock.caseAlias)
+  if (!caseLookup.ok) {
+    return { ok: false, reasonCode: 'guide_pins_mismatch' }
+  }
+
+  return {
+    ok: true,
+    stage,
+    promptBlock,
+    guideBlock,
+    guideBody,
+    guideComparison,
+    guideFadedPractice,
+    guideClaimOrders,
+    guideClaims: guideEvidence.claims,
+    caseId: caseLookup.caseId,
+  }
+}
+
+async function isPhaseDFormativeSlotRow(
+  ctx: ReadCtx,
+  slot: Doc<'learnResponseSlots'> | null,
+): Promise<boolean> {
+  if (!slot) return false
+  if (slot.scopeKind !== 'v2' || slot.contextPins.kind !== 'session') return false
+  if (!isFormativeStage(slot.stage) || slot.slotKey.startsWith('post-seal:')) return false
+  if (slot.formativePolicyVersion === LEARN_V2_FORMATIVE_PRACTICE_VERSION) return true
+  const [session, content] = await Promise.all([
+    getLearnSession(ctx, slot.contextPins.studySessionId),
+    ctx.db.get(slot.contextPins.sessionContentId),
+  ])
+  if (!session) return false
+  return isProspectivePhaseDSession(session, content)
+}
+
+async function hasLiveResponseReceipt(
+  ctx: MutationCtx,
+  userId: string,
+  idempotencyKey: string,
+): Promise<boolean> {
+  const keyHash = await privacyDigest(idempotencyKey)
+  const receipt = await ctx.db.query('learnResponseCommandReceipts')
+    .withIndex('by_userId_and_idempotencyKeyHash', q => q.eq('userId', userId).eq('idempotencyKeyHash', keyHash))
+    .unique()
+  if (!receipt) return false
+  return !isExpiredLearnRejectionReceipt(receipt, Date.now())
+}
+
+async function saveFormativeRejectionReceipt(
+  ctx: MutationCtx,
+  userId: string,
+  slot: Doc<'learnResponseSlots'>,
+  idempotencyKey: string,
+  requestDigest: string,
+  reasonCode: ResponseRejectionCode,
+  teachingRef: StoredLearnTeachingExecutionRef | undefined,
+): Promise<LearnResponseReceipt> {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || slot.scopeKind !== 'v2') {
+    return rejectedReceipt(reasonCode)
+  }
+  const idempotencyKeyHash = await privacyDigest(idempotencyKey)
+  const existing = await ctx.db.query('learnResponseCommandReceipts')
+    .withIndex('by_userId_and_idempotencyKeyHash', q => q.eq('userId', userId).eq('idempotencyKeyHash', idempotencyKeyHash))
+    .unique()
+  if (!existing) {
+    const now = Date.now()
+    const learningVoid = await ctx.db.get(slot.learningVoidId)
+    const pilotScoped = learningVoid && hasStoredPilotScope(learningVoid) ? true : undefined
+    const recent = await ctx.db.query('learnResponseCommandReceipts')
+      .withIndex('by_userId_and_pilotScoped', q =>
+        q.eq('userId', userId).eq('pilotScoped', pilotScoped).gte('_creationTime', now - 60_000))
+      .take(8)
+    if (recent.length < 8) {
+      if (pilotScoped) ctx = await withPilotMembership(ctx, userId, slot.learningVoidId)
+      await ctx.db.insert('learnResponseCommandReceipts', {
+        userId,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: slot.learningVoidId,
+        ...(slot.contextPins.kind === 'session' && slot.contextPins.canvas ? { threadId: slot.contextPins.canvas.threadId } : {}),
+        idempotencyKeyHash,
+        requestDigest,
+        commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        target: { responseSlotId: slot._id },
+        result: { kind: 'rejected', reasonCode },
+        expiresAt: now + REJECTION_RETENTION_MS,
+        ...(teachingRef ? { teachingExecutionRef: teachingRef } : {}),
+      })
+    }
+  }
+  return rejectedReceipt(reasonCode)
+}
+
+function mapFormativeReasonToResponseRejection(
+  reasonCode:
+    | 'guide_pins_mismatch'
+    | 'evidence_unavailable'
+    | 'retrieval_not_applicable'
+    | 'retrieval_target_unknown'
+    | 'retrieval_evidence_unavailable'
+    | 'stale_stage_state'
+    | 'unauthorized'
+    | 'phase_d_teaching_disabled',
+): ResponseRejectionCode {
+  switch (reasonCode) {
+    case 'phase_d_teaching_disabled':
+      return 'disabled'
+    case 'unauthorized':
+      return 'unauthorized'
+    case 'evidence_unavailable':
+    case 'retrieval_evidence_unavailable':
+      return 'evidence_unavailable'
+    case 'stale_stage_state':
+      return 'stale_revision'
+    case 'retrieval_not_applicable':
+    case 'retrieval_target_unknown':
+      return 'unavailable'
+    case 'guide_pins_mismatch':
+      return 'pins_mismatch'
+  }
+}
+
+function validateFormativeTextEntry(entry: {
+  payload: { kind: string, text?: string }
+  confidence?: number
+}): ResponseRejectionCode | null {
+  if (entry.confidence !== undefined) return 'confidence_not_requested'
+  if (entry.payload.kind !== 'text') return 'invalid_payload'
+  const text = entry.payload.text
+  if (typeof text !== 'string' || text.trim().length === 0) return 'empty_response'
+  if (text.length > 12_000) return 'payload_too_large'
+  try {
+    learnSerializedBytes(entry.payload, LEARN_V2_RESPONSE_LIMITS.maxResponseBytes)
+  }
+  catch (error) {
+    if (error instanceof LearnInputValidationError) return 'payload_too_large'
+    throw error
+  }
+  return null
+}
+
+/**
+ * Wraps Phase C's canonical `acceptLearnResponseForOwner` with Phase D10 formative
+ * slot validation, transactional prerequisite verification, feedback eligibility marking,
+ * and compact `studySessions.formativeStageState` progression.
+ *
+ * When both Phase C responses and Phase D progression are off, executes ZERO extra
+ * DB reads or writes and delegates directly to the base Phase C handler.
+ */
+export async function acceptPhaseDFormativeResponseForOwner(
+  ctx: MutationCtx,
+  tokenIdentifier: string,
+  input: LearnV2AcceptResponseCommand,
+  baseAccept: (
+    ctx: MutationCtx,
+    tokenIdentifier: string,
+    input: LearnV2AcceptResponseCommand,
+    teachingGuard?: AnyTeachingTxGuard,
+  ) => Promise<LearnResponseReceipt>,
+  teachingGuard?: AnyTeachingTxGuard,
+): Promise<LearnResponseReceipt> {
+  if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+    return await baseAccept(ctx, tokenIdentifier, input, teachingGuard)
+  }
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !isAnyPhaseDProgressionEnabled()) {
+    return await baseAccept(ctx, tokenIdentifier, input, teachingGuard)
+  }
+
+  const isBundle = 'teachBack' in input && 'application' in input
+  const isSingleSlot = 'response' in input && 'responseSlotId' in input.response.target
+
+  // Case A: Single assessment opportunity on a Phase D session -> if it seals the application
+  // and a teach_back slot was already accepted earlier, unlock teach_back feedback eligibility atomically.
+  if ('response' in input && 'assessmentOpportunityId' in input.response.target) {
+    const targetId = input.response.target.assessmentOpportunityId
+    const opportunityBefore = await ctx.db.get(targetId)
+    const existedBefore = opportunityBefore?.submissionId !== undefined
+    const receipt = await baseAccept(ctx, tokenIdentifier, input, teachingGuard)
+    if (
+      receipt.kind === 'accepted'
+      && !existedBefore
+      && opportunityBefore
+      && opportunityBefore.userId === tokenIdentifier
+      && opportunityBefore.purpose.kind === 'independent_application'
+      && opportunityBefore.contextPins.kind === 'session'
+    ) {
+      const flow: Flow = opportunityBefore.contextPins.canvas ? 'canvas' : 'today'
+      if (isPhaseDProgressionEnabled(flow)) {
+        const session = await getLearnSession(ctx, opportunityBefore.contextPins.studySessionId)
+        const content = await ctx.db.get(opportunityBefore.contextPins.sessionContentId)
+        if (session && content && isProspectivePhaseDSession(session, content)) {
+          const slots = await loadSessionFormativeSlots(ctx, tokenIdentifier, session._id)
+          const acceptedTeachBack = slots?.find(
+            slot => slot.stage === 'teach_back' && slot.status === 'accepted' && slot.submissionId !== undefined,
+          )
+          if (acceptedTeachBack && acceptedTeachBack.feedbackEligibleAt === undefined) {
+            const pilotCtx = await withStoredPilotMembership(ctx, { ...opportunityBefore, learningVoidId: opportunityBefore.learningVoidId })
+            await pilotCtx.db.patch(acceptedTeachBack._id, { feedbackEligibleAt: receipt.acceptedAt })
+            if (session.formativeStageState) {
+              await patchLearnSession(pilotCtx, session, {
+                formativeStageState: {
+                  ...session.formativeStageState,
+                  sealed: true,
+                  teachBack: 'released',
+                  stage: 'teach_back',
+                },
+              })
+            }
+          }
+        }
+      }
+    }
+    return receipt
+  }
+
+  if (!isBundle && !isSingleSlot) {
+    return await baseAccept(ctx, tokenIdentifier, input, teachingGuard)
+  }
+
+  const slotEntry = isBundle ? input.teachBack : input.response
+  const slotId = (slotEntry.target as { responseSlotId: Id<'learnResponseSlots'> }).responseSlotId
+  const slot = await ctx.db.get(slotId)
+  if (!slot || slot.userId !== tokenIdentifier) {
+    return await baseAccept(ctx, tokenIdentifier, input, teachingGuard)
+  }
+  if (!await isPhaseDFormativeSlotRow(ctx, slot)) {
+    return await baseAccept(ctx, tokenIdentifier, input, teachingGuard)
+  }
+  if (slot.scopeKind !== 'v2' || slot.contextPins.kind !== 'session') {
+    return await baseAccept(ctx, tokenIdentifier, input, teachingGuard)
+  }
+
+  const flow: Flow = slot.contextPins.canvas ? 'canvas' : 'today'
+  if (!isPhaseDProgressionEnabled(flow)) {
+    return disabledResponseReceipt()
+  }
+
+  // Let live idempotency receipts (exact replay or changed-payload conflict) and already-accepted slots
+  // flow directly through Phase C's canonical ledger so receipts stay strictly immutable.
+  if (typeof input.idempotencyKey === 'string' && learnResponseIdempotencyKeySchema.safeParse(input.idempotencyKey).success) {
+    if (await hasLiveResponseReceipt(ctx, tokenIdentifier, input.idempotencyKey)) {
+      return await baseAccept(ctx, tokenIdentifier, input, teachingGuard)
+    }
+  }
+  if (slot.submissionId !== undefined || slot.status !== 'open') {
+    return await baseAccept(ctx, tokenIdentifier, input, teachingGuard)
+  }
+
+  const request = input
+  try {
+    learnSerializedBytes(request, LEARN_V2_RESPONSE_LIMITS.maxEnvelopeBytes)
+  }
+  catch (error) {
+    if (error instanceof LearnInputValidationError) return rejectedReceipt('payload_too_large')
+    throw error
+  }
+  const requestDigest = await privacyDigest(input)
+  const textError = validateFormativeTextEntry(slotEntry)
+  if (textError) {
+    if (typeof input.idempotencyKey === 'string' && learnResponseIdempotencyKeySchema.safeParse(input.idempotencyKey).success) {
+      return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, textError, slot.teachingExecutionRef)
+    }
+    return rejectedReceipt(textError)
+  }
+
+  if (slotEntry.expectedRevision !== slot.revision) {
+    return await baseAccept(ctx, tokenIdentifier, input, teachingGuard)
+  }
+
+  if (!await hasLearnV2Access(ctx, tokenIdentifier)) {
+    return rejectedReceipt('unauthorized')
+  }
+
+  let scope: Awaited<ReturnType<typeof verifySessionAuthority>>
+  try {
+    scope = await verifySessionAuthority(ctx, tokenIdentifier, slot.contextPins.studySessionId, flow, teachingGuard)
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) throw error
+    throw error
+  }
+  if (!scope) {
+    return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, 'unavailable', slot.teachingExecutionRef)
+  }
+  const { session, blueprint, voidRow, content, teachingRef } = scope
+
+  const canvasCheck = await verifyCanvasAccessIfRequired(
+    ctx,
+    tokenIdentifier,
+    content._id,
+    voidRow._id,
+    flow,
+    slot.contextPins.canvas,
+    teachingRef,
+    teachingGuard,
+  )
+  if (!canvasCheck.ok) {
+    return await saveFormativeRejectionReceipt(
+      ctx,
+      tokenIdentifier,
+      slot,
+      input.idempotencyKey,
+      requestDigest,
+      mapFormativeReasonToResponseRejection(canvasCheck.reasonCode),
+      teachingRef,
+    )
+  }
+
+  // Deny formative acceptance while a test-only check is open.
+  const activeTestOnly = await hasOpenTestOnlyCheck(ctx, tokenIdentifier, voidRow._id, session._id)
+  if (activeTestOnly.blocked) {
+    return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, 'unavailable', teachingRef)
+  }
+
+  const blocks = await ctx.db.query('sessionContentBlocks')
+    .withIndex('by_userId_and_sessionContentId_and_order', q =>
+      q.eq('userId', tokenIdentifier).eq('sessionContentId', content._id))
+    .take(MAX_SESSION_BLOCKS_READ + 1)
+  if (!blocks.length || blocks.length > MAX_SESSION_BLOCKS_READ) {
+    return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, 'evidence_unavailable', teachingRef)
+  }
+
+  const validated = await validateFormativeSlotAndBlocks(ctx, tokenIdentifier, {
+    slot,
+    session,
+    blueprint,
+    voidRow,
+    content,
+    blocks,
+    teachingRef,
+  })
+  if (!validated.ok) {
+    return await saveFormativeRejectionReceipt(
+      ctx,
+      tokenIdentifier,
+      slot,
+      input.idempotencyKey,
+      requestDigest,
+      mapFormativeReasonToResponseRejection(validated.reasonCode),
+      teachingRef,
+    )
+  }
+
+  if (isBundle) {
+    if (validated.stage !== 'teach_back') {
+      return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, 'pins_mismatch', teachingRef)
+    }
+    const appId = (input.application.target as { assessmentOpportunityId: Id<'learnAssessmentOpportunities'> }).assessmentOpportunityId
+    const appRow = await ctx.db.get(appId)
+    if (
+      !appRow
+      || appRow.userId !== tokenIdentifier
+      || appRow.purpose.kind !== 'independent_application'
+      || appRow.contextPins.kind !== 'session'
+      || appRow.contextPins.studySessionId !== session._id
+      || appRow.phase !== 'test_open'
+      || appRow.submissionId !== undefined
+    ) {
+      return await saveFormativeRejectionReceipt(ctx, tokenIdentifier, slot, input.idempotencyKey, requestDigest, 'pins_mismatch', teachingRef)
+    }
+  }
+
+  const prereqCheck = await verifyPriorStagesCommittedForStage(ctx, tokenIdentifier, validated.stage, session, content, blocks)
+  if (!prereqCheck.ok) {
+    return await saveFormativeRejectionReceipt(
+      ctx,
+      tokenIdentifier,
+      slot,
+      input.idempotencyKey,
+      requestDigest,
+      mapFormativeReasonToResponseRejection(prereqCheck.reasonCode),
+      teachingRef,
+    )
+  }
+
+  // Delegate canonical immutable write to Phase C's acceptLearnResponseForOwner.
+  const receipt = await baseAccept(ctx, tokenIdentifier, input, teachingGuard)
+  if (receipt.kind !== 'accepted') {
+    return receipt
+  }
+
+  // Same-transaction post-acceptance progression: enable guide eligibility and update compact stage state.
+  const pilotCtx = await withStoredPilotMembership(ctx, { ...voidRow, learningVoidId: voidRow._id })
+  const apps = await inspectSessionApplications(pilotCtx, tokenIdentifier, session._id)
+  const applicationSealed = isBundle || apps.sealedOrdinary !== null
+
+  if (validated.stage !== 'teach_back' || applicationSealed) {
+    await pilotCtx.db.patch(slot._id, { feedbackEligibleAt: receipt.acceptedAt })
+  }
+
+  const updatedSlots = await loadSessionFormativeSlots(pilotCtx, tokenIdentifier, session._id)
+  if (updatedSlots) {
+    const slotsByStage = new Map<LearnV2FormativeStage, Doc<'learnResponseSlots'>[]>()
+    for (const s of updatedSlots) {
+      if (!isFormativeStage(s.stage)) continue
+      const list = slotsByStage.get(s.stage) ?? []
+      list.push(s)
+      slotsByStage.set(s.stage, list)
+    }
+    const nextCompact = buildCompactStageStateForSession(
+      session,
+      content,
+      blocks,
+      slotsByStage,
+      applicationSealed,
+      false,
+    )
+    if (isBundle) {
+      nextCompact.sealed = true
+      nextCompact.teachBack = 'released'
+      nextCompact.stage = 'teach_back'
+    }
+    await patchLearnSession(pilotCtx, session, { formativeStageState: nextCompact })
+  }
+
+  return receipt
+}
+
+/**
+ * Authorizes and records case/content/submission-linked formative comparison-guide delivery
+ * in the existing `learnAssessmentExposures` ledger before any guide bytes may leave.
+ *
+ * - Rechecks live T0 evidence and open-check phase on both first delivery and replay.
+ * - Denies test-only help without penalty and withholds guides while any test-only check is open.
+ * - Delegates extra support during an open ordinary application B to D4 (`deliverOpportunityAssistanceForOwner`).
+ * - Same-submission / same-key refresh returns the exact same permitted guide revision and exposure.
+ * - Zero formative grading, mastery, scheduling, or provider dispatch side effects.
+ */
+export async function grantFormativeFeedbackForOwner(
+  ctx: MutationCtx,
+  userId: string,
+  input: ObjectType<typeof deliverFormativeFeedbackArgs>,
+  teachingGuard?: AnyTeachingTxGuard,
+): Promise<DeliverFormativeFeedbackResult> {
+  if (!isPhaseDProgressionEnabled(input.flow)) {
+    return {
+      status: 'unavailable',
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      responseSlotId: input.responseSlotId,
+      reasonCode: 'phase_d_teaching_disabled',
+    }
+  }
+
+  const request = parseLearnContract(deliverFormativeFeedbackRequestSchema, input)
+  const deny = (
+    reasonCode: Extract<DeliverFormativeFeedbackResult, { status: 'denied' }>['reasonCode'],
+  ): DeliverFormativeFeedbackResult => ({
+    status: 'denied',
+    version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+    responseSlotId: input.responseSlotId,
+    reasonCode,
+  })
+  const unavailable = (
+    reasonCode: Extract<DeliverFormativeFeedbackResult, { status: 'unavailable' }>['reasonCode'],
+  ): DeliverFormativeFeedbackResult => ({
+    status: 'unavailable',
+    version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+    responseSlotId: input.responseSlotId,
+    reasonCode,
+  })
+
+  if (!await hasLearnV2Access(ctx, userId)) {
+    return deny('unauthorized')
+  }
+
+  const slot = await ctx.db.get(input.responseSlotId)
+  if (!slot || slot.userId !== userId || slot.scopeKind !== 'v2' || slot.contextPins.kind !== 'session') {
+    return deny('unauthorized')
+  }
+  if (!isFormativeStage(slot.stage) || slot.slotKey.startsWith('post-seal:')) {
+    return deny('guide_pins_mismatch')
+  }
+
+  let scope: Awaited<ReturnType<typeof verifySessionAuthority>>
+  try {
+    scope = await verifySessionAuthority(ctx, userId, slot.contextPins.studySessionId, request.flow, teachingGuard)
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) {
+      return deny('unauthorized')
+    }
+    throw error
+  }
+  if (!scope) {
+    return unavailable('evidence_unavailable')
+  }
+  const { session, blueprint, voidRow, content, teachingRef } = scope
+
+  if (!isProspectivePhaseDSession(session, content)) {
+    return unavailable('legacy_session_frozen')
+  }
+  if (!sameStoredTeachingRef(teachingRef, slot.teachingExecutionRef)) {
+    return deny('unauthorized')
+  }
+
+  const canvasCheck = await verifyCanvasAccessIfRequired(
+    ctx,
+    userId,
+    content._id,
+    voidRow._id,
+    request.flow,
+    slot.contextPins.canvas,
+    teachingRef,
+    teachingGuard,
+  )
+  if (!canvasCheck.ok) {
+    if (canvasCheck.reasonCode === 'phase_d_teaching_disabled') return unavailable('phase_d_teaching_disabled')
+    if (canvasCheck.reasonCode === 'unauthorized') return deny('unauthorized')
+    return unavailable('evidence_unavailable')
+  }
+
+  // Check idempotency key conflict before mutating anything.
+  const receiptKey = `deliver-formative-feedback:${await privacyDigest(request.idempotencyKey)}`
+  const requestFingerprint = await privacyDigest({
+    command: DELIVER_FEEDBACK_COMMAND,
+    responseSlotId: slot._id,
+    flow: request.flow,
+  })
+  const priorReceipt = await ctx.db.query('learnPlanCommandReceipts')
+    .withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', userId).eq('idempotencyKey', receiptKey))
+    .unique()
+  if (priorReceipt) {
+    if (
+      priorReceipt.command !== DELIVER_FEEDBACK_COMMAND
+      || priorReceipt.requestFingerprint !== requestFingerprint
+      || !sameStoredTeachingRef(teachingRef, priorReceipt.teachingExecutionRef)
+    ) {
+      return deny('idempotency_conflict')
+    }
+  }
+
+  // ALWAYS recheck open test-only checks on both initial delivery AND replay!
+  const activeTestOnly = await hasOpenTestOnlyCheck(ctx, userId, voidRow._id, session._id)
+  if (activeTestOnly.blocked) {
+    if (activeTestOnly.opportunity) {
+      const denialCtx = await withStoredPilotMembership(ctx, { ...voidRow, learningVoidId: voidRow._id })
+      const denialHash = await privacyDigest([
+        'formative-feedback-test-only-denied.v1',
+        activeTestOnly.opportunity._id,
+        slot._id,
+        request.idempotencyKey,
+      ])
+      const existingDenial = await denialCtx.db.query('learnAssessmentExposures')
+        .withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', denialHash))
+        .unique()
+      if (!existingDenial) {
+        const now = Date.now()
+        await denialCtx.db.insert('learnAssessmentExposures', {
+          userId,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: now,
+          serverTime: now,
+          learningVoidId: voidRow._id,
+          blueprintRevisionId: blueprint._id,
+          objectiveId: activeTestOnly.opportunity.objectiveId,
+          studySessionId: session._id,
+          assessmentOpportunityId: activeTestOnly.opportunity._id,
+          purpose: 'assistance_requested_denied',
+          status: 'requested_denied',
+          projectionDigest: await privacyDigest({ stage: slot.stage, responseSlotId: slot._id, reasonCode: 'guide_withheld_test_open' }),
+          deliveryReceiptHash: denialHash,
+          policyVersion: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+          provenanceVersion: 'learn-v2.formative-feedback-denied.v1',
+          ...(teachingRef ? { teachingExecutionRef: teachingRef } : {}),
+        })
+      }
+    }
+    return deny('guide_withheld_test_open')
+  }
+
+  // Require accepted response on this slot before guide delivery.
+  if (slot.status !== 'accepted' || !slot.submissionId) {
+    return deny('response_required_before_guide')
+  }
+  if (!priorReceipt && request.expectedSlotRevision !== slot.revision) {
+    return deny('stale_stage_state')
+  }
+
+  const response = await ctx.db.get(slot.submissionId)
+  if (!response || response.userId !== userId || !('responseSlotId' in response) || response.responseSlotId !== slot._id) {
+    return unavailable('feedback_unavailable')
+  }
+  if (!sameStoredTeachingRef(teachingRef, response.teachingExecutionRef)) {
+    return deny('unauthorized')
+  }
+
+  // Inspect session application opportunities for sealing / open ordinary application B serialization.
+  const apps = await inspectSessionApplications(ctx, userId, session._id)
+  if (apps.overflow) {
+    return unavailable('feedback_unavailable')
+  }
+  if (slot.stage === 'teach_back' && !apps.sealedOrdinary) {
+    return deny('application_not_sealed')
+  }
+
+  // Recheck live evidence, aggregate, blocks, and pins on BOTH delivery AND replay!
+  if (slot.evidenceStatus !== 'available' || slot.invalidatedAt !== undefined || response.evidenceStatus !== 'available' || response.invalidatedAt !== undefined) {
+    return unavailable(slot.stage === 'retrieval' ? 'retrieval_evidence_unavailable' : 'feedback_unavailable')
+  }
+  if (!await liveResponseAggregate(ctx, userId, response)) {
+    return unavailable('feedback_unavailable')
+  }
+
+  const blocks = await ctx.db.query('sessionContentBlocks')
+    .withIndex('by_userId_and_sessionContentId_and_order', q =>
+      q.eq('userId', userId).eq('sessionContentId', content._id))
+    .take(MAX_SESSION_BLOCKS_READ + 1)
+  if (!blocks.length || blocks.length > MAX_SESSION_BLOCKS_READ) {
+    return unavailable('feedback_unavailable')
+  }
+
+  const validated = await validateFormativeSlotAndBlocks(ctx, userId, {
+    slot,
+    session,
+    blueprint,
+    voidRow,
+    content,
+    blocks,
+    teachingRef,
+  })
+  if (!validated.ok) {
+    if (validated.reasonCode === 'evidence_unavailable') return unavailable('feedback_unavailable')
+    if (validated.reasonCode === 'retrieval_evidence_unavailable') return unavailable('retrieval_evidence_unavailable')
+    return deny(validated.reasonCode)
+  }
+
+  // Serialize against an open ordinary independent application B: delivering or redisplaying
+  // substantive comparison feedback while B is open records assistance on B through D4!
+  let assistedOpportunityId: Id<'learnAssessmentOpportunities'> | null = null
+  let assistanceDeliveryExposureId: Id<'learnAssessmentExposures'> | null = null
+  if (apps.openOrdinary && slot.stage !== 'teach_back') {
+    const linkedCanvas = await resolveLinkedLiveCanvasActivity(ctx, userId, content._id, voidRow._id)
+    const d4Flow: Flow = (apps.openOrdinary.contextPins.kind === 'session' && apps.openOrdinary.contextPins.canvas)
+      || linkedCanvas !== null
+      ? 'canvas'
+      : 'today'
+    const d4KeyHash = await privacyDigest(['formative-guide-d4-assist.v1', slot._id, apps.openOrdinary._id, request.idempotencyKey])
+    const d4Key = `fg-assist-${d4KeyHash.slice('sha256:'.length, 'sha256:'.length + 48)}`
+    const d4Result = await deliverOpportunityAssistanceForOwner(
+      ctx,
+      userId,
+      {
+        version: 'learn-v2.assistance-delivery.v1',
+        idempotencyKey: d4Key,
+        studySessionId: session._id,
+        expectedSessionRevision: session.revision,
+        assessmentOpportunityId: apps.openOrdinary._id,
+        supportKind: slot.feedbackDeliveryExposureId ? 'redisplayed_teaching' : 'corrective_feedback',
+        ...(validated.guideBlock.caseAlias ? { caseRef: validated.guideBlock.caseAlias } : {}),
+        flow: d4Flow,
+      },
+      teachingGuard,
+    )
+    if (d4Result.status === 'delivered') {
+      assistedOpportunityId = d4Result.assessmentOpportunityId
+      assistanceDeliveryExposureId = d4Result.deliveryExposureId
+    }
+    else if (d4Result.status === 'denied') {
+      if (d4Result.reasonCode === 'test_only_check') return deny('guide_withheld_test_open')
+      if (d4Result.reasonCode === 'evidence_unavailable') return unavailable('feedback_unavailable')
+      if (d4Result.reasonCode === 'phase_d_progression_disabled') return unavailable('phase_d_teaching_disabled')
+      return deny('stale_stage_state')
+    }
+    else if (d4Result.status === 'unavailable') {
+      return unavailable(d4Result.reasonCode === 'phase_d_progression_disabled' ? 'phase_d_teaching_disabled' : 'feedback_unavailable')
+    }
+  }
+
+  const pilotCtx = await withStoredPilotMembership(ctx, { ...voidRow, learningVoidId: voidRow._id })
+  const now = Date.now()
+  const guideSurfaceRole = slot.guideSurfaceRole as LearnFormativeFeedbackGrantReceipt['guideSurfaceRole']
+
+  // Same-submission / same-key replay: recover the exact same exposure and guide revision!
+  if (slot.feedbackDeliveryExposureId) {
+    const existingExposure = await pilotCtx.db.get(slot.feedbackDeliveryExposureId)
+    if (
+      !existingExposure
+      || existingExposure.userId !== userId
+      || existingExposure.purpose !== 'feedback'
+      || existingExposure.status !== 'granted'
+      || existingExposure.projectionDigest !== slot.guideDigest
+      || !sameStoredTeachingRef(teachingRef, existingExposure.teachingExecutionRef)
+    ) {
+      return deny('guide_pins_mismatch')
+    }
+    const receipt = parseLearnContract(learnFormativeFeedbackGrantReceiptSchema, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      stage: validated.stage,
+      responseSlotId: slot._id,
+      submissionId: response._id,
+      guideSurfaceRole,
+      guideDigest: slot.guideDigest!,
+      guideRevision: slot.guideRevision!,
+      feedbackMode: 'reference_comparison',
+      evaluationStatus: 'not_evaluated',
+      deliveryExposureId: existingExposure._id,
+      releasedAt: existingExposure.serverTime,
+    })
+    if (!priorReceipt) {
+      await pilotCtx.db.insert('learnPlanCommandReceipts', {
+        userId,
+        learningVoidId: voidRow._id,
+        idempotencyKey: receiptKey,
+        command: DELIVER_FEEDBACK_COMMAND,
+        requestFingerprint,
+        response: JSON.stringify(receipt),
+        ...(teachingRef ? { teachingExecutionRef: teachingRef } : {}),
+        createdAt: now,
+      })
+    }
+    return {
+      status: 'granted',
+      receipt,
+      assistedOpportunityId,
+      assistanceDeliveryExposureId,
+      replayed: true,
+    }
+  }
+
+  // First grant: atomically write case/content/submission-linked delivery in learnAssessmentExposures!
+  const deliveryReceiptHash = await privacyDigest([
+    'formative-feedback-delivery.v1',
+    slot._id,
+    response._id,
+    content._id,
+    content.revision,
+    guideSurfaceRole,
+    slot.guideDigest,
+    slot.guideRevision,
+    validated.caseId ?? null,
+  ])
+  let existingByHash = await pilotCtx.db.query('learnAssessmentExposures')
+    .withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', deliveryReceiptHash))
+    .unique()
+
+  let deliveryExposureId: Id<'learnAssessmentExposures'>
+  let releasedAt: number
+  if (existingByHash) {
+    if (!sameStoredTeachingRef(teachingRef, existingByHash.teachingExecutionRef)) {
+      return deny('guide_pins_mismatch')
+    }
+    deliveryExposureId = existingByHash._id
+    releasedAt = existingByHash.serverTime
+  }
+  else {
+    deliveryExposureId = await pilotCtx.db.insert('learnAssessmentExposures', {
+      userId,
+      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+      createdAt: now,
+      serverTime: now,
+      learningVoidId: voidRow._id,
+      blueprintRevisionId: blueprint._id,
+      objectiveId: slot.targetObjectiveId!,
+      studySessionId: session._id,
+      ...(canvasCheck.canvasPins ? { threadId: canvasCheck.canvasPins.threadId, activityId: canvasCheck.canvasPins.activityId } : {}),
+      ...(validated.caseId ? { caseId: validated.caseId } : {}),
+      purpose: 'feedback',
+      status: 'granted',
+      projectionDigest: slot.guideDigest!,
+      deliveryReceiptHash,
+      policyVersion: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      provenanceVersion: `learn-v2.formative-feedback.${validated.stage}.${request.flow}.v1`,
+      ...(teachingRef ? { teachingExecutionRef: teachingRef } : {}),
+    })
+    releasedAt = now
+    existingByHash = null
+  }
+
+  await pilotCtx.db.patch(slot._id, {
+    feedbackDeliveryExposureId: deliveryExposureId,
+    ...(slot.feedbackEligibleAt === undefined ? { feedbackEligibleAt: releasedAt } : {}),
+  })
+
+  const receipt = parseLearnContract(learnFormativeFeedbackGrantReceiptSchema, {
+    version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+    stage: validated.stage,
+    responseSlotId: slot._id,
+    submissionId: response._id,
+    guideSurfaceRole,
+    guideDigest: slot.guideDigest!,
+    guideRevision: slot.guideRevision!,
+    feedbackMode: 'reference_comparison',
+    evaluationStatus: 'not_evaluated',
+    deliveryExposureId,
+    releasedAt,
+  })
+
+  await pilotCtx.db.insert('learnPlanCommandReceipts', {
+    userId,
+    learningVoidId: voidRow._id,
+    idempotencyKey: receiptKey,
+    command: DELIVER_FEEDBACK_COMMAND,
+    requestFingerprint,
+    response: JSON.stringify(receipt),
+    ...(teachingRef ? { teachingExecutionRef: teachingRef } : {}),
+    createdAt: now,
+  })
+
+  return {
+    status: 'granted',
+    receipt,
+    assistedOpportunityId,
+    assistanceDeliveryExposureId,
+    replayed: existingByHash !== null,
+  }
+}
+
+/**
+ * Default-deny read query for an explicitly granted formative comparison guide.
+ * Never mints grants; rechecks present evidence, cohort, and open-check phase on every read;
+ * returns ONLY the granted guide surface, its own safe claims, and retained own-work state.
+ */
+export async function readFormativeFeedbackForOwner(
+  ctx: QueryCtx,
+  userId: string,
+  input: ObjectType<typeof getFormativeFeedbackArgs>,
+  teachingGuard?: AnyTeachingTxGuard,
+): Promise<GetFormativeFeedbackResult> {
+  if (!isPhaseDProgressionEnabled(input.flow)) {
+    return {
+      status: 'unavailable',
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      responseSlotId: input.responseSlotId,
+      reasonCode: 'phase_d_teaching_disabled',
+      retainedWork: null,
+    }
+  }
+
+  const withheld = (
+    reasonCode: Extract<GetFormativeFeedbackResult, { status: 'withheld' }>['reasonCode'],
+    retainedWork: Infer<typeof retainedWorkValidator> | null = null,
+  ): GetFormativeFeedbackResult => ({
+    status: 'withheld',
+    version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+    responseSlotId: input.responseSlotId,
+    reasonCode,
+    retainedWork,
+  })
+  const unavailable = (
+    reasonCode: Extract<GetFormativeFeedbackResult, { status: 'unavailable' }>['reasonCode'],
+    retainedWork: Infer<typeof retainedWorkValidator> | null = null,
+  ): GetFormativeFeedbackResult => ({
+    status: 'unavailable',
+    version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+    responseSlotId: input.responseSlotId,
+    reasonCode,
+    retainedWork,
+  })
+
+  if (!await hasLearnV2Access(ctx, userId)) {
+    return withheld('unauthorized')
+  }
+
+  const slot = await ctx.db.get(input.responseSlotId)
+  if (!slot || slot.userId !== userId || slot.scopeKind !== 'v2' || slot.contextPins.kind !== 'session') {
+    return withheld('unauthorized')
+  }
+  if (!isFormativeStage(slot.stage) || slot.slotKey.startsWith('post-seal:')) {
+    return withheld('guide_pins_mismatch')
+  }
+
+  let scope: Awaited<ReturnType<typeof verifySessionAuthority>>
+  try {
+    scope = await verifySessionAuthority(ctx, userId, slot.contextPins.studySessionId, input.flow, teachingGuard)
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) return withheld('unauthorized')
+    throw error
+  }
+  if (!scope) {
+    return unavailable('evidence_unavailable')
+  }
+  const { session, blueprint, voidRow, content, teachingRef } = scope
+
+  if (!isProspectivePhaseDSession(session, content)) {
+    return unavailable('legacy_session_frozen')
+  }
+  if (!sameStoredTeachingRef(teachingRef, slot.teachingExecutionRef)) {
+    return withheld('unauthorized')
+  }
+
+  const canvasCheck = await verifyCanvasAccessIfRequired(
+    ctx,
+    userId,
+    content._id,
+    voidRow._id,
+    input.flow,
+    slot.contextPins.canvas,
+    teachingRef,
+    teachingGuard,
+  )
+  if (!canvasCheck.ok) {
+    if (canvasCheck.reasonCode === 'phase_d_teaching_disabled') return unavailable('phase_d_teaching_disabled')
+    if (canvasCheck.reasonCode === 'unauthorized') return withheld('unauthorized')
+    return unavailable('evidence_unavailable')
+  }
+
+  const response = slot.submissionId ? await ctx.db.get(slot.submissionId) : null
+  const scopedResponse = response
+    && response.userId === userId
+    && 'responseSlotId' in response
+    && response.responseSlotId === slot._id
+    && sameStoredTeachingRef(teachingRef, response.teachingExecutionRef)
+    ? response
+    : null
+  const retainedWork = scopedResponse ? await buildRetainedWorkProjection(ctx, userId, scopedResponse) : null
+
+  // Recheck open test-only check FIRST (even if guide was granted earlier).
+  const activeTestOnly = await hasOpenTestOnlyCheck(ctx, userId, voidRow._id, session._id)
+  if (activeTestOnly.blocked) {
+    return withheld('guide_withheld_test_open', retainedWork)
+  }
+
+  if (slot.status !== 'accepted' || !scopedResponse) {
+    return withheld('response_required_before_guide', retainedWork)
+  }
+
+  const apps = await inspectSessionApplications(ctx, userId, session._id)
+  if (apps.overflow) {
+    return unavailable('feedback_unavailable', retainedWork)
+  }
+  if (slot.stage === 'teach_back' && !apps.sealedOrdinary) {
+    return withheld('application_not_sealed', retainedWork)
+  }
+
+  // While an ordinary application B is open, never silently redisplay substantive feedback
+  // unless D4 assistance has already been recorded on B.
+  if (apps.openOrdinary && slot.stage !== 'teach_back') {
+    const assisted = await hasGrantedOpportunityAssistance(ctx, userId, apps.openOrdinary)
+    if (!assisted) {
+      return withheld('guide_withheld_test_open', retainedWork)
+    }
+  }
+
+  // Require an explicit persisted delivery grant in learnAssessmentExposures before guide bytes leave.
+  if (!slot.feedbackDeliveryExposureId) {
+    return withheld('stage_not_delivered', retainedWork)
+  }
+  const exposure = await ctx.db.get(slot.feedbackDeliveryExposureId)
+  if (
+    !exposure
+    || exposure.userId !== userId
+    || exposure.purpose !== 'feedback'
+    || exposure.status !== 'granted'
+    || exposure.projectionDigest !== slot.guideDigest
+    || exposure.learningVoidId !== voidRow._id
+    || exposure.studySessionId !== session._id
+    || exposure.objectiveId !== slot.targetObjectiveId
+    || !sameStoredTeachingRef(teachingRef, exposure.teachingExecutionRef)
+  ) {
+    return withheld('guide_pins_mismatch', retainedWork)
+  }
+
+  // Source loss / purge retains permitted learner work and returns feedback unavailable.
+  if (slot.evidenceStatus !== 'available' || slot.invalidatedAt !== undefined || scopedResponse.evidenceStatus !== 'available' || scopedResponse.invalidatedAt !== undefined) {
+    return unavailable(slot.stage === 'retrieval' ? 'retrieval_evidence_unavailable' : 'feedback_unavailable', retainedWork)
+  }
+
+  const blocks = await ctx.db.query('sessionContentBlocks')
+    .withIndex('by_userId_and_sessionContentId_and_order', q =>
+      q.eq('userId', userId).eq('sessionContentId', content._id))
+    .take(MAX_SESSION_BLOCKS_READ + 1)
+  if (!blocks.length || blocks.length > MAX_SESSION_BLOCKS_READ) {
+    return unavailable('feedback_unavailable', retainedWork)
+  }
+
+  const validated = await validateFormativeSlotAndBlocks(ctx, userId, {
+    slot,
+    session,
+    blueprint,
+    voidRow,
+    content,
+    blocks,
+    teachingRef,
+  })
+  if (!validated.ok) {
+    if (validated.reasonCode === 'evidence_unavailable') return unavailable('feedback_unavailable', retainedWork)
+    if (validated.reasonCode === 'retrieval_evidence_unavailable') return unavailable('retrieval_evidence_unavailable', retainedWork)
+    return withheld(validated.reasonCode, retainedWork)
+  }
+
+  const guideSurfaceRole = slot.guideSurfaceRole as Extract<GetFormativeFeedbackResult, { status: 'available' }>['guide']['role']
+  return {
+    status: 'available',
+    version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+    stage: validated.stage,
+    responseSlotId: slot._id,
+    submissionId: scopedResponse._id,
+    deliveryExposureId: exposure._id,
+    releasedAt: exposure.serverTime,
+    feedbackMode: 'reference_comparison',
+    evaluationStatus: 'not_evaluated',
+    guide: {
+      surfaceId: validated.guideBlock.surfaceId!,
+      role: guideSurfaceRole,
+      targetObjectiveId: slot.targetObjectiveId!,
+      caseRole: validated.guideBlock.caseRole ?? 'none',
+      provenanceTier: 'T0_accepted_evidence',
+      provenanceLabel: 'source_checked',
+      guideDigest: slot.guideDigest!,
+      guideRevision: slot.guideRevision!,
+      richContentVersion: LEARN_RICH_CONTENT_VERSION,
+      body: validated.guideBody,
+      plainText: learnRichContentToPlainText(validated.guideBody),
+      comparisonGuide: validated.guideComparison,
+      fadedPracticeGuide: validated.guideFadedPractice,
+      claimOrders: validated.guideClaimOrders,
+    },
+    claims: validated.guideClaims,
+    retainedWork: retainedWork!,
+  }
+}
+
+/**
+ * Phase-aware, default-deny formative stage-state & surface projection.
+ * Withholds guides until recorded in `learnAssessmentExposures`, withholds `fadedPractice.finalStepSummary`
+ * on `practice_prompt`, never discloses `independent_application_prompt` (owned by D4),
+ * and emits ONLY safe claims referenced by actually released surfaces.
+ */
+export async function readFormativeStageStateForOwner(
+  ctx: QueryCtx,
+  userId: string,
+  input: ObjectType<typeof getFormativeStageStateArgs>,
+  teachingGuard?: AnyTeachingTxGuard,
+): Promise<GetFormativeStageStateResult> {
+  if (!isPhaseDProgressionEnabled(input.flow)) {
+    return {
+      status: 'unavailable',
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: input.studySessionId,
+      reasonCode: 'phase_d_teaching_disabled',
+    }
+  }
+  const unavailable = (
+    reasonCode: Extract<GetFormativeStageStateResult, { status: 'unavailable' }>['reasonCode'],
+  ): GetFormativeStageStateResult => ({
+    status: 'unavailable',
+    version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+    studySessionId: input.studySessionId,
+    reasonCode,
+  })
+
+  if (!await hasLearnV2Access(ctx, userId)) {
+    return unavailable('session_unavailable')
+  }
+
+  let scope: Awaited<ReturnType<typeof verifySessionAuthority>>
+  try {
+    scope = await verifySessionAuthority(ctx, userId, input.studySessionId, input.flow, teachingGuard)
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) return unavailable('session_unavailable')
+    throw error
+  }
+  if (!scope) {
+    return unavailable('session_unavailable')
+  }
+  const { session, voidRow, content, teachingRef } = scope
+
+  if (!isProspectivePhaseDSession(session, content)) {
+    return unavailable('legacy_session_frozen')
+  }
+
+  const canvasCheck = await verifyCanvasAccessIfRequired(
+    ctx,
+    userId,
+    content._id,
+    voidRow._id,
+    input.flow,
+    undefined,
+    teachingRef,
+    teachingGuard,
+  )
+  if (!canvasCheck.ok) {
+    if (canvasCheck.reasonCode === 'phase_d_teaching_disabled') return unavailable('phase_d_teaching_disabled')
+    return unavailable('session_unavailable')
+  }
+
+  const blocks = await ctx.db.query('sessionContentBlocks')
+    .withIndex('by_userId_and_sessionContentId_and_order', q =>
+      q.eq('userId', userId).eq('sessionContentId', content._id))
+    .take(MAX_SESSION_BLOCKS_READ + 1)
+  if (!blocks.length || blocks.length > MAX_SESSION_BLOCKS_READ) {
+    return unavailable('evidence_unavailable')
+  }
+
+  const readiness = await evaluatePreApplicationFormativeReadiness(ctx, userId, session, content, blocks)
+  const apps = await inspectSessionApplications(ctx, userId, session._id)
+  if (apps.overflow) {
+    return unavailable('evidence_unavailable')
+  }
+  const activeTestOnly = await hasOpenTestOnlyCheck(ctx, userId, voidRow._id, session._id)
+  const applicationSealed = apps.sealedOrdinary !== null
+  const openOrdinaryAssisted = apps.openOrdinary
+    ? await hasGrantedOpportunityAssistance(ctx, userId, apps.openOrdinary)
+    : true
+
+  const compact = buildCompactStageStateForSession(
+    session,
+    content,
+    blocks,
+    readiness.slotsByStage,
+    applicationSealed,
+    activeTestOnly.blocked,
+  )
+  const deliveryState = buildDeliveryStateForProjection(
+    compact,
+    content,
+    readiness.slotsByStage,
+    apps.sealedOrdinary,
+    activeTestOnly.blocked,
+  )
+
+  const surfaces: Extract<GetFormativeStageStateResult, { status: 'available' }>['surfaces'] = []
+  const withheldSurfaces: Extract<GetFormativeStageStateResult, { status: 'available' }>['withheldSurfaces'] = []
+  const releasedClaimOrders = new Set<number>()
+
+  for (const block of blocks) {
+    const role = block.surfaceRole
+    if (!role) continue
+    const descriptor = LEARN_V2_SURFACE_REGISTRY[role]
+
+    // Independent application prompt is strictly owned by D4's getIndependentApplicationPrompt.
+    if (role === 'independent_application_prompt') {
+      withheldSurfaces.push({
+        role,
+        releaseBoundary: descriptor.releaseBoundary,
+        reasonCode: activeTestOnly.blocked ? 'test_open' : 'not_delivered',
+      })
+      continue
+    }
+
+    const decision = canReleaseSurfaceAtStage(role, deliveryState)
+    if (!decision.allowed) {
+      withheldSurfaces.push({
+        role,
+        releaseBoundary: descriptor.releaseBoundary,
+        reasonCode: decision.reasonCode,
+      })
+      continue
+    }
+
+    // Guide surfaces additionally require a recorded delivery exposure in learnAssessmentExposures
+    // AND must not silently redisplay while an unassisted ordinary application B is open.
+    if (descriptor.isGuide) {
+      const stageForGuide: LearnV2FormativeStage =
+        role === 'retrieval_guide' ? 'retrieval'
+          : role === 'prediction_guide' ? 'prediction'
+            : role === 'practice_guide' ? 'practice'
+              : 'teach_back'
+      const stageSlot = (readiness.slotsByStage.get(stageForGuide) ?? [])[0]
+      if (!stageSlot?.feedbackDeliveryExposureId || !stageSlot.submissionId) {
+        withheldSurfaces.push({
+          role,
+          releaseBoundary: descriptor.releaseBoundary,
+          reasonCode: 'not_delivered',
+        })
+        continue
+      }
+      if (apps.openOrdinary && stageForGuide !== 'teach_back' && !openOrdinaryAssisted) {
+        withheldSurfaces.push({
+          role,
+          releaseBoundary: descriptor.releaseBoundary,
+          reasonCode: 'test_open',
+        })
+        continue
+      }
+      const exposure = await ctx.db.get(stageSlot.feedbackDeliveryExposureId)
+      if (
+        !exposure
+        || exposure.userId !== userId
+        || exposure.purpose !== 'feedback'
+        || exposure.status !== 'granted'
+        || exposure.projectionDigest !== stageSlot.guideDigest
+      ) {
+        withheldSurfaces.push({
+          role,
+          releaseBoundary: descriptor.releaseBoundary,
+          reasonCode: 'not_delivered',
+        })
+        continue
+      }
+    }
+
+    const richBody = parseBlockRichBody(block)
+    const blockClaimOrders = parseBlockClaimOrders(block)
+    const tier = block.provenanceTier ?? 'T0_accepted_evidence'
+    if (!richBody || !blockClaimOrders || !block.surfaceId || !block.targetObjectiveId) {
+      withheldSurfaces.push({
+        role,
+        releaseBoundary: descriptor.releaseBoundary,
+        reasonCode: 'unavailable',
+      })
+      continue
+    }
+
+    // Verify live T0 evidence for every T0 surface before releasing it.
+    if (tier === 'T0_accepted_evidence' && blockClaimOrders.length > 0) {
+      const evidenceCheck = await verifyLiveT0SourceForClaims(ctx, userId, voidRow._id, content._id, blockClaimOrders, {
+        expectedEvidenceGroup: descriptor.evidenceGroup,
+        expectedTargetObjectiveId: block.targetObjectiveId,
+        requireObjectiveSourceLink: descriptor.evidenceGroup === 'retrieval',
+      })
+      if (!evidenceCheck.ok) {
+        withheldSurfaces.push({
+          role,
+          releaseBoundary: descriptor.releaseBoundary,
+          reasonCode: descriptor.evidenceGroup === 'retrieval' ? 'retrieval_evidence_unavailable' : 'unavailable',
+        })
+        continue
+      }
+    }
+
+    let comparisonGuide: LearnV2ComparisonGuideMetadata | null = null
+    if (descriptor.isGuide) {
+      comparisonGuide = parseBlockComparisonGuide(block)
+      if (!comparisonGuide) {
+        withheldSurfaces.push({
+          role,
+          releaseBoundary: descriptor.releaseBoundary,
+          reasonCode: 'unavailable',
+        })
+        continue
+      }
+    }
+
+    let fadedPracticePrompt: Infer<typeof fadedPracticePromptValidator> | null = null
+    let fadedPracticeGuide: LearnV2FadedPracticeMetadata | null = null
+    if (role === 'practice_prompt') {
+      const parsedFaded = parseBlockFadedPractice(block)
+      if (!parsedFaded || promptLeaksFinalStep(richBody, block.content, parsedFaded.finalStepSummary)) {
+        withheldSurfaces.push({
+          role,
+          releaseBoundary: descriptor.releaseBoundary,
+          reasonCode: 'unavailable',
+        })
+        continue
+      }
+      // Strictly strip finalStepSummary before acceptance!
+      fadedPracticePrompt = learnPublicFadedPracticePromptSchema.parse({
+        totalSteps: parsedFaded.totalSteps,
+        suppliedStepCount: parsedFaded.suppliedStepCount,
+        omittedStepIndexes: [...parsedFaded.omittedStepIndexes],
+      })
+    }
+    else if (role === 'practice_guide') {
+      fadedPracticeGuide = parseBlockFadedPractice(block)
+      if (!fadedPracticeGuide) {
+        withheldSurfaces.push({
+          role,
+          releaseBoundary: descriptor.releaseBoundary,
+          reasonCode: 'unavailable',
+        })
+        continue
+      }
+    }
+
+    for (const order of blockClaimOrders) releasedClaimOrders.add(order)
+    surfaces.push({
+      surfaceId: block.surfaceId,
+      role,
+      targetObjectiveId: block.targetObjectiveId,
+      caseRole: block.caseRole ?? 'none',
+      releaseBoundary: descriptor.releaseBoundary,
+      provenanceTier: tier,
+      provenanceLabel: provenanceLabelForTier(tier),
+      richContentVersion: LEARN_RICH_CONTENT_VERSION,
+      body: richBody,
+      plainText: learnRichContentToPlainText(richBody),
+      claimOrders: blockClaimOrders,
+      comparisonGuide,
+      fadedPracticePrompt,
+      fadedPracticeGuide,
+    })
+  }
+
+  // Emit ONLY safe claims referenced by actually released surfaces (zero hidden-guide claim leaks!).
+  const safeClaims: Infer<typeof safeGuideClaimValidator>[] = []
+  if (releasedClaimOrders.size > 0) {
+    const allClaims = await ctx.db.query('sessionContentClaims')
+      .withIndex('by_userId_and_sessionContentId_and_order', q =>
+        q.eq('userId', userId).eq('sessionContentId', content._id))
+      .take(MAX_SESSION_CLAIMS_READ + 1)
+    if (allClaims.length > MAX_SESSION_CLAIMS_READ) {
+      return unavailable('evidence_unavailable')
+    }
+    for (const claim of allClaims) {
+      if (!releasedClaimOrders.has(claim.order)) continue
+      const supports = await ctx.db.query('learnClaimSupports')
+        .withIndex('by_userId_and_sessionContentClaimId', q =>
+          q.eq('userId', userId).eq('sessionContentClaimId', claim._id))
+        .take(MAX_SUPPORTS_PER_CLAIM + 1)
+      if (supports.length > MAX_SUPPORTS_PER_CLAIM) {
+        return unavailable('evidence_unavailable')
+      }
+      safeClaims.push({
+        order: claim.order,
+        claim: claim.claim,
+        provenanceTier: claim.provenanceTier ?? 'T0_accepted_evidence',
+        evidenceGroup: claim.evidenceGroup ?? 'primary',
+        targetObjectiveId: claim.targetObjectiveId ?? session.primaryObjectiveId,
+        sourceCount: supports.length,
+      })
+    }
+  }
+
+  return {
+    status: 'available',
+    version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+    studySessionId: session._id,
+    sessionContentId: content._id,
+    contentRevision: content.revision,
+    retrievalApplicability: content.retrievalApplicability ?? 'not_applicable_no_prior_teaching',
+    applicationReady: readiness.ready && !activeTestOnly.blocked && !applicationSealed,
+    applicationBlockingReasons: activeTestOnly.blocked
+      ? [...new Set([...readiness.blockingReasons, activeTestOnly.reasonCode])]
+      : readiness.blockingReasons,
+    applicationSealed,
+    activeTestOpen: activeTestOnly.blocked,
+    compactStageState: compact,
+    surfaces,
+    withheldSurfaces,
+    claims: safeClaims,
+  }
+}
