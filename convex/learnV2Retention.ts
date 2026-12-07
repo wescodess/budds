@@ -212,7 +212,7 @@ async function startedContentUsesSource(ctx: MutationCtx, job: Doc<'learnJobs'>,
   if (!claims.length || claims.length > 32) return true
   for (const claim of claims) {
     const supports = await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', job.userId).eq('sessionContentClaimId', claim._id)).take(9)
-    if (supports.length > 8) return true
+    if (!supports.length || supports.length > 8) return true
     for (const support of supports) {
       const sourceId = support.sourceSnapshotId ?? (await ctx.db.get(support.sourceExcerptId))?.sourceSnapshotId
       if (!sourceId || sourceId === sourceSnapshotId) return true

@@ -4,6 +4,7 @@ import { convexTest } from 'convex-test'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
+import { purgeLegacySourceCopies } from './learnV2Retention'
 import schema from './schema'
 import { STORAGE_CANARIES, seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 
@@ -179,6 +180,42 @@ describe('objective with several supporting sources', () => {
     expect((await f.t.run(ctx => ctx.db.get(saved.attemptId)))?.sourceSnapshotIdsJson).toBe(JSON.stringify([f.ids.folder.snapshot]))
   })
 
+  test.each([
+    ['tombstoned identity', 'tombstoned_identity', 'folder'],
+    ['purged snapshot', 'purged_snapshot', 'folder'],
+    ['failed backing document', 'failed_document', 'url'],
+  ] as const)('calibration skips a link whose body authority is lost before excerpt purge (%s)', async (_name, revocation, survivorKind) => {
+    const f = await seed()
+    await f.t.run(async ctx => {
+      if (revocation === 'tombstoned_identity') await ctx.db.patch(f.ids.url.identity, { tombstonedAt: Date.now() })
+      if (revocation === 'purged_snapshot') await ctx.db.patch(f.ids.url.snapshot, { evidencePurgedAt: Date.now() })
+      if (revocation === 'failed_document') await ctx.db.patch(f.ids.documentId, { status: 'failed' })
+    })
+    const survivor = f.ids[survivorKind].snapshot
+    const request = { tokenIdentifier: userId, blueprintRevisionId: f.ids.blueprintRevisionId, objectiveId: f.ids.objectiveId, expectedBlueprintRecordRevision: 4, expectedVoidRevision: 5, response: 'Calibration answer.', confidence: 3, usedHint: false, usedReveal: false, idempotencyKey: `calibration-authority-${revocation}` }
+    const reservation = await f.t.mutation(internal.learnV2MapCalibration.reserveCalibrationScoring, request)
+    if (reservation.kind !== 'acquired') throw new Error('Expected a reservation')
+    await f.t.mutation(internal.learnV2MapCalibration.markCalibrationScoringDispatched, { tokenIdentifier: userId, jobId: reservation.jobId, leaseToken: reservation.leaseToken, expectedRevision: reservation.revision })
+    const input = await f.t.query(internal.learnV2MapCalibration.getCalibrationScoringInput, { tokenIdentifier: userId, jobId: reservation.jobId, leaseToken: reservation.leaseToken, blueprintRevisionId: f.ids.blueprintRevisionId, objectiveId: f.ids.objectiveId, response: request.response })
+    expect(input.sourceSnapshotIds).toEqual([survivor])
+    expect(input.evidence).toHaveLength(1)
+    const saved = await f.t.mutation(legacyCalibrationAttempt, { ...request, idempotencyKey: `calibration-authority-direct-${revocation}`, serverScorePercent: 80, rubricVersion: 'rubric.v1' })
+    expect((await f.t.run(ctx => ctx.db.get(saved.attemptId)))?.sourceSnapshotIdsJson).toBe(JSON.stringify([survivor]))
+  })
+
+  test('calibration rejects when all links lose body authority before excerpt purge', async () => {
+    const f = await seed()
+    await f.t.run(async ctx => {
+      await ctx.db.patch(f.ids.url.identity, { tombstonedAt: Date.now() })
+      await ctx.db.patch(f.ids.documentId, { status: 'failed' })
+    })
+    await expect(f.t.mutation(internal.learnV2MapCalibration.reserveCalibrationScoring, {
+      tokenIdentifier: userId, blueprintRevisionId: f.ids.blueprintRevisionId, objectiveId: f.ids.objectiveId,
+      expectedBlueprintRecordRevision: 4, expectedVoidRevision: 5, response: 'Calibration answer.', confidence: 3,
+      usedHint: false, usedReveal: false, idempotencyKey: 'calibration-authority-all-lost',
+    })).rejects.toThrow('Calibration evidence is unavailable')
+  })
+
   test('the Journey map withholds the rubric before and after source loss', async () => {
     const f = await seed()
     const args = { learningVoidId: f.ids.learningVoidId }
@@ -347,6 +384,19 @@ describe('gap links and availability', () => {
     await f.purgeObjective(other(survivor))
     expect(await f.contract()).toEqual(rubric)
   })
+
+  test('purging a source never clears an objective owned by another user', async () => {
+    const f = await seed()
+    await f.t.run(async ctx => {
+      await ctx.db.patch(f.ids.folder.snapshot, { effectiveStatus: 'unavailable', evidencePurgedAt: Date.now() })
+      await ctx.db.patch(f.ids.objectiveId, { userId: 'https://other.example|foreign' })
+    })
+    await f.purgeObjective('url')
+    expect(await f.contract()).toEqual(rubric)
+    await f.remove('url')
+    await f.settle()
+    expect(await f.contract()).toEqual(rubric)
+  })
 })
 
 describe('privacy of removed sources', () => {
@@ -491,6 +541,8 @@ describe('purge during session generation', () => {
     ['session content has not started', 'unstarted'],
     ['content has no claims', 'no_claims'],
     ['content exceeds the claim bound', 'too_many_claims'],
+    ['a claim has no supports', 'no_supports'],
+    ['a later claim has no supports', 'second_claim_no_supports'],
     ['a claim exceeds the support bound', 'too_many_supports'],
     ['a support is pinned through its excerpt', 'excerpt_support'],
     ['a support lost its excerpt', 'missing_excerpt'],
@@ -505,6 +557,8 @@ describe('purge during session generation', () => {
       const support = await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claims[0]!._id)).unique()
       if (shape === 'no_claims') { await ctx.db.delete(support!._id); await ctx.db.delete(claims[0]!._id) }
       if (shape === 'too_many_claims') for (let order = 1; order <= 32; order++) await ctx.db.insert('sessionContentClaims', { userId, sessionContentId: started.contentId, order, claim: 'extra' })
+      if (shape === 'no_supports') await ctx.db.delete(support!._id)
+      if (shape === 'second_claim_no_supports') await ctx.db.insert('sessionContentClaims', { userId, sessionContentId: started.contentId, order: 1, claim: 'unsupported-claim', verifierVersion: 'test.verifier.v1', confidence: 0.9 })
       if (shape === 'too_many_supports') for (let copy = 0; copy < 8; copy++) await ctx.db.insert('learnClaimSupports', { userId, sessionContentClaimId: claims[0]!._id, sourceExcerptId: f.ids.folder.excerpt, sourceSnapshotId: f.ids.folder.snapshot, entailment: 'entailed', conflictStatus: 'clear', evidenceStatus: 'evidence_available' })
       if (shape === 'excerpt_support') await ctx.db.insert('learnClaimSupports', { userId, sessionContentClaimId: claims[0]!._id, sourceExcerptId: f.ids.url.excerpt, entailment: 'entailed', conflictStatus: 'clear', evidenceStatus: 'evidence_available' })
       if (shape === 'missing_excerpt') {
@@ -514,10 +568,62 @@ describe('purge during session generation', () => {
       }
       if (shape === 'foreign_session') await ctx.db.patch(started.sessionId, { userId: 'https://other.example|foreign' })
     })
-    const jobId = await f.t.run(ctx => ctx.db.insert('learnJobs', { userId, learningVoidId: f.ids.learningVoidId, blueprintRevisionId: f.ids.blueprintRevisionId, studyPlanRevisionId: planRevisionId, studySessionId: started.sessionId, type: 'mastery_scoring', status: 'running', revision: 1, idempotencyKey: `job-${shape}`, leaseToken: 'lease', leaseExpiresAt: Date.now() + 60_000 }))
+    const jobId = await f.t.run(ctx => ctx.db.insert('learnJobs', { userId, learningVoidId: f.ids.learningVoidId, blueprintRevisionId: f.ids.blueprintRevisionId, studyPlanRevisionId: planRevisionId, studySessionId: started.sessionId, type: 'mastery_scoring', status: 'running', revision: 1, idempotencyKey: `job-${shape}`, leaseToken: 'lease', leaseExpiresAt: Date.now() + 60_000, checkpoint: 'provider_dispatched' }))
     await f.remove('url')
     await f.settle()
-    expect(await f.t.run(ctx => ctx.db.get(jobId))).toMatchObject({ status: 'blocked', terminalReason: 'evidence_unavailable' })
+    const job = await f.t.run(ctx => ctx.db.get(jobId))
+    expect(job).toMatchObject({ status: 'blocked', terminalReason: 'evidence_unavailable' })
+    expect(job).not.toHaveProperty('leaseToken')
+    expect(job).not.toHaveProperty('leaseExpiresAt')
+    expect(job).not.toHaveProperty('checkpoint')
+  })
+
+  test('an in-flight scoring job on an unstarted session stops without querying session claims', async () => {
+    const runJobsPhase = (fixture: Awaited<ReturnType<typeof seed>>) => fixture.t.run(async ctx => {
+      let claimQueries = 0
+      const db = new Proxy(ctx.db, {
+        get(target, property) {
+          const value: unknown = Reflect.get(target, property)
+          if (property === 'query' && typeof value === 'function') {
+            return (table: string) => {
+              if (table === 'sessionContentClaims') claimQueries++
+              return Reflect.apply(value, target, [table])
+            }
+          }
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+      const tracedCtx = new Proxy(ctx, {
+        get(target, property) {
+          if (property === 'db') return db
+          const value: unknown = Reflect.get(target, property)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+      const handler: unknown = Reflect.get(purgeLegacySourceCopies, '_handler')
+      if (typeof handler !== 'function') throw new Error('Expected purgeLegacySourceCopies handler')
+      await Reflect.apply(handler, undefined, [tracedCtx, { userId, sourceSnapshotId: fixture.ids.url.snapshot, phase: 'jobs' }])
+      return claimQueries
+    })
+
+    const unstartedFixture = await seed()
+    const unstartedPlan = await unstartedFixture.addPlan()
+    const unstarted = await unstartedFixture.addStartedSession(unstartedPlan, ['folder'], 'unstarted-guard')
+    await unstartedFixture.t.run(ctx => ctx.db.patch(unstarted.sessionId, { startedSessionContentId: undefined, startedSessionContentRevision: undefined }))
+    const unstartedJobId = await unstartedFixture.t.run(ctx => ctx.db.insert('learnJobs', { userId, learningVoidId: unstartedFixture.ids.learningVoidId, blueprintRevisionId: unstartedFixture.ids.blueprintRevisionId, studyPlanRevisionId: unstartedPlan, studySessionId: unstarted.sessionId, type: 'mastery_scoring', status: 'running', revision: 1, idempotencyKey: 'job-unstarted-guard', leaseToken: 'lease', leaseExpiresAt: Date.now() + 60_000, checkpoint: 'provider_dispatched' }))
+    expect(await runJobsPhase(unstartedFixture)).toBe(0)
+    const unstartedJob = await unstartedFixture.t.run(ctx => ctx.db.get(unstartedJobId))
+    expect(unstartedJob).toMatchObject({ status: 'blocked', terminalReason: 'evidence_unavailable' })
+    expect(unstartedJob).not.toHaveProperty('leaseToken')
+    expect(unstartedJob).not.toHaveProperty('leaseExpiresAt')
+    expect(unstartedJob).not.toHaveProperty('checkpoint')
+
+    const startedFixture = await seed()
+    const startedPlan = await startedFixture.addPlan()
+    const started = await startedFixture.addStartedSession(startedPlan, ['folder'], 'started-control')
+    const startedJobId = await startedFixture.t.run(ctx => ctx.db.insert('learnJobs', { userId, learningVoidId: startedFixture.ids.learningVoidId, blueprintRevisionId: startedFixture.ids.blueprintRevisionId, studyPlanRevisionId: startedPlan, studySessionId: started.sessionId, type: 'mastery_scoring', status: 'running', revision: 1, idempotencyKey: 'job-started-control', leaseToken: 'lease', leaseExpiresAt: Date.now() + 60_000, checkpoint: 'provider_dispatched' }))
+    expect(await runJobsPhase(startedFixture)).toBe(1)
+    expect(await startedFixture.t.run(ctx => ctx.db.get(startedJobId))).toMatchObject({ status: 'running', leaseToken: 'lease', checkpoint: 'provider_dispatched' })
   })
 
   test('a finished scoring job on surviving content is still redacted, and a generation job on started content still stops', async () => {
