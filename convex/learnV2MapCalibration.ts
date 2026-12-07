@@ -574,7 +574,7 @@ async function ensureActiveCalibrationProtectedWorkLink(
     now: number
   },
 ) {
-  if (!isRevisionReplacementGuardActive(input.learningVoid)) return
+  if (input.learningVoid.hasProgressionRecords !== true && input.learningVoid.replacementGuardRevision === undefined) return
   const existingLinks = await ctx.db.query('learnProtectedWorkLinks')
     .withIndex('by_userId_and_learningVoidId_and_status', q =>
       q.eq('userId', input.userId).eq('learningVoidId', input.learningVoid._id).eq('status', 'active'))
@@ -977,6 +977,15 @@ export const completeCalibration = mutation({
     if (attempts.length < MIN_CALIBRATION_ITEMS || attempts.length > MAX_CALIBRATION_ITEMS) throw new Error('Calibration requires between three and seven items')
     if (new Set(attempts.map(row => String(row.objectiveId))).size !== attempts.length) throw new Error('Calibration objectives must be unique')
     const now = Date.now()
+    if (isRevisionReplacementGuardActive(learningVoid)) {
+      await assertRevisionReplacementQuiescent(ctx, {
+        userId,
+        learningVoidId: learningVoid._id,
+        replacementKind: 'plan_reflow',
+        activeBlueprintRevisionId: blueprint._id,
+        now,
+      })
+    }
     const revision = learningVoid.revision + 1
     await ctx.db.patch(learningVoid._id, { status: 'plan_review', revision, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
     await ctx.db.insert('learnLifecycleReceipts', { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'completeCalibration', requestFingerprint, revision, status: 'plan_review', blueprintRevisionId: blueprint._id, createdAt: now })
@@ -1367,6 +1376,15 @@ export async function completeTreatmentCalibrationInTx(
     if (attempts.length < MIN_CALIBRATION_ITEMS || attempts.length > MAX_CALIBRATION_ITEMS) throw new Error('Calibration requires between three and seven items')
     if (new Set(attempts.map(row => String(row.objectiveId))).size !== attempts.length) throw new Error('Calibration objectives must be unique')
     const now = Date.now()
+    if (isRevisionReplacementGuardActive(learningVoid)) {
+      await assertRevisionReplacementQuiescent(ctx, {
+        userId,
+        learningVoidId: learningVoid._id,
+        replacementKind: 'plan_reflow',
+        activeBlueprintRevisionId: blueprint._id,
+        now,
+      })
+    }
     const revision = learningVoid.revision + 1
     await ctx.db.patch(learningVoid._id, { status: 'plan_review', revision, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
     await ctx.db.insert('learnLifecycleReceipts', {

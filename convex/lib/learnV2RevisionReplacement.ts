@@ -14,12 +14,13 @@ import {
   LEARN_PROGRESSION_STORAGE_LIMITS,
   LEARN_V2_REVISION_REPLACEMENT_VERSION,
 } from '../../shared/learn-v2-progression-storage-manifest'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_CALIBRATION_WORKLOAD_VERSION } from '../../shared/learn-v2-scheduling'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { getLiveFolder } from './folderAncestry'
-import { readLearnOrdinaryPlanSessions } from './learnV2FixedChecks'
-import { withStoredPilotMembership } from './learnV2PilotBoundary'
+import { LEARN_DELAYED_DELIVERY_VERSION, MAX_LEARN_DEDICATED_CHECKS, readLearnOrdinaryPlanSessions } from './learnV2FixedChecks'
+import { hasStoredPilotScope, isRetiringPilot, withStoredPilotMembership } from './learnV2PilotBoundary'
 import { patchLearnSession } from './learnV2SessionStates'
 import type { LearnTeachingExecutionRef } from './learnV2TeachingEpochContract'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './learnV2TeachingEpochFlag'
@@ -30,6 +31,8 @@ import { MAX_TODAY_ADMISSIONS, readTodayAdmissionLedger } from './learnV2TodayAd
 type DatabaseCtx = MutationCtx | QueryCtx
 
 const MAX_GUARD_SESSION_SCAN = 600
+const MAX_GUARD_CARRIED_ANCESTORS_READ = 8
+const MAX_GUARD_CARRIED_SESSIONS_PER_PLAN_READ = 16
 const MAX_GUARD_OPPORTUNITIES_READ = 128
 const MAX_GUARD_JOBS_PER_BUCKET_READ = 64
 const MAX_GUARD_ASSIGNMENTS_READ = 64
@@ -1543,40 +1546,99 @@ export async function evaluateRevisionReplacementGuard(
       reasonCodes.push('active_plan_pointer_invalid')
     }
     else {
+      const seenLiveSessionIds = new Set<Id<'studySessions'>>()
+      const recordLiveSession = (studySessionId: Id<'studySessions'>, studyPlanRevisionId: Id<'studyPlanRevisions'>, status: Doc<'studySessions'>['status']) => {
+        if (seenLiveSessionIds.has(studySessionId)) return
+        seenLiveSessionIds.add(studySessionId)
+        reasonCodes.push('active_in_progress_session')
+        blockingReferences.push({
+          kind: 'live_session',
+          studySessionId,
+          studyPlanRevisionId,
+          status,
+        })
+      }
+
       const planSessions = await readLearnOrdinaryPlanSessions(ctx, input.userId, activePlan._id, MAX_GUARD_SESSION_SCAN, false)
       if (planSessions.length > MAX_GUARD_SESSION_SCAN) {
         reasonCodes.push('session_inventory_overflow')
       }
       for (const session of planSessions.slice(0, MAX_GUARD_SESSION_SCAN)) {
         if (session.status === 'in_progress') {
-          reasonCodes.push('active_in_progress_session')
-          blockingReferences.push({
-            kind: 'live_session',
-            studySessionId: session._id,
-            studyPlanRevisionId: activePlan._id,
-            status: session.status,
-          })
+          recordLiveSession(session._id, activePlan._id, session.status)
         }
       }
-      if (planRoot.hasCarriedApplications && planRoot.reflowAuthority) {
-        const ancestors = planRoot.reflowAuthority.ancestors.slice(0, 8)
-        for (const ancestor of ancestors) {
-          const carried = await ctx.db.query('studySessions')
-            .withIndex('by_userId_status_carriedPlanRevisionId_schedulerVersion', q =>
-              q.eq('userId', input.userId).eq('status', 'in_progress').eq('carriedPlanRevisionId', ancestor.id))
-            .take(17)
-          if (carried.length > 16) {
+
+      if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+        const dedicatedCompactStates = await ctx.db.query('learnSessionStates')
+          .withIndex('by_userId_and_studyPlanRevisionId_and_fixed', q =>
+            q.eq('userId', input.userId).eq('studyPlanRevisionId', activePlan._id).eq('fixed', true))
+          .take(MAX_LEARN_DEDICATED_CHECKS + 1)
+        if (dedicatedCompactStates.length > MAX_LEARN_DEDICATED_CHECKS) {
+          reasonCodes.push('dedicated_session_inventory_overflow')
+        }
+        for (const state of dedicatedCompactStates.slice(0, MAX_LEARN_DEDICATED_CHECKS)) {
+          if (state.status === 'in_progress') {
+            recordLiveSession(state.sessionId, state.studyPlanRevisionId, state.status)
+          }
+        }
+        const unprojectedDedicatedChecks = await ctx.db.query('studySessions')
+          .withIndex('by_userId_hasCompactState_studyPlanRevisionId_schedulerVersion', q =>
+            q.eq('userId', input.userId)
+              .eq('hasCompactState', undefined)
+              .eq('studyPlanRevisionId', activePlan._id)
+              .eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION))
+          .take(MAX_LEARN_DEDICATED_CHECKS + 1)
+        if (unprojectedDedicatedChecks.length > MAX_LEARN_DEDICATED_CHECKS) {
+          reasonCodes.push('dedicated_session_inventory_overflow')
+        }
+        for (const session of unprojectedDedicatedChecks.slice(0, MAX_LEARN_DEDICATED_CHECKS)) {
+          if (session.status === 'in_progress') {
+            recordLiveSession(session._id, session.studyPlanRevisionId, session.status)
+          }
+        }
+      }
+
+      const carriedPlanIdSet = new Set<Id<'studyPlanRevisions'>>([activePlan._id])
+      if (planRoot.reflowAuthority) {
+        if (
+          planRoot.reflowAuthority.ancestors.length > MAX_GUARD_CARRIED_ANCESTORS_READ
+          || planRoot.reflowAuthority.legacyParentRevisionId !== undefined
+        ) {
+          reasonCodes.push('carried_session_tracking_overflow')
+        }
+        for (const ancestor of planRoot.reflowAuthority.ancestors.slice(0, MAX_GUARD_CARRIED_ANCESTORS_READ)) {
+          carriedPlanIdSet.add(ancestor.id)
+        }
+      }
+      for (const carriedPlanId of carriedPlanIdSet) {
+        for (const fixed of [false, true] as const) {
+          const compactCarried = await ctx.db.query('learnSessionStates')
+            .withIndex('by_userId_and_status_and_fixed_and_carriedPlanRevisionId', q =>
+              q.eq('userId', input.userId)
+                .eq('status', 'in_progress')
+                .eq('fixed', fixed)
+                .eq('carriedPlanRevisionId', carriedPlanId))
+            .take(MAX_GUARD_CARRIED_SESSIONS_PER_PLAN_READ + 1)
+          if (compactCarried.length > MAX_GUARD_CARRIED_SESSIONS_PER_PLAN_READ) {
             reasonCodes.push('carried_session_tracking_overflow')
           }
-          for (const session of carried.slice(0, 16)) {
-            reasonCodes.push('active_in_progress_session')
-            blockingReferences.push({
-              kind: 'live_session',
-              studySessionId: session._id,
-              studyPlanRevisionId: session.studyPlanRevisionId,
-              status: session.status,
-            })
+          for (const state of compactCarried.slice(0, MAX_GUARD_CARRIED_SESSIONS_PER_PLAN_READ)) {
+            recordLiveSession(state.sessionId, state.studyPlanRevisionId, state.status)
           }
+        }
+        const unprojectedCarried = await ctx.db.query('studySessions')
+          .withIndex('userIdHasCompactStateStatusCarriedPlanRevisionIdSchedulerVersion', q =>
+            q.eq('userId', input.userId)
+              .eq('hasCompactState', undefined)
+              .eq('status', 'in_progress')
+              .eq('carriedPlanRevisionId', carriedPlanId))
+          .take(MAX_GUARD_CARRIED_SESSIONS_PER_PLAN_READ + 1)
+        if (unprojectedCarried.length > MAX_GUARD_CARRIED_SESSIONS_PER_PLAN_READ) {
+          reasonCodes.push('carried_session_tracking_overflow')
+        }
+        for (const session of unprojectedCarried.slice(0, MAX_GUARD_CARRIED_SESSIONS_PER_PLAN_READ)) {
+          recordLiveSession(session._id, session.studyPlanRevisionId, session.status)
         }
       }
     }
@@ -1612,6 +1674,10 @@ export async function evaluateRevisionReplacementGuard(
     }
     else if (opp.submissionId !== undefined && opp.authoritativeAttemptId === undefined && !TERMINAL_OPPORTUNITY_PHASES.has(opp.phase)) {
       reasonCodes.push('unresolved_submission_without_attempt')
+      blockingReferences.push(oppRef)
+    }
+    else if (opp.deliveryGrantId !== undefined && !TERMINAL_OPPORTUNITY_PHASES.has(opp.phase)) {
+      reasonCodes.push('active_assessment_delivered')
       blockingReferences.push(oppRef)
     }
     else if ((opp.phase === 'scored_pass' || opp.phase === 'scored_fail') && !opp.authoritativeAttemptId) {
@@ -1763,10 +1829,11 @@ export async function evaluateRevisionReplacementGuard(
         : ['cold', assignment.allocation.horizonDays === 7 ? 'day7' : 'day30']
 
       for (const horizon of requiredHorizons) {
+        const expectedHorizonDays = horizon === 'day7' ? 7 : 30
         const matching = assignmentOpps.filter(opp =>
           horizon === 'cold'
             ? opp.purpose.kind === 'measurement_cold'
-            : opp.purpose.kind === 'measurement_delayed' && opp.horizonDays === (horizon === 'day7' ? 7 : 30))
+            : opp.purpose.kind === 'measurement_delayed' && (opp.horizonDays ?? opp.purpose.horizonDays) === expectedHorizonDays)
         const hasTerminal = matching.some(opp => TERMINAL_OPPORTUNITY_PHASES.has(opp.phase))
         if (!hasTerminal) {
           reasonCodes.push(matching.length > 0 ? `outstanding_measurement_${horizon}` : `unmaterialized_measurement_${horizon}`)
@@ -2128,6 +2195,7 @@ export async function readCompletedHistoryProjection(
     userId: string
     learningVoidId: Id<'learningVoids'>
     expectedTeachingExecutionRef?: LearnTeachingExecutionRef
+    allowPilotInternal?: boolean
     maxPlanRevisions?: number
     maxSessionsPerPlan?: number
     maxAttemptsPerBlueprint?: number
@@ -2152,6 +2220,12 @@ export async function readCompletedHistoryProjection(
   }
   const folder = await getLiveFolder(ctx, input.userId, learningVoid.folderId)
   if (!folder) return null
+  if (!input.allowPilotInternal && (hasStoredPilotScope(learningVoid) || hasStoredPilotScope(folder))) {
+    return null
+  }
+  if (await isRetiringPilot(ctx, { learningVoidId: learningVoid._id }, input.userId)) {
+    return null
+  }
 
   const maxPlans = Math.min(MAX_HISTORY_PLANS_READ, Math.max(1, input.maxPlanRevisions ?? MAX_HISTORY_PLANS_READ))
   const maxSessions = Math.min(MAX_GUARD_SESSION_SCAN, Math.max(1, input.maxSessionsPerPlan ?? 128))

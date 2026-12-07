@@ -1,10 +1,10 @@
 /// <reference types="vite/client" />
-import { convexTest } from 'convex-test'
+import { convexTest, type TestConvex } from 'convex-test'
 import type { FunctionArgs } from 'convex/server'
 import { ConvexError } from 'convex/values'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
-import type { Id } from './_generated/dataModel'
+import type { Doc, Id } from './_generated/dataModel'
 import schema from './schema'
 import { LEARN_V2_REVISION_REPLACEMENT_VERSION } from '../shared/learn-v2-progression-storage-manifest'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_CONTEXT_VERSION } from '../shared/learn-v2-responses'
@@ -33,6 +33,47 @@ import {
   settleOpportunityProtectedWorkAndObligations,
 } from './learnV2Mastery'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
+import { privacyDigest } from './lib/learnV2ResponsePrivacy'
+
+function buildTreatmentEpoch(epochId = 'd6-treatment-epoch-v1') {
+  const [CONTRACT] = LEARN_TEACHING_CONTRACTS
+  const snapshot = {
+    epochId,
+    arm: 'treatment' as const,
+    supportedContracts: [CONTRACT],
+    convexAdapterVersion: LEARN_TEACHING_CONVEX_ADAPTER_VERSION,
+    policies: {
+      prerequisite: 'prerequisite.fixture.v1',
+      calibration: 'calibration.fixture.v1',
+      learnerBrief: 'learner-brief.fixture.v1',
+      practiceExposure: 'practice-exposure.fixture.v1',
+      candidateCoverage: 'candidate-coverage.fixture.v1',
+      generator: 'generator.v1',
+      verifier: 'verifier.v1',
+      content: 'content.v1',
+      sourceLineage: 'source-lineage.v1',
+      help: 'help.v1',
+      scheduling: 'scheduling.v1',
+      reflow: 'reflow.v1',
+      replacement: 'replacement.v1',
+      transition: 'transition.v1',
+      scorer: 'scorer.v1',
+      renderer: 'renderer.v1',
+    },
+    measurementProtocol: null,
+  }
+  const treatmentEpoch = learnTeachingEpochSchema.parse({
+    ...snapshot,
+    digest: computeLearnTeachingEpochDigest(snapshot),
+  })
+  const expectedRef = {
+    version: 'learn-v2.teaching-execution.v1' as const,
+    kind: 'treatment' as const,
+    epochId: treatmentEpoch.epochId,
+    digest: treatmentEpoch.digest,
+  }
+  return { CONTRACT, treatmentEpoch, expectedRef }
+}
 
 const flags = vi.hoisted(() => ({
   hasEpochs: false,
@@ -660,11 +701,43 @@ async function seedSealedResponse(
   return { submissionId: respId, deliveryGrantId: exposureId }
 }
 
+type GuardedVoidBaseFixture = {
+  t: TestConvex<typeof schema>
+  owner: ReturnType<TestConvex<typeof schema>['withIdentity']>
+  folderId: Id<'folders'>
+  learningVoidId: Id<'learningVoids'>
+  blueprintId: Id<'learnBlueprintRevisions'>
+  blueprintRecordRevision: number
+  voidRevision: number
+  sourceIdentityId: Id<'learnSourceIdentities'>
+  sourceSnapshotId: Id<'learnSourceSnapshots'>
+  sourceExcerptId: Id<'learnSourceExcerpts'>
+  objectiveIds: Id<'learnObjectives'>[]
+}
+
+type GuardedScheduledVoidFixture = GuardedVoidBaseFixture & {
+  studyPlanId: Id<'studyPlans'>
+  planRevisionId: Id<'studyPlanRevisions'>
+  planRecordRevision: number
+  sessions: Doc<'studySessions'>[]
+  firstSessionContentId: Id<'sessionContent'> | undefined
+}
+
+async function setupGuardedVoid(opts: {
+  withAcceptedPlan: true
+  withReadyFirstSession?: boolean
+  enableMeasurementFlags?: boolean
+}): Promise<GuardedScheduledVoidFixture>
+async function setupGuardedVoid(opts?: {
+  withAcceptedPlan?: false
+  withReadyFirstSession?: boolean
+  enableMeasurementFlags?: boolean
+}): Promise<GuardedVoidBaseFixture>
 async function setupGuardedVoid(opts: {
   withAcceptedPlan?: boolean
   withReadyFirstSession?: boolean
   enableMeasurementFlags?: boolean
-} = {}) {
+} = {}): Promise<GuardedVoidBaseFixture | GuardedScheduledVoidFixture> {
   vi.useFakeTimers()
   vi.setSystemTime(BASE_NOW)
   process.env.LEARN_V2_ENABLED = 'true'
@@ -891,8 +964,8 @@ async function setupGuardedVoid(opts: {
 
 async function prepareCandidateBlueprint(
   setup: {
-    t: ReturnType<typeof convexTest<typeof schema>>
-    owner: ReturnType<ReturnType<typeof convexTest<typeof schema>>['withIdentity']>
+    t: TestConvex<typeof schema>
+    owner: ReturnType<TestConvex<typeof schema>['withIdentity']>
     learningVoidId: Id<'learningVoids'>
     blueprintId: Id<'learnBlueprintRevisions'>
   },
@@ -1230,7 +1303,13 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
         voidRow: voidDoc,
         attemptId,
         outcome: { state: 'independent', remediation: false, setFirstIndependent: true },
-        calibrationRevocation: { revoked: false, reason: 'not_provisionally_known' },
+        calibrationRevocation: {
+          invalidated: false,
+          reasonCode: 'none',
+          restoreMinutes: 0,
+          originalEstimatedMinutes: 20,
+          completedCompactMinutes: 0,
+        },
         now: BASE_NOW + 2000,
         timezone: TIMEZONE,
         firstIndependentLocalDate: '2030-09-15',
@@ -1574,7 +1653,7 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
     const [completedSession, missedSession, reviewShell] = setup.sessions
     expect(completedSession && missedSession && reviewShell).toBeTruthy()
 
-    const { assignmentId, delayedOppId, obligationId, oldGenJobId, openAt, closeAt } = await setup.t.run(async (ctx) => {
+    const { assignmentId, delayedOppId, obligationId, oldGenJobId, openAt, closeAt, delayedOpenAt, delayedCloseAt } = await setup.t.run(async (ctx) => {
       await ctx.db.patch(completedSession!._id, { status: 'completed', revision: 3 })
       await ctx.db.patch(missedSession!._id, { status: 'missed', revision: 2, missedAt: BASE_NOW })
 
@@ -1607,7 +1686,10 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
         closeAt: windowClose,
       })
 
-      // Register a materialized retained-check obligation attached to an unstarted shell with pinned firstIndependentLocalDate.
+      // Register a materialized retained-check obligation attached to an unstarted shell with pinned firstIndependentLocalDate
+      // and a valid [openAt, closeAt] window covering the preserved shell.
+      const obligationOpenAt = reviewShell!.scheduledStartAt - 3_600_000
+      const obligationCloseAt = (reviewShell!.scheduledEndAt ?? reviewShell!.scheduledStartAt) + 48 * 3_600_000
       const { obligationId: obId } = await registerEarnedObligation(ctx, {
         userId: OWNER.tokenIdentifier,
         learningVoidId: setup.learningVoidId,
@@ -1619,8 +1701,8 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
         studySessionId: reviewShell!._id,
         firstIndependentLocalDate: '2030-09-10',
         timezone: TIMEZONE,
-        openAt: windowOpen,
-        closeAt: windowClose,
+        openAt: obligationOpenAt,
+        closeAt: obligationCloseAt,
         now: BASE_NOW,
       })
 
@@ -1644,7 +1726,7 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
         updatedAt: BASE_NOW,
       })
 
-      return { assignmentId: aId, delayedOppId: dOppId, obligationId: obId, oldGenJobId: genJobId, openAt: windowOpen, closeAt: windowClose }
+      return { assignmentId: aId, delayedOppId: dOppId, obligationId: obId, oldGenJobId: genJobId, openAt: obligationOpenAt, closeAt: obligationCloseAt, delayedOpenAt: windowOpen, delayedCloseAt: windowClose }
     })
 
     const reflow = await setup.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
@@ -1690,8 +1772,8 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
     // Single check/assignment identity and exact windows preserved!
     expect(after.opportunities).toHaveLength(1)
     expect(after.opportunities[0]?._id).toBe(delayedOppId)
-    expect(after.opportunities[0]?.openAt).toBe(openAt)
-    expect(after.opportunities[0]?.closeAt).toBe(closeAt)
+    expect(after.opportunities[0]?.openAt).toBe(delayedOpenAt)
+    expect(after.opportunities[0]?.closeAt).toBe(delayedCloseAt)
     expect(after.assignments).toHaveLength(1)
     expect(after.assignments[0]?._id).toBe(assignmentId)
 
@@ -2547,9 +2629,11 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
     })
     expect(accPlan1.status).toBe('ok')
 
-    const s1 = (await t.run(ctx =>
+    const plan1Sessions = await t.run(ctx =>
       ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
-        q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', plan1Id)).first()))!
+        q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', plan1Id)).take(10))
+    const s1 = plan1Sessions[0]!
+    const s2 = plan1Sessions[1]!
 
     // In-progress session defers versioned reflowFutureIncomplete!
     await t.run(ctx => ctx.db.patch(s1._id, { status: 'in_progress', revision: 2 }))
@@ -2560,14 +2644,47 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
       ['active_in_progress_session'],
     )
 
-    // Complete session 1 -> versioned reflow succeeds and pins teachingEpochPin!
-    await t.run(ctx => ctx.db.patch(s1._id, { status: 'completed', revision: 3 }))
+    // Complete session 1 and stamp Phase D progression fields on s2 -> versioned reflow preserves fields and pins teachingEpochPin!
+    const treatBasisAttemptId = await t.run(async (ctx) => {
+      const attId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier, blueprintRevisionId: bp1Id, objectiveId: s2.primaryObjectiveId, kind: 'independent_application',
+        attemptedAt: BASE_NOW, idempotencyKey: 'treat-p1-2-basis', serverScorePercent: 60, usedHint: false, usedReveal: false,
+        confidence: 3, rubricVersion: ASSESSMENT_CONTRACT.version, blueprintRecordRevision: accBp1.blueprintRevision.recordRevision,
+        masteryStateAfter: 'learning', result: 'learning', teachingExecutionRef: expectedRef,
+      })
+      await ctx.db.patch(s1._id, { status: 'completed', revision: 3 })
+      await ctx.db.patch(s2._id, {
+        basisAttemptId: attId,
+        teachingPurpose: 'remediation',
+        followUpReason: 'scored_remediation',
+        effectiveDurationMinutes: 20,
+        originalEstimatedMinutes: 30,
+        workloadTreatment: 'calibration_compact',
+        workloadProofAttemptId: attId,
+        workloadExpiresAt: BASE_NOW + 7 * 86_400_000,
+      })
+      return attId
+    })
     const reflow1 = await owner.mutation(api.learnV2Teaching.reflowFutureIncomplete, {
       contract: CONTRACT, studyPlanRevisionId: plan1Id, expectedPlanRecordRevision: 2, idempotencyKey: 'treat-reflow-ok',
     })
     expect(reflow1.status).toBe('ok')
     if (reflow1.status !== 'ok') throw new Error('Expected treatment reflow')
     const plan2Id = reflow1.receipt.successorPlanRevisionId!
+    const treatPlan2Sessions = await t.run(ctx =>
+      ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', plan2Id)).take(10))
+    const treatS2Successor = treatPlan2Sessions.find(s => s.placementId === s2.placementId)
+    expect(treatS2Successor).toMatchObject({
+      basisAttemptId: treatBasisAttemptId,
+      teachingPurpose: 'remediation',
+      followUpReason: 'scored_remediation',
+      effectiveDurationMinutes: 20,
+      originalEstimatedMinutes: 30,
+      workloadTreatment: 'calibration_compact',
+      workloadProofAttemptId: treatBasisAttemptId,
+      workloadExpiresAt: BASE_NOW + 7 * 86_400_000,
+    })
 
     // Prepare candidate bp2 via versioned forkBlueprintDraft -> replaceDraftMap -> acceptBlueprintMap!
     const fork2 = await owner.mutation(api.learnV2Teaching.forkBlueprintDraft, {
@@ -2610,5 +2727,1172 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
     expect(verified.historyWithRef?.completedSessions).toEqual(expect.arrayContaining([
       expect.objectContaining({ studySessionId: s1._id, executionAuthority: 'read_only_history' }),
     ]))
+  })
+
+  test('12. Stage A P1-1: guard catches carried in_progress sessions on activePlan._id (unprojected & compact), dedicated fixed compact checks, and ancestors > 8 / legacyParentRevisionId overflow', async () => {
+    const setup = await setupGuardedVoid({
+      withAcceptedPlan: true,
+      withReadyFirstSession: true,
+      enableMeasurementFlags: true,
+    })
+
+    // Seed a superseded parent plan revision so carried sessions can point to activePlan._id.
+    const { parentPlanId, unprojectedCarriedId, compactOrdinarySessionId, compactFixedSessionId, dedicatedCheckSessionId } = await setup.t.run(async (ctx) => {
+      const parentId = await ctx.db.insert('studyPlanRevisions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanId: setup.studyPlanId,
+        learningVoidId: setup.learningVoidId,
+        revision: 0,
+        recordRevision: 1,
+        status: 'superseded',
+        blueprintRevisionId: setup.blueprintId,
+        blueprintRecordRevision: setup.blueprintRecordRevision,
+        timezone: TIMEZONE,
+        createdAt: BASE_NOW - 86_400_000,
+        acceptedAt: BASE_NOW - 86_400_000,
+        updatedAt: BASE_NOW - 86_400_000,
+      })
+      const unprojId = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: parentId,
+        carriedPlanRevisionId: setup.planRevisionId,
+        primaryObjectiveId: setup.objectiveIds[0]!,
+        status: 'in_progress',
+        revision: 2,
+        scheduledStartAt: BASE_NOW - 3_600_000,
+        scheduledEndAt: BASE_NOW - 1_800_000,
+        timezone: TIMEZONE,
+        placementKind: 'learning',
+        schedulerVersion: 'learn-v2.scheduler.v1',
+      })
+      const compOrdId = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: parentId,
+        carriedPlanRevisionId: setup.planRevisionId,
+        hasCompactState: true,
+        primaryObjectiveId: setup.objectiveIds[1]!,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: BASE_NOW - 3_600_000,
+        scheduledEndAt: BASE_NOW - 1_800_000,
+        timezone: TIMEZONE,
+        placementKind: 'learning',
+        schedulerVersion: 'learn-v2.scheduler.v1',
+      })
+      const compFixedId = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: parentId,
+        carriedPlanRevisionId: setup.planRevisionId,
+        hasCompactState: true,
+        primaryObjectiveId: setup.objectiveIds[2]!,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: BASE_NOW - 3_600_000,
+        scheduledEndAt: BASE_NOW - 1_800_000,
+        timezone: TIMEZONE,
+        placementKind: 'review',
+        schedulerVersion: 'learn-v2.delayed-delivery.v1',
+      })
+      const dedCheckId = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: setup.planRevisionId,
+        hasCompactState: true,
+        primaryObjectiveId: setup.objectiveIds[3]!,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: BASE_NOW - 1_800_000,
+        scheduledEndAt: BASE_NOW + 1_800_000,
+        timezone: TIMEZONE,
+        placementKind: 'review',
+        schedulerVersion: 'learn-v2.delayed-delivery.v1',
+      })
+      return {
+        parentPlanId: parentId,
+        unprojectedCarriedId: unprojId,
+        compactOrdinarySessionId: compOrdId,
+        compactFixedSessionId: compFixedId,
+        dedicatedCheckSessionId: dedCheckId,
+      }
+    })
+
+    // 1. Unprojected carried in_progress session pointing to activePlan._id blocks even without hasCarriedApplications/reflowAuthority!
+    const dUnproj = await setup.t.run(ctx => evaluateRevisionReplacementGuard(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup.learningVoidId,
+      replacementKind: 'plan_reflow',
+      activeBlueprintRevisionId: setup.blueprintId,
+      now: BASE_NOW,
+    }))
+    expect(dUnproj.status).toBe('blocked')
+    expect(dUnproj.reasonCodes).toContain('active_in_progress_session')
+    expect(dUnproj.blockingReferences).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'live_session', studySessionId: unprojectedCarriedId, studyPlanRevisionId: parentPlanId }),
+    ]))
+
+    // Clear unprojected carried session and seed compact ordinary carried in_progress state (fixed: false).
+    const compactOrdStateId = await setup.t.run(async (ctx) => {
+      await ctx.db.patch(unprojectedCarriedId, { status: 'completed' })
+      return await ctx.db.insert('learnSessionStates', {
+        userId: OWNER.tokenIdentifier,
+        sessionId: compactOrdinarySessionId,
+        sessionCreatedAt: BASE_NOW - 3_600_000,
+        fixed: false,
+        studyPlanRevisionId: parentPlanId,
+        carriedPlanRevisionId: setup.planRevisionId,
+        primaryObjectiveId: setup.objectiveIds[1]!,
+        status: 'in_progress',
+        revision: 2,
+        scheduledStartAt: BASE_NOW - 3_600_000,
+        scheduledEndAt: BASE_NOW - 1_800_000,
+        timezone: TIMEZONE,
+        placementKind: 'learning',
+        schedulerVersion: 'learn-v2.scheduler.v1',
+      })
+    })
+    const dCompOrd = await setup.t.run(ctx => evaluateRevisionReplacementGuard(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup.learningVoidId,
+      replacementKind: 'plan_reflow',
+      activeBlueprintRevisionId: setup.blueprintId,
+      now: BASE_NOW,
+    }))
+    expect(dCompOrd.status).toBe('blocked')
+    expect(dCompOrd.reasonCodes).toContain('active_in_progress_session')
+    expect(dCompOrd.blockingReferences).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'live_session', studySessionId: compactOrdinarySessionId }),
+    ]))
+
+    // Clear compact ordinary carried state and seed compact fixed carried in_progress state (fixed: true).
+    const compactFixedStateId = await setup.t.run(async (ctx) => {
+      await ctx.db.patch(compactOrdStateId, { status: 'completed' })
+      return await ctx.db.insert('learnSessionStates', {
+        userId: OWNER.tokenIdentifier,
+        sessionId: compactFixedSessionId,
+        sessionCreatedAt: BASE_NOW - 3_600_000,
+        fixed: true,
+        studyPlanRevisionId: parentPlanId,
+        carriedPlanRevisionId: setup.planRevisionId,
+        primaryObjectiveId: setup.objectiveIds[2]!,
+        status: 'in_progress',
+        revision: 2,
+        scheduledStartAt: BASE_NOW - 3_600_000,
+        scheduledEndAt: BASE_NOW - 1_800_000,
+        timezone: TIMEZONE,
+        placementKind: 'review',
+        schedulerVersion: 'learn-v2.delayed-delivery.v1',
+      })
+    })
+    const dCompFixed = await setup.t.run(ctx => evaluateRevisionReplacementGuard(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup.learningVoidId,
+      replacementKind: 'plan_reflow',
+      activeBlueprintRevisionId: setup.blueprintId,
+      now: BASE_NOW,
+    }))
+    expect(dCompFixed.status).toBe('blocked')
+    expect(dCompFixed.reasonCodes).toContain('active_in_progress_session')
+    expect(dCompFixed.blockingReferences).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'live_session', studySessionId: compactFixedSessionId }),
+    ]))
+
+    // Clear compact fixed carried state and seed dedicated fixed in_progress check on activePlan._id (with responses: true).
+    const dedicatedStateId = await setup.t.run(async (ctx) => {
+      await ctx.db.patch(compactFixedStateId, { status: 'completed' })
+      return await ctx.db.insert('learnSessionStates', {
+        userId: OWNER.tokenIdentifier,
+        sessionId: dedicatedCheckSessionId,
+        sessionCreatedAt: BASE_NOW - 1_800_000,
+        fixed: true,
+        studyPlanRevisionId: setup.planRevisionId,
+        primaryObjectiveId: setup.objectiveIds[3]!,
+        status: 'in_progress',
+        revision: 2,
+        scheduledStartAt: BASE_NOW - 1_800_000,
+        scheduledEndAt: BASE_NOW + 1_800_000,
+        timezone: TIMEZONE,
+        placementKind: 'review',
+        schedulerVersion: 'learn-v2.delayed-delivery.v1',
+      })
+    })
+    const dDed = await setup.t.run(ctx => evaluateRevisionReplacementGuard(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup.learningVoidId,
+      replacementKind: 'plan_reflow',
+      activeBlueprintRevisionId: setup.blueprintId,
+      now: BASE_NOW,
+    }))
+    expect(dDed.status).toBe('blocked')
+    expect(dDed.reasonCodes).toContain('active_in_progress_session')
+    expect(dDed.blockingReferences).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'live_session', studySessionId: dedicatedCheckSessionId }),
+    ]))
+
+    // Clear dedicated check and verify ancestors.length > 8 fails closed with carried_session_tracking_overflow!
+    await setup.t.run(async (ctx) => {
+      await ctx.db.patch(dedicatedStateId, { status: 'completed' })
+      const ancestors = Array.from({ length: 9 }, (_, index) => ({
+        id: parentPlanId,
+        revision: index + 1,
+        acceptedRecordRevision: 1,
+      }))
+      await ctx.db.patch(setup.studyPlanId, {
+        reflowAuthority: {
+          headRevisionId: setup.planRevisionId,
+          blueprintRevisionId: setup.blueprintId,
+          blueprintRecordRevision: setup.blueprintRecordRevision,
+          ancestors,
+        },
+      })
+    })
+    const dOverflowAncestors = await setup.t.run(ctx => evaluateRevisionReplacementGuard(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup.learningVoidId,
+      replacementKind: 'plan_reflow',
+      activeBlueprintRevisionId: setup.blueprintId,
+      now: BASE_NOW,
+    }))
+    expect(dOverflowAncestors.status).toBe('blocked')
+    expect(dOverflowAncestors.reasonCodes).toContain('carried_session_tracking_overflow')
+
+    // Verify legacyParentRevisionId also fails closed with carried_session_tracking_overflow!
+    await setup.t.run(async (ctx) => {
+      await ctx.db.patch(setup.studyPlanId, {
+        reflowAuthority: {
+          headRevisionId: setup.planRevisionId,
+          blueprintRevisionId: setup.blueprintId,
+          blueprintRecordRevision: setup.blueprintRecordRevision,
+          ancestors: [{ id: parentPlanId, revision: 1, acceptedRecordRevision: 1 }],
+          legacyParentRevisionId: parentPlanId,
+        },
+      })
+    })
+    const dLegacyOverflow = await setup.t.run(ctx => evaluateRevisionReplacementGuard(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup.learningVoidId,
+      replacementKind: 'plan_reflow',
+      activeBlueprintRevisionId: setup.blueprintId,
+      now: BASE_NOW,
+    }))
+    expect(dLegacyOverflow.status).toBe('blocked')
+    expect(dLegacyOverflow.reasonCodes).toContain('carried_session_tracking_overflow')
+  })
+
+  test('13. Stage A P1-2: same-blueprint reflow preserves all 8 Phase D progression fields, enforces [openAt, closeAt] on remapped obligations, and keeps unopened check shells reachable via reflowAuthority', async () => {
+    const setup = await setupGuardedVoid({ withAcceptedPlan: true, withReadyFirstSession: true })
+    const [missedShell, preservedShell, checkShell] = setup.sessions
+    expect(missedShell && preservedShell && checkShell).toBeTruthy()
+
+    // Seed Phase D follow-up + workload fields on BOTH a replaced (missed) shell and a preserved future shell,
+    // plus an unopened check shell on the superseded plan while responses=false.
+    const { basisAttemptId, workloadProofAttemptId, unopenedOppId } = await setup.t.run(async (ctx) => {
+      const basisId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: setup.blueprintId,
+        objectiveId: missedShell!.primaryObjectiveId,
+        kind: 'independent_application',
+        attemptedAt: BASE_NOW - 10_000,
+        idempotencyKey: 'd6-p1-2-basis-attempt',
+        serverScorePercent: 55,
+        usedHint: false,
+        usedReveal: false,
+        confidence: 2,
+        rubricVersion: ASSESSMENT_CONTRACT.version,
+        blueprintRecordRevision: setup.blueprintRecordRevision,
+        masteryStateAfter: 'learning',
+        result: 'learning',
+      })
+      const proofId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: setup.blueprintId,
+        objectiveId: preservedShell!.primaryObjectiveId,
+        kind: 'calibration',
+        attemptedAt: BASE_NOW - 20_000,
+        idempotencyKey: 'd6-p1-2-proof-attempt',
+        serverScorePercent: 90,
+        usedHint: false,
+        usedReveal: false,
+        confidence: 5,
+        rubricVersion: ASSESSMENT_CONTRACT.version,
+        blueprintRecordRevision: setup.blueprintRecordRevision,
+        masteryStateAfter: 'provisionally_known',
+        result: 'provisionally_known',
+      })
+      await ctx.db.patch(missedShell!._id, {
+        status: 'missed',
+        revision: 3,
+        missedAt: BASE_NOW,
+        basisAttemptId: basisId,
+        teachingPurpose: 'remediation',
+        followUpReason: 'scored_remediation',
+        effectiveDurationMinutes: 25,
+        originalEstimatedMinutes: 30,
+        workloadTreatment: 'standard',
+        workloadProofAttemptId: proofId,
+        workloadExpiresAt: BASE_NOW + 14 * 86_400_000,
+      })
+      await ctx.db.patch(preservedShell!._id, {
+        basisAttemptId: basisId,
+        teachingPurpose: 'review',
+        followUpReason: 'scheduled_review',
+        effectiveDurationMinutes: 15,
+        originalEstimatedMinutes: 30,
+        workloadTreatment: 'calibration_compact',
+        workloadProofAttemptId: proofId,
+        workloadExpiresAt: BASE_NOW + 14 * 86_400_000,
+      })
+      const oppId = await seedSessionOpportunity(ctx, {
+        learningVoidId: setup.learningVoidId,
+        blueprintRevisionId: setup.blueprintId,
+        blueprintRecordRevision: setup.blueprintRecordRevision,
+        objectiveId: checkShell!.primaryObjectiveId,
+        studyPlanId: setup.studyPlanId,
+        studyPlanRevisionId: setup.planRevisionId,
+        studySessionId: checkShell!._id,
+        sessionContentId: setup.firstSessionContentId!,
+        delayedCheckId: 'd6-p1-2-unopened-check',
+        phase: 'ready',
+        purpose: { kind: 'independent_application' },
+      })
+      await ctx.db.patch(checkShell!._id, {
+        assessmentOpportunityId: oppId,
+        assessmentPurpose: 'independent_application',
+      })
+      // Register a materialized obligation whose [openAt, closeAt] window EXCLUDES preservedShell's time -> must defer!
+      const badObligation = await registerEarnedObligation(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: setup.learningVoidId,
+        blueprintRevisionId: setup.blueprintId,
+        objectiveId: preservedShell!.primaryObjectiveId,
+        studyPlanId: setup.studyPlanId,
+        obligationKind: 'retained_check',
+        status: 'materialized',
+        studySessionId: preservedShell!._id,
+        firstIndependentLocalDate: '2030-09-10',
+        timezone: TIMEZONE,
+        openAt: preservedShell!.scheduledEndAt! + 86_400_000,
+        closeAt: preservedShell!.scheduledEndAt! + 2 * 86_400_000,
+        now: BASE_NOW,
+      })
+      return { basisAttemptId: basisId, workloadProofAttemptId: proofId, unopenedOppId: oppId, badObligationId: badObligation.obligationId }
+    })
+
+    // 1. Out-of-window materialized obligation must defer with obligation_window_violation and keep old plan active!
+    await expectDeferred(
+      setup.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+        studyPlanRevisionId: setup.planRevisionId,
+        expectedPlanRecordRevision: setup.planRecordRevision,
+        idempotencyKey: 'd6-p1-2-window-violation',
+      }),
+      ['obligation_window_violation'],
+    )
+    const afterViolation = await setup.t.run(ctx => ctx.db.get(setup.studyPlanId))
+    expect(afterViolation?.activeRevisionId).toBe(setup.planRevisionId)
+
+    // Fix the obligation's [openAt, closeAt] window to cover preservedShell, then verify reflow succeeds!
+    await setup.t.run(async (ctx) => {
+      const obligations = await ctx.db.query('learnEarnedObligations')
+        .withIndex('by_userId_and_learningVoidId_and_status', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('learningVoidId', setup.learningVoidId).eq('status', 'materialized'))
+        .take(5)
+      for (const ob of obligations) {
+        await ctx.db.patch(ob._id, {
+          openAt: preservedShell!.scheduledStartAt - 3_600_000,
+          closeAt: preservedShell!.scheduledEndAt! + 3_600_000,
+        })
+      }
+    })
+
+    const reflowOk = await setup.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+      studyPlanRevisionId: setup.planRevisionId,
+      expectedPlanRecordRevision: setup.planRecordRevision,
+      idempotencyKey: 'd6-p1-2-reflow-ok',
+    })
+    expect(reflowOk.successorPlanRevisionId).toBeDefined()
+    const successorPlanId = reflowOk.successorPlanRevisionId!
+
+    const afterOk = await setup.t.run(async (ctx) => ({
+      planRoot: await ctx.db.get(setup.studyPlanId),
+      successorSessions: await ctx.db.query('studySessions')
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', successorPlanId))
+        .take(20),
+      unopenedCheck: await ctx.db.get(checkShell!._id),
+    }))
+
+    // Verify all 8 Phase D fields survived onto BOTH the replaced successor shell AND the carried preserved shell!
+    const replacedSuccessor = afterOk.successorSessions.find(s => s.placementId === missedShell!.placementId)
+    expect(replacedSuccessor).toMatchObject({
+      basisAttemptId,
+      teachingPurpose: 'remediation',
+      followUpReason: 'scored_remediation',
+      effectiveDurationMinutes: 25,
+      originalEstimatedMinutes: 30,
+      workloadTreatment: 'standard',
+      workloadProofAttemptId,
+      workloadExpiresAt: BASE_NOW + 14 * 86_400_000,
+    })
+    const preservedSuccessor = afterOk.successorSessions.find(s => s.placementId === preservedShell!.placementId)
+    expect(preservedSuccessor).toMatchObject({
+      basisAttemptId,
+      teachingPurpose: 'review',
+      followUpReason: 'scheduled_review',
+      effectiveDurationMinutes: 15,
+      originalEstimatedMinutes: 30,
+      workloadTreatment: 'calibration_compact',
+      workloadProofAttemptId,
+      workloadExpiresAt: BASE_NOW + 14 * 86_400_000,
+    })
+
+    // Verify unopened check shell stayed on superseded plan AND planRoot.reflowAuthority recorded lineage even with responses=false!
+    expect(afterOk.unopenedCheck?.assessmentOpportunityId).toBe(unopenedOppId)
+    expect(afterOk.planRoot?.reflowAuthority).toMatchObject({
+      headRevisionId: successorPlanId,
+      blueprintRevisionId: setup.blueprintId,
+      blueprintRecordRevision: setup.blueprintRecordRevision,
+      ancestors: [expect.objectContaining({ id: setup.planRevisionId })],
+    })
+
+    // Verify unopened check shell defers with unopened_check_reflow_authority_unavailable when lineage cannot be recorded (e.g. missing acceptedAt on active plan)!
+    await setup.t.run(async (ctx) => {
+      const nextShell = afterOk.successorSessions[0]!
+      await ctx.db.patch(nextShell._id, {
+        assessmentOpportunityId: unopenedOppId,
+        assessmentPurpose: 'independent_application',
+      })
+      await ctx.db.patch(successorPlanId, { acceptedAt: undefined })
+    })
+    await expectDeferred(
+      setup.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+        studyPlanRevisionId: successorPlanId,
+        expectedPlanRecordRevision: 1,
+        idempotencyKey: 'd6-p1-2-unopened-authority-unavailable',
+      }),
+      ['unopened_check_reflow_authority_unavailable'],
+    )
+  })
+
+  test('14. Stage A P1-3: markStudySessionMissed refuses without mutating session or opportunity state on guarded expired carried in_progress sessions', async () => {
+    const setup = await setupGuardedVoid({
+      withAcceptedPlan: true,
+      withReadyFirstSession: true,
+      enableMeasurementFlags: true,
+    })
+
+    const { carriedSessionId, oppId } = await setup.t.run(async (ctx) => {
+      const parentPlanId = await ctx.db.insert('studyPlanRevisions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanId: setup.studyPlanId,
+        learningVoidId: setup.learningVoidId,
+        revision: 1,
+        recordRevision: 3,
+        status: 'superseded',
+        blueprintRevisionId: setup.blueprintId,
+        blueprintRecordRevision: setup.blueprintRecordRevision,
+        timezone: TIMEZONE,
+        createdAt: BASE_NOW - 86_400_000,
+        acceptedAt: BASE_NOW - 86_400_000,
+        updatedAt: BASE_NOW - 86_400_000,
+      })
+      await ctx.db.patch(setup.planRevisionId, {
+        revision: 2,
+        changeReason: 'future_incomplete_reflow',
+        parentRevisionId: parentPlanId,
+      })
+      await ctx.db.patch(setup.studyPlanId, {
+        hasCarriedApplications: true,
+        reflowAuthority: {
+          headRevisionId: setup.planRevisionId,
+          blueprintRevisionId: setup.blueprintId,
+          blueprintRecordRevision: setup.blueprintRecordRevision,
+          ancestors: [{ id: parentPlanId, revision: 1, acceptedRecordRevision: 2 }],
+        },
+      })
+      const sessionId = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: parentPlanId,
+        carriedPlanRevisionId: setup.planRevisionId,
+        primaryObjectiveId: setup.objectiveIds[0]!,
+        status: 'in_progress',
+        revision: 2,
+        scheduledStartAt: BASE_NOW - 7_200_000,
+        scheduledEndAt: BASE_NOW - 3_600_000,
+        timezone: TIMEZONE,
+        placementKind: 'learning',
+        schedulerVersion: 'learn-v2.scheduler.v1',
+        assessmentPurpose: 'independent_application',
+      })
+      const contentId = await ctx.db.insert('sessionContent', {
+        userId: OWNER.tokenIdentifier,
+        studySessionId: sessionId,
+        studyPlanRevisionId: parentPlanId,
+        blueprintRevisionId: setup.blueprintId,
+        objectiveId: setup.objectiveIds[0]!,
+        revision: 1,
+        status: 'published',
+        inputDigest: 'content-digest',
+        assessmentRubricSnapshot: JSON.stringify(ASSESSMENT_CONTRACT),
+        generatorVersion: 'd6-test.v1',
+        createdAt: BASE_NOW - 7_200_000,
+        publishedAt: BASE_NOW - 7_200_000,
+      })
+      const promptText = 'Explain the core principle from the accepted evidence.'
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: OWNER.tokenIdentifier,
+        sessionContentId: contentId,
+        order: 0,
+        kind: 'independent_application',
+        content: promptText,
+      })
+      const claimId = await ctx.db.insert('sessionContentClaims', {
+        userId: OWNER.tokenIdentifier,
+        sessionContentId: contentId,
+        order: 0,
+        claim: 'Supported evidence claim for carried session.',
+      })
+      const supportId = await ctx.db.insert('learnClaimSupports', {
+        userId: OWNER.tokenIdentifier,
+        sessionContentClaimId: claimId,
+        sourceExcerptId: setup.sourceExcerptId,
+        sourceSnapshotId: setup.sourceSnapshotId,
+        entailment: 'entailed',
+        conflictStatus: 'clear',
+        evidenceStatus: 'evidence_available',
+        verifierVersion: 'verifier.v1',
+        confidence: 0.95,
+      })
+      const supportDoc = (await ctx.db.get(supportId))!
+      const [contractDigest, rubricDigest, promptDigest, supportManifestDigest] = await Promise.all([
+        privacyDigest(ASSESSMENT_CONTRACT),
+        privacyDigest(ASSESSMENT_CONTRACT),
+        privacyDigest(promptText),
+        privacyDigest([supportDoc]),
+      ])
+      const opportunityId = await seedSessionOpportunity(ctx, {
+        learningVoidId: setup.learningVoidId,
+        blueprintRevisionId: setup.blueprintId,
+        blueprintRecordRevision: setup.blueprintRecordRevision,
+        objectiveId: setup.objectiveIds[0]!,
+        studyPlanId: setup.studyPlanId,
+        studyPlanRevisionId: parentPlanId,
+        studySessionId: sessionId,
+        sessionContentId: contentId,
+        delayedCheckId: 'd6-p1-3-carried-opp',
+        phase: 'test_open',
+        purpose: { kind: 'independent_application' },
+      })
+      const existingOpp = (await ctx.db.get(opportunityId))!
+      if (existingOpp.assessmentPins.kind !== 'session_application') throw new Error('Expected session_application pins')
+      await ctx.db.patch(opportunityId, {
+        assessmentContractDigest: contractDigest,
+        assessmentPins: {
+          ...existingOpp.assessmentPins,
+          promptDigest,
+          rubricDigest,
+          supportManifestDigest,
+        },
+      })
+      await ctx.db.patch(sessionId, {
+        startedSessionContentId: contentId,
+        startedSessionContentRevision: 1,
+        assessmentOpportunityId: opportunityId,
+      })
+      return { carriedSessionId: sessionId, oppId: opportunityId }
+    })
+
+    await expectDeferred(
+      setup.owner.mutation(api.learnV2Plans.markStudySessionMissed, {
+        studySessionId: carriedSessionId,
+        expectedSessionRevision: 2,
+        idempotencyKey: 'd6-p1-3-mark-missed-carried',
+      }),
+      ['active_in_progress_session'],
+    )
+
+    const after = await setup.t.run(async (ctx) => ({
+      session: await ctx.db.get(carriedSessionId),
+      opportunity: await ctx.db.get(oppId),
+      receipt: await ctx.db.query('learnPlanCommandReceipts')
+        .withIndex('by_userId_and_idempotencyKey', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('idempotencyKey', 'd6-p1-3-mark-missed-carried'))
+        .unique(),
+    }))
+    expect(after.session?.status).toBe('in_progress')
+    expect(after.session?.revision).toBe(2)
+    expect(after.opportunity?.phase).toBe('test_open')
+    expect(after.receipt).toBeNull()
+  })
+
+  test('15. Stage A P2-1: completeCalibration and completeTreatmentCalibrationInTx defer while calibration scoring is active and succeed once settled', async () => {
+    // Part A: legacy/ordinary guarded completeCalibration
+    const setup = await setupGuardedVoid({ withAcceptedPlan: false })
+    const jobId = await setup.t.run(async (ctx) => {
+      for (let i = 0; i < 3; i++) {
+        await ctx.db.insert('masteryAttempts', {
+          userId: OWNER.tokenIdentifier,
+          blueprintRevisionId: setup.blueprintId,
+          objectiveId: setup.objectiveIds[i]!,
+          kind: 'calibration',
+          attemptedAt: BASE_NOW,
+          idempotencyKey: `d6-p2-1-cal-${i}`,
+          serverScorePercent: 60,
+          usedHint: false,
+          usedReveal: false,
+          confidence: 3,
+          rubricVersion: ASSESSMENT_CONTRACT.version,
+          blueprintRecordRevision: setup.blueprintRecordRevision,
+          masteryStateAfter: 'learning',
+          result: 'learning',
+        })
+      }
+      return await ctx.db.insert('learnJobs', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: setup.learningVoidId,
+        blueprintRevisionId: setup.blueprintId,
+        type: 'calibration_scoring',
+        status: 'running',
+        revision: 1,
+        idempotencyKey: 'd6-p2-1-active-cal-job',
+        leaseToken: 'cal-lease-1',
+        leaseExpiresAt: BASE_NOW + 60_000,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+    })
+
+    await expectDeferred(
+      setup.owner.mutation(api.learnV2MapCalibration.completeCalibration, {
+        blueprintRevisionId: setup.blueprintId,
+        expectedBlueprintRecordRevision: setup.blueprintRecordRevision,
+        expectedVoidRevision: setup.voidRevision,
+        idempotencyKey: 'd6-p2-1-complete-blocked',
+      }),
+      ['active_calibration_scoring'],
+    )
+    const voidWhileBlocked = await setup.t.run(ctx => ctx.db.get(setup.learningVoidId))
+    expect(voidWhileBlocked?.status).toBe('calibration')
+
+    await setup.t.run(ctx => ctx.db.patch(jobId, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, revision: 2 }))
+    const completed = await setup.owner.mutation(api.learnV2MapCalibration.completeCalibration, {
+      blueprintRevisionId: setup.blueprintId,
+      expectedBlueprintRecordRevision: setup.blueprintRecordRevision,
+      expectedVoidRevision: setup.voidRevision,
+      idempotencyKey: 'd6-p2-1-complete-ok',
+    })
+    expect(completed.status).toBe('plan_review')
+
+    // Part B: versioned treatment completeCalibration (completeTreatmentCalibrationInTx)
+    const { CONTRACT, treatmentEpoch, expectedRef } = buildTreatmentEpoch('d6-p2-1-treatment-epoch')
+    flags.hasEpochs = true
+    flags.approvedEpochs = [treatmentEpoch]
+    flags.phaseDAdmission = true
+    const t2 = convexTest(schema, modules)
+    const owner2 = t2.withIdentity(OWNER)
+    await owner2.mutation(api.users.upsertUser, {})
+    await t2.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: OWNER.tokenIdentifier, enabled: true })
+    await t2.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER.tokenIdentifier)).unique()
+      await ctx.db.patch(user!._id, {
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'treatment',
+          epochId: treatmentEpoch.epochId,
+          digest: treatmentEpoch.digest,
+          boundAt: BASE_NOW,
+        },
+      })
+    })
+    const folderId = await owner2.mutation(api.folders.createFolder, { name: 'P2-1 Treatment' })
+    const createdVoid = await owner2.mutation(api.learnV2Teaching.createLearningVoid, {
+      contract: CONTRACT, folderId, title: 'P2-1 Treatment Void', idempotencyKey: 'p2-1-treat-void',
+    })
+    if (createdVoid.status !== 'ok') throw new Error('Expected treatment void')
+    const createdBp = await owner2.mutation(api.learnV2Teaching.createBlueprintDraft, {
+      contract: CONTRACT, learningVoidId: createdVoid.learningVoid._id, expectedVoidRevision: 1, idempotencyKey: 'p2-1-treat-bp',
+    })
+    if (createdBp.status !== 'ok') throw new Error('Expected treatment bp')
+    const bpId = createdBp.blueprintRevision._id
+    const treatObjectives = await t2.run(async (ctx) => {
+      await ctx.db.patch(createdVoid.learningVoid._id, { status: 'map_review' })
+      await ctx.db.patch(bpId, { status: 'map_review' })
+      const srcId = await ctx.db.insert('learnSourceIdentities', {
+        userId: OWNER.tokenIdentifier, learningVoidId: createdVoid.learningVoid._id, origin: 'user_url', externalKey: 'https://example.com/p2-1',
+      })
+      const snapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: OWNER.tokenIdentifier, sourceIdentityId: srcId, learningVoidId: createdVoid.learningVoid._id, blueprintRevisionId: bpId,
+        revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: BASE_NOW,
+      })
+      await ctx.db.insert('learnSourceExcerpts', { userId: OWNER.tokenIdentifier, sourceSnapshotId: snapId, locator: 'p:1', excerpt: 'Evidence.', rightsStatus: 'permitted' })
+      const milestones: Id<'learnMilestones'>[] = []
+      for (let i = 0; i < 3; i++) {
+        milestones.push(await ctx.db.insert('learnMilestones', { userId: OWNER.tokenIdentifier, blueprintRevisionId: bpId, order: i, title: `M${i + 1}` }))
+      }
+      const objs: Id<'learnObjectives'>[] = []
+      for (let i = 0; i < 6; i++) {
+        const oid = await ctx.db.insert('learnObjectives', {
+          userId: OWNER.tokenIdentifier, blueprintRevisionId: bpId, milestoneId: milestones[Math.floor(i / 2)]!, order: i,
+          title: `O${i + 1}`, capability: `C${i + 1}`, estimatedMinutes: 20, coverage: 'strong', assessmentContract: ASSESSMENT_CONTRACT,
+        })
+        objs.push(oid)
+        await ctx.db.insert('learnObjectiveSources', { userId: OWNER.tokenIdentifier, objectiveId: oid, sourceSnapshotId: snapId, coverage: 'strong' })
+      }
+      return objs
+    })
+    const accBp = await owner2.mutation(api.learnV2Teaching.acceptBlueprintMap, {
+      contract: CONTRACT, blueprintRevisionId: bpId, expectedRecordRevision: 1, expectedVoidRevision: 2, idempotencyKey: 'p2-1-treat-acc',
+    })
+    if (accBp.status !== 'ok') throw new Error('Expected accepted treatment bp')
+
+    const treatJobId = await t2.run(async (ctx) => {
+      for (let i = 0; i < 3; i++) {
+        await ctx.db.insert('masteryAttempts', {
+          userId: OWNER.tokenIdentifier, blueprintRevisionId: bpId, objectiveId: treatObjectives[i]!, kind: 'calibration',
+          attemptedAt: BASE_NOW, idempotencyKey: `p2-1-treat-cal-${i}`, serverScorePercent: 60, usedHint: false, usedReveal: false,
+          confidence: 3, rubricVersion: ASSESSMENT_CONTRACT.version, blueprintRecordRevision: accBp.blueprintRevision.recordRevision,
+          masteryStateAfter: 'learning', result: 'learning', teachingExecutionRef: expectedRef,
+        })
+      }
+      return await ctx.db.insert('learnJobs', {
+        userId: OWNER.tokenIdentifier, learningVoidId: createdVoid.learningVoid._id, blueprintRevisionId: bpId,
+        type: 'calibration_scoring', status: 'leased', revision: 1, idempotencyKey: 'p2-1-treat-active-job',
+        leaseToken: 'treat-cal-lease', leaseExpiresAt: BASE_NOW + 60_000, teachingExecutionRef: expectedRef,
+        createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      })
+    })
+    await expectDeferred(
+      owner2.mutation(api.learnV2Teaching.completeCalibration, {
+        contract: CONTRACT, blueprintRevisionId: bpId, expectedBlueprintRecordRevision: accBp.blueprintRevision.recordRevision,
+        expectedVoidRevision: 3, idempotencyKey: 'p2-1-treat-complete-blocked',
+      }),
+      ['active_calibration_scoring'],
+    )
+    await t2.run(ctx => ctx.db.patch(treatJobId, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, revision: 2 }))
+    const treatCompleted = await owner2.mutation(api.learnV2Teaching.completeCalibration, {
+      contract: CONTRACT, blueprintRevisionId: bpId, expectedBlueprintRecordRevision: accBp.blueprintRevision.recordRevision,
+      expectedVoidRevision: 3, idempotencyKey: 'p2-1-treat-complete-ok',
+    })
+    expect(treatCompleted.status).toBe('ok')
+  })
+
+  test('16. Stage A P2-2: guard blocks delivered-but-still-ready opportunities (deliveryGrantId !== undefined) and uses purpose.horizonDays fallback for measurement_delayed', async () => {
+    const setup = await setupGuardedVoid({ withAcceptedPlan: true, withReadyFirstSession: true })
+
+    // 1. Seed a delivered-but-still-ready opportunity (deliveryGrantId set, submissionId omitted, phase === 'ready').
+    const { deliveredOppId, assignmentId, day30OppId, day30AttemptId } = await setup.t.run(async (ctx) => {
+      const oppId = await seedSessionOpportunity(ctx, {
+        learningVoidId: setup.learningVoidId,
+        blueprintRevisionId: setup.blueprintId,
+        blueprintRecordRevision: setup.blueprintRecordRevision,
+        objectiveId: setup.objectiveIds[0]!,
+        studyPlanId: setup.studyPlanId,
+        studyPlanRevisionId: setup.planRevisionId,
+        studySessionId: setup.sessions[0]!._id,
+        sessionContentId: setup.firstSessionContentId!,
+        delayedCheckId: 'd6-p2-2-delivered-ready',
+        phase: 'ready',
+        purpose: { kind: 'independent_application' },
+      })
+      const grantId = await ctx.db.insert('learnAssessmentExposures', {
+        ...BASE_MEASUREMENT,
+        learningVoidId: setup.learningVoidId,
+        blueprintRevisionId: setup.blueprintId,
+        objectiveId: setup.objectiveIds[0]!,
+        studySessionId: setup.sessions[0]!._id,
+        assessmentOpportunityId: oppId,
+        purpose: 'practice',
+        status: 'granted',
+        projectionDigest: 'p'.repeat(64),
+        deliveryReceiptHash: 'g'.repeat(64),
+        serverTime: BASE_NOW,
+        policyVersion: 'disclosure.v1',
+        provenanceVersion: 'grant.v1',
+      })
+      await ctx.db.patch(oppId, { deliveryGrantId: grantId })
+
+      const { assignmentId: aId } = await seedFrozenAssignment(ctx, {
+        learningVoidId: setup.learningVoidId,
+        blueprintRevisionId: setup.blueprintId,
+        blueprintRecordRevision: setup.blueprintRecordRevision,
+        objectiveId: setup.objectiveIds[1]!,
+        assignmentKey: 'd6-p2-2-fallback-assignment',
+        admitted: true,
+      })
+      const makeTerminalAttempt = async (key: string) => await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: setup.blueprintId,
+        objectiveId: setup.objectiveIds[1]!,
+        kind: 'retained_transfer',
+        attemptedAt: BASE_NOW,
+        idempotencyKey: key,
+        serverScorePercent: 90,
+        usedHint: false,
+        usedReveal: false,
+        confidence: 4,
+        rubricVersion: ASSESSMENT_CONTRACT.version,
+        blueprintRecordRevision: setup.blueprintRecordRevision,
+        masteryStateAfter: 'retained',
+        result: 'retained',
+      })
+      const coldAtt = await makeTerminalAttempt('d6-p2-2-cold-att')
+      const day7Att = await makeTerminalAttempt('d6-p2-2-day7-att')
+      const day30Att = await makeTerminalAttempt('d6-p2-2-day30-att')
+      await seedSessionOpportunity(ctx, {
+        learningVoidId: setup.learningVoidId,
+        blueprintRevisionId: setup.blueprintId,
+        blueprintRecordRevision: setup.blueprintRecordRevision,
+        objectiveId: setup.objectiveIds[1]!,
+        studyPlanId: setup.studyPlanId,
+        studyPlanRevisionId: setup.planRevisionId,
+        studySessionId: setup.sessions[0]!._id,
+        sessionContentId: setup.firstSessionContentId!,
+        delayedCheckId: 'd6-p2-2-cold',
+        phase: 'scored_pass',
+        purpose: { kind: 'measurement_cold', assignmentId: aId, protocolVersion: 'protocol.v1' },
+        assignmentId: aId,
+        authoritativeAttemptId: coldAtt,
+      })
+      await seedSessionOpportunity(ctx, {
+        learningVoidId: setup.learningVoidId,
+        blueprintRevisionId: setup.blueprintId,
+        blueprintRecordRevision: setup.blueprintRecordRevision,
+        objectiveId: setup.objectiveIds[1]!,
+        studyPlanId: setup.studyPlanId,
+        studyPlanRevisionId: setup.planRevisionId,
+        studySessionId: setup.sessions[0]!._id,
+        sessionContentId: setup.firstSessionContentId!,
+        delayedCheckId: 'd6-p2-2-day7',
+        phase: 'scored_pass',
+        purpose: { kind: 'measurement_delayed', assignmentId: aId, horizonDays: 7, clock: makeTestClock(7, BASE_NOW + 7 * 86_400_000, BASE_NOW + 8 * 86_400_000) },
+        assignmentId: aId,
+        horizonDays: 7,
+        authoritativeAttemptId: day7Att,
+      })
+      // Omit top-level horizonDays on Day-30 opportunity so matching MUST use purpose.horizonDays!
+      const d30Id = await seedSessionOpportunity(ctx, {
+        learningVoidId: setup.learningVoidId,
+        blueprintRevisionId: setup.blueprintId,
+        blueprintRecordRevision: setup.blueprintRecordRevision,
+        objectiveId: setup.objectiveIds[1]!,
+        studyPlanId: setup.studyPlanId,
+        studyPlanRevisionId: setup.planRevisionId,
+        studySessionId: setup.sessions[0]!._id,
+        sessionContentId: setup.firstSessionContentId!,
+        delayedCheckId: 'd6-p2-2-day30-fallback',
+        phase: 'ready',
+        purpose: { kind: 'measurement_delayed', assignmentId: aId, horizonDays: 30, clock: makeTestClock(30, BASE_NOW + 30 * 86_400_000, BASE_NOW + 32 * 86_400_000) },
+        assignmentId: aId,
+      })
+      return { deliveredOppId: oppId, assignmentId: aId, day30OppId: d30Id, day30AttemptId: day30Att }
+    })
+
+    // Delivered-but-still-ready opportunity blocks even plan_reflow with active_assessment_delivered!
+    const dDelivered = await setup.t.run(ctx => evaluateRevisionReplacementGuard(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup.learningVoidId,
+      replacementKind: 'plan_reflow',
+      activeBlueprintRevisionId: setup.blueprintId,
+      now: BASE_NOW,
+    }))
+    expect(dDelivered.status).toBe('blocked')
+    expect(dDelivered.reasonCodes).toContain('active_assessment_delivered')
+    expect(dDelivered.blockingReferences).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'assessment_opportunity', assessmentOpportunityId: deliveredOppId }),
+    ]))
+
+    // Blueprint replacement sees Day-30 via purpose.horizonDays fallback as outstanding_measurement_day30 (NOT unmaterialized_measurement_day30)!
+    await setup.t.run(ctx => ctx.db.patch(deliveredOppId, { phase: 'cancelled' }))
+    const dFallbackOutstanding = await setup.t.run(ctx => evaluateRevisionReplacementGuard(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup.learningVoidId,
+      replacementKind: 'blueprint_replacement',
+      activeBlueprintRevisionId: setup.blueprintId,
+      now: BASE_NOW,
+    }))
+    expect(dFallbackOutstanding.status).toBe('blocked')
+    expect(dFallbackOutstanding.reasonCodes).toContain('outstanding_measurement_day30')
+    expect(dFallbackOutstanding.reasonCodes).not.toContain('unmaterialized_measurement_day30')
+    expect(dFallbackOutstanding.blockingReferences).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'measurement_assignment', assignmentId, horizon: 'day30' }),
+    ]))
+
+    // Once Day-30 opportunity (still with top-level horizonDays omitted!) reaches scored_pass with authoritativeAttemptId, guard allows replacement!
+    await setup.t.run(ctx => ctx.db.patch(day30OppId, { phase: 'scored_pass', authoritativeAttemptId: day30AttemptId }))
+    const dAllowed = await setup.t.run(ctx => evaluateRevisionReplacementGuard(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup.learningVoidId,
+      replacementKind: 'blueprint_replacement',
+      activeBlueprintRevisionId: setup.blueprintId,
+      now: BASE_NOW,
+    }))
+    expect(dAllowed.status).toBe('allowed')
+  })
+
+  test('17. Stage A P2-3: acceptPlanPreview and acceptPlanPreviewInTx displacing an active plan bump guardRevision, write learnRevisionHandoffReceipts, and stamp committedGuardRevision', async () => {
+    // Part A: ordinary acceptPlanPreview displacing an existing studyPlan.activeRevisionId
+    const setup = await setupGuardedVoid({ withAcceptedPlan: true, withReadyFirstSession: true })
+    const { beforeGuardRevision, beforeVoidRevision, plan2Id } = await setup.t.run(async (ctx) => {
+      const voidRow = (await ctx.db.get(setup.learningVoidId))!
+      const plan1 = (await ctx.db.get(setup.planRevisionId))!
+      // Re-enter plan_review with activeRevisionId still pointing to plan1 and a feasible draft rev 2 ready to accept.
+      await ctx.db.patch(setup.learningVoidId, { status: 'plan_review' })
+      const draftPlan2Id = await ctx.db.insert('studyPlanRevisions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanId: setup.studyPlanId,
+        learningVoidId: setup.learningVoidId,
+        revision: plan1.revision + 1,
+        recordRevision: 1,
+        status: 'draft',
+        parentRevisionId: plan1._id,
+        changeReason: 'session_length_changed',
+        blueprintRevisionId: plan1.blueprintRevisionId,
+        blueprintRecordRevision: plan1.blueprintRecordRevision,
+        schedulerVersion: plan1.schedulerVersion,
+        timezone: plan1.timezone,
+        inputSnapshot: plan1.inputSnapshot,
+        resultSnapshot: plan1.resultSnapshot,
+        feasibility: 'feasible',
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      return {
+        beforeGuardRevision: voidRow.replacementGuardRevision ?? 0,
+        beforeVoidRevision: voidRow.revision,
+        plan2Id: draftPlan2Id,
+      }
+    })
+
+    const accepted2 = await setup.owner.mutation(api.learnV2Plans.acceptPlanPreview, {
+      studyPlanRevisionId: plan2Id,
+      expectedVoidRevision: beforeVoidRevision,
+      expectedPlanRecordRevision: 1,
+      idempotencyKey: 'd6-p2-3-accept-2',
+    })
+    expect(accepted2.status).toBe('accepted')
+
+    const afterA = await setup.t.run(async (ctx) => ({
+      voidRow: await ctx.db.get(setup.learningVoidId),
+      plan1: await ctx.db.get(setup.planRevisionId),
+      plan2: await ctx.db.get(plan2Id),
+      receipts: await ctx.db.query('learnRevisionHandoffReceipts')
+        .withIndex('by_userId_and_learningVoidId', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('learningVoidId', setup.learningVoidId))
+        .take(10),
+    }))
+    expect(afterA.plan1?.status).toBe('superseded')
+    expect(afterA.voidRow?.replacementGuardRevision).toBe(beforeGuardRevision + 1)
+    expect(afterA.plan2?.replacementGuardRevision).toBe(beforeGuardRevision + 1)
+    expect(afterA.receipts).toHaveLength(1)
+    expect(afterA.receipts[0]).toMatchObject({
+      command: 'plan_reflow',
+      previousPlanRevisionId: setup.planRevisionId,
+      nextPlanRevisionId: plan2Id,
+      expectedGuardRevision: beforeGuardRevision,
+      committedGuardRevision: beforeGuardRevision + 1,
+    })
+
+    // Part B: treatment acceptPlanPreviewInTx displacing an existing studyPlan.activeRevisionId
+    const { CONTRACT, treatmentEpoch, expectedRef } = buildTreatmentEpoch('d6-p2-3-treatment-epoch')
+    flags.hasEpochs = true
+    flags.approvedEpochs = [treatmentEpoch]
+    flags.phaseDAdmission = true
+    const t2 = convexTest(schema, modules)
+    const owner2 = t2.withIdentity(OWNER)
+    await owner2.mutation(api.users.upsertUser, {})
+    await t2.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: OWNER.tokenIdentifier, enabled: true })
+    await t2.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER.tokenIdentifier)).unique()
+      await ctx.db.patch(user!._id, {
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'treatment',
+          epochId: treatmentEpoch.epochId,
+          digest: treatmentEpoch.digest,
+          boundAt: BASE_NOW,
+        },
+      })
+    })
+    const folderId = await owner2.mutation(api.folders.createFolder, { name: 'P2-3 Treatment' })
+    const createdVoid = await owner2.mutation(api.learnV2Teaching.createLearningVoid, {
+      contract: CONTRACT, folderId, title: 'P2-3 Treatment Void', idempotencyKey: 'p2-3-treat-void',
+    })
+    if (createdVoid.status !== 'ok') throw new Error('Expected treatment void')
+    const void2Id = createdVoid.learningVoid._id
+    const createdBp = await owner2.mutation(api.learnV2Teaching.createBlueprintDraft, {
+      contract: CONTRACT, learningVoidId: void2Id, expectedVoidRevision: 1, idempotencyKey: 'p2-3-treat-bp',
+    })
+    if (createdBp.status !== 'ok') throw new Error('Expected treatment bp')
+    const bp2Id = createdBp.blueprintRevision._id
+    const objs2 = await t2.run(async (ctx) => {
+      await ctx.db.patch(void2Id, { status: 'map_review' })
+      await ctx.db.patch(bp2Id, { status: 'map_review' })
+      const srcId = await ctx.db.insert('learnSourceIdentities', {
+        userId: OWNER.tokenIdentifier, learningVoidId: void2Id, origin: 'user_url', externalKey: 'https://example.com/p2-3',
+      })
+      const snapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: OWNER.tokenIdentifier, sourceIdentityId: srcId, learningVoidId: void2Id, blueprintRevisionId: bp2Id,
+        revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: BASE_NOW,
+      })
+      await ctx.db.insert('learnSourceExcerpts', { userId: OWNER.tokenIdentifier, sourceSnapshotId: snapId, locator: 'p:1', excerpt: 'Evidence.', rightsStatus: 'permitted' })
+      const milestones: Id<'learnMilestones'>[] = []
+      for (let i = 0; i < 3; i++) {
+        milestones.push(await ctx.db.insert('learnMilestones', { userId: OWNER.tokenIdentifier, blueprintRevisionId: bp2Id, order: i, title: `M${i + 1}` }))
+      }
+      const oids: Id<'learnObjectives'>[] = []
+      for (let i = 0; i < 6; i++) {
+        const oid = await ctx.db.insert('learnObjectives', {
+          userId: OWNER.tokenIdentifier, blueprintRevisionId: bp2Id, milestoneId: milestones[Math.floor(i / 2)]!, order: i,
+          title: `O${i + 1}`, capability: `C${i + 1}`, estimatedMinutes: 20, coverage: 'strong', assessmentContract: ASSESSMENT_CONTRACT,
+        })
+        oids.push(oid)
+        await ctx.db.insert('learnObjectiveSources', { userId: OWNER.tokenIdentifier, objectiveId: oid, sourceSnapshotId: snapId, coverage: 'strong' })
+      }
+      return oids
+    })
+    const accBp = await owner2.mutation(api.learnV2Teaching.acceptBlueprintMap, {
+      contract: CONTRACT, blueprintRevisionId: bp2Id, expectedRecordRevision: 1, expectedVoidRevision: 2, idempotencyKey: 'p2-3-treat-acc',
+    })
+    if (accBp.status !== 'ok') throw new Error('Expected accepted bp')
+    await t2.run(async (ctx) => {
+      for (let i = 0; i < 3; i++) {
+        await ctx.db.insert('masteryAttempts', {
+          userId: OWNER.tokenIdentifier, blueprintRevisionId: bp2Id, objectiveId: objs2[i]!, kind: 'calibration',
+          attemptedAt: BASE_NOW, idempotencyKey: `p2-3-treat-cal-${i}`, serverScorePercent: 55, usedHint: false, usedReveal: false,
+          confidence: 3, rubricVersion: ASSESSMENT_CONTRACT.version, blueprintRecordRevision: accBp.blueprintRevision.recordRevision,
+          masteryStateAfter: 'learning', result: 'learning', teachingExecutionRef: expectedRef,
+        })
+      }
+    })
+    await owner2.mutation(api.learnV2Teaching.completeCalibration, {
+      contract: CONTRACT, blueprintRevisionId: bp2Id, expectedBlueprintRecordRevision: accBp.blueprintRevision.recordRevision,
+      expectedVoidRevision: 3, idempotencyKey: 'p2-3-treat-comp',
+    })
+    const treatPrev1 = await owner2.mutation(api.learnV2Teaching.createPlanPreview, {
+      contract: CONTRACT, learningVoidId: void2Id, blueprintRevisionId: bp2Id, expectedVoidRevision: 4,
+      expectedBlueprintRecordRevision: accBp.blueprintRevision.recordRevision, idempotencyKey: 'p2-3-treat-prev1',
+      schedulingInput: schedulingInput(),
+    })
+    if (treatPrev1.status !== 'ok') throw new Error('Expected preview1')
+    const treatPlan1Id = treatPrev1.receipt._id as Id<'studyPlanRevisions'>
+    await owner2.mutation(api.learnV2Teaching.acceptPlanPreview, {
+      contract: CONTRACT, studyPlanRevisionId: treatPlan1Id, expectedVoidRevision: 4, expectedPlanRecordRevision: 1, idempotencyKey: 'p2-3-treat-acc1',
+    })
+    const beforeB = await t2.run(async (ctx) => {
+      const voidRow = (await ctx.db.get(void2Id))!
+      const treatPlan1 = (await ctx.db.get(treatPlan1Id))!
+      await ctx.db.patch(void2Id, { status: 'plan_review' })
+      const draftTreatPlan2Id = await ctx.db.insert('studyPlanRevisions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanId: treatPlan1.studyPlanId,
+        learningVoidId: void2Id,
+        revision: treatPlan1.revision + 1,
+        recordRevision: 1,
+        status: 'draft',
+        parentRevisionId: treatPlan1._id,
+        changeReason: 'session_length_changed',
+        blueprintRevisionId: treatPlan1.blueprintRevisionId,
+        blueprintRecordRevision: treatPlan1.blueprintRecordRevision,
+        schedulerVersion: treatPlan1.schedulerVersion,
+        timezone: treatPlan1.timezone,
+        inputSnapshot: treatPlan1.inputSnapshot,
+        resultSnapshot: treatPlan1.resultSnapshot,
+        feasibility: 'feasible',
+        teachingExecutionRef: expectedRef,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      return {
+        guardRevision: voidRow.replacementGuardRevision ?? 0,
+        voidRevision: voidRow.revision,
+        treatPlan2Id: draftTreatPlan2Id,
+      }
+    })
+    const treatPlan2Id = beforeB.treatPlan2Id
+    const treatAcc2 = await owner2.mutation(api.learnV2Teaching.acceptPlanPreview, {
+      contract: CONTRACT, studyPlanRevisionId: treatPlan2Id, expectedVoidRevision: beforeB.voidRevision, expectedPlanRecordRevision: 1, idempotencyKey: 'p2-3-treat-acc2',
+    })
+    expect(treatAcc2.status).toBe('ok')
+    const afterB = await t2.run(async (ctx) => ({
+      voidRow: await ctx.db.get(void2Id),
+      plan1: await ctx.db.get(treatPlan1Id),
+      plan2: await ctx.db.get(treatPlan2Id),
+      receipts: await ctx.db.query('learnRevisionHandoffReceipts')
+        .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', OWNER.tokenIdentifier).eq('learningVoidId', void2Id))
+        .take(10),
+    }))
+    expect(afterB.plan1?.status).toBe('superseded')
+    expect(afterB.voidRow?.replacementGuardRevision).toBe(beforeB.guardRevision + 1)
+    expect(afterB.plan2?.replacementGuardRevision).toBe(beforeB.guardRevision + 1)
+    expect(afterB.receipts).toHaveLength(1)
+    expect(afterB.receipts[0]).toMatchObject({
+      command: 'plan_reflow',
+      previousPlanRevisionId: treatPlan1Id,
+      nextPlanRevisionId: treatPlan2Id,
+      committedGuardRevision: beforeB.guardRevision + 1,
+      teachingEpochPin: expectedRef,
+    })
+  })
+
+  test('18. Stage A P3-1: readCompletedHistoryProjection isolates pilot-scoped and retiring-pilot Voids', async () => {
+    const setup = await setupGuardedVoid({ withAcceptedPlan: true, withReadyFirstSession: true })
+    await setup.t.run(ctx => ctx.db.patch(setup.sessions[0]!._id, { status: 'completed', revision: 3 }))
+
+    // Baseline ordinary Void is readable.
+    const ordinary = await setup.t.run(ctx => readCompletedHistoryProjection(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup.learningVoidId,
+    }))
+    expect(ordinary?.completedSessions).toHaveLength(1)
+
+    // Pilot-scoped Void is withheld by default, readable only when allowPilotInternal: true.
+    await setup.t.run(ctx => ctx.db.patch(setup.learningVoidId, { pilotScoped: true }))
+    const pilotDefault = await setup.t.run(ctx => readCompletedHistoryProjection(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup.learningVoidId,
+    }))
+    expect(pilotDefault).toBeNull()
+    const pilotInternal = await setup.t.run(ctx => readCompletedHistoryProjection(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup.learningVoidId,
+      allowPilotInternal: true,
+    }))
+    expect(pilotInternal?.completedSessions).toHaveLength(1)
+
+    // Pilot-scoped folder also withholds by default.
+    await setup.t.run(async (ctx) => {
+      await ctx.db.patch(setup.learningVoidId, { pilotScoped: undefined })
+      await ctx.db.patch(setup.folderId, { pilotSpaceId: setup.learningVoidId })
+    })
+    const pilotFolderDefault = await setup.t.run(ctx => readCompletedHistoryProjection(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup.learningVoidId,
+    }))
+    expect(pilotFolderDefault).toBeNull()
+
+    // Retiring pilot marker ALWAYS returns null even when allowPilotInternal: true!
+    await setup.t.run(async (ctx) => {
+      await ctx.db.patch(setup.folderId, { pilotSpaceId: undefined })
+      await ctx.db.insert('learnPilotFolderTombstones', {
+        folderId: setup.folderId,
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: setup.learningVoidId,
+        retirement: {
+          phase: 'delete',
+          table: 0,
+          cursor: null,
+          found: true,
+        },
+        retirementUpdatedAt: BASE_NOW,
+      })
+    })
+    const retiringDefault = await setup.t.run(ctx => readCompletedHistoryProjection(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup.learningVoidId,
+    }))
+    const retiringInternal = await setup.t.run(ctx => readCompletedHistoryProjection(ctx, {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: setup.learningVoidId,
+      allowPilotInternal: true,
+    }))
+    expect(retiringDefault).toBeNull()
+    expect(retiringInternal).toBeNull()
   })
 })
