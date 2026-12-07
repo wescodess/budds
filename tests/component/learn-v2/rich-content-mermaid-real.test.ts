@@ -289,6 +289,8 @@ describe('Real Mermaid 12.3.0 + DOMPurify 3.5.0 browser boundary for RichContent
       '<svg xmlns="http://www.w3.org/2000/svg"><use href="#target"/></svg>',
       '<svg xmlns="http://www.w3.org/2000/svg"><animate attributeName="x" from="0" to="10"/></svg>',
       '<svg xmlns="http://www.w3.org/2000/svg"><set attributeName="x" to="10"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><defs><filter id="f"><feImage href="https://evil.example/a.png"/><script>alert(1)</script></filter></defs><rect width="10" height="10"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="g"><script>alert(1)</script></linearGradient></defs><rect width="10" height="10"/></svg>',
     ]
     for (const rawSvg of unsafeStructures) {
       const res = await page.evaluate(
@@ -303,6 +305,10 @@ describe('Real Mermaid 12.3.0 + DOMPurify 3.5.0 browser boundary for RichContent
       '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" style="background:url(https://evil.example)"/></svg>',
       '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" fill="url(https://evil.example/x)"/></svg>',
       '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" href="https://evil.example"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><style>@import url(https://evil.example/leak.css);</style><rect width="10" height="10"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><style>.node{background:url(https://evil.example/bg.png)}</style><rect width="10" height="10"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><style>.node{width:expression(alert(1))}</style><rect width="10" height="10"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><style>.node{background:url(/app/secret)}</style><rect width="10" height="10"/></svg>',
     ]
     for (const rawSvg of unsafeAttrs) {
       const res = await page.evaluate(
@@ -358,7 +364,7 @@ describe('Real Mermaid 12.3.0 + DOMPurify 3.5.0 browser boundary for RichContent
 
     const rewritten = await page.evaluate(() =>
       window.__learnRichTest.sanitizeLearnMermaidSvg(
-        '<svg xmlns="http://www.w3.org/2000/svg" id="m-root" viewBox="0 0 260 120" style="max-width:260px"><style>.node{fill:red}</style><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z"/></marker></defs><g class="node"><rect x="10" y="10" width="90" height="40" rx="8"/><text x="55" y="34">Initial</text></g><path d="M100 30 L160 30" class="edge-pattern-dotted" marker-end="url(#arrow)"/></svg>',
+        '<svg xmlns="http://www.w3.org/2000/svg" id="m-root" viewBox="0 0 260 120" style="max-width:260px"><style>.node{fill:red}.edge{marker-end:url(#arrow)}</style><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z"/></marker></defs><g class="node"><rect x="10" y="10" width="90" height="40" rx="8"/><text x="55" y="34">Initial</text></g><path d="M100 30 L160 30" class="edge-pattern-dotted" marker-end="url(#arrow)"/></svg>',
         { prefix: 'learn-owned', description: 'Initial state leads forward.', title: 'State flow' },
       ),
     )

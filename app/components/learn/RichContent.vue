@@ -99,7 +99,6 @@ const emit = defineEmits<{
   'delivery-change': [report: LearnRichDeliveryReport]
 }>()
 
-const RAW_HTML_TAG_RE = /<[a-zA-Z!/?]/
 const RENDERER_METADATA = getLearnRichRendererMetadata()
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -113,7 +112,6 @@ function isSafeLabelText(value: unknown, maxCodeUnits: number): value is string 
   const trimmed = value.trim()
   if (!trimmed || trimmed.length > maxCodeUnits) return false
   if (hasUnpairedUtf16Surrogate(trimmed) || hasProhibitedRichTextChars(trimmed)) return false
-  if (RAW_HTML_TAG_RE.test(trimmed)) return false
   return true
 }
 
@@ -184,9 +182,11 @@ function validateClaimsProjection(
       if (sourceCount !== 0 || !isPlainRecord(entry.t1Attribution)) return { ok: false }
       const locator = entry.t1Attribution.canonicalLocator
       const attrLabel = entry.t1Attribution.attributionLabel
-      if (typeof locator !== 'string' || !validateLearnLink(locator, { forbiddenOrigins }).ok) return { ok: false }
+      if (typeof locator !== 'string') return { ok: false }
+      const linkCheck = validateLearnLink(locator, { forbiddenOrigins })
+      if (!linkCheck.ok) return { ok: false }
       if (!isSafeLabelText(attrLabel, 200)) return { ok: false }
-      t1Attribution = { canonicalLocator: locator, attributionLabel: attrLabel.trim() }
+      t1Attribution = { canonicalLocator: linkCheck.url, attributionLabel: attrLabel.trim() }
     }
     else {
       if (sourceCount !== 0 || entry.t1Attribution !== null) return { ok: false }
@@ -224,6 +224,10 @@ const validation = computed<ClientValidationOutcome>(() => {
     ) {
       return { ok: false, failureCode: 'invalid_claim_orders' }
     }
+  }
+
+  if (props.citationLabels !== undefined && !isPlainRecord(props.citationLabels)) {
+    return { ok: false, failureCode: 'invalid_claim_projection' }
   }
 
   const richResult = validateLearnRichContent(props.body, {
@@ -265,7 +269,7 @@ const validation = computed<ClientValidationOutcome>(() => {
       // T2 illustrative synthesis carries no accepted source or fetched attribution row.
       if (claim.provenanceTier === 'T2_illustrative_synthesis') continue
 
-      const overrideLabel = props.citationLabels && Object.hasOwn(props.citationLabels, claimOrder)
+      const overrideLabel = isPlainRecord(props.citationLabels) && Object.hasOwn(props.citationLabels, claimOrder)
         ? props.citationLabels[claimOrder]
         : undefined
       if (overrideLabel !== undefined && !isSafeLabelText(overrideLabel, 200)) {
@@ -333,11 +337,17 @@ async function renderDiagramsForGeneration(
     if (segment.kind !== 'mermaid') continue
     if (generation !== renderGeneration) return
 
-    const result = await renderLearnMermaid({
-      source: segment.source,
-      description: segment.description,
-      isCurrent: () => generation === renderGeneration,
-    })
+    let result: Awaited<ReturnType<typeof renderLearnMermaid>>
+    try {
+      result = await renderLearnMermaid({
+        source: segment.source,
+        description: segment.description,
+        isCurrent: () => generation === renderGeneration,
+      })
+    }
+    catch {
+      result = { ok: false, code: 'mermaid_render_failed' }
+    }
 
     if (generation !== renderGeneration) return
 
@@ -837,7 +847,7 @@ defineExpose({
                 <!-- eslint-enable vue/no-v-html -->
               </div>
               <details class="group mt-2" data-testid="learn-rich-mermaid-text-toggle">
-                <summary class="inline-flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-lg text-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background">
+                <summary class="inline-flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-lg text-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background [&::-webkit-details-marker]:hidden">
                   <ChevronRight class="h-4 w-4 shrink-0 text-muted-foreground group-open:rotate-90" aria-hidden="true" />
                   <span>Text version of this diagram</span>
                 </summary>

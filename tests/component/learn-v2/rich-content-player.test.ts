@@ -316,7 +316,7 @@ describe('Learn RichContent player and static Mermaid boundary (D13)', () => {
     }
   })
 
-  it.each([
+  it.each<readonly [string, string | (() => string)]>([
     ['raw script tag', '<script>alert("CANARY_XSS")</script>'],
     ['raw img onerror', '<img src="x" onerror="alert(1)"> CANARY_IMG'],
     ['raw svg', '<svg onload="alert(1)"><text>CANARY_SVG</text></svg>'],
@@ -342,15 +342,16 @@ describe('Learn RichContent player and static Mermaid boundary (D13)', () => {
     ['dot-relative url', '[CANARY_DOT](./secret)'],
     ['protocol-relative url', '[CANARY_PROTO](//example.org/path)'],
     ['fragment url', '[CANARY_HASH](#section)'],
-    ['current app origin url', '[CANARY_ORIGIN](http://localhost:3000/app/learn)'],
-    ['configured siteUrl origin', '[CANARY_SITEURL](http://127.0.0.1:9/app)'],
+    ['current app origin url', () => `[CANARY_ORIGIN](${new URL('/app/learn', window.location.origin).href})`],
+    ['configured siteUrl origin', () => `[CANARY_SITEURL](${new URL('/app', String(useRuntimeConfig().public.siteUrl)).href})`],
     ['credentialed url', '[CANARY_CRED](https://user:pass@example.org/x)'],
     ['control-encoded url', '[CANARY_CTRL](https://example.org/%0a)'],
     ['malformed percent url', '[CANARY_PCT](https://example.org/%zz)'],
     ['reference-style link def', '[ref]: https://example.org\nCANARY_REF'],
-  ])('rejects malicious Markdown/URL case (%s) with approved unavailable state and zero canary leak', async (_label, source) => {
+  ])('rejects malicious Markdown/URL case (%s) with approved unavailable state and zero canary leak', async (_label, sourceOrFactory) => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('must not fetch'))
     try {
+      const source = typeof sourceOrFactory === 'function' ? sourceOrFactory() : sourceOrFactory
       const body = {
         version: LEARN_RICH_CONTENT_VERSION,
         segments: [{ kind: 'markdown', source, claimOrders: [] }],
@@ -478,6 +479,7 @@ describe('Learn RichContent player and static Mermaid boundary (D13)', () => {
       startOnLoad: false,
       securityLevel: 'strict',
       htmlLabels: false,
+      arrowMarkerAbsolute: false,
       suppressErrorRendering: true,
       maxTextSize: LEARN_RICH_CONTENT_LIMITS.maxMermaidSourceCodeUnits,
       maxEdges: LEARN_RICH_CONTENT_LIMITS.maxMermaidEdges,
@@ -491,6 +493,7 @@ describe('Learn RichContent player and static Mermaid boundary (D13)', () => {
       'suppressErrorRendering',
       'maxEdges',
       'htmlLabels',
+      'arrowMarkerAbsolute',
       'flowchart',
       'sequence',
     ]))
@@ -577,6 +580,56 @@ describe('Learn RichContent player and static Mermaid boundary (D13)', () => {
       load: () => Promise.reject(new Error('chunk load failed') as unknown as MermaidModule),
     })
     expect(importFail).toEqual({ ok: false, code: 'mermaid_import_failed' })
+
+    // Case 4: mermaid.initialize throws on first diagram -> fails closed without stalling second diagram
+    const twoDiagramBody: LearnRichContentBody = {
+      version: LEARN_RICH_CONTENT_VERSION,
+      segments: [
+        {
+          kind: 'mermaid',
+          source: 'flowchart LR\n  A[First] --> B[Step]',
+          description: 'First diagram fallback text.',
+          claimOrders: [0],
+        },
+        {
+          kind: 'mermaid',
+          source: 'flowchart LR\n  C[Second] --> D[Step]',
+          description: 'Second diagram fallback text.',
+          claimOrders: [0],
+        },
+      ],
+    }
+
+    mermaidInitialize.mockImplementationOnce(() => {
+      throw new Error('INIT_EXPLODED <b>raw</b>')
+    })
+    const initFailDirect = await renderLearnMermaid({
+      source: 'flowchart LR\n  A --> B',
+      description: 'A connects to B.',
+    })
+    expect(initFailDirect).toEqual({ ok: false, code: 'mermaid_render_failed' })
+    expect(document.querySelector('[data-learn-mermaid-staging]')).toBeNull()
+
+    mermaidInitialize.mockImplementationOnce(() => {
+      throw new Error('INIT_FIRST_FAILED')
+    })
+    mermaidRender.mockClear()
+    const twoWrapper = await mountSuspended(RichContent, {
+      props: { body: twoDiagramBody, claims, surfaceId: 'surf_two_diag' },
+    })
+    wrappers.push(twoWrapper)
+
+    await vi.waitFor(() => expect(mermaidRender).toHaveBeenCalledTimes(1))
+    expect(mermaidRender).toHaveBeenCalledWith(
+      expect.stringMatching(/^learn-mermaid-\d+$/),
+      'flowchart LR\n  C[Second] --> D[Step]',
+      expect.any(HTMLElement),
+    )
+    const twoReports = twoWrapper.emitted('delivery-change') as Array<[LearnRichDeliveryReport]>
+    expect(twoReports.at(-1)![0].failureCodes).toContain('mermaid_render_failed')
+    expect(twoWrapper.find('[data-learn-rich-segment="0"] [data-testid="learn-rich-mermaid-fallback"]').text()).toContain('First diagram fallback text.')
+    expect(twoWrapper.text()).not.toContain('INIT_FIRST_FAILED')
+    expect(document.querySelector('[data-learn-mermaid-staging]')).toBeNull()
   })
 
   it('discards stale async Mermaid completions after revision change and after unmount', async () => {
@@ -732,6 +785,62 @@ describe('Learn RichContent player and static Mermaid boundary (D13)', () => {
     expect(t2Wrapper.text()).toContain('billiard balls')
     expect(t2Wrapper.find('[data-testid="learn-rich-sources"]').exists()).toBe(false)
     expect(t2Wrapper.findAll('button[data-claim-order]')).toHaveLength(0)
+  })
+
+  it('allows angle brackets in claims/labels as inert text, rejects malformed citationLabels, and canonicalizes t1Attribution locators', async () => {
+    const body: LearnRichContentBody = {
+      version: LEARN_RICH_CONTENT_VERSION,
+      segments: [
+        { kind: 'markdown', source: 'Generic arrays and inequalities are valid domain claims.', claimOrders: [0, 1] },
+      ],
+    }
+    const claims: LearnRichCitationClaim[] = [
+      makeT0Claim(0, 'Array<T> enforces element type safety.'),
+      {
+        order: 1,
+        claim: 'When x<y, supply exceeds demand.',
+        provenanceTier: 'T1_fetched_attributed',
+        sourceCount: 0,
+        t1Attribution: {
+          canonicalLocator: 'HTTPS://Example.ORG:443/notes/lesson?a=1',
+          attributionLabel: 'Econ notes (x<y)',
+        },
+      },
+    ]
+
+    const wrapper = await mountSuspended(RichContent, {
+      props: { body, claims, surfaceId: 'surf_angle_brackets' },
+    })
+    wrappers.push(wrapper)
+
+    expect(wrapper.find('[data-testid="learn-rich-unavailable"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="learn-rich-source-0"]').text()).toContain('Array<T> enforces element type safety.')
+    expect(wrapper.find('[data-testid="learn-rich-source-0"]').attributes('aria-label')).toBe('Source 1: Array<T> enforces element type safety.')
+    expect(wrapper.find('[data-testid="learn-rich-source-1"]').text()).toContain('Econ notes (x<y)')
+    expect(wrapper.find('t').exists()).toBe(false)
+
+    // Clicking T1 source emits canonicalized URL rather than raw uppercase/default-port input
+    await wrapper.find('[data-testid="learn-rich-source-1"]').trigger('click')
+    const selected = (wrapper.emitted('citation-select') as Array<[LearnRichCitationSelectPayload]>)[0]![0]
+    expect(selected.claim.t1Attribution).toEqual({
+      canonicalLocator: 'https://example.org/notes/lesson?a=1',
+      attributionLabel: 'Econ notes (x<y)',
+    })
+
+    // Non-record citationLabels must fail closed without leaking content
+    for (const badLabels of ['abc', ['label'], 42]) {
+      const badWrapper = await mountSuspended(RichContent, {
+        props: {
+          body,
+          claims,
+          citationLabels: badLabels as unknown as Record<number, string>,
+        },
+      })
+      wrappers.push(badWrapper)
+      expect(badWrapper.find('[data-testid="learn-rich-unavailable"]').exists()).toBe(true)
+      expect(badWrapper.find('[data-testid="learn-rich-unavailable"]').attributes('data-failure-code')).toBe('invalid_claim_projection')
+      expect(badWrapper.text()).not.toContain('Generic arrays')
+    }
   })
 
   it('supports deterministic plain-text fallback mode while preserving exact segment citations and epoch attribution', async () => {

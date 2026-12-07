@@ -145,12 +145,16 @@ export function getLearnRichRendererMetadata() {
 }
 
 const SVG_NAMESPACE = 'http://www.w3.org/2000/svg'
+const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml'
 const RAW_HTML_TAG_RE = /<[a-zA-Z!/?]/
 const PREFIX_RE = /^[a-z][a-z0-9_-]{0,63}$/i
 const ACTOR_FIGURE_ID_RE = /^actor-man-(?:torso|arms)\d+$/
 const SAFE_ATTR_VALUE_RE = /^[\d\s.,()+eEa-zA-Z%-]*$/
 const UNSAFE_ATTR_VALUE_RE = /\burl\s*\(|https?:|data:|javascript:|vbscript:|file:|blob:|@import|expression\s*\(/i
 const UNSAFE_STYLE_VALUE_RE = /\burl\s*\(|https?:|data:|javascript:|vbscript:|file:|blob:|@import|expression\s*\(/i
+const UNSAFE_STYLE_TEXT_RE = /@import|expression\s*\(|https?:|data:|javascript:|vbscript:|file:|blob:/i
+const CSS_URL_CALL_RE = /\burl\s*\(/gi
+const SAFE_CSS_FRAGMENT_URL_RE = /^\s*(?:"#[A-Za-z0-9_.:-]+"|'#[A-Za-z0-9_.:-]+'|#[A-Za-z0-9_.:-]+)\s*\)/
 
 const ALLOWED_SVG_TAGS = [
   'svg',
@@ -280,6 +284,28 @@ const PERMITTED_STRIPPED_ELEMENTS = new Set([
   'stop',
 ])
 
+const STRIPPED_CONTAINER_ELEMENTS = new Set([
+  'filter',
+  'linearGradient',
+  'radialGradient',
+])
+
+const FORBIDDEN_STRIPPED_DESCENDANT_TAGS = new Set([
+  'script',
+  'foreignobject',
+  'iframe',
+  'object',
+  'embed',
+  'image',
+  'feimage',
+  'use',
+  'a',
+  'animate',
+  'animatemotion',
+  'animatetransform',
+  'set',
+])
+
 const FORBIDDEN_STRIPPED_ATTR_NAMES = new Set([
   'href',
   'xlink:href',
@@ -319,6 +345,7 @@ const LOCKED_SECURE_KEYS = [
   'suppressErrorRendering',
   'maxEdges',
   'htmlLabels',
+  'arrowMarkerAbsolute',
   'flowchart',
   'sequence',
   'themeCSS',
@@ -328,6 +355,18 @@ const LOCKED_SECURE_KEYS = [
   'look',
   'layout',
 ] as const
+
+function hasUnsafeStyleText(cssText: string): boolean {
+  if (UNSAFE_STYLE_TEXT_RE.test(cssText)) return true
+  CSS_URL_CALL_RE.lastIndex = 0
+  for (let match = CSS_URL_CALL_RE.exec(cssText); match; match = CSS_URL_CALL_RE.exec(cssText)) {
+    const rest = cssText.slice(match.index + match[0].length)
+    if (!SAFE_CSS_FRAGMENT_URL_RE.test(rest)) {
+      return true
+    }
+  }
+  return false
+}
 
 let cachedMermaidPromise: Promise<MermaidModule> | null = null
 let renderQueue: Promise<unknown> = Promise.resolve()
@@ -340,6 +379,18 @@ function isSafeAccessibleText(value: unknown, maxCodeUnits: number): value is st
   if (hasUnpairedUtf16Surrogate(trimmed) || hasProhibitedRichTextChars(trimmed)) return false
   if (RAW_HTML_TAG_RE.test(trimmed)) return false
   return true
+}
+
+function isSyntheticPurifierBodyWrapper(
+  item: ReturnType<typeof createDOMPurify>['removed'][number],
+): boolean {
+  return (
+    'element' in item
+    && item.element instanceof Element
+    && item.element.localName === 'body'
+    && item.element.namespaceURI === HTML_NAMESPACE
+    && item.element.parentElement === null
+  )
 }
 
 function utf8ByteLength(value: string): number {
@@ -431,7 +482,19 @@ export function sanitizeLearnMermaidSvg(
 
   for (const removedItem of purifier.removed) {
     if ('element' in removedItem && removedItem.element instanceof Element) {
-      if (!PERMITTED_STRIPPED_ELEMENTS.has(removedItem.element.localName)) {
+      const tagName = removedItem.element.localName
+      if (!PERMITTED_STRIPPED_ELEMENTS.has(tagName)) {
+        return { ok: false, code: 'svg_unsafe_structure' }
+      }
+      if (tagName === 'style' && hasUnsafeStyleText(removedItem.element.textContent ?? '')) {
+        return { ok: false, code: 'svg_unsafe_attribute' }
+      }
+      if (
+        STRIPPED_CONTAINER_ELEMENTS.has(tagName)
+        && Array.from(removedItem.element.querySelectorAll('*')).some(
+          desc => FORBIDDEN_STRIPPED_DESCENDANT_TAGS.has(desc.localName.toLowerCase()),
+        )
+      ) {
         return { ok: false, code: 'svg_unsafe_structure' }
       }
     }
@@ -628,7 +691,9 @@ export function sanitizeLearnMermaidSvg(
     return { ok: false, code: 'svg_sanitize_failed' }
   }
 
-  if (!finalSvg || !finalSvg.trim()) {
+  const hasUnexpectedFinalRemoval = purifier.removed.length > 1
+    || (purifier.removed.length === 1 && !isSyntheticPurifierBodyWrapper(purifier.removed[0]!))
+  if (hasUnexpectedFinalRemoval || !finalSvg || !finalSvg.trim()) {
     return { ok: false, code: 'svg_sanitize_failed' }
   }
   if (utf8ByteLength(finalSvg) > LEARN_MERMAID_MAX_SVG_BYTES) {
@@ -685,60 +750,68 @@ export function renderLearnMermaid(input: RenderLearnMermaidInput): Promise<Rend
       return { ok: false, code: 'stale_render' }
     }
 
-    const mermaid = module.default
-    const existingSecure = [
-      ...(mermaid.mermaidAPI?.defaultConfig?.secure ?? []),
-      ...(mermaid.mermaidAPI?.getConfig?.()?.secure ?? []),
-    ]
-    const secure = [...new Set([...existingSecure, ...LOCKED_SECURE_KEYS])]
-
-    mermaid.initialize({
-      startOnLoad: false,
-      securityLevel: 'strict',
-      htmlLabels: false,
-      suppressErrorRendering: true,
-      maxTextSize: LEARN_RICH_CONTENT_LIMITS.maxMermaidSourceCodeUnits,
-      maxEdges: LEARN_RICH_CONTENT_LIMITS.maxMermaidEdges,
-      layout: 'dagre',
-      look: 'classic',
-      theme: 'base',
-      flowchart: {
-        htmlLabels: false,
-        useMaxWidth: false,
-        wrappingWidth: 200,
-      },
-      sequence: {
-        useMaxWidth: false,
-        diagramMarginX: 16,
-        diagramMarginY: 16,
-      },
-      secure,
-    })
-
     const prefix = `learn-mermaid-${++renderSequence}`
-    const staging = document.createElement('div')
-    staging.setAttribute('aria-hidden', 'true')
-    staging.dataset.learnMermaidStaging = prefix
-    Object.assign(staging.style, {
-      position: 'fixed',
-      left: '-100000px',
-      top: '0',
-      visibility: 'hidden',
-      pointerEvents: 'none',
-    })
-    document.body.append(staging)
-
+    let staging: HTMLDivElement | null = null
     let rawSvg: string
     try {
+      const mermaid = module?.default
+      if (!mermaid || typeof mermaid.initialize !== 'function' || typeof mermaid.render !== 'function') {
+        return { ok: false, code: 'mermaid_render_failed' }
+      }
+      const existingSecure = [
+        ...(mermaid.mermaidAPI?.defaultConfig?.secure ?? []),
+        ...(mermaid.mermaidAPI?.getConfig?.()?.secure ?? []),
+      ]
+      const secure = [...new Set([...existingSecure, ...LOCKED_SECURE_KEYS])]
+
+      mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: 'strict',
+        htmlLabels: false,
+        arrowMarkerAbsolute: false,
+        suppressErrorRendering: true,
+        maxTextSize: LEARN_RICH_CONTENT_LIMITS.maxMermaidSourceCodeUnits,
+        maxEdges: LEARN_RICH_CONTENT_LIMITS.maxMermaidEdges,
+        layout: 'dagre',
+        look: 'classic',
+        theme: 'base',
+        flowchart: {
+          htmlLabels: false,
+          useMaxWidth: false,
+          wrappingWidth: 200,
+        },
+        sequence: {
+          useMaxWidth: false,
+          diagramMarginX: 16,
+          diagramMarginY: 16,
+        },
+        secure,
+      })
+
+      staging = document.createElement('div')
+      staging.setAttribute('aria-hidden', 'true')
+      staging.dataset.learnMermaidStaging = prefix
+      Object.assign(staging.style, {
+        position: 'fixed',
+        left: '-100000px',
+        top: '0',
+        visibility: 'hidden',
+        pointerEvents: 'none',
+      })
+      document.body.append(staging)
+
       const rendered = await mermaid.render(prefix, validated.value.source, staging)
       // Explicitly never call rendered.bindFunctions so diagrams remain strictly passive.
+      if (typeof rendered?.svg !== 'string') {
+        return { ok: false, code: 'mermaid_render_failed' }
+      }
       rawSvg = rendered.svg
     }
     catch {
       return { ok: false, code: 'mermaid_render_failed' }
     }
     finally {
-      staging.remove()
+      staging?.remove()
       // Remove any stray error containers Mermaid may attach directly to document.body.
       document.getElementById(prefix)?.remove()
       document.getElementById(`d${prefix}`)?.remove()
