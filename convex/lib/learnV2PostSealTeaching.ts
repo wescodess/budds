@@ -1,5 +1,12 @@
 import { releaseLearnPlanPin } from './learnV2PlanPins'
 import { getLiveFolder } from './folderAncestry'
+import { getLearnSession } from './learnV2SessionStates'
+import { isPhaseDProgressionEnabled } from './learnV2RevisionReplacement'
+import {
+  evaluateSessionAdmissionForOwner,
+  isAdmittedSessionContinuationValid,
+  readSessionPrerequisiteReadiness,
+} from './learnV2PrerequisiteReadiness'
 import { z } from 'zod'
 import { ConvexError } from 'convex/values'
 import { hasStoredPilotScope, withStoredPilotMembership } from './learnV2PilotBoundary'
@@ -563,6 +570,74 @@ async function instructionalContent(ctx: ReadCtx, userId: string, authority: Aut
   return publications[0]!._id
 }
 
+async function assertPostSealPrerequisiteAdmission(
+  ctx: ReadCtx,
+  userId: string,
+  authority: Authority,
+): Promise<void> {
+  const row = authority.row
+  if (row.purpose.kind !== 'measurement_cold' && row.purpose.kind !== 'measurement_delayed') return
+  const surface = row.contextPins.kind === 'session' && row.contextPins.canvas ? 'canvas' as const : 'today' as const
+  if (!isPhaseDProgressionEnabled(surface)) return
+
+  const contentId = await instructionalContent(ctx, userId, authority)
+  const content = await ctx.db.get(contentId)
+  if (!content || content.userId !== userId) deny('unavailable')
+  const session = await getLearnSession(ctx, content.studySessionId)
+  if (!session || session.userId !== userId) deny('unavailable')
+
+  const planRev = await ctx.db.get(session.studyPlanRevisionId)
+  const stablePlan = planRev ? await ctx.db.get(planRev.studyPlanId) : null
+  const learningVoid = await ctx.db.get(row.learningVoidId)
+  const blueprint = await ctx.db.get(row.blueprintRevisionId)
+  const objective = await ctx.db.get(row.objectiveId)
+  if (
+    !planRev || !stablePlan || !learningVoid || !blueprint || !objective
+    || planRev.userId !== userId || stablePlan.userId !== userId
+    || learningVoid.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
+  ) {
+    deny('unavailable')
+  }
+
+  if (session.status === 'in_progress') {
+    const valid = await isAdmittedSessionContinuationValid(ctx, userId, {
+      learningVoid,
+      blueprintRevision: blueprint,
+      studyPlan: stablePlan,
+      studyPlanRevision: planRev,
+      studySession: session,
+      sessionContent: content,
+    })
+    if (!valid) deny('unavailable')
+    return
+  }
+
+  if (session.status === 'ready') {
+    const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+      flow: surface,
+      learningVoid,
+      blueprintRevision: blueprint,
+      studyPlan: stablePlan,
+      studyPlanRevision: planRev,
+      studySession: session,
+      primaryObjective: objective,
+      sessionContent: content,
+      expectedTeachingExecutionRef: row.teachingExecutionRef,
+    })
+    if (admission.status !== 'ready') deny('unavailable')
+    return
+  }
+
+  const readiness = await readSessionPrerequisiteReadiness(ctx, userId, {
+    studySessionId: session._id,
+    learningVoidId: learningVoid._id,
+    blueprintRevisionId: blueprint._id,
+    primaryObjectiveId: objective._id,
+    expectedTeachingExecutionRef: row.teachingExecutionRef,
+  })
+  if (readiness.readiness.status !== 'ready') deny('unavailable')
+}
+
 async function instructionalBlock(ctx: ReadCtx, userId: string, authority: Authority, contentId: Id<'sessionContent'>, kind: 'explanation' | 'worked_example' | 'faded_example') {
   const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
     q.eq('userId', userId).eq('sessionContentId', contentId)).take(17)
@@ -641,6 +716,7 @@ export async function preparePostSealPracticeForOwner(
   let writing = false
   try {
     const authority = await checkAuthority(ctx, userId, id, undefined, teachingGuard)
+    await assertPostSealPrerequisiteAdmission(ctx, userId, authority)
     const previous = await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId_and_submissionId', q =>
       q.eq('userId', userId).eq('submissionId', authority.response._id)).take(2)
     assertCohortMatch(authority.row.teachingExecutionRef, previous, Boolean(authority.teachingRef))
@@ -718,6 +794,7 @@ export async function publishPostSealTeachingForOwner(
   let writing = false
   try {
     const authority = await checkAuthority(ctx, userId, id, undefined, teachingGuard)
+    await assertPostSealPrerequisiteAdmission(ctx, userId, authority)
     if (!authority.context.validScore || !authority.context.capabilities.canReadFeedback) deny('unavailable')
     const rows = await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
       q.eq('userId', userId).eq('submissionId', authority.response._id)).take(2)
@@ -765,6 +842,7 @@ export async function readPostSealTeachingForOwner(
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailableLearnPostSealTeaching('disabled')
   try {
     const authority = await checkAuthority(ctx, userId, id, undefined, teachingGuard)
+    await assertPostSealPrerequisiteAdmission(ctx, userId, authority)
     const source = await readCurrentTeachingSource(ctx, userId, authority)
     let disclosed: TeachingPayload | null = null
     if (source?.content.status === 'available') {
@@ -893,6 +971,7 @@ export async function authorizePostSealPracticeForOwner(
   let writing = false
   try {
     const authority = await checkAuthority(ctx, userId, request.assessmentOpportunityId, undefined, teachingGuard)
+    await assertPostSealPrerequisiteAdmission(ctx, userId, authority)
     const practice = await practiceAuthority(ctx, userId, authority)
     const { binding, slot } = practice
     if (!authority.context.capabilities.canTeachSeparateCase || slot._id !== request.target.responseSlotId

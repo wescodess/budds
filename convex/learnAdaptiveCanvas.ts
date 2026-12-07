@@ -84,6 +84,7 @@ import {
   isAdmittedSessionContinuationValid,
   persistAdmittedSessionFacts,
   resolveEffectiveSessionDurationMinutes,
+  type SessionAdmissionEvaluation,
 } from './lib/learnV2PrerequisiteReadiness'
 import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
 
@@ -433,15 +434,7 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
       || cold.contextPins.studySessionId === session._id || !checkContent
       || (HAS_APPROVED_LEARN_TEACHING_EPOCHS && !isLegacyTeachingAllowed([cold.teachingExecutionRef, checkContent.teachingExecutionRef], { surface: 'canvas' }))
       || !await canvasInstructionMatches(ctx, userId, cold, checkContent, session, content)) return canvasUnavailable('pins_mismatch')
-    if (cold.contextPins.studyPlanRevisionId === session.studyPlanRevisionId && cold.phase !== 'reconciliation_required' && !pilotTeaching) {
-      const teaching = await readPostSealTeachingForOwner(ctx, userId, cold._id)
-      if (teaching.status !== 'available') return canvasUnavailable(teaching.reasonCode)
-    } else {
-      const reason = await postSealApplicationAdmissionForOwner(ctx, userId, cold._id, content._id)
-      if (reason) return canvasUnavailable(reason)
-    }
-    if (['cancelled', 'abandoned', 'invalid'].includes(cold.phase)) return canvasUnavailable('disclosure_unknown')
-    let admittedSnapshotId: Id<'learnReadinessSnapshots'> | undefined
+    let admittedCanvasEvaluation: Extract<SessionAdmissionEvaluation, { status: 'ready' }> | null = null
     if (phaseDCanvasEnabled) {
       const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
         flow: 'canvas',
@@ -456,6 +449,18 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
         now,
       })
       if (admission.status === 'blocked') return canvasAdmissionBlocked(admission.block)
+      admittedCanvasEvaluation = admission
+    }
+    if (cold.contextPins.studyPlanRevisionId === session.studyPlanRevisionId && cold.phase !== 'reconciliation_required' && !pilotTeaching) {
+      const teaching = await readPostSealTeachingForOwner(ctx, userId, cold._id)
+      if (teaching.status !== 'available') return canvasUnavailable(teaching.reasonCode)
+    } else {
+      const reason = await postSealApplicationAdmissionForOwner(ctx, userId, cold._id, content._id)
+      if (reason) return canvasUnavailable(reason)
+    }
+    if (['cancelled', 'abandoned', 'invalid'].includes(cold.phase)) return canvasUnavailable('disclosure_unknown')
+    let admittedSnapshotId: Id<'learnReadinessSnapshots'> | undefined
+    if (admittedCanvasEvaluation) {
       const persisted = await persistAdmittedSessionFacts(ctx, userId, {
         learningVoid,
         blueprintRevision: blueprint,
@@ -463,9 +468,9 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
         studyPlanRevisionId: revision._id,
         studySession: session,
         sessionContent: content,
-        graphDigest: admission.graphDigest,
-        observedAncestors: admission.observedAncestors,
-        sourceSnapshotIds: admission.sourceSnapshotIds,
+        graphDigest: admittedCanvasEvaluation.graphDigest,
+        observedAncestors: admittedCanvasEvaluation.observedAncestors,
+        sourceSnapshotIds: admittedCanvasEvaluation.sourceSnapshotIds,
         ...(session.teachingExecutionRef ? { teachingEpochPin: session.teachingExecutionRef } : {}),
         now,
       })
@@ -799,31 +804,54 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
   const attachment = await canvasAssessmentAttachmentScope(ctx, userId, args.studySessionId)
   if (!attachment.ok) return unavailable(attachment.reasonCode)
   const { session, opportunity, content, learningVoid, item, responseSpec, claims, evidenceReferences, admittedThreadId } = attachment
+  let admittedCanvasReady: {
+    admission: Extract<SessionAdmissionEvaluation, { status: 'ready' }>
+    planRev: Doc<'studyPlanRevisions'>
+    stablePlan: Doc<'studyPlans'>
+    blueprint: Doc<'learnBlueprintRevisions'>
+  } | null = null
   if (
     isPhaseDProgressionEnabled('canvas')
     && opportunity.purpose.kind === 'independent_application'
-    && session.status === 'ready'
   ) {
     const planRev = await ctx.db.get(session.studyPlanRevisionId)
     const stablePlan = planRev ? await ctx.db.get(planRev.studyPlanId) : null
     const blueprint = planRev?.blueprintRevisionId ? await ctx.db.get(planRev.blueprintRevisionId) : null
-    const objective = await ctx.db.get(session.primaryObjectiveId)
-    if (!planRev || !stablePlan || !blueprint || !objective
-      || planRev.userId !== userId || stablePlan.userId !== userId || blueprint.userId !== userId || objective.userId !== userId) {
+    if (!planRev || !stablePlan || !blueprint
+      || planRev.userId !== userId || stablePlan.userId !== userId || blueprint.userId !== userId) {
       return unavailable('session_unavailable')
     }
-    const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
-      flow: 'canvas',
-      learningVoid,
-      blueprintRevision: blueprint,
-      studyPlan: stablePlan,
-      studyPlanRevision: planRev,
-      studySession: session,
-      primaryObjective: objective,
-      sessionContent: content,
-      expectedTeachingExecutionRef: session.teachingExecutionRef,
-    })
-    if (admission.status === 'blocked') return canvasAdmissionBlocked(admission.block)
+    if (session.status === 'ready') {
+      const objective = await ctx.db.get(session.primaryObjectiveId)
+      if (!objective || objective.userId !== userId) {
+        return unavailable('session_unavailable')
+      }
+      const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+        flow: 'canvas',
+        learningVoid,
+        blueprintRevision: blueprint,
+        studyPlan: stablePlan,
+        studyPlanRevision: planRev,
+        studySession: session,
+        primaryObjective: objective,
+        sessionContent: content,
+        expectedTeachingExecutionRef: session.teachingExecutionRef,
+      })
+      if (admission.status === 'blocked') return canvasAdmissionBlocked(admission.block)
+      admittedCanvasReady = { admission, planRev, stablePlan, blueprint }
+    }
+    else if (session.status === 'in_progress') {
+      if (!await isAdmittedSessionContinuationValid(ctx, userId, {
+        learningVoid,
+        blueprintRevision: blueprint,
+        studyPlan: stablePlan,
+        studyPlanRevision: planRev,
+        studySession: session,
+        sessionContent: content,
+      })) {
+        return unavailable('evidence_unavailable')
+      }
+    }
   }
   const separation = opportunity.assignmentId ? await pilotCheckSeparationStatus(ctx, userId, opportunity) : 'available'
   if (separation === 'incomplete') return unavailable(SEPARATION_VERIFICATION_INCOMPLETE)
@@ -867,8 +895,26 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
       const plan = await composeAdaptiveActivityPlan({ ...storedPlan(scope.activity), replacesActivityId: undefined, primitiveSequence: [],
         assessmentReference: { ...reference, deliveryGrantId: receipt.deliveryGrantId } })
       await ctx.db.patch(scope.activity._id, { canonicalInputSnapshot: plan.canonicalInputSnapshot, inputDigest: plan.inputDigest, status: 'started', updatedAt: Date.now() })
+      let admittedSnapshotId: Id<'learnReadinessSnapshots'> | undefined
+      if (admittedCanvasReady && session.status === 'ready') {
+        const persisted = await persistAdmittedSessionFacts(ctx, userId, {
+          learningVoid,
+          blueprintRevision: admittedCanvasReady.blueprint,
+          studyPlanId: admittedCanvasReady.stablePlan._id,
+          studyPlanRevisionId: admittedCanvasReady.planRev._id,
+          studySession: session,
+          sessionContent: content,
+          graphDigest: admittedCanvasReady.admission.graphDigest,
+          observedAncestors: admittedCanvasReady.admission.observedAncestors,
+          sourceSnapshotIds: admittedCanvasReady.admission.sourceSnapshotIds,
+          ...(session.teachingExecutionRef ? { teachingEpochPin: session.teachingExecutionRef } : {}),
+          now: Date.now(),
+        })
+        admittedSnapshotId = persisted.snapshotId
+      }
       await advanceLearnSessionBinding(ctx, session, {
         status: 'in_progress', startedSessionContentId: content._id, startedSessionContentRevision: content.revision,
+        ...(admittedSnapshotId ? { readinessSnapshotId: admittedSnapshotId } : {}),
       }, [opportunity])
     }
     const delivery = await readLearnAssessmentForOwner(ctx, userId, opportunity._id, 'canvas')
@@ -932,8 +978,26 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
     return unavailable(receipt.status === 'unavailable' ? receipt.reasonCodes[0] ?? 'canvas_not_admitted' : 'disabled')
   }
   if (session.status === 'ready') {
+    let admittedSnapshotId: Id<'learnReadinessSnapshots'> | undefined
+    if (admittedCanvasReady) {
+      const persisted = await persistAdmittedSessionFacts(ctx, userId, {
+        learningVoid,
+        blueprintRevision: admittedCanvasReady.blueprint,
+        studyPlanId: admittedCanvasReady.stablePlan._id,
+        studyPlanRevisionId: admittedCanvasReady.planRev._id,
+        studySession: session,
+        sessionContent: content,
+        graphDigest: admittedCanvasReady.admission.graphDigest,
+        observedAncestors: admittedCanvasReady.admission.observedAncestors,
+        sourceSnapshotIds: admittedCanvasReady.admission.sourceSnapshotIds,
+        ...(session.teachingExecutionRef ? { teachingEpochPin: session.teachingExecutionRef } : {}),
+        now,
+      })
+      admittedSnapshotId = persisted.snapshotId
+    }
     await advanceLearnSessionBinding(ctx, session, {
       status: 'in_progress', startedSessionContentId: content._id, startedSessionContentRevision: content.revision,
+      ...(admittedSnapshotId ? { readinessSnapshotId: admittedSnapshotId } : {}),
     }, [{ ...opportunity, contextPins }])
   }
   const sealedPlan = await compose(receipt.deliveryGrantId)
@@ -2002,18 +2066,21 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
   const ungranted = canvasAssessmentUngranted(opportunity)
   const paused = isLearnCanvasAssessmentPaused(thread, opportunity)
   let readinessBlock: LearnSessionAdmissionBlock | undefined
+  let continuationBlocked = false
   if (
     isPhaseDProgressionEnabled('canvas')
     && opportunity.purpose.kind === 'independent_application'
-    && session.status === 'ready'
   ) {
     const planRev = await ctx.db.get(session.studyPlanRevisionId)
     const stablePlan = planRev ? await ctx.db.get(planRev.studyPlanId) : null
     const learningVoid = await ctx.db.get(opportunity.learningVoidId)
     const blueprint = await ctx.db.get(opportunity.blueprintRevisionId)
     const objective = await ctx.db.get(session.primaryObjectiveId)
-    if (planRev && stablePlan && learningVoid && blueprint && objective
-      && planRev.userId === userId && stablePlan.userId === userId && learningVoid.userId === userId && blueprint.userId === userId && objective.userId === userId) {
+    if (!planRev || !stablePlan || !learningVoid || !blueprint || !objective
+      || planRev.userId !== userId || stablePlan.userId !== userId || learningVoid.userId !== userId || blueprint.userId !== userId || objective.userId !== userId) {
+      return null
+    }
+    if (session.status === 'ready') {
       const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
         flow: 'canvas',
         learningVoid,
@@ -2029,21 +2096,34 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
         readinessBlock = admission.block
       }
     }
+    else if (session.status === 'in_progress') {
+      if (!await isAdmittedSessionContinuationValid(ctx, userId, {
+        learningVoid,
+        blueprintRevision: blueprint,
+        studyPlan: stablePlan,
+        studyPlanRevision: planRev,
+        studySession: session,
+        sessionContent: content,
+      })) {
+        continuationBlocked = true
+      }
+    }
   }
-  const assessment: LearnV2AssessmentDelivery | null = allowed && !ungranted && !readinessBlock ? await readLearnAssessmentForOwner(ctx, userId, opportunity._id, 'canvas') : null
-  const startReason = options.includeStartReason && LEARN_MEASUREMENT_CAPABILITIES.responses && ungranted && !paused && !readinessBlock
+  const admissionDenied = readinessBlock !== undefined || continuationBlocked
+  const assessment: LearnV2AssessmentDelivery | null = allowed && !ungranted && !admissionDenied ? await readLearnAssessmentForOwner(ctx, userId, opportunity._id, 'canvas') : null
+  const startReason = options.includeStartReason && LEARN_MEASUREMENT_CAPABILITIES.responses && ungranted && !paused && !admissionDenied
     ? await canvasAssessmentStartReason(ctx, userId, scope).catch(error => {
       if (error instanceof LearnInputValidationError || error instanceof ZodError || error instanceof SyntaxError) return 'disclosure_unknown'
       throw error
     }) : 'not_admitted'
   const awaitingStart = startReason === null
-  const delivered = !readinessBlock && assessment?.status === 'delivered' && assessment.responseSpec.kind === 'bounded_rubric' ? assessment : null
-  const state = options.includeSavedResponse !== false && allowed && !readinessBlock
+  const delivered = !admissionDenied && assessment?.status === 'delivered' && assessment.responseSpec.kind === 'bounded_rubric' ? assessment : null
+  const state = options.includeSavedResponse !== false && allowed && !admissionDenied
     ? await getLearnResponseStateForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id }) : null
   const work = state?.status === 'available' ? state.work : null
   const payload = work?.body.bodyAvailability === 'available' ? work.body.payload : null
   const primitive = delivered ? assessmentPrimitive(delivered.prompt) : null
-  const status = readinessBlock ? 'blocked' as const
+  const status = admissionDenied ? 'blocked' as const
     : paused ? 'paused' as const : !delivered || !primitive?.ok ? 'blocked' as const
       : opportunity.phase === 'test_open' ? 'started' as const
         : opportunity.phase === 'scored_pass' || opportunity.phase === 'scored_fail' ? 'feedback' as const

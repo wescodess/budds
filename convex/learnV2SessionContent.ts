@@ -54,7 +54,7 @@ import { matchesLegacyFingerprint, privacyDigest } from "./lib/learnV2ResponsePr
 import { isTestOnlyMeasurementSession, measurementCanonical, publishInstructionalSessionCases, sessionMeasurementScope, validatedSessionMeasurement } from "./lib/learnV2MeasurementItems";
 import { LEARN_MEASUREMENT_CAPABILITIES } from "../shared/learn-v2-measurement-storage-manifest";
 import { isFrozenTodayCanvasAssignment, todayCanvasChecksEnabled } from "../shared/learn-v2-today-check";
-import { closeUnplayableTodayChecks, prepareTodayLesson, resolveTodayAssessment, resolveTodayLesson, todayAssessmentSummary, type TodayAssessment, type TodayLesson } from './learnV2Today';
+import { closeUnplayableTodayChecks, hasAvailableMeasurementFamily, prepareTodayLesson, resolveTodayAssessment, resolveTodayLesson, todayAssessmentSummary, type TodayAssessment, type TodayLesson } from './learnV2Today';
 import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentForOwner } from './lib/learnV2AssessmentDelivery';
 import { recordLearnMeasurementInstructionForOwner } from './lib/learnV2Measurement';
 import { getLearnResponseStateForOwner } from './lib/learnV2Responses';
@@ -2655,7 +2655,10 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
     const fingerprint = sessionStartFingerprint(args);
     let precheckedPrior: Doc<'learnPlanCommandReceipts'> | null | undefined;
     let admittedEvaluation: Extract<SessionAdmissionEvaluation, { status: 'ready' }> | null = null;
-    if (lesson && !isTestOnlyMeasurementSession(session) && (!phaseDEnabled || resolved?.kind === 'check' || resolved?.kind === 'unprepared')) {
+    const pendingColdCheck = phaseDEnabled && resolved?.kind === 'unprepared'
+      ? await hasAvailableMeasurementFamily(ctx, userId, blueprint._id, session.primaryObjectiveId)
+      : false;
+    if (lesson && !isTestOnlyMeasurementSession(session) && (!phaseDEnabled || resolved?.kind === 'check' || pendingColdCheck)) {
       await closeUnplayableTodayChecks(ctx, userId, lesson);
     }
     if (resolved && resolved.kind !== 'ordinary') {
@@ -2676,7 +2679,43 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
       const timezone = session.timezone ?? plan.timezone ?? 'UTC';
       if (session.scheduledStartAt > now && localDateAt(session.scheduledStartAt, timezone) !== localDateAt(now, timezone)) throw new LearnSessionContentInputError('Study session is not scheduled for today');
       if (session.scheduledEndAt !== undefined && session.scheduledEndAt < now) throw new LearnSessionContentInputError('Study session window has expired');
-      const assessment = lesson?.own.kind === 'unprepared' && resolved.kind !== 'blocked' ? await prepareTodayLesson(ctx, userId, session, args.entryPoint ?? 'today') : resolved;
+      if (phaseDEnabled && resolved.kind === 'unprepared' && !pendingColdCheck) {
+        precheckedPrior = await ctx.db
+          .query("learnPlanCommandReceipts")
+          .withIndex("by_userId_and_idempotencyKey", (q) =>
+            q.eq("userId", userId).eq("idempotencyKey", args.idempotencyKey),
+          )
+          .unique();
+        if (!precheckedPrior) {
+          if (session.status !== 'ready' || session.revision !== args.expectedSessionRevision) {
+            throw new LearnSessionContentInputError("Study session is not ready");
+          }
+          const unpreparedObjective = await ctx.db.get(session.primaryObjectiveId);
+          if (!unpreparedObjective || unpreparedObjective.userId !== userId || unpreparedObjective.blueprintRevisionId !== blueprint._id) {
+            throw new LearnSessionContentInputError("Active Blueprint pointer is unavailable");
+          }
+          const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+            flow: 'today',
+            learningVoid,
+            blueprintRevision: blueprint,
+            studyPlan: stable,
+            studyPlanRevision: plan,
+            studySession: session,
+            primaryObjective: unpreparedObjective,
+            sessionContent: content,
+            expectedTeachingExecutionRef: session.teachingExecutionRef,
+            now,
+          });
+          if (admission.status === 'blocked') return admission.block;
+          admittedEvaluation = admission;
+          if (lesson) {
+            await closeUnplayableTodayChecks(ctx, userId, lesson);
+          }
+        }
+      }
+      const assessment = lesson?.own.kind === 'unprepared' && resolved.kind !== 'blocked' && !precheckedPrior
+        ? await prepareTodayLesson(ctx, userId, session, args.entryPoint ?? 'today')
+        : resolved;
       const receipt = (current: Exclude<TodayAssessment, { kind: 'ordinary' }>, reasonCode?: string,
         deliveryGrant: Awaited<ReturnType<typeof grantLearnAssessmentDeliveryForOwner>> | null = null) => ({ status: 'assessment' as const,
         sessionContentId: content._id, sessionContentRevision: content.revision, assessment: todayAssessmentSummary(current, reasonCode), deliveryGrant });
@@ -2705,7 +2744,7 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
         return receipt(current.kind === 'ordinary' ? assessment : current, undefined, grant);
       }
       if (assessment.kind === 'teach') {
-        if (phaseDEnabled) {
+        if (phaseDEnabled && precheckedPrior === undefined) {
           precheckedPrior = await ctx.db
             .query("learnPlanCommandReceipts")
             .withIndex("by_userId_and_idempotencyKey", (q) =>
@@ -2714,7 +2753,7 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
             .unique();
         }
         if (!precheckedPrior) {
-          if (phaseDEnabled) {
+          if (phaseDEnabled && !admittedEvaluation) {
             if (session.status !== 'ready' || session.revision !== args.expectedSessionRevision) {
               throw new LearnSessionContentInputError("Study session is not ready");
             }
