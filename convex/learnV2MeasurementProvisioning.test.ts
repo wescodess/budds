@@ -9,6 +9,7 @@ import * as provisioningModule from './learnV2MeasurementProvisioning'
 import {
   LEARN_MEASUREMENT_ATTESTATION_CONTRACT_VERSION,
   LEARN_MEASUREMENT_ATTESTATION_MAX_AGE_MS,
+  LEARN_MEASUREMENT_ATTESTATION_OPERATORS,
   LEARN_MEASUREMENT_ATTESTATION_SCAN_LIMIT,
 } from './lib/learnV2MeasurementAttestations'
 import { requireMeasurementCapability } from './lib/learnV2MeasurementItems'
@@ -34,6 +35,8 @@ const NOW = 1_800_000_000_000
 const LEARNER = 'https://auth.example|learner-01'
 const OWNER_OPERATOR = 'https://auth.example|owner-operator'
 const DESIGNATED_OPERATOR = 'https://auth.example|provisioning-operator'
+const DEFAULT_AUTHORIZATION_REF = 'owner-approval.2026-12-03.roster.v1'
+const INITIAL_REGISTERED_OPERATOR_COUNT = LEARN_MEASUREMENT_ATTESTATION_OPERATORS.length
 const EPOCH_V1 = 'baseline.today.epoch.v1'
 const BASIS_V1 = 'learn-v2.prospective-history-basis.v1'
 const WATERMARK_V1 = 'learn-v2.coverage-watermark.v1'
@@ -49,7 +52,7 @@ function makeAuthority(overrides: Partial<{
     contractVersion: LEARN_MEASUREMENT_ATTESTATION_CONTRACT_VERSION,
     operatorPrincipal: DESIGNATED_OPERATOR,
     operatorRole: 'designated_provisioning_operator' as const,
-    authorizationRef: 'owner-approval.2026-12-03.roster.v1',
+    authorizationRef: DEFAULT_AUTHORIZATION_REF,
     attestedAt: Date.now(),
     ...overrides,
   }
@@ -216,9 +219,24 @@ beforeEach(() => {
   vi.useFakeTimers()
   vi.setSystemTime(NOW)
   vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  LEARN_MEASUREMENT_ATTESTATION_OPERATORS.splice(
+    0,
+    LEARN_MEASUREMENT_ATTESTATION_OPERATORS.length,
+    {
+      operatorPrincipal: DESIGNATED_OPERATOR,
+      operatorRole: 'designated_provisioning_operator',
+      authorizationRef: DEFAULT_AUTHORIZATION_REF,
+    },
+    {
+      operatorPrincipal: OWNER_OPERATOR,
+      operatorRole: 'owner_operator',
+      authorizationRef: DEFAULT_AUTHORIZATION_REF,
+    },
+  )
 })
 
 afterEach(() => {
+  LEARN_MEASUREMENT_ATTESTATION_OPERATORS.length = 0
   vi.useRealTimers()
   vi.unstubAllEnvs()
   vi.restoreAllMocks()
@@ -315,6 +333,192 @@ describe('Measurement history attestation visibility & capability defaults (#604
       expect(metrics.documentsRead.used).toBe(0)
       expect(metrics.documentsWritten.used).toBe(0)
       expect(metrics.functionsScheduled.used).toBe(0)
+    }
+  })
+
+  test('default empty operator registry rejects all mutations and spoofed owner_operator self-attestation with zero DB reads', async () => {
+    expect(INITIAL_REGISTERED_OPERATOR_COUNT).toBe(0)
+    const { t, tokenIdentifier } = await setupLearner()
+
+    // Clear synthetic test operators to verify production default-empty fail-closed behavior.
+    LEARN_MEASUREMENT_ATTESTATION_OPERATORS.length = 0
+
+    for (const authority of [
+      makeAuthority(),
+      makeAuthority({ operatorPrincipal: tokenIdentifier, operatorRole: 'owner_operator' }),
+      makeAuthority({ operatorPrincipal: OWNER_OPERATOR, operatorRole: 'owner_operator' }),
+    ]) {
+      for (const call of [
+        () => t.mutation(async ctx => {
+          let error: string | null = null
+          try {
+            await ctx.runMutation(provisioning.provisionAssessmentCatalog, {
+              tokenIdentifier,
+              authority,
+              instrumentationEpoch: EPOCH_V1,
+              historyBasisVersion: BASIS_V1,
+              historyCoverageWatermark: WATERMARK_V1,
+              measurementCapability: { enabled: false },
+            })
+          } catch (err) {
+            error = err instanceof Error ? err.message : String(err)
+          }
+          return { error, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+        () => t.mutation(async ctx => {
+          let error: string | null = null
+          try {
+            await ctx.runMutation(provisioning.setLearnerMeasurementCapability, {
+              tokenIdentifier,
+              authority,
+              enabled: false,
+              expectedCatalogRevision: 1,
+            })
+          } catch (err) {
+            error = err instanceof Error ? err.message : String(err)
+          }
+          return { error, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+        () => t.mutation(async ctx => {
+          let error: string | null = null
+          try {
+            await ctx.runMutation(provisioning.attestCatalogHistoryCompleteness, {
+              tokenIdentifier,
+              authority,
+              historyCompleteness: 'unknown',
+              expectedCatalogRevision: 1,
+              reasonCode: 'drift_detected',
+            })
+          } catch (err) {
+            error = err instanceof Error ? err.message : String(err)
+          }
+          return { error, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+        () => t.mutation(async ctx => {
+          let error: string | null = null
+          try {
+            await ctx.runMutation(provisioning.attestWatermarkHistoryCoverage, {
+              tokenIdentifier,
+              authority,
+              historyCoverage: 'unknown',
+              expectedSequence: 1,
+              expectedSourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+              reasonCode: 'drift_detected',
+            })
+          } catch (err) {
+            error = err instanceof Error ? err.message : String(err)
+          }
+          return { error, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      ]) {
+        const { error, metrics } = await call()
+        expect(error).toBe('operator_not_authorized')
+        expect(metrics.databaseQueries.used).toBe(0)
+        expect(metrics.documentsRead.used).toBe(0)
+        expect(metrics.documentsWritten.used).toBe(0)
+        expect(metrics.functionsScheduled.used).toBe(0)
+      }
+    }
+
+    // Mismatched role or authorizationRef for a registered operator also rejects with zero DB reads.
+    LEARN_MEASUREMENT_ATTESTATION_OPERATORS.push({
+      operatorPrincipal: DESIGNATED_OPERATOR,
+      operatorRole: 'designated_provisioning_operator',
+      authorizationRef: DEFAULT_AUTHORIZATION_REF,
+    })
+    for (const badAuthority of [
+      makeAuthority({ operatorPrincipal: DESIGNATED_OPERATOR, operatorRole: 'owner_operator' }),
+      makeAuthority({ operatorPrincipal: DESIGNATED_OPERATOR, authorizationRef: 'owner-approval.other.v2' }),
+    ]) {
+      const outcome = await t.mutation(async ctx => {
+        let error: string | null = null
+        try {
+          await ctx.runMutation(provisioning.provisionAssessmentCatalog, {
+            tokenIdentifier,
+            authority: badAuthority,
+            instrumentationEpoch: EPOCH_V1,
+            historyBasisVersion: BASIS_V1,
+            historyCoverageWatermark: WATERMARK_V1,
+            measurementCapability: { enabled: false },
+          })
+        } catch (err) {
+          error = err instanceof Error ? err.message : String(err)
+        }
+        return { error, metrics: await ctx.meta.getTransactionMetrics() }
+      })
+      expect(outcome.error).toBe('operator_not_authorized')
+      expect(outcome.metrics.databaseQueries.used).toBe(0)
+      expect(outcome.metrics.documentsRead.used).toBe(0)
+      expect(outcome.metrics.documentsWritten.used).toBe(0)
+    }
+  })
+
+  test('rejects malformed principals (non-ASCII, control chars, invalid URLs, extra pipes) and case-insensitive unknown provenance tokens with zero DB reads', async () => {
+    const { t, tokenIdentifier } = await setupLearner()
+
+    for (const badPrincipal of [
+      'https://auth.example\u200B|learner-01',
+      'https://auth.example\u0007|learner-01',
+      'https://auth.example|learner\u0000',
+      'https://auth.example|leärner',
+      'https:///path|learner-01',
+      'https://\\path|learner-01',
+      'https://:443|learner-01',
+      'https://[invalid|learner-01',
+      'https://auth.example|a|b',
+    ]) {
+      const outcome = await t.mutation(async ctx => {
+        let error: string | null = null
+        try {
+          await ctx.runMutation(provisioning.provisionAssessmentCatalog, {
+            tokenIdentifier,
+            authority: makeAuthority({ operatorPrincipal: badPrincipal }),
+            instrumentationEpoch: EPOCH_V1,
+            historyBasisVersion: BASIS_V1,
+            historyCoverageWatermark: WATERMARK_V1,
+            measurementCapability: { enabled: false },
+          })
+        } catch (err) {
+          error = err instanceof Error ? err.message : String(err)
+        }
+        return { error, metrics: await ctx.meta.getTransactionMetrics() }
+      })
+      expect(outcome.error, badPrincipal).toBe('invalid_operator_principal')
+      expect(outcome.metrics.databaseQueries.used).toBe(0)
+      expect(outcome.metrics.documentsRead.used).toBe(0)
+
+      await expect(t.query(provisioning.readMeasurementAttestationState, {
+        tokenIdentifier: badPrincipal,
+      })).rejects.toThrow('invalid_token_identifier')
+    }
+
+    for (const unknownToken of ['unknown', 'UNKNOWN', 'Unknown', 'UnKnOwN']) {
+      for (const [args, expectedError] of [
+        [{ instrumentationEpoch: unknownToken, historyBasisVersion: BASIS_V1, historyCoverageWatermark: WATERMARK_V1, authority: makeAuthority() }, 'invalid_instrumentation_epoch'],
+        [{ instrumentationEpoch: EPOCH_V1, historyBasisVersion: unknownToken, historyCoverageWatermark: WATERMARK_V1, authority: makeAuthority() }, 'invalid_history_basis_version'],
+        [{ instrumentationEpoch: EPOCH_V1, historyBasisVersion: BASIS_V1, historyCoverageWatermark: unknownToken, authority: makeAuthority() }, 'invalid_history_coverage_watermark'],
+        [{ instrumentationEpoch: EPOCH_V1, historyBasisVersion: BASIS_V1, historyCoverageWatermark: WATERMARK_V1, authority: makeAuthority({ authorizationRef: unknownToken }) }, 'invalid_authorization_ref'],
+      ] as const) {
+        const outcome = await t.mutation(async ctx => {
+          let error: string | null = null
+          try {
+            await ctx.runMutation(provisioning.provisionAssessmentCatalog, {
+              tokenIdentifier,
+              authority: args.authority,
+              instrumentationEpoch: args.instrumentationEpoch,
+              historyBasisVersion: args.historyBasisVersion,
+              historyCoverageWatermark: args.historyCoverageWatermark,
+              measurementCapability: { enabled: false },
+            })
+          } catch (err) {
+            error = err instanceof Error ? err.message : String(err)
+          }
+          return { error, metrics: await ctx.meta.getTransactionMetrics() }
+        })
+        expect(outcome.error, `${unknownToken} -> ${expectedError}`).toBe(expectedError)
+        expect(outcome.metrics.databaseQueries.used).toBe(0)
+        expect(outcome.metrics.documentsRead.used).toBe(0)
+      }
     }
   })
 })
@@ -791,12 +995,25 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
     ['unidentified imported exposure', 'unidentified_imported_exposure'],
     ['imported exposure missing observedAt', 'ambiguous_prior_exposure'],
     ['unidentified non-denied exposure', 'unidentified_prior_exposure'],
+    ['mismatched denied-help status on teaching exposure', 'unidentified_prior_exposure'],
+    ['mismatched denied-help purpose with granted status', 'unidentified_prior_exposure'],
+    ['pre-catalog pilot stimulus exposure', 'pre_catalog_pilot_stimulus_exposure_present'],
+    ['retired pilot stimulus exposure tombstone', 'retired_pilot_stimulus_exposure_present'],
+    ['pilot stimulus exposure scan overflow (>64)', 'pilot_stimulus_history_overflow'],
     ['pre-catalog assessment case', 'pre_catalog_case_present'],
     ['unclassified assessment case', 'unclassified_assessment_case'],
     ['legacy pre-catalog ready session', 'legacy_prior_session_present'],
     ['post-catalog uninstrumented started session', 'uninstrumented_prior_session_present'],
+    ['post-catalog started session with only denied-help exposure', 'uninstrumented_prior_session_present'],
+    ['pre-catalog thread activity', 'pre_catalog_thread_activity_present'],
+    ['post-catalog uninstrumented started thread activity', 'uninstrumented_prior_thread_activity_present'],
+    ['thread activity scan overflow (>64)', 'thread_activity_history_overflow'],
     ['legacy unsealed mastery attempt', 'legacy_prior_attempt_present'],
+    ['pre-catalog response slot', 'pre_catalog_response_slot_present'],
+    ['response slot scan overflow (>64)', 'response_slot_history_overflow'],
     ['pre-catalog response', 'pre_catalog_response_present'],
+    ['pre-catalog assessment opportunity', 'pre_catalog_opportunity_present'],
+    ['opportunity scan overflow (>64)', 'opportunity_history_overflow'],
     ['exposure scan overflow (>64)', 'exposure_history_overflow'],
   ] as const)('rejects prospective_complete when live owner state has %s', async (scenario, expectedError) => {
     const { t, tokenIdentifier } = await setupLearner()
@@ -812,6 +1029,14 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
           status: 'ready',
           revision: 1,
           scheduledStartAt: NOW - 5_000,
+        })
+      })
+      vi.setSystemTime(NOW + 10_000)
+    } else if (scenario === 'pre-catalog pilot stimulus exposure') {
+      await t.run(async ctx => {
+        await ctx.db.insert('learnPilotStimulusExposures', {
+          userId: tokenIdentifier,
+          stimulusHash: `sha256:${'9'.repeat(64)}`,
         })
       })
       vi.setSystemTime(NOW + 10_000)
@@ -872,6 +1097,22 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
         })
       } else if (scenario === 'unidentified non-denied exposure') {
         await ctx.db.insert('learnAssessmentExposures', { ...exposureBase, purpose: 'teaching', status: 'granted' })
+      } else if (scenario === 'mismatched denied-help status on teaching exposure') {
+        await ctx.db.insert('learnAssessmentExposures', { ...exposureBase, purpose: 'teaching', status: 'requested_denied' })
+      } else if (scenario === 'mismatched denied-help purpose with granted status') {
+        await ctx.db.insert('learnAssessmentExposures', { ...exposureBase, purpose: 'assistance_requested_denied', status: 'granted' })
+      } else if (scenario === 'retired pilot stimulus exposure tombstone') {
+        await ctx.db.insert('learnPilotStimulusExposures', {
+          userId: tokenIdentifier,
+          stimulusHash: `sha256:${'8'.repeat(64)}`,
+        })
+      } else if (scenario === 'pilot stimulus exposure scan overflow (>64)') {
+        for (let i = 0; i < LEARN_MEASUREMENT_ATTESTATION_SCAN_LIMIT + 1; i++) {
+          await ctx.db.insert('learnPilotStimulusExposures', {
+            userId: tokenIdentifier,
+            stimulusHash: `sha256:${String(i).padStart(64, '0')}`,
+          })
+        }
       } else if (scenario === 'pre-catalog assessment case') {
         await ctx.db.insert('learnAssessmentCases', {
           userId: tokenIdentifier,
@@ -911,6 +1152,105 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
         await ctx.db.insert('studySessions', {
           userId: tokenIdentifier, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'completed', revision: 2, scheduledStartAt: catalogTime,
         })
+      } else if (scenario === 'post-catalog started session with only denied-help exposure') {
+        const folderId = await ctx.db.insert('folders', { userId: tokenIdentifier, name: 'F', documentCount: 0 })
+        const learningVoidId = await ctx.db.insert('learningVoids', {
+          userId: tokenIdentifier, folderId, title: 'V', status: 'active', revision: 1, createdAt: catalogTime, updatedAt: catalogTime,
+        })
+        const blueprintId = await ctx.db.insert('learnBlueprints', { userId: tokenIdentifier, learningVoidId, revision: 1, createdAt: catalogTime })
+        const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+          userId: tokenIdentifier, blueprintId, learningVoidId, revision: 1, recordRevision: 1, status: 'accepted', createdAt: catalogTime, updatedAt: catalogTime,
+        })
+        const objectiveId = await ctx.db.insert('learnObjectives', { userId: tokenIdentifier, blueprintRevisionId, order: 0, title: 'O', depth: 'working' })
+        const studyPlanId = await ctx.db.insert('studyPlans', { userId: tokenIdentifier, learningVoidId, revision: 1, createdAt: catalogTime })
+        const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+          userId: tokenIdentifier, studyPlanId, learningVoidId, revision: 1, recordRevision: 1, status: 'accepted', blueprintRevisionId, blueprintRecordRevision: 1, timezone: 'UTC', createdAt: catalogTime,
+        })
+        const studySessionId = await ctx.db.insert('studySessions', {
+          userId: tokenIdentifier, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'in_progress', revision: 2, scheduledStartAt: catalogTime,
+        })
+        await ctx.db.insert('learnAssessmentExposures', {
+          ...exposureBase,
+          studySessionId,
+          purpose: 'assistance_requested_denied',
+          status: 'requested_denied',
+        })
+      } else if (scenario === 'pre-catalog thread activity' || scenario === 'post-catalog uninstrumented started thread activity' || scenario === 'thread activity scan overflow (>64)') {
+        const tpl = await seedMeasurementStorage(ctx, 'https://other.example|template-thread-activity')
+        const template = (await ctx.db.query('learningThreadActivities').withIndex('by_userId', q => q.eq('userId', 'https://other.example|template-thread-activity')).first())!
+        const { _id: _omitId, _creationTime: _omitTime, ...rest } = template
+        if (scenario === 'pre-catalog thread activity') {
+          await ctx.db.insert('learningThreadActivities', {
+            ...rest,
+            userId: tokenIdentifier,
+            status: 'eligible',
+            createdAt: catalogTime - 50,
+            updatedAt: catalogTime - 50,
+          })
+        } else if (scenario === 'post-catalog uninstrumented started thread activity') {
+          await ctx.db.insert('learningThreadActivities', {
+            ...rest,
+            userId: tokenIdentifier,
+            status: 'started',
+            createdAt: catalogTime,
+            updatedAt: catalogTime,
+          })
+        } else {
+          for (let i = 0; i < LEARN_MEASUREMENT_ATTESTATION_SCAN_LIMIT + 1; i++) {
+            await ctx.db.insert('learningThreadActivities', {
+              ...rest,
+              userId: tokenIdentifier,
+              activityId: `overflow-activity-${i}`,
+              boundaryOrdinal: i + 1,
+              status: 'eligible',
+              createdAt: catalogTime,
+              updatedAt: catalogTime,
+            })
+          }
+        }
+        expect(tpl.folderId).toBeDefined()
+      } else if (scenario === 'pre-catalog response slot' || scenario === 'response slot scan overflow (>64)') {
+        const tpl = await seedMeasurementStorage(ctx, 'https://other.example|template-slot')
+        const template = (await ctx.db.get(tpl.rows.learnResponseSlots))!
+        const { _id: _omitId, _creationTime: _omitTime, ...rest } = template
+        if (scenario === 'pre-catalog response slot') {
+          await ctx.db.insert('learnResponseSlots', {
+            ...rest,
+            userId: tokenIdentifier,
+            slotKey: 'pre-catalog-slot',
+            createdAt: catalogTime - 50,
+          })
+        } else {
+          for (let i = 0; i < LEARN_MEASUREMENT_ATTESTATION_SCAN_LIMIT + 1; i++) {
+            await ctx.db.insert('learnResponseSlots', {
+              ...rest,
+              userId: tokenIdentifier,
+              slotKey: `overflow-slot-${i}`,
+              createdAt: catalogTime,
+            })
+          }
+        }
+      } else if (scenario === 'pre-catalog assessment opportunity' || scenario === 'opportunity scan overflow (>64)') {
+        const tpl = await seedMeasurementStorage(ctx, 'https://other.example|template-opp')
+        const template = (await ctx.db.get(tpl.rows.learnAssessmentOpportunities))!
+        const { _id: _omitId, _creationTime: _omitTime, ...rest } = template
+        if (scenario === 'pre-catalog assessment opportunity') {
+          await ctx.db.insert('learnAssessmentOpportunities', {
+            ...rest,
+            userId: tokenIdentifier,
+            delayedCheckId: 'pre-catalog-opp',
+            createdAt: catalogTime - 50,
+          })
+        } else {
+          for (let i = 0; i < LEARN_MEASUREMENT_ATTESTATION_SCAN_LIMIT + 1; i++) {
+            await ctx.db.insert('learnAssessmentOpportunities', {
+              ...rest,
+              userId: tokenIdentifier,
+              delayedCheckId: `overflow-opp-${i}`,
+              createdAt: catalogTime,
+            })
+          }
+        }
       } else if (scenario === 'legacy unsealed mastery attempt') {
         const folderId = await ctx.db.insert('folders', { userId: tokenIdentifier, name: 'F', documentCount: 0 })
         const learningVoidId = await ctx.db.insert('learningVoids', {
@@ -1036,6 +1376,136 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
     expect(attested.status).toBe('updated')
     expect(attested.historyCompleteness).toBe('prospective_complete')
     expect(attested.catalogRevision).toBe(2)
+  })
+
+  test('enforces prospectiveCutoffAt >= latestObservedAt and accepts post-catalog matched pilot stimulus exposures and instrumented thread activities', async () => {
+    const { t, tokenIdentifier } = await setupLearner()
+    await t.mutation(provisioning.provisionAssessmentCatalog, {
+      tokenIdentifier,
+      authority: makeAuthority(),
+      instrumentationEpoch: EPOCH_V1,
+      historyBasisVersion: BASIS_V1,
+      historyCoverageWatermark: WATERMARK_V1,
+      measurementCapability: { enabled: true },
+    })
+
+    vi.setSystemTime(NOW + 500)
+    const stimulusHash = `sha256:${'7'.repeat(64)}`
+    await t.run(async ctx => {
+      const tpl = await seedMeasurementStorage(ctx, 'https://other.example|template-clean-post-catalog')
+      const templateActivity = (await ctx.db.query('learningThreadActivities')
+        .withIndex('by_userId', q => q.eq('userId', 'https://other.example|template-clean-post-catalog'))
+        .first())!
+      const { _id: _omitActId, _creationTime: _omitActTime, ...actRest } = templateActivity
+
+      const caseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW + 500,
+        caseKey: 'post-catalog-case',
+        scenarioFingerprint: `sha256:${'1'.repeat(64)}`,
+        solutionFingerprint: `sha256:${'2'.repeat(64)}`,
+        identityPolicyVersion: 'policy.v1',
+        identityValidationId: tpl.rows.learnMeasurementValidations,
+        usageClass: 'instructional',
+      })
+      const startedActivityId = await ctx.db.insert('learningThreadActivities', {
+        ...actRest,
+        userId: tokenIdentifier,
+        activityId: 'post-catalog-started',
+        boundaryOrdinal: 1,
+        status: 'started',
+        createdAt: NOW + 500,
+        updatedAt: NOW + 500,
+      })
+      await ctx.db.insert('learningThreadActivities', {
+        ...actRest,
+        userId: tokenIdentifier,
+        activityId: 'post-catalog-eligible',
+        boundaryOrdinal: 2,
+        status: 'eligible',
+        createdAt: NOW + 500,
+        updatedAt: NOW + 500,
+      })
+      await ctx.db.insert('learnAssessmentExposures', {
+        userId: tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW + 500,
+        caseId,
+        activityId: startedActivityId,
+        stimulusHash,
+        purpose: 'teaching',
+        status: 'granted',
+        projectionDigest: `sha256:${'a'.repeat(64)}`,
+        deliveryReceiptHash: `sha256:${'b'.repeat(64)}`,
+        serverTime: NOW + 500,
+        policyVersion: 'learn-v2.assessment-disclosure.v1',
+        provenanceVersion: 'test.v1',
+      })
+      await ctx.db.insert('learnPilotStimulusExposures', {
+        userId: tokenIdentifier,
+        stimulusHash,
+      })
+      expect(tpl.folderId).toBeDefined()
+    })
+
+    const state = await t.query(provisioning.readMeasurementAttestationState, { tokenIdentifier })
+    expect(state.catalog.prospectiveAudit?.eligibleForProspectiveComplete).toBe(true)
+    expect(state.catalog.prospectiveAudit?.latestObservedAt).toBe(NOW + 500)
+    expect(state.catalog.prospectiveAudit?.observedCounts).toEqual({
+      exposures: 1,
+      pilotStimulusExposures: 1,
+      cases: 1,
+      sessions: 0,
+      threadActivities: 2,
+      attempts: 0,
+      responseSlots: 0,
+      responses: 0,
+      opportunities: 0,
+    })
+
+    // prospectiveCutoffAt earlier than post-catalog observed records is rejected even though >= catalog.createdAt and <= attestedAt.
+    await expect(t.mutation(provisioning.attestCatalogHistoryCompleteness, {
+      tokenIdentifier,
+      authority: makeAuthority({ attestedAt: NOW + 500 }),
+      historyCompleteness: 'prospective_complete',
+      expectedCatalogRevision: 1,
+      evidence: {
+        scope: 'owner_prospective_history',
+        instrumentationEpoch: EPOCH_V1,
+        historyBasisVersion: BASIS_V1,
+        historyCoverageWatermark: WATERMARK_V1,
+        prospectiveCutoffAt: NOW + 250,
+        evidenceDigest: state.catalog.prospectiveAudit!.evidenceDigest,
+        auditBasis: {
+          mode: 'prospective_only',
+          backfillClaimed: false,
+          emptyCatalogAssumedClean: false,
+        },
+      },
+    })).rejects.toThrow('invalid_prospective_cutoff')
+
+    // prospectiveCutoffAt pinned at or after latestObservedAt succeeds.
+    const attested = await t.mutation(provisioning.attestCatalogHistoryCompleteness, {
+      tokenIdentifier,
+      authority: makeAuthority({ attestedAt: NOW + 500 }),
+      historyCompleteness: 'prospective_complete',
+      expectedCatalogRevision: 1,
+      evidence: {
+        scope: 'owner_prospective_history',
+        instrumentationEpoch: EPOCH_V1,
+        historyBasisVersion: BASIS_V1,
+        historyCoverageWatermark: WATERMARK_V1,
+        prospectiveCutoffAt: NOW + 500,
+        evidenceDigest: state.catalog.prospectiveAudit!.evidenceDigest,
+        auditBasis: {
+          mode: 'prospective_only',
+          backfillClaimed: false,
+          emptyCatalogAssumedClean: false,
+        },
+      },
+    })
+    expect(attested).toMatchObject({ status: 'updated', historyCompleteness: 'prospective_complete', catalogRevision: 2 })
   })
 })
 
@@ -1487,13 +1957,122 @@ describe('Rejection of unsupported watermark history coverage claims (#604)', ()
     })).rejects.toThrow('ambiguous_watermark_rows')
     await t.run(ctx => ctx.db.delete(dupWmId))
   })
+
+  test('rejects unsealed legacy attempts omitting kind/masteryStateAfter or recording retained/independent results, users.hasRetiringPilot, and stray retiredThrough on non-scope_retired facts', async () => {
+    const { t, tokenIdentifier } = await setupLearner()
+    await seedCleanWatermarkWithFacts(t, tokenIdentifier, { dueWorkThrough: NOW, factCount: 2 })
+    const { objectiveId } = await seedScopedStructure(t, tokenIdentifier, NOW)
+
+    // P1-4: every unsealed legacy masteryAttempt variant that is not a non-independent/non-retained calibration must block.
+    for (const [label, fields] of [
+      ['omitted kind and omitted masteryStateAfter', { idempotencyKey: 'legacy-no-kind' }],
+      ['independent_application omitting masteryStateAfter', { idempotencyKey: 'legacy-ind-no-state', kind: 'independent_application' as const }],
+      ['retained_transfer omitting masteryStateAfter', { idempotencyKey: 'legacy-ret-transfer', kind: 'retained_transfer' as const }],
+      ['calibration with masteryStateAfter retained', { idempotencyKey: 'legacy-cal-ret-state', kind: 'calibration' as const, masteryStateAfter: 'retained' as const }],
+      ['calibration with result independent', { idempotencyKey: 'legacy-cal-ind-result', kind: 'calibration' as const, result: 'independent' }],
+      ['calibration with result retained', { idempotencyKey: 'legacy-cal-ret-result', kind: 'calibration' as const, result: 'retained' }],
+    ] as const) {
+      const attemptId = await t.run(ctx => ctx.db.insert('masteryAttempts', {
+        userId: tokenIdentifier,
+        objectiveId,
+        attemptedAt: NOW - 50,
+        ...fields,
+      }))
+      const state = await t.query(provisioning.readMeasurementAttestationState, { tokenIdentifier })
+      expect(state.watermark.coverageAudit?.blockingReasons, label).toContain('legacy_independent_attempt_present')
+      await expect(t.mutation(provisioning.attestWatermarkHistoryCoverage, {
+        tokenIdentifier,
+        authority: makeAuthority(),
+        historyCoverage: 'complete',
+        expectedSequence: 2,
+        expectedSourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+        evidence: {
+          scope: 'owner_report_watermark_coverage',
+          expectedDueWorkThrough: NOW,
+          evidenceDigest: state.watermark.coverageAudit!.evidenceDigest,
+          auditBasis: { mode: 'prospective_source_verified', backfillClaimed: false },
+        },
+      })).rejects.toThrow('legacy_independent_attempt_present')
+      await t.run(ctx => ctx.db.delete(attemptId))
+    }
+
+    // Positive control: unsealed calibration attempt without independent/retained outcome does not block.
+    const benignCalibrationId = await t.run(ctx => ctx.db.insert('masteryAttempts', {
+      userId: tokenIdentifier,
+      objectiveId,
+      attemptedAt: NOW - 50,
+      idempotencyKey: 'benign-calibration-attempt',
+      kind: 'calibration',
+      masteryStateAfter: 'learning',
+    }))
+    const benignState = await t.query(provisioning.readMeasurementAttestationState, { tokenIdentifier })
+    expect(benignState.watermark.coverageAudit?.eligibleForComplete).toBe(true)
+    await t.run(ctx => ctx.db.delete(benignCalibrationId))
+
+    // P2-6a: in-flight pilot retirement on users.hasRetiringPilot blocks even when watermark.hasRetiringPilot is unset.
+    await t.run(async ctx => {
+      const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', tokenIdentifier)).unique())!
+      await ctx.db.patch(user._id, { hasRetiringPilot: true })
+    })
+    const userRetiringState = await t.query(provisioning.readMeasurementAttestationState, { tokenIdentifier })
+    expect(userRetiringState.watermark.hasRetiringPilot).toBe(true)
+    expect(userRetiringState.watermark.coverageAudit?.blockingReasons).toContain('watermark_pilot_retiring')
+    await expect(t.mutation(provisioning.attestWatermarkHistoryCoverage, {
+      tokenIdentifier,
+      authority: makeAuthority(),
+      historyCoverage: 'complete',
+      expectedSequence: 2,
+      expectedSourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+      evidence: {
+        scope: 'owner_report_watermark_coverage',
+        expectedDueWorkThrough: NOW,
+        evidenceDigest: userRetiringState.watermark.coverageAudit!.evidenceDigest,
+        auditBasis: { mode: 'prospective_source_verified', backfillClaimed: false },
+      },
+    })).rejects.toThrow('watermark_pilot_retiring')
+    await t.run(async ctx => {
+      const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', tokenIdentifier)).unique())!
+      await ctx.db.patch(user._id, { hasRetiringPilot: undefined })
+    })
+
+    // P2-6b: stray retiredThrough on a non-scope_retired fact blocks with invalid_retired_fact_range.
+    const fact1Id = await t.run(async ctx => {
+      const row = (await ctx.db
+        .query('learnMeasurementReportFacts')
+        .withIndex('by_userId_and_sequence', q => q.eq('userId', tokenIdentifier).eq('sequence', 1))
+        .unique())!
+      await ctx.db.patch(row._id, { retiredThrough: 1 })
+      return row._id
+    })
+    const strayRetiredState = await t.query(provisioning.readMeasurementAttestationState, { tokenIdentifier })
+    expect(strayRetiredState.watermark.coverageAudit?.blockingReasons).toContain('invalid_retired_fact_range')
+    await expect(t.mutation(provisioning.attestWatermarkHistoryCoverage, {
+      tokenIdentifier,
+      authority: makeAuthority(),
+      historyCoverage: 'complete',
+      expectedSequence: 2,
+      expectedSourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+      evidence: {
+        scope: 'owner_report_watermark_coverage',
+        expectedDueWorkThrough: NOW,
+        evidenceDigest: strayRetiredState.watermark.coverageAudit!.evidenceDigest,
+        auditBasis: { mode: 'prospective_source_verified', backfillClaimed: false },
+      },
+    })).rejects.toThrow('invalid_retired_fact_range')
+    await t.run(ctx => ctx.db.patch(fact1Id, { retiredThrough: undefined }))
+  })
 })
 
 describe('Authorization boundaries, conservative downgrade, idempotency, and failure recovery', () => {
   test('enforces self-attestation, stale timestamps, deletion tombstones, and ambiguous rows', async () => {
     const { t, tokenIdentifier } = await setupLearner()
 
-    // Designated operator cannot self-attest their own learner account.
+    // Even a registered designated operator cannot self-attest their own learner account.
+    LEARN_MEASUREMENT_ATTESTATION_OPERATORS.push({
+      operatorPrincipal: tokenIdentifier,
+      operatorRole: 'designated_provisioning_operator',
+      authorizationRef: DEFAULT_AUTHORIZATION_REF,
+    })
     await expect(t.mutation(provisioning.provisionAssessmentCatalog, {
       tokenIdentifier,
       authority: makeAuthority({

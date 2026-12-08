@@ -18,8 +18,18 @@ export const LEARN_MEASUREMENT_ATTESTATION_CONTRACT_VERSION = 'learn-v2.measurem
 export const LEARN_MEASUREMENT_ATTESTATION_MAX_AGE_MS = 24 * 60 * 60 * 1000
 export const LEARN_MEASUREMENT_ATTESTATION_SCAN_LIMIT = 64
 const MAX_ATTESTATION_INPUT_BYTES = 8 * 1024
-const VERIFIED_PRINCIPAL_PATTERN = /^https:\/\/[^\s|]{1,200}\|[^\s|]{1,200}$/u
+// Printable non-whitespace ASCII (0x21..0x7e) excluding '|' (0x7c), and forbidding leading '/' or '\\' after https://.
+const VERIFIED_PRINCIPAL_PATTERN = /^https:\/\/[\x21-\x2e\x30-\x5b\x5d-\x7b\x7d-\x7e][\x21-\x7b\x7d-\x7e]{0,199}\|[\x21-\x7b\x7d-\x7e]{1,200}$/
 const DUE_WORK_OPEN_PHASES = ['preparing', 'ready', 'test_open'] as const
+
+export type MeasurementAttestationOperator = {
+  operatorPrincipal: string
+  operatorRole: 'owner_operator' | 'designated_provisioning_operator'
+  authorizationRef: string
+}
+
+// Server configuration only. No operator principal is provisioned here by default.
+export const LEARN_MEASUREMENT_ATTESTATION_OPERATORS: MeasurementAttestationOperator[] = []
 
 export const measurementAttestationOperatorRoleValidator = v.union(
   v.literal('owner_operator'),
@@ -106,11 +116,16 @@ export const measurementAttestationStateValidator = v.object({
         evidenceDigest: v.string(),
         observedCounts: v.object({
           exposures: v.number(),
+          pilotStimulusExposures: v.number(),
           cases: v.number(),
           sessions: v.number(),
+          threadActivities: v.number(),
           attempts: v.number(),
+          responseSlots: v.number(),
           responses: v.number(),
+          opportunities: v.number(),
         }),
+        latestObservedAt: v.union(v.number(), v.null()),
         boundedOverflow: v.boolean(),
       }),
       v.null(),
@@ -192,18 +207,29 @@ export type MeasurementAttestationErrorCode =
   | 'legacy_prior_attempt_present'
   | 'legacy_prior_session_present'
   | 'operator_account_deleted'
+  | 'operator_not_authorized'
+  | 'opportunity_history_overflow'
+  | 'pilot_stimulus_history_overflow'
   | 'pre_catalog_case_present'
   | 'pre_catalog_exposure_present'
+  | 'pre_catalog_opportunity_present'
+  | 'pre_catalog_pilot_stimulus_exposure_present'
   | 'pre_catalog_response_present'
+  | 'pre_catalog_response_slot_present'
+  | 'pre_catalog_thread_activity_present'
   | 'reason_code_required'
   | 'response_history_overflow'
+  | 'response_slot_history_overflow'
+  | 'retired_pilot_stimulus_exposure_present'
   | 'self_attestation_denied'
   | 'session_history_overflow'
+  | 'thread_activity_history_overflow'
   | 'unapplied_due_opportunity_present'
   | 'unclassified_assessment_case'
   | 'unidentified_imported_exposure'
   | 'unidentified_prior_exposure'
   | 'uninstrumented_prior_session_present'
+  | 'uninstrumented_prior_thread_activity_present'
   | 'unresolved_due_work_present'
   | 'user_not_found'
   | 'watermark_fact_after_attestation'
@@ -234,11 +260,20 @@ function fail(code: MeasurementAttestationErrorCode): never {
 }
 
 function isVerifiedPrincipal(value: string): boolean {
-  return VERIFIED_PRINCIPAL_PATTERN.test(value)
+  if (!VERIFIED_PRINCIPAL_PATTERN.test(value)) return false
+  const separator = value.indexOf('|')
+  const issuer = value.slice(0, separator)
+  if (issuer.includes('\\')) return false
+  try {
+    const parsed = new URL(issuer)
+    return parsed.protocol === 'https:' && parsed.hostname.length > 0
+  } catch {
+    return false
+  }
 }
 
 function isValidProvenanceToken(value: string): boolean {
-  return value !== 'unknown' && learnVersionSchema.safeParse(value).success
+  return value.toLowerCase() !== 'unknown' && learnVersionSchema.safeParse(value).success
 }
 
 function maxTimestampOrNull(values: readonly number[]): number | null {
@@ -283,6 +318,14 @@ function assertValidAuthorityFields(
   }
   if (now - authority.attestedAt > LEARN_MEASUREMENT_ATTESTATION_MAX_AGE_MS) {
     fail('attestation_stale')
+  }
+  const authorizedOperator = LEARN_MEASUREMENT_ATTESTATION_OPERATORS.some(entry =>
+    entry.operatorPrincipal === authority.operatorPrincipal
+    && entry.operatorRole === authority.operatorRole
+    && entry.authorizationRef === authority.authorizationRef,
+  )
+  if (!authorizedOperator) {
+    fail('operator_not_authorized')
   }
   if (
     authority.operatorRole !== 'owner_operator'
@@ -346,11 +389,16 @@ type CatalogProspectiveAudit = {
   evidenceDigest: string
   observedCounts: {
     exposures: number
+    pilotStimulusExposures: number
     cases: number
     sessions: number
+    threadActivities: number
     attempts: number
+    responseSlots: number
     responses: number
+    opportunities: number
   }
+  latestObservedAt: number | null
   boundedOverflow: boolean
 }
 
@@ -377,18 +425,36 @@ export async function inspectCatalogProspectiveHistory(
   }
 
   const limit = LEARN_MEASUREMENT_ATTESTATION_SCAN_LIMIT
-  const [exposures, cases, sessions, attempts, responses] = await Promise.all([
+  const [
+    exposures,
+    pilotStimulusExposures,
+    cases,
+    sessions,
+    threadActivities,
+    attempts,
+    responseSlots,
+    responses,
+    opportunities,
+  ] = await Promise.all([
     ctx.db.query('learnAssessmentExposures').withIndex('by_userId', q => q.eq('userId', userId)).take(limit + 1),
+    ctx.db.query('learnPilotStimulusExposures').withIndex('by_userId', q => q.eq('userId', userId)).take(limit + 1),
     ctx.db.query('learnAssessmentCases').withIndex('by_userId', q => q.eq('userId', userId)).take(limit + 1),
     ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(limit + 1),
+    ctx.db.query('learningThreadActivities').withIndex('by_userId', q => q.eq('userId', userId)).take(limit + 1),
     ctx.db.query('masteryAttempts').withIndex('by_userId', q => q.eq('userId', userId)).take(limit + 1),
+    ctx.db.query('learnResponseSlots').withIndex('by_userId', q => q.eq('userId', userId)).take(limit + 1),
     ctx.db.query('learnResponses').withIndex('by_userId', q => q.eq('userId', userId)).take(limit + 1),
+    ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).take(limit + 1),
   ])
 
   let boundedOverflow = false
   if (exposures.length > limit) {
     boundedOverflow = true
     reasons.add('exposure_history_overflow')
+  }
+  if (pilotStimulusExposures.length > limit) {
+    boundedOverflow = true
+    reasons.add('pilot_stimulus_history_overflow')
   }
   if (cases.length > limit) {
     boundedOverflow = true
@@ -398,22 +464,40 @@ export async function inspectCatalogProspectiveHistory(
     boundedOverflow = true
     reasons.add('session_history_overflow')
   }
+  if (threadActivities.length > limit) {
+    boundedOverflow = true
+    reasons.add('thread_activity_history_overflow')
+  }
   if (attempts.length > limit) {
     boundedOverflow = true
     reasons.add('attempt_history_overflow')
+  }
+  if (responseSlots.length > limit) {
+    boundedOverflow = true
+    reasons.add('response_slot_history_overflow')
   }
   if (responses.length > limit) {
     boundedOverflow = true
     reasons.add('response_history_overflow')
   }
+  if (opportunities.length > limit) {
+    boundedOverflow = true
+    reasons.add('opportunity_history_overflow')
+  }
 
   const boundedExposures = exposures.slice(0, limit)
+  const boundedPilotStimulusExposures = pilotStimulusExposures.slice(0, limit)
   const boundedCases = cases.slice(0, limit)
   const boundedSessions = sessions.slice(0, limit)
+  const boundedThreadActivities = threadActivities.slice(0, limit)
   const boundedAttempts = attempts.slice(0, limit)
+  const boundedResponseSlots = responseSlots.slice(0, limit)
   const boundedResponses = responses.slice(0, limit)
+  const boundedOpportunities = opportunities.slice(0, limit)
 
   const trackedExposureSessionIds = new Set<Id<'studySessions'>>()
+  const trackedExposureActivityIds = new Set<Id<'learningThreadActivities'>>()
+  const liveExposureStimulusHashes = new Set<string>()
   for (const row of boundedExposures) {
     if (row.status === 'unknown' || row.status === 'possible') {
       reasons.add('ambiguous_prior_exposure')
@@ -424,18 +508,32 @@ export async function inspectCatalogProspectiveHistory(
     if (row.serverTime < catalog.createdAt || (row.observedAt !== undefined && row.observedAt < catalog.createdAt)) {
       reasons.add('pre_catalog_exposure_present')
     }
-    if (
-      row.status !== 'requested_denied'
-      && row.purpose !== 'assistance_requested_denied'
-      && row.caseId === undefined
-    ) {
+    const isDeniedHelp = row.status === 'requested_denied' && row.purpose === 'assistance_requested_denied'
+    if (!isDeniedHelp && row.caseId === undefined) {
       reasons.add(row.purpose === 'imported' ? 'unidentified_imported_exposure' : 'unidentified_prior_exposure')
     }
     if (
-      row.studySessionId !== undefined
+      !isDeniedHelp
       && (row.status === 'granted' || row.status === 'acknowledged' || row.status === 'known')
     ) {
-      trackedExposureSessionIds.add(row.studySessionId)
+      if (row.studySessionId !== undefined) {
+        trackedExposureSessionIds.add(row.studySessionId)
+      }
+      if (row.activityId !== undefined) {
+        trackedExposureActivityIds.add(row.activityId)
+      }
+      if (row.stimulusHash !== undefined) {
+        liveExposureStimulusHashes.add(row.stimulusHash)
+      }
+    }
+  }
+
+  for (const row of boundedPilotStimulusExposures) {
+    if (row._creationTime < catalog.createdAt) {
+      reasons.add('pre_catalog_pilot_stimulus_exposure_present')
+    }
+    if (!liveExposureStimulusHashes.has(row.stimulusHash)) {
+      reasons.add('retired_pilot_stimulus_exposure_present')
     }
   }
 
@@ -459,9 +557,34 @@ export async function inspectCatalogProspectiveHistory(
     }
   }
 
+  for (const row of boundedThreadActivities) {
+    if (row.createdAt < catalog.createdAt || row._creationTime < catalog.createdAt) {
+      reasons.add('pre_catalog_thread_activity_present')
+    } else {
+      const startedOrCompleted =
+        row.status === 'started'
+        || row.status === 'submitted'
+        || row.status === 'scoring'
+        || row.status === 'feedback'
+        || row.status === 'reconciling'
+        || row.status === 'ended'
+        || row.submittedResponse !== undefined
+        || row.masteryAttemptId !== undefined
+      if (startedOrCompleted && !trackedExposureActivityIds.has(row._id)) {
+        reasons.add('uninstrumented_prior_thread_activity_present')
+      }
+    }
+  }
+
   for (const row of boundedAttempts) {
     if (row.attemptedAt < catalog.createdAt || row.submissionId === undefined) {
       reasons.add('legacy_prior_attempt_present')
+    }
+  }
+
+  for (const row of boundedResponseSlots) {
+    if (row.createdAt < catalog.createdAt || row._creationTime < catalog.createdAt) {
+      reasons.add('pre_catalog_response_slot_present')
     }
   }
 
@@ -471,14 +594,41 @@ export async function inspectCatalogProspectiveHistory(
     }
   }
 
+  for (const row of boundedOpportunities) {
+    if (row.createdAt < catalog.createdAt || row._creationTime < catalog.createdAt) {
+      reasons.add('pre_catalog_opportunity_present')
+    }
+  }
+
   const blockingReasons = [...reasons].sort()
   const observedCounts = {
     exposures: boundedExposures.length,
+    pilotStimulusExposures: boundedPilotStimulusExposures.length,
     cases: boundedCases.length,
     sessions: boundedSessions.length,
+    threadActivities: boundedThreadActivities.length,
     attempts: boundedAttempts.length,
+    responseSlots: boundedResponseSlots.length,
     responses: boundedResponses.length,
+    opportunities: boundedOpportunities.length,
   }
+  const latestObservedTimestamps = {
+    exposureServerTime: maxTimestampOrNull(
+      boundedExposures.flatMap(row => row.observedAt !== undefined ? [row.serverTime, row.observedAt] : [row.serverTime]),
+    ),
+    // Convex _creationTime carries a sub-millisecond fractional suffix; floor to integer ms for cutoff/digest comparisons.
+    pilotStimulusExposureCreationTime: maxTimestampOrNull(boundedPilotStimulusExposures.map(row => Math.floor(row._creationTime))),
+    caseCreatedAt: maxTimestampOrNull(boundedCases.map(row => row.createdAt)),
+    sessionCreationTime: maxTimestampOrNull(boundedSessions.map(row => Math.floor(row._creationTime))),
+    threadActivityAt: maxTimestampOrNull(boundedThreadActivities.flatMap(row => [row.createdAt, row.updatedAt])),
+    attemptAt: maxTimestampOrNull(boundedAttempts.map(row => row.attemptedAt)),
+    responseSlotCreatedAt: maxTimestampOrNull(boundedResponseSlots.map(row => row.createdAt)),
+    responseAcceptedAt: maxTimestampOrNull(boundedResponses.map(row => row.acceptedAt)),
+    opportunityCreatedAt: maxTimestampOrNull(boundedOpportunities.map(row => row.createdAt)),
+  }
+  const latestObservedAt = maxTimestampOrNull(
+    Object.values(latestObservedTimestamps).filter((value): value is number => value !== null),
+  )
   const evidenceDigest = await privacyDigest({
     contractVersion: LEARN_MEASUREMENT_ATTESTATION_CONTRACT_VERSION,
     scope: 'owner_prospective_history',
@@ -490,13 +640,7 @@ export async function inspectCatalogProspectiveHistory(
     boundedOverflow,
     blockingReasons,
     observedCounts,
-    latestObservedTimestamps: {
-      exposureServerTime: maxTimestampOrNull(boundedExposures.map(row => row.serverTime)),
-      caseCreatedAt: maxTimestampOrNull(boundedCases.map(row => row.createdAt)),
-      sessionCreationTime: maxTimestampOrNull(boundedSessions.map(row => row._creationTime)),
-      attemptAt: maxTimestampOrNull(boundedAttempts.map(row => row.attemptedAt)),
-      responseAcceptedAt: maxTimestampOrNull(boundedResponses.map(row => row.acceptedAt)),
-    },
+    latestObservedTimestamps,
   })
 
   return {
@@ -504,6 +648,7 @@ export async function inspectCatalogProspectiveHistory(
     blockingReasons,
     evidenceDigest,
     observedCounts,
+    latestObservedAt,
     boundedOverflow,
   }
 }
@@ -523,8 +668,12 @@ export async function inspectWatermarkCoverage(
   ctx: ReadCtx,
   userId: string,
   watermark: Doc<'learnMeasurementSourceWatermarks'>,
+  user?: Doc<'users'> | null,
 ): Promise<WatermarkCoverageAudit> {
   const reasons = new Set<MeasurementAttestationErrorCode>()
+  const resolvedUser = user === undefined
+    ? await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+    : user
   const parsedWatermark = learnReportSourceWatermarkSchema.safeParse({
     sourceVersion: watermark.sourceVersion,
     sequence: watermark.sequence,
@@ -541,7 +690,8 @@ export async function inspectWatermarkCoverage(
   if (watermark.reportRevokedAt !== undefined) {
     reasons.add('watermark_revoked')
   }
-  if (watermark.hasRetiringPilot === true) {
+  const hasRetiringPilot = watermark.hasRetiringPilot === true || resolvedUser?.hasRetiringPilot === true
+  if (hasRetiringPilot) {
     reasons.add('watermark_pilot_retiring')
   }
   if (watermark.dueWorkThrough === null) {
@@ -626,9 +776,15 @@ export async function inspectWatermarkCoverage(
 
   for (const attempt of boundedAttempts) {
     if (
-      attempt.kind === 'independent_application'
-      && attempt.masteryStateAfter === 'independent'
-      && attempt.submissionId === undefined
+      attempt.submissionId === undefined
+      && (
+        attempt.masteryStateAfter === 'independent'
+        || attempt.masteryStateAfter === 'retained'
+        || attempt.result === 'independent'
+        || attempt.result === 'retained'
+        || attempt.kind === undefined
+        || attempt.kind !== 'calibration'
+      )
     ) {
       reasons.add('legacy_independent_attempt_present')
     }
@@ -661,6 +817,9 @@ export async function inspectWatermarkCoverage(
         expectedSeq = retiredThrough + 1
       }
     } else {
+      if (row.retiredThrough !== undefined) {
+        reasons.add('invalid_retired_fact_range')
+      }
       if (row.sequence > highestFactSequence) highestFactSequence = row.sequence
       expectedSeq = row.sequence + 1
     }
@@ -685,7 +844,7 @@ export async function inspectWatermarkCoverage(
     sourceVersion: watermark.sourceVersion,
     dueWorkThrough: watermark.dueWorkThrough,
     revoked: watermark.reportRevokedAt !== undefined,
-    hasRetiringPilot: watermark.hasRetiringPilot === true,
+    hasRetiringPilot,
     boundedOverflow,
     blockingReasons,
     observedFactCount: boundedFacts.length,
@@ -1037,6 +1196,9 @@ export async function attestCatalogHistoryCompletenessInTx(
   if (!audit.eligibleForProspectiveComplete) {
     fail(audit.blockingReasons[0]!)
   }
+  if (audit.latestObservedAt !== null && audit.latestObservedAt > evidence.prospectiveCutoffAt) {
+    fail('invalid_prospective_cutoff')
+  }
   if (evidence.evidenceDigest !== audit.evidenceDigest) {
     fail('evidence_digest_mismatch')
   }
@@ -1104,7 +1266,7 @@ export async function attestWatermarkHistoryCoverageInTx(
     fail('invalid_reason_code')
   }
 
-  await requireLiveTargetUser(ctx, args.tokenIdentifier, args.authority, now)
+  const user = await requireLiveTargetUser(ctx, args.tokenIdentifier, args.authority, now)
 
   const existing = await readSingleWatermark(ctx, args.tokenIdentifier)
   if (existing.status === 'missing') fail('watermark_not_found')
@@ -1167,7 +1329,7 @@ export async function attestWatermarkHistoryCoverageInTx(
     fail('due_work_coverage_in_future')
   }
 
-  const audit = await inspectWatermarkCoverage(ctx, args.tokenIdentifier, watermark)
+  const audit = await inspectWatermarkCoverage(ctx, args.tokenIdentifier, watermark, user)
   if (!audit.eligibleForComplete) {
     fail(audit.blockingReasons[0]!)
   }
@@ -1231,7 +1393,7 @@ export async function readMeasurementAttestationStateInTx(
     ? await inspectCatalogProspectiveHistory(ctx, args.tokenIdentifier, catalogResult.row)
     : null
   const watermarkAudit = watermarkResult.status === 'present'
-    ? await inspectWatermarkCoverage(ctx, args.tokenIdentifier, watermarkResult.row)
+    ? await inspectWatermarkCoverage(ctx, args.tokenIdentifier, watermarkResult.row, user)
     : null
 
   return {
@@ -1256,6 +1418,7 @@ export async function readMeasurementAttestationStateInTx(
                 blockingReasons: catalogAudit.blockingReasons,
                 evidenceDigest: catalogAudit.evidenceDigest,
                 observedCounts: catalogAudit.observedCounts,
+                latestObservedAt: catalogAudit.latestObservedAt,
                 boundedOverflow: catalogAudit.boundedOverflow,
               }
             : null,
@@ -1282,7 +1445,7 @@ export async function readMeasurementAttestationStateInTx(
           historyCoverage: watermarkResult.row.historyCoverage,
           updatedAt: watermarkResult.row.updatedAt,
           revoked: watermarkResult.row.reportRevokedAt !== undefined,
-          hasRetiringPilot: watermarkResult.row.hasRetiringPilot === true,
+          hasRetiringPilot: watermarkResult.row.hasRetiringPilot === true || user?.hasRetiringPilot === true,
           coverageAudit: watermarkAudit
             ? {
                 eligibleForComplete: watermarkAudit.eligibleForComplete,
@@ -1304,7 +1467,7 @@ export async function readMeasurementAttestationStateInTx(
           historyCoverage: null,
           updatedAt: null,
           revoked: false,
-          hasRetiringPilot: false,
+          hasRetiringPilot: user?.hasRetiringPilot === true,
           coverageAudit: null,
         },
   }
