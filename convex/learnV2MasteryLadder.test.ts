@@ -2249,4 +2249,205 @@ describe('Convex Mastery Ladder transactional engine & gates (#476, #782)', () =
       }
     })
   })
+
+  test('fails closed on unassisted acceptance exclusions, currentEligibility=unknown, exposure status=possible, and non-v2 model rubric responses', async () => {
+    enablePhaseEMasteryLadder()
+    const t = convexTest(schema, modules)
+
+    await t.run(async (ctx) => {
+      const scope = await seedScope(ctx, { ref: PHASE_E_EPOCH.ref, sourceCount: 4 })
+      const now = BASE_NOW
+
+      // 1. Unassisted outside_window excluded response must fail closed (0 basis credit)
+      const outsideWindowAttempt = await seedScoredAssessment(ctx, scope, {
+        label: 'unassisted-outside-window',
+        sourceIndex: 0,
+        grantedAtUtcMs: now,
+        acceptedAtUtcMs: now,
+        scorePercent: 100,
+      })
+      await ctx.db.patch(outsideWindowAttempt.submissionId, {
+        validitySnapshot: {
+          policyVersion: LEARN_V2_VALIDITY_POLICY_VERSION,
+          status: 'excluded',
+          measurementEligible: false,
+          masteryEligible: false,
+          exclusionReasons: ['outside_window'],
+        },
+        currentEligibility: 'excluded',
+      })
+      const outsideRes = await recordMasteryLadderEvent(ctx, {
+        kind: 'mastery_attempt_committed',
+        userId: USER_ID,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.prereqObjectiveId,
+        submissionId: outsideWindowAttempt.submissionId,
+        attemptId: outsideWindowAttempt.attemptId,
+        assessmentOpportunityId: outsideWindowAttempt.opportunityId,
+        caseId: outsideWindowAttempt.caseId,
+        acceptedAtUtcMs: now,
+        scoreCommittedAtUtcMs: now + 1_000,
+        passed: true,
+        now,
+      })
+      expect(outsideRes.status).toBe('recorded')
+      if (outsideRes.status === 'recorded') {
+        expect(outsideRes.evaluation.independentBasis).toHaveLength(0)
+        expect(outsideRes.evaluation.rung).toBe('unseen')
+        expect(outsideRes.evaluation.excludedEventIds).toContain(`submission:${String(outsideWindowAttempt.submissionId)}`)
+      }
+
+      // 2. Unassisted currentEligibility: 'unknown' response must fail closed (0 basis credit)
+      const unknownEligAttempt = await seedScoredAssessment(ctx, scope, {
+        label: 'unassisted-unknown-elig',
+        sourceIndex: 1,
+        grantedAtUtcMs: now + HOUR_MS,
+        acceptedAtUtcMs: now + HOUR_MS,
+        scorePercent: 100,
+      })
+      await ctx.db.patch(unknownEligAttempt.submissionId, {
+        currentEligibility: 'unknown',
+      })
+      const unknownEligRes = await recordMasteryLadderEvent(ctx, {
+        kind: 'mastery_attempt_committed',
+        userId: USER_ID,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.prereqObjectiveId,
+        submissionId: unknownEligAttempt.submissionId,
+        attemptId: unknownEligAttempt.attemptId,
+        assessmentOpportunityId: unknownEligAttempt.opportunityId,
+        caseId: unknownEligAttempt.caseId,
+        acceptedAtUtcMs: now + HOUR_MS,
+        scoreCommittedAtUtcMs: now + HOUR_MS + 1_000,
+        passed: true,
+        now: now + HOUR_MS,
+      })
+      expect(unknownEligRes.status).toBe('recorded')
+      if (unknownEligRes.status === 'recorded') {
+        expect(unknownEligRes.evaluation.independentBasis).toHaveLength(0)
+        expect(unknownEligRes.evaluation.excludedEventIds).toContain(`submission:${String(unknownEligAttempt.submissionId)}`)
+      }
+
+      // 3. Model-scored session_application with non-v2 rubricVersion ('learn-v2.assessment.v1')
+      //    must NOT downgrade to deterministic scoring or grant basis credit (even at scorePercent 90 missing essential)
+      const nonV2ModelAttempt = await seedScoredAssessment(ctx, scope, {
+        label: 'model-v1-rubric',
+        sourceIndex: 2,
+        grantedAtUtcMs: now + 2 * HOUR_MS,
+        acceptedAtUtcMs: now + 2 * HOUR_MS,
+        scorePercent: 90,
+        criterionResultsJson: FAIL_MISSED_ESSENTIAL_90_JSON,
+      })
+      await ctx.db.patch(nonV2ModelAttempt.submissionId, {
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: nonV2ModelAttempt.caseId,
+          promptDigest: DIGEST_64,
+          rubricVersion: 'learn-v2.assessment.v1',
+          rubricDigest: DIGEST_64,
+          supportManifestDigest: DIGEST_64,
+        },
+      })
+      const nonV2ModelRes = await recordMasteryLadderEvent(ctx, {
+        kind: 'mastery_attempt_committed',
+        userId: USER_ID,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.prereqObjectiveId,
+        submissionId: nonV2ModelAttempt.submissionId,
+        attemptId: nonV2ModelAttempt.attemptId,
+        assessmentOpportunityId: nonV2ModelAttempt.opportunityId,
+        caseId: nonV2ModelAttempt.caseId,
+        acceptedAtUtcMs: now + 2 * HOUR_MS,
+        scoreCommittedAtUtcMs: now + 2 * HOUR_MS + 1_000,
+        passed: true,
+        now: now + 2 * HOUR_MS,
+      })
+      expect(nonV2ModelRes.status).toBe('recorded')
+      if (nonV2ModelRes.status === 'recorded') {
+        expect(nonV2ModelRes.evaluation.independentBasis).toHaveLength(0)
+        expect(nonV2ModelRes.evaluation.excludedEventIds).toContain(`submission:${String(nonV2ModelAttempt.submissionId)}`)
+      }
+
+      // 4. exposure.status === 'possible' must fail closed with unknown_history on BOTH
+      //    evaluatePhaseEMasteryLadderDeliveryGate and recomputeMasteryLadderRecord.
+      const possibleCaseId = await insertValidatedCase(ctx, scope, 'possible-exposure-case', now + 3 * HOUR_MS)
+      const freshCheckCaseId = await insertValidatedCase(ctx, scope, 'fresh-check-after-possible', now + 4 * HOUR_MS)
+      await ctx.db.insert('learnAssessmentExposures', {
+        userId: USER_ID,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.prereqObjectiveId,
+        caseId: possibleCaseId,
+        projectionDigest: DIGEST_64,
+        purpose: 'teaching',
+        status: 'possible',
+        serverTime: now + 3 * HOUR_MS,
+        deliveryReceiptHash: DIGEST_64,
+        policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+        provenanceVersion: 'learn-v2.assessment-delivery.today.v1',
+        teachingExecutionRef: PHASE_E_EPOCH.ref,
+        createdAt: now + 3 * HOUR_MS,
+      })
+
+      const checkOppBase = (await ctx.db.get(outsideWindowAttempt.opportunityId))!
+      const possibleGate = await evaluatePhaseEMasteryLadderDeliveryGate(
+        ctx,
+        USER_ID,
+        {
+          ...checkOppBase,
+          purpose: {
+            kind: 'retained_transfer',
+            basisAttemptId: outsideWindowAttempt.attemptId,
+            clock: {
+              protocolVersion: 'learn-v2.protocol.v1',
+              schedulingPolicyVersion: 'learn-v2.schedule.v1',
+              anchorKind: 'independent',
+              anchorEventId: 'anchor-possible-check',
+              anchorAt: now,
+              horizonDays: 7,
+              timezone: 'UTC',
+              dueLocalDate: new Date(now + 40 * HOUR_MS).toISOString().slice(0, 10),
+              dueAt: now + 40 * HOUR_MS,
+              openAt: now + 39 * HOUR_MS,
+              closeAt: now + 60 * HOUR_MS,
+            },
+          },
+          assessmentPins: {
+            kind: 'session_application',
+            caseId: freshCheckCaseId,
+            promptDigest: DIGEST_64,
+            rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+            rubricDigest: DIGEST_64,
+            supportManifestDigest: DIGEST_64,
+          },
+        },
+        now + 40 * HOUR_MS,
+        'grant',
+      )
+      expect(possibleGate).toEqual({
+        active: true,
+        allowed: false,
+        reasonCode: 'unknown_history',
+        ref: PHASE_E_EPOCH.ref,
+      })
+
+      const possibleRecompute = await recomputeMasteryLadderRecord(ctx, {
+        userId: USER_ID,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.prereqObjectiveId,
+        now: now + 40 * HOUR_MS,
+      })
+      expect(possibleRecompute.status).toBe('recomputed')
+      if (possibleRecompute.status === 'recomputed') {
+        expect(possibleRecompute.evaluation.liveReadiness).toBe(false)
+        expect(possibleRecompute.evaluation.evidenceAvailability).toBe('evidence_unavailable')
+        expect(possibleRecompute.evaluation.availabilityReasonCode).toBe('unknown_history')
+      }
+    })
+  })
 })

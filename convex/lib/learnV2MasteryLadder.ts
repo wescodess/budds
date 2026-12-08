@@ -680,7 +680,7 @@ async function buildReplayEventsForScope(
   }
 
   // Reconstruct teaching/help exposures newest-first for the capability (24h gap enforcement).
-  // Fail closed on overflow or any `status === 'unknown'` exposure row for this objective.
+  // Fail closed on overflow or any unresolved (`unknown` / `possible`) exposure row for this objective.
   const rawExposures = await ctx.db.query('learnAssessmentExposures')
     .withIndex('by_userId_and_learningVoidId', q =>
       q.eq('userId', userId).eq('learningVoidId', learningVoidId))
@@ -693,7 +693,7 @@ async function buildReplayEventsForScope(
   let exposureSeq = 0
   for (const exposure of exposures) {
     if (exposure.objectiveId !== objectiveId) continue
-    if (exposure.status === 'unknown') {
+    if (exposure.status === 'unknown' || exposure.status === 'possible') {
       exposureHistoryUnknown = true
       continue
     }
@@ -904,25 +904,36 @@ async function buildReplayEventsForScope(
 
     // Raw body purge alone (`response.bodyAvailability === 'purged'`) does NOT invalidate proof
     // when permitted verdict, T0 sources, and pins remain intact.
-    // Acceptance-time assisted exclusion (`validitySnapshot.status === 'excluded'`) is distinct
-    // from post-acceptance invalidation/contamination (`validitySnapshot.status === 'valid'` + `currentEligibility === 'excluded'`).
-    const postAcceptanceExcluded = response.validitySnapshot.status === 'valid'
-      && response.currentEligibility === 'excluded'
+    // Only exempt acceptance-time `currentEligibility === 'excluded'` when the response is already
+    // non-qualifying by assistance or non-mastery assessment kind; all other non-eligible states
+    // (`unknown`, post-acceptance exclusion, or unassisted mastery-grade acceptance exclusions like
+    // `outside_window` / `pins_mismatch` / `not_delivered`) fail closed as `responseValid = false`.
+    const acceptanceNonQualifyingExclusion = response.currentEligibility === 'excluded'
+      && response.validitySnapshot.status === 'excluded'
+      && (
+        assistance === 'assisted'
+        || assistance === 'unknown'
+        || assessmentKind === 'calibration'
+        || assessmentKind === 'measurement_cold'
+        || assessmentKind === 'measurement_delayed'
+      )
     const responseValid = response.evidenceStatus === 'available'
       && response.invalidatedAt === undefined
-      && !postAcceptanceExcluded
+      && (response.currentEligibility === 'eligible' || acceptanceNonQualifyingExclusion)
     const opportunityValid = !opportunity
       || (opportunity.evidenceStatus === 'available' && opportunity.invalidatedAt === undefined && opportunity.phase !== 'invalid')
-    const verdictValid = responseValid && opportunityValid
-    const t0Backed = allSourcesLive && sourceSnapshotIds.size > 0
 
     const responseAssessmentPins = 'assessmentPins' in response ? response.assessmentPins : undefined
     const responseScoringBinding = 'scoringBinding' in response ? response.scoringBinding : undefined
-    const boundToObjectiveAssessmentV2 = responseAssessmentPins !== undefined
-      && responseScoringBinding !== undefined
-      && responseAssessmentPins.kind !== 'measurement'
-      && responseScoringBinding.kind !== 'deterministic'
-      && (responseAssessmentPins.kind !== 'session_application' || responseAssessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)
+    const isDeterministicOrMeasurement = responseScoringBinding?.kind === 'deterministic'
+      || responseAssessmentPins?.kind === 'measurement'
+    const malformedOrNonV2ModelRubric = !isDeterministicOrMeasurement && (
+      responseAssessmentPins === undefined
+      || responseScoringBinding === undefined
+      || (responseAssessmentPins.kind === 'session_application' && responseAssessmentPins.rubricVersion !== LEARN_V2_ASSESSMENT_V2_VERSION)
+    )
+    const verdictValid = responseValid && opportunityValid && !malformedOrNonV2ModelRubric
+    const t0Backed = allSourcesLive && sourceSnapshotIds.size > 0
     const criterionResults = attempt ? parseCriterionResultsJson(attempt.criterionResultsJson) : undefined
 
     events.push({
@@ -953,8 +964,8 @@ async function buildReplayEventsForScope(
       ...(attempt?.scoreCommittedAt !== undefined ? { scoreCommittedAtUtcMs: attempt.scoreCommittedAt } : {}),
       ...(attempt?.serverScorePercent !== undefined ? { scorePercent: attempt.serverScorePercent } : {}),
       ...(criterionResults !== undefined ? { criterionResults } : {}),
-      scoringMode: boundToObjectiveAssessmentV2 ? 'rubric_v2' : 'deterministic',
-      ...(boundToObjectiveAssessmentV2 && contractV2 !== undefined ? { contract: contractV2 } : {}),
+      scoringMode: isDeterministicOrMeasurement ? 'deterministic' : 'rubric_v2',
+      ...(!isDeterministicOrMeasurement && !malformedOrNonV2ModelRubric && contractV2 !== undefined ? { contract: contractV2 } : {}),
       pasteObserved: response.assistanceSnapshot.pasteObserved === true,
       focusLossObserved: response.assistanceSnapshot.focusLossObserved === true,
     })
@@ -1653,7 +1664,7 @@ export async function evaluatePhaseEMasteryLadderDeliveryGate(
   for (const exposure of exposures) {
     if (exposure.objectiveId !== opportunity.objectiveId) continue
     if (exposure.serverTime > now) continue
-    if (exposure.status === 'unknown') {
+    if (exposure.status === 'unknown' || exposure.status === 'possible') {
       return deny('unknown_history')
     }
     if (!['granted', 'acknowledged', 'known'].includes(exposure.status)) continue
