@@ -3604,7 +3604,7 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
         protocolDetailReference: '#362#issuecomment-6652407646',
         approvedOn: '2026-12-03',
         flow: 'v2_today',
-        status: 'approved_operational_protocol',
+        status: 'approved_operational_protocol_pending_runtime_freeze',
         runtimeProtocolFrozenInCode: false,
         approvedOperationalFloors: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL,
       },

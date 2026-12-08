@@ -153,7 +153,17 @@ export type PhaseDBaselineOperationalProtocolGovernance =
     approvedOn: typeof OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.approvedOn
     flow: 'v2_today'
     status: 'approved_operational_protocol'
-    runtimeProtocolFrozenInCode: boolean
+    runtimeProtocolFrozenInCode: true
+    approvedOperationalFloors: OwnerApprovedTodayBaselineProtocol
+  }
+  | {
+    ownerProtocolReference: '#362'
+    ownerDecisionReference: typeof OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.ownerDecisionReference
+    protocolDetailReference: typeof OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.protocolDetailReference
+    approvedOn: typeof OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.approvedOn
+    flow: 'v2_today'
+    status: 'approved_operational_protocol_pending_runtime_freeze'
+    runtimeProtocolFrozenInCode: false
     approvedOperationalFloors: OwnerApprovedTodayBaselineProtocol
   }
   | {
@@ -256,10 +266,17 @@ function projectArmStratum(
   flow: PhaseDComparisonFlow,
   bundle: PhaseDReportBundleInput,
 ): PhaseDComparisonArmStratum {
+  const expectedCheckSurface = flow === 'v2_canvas' ? 'canvas' : 'today'
   for (const cell of bundle.cells) {
     if (cell.stratum.flow !== flow) {
       throw new Error(
         `Phase D live-data comparison forbids flow pooling: expected ${flow} cell, received ${cell.stratum.flow}`,
+      )
+    }
+    const resolvedCheckSurface = cell.stratum.checkSurface ?? expectedCheckSurface
+    if (resolvedCheckSurface !== expectedCheckSurface) {
+      throw new Error(
+        `Phase D live-data comparison forbids checkSurface mismatch for ${flow}: expected ${expectedCheckSurface}, received ${resolvedCheckSurface}`,
       )
     }
     if (cell.metric !== VERIFIED_LEARNING_GAIN_VERSION && cell.metric !== FALSE_MASTERY_NEXT_DELAYED_VERSION) {
@@ -287,7 +304,7 @@ function projectArmStratum(
       horizonDays: cell.horizonDays,
       weighting: cell.weighting,
       flow,
-      checkSurface: cell.stratum.checkSurface ?? (flow === 'v2_canvas' ? 'canvas' : 'today'),
+      checkSurface: expectedCheckSurface,
       entryPoint: cell.stratum.entryPoint,
       depth: cell.stratum.depth,
       startingBand: cell.stratum.startingBand,
@@ -370,16 +387,27 @@ export function buildPhaseDLiveComparisonHandoff(
     && frozenProtocol.flows.includes('v2_today')
 
   const baselineOperationalProtocol: PhaseDBaselineOperationalProtocolGovernance = input.flow === 'v2_today'
-    ? {
-        ownerProtocolReference: '#362',
-        ownerDecisionReference: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.ownerDecisionReference,
-        protocolDetailReference: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.protocolDetailReference,
-        approvedOn: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.approvedOn,
-        flow: 'v2_today',
-        status: 'approved_operational_protocol',
-        runtimeProtocolFrozenInCode,
-        approvedOperationalFloors: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL,
-      }
+    ? runtimeProtocolFrozenInCode
+      ? {
+          ownerProtocolReference: '#362',
+          ownerDecisionReference: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.ownerDecisionReference,
+          protocolDetailReference: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.protocolDetailReference,
+          approvedOn: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.approvedOn,
+          flow: 'v2_today',
+          status: 'approved_operational_protocol',
+          runtimeProtocolFrozenInCode: true,
+          approvedOperationalFloors: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL,
+        }
+      : {
+          ownerProtocolReference: '#362',
+          ownerDecisionReference: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.ownerDecisionReference,
+          protocolDetailReference: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.protocolDetailReference,
+          approvedOn: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.approvedOn,
+          flow: 'v2_today',
+          status: 'approved_operational_protocol_pending_runtime_freeze',
+          runtimeProtocolFrozenInCode: false,
+          approvedOperationalFloors: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL,
+        }
     : {
         ownerProtocolReference: '#362',
         ownerDecisionReference: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.ownerDecisionReference,
