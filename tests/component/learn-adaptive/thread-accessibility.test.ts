@@ -234,7 +234,7 @@ describe('mounted Home and Thread accessibility', () => {
 
   it.each([
     ['denied', () => { status.value = { kind: 'denied', capabilities: { entry: false, read: false, write: false, jobAdmission: false }, fallbackRoute: { name: 'index', href: '/', label: 'Open your folders for classic Voids' } } as never }, 'This Void is not available for this account.'],
-    ['unavailable', () => { projection.value = null as never }, 'This Void is unavailable.'],
+    ['unavailable', () => { projection.value = null as never }, 'This study link isn’t available'],
     ['ended', () => { projection.value = { ...structuredClone(initialProjection), thread: { ...initialProjection.thread, lifecycle: 'ended' }, currentActivity: null as never } }, 'This Void has ended'],
   ])('names the %s detail state Void', async (_state, arrange, message) => {
     arrange()

@@ -366,10 +366,11 @@ export const listHub = query({
   },
 })
 
-async function mission(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], id?: Id<'learningVoids'> | null, requireBrokenCarry = false) {
+async function mission(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], id?: Id<'learningVoids'> | string | null, requireBrokenCarry = false) {
   const userId = await requireLearnV2QueryAccess(ctx)
   ctx = responsePrivacyReadContext(ctx, userId)
-  const target = id === undefined ? await currentMissionId(ctx, userId) : id
+  const target = id === undefined ? await currentMissionId(ctx, userId)
+    : typeof id === 'string' ? ctx.db.normalizeId('learningVoids', id) : null
   if (!target) return null
   const owned = await ownedVoid(ctx, userId, target, LEARN_MEASUREMENT_CAPABILITIES.responses && !requireBrokenCarry)
   return owned ? await journey(ctx, userId, owned.row, owned.folder, requireBrokenCarry) : null
@@ -386,8 +387,11 @@ async function currentMissionId(ctx: Parameters<typeof requireLearnV2QueryAccess
 
 const getMissionTeaching = defineTeachingRead({
   name: 'learnV2Journey.getMission',
-  scope: async (ctx, userId, args) => args.learningVoidId ? await teachingReadScope(ctx, userId, [{ kind: 'learning_void', id: args.learningVoidId }]) : null,
-  args: { learningVoidId: v.union(v.id('learningVoids'), v.null()) },
+  scope: async (ctx, userId, args) => {
+    const learningVoidId = typeof args.learningVoidId === 'string' ? ctx.db.normalizeId('learningVoids', args.learningVoidId) : null
+    return learningVoidId ? await teachingReadScope(ctx, userId, [{ kind: 'learning_void', id: learningVoidId }]) : null
+  },
+  args: { learningVoidId: v.union(v.id('learningVoids'), v.string(), v.null()) },
   returns: v.union(journeyValidator, v.null()),
   handler: (ctx, args) => mission(ctx, args.learningVoidId),
   metadataFallback: (ctx, args) => mission(ctx, args.learningVoidId, true),
@@ -419,7 +423,7 @@ export const getCurrentMissionDelivery = mutation({ ...getCurrentMissionTeaching
 /** A bounded, owner-scoped session handoff. Routes use this instead of
  * reconstructing authoritative revisions from content fragments. */
 export const getSessionCandidate = query({
-  args: { learningVoidId: v.id('learningVoids'), studySessionId: v.id('studySessions') },
+  args: { learningVoidId: v.union(v.id('learningVoids'), v.string()), studySessionId: v.union(v.id('studySessions'), v.string()) },
   returns: v.union(v.object({ status: sessionSummary.fields.status, studySessionId: v.id('studySessions'), sessionRevision: v.number(),
     scheduledStartAt: v.number(), scheduledEndAt: v.optional(v.number()), timezone: v.optional(v.string()),
     assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),
@@ -430,13 +434,16 @@ export const getSessionCandidate = query({
     teachingProjection: v.optional(learnTodayTeachingAvailableValidator) }), v.null()),
   handler: async (ctx, args) => await withLearnReadBudget(ctx, async ctx => {
     const userId = await requireLearnV2QueryAccess(ctx)
+    const learningVoidId = ctx.db.normalizeId('learningVoids', args.learningVoidId)
+    const studySessionId = ctx.db.normalizeId('studySessions', args.studySessionId)
+    if (!learningVoidId || !studySessionId) return null
     const owner = isPhaseDTeachingRuntimeActive()
       ? await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
       : undefined
     if (owner === null || (owner !== undefined && observeRootTeachingAccount(owner) === 'invalid')) return null
-    const owned = await ownedVoid(ctx, userId, args.learningVoidId)
+    const owned = await ownedVoid(ctx, userId, learningVoidId)
     if (!owned) return null
-    const session = await getLearnSession(ctx, args.studySessionId)
+    const session = await getLearnSession(ctx, studySessionId)
     if (!session || session.userId !== userId || !isLegacyTeachingAllowed([session.teachingExecutionRef])) return null
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses && isStoredDedicatedLearnCheck(session)) return null
     const plan = await ctx.db.get(session.studyPlanRevisionId)
@@ -632,7 +639,7 @@ export const getSessionCandidate = query({
       : phaseDEnabled
         ? resolveEffectiveSessionDurationMinutes(session, objective)
         : (objective.estimatedMinutes ?? null)
-    const admission = exposeContent && observedTodayAdmission(ctx, userId, args)
+    const admission = exposeContent && observedTodayAdmission(ctx, userId, { studySessionId })
     return { status: session.status, studySessionId: session._id, sessionRevision: session.revision, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt, timezone: session.timezone, objective: { title: objective.title, capability: objective.capability, estimatedMinutes: projectedEstimatedMinutes }, plan: { recordRevision: authority.recordRevision ?? 1 }, blueprint: { recordRevision: blueprint.recordRevision }, content: exposeContent && content ? { revision: content.revision } : null,
       ...(readinessBlock ? { readiness: readinessBlock } : {}),
       ...(teachingPhaseD ? { teachingPhaseD } : {}),

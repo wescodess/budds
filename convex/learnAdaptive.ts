@@ -1659,12 +1659,14 @@ async function projectThread(ctx: QueryCtx, userId: string, thread: Doc<'learnin
 }
 
 export const getThread = query({
-  args: { threadId: v.id('learningThreads') },
+  args: { threadId: v.union(v.id('learningThreads'), v.string()) },
   returns: v.union(adaptiveThreadSummary, v.null()),
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
     ctx = createResponsePrivacyReadContext(ctx, userId).ctx
-    const thread = await ctx.db.get(args.threadId)
+    const threadId = ctx.db.normalizeId('learningThreads', args.threadId)
+    if (!threadId) return null
+    const thread = await ctx.db.get(threadId)
     if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) return null
     const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
     if (!owner || observeRootTeachingAccount(owner) === 'invalid') return null
