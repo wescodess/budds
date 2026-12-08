@@ -27,6 +27,7 @@ import {
   claimsForSurface,
   createDefaultConvexFlowCommands,
   createSessionCommandKey,
+  deriveFeedbackIdempotencyKey,
   deriveInitialViewStep,
   extractSafeSurfaceTitle,
   formatTodayEyebrow,
@@ -48,7 +49,7 @@ import {
 } from '~/components/learn-v2/session-flow-seams'
 import { LEARN_V2_OPEN_APPLICATION_VERSION } from '#shared/learn-v2-assistance'
 import { LEARN_RICH_CONTENT_VERSION, validateLearnRichContent, type LearnRichContentBody } from '#shared/learn-rich-content'
-import type { LearnV2FormativeStage } from '#shared/learn-v2-formative'
+import { LEARN_V2_FORMATIVE_FEEDBACK_VERSION, type LearnV2FormativeStage } from '#shared/learn-v2-formative'
 import type { LearnResponseReceipt } from '#shared/learn-v2-responses'
 import { useOnlineStatus } from '~/composables/useOnlineStatus'
 import { isVerificationIncomplete, useVerificationRetry } from '~/composables/useVerificationRetry'
@@ -138,6 +139,7 @@ type GrantedApplicationPromptState = {
 
 let flowGeneration = 0
 let helpGeneration = 0
+let promptRequestGeneration = 0
 let isDisposed = false
 function isFlowActive(generation: number): boolean {
   return !isDisposed && generation === flowGeneration
@@ -146,6 +148,7 @@ onScopeDispose(() => {
   isDisposed = true
   flowGeneration++
   helpGeneration++
+  promptRequestGeneration++
 })
 
 const availableProjection = computed<LearnAvailableTeachingProjection | null>(() =>
@@ -166,6 +169,7 @@ watch(() => props.sessionRevision, (rev) => {
 watch(() => props.studySessionId, () => {
   flowGeneration++
   helpGeneration++
+  promptRequestGeneration++
   localSessionRevision.value = props.sessionRevision
   grantedApplicationPrompt.value = null
   cachedWorkedExampleTitle.value = null
@@ -173,6 +177,9 @@ watch(() => props.studySessionId, () => {
   for (const key of Object.keys(slotRevisions)) {
     Reflect.deleteProperty(slotRevisions, key)
   }
+  pendingFeedbackGrant.retrieval = null
+  pendingFeedbackGrant.prediction = null
+  pendingFeedbackGrant.practice = null
 })
 
 const applicationGrant = shallowRef<LearnSessionApplicationGrant | null>(props.initialApplicationGrant ?? null)
@@ -227,6 +234,18 @@ const formativeSaved = reactive<Record<FormativeStageKey, SavedBodyState | null>
   practice: null,
 })
 const formativeKeys = reactive<Record<FormativeStageKey, string | null>>({
+  retrieval: null,
+  prediction: null,
+  practice: null,
+})
+type PendingFeedbackGrantState = {
+  slotId: string
+  expectedSlotRevision: number | null
+  idempotencyKey: string
+  text: string
+  submissionId?: string
+}
+const pendingFeedbackGrant = reactive<Record<FormativeStageKey, PendingFeedbackGrantState | null>>({
   retrieval: null,
   prediction: null,
   practice: null,
@@ -363,12 +382,13 @@ const workedExampleTitle = computed(() =>
     ? extractSafeSurfaceTitle(workedExampleSurface.value, 'Worked example from your sources')
     : (cachedWorkedExampleTitle.value ?? 'Worked example from your sources'),
 )
-const workedExampleAvailable = computed(() =>
-  Boolean(
-    availableProjection.value
-    && (workedExampleSurface.value || isSurfaceWithheld(availableProjection.value, 'worked_example_body').withheld),
-  ),
-)
+const workedExampleAvailable = computed(() => {
+  const proj = availableProjection.value
+  if (!proj) return false
+  if (workedExampleSurface.value) return true
+  const withheld = isSurfaceWithheld(proj, 'worked_example_body')
+  return withheld.withheld && withheld.reasonCode === 'test_open'
+})
 const releasedHintSurface = computed(() =>
   hadHelp.value
     ? (practiceGuideSurface.value ?? explanationSurface.value ?? workedExampleSurface.value)
@@ -646,7 +666,6 @@ async function resolveSlotRevision(gen: number, slotId: string): Promise<number>
         target: { responseSlotId: slotId },
       })
       if (isFlowActive(gen)) {
-        hydratedSlotIds.add(slotId)
         if (
           res?.status === 'available'
           && 'responseSlotId' in res.target
@@ -701,17 +720,34 @@ function buildGrantedApplicationPromptState(
 async function loadGrantedApplicationPrompt(gen: number, expectedOpportunityId?: string): Promise<boolean> {
   const promptReader = effectiveCommands.value.readIndependentApplicationPrompt
   if (!promptReader) return false
+  const reqGen = ++promptRequestGeneration
+  const requestedSessionId = props.studySessionId
   try {
     const res = await promptReader({
-      studySessionId: props.studySessionId,
+      studySessionId: requestedSessionId,
       ...(expectedOpportunityId ? { assessmentOpportunityId: expectedOpportunityId } : {}),
       flow: props.host,
     })
-    if (!isFlowActive(gen) || isApplicationSealed.value || availableProjection.value?.stageState.activeTestOpen) {
+    if (
+      reqGen !== promptRequestGeneration
+      || !isFlowActive(gen)
+      || props.studySessionId !== requestedSessionId
+      || isApplicationSealed.value
+      || availableProjection.value?.stageState.activeTestOpen
+    ) {
       return false
     }
     if (res?.status === 'available' && res.phase === 'test_open') {
+      if (res.studySessionId !== props.studySessionId) {
+        return false
+      }
+      if (expectedOpportunityId && res.assessmentOpportunityId !== expectedOpportunityId) {
+        return false
+      }
       const existingGrant = applicationGrant.value
+      if (existingGrant && !expectedOpportunityId && res.assessmentOpportunityId !== existingGrant.assessmentOpportunityId) {
+        return false
+      }
       if (
         !existingGrant
         || existingGrant.assessmentOpportunityId !== res.assessmentOpportunityId
@@ -765,18 +801,41 @@ async function hydrateCanonicalResponses() {
             target: { responseSlotId: slotId },
           })
           if (!isFlowActive(gen)) return
-          hydratedSlotIds.add(slotId)
           if (res?.status === 'available' && 'responseSlotId' in res.target && res.target.responseSlotId === slotId) {
             if (typeof res.revision === 'number') {
               recordSlotRevision(slotId, res.revision)
             }
+            const savedText = res.work?.body.bodyAvailability === 'available' && res.work.body.payload.kind === 'text'
+              ? res.work.body.payload.text
+              : null
             if (needsBody && res.work) {
               formativeSaved[stage] = {
                 bodyAvailability: res.work.body.bodyAvailability,
-                text: res.work.body.bodyAvailability === 'available' && res.work.body.payload.kind === 'text'
-                  ? res.work.body.payload.text
-                  : null,
+                text: savedText,
                 submissionId: res.work.submissionId,
+              }
+            }
+            else if (
+              res.state === 'accepted'
+              && entry.status !== 'response_accepted_guide_released'
+              && !pendingFeedbackGrant[stage]
+            ) {
+              if (savedText !== null && !formativeDrafts[stage]) {
+                formativeDrafts[stage] = savedText
+              }
+              if (res.work) {
+                formativeSaved[stage] = {
+                  bodyAvailability: res.work.body.bodyAvailability,
+                  text: savedText,
+                  submissionId: res.work.submissionId,
+                }
+              }
+              pendingFeedbackGrant[stage] = {
+                slotId,
+                expectedSlotRevision: typeof res.revision === 'number' && res.revision >= 1 ? res.revision : null,
+                idempotencyKey: createSessionCommandKey(`learn-fb-${stage}`),
+                text: savedText ?? formativeDrafts[stage].trim(),
+                submissionId: res.work?.submissionId,
               }
             }
           }
@@ -797,7 +856,6 @@ async function hydrateCanonicalResponses() {
           target: { responseSlotId: teachBackSlotId },
         })
         if (!isFlowActive(gen)) return
-        hydratedSlotIds.add(teachBackSlotId)
         if (res?.status === 'available' && 'responseSlotId' in res.target && res.target.responseSlotId === teachBackSlotId) {
           if (typeof res.revision === 'number') {
             recordSlotRevision(teachBackSlotId, res.revision)
@@ -827,7 +885,8 @@ async function hydrateCanonicalResponses() {
       applicationGrant.value !== null
       || props.assessmentOpportunityId !== null
       || viewStep.value === 'opening'
-      || isSurfaceWithheld(proj, 'independent_application_prompt').withheld
+      || proj.stageState.currentStage === 'independent_application'
+      || proj.withheldSurfaces.some(surface => surface.reasonCode === 'test_open')
     )
   ) {
     const recovered = await loadGrantedApplicationPrompt(
@@ -921,6 +980,11 @@ watch(
       purgeHelpDrawer()
       return
     }
+    for (const stage of ['retrieval', 'prediction', 'practice'] as const) {
+      if (proj.stageState.stages[stage].status === 'response_accepted_guide_released' && pendingFeedbackGrant[stage]) {
+        pendingFeedbackGrant[stage] = null
+      }
+    }
     if (proj.stageState.activeTestOpen) {
       grantedApplicationPrompt.value = null
       purgeHelpDrawer()
@@ -955,7 +1019,7 @@ watch(
         viewStep.value = 'opening'
       }
     }
-    if (prev !== undefined) {
+    if (prev !== undefined && prev.length > 0) {
       void hydrateCanonicalResponses()
     }
   },
@@ -1051,6 +1115,101 @@ function formativeFieldMeta(stage: FormativeStageKey) {
 async function commitFormative(stage: FormativeStageKey) {
   const proj = availableProjection.value
   if (!proj || busy.value) return
+
+  const pendingGrant = pendingFeedbackGrant[stage]
+  if (pendingGrant) {
+    if (!isOnline.value) {
+      formativeErrors[stage] = {
+        kind: 'offline',
+        title: 'Your answer was saved, but the guide couldn’t load',
+        body: 'You’re offline. Reconnect and try loading the guide again.',
+      }
+      return
+    }
+    const deliverFeedback = effectiveCommands.value.deliverFormativeFeedback
+    if (!deliverFeedback) {
+      formativeErrors[stage] = {
+        kind: 'request',
+        title: 'Your answer was saved, but the guide couldn’t load',
+        body: 'Refresh the session to load the comparison guide.',
+        canRefresh: true,
+      }
+      return
+    }
+    const gen = flowGeneration
+    busy.value = true
+    formativeErrors[stage] = null
+    try {
+      if (effectiveCommands.value.ensureSessionStarted) {
+        const startedOk = await ensureStartedForCommand(gen)
+        if (!isFlowActive(gen)) return
+        if (!startedOk) {
+          formativeErrors[stage] = {
+            kind: 'request',
+            title: 'Your answer was saved, but the guide couldn’t load',
+            body: 'Refresh or try loading the guide again.',
+            canRefresh: true,
+          }
+          return
+        }
+      }
+      const expectedSlotRevision = pendingGrant.expectedSlotRevision
+        ?? await resolveSlotRevision(gen, pendingGrant.slotId)
+      if (!isFlowActive(gen)) return
+      const feedbackResult = await deliverFeedback({
+        version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+        idempotencyKey: pendingGrant.idempotencyKey,
+        responseSlotId: pendingGrant.slotId,
+        expectedSlotRevision,
+        flow: props.host,
+      })
+      if (!isFlowActive(gen)) return
+      if (feedbackResult.status !== 'granted') {
+        if (feedbackResult.reasonCode === 'stale_stage_state' || feedbackResult.reasonCode === 'guide_pins_mismatch') {
+          Reflect.deleteProperty(slotRevisions, pendingGrant.slotId)
+          hydratedSlotIds.delete(pendingGrant.slotId)
+          pendingFeedbackGrant[stage] = { ...pendingGrant, expectedSlotRevision: null }
+        }
+        formativeErrors[stage] = {
+          kind: feedbackResult.reasonCode === 'stale_stage_state' ? 'conflict' : 'request',
+          title: 'Your answer was saved, but the guide couldn’t load',
+          body: 'Refresh or try loading the guide again.',
+          canRefresh: true,
+        }
+        return
+      }
+      pendingFeedbackGrant[stage] = null
+      localAcceptedFormative[stage] = true
+      formativeSaved[stage] = {
+        bodyAvailability: 'available',
+        text: pendingGrant.text,
+        submissionId: pendingGrant.submissionId,
+      }
+      notice.value = 'Answer saved. Read the source-backed guide next to yours.'
+      try {
+        await effectiveCommands.value.refreshProjection?.()
+      }
+      catch { /* non-fatal post-commit refresh */ }
+      if (!isFlowActive(gen)) return
+      await nextTick()
+      if (!isFlowActive(gen)) return
+      void focusElement(compareHeadingRef.value)
+    }
+    catch {
+      if (!isFlowActive(gen)) return
+      formativeErrors[stage] = {
+        kind: 'request',
+        title: 'Your answer was saved, but the guide couldn’t load',
+        body: 'Refresh or try loading the guide again.',
+        canRefresh: true,
+      }
+    }
+    finally {
+      if (isFlowActive(gen)) busy.value = false
+    }
+    return
+  }
+
   const trimmed = formativeDrafts[stage].trim()
   if (!trimmed) {
     formativeMissing[stage] = true
@@ -1093,6 +1252,8 @@ async function commitFormative(stage: FormativeStageKey) {
   formativeUnwrittenPayloads[stage] = null
   formativeKeys[stage] ??= createSessionCommandKey(`learn-formative-${stage}`)
 
+  const dispatchedFormativeKey = formativeKeys[stage]!
+  let acceptedFallbackRevision = (slotRevisions[slotId] ?? 1) + 1
   const gen = flowGeneration
   busy.value = true
   formativeErrors[stage] = null
@@ -1114,8 +1275,9 @@ async function commitFormative(stage: FormativeStageKey) {
       ? (slotRevisions[slotId] ?? 1)
       : await resolveSlotRevision(gen, slotId)
     if (!isFlowActive(gen)) return
+    acceptedFallbackRevision = expectedSlotRevision + 1
     const request = buildFormativeAcceptRequest({
-      idempotencyKey: formativeKeys[stage]!,
+      idempotencyKey: dispatchedFormativeKey,
       responseSlotId: slotId,
       expectedRevision: expectedSlotRevision,
       text: trimmed,
@@ -1166,6 +1328,7 @@ async function commitFormative(stage: FormativeStageKey) {
     }
 
     recordSlotRevision(slotId, typeof receipt.revision === 'number' ? receipt.revision : expectedSlotRevision + 1)
+    pendingFeedbackGrant[stage] = null
     localAcceptedFormative[stage] = true
     formativeSaved[stage] = {
       bodyAvailability: 'available',
@@ -1187,16 +1350,42 @@ async function commitFormative(stage: FormativeStageKey) {
     if (formativeRetry.disposed() || !isFlowActive(gen)) return
     if (cause instanceof LearnFormativeFeedbackDeliveryError) {
       if (cause.receipt.kind === 'accepted') {
-        if (typeof cause.receipt.revision === 'number') {
-          recordSlotRevision(slotId, cause.receipt.revision)
-        }
+        const acceptedRevision = cause.expectedSlotRevision
+          ?? (typeof cause.receipt.revision === 'number' && cause.receipt.revision >= 1
+            ? cause.receipt.revision
+            : acceptedFallbackRevision)
+        const feedbackSlotId = cause.responseSlotId ?? slotId
+        const feedbackKey = cause.feedbackIdempotencyKey ?? deriveFeedbackIdempotencyKey(dispatchedFormativeKey)
+        formativeDrafts[stage] = trimmed
         formativeSaved[stage] = {
           bodyAvailability: 'available',
           text: trimmed,
           submissionId: cause.receipt.submissionId,
         }
+        formativeKeys[stage] = null
+        if (cause.reasonCode === 'stale_stage_state' || cause.reasonCode === 'guide_pins_mismatch') {
+          Reflect.deleteProperty(slotRevisions, feedbackSlotId)
+          hydratedSlotIds.delete(feedbackSlotId)
+          pendingFeedbackGrant[stage] = {
+            slotId: feedbackSlotId,
+            expectedSlotRevision: null,
+            idempotencyKey: feedbackKey,
+            text: trimmed,
+            submissionId: cause.receipt.submissionId,
+          }
+        }
+        else {
+          recordSlotRevision(feedbackSlotId, acceptedRevision)
+          pendingFeedbackGrant[stage] = {
+            slotId: feedbackSlotId,
+            expectedSlotRevision: acceptedRevision,
+            idempotencyKey: feedbackKey,
+            text: trimmed,
+            submissionId: cause.receipt.submissionId,
+          }
+        }
       }
-      if (cause.reasonCode === 'stale_stage_state' || cause.reasonCode === 'guide_pins_mismatch') {
+      else if (cause.reasonCode === 'stale_stage_state' || cause.reasonCode === 'guide_pins_mismatch') {
         formativeKeys[stage] = null
         Reflect.deleteProperty(slotRevisions, slotId)
         hydratedSlotIds.delete(slotId)
@@ -1204,7 +1393,7 @@ async function commitFormative(stage: FormativeStageKey) {
       formativeErrors[stage] = {
         kind: cause.reasonCode === 'stale_stage_state' ? 'conflict' : 'request',
         title: 'Your answer was saved, but the guide couldn’t load',
-        body: 'Refresh or save again to load the comparison guide.',
+        body: 'Refresh or try loading the guide again.',
         canRefresh: true,
       }
       return
@@ -1272,11 +1461,10 @@ async function startNewCase() {
     const result = await effectiveCommands.value.openIndependentApplication(request)
     if (!isFlowActive(gen)) return
     if (result.status === 'opened') {
+      promptRequestGeneration++
       applicationGrant.value = result
       applicationRevision.value = Math.max(applicationRevision.value ?? 0, result.revision)
-      localSessionRevision.value = result.replayed
-        ? Math.max(localSessionRevision.value, result.revision)
-        : Math.max(localSessionRevision.value, dispatchedSessionRevision + 1, result.revision)
+      localSessionRevision.value = Math.max(localSessionRevision.value, dispatchedSessionRevision + 1)
       openCaseKey.value = null
       if (!applicationPromptSurface.value) {
         await loadGrantedApplicationPrompt(gen, result.assessmentOpportunityId)
@@ -1441,9 +1629,7 @@ async function requestHelpFromServer(supportKind: 'worked_example' | 'progressiv
 
     // Server recorded substantive support: monotonically mark assisted
     markAssistedFromServer()
-    localSessionRevision.value = response.result.replayed
-      ? Math.max(localSessionRevision.value, response.result.assistanceRevision)
-      : Math.max(localSessionRevision.value, dispatchedSessionRevision + 1, response.result.assistanceRevision)
+    localSessionRevision.value = Math.max(localSessionRevision.value, dispatchedSessionRevision + 1)
     notice.value = 'You had help with this case.'
 
     if (supportKind === 'worked_example') {
@@ -1729,6 +1915,10 @@ async function refreshSession() {
   formativeErrors.retrieval = null
   formativeErrors.prediction = null
   formativeErrors.practice = null
+  hydratedSlotIds.clear()
+  for (const key of Object.keys(slotRevisions)) {
+    Reflect.deleteProperty(slotRevisions, key)
+  }
   try {
     await effectiveCommands.value.refreshProjection?.()
   }
@@ -2036,6 +2226,7 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
                   v-model="formativeDrafts[activeFormativeStage]"
                   :data-testid="`learn-session-${activeFormativeStage}-input`"
                   rows="4"
+                  :readonly="Boolean(pendingFeedbackGrant[activeFormativeStage])"
                   :maxlength="MAX_RESPONSE_CODE_UNITS"
                   :aria-invalid="formativeMissing[activeFormativeStage] || undefined"
                   :aria-describedby="formativeMissing[activeFormativeStage] ? `${id}-${activeFormativeStage}-hint ${id}-${activeFormativeStage}-error` : `${id}-${activeFormativeStage}-hint`"
@@ -2087,7 +2278,9 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
                   :class="[primaryButtonClass, busy && 'cursor-not-allowed opacity-50']"
                   @click="commitFormative(activeFormativeStage)"
                 >
-                  {{ busy ? 'Saving…' : 'Save and compare' }}
+                  {{ busy
+                    ? (pendingFeedbackGrant[activeFormativeStage] ? 'Loading guide…' : 'Saving…')
+                    : (pendingFeedbackGrant[activeFormativeStage] ? 'Load guide again' : 'Save and compare') }}
                   <ChevronRight v-if="!busy" class="h-4 w-4 shrink-0" aria-hidden="true" />
                 </button>
               </div>

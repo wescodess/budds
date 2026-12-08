@@ -486,4 +486,26 @@ describe('ReadySessionCanvas Phase D approved session flow (D14)', () => {
     expect(wrapper.get('[data-testid="learn-session-help-pick-example"]').exists()).toBe(true)
     wrapper.unmount()
   })
+
+  it('P3-8 & P3-9 (Canvas): guards startStudySession resolution after unmount and skips readIndependentApplicationPrompt during early Canvas study stages', async () => {
+    let resolveDeferredStart!: (value: { sessionContentRevision: number }) => void
+    startMutation.mockImplementationOnce(() => new Promise((resolve) => { resolveDeferredStart = resolve }))
+    const earlyPromptReader = vi.fn()
+
+    const wrapper = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: { ...baseCanvas, status: 'ready', session: { ...baseCanvas.session, revision: 1 } },
+        teachingProjection: fixtures.canvas.beforeResponses,
+        flowCommands: { readIndependentApplicationPrompt: earlyPromptReader },
+      },
+      attachTo: document.body,
+    })
+    expect(startMutation).toHaveBeenCalledTimes(1)
+    expect(earlyPromptReader).not.toHaveBeenCalled()
+
+    // Unmount before startStudySession settles -> resolution must no-op cleanly without mutating or throwing
+    wrapper.unmount()
+    resolveDeferredStart({ sessionContentRevision: 1 })
+    await flushPromises()
+  })
 })

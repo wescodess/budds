@@ -3,6 +3,7 @@ import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { getFunctionName } from 'convex/server'
 import { flushPromises } from '@vue/test-utils'
 import { deniedRead, resetTeachingReads, teachingClient, teachingRead } from '../support/teaching-reads'
+import { FIXTURE_IDS, buildAllTeachingApiFixtures } from '../../fixtures/learn-v2-teaching-contracts'
 
 vi.mock('#shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
   const actual = await importOriginal<typeof import('#shared/learn-v2-measurement-storage-manifest')>()
@@ -160,5 +161,33 @@ describe('LearnV2TodaySession with responses on', () => {
     content.data.value = { revision: 2, blocks, adaptivePresentation }
     await vi.waitFor(() => expect(wrapper.get('[data-testid="learn-v2-phase-retrieval"]').text()).toContain('retrieval content'))
     expect(wrapper.find('[data-testid="learn-v2-content-error"]').exists()).toBe(false)
+  })
+
+  it('P0-1: immediately clears retained Phase D teachingProjection when getSessionContent is revoked by an open check', async () => {
+    const fixtures = buildAllTeachingApiFixtures()
+    content.data.value = {
+      revision: 1,
+      blocks: [],
+      teachingProjection: fixtures.today.beforeResponses,
+    }
+    const Comp = await import(path)
+    const wrapper = await mountSuspended(Comp.default, {
+      props: {
+        candidate: {
+          ...candidate,
+          studySessionId: FIXTURE_IDS.studySessionId,
+          status: 'in_progress',
+          sessionRevision: 2,
+        },
+      },
+    })
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(true))
+
+    // Revocation must synchronously drop retainedTodayProjection and unmount the Phase D player
+    content.error.value = deniedRead('test_open')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="learn-v2-content-paused"]').text()).toContain(pausedHeadline)
+    wrapper.unmount()
   })
 })

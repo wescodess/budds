@@ -41,7 +41,10 @@ import {
   learnSurfaceRoleValidator,
   learnTeachingPurposeValidator,
 } from '../../shared/learn-v2-teaching-storage-manifest'
-import { projectPhaseDV2SessionContentForOwner } from '../learnV2SessionContent'
+import {
+  projectPhaseDV2SessionContentForOwner,
+  type PhaseDV2ProjectionInternals,
+} from '../learnV2SessionContent'
 import { getLiveFolder } from './folderAncestry'
 import { isProspectivePhaseDSession } from './learnV2ApplicationAuthority'
 import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
@@ -582,6 +585,7 @@ async function resolveReleasedSourceSnapshotIds(
   contentId: Id<'sessionContent'>,
   releasedClaimOrders: ReadonlySet<number>,
   preloadedClaims?: readonly Doc<'sessionContentClaims'>[],
+  preloadedSupportsByClaimId?: ReadonlyMap<string, readonly Doc<'learnClaimSupports'>[]>,
 ): Promise<Id<'learnSourceSnapshots'>[] | null> {
   if (releasedClaimOrders.size === 0) return []
   const claims = preloadedClaims ?? await ctx.db.query('sessionContentClaims')
@@ -592,7 +596,7 @@ async function resolveReleasedSourceSnapshotIds(
   const snapshotIds = new Set<Id<'learnSourceSnapshots'>>()
   for (const claim of claims) {
     if (!releasedClaimOrders.has(claim.order)) continue
-    const supports = await ctx.db.query('learnClaimSupports')
+    const supports = preloadedSupportsByClaimId?.get(String(claim._id)) ?? await ctx.db.query('learnClaimSupports')
       .withIndex('by_userId_and_sessionContentClaimId', q =>
         q.eq('userId', userId).eq('sessionContentClaimId', claim._id))
       .take(MAX_SUPPORTS_PER_CLAIM + 1)
@@ -1067,9 +1071,13 @@ export async function loadPhaseDSessionProjectionForOwner(
     objective: Doc<'learnObjectives'>
     content: Doc<'sessionContent'>
     includeSavedResponse?: boolean
+    precomputed?: {
+      readyProjection: NonNullable<Awaited<ReturnType<typeof projectPhaseDV2SessionContentForOwner>>> | null
+      internals: PhaseDV2ProjectionInternals
+    }
   },
 ): Promise<PhaseDCanvasTeachingProjection | null> {
-  const { flow, owner, session, plan, learningVoid, blueprint, objective, content } = params
+  const { flow, owner, session, plan, learningVoid, blueprint, objective, content, precomputed } = params
   if (content.contentVersion !== LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) return null
   if (shouldFailClosedOnPhaseDRecord(owner, flow, session, content)) return null
   if (!resolveCallerPhaseDEligibility(owner, flow).phaseDEnabled) return null
@@ -1080,7 +1088,7 @@ export async function loadPhaseDSessionProjectionForOwner(
     : null
 
   if (session.status === 'ready') {
-    const readyProjection = await projectPhaseDV2SessionContentForOwner(ctx, userId, {
+    const readyProjection = precomputed?.readyProjection ?? await projectPhaseDV2SessionContentForOwner(ctx, userId, {
       session,
       plan,
       learningVoid,
@@ -1093,7 +1101,7 @@ export async function loadPhaseDSessionProjectionForOwner(
       || readyProjection.claims.some(claim => claim.provenanceTier === 'T1_fetched_attributed')
     const blockByRole = new Map<LearnTeachingSurfaceRole, Doc<'sessionContentBlocks'>>()
     if (needsT1BlockAttribution) {
-      const rawBlocks = await ctx.db.query('sessionContentBlocks')
+      const rawBlocks = precomputed?.internals.rawBlocks ?? await ctx.db.query('sessionContentBlocks')
         .withIndex('by_userId_and_sessionContentId_and_order', q =>
           q.eq('userId', userId).eq('sessionContentId', content._id))
         .take(MAX_SESSION_BLOCKS_READ + 1)
@@ -1181,6 +1189,7 @@ export async function loadPhaseDSessionProjectionForOwner(
       content._id,
       releasedOrderSet,
       readyProjection.claims,
+      precomputed?.internals.rawSupportsByClaimId,
     )
     if (releasedSourceSnapshotIds === null) return null
     const formativeSlots = await loadCanonicalFormativeSlotsForSession(ctx, userId, {
@@ -1220,36 +1229,56 @@ export async function loadPhaseDSessionProjectionForOwner(
     return null
   }
 
-  // Immediate deletion & evidence-readiness recheck matching Today's projection.
-  if (
-    learningVoid.status === 'archived'
-    || !await getLiveFolder(ctx, userId, learningVoid.folderId)
-  ) {
-    return null
-  }
-  if (content.teachingAvailability !== 'teaching_only_t1_t2') {
-    const evidenceReady = await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, true)
-    if (!evidenceReady) return null
-  }
+  const precomputedInProgress = flow === 'today' && session.status === 'in_progress' && precomputed?.internals.stageState
+    ? precomputed.internals
+    : null
 
-  const stageState = await readFormativeStageStateForOwner(
-    ctx as QueryCtx,
-    userId,
-    {
-      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
-      studySessionId: session._id,
-      flow,
-    },
-  )
-  if (stageState.status !== 'available') return null
+  let stageState: Extract<Awaited<ReturnType<typeof readFormativeStageStateForOwner>>, { status: 'available' }>
+  let briefSnapshot: Doc<'learnLearnerBriefSnapshots'> | null
+  let rawBlocks: Doc<'sessionContentBlocks'>[]
 
-  const [briefSnapshot, rawBlocks] = await Promise.all([
-    content.briefSnapshotId ? ctx.db.get(content.briefSnapshotId) : Promise.resolve(null),
-    ctx.db.query('sessionContentBlocks')
-      .withIndex('by_userId_and_sessionContentId_and_order', q =>
-        q.eq('userId', userId).eq('sessionContentId', content._id))
-      .take(MAX_SESSION_BLOCKS_READ + 1),
-  ])
+  if (precomputedInProgress && precomputedInProgress.stageState) {
+    // Immediate deletion, live-folder, evidence-readiness, and formative stage state
+    // were already verified in the same read transaction by projectPhaseDV2SessionContentForOwner.
+    stageState = precomputedInProgress.stageState
+    briefSnapshot = precomputedInProgress.briefSnapshot
+    rawBlocks = precomputedInProgress.rawBlocks
+  }
+  else {
+    // Immediate deletion & evidence-readiness recheck matching Today's projection.
+    if (
+      learningVoid.status === 'archived'
+      || !await getLiveFolder(ctx, userId, learningVoid.folderId)
+    ) {
+      return null
+    }
+    if (content.teachingAvailability !== 'teaching_only_t1_t2') {
+      const evidenceReady = await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, true)
+      if (!evidenceReady) return null
+    }
+
+    const loadedStageState = await readFormativeStageStateForOwner(
+      ctx as QueryCtx,
+      userId,
+      {
+        version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+        studySessionId: session._id,
+        flow,
+      },
+    )
+    if (loadedStageState.status !== 'available') return null
+    stageState = loadedStageState
+
+    const loaded = await Promise.all([
+      content.briefSnapshotId ? ctx.db.get(content.briefSnapshotId) : Promise.resolve(null),
+      ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', userId).eq('sessionContentId', content._id))
+        .take(MAX_SESSION_BLOCKS_READ + 1),
+    ])
+    briefSnapshot = loaded[0]
+    rawBlocks = loaded[1]
+  }
   if (rawBlocks.length === 0 || rawBlocks.length > MAX_SESSION_BLOCKS_READ) return null
   if (content.briefSnapshotId && (!briefSnapshot || briefSnapshot.userId !== userId || briefSnapshot.studySessionId !== session._id)) {
     return null
@@ -1304,10 +1333,10 @@ export async function loadPhaseDSessionProjectionForOwner(
   const rolesByOrder = buildSurfaceRolesByClaimOrder(surfaces)
   const releasedOrderSet = new Set(rolesByOrder.keys())
   const hasT1Claim = stageState.claims.some(claim => claim.provenanceTier === 'T1_fetched_attributed')
-  let preloadedClaims: Doc<'sessionContentClaims'>[] | undefined
+  let preloadedClaims: Doc<'sessionContentClaims'>[] | undefined = precomputedInProgress?.rawClaims
   const t1DigestByClaimOrder = new Map<number, string | undefined>()
   if (hasT1Claim) {
-    const rawClaims = await ctx.db.query('sessionContentClaims')
+    const rawClaims = preloadedClaims ?? await ctx.db.query('sessionContentClaims')
       .withIndex('by_userId_and_sessionContentId_and_order', q =>
         q.eq('userId', userId).eq('sessionContentId', content._id))
       .take(MAX_SESSION_CLAIMS_READ + 1)
@@ -1347,6 +1376,7 @@ export async function loadPhaseDSessionProjectionForOwner(
     content._id,
     releasedOrderSet,
     preloadedClaims,
+    precomputedInProgress?.rawSupportsByClaimId,
   )
   if (releasedSourceSnapshotIds === null) return null
 

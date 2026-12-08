@@ -146,23 +146,51 @@ export type LearnEnsureSessionStartedResult =
   | { started: true, sessionRevision?: number, contentRevision?: number }
   | { started: false, reason?: string }
 
+export interface LearnDeliverFormativeFeedbackRequest {
+  version: typeof LEARN_V2_FORMATIVE_FEEDBACK_VERSION
+  idempotencyKey: string
+  responseSlotId: string
+  expectedSlotRevision: number
+  flow: LearnSessionHostKind
+}
+
+export type LearnDeliverFormativeFeedbackResult =
+  | { status: 'granted', receipt?: unknown, replayed?: boolean }
+  | { status: 'denied' | 'disabled' | 'unavailable', reasonCode: string }
+
 export class LearnFormativeFeedbackDeliveryError extends Error {
   readonly receipt: LearnResponseReceipt
   readonly status: string
   readonly reasonCode: string
+  readonly responseSlotId: string | null
+  readonly expectedSlotRevision: number | null
+  readonly feedbackIdempotencyKey: string | null
 
-  constructor(receipt: LearnResponseReceipt, status: string, reasonCode: string) {
+  constructor(
+    receipt: LearnResponseReceipt,
+    status: string,
+    reasonCode: string,
+    context?: {
+      responseSlotId?: string
+      expectedSlotRevision?: number
+      feedbackIdempotencyKey?: string
+    },
+  ) {
     super(`Formative feedback delivery failed (${status}: ${reasonCode})`)
     this.name = 'LearnFormativeFeedbackDeliveryError'
     this.receipt = receipt
     this.status = status
     this.reasonCode = reasonCode
+    this.responseSlotId = context?.responseSlotId ?? null
+    this.expectedSlotRevision = context?.expectedSlotRevision ?? null
+    this.feedbackIdempotencyKey = context?.feedbackIdempotencyKey ?? null
   }
 }
 
 export interface LearnSessionFlowCommands {
   ensureSessionStarted?: () => Promise<LearnEnsureSessionStartedResult>
   commitFormativeResponse?: (request: LearnAcceptResponseRequest) => Promise<LearnResponseReceipt>
+  deliverFormativeFeedback?: (request: LearnDeliverFormativeFeedbackRequest) => Promise<LearnDeliverFormativeFeedbackResult>
   openIndependentApplication?: (request: LearnOpenIndependentApplicationRequest) => Promise<LearnOpenIndependentApplicationResult>
   readIndependentApplicationPrompt?: (input: {
     studySessionId: string
@@ -523,7 +551,7 @@ export function createSessionCommandKey(prefix: string): string {
   return sanitized.length >= 16 ? sanitized.slice(0, 128) : sanitized.padEnd(16, '0')
 }
 
-function deriveFeedbackIdempotencyKey(baseKey: string): string {
+export function deriveFeedbackIdempotencyKey(baseKey: string): string {
   const sanitized = `fb_${baseKey}`.replace(/[^A-Za-z0-9._~-]/g, '_')
   return sanitized.length >= 16 ? sanitized.slice(0, 128) : sanitized.padEnd(16, '0')
 }
@@ -556,25 +584,62 @@ export function createDefaultConvexFlowCommands(flow: LearnSessionHostKind = 'to
               && 'responseSlotId' in receipt.target
               && deliverFormativeFeedbackMutation
             ) {
+              const responseSlotId = String(receipt.target.responseSlotId)
               const expectedSlotRevision = typeof receipt.revision === 'number' && receipt.revision >= 1
                 ? receipt.revision
                 : request.response.expectedRevision + 1
-              const feedbackResult = await deliverFormativeFeedbackMutation.mutate({
-                version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
-                idempotencyKey: deriveFeedbackIdempotencyKey(request.idempotencyKey),
-                responseSlotId: receipt.target.responseSlotId as never,
-                expectedSlotRevision,
-                flow,
-              } as never) as { status?: string, reasonCode?: string } | null
+              const feedbackIdempotencyKey = deriveFeedbackIdempotencyKey(request.idempotencyKey)
+              let feedbackResult: { status?: string, reasonCode?: string } | null
+              try {
+                feedbackResult = await deliverFormativeFeedbackMutation.mutate({
+                  version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+                  idempotencyKey: feedbackIdempotencyKey,
+                  responseSlotId: responseSlotId as never,
+                  expectedSlotRevision,
+                  flow,
+                } as never) as { status?: string, reasonCode?: string } | null
+              }
+              catch {
+                throw new LearnFormativeFeedbackDeliveryError(
+                  receipt,
+                  'unavailable',
+                  'transport_error',
+                  { responseSlotId, expectedSlotRevision, feedbackIdempotencyKey },
+                )
+              }
               if (!feedbackResult || feedbackResult.status !== 'granted') {
                 throw new LearnFormativeFeedbackDeliveryError(
                   receipt,
                   feedbackResult?.status ?? 'unavailable',
                   feedbackResult?.reasonCode ?? 'unavailable',
+                  { responseSlotId, expectedSlotRevision, feedbackIdempotencyKey },
                 )
               }
             }
             return receipt
+          },
+        }
+      : {}),
+    ...(deliverFormativeFeedbackMutation
+      ? {
+          deliverFormativeFeedback: async (request) => {
+            const result = await deliverFormativeFeedbackMutation!.mutate(request as never) as {
+              status?: string
+              reasonCode?: string
+              receipt?: unknown
+              replayed?: boolean
+            } | null
+            if (result?.status === 'granted') {
+              return {
+                status: 'granted',
+                receipt: result.receipt,
+                replayed: result.replayed,
+              }
+            }
+            return {
+              status: result?.status === 'denied' || result?.status === 'disabled' ? result.status : 'unavailable',
+              reasonCode: result?.reasonCode ?? 'unavailable',
+            }
           },
         }
       : {}),

@@ -202,6 +202,7 @@ let meaningfulStartOperableSeen = false
 
 let phaseDStartPromise: Promise<LearnEnsureSessionStartedResult> | null = null
 let phaseDStartSessionId: string | null = null
+let isUnmounted = false
 
 watch(() => props.canvas.session.studySessionId, () => {
   sessionRevision.value = props.canvas.session.revision
@@ -249,6 +250,7 @@ function scheduleMeaningfulStartRetry() {
 }
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   meaningfulStartDisposed = true
   if (meaningfulStartRetryTimer) clearTimeout(meaningfulStartRetryTimer)
 })
@@ -480,6 +482,9 @@ watch([renderFailureCode, isOnline, () => props.canvas.activity.id, () => props.
 const canSubmit = computed(() => isOnline.value && !busy.value && !staged.value && response.value.trim().length > 0 && response.value.length <= 12_000 && confidence.value !== null
   && (!sourceComparison.value || sourceComparison.value.props.sources.some(source => source.sourceRef === comparisonChoice.value) && comparisonRationale.value.trim().length > 0))
 async function ensurePhaseDSessionStarted(): Promise<LearnEnsureSessionStartedResult> {
+  if (isUnmounted) {
+    return { started: false, reason: 'unmounted' }
+  }
   if (props.canvas.status !== 'ready' || started.value) {
     return {
       started: true,
@@ -504,6 +509,9 @@ async function ensurePhaseDSessionStarted(): Promise<LearnEnsureSessionStartedRe
         expectedContentRevision: props.canvas.session.contentRevision,
         idempotencyKey: startKey.value!,
       }) as { sessionContentRevision?: number, status?: string, code?: string, reasonCode?: string } | null
+      if (isUnmounted) {
+        return { started: false, reason: 'unmounted' }
+      }
       if (props.canvas.session.studySessionId !== targetSessionId) {
         return { started: false, reason: 'session_changed' }
       }

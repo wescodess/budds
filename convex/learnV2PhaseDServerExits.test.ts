@@ -5387,15 +5387,28 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
       expect(granted.status).toBe('granted')
     }
 
-    // getSessionContent reactively reflects released formative guides while STILL withholding independent_application_prompt!
-    const todayContentAtThreshold = await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })
+    // getSessionContent reactively reflects released formative guides while STILL withholding independent_application_prompt,
+    // AND omits saved learner response bodies (includeSavedResponse: false, matching getSessionCandidate)!
+    const [todayContentAtThreshold, todayCandidateAtThreshold] = await Promise.all([
+      owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId }),
+      owner.query(api.learnV2Journey.getSessionCandidate, {
+        learningVoidId: ids.voidId,
+        studySessionId: ids.sessionId,
+      }),
+    ])
     const parsedAtThreshold = learnTodayTeachingProjectionSchema.parse(
       todayContentAtThreshold && 'teachingProjection' in todayContentAtThreshold ? todayContentAtThreshold.teachingProjection : null,
     )
+    const parsedCandidateAtThreshold = learnTodayTeachingProjectionSchema.parse(todayCandidateAtThreshold?.teachingProjection)
+    expect(parsedAtThreshold).toEqual(parsedCandidateAtThreshold)
     expect(parsedAtThreshold.status).toBe('available')
     if (parsedAtThreshold.status !== 'available') throw new Error('Expected available')
     expect(parsedAtThreshold.surfaces.map(s => s.role)).toContain('practice_guide')
     expect(parsedAtThreshold.surfaces.map(s => s.role)).not.toContain('independent_application_prompt')
+    const serializedThresholdContent = JSON.stringify(todayContentAtThreshold)
+    expect(serializedThresholdContent).not.toContain('Inertia preserves velocity when net external force is zero.')
+    expect(serializedThresholdContent).not.toContain('Total momentum stays constant because internal impulses cancel.')
+    expect(serializedThresholdContent).not.toContain('Divide combined momentum by combined mass to get final velocity.')
 
     // Pre-open getIndependentApplicationPrompt strictly withholds prompt!
     expect(await owner.query(api.learnV2Mastery.getIndependentApplicationPrompt, {

@@ -1625,6 +1625,15 @@ async function hasActiveOpenTestOnlyCheckForSession(
   );
 }
 
+export interface PhaseDV2ProjectionInternals {
+  objective: Doc<"learnObjectives">;
+  briefSnapshot: Doc<"learnLearnerBriefSnapshots"> | null;
+  rawBlocks: Doc<"sessionContentBlocks">[];
+  rawClaims: Doc<"sessionContentClaims">[];
+  rawSupportsByClaimId: ReadonlyMap<string, Doc<"learnClaimSupports">[]>;
+  stageState: Extract<Awaited<ReturnType<typeof readFormativeStageStateForOwner>>, { status: "available" }> | null;
+}
+
 export async function projectPhaseDV2SessionContentForOwner(
   ctx: QueryCtx | MutationCtx,
   userId: string,
@@ -1635,9 +1644,10 @@ export async function projectPhaseDV2SessionContentForOwner(
     blueprint: Doc<"learnBlueprintRevisions">;
     content: Doc<"sessionContent">;
     guard?: VersionedTeachingTxGuard;
+    onProjectionInternals?: (internals: PhaseDV2ProjectionInternals) => void;
   },
 ) {
-  const { session, plan, learningVoid, blueprint, content, guard } = params;
+  const { session, plan, learningVoid, blueprint, content, guard, onProjectionInternals } = params;
   // Immediate deletion & evidence-readiness recheck before projecting any v2 surface.
   if (
     learningVoid.status === "archived"
@@ -1710,6 +1720,7 @@ export async function projectPhaseDV2SessionContentForOwner(
   let surfaces: ProjectedSurface[] = [];
   let withheldSurfaces: WithheldSurface[] = [];
   const releasedClaimOrderSet = new Set<number>();
+  let inProgressStageState: Extract<Awaited<ReturnType<typeof readFormativeStageStateForOwner>>, { status: "available" }> | null = null;
   let formativeStageSummary: {
     currentStage: string;
     retrievalApplicability: typeof retrievalApplicability;
@@ -1727,6 +1738,7 @@ export async function projectPhaseDV2SessionContentForOwner(
       guard,
     );
     if (stageState.status !== "available") return null;
+    inProgressStageState = stageState;
     surfaces = stageState.surfaces.map((surface) => {
       const sourceBlock = blockByRole.get(surface.role);
       return {
@@ -1939,6 +1951,7 @@ export async function projectPhaseDV2SessionContentForOwner(
   // Only expose claims and supports referenced by actually released surfaces!
   const visibleClaims = rawClaims.filter(claim => releasedClaimOrderSet.has(claim.order));
   const supports: Array<Omit<Doc<"learnClaimSupports">, "sourceExcerptId">> = [];
+  const rawSupportsByClaimId = new Map<string, Doc<"learnClaimSupports">[]>();
   for (const claim of visibleClaims) {
     if (claim.provenanceTier === "T0_accepted_evidence" || claim.provenanceTier === undefined) {
       const rows = await ctx.db.query("learnClaimSupports")
@@ -1947,8 +1960,21 @@ export async function projectPhaseDV2SessionContentForOwner(
       if (!rows.length || rows.length > 8 || rows.some(row => row.evidenceStatus === "evidence_unavailable")) {
         return null;
       }
+      if (onProjectionInternals) {
+        rawSupportsByClaimId.set(String(claim._id), rows);
+      }
       supports.push(...rows.map(({ sourceExcerptId: _private, ...row }) => row));
     }
+  }
+  if (onProjectionInternals) {
+    onProjectionInternals({
+      objective,
+      briefSnapshot,
+      rawBlocks,
+      rawClaims,
+      rawSupportsByClaimId,
+      stageState: inProgressStageState,
+    });
   }
 
   const purpose = session.teachingPurpose ?? briefSnapshot?.purpose ?? "first_lesson";
@@ -7126,21 +7152,26 @@ const getSessionContentRead = defineTeachingRead({
       }
     }
     if (content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
+      const phaseDRuntimeActive = isPhaseDTeachingRuntimeActive();
+      let projectionInternals: PhaseDV2ProjectionInternals | null = null;
       const projected = await projectPhaseDV2SessionContentForOwner(ctx, userId, {
         session,
         plan,
         learningVoid,
         blueprint,
         content,
+        ...(phaseDRuntimeActive
+          ? { onProjectionInternals: (internals) => { projectionInternals = internals; } }
+          : {}),
       });
       if (!projected) return null;
       let teachingProjection: Extract<LearnTodayTeachingProjection, { status: 'available' }> | null = null;
-      if (isPhaseDTeachingRuntimeActive()) {
-        const [owner, objective] = await Promise.all([
-          ctx.db.query("users").withIndex("by_tokenIdentifier", q => q.eq("tokenIdentifier", userId)).unique(),
-          ctx.db.get(session.primaryObjectiveId),
-        ]);
-        if (owner && objective && objective.userId === userId && objective.blueprintRevisionId === blueprint._id) {
+      if (phaseDRuntimeActive && projectionInternals !== null) {
+        const capturedInternals: PhaseDV2ProjectionInternals = projectionInternals;
+        const owner = await ctx.db.query("users")
+          .withIndex("by_tokenIdentifier", q => q.eq("tokenIdentifier", userId))
+          .unique();
+        if (owner) {
           const shared = await loadPhaseDSessionProjectionForOwner(ctx, userId, {
             flow: 'today',
             owner,
@@ -7148,8 +7179,13 @@ const getSessionContentRead = defineTeachingRead({
             plan,
             learningVoid,
             blueprint,
-            objective,
+            objective: capturedInternals.objective,
             content,
+            includeSavedResponse: false,
+            precomputed: {
+              readyProjection: session.status === 'ready' ? projected : null,
+              internals: capturedInternals,
+            },
           });
           if (shared) {
             teachingProjection = buildTodayTeachingProjection(shared, {

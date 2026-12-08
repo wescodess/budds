@@ -132,6 +132,7 @@ const submitRetry = useVerificationRetry(isOnline)
 let unwrittenSubmitPayload: string | null = null
 let phaseDStartPromise: Promise<LearnEnsureSessionStartedResult> | null = null
 let phaseDStartSessionId: string | null = null
+let isUnmounted = false
 watch(() => candidate.studySessionId, () => {
   started.value = candidate.status === 'in_progress' || candidate.status === 'completed'
   sessionRevision.value = candidate.sessionRevision
@@ -204,8 +205,66 @@ watch(contentRevoked, (revoked) => {
   if (feedback.value?.feedback) feedback.value = { ...feedback.value, feedback: undefined }
 }, { flush: 'sync' })
 
+const retainedTodayProjection = shallowRef<{
+  studySessionId: string
+  projection: LearnTodayTeachingProjection
+} | null>(null)
+const queryTodayProjection = computed<LearnTodayTeachingProjection | null>(() => {
+  const parsed = parseTodayTeachingProjection(contentQuery.data?.value)
+  if (!parsed) return null
+  if (parsed.studySessionId !== null && parsed.studySessionId !== candidate.studySessionId) return null
+  return parsed
+})
+const propTodayProjection = computed<LearnTodayTeachingProjection | null>(() => {
+  return parseTodayTeachingProjection(teachingProjection)
+})
+watch(
+  queryTodayProjection,
+  (next) => {
+    if (next && !contentRevoked.value) {
+      retainedTodayProjection.value = { studySessionId: candidate.studySessionId, projection: next }
+    }
+  },
+  { immediate: true, flush: 'sync' },
+)
+watch(
+  propTodayProjection,
+  (next) => {
+    if (next && !contentRevoked.value && !queryTodayProjection.value) {
+      retainedTodayProjection.value = { studySessionId: candidate.studySessionId, projection: next }
+    }
+  },
+  { immediate: true, flush: 'sync' },
+)
+watch(
+  contentRevoked,
+  (revoked) => {
+    if (revoked) {
+      retainedTodayProjection.value = null
+    }
+  },
+  { flush: 'sync' },
+)
+watch(
+  () => candidate.studySessionId,
+  (studySessionId) => {
+    if (retainedTodayProjection.value?.studySessionId !== studySessionId) {
+      retainedTodayProjection.value = null
+    }
+    const next = queryTodayProjection.value ?? propTodayProjection.value
+    if (next && !contentRevoked.value) {
+      retainedTodayProjection.value = { studySessionId, projection: next }
+    }
+  },
+  { flush: 'sync' },
+)
+
 const resolvedTodayProjection = computed<LearnTodayTeachingProjection | null>(() => {
-  return parseTodayTeachingProjection(teachingProjection) ?? parseTodayTeachingProjection(contentQuery.data?.value)
+  if (contentRevoked.value) return null
+  if (queryTodayProjection.value) return queryTodayProjection.value
+  const retained = retainedTodayProjection.value
+  if (retained && retained.studySessionId === candidate.studySessionId) return retained.projection
+  return propTodayProjection.value
 })
 const phaseDSessionProjection = computed(() => {
   if (lessonLock.value) return null
@@ -275,6 +334,9 @@ const TodayLegacySectionHost = defineComponent({
   },
 })
 async function ensurePhaseDSessionStarted(): Promise<LearnEnsureSessionStartedResult> {
+  if (isUnmounted) {
+    return { started: false, reason: 'unmounted' }
+  }
   if (candidate.status !== 'ready' || started.value) {
     return {
       started: true,
@@ -311,6 +373,9 @@ async function ensurePhaseDSessionStarted(): Promise<LearnEnsureSessionStartedRe
         assessment?: { kind?: string, check?: unknown }
         deliveryGrant?: { status: string, assessmentOpportunityId?: string } | null
       } | null
+      if (isUnmounted) {
+        return { started: false, reason: 'unmounted' }
+      }
       if (candidate.studySessionId !== targetSessionId) {
         return { started: false, reason: 'session_changed' }
       }
@@ -453,6 +518,7 @@ function isTerminalMeaningfulStartError(cause: unknown) {
 }
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   meaningfulStartDisposed = true
   if (meaningfulStartRetryTimer) clearTimeout(meaningfulStartRetryTimer)
 })
