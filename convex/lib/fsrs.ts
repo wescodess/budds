@@ -408,11 +408,15 @@ function createLibraryScheduler(policy: Fsrs7PolicySpec): LibraryFsrs7Scheduler 
   })
 }
 
+function isPlainRecordObject(value: unknown): boolean {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
 export function resolveFsrs7Policy(policy?: Fsrs7PolicyInput): Fsrs7PolicySpec {
   if (policy === undefined) {
     return FSRS7_DEFAULT_POLICY
   }
-  if (policy === null || typeof policy !== 'object') {
+  if (!isPlainRecordObject(policy)) {
     throw new FsrsReviewClockError('INVALID_POLICY', 'FSRS-7 policy must be an object when provided')
   }
 
@@ -475,7 +479,7 @@ export function resolveFsrs7Policy(policy?: Fsrs7PolicyInput): Fsrs7PolicySpec {
   }
 
   if (policy.config !== undefined) {
-    if (policy.config === null || typeof policy.config !== 'object') {
+    if (!isPlainRecordObject(policy.config)) {
       throw new FsrsReviewClockError('INVALID_POLICY', 'FSRS-7 policy config must be an object')
     }
     const cfg = policy.config
@@ -545,20 +549,24 @@ export function resolveFsrs7Policy(policy?: Fsrs7PolicyInput): Fsrs7PolicySpec {
   return FSRS7_DEFAULT_POLICY
 }
 
-function assertValidUtcEpochMs(value: number, label: string): number {
+function assertValidUtcEpochMs(
+  value: number,
+  label: string,
+  maxUtcEpochMs: number = MAX_SAFE_UTC_EPOCH_MS,
+): number {
   if (
     typeof value !== 'number'
     || !Number.isFinite(value)
     || !Number.isSafeInteger(value)
-    || value < 0
-    || value > MAX_SAFE_UTC_EPOCH_MS
+    || value <= 0
+    || value > maxUtcEpochMs
   ) {
     throw new FsrsReviewClockError(
       'INVALID_TIMESTAMP',
-      `${label} must be a finite non-negative UTC epoch millisecond integer within valid Date bounds`,
+      `${label} must be a finite positive UTC epoch millisecond integer within valid Date bounds`,
     )
   }
-  return value === 0 ? 0 : value
+  return value
 }
 
 function assertValidGrade(grade: number): Fsrs7Grade {
@@ -603,7 +611,7 @@ function validateClockState(
   clock: Fsrs7ReviewClockState,
   policy: Fsrs7PolicySpec,
 ): Fsrs7ReviewClockState {
-  if (clock === null || typeof clock !== 'object') {
+  if (!isPlainRecordObject(clock)) {
     throw new FsrsReviewClockError('INVALID_CLOCK_STATE', 'Review clock state must be an object')
   }
   if (clock.policyVersion !== policy.policyVersion) {
@@ -628,7 +636,7 @@ function validateClockState(
     )
   }
 
-  const dueAtUtcMs = assertValidUtcEpochMs(clock.dueAtUtcMs, 'dueAtUtcMs')
+  const dueAtUtcMs = assertValidUtcEpochMs(clock.dueAtUtcMs, 'dueAtUtcMs', MAX_DATE_EPOCH_MS)
   const reps = assertNonNegativeSafeInteger(clock.reps, 'reps')
   const lapses = assertNonNegativeSafeInteger(clock.lapses, 'lapses')
   const step = assertNonNegativeSafeInteger(clock.step, 'step')
@@ -767,7 +775,7 @@ function fromLibraryCard(
   card: LibraryFsrs7Card,
   policy: Fsrs7PolicySpec,
 ): Fsrs7ReviewClockState {
-  const dueAtUtcMs = assertValidUtcEpochMs(card.dueAt.getTime(), 'next dueAtUtcMs')
+  const dueAtUtcMs = assertValidUtcEpochMs(card.dueAt.getTime(), 'next dueAtUtcMs', MAX_DATE_EPOCH_MS)
   const lastReviewAtUtcMs = card.lastReviewAt === null
     ? null
     : assertValidUtcEpochMs(card.lastReviewAt.getTime(), 'next lastReviewAtUtcMs')
@@ -798,7 +806,7 @@ function buildReviewScheduler(policy: Fsrs7PolicySpec): Fsrs7ReviewScheduler {
   const libScheduler = createLibraryScheduler(policy)
 
   const initializeClock = (input: InitializeReviewClockInput): Fsrs7ReviewClockState => {
-    if (input === null || typeof input !== 'object') {
+    if (!isPlainRecordObject(input)) {
       throw new FsrsReviewClockError('INVALID_TIMESTAMP', 'initializeReviewClock input must be an object')
     }
     const initializedAtUtcMs = assertValidUtcEpochMs(input.initializedAtUtcMs, 'initializedAtUtcMs')
@@ -811,7 +819,7 @@ function buildReviewScheduler(policy: Fsrs7PolicySpec): Fsrs7ReviewScheduler {
     event: Fsrs7ReviewEvent,
   ): Fsrs7AdvanceResult => {
     const previousClock = validateClockState(clock, policy)
-    if (event === null || typeof event !== 'object') {
+    if (!isPlainRecordObject(event)) {
       throw new FsrsReviewClockError('INVALID_GRADE', 'Review event must be an object')
     }
     if (event.eventId !== undefined) {
@@ -850,7 +858,7 @@ function buildReviewScheduler(policy: Fsrs7PolicySpec): Fsrs7ReviewScheduler {
       priorDifficulty: revlog.difficulty,
       priorScheduledDays: revlog.scheduledDays,
       priorStep: revlog.learningStep,
-      priorDueAtUtcMs: assertValidUtcEpochMs(revlog.dueAt.getTime(), 'revlog priorDueAtUtcMs'),
+      priorDueAtUtcMs: assertValidUtcEpochMs(revlog.dueAt.getTime(), 'revlog priorDueAtUtcMs', MAX_DATE_EPOCH_MS),
       priorLastReviewAtUtcMs: revlog.lastReviewAt === null
         ? null
         : assertValidUtcEpochMs(revlog.lastReviewAt.getTime(), 'revlog priorLastReviewAtUtcMs'),
@@ -886,7 +894,7 @@ function buildReviewScheduler(policy: Fsrs7PolicySpec): Fsrs7ReviewScheduler {
 
     for (let index = 0; index < events.length; index++) {
       const event = events[index]
-      if (event === undefined || event === null || typeof event !== 'object') {
+      if (!event || !isPlainRecordObject(event)) {
         throw new FsrsReviewClockError('INVALID_GRADE', `Replay event at index ${index} must be an object`)
       }
       if (event.eventId !== undefined) {
@@ -938,7 +946,7 @@ function buildReviewScheduler(policy: Fsrs7PolicySpec): Fsrs7ReviewScheduler {
     asOfUtcMs: number,
   ): number | null => {
     const validatedClock = validateClockState(clock, policy)
-    const validatedAsOfUtcMs = assertValidUtcEpochMs(asOfUtcMs, 'asOfUtcMs')
+    const validatedAsOfUtcMs = assertValidUtcEpochMs(asOfUtcMs, 'asOfUtcMs', MAX_DATE_EPOCH_MS)
 
     if (validatedClock.lastReviewAtUtcMs === null) {
       return null

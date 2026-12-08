@@ -35,8 +35,10 @@ import {
   mapSelfRatedRecallQuality,
   replayReviewClock,
   type Fsrs7Grade,
+  type Fsrs7PolicyInput,
   type Fsrs7ReviewClockState,
   type Fsrs7ReviewEvent,
+  type InitializeReviewClockInput,
 } from './fsrs'
 import { computeSM2 } from './sm2'
 
@@ -633,8 +635,8 @@ describe('FSRS-7 replay, negative elapsed time, and input validation', () => {
       )
     }
 
-    // Invalid timestamps.
-    for (const badTs of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1, 1700000000000.5, 8_640_000_000_000_000]) {
+    // Invalid timestamps (including 0 and -0, which srs-kit dateSchema rejects).
+    for (const badTs of [0, -0, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1, 1700000000000.5, 8_640_000_000_000_000]) {
       expectClockError(
         () => initializeReviewClock({ initializedAtUtcMs: badTs }),
         'INVALID_TIMESTAMP',
@@ -643,7 +645,42 @@ describe('FSRS-7 replay, negative elapsed time, and input validation', () => {
         () => advanceReviewClock(initial, { grade: FSRS7_GRADES.Good, reviewedAtUtcMs: badTs }),
         'INVALID_TIMESTAMP',
       )
+      expectClockError(
+        () => replayReviewClock(initial, [{ grade: FSRS7_GRADES.Good, reviewedAtUtcMs: badTs }]),
+        'INVALID_TIMESTAMP',
+      )
     }
+    expectClockError(() => computeRetrievabilityAt(initial, 0), 'INVALID_TIMESTAMP')
+    expectClockError(() => computeRetrievabilityAt(afterFirst, 0), 'INVALID_TIMESTAMP')
+
+    // Reject arrays in all object validators instead of treating them as empty objects.
+    expectClockError(
+      () => createReviewScheduler([] as unknown as Fsrs7PolicyInput),
+      'INVALID_POLICY',
+    )
+    expectClockError(
+      () => createReviewScheduler({ config: [] } as unknown as Fsrs7PolicyInput),
+      'INVALID_POLICY',
+    )
+    expectClockError(
+      () => initializeReviewClock([] as unknown as InitializeReviewClockInput),
+      'INVALID_TIMESTAMP',
+    )
+    expectClockError(
+      () => advanceReviewClock(
+        [] as unknown as Fsrs7ReviewClockState,
+        { grade: FSRS7_GRADES.Good, reviewedAtUtcMs: BASE_UTC_MS },
+      ),
+      'INVALID_CLOCK_STATE',
+    )
+    expectClockError(
+      () => advanceReviewClock(initial, [] as unknown as Fsrs7ReviewEvent),
+      'INVALID_GRADE',
+    )
+    expectClockError(
+      () => replayReviewClock(initial, [[] as unknown as Fsrs7ReviewEvent]),
+      'INVALID_GRADE',
+    )
 
     // Corrupted clock state & policy/digest mismatch.
     expectClockError(
@@ -680,6 +717,53 @@ describe('FSRS-7 replay, negative elapsed time, and input validation', () => {
         { grade: FSRS7_GRADES.Good, reviewedAtUtcMs: BASE_UTC_MS },
       ),
       'INVALID_CLOCK_STATE',
+    )
+  })
+
+  it('handles MAX_SAFE_UTC_EPOCH_MS input ceiling cleanly while allowing dueAtUtcMs and asOfUtcMs up to MAX_DATE_EPOCH_MS', () => {
+    const maxDateEpochMs = 8_640_000_000_000_000
+    const maxSafeUtcEpochMs = maxDateEpochMs - FSRS7_DEFAULT_CONFIG.maximumInterval * DAY_MS
+
+    const initial = initializeReviewClock({ initializedAtUtcMs: maxSafeUtcEpochMs })
+    expect(initial.dueAtUtcMs).toBe(maxSafeUtcEpochMs)
+
+    const first = advanceReviewClock(initial, {
+      grade: FSRS7_GRADES.Easy,
+      reviewedAtUtcMs: maxSafeUtcEpochMs,
+    })
+    expect(first.nextClock.dueAtUtcMs).toBeGreaterThan(maxSafeUtcEpochMs)
+    expect(first.nextClock.dueAtUtcMs).toBeLessThanOrEqual(maxDateEpochMs)
+    expect(first.revlog.nextDueAtUtcMs).toBe(first.nextClock.dueAtUtcMs)
+
+    // Subsequent review whose priorDueAtUtcMs exceeds MAX_SAFE_UTC_EPOCH_MS also succeeds.
+    const second = advanceReviewClock(first.nextClock, {
+      grade: FSRS7_GRADES.Good,
+      reviewedAtUtcMs: maxSafeUtcEpochMs,
+    })
+    expect(second.revlog.priorDueAtUtcMs).toBe(first.nextClock.dueAtUtcMs)
+    expect(second.nextClock.dueAtUtcMs).toBeGreaterThan(maxSafeUtcEpochMs)
+    expect(second.nextClock.dueAtUtcMs).toBeLessThanOrEqual(maxDateEpochMs)
+
+    // On-read retrievability accepts asOfUtcMs up to MAX_DATE_EPOCH_MS and rejects MAX_DATE_EPOCH_MS + 1.
+    const retrievabilityAtDue = computeRetrievabilityAt(first.nextClock, first.nextClock.dueAtUtcMs)
+    expect(retrievabilityAtDue).not.toBeNull()
+    expect(Math.abs(retrievabilityAtDue! - 0.9)).toBeLessThan(0.002)
+    expect(computeRetrievabilityAt(first.nextClock, maxDateEpochMs)).not.toBeNull()
+
+    expectClockError(
+      () => initializeReviewClock({ initializedAtUtcMs: maxSafeUtcEpochMs + 1 }),
+      'INVALID_TIMESTAMP',
+    )
+    expectClockError(
+      () => advanceReviewClock(initial, {
+        grade: FSRS7_GRADES.Good,
+        reviewedAtUtcMs: maxSafeUtcEpochMs + 1,
+      }),
+      'INVALID_TIMESTAMP',
+    )
+    expectClockError(
+      () => computeRetrievabilityAt(first.nextClock, maxDateEpochMs + 1),
+      'INVALID_TIMESTAMP',
     )
   })
 })
