@@ -53,6 +53,8 @@ import {
   resolveEffectiveSessionDurationMinutes,
 } from './lib/learnV2PrerequisiteReadiness'
 import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
+import { isPhaseDTeachingRuntimeActive } from './lib/learnV2PhaseDCanvasProjection'
+import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../shared/learn-v2-session-content'
 
 const MAX_SESSIONS = 128
 const todayReadLimit = { status: 'blocked', reason: 'today_candidate_limit' } as const
@@ -1544,7 +1546,10 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
         }
       }
     }
-    return { status: 'ready' as const, sessionId: candidate.session._id, sessionRevision: candidate.session.revision, scheduledStartAt: candidate.session.scheduledStartAt, scheduledEndAt: candidate.session.scheduledEndAt ?? null, timezone: candidate.session.timezone ?? candidate.plan.timezone ?? 'UTC', placementKind: candidate.session.placementKind ?? 'learning', objective: { id: candidate.objective._id, title: candidate.pilot ? PILOT_SPACE_TITLE : candidate.objective.title, capability: candidate.pilot ? null : candidate.objective.capability ?? null, estimatedMinutes: projectedEstimatedMinutes }, mastery: { state: candidate.record?.state ?? 'unseen', nextReviewAt: candidate.record?.nextReviewAt ?? null }, content: { id: content._id, revision: content.revision, assessmentRubricVersion: (() => { try { return JSON.parse(content.assessmentRubricSnapshot ?? '{}').version ?? null } catch (error) {
+    const phaseDV2Status = isPhaseDTeachingRuntimeActive() && content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
+      ? { sessionStatus: candidate.session.status }
+      : {}
+    return { status: 'ready' as const, sessionId: candidate.session._id, sessionRevision: candidate.session.revision, ...phaseDV2Status, scheduledStartAt: candidate.session.scheduledStartAt, scheduledEndAt: candidate.session.scheduledEndAt ?? null, timezone: candidate.session.timezone ?? candidate.plan.timezone ?? 'UTC', placementKind: candidate.session.placementKind ?? 'learning', objective: { id: candidate.objective._id, title: candidate.pilot ? PILOT_SPACE_TITLE : candidate.objective.title, capability: candidate.pilot ? null : candidate.objective.capability ?? null, estimatedMinutes: projectedEstimatedMinutes }, mastery: { state: candidate.record?.state ?? 'unseen', nextReviewAt: candidate.record?.nextReviewAt ?? null }, content: { id: content._id, revision: content.revision, assessmentRubricVersion: (() => { try { return JSON.parse(content.assessmentRubricSnapshot ?? '{}').version ?? null } catch (error) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof SyntaxError)) throw error
       return null
     } })() }, plan: { revisionId: candidate.plan._id, recordRevision: candidate.planRecordRevision!, blueprintRevisionId: candidate.blueprint._id, blueprintRecordRevision: candidate.blueprint.recordRevision }, ...(assessment.kind === 'ordinary' ? {} : { assessment: todayAssessmentSummary(assessment) }), nextScheduledAt }

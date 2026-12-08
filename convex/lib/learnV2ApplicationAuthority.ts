@@ -276,6 +276,7 @@ export const getIndependentApplicationPromptResultValidator = v.union(
     caseId: v.id('learnAssessmentCases'),
     prompt: v.string(),
     promptDigest: v.string(),
+    assistanceState: v.optional(v.union(v.literal('unassisted'), v.literal('assisted'), v.literal('unknown'))),
   }),
   v.object({
     status: v.literal('withheld'),
@@ -823,6 +824,44 @@ async function checkPrerequisitesReady(
     ready: missingObjectiveIds.length === 0,
     missingObjectiveIds,
     reasonCodes: [...new Set(reasonCodes)],
+  }
+}
+
+export async function advanceOpenSessionResponseSlotPins(
+  ctx: MutationCtx,
+  userId: string,
+  params: {
+    studySessionId: Id<'studySessions'>
+    sessionContentId: Id<'sessionContent'>
+    contentRevision: number
+    fromSessionRevision: number
+    toSessionRevision: number
+  },
+): Promise<void> {
+  if (params.fromSessionRevision === params.toSessionRevision) return
+  const slots = await ctx.db.query('learnResponseSlots')
+    .withIndex('by_userId_and_contextPins_studySessionId', q =>
+      q.eq('userId', userId).eq('contextPins.studySessionId', params.studySessionId))
+    .take(MAX_FORMATIVE_SLOTS_READ)
+  for (const slot of slots) {
+    if (
+      slot.scopeKind !== 'v2'
+      || slot.status !== 'open'
+      || slot.submissionId !== undefined
+      || slot.contextPins.kind !== 'session'
+      || slot.contextPins.studySessionId !== params.studySessionId
+      || slot.contextPins.sessionContentId !== params.sessionContentId
+      || slot.contextPins.contentRevision !== params.contentRevision
+      || slot.contextPins.sessionRevision !== params.fromSessionRevision
+    ) {
+      continue
+    }
+    await ctx.db.patch(slot._id, {
+      contextPins: {
+        ...slot.contextPins,
+        sessionRevision: params.toSessionRevision,
+      },
+    })
   }
 }
 
@@ -1389,8 +1428,11 @@ export async function openIndependentApplicationForOwner(
     return unavailable('novel_case_unavailable', ['candidate_application_block_missing'])
   }
   const applicationBlock = applicationBlocks[0]!
+  const canonicalSessionCaseRef = `case:${content._id}:${content.revision}`
+  const isCanonicalSessionCaseRef = request.candidateCaseRef === canonicalSessionCaseRef
   if (
-    applicationBlock.caseAlias
+    !isCanonicalSessionCaseRef
+    && applicationBlock.caseAlias
     && applicationBlock.caseAlias !== request.candidateCaseRef
     && applicationBlock.surfaceId !== request.candidateCaseRef
   ) {
@@ -1416,7 +1458,9 @@ export async function openIndependentApplicationForOwner(
     .unique()
 
   const novelty = await checkCandidateCaseNovelty(ctx, userId, {
-    candidateCaseRef: request.candidateCaseRef,
+    candidateCaseRef: isCanonicalSessionCaseRef
+      ? (applicationBlock.caseAlias ?? request.candidateCaseRef)
+      : request.candidateCaseRef,
     applicationBlock,
     teachingBlocks,
     content,
@@ -1697,6 +1741,14 @@ export async function openIndependentApplicationForOwner(
     ...(nextFormativeStageState ? { formativeStageState: nextFormativeStageState } : {}),
   })
 
+  await advanceOpenSessionResponseSlotPins(ctx, userId, {
+    studySessionId: session._id,
+    sessionContentId: content._id,
+    contentRevision: content.revision,
+    fromSessionRevision: session.revision,
+    toSessionRevision: nextSessionRevision,
+  })
+
   await registerProtectedWorkLink(ctx, {
     userId,
     learningVoidId: voidRow._id,
@@ -1945,6 +1997,37 @@ export async function readIndependentApplicationPromptForOwner(
     }
   }
 
+  const opportunityExposures = await ctx.db.query('learnAssessmentExposures')
+    .withIndex('by_userId_and_assessmentOpportunityId', q =>
+      q.eq('userId', userId).eq('assessmentOpportunityId', opportunity._id))
+    .take(MAX_EXPOSURES_READ + 1)
+  const oppPilotScoped = hasStoredPilotScope(opportunity)
+  let assistanceState: 'unassisted' | 'assisted' | 'unknown' = opportunityExposures.length > MAX_EXPOSURES_READ
+    ? 'unknown'
+    : 'unassisted'
+  for (const exposure of opportunityExposures) {
+    if (exposure._id === opportunity.deliveryGrantId) continue
+    if (
+      hasStoredPilotScope(exposure) !== oppPilotScoped
+      || !sameStoredTeachingRef(teachingRef, exposure.teachingExecutionRef)
+    ) {
+      continue
+    }
+    if (exposure.status === 'requested_denied' || exposure.purpose === 'assistance_requested_denied') {
+      continue
+    }
+    if (
+      ['granted', 'acknowledged', 'known'].includes(exposure.status)
+      && ['teaching', 'practice', 'feedback'].includes(exposure.purpose)
+    ) {
+      assistanceState = 'assisted'
+      break
+    }
+    if (exposure.status === 'possible' || exposure.status === 'unknown') {
+      assistanceState = 'unknown'
+    }
+  }
+
   return {
     status: 'available',
     studySessionId: session._id,
@@ -1956,6 +2039,7 @@ export async function readIndependentApplicationPromptForOwner(
     caseId: applicationPins.caseId,
     prompt: matchedPrompt,
     promptDigest: applicationPins.promptDigest,
+    assistanceState,
   }
 }
 
@@ -2367,9 +2451,17 @@ export async function deliverOpportunityAssistanceWithMeta(
     ...(teachingRef ? { teachingExecutionRef: teachingRef } : {}),
   })
 
-  await advanceLearnSessionBinding(ctx, session, {
+  const nextSessionRevision = await advanceLearnSessionBinding(ctx, session, {
     assistanceRevision: nextAssistanceRevision,
   }, [targetOpportunity], true)
+
+  await advanceOpenSessionResponseSlotPins(ctx, userId, {
+    studySessionId: session._id,
+    sessionContentId: content._id,
+    contentRevision: content.revision,
+    fromSessionRevision: session.revision,
+    toSessionRevision: nextSessionRevision,
+  })
 
   if (canvasPins) {
     const [thread, activity] = await Promise.all([

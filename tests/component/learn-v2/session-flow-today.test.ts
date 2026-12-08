@@ -9,25 +9,44 @@ import {
   createRichT0TeachingCandidateV2,
 } from '../../fixtures/learn-v2-teaching-contracts'
 import { projectLearnTeachingForPlayer, type LearnTodayTeachingProjection } from '#shared/learn-v2-teaching-api'
-import { LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION, LEARN_V2_OPEN_APPLICATION_VERSION } from '#shared/learn-v2-assistance'
+import {
+  LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+  LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+  LEARN_V2_OPEN_APPLICATION_VERSION,
+} from '#shared/learn-v2-assistance'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION } from '#shared/learn-v2-responses'
-import { LEARN_V2_FORMATIVE_PRACTICE_VERSION } from '#shared/learn-v2-formative'
+import { LEARN_V2_FORMATIVE_FEEDBACK_VERSION, LEARN_V2_FORMATIVE_PRACTICE_VERSION } from '#shared/learn-v2-formative'
 import type { LearnSessionApplicationGrant, LearnSessionFlowCommands } from '~/components/learn-v2/session-flow-seams'
 
 const startMutation = vi.fn()
 const meaningfulStartMutation = vi.fn()
 const assistanceMutation = vi.fn()
+const deliverAssistanceMutation = vi.fn()
+const acceptResponseMutation = vi.fn()
+const deliverFormativeFeedbackMutation = vi.fn()
+const acceptMasterySubmissionMutation = vi.fn()
+const openIndependentApplicationMutation = vi.fn()
+const convexQueryMock = vi.fn()
 const submitAction = vi.fn()
 const queryContent = ref<unknown>(null)
 const queryError = ref<Error | null>(null)
+const queryPending = ref(false)
+const queryStatus = ref<'idle' | 'pending' | 'success' | 'error'>('idle')
+const refreshQueryMock = vi.fn()
 const isOnline = ref(true)
 
 mockNuxtImport('useOnlineStatus', () => () => ({ isOnline }))
+mockNuxtImport('useConvex', () => () => ({ query: convexQueryMock }))
 mockNuxtImport('useConvexMutation', () => (reference: unknown) => {
   const name = getFunctionName(reference as never) ?? ''
   if (name.includes('startStudySession')) return { mutate: startMutation }
   if (name.includes('recordMeaningfulActivityStarted')) return { mutate: meaningfulStartMutation }
   if (name.includes('recordAssistanceUse')) return { mutate: assistanceMutation }
+  if (name.includes('deliverOpportunityAssistance')) return { mutate: deliverAssistanceMutation }
+  if (name.includes('acceptResponse')) return { mutate: acceptResponseMutation }
+  if (name.includes('deliverFormativeFeedback')) return { mutate: deliverFormativeFeedbackMutation }
+  if (name.includes('acceptMasterySubmission')) return { mutate: acceptMasterySubmissionMutation }
+  if (name.includes('openIndependentApplication')) return { mutate: openIndependentApplicationMutation }
   return { mutate: vi.fn() }
 })
 mockNuxtImport('useConvexAction', () => (reference: unknown) => {
@@ -36,7 +55,9 @@ mockNuxtImport('useConvexAction', () => (reference: unknown) => {
 })
 mockNuxtImport('useConvexQuery', () => (reference: unknown) => {
   const name = getFunctionName(reference as never) ?? ''
-  return name.includes('getSessionContent') ? { data: queryContent, error: queryError, refresh: vi.fn() } : { data: ref(null), error: ref(null), refresh: vi.fn() }
+  return name.includes('getSessionContent')
+    ? { data: queryContent, error: queryError, pending: queryPending, status: queryStatus, refresh: refreshQueryMock }
+    : { data: ref(null), error: ref(null), pending: ref(false), status: ref('idle'), refresh: vi.fn() }
 })
 
 const candidate = {
@@ -82,9 +103,31 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     isOnline.value = true
     queryContent.value = null
     queryError.value = null
+    queryPending.value = false
+    queryStatus.value = 'idle'
+    refreshQueryMock.mockReset()
     startMutation.mockReset().mockResolvedValue({ sessionContentRevision: 1 })
     meaningfulStartMutation.mockReset().mockResolvedValue({ status: 'recorded', replayed: false })
     assistanceMutation.mockReset()
+    deliverAssistanceMutation.mockReset()
+    acceptResponseMutation.mockReset()
+    deliverFormativeFeedbackMutation.mockReset()
+    acceptMasterySubmissionMutation.mockReset()
+    openIndependentApplicationMutation.mockReset()
+    convexQueryMock.mockReset().mockImplementation(async (ref: unknown, args: { target?: { responseSlotId?: string } }) => {
+      const name = getFunctionName(ref as never) ?? ''
+      if (name.includes('getResponseState') && args?.target?.responseSlotId) {
+        return {
+          version: 'learn-v2.public-api.v1',
+          status: 'available',
+          target: { responseSlotId: args.target.responseSlotId },
+          revision: 1,
+          state: 'open',
+          work: null,
+        }
+      }
+      return { status: 'unavailable', reasonCode: 'not_found' }
+    })
     submitAction.mockReset()
     sessionStorage.clear()
   })
@@ -714,8 +757,8 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     wrapper.unmount()
   })
 
-  it('preserves default Convex commands when partial flowCommands are passed and fails closed on TeachingMutationDenied', async () => {
-    assistanceMutation.mockResolvedValueOnce({
+  it('preserves default Convex commands when partial flowCommands are passed, calls deliverOpportunityAssistance instead of legacy recordAssistanceUse, and fails closed on TeachingMutationDenied', async () => {
+    deliverAssistanceMutation.mockResolvedValueOnce({
       admission: {
         version: 'learn-v2.help-admission.v1',
         status: 'denied',
@@ -738,7 +781,15 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     await wrapper.get('[data-testid="learn-session-help-pick-example"]').trigger('click')
     await flushPromises()
 
-    expect(assistanceMutation).toHaveBeenCalledTimes(1)
+    expect(deliverAssistanceMutation).toHaveBeenCalledTimes(1)
+    expect(deliverAssistanceMutation).toHaveBeenCalledWith(expect.objectContaining({
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      studySessionId: candidate.studySessionId,
+      assessmentOpportunityId: openedGrant.assessmentOpportunityId,
+      supportKind: 'worked_example',
+      flow: 'today',
+    }))
+    expect(assistanceMutation).not.toHaveBeenCalled()
     expect(wrapper.get('[data-testid="learn-session-help-error"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="learn-session-help-example-content"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="learn-session-had-help"]').exists()).toBe(false)
@@ -993,6 +1044,7 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     await keyedWrapper.get('[data-testid="learn-session-retrieval-input"]').setValue('Session 1 draft text')
     await keyedWrapper.setProps({
       candidate: { ...candidate, studySessionId: 'sess_second_99' },
+      teachingProjection: { ...fixtures.today.beforeResponses, studySessionId: 'sess_second_99' as never },
     })
     await flushPromises()
     expect((keyedWrapper.get('[data-testid="learn-session-retrieval-input"]').element as HTMLTextAreaElement).value).toBe('')
@@ -1176,7 +1228,7 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     })
     await revWrapper.setProps({
       candidate: { ...candidate, studySessionId: 'sess_fresh_low_rev', sessionRevision: 1 },
-      teachingProjection: fixtures.today.beforeResponses,
+      teachingProjection: { ...fixtures.today.beforeResponses, studySessionId: 'sess_fresh_low_rev' as never },
       initialApplicationGrant: null,
       flowCommands: { commitFormativeResponse: commitSecondSession },
     })
@@ -1369,5 +1421,1292 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     expect(submitAction).toHaveBeenCalledWith(expect.objectContaining({ expectedSessionRevision: 2 }))
     expect(wrapper.get('[data-testid="learn-v2-feedback"]').exists()).toBe(true)
     wrapper.unmount()
+  })
+
+  it('Bug 1b: opens and renders a D12-withheld independent_application_prompt via getIndependentApplicationPrompt and recovers an already-open prompt on reload without pre-grant leakage', async () => {
+    const baseProj = fixtures.today.afterPracticeAccepted
+    if (baseProj.status !== 'available') throw new Error('Expected available projection')
+
+    const d12WithheldPromptProj: LearnTodayTeachingProjection = {
+      ...baseProj,
+      surfaces: baseProj.surfaces.filter(s => s.role !== 'independent_application_prompt'),
+      withheldSurfaces: [
+        ...baseProj.withheldSurfaces.filter(s => s.role !== 'independent_application_prompt'),
+        { role: 'independent_application_prompt', releaseBoundary: 'after_practice_response', reasonCode: 'not_delivered' },
+      ],
+    }
+    const secretPrompt = 'Orbital docking pod of 500 kg drifting at 1.6 m/s latches onto a 300 kg satellite at rest.'
+
+    let caseOpened = false
+    const openIndependentApplication = vi.fn().mockImplementation(async () => {
+      caseOpened = true
+      return {
+        ...openedGrant,
+        revision: 1,
+      }
+    })
+    const readIndependentApplicationPrompt = vi.fn().mockImplementation(async () => {
+      if (!caseOpened) {
+        return { status: 'withheld', reasonCode: 'delivery_grant_required' }
+      }
+      return {
+        status: 'available',
+        studySessionId: FIXTURE_IDS.studySessionId,
+        assessmentOpportunityId: openedGrant.assessmentOpportunityId,
+        deliveryGrantId: openedGrant.deliveryGrantId,
+        policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+        phase: 'test_open',
+        revision: 1,
+        caseId: 'case_b_orbital',
+        prompt: secretPrompt,
+        promptDigest: 'sha256:prompt_digest_orbital_01',
+      }
+    })
+
+    const wrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+        teachingProjection: d12WithheldPromptProj,
+        flowCommands: { openIndependentApplication, readIndependentApplicationPrompt },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    // Before clicking start: stays on threshold, zero prompt text leaked!
+    expect(wrapper.get('[data-testid="learn-session-threshold"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain(secretPrompt)
+
+    // Click Start -> sends canonical session case ref, loads granted prompt, enters 'case' cleanly!
+    await wrapper.get('[data-testid="learn-session-start-case"]').trigger('click')
+    await flushPromises()
+
+    expect(openIndependentApplication).toHaveBeenCalledWith(expect.objectContaining({
+      expectedSessionRevision: 2,
+      candidateCaseRef: `case:${baseProj.sessionContentId}:${baseProj.contentRevision}`,
+      flow: 'today',
+    }))
+    expect(readIndependentApplicationPrompt).toHaveBeenLastCalledWith({
+      studySessionId: FIXTURE_IDS.studySessionId,
+      assessmentOpportunityId: openedGrant.assessmentOpportunityId,
+      flow: 'today',
+    })
+    expect(wrapper.get('[data-testid="learn-session-case"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="learn-session-case-prompt"]').text()).toContain(secretPrompt)
+    wrapper.unmount()
+
+    // Reload / re-entry with no initialApplicationGrant: hydrateCanonicalResponses recovers active open case!
+    const reloadPromptReader = vi.fn().mockResolvedValue({
+      status: 'available',
+      studySessionId: FIXTURE_IDS.studySessionId,
+      assessmentOpportunityId: openedGrant.assessmentOpportunityId,
+      deliveryGrantId: openedGrant.deliveryGrantId,
+      policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+      phase: 'test_open',
+      revision: 1,
+      caseId: 'case_b_orbital',
+      prompt: secretPrompt,
+      promptDigest: 'sha256:prompt_digest_orbital_01',
+    })
+    const reloadWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 3 },
+        teachingProjection: d12WithheldPromptProj,
+        flowCommands: { readIndependentApplicationPrompt: reloadPromptReader },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    expect(reloadWrapper.get('[data-testid="learn-session-case"]').exists()).toBe(true)
+    expect(reloadWrapper.get('[data-testid="learn-session-case-prompt"]').text()).toContain(secretPrompt)
+    reloadWrapper.unmount()
+  })
+
+  it('Bug 2a & 2b: uses per-slot revisions from getResponseState for formative and teach-back commits, calls deliverFormativeFeedback via default commands, and propagates feedback denial honestly', async () => {
+    const baseProj = fixtures.today.beforeResponses
+    if (baseProj.status !== 'available') throw new Error('Expected available projection')
+
+    // Mock getResponseState returning slot revision 1 even though sessionRevision is 5!
+    convexQueryMock.mockImplementation(async (ref: unknown, args: { target?: { responseSlotId?: string, assessmentOpportunityId?: string } }) => {
+      const name = getFunctionName(ref as never) ?? ''
+      if (name.includes('getResponseState') && args.target?.responseSlotId) {
+        return {
+          version: 'learn-v2.public-api.v1',
+          status: 'available',
+          target: { responseSlotId: args.target.responseSlotId },
+          revision: 1,
+          state: 'open',
+          work: null,
+        }
+      }
+      if (name.includes('getIndependentApplicationPrompt')) {
+        return { status: 'withheld', reasonCode: 'delivery_grant_required' }
+      }
+      return { status: 'unavailable', reasonCode: 'not_found' }
+    })
+
+    // First attempt: acceptResponse succeeds (slot revision 1 -> 2), but deliverFormativeFeedback denies -> must NOT mark accepted or fabricate grant!
+    acceptResponseMutation.mockResolvedValue({
+      kind: 'accepted',
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      target: { responseSlotId: FIXTURE_IDS.retrievalSlotId },
+      submissionId: FIXTURE_IDS.retrievalSubmissionId,
+      acceptedAt: 1_800_000_010_000,
+      revision: 2,
+      phase: 'accepted',
+      bodyAvailability: 'available',
+    })
+    deliverFormativeFeedbackMutation
+      .mockResolvedValueOnce({ status: 'denied', reasonCode: 'evidence_unavailable' })
+      .mockResolvedValueOnce({ status: 'granted', replayed: false, receipt: { deliveryExposureId: 'exp_fb_01' } })
+
+    const wrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 5 },
+        teachingProjection: baseProj,
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="learn-session-retrieval-input"]').setValue('Inertia resists velocity changes without net force.')
+    await wrapper.get('[data-testid="learn-session-retrieval-commit"]').trigger('click')
+    await flushPromises()
+
+    // Sent slot revision 1 (NOT sessionRevision 5!)
+    expect(acceptResponseMutation).toHaveBeenCalledWith(expect.objectContaining({
+      response: expect.objectContaining({
+        target: { responseSlotId: FIXTURE_IDS.retrievalSlotId },
+        expectedRevision: 1,
+      }),
+    }))
+    // Default command called deliverFormativeFeedback with authoritative slot revision 2 and flow 'today'!
+    expect(deliverFormativeFeedbackMutation).toHaveBeenCalledWith(expect.objectContaining({
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      responseSlotId: FIXTURE_IDS.retrievalSlotId,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    }))
+    // Feedback delivery failure propagated honestly: error shown, accepted text locked readonly, NOT marked accepted!
+    expect(wrapper.get('[data-testid="learn-session-retrieval-save-error"]').text()).toContain('guide couldn’t load')
+    expect(wrapper.get('[data-testid="learn-session-retrieval-input"]').attributes('readonly')).toBeDefined()
+    expect(wrapper.get('[data-testid="learn-session-retrieval-commit"]').text()).toContain('Load guide again')
+    expect(wrapper.find('[data-testid="learn-session-continue"]').exists()).toBe(false)
+
+    // P1-2: Retry calls ONLY deliverFormativeFeedback directly with the same idempotencyKey and accepted slot revision (2), NEVER re-calling acceptResponse!
+    const firstFeedbackKey = deliverFormativeFeedbackMutation.mock.calls[0]![0].idempotencyKey
+    await wrapper.get('[data-testid="learn-session-retrieval-commit"]').trigger('click')
+    await flushPromises()
+
+    expect(acceptResponseMutation).toHaveBeenCalledTimes(1)
+    expect(deliverFormativeFeedbackMutation).toHaveBeenCalledTimes(2)
+    expect(deliverFormativeFeedbackMutation.mock.calls[1]![0]).toMatchObject({
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: firstFeedbackKey,
+      responseSlotId: FIXTURE_IDS.retrievalSlotId,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    })
+    expect(wrapper.get('[data-testid="learn-session-continue"]').exists()).toBe(true)
+    wrapper.unmount()
+
+    // Verify teachBack inside final bundle ALSO sends teach_back slot revision (1), NOT sessionRevision (6)!
+    const afterPractice = fixtures.today.afterPracticeAccepted
+    if (afterPractice.status !== 'available') throw new Error('Expected available')
+    const withTeachBack: LearnTodayTeachingProjection = {
+      ...afterPractice,
+      stageState: {
+        ...afterPractice.stageState,
+        stages: {
+          ...afterPractice.stageState.stages,
+          teach_back: { status: 'delivered_awaiting_response', responseSlotId: FIXTURE_IDS.teachBackSlotId },
+        },
+      },
+    }
+    acceptMasterySubmissionMutation.mockResolvedValueOnce({
+      kind: 'accepted',
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      target: { assessmentOpportunityId: openedGrant.assessmentOpportunityId },
+      submissionId: FIXTURE_IDS.applicationSubmissionId,
+      acceptedAt: 1_800_000_050_000,
+      revision: 2,
+      phase: 'submitted_sealed',
+      bodyAvailability: 'available',
+    })
+    deliverFormativeFeedbackMutation.mockResolvedValueOnce({ status: 'granted', replayed: false })
+
+    const bundleWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 6 },
+        teachingProjection: withTeachBack,
+        initialApplicationGrant: { ...openedGrant, revision: 1 },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    await bundleWrapper.get('[data-testid="learn-session-answer"]').setValue('Final velocity is 2.5 m/s.')
+    await bundleWrapper.get('[data-testid="learn-session-teach-back"]').setValue('Momentum stays constant with zero net external force.')
+    await bundleWrapper.get('[data-testid="learn-session-confidence-4"]').setValue()
+    await bundleWrapper.get('[data-testid="learn-session-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(acceptMasterySubmissionMutation).toHaveBeenCalledWith({
+      submission: expect.objectContaining({
+        teachBack: expect.objectContaining({
+          target: { responseSlotId: FIXTURE_IDS.teachBackSlotId },
+          expectedRevision: 1,
+        }),
+        application: expect.objectContaining({
+          target: { assessmentOpportunityId: openedGrant.assessmentOpportunityId },
+          expectedRevision: 1,
+        }),
+      }),
+    })
+    // Post-seal teach-back feedback delivery invoked automatically with slot revision 2
+    expect(deliverFormativeFeedbackMutation).toHaveBeenLastCalledWith(expect.objectContaining({
+      responseSlotId: FIXTURE_IDS.teachBackSlotId,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    }))
+    bundleWrapper.unmount()
+  })
+
+  it('Bug 3a, 3b & 6: shows worked example option in Help drawer while withheld with reasonCode test_open, delivers via deliverOpportunityAssistance + refresh, and applies dark-mode group-hover contrast classes', async () => {
+    const baseProj = fixtures.today.afterPracticeAccepted
+    if (baseProj.status !== 'available') throw new Error('Expected available projection')
+
+    const withheldDuringOpenCase: LearnTodayTeachingProjection = {
+      ...baseProj,
+      surfaces: baseProj.surfaces.filter(s => s.role !== 'worked_example_body'),
+      withheldSurfaces: [
+        ...baseProj.withheldSurfaces.filter(s => s.role !== 'worked_example_body'),
+        { role: 'worked_example_body', releaseBoundary: 'after_prediction_response', reasonCode: 'test_open' },
+      ],
+    }
+
+    deliverAssistanceMutation.mockResolvedValueOnce({
+      status: 'delivered',
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+      assessmentOpportunityId: openedGrant.assessmentOpportunityId,
+      deliveryExposureId: 'exp_server_real_01',
+      supportKind: 'worked_example',
+      assistanceState: 'assisted',
+      assistanceRevision: 1,
+      deliveredAt: 1_800_000_045_000,
+      contaminated: false,
+      replayed: false,
+    })
+
+    const refreshProjection = vi.fn()
+    const wrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 3 },
+        teachingProjection: withheldDuringOpenCase,
+        initialApplicationGrant: { ...openedGrant, revision: 1 },
+        flowCommands: { refreshProjection },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="learn-session-help-button"]').trigger('click')
+    await flushPromises()
+
+    // Bug 3a: worked example option IS visible even though worked_example_body is currently in withheldSurfaces (test_open)!
+    const exampleBtn = wrapper.get('[data-testid="learn-session-help-pick-example"]')
+    const hintBtn = wrapper.get('[data-testid="learn-session-help-pick-hint"]')
+    expect(exampleBtn.exists()).toBe(true)
+    expect(hintBtn.exists()).toBe(true)
+
+    // Bug 6 (WCAG 2.1 AA dark-mode hover contrast): both buttons have 'group' and inner icon/title/subtitle have 'group-hover:text-accent-foreground'!
+    for (const btn of [exampleBtn, hintBtn]) {
+      expect(btn.classes()).toContain('group')
+      expect(btn.classes().some(cls => cls.startsWith('bg-input/'))).toBe(false)
+      expect(btn.get('svg').classes()).toContain('group-hover:text-accent-foreground')
+      const leafSpans = btn.findAll('span').filter(span => span.classes().includes('block'))
+      expect(leafSpans.length).toBe(2)
+      for (const span of leafSpans) {
+        expect(span.classes()).toContain('group-hover:text-accent-foreground')
+      }
+    }
+
+    // Bug 3b: picking worked example calls deliverOpportunityAssistance (NOT legacy recordAssistanceUse) and refreshes projection to render newly released worked_example_body!
+    await exampleBtn.trigger('click')
+    await flushPromises()
+
+    expect(deliverAssistanceMutation).toHaveBeenCalledTimes(1)
+    expect(deliverAssistanceMutation).toHaveBeenCalledWith(expect.objectContaining({
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      studySessionId: candidate.studySessionId,
+      expectedSessionRevision: 3,
+      assessmentOpportunityId: openedGrant.assessmentOpportunityId,
+      supportKind: 'worked_example',
+      flow: 'today',
+    }))
+    expect(assistanceMutation).not.toHaveBeenCalled()
+    expect(refreshProjection).toHaveBeenCalledTimes(1)
+
+    // Simulate reactive projection update releasing worked_example_body after assistance
+    await wrapper.setProps({ teachingProjection: baseProj })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="learn-session-help-example-content"]').text()).toContain('2 kg glider')
+    wrapper.unmount()
+  })
+
+  it('Bug 4 & 5 (Today): auto-starts ready Phase D sessions via startStudySession and reactively parses teachingProjection from getSessionContent on /app/learn/today', async () => {
+    const startedEvents: number[] = []
+    const openIndependentApplication = vi.fn().mockResolvedValue(openedGrant)
+
+    // Bug 4: ready Phase D session on deep-link route auto-starts via startStudySession and advances sessionRevision 1 -> 2
+    const readyWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'ready', sessionRevision: 1 },
+        teachingProjection: fixtures.today.afterPracticeAccepted,
+        flowCommands: { openIndependentApplication },
+        onStarted: () => { startedEvents.push(1) },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    expect(startMutation).toHaveBeenCalledTimes(1)
+    expect(startMutation).toHaveBeenCalledWith(expect.objectContaining({
+      studySessionId: candidate.studySessionId,
+      expectedSessionRevision: 1,
+      expectedContentRevision: 1,
+    }))
+    expect(startedEvents).toHaveLength(1)
+
+    // Subsequent openIndependentApplication uses post-start sessionRevision (2)!
+    await readyWrapper.get('[data-testid="learn-session-start-case"]').trigger('click')
+    await flushPromises()
+    expect(openIndependentApplication).toHaveBeenCalledWith(expect.objectContaining({
+      expectedSessionRevision: 2,
+    }))
+    readyWrapper.unmount()
+
+    // Bug 5: /app/learn/today passes no :teaching-projection prop; TodaySession reactively parses teachingProjection from getSessionContent!
+    startMutation.mockClear()
+    queryContent.value = {
+      revision: 1,
+      blocks: [],
+      teachingProjection: fixtures.today.beforeResponses,
+    }
+    const todayRouteWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    expect(startMutation).not.toHaveBeenCalled()
+    expect(todayRouteWrapper.get('[data-testid="learn-session-flow"]').exists()).toBe(true)
+    expect(todayRouteWrapper.get('[data-testid="learn-session-stage-retrieval"]').exists()).toBe(true)
+    todayRouteWrapper.unmount()
+  })
+
+  it('P0-1: retains live query projection across contentQuery refresh nulls and post-completion nulls so SessionFlowPlayer stays mounted for scoring, and prefers live query updates over stale initial props', async () => {
+    const baseAfterPractice = fixtures.today.afterPracticeAccepted
+    if (baseAfterPractice.status !== 'available') throw new Error('Expected available projection')
+    const withTeachBack: LearnTodayTeachingProjection = {
+      ...baseAfterPractice,
+      stageState: {
+        ...baseAfterPractice.stageState,
+        stages: {
+          ...baseAfterPractice.stageState.stages,
+          teach_back: { status: 'delivered_awaiting_response', responseSlotId: FIXTURE_IDS.teachBackSlotId },
+        },
+      },
+    }
+
+    // 1. Live /app/learn/today mode (no :teaching-projection prop): submit seals session, refreshProjection transitions through pending null
+    //    into live post-seal completed projection (so player stays mounted, scoring completes, and teach_back_guide appears),
+    //    and a subsequent settled null revocation IMMEDIATELY drops the Submitted projection!
+    queryPending.value = false
+    queryStatus.value = 'success'
+    queryContent.value = {
+      revision: 1,
+      blocks: [],
+      teachingProjection: withTeachBack,
+    }
+    refreshQueryMock.mockImplementation(async () => {
+      queryPending.value = true
+      queryStatus.value = 'pending'
+      queryContent.value = null
+      await Promise.resolve()
+      queryPending.value = false
+      queryStatus.value = 'success'
+      queryContent.value = {
+        revision: 1,
+        blocks: [],
+        teachingProjection: fixtures.today.afterAllGuidesReleased,
+      }
+    })
+    const submitFinalBundle = vi.fn().mockResolvedValue({
+      kind: 'accepted',
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      target: { assessmentOpportunityId: openedGrant.assessmentOpportunityId },
+      submissionId: FIXTURE_IDS.applicationSubmissionId,
+      acceptedAt: 1_800_000_050_000,
+      revision: 4,
+      phase: 'submitted_sealed',
+      bodyAvailability: 'available',
+    })
+    const scoreSubmission = vi.fn().mockResolvedValue({
+      status: 'scored',
+      submissionId: FIXTURE_IDS.applicationSubmissionId,
+      result: {
+        attemptId: 'att_p0_01',
+        scorePercent: 92,
+        thresholdPercent: 80,
+        scoreCommittedAt: 1_800_000_060_000,
+        feedbackCodes: ['pass'],
+      },
+    })
+
+    const liveWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 3 },
+        initialApplicationGrant: openedGrant,
+        flowCommands: { submitFinalBundle, scoreSubmission },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    await liveWrapper.get('[data-testid="learn-session-answer"]').setValue('Momentum stays invariant in isolated collisions.')
+    await liveWrapper.get('[data-testid="learn-session-teach-back"]').setValue('Zero net external impulse keeps total momentum constant.')
+    await liveWrapper.get('[data-testid="learn-session-confidence-4"]').setValue()
+    await liveWrapper.get('[data-testid="learn-session-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(refreshQueryMock).toHaveBeenCalledTimes(1)
+    // Player did NOT unmount during pending refresh; post-seal teach_back_guide loaded and scoring rendered the passed result!
+    expect(liveWrapper.get('[data-testid="learn-session-flow"]').exists()).toBe(true)
+    expect(liveWrapper.get('[data-testid="learn-session-submitted"]').exists()).toBe(true)
+    expect(liveWrapper.get('[data-testid="learn-session-teach-back-guide"]').exists()).toBe(true)
+    expect(scoreSubmission).toHaveBeenCalledTimes(1)
+    expect(liveWrapper.get('[data-testid="learn-session-score-status"]').attributes('data-score-state')).toBe('scored')
+
+    // Stage B P0-1: Post-seal settled null (e.g. source deleted/purged or void archived after @completed) MUST immediately drop retained projection!
+    queryPending.value = false
+    queryStatus.value = 'success'
+    queryContent.value = null
+    await flushPromises()
+    expect(liveWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+    liveWrapper.unmount()
+
+    // 2. Live contentQuery update overrides a stale initial :teaching-projection prop, and survives a pending refresh without regressing to the stale prop!
+    queryContent.value = null
+    queryPending.value = false
+    queryStatus.value = 'idle'
+    const overrideWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+        teachingProjection: fixtures.today.beforeResponses,
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(overrideWrapper.find('[data-testid="learn-session-retrieval-guide"]').exists()).toBe(false)
+
+    // Live query pushes updated projection with retrieval guide released
+    const afterRetrieval = fixtures.today.afterRetrievalAccepted
+    if (afterRetrieval.status !== 'available') throw new Error('Expected available')
+    queryStatus.value = 'success'
+    queryPending.value = false
+    queryContent.value = {
+      revision: 1,
+      blocks: [],
+      teachingProjection: {
+        ...afterRetrieval,
+        stageState: { ...afterRetrieval.stageState, currentStage: 'retrieval' },
+      },
+    }
+    await flushPromises()
+    expect(overrideWrapper.get('[data-testid="learn-session-retrieval-guide"]').exists()).toBe(true)
+
+    // In-flight refresh clears queryContent to null while pending -> retains live afterRetrieval (no unmount, no regression to stale beforeResponses prop!)
+    queryPending.value = true
+    queryStatus.value = 'pending'
+    queryContent.value = null
+    await flushPromises()
+    expect(overrideWrapper.get('[data-testid="learn-session-retrieval-guide"]').exists()).toBe(true)
+    overrideWrapper.unmount()
+  })
+
+  it('P1-2 (transport throw): wraps deliverFormativeFeedback transport errors after acceptResponse succeeds and retries feedback directly without re-calling acceptResponse', async () => {
+    const baseProj = fixtures.today.beforeResponses
+    if (baseProj.status !== 'available') throw new Error('Expected available')
+
+    convexQueryMock.mockImplementation(async (ref: unknown, args: { target?: { responseSlotId?: string } }) => {
+      const name = getFunctionName(ref as never) ?? ''
+      if (name.includes('getResponseState') && args.target?.responseSlotId) {
+        return {
+          version: 'learn-v2.public-api.v1',
+          status: 'available',
+          target: { responseSlotId: args.target.responseSlotId },
+          revision: 1,
+          state: 'open',
+          work: null,
+        }
+      }
+      return { status: 'unavailable', reasonCode: 'not_found' }
+    })
+
+    acceptResponseMutation.mockResolvedValue({
+      kind: 'accepted',
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      target: { responseSlotId: FIXTURE_IDS.retrievalSlotId },
+      submissionId: FIXTURE_IDS.retrievalSubmissionId,
+      acceptedAt: 1_800_000_010_000,
+      revision: 2,
+      phase: 'accepted',
+      bodyAvailability: 'available',
+    })
+    deliverFormativeFeedbackMutation
+      .mockRejectedValueOnce(new Error('transient socket disconnect'))
+      .mockResolvedValueOnce({ status: 'granted', replayed: false, receipt: { deliveryExposureId: 'exp_fb_02' } })
+
+    const wrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+        teachingProjection: baseProj,
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="learn-session-retrieval-input"]').setValue('Closed system preserves momentum.')
+    await wrapper.get('[data-testid="learn-session-retrieval-commit"]').trigger('click')
+    await flushPromises()
+
+    expect(acceptResponseMutation).toHaveBeenCalledTimes(1)
+    expect(deliverFormativeFeedbackMutation).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="learn-session-retrieval-save-error"]').text()).toContain('guide couldn’t load')
+    expect(wrapper.get('[data-testid="learn-session-retrieval-input"]').attributes('readonly')).toBeDefined()
+
+    const firstFeedbackKey = deliverFormativeFeedbackMutation.mock.calls[0]![0].idempotencyKey
+    await wrapper.get('[data-testid="learn-session-retrieval-commit"]').trigger('click')
+    await flushPromises()
+
+    expect(acceptResponseMutation).toHaveBeenCalledTimes(1)
+    expect(deliverFormativeFeedbackMutation).toHaveBeenCalledTimes(2)
+    expect(deliverFormativeFeedbackMutation.mock.calls[1]![0]).toMatchObject({
+      idempotencyKey: firstFeedbackKey,
+      responseSlotId: FIXTURE_IDS.retrievalSlotId,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    })
+    expect(wrapper.get('[data-testid="learn-session-continue"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('P1-3 & P1-4: hides worked example help when withheld with reasonCode unavailable, and advances localSessionRevision unconditionally on replayed open and assistance results', async () => {
+    const baseProj = fixtures.today.afterPracticeAccepted
+    if (baseProj.status !== 'available') throw new Error('Expected available')
+
+    // P1-3: worked_example_body withheld with reasonCode: 'unavailable' MUST hide the worked example option
+    const unavailableExampleProj: LearnTodayTeachingProjection = {
+      ...baseProj,
+      surfaces: baseProj.surfaces.filter(s => s.role !== 'worked_example_body'),
+      withheldSurfaces: [
+        ...baseProj.withheldSurfaces.filter(s => s.role !== 'worked_example_body'),
+        { role: 'worked_example_body', releaseBoundary: 'after_prediction_response', reasonCode: 'unavailable' },
+      ],
+    }
+    const unavailableWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 3 },
+        teachingProjection: unavailableExampleProj,
+        initialApplicationGrant: openedGrant,
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    await unavailableWrapper.get('[data-testid="learn-session-help-button"]').trigger('click')
+    await flushPromises()
+    expect(unavailableWrapper.find('[data-testid="learn-session-help-pick-example"]').exists()).toBe(false)
+    expect(unavailableWrapper.get('[data-testid="learn-session-help-pick-hint"]').exists()).toBe(true)
+    unavailableWrapper.unmount()
+
+    // P1-4: replayed openIndependentApplication (revision=1, replayed=true) from sessionRevision=2 advances localSessionRevision to 3,
+    // and replayed deliverOpportunityAssistance (assistanceRevision=1, replayed=true) advances localSessionRevision 3 -> 4!
+    const openIndependentApplication = vi.fn().mockResolvedValue({
+      ...openedGrant,
+      revision: 1,
+      replayed: true,
+    })
+    const requestApplicationHelp = vi.fn()
+      .mockResolvedValueOnce({
+        result: {
+          status: 'delivered',
+          version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+          policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+          assessmentOpportunityId: openedGrant.assessmentOpportunityId,
+          deliveryExposureId: 'exp_help_replay_1',
+          supportKind: 'progressive_hint',
+          assistanceState: 'assisted',
+          assistanceRevision: 1,
+          deliveredAt: 1_800_000_045_000,
+          contaminated: false,
+          replayed: true,
+        },
+        content: { kind: 'progressive_hint', plainText: 'Check the total mass before dividing.' },
+      })
+      .mockResolvedValueOnce({
+        result: {
+          status: 'delivered',
+          version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+          policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+          assessmentOpportunityId: openedGrant.assessmentOpportunityId,
+          deliveryExposureId: 'exp_help_replay_2',
+          supportKind: 'worked_example',
+          assistanceState: 'assisted',
+          assistanceRevision: 2,
+          deliveredAt: 1_800_000_046_000,
+          contaminated: false,
+          replayed: false,
+        },
+        content: null,
+      })
+
+    const replayWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+        teachingProjection: baseProj,
+        flowCommands: { openIndependentApplication, requestApplicationHelp },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    await replayWrapper.get('[data-testid="learn-session-start-case"]').trigger('click')
+    await flushPromises()
+    expect(openIndependentApplication).toHaveBeenCalledWith(expect.objectContaining({ expectedSessionRevision: 2 }))
+
+    // First help call after replayed open must send expectedSessionRevision: 3 (NOT 2!)
+    await replayWrapper.get('[data-testid="learn-session-help-button"]').trigger('click')
+    await flushPromises()
+    await replayWrapper.get('[data-testid="learn-session-help-pick-hint"]').trigger('click')
+    await flushPromises()
+    expect(requestApplicationHelp).toHaveBeenNthCalledWith(1, expect.objectContaining({ expectedSessionRevision: 3 }))
+
+    // Second help call after replayed assistance must send expectedSessionRevision: 4 (NOT 3!)
+    await replayWrapper.get('[data-testid="learn-session-help-switch-example"]').trigger('click')
+    await flushPromises()
+    expect(requestApplicationHelp).toHaveBeenNthCalledWith(2, expect.objectContaining({ expectedSessionRevision: 4 }))
+    replayWrapper.unmount()
+  })
+
+  it('P2-6, P2-7, P3-8 & P3-9: retries transient readResponseState misses, drops stale out-of-order prompt reads, guards unmounted startStudySession, and skips prompt reads on early study steps', async () => {
+    // P2-6 + P3-9: On early retrieval stage, readIndependentApplicationPrompt is NOT called, and an initial unavailable readResponseState does NOT poison hydratedSlotIds!
+    const beforeProj = fixtures.today.beforeResponses
+    if (beforeProj.status !== 'available') throw new Error('Expected available')
+
+    let responseReadCount = 0
+    const readResponseState = vi.fn().mockImplementation(async (input: { target: { responseSlotId?: string } }) => {
+      responseReadCount++
+      if (responseReadCount === 1) {
+        return { version: 'learn-v2.public-api.v1', status: 'unavailable', reasonCode: 'transient' }
+      }
+      return {
+        version: 'learn-v2.public-api.v1',
+        status: 'available',
+        target: { responseSlotId: input.target.responseSlotId! },
+        revision: 3,
+        state: 'open',
+        work: null,
+      }
+    })
+    const earlyPromptReader = vi.fn()
+    const commitFormativeResponse = vi.fn().mockResolvedValue({
+      kind: 'accepted',
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      target: { responseSlotId: FIXTURE_IDS.retrievalSlotId },
+      submissionId: FIXTURE_IDS.retrievalSubmissionId,
+      acceptedAt: 1_800_000_010_000,
+      revision: 4,
+      phase: 'accepted',
+      bodyAvailability: 'available',
+    })
+
+    const earlyWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+        teachingProjection: beforeProj,
+        flowCommands: {
+          readResponseState,
+          readIndependentApplicationPrompt: earlyPromptReader,
+          commitFormativeResponse,
+        },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    // P3-9: Early study step does NOT call readIndependentApplicationPrompt!
+    expect(earlyPromptReader).not.toHaveBeenCalled()
+
+    // P2-6: Initial unavailable readResponseState did NOT poison hydratedSlotIds; commit re-reads and sends authoritative slot revision 3!
+    await earlyWrapper.get('[data-testid="learn-session-retrieval-input"]').setValue('Momentum stays conserved.')
+    await earlyWrapper.get('[data-testid="learn-session-retrieval-commit"]').trigger('click')
+    await flushPromises()
+    expect(commitFormativeResponse).toHaveBeenCalledWith(expect.objectContaining({
+      response: expect.objectContaining({
+        target: { responseSlotId: FIXTURE_IDS.retrievalSlotId },
+        expectedRevision: 3,
+      }),
+    }))
+    earlyWrapper.unmount()
+
+    // P2-7: Slow out-of-order prompt read #1 does NOT clobber newer opened case prompt #2!
+    const afterPractice = fixtures.today.afterPracticeAccepted
+    if (afterPractice.status !== 'available') throw new Error('Expected available')
+    const withheldAtThreshold: LearnTodayTeachingProjection = {
+      ...afterPractice,
+      surfaces: afterPractice.surfaces.filter(s => s.role !== 'independent_application_prompt'),
+      withheldSurfaces: [
+        ...afterPractice.withheldSurfaces.filter(s => s.role !== 'independent_application_prompt'),
+        { role: 'independent_application_prompt', releaseBoundary: 'after_practice_response', reasonCode: 'not_delivered' },
+      ],
+    }
+
+    let resolveStalePrompt!: (value: unknown) => void
+    const freshPromptText = 'Fresh case prompt for opp_fresh_02.'
+    const stalePromptText = 'Stale case prompt for opp_stale_01.'
+    const orderedPromptReader = vi.fn()
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveStalePrompt = resolve }))
+      .mockResolvedValueOnce({
+        status: 'available',
+        studySessionId: FIXTURE_IDS.studySessionId,
+        assessmentOpportunityId: 'opp_fresh_02',
+        deliveryGrantId: 'grant_fresh_02',
+        policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+        phase: 'test_open',
+        revision: 1,
+        caseId: 'case_fresh_02',
+        prompt: freshPromptText,
+        promptDigest: 'sha256:fresh_02',
+      })
+    const openFreshCase = vi.fn().mockResolvedValue({
+      ...openedGrant,
+      assessmentOpportunityId: 'opp_fresh_02' as never,
+      deliveryGrantId: 'grant_fresh_02' as never,
+      revision: 1,
+    })
+
+    const raceWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+        teachingProjection: withheldAtThreshold,
+        flowCommands: {
+          openIndependentApplication: openFreshCase,
+          readIndependentApplicationPrompt: orderedPromptReader,
+        },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    // First (mount) prompt read is still pending; learner clicks Start to open fresh case #2
+    await raceWrapper.get('[data-testid="learn-session-start-case"]').trigger('click')
+    await flushPromises()
+    expect(raceWrapper.get('[data-testid="learn-session-case-prompt"]').text()).toContain(freshPromptText)
+
+    // Now the stale slower prompt read #1 resolves AFTER #2 -> must be ignored!
+    resolveStalePrompt({
+      status: 'available',
+      studySessionId: FIXTURE_IDS.studySessionId,
+      assessmentOpportunityId: 'opp_stale_01',
+      deliveryGrantId: 'grant_stale_01',
+      policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+      phase: 'test_open',
+      revision: 1,
+      caseId: 'case_stale_01',
+      prompt: stalePromptText,
+      promptDigest: 'sha256:stale_01',
+    })
+    await flushPromises()
+    expect(raceWrapper.get('[data-testid="learn-session-case-prompt"]').text()).toContain(freshPromptText)
+    expect(raceWrapper.text()).not.toContain(stalePromptText)
+    raceWrapper.unmount()
+
+    // P3-8 (Today): Unmounting TodaySession while startStudySession is in-flight does NOT emit 'started'!
+    let resolveDeferredStart!: (value: { sessionContentRevision: number }) => void
+    startMutation.mockImplementationOnce(() => new Promise((resolve) => { resolveDeferredStart = resolve }))
+    const startedEvents: number[] = []
+    const unmountWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'ready', sessionRevision: 1 },
+        teachingProjection: fixtures.today.beforeResponses,
+        onStarted: () => { startedEvents.push(1) },
+      },
+      attachTo: document.body,
+    })
+    expect(startMutation).toHaveBeenCalledTimes(1)
+    unmountWrapper.unmount()
+    resolveDeferredStart({ sessionContentRevision: 1 })
+    await flushPromises()
+    expect(startedEvents).toHaveLength(0)
+  })
+
+  it('Stage A Round 2 P1: fails closed on raw blocked/unavailable envelopes, active settled null, non-playable candidate.status, parent prop revocation, and cross-session prop lag while preserving completed Submitted view', async () => {
+    // 1. Raw { status: 'blocked' } and { status: 'unavailable' } envelopes clear BOTH retained query projection AND stale prop projection immediately!
+    for (const rawEnvelope of [
+      { status: 'blocked', code: 'prerequisite_required', blocks: [] },
+      { status: 'unavailable', reasonCode: 'evidence_unavailable' },
+    ]) {
+      queryStatus.value = 'success'
+      queryPending.value = false
+      queryContent.value = {
+        revision: 1,
+        blocks: [],
+        teachingProjection: fixtures.today.beforeResponses,
+      }
+      const envWrapper = await mountSuspended(TodaySession, {
+        props: {
+          candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+          teachingProjection: fixtures.today.beforeResponses,
+        },
+        attachTo: document.body,
+      })
+      await flushPromises()
+      expect(envWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(true)
+
+      queryContent.value = rawEnvelope
+      await flushPromises()
+      expect(envWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+      envWrapper.unmount()
+    }
+
+    // 2. Settled null from contentQuery while active (in_progress) clears BOTH retained query projection AND stale prop;
+    //    when candidate.status === 'completed', settled null preserves the Submitted view (unless hard-revoked)!
+    queryStatus.value = 'success'
+    queryPending.value = false
+    queryContent.value = {
+      revision: 1,
+      blocks: [],
+      teachingProjection: fixtures.today.beforeResponses,
+    }
+    const activeNullWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+        teachingProjection: fixtures.today.beforeResponses,
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(activeNullWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(true)
+
+    // In-flight refresh keeps mounted
+    queryPending.value = true
+    queryStatus.value = 'pending'
+    queryContent.value = null
+    await flushPromises()
+    expect(activeNullWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(true)
+
+    // Settled null on active session fails closed immediately (no stale retained or prop surfaces!)
+    queryPending.value = false
+    queryStatus.value = 'success'
+    queryContent.value = null
+    await flushPromises()
+    expect(activeNullWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+    activeNullWrapper.unmount()
+
+    // Completed session stays mounted while refresh is pending, and fails closed IMMEDIATELY on settled null (post-seal revocation)!
+    queryStatus.value = 'success'
+    queryPending.value = false
+    queryContent.value = {
+      revision: 1,
+      blocks: [],
+      teachingProjection: fixtures.today.afterAllGuidesReleased,
+    }
+    const completedWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'completed', sessionRevision: 4 },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(completedWrapper.get('[data-testid="learn-session-submitted"]').exists()).toBe(true)
+
+    queryPending.value = true
+    queryStatus.value = 'pending'
+    queryContent.value = null
+    await flushPromises()
+    expect(completedWrapper.get('[data-testid="learn-session-submitted"]').exists()).toBe(true)
+
+    queryPending.value = false
+    queryStatus.value = 'success'
+    queryContent.value = null
+    await flushPromises()
+    expect(completedWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+    completedWrapper.unmount()
+
+    // 3a. candidate.status changing to 'blocked' or 'archived' clears retained projection immediately
+    for (const nonPlayableStatus of ['blocked', 'archived'] as const) {
+      queryStatus.value = 'success'
+      queryPending.value = false
+      queryContent.value = {
+        revision: 1,
+        blocks: [],
+        teachingProjection: fixtures.today.beforeResponses,
+      }
+      const statusWrapper = await mountSuspended(TodaySession, {
+        props: {
+          candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+        },
+        attachTo: document.body,
+      })
+      await flushPromises()
+      expect(statusWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(true)
+
+      await statusWrapper.setProps({
+        candidate: { ...candidate, status: nonPlayableStatus, sessionRevision: 3 },
+      })
+      await flushPromises()
+      expect(statusWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+      statusWrapper.unmount()
+    }
+
+    // 3b. Parent revoking :teaching-projection back to null while !started & queryTodayProjection is null clears player immediately
+    queryContent.value = null
+    queryPending.value = false
+    queryStatus.value = 'idle'
+    const propRevokeWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'ready', sessionRevision: 1 },
+        teachingProjection: fixtures.today.beforeResponses,
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(propRevokeWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(true)
+
+    await propRevokeWrapper.setProps({ teachingProjection: null })
+    await flushPromises()
+    expect(propRevokeWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+    propRevokeWrapper.unmount()
+
+    // 4. Cross-session :teaching-projection prop lag rejected by studySessionId guard
+    queryContent.value = null
+    queryPending.value = false
+    queryStatus.value = 'idle'
+    const lagWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+        teachingProjection: fixtures.today.beforeResponses,
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(lagWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(true)
+
+    // Switch candidate.studySessionId WITHOUT updating :teaching-projection prop (still stamped with old sessionId!)
+    await lagWrapper.setProps({
+      candidate: { ...candidate, studySessionId: 'sess_new_lag_target_02', status: 'in_progress', sessionRevision: 1 },
+    })
+    await flushPromises()
+    expect(lagWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+    lagWrapper.unmount()
+  })
+
+  it('Stage A Round 2 P3: preserves purged/unavailable bodyAvailability when deliverFormativeFeedback retries after reload recovery', async () => {
+    for (const availability of ['purged', 'unavailable'] as const) {
+      acceptResponseMutation.mockReset()
+      deliverFormativeFeedbackMutation.mockReset().mockResolvedValueOnce({
+        status: 'granted',
+        replayed: false,
+        receipt: { deliveryExposureId: `exp_fb_recover_${availability}` },
+      })
+      convexQueryMock.mockImplementation(async (ref: unknown, args: { target?: { responseSlotId?: string } }) => {
+        const name = getFunctionName(ref as never) ?? ''
+        if (name.includes('getResponseState') && args?.target?.responseSlotId === FIXTURE_IDS.retrievalSlotId) {
+          return {
+            version: 'learn-v2.public-api.v1',
+            status: 'available',
+            target: { responseSlotId: FIXTURE_IDS.retrievalSlotId },
+            revision: 2,
+            state: 'accepted',
+            work: {
+              submissionId: FIXTURE_IDS.retrievalSubmissionId,
+              acceptedAt: 1_800_000_010_000,
+              body: { bodyAvailability: availability },
+            },
+          }
+        }
+        return { status: 'unavailable', reasonCode: 'not_found' }
+      })
+
+      const wrapper = await mountSuspended(TodaySession, {
+        props: {
+          candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+          teachingProjection: fixtures.today.beforeResponses,
+        },
+        attachTo: document.body,
+      })
+      await flushPromises()
+
+      expect(wrapper.get('[data-testid="learn-session-retrieval-input"]').attributes('readonly')).toBeDefined()
+      expect(wrapper.get('[data-testid="learn-session-retrieval-commit"]').text()).toContain('Load guide again')
+
+      await wrapper.get('[data-testid="learn-session-retrieval-commit"]').trigger('click')
+      await flushPromises()
+
+      expect(acceptResponseMutation).not.toHaveBeenCalled()
+      expect(deliverFormativeFeedbackMutation).toHaveBeenCalledTimes(1)
+      const savedFigure = wrapper.get('[data-testid="learn-session-retrieval-saved"]')
+      expect(savedFigure.find('blockquote').exists()).toBe(false)
+      expect(savedFigure.text()).toContain('Your saved answer isn’t available to display right now.')
+      wrapper.unmount()
+    }
+  })
+
+  it('Stage B P1-3, P2-4, P2-5 & P3-6: refuses startStudySession assessment results, binds retry revisions to idempotency keys, recovers pre-seal assistance state on reload, and recovers missing post-seal teach_back_guide', async () => {
+    // P1-3 (Today): startStudySession returning { status: 'assessment', assessment: { kind: 'blocked', reasonCode: 'check_required' } }
+    // MUST NOT emit 'started', MUST NOT set started=true, and MUST NOT fabricate sessionRevision + 1!
+    const startedEvents: number[] = []
+    startMutation.mockResolvedValueOnce({
+      status: 'assessment',
+      assessment: { kind: 'blocked', reasonCode: 'check_required' },
+      deliveryGrant: null,
+    })
+    const openOnBlockedStart = vi.fn()
+    const assessWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'ready', sessionRevision: 1 },
+        teachingProjection: fixtures.today.afterPracticeAccepted,
+        flowCommands: { openIndependentApplication: openOnBlockedStart },
+        onStarted: () => { startedEvents.push(1) },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(startMutation).toHaveBeenCalledTimes(1)
+    expect(startedEvents).toHaveLength(0)
+
+    // Clicking Start Case retries startStudySession with the original revision (1, NOT fabricated 2!) and refuses opening while still blocked
+    startMutation.mockResolvedValueOnce({
+      status: 'assessment',
+      assessment: { kind: 'unprepared', reasonCode: 'check_unprepared' },
+      deliveryGrant: null,
+    })
+    await assessWrapper.get('[data-testid="learn-session-start-case"]').trigger('click')
+    await flushPromises()
+    expect(startMutation).toHaveBeenCalledTimes(2)
+    expect(startMutation).toHaveBeenNthCalledWith(2, expect.objectContaining({ expectedSessionRevision: 1 }))
+    expect(openOnBlockedStart).not.toHaveBeenCalled()
+    expect(startedEvents).toHaveLength(0)
+    assessWrapper.unmount()
+
+    // P2-4a & P2-4b: Bound { key, expectedSessionRevision } prevents idempotency_conflict AND revision overshoot when reactive props.sessionRevision updates before retry!
+    const baseAfterPractice = fixtures.today.afterPracticeAccepted
+    if (baseAfterPractice.status !== 'available') throw new Error('Expected available')
+    const openWithDrop = vi.fn()
+      .mockRejectedValueOnce(new Error('response dropped after commit'))
+      .mockResolvedValueOnce({ ...openedGrant, revision: 1, replayed: true })
+    const helpWithDrop = vi.fn()
+      .mockRejectedValueOnce(new Error('help response dropped after commit'))
+      .mockResolvedValueOnce({
+        result: {
+          status: 'delivered',
+          version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+          policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+          assessmentOpportunityId: openedGrant.assessmentOpportunityId,
+          deliveryExposureId: 'exp_help_bound_1',
+          supportKind: 'progressive_hint',
+          assistanceState: 'assisted',
+          assistanceRevision: 1,
+          deliveredAt: 1_800_000_045_000,
+          contaminated: false,
+          replayed: true,
+        },
+        content: { kind: 'progressive_hint', plainText: 'Check total momentum before dividing.' },
+      })
+      .mockResolvedValueOnce({
+        result: {
+          status: 'delivered',
+          version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+          policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+          assessmentOpportunityId: openedGrant.assessmentOpportunityId,
+          deliveryExposureId: 'exp_help_bound_2',
+          supportKind: 'worked_example',
+          assistanceState: 'assisted',
+          assistanceRevision: 2,
+          deliveredAt: 1_800_000_046_000,
+          contaminated: false,
+          replayed: false,
+        },
+        content: null,
+      })
+
+    const boundWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+        teachingProjection: baseAfterPractice,
+        flowCommands: {
+          openIndependentApplication: openWithDrop,
+          requestApplicationHelp: helpWithDrop,
+        },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    // Attempt 1 of openIndependentApplication drops after server bumped sessionRevision 2 -> 3
+    await boundWrapper.get('[data-testid="learn-session-start-case"]').trigger('click')
+    await flushPromises()
+    const firstOpenCall = openWithDrop.mock.calls[0]![0]
+    expect(firstOpenCall.expectedSessionRevision).toBe(2)
+
+    // Reactive props.sessionRevision syncs to 3 BEFORE user clicks retry!
+    await boundWrapper.setProps({
+      candidate: { ...candidate, status: 'in_progress', sessionRevision: 3 },
+    })
+    await boundWrapper.get('[data-testid="learn-session-start-case"]').trigger('click')
+    await flushPromises()
+    // Retry MUST reuse exact bound idempotencyKey AND bound expectedSessionRevision (2), and leave localSessionRevision at 3 (NO overshoot to 4!)
+    const secondOpenCall = openWithDrop.mock.calls[1]![0]
+    expect(secondOpenCall.idempotencyKey).toBe(firstOpenCall.idempotencyKey)
+    expect(secondOpenCall.expectedSessionRevision).toBe(2)
+
+    // Now open Help -> pick hint: Attempt 1 sends expectedSessionRevision: 3 (proving open did NOT overshoot to 4!) and drops after commit (3 -> 4)
+    await boundWrapper.get('[data-testid="learn-session-help-button"]').trigger('click')
+    await flushPromises()
+    await boundWrapper.get('[data-testid="learn-session-help-pick-hint"]').trigger('click')
+    await flushPromises()
+    const firstHelpCall = helpWithDrop.mock.calls[0]![0]
+    expect(firstHelpCall.expectedSessionRevision).toBe(3)
+
+    // Reactive props.sessionRevision syncs to 4 BEFORE user clicks retry!
+    await boundWrapper.setProps({
+      candidate: { ...candidate, status: 'in_progress', sessionRevision: 4 },
+    })
+    await boundWrapper.get('[data-testid="learn-session-help-pick-hint"]').trigger('click')
+    await flushPromises()
+    const secondHelpCall = helpWithDrop.mock.calls[1]![0]
+    expect(secondHelpCall.idempotencyKey).toBe(firstHelpCall.idempotencyKey)
+    expect(secondHelpCall.expectedSessionRevision).toBe(3)
+
+    // Switching to worked_example after synced replayed hint sends expectedSessionRevision: 4 (NO overshoot to 5!)
+    await boundWrapper.get('[data-testid="learn-session-help-switch-example"]').trigger('click')
+    await flushPromises()
+    expect(helpWithDrop.mock.calls[2]![0].expectedSessionRevision).toBe(4)
+    boundWrapper.unmount()
+
+    // P2-5: Reloading during an open unsealed case after assistance recovers "Had help" from getIndependentApplicationPrompt.assistanceState!
+    const withheldAtThreshold: LearnTodayTeachingProjection = {
+      ...baseAfterPractice,
+      surfaces: baseAfterPractice.surfaces.filter(s => s.role !== 'independent_application_prompt'),
+      withheldSurfaces: [
+        ...baseAfterPractice.withheldSurfaces.filter(s => s.role !== 'independent_application_prompt'),
+        { role: 'independent_application_prompt', releaseBoundary: 'after_practice_response', reasonCode: 'not_delivered' },
+      ],
+    }
+    for (const [serverAssistance, expectPill] of [['assisted', true], ['unassisted', false]] as const) {
+      const reloadPrompt = vi.fn().mockResolvedValueOnce({
+        status: 'available',
+        studySessionId: FIXTURE_IDS.studySessionId,
+        assessmentOpportunityId: openedGrant.assessmentOpportunityId,
+        deliveryGrantId: openedGrant.deliveryGrantId,
+        policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+        phase: 'test_open',
+        revision: 2,
+        caseId: 'case_reload_assist',
+        prompt: 'Reloaded independent case prompt.',
+        promptDigest: 'sha256:reload_assist_01',
+        assistanceState: serverAssistance,
+      })
+      const assistReloadWrapper = await mountSuspended(TodaySession, {
+        props: {
+          candidate: { ...candidate, status: 'in_progress', sessionRevision: 4 },
+          teachingProjection: withheldAtThreshold,
+          flowCommands: { readIndependentApplicationPrompt: reloadPrompt },
+        },
+        attachTo: document.body,
+      })
+      await flushPromises()
+      expect(assistReloadWrapper.get('[data-testid="learn-session-case"]').exists()).toBe(true)
+      expect(assistReloadWrapper.find('[data-testid="learn-session-had-help"]').exists()).toBe(expectPill)
+      assistReloadWrapper.unmount()
+    }
+
+    // P3-6: Sealed session missing teach_back_guide recovers it via bounded idempotent deliverFormativeFeedback retry + refresh!
+    const sealedAllGuides = fixtures.today.afterAllGuidesReleased
+    if (sealedAllGuides.status !== 'available') throw new Error('Expected available')
+    const sealedMissingTeachBackGuide: LearnTodayTeachingProjection = {
+      ...sealedAllGuides,
+      stageState: {
+        ...sealedAllGuides.stageState,
+        stages: {
+          ...sealedAllGuides.stageState.stages,
+          teach_back: { status: 'delivered_awaiting_response', responseSlotId: FIXTURE_IDS.teachBackSlotId },
+        },
+      },
+      surfaces: sealedAllGuides.surfaces.filter(s => s.role !== 'teach_back_guide'),
+      withheldSurfaces: [
+        ...sealedAllGuides.withheldSurfaces.filter(s => s.role !== 'teach_back_guide'),
+        { role: 'teach_back_guide', releaseBoundary: 'after_application_sealed_and_teach_back_response', reasonCode: 'not_delivered' },
+      ],
+    }
+    const recoverTeachBackFeedback = vi.fn().mockResolvedValue({ status: 'granted', replayed: false })
+    const recoverReadState = vi.fn().mockImplementation(async (input: { target: { responseSlotId?: string } }) => {
+      if (input.target.responseSlotId === FIXTURE_IDS.teachBackSlotId) {
+        return {
+          version: 'learn-v2.public-api.v1',
+          status: 'available',
+          target: { responseSlotId: FIXTURE_IDS.teachBackSlotId },
+          revision: 2,
+          state: 'accepted',
+          work: {
+            submissionId: 'sub_tb_recover_01',
+            acceptedAt: 1_800_000_055_000,
+            body: { bodyAvailability: 'available', payload: { kind: 'text', text: 'Momentum is conserved in closed systems.' } },
+          },
+        }
+      }
+      return { status: 'unavailable', reasonCode: 'not_found' }
+    })
+    queryStatus.value = 'success'
+    queryPending.value = false
+    queryContent.value = {
+      revision: 1,
+      blocks: [],
+      teachingProjection: sealedMissingTeachBackGuide,
+    }
+    const recoverRefresh = vi.fn().mockImplementation(async () => {
+      queryContent.value = {
+        revision: 1,
+        blocks: [],
+        teachingProjection: sealedAllGuides,
+      }
+    })
+    const tbRecoverWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'completed', sessionRevision: 5 },
+        flowCommands: {
+          readResponseState: recoverReadState,
+          deliverFormativeFeedback: recoverTeachBackFeedback,
+          refreshProjection: recoverRefresh,
+        },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    expect(recoverTeachBackFeedback).toHaveBeenCalledTimes(1)
+    expect(recoverTeachBackFeedback).toHaveBeenCalledWith(expect.objectContaining({
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      responseSlotId: FIXTURE_IDS.teachBackSlotId,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    }))
+    expect(recoverRefresh).toHaveBeenCalledTimes(1)
+    expect(tbRecoverWrapper.get('[data-testid="learn-session-teach-back-guide"]').exists()).toBe(true)
+    tbRecoverWrapper.unmount()
   })
 })

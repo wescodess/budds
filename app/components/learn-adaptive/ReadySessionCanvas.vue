@@ -4,6 +4,7 @@ import { api } from '#convex/api'
 import LearnV2SessionFlowPlayer from '~/components/learn-v2/SessionFlowPlayer.vue'
 import {
   parseCanvasTeachingProjection,
+  type LearnEnsureSessionStartedResult,
   type LearnSessionApplicationGrant,
   type LearnSessionFlowCommands,
   type LearnSessionPrerequisiteRecoveryContext,
@@ -199,8 +200,16 @@ let meaningfulStartRetryTimer: ReturnType<typeof setTimeout> | undefined
 let meaningfulStartDisposed = false
 let meaningfulStartOperableSeen = false
 
+let phaseDStartPromise: Promise<LearnEnsureSessionStartedResult> | null = null
+let phaseDStartSessionId: string | null = null
+let isUnmounted = false
+
 watch(() => props.canvas.session.studySessionId, () => {
   sessionRevision.value = props.canvas.session.revision
+  started.value = ['started', 'submitted', 'scoring', 'reconciling', 'feedback'].includes(props.canvas.status)
+  startKey.value = null
+  phaseDStartPromise = null
+  phaseDStartSessionId = null
 })
 watch(() => props.canvas.session.revision, value => { sessionRevision.value = Math.max(sessionRevision.value, value) })
 watch([() => props.canvas.thread.revision, () => props.authoritativeRevision], ([canvasRevision, authoritativeRevision]) => {
@@ -241,6 +250,7 @@ function scheduleMeaningfulStartRetry() {
 }
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   meaningfulStartDisposed = true
   if (meaningfulStartRetryTimer) clearTimeout(meaningfulStartRetryTimer)
 })
@@ -471,6 +481,111 @@ watch([renderFailureCode, isOnline, () => props.canvas.activity.id, () => props.
 }, { immediate: true })
 const canSubmit = computed(() => isOnline.value && !busy.value && !staged.value && response.value.trim().length > 0 && response.value.length <= 12_000 && confidence.value !== null
   && (!sourceComparison.value || sourceComparison.value.props.sources.some(source => source.sourceRef === comparisonChoice.value) && comparisonRationale.value.trim().length > 0))
+async function ensurePhaseDSessionStarted(): Promise<LearnEnsureSessionStartedResult> {
+  if (isUnmounted) {
+    return { started: false, reason: 'unmounted' }
+  }
+  if (props.canvas.status !== 'ready' || started.value) {
+    return {
+      started: true,
+      sessionRevision: sessionRevision.value,
+      contentRevision: props.canvas.session.contentRevision,
+    }
+  }
+  if (!isOnline.value) {
+    return { started: false, reason: 'offline' }
+  }
+  const targetSessionId = props.canvas.session.studySessionId
+  if (phaseDStartPromise && phaseDStartSessionId === targetSessionId) {
+    return await phaseDStartPromise
+  }
+  startKey.value ??= key('adaptive-canvas-start')
+  const dispatchedRevision = sessionRevision.value
+  const pending = (async (): Promise<LearnEnsureSessionStartedResult> => {
+    try {
+      const result = await startMutation.mutate({
+        studySessionId: targetSessionId as never,
+        expectedSessionRevision: dispatchedRevision,
+        expectedContentRevision: props.canvas.session.contentRevision,
+        idempotencyKey: startKey.value!,
+      }) as {
+        sessionContentRevision?: number
+        status?: string
+        code?: string
+        reasonCode?: string
+        assessment?: { kind?: string, reasonCode?: string }
+      } | null
+      if (isUnmounted) {
+        return { started: false, reason: 'unmounted' }
+      }
+      if (props.canvas.session.studySessionId !== targetSessionId) {
+        return { started: false, reason: 'session_changed' }
+      }
+      if (result?.status === 'blocked' || result?.status === 'unavailable' || result?.status === 'assessment') {
+        startKey.value = null
+        return {
+          started: false,
+          reason: result.reasonCode ?? result.code ?? result.assessment?.reasonCode ?? result.assessment?.kind ?? result.status,
+        }
+      }
+      const nextSessionRevision = Math.max(sessionRevision.value, dispatchedRevision + 1)
+      sessionRevision.value = nextSessionRevision
+      started.value = true
+      return {
+        started: true,
+        sessionRevision: nextSessionRevision,
+        contentRevision: result?.sessionContentRevision ?? props.canvas.session.contentRevision,
+      }
+    }
+    catch {
+      return { started: false, reason: 'error' }
+    }
+    finally {
+      if (phaseDStartSessionId === targetSessionId) {
+        phaseDStartPromise = null
+        phaseDStartSessionId = null
+      }
+    }
+  })()
+  phaseDStartSessionId = targetSessionId
+  phaseDStartPromise = pending
+  return await pending
+}
+
+watch(
+  [
+    phaseDCanvasProjection,
+    () => props.canvas.session.studySessionId,
+    () => props.canvas.status,
+    started,
+    isOnline,
+    () => props.active,
+    () => props.initialApplicationGrant,
+    () => props.prerequisiteRecovery?.active,
+  ],
+  ([proj, , status, hasStarted, online, isActive, initialGrant]) => {
+    if (
+      proj?.status === 'available'
+      && status === 'ready'
+      && !hasStarted
+      && online
+      && isActive
+      && !initialGrant
+      && !isPrerequisiteRecoveryActive()
+      && !proj.stageState.activeTestOpen
+      && !proj.stageState.applicationSealed
+    ) {
+      void ensurePhaseDSessionStarted()
+    }
+  },
+  { immediate: true },
+)
+
+const phaseDFlowCommands = computed<LearnSessionFlowCommands>(() => ({
+  ...(props.canvas.status === 'ready' && !started.value ? { ensureSessionStarted: ensurePhaseDSessionStarted } : {}),
+  ...(props.flowCommands ?? {}),
+}))
+
 async function start() {
   if (!isOnline.value || busy.value || started.value || props.canvas.status !== 'ready') return
   busy.value = true; error.value = null
@@ -674,7 +789,7 @@ async function submitWithValidation() {
       :canvas-outcome="canvas.thread.outcome"
       :initial-application-grant="initialApplicationGrant"
       :initial-assistance-state="initialAssistanceState"
-      :commands="flowCommands"
+      :commands="phaseDFlowCommands"
       :teaching-epoch-id="teachingEpochId"
       :forbidden-link-origins="forbiddenLinkOrigins"
       :plain-text-fallback-only="plainTextFallbackOnly"

@@ -39,7 +39,11 @@ import {
   LEARN_V2_RESPONSE_CONTRACT_VERSION,
   LEARN_V2_VALIDITY_POLICY_VERSION,
 } from '../shared/learn-v2-responses'
-import { LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION } from '../shared/learn-v2-assistance'
+import {
+  LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+  LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+  LEARN_V2_OPEN_APPLICATION_VERSION,
+} from '../shared/learn-v2-assistance'
 import { LEARN_V2_CALIBRATION_CREDIT_TTL_MS } from '../shared/learn-v2-scheduling'
 import {
   LEARN_V2_PROSE_COVERAGE_VERSION,
@@ -57,6 +61,9 @@ import {
 import type { LearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { computeScopedHistoryWatermarkForOwner } from './lib/learnV2LearnerBrief'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
+import { normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
+import * as measurementScorerInventory from './lib/learnV2MeasurementScorerInventory'
+import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
 import {
   buildPhaseDLiveComparisonHandoff,
   LEARN_V2_PHASE_D_COMPARISON_HANDOFF_VERSION,
@@ -5216,6 +5223,406 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
     }
     finally {
       Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, savedManifest)
+    }
+  })
+
+  test('Bug 4 & Bug 5 backend wiring: getSessionContent emits schema-valid teachingProjection with zero leaks when Phase D is active (and none when off), getToday emits sessionStatus only when active, and startStudySession + open + assistance + final bundle work end-to-end with zero manual pin patches', async () => {
+    setFlags({ hasEpochs: true, phaseDAdmission: true, phaseDCanvasAdmission: true, responses: true })
+    const scorerDef = {
+      configurationId: 'd12.bug45.scorer.v1',
+      configurationVersion: 'd12.bug45.scorer.v1',
+      kind: 'legacy_baseline' as const,
+      requestedModel: 'openai/gpt-4o-mini',
+      endpoint: null,
+      identity: {
+        mappingVersion: 'd12.identity.v1',
+        canonicalModel: 'openai/gpt-4o-mini',
+        family: 'gpt-4o',
+        snapshotAssurance: 'documented_snapshot' as const,
+        verifiedReturnedModels: ['openai/gpt-4o-mini'],
+      },
+    }
+    const sealedScorer = await sealLearnScorerConfiguration(scorerDef)
+    const scorerRegistry = await createLearnScorerRegistry({
+      epoch: 'd12.bug45.epoch.v1',
+      configurations: [{ definition: scorerDef, expectedDigest: sealedScorer.binding.configurationDigest }],
+      legacyAllowlist: [scorerDef.configurationId],
+      prospectiveConfigurationId: null,
+    })
+    const scorerSpy = vi.spyOn(measurementScorerInventory, 'getLearnMeasurementScorer').mockResolvedValue({
+      registry: scorerRegistry,
+      saved: sealedScorer,
+    })
+    try {
+      const { t, owner, ids } = await seedSharedPhaseDGraph({
+        sessionStatus: 'ready',
+        objectiveAMastery: 'independent',
+      })
+
+    // Confirm seedSharedPhaseDGraph already has a learnAssessmentCatalogs row (proving Phase D v2 startStudySession does NOT trip legacy bindSessionApplication), and register the verified instructional Case B row for openIndependentApplication!
+    await t.run(async (ctx) => {
+      const catalogs = await ctx.db.query('learnAssessmentCatalogs').collect()
+      expect(catalogs.length).toBe(1)
+      await ctx.db.patch(ids.contentId, { providerModel: 'openai/gpt-4o-mini' })
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', ids.contentId))
+        .take(16)
+      const appBlock = blocks.find(b => b.surfaceRole === 'independent_application_prompt')!
+      const workedBlock = blocks.find(b => b.surfaceRole === 'worked_example_body')!
+      const caseAlias = appBlock.caseAlias ?? 'case_app_bug45'
+      if (!appBlock.caseAlias) {
+        await ctx.db.patch(appBlock._id, { caseAlias })
+      }
+      const fpA = await normalizedInstructionalCaseFingerprints(workedBlock.content!, workedBlock.content!)
+      const fpB = await normalizedInstructionalCaseFingerprints(appBlock.content!, appBlock.content!)
+      const caseBId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: BASE_NOW,
+        caseKey: caseAlias,
+        scenarioFingerprint: fpB.scenarioFingerprint,
+        solutionFingerprint: fpB.solutionFingerprint,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+      })
+      const validationId = await ctx.db.insert('learnMeasurementValidations', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.targetObjectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: STANDARD_RUBRIC.version,
+        assessmentContractDigest: sha256LearnDigest(STANDARD_RUBRIC),
+        depth: 'working',
+        subject: { kind: 'case', caseId: caseBId },
+        subjectRevision: 1,
+        subjectDigest: fpB.scenarioFingerprint,
+        check: 'same_case_novelty',
+        decision: 'pass',
+        reasonCode: 'novel_verified',
+        validatorVersion: 'novelty-verifier.v1',
+        validatorModel: null,
+        promptVersion: 'novelty-prompt.v1',
+        harnessArtifactDigest: fpB.solutionFingerprint,
+        comparedCatalogRevision: 1,
+        corpusDigest: fpA.scenarioFingerprint,
+        coverageWatermark: catalogs[0]!.historyCoverageWatermark ?? 'wm:d12:v1',
+        evidenceStatus: 'available',
+        createdAt: BASE_NOW,
+      })
+      await ctx.db.patch(caseBId, { identityValidationId: validationId, usageClass: 'instructional' })
+    })
+
+    // 1. Active Phase D: getSessionContent emits schema-valid LearnTodayTeachingProjection matching getSessionCandidate with ZERO pre-commit leaks!
+    const [todayContentReady, todayCandidateReady, todayOverviewReady] = await Promise.all([
+      owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId }),
+      owner.query(api.learnV2Journey.getSessionCandidate, {
+        learningVoidId: ids.voidId,
+        studySessionId: ids.sessionId,
+      }),
+      owner.query(api.learnV2Today.getToday, {}),
+    ])
+    expect(todayContentReady && 'teachingProjection' in todayContentReady ? todayContentReady.teachingProjection : null).toBeTruthy()
+    const parsedContentProj = learnTodayTeachingProjectionSchema.parse(
+      todayContentReady && 'teachingProjection' in todayContentReady ? todayContentReady.teachingProjection : null,
+    )
+    const parsedCandidateProj = learnTodayTeachingProjectionSchema.parse(todayCandidateReady?.teachingProjection)
+    expect(parsedContentProj).toEqual(parsedCandidateProj)
+    expect(parsedContentProj.status).toBe('available')
+    if (parsedContentProj.status !== 'available') throw new Error('Expected available')
+    expect(parsedContentProj.surfaces.map(s => s.role)).toEqual(['retrieval_prompt'])
+    const serialized = JSON.stringify(parsedContentProj)
+    for (const canary of [
+      CANARY_RETRIEVAL_GUIDE,
+      CANARY_PREDICTION_GUIDE,
+      CANARY_EXPLANATION_PROSE,
+      CANARY_WORKED_T2,
+      CANARY_PRACTICE_FINAL_STEP,
+      CANARY_PRACTICE_GUIDE,
+      CANARY_APPLICATION_PROMPT,
+      CANARY_TEACH_BACK_GUIDE,
+    ]) {
+      expect(serialized).not.toContain(canary)
+    }
+    expect(todayOverviewReady.status).toBe('ready')
+    expect(todayOverviewReady.status === 'ready' && 'sessionStatus' in todayOverviewReady ? todayOverviewReady.sessionStatus : undefined).toBe('ready')
+
+    // 2. startStudySession advances session revision (1 -> 2) AND open learnResponseSlots pins (1 -> 2) without manual patching or legacy bindSessionApplication failure!
+    const started = await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 1,
+      expectedContentRevision: 1,
+      idempotencyKey: 'bug45-start-session-0001',
+    })
+    expect(started).toMatchObject({ status: 'in_progress' })
+
+    const todayOverviewStarted = await owner.query(api.learnV2Today.getToday, {})
+    expect(todayOverviewStarted.status === 'ready' && 'sessionStatus' in todayOverviewStarted ? todayOverviewStarted.sessionStatus : undefined).toBe('in_progress')
+
+    // Complete all pre-application formative stages with ZERO manual DB patching (each slot uses expectedRevision = 1)!
+    for (const [stage, slotId, text] of [
+      ['retrieval', ids.slotIds.retrieval, 'Inertia preserves velocity when net external force is zero.'],
+      ['prediction', ids.slotIds.prediction, 'Total momentum stays constant because internal impulses cancel.'],
+      ['practice', ids.slotIds.practice, 'Divide combined momentum by combined mass to get final velocity.'],
+    ] as const) {
+      const accepted = await owner.mutation(api.learnV2Responses.acceptResponse, {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: `bug45-${stage}-accept-0001`,
+        response: {
+          target: { responseSlotId: slotId },
+          expectedRevision: 1,
+          payload: { kind: 'text', text },
+        },
+      })
+      expect(accepted).toMatchObject({ kind: 'accepted', revision: 2 })
+      const granted = await owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+        version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+        idempotencyKey: `bug45-${stage}-grant-00001`,
+        responseSlotId: slotId,
+        expectedSlotRevision: 2,
+        flow: 'today',
+      })
+      expect(granted.status).toBe('granted')
+    }
+
+    // getSessionContent reactively reflects released formative guides while STILL withholding independent_application_prompt,
+    // AND omits saved learner response bodies (includeSavedResponse: false, matching getSessionCandidate)!
+    const [todayContentAtThreshold, todayCandidateAtThreshold] = await Promise.all([
+      owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId }),
+      owner.query(api.learnV2Journey.getSessionCandidate, {
+        learningVoidId: ids.voidId,
+        studySessionId: ids.sessionId,
+      }),
+    ])
+    const parsedAtThreshold = learnTodayTeachingProjectionSchema.parse(
+      todayContentAtThreshold && 'teachingProjection' in todayContentAtThreshold ? todayContentAtThreshold.teachingProjection : null,
+    )
+    const parsedCandidateAtThreshold = learnTodayTeachingProjectionSchema.parse(todayCandidateAtThreshold?.teachingProjection)
+    expect(parsedAtThreshold).toEqual(parsedCandidateAtThreshold)
+    expect(parsedAtThreshold.status).toBe('available')
+    if (parsedAtThreshold.status !== 'available') throw new Error('Expected available')
+    expect(parsedAtThreshold.surfaces.map(s => s.role)).toContain('practice_guide')
+    expect(parsedAtThreshold.surfaces.map(s => s.role)).not.toContain('independent_application_prompt')
+    const serializedThresholdContent = JSON.stringify(todayContentAtThreshold)
+    expect(serializedThresholdContent).not.toContain('Inertia preserves velocity when net external force is zero.')
+    expect(serializedThresholdContent).not.toContain('Total momentum stays constant because internal impulses cancel.')
+    expect(serializedThresholdContent).not.toContain('Divide combined momentum by combined mass to get final velocity.')
+
+    // Pre-open getIndependentApplicationPrompt strictly withholds prompt!
+    expect(await owner.query(api.learnV2Mastery.getIndependentApplicationPrompt, {
+      studySessionId: ids.sessionId,
+      flow: 'today',
+    })).toMatchObject({ status: 'withheld' })
+
+    // Open with canonical `case:${contentId}:1` (Bug 1a), fetch prompt via getIndependentApplicationPrompt (Bug 1b), request help via deliverOpportunityAssistance (Bug 3b), seal atomic final bundle (teachBack + application), and grant teach_back_guide — ALL with ZERO manual DB patching!
+    const opened = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'bug45-open-canonical-001',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      teachingEpisodeId: `episode:${ids.sessionId}:1`,
+      candidateCaseRef: `case:${ids.contentId}:1`,
+      flow: 'today',
+    })
+    expect(opened.status).toBe('opened')
+    if (opened.status !== 'opened') throw new Error('Expected opened')
+
+    const grantedPrompt = await owner.query(api.learnV2Mastery.getIndependentApplicationPrompt, {
+      studySessionId: ids.sessionId,
+      assessmentOpportunityId: opened.assessmentOpportunityId,
+      flow: 'today',
+    })
+    expect(grantedPrompt.status).toBe('available')
+    if (grantedPrompt.status !== 'available') throw new Error('Expected available prompt')
+    expect(grantedPrompt.prompt).toContain(CANARY_APPLICATION_PROMPT)
+    expect(grantedPrompt.assistanceState).toBe('unassisted')
+
+    // While unassisted case is open, getSessionContent withholds worked_example_body with reasonCode: test_open
+    const duringOpen = await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })
+    const parsedDuringOpen = learnTodayTeachingProjectionSchema.parse(
+      duringOpen && 'teachingProjection' in duringOpen ? duringOpen.teachingProjection : null,
+    )
+    expect(parsedDuringOpen.status === 'available'
+      && parsedDuringOpen.withheldSurfaces.some(s => s.role === 'worked_example_body' && s.reasonCode === 'test_open')).toBe(true)
+
+    // Request help via deliverOpportunityAssistance (sessionRevision 3 -> 4, oppRevision 1 -> 2, teach_back slot pin 3 -> 4)
+    const helped = await owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'bug45-help-worked-00001',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 3,
+      assessmentOpportunityId: opened.assessmentOpportunityId,
+      supportKind: 'worked_example',
+      flow: 'today',
+    })
+    expect(helped.status).toBe('delivered')
+
+    // After assistance, getSessionContent re-releases worked_example_body AND getIndependentApplicationPrompt reports assistanceState: 'assisted' (Stage B P2-5)!
+    const [afterHelp, promptAfterHelp] = await Promise.all([
+      owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId }),
+      owner.query(api.learnV2Mastery.getIndependentApplicationPrompt, {
+        studySessionId: ids.sessionId,
+        assessmentOpportunityId: opened.assessmentOpportunityId,
+        flow: 'today',
+      }),
+    ])
+    const parsedAfterHelp = learnTodayTeachingProjectionSchema.parse(
+      afterHelp && 'teachingProjection' in afterHelp ? afterHelp.teachingProjection : null,
+    )
+    expect(parsedAfterHelp.status === 'available'
+      && parsedAfterHelp.surfaces.some(s => s.role === 'worked_example_body')).toBe(true)
+    expect(promptAfterHelp).toMatchObject({ status: 'available', assistanceState: 'assisted' })
+
+    // Atomic final bundle (teachBack slot revision 1 + application opportunity revision 2) seals cleanly!
+    const sealed = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'bug45-final-bundle-0001',
+        teachBack: {
+          target: { responseSlotId: ids.slotIds.teach_back },
+          expectedRevision: 1,
+          payload: { kind: 'text', text: 'Total momentum is conserved across collisions with zero net external force.' },
+        },
+        application: {
+          target: { assessmentOpportunityId: opened.assessmentOpportunityId },
+          expectedRevision: 2,
+          payload: { kind: 'text', text: 'Combined velocity is total momentum divided by total mass.' },
+          confidence: 4,
+        },
+      },
+    })
+    expect(sealed).toMatchObject({ kind: 'accepted', phase: 'submitted_sealed' })
+
+    const tbGranted = await owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: 'bug45-tb-grant-00000001',
+      responseSlotId: ids.slotIds.teach_back,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    })
+    expect(tbGranted.status).toBe('granted')
+
+    // Stage B P0-1: Completed Phase D v2 session still projects post-seal teach_back_guide via getSessionContent matching getSessionCandidate!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.sessionId, { status: 'completed' })
+    })
+    const [completedContent, completedCandidate] = await Promise.all([
+      owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId }),
+      owner.query(api.learnV2Journey.getSessionCandidate, {
+        learningVoidId: ids.voidId,
+        studySessionId: ids.sessionId,
+      }),
+    ])
+    const parsedCompletedContent = learnTodayTeachingProjectionSchema.parse(
+      completedContent && 'teachingProjection' in completedContent ? completedContent.teachingProjection : null,
+    )
+    const parsedCompletedCandidate = learnTodayTeachingProjectionSchema.parse(completedCandidate?.teachingProjection)
+    expect(parsedCompletedContent).toEqual(parsedCompletedCandidate)
+    expect(parsedCompletedContent.status === 'available'
+      && parsedCompletedContent.stageState.applicationSealed === true
+      && parsedCompletedContent.surfaces.some(s => s.role === 'teach_back_guide')).toBe(true)
+
+    // Stage B P0-1 (post-seal revocation): archiving the void on a completed Phase D session immediately returns null!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.voidId, { status: 'archived' })
+    })
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })).toBeNull()
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.voidId, { status: 'active' })
+    })
+
+    // Stage B P0-1 (legacy v1 completed parity): a completed non-v2 session returns null even when Phase D runtime is active!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.contentId, { contentVersion: undefined })
+    })
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })).toBeNull()
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.contentId, { contentVersion: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION })
+    })
+
+    // Stage B P1-2: When Phase D projection validation fails (baseline_locked, mismatched teachingExecutionRef, or tampered T1 attribution),
+    // getSessionContent MUST fail closed (return null) instead of silently omitting teachingProjection!
+    const snapshotBeforeFailClosed = await t.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER.tokenIdentifier)).unique()
+      const content = await ctx.db.get(ids.contentId)
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', ids.contentId))
+        .take(16)
+      const explBlock = blocks.find(b => b.surfaceRole === 'explanation_body')!
+      return {
+        userId: user!._id,
+        membership: user!.learnTeachingMembership,
+        contentRef: content!.teachingExecutionRef,
+        explBlockId: explBlock._id,
+        explTier: explBlock.provenanceTier,
+        explBindingJson: explBlock.bindingManifestJson,
+      }
+    })
+    // (a) baseline_locked account -> null
+    await t.run(async (ctx) => {
+      await ctx.db.patch(snapshotBeforeFailClosed.userId, {
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'baseline',
+          epochId: snapshotBeforeFailClosed.membership?.epochId ?? 'd12.baseline.epoch.v1',
+          digest: snapshotBeforeFailClosed.membership?.digest ?? 'sha256:baseline_digest_0001',
+          boundAt: BASE_NOW - 10_000,
+        },
+      })
+    })
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })).toBeNull()
+    await t.run(async (ctx) => {
+      await ctx.db.patch(snapshotBeforeFailClosed.userId, { learnTeachingMembership: snapshotBeforeFailClosed.membership })
+    })
+    // (b) mismatched teachingExecutionRef between session and content -> null
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.contentId, {
+        teachingExecutionRef: {
+          version: 'learn-v2.teaching-execution.v1',
+          kind: 'treatment',
+          epochId: 'd12.mismatch.epoch',
+          digest: 'sha256:mismatch_ref_0001',
+        },
+      })
+    })
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })).toBeNull()
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.contentId, { teachingExecutionRef: snapshotBeforeFailClosed.contentRef })
+    })
+    // (c) tampered T1 attribution on a released surface block -> null
+    await t.run(async (ctx) => {
+      await ctx.db.patch(snapshotBeforeFailClosed.explBlockId, {
+        provenanceTier: 'T1_fetched_attributed',
+        bindingManifestJson: '{"tampered":true}',
+      })
+    })
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })).toBeNull()
+    await t.run(async (ctx) => {
+      await ctx.db.patch(snapshotBeforeFailClosed.explBlockId, {
+        provenanceTier: snapshotBeforeFailClosed.explTier,
+        bindingManifestJson: snapshotBeforeFailClosed.explBindingJson,
+      })
+    })
+
+    // 3. Default-off parity: when Phase D controls are off, completed session returns null (0 extra reads),
+    //    and in_progress getSessionContent omits teachingProjection while getToday omits sessionStatus!
+    setFlags({ hasEpochs: false, phaseDAdmission: false, phaseDCanvasAdmission: false, responses: false })
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })).toBeNull()
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.sessionId, { status: 'in_progress' })
+    })
+    const [offContent, offToday] = await Promise.all([
+      owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId }),
+      owner.query(api.learnV2Today.getToday, {}),
+    ])
+    expect(offContent && 'teachingProjection' in offContent ? offContent.teachingProjection : undefined).toBeUndefined()
+    expect(offToday.status === 'ready' && 'sessionStatus' in offToday ? offToday.sessionStatus : undefined).toBeUndefined()
+    }
+    finally {
+      scorerSpy.mockRestore()
     }
   })
 })

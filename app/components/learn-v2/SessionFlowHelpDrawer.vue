@@ -200,13 +200,13 @@ onBeforeUnmount(() => {
               type="button"
               data-testid="learn-session-help-pick-example"
               :disabled="loading"
-              class="flex min-h-11 w-full items-start gap-3 rounded-lg px-3 py-3 text-left hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50"
+              class="group flex min-h-11 w-full items-start gap-3 rounded-lg px-3 py-3 text-left hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50"
               @click="emit('selectExample')"
             >
-              <BookOpen class="mt-1 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <BookOpen class="mt-1 h-4 w-4 shrink-0 text-muted-foreground group-hover:text-accent-foreground" aria-hidden="true" />
               <span class="min-w-0">
-                <span class="block text-sm font-medium text-foreground">See the worked example again</span>
-                <span class="block text-sm leading-6 text-muted-foreground">{{ workedExampleTitle }}</span>
+                <span class="block text-sm font-medium text-foreground group-hover:text-accent-foreground">See the worked example again</span>
+                <span class="block text-sm leading-6 text-muted-foreground group-hover:text-accent-foreground">{{ workedExampleTitle }}</span>
               </span>
             </button>
           </li>
@@ -215,13 +215,13 @@ onBeforeUnmount(() => {
               type="button"
               data-testid="learn-session-help-pick-hint"
               :disabled="loading"
-              class="flex min-h-11 w-full items-start gap-3 rounded-lg px-3 py-3 text-left hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50"
+              class="group flex min-h-11 w-full items-start gap-3 rounded-lg px-3 py-3 text-left hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50"
               @click="emit('selectHint')"
             >
-              <Lightbulb class="mt-1 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <Lightbulb class="mt-1 h-4 w-4 shrink-0 text-muted-foreground group-hover:text-accent-foreground" aria-hidden="true" />
               <span class="min-w-0">
-                <span class="block text-sm font-medium text-foreground">Get a hint</span>
-                <span class="block text-sm leading-6 text-muted-foreground">A nudge for this case</span>
+                <span class="block text-sm font-medium text-foreground group-hover:text-accent-foreground">Get a hint</span>
+                <span class="block text-sm leading-6 text-muted-foreground group-hover:text-accent-foreground">A nudge for this case</span>
               </span>
             </button>
           </li>

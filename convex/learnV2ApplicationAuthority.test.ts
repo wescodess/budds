@@ -5226,4 +5226,164 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
     expect(settledUnmat.result.settledObligations).toBe(1)
     expect(settledUnmat.obligationStatus).toBe('terminal')
   })
+
+  test('Bug 1a & slot pin sync: openIndependentApplication accepts canonical session case ref, still rejects wrong refs and alias collisions, and advances open teach_back slot pins across open + assistance', async () => {
+    flags.hasEpochs = true
+    flags.phaseDAdmission = true
+    flags.phaseDCanvasAdmission = true
+    flags.responses = true
+
+    // 1. Canonical ref `case:${contentId}:${contentRevision}` succeeds when application block has a separate caseAlias!
+    const okSetup = await seedPhaseDFixture()
+    const canonicalRef = `case:${okSetup.ids.contentId}:5`
+    const teachBackSlotId = await okSetup.t.run(async (ctx) => {
+      const content = (await ctx.db.get(okSetup.ids.contentId))!
+      const promptDigest = await canonicalDigest('Teach-back prompt for canonical ref test')
+      const deliveryExposureId = await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW - 1_000,
+        serverTime: NOW - 1_000,
+        learningVoidId: okSetup.ids.voidId,
+        blueprintRevisionId: okSetup.ids.blueprintRevisionId,
+        objectiveId: okSetup.ids.objectiveId,
+        studySessionId: okSetup.ids.sessionId,
+        purpose: 'teaching',
+        status: 'granted',
+        projectionDigest: promptDigest,
+        deliveryReceiptHash: await canonicalDigest('tb-delivery-canonical-ref'),
+        policyVersion: 'learn-v2.assessment-disclosure.v1',
+        provenanceVersion: 'learn-v2.slot-prompt-delivery.v1',
+      })
+      return await ctx.db.insert('learnResponseSlots', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW,
+        scopeKind: 'v2',
+        learningVoidId: okSetup.ids.voidId,
+        blueprintRevisionId: okSetup.ids.blueprintRevisionId,
+        objectiveId: okSetup.ids.objectiveId,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+        assessmentContractDigest: await canonicalDigest(ASSESSMENT_CONTRACT),
+        depth: 'working',
+        contextPins: {
+          kind: 'session',
+          studyPlanId: okSetup.ids.planId,
+          studyPlanRevisionId: okSetup.ids.planRevisionId,
+          planRevision: 1,
+          planRecordRevision: 3,
+          studySessionId: okSetup.ids.sessionId,
+          sessionRevision: 4,
+          sessionContentId: okSetup.ids.contentId,
+          contentRevision: 5,
+          contentInputDigest: content.inputDigest!,
+          generatorVersion: content.generatorVersion!,
+        },
+        stage: 'teach_back',
+        slotKey: 'formative:teach_back:1',
+        blockId: 'surface_teach_back_prompt',
+        targetObjectiveId: okSetup.ids.objectiveId,
+        targetRole: 'primary_objective',
+        promptDigest,
+        promptRevision: 1,
+        deliveryExposureId,
+        revision: 1,
+        status: 'open',
+        confidenceRequested: false,
+        responseFormatVersion: 'learn-v2.short-text.v1',
+        evidenceStatus: 'available',
+      })
+    })
+
+    // Wrong arbitrary ref MUST STILL be rejected with candidate_case_ref_mismatch!
+    const badRef = await okSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'bug1a-bad-ref-000001',
+      studySessionId: okSetup.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep-bug1a-bad',
+      candidateCaseRef: 'totally_wrong_case_ref',
+      flow: 'today',
+    })
+    expect(badRef).toMatchObject({
+      status: 'unavailable',
+      code: 'novel_case_unavailable',
+      reasonCodes: ['candidate_case_ref_mismatch'],
+    })
+
+    // Canonical ref opens cleanly (session revision 4 -> 5, teach_back slot pin 4 -> 5, slot revision stays 1)!
+    const opened = await okSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'bug1a-canonical-0001',
+      studySessionId: okSetup.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep-bug1a-ok',
+      candidateCaseRef: canonicalRef,
+      flow: 'today',
+    })
+    expect(opened.status).toBe('opened')
+    if (opened.status !== 'opened') throw new Error('Expected opened')
+    const tbAfterOpen = await okSetup.t.run(ctx => ctx.db.get(teachBackSlotId))
+    expect(tbAfterOpen?.scopeKind === 'v2' && tbAfterOpen.contextPins.kind === 'session' ? tbAfterOpen.contextPins.sessionRevision : null).toBe(5)
+    expect(tbAfterOpen?.revision).toBe(1)
+
+    // Assistance advances session revision 5 -> 6, opportunity revision 1 -> 2, AND teach_back slot pin 5 -> 6!
+    const helped = await okSetup.owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'bug1a-help-00000001',
+      studySessionId: okSetup.ids.sessionId,
+      expectedSessionRevision: 5,
+      assessmentOpportunityId: opened.assessmentOpportunityId,
+      supportKind: 'worked_example',
+      flow: 'today',
+    })
+    expect(helped.status).toBe('delivered')
+    const tbAfterHelp = await okSetup.t.run(ctx => ctx.db.get(teachBackSlotId))
+    expect(tbAfterHelp?.scopeKind === 'v2' && tbAfterHelp.contextPins.kind === 'session' ? tbAfterHelp.contextPins.sessionRevision : null).toBe(6)
+    expect(tbAfterHelp?.revision).toBe(1)
+
+    // Opportunity seals cleanly at revision 2 (post-assistance)!
+    const sealed = await okSetup.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'bug1a-app-seal-0001',
+        response: {
+          target: { assessmentOpportunityId: opened.assessmentOpportunityId },
+          expectedRevision: 2,
+          payload: { kind: 'text', text: '7 trays x 9 vials = 63 vials total.' },
+          confidence: 4,
+        },
+      },
+    })
+    expect(sealed).toMatchObject({ kind: 'accepted', phase: 'submitted_sealed' })
+
+    // 2. Canonical ref MUST STILL catch teaching-block caseAlias collision (same_case_exposed)!
+    const aliasCollision = await seedPhaseDFixture()
+    await aliasCollision.t.run(async (ctx) => {
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', aliasCollision.ids.contentId))
+        .take(16)
+      const worked = blocks.find(b => b.caseRole === 'worked_example_a')!
+      const app = blocks.find(b => b.kind === 'independent_application')!
+      await ctx.db.patch(app._id, { caseAlias: worked.caseAlias })
+    })
+    const blockedCollision = await aliasCollision.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'bug1a-collision-0001',
+      studySessionId: aliasCollision.ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep-bug1a-collision',
+      candidateCaseRef: `case:${aliasCollision.ids.contentId}:5`,
+      flow: 'today',
+    })
+    expect(blockedCollision).toMatchObject({
+      status: 'blocked',
+      code: 'case_exposed',
+    })
+  })
 })

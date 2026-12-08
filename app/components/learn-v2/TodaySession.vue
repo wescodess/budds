@@ -8,6 +8,7 @@ import { ArrowLeft, BookOpenCheck, ChevronRight, CircleCheck, Eye, Lightbulb, Lo
 import LearnV2SessionFlowPlayer from '~/components/learn-v2/SessionFlowPlayer.vue'
 import {
   parseTodayTeachingProjection,
+  type LearnEnsureSessionStartedResult,
   type LearnSessionApplicationGrant,
   type LearnSessionFlowCommands,
   type LearnSessionPrerequisiteRecoveryContext,
@@ -30,6 +31,7 @@ import type { LearnTodayPlanNotice } from '~/utils/learn-today-plan'
 
 type Candidate = {
   studySessionId: string
+  status?: string
   assessmentOpportunityId?: string
   sessionRevision: number
   contentRevision: number
@@ -50,6 +52,13 @@ type TodayCheckEnvelope = Infer<typeof todayCheckPointersValidator>
 type Block = { kind: string, content: string, order?: number }
 type SessionContent = { revision: number, blocks: Block[], adaptivePresentation?: { purpose: string, reasonCode: string, requiredAction: { kind: 'continue', label: string }, composition: { type: 'cited_explanation', testId: string, heading: string, explanation: string } } } | null
 const SAVED_UNSCORED_CODES = new Set(['scoring_pending', 'retryable_failure', 'reconciliation_required', 'invalid', 'disabled', 'unavailable', 'provider_outcome_requires_reconciliation'])
+const NON_PLAYABLE_CANDIDATE_STATUSES = new Set(['blocked', 'archived', 'cancelled', 'superseded'])
+
+function isRawContentBlockedOrUnavailable(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false
+  const status = (raw as { status?: unknown }).status
+  return status === 'blocked' || status === 'unavailable'
+}
 type SubmitResult =
   | Feedback & { status: 'completed' }
   | { status: 'in_progress' }
@@ -106,7 +115,7 @@ const meaningfulStartMutation = import.meta.client ? useConvexMutation(api.learn
 const assistanceMutation = import.meta.client ? useConvexMutation(api.learnV2Mastery.recordAssistanceUse) : createSsrMutationStub<typeof api.learnV2Mastery.recordAssistanceUse>()
 const submitMutation = import.meta.client ? useConvexAction(api.learnV2Mastery.submitMasteryAttempt) : { mutate: async () => ({}) }
 
-const started = ref(false)
+const started = ref(candidate.status === 'in_progress' || candidate.status === 'completed')
 const sessionRevision = ref(candidate.sessionRevision)
 const contentRevision = ref(candidate.contentRevision)
 const grantedAssessmentId = ref<string | null>(null)
@@ -128,13 +137,25 @@ const startKey = ref<string | null>(null)
 const submitKey = ref<string | null>(null)
 const submitRetry = useVerificationRetry(isOnline)
 let unwrittenSubmitPayload: string | null = null
+let phaseDStartPromise: Promise<LearnEnsureSessionStartedResult> | null = null
+let phaseDStartSessionId: string | null = null
+let isUnmounted = false
 watch(() => candidate.studySessionId, () => {
+  started.value = candidate.status === 'in_progress' || candidate.status === 'completed'
   sessionRevision.value = candidate.sessionRevision
   contentRevision.value = candidate.contentRevision
   grantedAssessmentId.value = null
+  startKey.value = null
+  phaseDStartPromise = null
+  phaseDStartSessionId = null
   submitRetry.cancel()
   submitKey.value = null
   unwrittenSubmitPayload = null
+})
+watch(() => candidate.status, (status) => {
+  if (status === 'in_progress' || status === 'completed') {
+    started.value = true
+  }
 })
 watch(() => candidate.sessionRevision, (rev) => {
   sessionRevision.value = Math.max(sessionRevision.value, rev)
@@ -176,7 +197,7 @@ function makeKey(prefix: string) {
 
 const contentQuery = import.meta.client
   ? useTeachingQuery(api.learnV2SessionContent.getSessionContent, () => ({ studySessionId: candidate.studySessionId as never, ...assessmentAddress(assessmentOpportunityId.value) }), { enabled: started })
-  : { data: ref<SessionContent>(null), failure: computed(() => null), refresh: async () => {} }
+  : { data: ref<SessionContent>(null), pending: ref(false), status: ref<'idle' | 'pending' | 'success' | 'error'>('idle'), failure: computed(() => null), refresh: async () => {} }
 const contentFailure = computed(() => contentQuery.failure.value)
 const contentPaused = computed(() => contentFailure.value && !contentFailure.value.retryable ? contentFailure.value : null)
 const contentRevoked = computed(() => contentFailure.value?.revoked === true)
@@ -191,8 +212,110 @@ watch(contentRevoked, (revoked) => {
   if (feedback.value?.feedback) feedback.value = { ...feedback.value, feedback: undefined }
 }, { flush: 'sync' })
 
+const retainedQueryProjection = shallowRef<{
+  studySessionId: string
+  projection: LearnTodayTeachingProjection
+} | null>(null)
+const candidateNonPlayable = computed(() =>
+  typeof candidate.status === 'string' && NON_PLAYABLE_CANDIDATE_STATUSES.has(candidate.status),
+)
+const queryTodayProjection = computed<LearnTodayTeachingProjection | null>(() => {
+  const parsed = parseTodayTeachingProjection(contentQuery.data?.value)
+  if (!parsed) return null
+  if (parsed.studySessionId !== null && parsed.studySessionId !== candidate.studySessionId) return null
+  return parsed
+})
+const propTodayProjection = computed<LearnTodayTeachingProjection | null>(() => {
+  const parsed = parseTodayTeachingProjection(teachingProjection)
+  if (!parsed) return null
+  if (parsed.studySessionId !== null && parsed.studySessionId !== candidate.studySessionId) return null
+  return parsed
+})
+const contentEnvelopeBlocked = computed(() =>
+  !queryTodayProjection.value && isRawContentBlockedOrUnavailable(contentQuery.data?.value),
+)
+const contentQueryPending = computed(() =>
+  Boolean(contentQuery.pending?.value) || contentQuery.status?.value === 'pending',
+)
+const contentQuerySettledNull = computed(() =>
+  started.value
+  && !contentQueryPending.value
+  && contentQuery.data?.value === null
+  && contentQuery.status?.value === 'success',
+)
+const projectionHardRevoked = computed(() =>
+  contentRevoked.value || contentEnvelopeBlocked.value || candidateNonPlayable.value,
+)
+watch(
+  projectionHardRevoked,
+  (revoked) => {
+    if (!revoked) return
+    retainedQueryProjection.value = null
+  },
+  { immediate: true, flush: 'sync' },
+)
+watch(
+  () => candidate.studySessionId,
+  (studySessionId) => {
+    if (retainedQueryProjection.value?.studySessionId !== studySessionId) {
+      retainedQueryProjection.value = null
+    }
+    const nextQuery = queryTodayProjection.value
+    if (nextQuery && !projectionHardRevoked.value) {
+      retainedQueryProjection.value = { studySessionId, projection: nextQuery }
+    }
+  },
+  { flush: 'sync' },
+)
+watch(
+  [
+    queryTodayProjection,
+    () => contentQuery.data?.value,
+    contentQueryPending,
+    contentQuerySettledNull,
+    projectionHardRevoked,
+  ],
+  ([nextQuery, rawData, isPending, isSettledNull, isHardRevoked]) => {
+    if (isHardRevoked) {
+      retainedQueryProjection.value = null
+      return
+    }
+    if (nextQuery) {
+      retainedQueryProjection.value = { studySessionId: candidate.studySessionId, projection: nextQuery }
+      return
+    }
+    if (isSettledNull) {
+      retainedQueryProjection.value = null
+      return
+    }
+    if (
+      !isPending
+      && rawData !== undefined
+      && contentQuery.status?.value !== 'idle'
+      && contentQuery.status?.value !== 'error'
+    ) {
+      retainedQueryProjection.value = null
+    }
+  },
+  { immediate: true, flush: 'sync' },
+)
+
 const resolvedTodayProjection = computed<LearnTodayTeachingProjection | null>(() => {
-  return parseTodayTeachingProjection(teachingProjection) ?? parseTodayTeachingProjection(contentQuery.data?.value)
+  if (projectionHardRevoked.value) return null
+  if (queryTodayProjection.value) return queryTodayProjection.value
+  if (contentQuerySettledNull.value) return null
+  const retained = retainedQueryProjection.value
+  if (
+    retained
+    && retained.studySessionId === candidate.studySessionId
+    && (
+      contentQueryPending.value
+      || (contentQuery.status?.value === 'error' && !contentRevoked.value)
+    )
+  ) {
+    return retained.projection
+  }
+  return propTodayProjection.value
 })
 const phaseDSessionProjection = computed(() => {
   if (lessonLock.value) return null
@@ -261,12 +384,134 @@ const TodayLegacySectionHost = defineComponent({
     }
   },
 })
-const phaseDFlowCommands = computed<LearnSessionFlowCommands | null>(() => {
-  if (!flowCommands) {
-    return { refreshProjection: () => contentQuery.refresh() }
+async function ensurePhaseDSessionStarted(): Promise<LearnEnsureSessionStartedResult> {
+  if (isUnmounted) {
+    return { started: false, reason: 'unmounted' }
   }
-  return {
+  if (candidate.status !== 'ready' || started.value) {
+    return {
+      started: true,
+      sessionRevision: sessionRevision.value,
+      contentRevision: contentRevision.value,
+    }
+  }
+  if (!isOnline.value) {
+    return { started: false, reason: 'offline' }
+  }
+  if (lessonLock.value) {
+    return { started: false, reason: 'check_lock' }
+  }
+  const targetSessionId = candidate.studySessionId
+  if (phaseDStartPromise && phaseDStartSessionId === targetSessionId) {
+    return await phaseDStartPromise
+  }
+  startKey.value ??= makeKey('learn-v2-start')
+  const requestedVersion = authoritativeVersion
+  const dispatchedRevision = sessionRevision.value
+  const pending = (async (): Promise<LearnEnsureSessionStartedResult> => {
+    try {
+      const result = await startMutation.mutate({
+        studySessionId: targetSessionId as never,
+        expectedSessionRevision: dispatchedRevision,
+        expectedContentRevision: contentRevision.value,
+        idempotencyKey: startKey.value!,
+        ...assessmentAddress(assessmentOpportunityId.value),
+      }) as {
+        sessionContentRevision?: number
+        status?: string
+        code?: string
+        reasonCode?: string
+        assessment?: { kind?: string, reasonCode?: string, check?: unknown }
+        deliveryGrant?: { status: string, assessmentOpportunityId?: string } | null
+      } | null
+      if (isUnmounted) {
+        return { started: false, reason: 'unmounted' }
+      }
+      if (candidate.studySessionId !== targetSessionId) {
+        return { started: false, reason: 'session_changed' }
+      }
+      const lock = result ? canvasLock(result) : null
+      if (lock) {
+        startKey.value = null
+        if (requestedVersion === authoritativeVersion) {
+          startLock.value = lock
+          notice.value = 'Your check comes first. Today’s session opens after your check.'
+        }
+        return { started: false, reason: 'check_lock' }
+      }
+      if (result?.status === 'blocked' || result?.status === 'unavailable' || result?.status === 'assessment') {
+        startKey.value = null
+        return {
+          started: false,
+          reason: result.reasonCode ?? result.code ?? result.assessment?.reasonCode ?? result.assessment?.kind ?? result.status,
+        }
+      }
+      const nextSessionRevision = Math.max(sessionRevision.value, dispatchedRevision + 1)
+      sessionRevision.value = nextSessionRevision
+      contentRevision.value = result?.sessionContentRevision ?? contentRevision.value
+      if (result?.deliveryGrant?.status === 'granted') {
+        grantedAssessmentId.value = result.deliveryGrant.assessmentOpportunityId ?? null
+      }
+      started.value = true
+      emit('started')
+      return {
+        started: true,
+        sessionRevision: nextSessionRevision,
+        contentRevision: contentRevision.value,
+      }
+    }
+    catch {
+      return { started: false, reason: 'error' }
+    }
+    finally {
+      if (phaseDStartSessionId === targetSessionId) {
+        phaseDStartPromise = null
+        phaseDStartSessionId = null
+      }
+    }
+  })()
+  phaseDStartSessionId = targetSessionId
+  phaseDStartPromise = pending
+  return await pending
+}
+
+watch(
+  [
+    phaseDSessionProjection,
+    () => candidate.studySessionId,
+    () => candidate.status,
+    started,
+    isOnline,
+    lessonLock,
+    () => initialApplicationGrant,
+    () => prerequisiteRecovery?.active,
+  ],
+  ([proj, , status, hasStarted, online, lock, initialGrant]) => {
+    if (
+      proj?.status === 'available'
+      && status === 'ready'
+      && !hasStarted
+      && online
+      && !lock
+      && !initialGrant
+      && !isPrerequisiteRecoveryActive()
+      && !proj.stageState.activeTestOpen
+      && !proj.stageState.applicationSealed
+    ) {
+      void ensurePhaseDSessionStarted()
+    }
+  },
+  { immediate: true },
+)
+
+const phaseDFlowCommands = computed<LearnSessionFlowCommands | null>(() => {
+  const base: LearnSessionFlowCommands = {
     refreshProjection: () => contentQuery.refresh(),
+    ...(candidate.status === 'ready' && !started.value ? { ensureSessionStarted: ensurePhaseDSessionStarted } : {}),
+  }
+  if (!flowCommands) return base
+  return {
+    ...base,
     ...flowCommands,
   }
 })
@@ -327,6 +572,7 @@ function isTerminalMeaningfulStartError(cause: unknown) {
 }
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   meaningfulStartDisposed = true
   if (meaningfulStartRetryTimer) clearTimeout(meaningfulStartRetryTimer)
 })
@@ -373,13 +619,18 @@ async function start() {
   const requestedVersion = authoritativeVersion
   const dispatchedRevision = sessionRevision.value
   try {
-    const result = await startMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: dispatchedRevision, expectedContentRevision: contentRevision.value, idempotencyKey: startKey.value, ...assessmentAddress(assessmentOpportunityId.value) }) as { sessionContentRevision?: number, status?: string, assessment?: { kind?: string, check?: unknown }, deliveryGrant?: { status: string, assessmentOpportunityId?: string } | null }
+    const result = await startMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: dispatchedRevision, expectedContentRevision: contentRevision.value, idempotencyKey: startKey.value, ...assessmentAddress(assessmentOpportunityId.value) }) as { sessionContentRevision?: number, status?: string, code?: string, reasonCode?: string, assessment?: { kind?: string, check?: unknown }, deliveryGrant?: { status: string, assessmentOpportunityId?: string } | null }
     const lock = canvasLock(result)
     if (lock) {
       startKey.value = null
       if (requestedVersion !== authoritativeVersion) return
       startLock.value = lock
       notice.value = 'Your check comes first. Today’s session opens after your check.'
+      return
+    }
+    if (result?.status === 'blocked' || result?.status === 'unavailable') {
+      startKey.value = null
+      error.value = 'This session isn’t ready to start yet. Review prerequisites or try again.'
       return
     }
     sessionRevision.value = Math.max(sessionRevision.value, dispatchedRevision + 1)
