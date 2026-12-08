@@ -646,6 +646,13 @@ learnV2MeasurementItems
   publishFamily [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key
   validateFamily [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key
 
+learnV2MeasurementProvisioning
+  attestCatalogHistoryCompleteness [shared guard]
+  attestWatermarkHistoryCoverage [shared guard]
+  provisionAssessmentCatalog [shared guard]
+  readMeasurementAttestationState [shared guard]
+  setLearnerMeasurementCapability [shared guard]
+
 learnV2MeasurementReports
   beginReportSnapshot [specific authority]: idempotencyKey -> identifier or key
   buildReportBatch [specific authority]
