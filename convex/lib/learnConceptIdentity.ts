@@ -475,7 +475,7 @@ export async function createOrUpdateConceptInTx(
     exclusions,
   })
 
-  if ((isMeaningChange || markPriorSuperseded) && priorConcept && definitionDigest === priorConcept.definitionDigest) {
+  if (priorConcept && definitionDigest === priorConcept.definitionDigest) {
     throw new LearnInputValidationError('Meaning change requires an updated semantic definition; use rename for label-only changes')
   }
 
@@ -1907,6 +1907,9 @@ export async function approveConceptMappingInTx(
     const nextRevision = mapping.mappingRevision + 1
     const nextEpoch = mapping.mappingEpoch + 1
     const nextSequence = mapping.lastEventSequence + 1
+    const effectiveLearningVoidId = verifiedSubject.learningVoidId ?? mapping.learningVoidId
+
+    await ensureOwnerConceptPresenceInTx(ctx, userId, effectiveLearningVoidId)
 
     await ctx.db.patch(mapping._id, {
       state: 'approved',
@@ -1914,6 +1917,9 @@ export async function approveConceptMappingInTx(
       conceptRevision: concept.currentRevision,
       coveredCriterionKeys: [...coveredCriterionKeys],
       ...(effectiveBasis ? { equivalenceBasis: effectiveBasis } : {}),
+      ...(verifiedSubject.learningVoidId && !mapping.learningVoidId
+        ? { learningVoidId: verifiedSubject.learningVoidId }
+        : {}),
       mappingRevision: nextRevision,
       mappingEpoch: nextEpoch,
       lastEventSequence: nextSequence,
@@ -1926,7 +1932,7 @@ export async function approveConceptMappingInTx(
       mappingId: mapping._id,
       conceptId: concept._id,
       capabilityId: capability._id,
-      ...(mapping.learningVoidId ? { learningVoidId: mapping.learningVoidId } : {}),
+      ...(effectiveLearningVoidId ? { learningVoidId: effectiveLearningVoidId } : {}),
       sequence: nextSequence,
       eventKind: 'approved',
       actor: 'owner',
@@ -1951,7 +1957,7 @@ export async function approveConceptMappingInTx(
       await insertMappingDependenciesInTx(ctx, userId, {
         mappingId: mapping._id,
         conceptId: concept._id,
-        learningVoidId: verifiedSubject.learningVoidId,
+        learningVoidId: effectiveLearningVoidId,
         blueprintRevisionId: verifiedSubject.blueprintRevisionId,
         objectiveId: verifiedSubject.objectiveId,
         threadId: verifiedSubject.threadId,
@@ -2763,6 +2769,9 @@ export async function correctConceptMappingInTx(
     })
   }
 
+  const effectiveLearningVoidId = verifiedSubject.learningVoidId ?? priorMapping.learningVoidId
+  await ensureOwnerConceptPresenceInTx(ctx, userId, effectiveLearningVoidId)
+
   const priorLastEvent = await latestMappingEventInTx(ctx, userId, priorMapping)
   const nextEpoch = priorMapping.mappingEpoch + 1
   const revokedRevision = priorMapping.mappingRevision + 1
@@ -2770,6 +2779,9 @@ export async function correctConceptMappingInTx(
   await ctx.db.patch(priorMapping._id, {
     state: 'revoked',
     authority: 'learner_correction',
+    ...(effectiveLearningVoidId && !priorMapping.learningVoidId
+      ? { learningVoidId: effectiveLearningVoidId }
+      : {}),
     mappingRevision: revokedRevision,
     mappingEpoch: nextEpoch,
     lastEventSequence: revokedSequence,
@@ -2781,7 +2793,7 @@ export async function correctConceptMappingInTx(
     mappingId: priorMapping._id,
     conceptId: priorMapping.conceptId,
     capabilityId: priorMapping.capabilityId,
-    ...(priorMapping.learningVoidId ? { learningVoidId: priorMapping.learningVoidId } : {}),
+    ...(effectiveLearningVoidId ? { learningVoidId: effectiveLearningVoidId } : {}),
     sequence: revokedSequence,
     eventKind: 'revoked',
     actor: 'owner',
@@ -3099,6 +3111,7 @@ export async function linkConceptObservationForOwnerInTx(
   if (mapping.subjectKind === 'assessed_response_component' && mapping.submissionId !== submission._id) {
     throw new LearnInputValidationError('Submission does not match assessed_response_component mapping submissionId')
   }
+  let standaloneThreadVoidId: Id<'learningVoids'> | undefined
   if (submission.scopeKind === 'v2') {
     if (input.learningVoidId && input.learningVoidId !== submission.learningVoidId) {
       throw new LearnInputValidationError('learningVoidId does not match submission learningVoidId')
@@ -3112,6 +3125,19 @@ export async function linkConceptObservationForOwnerInTx(
     }
     if (mapping.threadId && mapping.threadId !== submission.threadId) {
       throw new LearnInputValidationError('Mapping threadId does not match submission threadId')
+    }
+    const submissionThread = await ctx.db.get(submission.threadId)
+    if (!submissionThread || submissionThread.userId !== userId) {
+      throw new LearnAccessError('Submission learning thread not found for authenticated owner')
+    }
+    if (submissionThread.learningVoidId) {
+      if (input.learningVoidId && input.learningVoidId !== submissionThread.learningVoidId) {
+        throw new LearnInputValidationError('learningVoidId does not match submission thread learningVoidId')
+      }
+      if (mapping.learningVoidId && mapping.learningVoidId !== submissionThread.learningVoidId) {
+        throw new LearnInputValidationError('Mapping learningVoidId does not match submission thread learningVoidId')
+      }
+      standaloneThreadVoidId = submissionThread.learningVoidId
     }
   }
   const concept = await ctx.db.get(mapping.conceptId)
@@ -3275,7 +3301,7 @@ export async function linkConceptObservationForOwnerInTx(
 
   const effectiveVoidId = input.learningVoidId
     ?? mapping.learningVoidId
-    ?? (submission.scopeKind === 'v2' ? submission.learningVoidId : undefined)
+    ?? (submission.scopeKind === 'v2' ? submission.learningVoidId : standaloneThreadVoidId)
   const effectiveThreadId = input.threadId
     ?? mapping.threadId
     ?? (submission.scopeKind !== 'v2' ? submission.threadId : undefined)

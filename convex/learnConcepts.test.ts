@@ -3386,4 +3386,362 @@ describe('Phase E3 Concept Identity — Stage A Round 2 hardening regressions', 
       expect(postBrief.invalidatedAt).toBeUndefined()
     })
   })
+
+  test('Stage B F1, F2, F3: syncs learningVoidId & hasConceptRecords on correction and re-approval, reconciles standalone submission thread Void, and enforces definition change on any supersedesConceptId', async () => {
+    capabilityFlags.conceptIdentity = true
+    const t = convexTest({ schema, modules, transactionLimits: true })
+    const owner = t.withIdentity({ tokenIdentifier: OWNER_A })
+
+    const seeded = await t.run(async (ctx) => {
+      await ctx.db.insert('users', { tokenIdentifier: OWNER_A, name: 'Stage B Tester' })
+      const f = await seedMeasurementStorage(ctx, OWNER_A)
+      const baseVoid = (await ctx.db.get(f.scope.learningVoidId))!
+      const { _id: _vId, _creationTime: _vTime, hasConceptRecords: _hcr, ...voidFields } = baseVoid
+
+      const voidForCorrect = await ctx.db.insert('learningVoids', { ...voidFields, title: 'Void For Correct' })
+      const voidForReapprove = await ctx.db.insert('learningVoids', { ...voidFields, title: 'Void For Reapprove' })
+      const voidForStandaloneObs = await ctx.db.insert('learningVoids', { ...voidFields, title: 'Void For Standalone Obs' })
+
+      const threadForCorrect = await ctx.db.insert('learningThreads', {
+        userId: OWNER_A,
+        authorityKind: 'standalone',
+        originalNeed: 'Thread attached later for correction',
+        outcomeProvenance: 'need_fallback',
+        intent: 'understand',
+        availableTime: '15',
+        sourceScope: { kind: 'none' },
+        evidenceState: 'none',
+        lifecycle: 'ready',
+        revision: 1,
+        createdAt: NOW,
+        updatedAt: NOW,
+      })
+      const contribForCorrect = await ctx.db.insert('learningThreadContributions', {
+        userId: OWNER_A,
+        threadId: threadForCorrect,
+        sourceFeature: 'chat',
+        sourceIdentity: 'stageb-correct-msg',
+        sourceRevision: `sha256:${'a'.repeat(64)}`,
+        contributionKind: 'context',
+        provenanceVersion: 'learn-adaptive.contribution.v1',
+        provenanceKey: `contrib:${OWNER_A}:stageb-correct-msg`,
+        classification: 'non_factual',
+        idempotencyKeyHash: `sha256:${'b'.repeat(64)}`,
+        requestFingerprint: `sha256:${'c'.repeat(64)}`,
+        metadata: {},
+        sourceStatus: 'available',
+        createdAt: NOW,
+      })
+
+      const threadForReapprove = await ctx.db.insert('learningThreads', {
+        userId: OWNER_A,
+        authorityKind: 'standalone',
+        originalNeed: 'Thread attached later for reapproval',
+        outcomeProvenance: 'need_fallback',
+        intent: 'understand',
+        availableTime: '15',
+        sourceScope: { kind: 'none' },
+        evidenceState: 'none',
+        lifecycle: 'ready',
+        revision: 1,
+        createdAt: NOW,
+        updatedAt: NOW,
+      })
+      const contribForReapprove = await ctx.db.insert('learningThreadContributions', {
+        userId: OWNER_A,
+        threadId: threadForReapprove,
+        sourceFeature: 'chat',
+        sourceIdentity: 'stageb-reapprove-msg',
+        sourceRevision: `sha256:${'d'.repeat(64)}`,
+        contributionKind: 'context',
+        provenanceVersion: 'learn-adaptive.contribution.v1',
+        provenanceKey: `contrib:${OWNER_A}:stageb-reapprove-msg`,
+        classification: 'non_factual',
+        idempotencyKeyHash: `sha256:${'e'.repeat(64)}`,
+        requestFingerprint: `sha256:${'f'.repeat(64)}`,
+        metadata: {},
+        sourceStatus: 'available',
+        createdAt: NOW,
+      })
+
+      const standaloneSlotId = await ctx.db.insert('learnResponseSlots', {
+        ...f.base,
+        evidenceStatus: 'available',
+        scopeKind: 'standalone',
+        threadId: f.threadId,
+        activityId: f.activityId,
+        threadRevision: 1,
+        activityRevision: 1,
+        activityContractVersion: 'diagnostic.v1',
+        stage: 'diagnostic',
+        slotKey: 'stageb-standalone-slot',
+        blockId: 'block-stageb',
+        promptDigest: DIGEST_SUBJECT,
+        promptRevision: 1,
+        responseFormatVersion: 'text.v1',
+        deliveryExposureId: f.rows.learnAssessmentExposures,
+        revision: 1,
+        status: 'accepted',
+      })
+      const standaloneSubmissionId = await ctx.db.insert('learnResponses', {
+        ...f.base,
+        evidenceStatus: 'available',
+        scopeKind: 'standalone',
+        threadId: f.threadId,
+        activityId: f.activityId,
+        threadRevision: 1,
+        activityRevision: 1,
+        activityContractVersion: 'diagnostic.v1',
+        responseSlotId: standaloneSlotId,
+        acceptedAt: NOW,
+        payloadDigest: DIGEST_SUBJECT,
+        assistanceSnapshot: f.assistanceSnapshot,
+        validitySnapshot: { ...f.validitySnapshot, measurementEligible: false },
+        bodyAvailability: 'available',
+        currentEligibility: 'eligible',
+        responseContractVersion: 'response.v1',
+        disclosurePolicyVersion: 'disclosure.v1',
+        receiptId: f.rows.learnResponseCommandReceipts,
+      })
+
+      return {
+        voidForCorrect,
+        voidForReapprove,
+        voidForStandaloneObs,
+        otherVoidId: f.scope.learningVoidId,
+        threadForCorrect,
+        contribForCorrect,
+        threadForReapprove,
+        contribForReapprove,
+        standaloneThreadId: f.threadId,
+        standaloneSubmissionId,
+      }
+    })
+
+    const c1 = await owner.mutation(api.learnConcepts.createConcept, {
+      label: 'Stage B Concept 1',
+      canonicalDefinition: 'Original canonical meaning for Stage B.',
+      initialCapability: { operation: 'Apply Stage B 1', depth: 'working', criterionKeys: ['c-1'] },
+    })
+    const c2 = await owner.mutation(api.learnConcepts.createConcept, {
+      label: 'Stage B Concept 2',
+      canonicalDefinition: 'Second canonical meaning for Stage B.',
+      initialCapability: { operation: 'Apply Stage B 2', depth: 'working', criterionKeys: ['c-1'] },
+    })
+    if (c1.status !== 'ok' || c2.status !== 'ok') throw new Error('Expected ok')
+
+    // Stage B F3: supersedesConceptId with identical definition MUST reject even when markPriorSuperseded is false
+    await expect(owner.mutation(api.learnConcepts.createConcept, {
+      label: 'Same Meaning Non-Superseding Link',
+      canonicalDefinition: 'Original canonical meaning for Stage B.',
+      supersedesConceptId: c1.conceptId,
+      relationToPrior: 'broader',
+      markPriorSuperseded: false,
+    })).rejects.toThrow('Meaning change requires an updated semantic definition')
+
+    // Stage B F1a: standalone thread -> Void attachment -> correctConceptMapping
+    const mForCorrect = await owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'cross_feature_contribution',
+      subjectKey: `contribution:${seeded.contribForCorrect}`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      threadId: seeded.threadForCorrect,
+      contributionId: seeded.contribForCorrect,
+      conceptId: c1.conceptId,
+      capabilityId: c1.capabilityId,
+      relation: 'related',
+      idempotencyKey: 'stageb-f1-correct-init',
+    })
+    if (mForCorrect.status !== 'ok') throw new Error('Expected ok')
+
+    // Attach standalone thread to voidForCorrect AFTER initial mapping creation
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.threadForCorrect, { learningVoidId: seeded.voidForCorrect })
+      expect((await ctx.db.get(seeded.voidForCorrect))?.hasConceptRecords).toBeUndefined()
+    })
+
+    const corrected = await owner.mutation(api.learnConcepts.correctConceptMapping, {
+      mappingId: mForCorrect.receipt.mappingId,
+      expectedMappingRevision: 1,
+      replacements: [{
+        conceptId: c2.conceptId,
+        capabilityId: c2.capabilityId,
+        relation: 'related',
+      }],
+      idempotencyKey: 'stageb-f1-correct-run',
+    })
+    if (corrected.status !== 'ok') throw new Error('Expected ok')
+
+    await t.run(async (ctx) => {
+      expect((await ctx.db.get(seeded.voidForCorrect))?.hasConceptRecords).toBe(true)
+      const replacementId = corrected.replacementMappingIds[0]!
+      const replacement = (await ctx.db.get(replacementId))!
+      expect(replacement.learningVoidId).toBe(seeded.voidForCorrect)
+      const prior = (await ctx.db.get(mForCorrect.receipt.mappingId))!
+      expect(prior.learningVoidId).toBe(seeded.voidForCorrect)
+      const repEvents = await ctx.db
+        .query('learnConceptMappingEvents')
+        .withIndex('by_userId_and_mappingId_and_sequence', q =>
+          q.eq('userId', OWNER_A).eq('mappingId', replacementId),
+        )
+        .collect()
+      expect(repEvents.every(e => e.learningVoidId === seeded.voidForCorrect)).toBe(true)
+      const repDeps = await ctx.db
+        .query('learnConceptDependencies')
+        .withIndex('by_userId_and_mappingId', q =>
+          q.eq('userId', OWNER_A).eq('mappingId', replacementId),
+        )
+        .collect()
+      expect(repDeps.length).toBeGreaterThan(0)
+      expect(repDeps.every(d => d.learningVoidId === seeded.voidForCorrect)).toBe(true)
+    })
+
+    // Stage B F1b: standalone thread -> Void attachment -> disputed -> approveConceptMapping (mode: 'existing')
+    const mForReapprove = await owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'cross_feature_contribution',
+      subjectKey: `contribution:${seeded.contribForReapprove}`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT_2,
+      threadId: seeded.threadForReapprove,
+      contributionId: seeded.contribForReapprove,
+      conceptId: c1.conceptId,
+      capabilityId: c1.capabilityId,
+      relation: 'related',
+      idempotencyKey: 'stageb-f1-reapprove-init',
+    })
+    if (mForReapprove.status !== 'ok') throw new Error('Expected ok')
+
+    await owner.mutation(api.learnConcepts.disputeConceptMapping, {
+      mappingId: mForReapprove.receipt.mappingId,
+      expectedMappingRevision: 1,
+      idempotencyKey: 'stageb-f1-reapprove-dispute',
+    })
+
+    // Attach standalone thread to voidForReapprove BEFORE re-approval
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.threadForReapprove, { learningVoidId: seeded.voidForReapprove })
+      expect((await ctx.db.get(seeded.voidForReapprove))?.hasConceptRecords).toBeUndefined()
+    })
+
+    const reapproved = await owner.mutation(api.learnConcepts.approveConceptMapping, {
+      mappingId: mForReapprove.receipt.mappingId,
+      expectedMappingRevision: 2,
+      idempotencyKey: 'stageb-f1-reapprove-approve',
+    })
+    if (reapproved.status !== 'ok') throw new Error('Expected ok')
+
+    await t.run(async (ctx) => {
+      expect((await ctx.db.get(seeded.voidForReapprove))?.hasConceptRecords).toBe(true)
+      const mapping = (await ctx.db.get(mForReapprove.receipt.mappingId))!
+      expect(mapping.learningVoidId).toBe(seeded.voidForReapprove)
+      const reapproveEvents = await ctx.db
+        .query('learnConceptMappingEvents')
+        .withIndex('by_userId_and_mappingId_and_sequence', q =>
+          q.eq('userId', OWNER_A).eq('mappingId', mForReapprove.receipt.mappingId).eq('sequence', 3),
+        )
+        .collect()
+      expect(reapproveEvents).toHaveLength(1)
+      expect(reapproveEvents[0]?.learningVoidId).toBe(seeded.voidForReapprove)
+      const freshDeps = (await ctx.db
+        .query('learnConceptDependencies')
+        .withIndex('by_userId_and_mappingId', q =>
+          q.eq('userId', OWNER_A).eq('mappingId', mForReapprove.receipt.mappingId),
+        )
+        .collect()).filter(d => d.pinnedRevision === 3)
+      expect(freshDeps.length).toBeGreaterThan(0)
+      expect(freshDeps.every(d => d.learningVoidId === seeded.voidForReapprove)).toBe(true)
+    })
+
+    // Stage B F2: standalone submission thread Void reconciliation & mismatch rejection
+    const standaloneMap = await owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'assessed_response_component',
+      subjectKey: `submission:${seeded.standaloneSubmissionId}:stageb`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      submissionId: seeded.standaloneSubmissionId,
+      conceptId: c1.conceptId,
+      capabilityId: c1.capabilityId,
+      relation: 'exact',
+      coveredCriterionKeys: ['c-1'],
+      equivalenceBasis: 'Standalone submission component.',
+      idempotencyKey: 'stageb-f2-standalone-map',
+    })
+    if (standaloneMap.status !== 'ok') throw new Error('Expected ok')
+
+    await t.run(async (ctx) => {
+      // Attach standalone submission's thread to voidForStandaloneObs & clear mapping.learningVoidId
+      await ctx.db.patch(seeded.standaloneThreadId, { learningVoidId: seeded.voidForStandaloneObs })
+      await ctx.db.patch(standaloneMap.receipt.mappingId, { learningVoidId: undefined })
+      expect((await ctx.db.get(seeded.voidForStandaloneObs))?.hasConceptRecords).toBeUndefined()
+
+      // Conflicting input.learningVoidId MUST reject
+      await expect(linkConceptObservationForOwnerInTx(ctx, OWNER_A, {
+        mappingId: standaloneMap.receipt.mappingId,
+        useKind: 'support_only',
+        submissionId: seeded.standaloneSubmissionId,
+        learningVoidId: seeded.otherVoidId,
+        componentKey: 'stageb-mismatch-input',
+        componentRosterSize: 1,
+        heldOutMeasurement: false,
+        acceptedAt: NOW,
+        availableAt: NOW,
+        assessedCapability: true,
+        t0Backed: false,
+        unassisted: true,
+        serverScoredValid: true,
+        completePins: true,
+        caseClean: true,
+      })).rejects.toThrow('learningVoidId does not match submission thread learningVoidId')
+
+      // Conflicting mapping.learningVoidId MUST reject
+      await ctx.db.patch(standaloneMap.receipt.mappingId, { learningVoidId: seeded.otherVoidId })
+      await expect(linkConceptObservationForOwnerInTx(ctx, OWNER_A, {
+        mappingId: standaloneMap.receipt.mappingId,
+        useKind: 'support_only',
+        submissionId: seeded.standaloneSubmissionId,
+        componentKey: 'stageb-mismatch-mapping',
+        componentRosterSize: 1,
+        heldOutMeasurement: false,
+        acceptedAt: NOW,
+        availableAt: NOW,
+        assessedCapability: true,
+        t0Backed: false,
+        unassisted: true,
+        serverScoredValid: true,
+        completePins: true,
+        caseClean: true,
+      })).rejects.toThrow('Mapping learningVoidId does not match submission thread learningVoidId')
+
+      // Without explicit learningVoidId, propagates submissionThread.learningVoidId to link, dep, and hasConceptRecords
+      await ctx.db.patch(standaloneMap.receipt.mappingId, { learningVoidId: undefined })
+      const admitted = await linkConceptObservationForOwnerInTx(ctx, OWNER_A, {
+        mappingId: standaloneMap.receipt.mappingId,
+        useKind: 'support_only',
+        submissionId: seeded.standaloneSubmissionId,
+        componentKey: 'stageb-fallback-void',
+        componentRosterSize: 1,
+        heldOutMeasurement: false,
+        acceptedAt: NOW,
+        availableAt: NOW,
+        assessedCapability: true,
+        t0Backed: false,
+        unassisted: true,
+        serverScoredValid: true,
+        completePins: true,
+        caseClean: true,
+      })
+      expect(admitted.status).toBe('admitted')
+      expect((await ctx.db.get(seeded.voidForStandaloneObs))?.hasConceptRecords).toBe(true)
+      const obsLink = (await ctx.db.get(admitted.observationLinkId!))!
+      expect(obsLink.learningVoidId).toBe(seeded.voidForStandaloneObs)
+      expect(obsLink.threadId).toBe(seeded.standaloneThreadId)
+      const obsDep = (await ctx.db
+        .query('learnConceptDependencies')
+        .withIndex('by_userId_and_mappingId', q =>
+          q.eq('userId', OWNER_A).eq('mappingId', standaloneMap.receipt.mappingId),
+        )
+        .collect()).find(d => d.observationLinkId === admitted.observationLinkId)
+      expect(obsDep?.learningVoidId).toBe(seeded.voidForStandaloneObs)
+    })
+  })
 })
