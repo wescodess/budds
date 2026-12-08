@@ -18,6 +18,7 @@ import { reportRevocationReason, type LearnReportApproval } from './lib/learnV2M
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measurement-storage-manifest'
 import {
   buildPublishedLearningMeasurementReport,
+  LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION,
   LEARN_V2_MEASUREMENT_REPORT_CODE_VERSION,
   LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION,
   LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
@@ -466,6 +467,13 @@ describe('Measurement history attestation visibility & capability defaults (#604
       'https://:443|learner-01',
       'https://[invalid|learner-01',
       'https://auth.example|a|b',
+      'https://user:pass@auth.example|learner-01',
+      'https://user@auth.example|learner-01',
+      'https://@auth.example|learner-01',
+      'https://auth.example?foo=bar|learner-01',
+      'https://auth.example?|learner-01',
+      'https://auth.example#frag|learner-01',
+      'https://auth.example#|learner-01',
     ]) {
       const outcome = await t.mutation(async ctx => {
         let error: string | null = null
@@ -989,9 +997,12 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
   })
 
   test.each([
+    ['active pilot retirement on user', 'catalog_pilot_retiring'],
     ['ambiguous exposure (unknown)', 'ambiguous_prior_exposure'],
     ['ambiguous exposure (possible)', 'ambiguous_prior_exposure'],
     ['pre-catalog exposure', 'pre_catalog_exposure_present'],
+    ['exposure with createdAt before catalog', 'pre_catalog_exposure_present'],
+    ['exposure with _creationTime before catalog', 'pre_catalog_exposure_present'],
     ['unidentified imported exposure', 'unidentified_imported_exposure'],
     ['imported exposure missing observedAt', 'ambiguous_prior_exposure'],
     ['unidentified non-denied exposure', 'unidentified_prior_exposure'],
@@ -1001,24 +1012,38 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
     ['retired pilot stimulus exposure tombstone', 'retired_pilot_stimulus_exposure_present'],
     ['pilot stimulus exposure scan overflow (>64)', 'pilot_stimulus_history_overflow'],
     ['pre-catalog assessment case', 'pre_catalog_case_present'],
+    ['assessment case with _creationTime before catalog', 'pre_catalog_case_present'],
     ['unclassified assessment case', 'unclassified_assessment_case'],
     ['legacy pre-catalog ready session', 'legacy_prior_session_present'],
     ['post-catalog uninstrumented started session', 'uninstrumented_prior_session_present'],
+    ['post-catalog uninstrumented ready session', 'uninstrumented_prior_session_present'],
+    ['post-catalog uninstrumented cancelled session', 'uninstrumented_prior_session_present'],
+    ['post-catalog uninstrumented blocked session', 'uninstrumented_prior_session_present'],
+    ['post-catalog uninstrumented needs_reschedule session', 'uninstrumented_prior_session_present'],
+    ['post-catalog planned session with hint used', 'uninstrumented_prior_session_present'],
+    ['post-catalog planned session with answer revealed', 'uninstrumented_prior_session_present'],
     ['post-catalog started session with only denied-help exposure', 'uninstrumented_prior_session_present'],
     ['pre-catalog thread activity', 'pre_catalog_thread_activity_present'],
     ['post-catalog uninstrumented started thread activity', 'uninstrumented_prior_thread_activity_present'],
+    ['post-catalog uninstrumented eligible thread activity', 'uninstrumented_prior_thread_activity_present'],
+    ['post-catalog uninstrumented blocked thread activity', 'uninstrumented_prior_thread_activity_present'],
+    ['post-catalog uninstrumented replaced thread activity', 'uninstrumented_prior_thread_activity_present'],
     ['thread activity scan overflow (>64)', 'thread_activity_history_overflow'],
     ['legacy unsealed mastery attempt', 'legacy_prior_attempt_present'],
+    ['sealed mastery attempt with _creationTime before catalog', 'legacy_prior_attempt_present'],
     ['pre-catalog response slot', 'pre_catalog_response_slot_present'],
     ['response slot scan overflow (>64)', 'response_slot_history_overflow'],
     ['pre-catalog response', 'pre_catalog_response_present'],
+    ['response with createdAt before catalog', 'pre_catalog_response_present'],
+    ['response with _creationTime before catalog', 'pre_catalog_response_present'],
     ['pre-catalog assessment opportunity', 'pre_catalog_opportunity_present'],
     ['opportunity scan overflow (>64)', 'opportunity_history_overflow'],
     ['exposure scan overflow (>64)', 'exposure_history_overflow'],
   ] as const)('rejects prospective_complete when live owner state has %s', async (scenario, expectedError) => {
     const { t, tokenIdentifier } = await setupLearner()
 
-    // Seed pre-catalog records BEFORE catalog creation when testing pre-catalog scenarios.
+    // Seed pre-catalog records BEFORE catalog creation when testing pre-catalog _creationTime scenarios.
+    const preCatalogAdvanceMs = 10_000
     if (scenario === 'legacy pre-catalog ready session') {
       const { studyPlanRevisionId, objectiveId } = await seedScopedStructure(t, tokenIdentifier, NOW - 10_000)
       await t.run(async ctx => {
@@ -1031,7 +1056,7 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
           scheduledStartAt: NOW - 5_000,
         })
       })
-      vi.setSystemTime(NOW + 10_000)
+      vi.setSystemTime(NOW + preCatalogAdvanceMs)
     } else if (scenario === 'pre-catalog pilot stimulus exposure') {
       await t.run(async ctx => {
         await ctx.db.insert('learnPilotStimulusExposures', {
@@ -1039,7 +1064,74 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
           stimulusHash: `sha256:${'9'.repeat(64)}`,
         })
       })
-      vi.setSystemTime(NOW + 10_000)
+      vi.setSystemTime(NOW + preCatalogAdvanceMs)
+    } else if (scenario === 'exposure with _creationTime before catalog') {
+      const futureCatalogTime = NOW + preCatalogAdvanceMs
+      await t.run(async ctx => {
+        await ctx.db.insert('learnAssessmentExposures', {
+          userId: tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: futureCatalogTime + 100,
+          purpose: 'assistance_requested_denied',
+          status: 'requested_denied',
+          projectionDigest: `sha256:${'c'.repeat(64)}`,
+          deliveryReceiptHash: `sha256:${'d'.repeat(64)}`,
+          serverTime: futureCatalogTime + 100,
+          policyVersion: 'learn-v2.assessment-disclosure.v1',
+          provenanceVersion: 'test.v1',
+        })
+      })
+      vi.setSystemTime(futureCatalogTime)
+    } else if (scenario === 'assessment case with _creationTime before catalog') {
+      const futureCatalogTime = NOW + preCatalogAdvanceMs
+      await t.run(async ctx => {
+        const tpl = await seedMeasurementStorage(ctx, 'https://other.example|template-pre-case')
+        await ctx.db.insert('learnAssessmentCases', {
+          userId: tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: futureCatalogTime + 100,
+          caseKey: 'pre-creation-case',
+          scenarioFingerprint: `sha256:${'1'.repeat(64)}`,
+          solutionFingerprint: `sha256:${'2'.repeat(64)}`,
+          identityPolicyVersion: 'policy.v1',
+          identityValidationId: tpl.rows.learnMeasurementValidations,
+          usageClass: 'instructional',
+        })
+      })
+      vi.setSystemTime(futureCatalogTime)
+    } else if (scenario === 'sealed mastery attempt with _creationTime before catalog') {
+      const futureCatalogTime = NOW + preCatalogAdvanceMs
+      const { blueprintRevisionId, objectiveId } = await seedScopedStructure(t, tokenIdentifier, NOW)
+      await t.run(async ctx => {
+        const tpl = await seedMeasurementStorage(ctx, 'https://other.example|template-pre-attempt')
+        await ctx.db.insert('masteryAttempts', {
+          userId: tokenIdentifier,
+          blueprintRevisionId,
+          objectiveId,
+          submissionId: tpl.rows.learnResponses,
+          attemptedAt: futureCatalogTime + 100,
+          acceptedAt: futureCatalogTime + 100,
+          idempotencyKey: 'pre-creation-sealed-attempt',
+          kind: 'independent_application',
+          serverScorePercent: 90,
+          masteryStateAfter: 'independent',
+        })
+      })
+      vi.setSystemTime(futureCatalogTime)
+    } else if (scenario === 'response with _creationTime before catalog') {
+      const futureCatalogTime = NOW + preCatalogAdvanceMs
+      await t.run(async ctx => {
+        const tpl = await seedMeasurementStorage(ctx, 'https://other.example|template-pre-response')
+        const templateResponse = (await ctx.db.get(tpl.rows.learnResponses))!
+        const { _id: _omitId, _creationTime: _omitTime, ...rest } = templateResponse
+        await ctx.db.insert('learnResponses', {
+          ...rest,
+          userId: tokenIdentifier,
+          createdAt: futureCatalogTime + 100,
+          acceptedAt: futureCatalogTime + 100,
+        })
+      })
+      vi.setSystemTime(futureCatalogTime)
     }
 
     const catalogTime = Date.now()
@@ -1064,7 +1156,10 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
     }
 
     await t.run(async ctx => {
-      if (scenario === 'ambiguous exposure (unknown)') {
+      if (scenario === 'active pilot retirement on user') {
+        const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', tokenIdentifier)).unique())!
+        await ctx.db.patch(user._id, { hasRetiringPilot: true })
+      } else if (scenario === 'ambiguous exposure (unknown)') {
         await ctx.db.insert('learnAssessmentExposures', { ...exposureBase, purpose: 'teaching', status: 'unknown' })
       } else if (scenario === 'ambiguous exposure (possible)') {
         await ctx.db.insert('learnAssessmentExposures', { ...exposureBase, purpose: 'teaching', status: 'possible' })
@@ -1080,6 +1175,14 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
           usageClass: 'unknown',
         })
         await ctx.db.insert('learnAssessmentExposures', { ...exposureBase, caseId, purpose: 'teaching', status: 'granted', serverTime: catalogTime - 1 })
+      } else if (scenario === 'exposure with createdAt before catalog') {
+        await ctx.db.insert('learnAssessmentExposures', {
+          ...exposureBase,
+          createdAt: catalogTime - 5,
+          serverTime: catalogTime + 100,
+          purpose: 'assistance_requested_denied',
+          status: 'requested_denied',
+        })
       } else if (scenario === 'unidentified imported exposure') {
         await ctx.db.insert('learnAssessmentExposures', { ...exposureBase, purpose: 'imported', status: 'known', observedAt: catalogTime + 10 })
       } else if (scenario === 'imported exposure missing observedAt') {
@@ -1135,7 +1238,15 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
           identityPolicyVersion: 'policy.v1',
           usageClass: 'unknown',
         })
-      } else if (scenario === 'post-catalog uninstrumented started session') {
+      } else if (
+        scenario === 'post-catalog uninstrumented started session'
+        || scenario === 'post-catalog uninstrumented ready session'
+        || scenario === 'post-catalog uninstrumented cancelled session'
+        || scenario === 'post-catalog uninstrumented blocked session'
+        || scenario === 'post-catalog uninstrumented needs_reschedule session'
+        || scenario === 'post-catalog planned session with hint used'
+        || scenario === 'post-catalog planned session with answer revealed'
+      ) {
         const folderId = await ctx.db.insert('folders', { userId: tokenIdentifier, name: 'F', documentCount: 0 })
         const learningVoidId = await ctx.db.insert('learningVoids', {
           userId: tokenIdentifier, folderId, title: 'V', status: 'active', revision: 1, createdAt: catalogTime, updatedAt: catalogTime,
@@ -1149,8 +1260,22 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
         const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
           userId: tokenIdentifier, studyPlanId, learningVoidId, revision: 1, recordRevision: 1, status: 'accepted', blueprintRevisionId, blueprintRecordRevision: 1, timezone: 'UTC', createdAt: catalogTime,
         })
+        const status =
+          scenario === 'post-catalog uninstrumented started session' ? 'completed'
+          : scenario === 'post-catalog uninstrumented ready session' ? 'ready'
+          : scenario === 'post-catalog uninstrumented cancelled session' ? 'cancelled'
+          : scenario === 'post-catalog uninstrumented blocked session' ? 'blocked'
+          : scenario === 'post-catalog uninstrumented needs_reschedule session' ? 'needs_reschedule'
+          : 'planned'
         await ctx.db.insert('studySessions', {
-          userId: tokenIdentifier, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'completed', revision: 2, scheduledStartAt: catalogTime,
+          userId: tokenIdentifier,
+          studyPlanRevisionId,
+          primaryObjectiveId: objectiveId,
+          status,
+          revision: 2,
+          scheduledStartAt: catalogTime,
+          ...(scenario === 'post-catalog planned session with hint used' ? { substantiveHintUsedAt: catalogTime + 10 } : {}),
+          ...(scenario === 'post-catalog planned session with answer revealed' ? { answerRevealedAt: catalogTime + 10 } : {}),
         })
       } else if (scenario === 'post-catalog started session with only denied-help exposure') {
         const folderId = await ctx.db.insert('folders', { userId: tokenIdentifier, name: 'F', documentCount: 0 })
@@ -1175,7 +1300,14 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
           purpose: 'assistance_requested_denied',
           status: 'requested_denied',
         })
-      } else if (scenario === 'pre-catalog thread activity' || scenario === 'post-catalog uninstrumented started thread activity' || scenario === 'thread activity scan overflow (>64)') {
+      } else if (
+        scenario === 'pre-catalog thread activity'
+        || scenario === 'post-catalog uninstrumented started thread activity'
+        || scenario === 'post-catalog uninstrumented eligible thread activity'
+        || scenario === 'post-catalog uninstrumented blocked thread activity'
+        || scenario === 'post-catalog uninstrumented replaced thread activity'
+        || scenario === 'thread activity scan overflow (>64)'
+      ) {
         const tpl = await seedMeasurementStorage(ctx, 'https://other.example|template-thread-activity')
         const template = (await ctx.db.query('learningThreadActivities').withIndex('by_userId', q => q.eq('userId', 'https://other.example|template-thread-activity')).first())!
         const { _id: _omitId, _creationTime: _omitTime, ...rest } = template
@@ -1187,11 +1319,16 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
             createdAt: catalogTime - 50,
             updatedAt: catalogTime - 50,
           })
-        } else if (scenario === 'post-catalog uninstrumented started thread activity') {
+        } else if (scenario !== 'thread activity scan overflow (>64)') {
+          const status =
+            scenario === 'post-catalog uninstrumented started thread activity' ? 'started'
+            : scenario === 'post-catalog uninstrumented eligible thread activity' ? 'eligible'
+            : scenario === 'post-catalog uninstrumented blocked thread activity' ? 'blocked'
+            : 'replaced'
           await ctx.db.insert('learningThreadActivities', {
             ...rest,
             userId: tokenIdentifier,
-            status: 'started',
+            status,
             createdAt: catalogTime,
             updatedAt: catalogTime,
           })
@@ -1277,6 +1414,16 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
         const seeded = await seedMeasurementStorage(ctx, tokenIdentifier)
         await ctx.db.delete(seeded.rows.learnAssessmentCatalogs)
         await ctx.db.patch(seeded.rows.learnResponses, { acceptedAt: catalogTime - 50 })
+      } else if (scenario === 'response with createdAt before catalog') {
+        const tpl = await seedMeasurementStorage(ctx, 'https://other.example|template-response-createdat')
+        const templateResponse = (await ctx.db.get(tpl.rows.learnResponses))!
+        const { _id: _omitId, _creationTime: _omitTime, ...rest } = templateResponse
+        await ctx.db.insert('learnResponses', {
+          ...rest,
+          userId: tokenIdentifier,
+          createdAt: catalogTime - 50,
+          acceptedAt: catalogTime + 100,
+        })
       } else if (scenario === 'exposure scan overflow (>64)') {
         for (let i = 0; i < LEARN_MEASUREMENT_ATTESTATION_SCAN_LIMIT + 1; i++) {
           await ctx.db.insert('learnAssessmentExposures', {
@@ -1315,7 +1462,7 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
     })).rejects.toThrow(state.catalog.prospectiveAudit!.blockingReasons[0]!)
   })
 
-  test('allows prospective_complete with post-catalog denied-help facts and post-catalog unstarted planned/ready session', async () => {
+  test('allows prospective_complete with post-catalog denied-help facts and post-catalog strictly ungenerated planned/generation_failed sessions', async () => {
     const { t, tokenIdentifier } = await setupLearner()
     await t.mutation(provisioning.provisionAssessmentCatalog, {
       tokenIdentifier,
@@ -1333,9 +1480,17 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
         userId: tokenIdentifier,
         studyPlanRevisionId,
         primaryObjectiveId: objectiveId,
-        status: 'ready',
+        status: 'planned',
         revision: 1,
         scheduledStartAt: NOW + 1_000,
+      })
+      await ctx.db.insert('studySessions', {
+        userId: tokenIdentifier,
+        studyPlanRevisionId,
+        primaryObjectiveId: objectiveId,
+        status: 'generation_failed',
+        revision: 1,
+        scheduledStartAt: NOW + 2_000,
       })
       await ctx.db.insert('learnAssessmentExposures', {
         userId: tokenIdentifier,
@@ -1418,7 +1573,7 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
         createdAt: NOW + 500,
         updatedAt: NOW + 500,
       })
-      await ctx.db.insert('learningThreadActivities', {
+      const eligibleActivityId = await ctx.db.insert('learningThreadActivities', {
         ...actRest,
         userId: tokenIdentifier,
         activityId: 'post-catalog-eligible',
@@ -1442,6 +1597,20 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
         policyVersion: 'learn-v2.assessment-disclosure.v1',
         provenanceVersion: 'test.v1',
       })
+      await ctx.db.insert('learnAssessmentExposures', {
+        userId: tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW + 500,
+        caseId,
+        activityId: eligibleActivityId,
+        purpose: 'teaching',
+        status: 'granted',
+        projectionDigest: `sha256:${'c'.repeat(64)}`,
+        deliveryReceiptHash: `sha256:${'d'.repeat(64)}`,
+        serverTime: NOW + 500,
+        policyVersion: 'learn-v2.assessment-disclosure.v1',
+        provenanceVersion: 'test.v1',
+      })
       await ctx.db.insert('learnPilotStimulusExposures', {
         userId: tokenIdentifier,
         stimulusHash,
@@ -1453,7 +1622,7 @@ describe('Rejection of unsupported catalog history completeness claims (#364 & #
     expect(state.catalog.prospectiveAudit?.eligibleForProspectiveComplete).toBe(true)
     expect(state.catalog.prospectiveAudit?.latestObservedAt).toBe(NOW + 500)
     expect(state.catalog.prospectiveAudit?.observedCounts).toEqual({
-      exposures: 1,
+      exposures: 2,
       pilotStimulusExposures: 1,
       cases: 1,
       sessions: 0,
@@ -2061,6 +2230,290 @@ describe('Rejection of unsupported watermark history coverage claims (#604)', ()
     })).rejects.toThrow('invalid_retired_fact_range')
     await t.run(ctx => ctx.db.patch(fact1Id, { retiredThrough: undefined }))
   })
+
+  test('rejects sealed V2 independent/retained masteryAttempts missing score or independent_claim_v2 report facts, and accepts valid recorded pairs', async () => {
+    const { t, tokenIdentifier } = await setupLearner()
+    const seeded = await seedCleanWatermarkWithFacts(t, tokenIdentifier, { dueWorkThrough: NOW, factCount: 1 })
+
+    const fixtures = await t.run(async ctx => {
+      const storage = await seedMeasurementStorage(ctx, 'https://other.example|template-v2-attempt-facts')
+      const templateResponse = (await ctx.db.get(storage.rows.learnResponses))!
+      const { _id: _omitRespId, _creationTime: _omitRespTime, ...respRest } = templateResponse
+      const submissionId = await ctx.db.insert('learnResponses', {
+        ...respRest,
+        userId: tokenIdentifier,
+        createdAt: NOW - 200,
+        acceptedAt: NOW - 200,
+      })
+      const templateExec = (await ctx.db.get(storage.rows.learnScoringExecutions))!
+      const { _id: _omitExecId, _creationTime: _omitExecTime, ...execRest } = templateExec
+      const executionId = await ctx.db.insert('learnScoringExecutions', {
+        ...execRest,
+        userId: tokenIdentifier,
+        submissionId,
+        createdAt: NOW - 150,
+      })
+      const attemptId = await ctx.db.insert('masteryAttempts', {
+        userId: tokenIdentifier,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objectiveId,
+        submissionId,
+        kind: 'independent_application',
+        idempotencyKey: 'v2-sealed-independent-1',
+        serverScorePercent: 92,
+        masteryStateAfter: 'independent',
+        attemptedAt: NOW - 100,
+        acceptedAt: NOW - 200,
+        scoreCommittedAt: NOW - 100,
+      })
+      return { submissionId, executionId, attemptId, caseId: storage.rows.learnAssessmentCases }
+    })
+
+    const makeScoreFactSnapshot = (scoreCommittedAt: number) => ({
+      submissionId: fixtures.submissionId,
+      attemptId: fixtures.attemptId,
+      executionId: fixtures.executionId,
+      kind: 'independent_application' as const,
+      acceptedAt: NOW - 200,
+      scoreCommittedAt,
+      scorePercent: 92,
+      thresholdPercent: 80 as const,
+      caseId: fixtures.caseId,
+      itemId: null,
+      familyRevision: null,
+      formLabel: null,
+      scoringKind: 'deterministic' as const,
+      configurationDigest: `sha256:${'a'.repeat(64)}`,
+      scorerVersion: 'scorer.v1',
+      observedModel: null,
+      observedUpstream: null,
+      identityVersion: 'identity.v1',
+      identityStatus: 'deterministic' as const,
+      comparisonContractDigest: `sha256:${'b'.repeat(64)}`,
+      supportManifestDigest: `sha256:${'c'.repeat(64)}`,
+      assistanceState: 'unassisted' as const,
+      assistancePolicyVersion: 'learn-v2.assistance.v1',
+      validityStatus: 'valid' as const,
+      exclusionReasons: [],
+      measurementEligible: true,
+      masteryEligible: true,
+      evidenceAvailable: true,
+      pasteObserved: false,
+      focusLossObserved: false,
+      instrumentationVersion: 'instrumentation.v1',
+      masteryStateBefore: 'learning' as const,
+      masteryStateAfter: 'independent' as const,
+    })
+
+    // 1. Neither score nor independent_claim_v2 fact present -> blocked.
+    const stateMissingBoth = await t.query(provisioning.readMeasurementAttestationState, { tokenIdentifier })
+    expect(stateMissingBoth.watermark.coverageAudit?.eligibleForComplete).toBe(false)
+    expect(stateMissingBoth.watermark.coverageAudit?.blockingReasons).toContain('unrecorded_independent_attempt_present')
+    await expect(t.mutation(provisioning.attestWatermarkHistoryCoverage, {
+      tokenIdentifier,
+      authority: makeAuthority(),
+      historyCoverage: 'complete',
+      expectedSequence: 1,
+      expectedSourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+      evidence: {
+        scope: 'owner_report_watermark_coverage',
+        expectedDueWorkThrough: NOW,
+        evidenceDigest: stateMissingBoth.watermark.coverageAudit!.evidenceDigest,
+        auditBasis: { mode: 'prospective_source_verified', backfillClaimed: false },
+      },
+    })).rejects.toThrow('unrecorded_independent_attempt_present')
+
+    // 2. Add only the score fact (missing independent_claim_v2) -> still blocked.
+    const scoreFactId = await t.run(async ctx => {
+      const id = await ctx.db.insert('learnMeasurementReportFacts', {
+        userId: tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW - 100,
+        learningVoidId: seeded.learningVoidId,
+        sequence: 2,
+        epoch: EPOCH_V1,
+        factVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+        occurredAt: NOW - 100,
+        fact: {
+          kind: 'score',
+          submissionId: fixtures.submissionId,
+          attemptId: fixtures.attemptId,
+          executionId: fixtures.executionId,
+          scorePercent: 92,
+          scoreCommittedAt: NOW - 100,
+          snapshot: makeScoreFactSnapshot(NOW - 100),
+        },
+      })
+      await ctx.db.patch(seeded.watermarkId, { sequence: 2 })
+      return id
+    })
+    const stateMissingClaim = await t.query(provisioning.readMeasurementAttestationState, { tokenIdentifier })
+    expect(stateMissingClaim.watermark.coverageAudit?.eligibleForComplete).toBe(false)
+    expect(stateMissingClaim.watermark.coverageAudit?.blockingReasons).toContain('unrecorded_independent_attempt_present')
+    await expect(t.mutation(provisioning.attestWatermarkHistoryCoverage, {
+      tokenIdentifier,
+      authority: makeAuthority(),
+      historyCoverage: 'complete',
+      expectedSequence: 2,
+      expectedSourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+      evidence: {
+        scope: 'owner_report_watermark_coverage',
+        expectedDueWorkThrough: NOW,
+        evidenceDigest: stateMissingClaim.watermark.coverageAudit!.evidenceDigest,
+        auditBasis: { mode: 'prospective_source_verified', backfillClaimed: false },
+      },
+    })).rejects.toThrow('unrecorded_independent_attempt_present')
+
+    // 3. Replace score fact with only independent_claim_v2 (missing score) -> still blocked.
+    const claimFactPayload = {
+      userId: tokenIdentifier,
+      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+      createdAt: NOW - 90,
+      learningVoidId: seeded.learningVoidId,
+      epoch: EPOCH_V1,
+      factVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+      occurredAt: NOW - 90,
+      fact: {
+        kind: 'independent_claim_v2' as const,
+        version: LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION,
+        claimKey: `v2:${seeded.blueprintRevisionId}:${seeded.objectiveId}`,
+        claimSequence: 1 as const,
+        basisAttemptId: fixtures.attemptId,
+        masteryRecordRevision: 1,
+        firstIndependentAt: NOW - 100,
+        firstIndependentLocalDate: '2026-12-08',
+        firstIndependentTimezone: 'UTC',
+        transitionVersion: 'learn-v2.mastery-transition.v1' as const,
+        claimFactSequence: 2,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objectiveId,
+        stratum: {
+          epoch: EPOCH_V1,
+          baselineSha: 'b'.repeat(40),
+          cohortVersion: 'cohort.v1',
+          flow: 'v2_today' as const,
+          entryPoint: 'today',
+          depth: 'working' as const,
+        },
+        policyPins: {
+          assistancePolicyVersion: 'learn-v2.assistance.v1',
+          validityPolicyVersion: 'learn-v2.validity.v1',
+          thresholdVersion: 'learn-v2.threshold.v1',
+          thresholdPercent: 80 as const,
+        },
+        firstSlot: { kind: 'unresolved' as const, reason: 'pending_delayed_check' },
+      },
+    }
+    await t.run(async ctx => {
+      await ctx.db.delete(scoreFactId)
+      await ctx.db.insert('learnMeasurementReportFacts', { ...claimFactPayload, sequence: 2 })
+    })
+    const stateMissingScore = await t.query(provisioning.readMeasurementAttestationState, { tokenIdentifier })
+    expect(stateMissingScore.watermark.coverageAudit?.eligibleForComplete).toBe(false)
+    expect(stateMissingScore.watermark.coverageAudit?.blockingReasons).toContain('unrecorded_independent_attempt_present')
+    await expect(t.mutation(provisioning.attestWatermarkHistoryCoverage, {
+      tokenIdentifier,
+      authority: makeAuthority(),
+      historyCoverage: 'complete',
+      expectedSequence: 2,
+      expectedSourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+      evidence: {
+        scope: 'owner_report_watermark_coverage',
+        expectedDueWorkThrough: NOW,
+        evidenceDigest: stateMissingScore.watermark.coverageAudit!.evidenceDigest,
+        auditBasis: { mode: 'prospective_source_verified', backfillClaimed: false },
+      },
+    })).rejects.toThrow('unrecorded_independent_attempt_present')
+
+    // 4. Add matching score fact alongside independent_claim_v2 -> now eligible and attestation succeeds.
+    await t.run(async ctx => {
+      await ctx.db.insert('learnMeasurementReportFacts', {
+        userId: tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: NOW - 80,
+        learningVoidId: seeded.learningVoidId,
+        sequence: 3,
+        epoch: EPOCH_V1,
+        factVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+        occurredAt: NOW - 80,
+        fact: {
+          kind: 'score',
+          submissionId: fixtures.submissionId,
+          attemptId: fixtures.attemptId,
+          executionId: fixtures.executionId,
+          scorePercent: 92,
+          scoreCommittedAt: NOW - 80,
+          snapshot: makeScoreFactSnapshot(NOW - 80),
+        },
+      })
+      await ctx.db.patch(seeded.watermarkId, { sequence: 3 })
+    })
+    const stateRecorded = await t.query(provisioning.readMeasurementAttestationState, { tokenIdentifier })
+    expect(stateRecorded.watermark.coverageAudit?.eligibleForComplete).toBe(true)
+    const attested = await t.mutation(provisioning.attestWatermarkHistoryCoverage, {
+      tokenIdentifier,
+      authority: makeAuthority(),
+      historyCoverage: 'complete',
+      expectedSequence: 3,
+      expectedSourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+      evidence: {
+        scope: 'owner_report_watermark_coverage',
+        expectedDueWorkThrough: NOW,
+        evidenceDigest: stateRecorded.watermark.coverageAudit!.evidenceDigest,
+        auditBasis: { mode: 'prospective_source_verified', backfillClaimed: false },
+      },
+    })
+    expect(attested).toMatchObject({ status: 'updated', historyCoverage: 'complete', sequence: 3 })
+  })
+
+  test('readMeasurementAttestationState and attestWatermarkHistoryCoverage both fail closed on future dueWorkThrough and future fact occurredAt', async () => {
+    const { t, tokenIdentifier } = await setupLearner()
+    const seeded = await seedCleanWatermarkWithFacts(t, tokenIdentifier, { dueWorkThrough: NOW + 1_000, factCount: 2 })
+
+    // Future dueWorkThrough must fail closed in read audit (matching mutation behavior).
+    const futureDueState = await t.query(provisioning.readMeasurementAttestationState, { tokenIdentifier })
+    expect(futureDueState.watermark.coverageAudit?.eligibleForComplete).toBe(false)
+    expect(futureDueState.watermark.coverageAudit?.blockingReasons).toContain('due_work_coverage_in_future')
+    await expect(t.mutation(provisioning.attestWatermarkHistoryCoverage, {
+      tokenIdentifier,
+      authority: makeAuthority(),
+      historyCoverage: 'complete',
+      expectedSequence: 2,
+      expectedSourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+      evidence: {
+        scope: 'owner_report_watermark_coverage',
+        expectedDueWorkThrough: NOW + 1_000,
+        evidenceDigest: futureDueState.watermark.coverageAudit!.evidenceDigest,
+        auditBasis: { mode: 'prospective_source_verified', backfillClaimed: false },
+      },
+    })).rejects.toThrow('due_work_coverage_in_future')
+
+    // Future fact occurredAt (even when dueWorkThrough is reset to NOW) must fail closed in read audit and mutation.
+    await t.run(async ctx => {
+      await ctx.db.patch(seeded.watermarkId, { dueWorkThrough: NOW })
+      const fact2 = (await ctx.db
+        .query('learnMeasurementReportFacts')
+        .withIndex('by_userId_and_sequence', q => q.eq('userId', tokenIdentifier).eq('sequence', 2))
+        .unique())!
+      await ctx.db.patch(fact2._id, { occurredAt: NOW + 500 })
+    })
+    const futureFactState = await t.query(provisioning.readMeasurementAttestationState, { tokenIdentifier })
+    expect(futureFactState.watermark.coverageAudit?.eligibleForComplete).toBe(false)
+    expect(futureFactState.watermark.coverageAudit?.blockingReasons).toContain('watermark_fact_after_attestation')
+    await expect(t.mutation(provisioning.attestWatermarkHistoryCoverage, {
+      tokenIdentifier,
+      authority: makeAuthority(),
+      historyCoverage: 'complete',
+      expectedSequence: 2,
+      expectedSourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+      evidence: {
+        scope: 'owner_report_watermark_coverage',
+        expectedDueWorkThrough: NOW,
+        evidenceDigest: futureFactState.watermark.coverageAudit!.evidenceDigest,
+        auditBasis: { mode: 'prospective_source_verified', backfillClaimed: false },
+      },
+    })).rejects.toThrow(futureFactState.watermark.coverageAudit!.blockingReasons[0]!)
+  })
 })
 
 describe('Authorization boundaries, conservative downgrade, idempotency, and failure recovery', () => {
@@ -2413,6 +2866,225 @@ describe('Authorization boundaries, conservative downgrade, idempotency, and fai
       },
     })
     expect(reattested).toMatchObject({ status: 'updated', catalogRevision: 4, historyCompleteness: 'prospective_complete' })
+  })
+
+  test('downgrading watermark complete -> unknown permanently invalidates pre-downgrade sealed runs even after re-attesting complete, while a fresh post-recovery run succeeds', async () => {
+    const { t, tokenIdentifier } = await setupLearner()
+    await seedCleanWatermarkWithFacts(t, tokenIdentifier, { dueWorkThrough: NOW, factCount: 2 })
+
+    // 1. Attest watermark complete.
+    const initialState = await t.query(provisioning.readMeasurementAttestationState, { tokenIdentifier })
+    expect(initialState.watermark.coverageAudit?.eligibleForComplete).toBe(true)
+    await t.mutation(provisioning.attestWatermarkHistoryCoverage, {
+      tokenIdentifier,
+      authority: makeAuthority(),
+      historyCoverage: 'complete',
+      expectedSequence: 2,
+      expectedSourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+      evidence: {
+        scope: 'owner_report_watermark_coverage',
+        expectedDueWorkThrough: NOW,
+        evidenceDigest: initialState.watermark.coverageAudit!.evidenceDigest,
+        auditBasis: { mode: 'prospective_source_verified', backfillClaimed: false },
+      },
+    })
+
+    const approvalDigestValue = `sha256:${'e'.repeat(64)}`
+    const approval: LearnReportApproval = {
+      tokenIdentifier: OWNER_OPERATOR,
+      principalBindingVersion: 'binding.v1',
+      grantVersion: 'grant.v1',
+      cohortVersion: 'cohort.v1',
+      epoch: EPOCH_V1,
+      protocolVersion: 'protocol.v1',
+      baselineSha: 'b'.repeat(40),
+      frozenAt: NOW - 86_400_000,
+      owners: [tokenIdentifier],
+      replacementPolicy: { kind: 'secondary_only' },
+    }
+
+    const seedSealedRun = async (at: number, extraRows = 0) => await t.run(async ctx => {
+      const runId = await ctx.db.insert('learnMeasurementReportRuns', {
+        userId: OWNER_OPERATOR,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: at,
+        cohortVersion: 'cohort.v1',
+        epoch: EPOCH_V1,
+        protocolVersion: 'protocol.v1',
+        baselineSha: 'b'.repeat(40),
+        reportVersion: LEARN_V2_MEASUREMENT_REPORT_VERSION,
+        queryVersion: LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION,
+        adapterVersion: 'learn-v2.report-adapter.v1',
+        codeVersion: LEARN_V2_MEASUREMENT_REPORT_CODE_VERSION,
+        rosterDigest: `sha256:${'1'.repeat(64)}`,
+        approvalDigest: approvalDigestValue,
+        cutoff: NOW,
+        enrollmentStartAt: NOW - 86_400_000,
+        enrollmentEndAt: NOW,
+        status: 'sealed',
+        extractionStartedAt: at,
+        extractionEndedAt: at,
+        sourceCoverage: 'complete',
+        rowCount: 1 + extraRows,
+        inputBytes: 128,
+        bootstrapSeed: `sha256:${'2'.repeat(64)}`,
+        bootstrapReplicates: 10_000,
+      })
+      const snapshot = await readLearnMeasurementWatermarkSnapshot(ctx, tokenIdentifier, runId)
+      const pinRowId = await ctx.db.insert('learnMeasurementReportRows', {
+        userId: tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: at,
+        reportRunId: runId,
+        sequence: 1,
+        sourceWatermark: 2,
+        sourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+        rowKind: 'owner_watermark',
+        snapshot,
+        facts: {
+          disposition: 'owner_watermark',
+          coldScorePercent: null,
+          delayedScorePercent: null,
+          claimKey: null,
+          claimSequence: null,
+          checkSequence: null,
+          admitted: false,
+          matured: false,
+          valid: false,
+        },
+      })
+      for (let i = 0; i < extraRows; i++) {
+        await ctx.db.insert('learnMeasurementReportRows', {
+          userId: tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: at,
+          reportRunId: runId,
+          sequence: 2 + i,
+          sourceWatermark: 2,
+          sourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+          rowKind: 'owner_watermark',
+          snapshot,
+          facts: {
+            disposition: 'owner_watermark',
+            coldScorePercent: null,
+            delayedScorePercent: null,
+            claimKey: null,
+            claimSequence: null,
+            checkSequence: null,
+            admitted: false,
+            matured: false,
+            valid: false,
+          },
+        })
+      }
+      return { runId, pinRowId }
+    })
+
+    // 2. Seal R1 (with 10 rows total to also exercise multi-batch scheduled draining) and R1b.
+    const r1 = await seedSealedRun(NOW + 1_000, 9)
+    const r1b = await seedSealedRun(NOW + 2_000)
+
+    expect(await t.run(async ctx => {
+      const run1 = (await ctx.db.get(r1.runId))!
+      const run1b = (await ctx.db.get(r1b.runId))!
+      return [await reportRevocationReason(ctx, run1, approval), await reportRevocationReason(ctx, run1b, approval)]
+    })).toEqual([null, null])
+
+    // 3. Downgrade watermark complete -> unknown at NOW + 5_000.
+    const downgradeAt = NOW + 5_000
+    vi.setSystemTime(downgradeAt)
+    const downgraded = await t.mutation(provisioning.attestWatermarkHistoryCoverage, {
+      tokenIdentifier,
+      authority: makeAuthority({ attestedAt: downgradeAt }),
+      historyCoverage: 'unknown',
+      expectedSequence: 2,
+      expectedSourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+      reasonCode: 'coverage_drift_detected',
+    })
+    expect(downgraded).toMatchObject({ status: 'updated', historyCoverage: 'unknown' })
+
+    // Even before scheduled batch draining finishes, both R1 and R1b are already invalidated/revoked.
+    expect(await t.run(async ctx => {
+      const run1 = (await ctx.db.get(r1.runId))!
+      const run1b = (await ctx.db.get(r1b.runId))!
+      return [await reportRevocationReason(ctx, run1, approval), await reportRevocationReason(ctx, run1b, approval)]
+    })).toEqual(['source_invalidated', 'source_invalidated'])
+
+    // Drain scheduled invalidateReportRows continuation so every pre-downgrade row and run is marked stale.
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    // 4. Advance clock and re-attest watermark unknown -> complete (watermark.reportRevokedAt was NOT set).
+    const recoverAt = NOW + 10_000
+    vi.setSystemTime(recoverAt)
+    const beforeRecover = await t.query(provisioning.readMeasurementAttestationState, { tokenIdentifier })
+    expect(beforeRecover.watermark.revoked).toBe(false)
+    expect(beforeRecover.watermark.coverageAudit?.eligibleForComplete).toBe(true)
+
+    const reattestedWm = await t.mutation(provisioning.attestWatermarkHistoryCoverage, {
+      tokenIdentifier,
+      authority: makeAuthority({ attestedAt: recoverAt }),
+      historyCoverage: 'complete',
+      expectedSequence: 2,
+      expectedSourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
+      evidence: {
+        scope: 'owner_report_watermark_coverage',
+        expectedDueWorkThrough: NOW,
+        evidenceDigest: beforeRecover.watermark.coverageAudit!.evidenceDigest,
+        auditBasis: { mode: 'prospective_source_verified', backfillClaimed: false },
+      },
+    })
+    expect(reattestedWm).toMatchObject({ status: 'updated', historyCoverage: 'complete' })
+
+    // 5. Prove R1 and R1b stay permanently stale/invalidated and ineligible for fallbackSeal even after re-attesting complete.
+    const postRecoverCheck = await t.run(async ctx => {
+      const run1 = (await ctx.db.get(r1.runId))!
+      const run1b = (await ctx.db.get(r1b.runId))!
+      const rows = await ctx.db
+        .query('learnMeasurementReportRows')
+        .withIndex('by_userId', q => q.eq('userId', tokenIdentifier))
+        .collect()
+      const fallbackCandidates = await ctx.db
+        .query('learnMeasurementReportRuns')
+        .withIndex('by_userId_cohort_epoch_approvalDigest_status_range_code_cutoff', q =>
+          q.eq('userId', OWNER_OPERATOR)
+            .eq('cohortVersion', 'cohort.v1')
+            .eq('epoch', EPOCH_V1)
+            .eq('approvalDigest', approvalDigestValue)
+            .eq('status', 'sealed')
+            .eq('enrollmentStartAt', NOW - 86_400_000)
+            .eq('enrollmentEndAt', NOW)
+            .eq('codeVersion', LEARN_V2_MEASUREMENT_REPORT_CODE_VERSION)
+            .lte('cutoff', NOW),
+        )
+        .collect()
+      return {
+        run1Status: run1.status,
+        run1Reason: run1.reasonCode,
+        run1bStatus: run1b.status,
+        run1bReason: run1b.reasonCode,
+        revocation1: await reportRevocationReason(ctx, run1, approval),
+        revocation1b: await reportRevocationReason(ctx, run1b, approval),
+        allRowsInvalidatedAtDowngrade: rows.every(row => row.invalidatedAt === downgradeAt),
+        fallbackCandidateIds: fallbackCandidates.map(row => row._id),
+      }
+    })
+    expect(postRecoverCheck).toEqual({
+      run1Status: 'stale',
+      run1Reason: 'source_invalidated',
+      run1bStatus: 'stale',
+      run1bReason: 'source_invalidated',
+      revocation1: 'source_invalidated',
+      revocation1b: 'source_invalidated',
+      allRowsInvalidatedAtDowngrade: true,
+      fallbackCandidateIds: [],
+    })
+
+    // 6. A freshly sealed run R2 after recovery succeeds and is eligible as a sealed manifest/fallback.
+    const r2 = await seedSealedRun(recoverAt)
+    expect(await t.run(async ctx => {
+      const run2 = (await ctx.db.get(r2.runId))!
+      return await reportRevocationReason(ctx, run2, approval)
+    })).toBeNull()
   })
 
   test('readMeasurementAttestationState is strictly payload-free and never leaks prompts, responses, keys, or learner prose', async () => {

@@ -1,4 +1,5 @@
 import { v, type Infer } from 'convex/values'
+import { internal } from '../_generated/api'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, learnReportSourceWatermarkSchema } from '../../shared/learn-v2-measurement-report'
@@ -12,6 +13,7 @@ import {
   learnVersionSchema,
 } from '../../shared/learn-v2-responses'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
+import { invalidateMeasurementReportRowsBatch } from './learnV2MeasurementRetention'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 
 export const LEARN_MEASUREMENT_ATTESTATION_CONTRACT_VERSION = 'learn-v2.measurement-attestation.v1' as const
@@ -174,6 +176,7 @@ export type MeasurementAttestationErrorCode =
   | 'case_inventory_overflow'
   | 'catalog_basis_mismatch'
   | 'catalog_not_found'
+  | 'catalog_pilot_retiring'
   | 'catalog_revision_conflict'
   | 'catalog_revision_exhausted'
   | 'due_work_coverage_in_future'
@@ -230,6 +233,7 @@ export type MeasurementAttestationErrorCode =
   | 'unidentified_prior_exposure'
   | 'uninstrumented_prior_session_present'
   | 'uninstrumented_prior_thread_activity_present'
+  | 'unrecorded_independent_attempt_present'
   | 'unresolved_due_work_present'
   | 'user_not_found'
   | 'watermark_fact_after_attestation'
@@ -263,10 +267,22 @@ function isVerifiedPrincipal(value: string): boolean {
   if (!VERIFIED_PRINCIPAL_PATTERN.test(value)) return false
   const separator = value.indexOf('|')
   const issuer = value.slice(0, separator)
-  if (issuer.includes('\\')) return false
+  if (issuer.includes('\\') || issuer.includes('?') || issuer.includes('#')) return false
+  const authorityEnd = issuer.indexOf('/', 'https://'.length)
+  const authority = authorityEnd === -1
+    ? issuer.slice('https://'.length)
+    : issuer.slice('https://'.length, authorityEnd)
+  if (authority.includes('@')) return false
   try {
     const parsed = new URL(issuer)
-    return parsed.protocol === 'https:' && parsed.hostname.length > 0
+    return (
+      parsed.protocol === 'https:'
+      && parsed.hostname.length > 0
+      && !parsed.username
+      && !parsed.password
+      && !parsed.search
+      && !parsed.hash
+    )
   } catch {
     return false
   }
@@ -406,8 +422,16 @@ export async function inspectCatalogProspectiveHistory(
   ctx: ReadCtx,
   userId: string,
   catalog: Doc<'learnAssessmentCatalogs'>,
+  user?: Doc<'users'> | null,
 ): Promise<CatalogProspectiveAudit> {
   const reasons = new Set<MeasurementAttestationErrorCode>()
+  const resolvedUser = user === undefined
+    ? await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+    : user
+  const hasRetiringPilot = resolvedUser?.hasRetiringPilot === true
+  if (hasRetiringPilot) {
+    reasons.add('catalog_pilot_retiring')
+  }
   if (!learnSequenceSchema.safeParse(catalog.catalogRevision).success) {
     reasons.add('invalid_catalog_revision')
   }
@@ -505,7 +529,12 @@ export async function inspectCatalogProspectiveHistory(
     if (row.purpose === 'imported' && row.observedAt === undefined) {
       reasons.add('ambiguous_prior_exposure')
     }
-    if (row.serverTime < catalog.createdAt || (row.observedAt !== undefined && row.observedAt < catalog.createdAt)) {
+    if (
+      row._creationTime < catalog.createdAt
+      || row.createdAt < catalog.createdAt
+      || row.serverTime < catalog.createdAt
+      || (row.observedAt !== undefined && row.observedAt < catalog.createdAt)
+    ) {
       reasons.add('pre_catalog_exposure_present')
     }
     const isDeniedHelp = row.status === 'requested_denied' && row.purpose === 'assistance_requested_denied'
@@ -538,7 +567,7 @@ export async function inspectCatalogProspectiveHistory(
   }
 
   for (const row of boundedCases) {
-    if (row.createdAt < catalog.createdAt) {
+    if (row._creationTime < catalog.createdAt || row.createdAt < catalog.createdAt) {
       reasons.add('pre_catalog_case_present')
     }
     if (row.usageClass === 'unknown') {
@@ -549,35 +578,33 @@ export async function inspectCatalogProspectiveHistory(
   for (const row of boundedSessions) {
     if (row._creationTime < catalog.createdAt) {
       reasons.add('legacy_prior_session_present')
-    } else if (
-      (row.startedSessionContentId !== undefined || row.status === 'in_progress' || row.status === 'completed' || row.status === 'missed')
-      && !trackedExposureSessionIds.has(row._id)
-    ) {
-      reasons.add('uninstrumented_prior_session_present')
+    } else {
+      const strictlyUngenerated =
+        (row.status === 'planned' || row.status === 'generation_failed')
+        && row.startedSessionContentId === undefined
+        && row.substantiveHintUsedAt === undefined
+        && row.answerRevealedAt === undefined
+      if (!strictlyUngenerated && !trackedExposureSessionIds.has(row._id)) {
+        reasons.add('uninstrumented_prior_session_present')
+      }
     }
   }
 
   for (const row of boundedThreadActivities) {
     if (row.createdAt < catalog.createdAt || row._creationTime < catalog.createdAt) {
       reasons.add('pre_catalog_thread_activity_present')
-    } else {
-      const startedOrCompleted =
-        row.status === 'started'
-        || row.status === 'submitted'
-        || row.status === 'scoring'
-        || row.status === 'feedback'
-        || row.status === 'reconciling'
-        || row.status === 'ended'
-        || row.submittedResponse !== undefined
-        || row.masteryAttemptId !== undefined
-      if (startedOrCompleted && !trackedExposureActivityIds.has(row._id)) {
-        reasons.add('uninstrumented_prior_thread_activity_present')
-      }
+    } else if (!trackedExposureActivityIds.has(row._id)) {
+      reasons.add('uninstrumented_prior_thread_activity_present')
     }
   }
 
   for (const row of boundedAttempts) {
-    if (row.attemptedAt < catalog.createdAt || row.submissionId === undefined) {
+    if (
+      row._creationTime < catalog.createdAt
+      || row.attemptedAt < catalog.createdAt
+      || (row.acceptedAt !== undefined && row.acceptedAt < catalog.createdAt)
+      || row.submissionId === undefined
+    ) {
       reasons.add('legacy_prior_attempt_present')
     }
   }
@@ -589,7 +616,11 @@ export async function inspectCatalogProspectiveHistory(
   }
 
   for (const row of boundedResponses) {
-    if (row.acceptedAt < catalog.createdAt) {
+    if (
+      row._creationTime < catalog.createdAt
+      || row.createdAt < catalog.createdAt
+      || row.acceptedAt < catalog.createdAt
+    ) {
       reasons.add('pre_catalog_response_present')
     }
   }
@@ -613,18 +644,27 @@ export async function inspectCatalogProspectiveHistory(
     opportunities: boundedOpportunities.length,
   }
   const latestObservedTimestamps = {
-    exposureServerTime: maxTimestampOrNull(
-      boundedExposures.flatMap(row => row.observedAt !== undefined ? [row.serverTime, row.observedAt] : [row.serverTime]),
-    ),
     // Convex _creationTime carries a sub-millisecond fractional suffix; floor to integer ms for cutoff/digest comparisons.
+    exposureServerTime: maxTimestampOrNull(
+      boundedExposures.flatMap(row => [
+        Math.floor(row._creationTime),
+        row.createdAt,
+        row.serverTime,
+        ...(row.observedAt !== undefined ? [row.observedAt] : []),
+      ]),
+    ),
     pilotStimulusExposureCreationTime: maxTimestampOrNull(boundedPilotStimulusExposures.map(row => Math.floor(row._creationTime))),
-    caseCreatedAt: maxTimestampOrNull(boundedCases.map(row => row.createdAt)),
+    caseCreatedAt: maxTimestampOrNull(boundedCases.flatMap(row => [Math.floor(row._creationTime), row.createdAt])),
     sessionCreationTime: maxTimestampOrNull(boundedSessions.map(row => Math.floor(row._creationTime))),
-    threadActivityAt: maxTimestampOrNull(boundedThreadActivities.flatMap(row => [row.createdAt, row.updatedAt])),
-    attemptAt: maxTimestampOrNull(boundedAttempts.map(row => row.attemptedAt)),
-    responseSlotCreatedAt: maxTimestampOrNull(boundedResponseSlots.map(row => row.createdAt)),
-    responseAcceptedAt: maxTimestampOrNull(boundedResponses.map(row => row.acceptedAt)),
-    opportunityCreatedAt: maxTimestampOrNull(boundedOpportunities.map(row => row.createdAt)),
+    threadActivityAt: maxTimestampOrNull(boundedThreadActivities.flatMap(row => [Math.floor(row._creationTime), row.createdAt, row.updatedAt])),
+    attemptAt: maxTimestampOrNull(boundedAttempts.flatMap(row => [
+      Math.floor(row._creationTime),
+      row.attemptedAt,
+      ...(row.acceptedAt !== undefined ? [row.acceptedAt] : []),
+    ])),
+    responseSlotCreatedAt: maxTimestampOrNull(boundedResponseSlots.flatMap(row => [Math.floor(row._creationTime), row.createdAt])),
+    responseAcceptedAt: maxTimestampOrNull(boundedResponses.flatMap(row => [Math.floor(row._creationTime), row.createdAt, row.acceptedAt])),
+    opportunityCreatedAt: maxTimestampOrNull(boundedOpportunities.flatMap(row => [Math.floor(row._creationTime), row.createdAt])),
   }
   const latestObservedAt = maxTimestampOrNull(
     Object.values(latestObservedTimestamps).filter((value): value is number => value !== null),
@@ -637,6 +677,7 @@ export async function inspectCatalogProspectiveHistory(
     instrumentationEpoch: catalog.instrumentationEpoch,
     historyBasisVersion: catalog.historyBasisVersion,
     historyCoverageWatermark: catalog.historyCoverageWatermark,
+    hasRetiringPilot,
     boundedOverflow,
     blockingReasons,
     observedCounts,
@@ -669,6 +710,7 @@ export async function inspectWatermarkCoverage(
   userId: string,
   watermark: Doc<'learnMeasurementSourceWatermarks'>,
   user?: Doc<'users'> | null,
+  now = Date.now(),
 ): Promise<WatermarkCoverageAudit> {
   const reasons = new Set<MeasurementAttestationErrorCode>()
   const resolvedUser = user === undefined
@@ -696,6 +738,8 @@ export async function inspectWatermarkCoverage(
   }
   if (watermark.dueWorkThrough === null) {
     reasons.add('due_work_coverage_missing')
+  } else if (watermark.dueWorkThrough > now) {
+    reasons.add('due_work_coverage_in_future')
   }
 
   const limit = LEARN_MEASUREMENT_ATTESTATION_SCAN_LIMIT
@@ -774,26 +818,12 @@ export async function inspectWatermarkCoverage(
   const boundedFacts = factsUpToWatermark.slice(0, limit)
   const boundedAttempts = attempts.slice(0, limit)
 
-  for (const attempt of boundedAttempts) {
-    if (
-      attempt.submissionId === undefined
-      && (
-        attempt.masteryStateAfter === 'independent'
-        || attempt.masteryStateAfter === 'retained'
-        || attempt.result === 'independent'
-        || attempt.result === 'retained'
-        || attempt.kind === undefined
-        || attempt.kind !== 'calibration'
-      )
-    ) {
-      reasons.add('legacy_independent_attempt_present')
-    }
-  }
-
   let expectedSeq = 1
   let highestFactSequence = 0
   let retiredRangeCount = 0
   let latestFactOccurredAt: number | null = null
+  const recordedScoreSubmissionByAttemptId = new Map<Id<'masteryAttempts'>, Id<'learnResponses'>>()
+  const recordedIndependentClaimScopes = new Set<string>()
 
   for (const row of boundedFacts) {
     if (row.factVersion !== watermark.sourceVersion) {
@@ -820,6 +850,11 @@ export async function inspectWatermarkCoverage(
       if (row.retiredThrough !== undefined) {
         reasons.add('invalid_retired_fact_range')
       }
+      if (row.fact.kind === 'score') {
+        recordedScoreSubmissionByAttemptId.set(row.fact.attemptId, row.fact.submissionId)
+      } else if (row.fact.kind === 'independent_claim_v2') {
+        recordedIndependentClaimScopes.add(`${row.fact.blueprintRevisionId}:${row.fact.objectiveId}`)
+      }
       if (row.sequence > highestFactSequence) highestFactSequence = row.sequence
       expectedSeq = row.sequence + 1
     }
@@ -828,11 +863,44 @@ export async function inspectWatermarkCoverage(
     }
   }
 
+  for (const attempt of boundedAttempts) {
+    const reachedIndependentOrRetained =
+      attempt.masteryStateAfter === 'independent'
+      || attempt.masteryStateAfter === 'retained'
+      || attempt.result === 'independent'
+      || attempt.result === 'retained'
+    if (
+      attempt.submissionId === undefined
+      && (
+        reachedIndependentOrRetained
+        || attempt.kind === undefined
+        || attempt.kind !== 'calibration'
+      )
+    ) {
+      reasons.add('legacy_independent_attempt_present')
+    } else if (
+      attempt.submissionId !== undefined
+      && attempt.kind !== 'calibration'
+      && reachedIndependentOrRetained
+    ) {
+      const hasScoreFact = recordedScoreSubmissionByAttemptId.get(attempt._id) === attempt.submissionId
+      const hasClaimFact =
+        attempt.blueprintRevisionId !== undefined
+        && recordedIndependentClaimScopes.has(`${attempt.blueprintRevisionId}:${attempt.objectiveId}`)
+      if (!hasScoreFact || !hasClaimFact) {
+        reasons.add('unrecorded_independent_attempt_present')
+      }
+    }
+  }
+
   if (!boundedOverflow && expectedSeq !== watermark.sequence + 1) {
     reasons.add('watermark_fact_sequence_gap')
   }
   if (dueWorkCutoff !== null && latestFactOccurredAt !== null && dueWorkCutoff < latestFactOccurredAt) {
     reasons.add('due_work_coverage_stale')
+  }
+  if (latestFactOccurredAt !== null && latestFactOccurredAt > now) {
+    reasons.add('watermark_fact_after_attestation')
   }
 
   const blockingReasons = [...reasons].sort()
@@ -1112,7 +1180,7 @@ export async function attestCatalogHistoryCompletenessInTx(
     fail('invalid_reason_code')
   }
 
-  await requireLiveTargetUser(ctx, args.tokenIdentifier, args.authority, now)
+  const user = await requireLiveTargetUser(ctx, args.tokenIdentifier, args.authority, now)
 
   const existing = await readSingleCatalog(ctx, args.tokenIdentifier)
   if (existing.status === 'missing') fail('catalog_not_found')
@@ -1192,7 +1260,7 @@ export async function attestCatalogHistoryCompletenessInTx(
     fail('catalog_basis_mismatch')
   }
 
-  const audit = await inspectCatalogProspectiveHistory(ctx, args.tokenIdentifier, catalog)
+  const audit = await inspectCatalogProspectiveHistory(ctx, args.tokenIdentifier, catalog, user)
   if (!audit.eligibleForProspectiveComplete) {
     fail(audit.blockingReasons[0]!)
   }
@@ -1301,6 +1369,23 @@ export async function attestWatermarkHistoryCoverageInTx(
       updatedAt: now,
     })
 
+    // Durably invalidate pre-downgrade report rows/runs without setting reportRevokedAt
+    // so previously sealed runs cannot resurrect on a later unknown -> complete re-attestation.
+    if (await invalidateMeasurementReportRowsBatch(ctx, args.tokenIdentifier, now)) {
+      const remaining = await ctx.db
+        .query('learnMeasurementReportRows')
+        .withIndex('by_userId_and_invalidatedAt_and_createdAt', q =>
+          q.eq('userId', args.tokenIdentifier).eq('invalidatedAt', undefined).lte('createdAt', now),
+        )
+        .first()
+      if (remaining) {
+        await ctx.scheduler.runAfter(0, internal.learnV2Retention.invalidateReportRows, {
+          userId: args.tokenIdentifier,
+          revokedAt: now,
+        })
+      }
+    }
+
     return {
       contractVersion: LEARN_MEASUREMENT_ATTESTATION_CONTRACT_VERSION,
       status: 'updated',
@@ -1329,7 +1414,7 @@ export async function attestWatermarkHistoryCoverageInTx(
     fail('due_work_coverage_in_future')
   }
 
-  const audit = await inspectWatermarkCoverage(ctx, args.tokenIdentifier, watermark, user)
+  const audit = await inspectWatermarkCoverage(ctx, args.tokenIdentifier, watermark, user, now)
   if (!audit.eligibleForComplete) {
     fail(audit.blockingReasons[0]!)
   }
@@ -1389,11 +1474,12 @@ export async function readMeasurementAttestationStateInTx(
     readSingleWatermark(ctx, args.tokenIdentifier),
   ])
 
+  const now = Date.now()
   const catalogAudit = catalogResult.status === 'present'
-    ? await inspectCatalogProspectiveHistory(ctx, args.tokenIdentifier, catalogResult.row)
+    ? await inspectCatalogProspectiveHistory(ctx, args.tokenIdentifier, catalogResult.row, user)
     : null
   const watermarkAudit = watermarkResult.status === 'present'
-    ? await inspectWatermarkCoverage(ctx, args.tokenIdentifier, watermarkResult.row, user)
+    ? await inspectWatermarkCoverage(ctx, args.tokenIdentifier, watermarkResult.row, user, now)
     : null
 
   return {
