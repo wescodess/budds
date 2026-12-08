@@ -52,6 +52,13 @@ type TodayCheckEnvelope = Infer<typeof todayCheckPointersValidator>
 type Block = { kind: string, content: string, order?: number }
 type SessionContent = { revision: number, blocks: Block[], adaptivePresentation?: { purpose: string, reasonCode: string, requiredAction: { kind: 'continue', label: string }, composition: { type: 'cited_explanation', testId: string, heading: string, explanation: string } } } | null
 const SAVED_UNSCORED_CODES = new Set(['scoring_pending', 'retryable_failure', 'reconciliation_required', 'invalid', 'disabled', 'unavailable', 'provider_outcome_requires_reconciliation'])
+const NON_PLAYABLE_CANDIDATE_STATUSES = new Set(['blocked', 'archived', 'cancelled', 'superseded'])
+
+function isRawContentBlockedOrUnavailable(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false
+  const status = (raw as { status?: unknown }).status
+  return status === 'blocked' || status === 'unavailable'
+}
 type SubmitResult =
   | Feedback & { status: 'completed' }
   | { status: 'in_progress' }
@@ -190,7 +197,7 @@ function makeKey(prefix: string) {
 
 const contentQuery = import.meta.client
   ? useTeachingQuery(api.learnV2SessionContent.getSessionContent, () => ({ studySessionId: candidate.studySessionId as never, ...assessmentAddress(assessmentOpportunityId.value) }), { enabled: started })
-  : { data: ref<SessionContent>(null), failure: computed(() => null), refresh: async () => {} }
+  : { data: ref<SessionContent>(null), pending: ref(false), status: ref<'idle' | 'pending' | 'success' | 'error'>('idle'), failure: computed(() => null), refresh: async () => {} }
 const contentFailure = computed(() => contentQuery.failure.value)
 const contentPaused = computed(() => contentFailure.value && !contentFailure.value.retryable ? contentFailure.value : null)
 const contentRevoked = computed(() => contentFailure.value?.revoked === true)
@@ -205,10 +212,14 @@ watch(contentRevoked, (revoked) => {
   if (feedback.value?.feedback) feedback.value = { ...feedback.value, feedback: undefined }
 }, { flush: 'sync' })
 
-const retainedTodayProjection = shallowRef<{
+const playerCompletedSessionId = ref<string | null>(null)
+const retainedQueryProjection = shallowRef<{
   studySessionId: string
   projection: LearnTodayTeachingProjection
 } | null>(null)
+const candidateNonPlayable = computed(() =>
+  typeof candidate.status === 'string' && NON_PLAYABLE_CANDIDATE_STATUSES.has(candidate.status),
+)
 const queryTodayProjection = computed<LearnTodayTeachingProjection | null>(() => {
   const parsed = parseTodayTeachingProjection(contentQuery.data?.value)
   if (!parsed) return null
@@ -216,56 +227,114 @@ const queryTodayProjection = computed<LearnTodayTeachingProjection | null>(() =>
   return parsed
 })
 const propTodayProjection = computed<LearnTodayTeachingProjection | null>(() => {
-  return parseTodayTeachingProjection(teachingProjection)
+  const parsed = parseTodayTeachingProjection(teachingProjection)
+  if (!parsed) return null
+  if (parsed.studySessionId !== null && parsed.studySessionId !== candidate.studySessionId) return null
+  return parsed
 })
-watch(
-  queryTodayProjection,
-  (next) => {
-    if (next && !contentRevoked.value) {
-      retainedTodayProjection.value = { studySessionId: candidate.studySessionId, projection: next }
-    }
-  },
-  { immediate: true, flush: 'sync' },
+const contentEnvelopeBlocked = computed(() =>
+  !queryTodayProjection.value && isRawContentBlockedOrUnavailable(contentQuery.data?.value),
+)
+const contentQueryPending = computed(() =>
+  Boolean(contentQuery.pending?.value) || contentQuery.status?.value === 'pending',
+)
+const contentQuerySettledNull = computed(() =>
+  started.value
+  && !contentQueryPending.value
+  && contentQuery.data?.value === null
+  && contentQuery.status?.value === 'success',
+)
+const projectionHardRevoked = computed(() =>
+  contentRevoked.value || contentEnvelopeBlocked.value || candidateNonPlayable.value,
+)
+const sessionSealedOrCompleted = computed(() =>
+  !projectionHardRevoked.value
+  && (candidate.status === 'completed' || playerCompletedSessionId.value === candidate.studySessionId),
 )
 watch(
-  propTodayProjection,
-  (next) => {
-    if (next && !contentRevoked.value && !queryTodayProjection.value) {
-      retainedTodayProjection.value = { studySessionId: candidate.studySessionId, projection: next }
-    }
-  },
-  { immediate: true, flush: 'sync' },
-)
-watch(
-  contentRevoked,
+  projectionHardRevoked,
   (revoked) => {
-    if (revoked) {
-      retainedTodayProjection.value = null
-    }
+    if (!revoked) return
+    retainedQueryProjection.value = null
+    playerCompletedSessionId.value = null
   },
-  { flush: 'sync' },
+  { immediate: true, flush: 'sync' },
 )
 watch(
   () => candidate.studySessionId,
   (studySessionId) => {
-    if (retainedTodayProjection.value?.studySessionId !== studySessionId) {
-      retainedTodayProjection.value = null
+    playerCompletedSessionId.value = null
+    if (retainedQueryProjection.value?.studySessionId !== studySessionId) {
+      retainedQueryProjection.value = null
     }
-    const next = queryTodayProjection.value ?? propTodayProjection.value
-    if (next && !contentRevoked.value) {
-      retainedTodayProjection.value = { studySessionId, projection: next }
+    const nextQuery = queryTodayProjection.value
+    if (nextQuery && !projectionHardRevoked.value) {
+      retainedQueryProjection.value = { studySessionId, projection: nextQuery }
     }
   },
   { flush: 'sync' },
 )
+watch(
+  [
+    queryTodayProjection,
+    () => contentQuery.data?.value,
+    contentQueryPending,
+    contentQuerySettledNull,
+    sessionSealedOrCompleted,
+    projectionHardRevoked,
+  ],
+  ([nextQuery, rawData, isPending, isSettledNull, isCompleted, isHardRevoked]) => {
+    if (isHardRevoked) {
+      retainedQueryProjection.value = null
+      return
+    }
+    if (nextQuery) {
+      retainedQueryProjection.value = { studySessionId: candidate.studySessionId, projection: nextQuery }
+      return
+    }
+    if (isSettledNull) {
+      if (!isCompleted) {
+        retainedQueryProjection.value = null
+      }
+      return
+    }
+    if (
+      !isPending
+      && !isCompleted
+      && rawData !== undefined
+      && contentQuery.status?.value !== 'idle'
+      && contentQuery.status?.value !== 'error'
+    ) {
+      retainedQueryProjection.value = null
+    }
+  },
+  { immediate: true, flush: 'sync' },
+)
 
 const resolvedTodayProjection = computed<LearnTodayTeachingProjection | null>(() => {
-  if (contentRevoked.value) return null
+  if (projectionHardRevoked.value) return null
   if (queryTodayProjection.value) return queryTodayProjection.value
-  const retained = retainedTodayProjection.value
-  if (retained && retained.studySessionId === candidate.studySessionId) return retained.projection
+  if (contentQuerySettledNull.value && !sessionSealedOrCompleted.value) return null
+  const retained = retainedQueryProjection.value
+  if (
+    retained
+    && retained.studySessionId === candidate.studySessionId
+    && (
+      contentQueryPending.value
+      || sessionSealedOrCompleted.value
+      || (contentQuery.status?.value === 'error' && !contentRevoked.value)
+    )
+  ) {
+    return retained.projection
+  }
   return propTodayProjection.value
 })
+function onPlayerCompleted() {
+  if (!projectionHardRevoked.value) {
+    playerCompletedSessionId.value = candidate.studySessionId
+  }
+  emit('completed')
+}
 const phaseDSessionProjection = computed(() => {
   if (lessonLock.value) return null
   const proj = resolvedTodayProjection.value
@@ -696,7 +765,7 @@ async function retryScore() { await submit() }
       :forbidden-link-origins="forbiddenLinkOrigins"
       :plain-text-fallback-only="plainTextFallbackOnly"
       @leave="emit('leave')"
-      @completed="emit('completed')"
+      @completed="onPlayerCompleted"
       @citation-select="emit('citationSelect', $event)"
       @delivery-change="emit('deliveryChange', $event)"
     />

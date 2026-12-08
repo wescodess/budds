@@ -242,7 +242,8 @@ type PendingFeedbackGrantState = {
   slotId: string
   expectedSlotRevision: number | null
   idempotencyKey: string
-  text: string
+  bodyAvailability: SavedBodyState['bodyAvailability']
+  text: string | null
   submissionId?: string
 }
 const pendingFeedbackGrant = reactive<Record<FormativeStageKey, PendingFeedbackGrantState | null>>({
@@ -820,12 +821,13 @@ async function hydrateCanonicalResponses() {
               && entry.status !== 'response_accepted_guide_released'
               && !pendingFeedbackGrant[stage]
             ) {
+              const recoveredBodyAvailability = res.work?.body.bodyAvailability ?? 'unavailable'
               if (savedText !== null && !formativeDrafts[stage]) {
                 formativeDrafts[stage] = savedText
               }
               if (res.work) {
                 formativeSaved[stage] = {
-                  bodyAvailability: res.work.body.bodyAvailability,
+                  bodyAvailability: recoveredBodyAvailability,
                   text: savedText,
                   submissionId: res.work.submissionId,
                 }
@@ -834,7 +836,8 @@ async function hydrateCanonicalResponses() {
                 slotId,
                 expectedSlotRevision: typeof res.revision === 'number' && res.revision >= 1 ? res.revision : null,
                 idempotencyKey: createSessionCommandKey(`learn-fb-${stage}`),
-                text: savedText ?? formativeDrafts[stage].trim(),
+                bodyAvailability: recoveredBodyAvailability,
+                text: savedText ?? (formativeDrafts[stage].trim() || null),
                 submissionId: res.work?.submissionId,
               }
             }
@@ -1180,10 +1183,15 @@ async function commitFormative(stage: FormativeStageKey) {
       }
       pendingFeedbackGrant[stage] = null
       localAcceptedFormative[stage] = true
+      const existingSaved = formativeSaved[stage]
+      const resolvedBodyAvailability = existingSaved?.bodyAvailability ?? pendingGrant.bodyAvailability
+      const resolvedText = resolvedBodyAvailability === 'available'
+        ? ((pendingGrant.text && pendingGrant.text.length > 0 ? pendingGrant.text : existingSaved?.text) ?? null)
+        : (existingSaved?.text ?? null)
       formativeSaved[stage] = {
-        bodyAvailability: 'available',
-        text: pendingGrant.text,
-        submissionId: pendingGrant.submissionId,
+        bodyAvailability: resolvedBodyAvailability,
+        text: resolvedText,
+        submissionId: pendingGrant.submissionId ?? existingSaved?.submissionId,
       }
       notice.value = 'Answer saved. Read the source-backed guide next to yours.'
       try {
@@ -1370,6 +1378,7 @@ async function commitFormative(stage: FormativeStageKey) {
             slotId: feedbackSlotId,
             expectedSlotRevision: null,
             idempotencyKey: feedbackKey,
+            bodyAvailability: 'available',
             text: trimmed,
             submissionId: cause.receipt.submissionId,
           }
@@ -1380,6 +1389,7 @@ async function commitFormative(stage: FormativeStageKey) {
             slotId: feedbackSlotId,
             expectedSlotRevision: acceptedRevision,
             idempotencyKey: feedbackKey,
+            bodyAvailability: 'available',
             text: trimmed,
             submissionId: cause.receipt.submissionId,
           }

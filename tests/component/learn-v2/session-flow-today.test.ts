@@ -30,6 +30,8 @@ const convexQueryMock = vi.fn()
 const submitAction = vi.fn()
 const queryContent = ref<unknown>(null)
 const queryError = ref<Error | null>(null)
+const queryPending = ref(false)
+const queryStatus = ref<'idle' | 'pending' | 'success' | 'error'>('idle')
 const refreshQueryMock = vi.fn()
 const isOnline = ref(true)
 
@@ -53,7 +55,9 @@ mockNuxtImport('useConvexAction', () => (reference: unknown) => {
 })
 mockNuxtImport('useConvexQuery', () => (reference: unknown) => {
   const name = getFunctionName(reference as never) ?? ''
-  return name.includes('getSessionContent') ? { data: queryContent, error: queryError, refresh: refreshQueryMock } : { data: ref(null), error: ref(null), refresh: vi.fn() }
+  return name.includes('getSessionContent')
+    ? { data: queryContent, error: queryError, pending: queryPending, status: queryStatus, refresh: refreshQueryMock }
+    : { data: ref(null), error: ref(null), pending: ref(false), status: ref('idle'), refresh: vi.fn() }
 })
 
 const candidate = {
@@ -99,6 +103,8 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     isOnline.value = true
     queryContent.value = null
     queryError.value = null
+    queryPending.value = false
+    queryStatus.value = 'idle'
     refreshQueryMock.mockReset()
     startMutation.mockReset().mockResolvedValue({ sessionContentRevision: 1 })
     meaningfulStartMutation.mockReset().mockResolvedValue({ status: 'recorded', replayed: false })
@@ -1038,6 +1044,7 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     await keyedWrapper.get('[data-testid="learn-session-retrieval-input"]').setValue('Session 1 draft text')
     await keyedWrapper.setProps({
       candidate: { ...candidate, studySessionId: 'sess_second_99' },
+      teachingProjection: { ...fixtures.today.beforeResponses, studySessionId: 'sess_second_99' as never },
     })
     await flushPromises()
     expect((keyedWrapper.get('[data-testid="learn-session-retrieval-input"]').element as HTMLTextAreaElement).value).toBe('')
@@ -1221,7 +1228,7 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     })
     await revWrapper.setProps({
       candidate: { ...candidate, studySessionId: 'sess_fresh_low_rev', sessionRevision: 1 },
-      teachingProjection: fixtures.today.beforeResponses,
+      teachingProjection: { ...fixtures.today.beforeResponses, studySessionId: 'sess_fresh_low_rev' as never },
       initialApplicationGrant: null,
       flowCommands: { commitFormativeResponse: commitSecondSession },
     })
@@ -1816,14 +1823,21 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
       },
     }
 
-    // 1. Live /app/learn/today mode (no :teaching-projection prop): submit seals session, refreshProjection drops queryContent to null (as useTeachingQuery.refresh() and post-completion getSessionContent do), and player MUST stay mounted and finish scoring!
+    // 1. Live /app/learn/today mode (no :teaching-projection prop): submit seals session, refreshProjection drops queryContent to settled null (as post-completion getSessionContent does), and player MUST stay mounted and finish scoring!
+    queryPending.value = false
+    queryStatus.value = 'success'
     queryContent.value = {
       revision: 1,
       blocks: [],
       teachingProjection: withTeachBack,
     }
     refreshQueryMock.mockImplementation(async () => {
+      queryPending.value = true
+      queryStatus.value = 'pending'
       queryContent.value = null
+      await Promise.resolve()
+      queryPending.value = false
+      queryStatus.value = 'success'
     })
     const submitFinalBundle = vi.fn().mockResolvedValue({
       kind: 'accepted',
@@ -1872,8 +1886,10 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     expect(liveWrapper.get('[data-testid="learn-session-score-status"]').attributes('data-score-state')).toBe('scored')
     liveWrapper.unmount()
 
-    // 2. Live contentQuery update overrides a stale initial :teaching-projection prop, and survives a transient queryContent = null refresh without regressing to the stale prop!
+    // 2. Live contentQuery update overrides a stale initial :teaching-projection prop, and survives a pending refresh without regressing to the stale prop!
     queryContent.value = null
+    queryPending.value = false
+    queryStatus.value = 'idle'
     const overrideWrapper = await mountSuspended(TodaySession, {
       props: {
         candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
@@ -1887,6 +1903,8 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     // Live query pushes updated projection with retrieval guide released
     const afterRetrieval = fixtures.today.afterRetrievalAccepted
     if (afterRetrieval.status !== 'available') throw new Error('Expected available')
+    queryStatus.value = 'success'
+    queryPending.value = false
     queryContent.value = {
       revision: 1,
       blocks: [],
@@ -1898,7 +1916,9 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     await flushPromises()
     expect(overrideWrapper.get('[data-testid="learn-session-retrieval-guide"]').exists()).toBe(true)
 
-    // Transient refresh clears queryContent to null -> retains live afterRetrieval (no unmount, no regression to stale beforeResponses prop!)
+    // In-flight refresh clears queryContent to null while pending -> retains live afterRetrieval (no unmount, no regression to stale beforeResponses prop!)
+    queryPending.value = true
+    queryStatus.value = 'pending'
     queryContent.value = null
     await flushPromises()
     expect(overrideWrapper.get('[data-testid="learn-session-retrieval-guide"]').exists()).toBe(true)
@@ -2218,5 +2238,216 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     resolveDeferredStart({ sessionContentRevision: 1 })
     await flushPromises()
     expect(startedEvents).toHaveLength(0)
+  })
+
+  it('Stage A Round 2 P1: fails closed on raw blocked/unavailable envelopes, active settled null, non-playable candidate.status, parent prop revocation, and cross-session prop lag while preserving completed Submitted view', async () => {
+    // 1. Raw { status: 'blocked' } and { status: 'unavailable' } envelopes clear BOTH retained query projection AND stale prop projection immediately!
+    for (const rawEnvelope of [
+      { status: 'blocked', code: 'prerequisite_required', blocks: [] },
+      { status: 'unavailable', reasonCode: 'evidence_unavailable' },
+    ]) {
+      queryStatus.value = 'success'
+      queryPending.value = false
+      queryContent.value = {
+        revision: 1,
+        blocks: [],
+        teachingProjection: fixtures.today.beforeResponses,
+      }
+      const envWrapper = await mountSuspended(TodaySession, {
+        props: {
+          candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+          teachingProjection: fixtures.today.beforeResponses,
+        },
+        attachTo: document.body,
+      })
+      await flushPromises()
+      expect(envWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(true)
+
+      queryContent.value = rawEnvelope
+      await flushPromises()
+      expect(envWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+      envWrapper.unmount()
+    }
+
+    // 2. Settled null from contentQuery while active (in_progress) clears BOTH retained query projection AND stale prop;
+    //    when candidate.status === 'completed', settled null preserves the Submitted view (unless hard-revoked)!
+    queryStatus.value = 'success'
+    queryPending.value = false
+    queryContent.value = {
+      revision: 1,
+      blocks: [],
+      teachingProjection: fixtures.today.beforeResponses,
+    }
+    const activeNullWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+        teachingProjection: fixtures.today.beforeResponses,
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(activeNullWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(true)
+
+    // In-flight refresh keeps mounted
+    queryPending.value = true
+    queryStatus.value = 'pending'
+    queryContent.value = null
+    await flushPromises()
+    expect(activeNullWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(true)
+
+    // Settled null on active session fails closed immediately (no stale retained or prop surfaces!)
+    queryPending.value = false
+    queryStatus.value = 'success'
+    queryContent.value = null
+    await flushPromises()
+    expect(activeNullWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+    activeNullWrapper.unmount()
+
+    // Completed session preserves Submitted view across settled null, then fails closed if hard-revoked via raw blocked/archived
+    queryStatus.value = 'success'
+    queryPending.value = false
+    queryContent.value = {
+      revision: 1,
+      blocks: [],
+      teachingProjection: fixtures.today.afterAllGuidesReleased,
+    }
+    const completedWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'completed', sessionRevision: 4 },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(completedWrapper.get('[data-testid="learn-session-submitted"]').exists()).toBe(true)
+
+    queryPending.value = false
+    queryStatus.value = 'success'
+    queryContent.value = null
+    await flushPromises()
+    expect(completedWrapper.get('[data-testid="learn-session-submitted"]').exists()).toBe(true)
+
+    // Hard revocation via raw blocked overrides even completed state
+    queryContent.value = { status: 'blocked', code: 'evidence_purged', blocks: [] }
+    await flushPromises()
+    expect(completedWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+    completedWrapper.unmount()
+
+    // 3a. candidate.status changing to 'blocked' or 'archived' clears retained projection immediately
+    for (const nonPlayableStatus of ['blocked', 'archived'] as const) {
+      queryStatus.value = 'success'
+      queryPending.value = false
+      queryContent.value = {
+        revision: 1,
+        blocks: [],
+        teachingProjection: fixtures.today.beforeResponses,
+      }
+      const statusWrapper = await mountSuspended(TodaySession, {
+        props: {
+          candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+        },
+        attachTo: document.body,
+      })
+      await flushPromises()
+      expect(statusWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(true)
+
+      await statusWrapper.setProps({
+        candidate: { ...candidate, status: nonPlayableStatus, sessionRevision: 3 },
+      })
+      await flushPromises()
+      expect(statusWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+      statusWrapper.unmount()
+    }
+
+    // 3b. Parent revoking :teaching-projection back to null while !started & queryTodayProjection is null clears player immediately
+    queryContent.value = null
+    queryPending.value = false
+    queryStatus.value = 'idle'
+    const propRevokeWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'ready', sessionRevision: 1 },
+        teachingProjection: fixtures.today.beforeResponses,
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(propRevokeWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(true)
+
+    await propRevokeWrapper.setProps({ teachingProjection: null })
+    await flushPromises()
+    expect(propRevokeWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+    propRevokeWrapper.unmount()
+
+    // 4. Cross-session :teaching-projection prop lag rejected by studySessionId guard
+    queryContent.value = null
+    queryPending.value = false
+    queryStatus.value = 'idle'
+    const lagWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+        teachingProjection: fixtures.today.beforeResponses,
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(lagWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(true)
+
+    // Switch candidate.studySessionId WITHOUT updating :teaching-projection prop (still stamped with old sessionId!)
+    await lagWrapper.setProps({
+      candidate: { ...candidate, studySessionId: 'sess_new_lag_target_02', status: 'in_progress', sessionRevision: 1 },
+    })
+    await flushPromises()
+    expect(lagWrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+    lagWrapper.unmount()
+  })
+
+  it('Stage A Round 2 P3: preserves purged/unavailable bodyAvailability when deliverFormativeFeedback retries after reload recovery', async () => {
+    for (const availability of ['purged', 'unavailable'] as const) {
+      acceptResponseMutation.mockReset()
+      deliverFormativeFeedbackMutation.mockReset().mockResolvedValueOnce({
+        status: 'granted',
+        replayed: false,
+        receipt: { deliveryExposureId: `exp_fb_recover_${availability}` },
+      })
+      convexQueryMock.mockImplementation(async (ref: unknown, args: { target?: { responseSlotId?: string } }) => {
+        const name = getFunctionName(ref as never) ?? ''
+        if (name.includes('getResponseState') && args?.target?.responseSlotId === FIXTURE_IDS.retrievalSlotId) {
+          return {
+            version: 'learn-v2.public-api.v1',
+            status: 'available',
+            target: { responseSlotId: FIXTURE_IDS.retrievalSlotId },
+            revision: 2,
+            state: 'accepted',
+            work: {
+              submissionId: FIXTURE_IDS.retrievalSubmissionId,
+              acceptedAt: 1_800_000_010_000,
+              body: { bodyAvailability: availability },
+            },
+          }
+        }
+        return { status: 'unavailable', reasonCode: 'not_found' }
+      })
+
+      const wrapper = await mountSuspended(TodaySession, {
+        props: {
+          candidate: { ...candidate, status: 'in_progress', sessionRevision: 2 },
+          teachingProjection: fixtures.today.beforeResponses,
+        },
+        attachTo: document.body,
+      })
+      await flushPromises()
+
+      expect(wrapper.get('[data-testid="learn-session-retrieval-input"]').attributes('readonly')).toBeDefined()
+      expect(wrapper.get('[data-testid="learn-session-retrieval-commit"]').text()).toContain('Load guide again')
+
+      await wrapper.get('[data-testid="learn-session-retrieval-commit"]').trigger('click')
+      await flushPromises()
+
+      expect(acceptResponseMutation).not.toHaveBeenCalled()
+      expect(deliverFormativeFeedbackMutation).toHaveBeenCalledTimes(1)
+      const savedFigure = wrapper.get('[data-testid="learn-session-retrieval-saved"]')
+      expect(savedFigure.find('blockquote').exists()).toBe(false)
+      expect(savedFigure.text()).toContain('Your saved answer isn’t available to display right now.')
+      wrapper.unmount()
+    }
   })
 })

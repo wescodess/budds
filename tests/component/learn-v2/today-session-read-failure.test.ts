@@ -190,4 +190,31 @@ describe('LearnV2TodaySession with responses on', () => {
     expect(wrapper.get('[data-testid="learn-v2-content-paused"]').text()).toContain(pausedHeadline)
     wrapper.unmount()
   })
+
+  it('Stage A Round 2 P1: clears retained Phase D teachingProjection when real useTeachingQuery settles to null on an active session', async () => {
+    const fixtures = buildAllTeachingApiFixtures()
+    content.data.value = {
+      revision: 1,
+      blocks: [],
+      teachingProjection: fixtures.today.beforeResponses,
+    }
+    const Comp = await import(path)
+    const wrapper = await mountSuspended(Comp.default, {
+      props: {
+        candidate: {
+          ...candidate,
+          studySessionId: FIXTURE_IDS.studySessionId,
+          status: 'in_progress',
+          sessionRevision: 2,
+        },
+      },
+    })
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(true))
+
+    // Settled null from server (e.g. evidence purged, folder deleted, void archived, invalid continuation) must fail closed immediately
+    content.data.value = null
+    await flushPromises()
+    expect(wrapper.find('[data-testid="learn-session-flow"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
 })
