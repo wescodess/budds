@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
+import { readdirSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
@@ -449,6 +450,151 @@ test('a relaxed folders:getFolder golden fails both the exact cost check and the
     .toThrow('convex:folders:getFolder')
 })
 
+const ISOLATED_CONVEX_ONLY_DEPS = Object.freeze({
+  'ts-fsrs': '6.0.0',
+} as const)
+
+const ISOLATED_CONVEX_ONLY_LOCKFILE_PACKAGES = new Set([
+  'ts-fsrs@6.0.0',
+  "'@open-spaced-repetition/srs-kit@1.0.0'",
+])
+
+const ISOLATED_CONVEX_ONLY_PACKAGE_PATTERNS = [
+  /\bts-fsrs\b/,
+  /@open-spaced-repetition\/srs-kit/,
+] as const
+
+function listFilesRecursive(dir: string): string[] {
+  const results: string[] = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) results.push(...listFilesRecursive(full))
+    else if (entry.isFile()) results.push(full)
+  }
+  return results
+}
+
+function stripIsolatedLockfileEntries(lockfile: string): string {
+  const lines = lockfile.split('\n')
+  const out: string[] = []
+  let section = ''
+  let inRootImporter = false
+  let inRootDeps = false
+  let index = 0
+
+  while (index < lines.length) {
+    const line = lines[index]!
+    if (/^[a-zA-Z0-9_-]+:$/.test(line)) {
+      section = line.slice(0, -1)
+      inRootImporter = false
+      inRootDeps = false
+      out.push(line)
+      index++
+      continue
+    }
+
+    if (section === 'importers') {
+      if (/^ {2}[^ ]/.test(line)) {
+        inRootImporter = line === '  .:'
+        inRootDeps = false
+      } else if (inRootImporter && /^ {4}[^ ]/.test(line)) {
+        inRootDeps = line === '    dependencies:'
+      } else if (inRootImporter && inRootDeps && line === '      ts-fsrs:') {
+        if (lines[index + 1] !== '        specifier: 6.0.0' || lines[index + 2] !== '        version: 6.0.0') {
+          throw new Error(`Unexpected ts-fsrs importer block in pnpm-lock.yaml at line ${index + 1}`)
+        }
+        index += 3
+        continue
+      }
+    } else if (section === 'packages' && /^ {2}[^ ]/.test(line)) {
+      const pkgKey = line.trim().replace(/:$/, '')
+      if (ISOLATED_CONVEX_ONLY_LOCKFILE_PACKAGES.has(pkgKey)) {
+        index++
+        while (index < lines.length && lines[index] !== '' && /^ {4}/.test(lines[index]!)) {
+          if (lines[index]!.includes('peerDependencies') || lines[index]!.includes('optionalDependencies')) {
+            throw new Error(`Unexpected peer/optional dependency metadata on ${pkgKey} at line ${index + 1}`)
+          }
+          index++
+        }
+        if (lines[index] === '') index++
+        continue
+      }
+    } else if (section === 'snapshots' && /^ {2}[^ ]/.test(line)) {
+      if (line === "  '@open-spaced-repetition/srs-kit@1.0.0': {}") {
+        index++
+        if (lines[index] === '') index++
+        continue
+      }
+      if (line === '  ts-fsrs@6.0.0:') {
+        if (
+          lines[index + 1] !== '    dependencies:'
+          || lines[index + 2] !== "      '@open-spaced-repetition/srs-kit': 1.0.0"
+        ) {
+          throw new Error(`Unexpected ts-fsrs@6.0.0 snapshot dependencies in pnpm-lock.yaml at line ${index + 1}`)
+        }
+        index += 3
+        if (lines[index] === '') index++
+        continue
+      }
+    }
+
+    out.push(line)
+    index++
+  }
+
+  return out.join('\n')
+}
+
+function assertFrameworkHandlersUnaffected(cwd: string, route: string): void {
+  expect(
+    execFileSync(
+      'git',
+      ['diff', '--name-only', ORDINARY_PARITY_DEV, '--', 'nuxt.config.ts', 'server/plugins', 'server/middleware'],
+      { cwd, encoding: 'utf8' },
+    ),
+    route,
+  ).toBe('')
+
+  const baselinePkg = JSON.parse(
+    execFileSync('git', ['show', `${ORDINARY_PARITY_DEV}:package.json`], { cwd, encoding: 'utf8' }),
+  ) as Record<string, unknown> & { dependencies: Record<string, string> }
+  const currentPkg = JSON.parse(
+    readFileSync(join(cwd, 'package.json'), 'utf8'),
+  ) as Record<string, unknown> & { dependencies: Record<string, string> }
+
+  for (const [pkg, expectedVersion] of Object.entries(ISOLATED_CONVEX_ONLY_DEPS)) {
+    expect(Object.hasOwn(baselinePkg.dependencies, pkg), `${route}: baseline must not contain ${pkg}`).toBe(false)
+    if (Object.hasOwn(currentPkg.dependencies, pkg)) {
+      expect(currentPkg.dependencies[pkg], `${route}: ${pkg} version pin`).toBe(expectedVersion)
+    }
+  }
+  const strippedDependencies = Object.fromEntries(
+    Object.entries(currentPkg.dependencies).filter(([pkg]) => !Object.hasOwn(ISOLATED_CONVEX_ONLY_DEPS, pkg)),
+  )
+  expect({ ...currentPkg, dependencies: strippedDependencies }, `${route}: package.json`).toStrictEqual(baselinePkg)
+
+  const baselineLock = execFileSync('git', ['show', `${ORDINARY_PARITY_DEV}:pnpm-lock.yaml`], { cwd, encoding: 'utf8' })
+  const currentLock = readFileSync(join(cwd, 'pnpm-lock.yaml'), 'utf8')
+  expect(stripIsolatedLockfileEntries(currentLock), `${route}: pnpm-lock.yaml`).toBe(baselineLock)
+
+  const selfTestPath = fileURLToPath(import.meta.url)
+  const runtimeFiles = [
+    join(cwd, 'nuxt.config.ts'),
+    ...listFilesRecursive(join(cwd, 'server')),
+    ...listFilesRecursive(join(cwd, 'app')),
+  ].filter(file => file !== selfTestPath)
+
+  for (const file of runtimeFiles) {
+    const content = readFileSync(file, 'utf8')
+    for (const pattern of ISOLATED_CONVEX_ONLY_PACKAGE_PATTERNS) {
+      expect(
+        pattern.test(content),
+        `${route}: isolated Convex-only dependency must not be referenced in ${relative(cwd, file)}`,
+      ).toBe(false)
+    }
+  }
+}
+
 test('the idle-pilot comparison accounts for mounted HTTP routes', { timeout: 60_000 }, async () => {
   const { loadNuxt } = await import('nuxt')
   vi.stubEnv('CONVEX_URL', 'https://parity.example')
@@ -480,8 +626,7 @@ test('the idle-pilot comparison accounts for mounted HTTP routes', { timeout: 60
       const handler = routes.get(route)!
       const resolved = handler.split('/node_modules/').at(-1)!
       if (resolved === frameworkHandlers[route]) {
-        expect(execFileSync('git', ['diff', '--name-only', ORDINARY_PARITY_DEV, '--', 'nuxt.config.ts', 'package.json',
-          'pnpm-lock.yaml', 'server/plugins', 'server/middleware'], { cwd, encoding: 'utf8' }), route).toBe('')
+        assertFrameworkHandlersUnaffected(cwd, route)
       } else {
         const path = relative(cwd, handler)
         if (!path.startsWith('server/')) throw new Error(`Unresolved mounted handler for ${route}: ${path}`)
