@@ -5,6 +5,7 @@ import { v } from 'convex/values'
 import { expect, test, vi } from 'vitest'
 import { mutation, query } from '../../convex/_generated/server'
 import { LEARN_HELP_ADMISSION_VERSION } from '../../convex/lib/learnV2HelpContract'
+import { LEARN_CONCEPT_MAPPING_POLICY_VERSION } from '../../shared/learn-concept-identity'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../../shared/learn-v2-measurement-report'
 import schema from '../../convex/schema'
 import {
@@ -74,7 +75,26 @@ const untouchedDevDisabledCases: Readonly<Record<string, Sample>> = Object.fromE
   }]),
 )
 
+const conceptIdentityDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    version: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+    status: 'disabled',
+    reasonCodes: ['disabled'],
+  },
+}
+
 const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
+  'learnConcepts:approveConceptMapping': conceptIdentityDisabledOutcome,
+  'learnConcepts:correctConceptMapping': conceptIdentityDisabledOutcome,
+  'learnConcepts:createConcept': conceptIdentityDisabledOutcome,
+  'learnConcepts:disputeConceptMapping': conceptIdentityDisabledOutcome,
+  'learnConcepts:getConceptMappingsForSubject': conceptIdentityDisabledOutcome,
+  'learnConcepts:listOwnerConcepts': conceptIdentityDisabledOutcome,
+  'learnConcepts:proposeConceptMapping': conceptIdentityDisabledOutcome,
+  'learnConcepts:rejectConceptMapping': conceptIdentityDisabledOutcome,
+  'learnConcepts:renameConcept': conceptIdentityDisabledOutcome,
+  'learnConcepts:revokeConceptMapping': conceptIdentityDisabledOutcome,
   'learnV2Assistance:authorizeFileChat': { status: 'error', value: 'Teaching input is unavailable' },
   'learnV2Mastery:deliverOpportunityAssistance': { status: 'ok', value: { status: 'unavailable', version: 'learn-v2.assistance-delivery.v1', reasonCode: 'phase_d_progression_disabled' } },
   'learnV2Mastery:getIndependentApplicationPrompt': { status: 'ok', value: { status: 'unavailable', studySessionId: expect.any(String), reasonCode: 'phase_d_progression_disabled' } },

@@ -325,6 +325,14 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnConcepts.getConceptMappingsForSubject",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnConcepts.listOwnerConcepts",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnProfile.getProfile",
     "handling": "summary_or_own_work"
   },

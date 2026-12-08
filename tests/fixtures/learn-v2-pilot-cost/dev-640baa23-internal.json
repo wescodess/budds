@@ -910,6 +910,17 @@
     "rows": 0,
     "writes": 0
   },
+  "learnConcepts:approveConceptMapping": null,
+  "learnConcepts:correctConceptMapping": null,
+  "learnConcepts:createConcept": null,
+  "learnConcepts:disputeConceptMapping": null,
+  "learnConcepts:drainMappingInvalidationBatch": null,
+  "learnConcepts:getConceptMappingsForSubject": null,
+  "learnConcepts:listOwnerConcepts": null,
+  "learnConcepts:proposeConceptMapping": null,
+  "learnConcepts:rejectConceptMapping": null,
+  "learnConcepts:renameConcept": null,
+  "learnConcepts:revokeConceptMapping": null,
   "learnV2Access:recordTodayDeliveryCoverage": {
     "status": "ok",
     "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",

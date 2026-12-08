@@ -449,6 +449,19 @@ learnAdaptiveRouting
   decideNextActivity [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
   replayDecision [shared guard]: decisionId -> learnActivityDecisions
 
+learnConcepts
+  approveConceptMapping [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, capabilityContract.criterionKeys -> identifier or key, contributionId -> learningThreadContributions, coveredCriterionKeys -> identifier or key, idempotencyKey -> identifier or key, learningVoidId -> learningVoids, mappingId -> learnConceptMappings, objectiveId -> learnObjectives, subjectKey -> identifier or key, submissionId -> learnResponses, threadId -> learningThreads
+  correctConceptMapping [shared guard]: idempotencyKey -> identifier or key, mappingId -> learnConceptMappings, replacements.capabilityContract.criterionKeys -> identifier or key, replacements.coveredCriterionKeys -> identifier or key
+  createConcept [shared guard]: initialCapability.criterionKeys -> identifier or key, learningVoidId -> learningVoids
+  disputeConceptMapping [shared guard]: idempotencyKey -> identifier or key, mappingId -> learnConceptMappings
+  drainMappingInvalidationBatch [shared guard]: mappingId -> learnConceptMappings, pendingBriefDepSnapshotIds -> learnLearnerBriefSnapshots, userId -> identifier or key
+  getConceptMappingsForSubject [shared guard]: subjectKey -> identifier or key
+  listOwnerConcepts [shared guard]
+  proposeConceptMapping [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, capabilityContract.criterionKeys -> identifier or key, contributionId -> learningThreadContributions, coveredCriterionKeys -> identifier or key, idempotencyKey -> identifier or key, learningVoidId -> learningVoids, objectiveId -> learnObjectives, subjectKey -> identifier or key, submissionId -> learnResponses, threadId -> learningThreads
+  rejectConceptMapping [shared guard]: idempotencyKey -> identifier or key, mappingId -> learnConceptMappings
+  renameConcept [shared guard]
+  revokeConceptMapping [shared guard]: idempotencyKey -> identifier or key, mappingId -> learnConceptMappings
+
 learnProfile
   getProfile [shared guard]
   setTimezone [shared guard]
