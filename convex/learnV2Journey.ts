@@ -1,5 +1,5 @@
 import { makeFunctionReference } from 'convex/server'
-import { inspectFolderAncestry } from './lib/folderAncestry'
+import { getLiveFolder, inspectFolderAncestry } from './lib/folderAncestry'
 import { getLearnSession, legacyLearnSessionReads } from './lib/learnV2SessionStates'
 import { LearnBlueprintAuthorityError, LearnTeachingScopeError } from '../shared/learn-v2-errors'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
@@ -487,7 +487,39 @@ export const getSessionCandidate = query({
         learningVoid: owned.row,
       })
     if (phaseDEnabled && !isMeasurementOnlySession(session) && !pendingMeasurementCheck) {
-      if (session.status === 'ready') {
+      const isTeachingOnlyPhaseDV2 = Boolean(
+        contentIsPinned
+        && content
+        && content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
+        && content.teachingAvailability === 'teaching_only_t1_t2',
+      )
+      if (isTeachingOnlyPhaseDV2 && content) {
+        const studyPlan = await ctx.db.get(plan.studyPlanId)
+        if (
+          !studyPlan
+          || studyPlan.userId !== userId
+          || owned.row.status === 'archived'
+          || owned.row.status === 'failed'
+          || !await getLiveFolder(ctx, userId, owned.row.folderId)
+          || !await readLearnSessionPlanAuthority(ctx, userId, session, plan, studyPlan)
+        ) {
+          exposeContent = false
+        }
+        else if (session.status === 'ready') {
+          const prereq = await readSessionPrerequisiteReadiness(ctx, userId, {
+            studySessionId: session._id,
+            learningVoidId: owned.row._id,
+            blueprintRevisionId: blueprint._id,
+            primaryObjectiveId: objective._id,
+            expectedTeachingExecutionRef: session.teachingExecutionRef,
+          })
+          if (prereq.readiness.status !== 'ready') {
+            exposeContent = false
+            readinessBlock = prereq.readiness
+          }
+        }
+      }
+      else if (session.status === 'ready') {
         if (contentIsPinned && content) {
           const studyPlan = await ctx.db.get(plan.studyPlanId)
           if (!studyPlan || studyPlan.userId !== userId) return null

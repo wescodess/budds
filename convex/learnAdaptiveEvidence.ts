@@ -21,11 +21,14 @@ import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { observeRootTeachingAccount } from './lib/learnV2TeachingExecution'
 import { isProspectivePhaseDSession } from './lib/learnV2ApplicationAuthority'
+import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../shared/learn-v2-session-content'
+import { getLiveFolder } from './lib/folderAncestry'
 import { readLearnSessionPlanAuthority } from './lib/learnV2FixedChecks'
 import {
   evaluateSessionAdmissionForOwner,
   isAdmittedSessionContinuationValid,
   isMeasurementOnlySession,
+  readSessionPrerequisiteReadiness,
 } from './lib/learnV2PrerequisiteReadiness'
 import { getLearnSession } from './lib/learnV2SessionStates'
 import {
@@ -94,30 +97,45 @@ async function readActivityEvidence(
     }
   }
 
+  const blockedResult = (integrityState: AdaptiveEvidenceIntegrityState = 'unavailable') => ({
+    kind: 'factual' as const,
+    activityId: activity.activityId,
+    eligibility: historical ? 'historical' as const : 'blocked' as const,
+    readOnly: historical,
+    integrityState,
+    claims: [],
+  })
+
+  if (!await canReadActivityTeaching(ctx, thread, activity)) {
+    return blockedResult('unavailable')
+  }
+
+  const preloadedContent = activity.sessionContentId
+    ? await ctx.db.get(activity.sessionContentId)
+    : null
+  const isProspectiveContent = preloadedContent !== null && (
+    preloadedContent.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
+    || preloadedContent.teachingAvailability !== undefined
+    || preloadedContent.assessmentEligibility !== undefined
+    || preloadedContent.teachingExecutionRef !== undefined
+  )
   const shouldCheckPhaseD = Boolean(
     activity.sessionContentId
     && (
       runtimeActive
       || activity.teachingExecutionRef !== undefined
       || activity.generationInputs.generatorVersion === 'learn-v2.session-content-generator.v2'
+      || isProspectiveContent
     ),
   )
   if (shouldCheckPhaseD && activity.sessionContentId) {
-    const content = await ctx.db.get(activity.sessionContentId)
+    const content = preloadedContent
     const session = content && content.userId === userId ? await getLearnSession(ctx, content.studySessionId) : null
     if (content && session && session.userId === userId && isProspectivePhaseDSession(session, content)) {
-      const blockedResult = (integrityState: AdaptiveEvidenceIntegrityState = 'unavailable') => ({
-        kind: 'factual' as const,
-        activityId: activity.activityId,
-        eligibility: historical ? 'historical' as const : 'blocked' as const,
-        readOnly: historical,
-        integrityState,
-        claims: [],
-      })
       if (shouldFailClosedOnPhaseDRecord(owner, 'canvas', session, content) || !owner) {
         return blockedResult('unavailable')
       }
-      if (thread.lifecycle === 'paused' || !await canReadActivityTeaching(ctx, thread, activity)) {
+      if (thread.lifecycle === 'paused') {
         return blockedResult('unavailable')
       }
       if (sourceState !== 'ready') {
@@ -179,8 +197,34 @@ async function readActivityEvidence(
       ) {
         return blockedResult('unavailable')
       }
+      const isTeachingOnlyPhaseD = content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
+        && content.teachingAvailability === 'teaching_only_t1_t2'
       if (!isMeasurementOnlySession(session)) {
-        if (session.status === 'ready') {
+        if (isTeachingOnlyPhaseD) {
+          if (
+            learningVoid.status === 'archived'
+            || learningVoid.status === 'failed'
+            || !await getLiveFolder(ctx, userId, learningVoid.folderId)
+          ) {
+            return blockedResult('unavailable')
+          }
+          if (session.status === 'ready') {
+            const prereq = await readSessionPrerequisiteReadiness(ctx, userId, {
+              studySessionId: session._id,
+              learningVoidId: learningVoid._id,
+              blueprintRevisionId: blueprint._id,
+              primaryObjectiveId: objective._id,
+              expectedTeachingExecutionRef: session.teachingExecutionRef,
+            })
+            if (prereq.readiness.status !== 'ready') {
+              return blockedResult('unavailable')
+            }
+          }
+          else if (session.status !== 'in_progress' && session.status !== 'completed') {
+            return blockedResult('unavailable')
+          }
+        }
+        else if (session.status === 'ready') {
           const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
             flow: 'canvas',
             learningVoid,
@@ -246,6 +290,7 @@ async function readActivityEvidence(
         primaryObjectiveId: session.primaryObjectiveId,
         releasedClaimOrders,
         surfaceRolesByOrder,
+        preloadedSessionContent: content,
       })
       const statusAllowsEligibility = !['blocked', 'ended', 'replaced'].includes(activity.status)
       return {
@@ -280,11 +325,6 @@ async function readActivityEvidence(
     }
   }
 
-  if (!await canReadActivityTeaching(ctx, thread, activity)) return {
-    kind: 'factual' as const, activityId: activity.activityId, eligibility: historical ? 'historical' as const : 'blocked' as const,
-    readOnly: historical, integrityState: 'unavailable' as const, claims: [],
-  }
-
   if (!activity.sessionContentId
     || activity.generationInputs.sessionContentRevision === null
     || activity.evidenceReferences.length < 1
@@ -305,6 +345,7 @@ async function readActivityEvidence(
     sessionContentId: activity.sessionContentId,
     sessionContentRevision: activity.generationInputs.sessionContentRevision,
     evidenceReferences: activity.evidenceReferences,
+    preloadedSessionContent: preloadedContent,
   })
   const statusAllowsEligibility = !['blocked', 'ended', 'replaced'].includes(activity.status)
   if (sourceState !== 'ready') {

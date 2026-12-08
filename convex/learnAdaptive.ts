@@ -4,7 +4,7 @@ import { readLearnSessionAssessment, releaseLearnPlanPin } from './lib/learnV2Pl
 import { getLiveFolder } from './lib/folderAncestry'
 import { resolveStoredMeasurementWork } from './lib/learnV2StoredWork'
 import { matchesLearnCanvasActivity } from './lib/learnV2CanvasBinding'
-import { readLearnActiveWorkPlan } from './lib/learnV2FixedChecks'
+import { readLearnActiveWorkPlan, readLearnSessionPlanAuthority } from './lib/learnV2FixedChecks'
 import { getLearnSession } from './lib/learnV2SessionStates'
 import { isLearnReadIncomplete, learnReadContext } from './lib/learnV2AuthorityReads'
 import { recordTodayDeliveryInterruption } from './lib/learnV2TodayAdmission'
@@ -46,7 +46,9 @@ import {
   isAdmittedSessionContinuationValid,
   isMeasurementOnlyPurpose,
   isMeasurementOnlySession,
+  readSessionPrerequisiteReadiness,
 } from './lib/learnV2PrerequisiteReadiness'
+import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../shared/learn-v2-session-content'
 import { isProspectivePhaseDSession } from './lib/learnV2ApplicationAuthority'
 import {
   isPhaseDTeachingRuntimeActive,
@@ -1037,17 +1039,30 @@ const HISTORY_LIMIT = 8
 
 const lifecycleArgs = { threadId: v.id('learningThreads'), expectedRevision: v.number(), idempotencyKey: v.string() }
 
-async function requireLifecycleAnchor(ctx: MutationCtx, thread: Doc<'learningThreads'>, userId: string) {
-  if (thread.authorityKind !== 'v2_mission') return
+const KNOWN_LEGACY_V1_GENERATOR_VERSIONS = new Set([
+  'learn-v2.session-content.v1',
+  'learn-v2.canvas-preparation.v1',
+  'learn-v2.delayed-delivery.v1',
+  'learn-v2.validated-item.v1',
+  'synthetic.teaching.v1',
+  'fixture.generation.v1',
+])
+
+async function requireLifecycleAnchorWithVoid(ctx: MutationCtx, thread: Doc<'learningThreads'>, userId: string) {
+  if (thread.authorityKind !== 'v2_mission') return { learningVoid: undefined, activity: undefined }
   const learningVoid = thread.learningVoidId && await ctx.db.get(thread.learningVoidId)
   if (!learningVoid || learningVoid.userId !== userId) throw new Error('Thread mission anchor is unavailable')
-  if (!thread.currentActivityId) return
+  if (!thread.currentActivityId) return { learningVoid, activity: undefined }
   const activity = await ctx.db.get(thread.currentActivityId)
   if (!activity || activity.userId !== userId || activity.threadId !== thread._id
     || activity.activityClass === 'factual' && activity.learningVoidId !== learningVoid._id) {
     throw new Error('Thread mission anchor is unavailable')
   }
-  return activity
+  return { learningVoid, activity }
+}
+
+async function requireLifecycleAnchor(ctx: MutationCtx, thread: Doc<'learningThreads'>, userId: string) {
+  return (await requireLifecycleAnchorWithVoid(ctx, thread, userId)).activity
 }
 
 class CanvasLifecycleVerificationIncomplete extends Error {}
@@ -1062,6 +1077,9 @@ async function canvasLifecycleBinding(ctx: MutationCtx, thread: Doc<'learningThr
     const content = await ctx.db.get(activity.sessionContentId)
     const session = content?.userId === thread.userId ? await getLearnSession(ctx, content.studySessionId) : null
     const owned = session?.userId === thread.userId ? session : null
+    if (resume && !isPhaseDTeachingRuntimeActive() && content && owned && isProspectivePhaseDSession(owned, content)) {
+      throw new AdaptiveCommandRejection('blocked', 'phase_d_teaching_disabled', 'Thread is not available to resume')
+    }
     const opportunity = owned && await readLearnSessionAssessment(ctx, owned)
     const pins = opportunity?.contextPins
     const bound = opportunity && pins?.canvas && matchesLearnCanvasActivity(opportunity, thread.userId, pins, thread, activity)
@@ -1127,19 +1145,36 @@ export const resumeThread = mutation({
   handler: async (ctx, args) => await withCanvasLifecycleVerification(() => executeAdaptiveThreadCommand(ctx, {
     ...args, commandName: 'resumeThread', payload: {}, returnBlockedWhenDeleting: true,
     apply: async (commandCtx, thread, userId) => {
-      const activity = await requireLifecycleAnchor(commandCtx, thread, userId)
+      const { learningVoid, activity } = await requireLifecycleAnchorWithVoid(commandCtx, thread, userId)
       if (thread.lifecycle !== 'paused' || !thread.lifecycleBeforePause) {
         throw new AdaptiveCommandRejection('blocked', 'lifecycle_unavailable', 'Thread is not available to resume')
       }
-      if (
-        !isPhaseDTeachingRuntimeActive()
-        && activity
-        && (
+      if (!isPhaseDTeachingRuntimeActive() && activity?.activityClass === 'factual') {
+        if (
           activity.teachingExecutionRef !== undefined
-          || activity.generationInputs.generatorVersion === 'learn-v2.session-content-generator.v2'
+          || thread.teachingExecutionRef !== undefined
+          || learningVoid?.teachingExecutionRef !== undefined
+        ) {
+          throw new AdaptiveCommandRejection('blocked', 'phase_d_teaching_disabled', 'Thread is not available to resume')
+        }
+        const shouldInspectProspectivePhaseD = Boolean(
+          activity.sessionContentId
+          && (
+            learningVoid?.hasProgressionRecords === true
+            || learningVoid?.replacementGuardRevision !== undefined
+            || activity.evidenceReferences.length === 0
+            || !KNOWN_LEGACY_V1_GENERATOR_VERSIONS.has(activity.generationInputs.generatorVersion ?? '')
+          ),
         )
-      ) {
-        throw new AdaptiveCommandRejection('blocked', 'phase_d_teaching_disabled', 'Thread is not available to resume')
+        if (shouldInspectProspectivePhaseD && activity.sessionContentId) {
+          const content = await commandCtx.db.get(activity.sessionContentId)
+          const session = content && content.userId === userId
+            ? await getLearnSession(commandCtx, content.studySessionId)
+            : null
+          if (content && session && session.userId === userId && isProspectivePhaseDSession(session, content)) {
+            throw new AdaptiveCommandRejection('blocked', 'phase_d_teaching_disabled', 'Thread is not available to resume')
+          }
+        }
       }
       const lifecycle = thread.lifecycleBeforePause
       const changedAt = Date.now()
@@ -1244,6 +1279,62 @@ export const resumeThread = mutation({
       || plan.userId !== userId || stablePlan.userId !== userId
       || learningVoid.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
     ) {
+      return {
+        kind: 'blocked' as const,
+        code: 'evidence_unavailable',
+        message: 'Thread is not available to resume',
+        retryable: false,
+      }
+    }
+    const isTeachingOnlyPhaseD = content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
+      && content.teachingAvailability === 'teaching_only_t1_t2'
+    if (isTeachingOnlyPhaseD) {
+      const planAuthority = await readLearnSessionPlanAuthority(ctx, userId, session, plan, stablePlan)
+      if (
+        !planAuthority
+        || learningVoid.status === 'archived'
+        || learningVoid.status === 'failed'
+        || !await getLiveFolder(ctx, userId, learningVoid.folderId)
+        || blueprint.status !== 'accepted'
+        || plan.blueprintRecordRevision !== blueprint.recordRevision
+        || learningVoid.activeBlueprintRevisionId !== blueprint._id
+        || content.status !== 'published'
+        || content.studyPlanRevisionId !== plan._id
+        || content.blueprintRevisionId !== blueprint._id
+        || content.objectiveId !== objective._id
+      ) {
+        return {
+          kind: 'blocked' as const,
+          code: 'evidence_unavailable',
+          message: 'Thread is not available to resume',
+          retryable: false,
+        }
+      }
+      if (session.status === 'ready') {
+        const prereq = await readSessionPrerequisiteReadiness(ctx, userId, {
+          studySessionId: session._id,
+          learningVoidId: learningVoid._id,
+          blueprintRevisionId: blueprint._id,
+          primaryObjectiveId: objective._id,
+          expectedTeachingExecutionRef: session.teachingExecutionRef,
+        })
+        if (prereq.readiness.status !== 'ready') {
+          return {
+            kind: 'blocked' as const,
+            message: 'Session admission is blocked',
+            retryable: false as const,
+            ...prereq.readiness,
+          }
+        }
+        return null
+      }
+      if (
+        session.status === 'in_progress'
+        && session.startedSessionContentId === content._id
+        && session.startedSessionContentRevision === content.revision
+      ) {
+        return null
+      }
       return {
         kind: 'blocked' as const,
         code: 'evidence_unavailable',
@@ -1499,7 +1590,21 @@ async function projectThread(ctx: QueryCtx, userId: string, thread: Doc<'learnin
   const sourceEvidenceState = await liveEvidenceState(ctx, thread)
   const teachingAllowed = !activity || await canReadActivityTeaching(ctx, thread, activity)
   const planValid = !LEARN_MEASUREMENT_CAPABILITIES.responses || !activity || (await replayAdaptiveActivityPlan(storedPlan(activity))).ok
-  const factualCanvas = teachingAllowed && activity?.activityClass === 'factual' ? await loadReadyCanvas(ctx, userId, thread._id, { includeSavedResponse: false }) : null
+  let phaseDFailClosed = false
+  const factualCanvas = teachingAllowed && activity?.activityClass === 'factual'
+    ? await loadReadyCanvas(ctx, userId, thread._id, {
+        includeSavedResponse: false,
+        onPhaseDFailClosed: () => { phaseDFailClosed = true },
+      })
+    : null
+  if (phaseDFailClosed) return null
+  if (!teachingAllowed && activity?.activityClass === 'factual' && activity.sessionContentId) {
+    const content = await ctx.db.get(activity.sessionContentId)
+    const session = content && content.userId === userId ? await getLearnSession(ctx, content.studySessionId) : null
+    if (content && session && session.userId === userId && shouldFailClosedOnPhaseDRecord(owner, 'canvas', session, content)) {
+      return null
+    }
+  }
   const completion = await representativeCompletion(ctx, userId, activity)
   const reflectionPrimitive = activity ? await validReflectionActivity(activity) : null
   const reflectionDecisionValid = Boolean(activity && reflectionPrimitive

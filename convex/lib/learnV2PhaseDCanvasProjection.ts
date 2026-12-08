@@ -9,6 +9,7 @@ import {
 import {
   LEARN_V2_FORMATIVE_PRACTICE_VERSION,
   LEARN_V2_FORMATIVE_STAGES,
+  expandCompactFormativeStageStatus,
   type LearnFormativeStageDeliveryEntry,
   type LearnSessionStageDeliveryState,
   type LearnTeachingSurfaceRole,
@@ -760,6 +761,7 @@ const VALID_CURRENT_STAGES = new Set<LearnSessionStageDeliveryState['currentStag
 
 function buildStageDeliveryStateForTeachingApi(
   projection: PhaseDCanvasTeachingProjection,
+  sessionStatus: Doc<'studySessions'>['status'],
 ): LearnSessionStageDeliveryState {
   const releasedRoles = new Set(projection.surfaces.map(surface => surface.role))
   const withheldRoles = new Set(projection.withheldSurfaces.map(surface => surface.role))
@@ -771,13 +773,18 @@ function buildStageDeliveryStateForTeachingApi(
   const retrievalApplicability = projection.formativeStage.retrievalApplicability
   const activeTestOpen = projection.formativeStage.activeTestOpen
   const applicationSealed = projection.formativeStage.applicationSealed && projection.applicationSubmissionId !== null
+  // For in_progress/completed sessions, compactStageState comes directly from
+  // authoritative D10 readFormativeStageStateForOwner; mirror buildDeliveryStateForProjection
+  // so accepted-but-not-yet-granted formative responses and unassisted open applications
+  // stay 100% aligned with canReleaseSurfaceAtStage.
+  const compact = sessionStatus !== 'ready' ? projection.formativeStage.compactStageState : null
 
   const buildEntry = (stage: LearnV2FormativeStage): LearnFormativeStageDeliveryEntry => {
     if (stage === 'retrieval') {
-      if (retrievalApplicability === 'not_applicable_no_prior_teaching' || retrievalApplicability === 'retrieval_evidence_unavailable') {
+      if (retrievalApplicability === 'not_applicable_no_prior_teaching') {
         return { status: 'not_applicable' }
       }
-      if (retrievalApplicability === 'retrieval_target_unknown') {
+      if (retrievalApplicability === 'retrieval_target_unknown' || retrievalApplicability === 'retrieval_evidence_unavailable') {
         return { status: 'blocked_unknown_target' }
       }
     }
@@ -801,6 +808,46 @@ function buildStageDeliveryStateForTeachingApi(
         ...(slot?.submissionId ? { submissionId: slot.submissionId } : {}),
       }
     }
+
+    if (compact !== null) {
+      const compactStatus = stage === 'retrieval'
+        ? compact.retrieval
+        : stage === 'prediction'
+          ? compact.prediction
+          : stage === 'practice'
+            ? compact.practice
+            : compact.teachBack
+      const expandedStatus = expandCompactFormativeStageStatus(compactStatus)
+      if (expandedStatus === 'not_applicable' || expandedStatus === 'blocked_unknown_target') {
+        return { status: expandedStatus }
+      }
+      if (expandedStatus === 'response_accepted_guide_released') {
+        if (stage === 'teach_back' && !applicationSealed) {
+          return {
+            status: 'awaiting_application_seal',
+            ...(slot ? { responseSlotId: slot.responseSlotId } : {}),
+            ...(slot?.submissionId ? { submissionId: slot.submissionId } : {}),
+          }
+        }
+        if (slot?.submissionId && slot.acceptedAt !== null) {
+          return {
+            status: 'response_accepted_guide_released',
+            responseSlotId: slot.responseSlotId,
+            submissionId: slot.submissionId,
+            guideReleasedAt: slot.guideGrant?.releasedAt ?? slot.acceptedAt,
+            ...(slot.guideGrant ? { guideDeliveryExposureId: slot.guideGrant.deliveryExposureId } : {}),
+          }
+        }
+      }
+      return {
+        status: expandedStatus === 'response_accepted_guide_released'
+          ? (slot ? 'delivered_awaiting_response' : 'pending_delivery')
+          : expandedStatus,
+        ...(slot ? { responseSlotId: slot.responseSlotId } : {}),
+        ...(slot?.submissionId ? { submissionId: slot.submissionId } : {}),
+      }
+    }
+
     if (
       slot
       && slot.submissionId
@@ -837,7 +884,7 @@ function buildStageDeliveryStateForTeachingApi(
     return { status: 'not_applicable' }
   }
 
-  const rawStage = projection.formativeStage.currentStage as LearnSessionStageDeliveryState['currentStage']
+  const rawStage = (compact?.stage ?? projection.formativeStage.currentStage) as LearnSessionStageDeliveryState['currentStage']
   const currentStage: LearnSessionStageDeliveryState['currentStage'] = VALID_CURRENT_STAGES.has(rawStage)
     ? rawStage
     : retrievalApplicability === 'selected'
@@ -866,7 +913,7 @@ function buildSharedTeachingApiBase(
   projection: PhaseDCanvasTeachingProjection,
   sessionStatus: Doc<'studySessions'>['status'],
 ) {
-  const stageState = buildStageDeliveryStateForTeachingApi(projection)
+  const stageState = buildStageDeliveryStateForTeachingApi(projection, sessionStatus)
   const surfaces = projection.surfaces.map(surface => ({
     surfaceId: surface.surfaceId,
     role: surface.role,

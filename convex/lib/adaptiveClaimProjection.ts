@@ -68,9 +68,12 @@ export async function loadAdaptiveClaimProjection(
     sessionContentId: Id<'sessionContent'>
     sessionContentRevision: number
     evidenceReferences: EvidenceReference[]
+    preloadedSessionContent?: Doc<'sessionContent'> | null
   },
 ): Promise<LoadedAdaptiveClaimProjection> {
-  const sessionContent = await ctx.db.get(input.sessionContentId)
+  const sessionContent = input.preloadedSessionContent !== undefined
+    ? input.preloadedSessionContent
+    : await ctx.db.get(input.sessionContentId)
   const graph = await loadAdaptiveClaimGraph(ctx, input.evidenceReferences)
   const claims = input.evidenceReferences.map((pinned, index) => {
     const { claim, support, snapshot, excerpt, identity } = graph[index]!
@@ -147,13 +150,16 @@ export async function loadPhaseDAdaptiveClaimProjection(
     primaryObjectiveId: Id<'learnObjectives'>
     releasedClaimOrders: readonly number[]
     surfaceRolesByOrder: ReadonlyMap<number, LearnTeachingSurfaceRole[]>
+    preloadedSessionContent?: Doc<'sessionContent'> | null
   },
 ): Promise<LoadedPhaseDAdaptiveClaimProjection> {
   if (input.releasedClaimOrders.length === 0) {
     return { claims: [], integrityState: 'unavailable' }
   }
 
-  const sessionContent = await ctx.db.get(input.sessionContentId)
+  const sessionContent = input.preloadedSessionContent !== undefined
+    ? input.preloadedSessionContent
+    : await ctx.db.get(input.sessionContentId)
   if (
     !sessionContent
     || sessionContent.userId !== input.userId

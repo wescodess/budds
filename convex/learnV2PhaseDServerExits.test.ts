@@ -49,10 +49,12 @@ import {
   type LearnV2ComparisonGuideMetadata,
   type LearnV2FadedPracticeMetadata,
 } from '../shared/learn-v2-session-content'
+import { ADAPTIVE_V2_PILOT_MANIFEST } from '../shared/adaptive-v2-pilot-policy'
 import {
   buildSessionGenerationQueueBinding,
   deriveCalibrationWorkloadForOwner,
 } from './lib/learnV2CalibrationWorkload'
+import type { LearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { computeScopedHistoryWatermarkForOwner } from './lib/learnV2LearnerBrief'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import {
@@ -132,6 +134,8 @@ const flags = vi.hoisted(() => ({
   responses: false,
   scoring: false,
   delivery: false,
+  enrollment: false,
+  protocol: null as LearnMeasurementProtocol | null,
   actualHasEpochs: true,
   actualEpochCount: -1,
   actualPhaseDAdmission: undefined as boolean | undefined,
@@ -190,6 +194,7 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal
         if (prop === 'responses') return flags.responses
         if (prop === 'scoring') return flags.scoring
         if (prop === 'delivery') return flags.delivery
+        if (prop === 'enrollment') return flags.enrollment
         return Reflect.get(target, prop)
       },
     }),
@@ -211,6 +216,14 @@ vi.mock('../server/utils/learn-v2-folder-evidence', async (importOriginal) => {
     retrieveLearnV2TargetedFolderEvidence: (
       args: Parameters<typeof retrieveLearnV2TargetedFolderEvidence>[0],
     ) => flags.retrieveFolderEvidenceMock(args),
+  }
+})
+
+vi.mock('./lib/learnV2MeasurementAssignment', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./lib/learnV2MeasurementAssignment')>()
+  return {
+    ...actual,
+    getFrozenLearnMeasurementProtocol: () => flags.protocol ?? actual.getFrozenLearnMeasurementProtocol(),
   }
 })
 
@@ -252,6 +265,8 @@ function setFlags(opts: {
   responses?: boolean
   scoring?: boolean
   delivery?: boolean
+  enrollment?: boolean
+  protocol?: LearnMeasurementProtocol | null
 }) {
   flags.hasEpochs = opts.hasEpochs ?? true
   flags.approvedEpochs = opts.approvedEpochs ?? []
@@ -260,6 +275,8 @@ function setFlags(opts: {
   flags.responses = opts.responses ?? false
   flags.scoring = opts.scoring ?? false
   flags.delivery = opts.delivery ?? false
+  flags.enrollment = opts.enrollment ?? false
+  flags.protocol = opts.protocol ?? null
 }
 
 function makeMarkdownBody(source: string, claimOrders: number[]): LearnRichContentBody {
@@ -4203,114 +4220,29 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
       }
     })
 
-    const fakeThreadId = await t1Only.t.run(async (ctx) => {
-      const threadId = await ctx.db.insert('learningThreads', {
-        userId: OWNER.tokenIdentifier,
-        originalNeed: 'Teaching-only T1 review',
-        outcome: 'Teaching-only T1 review',
-        outcomeProvenance: 'explicit',
-        intent: 'understand',
-        availableTime: '25',
-        authorityKind: 'v2_mission',
-        learningVoidId: t1Only.ids.voidId,
-        sourceScope: { kind: 'folder', sourceId: String(t1Only.ids.folderId) },
-        evidenceState: 'ready',
-        lifecycle: 'active',
-        revision: 1,
-        createdAt: BASE_NOW,
-        updatedAt: BASE_NOW,
-      })
-      const actId = await ctx.db.insert('learningThreadActivities', {
-        userId: OWNER.tokenIdentifier,
-        threadId,
-        activityId: 'act_t1_only',
-        boundaryOrdinal: 1,
-        planRevision: 1,
-        activityClass: 'factual',
-        status: 'started',
-        planVersion: 'learn-adaptive.activity-plan.v1',
-        replayVersion: 'learn-adaptive.activity-replay.v1',
-        contractVersion: 'learn-adaptive.activity-contract.v1',
-        rendererVersion: 'learn-adaptive.renderer.v1',
-        validationVersion: 'learn-adaptive.primitive-validation.v1',
-        sequenceValidationVersion: 'learn-adaptive.primitive-sequence-validation.v1',
-        fallbackVersion: 'learn-adaptive.text-card-fallback.v1',
-        intent: 'understand',
-        objectiveId: t1Only.ids.targetObjectiveId,
-        purpose: 'Study attributed T1 explanation.',
-        reasonCode: 'ready_v2_session',
-        primitivePlan: [{
-          contractVersion: 'learn-adaptive.activity-contract.v1',
-          rendererVersion: 'learn-adaptive.renderer.v1',
-          type: 'cited_explanation',
-          action: 'continue',
-          props: { heading: 'Momentum Conservation', explanation: 'Summary', sourceRefs: [] },
-          testId: 'learn-primitive-cited-explanation',
-        }],
-        requiredAction: { kind: 'continue', label: 'Continue' },
-        evaluationContract: { version: 'learn-adaptive.evaluation.v1', kind: 'server_scored', responseFormat: 'short_text', passingScorePercent: 80 },
-        fallback: { version: 'learn-adaptive.text-card-fallback.v1', kind: 'text_card', title: 'Momentum', body: '', primaryAction: { type: 'continue_safe', label: 'Continue' }, testId: 'learn-activity-fallback' },
-        accessibilityMetadata: { heading: 'Momentum', instructions: 'Continue.', focusTargetTestId: 'learn-primitive-cited-explanation', liveRegionMode: 'polite' },
-        learningVoidId: t1Only.ids.voidId,
-        blueprintRevisionId: t1Only.ids.blueprintRevisionId,
-        sessionContentId: t1Only.ids.contentId,
-        evidenceReferences: [],
-        generationInputs: { sessionContentRevision: 1, sessionContentInputDigest: sha256LearnDigest('t1-only'), generatorVersion: 'learn-v2.session-content-generator.v2' },
-        decisionInputs: { intentRevision: 1, routerVersion: 'learn-adaptive.router.v1', availableTime: '25', sourceState: 'ready', sourceInputs: [], priorActivityId: null, priorAttemptId: null, priorOutcome: null, assistance: 'none', confidence: null },
-        replacesActivityId: null,
-        canonicalInputSnapshot: '{}',
-        inputDigest: sha256LearnDigest('act-t1-only'),
-        createdAt: BASE_NOW,
-        updatedAt: BASE_NOW,
-      })
-      await ctx.db.patch(threadId, { currentActivityId: actId })
-      return threadId
+    // 1. Verify BOTH `ready` and `in_progress` through PUBLIC Today (`getSessionCandidate`)
+    // AND PUBLIC Canvas (`attachReadySession` + `getCanvas`), proving P2-4 full public parity
+    // on teaching_only_t1_t2 sessions (zero T0 supports, no independent_application_prompt,
+    // assessment submission disabled) plus P1-1 fail-closed attribution verification!
+    const readyAttach = await t1Only.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+      studySessionId: t1Only.ids.sessionId,
+      expectedSessionRevision: 1,
+      idempotencyKey: 'd12-stage-b-t1-only-attach',
+    })
+    expect(readyAttach.kind).toBe('attached')
+    if (readyAttach.kind !== 'attached') throw new Error('Expected public Canvas attach for teaching_only_t1_t2 session')
+    const attachedT1Activity = await t1Only.t.run(async (ctx) => {
+      const thread = (await ctx.db.get(readyAttach.threadId))!
+      return (await ctx.db.get(thread.currentActivityId!))!
+    })
+    expect(attachedT1Activity.evidenceReferences).toEqual([])
+    expect(attachedT1Activity.evaluationContract).toEqual({
+      version: 'learn-adaptive.evaluation.v1',
+      kind: 'acknowledgement',
+      responseFormat: 'none',
+      passingScorePercent: null,
     })
 
-    const loadBothProjections = async () => await t1Only.t.run(async (ctx) => {
-      const [ownerDoc, session, plan, learningVoid, blueprint, objective, content] = await Promise.all([
-        ctx.db.get(t1Only.ids.userId),
-        ctx.db.get(t1Only.ids.sessionId),
-        ctx.db.get(t1Only.ids.studyPlanRevisionId),
-        ctx.db.get(t1Only.ids.voidId),
-        ctx.db.get(t1Only.ids.blueprintRevisionId),
-        ctx.db.get(t1Only.ids.targetObjectiveId),
-        ctx.db.get(t1Only.ids.contentId),
-      ])
-      const todayProj = await loadPhaseDSessionProjectionForOwner(ctx, OWNER.tokenIdentifier, {
-        flow: 'today',
-        owner: ownerDoc!,
-        session: session!,
-        plan: plan!,
-        learningVoid: learningVoid!,
-        blueprint: blueprint!,
-        objective: objective!,
-        content: content!,
-      })
-      const canvasProj = await loadPhaseDSessionProjectionForOwner(ctx, OWNER.tokenIdentifier, {
-        flow: 'canvas',
-        owner: ownerDoc!,
-        session: session!,
-        plan: plan!,
-        learningVoid: learningVoid!,
-        blueprint: blueprint!,
-        objective: objective!,
-        content: content!,
-      })
-      return {
-        todayProj,
-        canvasProj,
-        todayApi: todayProj
-          ? buildTodayTeachingProjection(todayProj, { studySessionId: session!._id, sessionStatus: session!.status })
-          : null,
-        canvasApi: canvasProj
-          ? buildCanvasTeachingProjection(canvasProj, { threadId: fakeThreadId, activityId: 'act_t1_only', sessionStatus: session!.status })
-          : null,
-      }
-    })
-
-    // 1. Verify BOTH `ready` and `in_progress` emit valid T1 attribution on T1 surface & claim (and null on T2)
-    // and fail closed on tampered digest, missing attribution, and unsafe URL!
     for (const status of ['ready', 'in_progress'] as const) {
       if (status === 'in_progress') {
         await t1Only.t.run(async (ctx) => {
@@ -4319,13 +4251,24 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
             startedSessionContentId: t1Only.ids.contentId,
             startedSessionContentRevision: 1,
           })
+          await ctx.db.patch(attachedT1Activity._id, { status: 'started' })
         })
       }
-      const valid = await loadBothProjections()
-      expect(valid.todayApi).not.toBeNull()
-      expect(valid.canvasApi).not.toBeNull()
-      const parsedToday = learnTodayTeachingProjectionSchema.parse(valid.todayApi)
-      const parsedCanvas = learnCanvasTeachingProjectionSchema.parse(valid.canvasApi)
+      const [todayCand, canvasView] = await Promise.all([
+        t1Only.owner.query(api.learnV2Journey.getSessionCandidate, {
+          learningVoidId: t1Only.ids.voidId,
+          studySessionId: t1Only.ids.sessionId,
+        }),
+        t1Only.owner.query(api.learnAdaptiveCanvas.getCanvas, {
+          threadId: readyAttach.threadId,
+        }),
+      ])
+      expect(todayCand?.teachingProjection).toBeDefined()
+      expect(canvasView?.status).toBe(status === 'ready' ? 'ready' : 'started')
+      expect(canvasView?.responsePrompt).toBeNull()
+      expect(canvasView?.teachingProjection).toBeDefined()
+      const parsedToday = learnTodayTeachingProjectionSchema.parse(todayCand!.teachingProjection)
+      const parsedCanvas = learnCanvasTeachingProjectionSchema.parse(canvasView!.teachingProjection)
       if (parsedToday.status !== 'available' || parsedCanvas.status !== 'available') {
         throw new Error(`Expected available teaching_only_t1_t2 projection in ${status}`)
       }
@@ -4350,22 +4293,42 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
         expect(t2Claim?.t1Attribution).toBeNull()
       }
 
-      // Tampered claim.t1AttributionDigest -> fails closed!
+      // Tampered claim.t1AttributionDigest -> fails closed on BOTH public Today & Canvas!
       await t1Only.t.run(async (ctx) => {
         await ctx.db.patch(t1ClaimId, { t1AttributionDigest: sha256LearnDigest('tampered-t1-digest') })
       })
-      const tampered = await loadBothProjections()
-      expect(tampered.todayProj).toBeNull()
-      expect(tampered.canvasProj).toBeNull()
+      const [tamperedToday, tamperedCanvas] = await Promise.all([
+        t1Only.owner.query(api.learnV2Journey.getSessionCandidate, {
+          learningVoidId: t1Only.ids.voidId,
+          studySessionId: t1Only.ids.sessionId,
+        }),
+        t1Only.owner.query(api.learnAdaptiveCanvas.getCanvas, {
+          threadId: readyAttach.threadId,
+        }),
+      ])
+      expect(tamperedToday?.content).toBeNull()
+      expect(tamperedToday?.teachingProjection).toBeUndefined()
+      expect(tamperedCanvas?.status).toBe('blocked')
+      expect(tamperedCanvas?.teachingProjection).toBeUndefined()
 
-      // Missing bindingManifestJson.t1Attribution -> fails closed!
+      // Missing bindingManifestJson.t1Attribution -> fails closed on BOTH public Today & Canvas!
       await t1Only.t.run(async (ctx) => {
         await ctx.db.patch(t1ClaimId, { t1AttributionDigest: t1Digest })
         await ctx.db.patch(t1ExplBlockId, { bindingManifestJson: JSON.stringify({ ranges: [] }) })
       })
-      const missingBlockAttr = await loadBothProjections()
-      expect(missingBlockAttr.todayProj).toBeNull()
-      expect(missingBlockAttr.canvasProj).toBeNull()
+      const [missingToday, missingCanvas] = await Promise.all([
+        t1Only.owner.query(api.learnV2Journey.getSessionCandidate, {
+          learningVoidId: t1Only.ids.voidId,
+          studySessionId: t1Only.ids.sessionId,
+        }),
+        t1Only.owner.query(api.learnAdaptiveCanvas.getCanvas, {
+          threadId: readyAttach.threadId,
+        }),
+      ])
+      expect(missingToday?.content).toBeNull()
+      expect(missingToday?.teachingProjection).toBeUndefined()
+      expect(missingCanvas?.status).toBe('blocked')
+      expect(missingCanvas?.teachingProjection).toBeUndefined()
 
       // Unsafe canonicalLocator URL (even with matching digest) -> fails closed!
       const unsafeT1 = { ...fullT1Attr, canonicalLocator: 'javascript:alert(1)' }
@@ -4373,9 +4336,19 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
         await ctx.db.patch(t1ExplBlockId, { bindingManifestJson: JSON.stringify({ ranges: [], t1Attribution: unsafeT1 }) })
         await ctx.db.patch(t1ClaimId, { t1AttributionDigest: sha256LearnDigest(unsafeT1) })
       })
-      const unsafeUrl = await loadBothProjections()
-      expect(unsafeUrl.todayProj).toBeNull()
-      expect(unsafeUrl.canvasProj).toBeNull()
+      const [unsafeToday, unsafeCanvas] = await Promise.all([
+        t1Only.owner.query(api.learnV2Journey.getSessionCandidate, {
+          learningVoidId: t1Only.ids.voidId,
+          studySessionId: t1Only.ids.sessionId,
+        }),
+        t1Only.owner.query(api.learnAdaptiveCanvas.getCanvas, {
+          threadId: readyAttach.threadId,
+        }),
+      ])
+      expect(unsafeToday?.content).toBeNull()
+      expect(unsafeToday?.teachingProjection).toBeUndefined()
+      expect(unsafeCanvas?.status).toBe('blocked')
+      expect(unsafeCanvas?.teachingProjection).toBeUndefined()
 
       // Restore valid T1 attribution before next status iteration.
       await t1Only.t.run(async (ctx) => {
@@ -4577,5 +4550,672 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
     setFlags({ hasEpochs: false, approvedEpochs: [], phaseDAdmission: false, phaseDCanvasAdmission: false, responses: false })
     const threadWhenOff = await noTb.owner.query(api.learnAdaptive.getThread, { threadId: attach.threadId })
     expect(threadWhenOff).toBeNull()
+  })
+
+  test('Stage B P0-1: teachingProjection passes Zod on Today & Canvas both right after acceptResponse (before deliverFormativeFeedback) and while an unassisted ordinary independent_application is open with teach_back_prompt', async () => {
+    setFlags({ hasEpochs: true, phaseDAdmission: true, phaseDCanvasAdmission: true, responses: false })
+    const { t, owner, ids } = await seedSharedPhaseDGraph({ sessionStatus: 'ready' })
+
+    const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 1,
+      idempotencyKey: 'd12-stage-b-p0-1-attach',
+    })
+    expect(attached.kind).toBe('attached')
+    if (attached.kind !== 'attached') throw new Error('Expected Canvas attach for Stage B P0-1')
+
+    await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 1,
+      expectedContentRevision: 1,
+      idempotencyKey: 'd12-stage-b-p0-1-start',
+    })
+    await t.run(async (ctx) => {
+      for (const slotId of Object.values(ids.slotIds)) {
+        const slot = (await ctx.db.get(slotId))!
+        if (slot.scopeKind === 'v2' && slot.contextPins.kind === 'session') {
+          await ctx.db.patch(slotId, {
+            contextPins: { ...slot.contextPins, sessionRevision: 2 },
+          })
+        }
+      }
+      const thread = (await ctx.db.get(attached.threadId))!
+      await ctx.db.patch(thread.currentActivityId!, { status: 'started' })
+    })
+
+    // 1. Immediately after acceptResponse on retrieval and BEFORE deliverFormativeFeedback (exact D14 submit window!):
+    setFlags({ hasEpochs: true, phaseDAdmission: true, phaseDCanvasAdmission: true, responses: true, delivery: true })
+    const retSubmit = await owner.mutation(api.learnV2Responses.acceptResponse, {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: 'd12-stage-b-p0-1-ret-submit',
+      response: {
+        target: { responseSlotId: ids.slotIds.retrieval },
+        expectedRevision: 1,
+        payload: { kind: 'text', text: 'Impulse equals net force times time duration.' },
+      },
+    })
+    expect(retSubmit.kind).toBe('accepted')
+    if (retSubmit.kind !== 'accepted') throw new Error('Expected accepted retrieval submission')
+
+    const [todayPreGrant, canvasPreGrant] = await Promise.all([
+      owner.query(api.learnV2Journey.getSessionCandidate, {
+        learningVoidId: ids.voidId,
+        studySessionId: ids.sessionId,
+      }),
+      owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }),
+    ])
+    expect(todayPreGrant?.content).not.toBeNull()
+    expect(todayPreGrant?.teachingProjection).toBeDefined()
+    expect(canvasPreGrant?.status).toBe('started')
+    expect(canvasPreGrant?.teachingProjection).toBeDefined()
+
+    const parsedTodayPreGrant = learnTodayTeachingProjectionSchema.parse(todayPreGrant!.teachingProjection)
+    const parsedCanvasPreGrant = learnCanvasTeachingProjectionSchema.parse(canvasPreGrant!.teachingProjection)
+    if (parsedTodayPreGrant.status !== 'available' || parsedCanvasPreGrant.status !== 'available') {
+      throw new Error('Expected available pre-grant projections')
+    }
+    for (const proj of [parsedTodayPreGrant, parsedCanvasPreGrant]) {
+      expect(proj.stageState.stages.retrieval.status).toBe('response_accepted_guide_released')
+      expect(proj.stageState.stages.retrieval.submissionId).toBe(retSubmit.submissionId)
+      expect(proj.stageState.stages.retrieval.guideDeliveryExposureId).toBeUndefined()
+      expect(proj.surfaces.some(s => s.role === 'prediction_prompt')).toBe(true)
+      expect(proj.surfaces.some(s => s.role === 'retrieval_guide')).toBe(false)
+      expect(proj.withheldSurfaces.some(w => w.role === 'retrieval_guide')).toBe(true)
+    }
+
+    // Complete retrieval grant + prediction + practice so teach_back_prompt becomes eligible.
+    const retGrant = await owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: 'd12-stage-b-p0-1-ret-grant',
+      responseSlotId: ids.slotIds.retrieval,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    })
+    expect(retGrant.status).toBe('granted')
+
+    const predSubmit = await owner.mutation(api.learnV2Responses.acceptResponse, {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: 'd12-stage-b-p0-1-pred-submit',
+      response: {
+        target: { responseSlotId: ids.slotIds.prediction },
+        expectedRevision: 1,
+        payload: { kind: 'text', text: 'Total momentum remains constant with zero external impulse.' },
+      },
+    })
+    expect(predSubmit.kind).toBe('accepted')
+    const predGrant = await owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: 'd12-stage-b-p0-1-pred-grant',
+      responseSlotId: ids.slotIds.prediction,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    })
+    expect(predGrant.status).toBe('granted')
+
+    const pracSubmit = await owner.mutation(api.learnV2Responses.acceptResponse, {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: 'd12-stage-b-p0-1-prac-submit',
+      response: {
+        target: { responseSlotId: ids.slotIds.practice },
+        expectedRevision: 1,
+        payload: { kind: 'text', text: 'Divide total momentum by total mass to get final coupled speed.' },
+      },
+    })
+    expect(pracSubmit.kind).toBe('accepted')
+    const pracGrant = await owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: 'd12-stage-b-p0-1-prac-grant',
+      responseSlotId: ids.slotIds.practice,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    })
+    expect(pracGrant.status).toBe('granted')
+
+    // 2. Open an unassisted ordinary independent_application B (NO assistance exposure -> pre-application
+    // surfaces & guides withheld as test_open while teach_back_prompt stays released!).
+    await t.run(async (ctx) => {
+      const oppCaseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: BASE_NOW,
+        caseKey: 'stage-b-p0-1-open-app-case',
+        scenarioFingerprint: '3'.repeat(64),
+        solutionFingerprint: '4'.repeat(64),
+        identityPolicyVersion: 'identity.v1',
+        usageClass: 'unknown',
+      })
+      await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: BASE_NOW,
+        scopeKind: 'v2',
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.targetObjectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: STANDARD_RUBRIC.version,
+        assessmentContractDigest: sha256LearnDigest(STANDARD_RUBRIC),
+        depth: 'working',
+        contextPins: {
+          kind: 'session',
+          studyPlanId: ids.studyPlanId,
+          studyPlanRevisionId: ids.studyPlanRevisionId,
+          planRevision: 1,
+          planRecordRevision: 1,
+          studySessionId: ids.sessionId,
+          sessionRevision: 2,
+          sessionContentId: ids.contentId,
+          contentRevision: 1,
+          contentInputDigest: sha256LearnDigest(`content-input-${ids.sessionId}`),
+          generatorVersion: 'learn-v2.session-content-generator.v2',
+        },
+        evidenceStatus: 'available',
+        delayedCheckId: 'stage-b-p0-1-open-ordinary-app',
+        purpose: { kind: 'independent_application' },
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: oppCaseId,
+          promptDigest: sha256LearnDigest('stage-b-p0-1-app-prompt'),
+          rubricVersion: STANDARD_RUBRIC.version,
+          rubricDigest: sha256LearnDigest(STANDARD_RUBRIC),
+          supportManifestDigest: sha256LearnDigest('stage-b-p0-1-support'),
+        },
+        scoringBinding: {
+          kind: 'model',
+          configurationId: 'stage-b-p0-1-scorer',
+          configurationVersion: 'config.v1',
+          configurationDigest: 'b'.repeat(64),
+          requestedModel: 'openrouter/anthropic/claude-d12-scorer',
+          routingMode: 'legacy_auto',
+          endpoint: null,
+          scorerVersion: 'learn-v2.mastery-scorer.v1',
+          promptVersion: 'prompt.v1',
+          responseSchemaVersion: 'verdict.v1',
+          parserVersion: 'parser.v1',
+          guardVersion: 'guard.v1',
+          thresholdVersion: 'threshold.v1',
+          thresholdPercent: 80,
+          transitionVersion: 'learn-v2.mastery-transition.v1' as const,
+        },
+        phase: 'test_open',
+        revision: 1,
+        eligibilityPolicyVersion: 'eligibility.v1',
+        operationalEligibility: 'eligible',
+        dueAt: BASE_NOW,
+        openAt: BASE_NOW,
+        closeAt: BASE_NOW + 3_600_000,
+        checkSequence: 0,
+        originalSlot: true,
+      })
+    })
+
+    // Query BOTH public Today (`getSessionCandidate`) and public Canvas (`getCanvas`)
+    // while the unassisted ordinary application is open (withholding all 8 pre-application
+    // surfaces & guides while keeping `teach_back_prompt` released).
+    setFlags({ hasEpochs: true, phaseDAdmission: true, phaseDCanvasAdmission: true, responses: false })
+    const [todayOpenApp, canvasOpenApp] = await Promise.all([
+      owner.query(api.learnV2Journey.getSessionCandidate, {
+        learningVoidId: ids.voidId,
+        studySessionId: ids.sessionId,
+      }),
+      owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }),
+    ])
+    expect(todayOpenApp?.content).not.toBeNull()
+    expect(todayOpenApp?.teachingProjection).toBeDefined()
+    expect(canvasOpenApp?.status).toBe('started')
+    expect(canvasOpenApp?.teachingProjection).toBeDefined()
+
+    const parsedTodayOpenApp = learnTodayTeachingProjectionSchema.parse(todayOpenApp!.teachingProjection)
+    const parsedCanvasOpenApp = learnCanvasTeachingProjectionSchema.parse(canvasOpenApp!.teachingProjection)
+    if (parsedTodayOpenApp.status !== 'available' || parsedCanvasOpenApp.status !== 'available') {
+      throw new Error('Expected available open-application projections')
+    }
+    for (const proj of [parsedTodayOpenApp, parsedCanvasOpenApp]) {
+      expect(proj.stageState.activeTestOpen).toBe(false)
+      expect(proj.stageState.stages.retrieval.status).toBe('response_accepted_guide_released')
+      expect(proj.stageState.stages.prediction.status).toBe('response_accepted_guide_released')
+      expect(proj.stageState.stages.practice.status).toBe('response_accepted_guide_released')
+      expect(proj.surfaces.map(s => s.role)).toEqual(['teach_back_prompt'])
+      expect(proj.withheldSurfaces.some(w => w.role === 'explanation_body' && w.reasonCode === 'test_open')).toBe(true)
+      expect(proj.withheldSurfaces.some(w => w.role === 'practice_guide' && w.reasonCode === 'test_open')).toBe(true)
+    }
+
+    // 3. retrieval_evidence_unavailable maps to blocked_unknown_target (never not_applicable).
+    const unavailableRetrievalProj = await t.run(async (ctx) => {
+      const [ownerDoc, session, plan, learningVoid, blueprint, objective, content] = await Promise.all([
+        ctx.db.get(ids.userId),
+        ctx.db.get(ids.sessionId),
+        ctx.db.get(ids.studyPlanRevisionId),
+        ctx.db.get(ids.voidId),
+        ctx.db.get(ids.blueprintRevisionId),
+        ctx.db.get(ids.targetObjectiveId),
+        ctx.db.get(ids.contentId),
+      ])
+      const loaded = await loadPhaseDSessionProjectionForOwner(ctx, OWNER.tokenIdentifier, {
+        flow: 'today',
+        owner: ownerDoc!,
+        session: session!,
+        plan: plan!,
+        learningVoid: learningVoid!,
+        blueprint: blueprint!,
+        objective: objective!,
+        content: content!,
+      })
+      if (!loaded) return null
+      return buildTodayTeachingProjection({
+        ...loaded,
+        surfaces: [],
+        withheldSurfaces: [],
+        claims: [],
+        retrievalState: { status: 'retrieval_evidence_unavailable' },
+        formativeStage: {
+          ...loaded.formativeStage,
+          retrievalApplicability: 'retrieval_evidence_unavailable',
+          compactStageState: null,
+        },
+      }, { studySessionId: session!._id, sessionStatus: 'ready' })
+    })
+    expect(unavailableRetrievalProj?.stageState.stages.retrieval).toEqual({ status: 'blocked_unknown_target' })
+  })
+
+  test('Stage B P1-2 & P1-3: unstamped Phase D records with legacy generatorVersion fail closed when default-off across getThread/Evidence/resumeThread, and prepareCanvasSession plus internal submission helpers fail closed on Phase D records', async () => {
+    // 1. P1-2: Prospective Phase D record whose generatorVersion was NOT 'learn-v2.session-content-generator.v2'
+    // (e.g. 'learn-v2.session-content.v1') and has no teachingExecutionRef -> MUST STILL fail closed when default-off!
+    setFlags({ hasEpochs: true, phaseDAdmission: true, phaseDCanvasAdmission: true, responses: false })
+    const unstamped = await seedSharedPhaseDGraph({ sessionStatus: 'ready' })
+    await unstamped.t.run(async (ctx) => {
+      await ctx.db.patch(unstamped.ids.contentId, { generatorVersion: 'learn-v2.session-content.v1' })
+      await ctx.db.patch(unstamped.ids.voidId, { hasProgressionRecords: undefined, replacementGuardRevision: undefined })
+    })
+    const unstampedAttach = await unstamped.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+      studySessionId: unstamped.ids.sessionId,
+      expectedSessionRevision: 1,
+      idempotencyKey: 'd12-stage-b-p1-2-attach',
+    })
+    expect(unstampedAttach.kind).toBe('attached')
+    if (unstampedAttach.kind !== 'attached') throw new Error('Expected attach for P1-2 test')
+
+    const paused = await unstamped.owner.mutation(api.learnAdaptive.leaveThread, {
+      threadId: unstampedAttach.threadId,
+      expectedRevision: 2,
+      idempotencyKey: 'd12-stage-b-p1-2-pause',
+    })
+    expect(paused.kind).toBe('ok')
+    if (paused.kind !== 'ok') throw new Error('Expected thread pause')
+
+    // Turn Phase D completely default-off: ALL THREE paths (getThread, getThreadActivityEvidence, resumeThread) MUST fail closed!
+    setFlags({ hasEpochs: false, approvedEpochs: [], phaseDAdmission: false, phaseDCanvasAdmission: false, responses: false })
+    const [offThread, offEvidence, offResume] = await Promise.all([
+      unstamped.owner.query(api.learnAdaptive.getThread, { threadId: unstampedAttach.threadId }),
+      unstamped.owner.query(api.learnAdaptiveEvidence.getThreadActivityEvidence, {
+        threadId: unstampedAttach.threadId,
+        activityId: unstampedAttach.activityId,
+      }),
+      unstamped.owner.mutation(api.learnAdaptive.resumeThread, {
+        threadId: unstampedAttach.threadId,
+        expectedRevision: paused.revision,
+        idempotencyKey: 'd12-stage-b-p1-2-resume-off',
+      }),
+    ])
+    expect(offThread).toBeNull()
+    expect(offEvidence).toMatchObject({ eligibility: 'blocked', integrityState: 'unavailable', claims: [] })
+    expect(offResume).toMatchObject({ kind: 'blocked', code: 'phase_d_teaching_disabled' })
+    const threadStillPaused = await unstamped.t.run(ctx => ctx.db.get(unstampedAttach.threadId))
+    expect(threadStillPaused?.lifecycle).toBe('paused')
+
+    // Also verify getThread fails closed when ONLY session.teachingPurpose is set (even if contentVersion is undefined)!
+    const purposeOnly = await seedLegacyV1Graph()
+    await purposeOnly.t.run(async (ctx) => {
+      await ctx.db.patch(purposeOnly.ids.sessionId, { teachingPurpose: 'first_lesson' })
+    })
+    const purposeAttach = await purposeOnly.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+      studySessionId: purposeOnly.ids.sessionId,
+      expectedSessionRevision: 1,
+      idempotencyKey: 'd12-stage-b-p1-2-purpose-attach',
+    })
+    // attachReadySession itself refuses prospective Phase D session when default-off!
+    expect(purposeAttach).toMatchObject({ kind: 'not_admitted', reasonCode: 'unavailable' })
+
+    // 2. P1-3: prepareCanvasSession early-return on existing session.assessmentOpportunityId MUST enforce
+    // shouldFailClosedOnPhaseDRecord, AND internal getCanvasSubmissionAuthority / recordCanvasSubmissionOutcome
+    // MUST reject prospective Phase D records when Phase D is disabled!
+    setFlags({ hasEpochs: true, phaseDAdmission: true, phaseDCanvasAdmission: true, responses: false })
+    const p13 = await seedSharedPhaseDGraph({ sessionStatus: 'ready' })
+    const p13Attach = await p13.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+      studySessionId: p13.ids.sessionId,
+      expectedSessionRevision: 1,
+      idempotencyKey: 'd12-stage-b-p1-3-attach',
+    })
+    expect(p13Attach.kind).toBe('attached')
+    if (p13Attach.kind !== 'attached') throw new Error('Expected attach for P1-3 test')
+
+    await p13.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: p13.ids.sessionId,
+      expectedSessionRevision: 1,
+      expectedContentRevision: 1,
+      idempotencyKey: 'd12-stage-b-p1-3-start',
+    })
+    await p13.t.run(async (ctx) => {
+      for (const slotId of Object.values(p13.ids.slotIds)) {
+        const slot = (await ctx.db.get(slotId))!
+        if (slot.scopeKind === 'v2' && slot.contextPins.kind === 'session') {
+          await ctx.db.patch(slotId, {
+            contextPins: { ...slot.contextPins, sessionRevision: 2 },
+          })
+        }
+      }
+      const thread = (await ctx.db.get(p13Attach.threadId))!
+      await ctx.db.patch(thread.currentActivityId!, { status: 'started' })
+    })
+
+    setFlags({ hasEpochs: true, phaseDAdmission: true, phaseDCanvasAdmission: true, responses: true, delivery: true })
+    const p13SeedResp = await p13.owner.mutation(api.learnV2Responses.acceptResponse, {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: 'd12-stage-b-p1-3-seed-resp',
+      response: {
+        target: { responseSlotId: p13.ids.slotIds.retrieval },
+        expectedRevision: 1,
+        payload: { kind: 'text', text: 'Momentum is conserved in isolated collisions.' },
+      },
+    })
+    expect(p13SeedResp.kind).toBe('accepted')
+    if (p13SeedResp.kind !== 'accepted') throw new Error('Expected seed response for P1-3')
+    const seedSubmissionId = p13SeedResp.submissionId
+
+    const submissionId = await p13.t.run(async (ctx) => {
+      const oppCaseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: BASE_NOW,
+        caseKey: 'stage-b-p1-3-case',
+        scenarioFingerprint: '5'.repeat(64),
+        solutionFingerprint: '6'.repeat(64),
+        identityPolicyVersion: 'identity.v1',
+        usageClass: 'unknown',
+      })
+      const thread = (await ctx.db.get(p13Attach.threadId))!
+      const act = (await ctx.db.query('learningThreadActivities')
+        .withIndex('by_userId_and_activityId', q => q.eq('userId', OWNER.tokenIdentifier).eq('activityId', p13Attach.activityId))
+        .unique())!
+      await ctx.db.patch(p13.ids.blueprintRevisionId, { acceptedAt: BASE_NOW - 90_000 })
+      await ctx.db.patch(p13.ids.studyPlanRevisionId, { acceptedAt: BASE_NOW - 85_000 })
+      const blueprint = (await ctx.db.get(p13.ids.blueprintRevisionId))!
+      const obj = (await ctx.db.get(p13.ids.targetObjectiveId))!
+      const planRev = (await ctx.db.get(p13.ids.studyPlanRevisionId))!
+      const sess = (await ctx.db.get(p13.ids.sessionId))!
+      const cont = (await ctx.db.get(p13.ids.contentId))!
+      const assessmentContractDigest = await privacyDigest(obj.assessmentContract)
+      const promptDigest = sha256LearnDigest('stage-b-p1-3-prompt')
+      const contextPins = {
+        kind: 'session' as const,
+        studyPlanId: p13.ids.studyPlanId,
+        studyPlanRevisionId: p13.ids.studyPlanRevisionId,
+        planRevision: planRev.revision,
+        planRecordRevision: planRev.recordRevision!,
+        studySessionId: p13.ids.sessionId,
+        sessionRevision: sess.revision,
+        sessionContentId: p13.ids.contentId,
+        contentRevision: cont.revision,
+        contentInputDigest: cont.inputDigest!,
+        generatorVersion: cont.generatorVersion!,
+        canvas: {
+          threadId: p13Attach.threadId,
+          threadRevision: thread.revision,
+          activityId: act._id,
+          activityRevision: act.planRevision,
+          planVersion: act.planVersion,
+          replayVersion: act.replayVersion,
+          rendererVersion: act.rendererVersion,
+          evaluationVersion: act.evaluationContract.version,
+          pilotConfigurationVersion: ADAPTIVE_V2_PILOT_MANIFEST.version,
+        },
+      }
+      const assessmentPins = {
+        kind: 'session_application' as const,
+        caseId: oppCaseId,
+        promptDigest,
+        rubricVersion: STANDARD_RUBRIC.version,
+        rubricDigest: sha256LearnDigest(STANDARD_RUBRIC),
+        supportManifestDigest: sha256LearnDigest('stage-b-p1-3-support'),
+      }
+      const scoringBinding = {
+        kind: 'model' as const,
+        configurationId: 'stage-b-p1-3-scorer',
+        configurationVersion: 'config.v1',
+        configurationDigest: sha256LearnDigest('stage-b-p1-3-scorer'),
+        requestedModel: 'openrouter/anthropic/claude-d12-scorer',
+        routingMode: 'legacy_auto' as const,
+        endpoint: null,
+        scorerVersion: 'learn-v2.mastery-scorer.v1',
+        promptVersion: 'prompt.v1',
+        responseSchemaVersion: 'verdict.v1',
+        parserVersion: 'parser.v1',
+        guardVersion: 'guard.v1',
+        thresholdVersion: 'threshold.v1',
+        thresholdPercent: 80 as const,
+        transitionVersion: 'learn-v2.mastery-transition.v1' as const,
+      }
+      const oppId = await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: BASE_NOW,
+        scopeKind: 'v2',
+        learningVoidId: p13.ids.voidId,
+        blueprintRevisionId: p13.ids.blueprintRevisionId,
+        objectiveId: p13.ids.targetObjectiveId,
+        blueprintRecordRevision: blueprint.recordRevision,
+        assessmentContractVersion: STANDARD_RUBRIC.version,
+        assessmentContractDigest,
+        depth: 'working',
+        contextPins,
+        evidenceStatus: 'available',
+        delayedCheckId: 'stage-b-p1-3-opp',
+        purpose: { kind: 'independent_application' },
+        assessmentPins,
+        scoringBinding,
+        phase: 'scoring_pending',
+        todayAdmission: 'open',
+        revision: 2,
+        eligibilityPolicyVersion: 'eligibility.v1',
+        operationalEligibility: 'eligible',
+        dueAt: BASE_NOW,
+        openAt: BASE_NOW,
+        closeAt: BASE_NOW + 3_600_000,
+        checkSequence: 0,
+        originalSlot: true,
+      })
+      const deliveryGrantId = await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: BASE_NOW,
+        caseId: oppCaseId,
+        learningVoidId: p13.ids.voidId,
+        blueprintRevisionId: p13.ids.blueprintRevisionId,
+        objectiveId: p13.ids.targetObjectiveId,
+        studySessionId: p13.ids.sessionId,
+        threadId: p13Attach.threadId,
+        activityId: act._id,
+        assessmentOpportunityId: oppId,
+        purpose: 'practice',
+        status: 'granted',
+        projectionDigest: promptDigest,
+        deliveryReceiptHash: sha256LearnDigest(`grant-${oppId}`),
+        serverTime: BASE_NOW,
+        policyVersion: 'learn-v2.assessment-disclosure.v1',
+        provenanceVersion: 'learn-v2.assessment-delivery.canvas.v1',
+      })
+      const seedResp = (await ctx.db.get(seedSubmissionId))!
+      const oppSubmissionId = await ctx.db.insert('learnResponses', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: BASE_NOW,
+        evidenceStatus: 'available',
+        acceptedAt: BASE_NOW,
+        payloadDigest: seedResp.payloadDigest,
+        assistanceSnapshot: seedResp.assistanceSnapshot,
+        validitySnapshot: seedResp.validitySnapshot,
+        bodyAvailability: seedResp.bodyAvailability,
+        currentEligibility: seedResp.currentEligibility,
+        responseContractVersion: seedResp.responseContractVersion,
+        disclosurePolicyVersion: 'learn-v2.assessment-disclosure.v1',
+        receiptId: seedResp.receiptId,
+        scopeKind: 'v2',
+        learningVoidId: p13.ids.voidId,
+        blueprintRevisionId: p13.ids.blueprintRevisionId,
+        objectiveId: p13.ids.targetObjectiveId,
+        blueprintRecordRevision: blueprint.recordRevision,
+        assessmentContractVersion: STANDARD_RUBRIC.version,
+        assessmentContractDigest,
+        depth: 'working',
+        contextPins,
+        assessmentOpportunityId: oppId,
+        assessmentPins,
+        scoringBinding,
+        deliveryGrantId,
+        baselineEpoch: 'stage-b-p1-3',
+        flow: 'v2_canvas',
+      })
+      await ctx.db.patch(oppId, { deliveryGrantId, submissionId: oppSubmissionId })
+      await ctx.db.patch(p13.ids.sessionId, { assessmentOpportunityId: oppId })
+      await ctx.db.patch(p13.ids.contentId, { assessmentOpportunityId: oppId })
+      return oppSubmissionId
+    })
+
+    const savedManifest = structuredClone(ADAPTIVE_V2_PILOT_MANIFEST)
+    try {
+      vi.stubEnv('LEARN_ADAPTIVE_V2_PILOT_MANIFEST', ADAPTIVE_V2_PILOT_MANIFEST.version)
+      Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, {
+        pilotApproved: true,
+        startsAt: new Date(BASE_NOW - 86_400_000).toISOString(),
+        endsAt: new Date(BASE_NOW + 86_400_000).toISOString(),
+        cohort: {
+          ...savedManifest.cohort,
+          subjectHashes: [await privacyDigest(['adaptive-v2-pilot-cohort.v1', OWNER.tokenIdentifier])],
+        },
+        modelPolicies: [{
+          model: 'openrouter/anthropic/claude-d12-scorer',
+          inputUsdPerMillionTokens: 0.1,
+          outputUsdPerMillionTokens: 0.1,
+        }],
+        productControls: {
+          ...savedManifest.productControls,
+          maxDispatchesPerHour: 4,
+          maxDispatchesPerDay: 8,
+          maxConcurrent: 2,
+          maxReservedMicroUsdPerDay: 100_000,
+        },
+        rollback: {
+          ...savedManifest.rollback,
+          ownerSubjectHash: await privacyDigest(['adaptive-v2-rollback-owner.tokenIdentifier-sha256.v1', OWNER.tokenIdentifier]),
+        },
+      })
+
+      // Phase D disabled while measurement responses/delivery/enrollment + frozen protocol + pilot manifest are ON:
+      // prepareCanvasSession MUST reach the session.assessmentOpportunityId branch and fail closed with
+      // reasonCode: 'unavailable' (NOT early-return prepared and NOT write a receipt),
+      // and BOTH internal submission helpers MUST throw!
+      const testProtocol: LearnMeasurementProtocol = {
+        version: 'learn-v2.measurement-protocol.v1',
+        epoch: 'epoch.stage-b.p1-3.v1',
+        baselineSha: 'a'.repeat(40),
+        cohortVersion: 'cohort.v1',
+        schedulingPolicyVersion: 'sched.v1',
+        enrollmentStartAt: BASE_NOW - 86_400_000,
+        enrollmentEndAt: BASE_NOW + 86_400_000,
+        flows: ['v2_canvas'],
+        anchorKind: 'enrollment',
+        coldWindowMs: 86_400_000,
+        disambiguation: 'earlier',
+        replacementReasons: ['novel_item_unavailable'],
+        windows: [{ horizonDays: 7, dueMinute: 600, openDayOffset: 0, openMinute: 480, closeDayOffset: 2, closeMinute: 1200 }],
+        scoringBinding: {
+          kind: 'model',
+          configurationId: 'stage-b-p1-3-scorer',
+          configurationVersion: 'config.v1',
+          configurationDigest: sha256LearnDigest('stage-b-p1-3-scorer'),
+          requestedModel: 'openrouter/anthropic/claude-d12-scorer',
+          routingMode: 'legacy_auto',
+          endpoint: null,
+          scorerVersion: 'learn-v2.mastery-scorer.v1',
+          promptVersion: 'prompt.v1',
+          responseSchemaVersion: 'verdict.v1',
+          parserVersion: 'parser.v1',
+          guardVersion: 'guard.v1',
+          thresholdVersion: 'threshold.v1',
+          thresholdPercent: 80,
+          transitionVersion: 'learn-v2.mastery-transition.v1',
+        },
+      }
+      setFlags({
+        hasEpochs: false,
+        approvedEpochs: [],
+        phaseDAdmission: false,
+        phaseDCanvasAdmission: false,
+        responses: true,
+        delivery: true,
+        enrollment: true,
+        protocol: testProtocol,
+      })
+      const prepBlocked = await p13.owner.mutation(api.learnAdaptiveCanvas.prepareCanvasSession, {
+        studySessionId: p13.ids.sessionId,
+        expectedSessionRevision: 2,
+        idempotencyKey: 'd12-stage-b-p1-3-prepare-off',
+      })
+      expect(prepBlocked).toMatchObject({ kind: 'not_admitted', reasonCode: 'unavailable' })
+      const prepReceiptsOff = await p13.t.run(async (ctx) => {
+        const rows = await ctx.db.query('learnActivityCommandReceipts').take(20)
+        return rows.filter(row => row.commandName === 'prepareCanvasSession')
+      })
+      expect(prepReceiptsOff).toHaveLength(0)
+
+      await expect(p13.owner.query(internal.learnAdaptiveCanvas.getCanvasSubmissionAuthority, {
+        threadId: p13Attach.threadId,
+        activityId: p13Attach.activityId,
+        submissionId,
+      })).rejects.toThrow('Canvas submission is unavailable')
+
+      await expect(p13.owner.mutation(internal.learnAdaptiveCanvas.recordCanvasSubmissionOutcome, {
+        threadId: p13Attach.threadId,
+        activityId: p13Attach.activityId,
+        submissionId,
+      })).rejects.toThrow('Canvas submission is unavailable')
+
+      // Positive control: with Phase D + Canvas enabled on the exact same records,
+      // prepareCanvasSession, getCanvasSubmissionAuthority, and recordCanvasSubmissionOutcome ALL pass
+      // (proving the denials above were specifically enforced by the Phase D fail-closed guards!).
+      setFlags({
+        hasEpochs: true,
+        approvedEpochs: [],
+        phaseDAdmission: true,
+        phaseDCanvasAdmission: true,
+        responses: true,
+        delivery: true,
+        enrollment: true,
+        protocol: testProtocol,
+      })
+      const prepAllowed = await p13.owner.mutation(api.learnAdaptiveCanvas.prepareCanvasSession, {
+        studySessionId: p13.ids.sessionId,
+        expectedSessionRevision: 2,
+        idempotencyKey: 'd12-stage-b-p1-3-prepare-on',
+      })
+      expect(prepAllowed).toEqual({ kind: 'prepared', assessmentOpportunityId: expect.any(String), sessionContentId: p13.ids.contentId })
+
+      const authAllowed = await p13.owner.query(internal.learnAdaptiveCanvas.getCanvasSubmissionAuthority, {
+        threadId: p13Attach.threadId,
+        activityId: p13Attach.activityId,
+        submissionId,
+      })
+      expect(authAllowed).toEqual({ phase: 'scoring_pending', replayed: false })
+
+      const outcomeAllowed = await p13.owner.mutation(internal.learnAdaptiveCanvas.recordCanvasSubmissionOutcome, {
+        threadId: p13Attach.threadId,
+        activityId: p13Attach.activityId,
+        submissionId,
+      })
+      expect(outcomeAllowed).toBeNull()
+    }
+    finally {
+      Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, savedManifest)
+    }
   })
 })
